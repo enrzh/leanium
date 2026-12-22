@@ -1,4 +1,4 @@
-"""Snapshotting pages, serving them from 127.0.0.1, and generating scaling pages."""
+"""Snapshotting pages, recording what their scripts load, and generating scaling pages."""
 import gzip
 import hashlib
 import json
@@ -8,7 +8,6 @@ import random
 import re
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import zlib
@@ -254,7 +253,7 @@ def record(srcdir, outdir, leanium, log=print):
                 self[path] = (ctype, body)
                 return self[path]
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Recording(table), {"requests": 0, "bytes": 0, "notfound": []}))
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Recording(table)))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     before = len(man["resources"])
@@ -271,34 +270,22 @@ def record(srcdir, outdir, leanium, log=print):
     return man
 
 
-# ----------------------------------------------------------------- serving
+# ----------------------------------------------------------- serving to record()
 
-def make_handler(table, stats):
-    lock = threading.Lock()
-
+def make_handler(table):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-
-        def send_header(self, name, value):
-            self.head_bytes += len(name) + len(value) + 4
-            super().send_header(name, value)
 
         def log_message(self, *a):
             pass
 
         def do_GET(self):
             path = self.path.split("?")[0].split("#")[0]
-            if path == "/__stats":
-                body = json.dumps(stats).encode()
-                self._send(200, "application/json", body, counted=False)
-                return
-            stats["requests"] += 1
             if path == "/index.html":
                 path = "/"
             # what record() adds is stored with its query
             item = table.get(self.path.split("#")[0]) or table.get(path)
             if item is None:
-                stats["notfound"].append(path)
                 self._send(404, "text/plain", b"not found")
                 return
             self._send(200, item[0], item[1])
@@ -306,15 +293,11 @@ def make_handler(table, stats):
         def do_HEAD(self):
             self.do_GET()
 
-        def _send(self, code, ctype, body, counted=True):
-            self.head_bytes = 17
+        def _send(self, code, ctype, body):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            if counted:  # as `network.wire_bytes` of --stats counts; before the client has it
-                with lock:
-                    stats["bytes"] += self.head_bytes + (0 if self.command == "HEAD" else len(body))
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -329,61 +312,6 @@ def load_table(directory):
         with open(os.path.join(directory, info["file"]), "rb") as f:
             table[path] = (info["type"], f.read())
     return table, man
-
-
-def serve(directory, port=0, announce=True):
-    table, _ = load_table(directory)
-    stats = {"requests": 0, "bytes": 0, "notfound": []}
-    srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(table, stats))
-    srv.daemon_threads = True
-    if announce:
-        print("PORT %d" % srv.server_address[1], flush=True)
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
-
-
-class ServerProcess:
-    """Run `bench.py serve` as a child so its CPU use stays out of the harness."""
-
-    def __init__(self, directory):
-        self.directory = directory
-        self.proc = None
-        self.port = None
-
-    def __enter__(self):
-        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bench.py")
-        self.proc = subprocess.Popen([sys.executable, script, "serve", self.directory],
-                                     stdout=subprocess.PIPE, text=True, start_new_session=True)
-        line = self.proc.stdout.readline()
-        if not line.startswith("PORT "):
-            raise RuntimeError("server did not start")
-        self.port = int(line.split()[1])
-        return self
-
-    @property
-    def base(self):
-        return "http://127.0.0.1:%d/" % self.port
-
-    def stats(self):
-        with urlopen("http://127.0.0.1:%d/__stats" % self.port, timeout=5) as r:
-            return json.load(r)
-
-    def elsewhere(self, before, stats):
-        """Bytes a Leanium run received that this server did not send: they came from
-        another host. `before` is `stats()` from before the run, `stats` its --stats."""
-        got = ((stats or {}).get("network") or {}).get("wire_bytes", 0)
-        return max(0, got - (self.stats()["bytes"] - before["bytes"]))
-
-    def __exit__(self, *exc):
-        if self.proc:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-        return False
 
 
 # --------------------------------------------------------------- generators

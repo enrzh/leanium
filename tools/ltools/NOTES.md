@@ -1,11 +1,12 @@
-# Notes on Blood 0.0.19, from porting `tools/corpus` and `tools/bench`
+# Notes on Blood 0.0.19, from porting `tools/corpus` and `tools/bench` and from new tools
 
 macOS arm64, December 2026. Blood is pre-alpha; check these again after an update.
 
 ## What worked well
 
 - **Compute over byte buffers.** PNG decoding, screenshot scoring and the reports of a 47-page corpus:
-  about 50 times faster than Python (1.4 s against 71 s), with byte-identical reports.
+  50 to 75 times faster than Python (1.4 s against 71 s; under load 2.6 s against 200 s), with byte-identical
+  reports.
 - **`std` is enough for tools**: processes, poll, sockets, JSON, deflate, base64, files, CLI. No package
   is linked into the program; only the tests use one (`verify`, from Blood's repository).
 - **Checked effects.** `needs { … }` shows which function starts processes or touches files, and
@@ -14,7 +15,8 @@ macOS arm64, December 2026. Blood is pre-alpha; check these again after an updat
 - **Property tests** (`verify.property`) are short; used for PNG filters, WebSocket frames, HTTP requests.
 - **Memory**: scoring those reports peaks at 0.6 to 0.7 GB in one process with three threads; Python's worker
   processes take 2 GB together. A bench run: 30 MB against 58 MB.
-- **Build times**: check and build after an edit 0.3 to 0.8 s, all 36 tests 3 to 9 s. Program: 1.8 MB, one file.
+- **Build times**: check and build after an edit 0.3 to 0.8 s; from an empty cache 4 to 6 s with
+  `blood pkg fetch`; all 51 tests 3 to 9 s. Program: 2.1 MB, one file. The store `.blood/` grows to 200 MB and more.
 
 ## Problems
 
@@ -42,6 +44,23 @@ macOS arm64, December 2026. Blood is pre-alpha; check these again after an updat
 7. **The object cache is always in `$HOME/.cache/blood/objs`**, whatever `BLOOD_CACHE_DIR` and
    `XDG_CACHE_HOME` say. Setting `HOME` for the `blood` command moves it.
 
+8. **A new `$HOME` cannot build**: `official dependency verify path cannot be verified against repository
+   workspace.blood; run blood pkg fetch`, although `.blood/` and `package.lock` are there. `tools/lt` fetches once.
+9. **A subcommand's options must be fields of the variant.** A tuple variant with a struct of options is a
+   compiler error in the derive, not a message about the type:
+
+       @derive(cli.Command) pub struct Args { @cli.Command(positional: true) dir: str }
+       @derive(cli.Command) pub enum Main { Trace(Args) }
+
+       [expand] rejected derive_attr: generator …: encode: malformed at 1347 (Command_for_Args)
+
+   Nested enums work (`Bench { action: bench.Args }`).
+10. **`fail` in a block given to an `@inline` function skips what that function does afterwards**, and where that
+    is giving back a `linear` value the compiler refuses it (`linear_not_consumed`, reported at the `fail`). The
+    block has to return a `Result`, and the caller fails.
+11. **`catch { … }` cannot be followed by an operator**: `if f(x) catch { e => fail g(e) } != y {` is a syntax
+    error; bind it with `let` first.
+
 ## Missing
 
 - An HTTP client without TLS: `pkg/http` brings Blood's own, unaudited, crypto along. `ltools.net` has its
@@ -49,9 +68,10 @@ macOS arm64, December 2026. Blood is pre-alpha; check these again after an updat
 - Audited TLS. `snapshot` and `record` fetch over HTTPS and so stay in Python. `gen` stays because its pages
   come from the sequence of Python's `random`; `js` was not ported, its text is out of date. (`pkg/regex`
   exists and was not tried.)
+- `std.text` pads only into an existing string (`push_pad_start`), there is no function that returns one.
 - `killpg` and `getloadavg` need FFI declarations (two symbols in `package.blood`).
 
-## Differences from the Python tools
+## Differences from the deleted Python tools
 
 - Chrome's one-shot time is read every 0.5 ms. Python's `Popen.wait(timeout=…)` sleeps up to 50 ms
   between looks, so its values can be that much too high.
@@ -65,14 +85,16 @@ macOS arm64, December 2026. Blood is pre-alpha; check these again after an updat
   the browsers' pictures differ from run to run; rescoring Python's pictures gives byte-identical reports.
 - Bench, 16 pages, 3 runs: all picture comparisons equal, memory medians within about 1 %. Alternating runs
   of `hackernews` (18 each): the fastest times agree within 2 %, load to screenshot 78.3 and 79.4 ms.
-- **Neither corpus tool passes `--local-only` to Leanium** (both bench tools do), so scripts in a snapshot
-  reach the internet. On `pypi` they load a live advertisement, and the height of the page changes with it.
-  With the option, 80 of 80 renders were equal. Both tools should get it together.
+- Repeated the same day on the final state, with `--local-only` in both corpus tools: 47 of 47 classes equal,
+  the similarity differs on 2 pages by 0.001, and the reports of Python's pictures are identical byte by byte.
+  Python's `corpus.py`, `cpreport.py` and the measuring half of `lbench` were deleted after that.
+@@BENCH@@
 
 ## Where it could fit next
 
 - Good: more tools that only read trusted files and local ports, above all slow Python that works on
-  pixels, bytes or many files (reference-image checks, trace and profile analysis, generators of test data).
+  pixels, bytes or many files. `refcheck`, `stats` and `trace` came first; profile analysis and generators of test
+  data would be next.
 - Not: anything in the engine. Blood is pre-alpha, its ownership checker has known gaps, there are no
   audited crypto or TLS packages, and it would add a second toolchain to every build. Rust is better there.
 - Small scripts stay shorter in Python: this port has about 1.7 times the lines of what it replaces.

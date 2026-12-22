@@ -147,7 +147,7 @@ priv fn counts_text(rows: Vec<Row>) -> str {
     std.text.join(parts, ", ")
 }
 
-const REPRODUCE: str = "\nReproduce: `leanium --headless --screenshot out.png --width 1280 --height 720 [--full-page] <snapshot url>` (serve the snapshot with `bench.py serve tools/corpus/snapshots/<page>`).\n"
+const REPRODUCE: str = "\nReproduce: `leanium --headless --screenshot out.png --width 1280 --height 720 [--full-page] <snapshot url>` (serve the snapshot with `tools/lt bench serve tools/corpus/snapshots/<page>`).\n"
 
 const TABLE_HEAD: str = "| Page | Category | Class | Similarity | vs Chrome JS-on | Structure | Height L/C | Leanium peak MB | Chrome total MB | Leanium ms (min) | Top warning | Notes |\n|---|---|---|---|---|---|---|---|---|---|---|---|"
 

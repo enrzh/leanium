@@ -188,7 +188,9 @@ pub fn record(dir: str, leanium: str, hand: str, snapshots: str, runs: u64, only
     ltools.js.set(mut m, "macos", ltools.js.s(ltools.engine.ask(["/usr/bin/sw_vers", "-productVersion"])))
     ltools.js.set(mut m, "viewport", ltools.js.list([ltools.js.u(1280), ltools.js.u(720)]))
     ltools.js.set(mut m, "runs", ltools.js.u(runs))
-    ltools.js.set(mut m, "pages_dir", ltools.js.s(hand))
+    // the pages of this tree are found again wherever it is
+    let usual = "${ltools.engine.tools_dir()?}/refpages"
+    ltools.js.set(mut m, "pages_dir", if hand == usual { ltools.js.nil() } else { ltools.js.s(hand) })
     ltools.js.set(mut m, "snapshots_dir", ltools.js.s(snapshots))
     ltools.js.set(mut m, "failed", ltools.js.strings(failed))
     ltools.js.set(mut m, "pages", move entries)
@@ -312,7 +314,7 @@ pub fn compare(o: Check) needs { ltools.proc.Machine } fails { ltools.Failure } 
         std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
     }
     std.sys.Fs.make_dir_all(o.out) catch { e => fail ltools.io_failure(e) }
-    let hand = ltools.engine.absolute(o.pages ?? (ltools.js.text(m, "pages_dir") ?? ""))
+    let hand = ltools.engine.absolute(o.pages ?? (ltools.js.text(m, "pages_dir") ?? "${ltools.engine.tools_dir()?}/refpages"))
     let snapshots = ltools.engine.absolute(o.snapshots ?? (ltools.js.text(m, "snapshots_dir") ?? ""))
     let entries: Map<str, std.json.Value> = Map.new()
     let all: Vec<Page> = []

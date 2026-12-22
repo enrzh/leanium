@@ -1,14 +1,21 @@
 """`bench.py js`: pure-JS micro-suite and DOM suite (Chrome only until Leanium has JS)."""
 import json
 import os
+import statistics
 import subprocess
 import time
 
 from . import chrome as C
-from .measure import summ
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SUITES = ("micro", "dom")
+
+
+def summ(vals):
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return None
+    return {"median": statistics.median(vals), "min": min(vals), "max": max(vals), "n": len(vals)}
 
 
 def leanium_supports_js(leanium):
@@ -47,9 +54,8 @@ def run_suite_chrome(chrome, suite, runs, hermetic=True):
 
 
 def run_js(args):
-    from .run import resolve_leanium
     chrome = C.resolve_chrome(args.chrome)
-    leanium = resolve_leanium(args.leanium)
+    leanium = C.resolve_leanium(args.leanium)
     out = {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "runs": args.runs,
            "leanium_supported": leanium_supports_js(leanium), "suites": {}}
     for suite in SUITES:

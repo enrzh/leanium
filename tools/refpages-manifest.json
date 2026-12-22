@@ -1,0 +1,978 @@
+{
+ "date": "2026-12-22 23:50:48",
+ "leanium": {
+  "bytes": 79627168,
+  "xxh64": "81989cff3a84c0a0"
+ },
+ "macos": "27.2.1",
+ "viewport": [
+  1280,
+  720
+ ],
+ "runs": 5,
+ "pages_dir": null,
+ "snapshots_dir": "/Volumes/Predator/Caches/leanium-refs/snapshots",
+ "failed": [],
+ "pages": [
+  {
+   "name": "backgrounds",
+   "kind": "hand",
+   "path": "/backgrounds.html",
+   "full_page": true,
+   "source": "8dd1d224ca57e8cc",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "backgrounds.png",
+     "bytes": 96254,
+     "xxh64": "49bef5c201be5b72",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "borders",
+   "kind": "hand",
+   "path": "/borders.html",
+   "full_page": true,
+   "source": "a0f59cc5d575c217",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "borders.png",
+     "bytes": 37525,
+     "xxh64": "9c725517c69e1221",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "clip-path",
+   "kind": "hand",
+   "path": "/clip-path.html",
+   "full_page": true,
+   "source": "c497244c9cc53aea",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "clip-path.png",
+     "bytes": 31514,
+     "xxh64": "873856005ecd8503",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "compositing",
+   "kind": "hand",
+   "path": "/compositing.html",
+   "full_page": true,
+   "source": "1e1569f6b9dca274",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "compositing.png",
+     "bytes": 37291,
+     "xxh64": "0fc05d5798b051ca",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "container-queries",
+   "kind": "hand",
+   "path": "/container-queries.html",
+   "full_page": true,
+   "source": "14e5d26f8238ec38",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "container-queries.png",
+     "bytes": 27873,
+     "xxh64": "bc1c1a3949e6ec86",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "filters",
+   "kind": "hand",
+   "path": "/filters.html",
+   "full_page": true,
+   "source": "f868c9f577576110",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "filters.png",
+     "bytes": 59515,
+     "xxh64": "efd4ec5851aeeb70",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "flex-align",
+   "kind": "hand",
+   "path": "/flex-align.html",
+   "full_page": true,
+   "source": "dd74bb464834ff57",
+   "size": [
+    1280,
+    1014
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "flex-align.png",
+     "bytes": 51269,
+     "xxh64": "ccc42b981f2caebc",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "flex-column",
+   "kind": "hand",
+   "path": "/flex-column.html",
+   "full_page": true,
+   "source": "2e1e3ae2a33339c6",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "flex-column.png",
+     "bytes": 63085,
+     "xxh64": "0ae9846c51e66e15",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "flex-row",
+   "kind": "hand",
+   "path": "/flex-row.html",
+   "full_page": true,
+   "source": "16681c8ec164c603",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "flex-row.png",
+     "bytes": 44240,
+     "xxh64": "b905d93784247aa0",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "floats-shape",
+   "kind": "hand",
+   "path": "/floats-shape.html",
+   "full_page": true,
+   "source": "804c1ae1e0574dab",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "floats-shape.png",
+     "bytes": 147976,
+     "xxh64": "c5481ec67a704f73",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "floats",
+   "kind": "hand",
+   "path": "/floats.html",
+   "full_page": true,
+   "source": "59ec285f71c2f933",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "floats.png",
+     "bytes": 165553,
+     "xxh64": "90e3eec3bec4b3b3",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "forms",
+   "kind": "hand",
+   "path": "/forms.html",
+   "full_page": true,
+   "source": "bf3cd8804085d4ce",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "forms.png",
+     "bytes": 48359,
+     "xxh64": "15d19c2bf423e7bc",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "gradients",
+   "kind": "hand",
+   "path": "/gradients.html",
+   "full_page": true,
+   "source": "dad29163ceda70db",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "gradients.png",
+     "bytes": 148551,
+     "xxh64": "7a5cd16c010baf51",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "grid-areas",
+   "kind": "hand",
+   "path": "/grid-areas.html",
+   "full_page": true,
+   "source": "60ab35b491ee25ec",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "grid-areas.png",
+     "bytes": 36615,
+     "xxh64": "ffa18a669f7aba7c",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "grid-tracks",
+   "kind": "hand",
+   "path": "/grid-tracks.html",
+   "full_page": true,
+   "source": "a9af90ef454ca6b6",
+   "size": [
+    1280,
+    792
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "grid-tracks.png",
+     "bytes": 49911,
+     "xxh64": "a621fa51a1856151",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "iframes",
+   "kind": "hand",
+   "path": "/iframes.html",
+   "full_page": true,
+   "source": "7d34c702c25007f4",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "iframes.png",
+     "bytes": 15124,
+     "xxh64": "86df71264587a236",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "images",
+   "kind": "hand",
+   "path": "/images.html",
+   "full_page": true,
+   "source": "1685329fea2b54bd",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "images.png",
+     "bytes": 40409,
+     "xxh64": "beb185f47866748c",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "lists",
+   "kind": "hand",
+   "path": "/lists.html",
+   "full_page": true,
+   "source": "c6502e4a18216ea5",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "lists.png",
+     "bytes": 37854,
+     "xxh64": "d094958cc80e2681",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "margins",
+   "kind": "hand",
+   "path": "/margins.html",
+   "full_page": true,
+   "source": "e31535912425bdc2",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "margins.png",
+     "bytes": 33085,
+     "xxh64": "50286f2a4a18876a",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "masks",
+   "kind": "hand",
+   "path": "/masks.html",
+   "full_page": true,
+   "source": "16420f512445519f",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "masks.png",
+     "bytes": 132374,
+     "xxh64": "db25b16f49048d3e",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "multicol",
+   "kind": "hand",
+   "path": "/multicol.html",
+   "full_page": true,
+   "source": "a5bc5f38f6bbc9e1",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "multicol.png",
+     "bytes": 314922,
+     "xxh64": "0fb106a17e4c8bc4",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "position",
+   "kind": "hand",
+   "path": "/position.html",
+   "full_page": true,
+   "source": "ef75f344ceeee155",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "position.png",
+     "bytes": 24176,
+     "xxh64": "482d30710fc29f53",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "script-dom",
+   "kind": "hand",
+   "path": "/script-dom.html",
+   "full_page": true,
+   "source": "a2e2ed138b3fb5ae",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "script-dom.png",
+     "bytes": 39060,
+     "xxh64": "90ef57c339efc2c7",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "scrolling",
+   "kind": "hand",
+   "path": "/scrolling.html",
+   "full_page": true,
+   "source": "e52b9817e93d6b86",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "scrolling.png",
+     "bytes": 99741,
+     "xxh64": "d3e538871acf316b",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "selectors",
+   "kind": "hand",
+   "path": "/selectors.html",
+   "full_page": true,
+   "source": "73eedfa6968fe75a",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "selectors.png",
+     "bytes": 45299,
+     "xxh64": "08c670a70d71e530",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "shadow-dom",
+   "kind": "hand",
+   "path": "/shadow-dom.html",
+   "full_page": true,
+   "source": "117bb51804973f34",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "shadow-dom.png",
+     "bytes": 24120,
+     "xxh64": "83c47a2a6242b367",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "shadows",
+   "kind": "hand",
+   "path": "/shadows.html",
+   "full_page": true,
+   "source": "92b4a28c52059039",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "shadows.png",
+     "bytes": 49769,
+     "xxh64": "ec6b65319252c871",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "sticky",
+   "kind": "hand",
+   "path": "/sticky.html",
+   "full_page": true,
+   "source": "3fec9426bcc6bc5f",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "sticky.png",
+     "bytes": 76537,
+     "xxh64": "06cdd72d0efe8ccf",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "svg-paint",
+   "kind": "hand",
+   "path": "/svg-paint.html",
+   "full_page": true,
+   "source": "972c59fec882dae9",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "svg-paint.png",
+     "bytes": 37170,
+     "xxh64": "9385a83815d9b25a",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "svg-shapes",
+   "kind": "hand",
+   "path": "/svg-shapes.html",
+   "full_page": true,
+   "source": "670407febad4e9e9",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "svg-shapes.png",
+     "bytes": 38711,
+     "xxh64": "c1a98ee04478a2dd",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "table-borders",
+   "kind": "hand",
+   "path": "/table-borders.html",
+   "full_page": true,
+   "source": "c221a8c306515e8e",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "table-borders.png",
+     "bytes": 106065,
+     "xxh64": "f60bbea5dbe7ac23",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "table-spans",
+   "kind": "hand",
+   "path": "/table-spans.html",
+   "full_page": true,
+   "source": "9e9261719877d7a1",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "table-spans.png",
+     "bytes": 48374,
+     "xxh64": "67522c27e5bbcf65",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "text-align",
+   "kind": "hand",
+   "path": "/text-align.html",
+   "full_page": true,
+   "source": "0d4357e1b19056e0",
+   "size": [
+    1280,
+    1055
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "text-align.png",
+     "bytes": 314374,
+     "xxh64": "489c5bbc3c5303b4",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "text-decoration",
+   "kind": "hand",
+   "path": "/text-decoration.html",
+   "full_page": true,
+   "source": "8f9a515c0edafdfd",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "text-decoration.png",
+     "bytes": 71168,
+     "xxh64": "f6c3bd087bdb702e",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "text-inline",
+   "kind": "hand",
+   "path": "/text-inline.html",
+   "full_page": true,
+   "source": "ab94241c06454b9e",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "text-inline.png",
+     "bytes": 108267,
+     "xxh64": "3d924dcfca3c392c",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "text-scripts",
+   "kind": "hand",
+   "path": "/text-scripts.html",
+   "full_page": true,
+   "source": "949b7113719ec60e",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "text-scripts.png",
+     "bytes": 73349,
+     "xxh64": "e0a5a14b978d101e",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "text-space",
+   "kind": "hand",
+   "path": "/text-space.html",
+   "full_page": true,
+   "source": "4f01bae3b0fd641a",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "text-space.png",
+     "bytes": 100533,
+     "xxh64": "a2d538b043983df6",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "text-vertical-align",
+   "kind": "hand",
+   "path": "/text-vertical-align.html",
+   "full_page": true,
+   "source": "390fa5c49b9b6d17",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "text-vertical-align.png",
+     "bytes": 54515,
+     "xxh64": "b17ecc8c81c210ec",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "transforms",
+   "kind": "hand",
+   "path": "/transforms.html",
+   "full_page": true,
+   "source": "9d6e1136d2279af4",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "transforms.png",
+     "bytes": 59375,
+     "xxh64": "6bef8f7adcaa4c06",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "web-fonts",
+   "kind": "hand",
+   "path": "/web-fonts.html",
+   "full_page": true,
+   "source": "499c4fcbf9a7aced",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "web-fonts.png",
+     "bytes": 42187,
+     "xxh64": "fea96298adeab40e",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "writing-mode",
+   "kind": "hand",
+   "path": "/writing-mode.html",
+   "full_page": true,
+   "source": "767eb914813940a1",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "writing-mode.png",
+     "bytes": 30212,
+     "xxh64": "cbe2c697b7cac88a",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "example",
+   "kind": "snapshot",
+   "path": "/",
+   "full_page": true,
+   "source": "552c4773181fac9b",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "example.png",
+     "bytes": 39898,
+     "xxh64": "c61eccaa5f311d1c",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "hackernews",
+   "kind": "snapshot",
+   "path": "/",
+   "full_page": true,
+   "source": "e254a59e5eec095d",
+   "size": [
+    1280,
+    1250
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "hackernews.png",
+     "bytes": 435379,
+     "xxh64": "272fd95086931158",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "wikipedia",
+   "kind": "snapshot",
+   "path": "/",
+   "full_page": true,
+   "source": "bc8bdc2d3b406ee7",
+   "size": [
+    1280,
+    7918
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "wikipedia.png",
+     "bytes": 3572328,
+     "xxh64": "77170829b85ce8cf",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "wikipedia-js",
+   "kind": "snapshot",
+   "path": "/",
+   "full_page": true,
+   "source": "402786860a3bcd6a",
+   "size": [
+    1280,
+    7522
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "wikipedia-js.png",
+     "bytes": 3529053,
+     "xxh64": "dd4a088fae529033",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "paragraphs-12500",
+   "kind": "snapshot",
+   "path": "/",
+   "full_page": false,
+   "source": "f75addbf7949ebdc",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "paragraphs-12500.png",
+     "bytes": 266025,
+     "xxh64": "7468d72bf455680f",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "table-1250",
+   "kind": "snapshot",
+   "path": "/",
+   "full_page": false,
+   "source": "f3c2960711457570",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "table-1250.png",
+     "bytes": 313134,
+     "xxh64": "5b9bf37fcd700656",
+     "seen": 5
+    }
+   ]
+  },
+  {
+   "name": "cards-1250",
+   "kind": "snapshot",
+   "path": "/",
+   "full_page": false,
+   "source": "7d3169077b25455c",
+   "size": [
+    1280,
+    720
+   ],
+   "stable": true,
+   "variants": [
+    {
+     "file": "cards-1250.png",
+     "bytes": 397906,
+     "xxh64": "b799cd9bdc4a4cc6",
+     "seen": 5
+    }
+   ]
+  }
+ ]
+}

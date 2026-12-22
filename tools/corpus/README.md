@@ -1,20 +1,19 @@
 # Leanium rendering corpus
 
 Shows which real pages Leanium renders wrongly, and gives a worst-first list to
-triage from. Python 3 standard library only (tested with 3.9), macOS only.
-Builds on `tools/bench` (snapshots, local server, Chrome/CDP session, PNG code).
-Independent of the Cargo workspace.
+triage from. macOS only. `tools/lt` builds and runs the program (Blood, see
+`tools/README.md`); snapshots are made by `tools/bench/bench.py`. Independent of the Cargo workspace.
 
 ## Usage
 
 ```sh
 export LEANIUM_BENCH_CHROME="/path/to/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
 export LEANIUM_BENCH_LEANIUM=/path/to/target/release/leanium          # or --leanium
-python3 tools/corpus/corpus.py list
-python3 tools/corpus/corpus.py run [--out DIR] [--only a,b] [--category static,news] \
+tools/lt corpus list
+tools/lt corpus run [--out DIR] [--only a,b] [--category static,news] \
         [--chrome-js off|on|both] [--leanium-js auto|nojs|both] [--timeout 60] \
         [--wait-idle LOAD] [--ms-runs 3] [--no-chrome] [--refresh] [--full-cap 3000] [--workers 3]
-python3 tools/corpus/corpus.py report DIR        # re-score and rewrite reports from DIR/raw
+tools/lt corpus report DIR        # re-score and rewrite reports from DIR/raw
 ```
 
 Output in `DIR` (default `tools/corpus/out`, git-ignored with `snapshots/`):
@@ -30,8 +29,10 @@ that are expected to fail without JavaScript.
 
 ## What a run does per page
 
-1. Snapshot (`bench.py snapshot` code) and serve it from 127.0.0.1; Chrome runs
-   with all other hosts unresolvable, so both browsers see the same bytes.
+1. Snapshot (`bench.py snapshot`) and serve it from 127.0.0.1; Chrome runs with
+   all other hosts unresolvable and Leanium with `--local-only`, so both browsers
+   see the same bytes. If an answer came from another host anyway, the run lists
+   it as `LEAK` (`leaks` in report.json) and exits with 1.
 2. Leanium, one fresh process per invocation, hard timeout `--timeout`
    (process group killed): once at 1280x720 under `/usr/bin/time -l` (peak
    footprint, wall ms, `--stats`, stderr) and once with `--full-page`. If
@@ -43,7 +44,7 @@ that are expected to fail without JavaScript.
    (`--chrome-js both`, default). Document height comes from the DevTools
    protocol (`scrollHeight`), screenshots at 1280x720 and full page (clip capped at
    6000 px), one footprint sample of all Chrome processes.
-4. After all rendering, scoring in a process pool (so scoring never disturbs
+4. After all rendering, scoring in threads (so scoring never disturbs
    timings): metrics, class, a half-scale side-by-side thumbnail.
 
 A crash, panic, signal, hang, non-zero exit or missing PNG is the first thing
@@ -58,15 +59,15 @@ Every Leanium invocation runs in its own process group under a timeout
 (non-zero exit, e.g. a clean fetch error) and `no-output` (exit 0 but no PNG).
 The panic, signal, hang and error-exit paths were checked with a fake engine that
 panics, hangs, segfaults and exits 2 (`no-output` was not exercised). A Chrome load timeout (`--load-timeout`) is not fatal: whatever is on
-screen is captured. Chrome profiles are temporary directories removed in a
-`finally` block and at exit; the run reports leftover Chrome processes.
+screen is captured. Chrome profiles are temporary directories removed at
+the end, also after an abort; the run reports leftover Chrome processes.
 Snapshots that fail (HTTP 403/404, TLS, 5 minute watchdog) are reported, not fatal.
 Sites that block automated fetching are not worked around; swap the page.
 
 ## Metrics
 
 - **grid diff / ink diff** (viewport only): the coarse 64x36 colour grid and
-  16x9 ink-coverage comparison from `bench.py compare`.
+  16x9 ink-coverage comparison from `tools/lt bench compare`.
 - **structure** (full page, top `--full-cap` rows, default 3000): "ink" is
   every pixel whose RGB differs from the image's most common colour by more
   than 60 (sum of channel differences), so blocks and text both count. The ink
@@ -100,7 +101,7 @@ The structure score does not separate everything: in the first run a page with
 a real multi-column defect (structure 0.74) and a visually near-identical doc
 page with a different font (0.76) sat in the same band. Hence the report is a
 worst-first list for a human to look at, and the classes are coarse. The
-thresholds are constants at the top of `corpus.py`; they were chosen a priori
+thresholds are constants in `ltools/corpus/score.blood`; they were chosen a priori
 and only sanity-checked against one corpus run (no tuning), so treat them as
 a triage aid.
 
@@ -121,7 +122,7 @@ render against the scripted Chrome.
   background saturate the ink mask and lose discrimination.
 - A thin band that is missing (a 40 px navigation bar on apple.com) barely moves
   any score: the page scored 1.00 with its whole top bar absent.
-- Only the top 3000 rows are compared (cost of a pure-Python PNG decoder);
+- Only the top 3000 rows are compared (set when the decoder was slow; see `--full-cap`);
   problems further down are seen only through the height score.
 - Chrome's full-page shot is capped at 6000 px and rendered with
   `captureBeyondViewport`; `position: fixed`/`sticky` and `vh` units can differ

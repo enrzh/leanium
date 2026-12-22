@@ -1,8 +1,8 @@
 # Leanium benchmark harness
 
-Decides whether milestone M1 (see `MILESTONES.md`) is met. Python 3 standard
-library only (tested with 3.9), macOS only (`footprint`, `/usr/bin/time -l`).
-Everything under `tools/bench/` is independent of the Cargo workspace.
+Decides whether milestone M1 (see `MILESTONES.md`) is met. macOS only (`footprint`,
+`/usr/bin/time -l`). `tools/lt` builds and runs the program (Blood, see `tools/README.md`);
+`bench.py` makes the pages (Python 3 standard library, tested with 3.9). Everything under `tools/bench/` is independent of the Cargo workspace.
 
 ## Setup
 
@@ -16,23 +16,25 @@ There is no built-in Chrome path; without `--chrome` or `LEANIUM_BENCH_CHROME`
 the harness stops with an error. Chrome for Testing is recommended (no profile
 side effects, fixed version). Every Chrome instance gets a throw-away
 `--user-data-dir` (`lbench-prof-*` in the system temp dir), is started in its
-own process group, and is killed and deleted in a `finally` block and at exit.
+own process group, and is killed and deleted at the end, also after an abort.
 
 ## Commands
 
 ```sh
 python3 tools/bench/bench.py snapshot https://example.com/ tools/bench/snapshots/example
 python3 tools/bench/bench.py record   tools/bench/snapshots/wikipedia tools/bench/snapshots/wikipedia-js
-python3 tools/bench/bench.py serve    tools/bench/snapshots/example      # prints "PORT n"
 python3 tools/bench/bench.py gen paragraphs 100000 /tmp/p100k           # paragraphs | table | cards
-python3 tools/bench/bench.py run [--pages pages.json] [--runs 5] [--out DIR]
+python3 tools/bench/bench.py js [--runs 5] [--out DIR]
+
+tools/lt bench run [--pages pages.json] [--runs 5] [--out DIR]
         [--leanium PATH] [--chrome PATH] [--snapshots DIR] [--live]
         [--chrome-js on|off|both] [--leanium-js auto|default|nojs|both]
         [--wait-idle LOAD [--wait-idle-timeout 300]] [--settle 1.5] [--only a,b]
         [--skip-chrome] [--skip-chrome-scaling]
-python3 tools/bench/bench.py sheet DIR          # sheet.html: Leanium | Chrome per page
-python3 tools/bench/bench.py compare l.png c.png
-python3 tools/bench/bench.py js [--runs 5] [--out DIR]
+tools/lt bench report DIR         # rewrites the reports of DIR/results.json
+tools/lt bench sheet DIR          # sheet.html: Leanium | Chrome per page
+tools/lt bench compare l.png c.png
+tools/lt bench serve DIR [--port N]      # a snapshot on 127.0.0.1; prints "PORT n"
 ```
 
 `run` writes `DIR/results.json` (all raw runs plus medians), `DIR/results.md`,
@@ -44,7 +46,7 @@ only step that needs the network); generated pages are created locally.
 ### Noise control and script modes
 
 - `--wait-idle LOAD`: before each measured page (and before every measured run
-  of it) wait until `os.getloadavg()[0] < LOAD`, polling every 2 s, at most
+  of it) wait until the 1-minute load average is below LOAD, polling every 2 s, at most
   `--wait-idle-timeout` seconds (default 300); on timeout the measurement
   proceeds and a warning is recorded. The 1-minute load average decays slowly,
   so a busy machine can cost a minute or two per wait; pick LOAD above what
@@ -59,7 +61,7 @@ only step that needs the network); generated pages are created locally.
   ("(Leanium --no-js)" rows) only if `leanium --help` lists that flag. `default` never passes it, `nojs` always does, `both`
   needs the flag.
 - The results header states what the engine can do. It is derived from the
-  binary at run time (`lbench/caps.py`: `--help` flags and the stage/counter
+  binary at run time (`--help` flags and the stage/counter
   names in `--stats` of a trivial page), not written by hand.
 
 ### Pages
@@ -95,12 +97,14 @@ In snapshot mode nothing can reach the real network: Chrome runs with
 `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, Leanium with
 `--local-only` if `--help` lists it. Without that flag (binaries before
 2026-12-22) Leanium fetches what scripts name by absolute URL from the
-internet and its times contain that; a warning says so, and such results must
-not be compared. `--live` uses the real URLs and no host blocking.
+internet and its times contain that; a warning says so. If an answer came from
+another host, the run lists it as `LEAK` and exits with 1 after writing its
+reports (`leaks`, and `elsewhere_bytes` per run, in results.json); such results
+must not be compared. `--live` uses the real URLs and no host blocking.
 
 ## What every number means
 
-All times are `perf_counter` wall clock in milliseconds, medians over `--runs`
+All times are wall clock in milliseconds, medians over `--runs`
 with `[min-max]` (except the scaling criterion, below, which uses the minimum). Each page and browser gets one extra warm-up run first
 (recorded as `warmup` in results.json, excluded from the statistics). Runs alternate
 Leanium, Chrome, Leanium, Chrome, never concurrently. Viewport: 1280x720,
@@ -118,7 +122,7 @@ device scale 1, light colour scheme (Chrome is told `prefers-color-scheme: light
 
 **Chrome** (two separate launches per run):
 
-- *CDP session*: `--remote-debugging-port=0`, port read from `DevToolsActivePort`, WebSocket client in `lbench/ws.py` (masked frames, fragmentation, no Origin header).
+- *CDP session*: `--remote-debugging-port=0`, port read from `DevToolsActivePort`, own WebSocket client (`ltools/net.blood`).
   - `launch->DevTools ready` : process spawn until the page target answers = browser cold-start cost.
   - `navigate->load` : `Page.navigate` sent until `Page.loadEventFired` (browser already running, cold renderer).
   - `navigate->screenshot` (pairing B) : `Page.navigate` sent until `Page.captureScreenshot` returned, so it includes a frame and Chrome's PNG encode.
@@ -135,7 +139,7 @@ device scale 1, light colour scheme (Chrome is told `prefers-color-scheme: light
 
 ### Screenshot similarity (coarse smoke test, not proof of correct rendering)
 
-`lbench/png.py` decodes PNGs (zlib, filters 0-4, colour types 0/2/3/4/6) and
+`ltools/png.blood` decodes PNGs (zlib, filters 0-4, colour types 0/2/3/4/6) and
 checks both images are exactly 1280x720. `grid diff` is the mean absolute
 colour difference of a 64x36 downscale; `ink diff` is the mean absolute
 difference of text-ink coverage (share of pixels that differ from the image's
@@ -157,10 +161,9 @@ supported" without computing ratios.
 
 ### Rendering corpus
 
-`tools/corpus/corpus.py` (see its README) builds on this harness: it reuses
-`snapshot`/`serve`, the Chrome session code and `lbench/png.py`, whose
-`structure()` adds projection-profile scores next to the coarse grid score
-described above.
+`tools/lt corpus` (see its README) shares the snapshots, the server, the Chrome
+session and the picture code, and adds projection-profile scores to the coarse
+grid score described above.
 
 ## Known sources of error
 
