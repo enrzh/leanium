@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Mods};
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Options};
@@ -22,6 +23,10 @@ struct Bench {
 
 impl Bench {
     fn new(scale: f32) -> Bench {
+        Bench::with(Options::default(), scale)
+    }
+
+    fn with(options: Options, scale: f32) -> Bench {
         let (tx, wake) = channel();
         let waker = Arc::new(move || {
             let _ = tx.send(());
@@ -30,7 +35,7 @@ impl Bench {
             (SIZE.0 as f32 * scale) as u32,
             (SIZE.1 as f32 * scale) as u32,
         );
-        let b = Browser::new(Options::default(), size, scale, waker);
+        let b = Browser::new(options, size, scale, waker);
         Bench {
             b,
             pixels: vec![0; (size.0 * size.1) as usize],
@@ -801,4 +806,95 @@ fn the_old_state_stays_until_the_new_one_is_painted() {
         std::thread::sleep(Duration::from_millis(4));
     }
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}
+
+/// Counts what arrives. Everything may be kept for an hour.
+fn keeping_server() -> (String, Arc<std::sync::Mutex<Vec<(String, bool)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut head, mut chunk) = (Vec::new(), [0; 2048]);
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+            let (mime, body) = match path.as_str() {
+                "/s.css" => ("text/css", "body { color: red }"),
+                _ => ("text/html", "<!doctype html><title>kept</title><link rel=stylesheet href=/s.css><p>x"),
+            };
+            seen.lock().unwrap().push((path, head.to_ascii_lowercase().contains("cookie: a=1")));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: max-age=3600\r\nSet-Cookie: a=1; Max-Age=1000\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, log)
+}
+
+#[test]
+fn a_profile_outlives_the_browser() {
+    let (url, log) = keeping_server();
+    let dir = std::env::temp_dir().join(format!("lean_window-profile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bench = |keep: bool| {
+        // Else nothing from this machine goes to the disk.
+        let options = ProfileOptions { cache_private_networks: true, on_locked: OnLocked::Fail, ..ProfileOptions::default() };
+        // It is free again once the last page of the old browser is gone.
+        let free = || (0..500).find_map(|_| {
+            let opened = Profile::open_with(&dir, options.clone()).ok();
+            opened.or_else(|| { std::thread::sleep(Duration::from_millis(10)); None })
+        });
+        let profile = keep.then(|| free().unwrap());
+        Bench::with(Options { profile, ..Options::default() }, 1.0)
+    };
+    let took = || std::mem::take(&mut *log.lock().unwrap());
+    let both = |cookie| vec![("/".to_owned(), cookie), ("/s.css".to_owned(), true)];
+
+    let mut w = bench(true);
+    w.open(&url);
+    assert_eq!(took(), both(false));
+    drop(w);
+
+    let mut w = bench(true);
+    w.open(&url);
+    assert_eq!(took(), [], "all from the disk");
+    w.b.reload(Instant::now());
+    w.settle();
+    assert_eq!(took(), both(true), "reloading asks the server, with the cookie of the last run");
+    drop(w);
+
+    // Without a profile nothing is known, and nothing is kept.
+    for _ in 0..2 {
+        let mut w = bench(false);
+        w.open(&url);
+        assert_eq!(took(), both(false));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_page_does_not_lead_to_this_machine() {
+    let (url, log) = keeping_server();
+    let mut t = Bench::new(1.0);
+    // Such a page counts as public.
+    t.open(&format!("data:text/html,<body style=margin:0><a href={url}/ style=display:block;height:200px>x</a>"));
+    t.click(50.0, HEIGHT + 100.0);
+    t.settle();
+    assert_eq!((t.b.title(), t.b.url()), ("Cannot open page", &*format!("{url}/")));
+    t.b.reload(Instant::now());
+    t.settle();
+    assert_eq!(t.b.title(), "Cannot open page", "loading it again is no way around");
+    assert!(log.lock().unwrap().is_empty());
+    t.open(&url);
+    assert_eq!(t.b.title(), "kept", "the user may type it");
 }

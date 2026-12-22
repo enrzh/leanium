@@ -2,11 +2,13 @@
 #![forbid(unsafe_code)]
 
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lean_net::{Profile, ProfileMode};
 use lean_window::input::{Key, Mods};
 use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
@@ -31,6 +33,9 @@ usage: leanium-window [OPTIONS] [URL]
   --console           print what pages write to the console
   --freeze-after S    freeze pages in background tabs after S seconds (default 300)
   --raster-threads N  paint tiles on up to N threads (default 1)
+  --profile DIR       keep cookies and the HTTP cache there instead of in the
+                      user's data directory
+  --incognito         keep nothing; the default with --script
   --script FILE       run a script (see lean_window::script), then quit
   --offscreen         with --script: do not open a window
 
@@ -43,6 +48,8 @@ struct Args {
     url: Option<String>,
     script: Option<Vec<(usize, script::Command)>>,
     offscreen: bool,
+    profile: Option<PathBuf>,
+    incognito: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -53,6 +60,8 @@ fn parse_args() -> Result<Args, String> {
         url: None,
         script: None,
         offscreen: false,
+        profile: None,
+        incognito: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -114,6 +123,8 @@ fn parse_args() -> Result<Args, String> {
                 a.script = Some(script::parse(&text).map_err(|e| format!("{file}: {e}"))?);
             }
             "--offscreen" => a.offscreen = true,
+            "--profile" => a.profile = Some(value()?.into()),
+            "--incognito" => a.incognito = true,
             "--help" | "-h" => return Err(String::new()),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ => a.url = Some(arg),
@@ -122,7 +133,49 @@ fn parse_args() -> Result<Args, String> {
     if a.offscreen && a.script.is_none() {
         return Err("--offscreen needs --script".into());
     }
+    if a.incognito && a.profile.is_some() {
+        return Err("--incognito keeps nothing, so it takes no --profile".into());
+    }
     Ok(a)
+}
+
+/// The place for the data of applications on this system.
+fn default_profile() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    let data = if cfg!(target_os = "macos") {
+        var("HOME")?.join("Library/Application Support/Leanium")
+    } else if cfg!(windows) {
+        var("LOCALAPPDATA")?.join("Leanium")
+    } else {
+        var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))?.join("leanium")
+    };
+    Some(data.join("Default"))
+}
+
+fn open_profile(a: &Args) -> Result<Option<Profile>, String> {
+    // A script is a test or a measurement: the same each time, and it leaves
+    // the user's data alone.
+    let dir = match &a.profile {
+        Some(dir) => Some(dir.clone()),
+        None if a.incognito || a.script.is_some() => return Ok(None),
+        None => default_profile(),
+    };
+    let opened = dir.map(|dir| Profile::open(&dir).map_err(|e| format!("cannot open the profile {}: {e}", dir.display())));
+    match opened {
+        Some(Ok(profile)) => {
+            if profile.mode() == ProfileMode::ReadOnly {
+                eprintln!("leanium-window: another window uses the profile, so this one keeps nothing");
+            }
+            Ok(Some(profile))
+        }
+        Some(Err(e)) if a.profile.is_some() => Err(e),
+        // Browsing without is better than not at all.
+        failed => {
+            let why = failed.and_then(Result::err).unwrap_or("there is no data directory".into());
+            eprintln!("leanium-window: {why}; nothing is kept");
+            Ok(None)
+        }
+    }
 }
 
 /// Sent to the event loop by page threads.
@@ -447,6 +500,13 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
+    /// On some systems the process ends right after this.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(o) = &self.open {
+            o.browser.flush();
+        }
+    }
+
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if el.exiting() {
             return;
@@ -466,6 +526,14 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("leanium-window: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut args = args;
+    args.options.profile = match open_profile(&args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("leanium-window: {e}");
             return ExitCode::from(2);
         }
     };
@@ -493,7 +561,6 @@ fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
-    let mut args = args;
     let mut app = App {
         proxy: el.create_proxy(),
         runner: args.script.take().map(Runner::new),
@@ -509,4 +576,15 @@ fn main() -> ExitCode {
         return ExitCode::from(3);
     }
     ExitCode::from(app.exit)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_profile_of_the_user() {
+        // Only the path; opening it would touch the real one.
+        let dir = super::default_profile().unwrap();
+        assert!(dir.is_absolute() && dir.ends_with("Default"), "{dir:?}");
+        assert!(dir.to_string_lossy().to_lowercase().contains("leanium"), "{dir:?}");
+    }
 }

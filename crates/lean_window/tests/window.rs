@@ -96,3 +96,33 @@ fn failed_expectations_and_bad_scripts_are_reported() {
     assert_eq!(status("dance").0, Some(2));
     std::fs::remove_file(&file).unwrap();
 }
+
+#[test]
+fn nothing_is_kept_unless_asked() {
+    let base = std::env::temp_dir().join(format!("lean_window-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (home, kept) = (base.join("home"), base.join("kept"));
+    std::fs::create_dir_all(&home).unwrap();
+    let script = base.join("script.txt");
+    std::fs::write(&script, "open data:text/html,<title>Test</title>\nwait-loaded\nexpect-title Test").unwrap();
+    let run = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+            .env("HOME", &home)
+            .env_remove("XDG_DATA_HOME")
+            .args(["--offscreen", "--script"])
+            .arg(&script)
+            .args(extra)
+            .output()
+            .unwrap();
+        out.status.code()
+    };
+    let kept_at = kept.to_str().unwrap();
+    assert_eq!(run(&["--incognito"]), Some(0));
+    assert_eq!(run(&[]), Some(0), "a script leaves the profile of the user alone");
+    assert_eq!(run(&["--incognito", "--profile", kept_at]), Some(2));
+    assert!(!kept.exists());
+    assert_eq!(run(&["--profile", kept_at]), Some(0));
+    assert!(kept.join("layout").exists());
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+    std::fs::remove_dir_all(&base).unwrap();
+}

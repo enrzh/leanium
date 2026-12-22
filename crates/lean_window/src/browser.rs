@@ -9,11 +9,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_net::{Client, ClientConfig, MemoryCookieJar};
+use lean_net::{AddressSpace, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::Rect;
 use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::security::Initiator;
-use lean_shell::Viewport;
+use lean_shell::{parse_input_url, Viewport};
 
 use crate::clipboard;
 use crate::history::{Entry, History};
@@ -62,6 +62,9 @@ pub struct Options {
     pub freeze_after: Duration,
     /// Most threads that paint tiles.
     pub raster_threads: usize,
+    /// Where cookies and the HTTP cache are kept. Without one they are gone
+    /// with the browser.
+    pub profile: Option<Profile>,
 }
 
 impl Default for Options {
@@ -73,6 +76,7 @@ impl Default for Options {
             console: false,
             freeze_after: Duration::from_secs(300),
             raster_threads: raster::DEFAULT_THREADS,
+            profile: None,
         }
     }
 }
@@ -319,6 +323,15 @@ pub struct TabMemory {
     pub tiles: usize,
 }
 
+/// Loads an address again, past the cache. A page cannot lead to a more private
+/// network by having the user do that: `space` is where the page came from that
+/// led to the address, if one did.
+fn again(url: String, space: Option<AddressSpace>) -> Navigation {
+    let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
+    let initiator = target.zip(space).map(|(u, s)| Initiator::again(u, s));
+    Navigation { url, initiator, fresh: true, post: None }
+}
+
 /// The browser.
 pub struct Browser {
     options: Options,
@@ -364,16 +377,27 @@ pub struct Browser {
     pub stats: FrameStats,
 }
 
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // Pages on other threads may hold the profile until the process ends.
+        self.flush();
+    }
+}
+
 impl Browser {
     /// A browser without tabs for a window of `size` device pixels. `waker` is
     /// called on other threads when [`update`](Self::update) should run.
     pub fn new(options: Options, size: (u32, u32), scale: f32, waker: Waker) -> Browser {
-        let cookies = Arc::new(MemoryCookieJar::new());
+        let profile = options.profile.clone().unwrap_or_else(Profile::ephemeral);
+        let cookies = profile.cookie_jar();
         let client = Client::new(ClientConfig {
             cache_budget_bytes: options.http_cache_bytes,
             cookie_jar: Some(cookies.clone()),
             // Each idle connection holds 256 KB of buffers.
             max_idle_connections: 6,
+            // Some sites set a cookie with every file.
+            cache_set_cookie_responses: true,
+            profile: Some(profile),
             ..ClientConfig::default()
         });
         let mut session = SessionOptions { freeze_after: options.freeze_after, script_cookies: Some(cookies), ..SessionOptions::default() };
@@ -829,7 +853,7 @@ impl Browser {
                 self.toolbar_dirty = true;
             }
             _ => {
-                let back = Navigation { url: entry.url, initiator: entry.initiator, post: None };
+                let back = Navigation { url: entry.url, initiator: entry.initiator, ..Navigation::default() };
                 self.load(self.active, back, Kind::Traverse(to), now);
             }
         }
@@ -837,11 +861,21 @@ impl Browser {
 
     /// Loads the current page again, past the cache.
     pub fn reload(&mut self, now: Instant) {
-        self.shared.client.clear_cache();
-        let url = self.url().to_owned();
-        if !url.is_empty() {
-            self.load(self.active, Navigation::to(url), Kind::Reload, now);
+        let Some(t) = self.tab() else { return };
+        let url = t.url().to_owned();
+        let initiator = match &t.loading {
+            Some(l) => l.initiator.as_ref(),
+            None => t.history.current().and_then(|e| e.initiator.as_ref()),
+        };
+        let to = again(url, initiator.map(|i| i.space));
+        if !to.url.is_empty() {
+            self.load(self.active, to, Kind::Reload, now);
         }
+    }
+
+    /// Writes what is to be kept to the profile. Blocks.
+    pub fn flush(&self) {
+        self.shared.client.profile().flush();
     }
 
     /// Gives up the load in progress.
@@ -1011,9 +1045,9 @@ impl Browser {
                 };
                 self.load(index, to, kind, now);
             }
-            Update::Reload => {
+            Update::Reload(space) => {
                 if let Some(s) = t.shown.as_ref().filter(|_| !from_loading) {
-                    let to = Navigation::to(&*s.info.url);
+                    let to = again(s.info.url.clone(), Some(space));
                     self.load(index, to, Kind::Reload, now);
                 }
             }
@@ -1186,6 +1220,12 @@ impl Browser {
         page.show(info.layout);
         page.send(Command::Scroll(scroll.0, scroll.1));
         live.overlay = std::mem::take(&mut info.overlay);
+        let profile = self.shared.client.profile();
+        if profile.mode() == ProfileMode::ReadWrite {
+            // Off this thread, since it waits for the disk.
+            let profile = profile.clone();
+            let _ = std::thread::Builder::new().name("profile-flush".into()).spawn(move || profile.flush());
+        }
         // Dropping the old page ends its thread.
         let s = t.shown.insert(Shown {
             page,
