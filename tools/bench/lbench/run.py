@@ -160,7 +160,8 @@ def run(args):
                                                       cjs, hermetic, args.settle)
             for i in range(args.runs):
                 if args.wait_idle:
-                    w = idle.wait_idle(args.wait_idle, args.wait_idle_timeout)
+                    # --wait-idle-timeout is a budget per page, shared by all its runs
+                    w = idle.wait_idle(args.wait_idle, max(0.0, args.wait_idle_timeout - entry["idle"]["waited_s"]))
                     entry["idle"]["waited_s"] += w["waited_s"]
                     entry["idle"]["timed_out"] = entry["idle"]["timed_out"] or w["timed_out"]
                 for key, extra in lmodes:
@@ -189,7 +190,7 @@ def run(args):
                 warn.append("%s: Leanium max RSS differs %.0f%% between `time -l` and --stats" % (name, r["rss_crosscheck_diff"] * 100))
             elif not r.get("png_ok"):
                 warn.append("%s: Leanium wrote no PNG" % name)
-        for key, _ in cmodes:
+        for key, cjs in cmodes:
          for r in entry[key]["runs"]:
             if not r.get("ok"):
                 warn.append("%s: Chrome CDP run failed (%s): %s" % (name, key, r.get("error")))
@@ -201,7 +202,7 @@ def run(args):
                 warn.append("%s: Chrome process discovery disagrees (ppid tree vs profile token): %s" % (name, mm))
             if r.get("viewport_warning"):
                 warn.append("%s: Chrome %s" % (name, r["viewport_warning"]))
-            if r.get("oneshot_wall_ms") is None:
+            if r.get("oneshot_wall_ms") is None and cjs:  # JS-off one-shot is skipped by design
                 warn.append("%s: Chrome one-shot --screenshot produced no PNG" % name)
         # screenshot comparison (sizes must be exactly 1280x720)
         try:

@@ -35,8 +35,8 @@ BASE_HREF_RE = re.compile(r"""<base\b[^>]*\bhref\s*=\s*["']([^"']+)["']""", re.I
 REL_OK = re.compile(r"stylesheet|icon|preload|modulepreload", re.I)
 
 
-def fetch(url, timeout=30, tries=5):
-    req = Request(url, headers={"User-Agent": UA, "Accept": "*/*",
+def fetch(url, timeout=30, tries=5, accept="*/*"):
+    req = Request(url, headers={"User-Agent": UA, "Accept": accept,
                                 "Accept-Encoding": "gzip, deflate"})
     delay = 2.0
     for attempt in range(tries):
@@ -181,7 +181,8 @@ class Snapshotter:
 
 def snapshot(url, outdir, log=print):
     os.makedirs(outdir, exist_ok=True)
-    body, ctype, final = fetch(url)
+    # some sites (crates.io) answer 404 to a document request without a text/html Accept
+    body, ctype, final = fetch(url, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
     m = re.search(r"charset=([\w-]+)", ctype, re.I)
     enc = m.group(1) if m else "utf-8"
     try:

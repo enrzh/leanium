@@ -13,7 +13,7 @@ export LEANIUM_BENCH_LEANIUM=/path/to/target/release/leanium          # or --lea
 python3 tools/corpus/corpus.py list
 python3 tools/corpus/corpus.py run [--out DIR] [--only a,b] [--category static,news] \
         [--chrome-js off|on|both] [--leanium-js auto|nojs|both] [--timeout 60] \
-        [--wait-idle LOAD] [--no-chrome] [--refresh] [--full-cap 3000] [--workers 3]
+        [--wait-idle LOAD] [--ms-runs 3] [--no-chrome] [--refresh] [--full-cap 3000] [--workers 3]
 python3 tools/corpus/corpus.py report DIR        # re-score and rewrite reports from DIR/raw
 ```
 
@@ -56,8 +56,8 @@ Every Leanium invocation runs in its own process group under a timeout
 (`--timeout`, default 60 s) and is killed on expiry. Crash kinds: `panic`
 (`panicked at` / exit 101), `signal` (killed by a signal), `hang`, `error-exit`
 (non-zero exit, e.g. a clean fetch error) and `no-output` (exit 0 but no PNG).
-The paths were checked with a fake engine that panics, hangs, segfaults and
-exits 2. A Chrome load timeout (`--load-timeout`) is not fatal: whatever is on
+The panic, signal, hang and error-exit paths were checked with a fake engine that
+panics, hangs, segfaults and exits 2 (`no-output` was not exercised). A Chrome load timeout (`--load-timeout`) is not fatal: whatever is on
 screen is captured. Chrome profiles are temporary directories removed in a
 `finally` block and at exit; the run reports leftover Chrome processes.
 Snapshots that fail (HTTP 403/404, TLS, 5 minute watchdog) are reported, not fatal.
@@ -100,10 +100,15 @@ The structure score does not separate everything: in the first run a page with
 a real multi-column defect (structure 0.74) and a visually near-identical doc
 page with a different font (0.76) sat in the same band. Hence the report is a
 worst-first list for a human to look at, and the classes are coarse. The
-thresholds are constants at the top of `corpus.py`. They were set by
-looking at the first corpus run (a page that looked right to a human but
-scored below the line, or the reverse, moved them); treat them as a triage
-aid and re-tune when the engine changes.
+thresholds are constants at the top of `corpus.py`; they were chosen a priori
+and only sanity-checked against one corpus run (no tuning), so treat them as
+a triage aid.
+
+Reporting adds one bucket on top: `close-needs-js` is a page that scored `close`
+against Chrome with JS off but needs scripts (Chrome JS-off differs from JS-on)
+or is a client-rendered app; it matches a partial or empty reference and does not
+count as good rendering. The column `vs Chrome JS-on` scores the same Leanium
+render against the scripted Chrome.
 
 ## Limits of the metrics
 
@@ -114,6 +119,8 @@ aid and re-tune when the engine changes.
 - Blurred profiles tolerate small shifts (by design, since fonts differ), so
   a 10-20 px offset is invisible; pages with a full-bleed photo or gradient
   background saturate the ink mask and lose discrimination.
+- A thin band that is missing (a 40 px navigation bar on apple.com) barely moves
+  any score: the page scored 1.00 with its whole top bar absent.
 - Only the top 3000 rows are compared (cost of a pure-Python PNG decoder);
   problems further down are seen only through the height score.
 - Chrome's full-page shot is capped at 6000 px and rendered with
@@ -125,7 +132,7 @@ aid and re-tune when the engine changes.
   `<noscript>` content, which Chrome renders and Leanium (without scripts) may
   or may not.
 - Memory: Leanium is a lifetime peak, Chrome a single post-load sample of all
-  processes (a lower bound of its peak). Timing is one sample on a possibly
+  processes (a lower bound of its peak). Timing is the minimum of `--ms-runs` runs on a possibly
   busy machine (`--wait-idle` helps). Only the first warning class is shown
   in the table; `raw/` has all of them.
 - Class names say what the numbers show, not why. The cause (missing feature)

@@ -256,6 +256,8 @@ def score_page(rec, outdir, full_cap):
         sc[mode] = score_pair(lrec, chrome.get(pair[mode]), full_cap)
     primary = sc.get("nojs") or next(iter(sc.values()))
     pmode = "nojs" if "nojs" in sc else next(iter(sc))
+    # the same Leanium render against Chrome with scripts on (what a user would see)
+    vs_on = score_pair(rec["leanium"][pmode], chrome.get("on"), full_cap) if "on" in chrome and pmode == "nojs" else None
     # does the page need JavaScript? Chrome JS-off vs JS-on
     jsd = None
     off, on = chrome.get("off"), chrome.get("on")
@@ -281,6 +283,7 @@ def score_page(rec, outdir, full_cap):
     except Exception as e:
         thumb_error = str(e)
     return {"primary_mode": pmode, "primary": primary, "modes": sc, "js_dependence": jsd, "thumb": thumb,
+            "vs_js_on": vs_on,
             "thumb_error": thumb_error}
 
 
@@ -326,6 +329,13 @@ def render_page(page, a, leanium, chrome, lmodes, chrome_keys, outdir, snapdir):
                 lp = os.path.join(shots, "%s.leanium-%s" % (name, mode))
                 vp = run_leanium(leanium, url, lp + ".vp.png", extra, a.timeout, full=False, mem=True)
                 vp["png_path"] = lp + ".vp.png"
+                # timing is noisy on a shared machine: minimum of --ms-runs viewport runs
+                walls = [vp["wall_ms"]]
+                for _ in range(max(0, a.ms_runs - 1)):
+                    walls.append(run_leanium(leanium, url, lp + ".vp.png", extra, a.timeout)["wall_ms"])
+                vp["wall_ms_min"] = min(walls)
+                vp["wall_ms_all"] = walls
+                vp["loadavg"] = os.getloadavg()[0]
                 fp = run_leanium(leanium, url, lp + ".full.png", extra, a.timeout, full=True)
                 fp["png_path"] = lp + ".full.png"
                 rec["leanium"][mode] = {"viewport": vp, "full": fp, "extra": list(extra)}
@@ -424,6 +434,7 @@ def main(argv=None):
     r.add_argument("--timeout", type=float, default=60.0, help="seconds per Leanium invocation (hang limit)")
     r.add_argument("--load-timeout", type=float, default=45.0, help="seconds Chrome waits for the load event")
     r.add_argument("--settle", type=float, default=0.4)
+    r.add_argument("--ms-runs", type=int, default=3, help="viewport runs per page; the report shows the minimum time")
     r.add_argument("--full-cap", type=int, default=png.PROFILE_ROWS, help="top rows of full-page shots analysed")
     r.add_argument("--wait-idle", type=float, default=0.0, metavar="LOAD")
     r.add_argument("--wait-idle-timeout", type=float, default=300.0)

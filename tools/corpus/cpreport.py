@@ -2,9 +2,9 @@
 import html
 import os
 
-CLASS_ORDER = ["crash", "blank", "layout-broken", "style-differs", "close", "ref-failed", "snapshot-failed"]
+CLASS_ORDER = ["crash", "blank", "layout-broken", "style-differs", "close", "close-needs-js", "ref-failed", "snapshot-failed"]
 CRASH_ORDER = {"panic": 0, "signal": 1, "hang": 2, "no-output": 3, "error-exit": 4}
-COLORS = {"crash": "#b00020", "blank": "#d84315", "layout-broken": "#ef6c00", "style-differs": "#f9a825",
+COLORS = {"close-needs-js": "#7cb342", "crash": "#b00020", "blank": "#d84315", "layout-broken": "#ef6c00", "style-differs": "#f9a825",
           "close": "#2e7d32", "ref-failed": "#757575", "snapshot-failed": "#757575"}
 
 
@@ -12,9 +12,22 @@ def _prim(p):
     return p["score"]["primary"]
 
 
-def sort_key(p):
+def bucket(p):
+    """Class used in counts and sorting. A page whose static render matches Chrome with
+    scripts off is only `close` if it is also a static page: pages that need JS (Chrome
+    JS-off differs from JS-on) or are client-rendered apps match an empty/partial reference,
+    so they get their own bucket and are not counted as good rendering."""
     pr = _prim(p)
     cls = pr.get("cls", "ref-failed")
+    jsd = p["score"].get("js_dependence") or {}
+    if cls == "close" and (jsd.get("needs_js") or p["category"] == "client-rendered"):
+        return "close-needs-js"
+    return cls
+
+
+def sort_key(p):
+    pr = _prim(p)
+    cls = bucket(p)
     k = CLASS_ORDER.index(cls) if cls in CLASS_ORDER else 99
     sim = pr.get("similarity")
     if cls == "crash":
@@ -48,11 +61,12 @@ def row(p):
         notes.append(p["note"])
     tw = p["top_warning"]
     return {
-        "name": p["name"], "category": p["category"], "cls": pr.get("cls"),
+        "name": p["name"], "category": p["category"], "cls": bucket(p),
+        "sim_on": (p["score"].get("vs_js_on") or {}).get("similarity"),
         "crash_kind": pr.get("crash_kind"),
         "sim": pr.get("similarity"), "structure": pr.get("structure"), "hr": pr.get("height_ratio"),
         "grid": pr.get("grid_diff"),
-        "lmb": lv.get("footprint_mb"), "cmb": _chrome_mb(p), "lms": lv.get("wall_ms"),
+        "lmb": lv.get("footprint_mb"), "cmb": _chrome_mb(p), "lms": lv.get("wall_ms_min", lv.get("wall_ms")),
         "warn": ("%s (x%d)" % (tw["text"], tw["count"])) if tw["text"] else "",
         "notes": "; ".join(notes), "thumb": p["score"].get("thumb"), "url": p["url"],
         "needs_js": bool(jsd.get("needs_js")),
@@ -108,15 +122,18 @@ def write_all(results, outdir):
         a("\nReproduce: `leanium --headless --screenshot out.png --width 1280 --height 720 [--full-page] <snapshot url>` "
           "(serve the snapshot with `bench.py serve tools/corpus/snapshots/<page>`).\n")
     a("## Pages, worst first\n")
-    a("| Page | Category | Class | Similarity | Structure | Height L/C | Leanium peak MB | Chrome total MB | Leanium ms | Top warning | Notes |")
-    a("|---|---|---|---|---|---|---|---|---|---|---|")
+    a("| Page | Category | Class | Similarity | vs Chrome JS-on | Structure | Height L/C | Leanium peak MB | Chrome total MB | Leanium ms (min) | Top warning | Notes |")
+    a("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
         cls = r["cls"] + (" (%s)" % r["crash_kind"] if r["crash_kind"] else "")
-        a("| %s | %s | **%s** | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            r["name"], r["category"], cls, _f(r["sim"]), _f(r["structure"]), _f(r["hr"]), _f(r["lmb"], 1), _f(r["cmb"], 0),
+        a("| %s | %s | **%s** | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["name"], r["category"], cls, _f(r["sim"]), _f(r["sim_on"]), _f(r["structure"]), _f(r["hr"]), _f(r["lmb"], 1), _f(r["cmb"], 0),
             _f(r["lms"], 0), r["warn"].replace("|", "\\|"), r["notes"].replace("|", "\\|")))
-    a("\nLeanium ms: wall clock of the viewport run (fresh process, includes fetch from the local snapshot server and PNG "
-      "encode), one sample. Leanium peak MB: lifetime peak physical footprint from `/usr/bin/time -l`. Chrome total MB: "
+    a("\nSimilarity is against Chrome with JS off; `vs Chrome JS-on` scores the same Leanium render against Chrome with "
+      "scripts on. `close-needs-js` = matches the JS-off reference but the page needs scripts (or is a client-rendered app), "
+      "so it does not count as good rendering.\n")
+    a("Leanium ms: minimum of the viewport runs (fresh process each, includes fetch from the local snapshot server and PNG "
+      "encode); the machine is shared and load varies, so treat as order of magnitude. Leanium peak MB: lifetime peak physical footprint from `/usr/bin/time -l`. Chrome total MB: "
       "de-duplicated footprint of all Chrome processes sampled once after load (JS-on session when present).\n")
     a("## Snapshot and reference problems\n")
     bad = [p for p in pages if _prim(p).get("cls") in ("snapshot-failed", "ref-failed")]
