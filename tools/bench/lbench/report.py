@@ -23,6 +23,15 @@ def _med(d, path):
     return d["median"] if isinstance(d, dict) and "median" in d else d
 
 
+def _min(d, path):
+    """Minimum over the runs (the standard estimator for timings under noise)."""
+    for k in path:
+        if d is None:
+            return None
+        d = d.get(k) if isinstance(d, dict) else None
+    return d["min"] if isinstance(d, dict) and "min" in d else d
+
+
 def evaluate(results):
     """Compute the M1 verdicts from aggregated results."""
     out = {}
@@ -72,7 +81,7 @@ def scaling_tables(results):
         prev = None
         for size, name in lst:
             p = results["pages"][name]
-            eng = _med(p, ("leanium", "summary", "engine_ms"))
+            eng = _min(p, ("leanium", "summary", "engine_ms"))   # minimum of N runs, not the median
             wall = _med(p, ("leanium", "summary", "wall_ms"))
             r = None
             if prev is not None and prev[1] and eng is not None and prev[1] > 0:
@@ -95,7 +104,7 @@ def scaling_tables(results):
                     notes.append("node count grew %.2fx between %d and %d, not 2x" % (f, a_["size"], b_["size"]))
                     verdict = "INVALID"
             if b_["ratio"] is not None and b_["ratio"] < 1.0:
-                notes.append("time fell from size %d to %d (noise or placeholder layout)" % (a_["size"], b_["size"]))
+                notes.append("time fell from size %d to %d (noise)" % (a_["size"], b_["size"]))
         busy = [n for n, q in results["pages"].items() if q.get("generator") == gen and
                 q.get("loadavg_end") and q["loadavg_end"][0] > 0.5 * (results["meta"].get("cpus") or 1)]
         if busy:
@@ -106,6 +115,17 @@ def scaling_tables(results):
     return out
 
 
+def _variants(results):
+    """(name, page, leanium key, chrome key, label suffix) rows: the primary pair
+    plus Leanium --no-js and Chrome JS-off rows when those were measured."""
+    for name, p in results["pages"].items():
+        yield name, p, "leanium", "chrome", ""
+        if "chrome_nojs" in p:
+            yield name, p, "leanium", "chrome_nojs", " (Chrome JS off)"
+        if "leanium_nojs" in p:
+            yield name, p, "leanium_nojs", "chrome_nojs" if "chrome_nojs" in p else "chrome", " (Leanium --no-js)"
+
+
 def write_md(results, path):
     m = results["meta"]
     L = []
@@ -113,10 +133,17 @@ def write_md(results, path):
     a("# Leanium benchmark results\n")
     a("Generated %s. Mode: **%s**, runs: %d (+1 discarded warm-up per page and browser), Chrome JS: %s, Chrome: `%s`.\n" % (
         m["date"], m["mode"], m["runs"], m["chrome_js"], m.get("chrome_version", "?")))
-    a("> **Caveat:** at the time of this run Leanium renders with a *placeholder layout* (title and plain "
-      "text only). Memory and time numbers therefore measure an engine that does far less work than "
-      "Chrome; they are NOT yet evidence that M1 is met. Screenshot flags are a coarse smoke test.\n")
-    a("> Chrome executes the page's scripts (unless `--chrome-js off`); Leanium has no JavaScript yet.\n")
+    cap = m.get("leanium_caps") or {}
+    a("> **Engine state (detected from the binary at run time):** %s\n" % cap.get("statement", "capabilities not probed"))
+    if not cap.get("js"):
+        a("> Chrome executes the page's scripts (Chrome JS: `%s`; `off` or `both` removes the advantage), Leanium runs none, "
+          "so JS-driven pages differ by construction. Screenshot flags are a coarse smoke test; the M1 rendering "
+          "criterion is always a human review.\n" % m.get("chrome_js"))
+    else:
+        a("> Leanium script mode: `%s`, Chrome JS: `%s`. Screenshot flags are a coarse smoke test; the M1 rendering "
+          "criterion is always a human review.\n" % (m.get("leanium_js_mode"), m.get("chrome_js")))
+    if m.get("wait_idle"):
+        a("> `--wait-idle %.2f`: each measured page waited for the 1-minute load average to drop below the threshold.\n" % m["wait_idle"])
     ev = results["m1"]
     a("## M1 exit criteria\n")
     a("| Criterion | Value | Limit | Verdict |")
@@ -146,8 +173,9 @@ def write_md(results, path):
     a("## Memory (macOS physical footprint, MB, median [min-max])\n")
     a("| Page | Leanium peak footprint | Leanium max RSS (time -l / --stats) | Chrome total (peak sample) | Chrome total (settled) | Chrome processes | Chrome renderer(s) sum | Chrome largest renderer |")
     a("|---|---|---|---|---|---|---|---|")
-    for name, p in results["pages"].items():
-        L_, C_ = p["leanium"]["summary"], p["chrome"]["summary"]
+    for name, p, lk, ck, sfx in _variants(results):
+        L_, C_ = p[lk]["summary"], p[ck]["summary"]
+        name = name + sfx
         a("| %s | %s | %s / %s | %s | %s | %s | %s | %s |" % (
             name, _fmt(L_.get("footprint_mb")), _fmt(L_.get("rss_time_mb")), _fmt(L_.get("stats_peak_rss_mb")),
             _fmt(C_.get("mem_total_mb")), _fmt(C_.get("mem_settled_mb")),
@@ -155,21 +183,22 @@ def write_md(results, path):
     a("\n## Time (ms, median [min-max])\n")
     a("| Page | Leanium wall (A) | Leanium minus encode | Leanium parse+style+layout | Chrome one-shot wall (A) | Chrome CDP navigate->load | Chrome CDP navigate->screenshot (B) | Chrome launch->DevTools ready |")
     a("|---|---|---|---|---|---|---|---|")
-    for name, p in results["pages"].items():
-        L_, C_ = p["leanium"]["summary"], p["chrome"]["summary"]
+    for name, p, lk, ck, sfx in _variants(results):
+        L_, C_ = p[lk]["summary"], p[ck]["summary"]
+        name = name + sfx
         a("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
             name, _fmt(L_.get("wall_ms")), _fmt(L_.get("pixels_ms")), _fmt(L_.get("engine_ms"), 2),
             _fmt(C_.get("oneshot_wall_ms")), _fmt(C_.get("nav_to_load_ms")), _fmt(C_.get("nav_to_pixels_ms")),
             _fmt(C_.get("launch_ready_ms"))))
     if results.get("leanium_startup"):
         a("\nLeanium start-up floor (`data:` URL page, wall ms): %s.\n" % _fmt(results["leanium_startup"]))
-    a("\n## Scaling (Leanium parse+style+layout ms from --stats)\n")
+    a("\n## Scaling (Leanium parse+style+layout ms from --stats, **minimum of %d runs** per size; ratio = per-doubling ratio of minima)\n" % m["runs"])
     for gen, g in results["scaling"].items():
         a("**%s**\n" % gen)
         for n_ in g.get("notes", []):
             a("- note: " + n_)
         a("")
-        a("| Size | nodes | engine ms | ratio vs previous size | Leanium wall ms | Chrome navigate->load ms |")
+        a("| Size | nodes | engine ms (min) | ratio vs previous size | Leanium wall ms | Chrome navigate->load ms |")
         a("|---|---|---|---|---|---|")
         for r in g["rows"]:
             a("| %d | %s | %s | %s | %s | %s |" % (

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 
+from . import caps, idle
 from . import chrome as C
 from . import png, report, site
 from .measure import MB, W, H, chrome_run, leanium_run, leanium_timed, summ
@@ -105,7 +106,20 @@ def run(args):
                         "chrome_version": C.chrome_version(chrome) if chrome else None},
                "pages": {}, "warnings": []}
     warn = results["warnings"]
-    js = args.chrome_js == "on"
+    js = args.chrome_js in ("on", "both")
+    cap = caps.probe(leanium)
+    results["meta"]["leanium_caps"] = cap
+    mode = args.leanium_js
+    if mode == "auto":
+        mode = "both" if cap["no_js_flag"] else "default"
+    if mode in ("nojs", "both") and not cap["no_js_flag"]:
+        raise SystemExit("--leanium-js %s needs a leanium with --no-js (see `leanium --help`)" % mode)
+    results["meta"]["leanium_js_mode"] = mode
+    results["meta"]["chrome_js"] = args.chrome_js
+    results["meta"]["wait_idle"] = args.wait_idle
+    lmodes = {"default": [("leanium", ())], "nojs": [("leanium", ("--no-js",))],
+              "both": [("leanium", ()), ("leanium_nojs", ("--no-js",))]}[mode]
+    cmodes = [("chrome", js)] + ([("chrome_nojs", False)] if args.chrome_js == "both" else [])
     # start-up floor for Leanium
     startup = []
     for _ in range(args.runs + 1):
@@ -118,8 +132,11 @@ def run(args):
         log("== %s" % name)
         d = ensure_snapshot(page, snapdir, args.live)
         srv = site.ServerProcess(d) if d else None
-        entry = {"kind": page.get("kind", "real"), "generator": page.get("generator"), "size": page.get("size"),
-                 "leanium": {"runs": []}, "chrome": {"runs": []}}
+        entry = {"kind": page.get("kind", "real"), "generator": page.get("generator"), "size": page.get("size")}
+        for key, _ in lmodes:
+            entry[key] = {"runs": []}
+        for key, _ in cmodes:
+            entry[key] = {"runs": []}
         try:
             if srv:
                 srv.__enter__()
@@ -131,13 +148,27 @@ def run(args):
             cshot = os.path.join(shots, name + ".chrome.png")
             do_chrome = chrome and not (args.skip_chrome_scaling and page.get("kind") == "scaling")
             # warm-up (discarded but recorded), then alternate Leanium/Chrome, never concurrently
-            entry["leanium"]["warmup"] = leanium_run(leanium, url, lshot)
+            entry["idle"] = idle.wait_idle(args.wait_idle, args.wait_idle_timeout, log=log)
+            if entry["idle"]["timed_out"]:
+                warn.append("%s: --wait-idle %.2f timed out after %.0fs (load %.2f)" % (
+                    name, args.wait_idle, entry["idle"]["waited_s"], entry["idle"]["load"]))
+            for key, extra in lmodes:
+                entry[key]["warmup"] = leanium_run(leanium, url, lshot if key == "leanium" else lshot + ".nojs.png", extra)
             if do_chrome:
-                entry["chrome"]["warmup"] = chrome_run(chrome, url, cshot, js, hermetic, args.settle)
+                for key, cjs in cmodes:
+                    entry[key]["warmup"] = chrome_run(chrome, url, cshot if key == "chrome" else cshot + ".nojs.png",
+                                                      cjs, hermetic, args.settle)
             for i in range(args.runs):
-                entry["leanium"]["runs"].append(leanium_run(leanium, url, lshot))
-                if do_chrome:
-                    entry["chrome"]["runs"].append(chrome_run(chrome, url, cshot, js, hermetic, args.settle))
+                if args.wait_idle:
+                    w = idle.wait_idle(args.wait_idle, args.wait_idle_timeout)
+                    entry["idle"]["waited_s"] += w["waited_s"]
+                    entry["idle"]["timed_out"] = entry["idle"]["timed_out"] or w["timed_out"]
+                for key, extra in lmodes:
+                    entry[key]["runs"].append(leanium_run(leanium, url, lshot if key == "leanium" else lshot + ".nojs.png", extra))
+                    if do_chrome and key == "leanium":
+                        for ck, cjs in cmodes:
+                            entry[ck]["runs"].append(chrome_run(chrome, url, cshot if ck == "chrome" else cshot + ".nojs.png",
+                                                                cjs, hermetic, args.settle))
             if srv:
                 entry["server_stats"] = srv.stats()
                 nf = entry["server_stats"]["notfound"]
@@ -146,18 +177,22 @@ def run(args):
         finally:
             if srv:
                 srv.__exit__()
-        entry["leanium"]["summary"] = aggregate_leanium(entry["leanium"]["runs"])
-        entry["chrome"]["summary"] = aggregate_chrome(entry["chrome"]["runs"])
-        for r in entry["leanium"]["runs"]:
+        for key, _ in lmodes:
+            entry[key]["summary"] = aggregate_leanium(entry[key]["runs"])
+        for key, _ in cmodes:
+            entry[key]["summary"] = aggregate_chrome(entry[key]["runs"])
+        for key, _ in lmodes:
+          for r in entry[key]["runs"]:
             if not r.get("ok"):
-                warn.append("%s: Leanium run failed: %s" % (name, r.get("error")))
+                warn.append("%s: Leanium run failed (%s): %s" % (name, key, r.get("error")))
             elif r.get("rss_crosscheck_diff", 0) > 0.10:
                 warn.append("%s: Leanium max RSS differs %.0f%% between `time -l` and --stats" % (name, r["rss_crosscheck_diff"] * 100))
             elif not r.get("png_ok"):
                 warn.append("%s: Leanium wrote no PNG" % name)
-        for r in entry["chrome"]["runs"]:
+        for key, _ in cmodes:
+         for r in entry[key]["runs"]:
             if not r.get("ok"):
-                warn.append("%s: Chrome CDP run failed: %s" % (name, r.get("error")))
+                warn.append("%s: Chrome CDP run failed (%s): %s" % (name, key, r.get("error")))
                 continue
             if not r["memory"]["ok"]:
                 warn.append("%s: Chrome footprint incomplete: %s" % (name, r["memory"]["error"]))

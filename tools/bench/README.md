@@ -26,8 +26,9 @@ python3 tools/bench/bench.py serve    tools/bench/snapshots/example      # print
 python3 tools/bench/bench.py gen paragraphs 100000 /tmp/p100k           # paragraphs | table | cards
 python3 tools/bench/bench.py run [--pages pages.json] [--runs 5] [--out DIR]
         [--leanium PATH] [--chrome PATH] [--snapshots DIR] [--live]
-        [--chrome-js on|off] [--settle 1.5] [--only a,b] [--skip-chrome]
-        [--skip-chrome-scaling]
+        [--chrome-js on|off|both] [--leanium-js auto|default|nojs|both]
+        [--wait-idle LOAD [--wait-idle-timeout 300]] [--settle 1.5] [--only a,b]
+        [--skip-chrome] [--skip-chrome-scaling]
 python3 tools/bench/bench.py sheet DIR          # sheet.html: Leanium | Chrome per page
 python3 tools/bench/bench.py compare l.png c.png
 python3 tools/bench/bench.py js [--runs 5] [--out DIR]
@@ -38,6 +39,29 @@ python3 tools/bench/bench.py js [--runs 5] [--out DIR]
 run). Missing snapshots are created automatically on first use (this is the
 only step that needs the network); generated pages are created locally.
 `out/`, `snapshots/` and PNGs are git-ignored; never commit results.
+
+### Noise control and script modes
+
+- `--wait-idle LOAD`: before each measured page (and before every measured run
+  of it) wait until `os.getloadavg()[0] < LOAD`, polling every 2 s, at most
+  `--wait-idle-timeout` seconds (default 300); on timeout the measurement
+  proceeds and a warning is recorded. The 1-minute load average decays slowly,
+  so a busy machine can cost a minute or two per wait; pick LOAD above what
+  one benchmark process itself causes (about 2 on a 12-CPU machine is a
+  reasonable start). The waited time is stored per page (`idle` in results.json).
+- `--chrome-js both` adds a JS-off Chrome row ("(Chrome JS off)") under every
+  JS-on row in the memory and time tables; the verdicts keep using the JS-on
+  run. Leanium runs no scripts yet, so the JS-off row is the fairer comparison
+  for rendering time. Chrome's one-shot `--screenshot` writes no PNG when
+  scripts are disabled, so the JS-off rows have no pairing-A time (n/a); use
+  the CDP columns there.
+- `--leanium-js`: `auto` (default) runs Leanium a second time with `--no-js`
+  ("(Leanium --no-js)" rows) only if `leanium --help` lists that flag; until
+  then it is a no-op. `default` never passes it, `nojs` always does, `both`
+  needs the flag.
+- The results header states what the engine can do. It is derived from the
+  binary at run time (`lbench/caps.py`: `--help` flags and the stage/counter
+  names in `--stats` of a trivial page), not written by hand.
 
 ### Pages
 
@@ -67,7 +91,7 @@ the real network. `--live` uses the real URLs and no host blocking.
 ## What every number means
 
 All times are `perf_counter` wall clock in milliseconds, medians over `--runs`
-with `[min-max]`. Each page and browser gets one extra warm-up run first
+with `[min-max]` (except the scaling criterion, below, which uses the minimum). Each page and browser gets one extra warm-up run first
 (recorded as `warmup` in results.json, excluded from the statistics). Runs alternate
 Leanium, Chrome, Leanium, Chrome, never concurrently. Viewport: 1280x720,
 device scale 1, light colour scheme (Chrome is told `prefers-color-scheme: light`).
@@ -95,7 +119,7 @@ device scale 1, light colour scheme (Chrome is told `prefers-color-scheme: light
 
 - Memory: median Leanium peak footprint < 40 / 40 / 120 MB.
 - Load-to-pixels, **verdict pairing A**: Leanium `wall` / Chrome one-shot wall, both fresh process to PNG on disk; allowed 1.0x (example, Hacker News) and 1.5x (Wikipedia). Pairing B (Leanium `minus encode` / Chrome `navigate->screenshot`) is shown for information: it is stricter for Leanium because Chrome's browser start-up is excluded while Leanium's process start-up is included.
-- Scaling: for each generator the ratio of median `parse+style+layout` between consecutive sizes (each size doubles); pass if the worst ratio is < 2.3.
+- Scaling: for each generator the ratio of the **minimum over `--runs` runs** of `parse+style+layout` between consecutive sizes (each size doubles; normalised to one doubling); pass if the worst ratio is < 2.3. The minimum is the standard estimator for timings under noise: interference (other load, frequency scaling, page cache) only ever adds time, so the fastest run is the closest to the true cost, while the median still carries the noise of a shared machine. Use at least 5 runs; the wall-clock columns elsewhere stay medians.
 - Rendering: never decided automatically. The table says **HUMAN REVIEW**; use `sheet.html`.
 
 ### Screenshot similarity (coarse smoke test, not proof of correct rendering)
@@ -120,15 +144,22 @@ report through `window.__benchResult` and the title. Leanium has no JavaScript
 yet: the harness probes for it (`--help`, `--stats` keys) and records "not
 supported" without computing ratios.
 
+### Rendering corpus
+
+`tools/corpus/corpus.py` (see its README) builds on this harness: it reuses
+`snapshot`/`serve`, the Chrome session code and `lbench/png.py`, whose
+`structure()` adds projection-profile scores next to the coarse grid score
+described above.
+
 ## Known sources of error
 
-- **Placeholder engine.** Until the layout crate lands, Leanium does much less than Chrome; its numbers are not yet meaningful for M1.
-- **Chrome runs JavaScript, Leanium does not.** Use `--chrome-js off` to compare without scripts (the one-shot run then uses `scriptEnabled=false`).
+- **Engine maturity.** Leanium does less than Chrome (no JavaScript, partial CSS, web fonts not loaded from pages); numbers describe the engine as it is, and a fast run of an engine that skips features is not evidence of M1. The results header lists the detected capabilities.
+- **Chrome runs JavaScript, Leanium does not.** Use `--chrome-js off` (or `both`) to compare without scripts; the CDP session then disables script execution.
 - **Memory is not measured identically in time**: Leanium's is a lifetime peak; Chrome's is the max of three samples taken up to `--settle` seconds after load and can miss brief spikes or later growth. Chrome memory depends on spare renderers, headless mode and the machine's core count.
-- **Other load on the machine** (other builds, Spotlight, Chrome's own background tasks). The harness records the load average per page and warns when it exceeds half the CPU count. Run on an idle machine for decisions; CPU frequency scaling still adds a few percent.
+- **Other load on the machine** (other builds, Spotlight, Chrome's own background tasks). The harness records the load average per page and warns when it exceeds half the CPU count; `--wait-idle` waits for quiet. Run on an idle machine for decisions; CPU frequency scaling still adds a few percent.
 - **Local snapshot is not the real web**: rewritten URLs, no video, scripts that build URLs dynamically get 404s (Wikipedia's module loader), `integrity` removed, no HTTP compression or TLS in the loop. Cross-browser comparison is fair, absolute load times are not representative of the real network.
 - **Chrome's `--screenshot` one-shot** has its own virtual-time/settle behaviour and writes a PNG at its default compression; the CDP numbers use `fromSurface` capture.
 - **Leanium's `time -l` run is a second invocation**, so footprint and timing come from different runs of the same command.
 - **Small samples** (median of 3-5): quote min/max and treat differences under ~10% as noise.
-- **Scaling ratios on tiny times** (below 1 ms) are noisy; the generated sizes are chosen large enough for the real engine, not for the placeholder.
+- **Scaling ratios on tiny times** (below 1 ms) are noisy; the generated sizes are chosen large enough for the real engine, not for a toy engine.
 - `footprint` needs the processes to be alive and owned by the same user; a process that exits between `ps` and `footprint` raises an integrity warning for that run.

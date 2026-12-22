@@ -273,6 +273,49 @@ class ChromeSession:
         res["settled"] = good[-1]
         return res
 
+    def corpus_shoot(self, url, vp_path, full_path, width=1280, height=720, settle=0.5,
+                     full_cap=6000, load_timeout=45.0):
+        """Corpus helper: navigate, read the document height, write a viewport and a
+        full-page PNG (full page capped at full_cap px), then sample memory once.
+        A load timeout is recorded, not fatal: whatever is on screen is captured."""
+        import base64
+        c = self.cdp
+        c.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": height,
+                                                       "deviceScaleFactor": 1, "mobile": False})
+        c.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]})
+        if not self.js:
+            c.call("Emulation.setScriptExecutionDisabled", {"value": True})
+        c.events.clear()
+        t0 = time.perf_counter()
+        nav = c.call("Page.navigate", {"url": url})
+        res = {"nav_error": nav.get("errorText")}
+        try:
+            c.wait_event("Page.loadEventFired", timeout=load_timeout)
+            res["load_timeout"] = False
+        except Exception:
+            res["load_timeout"] = True
+        res["load_ms"] = (time.perf_counter() - t0) * 1000.0
+        time.sleep(settle)
+        h = c.call("Runtime.evaluate", {"returnByValue": True, "expression":
+                   "Math.max(document.documentElement?document.documentElement.scrollHeight:0,"
+                   "document.body?document.body.scrollHeight:0)"})
+        doc_h = int(h.get("result", {}).get("value") or 0)
+        res["doc_height"] = doc_h
+        shot = c.call("Page.captureScreenshot", {"format": "png", "fromSurface": True})
+        with open(vp_path, "wb") as f:
+            f.write(base64.b64decode(shot["data"]))
+        if doc_h > height:
+            shot = c.call("Page.captureScreenshot", {
+                "format": "png", "fromSurface": True, "captureBeyondViewport": True,
+                "clip": {"x": 0, "y": 0, "width": width, "height": min(doc_h, full_cap), "scale": 1}})
+            with open(full_path, "wb") as f:
+                f.write(base64.b64decode(shot["data"]))
+        else:
+            with open(full_path, "wb") as f:
+                f.write(base64.b64decode(shot["data"]))
+        res["memory"] = self.measure_memory()
+        return res
+
 
 def oneshot_screenshot(chrome, url, out_png, hermetic=True, js=True, timeout=90):
     """`chrome --headless=new --screenshot`: wall clock from process start to exit."""

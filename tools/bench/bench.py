@@ -21,7 +21,13 @@ def main(argv=None):
     r.add_argument("--chrome", help="Chrome binary (or env LEANIUM_BENCH_CHROME)")
     r.add_argument("--snapshots", help="snapshot directory (default: tools/bench/snapshots)")
     r.add_argument("--live", action="store_true", help="use the live URLs instead of local snapshots")
-    r.add_argument("--chrome-js", choices=("on", "off"), default="on")
+    r.add_argument("--chrome-js", choices=("on", "off", "both"), default="on",
+                   help="Chrome with scripts on/off; 'both' adds a JS-off row next to every JS-on row")
+    r.add_argument("--leanium-js", choices=("auto", "default", "nojs", "both"), default="auto",
+                   help="Leanium script mode; auto = both modes if `leanium --help` lists --no-js, else default")
+    r.add_argument("--wait-idle", type=float, default=0.0, metavar="LOAD",
+                   help="before each measured page/run wait until the 1-minute load average is below LOAD")
+    r.add_argument("--wait-idle-timeout", type=float, default=300.0, help="seconds to wait at most (then measure anyway and warn)")
     r.add_argument("--settle", type=float, default=1.5, help="seconds Chrome idles before the last footprint sample")
     r.add_argument("--only", help="comma separated page names or generator names")
     r.add_argument("--skip-chrome", action="store_true")

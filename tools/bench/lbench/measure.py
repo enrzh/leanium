@@ -25,11 +25,11 @@ def leanium_cmd(leanium, url, out_png, extra=()):
             "--stats"] + list(extra) + [url]
 
 
-def leanium_timed(leanium, url, out_png, timeout=180):
+def leanium_timed(leanium, url, out_png, timeout=180, extra=()):
     """Wall clock around the whole process (spawn to exit, PNG written)."""
     t0 = time.perf_counter()
     try:
-        p = subprocess.run(leanium_cmd(leanium, url, out_png), capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(leanium_cmd(leanium, url, out_png, extra), capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": "timeout"}
     wall = (time.perf_counter() - t0) * 1000.0
@@ -53,9 +53,9 @@ def leanium_timed(leanium, url, out_png, timeout=180):
     return res
 
 
-def leanium_memory(leanium, url, out_png, timeout=180):
+def leanium_memory(leanium, url, out_png, timeout=180, extra=()):
     """`/usr/bin/time -l` reports lifetime peak physical footprint and max RSS."""
-    p = subprocess.run(["/usr/bin/time", "-l"] + leanium_cmd(leanium, url, out_png),
+    p = subprocess.run(["/usr/bin/time", "-l"] + leanium_cmd(leanium, url, out_png, extra),
                        capture_output=True, text=True, timeout=timeout)
     fp = re.search(r"(\d+)\s+peak memory footprint", p.stderr)
     rss = re.search(r"(\d+)\s+maximum resident set size", p.stderr)
@@ -64,11 +64,11 @@ def leanium_memory(leanium, url, out_png, timeout=180):
     return {"ok": True, "footprint_mb": int(fp.group(1)) / MB, "rss_time_mb": int(rss.group(1)) / MB}
 
 
-def leanium_run(leanium, url, out_png):
-    r = leanium_timed(leanium, url, out_png)
+def leanium_run(leanium, url, out_png, extra=()):
+    r = leanium_timed(leanium, url, out_png, extra=extra)
     if not r.get("ok"):
         return r
-    m = leanium_memory(leanium, url, os.path.join(os.path.dirname(out_png), ".mem.png"))
+    m = leanium_memory(leanium, url, os.path.join(os.path.dirname(out_png), ".mem.png"), extra=extra)
     r["memory_ok"] = m.get("ok", False)
     if m.get("ok"):
         r["footprint_mb"] = m["footprint_mb"]
@@ -95,7 +95,7 @@ def chrome_run(chrome, url, shot_png, js=True, hermetic=True, settle=1.5, onesho
                 out["viewport_warning"] = "viewport %sx%s" % (nt.get("w"), nt.get("h"))
     except Exception as e:
         out.update(ok=False, error=str(e)[:300])
-    if oneshot:
+    if oneshot and js:  # headless --screenshot writes no PNG when scripts are disabled
         p = oneshot_png or shot_png + ".oneshot.png"
         ms = C.oneshot_screenshot(chrome, url, p, hermetic=hermetic, js=js)
         out["oneshot_wall_ms"] = ms if (ms is not None and os.path.exists(p)) else None

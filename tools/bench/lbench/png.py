@@ -32,11 +32,11 @@ def _paeth(a, b, c):
     return b if pb <= pc else c
 
 
-def _unfilter(raw, width, height, bpp, stride):
+def _unfilter(raw, width, height, bpp, stride, max_rows=None):
     rows = []
     prev = bytearray(stride)
     pos = 0
-    for _ in range(height):
+    for _ in range(height if max_rows is None else min(height, max_rows)):
         ft = raw[pos]
         line = bytearray(raw[pos + 1:pos + 1 + stride])
         pos += 1 + stride
@@ -66,8 +66,11 @@ def _unfilter(raw, width, height, bpp, stride):
     return rows
 
 
-def decode(path):
-    """Decode to (width, height, rows) where rows are bytearrays of RGB triples."""
+def decode(path, max_rows=None):
+    """Decode to (width, height, rows) where rows are bytearrays of RGB triples.
+
+    height is the real image height; with max_rows only the top rows are
+    unfiltered and returned (cheap, since unfiltering runs top to bottom)."""
     with open(path, "rb") as f:
         data = f.read()
     if data[:8] != SIG:
@@ -103,7 +106,7 @@ def decode(path):
     bpp = max(1, bits // 8)
     stride = (w * bits + 7) // 8
     raw = zlib.decompress(b"".join(idat))
-    rows = _unfilter(raw, w, h, bpp, stride)
+    rows = _unfilter(raw, w, h, bpp, stride, max_rows)
     out = []
     for line in rows:
         out.append(_to_rgb(line, w, depth, ctype, plte, trns))
@@ -246,3 +249,158 @@ def classify(gd, idiff, fa, fb):
     if gd < 0.05 and idiff < 0.03:
         return "similar"
     return "partly similar"
+
+
+# ------------------------------------------------- structure (triage metric)
+
+PROFILE_ROWS = 3000   # top rows of a full-page shot that are analysed
+BIN_Y, BIN_X = 8, 16  # projection bin size in pixels
+SMOOTH = 1            # box blur radius in bins (fonts differ; blocks should still match)
+DIST = 60             # L1 RGB distance from the background mode that counts as "ink"
+
+
+def _mode_bg(rows, w, nrows):
+    cnt = Counter()
+    for y in range(0, nrows, 3):
+        row = rows[y]
+        for x in range(0, w, 3):
+            cnt[bytes(row[3 * x:3 * x + 3])] += 1
+    return cnt.most_common(1)[0][0]
+
+
+def _blur(v, r):
+    n = len(v)
+    out = []
+    for i in range(n):
+        lo, hi = max(0, i - r), min(n, i + r + 1)
+        out.append(sum(v[lo:hi]) / float(hi - lo))
+    return out
+
+
+def projections(path, max_rows=PROFILE_ROWS):
+    """Ink projection profiles of the top max_rows rows.
+
+    Returns dict(width, height, rows, row_profile, col_profile, ink): ink is
+    "pixel differs from the most common colour by more than DIST (L1 RGB)";
+    row_profile[i] is the ink share of image rows [i*BIN_Y, (i+1)*BIN_Y),
+    col_profile[j] the ink share of columns [j*BIN_X, ...) within the analysed rows.
+    """
+    w, h, rows = decode(path, max_rows)
+    n = len(rows)
+    if n == 0:
+        return {"width": w, "height": h, "rows": 0, "row_profile": [], "col_profile": [], "ink": 0.0}
+    bgc = _mode_bg(rows, w, n)
+    br, bg_, bb = bgc
+    ncols = (w + BIN_X - 1) // BIN_X
+    colcnt = [0] * w          # sampled columns (every 2nd pixel)
+    rowprof = []
+    acc = 0.0
+    nacc = 0
+    total_ink = 0
+    total = 0
+    sy = 2
+    for y in range(0, n, sy):
+        row = rows[y]
+        flags = [1 if (abs(r - br) + abs(g - bg_) + abs(b - bb)) > DIST else 0
+                 for r, g, b in zip(row[0::6], row[1::6], row[2::6])]
+        s_ = sum(flags)
+        total_ink += s_
+        total += len(flags)
+        colcnt = [c + f for c, f in zip(colcnt, flags)] if len(colcnt) == len(flags) else flags[:]
+        acc += s_ / float(len(flags))
+        nacc += 1
+        if (y + sy) % BIN_Y == 0 or y + sy >= n:
+            rowprof.append(acc / nacc)
+            acc, nacc = 0.0, 0
+    nsamp = len(range(0, n, sy))
+    colprof = []
+    per = BIN_X // 2
+    for j in range(0, len(colcnt), per):
+        seg = colcnt[j:j + per]
+        colprof.append(sum(seg) / float(len(seg) * nsamp))
+    return {"width": w, "height": h, "rows": n, "row_profile": rowprof, "col_profile": colprof,
+            "ink": total_ink / float(max(1, total))}
+
+
+def profile_distance(a, b):
+    """1 - L1/(sum a + sum b) of two blurred profiles (shorter one is zero padded).
+    1.0 = same distribution of ink, 0.0 = nothing in common; two empty profiles = 1.0."""
+    n = max(len(a), len(b))
+    a = _blur(list(a) + [0.0] * (n - len(a)), SMOOTH)
+    b = _blur(list(b) + [0.0] * (n - len(b)), SMOOTH)
+    den = sum(a) + sum(b)
+    if den < 1e-9:
+        return 1.0
+    return 1.0 - sum(abs(x - y) for x, y in zip(a, b)) / den
+
+
+def structure(pa, pb, max_rows=PROFILE_ROWS):
+    """Structural comparison of two screenshots (A = engine under test, B = reference).
+
+    Sizes may differ in height; the top max_rows rows are compared and a missing
+    part counts as empty.  Returns dict with struct_y, struct_x, structure (their
+    mean), ink_a/ink_b, ink_ratio and the image heights."""
+    fa = projections(pa, max_rows)
+    fb = projections(pb, max_rows)
+    sy = profile_distance(fa["row_profile"], fb["row_profile"])
+    # column profiles only mean something over the same row range
+    sx = profile_distance(fa["col_profile"], fb["col_profile"])
+    ia, ib = fa["ink"], fb["ink"]
+    return {"struct_y": round(sy, 4), "struct_x": round(sx, 4), "structure": round((sy + sx) / 2.0, 4),
+            "ink_a": round(ia, 4), "ink_b": round(ib, 4),
+            "ink_ratio": round(ia / ib, 3) if ib > 1e-6 else None,
+            "height_a": fa["height"], "height_b": fb["height"], "rows": max(fa["rows"], fb["rows"])}
+
+
+# ------------------------------------------------------- side-by-side thumbs
+
+def encode_rgb(path, w, rows):
+    """Write 8-bit RGB rows (bytes-like, 3*w each) as a PNG (filter 0)."""
+    def chunk(typ, body):
+        c = struct.pack(">I", len(body)) + typ + body
+        return c + struct.pack(">I", zlib.crc32(typ + body) & 0xffffffff)
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    with open(path, "wb") as f:
+        f.write(SIG + chunk(b"IHDR", struct.pack(">IIBBBBB", w, len(rows), 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def _half(rows, w):
+    """Box-filter a decoded image down by 2 in both directions."""
+    out = []
+    for y in range(0, len(rows) - 1, 2):
+        r0, r1 = rows[y], rows[y + 1]
+        chans = []
+        for c in range(3):
+            a, b = r0[c::3], r1[c::3]
+            chans.append([(p + q + r + s) >> 2 for p, q, r, s in zip(a[0::2], a[1::2], b[0::2], b[1::2])])
+        row = bytearray(len(chans[0]) * 3)
+        for c in range(3):
+            row[c::3] = bytes(chans[c])
+        out.append(row)
+    return w // 2, out
+
+
+def montage(paths, out_path, max_src_rows=1200, gap=8):
+    """Side-by-side half-scale thumbnail of the top max_src_rows rows of each PNG
+    (missing/unreadable images become grey panels). Returns the output size."""
+    panels = []
+    for p in paths:
+        try:
+            w, h, rows = decode(p, max_src_rows)
+            hw, hrows = _half(rows, w)
+            panels.append((hw, hrows))
+        except Exception:
+            panels.append((640, []))
+    height = max([len(r) for _, r in panels] + [1])
+    total_w = sum(w for w, _ in panels) + gap * (len(panels) - 1)
+    out = []
+    for y in range(height):
+        row = bytearray()
+        for i, (w, r) in enumerate(panels):
+            if i:
+                row += bytes((200, 60, 60)) * gap
+            row += r[y] if y < len(r) else bytes((235, 235, 235)) * w
+        out.append(row)
+    encode_rgb(out_path, total_w, out)
+    return total_w, height
