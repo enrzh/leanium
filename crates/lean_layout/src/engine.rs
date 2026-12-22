@@ -151,6 +151,8 @@ pub struct Memory {
     content: BoxMap<(f32, f32)>,
     memo: BoxMap<Memo>,
     memos: PageVec<Known>,
+    /// One more than the first in a list of unused results; 0 without any.
+    unused: u32,
     lines: BoxMap<Lined>,
     pub flows: BoxMap<Flowed>,
     /// Everything is remembered, not only what this run asks for again.
@@ -171,7 +173,12 @@ impl Memory {
             c.0 = f32::NAN;
         }
         if let Some(m) = self.memo.get_mut(id) {
-            *m = Memo::NONE;
+            let mut at = std::mem::replace(m, Memo::NONE).first;
+            while let Some(k) = self.memos.get_mut(at as usize) {
+                let next = std::mem::replace(&mut k.next, self.unused.wrapping_sub(1));
+                self.unused = at + 1;
+                at = next;
+            }
         }
         self.forget_lines(id);
     }
@@ -958,8 +965,21 @@ impl<'a> Engine<'a> {
                 (s.key, s.laid) = (key, laid);
             }
             None => {
-                let next = std::mem::replace(&mut m.first, self.memory.memos.len() as u32);
-                self.memory.memos.push(Known { key, laid, next });
+                let next = m.first;
+                let known = Known { key, laid, next };
+                let memory = &mut self.memory;
+                let at = memory.unused.wrapping_sub(1);
+                match memory.memos.get_mut(at as usize) {
+                    Some(k) => {
+                        memory.unused = k.next.wrapping_add(1);
+                        *k = known;
+                        m.first = at;
+                    }
+                    None => {
+                        m.first = memory.memos.len() as u32;
+                        memory.memos.push(known);
+                    }
+                }
                 m.len += 1;
             }
         }

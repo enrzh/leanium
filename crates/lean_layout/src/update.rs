@@ -114,6 +114,8 @@ pub struct Index {
     dead: usize,
     first_boxes: usize,
     first_styles: usize,
+    /// Lines and what is on them.
+    first_lines: usize,
 }
 
 impl Index {
@@ -170,6 +172,7 @@ impl Index {
             dead: 0,
             first_boxes: r.tree.boxes.len(),
             first_styles: r.styles.len(),
+            first_lines: r.tree.lines.len() + r.tree.frags.len(),
         };
         out.add(&r.tree, doc, 0);
         out
@@ -411,8 +414,12 @@ impl Update<'_> {
         if i.nodes.len() < nodes {
             i.nodes.resize(nodes, NONE);
         }
+        let lines = i.first_lines;
         if boxes > i.first_boxes * 2 + 2000 || styles > i.first_styles * 2 + 500 {
             return Err("many replaced boxes");
+        }
+        if self.r.tree.lines.len() + self.r.tree.frags.len() > lines * 2 + 4000 {
+            return Err("many replaced lines");
         }
 
         // Nodes that are gone, or were moved, lose their boxes first: their
@@ -539,8 +546,7 @@ impl Update<'_> {
             })
             .collect();
         let loose = self.r.tree.loose.iter().any(|&n| {
-            NodeId::from_index(n as usize)
-                .is_none_or(|n| !self.doc.ancestors(n).any(|a| a == root))
+            NodeId::from_index(n as usize).is_none_or(|n| !self.doc.ancestors(n).any(|a| a == root))
         });
         let any = !lost.is_empty() || loose;
         self.release(lost.into_iter());
@@ -807,7 +813,10 @@ impl Update<'_> {
             return Ok(());
         }
         let class = st.map(|s| build::class_of(s));
-        let boxed = !matches!(class, None | Some(Class::Inline | Class::Part(_) | Class::Caption));
+        let boxed = !matches!(
+            class,
+            None | Some(Class::Inline | Class::Part(_) | Class::Caption)
+        );
         let contents = st.is_some_and(|s| s.layout.display == Display::Contents);
         if !lone && boxed && !contents && !hidden {
             if let Some((p, prev)) = self.gap(node) {
@@ -1185,9 +1194,7 @@ impl Update<'_> {
     /// instead of `old`. `None` if that is hard to tell.
     fn percent_inside(&self, p: u32, old: u32, new: u32) -> Option<bool> {
         let quirks = self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
-        let passes = |b: &BoxRec| {
-            quirks && b.has(PCT_H) && build::passes_height(b, &self.r.styles)
-        };
+        let passes = |b: &BoxRec| quirks && b.has(PCT_H) && build::passes_height(b, &self.r.styles);
         let percent = |id: u32| {
             id != NONE && {
                 let b = self.b(id);
@@ -2132,7 +2139,12 @@ impl Update<'_> {
             || self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
         let part = matches!(
             b.kind,
-            Kind::Table | Kind::RowGroup | Kind::Row | Kind::Cell | Kind::Column | Kind::ColumnGroup
+            Kind::Table
+                | Kind::RowGroup
+                | Kind::Row
+                | Kind::Cell
+                | Kind::Column
+                | Kind::ColumnGroup
         );
         build::same_boxes(old, st)
             && (!sized || auto(old) == auto(st))

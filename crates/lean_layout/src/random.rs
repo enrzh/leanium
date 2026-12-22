@@ -682,7 +682,13 @@ fn updates_equal_full_layout() {
                 let mut log = String::new();
                 let before = lean_dom::serialize(&live.doc, live.doc.root());
                 let did = live.change(|doc| {
-                    let c = mutate(doc, &mut rng, seed % 13 == 5);
+                    let mut c = mutate(doc, &mut rng, seed % 13 == 5);
+                    // Often several things happen before anyone looks.
+                    if seed % 6 == 1 && !FOUND.contains(&seed) {
+                        for _ in 0..rng.below(5) {
+                            c.extend(mutate(doc, &mut rng, seed % 13 == 5));
+                        }
+                    }
                     log = format!("{c:?}");
                     c
                 });
@@ -929,4 +935,31 @@ fn updates_next_to_what_stays() {
         "<div style='-webkit-line-clamp:1;width:90px'>some words and more \
          <i id=x style='float:left'>f</i> <b style='position:absolute'>a</b></div>",
     );
+}
+
+/// A page that changes all the time does not get larger and larger.
+#[test]
+fn updates_do_not_pile_up() {
+    let text = "<p>some words</p>".repeat(50);
+    let mut l = Live::new(&format!("<!DOCTYPE html><div id=x>{text}</div>"));
+    let fresh = l.page.memory_usage();
+    let root = l.doc.document_element().unwrap();
+    let named = |n: &NodeId| l.doc.attr(*n, lean_dom::atoms::ID).is_some();
+    let x = l.doc.descendants(root).find(named).unwrap();
+    let mut rebuilt = 0;
+    for i in 0..2000 {
+        let did = l.change(|doc| {
+            let c = StyleChange::attribute(doc, x, "style");
+            doc.set_attr(x, "style", &format!("width:{}px", 100 + i % 7))
+                .unwrap();
+            vec![c]
+        });
+        rebuilt += usize::from(did == Updated::Rebuilt);
+    }
+    assert_eq!(l.difference(), None);
+    assert!(rebuilt < 100, "{rebuilt} of 2000 rebuilt");
+    let now = l.page.memory_usage();
+    assert!(now < fresh + (1 << 20), "{fresh} -> {now} bytes");
+    l.page.release_caches();
+    assert!(l.page.memory_usage() < now);
 }

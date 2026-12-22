@@ -16,8 +16,8 @@ use lean_style::{
     TransformOp, VerticalAlign, WhiteSpace, WritingMode, ZIndex,
 };
 
-use lean_sys::PageVec;
 use lean_paint::IntrinsicSize;
+use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::{ImageResolver, ResolvedImage};

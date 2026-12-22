@@ -451,6 +451,12 @@ impl LayoutResult {
         update::update(self, doc, styles, fonts, images, changes)
     }
 
+    /// Drops what makes the next [`update`](Self::update) fast; the one after
+    /// that is again. For pages that are not in use.
+    pub fn release_caches(&mut self) {
+        self.index = None;
+    }
+
     /// Why the last [`update`](Self::update) that laid out the whole page did
     /// so, for logs. `None` if there was none.
     pub fn rebuilt_because(&self) -> Option<&'static str> {

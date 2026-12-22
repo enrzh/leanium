@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use lean_paint::{Affine, Color, Point, Rect};
-use lean_sys::PageVec;
 use lean_style::{BlendMode, ComputedStyle, FilterFunction, Position, TransformOp, ZIndex};
+use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::paint_box::color;

@@ -328,24 +328,55 @@ fn global(doc: &Document) -> Vec<(&'static str, Edit)> {
     let cards = |n: usize| {
         let mut out = String::new();
         for i in 0..n / 5 {
-            out += &format!("<div class='card d-flex flex'><p>Text {i} with <a href='#'>a link</a></p></div>");
+            out += &format!(
+                "<div class='card d-flex flex'><p>Text {i} with <a href='#'>a link</a></p></div>"
+            );
         }
         out
     };
     let mut out = vec![
-        ("unknown class on html", add(doc, html, "class", "w10-probe")),
+        (
+            "unknown class on html",
+            add(doc, html, "class", "w10-probe"),
+        ),
         ("known classes on html", add(doc, html, "class", known)),
-        ("unknown class on body", add(doc, body, "class", "w10-probe")),
+        (
+            "unknown class on body",
+            add(doc, body, "class", "w10-probe"),
+        ),
         ("known classes on body", add(doc, body, "class", known)),
         ("data attribute on html", set(html, "data-w10", "1".into())),
         ("data attribute on body", set(body, "data-w10", "1".into())),
-        ("custom property on html", add(doc, html, "style", "--w10-probe:1px")),
-        ("known custom property on html", add(doc, html, "style", "--spacing:4.1px;--bgColor-default:#fefefe;--font-size-medium:15px")),
+        (
+            "custom property on html",
+            add(doc, html, "style", "--w10-probe:1px"),
+        ),
+        (
+            "known custom property on html",
+            add(
+                doc,
+                html,
+                "style",
+                "--spacing:4.1px;--bgColor-default:#fefefe;--font-size-medium:15px",
+            ),
+        ),
         ("same class on html again", add(doc, html, "class", "")),
-        ("insert 100 at the end of main", insert(main, None, cards(100))),
-        ("insert 1000 at the end of main", insert(main, None, cards(1000))),
-        ("insert 5000 at the end of body", insert(body, None, cards(5000))),
-        ("insert 100 at the top of body", insert(body, doc.first_child(body), cards(100))),
+        (
+            "insert 100 at the end of main",
+            insert(main, None, cards(100)),
+        ),
+        (
+            "insert 1000 at the end of main",
+            insert(main, None, cards(1000)),
+        ),
+        (
+            "insert 5000 at the end of body",
+            insert(body, None, cards(5000)),
+        ),
+        (
+            "insert 100 at the top of body",
+            insert(body, doc.first_child(body), cards(100)),
+        ),
     ];
     if let Some(theme) = doc.attr_by_name(html, "data-color-mode") {
         let to = if theme == "dark" { "light" } else { "dark" };
@@ -434,9 +465,15 @@ fn local(page: &Page, n: usize) -> Vec<(&'static str, Edit)> {
             }
             10 => match images.get(rng.below(images.len())) {
                 Some(&i) => ("size of a picture", set(i, "width", "33".into())),
-                None => ("transform", add(doc, e, "style", "transform:translateY(3px)")),
+                None => (
+                    "transform",
+                    add(doc, e, "style", "transform:translateY(3px)"),
+                ),
             },
-            _ => ("transform", add(doc, e, "style", "transform:translateY(2px)")),
+            _ => (
+                "transform",
+                add(doc, e, "style", "transform:translateY(2px)"),
+            ),
         });
     }
     out
@@ -496,6 +533,22 @@ fn main() {
             of(4),
             page.styles.element_count(),
             page.styles.memory_usage().distinct_styles,
+        );
+        let (mut updated, _) = bench.load(&html[0]);
+        let before = updated.layout.memory_usage();
+        let t = updated.doc.document_element().unwrap();
+        let all = Change::Style(t, lean_style::Damage::Relayout);
+        updated.layout.update(
+            &updated.doc,
+            &updated.styles,
+            &bench.fonts,
+            &NoImages,
+            &[all],
+        );
+        println!(
+            "layout keeps {} KB, {} KB once something changed",
+            before / 1024,
+            updated.layout.memory_usage() / 1024
         );
         let print = |what: &str, all: Vec<Cost>| {
             let m = |f: &dyn Fn(&Cost) -> f64| median(all.iter().map(f).collect());
