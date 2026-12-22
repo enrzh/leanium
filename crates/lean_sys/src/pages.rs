@@ -15,6 +15,7 @@ use std::alloc::Layout;
 use std::fmt;
 use std::ops::{Deref, DerefMut, Range};
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicU32;
 
 /// Arrays up to this many bytes live on the ordinary heap, so that small
 /// documents do not pay for page rounding and system calls.
@@ -277,6 +278,35 @@ impl<T: Copy> PageVec<T> {
         self.truncate(0);
     }
 
+    /// Inserts an element at `at` and moves those after it. Panics if `at` is
+    /// past the end.
+    pub fn insert(&mut self, at: usize, value: T) {
+        assert!(at <= self.len);
+        self.push(value);
+        self[at..].rotate_right(1);
+    }
+
+    /// Removes and returns the element at `at` and moves those after it.
+    /// Panics if `at` is out of bounds.
+    pub fn remove(&mut self, at: usize) -> T {
+        let gone = self[at];
+        self.copy_within(at + 1.., at);
+        self.truncate(self.len - 1);
+        gone
+    }
+
+    /// Keeps the elements for which `keep` returns true, in order.
+    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        let mut kept = 0;
+        for i in 0..self.len {
+            if keep(&self[i]) {
+                self[kept] = self[i];
+                kept += 1;
+            }
+        }
+        self.truncate(kept);
+    }
+
     /// Gives memory past the end back. Large arrays keep the address range, so
     /// appending later costs new pages but no copy.
     pub fn shrink_to_fit(&mut self) {
@@ -381,6 +411,46 @@ impl<T: Copy> PageVec<T> {
     }
 }
 
+/// Integers, for which zeroed memory is a value.
+trait Zero: Copy {}
+impl Zero for u8 {}
+impl Zero for u32 {}
+
+fn zeroed<T: Zero>(n: usize) -> PageVec<T> {
+    let mut v = PageVec::<T>::with_capacity(n);
+    if v.mapped == 0 && n > 0 {
+        // SAFETY: the heap block has room for `n` elements.
+        unsafe { v.ptr.as_ptr().write_bytes(0, n) };
+    }
+    // The pages of a mapping that was just made are zero, so the first
+    // `n <= cap` elements are initialized either way; zero is a valid `T`.
+    v.len = n;
+    v
+}
+
+impl PageVec<u8> {
+    /// `n` zeros. Large arrays cost nothing until they are written.
+    pub fn zeroed(n: usize) -> Self {
+        zeroed(n)
+    }
+}
+
+impl PageVec<u32> {
+    /// `n` zeros. Large arrays cost nothing until they are written.
+    pub fn zeroed(n: usize) -> Self {
+        zeroed(n)
+    }
+
+    /// The elements as atomics, for several threads to fill in.
+    pub fn as_atomic(&mut self) -> &[AtomicU32] {
+        // SAFETY: both types have the same size and, on every target, the same
+        // alignment (checked below). The exclusive borrow lasts as long as the
+        // result, so there is no other access than through the atomics.
+        const { assert!(align_of::<AtomicU32>() == align_of::<u32>()) };
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.len) }
+    }
+}
+
 impl<T: Copy> Drop for PageVec<T> {
     fn drop(&mut self) {
         self.release();
@@ -441,6 +511,22 @@ impl<T: Copy> Extend<T> for PageVec<T> {
         for item in iter {
             self.push(item);
         }
+    }
+}
+
+impl<'a, T: Copy> IntoIterator for &'a PageVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a, T: Copy> IntoIterator for &'a mut PageVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
     }
 }
 
@@ -567,7 +653,16 @@ mod tests {
                     b.resize(b.len() + 9, i);
                 }
                 4 => assert_eq!(a.pop(), b.pop()),
-                5..=20 => {
+                5 => {
+                    a.insert(b.len() / 2, i);
+                    b.insert(b.len() / 2, i);
+                    assert_eq!(a.remove(b.len() / 3), b.remove(b.len() / 3));
+                }
+                6 => {
+                    a.retain(|v| v % 97 != 0);
+                    b.retain(|v| v % 97 != 0);
+                }
+                7..=22 => {
                     a.extend_from_slice(&[i; 11]);
                     b.extend_from_slice(&[i; 11]);
                 }

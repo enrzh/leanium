@@ -16,3 +16,25 @@ fn dropping_returns_memory_at_once() {
         assert!(after < 1 << 20, "round {round}: {after} bytes stay");
     }
 }
+
+#[test]
+fn zeroed_arrays_can_be_filled_by_several_threads() {
+    use std::sync::atomic::Ordering;
+    for n in [0usize, 1, 100, 300_000] {
+        let mut v = PageVec::<u32>::zeroed(n);
+        assert!(v.len() == n && v.iter().all(|x| *x == 0));
+        assert!(PageVec::<u8>::zeroed(n).iter().all(|x| *x == 0));
+        let cells = v.as_atomic();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                s.spawn(move || {
+                    for i in (t..n).step_by(4) {
+                        cells[i].store(i as u32 + 1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        v.push(7);
+        assert!(v[..n].iter().enumerate().all(|(i, x)| *x == i as u32 + 1));
+    }
+}
