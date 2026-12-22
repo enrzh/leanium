@@ -28,6 +28,7 @@
 //! | `type TEXT` | types text |
 //! | `back`, `forward`, `reload` | navigates |
 //! | `resize W H` | changes the size of the window |
+//! | `drag-size W H W2 H2 MS` | changes it from one size to the other, a step per frame |
 //! | `screenshot FILE` | writes the composed frame as PNG |
 //! | `idle SECONDS` | does nothing and measures CPU time and frames |
 //! | `mark NAME` | notes the memory use for the statistics |
@@ -87,6 +88,7 @@ pub enum Command {
     Forward,
     Reload,
     Resize(u32, u32),
+    DragSize([f32; 5]),
     Screenshot(String),
     Idle(f32),
     Mark(String),
@@ -163,6 +165,11 @@ fn parse_line(line: &str) -> Option<Command> {
         "resize" => pair()
             .filter(|p| p.0 >= 1.0 && p.1 >= 1.0)
             .map(|(a, b)| Command::Resize(a as u32, b as u32))?,
+        "drag-size" => {
+            let v: Vec<f32> = rest.split_whitespace().map(number).collect::<Option<_>>()?;
+            let v: [f32; 5] = v.try_into().ok()?;
+            Command::DragSize(v.iter().all(|n| *n >= 1.0).then_some(v)?)
+        }
         "screenshot" => Command::Screenshot(text()?),
         "idle" => Command::Idle(number(rest).filter(|s| *s > 0.0)?),
         "mark" => Command::Mark(text()?),
@@ -227,6 +234,8 @@ pub struct Runner {
     idled: Option<IdleResult>,
     marks: Vec<Mark>,
     loads_ms: Vec<f32>,
+    /// When the next step of `drag-size` is due.
+    size_at: Option<Instant>,
 }
 
 /// CPU time used by the process so far, all threads.
@@ -251,6 +260,7 @@ impl Runner {
             idled: None,
             marks: Vec::new(),
             loads_ms: Vec::new(),
+            size_at: None,
         }
     }
 
@@ -281,6 +291,19 @@ impl Runner {
             let Some((line, command, since)) = self.current.take() else {
                 continue;
             };
+            if let Command::DragSize([w, h, w2, h2, ms]) = command {
+                let part = ((now - since).as_secs_f32() * 1000.0 / ms).min(1.0);
+                let due = self.size_at.unwrap_or(now);
+                if now < due {
+                    self.current = Some((line, command, since));
+                    return Ok(Step::Wait(due));
+                }
+                self.size_at = (part < 1.0).then(|| (due + period).max(now + period / 2));
+                if part < 1.0 {
+                    self.current = Some((line, command, since));
+                }
+                return Ok(Step::Resize((w + (w2 - w) * part) as u32, (h + (h2 - h) * part) as u32));
+            }
             match self.finished(b, &command, since, now, period) {
                 Ok(None) => {
                     if command == Command::WaitLoaded {
@@ -395,6 +418,7 @@ impl Runner {
             | Command::Wait(_)
             | Command::Screenshot(_)
             | Command::Resize(..)
+            | Command::DragSize(_)
             | Command::Quit => {}
         }
         Ok(())
@@ -568,6 +592,7 @@ impl Runner {
             .object("input_latency_ms", spread(b.stats.latency()))
             .object("update_latency_ms", spread(Spread::of(b.update_latency())))
             .object("resize_ms", spread(Spread::of(b.resize_latency())))
+            .object("settle_ms", spread(Spread::of(b.settle_latency())))
             .object(
                 "wait_loaded_ms",
                 spread(Spread::of(self.loads_ms.iter().copied())),

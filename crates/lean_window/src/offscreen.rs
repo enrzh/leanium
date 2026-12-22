@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use crate::browser::{Browser, Options};
 use crate::script::{Command, Runner, Step};
 
-/// Before a frame of a moving page is due, the loop is awake for this long.
-const JITTER: Duration = Duration::from_millis(6);
+/// Before a frame is due, the loop is awake for this long. Under load, the
+/// system wakes a thread without a window up to 10 ms late.
+const JITTER: Duration = Duration::from_millis(12);
 
 /// Runs a script in a browser with an imaginary window of `size` CSS px.
 pub fn run(
@@ -62,9 +63,9 @@ pub fn run(
             if left.is_zero() {
                 break;
             }
-            if browser.moving() {
-                // The system wakes threads up to some milliseconds late, which
-                // would be measured as frames that take too long.
+            if browser.moving() || browser.resizing(now) || browser.needs_frame() {
+                // Otherwise the lateness of the system would be measured as
+                // frames that take too long.
                 if left <= JITTER {
                     drop(woken);
                     std::thread::yield_now();

@@ -82,6 +82,12 @@ fn keep(v: &mut VecDeque<f32>, d: Duration) {
 }
 
 impl FrameStats {
+    /// Nothing has moved for `time`: a frame that comes later than that begins
+    /// anew.
+    pub fn rest_after(&mut self, time: Duration) {
+        self.last = self.last.filter(|(t, _)| t.elapsed() < time);
+    }
+
     /// Records a frame; `period` is the time between two refreshes of the display.
     pub fn record(&mut self, s: FrameSample, period: Duration) {
         self.frames += 1;

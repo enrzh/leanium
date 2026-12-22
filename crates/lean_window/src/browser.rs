@@ -34,11 +34,10 @@ use crate::tiles::{
 use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, LineEdit, Motion};
 
-/// While the window is being resized, the page is laid out again this often at
-/// most, and not before it has shown the last layout.
-const RESIZE_BEAT: Duration = Duration::from_millis(33);
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
+/// Sizes that follow each other within this time are one movement.
+const RESIZING: Duration = Duration::from_millis(50);
 /// Time for pressing the keys that delete browsing data once more.
 const CLEAR_AGAIN: Duration = Duration::from_secs(4);
 /// Time between frames of the loading indicator.
@@ -456,6 +455,11 @@ pub struct Browser {
     trimmed: bool,
     /// Pages ended since freed memory was last given back.
     swept: bool,
+    /// The last change of the window size.
+    resized_at: Option<Instant>,
+    /// The same, until a layout for that size is shown.
+    settling: Option<Instant>,
+    settles: Vec<f32>,
     /// Frame times.
     pub stats: FrameStats,
 }
@@ -538,6 +542,9 @@ impl Browser {
             tend_at: Instant::now() + TEND,
             trimmed: false,
             swept: true,
+            resized_at: None,
+            settling: None,
+            settles: Vec::new(),
             stats: FrameStats::default(),
         };
         b.set_size(size, scale);
@@ -568,6 +575,8 @@ impl Browser {
         self.set_size(size, scale);
         self.resize_at.get_or_insert(now);
         self.resized.0.get_or_insert(now);
+        self.resized_at = Some(now);
+        self.settling = Some(now);
         self.refresh_tiles();
     }
 
@@ -605,6 +614,11 @@ impl Browser {
     /// Whether the page is moving, so that frames are needed one after another.
     pub fn moving(&self) -> bool {
         self.shown().is_some_and(|s| s.scroll.moving())
+    }
+
+    /// Whether the user is just changing the size of the window.
+    pub fn resizing(&self, now: Instant) -> bool {
+        self.resized_at.is_some_and(|t| now.saturating_duration_since(t) < RESIZING)
     }
 
     /// When [`update`](Self::update) should run even without input.
@@ -751,6 +765,12 @@ impl Browser {
     /// it into account, in ms.
     pub fn resize_latency(&self) -> impl Iterator<Item = f32> + '_ {
         self.resizes.iter().copied()
+    }
+
+    /// Times from the last of several changes of the window size to the frame
+    /// that shows the page laid out for it, in ms.
+    pub fn settle_latency(&self) -> impl Iterator<Item = f32> + '_ {
+        self.settles.iter().copied()
     }
 
     /// How long it took to show tabs again.
@@ -1099,18 +1119,21 @@ impl Browser {
                 self.on_event(i, id, event, now);
             }
         }
+        let still = |s: &Shown| s.next.is_none() && s.page.quiet();
+        if self.acted_at.is_some() && !self.updated && self.shown().is_some_and(still) {
+            // It had no visible effect.
+            self.acted_at = None;
+        }
         if self.resize_at.is_some_and(|t| now >= t) {
             self.resize_at = None;
             let viewport = self.viewport();
             if let Some(s) = self.shown_mut() {
-                if s.asked != s.info.viewport {
-                    // Still at the last size.
-                    self.resize_at = Some(now + RESIZE_BEAT);
-                } else if s.asked != viewport {
+                // While it is still at the last size, the layout for that one
+                // has the next size sent as soon as it is shown.
+                if s.asked == s.info.viewport && s.asked != viewport {
                     s.asked = viewport;
                     s.page.send(Command::Resize(viewport));
                     self.resized.1 = self.resized.0.take();
-                    self.resize_at = Some(now + RESIZE_BEAT);
                 }
             }
             if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()).filter(|_| self.resize_at.is_none()) {
@@ -1544,6 +1567,7 @@ impl Browser {
 
     /// Shows the layout for the new window size at the same place of the page.
     fn adopt_layout(&mut self, index: usize) {
+        let viewport = self.viewport();
         let Some(s) = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()) else {
             return;
         };
@@ -1560,6 +1584,10 @@ impl Browser {
         s.live.overlay = std::mem::take(&mut next.overlay);
         s.info = next;
         s.page.show(s.info.layout);
+        let caught_up = s.info.viewport == viewport;
+        if index == self.active && !caught_up {
+            self.resize_at.get_or_insert_with(Instant::now);
+        }
         self.show_update(index == self.active);
     }
 
@@ -1698,6 +1726,7 @@ impl Browser {
         } else if self.in_page() || self.pressed.is_some() {
             self.hover_at = None;
             let mods = self.pressed.map_or_else(Mods::default, |p| p.1);
+            self.acted_at.get_or_insert_with(Instant::now);
             self.send_pointer(MouseKind::Move, mods);
         } else {
             self.leave_page();
@@ -2268,6 +2297,13 @@ impl Browser {
                 self.resizes.push(presented.saturating_duration_since(at).as_secs_f32() * 1000.0);
             }
         }
+        let viewport = self.viewport();
+        let settled = self.gaps == Gaps::default() && self.shown().is_some_and(|s| s.info.viewport == viewport);
+        if let Some(at) = self.settling.take_if(|_| settled) {
+            if self.settles.len() < 1000 {
+                self.settles.push(presented.saturating_duration_since(at).as_secs_f32() * 1000.0);
+            }
+        }
         if let Some(e) = &mut self.entered {
             let after = presented.saturating_duration_since(e.at);
             let page = self.showing == Showing::Page && self.gaps == Gaps::default();
@@ -2279,12 +2315,17 @@ impl Browser {
                 self.entered = None;
             }
         }
+        if !self.moving() && !self.resizing(started) {
+            // The time to the layout for the final size is not one between
+            // frames of a movement.
+            self.stats.rest_after(RESIZING);
+        }
         let sample = FrameSample {
             started,
             presented,
             missing_tiles: self.gaps.missing,
             stale_tiles: self.gaps.stale,
-            moving: self.moving(),
+            moving: self.moving() || self.resizing(started),
             input: self.input_at.take(),
         };
         if std::mem::take(&mut self.updated) {
