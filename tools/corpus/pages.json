@@ -1,0 +1,248 @@
+{
+ "pages": [
+  {
+   "name": "wiki-en",
+   "category": "static",
+   "url": "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+  },
+  {
+   "name": "wiki-de",
+   "category": "static",
+   "url": "https://de.wikipedia.org/wiki/Webbrowser"
+  },
+  {
+   "name": "wiki-ar-rtl",
+   "category": "static",
+   "url": "https://ar.wikipedia.org/wiki/%D9%85%D8%AA%D8%B5%D9%81%D8%AD_%D9%88%D9%8A%D8%A8",
+   "note": "right-to-left"
+  },
+  {
+   "name": "wiki-ja-cjk",
+   "category": "static",
+   "url": "https://ja.wikipedia.org/wiki/%E3%82%A6%E3%82%A7%E3%83%96%E3%83%96%E3%83%A9%E3%82%A6%E3%82%B6",
+   "note": "CJK"
+  },
+  {
+   "name": "mdn-flex",
+   "category": "static",
+   "url": "https://developer.mozilla.org/en-US/docs/Web/CSS/flex"
+  },
+  {
+   "name": "mdn-table",
+   "category": "static",
+   "url": "https://developer.mozilla.org/en-US/docs/Web/HTML/Element/table"
+  },
+  {
+   "name": "rustdoc-vec",
+   "category": "static",
+   "url": "https://doc.rust-lang.org/std/vec/struct.Vec.html"
+  },
+  {
+   "name": "rust-book",
+   "category": "static",
+   "url": "https://doc.rust-lang.org/book/ch01-01-installation.html"
+  },
+  {
+   "name": "man7-ls",
+   "category": "static",
+   "url": "https://man7.org/linux/man-pages/man1/ls.1.html"
+  },
+  {
+   "name": "man-openbsd",
+   "category": "static",
+   "url": "https://man.openbsd.org/ls.1"
+  },
+  {
+   "name": "blog-danluu",
+   "category": "static",
+   "url": "https://danluu.com/"
+  },
+  {
+   "name": "blog-pg",
+   "category": "static",
+   "url": "https://paulgraham.com/greatwork.html"
+  },
+  {
+   "name": "gnu-essay",
+   "category": "static",
+   "url": "https://www.gnu.org/philosophy/free-sw.html"
+  },
+  {
+   "name": "w3c-spec",
+   "category": "static",
+   "url": "https://www.w3.org/TR/css-flexbox-1/"
+  },
+  {
+   "name": "hackernews",
+   "category": "table-legacy",
+   "url": "https://news.ycombinator.com/"
+  },
+  {
+   "name": "lobsters",
+   "category": "table-legacy",
+   "url": "https://lobste.rs/"
+  },
+  {
+   "name": "pg-home",
+   "category": "table-legacy",
+   "url": "https://paulgraham.com/"
+  },
+  {
+   "name": "berkshire",
+   "category": "table-legacy",
+   "url": "https://www.berkshirehathaway.com/"
+  },
+  {
+   "name": "cern-www",
+   "category": "table-legacy",
+   "url": "http://info.cern.ch/hypertext/WWW/TheProject.html"
+  },
+  {
+   "name": "catb-faq",
+   "category": "table-legacy",
+   "url": "http://www.catb.org/~esr/faqs/smart-questions.html"
+  },
+  {
+   "name": "wikipedia-portal",
+   "category": "table-legacy",
+   "url": "https://www.wikipedia.org/"
+  },
+  {
+   "name": "cnn-lite",
+   "category": "table-legacy",
+   "url": "https://lite.cnn.com/"
+  },
+  {
+   "name": "bbc-news",
+   "category": "news",
+   "url": "https://www.bbc.com/news"
+  },
+  {
+   "name": "guardian",
+   "category": "news",
+   "url": "https://www.theguardian.com/international"
+  },
+  {
+   "name": "spiegel",
+   "category": "news",
+   "url": "https://www.spiegel.de/"
+  },
+  {
+   "name": "aljazeera",
+   "category": "news",
+   "url": "https://www.aljazeera.com/"
+  },
+  {
+   "name": "dw-news",
+   "category": "news",
+   "url": "https://www.dw.com/en/top-stories/s-9097"
+  },
+  {
+   "name": "rust-lang",
+   "category": "marketing",
+   "url": "https://www.rust-lang.org/"
+  },
+  {
+   "name": "tailwind",
+   "category": "marketing",
+   "url": "https://tailwindcss.com/"
+  },
+  {
+   "name": "stripe",
+   "category": "marketing",
+   "url": "https://stripe.com/"
+  },
+  {
+   "name": "firefox",
+   "category": "marketing",
+   "url": "https://www.mozilla.org/en-US/firefox/new/"
+  },
+  {
+   "name": "apple",
+   "category": "marketing",
+   "url": "https://www.apple.com/"
+  },
+  {
+   "name": "github-repo",
+   "category": "developer",
+   "url": "https://github.com/rust-lang/rust"
+  },
+  {
+   "name": "docsrs-serde",
+   "category": "developer",
+   "url": "https://docs.rs/serde/latest/serde/"
+  },
+  {
+   "name": "crates-io",
+   "category": "developer",
+   "url": "https://crates.io/crates/serde",
+   "note": "client-rendered (Ember)"
+  },
+  {
+   "name": "pypi",
+   "category": "developer",
+   "url": "https://pypi.org/project/requests/"
+  },
+  {
+   "name": "python-docs",
+   "category": "developer",
+   "url": "https://docs.python.org/3/library/json.html"
+  },
+  {
+   "name": "ddg-html",
+   "category": "search",
+   "url": "https://html.duckduckgo.com/html/?q=rust+browser+engine"
+  },
+  {
+   "name": "wiki-search",
+   "category": "search",
+   "url": "https://en.wikipedia.org/w/index.php?search=browser+engine&ns0=1&fulltext=1"
+  },
+  {
+   "name": "bing",
+   "category": "search",
+   "url": "https://www.bing.com/search?q=rust+browser+engine"
+  },
+  {
+   "name": "github-search",
+   "category": "search",
+   "url": "https://github.com/search?q=browser+engine+rust&type=repositories",
+   "note": "client-rendered results"
+  },
+  {
+   "name": "todomvc-react",
+   "category": "client-rendered",
+   "url": "https://todomvc.com/examples/react/dist/",
+   "note": "JS app, expected empty without JS"
+  },
+  {
+   "name": "excalidraw",
+   "category": "client-rendered",
+   "url": "https://excalidraw.com/",
+   "note": "JS app"
+  },
+  {
+   "name": "x-com",
+   "category": "client-rendered",
+   "url": "https://x.com/",
+   "note": "JS app"
+  },
+  {
+   "name": "spotify-web",
+   "category": "client-rendered",
+   "url": "https://open.spotify.com/",
+   "note": "JS app"
+  },
+  {
+   "name": "notion",
+   "category": "client-rendered",
+   "url": "https://www.notion.so/",
+   "note": "JS app"
+  },
+  {
+   "name": "lib-rs",
+   "category": "developer",
+   "url": "https://lib.rs/crates/serde"
+  }
+ ]
+}
