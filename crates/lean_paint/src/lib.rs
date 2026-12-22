@@ -21,6 +21,7 @@
 
 mod canvas;
 mod display_list;
+mod effects;
 mod fonts;
 mod geometry;
 mod glyphs;
@@ -36,12 +37,13 @@ mod svg_depth;
 mod webfont;
 
 pub use display_list::{
-    background_tiling, linear_gradient_line, radial_gradient_radii, BackgroundRepeat, Border,
-    BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList, Gradient,
-    GradientKind, GradientStop, ImageDraw, LineStyle, LinearGradient, MaskImage, MaskLayer,
-    MaskMode, MaskPart, PositionedGlyph, RadialExtent, RoundedRect, Sampling, TextRun, TiledImage,
-    Tiling,
+    background_tiling, linear_gradient_line, radial_gradient_radii, Backdrop, BackgroundRepeat,
+    Border, BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList, Gradient,
+    GradientKind, GradientStop, ImageDraw, LineStyle, LinearGradient, MaskComposite, MaskImage,
+    MaskLayer, MaskMode, MaskPart, PositionedGlyph, RadialExtent, RoundedRect, Sampling, TextRun,
+    TiledImage, Tiling,
 };
+pub use effects::{BlendMode, Filter};
 pub use fonts::{
     FontBudget, FontContext, FontFamily, FontId, FontMemory, FontMetrics, FontRequest,
     GenericFamily,

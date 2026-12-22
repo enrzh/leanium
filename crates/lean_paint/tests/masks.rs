@@ -119,6 +119,7 @@ fn masks_tile_add_up_and_can_be_missing() {
             ..once(Rect::new(0.0, y, 10.0, 10.0))
         },
         mode: MaskMode::Alpha,
+        composite: MaskComposite::Add,
     };
     let mut l = DisplayList::new();
     l.push_mask_layers(&[layer(0.0), layer(20.0)]);

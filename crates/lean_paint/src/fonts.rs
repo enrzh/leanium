@@ -641,7 +641,11 @@ impl Inner {
             GenericFamily::Emoji => F::Emoji,
             GenericFamily::Math => F::Math,
         };
-        let families: Vec<FamilyId> = self.collection.generic_families(generic).collect();
+        let mut families: Vec<FamilyId> = self.collection.generic_families(generic).collect();
+        if cfg!(target_os = "macos") && g == GenericFamily::Monospace {
+            // What browsers and editors use there, not the thin system default.
+            families.splice(..0, self.collection.family_id("Menlo"));
+        }
         for f in families {
             out.extend(self.face(f, request));
         }

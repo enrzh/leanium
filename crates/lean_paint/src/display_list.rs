@@ -4,6 +4,7 @@
 //! gradients, ...) sits in a side table of its kind, and all glyphs share one
 //! buffer.
 
+use crate::effects::{BlendMode, Filter};
 use crate::fonts::FontId;
 use crate::geometry::{Affine, Color, CornerRadii, Point, Rect};
 use crate::images::ImageId;
@@ -51,6 +52,25 @@ pub enum Command {
     /// Starts a group that is composited through mask `.0`, whose layers
     /// [`DisplayList::mask_parts`] lists. [`PopLayer`](Self::PopLayer) ends it.
     PushMask(u32),
+    /// Starts a group that goes through the filters `.0`, which
+    /// [`DisplayList::filters`] lists. [`PopLayer`](Self::PopLayer) ends it.
+    PushFilter(u32),
+    /// Starts a group that is mixed with what is below it. Ends the same way.
+    /// [`BlendMode::Normal`] only keeps blending inside of it.
+    PushBlend(BlendMode),
+    /// Filters what is there already; entry `.0` of [`DisplayList::backdrops`].
+    Backdrop(u32),
+}
+
+/// A filter for what is below a box (CSS `backdrop-filter`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Backdrop {
+    /// The box.
+    pub shape: RoundedRect,
+    /// How much of the result covers the original.
+    pub opacity: f32,
+    /// The number of the filters, for [`DisplayList::filters`].
+    pub filters: u32,
 }
 
 /// A rectangle with rounded corners.
@@ -324,6 +344,20 @@ pub enum MaskMode {
     Luminance,
 }
 
+/// How a mask layer is combined with those below it (CSS `mask-composite`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MaskComposite {
+    /// Both count.
+    #[default]
+    Add,
+    /// Only where the layers below are not.
+    Subtract,
+    /// Only where the layers below are, too.
+    Intersect,
+    /// Where one of them is, but not both.
+    Exclude,
+}
+
 /// One layer of a mask.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct MaskLayer<'a> {
@@ -335,6 +369,9 @@ pub struct MaskLayer<'a> {
     pub tiling: Tiling,
     /// How it is read.
     pub mode: MaskMode,
+    /// How it is combined with the layers after it in the list. The last one
+    /// has nothing to be combined with.
+    pub composite: MaskComposite,
 }
 
 /// A recorded mask layer.
@@ -344,6 +381,8 @@ pub struct MaskPart {
     pub content: Command,
     /// How the result is read.
     pub mode: MaskMode,
+    /// How it is combined with the parts after it.
+    pub composite: MaskComposite,
 }
 
 /// A CSS `background-repeat` keyword for one axis.
@@ -400,6 +439,10 @@ pub struct DisplayList {
     /// Ranges in `mask_parts`.
     masks: Vec<(u32, u32)>,
     mask_parts: Vec<MaskPart>,
+    backdrops: Vec<Backdrop>,
+    /// Ranges in `filter_steps`.
+    filters: Vec<(u32, u32)>,
+    filter_steps: Vec<Filter>,
 }
 
 /// Appends and returns the index. Beyond 1 MB the vector grows by 1 MB at a
@@ -668,11 +711,12 @@ impl DisplayList {
             area,
             tiling,
             mode,
+            composite: MaskComposite::Add,
         }]);
     }
 
-    /// Like [`push_mask`](Self::push_mask) with several layers, which are
-    /// added up (CSS `mask-composite: add`). No layers hide everything.
+    /// Like [`push_mask`](Self::push_mask) with several layers, the topmost
+    /// first as in CSS. No layers hide everything.
     pub fn push_mask_layers(&mut self, layers: &[MaskLayer]) {
         let start = self.mask_parts.len() as u32;
         for l in layers {
@@ -703,6 +747,7 @@ impl DisplayList {
                 MaskPart {
                     content,
                     mode: l.mode,
+                    composite: l.composite,
                 },
             );
         }
@@ -715,7 +760,41 @@ impl DisplayList {
         self.pop_layer();
     }
 
-    /// Ends the last opacity group or mask.
+    fn add_filters(&mut self, filters: &[Filter]) -> u32 {
+        let start = self.filter_steps.len() as u32;
+        for f in filters {
+            push(&mut self.filter_steps, *f);
+        }
+        push(&mut self.filters, (start, filters.len() as u32))
+    }
+
+    /// Puts what follows, until [`pop_layer`](Self::pop_layer), through some
+    /// filters, the first one first.
+    pub fn push_filter(&mut self, filters: &[Filter]) {
+        let i = self.add_filters(filters);
+        push(&mut self.commands, Command::PushFilter(i));
+    }
+
+    /// Mixes what follows, until [`pop_layer`](Self::pop_layer), with what is
+    /// below. With [`BlendMode::Normal`] it is painted as usual, but blending
+    /// inside of it does not see anything below (CSS `isolation: isolate`).
+    pub fn push_blend(&mut self, mode: BlendMode) {
+        push(&mut self.commands, Command::PushBlend(mode));
+    }
+
+    /// Filters what is painted so far inside of a box. With an `opacity`
+    /// below 1 the original shows through.
+    pub fn backdrop(&mut self, rect: Rect, radii: CornerRadii, opacity: f32, filters: &[Filter]) {
+        let backdrop = Backdrop {
+            shape: RoundedRect { rect, radii },
+            opacity,
+            filters: self.add_filters(filters),
+        };
+        let i = push(&mut self.backdrops, backdrop);
+        push(&mut self.commands, Command::Backdrop(i));
+    }
+
+    /// Ends the last group: opacity, mask, filter or blending.
     pub fn pop_layer(&mut self) {
         push(&mut self.commands, Command::PopLayer);
     }
@@ -821,6 +900,34 @@ impl DisplayList {
             .unwrap_or_default()
     }
 
+    /// The filters numbered `filters`.
+    pub fn filters(&self, filters: u32) -> &[Filter] {
+        let (start, len) = self
+            .filters
+            .get(filters as usize)
+            .copied()
+            .unwrap_or_default();
+        self.filter_steps
+            .get(start as usize..(start + len) as usize)
+            .unwrap_or_default()
+    }
+
+    /// Side table for [`Command::Backdrop`].
+    pub fn backdrops(&self) -> &[Backdrop] {
+        &self.backdrops
+    }
+
+    /// How far a pixel can matter to others through filters, in CSS pixels.
+    pub(crate) fn filter_reach(&self) -> f32 {
+        if self.filter_steps.is_empty() {
+            return 0.0;
+        }
+        // Filters may be nested and scaled.
+        let scale = |t: &Affine| t.a.hypot(t.b).max(t.c.hypot(t.d));
+        let scale = self.transforms.iter().map(scale).fold(1.0, f32::max);
+        self.filter_steps.iter().map(Filter::reach).sum::<f32>() * scale
+    }
+
     /// Side table for inset shadows.
     pub fn inset_shadows(&self) -> &[BoxShadow] {
         &self.inset_shadows
@@ -854,6 +961,9 @@ impl DisplayList {
         self.tiled_images.shrink_to_fit();
         self.masks.shrink_to_fit();
         self.mask_parts.shrink_to_fit();
+        self.backdrops.shrink_to_fit();
+        self.filters.shrink_to_fit();
+        self.filter_steps.shrink_to_fit();
     }
 
     /// Heap bytes held by the list.
@@ -877,6 +987,9 @@ impl DisplayList {
             + bytes(&self.tiled_images)
             + bytes(&self.masks)
             + bytes(&self.mask_parts)
+            + bytes(&self.backdrops)
+            + bytes(&self.filters)
+            + bytes(&self.filter_steps)
     }
 
     /// The area in which this list and `other` may paint different pixels, or
@@ -910,7 +1023,10 @@ impl DisplayList {
                 let (kind, step) = match command {
                     Command::PushClipRect(_) | Command::PushClipRoundedRect(_) => (0, 1),
                     Command::PopClip => (0, -1),
-                    Command::PushOpacity(_) | Command::PushMask(_) => (1, 1),
+                    Command::PushOpacity(_)
+                    | Command::PushMask(_)
+                    | Command::PushFilter(_)
+                    | Command::PushBlend(_) => (1, 1),
                     Command::PopLayer => (1, -1),
                     Command::PushTransform(_) => (2, 1),
                     Command::PopTransform => (2, -1),
@@ -941,7 +1057,8 @@ impl DisplayList {
                 return Some(everything);
             }
         }
-        area
+        let reach = self.filter_reach().max(other.filter_reach());
+        area.map(|a| if reach > 0.0 { a.inflate(reach) } else { a })
     }
 
     /// Applies transform commands to `ts`.
@@ -1023,8 +1140,20 @@ impl DisplayList {
                 let (s, t) = (self.mask_parts(i), other.mask_parts(j));
                 s.len() == t.len()
                     && s.iter().zip(t).all(|(s, t)| {
-                        s.mode == t.mode && self.same_command(&s.content, other, &t.content)
+                        (s.mode, s.composite) == (t.mode, t.composite)
+                            && self.same_command(&s.content, other, &t.content)
                     })
+            }
+            (Command::PushFilter(i), Command::PushFilter(j)) => self.filters(i) == other.filters(j),
+            (Command::Backdrop(i), Command::Backdrop(j)) => {
+                let find = |l: &Self, i: u32| l.backdrops.get(i as usize).copied();
+                match (find(self, i), find(other, j)) {
+                    (Some(s), Some(t)) => {
+                        (s.shape, s.opacity) == (t.shape, t.opacity)
+                            && self.filters(s.filters) == other.filters(t.filters)
+                    }
+                    _ => false,
+                }
             }
             // The rest refers to nothing.
             (
@@ -1032,6 +1161,7 @@ impl DisplayList {
                 | Command::PushClipRect(_)
                 | Command::PopClip
                 | Command::PushOpacity(_)
+                | Command::PushBlend(_)
                 | Command::PopLayer
                 | Command::PopTransform,
                 _,
@@ -1068,6 +1198,7 @@ impl DisplayList {
             Command::InsetShadow(i) => self.inset_shadows.get(i as usize)?.rect,
             Command::Gradient(i) => self.any_gradients.get(i as usize)?.area,
             Command::TiledImage(i) => self.tiled_images.get(i as usize)?.area,
+            Command::Backdrop(i) => self.backdrops.get(i as usize)?.shape.rect,
             _ => return None,
         })
     }

@@ -10,9 +10,11 @@
 
 use crate::canvas::{visible, Clip, Solid, Surface, MAX_AREA};
 use crate::display_list::{
-    Border, BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList, GradientKind,
-    GradientStop, ImageDraw, LineStyle, MaskMode, Sampling, TextRun, TiledImage, Tiling,
+    Backdrop, Border, BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList,
+    GradientKind, GradientStop, ImageDraw, LineStyle, MaskComposite, MaskMode, Sampling, TextRun,
+    TiledImage, Tiling,
 };
+use crate::effects::{BlendMode, Filter};
 use crate::fonts::FontContext;
 use crate::geometry::{div255, Affine, Color, CornerRadii, DeviceRect, IRect, Point, Rect};
 use crate::glyphs::{Fonts, GlyphImage, GlyphKey, QuickState, MAX_CACHED_PPEM, SUBPIXELS};
@@ -105,7 +107,16 @@ pub(crate) fn paint(
         r: region.x.saturating_add_unsigned(region.width),
         b: region.y.saturating_add_unsigned(region.height),
     };
-    let mut surface = Surface::new(rect).ok_or(RenderError::BadSize)?;
+    // A blurred backdrop depends on what is around the region.
+    let blurs = |b: &Backdrop| list.filters(b.filters).iter().any(|f| f.reach() > 0.0);
+    let whole = match list.backdrops().iter().any(blurs) {
+        true => {
+            let reach = (list.filter_reach() * scale).min(MAX_SIGMA * 3.0);
+            rect.inflate(reach.ceil() as i32)
+        }
+        false => rect,
+    };
+    let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
         surface.pixmap.fill(background.to_skia());
     }
@@ -114,7 +125,7 @@ pub(crate) fn paint(
         images,
         fonts,
         surface,
-        clip: Clip::new(rect),
+        clip: Clip::new(whole),
         clips: Vec::new(),
         ts: Affine::scale(scale, scale),
         transforms: Vec::new(),
@@ -125,7 +136,14 @@ pub(crate) fn paint(
         blurred: None,
     };
     painter.run();
-    Ok(painter.surface.pixmap)
+    if whole == rect {
+        return Ok(painter.surface.pixmap);
+    }
+    Ok(painter
+        .surface
+        .part(&rect)
+        .ok_or(RenderError::BadSize)?
+        .pixmap)
 }
 
 /// Encodes a pixmap as PNG. Fully opaque images are written without alpha.
@@ -174,6 +192,9 @@ enum Effect {
     Opacity(f32),
     /// The number of the mask, and the transform it was pushed under.
     Mask(u32, Affine),
+    /// The number of the filters, and the transform they were pushed under.
+    Filter(u32, Affine),
+    Blend(BlendMode),
 }
 
 struct Painter<'a> {
@@ -360,6 +381,8 @@ impl Painter<'_> {
                 }
                 Command::PushOpacity(opacity) => i = self.push_opacity(i, opacity),
                 Command::PushMask(n) => i = self.push_mask(i, n),
+                Command::PushFilter(n) => i = self.push_filter(i, n),
+                Command::PushBlend(mode) => i = self.push_blend(i, mode),
                 Command::PopLayer => self.pop_layer(),
                 _ => self.draw(command),
             }
@@ -430,6 +453,11 @@ impl Painter<'_> {
             Command::InsetShadow(n) => {
                 if let Some(s) = list.inset_shadows().get(n as usize) {
                     self.inset_shadow(s);
+                }
+            }
+            Command::Backdrop(n) => {
+                if let Some(b) = list.backdrops().get(n as usize) {
+                    self.backdrop(b);
                 }
             }
             Command::BoxShadow(n) => {
@@ -529,6 +557,128 @@ impl Painter<'_> {
         start
     }
 
+    /// Like [`push_opacity`](Self::push_opacity), for filters.
+    fn push_filter(&mut self, start: usize, filters: u32) -> usize {
+        let steps = self.list.filters(filters);
+        let (end, bounds, _) = self.measure_group(start);
+        let k = self.ts.mean_scale();
+        // The result, and what goes into the visible part of it.
+        let mut all = bounds;
+        let mut reach = 0;
+        for f in steps {
+            // Offsets may be turned, so that they count in all directions.
+            let r = (f.reach() * k).min(MAX_SIGMA * 6.0).ceil() as i32;
+            all = all.inflate(r);
+            reach += r;
+        }
+        if bounds.is_empty() || all.intersect(&self.clip.rect).is_empty() || !self.ts.is_finite() {
+            return end + 1;
+        }
+        let area = all.intersect(&self.clip.rect.inflate(reach));
+        if self.layers.len() >= MAX_LAYERS
+            || !self.begin_group(area, Effect::Filter(filters, self.ts))
+        {
+            return self.push_opacity(start, 1.0);
+        }
+        start
+    }
+
+    /// Like [`push_opacity`](Self::push_opacity), for blending.
+    fn push_blend(&mut self, start: usize, mode: BlendMode) -> usize {
+        let (end, bounds, _) = self.measure_group(start);
+        let area = bounds.intersect(&self.clip.rect);
+        if area.is_empty() {
+            return end + 1;
+        }
+        if self.layers.len() >= MAX_LAYERS || !self.begin_group(area, Effect::Blend(mode)) {
+            return self.push_opacity(start, 1.0);
+        }
+        start
+    }
+
+    /// Runs the content of a surface through filters.
+    fn filter(&mut self, group: &mut Surface, filters: u32, ts: &Affine) {
+        let k = ts.mean_scale();
+        let (w, h) = (group.rect.width() as usize, group.rect.height() as usize);
+        for f in self.list.filters(filters) {
+            if let Some(m) = f.matrix() {
+                m.apply(group.pixels_mut());
+                continue;
+            }
+            match *f {
+                Filter::Blur(sigma) => {
+                    let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
+                    blur_pixels(group.pixels_mut(), w, h, &boxes);
+                }
+                Filter::DropShadow {
+                    offset,
+                    sigma,
+                    color,
+                } => {
+                    let pixels = group.pixels_mut();
+                    let mut cover: Vec<u8> = pixels.iter().map(|p| p[3]).collect();
+                    let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
+                    blur(&mut cover, w, h, &boxes);
+                    let Some(color) = visible(color) else {
+                        continue;
+                    };
+                    let to = |v: f32| v.clamp(-1e6, 1e6).round() as i64;
+                    let dx = to(ts.a * offset.x + ts.c * offset.y);
+                    let dy = to(ts.b * offset.x + ts.d * offset.y);
+                    for (i, p) in pixels.iter_mut().enumerate() {
+                        if p[3] == 255 {
+                            continue;
+                        }
+                        let (x, y) = ((i % w) as i64 - dx, (i / w) as i64 - dy);
+                        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                            continue;
+                        }
+                        let c = u32::from(cover[y as usize * w + x as usize]);
+                        if c > 0 {
+                            // The shadow goes below what is there.
+                            let mut below = color.map(|v| div255(u32::from(v) * c));
+                            crate::canvas::blend(&mut below, *p, 255);
+                            *p = below;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Filters what is below a box.
+    fn backdrop(&mut self, b: &Backdrop) {
+        let shape = &b.shape;
+        let k = self.ts.mean_scale();
+        let steps = self.list.filters(b.filters);
+        let reach: f32 = steps.iter().map(|f| f.reach() * k).sum();
+        let reach = reach.min(MAX_SIGMA * 3.0).ceil() as i32;
+        let place = self.ts.map_rect(&shape.rect).snap();
+        // Nothing from outside of the box gets in; its edges are repeated.
+        let from = place
+            .intersect(&self.clip.rect.inflate(reach))
+            .intersect(&self.surface.rect);
+        if from.is_empty() || b.opacity <= 0.0 {
+            return;
+        }
+        let Some(part) = self.surface.part(&from) else {
+            return;
+        };
+        let Some(mut part) = (match reach {
+            0 => Some(part),
+            _ => part.framed(reach),
+        }) else {
+            return;
+        };
+        let ts = self.ts;
+        self.filter(&mut part, b.filters, &ts);
+        self.push_clip(shape.rect, shape.radii);
+        let alpha = (b.opacity.min(1.0) * 255.0).round() as u8;
+        self.surface.replace(&self.clip, &part, alpha);
+        self.pop_clip();
+    }
+
     /// Paints onto a new surface until the matching `PopLayer`.
     fn begin_group(&mut self, area: IRect, effect: Effect) -> bool {
         let Some(surface) = Surface::new(area) else {
@@ -556,7 +706,8 @@ impl Painter<'_> {
             std::mem::replace(&mut self.alpha, 1.0),
         );
         let mut cover = vec![0u8; group.pixmap.data().len() / 4];
-        for part in self.list.mask_parts(mask) {
+        let parts = self.list.mask_parts(mask);
+        for (i, part) in parts.iter().enumerate().rev() {
             let Some(layer) = Surface::new(area) else {
                 break;
             };
@@ -569,8 +720,13 @@ impl Painter<'_> {
                     MaskMode::Alpha => p[3],
                     MaskMode::Luminance => luminance(p),
                 };
-                // CSS `mask-composite: add`.
-                *c = v + div255(u32::from(*c) * u32::from(255 - v));
+                let both = div255(u32::from(*c) * u32::from(v));
+                *c = match part.composite {
+                    MaskComposite::Subtract => v - both,
+                    MaskComposite::Intersect if i + 1 < parts.len() => both,
+                    MaskComposite::Exclude => (v - both).saturating_add(*c - both),
+                    _ => v + (*c - both),
+                };
             }
         }
         (self.clip, self.ts, self.alpha) = outer;
@@ -592,7 +748,10 @@ impl Painter<'_> {
         let commands = self.list.commands();
         for (i, command) in commands.iter().enumerate().skip(start) {
             match *command {
-                Command::PushOpacity(_) | Command::PushMask(_) => depth += 1,
+                Command::PushOpacity(_)
+                | Command::PushMask(_)
+                | Command::PushFilter(_)
+                | Command::PushBlend(_) => depth += 1,
                 Command::PopLayer if depth == 0 => return (i, area, draws),
                 Command::PopLayer => depth -= 1,
                 Command::PushTransform(n) => {
@@ -636,6 +795,16 @@ impl Painter<'_> {
                     Effect::Mask(mask, ts) => {
                         self.apply_mask(&mut group, mask, ts);
                         1.0
+                    }
+                    Effect::Filter(filters, ts) => {
+                        self.filter(&mut group, filters, &ts);
+                        1.0
+                    }
+                    Effect::Blend(BlendMode::Normal) => 1.0,
+                    Effect::Blend(mode) => {
+                        let alpha = (alpha * 255.0).round() as u8;
+                        self.surface.mix(&self.clip, &group, alpha, mode);
+                        return;
                     }
                 };
                 self.surface.blit(
@@ -1845,6 +2014,25 @@ fn blur_boxes(sigma: f32) -> [(usize, usize); 3] {
     } else {
         // Two even boxes lean in opposite directions; the odd one is centred.
         [(half, half - 1), (half - 1, half), (half, half)]
+    }
+}
+
+/// Blurs the four channels of premultiplied pixels.
+fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usize); 3]) {
+    let mut plane = vec![0u8; pixels.len()];
+    for i in 0..4 {
+        for (v, p) in plane.iter_mut().zip(pixels.iter()) {
+            *v = p[i];
+        }
+        blur(&mut plane, w, h, boxes);
+        for (v, p) in plane.iter().zip(pixels.iter_mut()) {
+            p[i] = *v;
+        }
+    }
+    // Every channel is rounded on its own.
+    for p in pixels {
+        let a = p[3];
+        *p = p.map(|v| v.min(a));
     }
 }
 

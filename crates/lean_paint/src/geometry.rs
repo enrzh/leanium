@@ -125,7 +125,8 @@ impl Rect {
             && self.bottom().is_finite())
     }
 
-    pub(crate) fn inflate(&self, d: f32) -> Self {
+    /// The rectangle with all edges moved outwards by `d`.
+    pub fn inflate(&self, d: f32) -> Self {
         Self::new(
             self.x - d,
             self.y - d,

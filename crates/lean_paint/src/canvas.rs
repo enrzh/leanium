@@ -1,5 +1,6 @@
 //! Surfaces, clips and the pixel loops that composite onto them.
 
+use crate::effects::BlendMode;
 use crate::geometry::{div255, Color, IRect};
 use crate::scan::{mul, SpanMask};
 use std::rc::Rc;
@@ -75,6 +76,72 @@ impl Surface {
             rect,
             scratch: Vec::new(),
         })
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [Pixel] {
+        self.pixmap.data_mut().as_chunks_mut::<4>().0
+    }
+
+    /// A copy of the pixels in `rect`, which must be inside.
+    pub fn part(&self, rect: &IRect) -> Option<Surface> {
+        let mut out = Surface::new(*rect)?;
+        let (from, to) = (self.rect.width() as usize, rect.width() as usize);
+        let first = (rect.t - self.rect.t) as usize * from + (rect.l - self.rect.l) as usize;
+        let rows = self.pixmap.data().as_chunks::<4>().0.get(first..)?;
+        let rows = rows.chunks(from);
+        for (a, b) in out.pixels_mut().chunks_exact_mut(to).zip(rows) {
+            a.copy_from_slice(b.get(..to)?);
+        }
+        Some(out)
+    }
+
+    /// The same with its edge pixels repeated `by` pixels outwards.
+    pub fn framed(&self, by: i32) -> Option<Surface> {
+        let mut out = Surface::new(self.rect.inflate(by))?;
+        let (w, h) = (self.rect.width() as i32, self.rect.height() as i32);
+        let wide = out.rect.width() as i32;
+        let from = self.pixmap.data().as_chunks::<4>().0;
+        for (i, p) in out.pixels_mut().iter_mut().enumerate() {
+            let (x, y) = (i as i32 % wide - by, i as i32 / wide - by);
+            *p = from[(y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) as usize];
+        }
+        Some(out)
+    }
+
+    /// Calls `f` with the pixels of `other` over those here, and the coverage.
+    fn pairs(&mut self, clip: &Clip, other: &Surface, mut f: impl FnMut(&mut Pixel, Pixel, u8)) {
+        let area = other.rect;
+        let a = area.intersect(&clip.rect).intersect(&self.rect);
+        if a.is_empty() {
+            return;
+        }
+        let w = area.width() as usize;
+        let data = other.pixmap.data().as_chunks::<4>().0;
+        for y in a.t..a.b {
+            let row = (y - area.t) as usize * w;
+            clip.parts(y, a.l, a.r, |l, r, c| {
+                let range = row + (l - area.l) as usize..row + (r - area.l) as usize;
+                let src = data.get(range).unwrap_or_default();
+                for (d, s) in self.pixels(y, l, r).iter_mut().zip(src) {
+                    f(d, *s, c);
+                }
+            });
+        }
+    }
+
+    /// Puts other pixels in place of those here.
+    pub fn replace(&mut self, clip: &Clip, other: &Surface, alpha: u8) {
+        self.pairs(clip, other, |d, s, c| {
+            let c = u32::from(mul(c, alpha));
+            for (d, s) in d.iter_mut().zip(s) {
+                *d = div255(u32::from(s) * c + u32::from(*d) * (255 - c));
+            }
+        });
+    }
+
+    /// Composites other pixels with a blend mode.
+    pub fn mix(&mut self, clip: &Clip, other: &Surface, alpha: u8, mode: BlendMode) {
+        self.pairs(clip, other, |d, s, c| mode.blend(d, s, mul(c, alpha)));
     }
 
     /// Pixels `l..r` of row `y`, which must be inside the surface.
