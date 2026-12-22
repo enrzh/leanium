@@ -26,8 +26,14 @@ use crate::CookieJar;
 const MAX_NAME_VALUE: usize = 4096;
 /// Largest single attribute value kept, in bytes.
 const MAX_ATTR_VALUE: usize = 1024;
-/// Cookies kept per registrable-domain key.
+/// Cookies kept per cookie domain (a host for host-only cookies).
 const MAX_PER_DOMAIN: usize = 50;
+/// Cookies kept per registrable domain (site): subdomains cannot multiply the per-domain limit
+/// to push the cookies of other sites out of the jar.
+const MAX_PER_SITE: usize = 180;
+/// Longest `Set-Cookie` header looked at, in bytes (name and value 4096, the attributes the rest).
+/// A longer one is refused without being parsed, whatever it contains.
+const MAX_SET_COOKIE: usize = 16 * 1024;
 /// Longest lifetime granted, 400 days (RFC 6265bis section 5.5).
 const MAX_LIFETIME: Duration = Duration::from_secs(400 * 86_400);
 
@@ -326,6 +332,12 @@ impl MemoryCookieJar {
         while j.cookies.iter().filter(|c| c.info.domain == domain).count() > MAX_PER_DOMAIN {
             dirty |= evict_one(&mut j, now, Some(&domain));
         }
+        // Per registrable domain.
+        let site = registrable_domain(&domain).unwrap_or(&domain).to_string();
+        let in_site = |c: &Stored| registrable_domain(&c.info.domain).unwrap_or(&c.info.domain) == site;
+        while j.cookies.iter().filter(|c| in_site(c)).count() > MAX_PER_SITE {
+            dirty |= evict_scoped(&mut j, now, &in_site);
+        }
         // Total count and byte budget.
         while (j.used > j.budget || j.cookies.len() > j.max_count) && !j.cookies.is_empty() {
             dirty |= evict_one(&mut j, now, None);
@@ -403,6 +415,9 @@ impl CookieJar for MemoryCookieJar {
             {
                 continue;
             }
+            if ctx != CookieContext::SameSite && parse_set_cookie(sc, url, now).is_some_and(|p| p.partitioned) {
+                continue;
+            }
             self.store_at(url, sc, false, now);
         }
     }
@@ -433,7 +448,10 @@ fn expired(c: &CookieInfo, now: SystemTime) -> bool {
 /// Drop one cookie: an expired one first, else the least recently used (restricted to
 /// `domain` if given).
 fn evict_one(j: &mut Jar, now: SystemTime, domain: Option<&str>) -> bool {
-    let in_scope = |c: &Stored| domain.is_none_or(|d| c.info.domain == d);
+    evict_scoped(j, now, &|c: &Stored| domain.is_none_or(|d| c.info.domain == d))
+}
+
+fn evict_scoped(j: &mut Jar, now: SystemTime, in_scope: &dyn Fn(&Stored) -> bool) -> bool {
     let victim = j
         .cookies
         .iter()
@@ -510,6 +528,10 @@ struct Parsed {
     http_only: bool,
     same_site: SameSite,
     expires: Option<SystemTime>,
+    /// `Partitioned` (CHIPS). There is no partition key in this jar, so such a cookie is stored
+    /// for same-site requests only (where the partition would be its own site) and refused when
+    /// it arrives in a cross-site context instead of becoming global third-party state.
+    partitioned: bool,
 }
 
 fn has_forbidden_control(s: &str) -> bool {
@@ -517,7 +539,7 @@ fn has_forbidden_control(s: &str) -> bool {
 }
 
 fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> {
-    if has_forbidden_control(header) || !matches!(url.scheme(), "http" | "https") {
+    if header.len() > MAX_SET_COOKIE || has_forbidden_control(header) || !matches!(url.scheme(), "http" | "https") {
         return None;
     }
     let host = host_of(url)?;
@@ -535,6 +557,7 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
     let mut path_attr: Option<String> = None;
     let mut secure = false;
     let mut http_only = false;
+    let mut partitioned = false;
     let mut same_site = SameSite::Lax;
     let mut expires: Option<SystemTime> = None;
     let mut max_age: Option<i64> = None;
@@ -578,6 +601,7 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
             "path" => path_attr = if v.starts_with('/') { Some(v.to_string()) } else { None },
             "secure" => secure = true,
             "httponly" => http_only = true,
+            "partitioned" => partitioned = true,
             "samesite" => {
                 same_site = match v.to_ascii_lowercase().as_str() {
                     "strict" => SameSite::Strict,
@@ -607,7 +631,7 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
         None => (host.clone(), true),
     };
     let path = path_attr.unwrap_or_else(|| default_path(url.path()));
-    if same_site == SameSite::None && !secure {
+    if (same_site == SameSite::None || partitioned) && !secure {
         return None;
     }
     // Name prefixes (RFC 6265bis section 4.1.3).
@@ -618,7 +642,7 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
     if lower.starts_with("__host-") && (!secure || has_domain_attr || path != "/") {
         return None;
     }
-    Some(Parsed { name: name.to_string(), value: value.to_string(), domain, host_only, path, secure, http_only, same_site, expires })
+    Some(Parsed { name: name.to_string(), value: value.to_string(), domain, host_only, path, secure, http_only, same_site, expires, partitioned })
 }
 
 /// Cookie date parsing, RFC 6265bis section 5.1.1 (lenient token algorithm).
@@ -908,6 +932,68 @@ mod tests {
         assert!(!big.store_at(&url, &format!("n={}", "x".repeat(5_000)), false, t(NOW)));
         assert!(big.store_at(&url, &format!("n=1; Path=/{}", "p".repeat(2_000)), false, t(NOW)));
         assert_eq!(big.snapshot()[0].path, "/"); // oversize attribute ignored, default path used
+    }
+
+    #[test]
+    fn hostile_set_cookie_input() {
+        let jar = MemoryCookieJar::new();
+        let url = u("https://a.test/");
+        // Huge headers are refused unparsed, whatever they hold: one long value, many attributes,
+        // many separators.
+        let t0 = std::time::Instant::now();
+        for h in [
+            format!("n={}", "x".repeat(10 << 20)),
+            format!("n=1{}", "; A=b".repeat(2 << 20)),
+            format!("n=1{}", ";".repeat(10 << 20)),
+            format!("n=1; Path=/{}", "p".repeat(MAX_SET_COOKIE)),
+        ] {
+            assert!(!jar.store_at(&url, &h, false, t(NOW)));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(jar.is_empty());
+        // Control characters anywhere: refused; a tab is allowed.
+        for h in ["a=1\r\nSet-Cookie: b=2", "a=1\u{0}", "a=\u{7f}", "a=1; Path=/\u{1b}", "a\u{8}b=1"] {
+            assert!(!jar.store_at(&url, h, false, t(NOW)), "{h:?}");
+        }
+        assert!(jar.store_at(&url, "a=1\t2", false, t(NOW)));
+        // Prefixes are case-insensitive and need Secure (and, for __Host-, no Domain and Path=/).
+        for h in ["__SECURE-a=1", "__secure-a=1; Path=/", "__HOST-a=1; Secure; Domain=a.test; Path=/", "__host-a=1; Secure; Path=/x", "__Host-a=1; Path=/"] {
+            assert!(!jar.store_at(&url, h, false, t(NOW)), "{h:?}");
+        }
+        assert!(jar.store_at(&url, "__HOST-ok=1; Secure; Path=/", false, t(NOW)));
+        // A Secure cookie cannot be set from an insecure origin, so neither can a prefixed one.
+        assert!(!jar.store_at(&u("http://a.test/"), "__Secure-x=1; Secure", false, t(NOW)));
+        // SameSite defaults to Lax; unknown values too; None needs Secure.
+        assert!(jar.store_at(&url, "d=1", false, t(NOW)));
+        assert!(jar.store_at(&url, "e=1; SameSite=bogus", false, t(NOW)));
+        assert!(!jar.store_at(&url, "f=1; SameSite=None", false, t(NOW)));
+        let same = |n: &str| jar.snapshot().into_iter().find(|c| c.name == n).map(|c| c.same_site);
+        assert_eq!((same("d"), same("e")), (Some(SameSite::Lax), Some(SameSite::Lax)));
+        // Many attributes of the same kind: the last one wins, nothing breaks.
+        assert!(jar.store_at(&url, "g=1; Path=/a; Path=/b; Max-Age=5; Max-Age=999999999999999999999999", false, t(NOW)));
+        // Partitioned needs Secure, and has no partition key here: same-site only.
+        assert!(!jar.store_at(&url, "p=1; Partitioned", false, t(NOW)));
+        let all = ["p=1; Secure; SameSite=None; Partitioned".to_string()];
+        jar.store_in(&url, &all, CookieContext::CrossSiteSubresource);
+        jar.store_in(&url, &all, CookieContext::CrossSiteNavigation);
+        assert!(same("p").is_none(), "a partitioned cookie from a cross-site context must not become global");
+        jar.store_in(&url, &all, CookieContext::SameSite);
+        assert_eq!(same("p"), Some(SameSite::None));
+    }
+
+    #[test]
+    fn subdomains_do_not_multiply_the_per_site_limit() {
+        let jar = MemoryCookieJar::new();
+        let keep = u("https://victim.test/");
+        assert!(jar.store_at(&keep, "keep=1", false, t(NOW)));
+        // A site with unlimited subdomains tries to fill the jar.
+        for i in 0..400 {
+            jar.store_at(&u(&format!("https://s{i}.evil.test/")), "x=1; Domain=evil.test", false, t(NOW));
+            jar.store_at(&u(&format!("https://s{i}.evil.test/")), &format!("h{i}=1"), false, t(NOW));
+        }
+        let evil = jar.snapshot().into_iter().filter(|c| c.domain.ends_with("evil.test")).count();
+        assert!(evil <= MAX_PER_SITE, "{evil}");
+        assert!(jar.snapshot().iter().any(|c| c.name == "keep"));
     }
 
     #[test]
