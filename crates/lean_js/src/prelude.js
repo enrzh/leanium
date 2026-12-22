@@ -2,21 +2,27 @@
 // events, observers, storage, location, console. Runs once per context, before
 // any page script. `native` holds the functions of bindings.rs and web.rs.
 //
-// This is the first of five parts that runtime.rs joins into one function:
+// This is the first of six parts that runtime.rs joins into one function:
 // prelude.js (events, window), prelude_dom.js, prelude_html.js (interfaces per
-// tag), prelude_net.js (URL, fetch, encodings) and prelude_end.js. Classes that
+// tag), prelude_net.js (URL, fetch, encodings), prelude_more.js, prelude_work.js
+// (messages, workers) and prelude_end.js. Classes that
 // few pages use sit behind `lazy`, so V8 only skims them at start.
 (function (native, window) {
   'use strict';
   const { apply, ownKeys } = Reflect;
-  const { defineProperty, defineProperties, create, setPrototypeOf } = Object;
+  const { defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf } = Object;
+  const objectPrototype = Object.prototype;
   const {
     EventTarget, Node, Document, DocumentFragment, CharacterData, Text, Comment,
     Element, HTMLElement, SVGElement, NodeList, HTMLCollection, DocumentType,
   } = window;
   const document = window.document;
   // `let`: a runtime made from a snapshot sets them again in `configure`.
-  let [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
+  let [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName] = native.environment();
+  let inWorker = false;
+  // What V8 has put on the global object.
+  const languageNames = ownKeys(window).filter((name) => typeof name === 'string'
+    && !/^(HTML|SVG|Node|Document|Element$|EventTarget$|CharacterData$|Text$|Comment$|document$|\w+AnimationFrame$)/.test(name));
 
   const expose = (name, value) =>
     defineProperty(window, name, { value, writable: true, configurable: true, enumerable: false });
@@ -52,8 +58,13 @@
     if (key === '-') return;
     for (const target of [cls, cls.prototype]) defineProperty(target, key, { value, enumerable: true });
   });
-  const tag = (cls, name = cls.name) =>
+  // The prototypes of interfaces. Their objects are not plain ones to
+  // `structuredClone`.
+  const platform = new Map();
+  const tag = (cls, name = cls.name) => {
+    platform.set(cls.prototype, name);
     defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  };
 
   // V8 connects the prototypes of native interfaces, but not the constructors.
   const inheritStatics = (proto) => setPrototypeOf(proto.constructor, Object.getPrototypeOf(proto).constructor);
@@ -74,6 +85,7 @@
     }
     get code() { return codes[this.name] ?? 0; }
   }
+  tag(DOMException);
   expose('DOMException', DOMException);
 
   // ----- events -----

@@ -39,10 +39,16 @@ fn describe(doc: &Document, change: &DomChange) -> String {
             name(*child),
             next.map_or("-".to_owned(), name)
         ),
-        DomChange::Attribute { element, name: attr, old } => {
+        DomChange::Attribute {
+            element,
+            name: attr,
+            old,
+        } => {
             format!("{}.{}={old:?}", name(*element), doc.atom_str(*attr))
         }
-        DomChange::Text { parent, .. } => format!("text in {}", parent.map_or("-".to_owned(), name)),
+        DomChange::Text { parent, .. } => {
+            format!("text in {}", parent.map_or("-".to_owned(), name))
+        }
         DomChange::Freed { .. } => "freed".to_owned(),
     }
 }
@@ -63,7 +69,12 @@ impl JsHost for Watcher {
 fn watched(html: &str) -> (JsRuntime, Watcher) {
     let host = Watcher::default();
     let doc = lean_dom::parse_html(html.as_bytes(), None);
-    let js = JsRuntime::new(JsConfig::default(), Box::new(host.clone()), doc, "about:blank");
+    let js = JsRuntime::new(
+        JsConfig::default(),
+        Box::new(host.clone()),
+        doc,
+        "about:blank",
+    );
     (js.unwrap(), host)
 }
 
@@ -109,7 +120,10 @@ fn the_change_log_is_bounded() {
         assert!(seen[3].is_none(), "too large");
     }
     // One attribute over and over is one change.
-    run(&mut js, "for (let i = 0; i < 50000; i++) a.title = i; a.offsetWidth");
+    run(
+        &mut js,
+        "for (let i = 0; i < 50000; i++) a.title = i; a.offsetWidth",
+    );
     assert_eq!(host.0.borrow()[4].as_ref().unwrap().len(), 1);
     // Changes that nobody listed.
     js.with_document_mut(|_| ());
@@ -179,8 +193,13 @@ fn parse_page(html: &str, policy: bool, before: &str) -> (JsRuntime, ParserHost)
         policy,
     };
     let config = JsConfig::default();
-    let mut js =
-        JsRuntime::new(config, Box::new(host.clone()), Document::new(), "about:blank").unwrap();
+    let mut js = JsRuntime::new(
+        config,
+        Box::new(host.clone()),
+        Document::new(),
+        "about:blank",
+    )
+    .unwrap();
     js.begin_parsing();
     js.eval(before, "before.js").unwrap();
     // `HtmlParser::run` does not stop where `insert` ended, so nothing may
@@ -240,8 +259,14 @@ fn scripts_see_what_is_parsed_so_far() {
         &mut js,
         &[
             ("n", "1onefalse"),
-            ("b.textContent + document.getElementById('b').isConnected + document.title", "twotruet"),
-            ("document.body.className + document.querySelectorAll('.k').length", "k1"),
+            (
+                "b.textContent + document.getElementById('b').isConnected + document.title",
+                "twotruet",
+            ),
+            (
+                "document.body.className + document.querySelectorAll('.k').length",
+                "k1",
+            ),
         ],
     );
 }
@@ -254,7 +279,13 @@ fn written_markup_goes_through_the_parser() {
         "",
     );
     assert_eq!(run(&mut js, "seen"), "234");
-    assert_eq!(run(&mut js, "document.scripts[0].remove(); document.body.innerHTML"), "<p>1<i>2<b>3</b>45</i>6</p>");
+    assert_eq!(
+        run(
+            &mut js,
+            "document.scripts[0].remove(); document.body.innerHTML"
+        ),
+        "<p>1<i>2<b>3</b>45</i>6</p>"
+    );
     assert!(host.log.borrow().is_empty(), "{:?}", host.log);
 
     // Scripts in it run at once, inside of each other.
@@ -265,7 +296,10 @@ fn written_markup_goes_through_the_parser() {
     );
     assert_eq!(run(&mut js, "log.join()"), "1,false,true,true,true");
     assert_eq!(
-        run(&mut js, "[...document.body.children].map((e) => e.localName).join()"),
+        run(
+            &mut js,
+            "[...document.body.children].map((e) => e.localName).join()"
+        ),
         "script,u,script,s,q"
     );
 
@@ -277,7 +311,13 @@ fn written_markup_goes_through_the_parser() {
     );
     assert_eq!(run(&mut js, "n < 50"), "true");
     // After the parse, the runtime does it itself.
-    assert_eq!(run(&mut js, "document.write('<em>x</em>'); document.querySelector('em').textContent"), "x");
+    assert_eq!(
+        run(
+            &mut js,
+            "document.write('<em>x</em>'); document.querySelector('em').textContent"
+        ),
+        "x"
+    );
 }
 
 #[test]
@@ -311,7 +351,9 @@ fn nodes_of_the_parser_are_detached_but_not_freed() {
     // A pin holds one node, and lets go.
     let (mut js, _) = page("<div id=x><p></p></div>");
     let x = js.with_document(|d| {
-        d.descendants(d.root()).find(|&n| d.tag_name(n) == Some("div")).unwrap()
+        d.descendants(d.root())
+            .find(|&n| d.tag_name(n) == Some("div"))
+            .unwrap()
     });
     js.pin_node(x);
     let html = "document.body.innerHTML = ''";
@@ -331,9 +373,16 @@ fn the_parser_works_like_script() {
         });
         new MutationObserver((list) => { for (const r of list) log.push(r.type[0] + ':' + r.target.nodeName + '+' + [...r.addedNodes].map((n) => n.nodeName).join('/') + (r.oldValue ?? '')); })
             .observe(document, { subtree: true, childList: true, characterData: true, characterDataOldValue: true, attributes: true })";
-    let (mut js, _) = parse_page("<body><x-a id=1><b></b></x-a><p>te|xt</p><x-a id=2>", false, before);
+    let (mut js, _) = parse_page(
+        "<body><x-a id=1><b></b></x-a><p>te|xt</p><x-a id=2>",
+        false,
+        before,
+    );
     assert_eq!(
-        run(&mut js, "log.filter((s) => !/HEAD|comment|^c:#doc|^c:HTML/.test(s)).join(' ')"),
+        run(
+            &mut js,
+            "log.filter((s) => !/HEAD|comment|^c:#doc|^c:HTML/.test(s)).join(' ')"
+        ),
         "new 1 in 11 c:BODY+X-A/P c:X-A+B c:P+#text new 2 in 20 c:#text+te c:BODY+X-A"
     );
     let mutations = js.take_mutations();
@@ -345,8 +394,13 @@ fn the_parser_works_like_script() {
         false,
         before,
     );
-    assert_eq!(run(&mut js, "document.querySelector('script').remove(); document.body.outerHTML"),
-        "<body class=\"y\"><b id=\"b\"></b><p id=\"p\"><b id=\"b\"><i>1</i></b>23</p>4</body>");
+    assert_eq!(
+        run(
+            &mut js,
+            "document.querySelector('script').remove(); document.body.outerHTML"
+        ),
+        "<body class=\"y\"><b id=\"b\"></b><p id=\"p\"><b id=\"b\"><i>1</i></b>23</p>4</body>"
+    );
     let log = run(&mut js, "log.join(' ')");
     for want in ["c:P+B", "c:B+I", "c:BODY+P", "a:HTML+", "a:BODY+"] {
         assert!(format!("{log} ").contains(want), "{want} in {log}");
@@ -364,11 +418,20 @@ fn nonces_of_parsed_elements_are_hidden() {
         true,
         "",
     );
-    check(&mut js, &[
-        ("typeof a + typeof b", "numberundefined"),
-        ("document.querySelectorAll('[nonce=n], [nonce=q]').length", "0"),
-        ("document.scripts[0].nonce + document.querySelector('p').nonce", "nq"),
-    ]);
+    check(
+        &mut js,
+        &[
+            ("typeof a + typeof b", "numberundefined"),
+            (
+                "document.querySelectorAll('[nonce=n], [nonce=q]').length",
+                "0",
+            ),
+            (
+                "document.scripts[0].nonce + document.querySelector('p').nonce",
+                "nq",
+            ),
+        ],
+    );
     assert!(host.log.borrow().iter().any(|l| l == "nonce q"));
 }
 
@@ -387,7 +450,21 @@ fn hostile_scripts_between_the_steps() {
         "document.currentScript.parentNode.innerHTML = ''; document.write('<i>')",
         "",
     ];
-    let markup = ["<b><p>", "<i id=q>", "</b>", "<table>t<tr><td>", "</table>", "</p>x", "<div><b>", "</div>", "<template><p>", "</template>", "<html a=b><body c=d>", "<select><option>", "-->"];
+    let markup = [
+        "<b><p>",
+        "<i id=q>",
+        "</b>",
+        "<table>t<tr><td>",
+        "</table>",
+        "</p>x",
+        "<div><b>",
+        "</div>",
+        "<template><p>",
+        "</template>",
+        "<html a=b><body c=d>",
+        "<select><option>",
+        "-->",
+    ];
     let mut seed = 1u32;
     let mut random = |n: usize| {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -405,7 +482,11 @@ fn hostile_scripts_between_the_steps() {
             }
         }
         let html = html.replace("var ", "");
-        let (mut js, _) = parse_page(&html, false, "new MutationObserver(() => {}).observe(document, { subtree: true, childList: true })");
+        let (mut js, _) = parse_page(
+            &html,
+            false,
+            "new MutationObserver(() => {}).observe(document, { subtree: true, childList: true })",
+        );
         // The index agrees with a walk.
         let ok = run(
             &mut js,
@@ -428,7 +509,9 @@ fn background_timers_run_in_batches() {
     let (mut js, host) = page("");
     host.0.borrow_mut().unix_origin = Some(1e12);
     run(&mut js, "var n = 0, m = 0; setInterval(() => n++, 10); setTimeout(() => m++, 50); requestAnimationFrame(() => m += 10)");
-    js.set_activity(Activity::Background { min_interval: 1000.0 });
+    js.set_activity(Activity::Background {
+        min_interval: 1000.0,
+    });
     assert!(!js.wants_animation_frame());
     js.run_animation_frame();
     let mut wakes = Vec::new();
@@ -440,7 +523,10 @@ fn background_timers_run_in_batches() {
     assert_eq!(wakes, [10.0, 1010.0, 2010.0, 3010.0, 4010.0]);
     assert_eq!(run(&mut js, "n + ',' + m"), "5,1");
     // Requests and messages are not held up.
-    run(&mut js, "const c = new MessageChannel(); c.port1.onmessage = () => m++; c.port2.postMessage(1)");
+    run(
+        &mut js,
+        "const c = new MessageChannel(); c.port1.onmessage = () => m++; c.port2.postMessage(1)",
+    );
     js.run_until_idle(BUDGET);
     assert_eq!(run(&mut js, "m"), "2");
 
@@ -466,12 +552,18 @@ fn a_page_says_what_it_waits_for() {
     host.0.borrow_mut().online = true;
     let second = Duration::from_secs(1);
     assert!(js.pending(second).can_freeze());
-    run(&mut js, "setInterval(() => {}, 60000); setTimeout(() => {}, 5000); requestAnimationFrame(() => {})");
+    run(
+        &mut js,
+        "setInterval(() => {}, 60000); setTimeout(() => {}, 5000); requestAnimationFrame(() => {})",
+    );
     let p = js.pending(second);
     assert!(p.can_freeze() && p.frames == 1);
     assert_eq!(js.pending(10 * second).timers, 1);
     assert_eq!(js.pending(100 * second).timers, 2);
-    run(&mut js, "fetch('/x'); import('/m.js'); setInterval(() => {}, 500)");
+    run(
+        &mut js,
+        "fetch('/x'); import('/m.js'); setInterval(() => {}, 500)",
+    );
     let p = js.pending(second);
     assert_eq!((p.fetches, p.resources, p.timers), (1, 1, 1));
     assert!(!p.can_freeze());
@@ -520,8 +612,17 @@ fn all_clocks_agree() {
     // Real time, with the system's clock behind `Date`.
     let doc = Document::new();
     let agree = AGREE.replace("TOLERANCE", "50"); // the thread may have to wait
-    let mut js = JsRuntime::new(JsConfig::default(), Box::new(lean_js::ConsoleHost), doc, "about:blank").unwrap();
-    run(&mut js, &format!("var ok = []; const f = () => ok.push({agree}); f(); setTimeout(f, 20)"));
+    let mut js = JsRuntime::new(
+        JsConfig::default(),
+        Box::new(lean_js::ConsoleHost),
+        doc,
+        "about:blank",
+    )
+    .unwrap();
+    run(
+        &mut js,
+        &format!("var ok = []; const f = () => ok.push({agree}); f(); setTimeout(f, 20)"),
+    );
     std::thread::sleep(Duration::from_millis(25));
     js.run_until_idle(BUDGET);
     assert_eq!(run(&mut js, "ok.join()"), "true,true");

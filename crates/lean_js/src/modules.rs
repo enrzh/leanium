@@ -60,6 +60,10 @@ impl ModuleMap {
         std::mem::take(&mut self.requests)
     }
 
+    pub fn has_requests(&self) -> bool {
+        !self.requests.is_empty()
+    }
+
     /// Modules that were asked for and have not come.
     pub fn loading(&self) -> usize {
         let waiting = |e: &&Entry| matches!(e, Entry::Fetching);

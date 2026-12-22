@@ -61,6 +61,11 @@ pub(crate) fn ensure_initialized(mode: JsMode, stack_size: Option<usize>) -> Res
     }
 }
 
+/// How much stack V8 uses at most.
+pub(crate) fn stack_size() -> usize {
+    ACTIVE.get().and_then(|a| a.1).unwrap_or(984) << 10
+}
+
 /// Runs the foreground work V8 has queued, such as finishing a concurrent GC.
 pub(crate) fn pump(isolate: &v8::Isolate) {
     let platform = v8::V8::get_current_platform();

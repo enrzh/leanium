@@ -625,11 +625,13 @@ impl SelectorList {
         let mut next = doc.first_child(root);
         while let Some(node) = next {
             let tag = doc.tag(node);
-            if tag == Some(if exact == lower || doc.is_html_element(node) {
-                lower
-            } else {
-                exact
-            }) {
+            if tag
+                == Some(if exact == lower || doc.is_html_element(node) {
+                    lower
+                } else {
+                    exact
+                })
+            {
                 found.push(node);
             }
             next = doc.first_child(node).or_else(|| {

@@ -7,7 +7,9 @@ use lean_dom::{Document, NodeId};
 
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::error::JsError;
+use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange};
+use crate::workers::WorkerRequest;
 
 /// Severity of a console message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,10 +224,7 @@ impl DomView<'_> {
     ///
     /// Recording starts with the first view, so pages that never measure do not
     /// pay for it, and is bounded to 16,384 changes and 1 MB of old values.
-    pub fn changes_since(
-        &self,
-        version: u64,
-    ) -> Option<impl ExactSizeIterator<Item = &DomChange>> {
+    pub fn changes_since(&self, version: u64) -> Option<impl ExactSizeIterator<Item = &DomChange>> {
         self.log.since(version)
     }
 }
@@ -329,6 +328,36 @@ pub trait JsHost {
     /// Tells the integrity metadata the import map has for a module.
     fn module_integrity(&mut self, url: &str, integrity: &str) {
         let _ = (url, integrity);
+    }
+
+    /// A worker needs a script: the one it consists of, one it imports, or a
+    /// module. Return `Ok(())` if the request is allowed (`worker-src` of the
+    /// content policy, and `script-src` for what it imports) and has been
+    /// started, and answer it later with
+    /// [`JsRuntime::complete_worker_script`](crate::JsRuntime::complete_worker_script),
+    /// or return why not.
+    ///
+    /// The default refuses, and so there are no workers: `new Worker()` makes
+    /// an object that fires `error`, for which pages have a way out.
+    fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
+        let _ = request;
+        Err("workers are not supported".to_owned())
+    }
+
+    /// Something to call when a message has arrived for the page from a worker
+    /// or from another page, for a host that sleeps while the page is idle. It
+    /// is called on other threads, and should only make the host's loop call
+    /// [`JsRuntime::run_until_idle`](crate::JsRuntime::run_until_idle) soon.
+    /// Asked when the page makes a worker or a `BroadcastChannel`.
+    fn waker(&mut self) -> Option<Waker> {
+        None
+    }
+
+    /// The pages that hear each other on `BroadcastChannel`s, best one group
+    /// for all pages of a profile; the runtime separates origins. Without one,
+    /// a page only talks to its workers.
+    fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
+        None
     }
 
     /// Whether the host keeps code caches at all. Without, nothing is hashed

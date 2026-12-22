@@ -21,6 +21,11 @@ pub struct JsLimits {
     pub string: usize,
     /// Bytes of source text compiled for the page, all scripts together.
     pub script_source: usize,
+    /// Workers at a time.
+    pub workers: usize,
+    /// Bytes the V8 heap of a worker may grow to; one that needs more is
+    /// ended. Its array buffers may take twice as much.
+    pub worker_heap: usize,
 }
 
 impl Default for JsLimits {
@@ -32,6 +37,8 @@ impl Default for JsLimits {
             nodes: 8_000_000,
             string: 64 << 20,
             script_source: 256 << 20,
+            workers: 16,
+            worker_heap: 256 << 20,
         }
     }
 }

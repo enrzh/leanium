@@ -4,7 +4,7 @@ mod common;
 use std::time::Duration;
 
 use common::{page, page_with, run};
-use lean_js::{JsConfig, JsLimits, JsRuntime};
+use lean_js::{JsConfig, JsLimits, JsRuntime, WorkerHandle, WorkerSource};
 
 const PAGE: &str = "<!DOCTYPE html><html><head><title>t</title></head><body>
     <div id=i class='a b' style='color: red'>x<p>y</p></div><form name=f><input name=n></form>
@@ -24,7 +24,14 @@ fn check_tree(js: &JsRuntime) -> usize {
     })
 }
 
+const ECHO: &str = "onmessage = (e) => { postMessage(e.data, e.ports); \
+    if (Math.random() < 0.2) close(); if (Math.random() < 0.1) for (;;); }; setInterval(() => postMessage(0), 1)";
+
 fn storm(policy: bool, before: &str, seeds: std::ops::Range<u32>, steps: u32) {
+    storm_with(policy, false, before, seeds, steps);
+}
+
+fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<u32>, steps: u32) {
     let limits = JsLimits {
         timers: 200,
         nodes: 200_000,
@@ -36,6 +43,7 @@ fn storm(policy: bool, before: &str, seeds: std::ops::Range<u32>, steps: u32) {
     };
     let (mut js, host) = page_with(config, PAGE);
     host.0.borrow_mut().online = true;
+    host.0.borrow_mut().workers = workers;
     if policy {
         host.0.borrow_mut().policy = true;
         let doc = lean_dom::parse_html(PAGE.as_bytes(), None);
@@ -44,6 +52,7 @@ fn storm(policy: bool, before: &str, seeds: std::ops::Range<u32>, steps: u32) {
     }
     js.eval(before, "before.js").unwrap();
     js.eval(include_str!("fuzz.js"), "fuzz.js").unwrap();
+    let mut asked = 0;
     for seed in seeds {
         let result = run(&mut js, &format!("fuzz({seed}, {steps})"));
         // Seen if the process dies, with `--nocapture`.
@@ -62,12 +71,33 @@ fn storm(policy: bool, before: &str, seeds: std::ops::Range<u32>, steps: u32) {
         for f in fetches {
             js.complete_fetch(f.id, Err("no".into()));
         }
+        let scripts = std::mem::take(&mut host.0.borrow_mut().scripts);
+        asked += scripts.len();
+        for request in scripts {
+            let source = WorkerSource {
+                url: request.url.clone(),
+                source: ECHO.to_owned(),
+                allow_eval: seed % 2 == 0,
+            };
+            let failed = request.id % 5 == 0;
+            js.complete_worker_script(request.id, (!failed).then_some(source).ok_or("no".into()));
+        }
+        // Those in an endless loop make room for new ones.
+        if seed % 8 == 0 {
+            js.workers().iter().for_each(WorkerHandle::terminate);
+        }
         js.take_mutations();
         if seed % 4 == 0 {
             js.collect_garbage();
         }
         println!("  {} nodes", check_tree(&js));
     }
+    assert_eq!(workers, asked > 0);
+}
+
+#[test]
+fn hostile_calls_with_workers() {
+    storm_with(false, true, "", 100..140, 5_000);
 }
 
 #[test]

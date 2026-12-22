@@ -8,9 +8,9 @@
 //! single one, or with `html` for a page that runs the suites in a browser.
 
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use lean_js::{ConsoleHost, JsConfig, JsMode, JsRuntime};
+use lean_js::{ConsoleHost, JsConfig, JsHost, JsMode, JsRuntime, LogLevel, WorkerRequest};
 
 const MICRO: &[(&str, &str)] = &[
     (
@@ -216,6 +216,77 @@ fn startup(config: JsConfig) {
     );
 }
 
+struct WorkerHost;
+
+impl JsHost for WorkerHost {
+    fn log(&mut self, _level: LogLevel, message: &str) {
+        println!("{message}");
+    }
+    fn worker_script(&mut self, _request: &WorkerRequest) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// What a worker costs, idle and at work.
+fn workers(config: JsConfig) {
+    let doc = lean_dom::parse_html(b"<p>", None);
+    let mut js =
+        JsRuntime::new(config, Box::new(WorkerHost), doc, "https://example.com/").expect("runtime");
+    js.eval(
+        "var url = URL.createObjectURL(new Blob(['onmessage = (e) => postMessage(e.data, e.data.buffer ? [e.data.buffer] : []); postMessage(0)'])), all = [], got = 0, left = 0;
+         function open(n) { got = 0; for (let i = 0; i < n; i++) { const w = new Worker(url); w.onmessage = () => got++; all.push(w); } }
+         function ping(n) { left = n; all[0].onmessage = () => { if (--left > 0) all[0].postMessage(left) }; all[0].postMessage(n) }
+         function flood(n) { left = n; all[0].onmessage = () => left--; for (let i = 0; i < n; i++) all[0].postMessage({ id: i, text: 'some text', list: [1, 2, 3] }) }
+         function move(n) { left = n; all[0].onmessage = (e) => { if (--left > 0) all[0].postMessage(e.data, [e.data.buffer]) }; const b = new Uint8Array(64 << 20); all[0].postMessage(b, [b.buffer]) }
+         function here(n) { left = n; const c = new MessageChannel(); c.port1.onmessage = () => { if (--left > 0) c.port2.postMessage(left) }; c.port2.postMessage(n) }",
+        "bench",
+    )
+    .expect("bench");
+    let measure = |js: &mut JsRuntime, source: &str, done: &str| {
+        let t = Instant::now();
+        js.eval(source, "bench").expect("bench");
+        loop {
+            js.run_until_idle(Duration::from_millis(50));
+            if js.eval(done, "bench").expect("bench").to_string() == "true" {
+                return ms(t);
+            }
+            js.wait_for_messages(Duration::from_millis(10));
+        }
+    };
+    let base = footprint();
+    let first = measure(&mut js, "open(1)", "got === 1");
+    let one = footprint();
+    let more = measure(&mut js, "open(10)", "got === 10");
+    std::thread::sleep(Duration::from_millis(200));
+    let many = footprint();
+    let heaps = js.memory_usage().worker_heaps / 11;
+    std::thread::sleep(Duration::from_millis(2500));
+    let rested = footprint();
+    println!(
+        "  first worker {first:.2} ms until it answers, +{:.2} MB; ten more {more:.2} ms, +{:.2} MB each (V8 heap {} KB), +{:.2} MB each after a rest",
+        one - base,
+        (many - one) / 10.0,
+        heaps >> 10,
+        (rested - base) / 11.0,
+    );
+    let ping = measure(&mut js, "ping(5000)", "left === 0");
+    let flood = measure(&mut js, "flood(50000)", "left === 0");
+    let moved = measure(&mut js, "move(1000)", "left === 0");
+    let here = measure(&mut js, "here(50000)", "left === 0");
+    println!(
+        "  round trip {:.1} us; 50k small objects there and back {flood:.1} ms; 64 MB buffer there and back {:.1} us; MessageChannel in the page {:.2} us",
+        ping / 5.0,
+        moved,
+        here / 50.0,
+    );
+    let ended = measure(&mut js, "all.forEach((w) => w.terminate())", "true");
+    std::thread::sleep(Duration::from_millis(200));
+    println!(
+        "  ending all {ended:.2} ms, footprint then +{:.2} MB",
+        footprint() - base
+    );
+}
+
 /// Memory held by nodes and their wrappers: 100k elements made, touched and
 /// dropped in three ways, with the wrapper count and heap after each step.
 fn memory(config: JsConfig) {
@@ -370,12 +441,20 @@ fn main() {
             "frameworks" => suite(config, FRAMEWORK, rounds),
             "natives" => suite(config, NATIVES, rounds),
             "memory" => memory(config),
+            "workers" => workers(config),
             _ => suite(config, DOM, rounds),
         }
         return;
     }
     let exe = std::env::current_exe().expect("own path");
-    for what in ["startup", "micro", "dom", "frameworks", "natives"] {
+    for what in [
+        "startup",
+        "micro",
+        "dom",
+        "frameworks",
+        "natives",
+        "workers",
+    ] {
         for mode in ["jit", "jitless"] {
             for heap in ["default", "small"] {
                 let status = Command::new(&exe).args(["one", mode, heap, what]).status();

@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lean_js::{ContentCheck, FetchRequest, JsConfig, JsError, JsHost, JsRuntime, LogLevel};
+use lean_js::{
+    ContentCheck, FetchRequest, JsConfig, JsError, JsHost, JsRuntime, LogLevel, WorkerRequest,
+};
 
 #[derive(Default)]
 pub struct Record {
@@ -16,6 +18,9 @@ pub struct Record {
     /// Whether new documents have a content policy: one without any sense.
     pub policy: bool,
     pub unix_origin: Option<f64>,
+    /// Whether there may be workers, and what they asked for.
+    pub workers: bool,
+    pub scripts: Vec<WorkerRequest>,
 }
 
 #[derive(Clone, Default)]
@@ -39,6 +44,14 @@ impl JsHost for TestHost {
     }
     fn allows(&mut self, check: &ContentCheck) -> bool {
         check.text.len() % 2 == 0
+    }
+    fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
+        let mut r = self.0.borrow_mut();
+        if !r.workers {
+            return Err("workers are not supported".to_owned());
+        }
+        r.scripts.push(request.clone());
+        Ok(())
     }
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
         let mut r = self.0.borrow_mut();

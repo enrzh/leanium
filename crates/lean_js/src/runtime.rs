@@ -16,6 +16,7 @@ use crate::event_loop::{self, Activity, IdleState, Pending, Queues};
 use crate::ffi::{self, Entered, Slot};
 use crate::host::{DomView, FetchResponse, JsHost, ResponseInfo, ResponseKind};
 use crate::limits::{self, JsLimits};
+use crate::messages::{Family, Mailbox, Ports};
 use crate::modules::{self, ModuleScript};
 use crate::mutation::Mutations;
 use crate::parsing::Parsing;
@@ -24,6 +25,7 @@ use crate::policy::{self, ScriptMeta};
 use crate::scripts::{self, ResourceRequest};
 use crate::state::{Hooks, Shared, State, MIN_COLLECT};
 use crate::strings::js_str;
+use crate::workers::{self, Inside, WorkerHandle, WorkerSource, Workers};
 
 /// One function; the parts share its scope. V8 reads the text, which has to be
 /// ASCII, from the executable instead of keeping a copy in each heap.
@@ -34,6 +36,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_html.js"),
         include_str!("prelude_net.js"),
         include_str!("prelude_more.js"),
+        include_str!("prelude_work.js"),
         include_str!("prelude_end.js"),
     )
     .as_bytes(),
@@ -154,6 +157,9 @@ pub struct JsMemory {
     pub wrappers: usize,
     /// Rust-side tables: wrapper table, tree index, collections, change log.
     pub wrapper_table: usize,
+    /// What V8 has reserved for the heaps of the page's workers, as of when they
+    /// last came to rest.
+    pub worker_heaps: usize,
 }
 
 /// How badly memory is needed, for [`JsRuntime::low_memory`].
@@ -207,6 +213,31 @@ impl JsRuntime {
         document: Document,
         url: &str,
     ) -> Result<JsRuntime, Box<(JsError, Document)>> {
+        JsRuntime::build(config, host, document, url, None, Default::default())
+    }
+
+    /// The runtime of a worker, on whose thread this is called.
+    pub(crate) fn for_worker(
+        config: JsConfig,
+        host: Box<dyn JsHost>,
+        url: &str,
+        inside: Rc<Inside>,
+        mail: Arc<Mailbox>,
+        family: Arc<Family>,
+    ) -> Result<JsRuntime, JsError> {
+        let link = (mail, family);
+        JsRuntime::build(config, host, Document::new(), url, Some(inside), link)
+            .map_err(|failed| failed.0)
+    }
+
+    fn build(
+        config: JsConfig,
+        host: Box<dyn JsHost>,
+        document: Document,
+        url: &str,
+        inside: Option<Rc<Inside>>,
+        link: (Arc<Mailbox>, Arc<Family>),
+    ) -> Result<JsRuntime, Box<(JsError, Document)>> {
         if let Err(error) = platform::ensure_initialized(config.mode, config.stack_size) {
             return Err(Box::new((error, document)));
         }
@@ -231,7 +262,8 @@ impl JsRuntime {
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
 
-        let shared = new_shared(&config, host, document, url, buffer_refused);
+        let shared = new_shared(&config, host, document, url, buffer_refused, inside, link);
+        workers::unpack_port(&shared);
         ffi::set_shared(&mut isolate, &shared);
         // The cells are fresh, so `set` cannot fail.
         let _ = shared.interrupt.set(isolate.thread_safe_handle());
@@ -340,7 +372,7 @@ impl JsRuntime {
         if queues.activity == Activity::Frozen {
             return None;
         }
-        if ready || queues.has_tasks() {
+        if ready || queues.has_tasks() || self.shared.mail.has_mail() {
             return Some(self.shared.now());
         }
         queues.next_due()
@@ -403,11 +435,12 @@ impl JsRuntime {
 
     /// Slows down or stops what the page does by itself, or lets it go on.
     /// It takes effect with the next task, and stays when the document is
-    /// replaced. [`JsRuntime::next_timer_due`] and
+    /// replaced. The same goes for the page's workers. [`JsRuntime::next_timer_due`] and
     /// [`JsRuntime::run_until_idle`] take it into account, so an embedder that
     /// sleeps until then needs to do nothing else.
     pub fn set_activity(&mut self, activity: Activity) {
         self.shared.queues.borrow_mut().set_activity(activity);
+        self.shared.workers.borrow().set_activity(activity);
     }
 
     /// What was set with [`JsRuntime::set_activity`].
@@ -424,12 +457,14 @@ impl JsRuntime {
         let state = self.shared.state.borrow();
         let modules = self.shared.modules.borrow();
         let queues = self.shared.queues.borrow();
+        let workers = self.shared.workers.borrow();
         Pending {
-            tasks: queues.tasks.len() + usize::from(modules.dynamic_ready),
-            fetches: queues.fetches.len(),
+            tasks: queues.tasks.len() + usize::from(modules.dynamic_ready) + self.shared.mail.len(),
+            fetches: queues.fetches.len() + workers.fetches(),
             resources: state.requests.len() + modules.loading(),
             timers: queues.timers_within(end, within),
             frames: queues.frames.len(),
+            workers: workers.busy(),
         }
     }
 
@@ -448,66 +483,54 @@ impl JsRuntime {
     /// `id` is the one of the [`FetchRequest`](crate::FetchRequest); unknown
     /// ids are ignored.
     pub fn complete_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
-        self.with_scope(|scope| {
-            let shared = ffi::shared(scope);
-            let Some(function) = shared.state.borrow().hooks.fetch_done.clone() else {
-                return;
-            };
-            // Unknown, or answered already.
-            let Some(url) = shared.queues.borrow_mut().fetches.remove(&id) else {
-                return;
-            };
-            let info = shared.host.borrow_mut().response_info(id);
-            let id = v8::Integer::new_from_unsigned(scope, id).into();
-            let args: Vec<v8::Local<v8::Value>> = match result {
-                Err(reason) => vec![id, js_str(scope, &reason).into()],
-                Ok(r) => {
-                    let info = info
-                        .unwrap_or_else(|| guess_info(&shared.state.borrow().url, &url, &r.url));
-                    let kind = match info.kind {
-                        ResponseKind::Basic => "basic",
-                        ResponseKind::Cors => "cors",
-                        ResponseKind::Opaque => "opaque",
-                        ResponseKind::OpaqueRedirect => "opaqueredirect",
-                    };
-                    // Whatever the host says of an opaque response stays here.
-                    let r = match info.kind {
-                        ResponseKind::Basic | ResponseKind::Cors => r,
-                        ResponseKind::Opaque | ResponseKind::OpaqueRedirect => {
-                            FetchResponse::default()
-                        }
-                    };
-                    let flat: Vec<v8::Local<v8::Value>> = r
-                        .headers
-                        .iter()
-                        .flat_map(|(k, v)| [k, v])
-                        .map(|s| js_str(scope, s).into())
-                        .collect();
-                    vec![
-                        id,
-                        v8::null(scope).into(),
-                        v8::Integer::new(scope, r.status.into()).into(),
-                        js_str(scope, &r.url).into(),
-                        v8::Array::new_with_elements(scope, &flat).into(),
-                        match crate::web::byte_array(scope, r.body) {
-                            Some(bytes) => bytes.into(),
-                            None => v8::null(scope).into(),
-                        },
-                        crate::strings::js_name(scope, kind).into(),
-                        v8::Boolean::new(scope, info.redirected).into(),
-                    ]
-                }
-            };
-            let args = args
-                .into_iter()
-                .map(|a| v8::Global::new(scope, a))
-                .collect();
-            shared
-                .queues
-                .borrow_mut()
-                .tasks
-                .push_back(event_loop::Call { function, args });
-        });
+        let Some(result) = workers::on_fetched(&self.shared, id, result) else {
+            return;
+        };
+        let info = self.shared.host.borrow_mut().response_info(id);
+        self.with_scope(|scope| finish_fetch(scope, id, result, info));
+    }
+
+    // ----- workers -----
+
+    /// Answers a [`WorkerRequest`](crate::WorkerRequest) with the script, or
+    /// with the reason why there is none. Unknown ids are ignored, such as
+    /// those of a worker that has ended meanwhile.
+    pub fn complete_worker_script(&mut self, id: u32, result: Result<WorkerSource, String>) {
+        workers::complete(&self.shared, id, result);
+    }
+
+    /// The workers of the page, for a watchdog: they run on threads of their
+    /// own, so an [interrupt](JsRuntime::interrupt_handle) of the page does not
+    /// reach them. Workers may compute for as long as they like by the
+    /// standard; a limit on [`WorkerHandle::busy_for`] is up to the embedder.
+    pub fn workers(&self) -> Vec<WorkerHandle> {
+        self.shared.workers.borrow().handles()
+    }
+
+    /// Sleeps until something has come from a worker or another page, at most
+    /// for `time`. Returns whether there is something for
+    /// [`JsRuntime::run_until_idle`] to do. For embedders without a loop of
+    /// their own; others use [`JsHost::waker`].
+    pub fn wait_for_messages(&self, time: Duration) -> bool {
+        self.shared.mail.wait(true, Some(time));
+        self.shared.mail.has_mail()
+    }
+
+    /// The end of the implicit port of a worker starts to receive.
+    pub(crate) fn start_port(&self, id: u32) {
+        self.shared.ports.borrow().start(id, &self.shared.mail);
+    }
+
+    pub(crate) fn isolate_handle(&self) -> v8::IsolateHandle {
+        self.isolate.thread_safe_handle()
+    }
+
+    pub(crate) fn report_uncaught(&self, error: &JsError) {
+        self.shared.host.borrow_mut().uncaught(error);
+    }
+
+    pub(crate) fn has_module_requests(&self) -> bool {
+        self.shared.modules.borrow().has_requests()
     }
 
     // ----- scripts and resources -----
@@ -713,6 +736,7 @@ impl JsRuntime {
         let old = self.with_scope(|scope| {
             let shared = ffi::shared(scope);
             shared.queues.borrow_mut().clear();
+            end_messages(shared);
             let state = &mut *shared.state.borrow_mut();
             for wrapper in state.wrappers.drain() {
                 // Field 0 becomes "no node", which every callback checks.
@@ -950,6 +974,7 @@ impl JsRuntime {
     /// Gives back memory, to be called when the system or the embedder's own
     /// budget runs short. All of it is transparent to the page.
     pub fn low_memory(&mut self, pressure: MemoryPressure) {
+        self.shared.workers.borrow().low_memory(pressure);
         if pressure == MemoryPressure::Critical {
             self.collect_garbage();
         }
@@ -974,6 +999,7 @@ impl JsRuntime {
         let heap = entered.0.get_heap_statistics();
         let code = entered.0.get_heap_code_and_metadata_statistics();
         let state = self.shared.state.borrow();
+        let workers = self.shared.workers.borrow().handles();
         JsMemory {
             heap_used: heap.used_heap_size(),
             heap_total: heap.total_heap_size(),
@@ -989,12 +1015,30 @@ impl JsRuntime {
                 + state.index.bytes()
                 + state.collections.bytes()
                 + state.log.heap_bytes(),
+            worker_heaps: workers.iter().map(WorkerHandle::heap).sum(),
         }
     }
 }
 
+/// Ends the workers and closes the ports of a document.
+fn end_messages(shared: &Shared) {
+    shared.workers.borrow_mut().end_all();
+    let ports = &mut *shared.ports.borrow_mut();
+    ports.clear(&shared.mail);
+    if shared.inside.is_none() {
+        ports.family.end();
+    }
+    shared.mail.clear();
+}
+
 impl Drop for JsRuntime {
     fn drop(&mut self) {
+        end_messages(&self.shared);
+        // They stop at once, save for what V8 does not interrupt.
+        self.shared
+            .workers
+            .borrow_mut()
+            .join(Duration::from_secs(2));
         ffi::enter_for_drop(&self.isolate);
     }
 }
@@ -1019,6 +1063,8 @@ pub(crate) fn new_shared(
     document: Document,
     url: &str,
     buffer_refused: Arc<AtomicBool>,
+    inside: Option<Rc<Inside>>,
+    (mail, family): (Arc<Mailbox>, Arc<Family>),
 ) -> Rc<Shared> {
     let mut state = State::new(document, url);
     state.limits = config.limits;
@@ -1035,6 +1081,10 @@ pub(crate) fn new_shared(
         interfaces: RefCell::default(),
         modules: RefCell::default(),
         caches: RefCell::default(),
+        mail,
+        ports: RefCell::new(Ports::new(family)),
+        workers: RefCell::new(Workers::new(config)),
+        inside,
         interrupt: OnceCell::new(),
         out_of_memory: Cell::new(None),
         buffer_refused,
@@ -1176,6 +1226,9 @@ pub(crate) fn compile<'s>(
 fn run_tasks(scope: &mut v8::PinScope, go_on: &impl Fn(&v8::Isolate) -> bool) -> Option<IdleState> {
     platform::pump(scope);
     loop {
+        if ffi::shared(scope).ended() {
+            return Some(IdleState::Idle);
+        }
         if !event_loop::run_one(scope) {
             let now = event_loop::now(scope);
             let next = ffi::shared(scope).queues.borrow_mut().next_due();
@@ -1235,6 +1288,69 @@ fn guess_info(page: &str, asked: &str, got: &str) -> ResponseInfo {
         },
         redirected: asked.split('#').next() != got.split('#').next(),
     }
+}
+
+/// Queues the task that settles a `fetch()` promise.
+pub(crate) fn finish_fetch(
+    scope: &mut v8::PinScope,
+    id: u32,
+    result: Result<FetchResponse, String>,
+    info: Option<ResponseInfo>,
+) {
+    let shared = ffi::shared(scope);
+    let Some(function) = shared.state.borrow().hooks.fetch_done.clone() else {
+        return;
+    };
+    // Unknown, or answered already.
+    let Some(url) = shared.queues.borrow_mut().fetches.remove(&id) else {
+        return;
+    };
+    let id = v8::Integer::new_from_unsigned(scope, id).into();
+    let args: Vec<v8::Local<v8::Value>> = match result {
+        Err(reason) => vec![id, js_str(scope, &reason).into()],
+        Ok(r) => {
+            let info = info.unwrap_or_else(|| guess_info(&shared.state.borrow().url, &url, &r.url));
+            let kind = match info.kind {
+                ResponseKind::Basic => "basic",
+                ResponseKind::Cors => "cors",
+                ResponseKind::Opaque => "opaque",
+                ResponseKind::OpaqueRedirect => "opaqueredirect",
+            };
+            // Whatever the host says of an opaque response stays here.
+            let r = match info.kind {
+                ResponseKind::Basic | ResponseKind::Cors => r,
+                ResponseKind::Opaque | ResponseKind::OpaqueRedirect => FetchResponse::default(),
+            };
+            let flat: Vec<v8::Local<v8::Value>> = r
+                .headers
+                .iter()
+                .flat_map(|(k, v)| [k, v])
+                .map(|s| js_str(scope, s).into())
+                .collect();
+            vec![
+                id,
+                v8::null(scope).into(),
+                v8::Integer::new(scope, r.status.into()).into(),
+                js_str(scope, &r.url).into(),
+                v8::Array::new_with_elements(scope, &flat).into(),
+                match crate::web::byte_array(scope, r.body) {
+                    Some(bytes) => bytes.into(),
+                    None => v8::null(scope).into(),
+                },
+                crate::strings::js_name(scope, kind).into(),
+                v8::Boolean::new(scope, info.redirected).into(),
+            ]
+        }
+    };
+    let args = args
+        .into_iter()
+        .map(|a| v8::Global::new(scope, a))
+        .collect();
+    shared
+        .queues
+        .borrow_mut()
+        .tasks
+        .push_back(event_loop::Call { function, args });
 }
 
 fn eval(scope: &mut v8::PinScope, source: &str, url: &str) -> Result<JsValue, JsError> {

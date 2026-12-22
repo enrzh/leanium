@@ -8,9 +8,9 @@ use crate::bindings::{
     check, guarded, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope,
 };
 use crate::ffi;
+use crate::host::WriteOutcome;
 use crate::limits::throw_too_many_nodes;
 use crate::observer::Change;
-use crate::host::WriteOutcome;
 use crate::parsing::MAX_WRITE_DEPTH;
 use crate::policy;
 use crate::scripts::{run_written, settle};

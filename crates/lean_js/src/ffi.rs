@@ -278,6 +278,34 @@ pub(crate) fn limited_allocator(
     unsafe { v8::new_rust_allocator(budget, &VTABLE) }
 }
 
+/// The memory of an array buffer on its way to another isolate.
+pub(crate) struct MovedStore(v8::SharedRef<v8::BackingStore>);
+
+// SAFETY: it is only made by `take`, which cuts the array buffer off, so that
+// nothing on the old thread can reach the bytes and this is the only way to
+// them. The count of references is atomic, and the allocator that frees the
+// memory, `BufferBudget`, may be used on any thread and is kept alive by the
+// store.
+unsafe impl Send for MovedStore {}
+
+impl MovedStore {
+    /// Detaches an array buffer. One that cannot be detached stays as it is,
+    /// and what moves is empty.
+    pub fn take(buffer: v8::Local<v8::ArrayBuffer>) -> MovedStore {
+        let store = buffer.get_backing_store();
+        // It only fails with a key, and ours have none.
+        if buffer.detach(None) == Some(true) && buffer.was_detached() {
+            return MovedStore(store);
+        }
+        let nothing = v8::ArrayBuffer::new_backing_store_from_vec(Vec::new());
+        MovedStore(nothing.make_shared())
+    }
+
+    pub fn into_inner(self) -> v8::SharedRef<v8::BackingStore> {
+        self.0
+    }
+}
+
 /// The addresses of native callbacks that a snapshot may refer to.
 pub(crate) struct References(Vec<v8::ExternalReference>);
 
@@ -691,6 +719,8 @@ mod tests {
             document,
             "about:blank",
             Arc::default(),
+            None,
+            Default::default(),
         );
         state.time_origin.set(4321.0);
         set_shared(&mut isolate, &state);

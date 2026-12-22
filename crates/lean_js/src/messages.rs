@@ -1,0 +1,826 @@
+//! Messages between a page and its workers.
+//!
+//! Every runtime has a [`Mailbox`], the only thing about it that other threads
+//! can reach. A message port is an [`Endpoint`]: one side of a [`Link`], which
+//! keeps the messages on their way to each side. They are in serialised form
+//! and owned by the link, so no thread ever sees an object of another one.
+//!
+//! Ports that stay within one runtime are plain JavaScript objects (see
+//! `prelude_work.js`) and have no link.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use crate::event_loop::Activity;
+use crate::ffi::{self, MovedStore};
+use crate::runtime::MemoryPressure;
+use crate::strings::js_str;
+use crate::workers::{Order, Report};
+
+/// Messages that a runtime may have on the way, and their size for a page and
+/// for a worker. Each has its own, so that a worker that floods its page does
+/// not keep the page from answering.
+const MAX_WAITING: usize = 100_000;
+const MAX_WAITING_BYTES: [usize; 2] = [256 << 20, 64 << 20];
+/// Ports with a link that a runtime may hold.
+const MAX_PORTS: usize = 10_000;
+/// Broadcasts beyond this are not delivered to a receiver that does not run.
+const MAX_BROADCAST_BYTES: usize = 64 << 20;
+
+/// What a host gives to be called, from any thread, when something has arrived
+/// for a runtime that may be idle.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing here panics with a lock held in a state that matters.
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// ----- mailboxes -----
+
+/// Something for a runtime to look at.
+pub(crate) enum Mail {
+    /// There is a message for this port, or its other end is gone.
+    Port(u32),
+    /// A message on a broadcast channel.
+    Broadcast(u32, Arc<Vec<u8>>),
+    /// To the page.
+    Report(u32, Report),
+    /// To a worker.
+    Order(Order),
+}
+
+#[derive(Default)]
+struct Inbox {
+    queue: VecDeque<Mail>,
+    broadcast_bytes: usize,
+    activity: Option<Activity>,
+    pressure: Option<MemoryPressure>,
+    waker: Option<Waker>,
+}
+
+/// Where other threads leave things for a runtime.
+#[derive(Default)]
+pub(crate) struct Mailbox {
+    inbox: Mutex<Inbox>,
+    arrived: Condvar,
+    /// Whether the queue is not empty, to be read without the lock.
+    full: AtomicBool,
+    /// Set once a worker has to end.
+    stopped: AtomicBool,
+}
+
+impl Mailbox {
+    pub fn push(&self, mail: Mail) {
+        let waker = {
+            let mut inbox = lock(&self.inbox);
+            if let Mail::Broadcast(_, data) = &mail {
+                if inbox.broadcast_bytes + data.len() > MAX_BROADCAST_BYTES {
+                    return;
+                }
+                inbox.broadcast_bytes += data.len();
+            }
+            inbox.queue.push_back(mail);
+            self.full.store(true, Ordering::Release);
+            inbox.waker.clone()
+        };
+        self.arrived.notify_all();
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+
+    #[inline]
+    pub fn has_mail(&self) -> bool {
+        self.full.load(Ordering::Acquire)
+    }
+
+    pub fn take(&self) -> Option<Mail> {
+        if !self.has_mail() {
+            return None;
+        }
+        let mut inbox = lock(&self.inbox);
+        let mail = inbox.queue.pop_front();
+        self.full.store(!inbox.queue.is_empty(), Ordering::Release);
+        if let Some(Mail::Broadcast(_, data)) = &mail {
+            inbox.broadcast_bytes -= data.len();
+        }
+        mail
+    }
+
+    pub fn len(&self) -> usize {
+        if self.has_mail() {
+            lock(&self.inbox).queue.len()
+        } else {
+            0
+        }
+    }
+
+    /// Drops what is there; for a new document.
+    pub fn clear(&self) {
+        let old = {
+            let mut inbox = lock(&self.inbox);
+            inbox.broadcast_bytes = 0;
+            self.full.store(false, Ordering::Release);
+            std::mem::take(&mut inbox.queue)
+        };
+        drop(old);
+    }
+
+    pub fn set_waker(&self, waker: Option<Waker>) {
+        lock(&self.inbox).waker = waker;
+    }
+
+    /// Leaves a note for the loop of a worker; only the last one counts.
+    pub fn set_activity(&self, activity: Activity) {
+        lock(&self.inbox).activity = Some(activity);
+        self.arrived.notify_all();
+    }
+
+    pub fn set_pressure(&self, pressure: MemoryPressure) {
+        lock(&self.inbox).pressure = Some(pressure);
+        self.arrived.notify_all();
+    }
+
+    pub fn take_notes(&self) -> (Option<Activity>, Option<MemoryPressure>) {
+        let mut inbox = lock(&self.inbox);
+        (inbox.activity.take(), inbox.pressure.take())
+    }
+
+    /// Tells a worker to end; what it waits for ends too.
+    pub fn stop(&self) {
+        let guard = lock(&self.inbox);
+        self.stopped.store(true, Ordering::Release);
+        drop(guard);
+        self.arrived.notify_all();
+    }
+
+    #[inline]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    /// Sleeps until there is a note, the runtime has to stop or, if `mail`, there is
+    /// mail; at most for `time`.
+    pub fn wait(&self, mail: bool, time: Option<Duration>) {
+        let inbox = lock(&self.inbox);
+        let idle = |inbox: &mut Inbox| {
+            !((mail && !inbox.queue.is_empty())
+                || inbox.activity.is_some()
+                || inbox.pressure.is_some()
+                || self.is_stopped())
+        };
+        match time {
+            Some(time) => drop(self.arrived.wait_timeout_while(inbox, time, idle)),
+            None => drop(self.arrived.wait_while(inbox, idle)),
+        }
+    }
+
+    /// Sleeps until mail has come for which `take` returns something, and
+    /// removes that; the rest stays. `None` if the runtime has to stop.
+    pub fn wait_for<T>(&self, mut pick: impl FnMut(&mut Mail) -> Option<T>) -> Option<T> {
+        let mut inbox = lock(&self.inbox);
+        let mut seen = 0;
+        loop {
+            if self.is_stopped() {
+                return None;
+            }
+            while seen < inbox.queue.len() {
+                if let Some(found) = pick(&mut inbox.queue[seen]) {
+                    inbox.queue.remove(seen);
+                    self.full.store(!inbox.queue.is_empty(), Ordering::Release);
+                    return Some(found);
+                }
+                seen += 1;
+            }
+            inbox = self
+                .arrived
+                .wait(inbox)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+// ----- links -----
+
+/// What a runtime has sent and nobody has received.
+#[derive(Default)]
+pub(crate) struct OnTheWay {
+    waiting: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+/// What the links of a page and its workers have in common.
+#[derive(Default)]
+pub(crate) struct Family {
+    links: Mutex<Vec<Weak<Link>>>,
+}
+
+impl Family {
+    /// Drops all messages on their way. A port in a message that waits at a
+    /// port in a message can keep itself alive; this ends that.
+    pub fn end(&self) {
+        let links = std::mem::take(&mut *lock(&self.links));
+        for link in links.iter().filter_map(Weak::upgrade) {
+            for side in &link.sides {
+                let old = std::mem::take(&mut lock(side).queue);
+                discard(old.into());
+            }
+        }
+    }
+}
+
+/// A message in transit.
+pub(crate) struct Packet {
+    data: Vec<u8>,
+    buffers: Vec<MovedStore>,
+    ports: Vec<Endpoint>,
+    count: Arc<OnTheWay>,
+    bytes: usize,
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        self.count.waiting.fetch_sub(1, Ordering::Relaxed);
+        self.count.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Side {
+    queue: VecDeque<Packet>,
+    /// Who receives, once the port has been started, and under which number.
+    home: Option<(Arc<Mailbox>, u32)>,
+    closed: bool,
+}
+
+struct Link {
+    sides: [Mutex<Side>; 2],
+}
+
+/// One of the two ends of a link. Dropping it closes the link.
+pub(crate) struct Endpoint {
+    link: Arc<Link>,
+    side: usize,
+}
+
+impl Endpoint {
+    pub fn pair(family: &Family) -> (Endpoint, Endpoint) {
+        let link = Arc::new(Link {
+            sides: Default::default(),
+        });
+        let mut links = lock(&family.links);
+        if links.len() >= 64 && links.len().is_power_of_two() {
+            links.retain(|l| l.strong_count() > 0);
+        }
+        links.push(Arc::downgrade(&link));
+        let end = |side| Endpoint {
+            link: link.clone(),
+            side,
+        };
+        (end(0), end(1))
+    }
+
+    fn send(&self, packet: Packet) {
+        // Through itself a port cannot arrive anywhere.
+        let lost = packet
+            .ports
+            .iter()
+            .any(|p| Arc::ptr_eq(&p.link, &self.link));
+        let home = {
+            let mut to = lock(&self.link.sides[1 - self.side]);
+            if to.closed || lost {
+                drop(to);
+                return discard(vec![packet]);
+            }
+            to.queue.push_back(packet);
+            to.home.clone()
+        };
+        if let Some((mailbox, id)) = home {
+            mailbox.push(Mail::Port(id));
+        }
+    }
+
+    /// Lets messages come to `mailbox` from now on, with those that wait.
+    fn start(&self, mailbox: &Arc<Mailbox>, id: u32) {
+        let waiting = {
+            let mut own = lock(&self.link.sides[self.side]);
+            if own.home.is_some() {
+                return;
+            }
+            own.home = Some((mailbox.clone(), id));
+            own.queue.len()
+        };
+        // One more if the other end is gone already.
+        let gone = usize::from(lock(&self.link.sides[1 - self.side]).closed);
+        for _ in 0..waiting + gone {
+            mailbox.push(Mail::Port(id));
+        }
+    }
+
+    /// The next message, or whether the other end is gone.
+    fn receive(&self) -> Result<Packet, bool> {
+        let packet = lock(&self.link.sides[self.side]).queue.pop_front();
+        packet.ok_or_else(|| lock(&self.link.sides[1 - self.side]).closed)
+    }
+
+    /// Stops receiving, to be given away.
+    fn leave(&self) {
+        lock(&self.link.sides[self.side]).home = None;
+    }
+
+    /// Closes this end and returns what waited for it.
+    fn shut(&self) -> VecDeque<Packet> {
+        let queue = {
+            let mut own = lock(&self.link.sides[self.side]);
+            if own.closed {
+                return VecDeque::new();
+            }
+            own.closed = true;
+            own.home = None;
+            std::mem::take(&mut own.queue)
+        };
+        let home = lock(&self.link.sides[1 - self.side]).home.clone();
+        if let Some((mailbox, id)) = home {
+            mailbox.push(Mail::Port(id));
+        }
+        queue
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        let left = self.shut();
+        if !left.is_empty() {
+            discard(left.into());
+        }
+    }
+}
+
+/// Drops messages, with the ports in them and the messages that wait there,
+/// without recursion: script decides how deep that goes.
+fn discard(mut packets: Vec<Packet>) {
+    while let Some(mut packet) = packets.pop() {
+        for port in std::mem::take(&mut packet.ports) {
+            packets.extend(port.shut());
+        }
+    }
+}
+
+// ----- broadcast channels -----
+
+struct Member {
+    origin: String,
+    name: String,
+    mailbox: Weak<Mailbox>,
+    id: u32,
+}
+
+/// Pages that hear each other on `BroadcastChannel`s, as far as they have the
+/// same origin. A host that shows several gives all of them the same group,
+/// see [`JsHost::broadcast_group`](crate::JsHost::broadcast_group).
+#[derive(Clone, Default)]
+pub struct BroadcastGroup(Arc<Mutex<Vec<Member>>>);
+
+impl std::fmt::Debug for BroadcastGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BroadcastGroup").finish_non_exhaustive()
+    }
+}
+
+impl BroadcastGroup {
+    fn join(&self, origin: String, name: String, mailbox: &Arc<Mailbox>, id: u32) {
+        let mut members = lock(&self.0);
+        members.retain(|m| m.mailbox.strong_count() > 0);
+        members.push(Member {
+            origin,
+            name,
+            mailbox: Arc::downgrade(mailbox),
+            id,
+        });
+    }
+
+    fn leave(&self, mailbox: &Arc<Mailbox>, id: Option<u32>) {
+        let own = Arc::as_ptr(mailbox);
+        let mut members = lock(&self.0);
+        members.retain(|m| m.mailbox.as_ptr() != own || id.is_some_and(|id| id != m.id));
+    }
+
+    /// Sends to all other members of the channel.
+    fn send(&self, mailbox: &Arc<Mailbox>, id: u32, data: Vec<u8>) {
+        let own = Arc::as_ptr(mailbox);
+        let to: Vec<_> = {
+            let members = lock(&self.0);
+            let is_self = |m: &&Member| m.mailbox.as_ptr() == own && m.id == id;
+            let Some(from) = members.iter().find(is_self) else {
+                return;
+            };
+            members
+                .iter()
+                .filter(|m| m.name == from.name && m.origin == from.origin && !is_self(m))
+                .filter_map(|m| Some((m.mailbox.upgrade()?, m.id)))
+                .collect()
+        };
+        let data = Arc::new(data);
+        for (mailbox, id) in to {
+            mailbox.push(Mail::Broadcast(id, data.clone()));
+        }
+    }
+}
+
+// ----- the ports of a runtime -----
+
+/// The ports with a link that script of this runtime holds.
+#[derive(Default)]
+pub(crate) struct Ports {
+    open: HashMap<u32, Endpoint>,
+    last: u32,
+    sent: Arc<OnTheWay>,
+    pub family: Arc<Family>,
+    pub group: Option<BroadcastGroup>,
+}
+
+impl Ports {
+    pub fn new(family: Arc<Family>) -> Ports {
+        Ports {
+            family,
+            ..Ports::default()
+        }
+    }
+
+    pub fn adopt(&mut self, end: Endpoint) -> u32 {
+        self.last += 1;
+        self.open.insert(self.last, end);
+        self.last
+    }
+
+    /// Two ports that belong together.
+    pub fn pair(&mut self) -> Option<(u32, u32)> {
+        if self.open.len() + 2 > MAX_PORTS {
+            return None;
+        }
+        let (a, b) = Endpoint::pair(&self.family);
+        Some((self.adopt(a), self.adopt(b)))
+    }
+
+    pub fn start(&self, id: u32, mailbox: &Arc<Mailbox>) {
+        if let Some(end) = self.open.get(&id) {
+            end.start(mailbox, id);
+        }
+    }
+
+    pub fn close(&mut self, id: u32) {
+        self.open.remove(&id);
+    }
+
+    /// Closes everything.
+    pub fn clear(&mut self, mailbox: &Arc<Mailbox>) {
+        self.open.clear();
+        if let Some(group) = self.group.take() {
+            group.leave(mailbox, None);
+        }
+    }
+}
+
+// ----- serialising -----
+
+struct Refuse;
+
+impl v8::ValueSerializerImpl for Refuse {
+    fn throw_data_clone_error<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        message: v8::Local<'s, v8::String>,
+    ) {
+        let message = message.to_rust_string_lossy(scope);
+        crate::bindings::throw_dom(scope, "DataCloneError", &message);
+    }
+
+    fn get_wasm_module_transfer_id(
+        &self,
+        scope: &mut v8::PinScope<'_, '_>,
+        _module: v8::Local<v8::WasmModuleObject>,
+    ) -> Option<u32> {
+        crate::bindings::throw_dom(scope, "DataCloneError", "a module cannot be cloned");
+        None
+    }
+}
+
+impl v8::ValueDeserializerImpl for Refuse {}
+
+type Buffers<'s> = Vec<v8::Local<'s, v8::ArrayBuffer>>;
+
+/// Serialises a value that `prelude_work.js` has made, which consists of plain
+/// data only. The buffers are not in the bytes.
+fn write(scope: &v8::PinScope, value: v8::Local<v8::Value>, buffers: &Buffers) -> Option<Vec<u8>> {
+    use v8::ValueSerializerHelper;
+    let serializer = v8::ValueSerializer::new(scope, Box::new(Refuse));
+    serializer.write_header();
+    for (i, &buffer) in buffers.iter().enumerate() {
+        serializer.transfer_array_buffer(i as u32, buffer);
+    }
+    let written = serializer.write_value(scope.get_current_context(), value);
+    let mut data = serializer.release();
+    data.shrink_to_fit();
+    written.filter(|&w| w).map(|_| data)
+}
+
+/// Undoes [`write`]. The bytes never come from outside the process.
+fn read<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    data: &[u8],
+    stores: Vec<MovedStore>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    use v8::ValueDeserializerHelper;
+    let deserializer = v8::ValueDeserializer::new(scope, Box::new(Refuse), data);
+    let context = scope.get_current_context();
+    deserializer.read_header(context)?;
+    for (i, store) in stores.into_iter().enumerate() {
+        let buffer = v8::ArrayBuffer::with_backing_store(scope, &store.into_inner());
+        deserializer.transfer_array_buffer(i as u32, buffer);
+    }
+    deserializer.read_value(context)
+}
+
+/// The array buffers in a list, or `None` after throwing.
+fn buffers_in<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    list: v8::Local<v8::Value>,
+) -> Option<Buffers<'s>> {
+    let mut found = Vec::new();
+    let Ok(list) = v8::Local::<v8::Array>::try_from(list) else {
+        return Some(found);
+    };
+    for i in 0..list.length() {
+        let item = list.get_index(scope, i)?;
+        let buffer = v8::Local::<v8::ArrayBuffer>::try_from(item).ok();
+        match buffer.filter(|b| b.is_detachable() && !b.was_detached()) {
+            Some(buffer) => found.push(buffer),
+            None => {
+                let message = "an ArrayBuffer is detached and could not be cloned";
+                crate::bindings::throw_dom(scope, "DataCloneError", message);
+                return None;
+            }
+        }
+    }
+    Some(found)
+}
+
+/// `clone(value, buffers)`: copies a value and moves the buffers.
+pub(crate) fn clone<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<v8::Value>,
+    buffers: v8::Local<v8::Value>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    let buffers = buffers_in(scope, buffers)?;
+    let data = write(scope, value, &buffers)?;
+    let stores = buffers.into_iter().map(MovedStore::take).collect();
+    read(scope, &data, stores)
+}
+
+/// `send(port, value, buffers, ports)`. Throws if that is not possible, and
+/// then nothing has happened.
+pub(crate) fn send(
+    scope: &mut v8::PinScope,
+    port: u32,
+    value: v8::Local<v8::Value>,
+    buffers: v8::Local<v8::Value>,
+    ports: v8::Local<v8::Value>,
+) -> Option<()> {
+    let shared = ffi::shared(scope);
+    let buffers = buffers_in(scope, buffers)?;
+    let mut ids = Vec::new();
+    if let Ok(list) = v8::Local::<v8::Array>::try_from(ports) {
+        for i in 0..list.length() {
+            ids.push(list.get_index(scope, i)?.uint32_value(scope)?);
+        }
+    }
+    let data = write(scope, value, &buffers)?;
+    let count = shared.ports.borrow().sent.clone();
+    let bytes = data.len() + 256;
+    let waiting = count.waiting.fetch_add(1, Ordering::Relaxed);
+    let total = count.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+    // From here on, dropping it takes back what was counted.
+    let mut packet = Packet {
+        data,
+        buffers: Vec::new(),
+        ports: Vec::new(),
+        count,
+        bytes,
+    };
+    if waiting >= MAX_WAITING || total > MAX_WAITING_BYTES[usize::from(shared.inside.is_some())] {
+        let message = "too many messages wait to be received";
+        crate::bindings::throw_dom(scope, "QuotaExceededError", message);
+        return None;
+    }
+    packet.buffers = buffers.into_iter().map(MovedStore::take).collect();
+    let table = &mut *shared.ports.borrow_mut();
+    for id in ids {
+        if let Some(end) = table.open.remove(&id) {
+            end.leave();
+            packet.ports.push(end);
+        }
+    }
+    match table.open.get(&port) {
+        Some(end) => end.send(packet),
+        None => discard(vec![packet]),
+    }
+    Some(())
+}
+
+/// What happens at the hook `receive` of the prelude.
+#[derive(Clone, Copy)]
+pub(crate) enum Event {
+    Message = 0,
+    Malformed = 1,
+    Closed = 2,
+    Broadcast = 3,
+    WorkerError = 4,
+    WorkerEnded = 5,
+}
+
+/// Calls the hook `receive`; returns whether it answered `true`.
+pub(crate) fn tell<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    event: Event,
+    id: u32,
+    more: &[v8::Local<'s, v8::Value>],
+) -> bool {
+    let Some(hook) = ffi::shared(scope).state.borrow().hooks.receive.clone() else {
+        return false;
+    };
+    let mut args = vec![
+        v8::Integer::new(scope, event as i32).into(),
+        v8::Integer::new_from_unsigned(scope, id).into(),
+    ];
+    args.extend_from_slice(more);
+    crate::event_loop::ask_or_report(scope, &hook, &args)
+}
+
+/// Delivers the next message of a port to script.
+pub(crate) fn deliver(scope: &mut v8::PinScope, id: u32) {
+    let shared = ffi::shared(scope);
+    let received = match shared.ports.borrow().open.get(&id) {
+        Some(end) => end.receive(),
+        // It was closed or given away meanwhile.
+        None => return,
+    };
+    let mut packet = match received {
+        Ok(packet) => packet,
+        Err(false) => return,
+        Err(true) => {
+            shared.ports.borrow_mut().close(id);
+            tell(scope, Event::Closed, id, &[]);
+            return;
+        }
+    };
+    let ports: Vec<v8::Local<v8::Value>> = std::mem::take(&mut packet.ports)
+        .into_iter()
+        .map(|end| {
+            let id = shared.ports.borrow_mut().adopt(end);
+            v8::Integer::new_from_unsigned(scope, id).into()
+        })
+        .collect();
+    let ports = v8::Array::new_with_elements(scope, &ports).into();
+    let buffers = std::mem::take(&mut packet.buffers);
+    hand_over(scope, Event::Message, id, &packet.data, buffers, ports);
+}
+
+pub(crate) fn deliver_broadcast(scope: &mut v8::PinScope, id: u32, data: &[u8]) {
+    let none = v8::undefined(scope).into();
+    hand_over(scope, Event::Broadcast, id, data, Vec::new(), none);
+}
+
+fn hand_over<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    event: Event,
+    id: u32,
+    data: &[u8],
+    buffers: Vec<MovedStore>,
+    ports: v8::Local<'s, v8::Value>,
+) {
+    let value = {
+        v8::tc_scope!(let tc, scope);
+        let value = read(tc, data, buffers);
+        // It can only fail for lack of memory.
+        if value.is_none() {
+            let _ = crate::event_loop::caught(tc);
+        }
+        value
+    };
+    match value {
+        Some(value) => tell(scope, event, id, &[value, ports]),
+        None => tell(scope, Event::Malformed, id, &[]),
+    };
+}
+
+// ----- broadcast channels of a runtime -----
+
+/// `join(name)`: a number for a new `BroadcastChannel`.
+pub(crate) fn join(scope: &mut v8::PinScope, name: String) -> Option<u32> {
+    let shared = ffi::shared(scope);
+    let ports = &mut *shared.ports.borrow_mut();
+    if ports.group.is_none() {
+        let given = shared.host.borrow_mut().broadcast_group();
+        ports.group = Some(given.unwrap_or_default());
+        shared.mail.set_waker(shared.host.borrow_mut().waker());
+    }
+    let group = ports.group.as_ref()?;
+    if lock(&group.0).len() >= MAX_PORTS {
+        return None;
+    }
+    ports.last += 1;
+    let url = url::Url::parse(&shared.state.borrow().url).ok();
+    // Opaque origins are equal to none, not even to themselves in other pages.
+    let origin = match url.map(|u| u.origin()) {
+        Some(origin) if origin.is_tuple() => origin.ascii_serialization(),
+        _ => format!("opaque {:p}", Arc::as_ptr(&ports.family)),
+    };
+    group.join(origin, name, &shared.mail, ports.last);
+    Some(ports.last)
+}
+
+pub(crate) fn leave(scope: &v8::Isolate, id: u32) {
+    let shared = ffi::shared(scope);
+    if let Some(group) = &shared.ports.borrow().group {
+        group.leave(&shared.mail, Some(id));
+    }
+}
+
+/// `broadcast(channel, value)`
+pub(crate) fn broadcast(scope: &mut v8::PinScope, id: u32, value: v8::Local<v8::Value>) {
+    let Some(data) = write(scope, value, &Vec::new()) else {
+        return;
+    };
+    let shared = ffi::shared(scope);
+    if let Some(group) = &shared.ports.borrow().group {
+        group.send(&shared.mail, id, data);
+    }
+}
+
+/// The error a message about a worker carries, as arguments for [`tell`].
+pub(crate) fn error_args<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    error: &crate::error::JsError,
+) -> [v8::Local<'s, v8::Value>; 4] {
+    [
+        js_str(scope, &error.message).into(),
+        js_str(scope, &error.url).into(),
+        v8::Integer::new_from_unsigned(scope, error.line).into(),
+        v8::Integer::new_from_unsigned(scope, error.column).into(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(count: &Arc<OnTheWay>, ports: Vec<Endpoint>) -> Packet {
+        count.waiting.fetch_add(1, Ordering::Relaxed);
+        Packet {
+            data: Vec::new(),
+            buffers: Vec::new(),
+            ports,
+            count: count.clone(),
+            bytes: 0,
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_dropped_without_recursion() {
+        let (family, count) = (Family::default(), Arc::<OnTheWay>::default());
+        let (first, mut inner) = Endpoint::pair(&family);
+        for _ in 0..200_000 {
+            let (a, b) = Endpoint::pair(&family);
+            // Waits at `b`, which goes on into the next one.
+            a.send(packet(&count, vec![inner]));
+            inner = b;
+        }
+        assert_eq!(count.waiting.load(Ordering::Relaxed), 200_000);
+        drop(inner);
+        assert_eq!(count.waiting.load(Ordering::Relaxed), 0);
+        assert!(lock(&first.link.sides[1]).closed);
+    }
+
+    #[test]
+    fn rings_of_ports_end_with_the_family() {
+        let (family, count) = (Family::default(), Arc::<OnTheWay>::default());
+        let (a1, a2) = Endpoint::pair(&family);
+        let (b1, b2) = Endpoint::pair(&family);
+        a1.send(packet(&count, vec![b2]));
+        b1.send(packet(&count, vec![a2]));
+        drop((a1, b1));
+        assert_eq!(count.waiting.load(Ordering::Relaxed), 2);
+        family.end();
+        assert_eq!(count.waiting.load(Ordering::Relaxed), 0);
+        // Through itself, a port goes nowhere.
+        let (a, b) = Endpoint::pair(&family);
+        a.send(packet(&count, vec![b]));
+        assert_eq!(a.receive().err(), Some(true));
+        assert_eq!(count.waiting.load(Ordering::Relaxed), 0);
+    }
+}

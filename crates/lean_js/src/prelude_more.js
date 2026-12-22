@@ -300,29 +300,6 @@
     + 'INVALID_ACCESS_ERR VALIDATION_ERR TYPE_MISMATCH_ERR SECURITY_ERR NETWORK_ERR ABORT_ERR URL_MISMATCH_ERR '
     + 'QUOTA_EXCEEDED_ERR TIMEOUT_ERR INVALID_NODE_TYPE_ERR DATA_CLONE_ERR');
 
-  // Workers would need an isolate of their own. As with connections that stay
-  // open, the object is there and reports that its script cannot be loaded, so
-  // pages take the way they have for that.
-  for (const name of ['Worker', 'SharedWorker']) {
-    lazy(name, () => {
-      const cls = {
-        [name]: class extends EventTarget {
-          constructor(url) {
-            if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
-            if (native.resolve(`${url}`) === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
-            super();
-            native.log(3, `${name} is not supported yet: ${url}`);
-            if (name === 'SharedWorker') this.port = new window.MessageChannel().port1;
-            later(() => dispatch(this, new window.ErrorEvent('error', { cancelable: true, message: 'workers are not supported' }), true));
-          }
-        },
-      }[name];
-      if (name === 'Worker') define(cls.prototype, { postMessage() {}, terminate() {} });
-      defineHandlers([cls.prototype], ['message', 'messageerror', 'error']);
-      tag(cls, name);
-      return cls;
-    });
-  }
   lazy('Notification', () => {
     class Notification extends EventTarget {
       constructor(title, options) {

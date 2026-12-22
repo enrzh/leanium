@@ -78,7 +78,14 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
     // Computes connectedness if that has not happened yet.
     state.is_connected(state.doc.root());
     let mut listed = state.collections.listed();
-    listed.extend(state.pinned.iter().chain(&state.running).chain(&state.kept).copied());
+    listed.extend(
+        state
+            .pinned
+            .iter()
+            .chain(&state.running)
+            .chain(&state.kept)
+            .copied(),
+    );
     state.observers.held_nodes(&mut listed);
     listed.extend(state.index.reactions.iter().map(|r| r.node()));
     let link = link_key(scope);

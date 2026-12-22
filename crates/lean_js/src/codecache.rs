@@ -109,10 +109,7 @@ fn checksum(data: &[u8]) -> u64 {
     };
     let mut words = data.chunks_exact(8);
     for word in &mut words {
-        mix(word
-            .iter()
-            .rev()
-            .fold(0, |n, &b| n << 8 | u64::from(b)));
+        mix(word.iter().rev().fold(0, |n, &b| n << 8 | u64::from(b)));
     }
     let rest = words.remainder().iter();
     mix(rest.fold(1, |n, &b| n << 8 | u64::from(b)));
@@ -146,10 +143,7 @@ fn compile_cached<'s, T>(
     source: v8::Local<'s, v8::String>,
     origin: &v8::ScriptOrigin<'s>,
     module: bool,
-    compile: impl Fn(
-        &mut v8::script_compiler::Source,
-        v8::script_compiler::CompileOptions,
-    ) -> Option<T>,
+    compile: impl Fn(&mut v8::script_compiler::Source, v8::script_compiler::CompileOptions) -> Option<T>,
     unbound: impl FnOnce(&T) -> Compiled,
 ) -> Option<T> {
     use v8::script_compiler::{CachedData, CompileOptions, Source};

@@ -38,6 +38,7 @@ mod host;
 mod html;
 mod limits;
 mod markup;
+mod messages;
 mod modules;
 mod mutation;
 mod node;
@@ -53,6 +54,7 @@ mod snapshot;
 mod state;
 mod strings;
 mod web;
+mod workers;
 
 pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use error::{JsError, JsErrorKind};
@@ -64,6 +66,7 @@ pub use host::{
 };
 pub use limits::JsLimits;
 pub use markup::estimate as estimate_markup;
+pub use messages::{BroadcastGroup, Waker};
 pub use modules::ModuleScript;
 pub use mutation::{DomChange, MutationRecord, Mutations};
 pub use platform::JsMode;
@@ -73,3 +76,4 @@ pub use scripts::{script_kind, ResourceKind, ResourceRequest, ScriptKind};
 pub use snapshot::{
     build as build_snapshot, staleness as snapshot_staleness, Staleness as SnapshotStaleness,
 };
+pub use workers::{WorkerHandle, WorkerRequest, WorkerScriptKind, WorkerSource};

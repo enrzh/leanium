@@ -84,7 +84,12 @@ impl Files {
 
 /// Loads the page; returns the time spent in the runtime until it rests, and
 /// the runtime.
-fn load(html: &[u8], page: &str, files: &mut Files, store: &Rc<RefCell<Store>>) -> (Duration, JsRuntime) {
+fn load(
+    html: &[u8],
+    page: &str,
+    files: &mut Files,
+    store: &Rc<RefCell<Store>>,
+) -> (Duration, JsRuntime) {
     store.borrow_mut().now = 0.0;
     (files.used, files.bytes) = (0, 0);
     let doc = lean_dom::parse_html(html, None);
@@ -99,7 +104,8 @@ fn load(html: &[u8], page: &str, files: &mut Files, store: &Rc<RefCell<Store>>) 
             .filter(|&n| d.is_html_element(n) && d.tag_name(n) == Some("script"))
             .map(|n| {
                 let src = d.attr_by_name(n, "src").and_then(|s| base.join(s).ok());
-                let late = d.attr_by_name(n, "defer").is_some() || d.attr_by_name(n, "async").is_some();
+                let late =
+                    d.attr_by_name(n, "defer").is_some() || d.attr_by_name(n, "async").is_some();
                 (n, script_kind(d, n), src.map(String::from), late)
             })
             .collect()
@@ -128,7 +134,9 @@ fn load(html: &[u8], page: &str, files: &mut Files, store: &Rc<RefCell<Store>>) 
                     let text = js.script_text(*node);
                     timed(&mut js, &mut |js| drop(js.run_script(*node, &text, page)));
                 }
-                (ScriptKind::Module, Some(url)) => modules.push(js.add_module_script(*node, url, None)),
+                (ScriptKind::Module, Some(url)) => {
+                    modules.push(js.add_module_script(*node, url, None))
+                }
                 (ScriptKind::Module, None) => {
                     let text = js.script_text(*node);
                     timed(&mut js, &mut |js| {
@@ -145,7 +153,9 @@ fn load(html: &[u8], page: &str, files: &mut Files, store: &Rc<RefCell<Store>>) 
         for url in js.take_module_requests() {
             idle = false;
             let text = files.get(&url).ok_or_else(|| "missing".to_owned());
-            timed(&mut js, &mut |js| js.complete_module(&url, text.clone().map(|t| (url.clone(), t))));
+            timed(&mut js, &mut |js| {
+                js.complete_module(&url, text.clone().map(|t| (url.clone(), t)))
+            });
         }
         let mut waiting = Vec::new();
         for module in modules.drain(..) {
@@ -159,7 +169,9 @@ fn load(html: &[u8], page: &str, files: &mut Files, store: &Rc<RefCell<Store>>) 
         modules = waiting;
         for request in js.take_resource_requests() {
             idle = false;
-            let text = (request.kind == ResourceKind::Script).then(|| files.get(&request.url)).flatten();
+            let text = (request.kind == ResourceKind::Script)
+                .then(|| files.get(&request.url))
+                .flatten();
             timed(&mut js, &mut |js| {
                 if let Some(text) = &text {
                     let _ = js.run_script(request.node, text, &request.url);
@@ -212,7 +224,14 @@ fn main() {
                 let (time, mut js) = load(&html, page, &mut files, &store);
                 heap = js.memory_usage().heap_used;
                 if rounds == 1 {
-                    println!("  title {:?}", js.eval("document.title + ' ' + document.querySelectorAll('*').length", "").map(|v| v.to_string()));
+                    println!(
+                        "  title {:?}",
+                        js.eval(
+                            "document.title + ' ' + document.querySelectorAll('*').length",
+                            ""
+                        )
+                        .map(|v| v.to_string())
+                    );
                 }
                 time
             })

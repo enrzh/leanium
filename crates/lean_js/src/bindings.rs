@@ -15,6 +15,7 @@ use crate::host::{
     FetchRequest, LogLevel,
 };
 use crate::limits::{may_compile, reserve_nodes, throw_too_many_nodes, TOO_MUCH_SOURCE};
+use crate::messages;
 use crate::node::CloneError;
 use crate::policy;
 use crate::quick;
@@ -23,6 +24,7 @@ use crate::snapshot;
 use crate::state::State;
 use crate::strings::{js_name, js_str, to_js_string, to_text, with_str};
 use crate::web;
+use crate::workers;
 
 pub(crate) type Scope<'a, 's, 'i> = &'a mut v8::PinScope<'s, 'i>;
 pub(crate) type Args<'s> = v8::FunctionCallbackArguments<'s>;
@@ -324,8 +326,13 @@ impl Templates {
             .getter(s, "nodeName", node_name);
         node.quick(quick::data)
             .accessor(s, "nodeValue", data, set_data);
-        node.quick(quick::text_content)
-            .accessor_with(s, "textContent", text_content, quick::set_text_content, set_text_content);
+        node.quick(quick::text_content).accessor_with(
+            s,
+            "textContent",
+            text_content,
+            quick::set_text_content,
+            set_text_content,
+        );
         node.quick(quick::parent)
             .getter(s, "parentNode", parent_node_getter);
         node.quick(quick::parent_element)
@@ -668,6 +675,21 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "setStyle", set_style);
     add(s, natives, "sheetText", set_sheet_text);
     add(s, natives, "cookie", cookie);
+    add(s, natives, "kind", kind_of);
+    add(s, natives, "isModule", is_module_worker);
+    add(s, natives, "task", queue_task);
+    add(s, natives, "clone", clone_value);
+    add(s, natives, "ports", port_pair);
+    add(s, natives, "startPort", start_port);
+    add(s, natives, "closePort", close_port);
+    add(s, natives, "send", send_message);
+    add(s, natives, "join", join_channel);
+    add(s, natives, "leave", leave_channel);
+    add(s, natives, "broadcast", broadcast);
+    add(s, natives, "worker", create_worker);
+    add(s, natives, "terminate", terminate_worker);
+    add(s, natives, "import", import_script);
+    add(s, natives, "close", close_worker);
 }
 
 fn window_functions(s: &v8::PinScope<'_, '_, ()>, global: v8::Local<v8::ObjectTemplate>) {
@@ -1689,9 +1711,7 @@ fn query_selector(scope: Scope, args: Args, mut rv: Ret) {
 
 fn query_selector_all(scope: Scope, args: Args, mut rv: Ret) {
     let Some(root) = this(&args) else { return };
-    let found = with_selector(scope, &args, |state, list| {
-        list.query_all(&state.doc, root)
-    });
+    let found = with_selector(scope, &args, |state, list| list.query_all(&state.doc, root));
     let Some(nodes) = found else { return };
     let id = ffi::shared(scope)
         .state
@@ -2388,22 +2408,214 @@ fn cookie(scope: Scope, args: Args, mut rv: Ret) {
 /// size are made of.
 fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let state = ffi::shared(scope).state.borrow();
-    let values: [v8::Local<v8::Value>; 6] = [
+    let undefined: v8::Local<v8::Value> = v8::undefined(scope).into();
+    let inside = ffi::shared(scope).inside.as_ref();
+    let values: [v8::Local<v8::Value>; 8] = [
         js_str(scope, &state.user_agent).into(),
         js_str(scope, &state.language).into(),
         js_str(scope, &state.url).into(),
         v8::Integer::new_from_unsigned(scope, state.viewport.0).into(),
         v8::Integer::new_from_unsigned(scope, state.viewport.1).into(),
         v8::Number::new(scope, state.device_pixel_ratio).into(),
+        // The port and the name of the worker this is.
+        inside.map_or(undefined, |i| {
+            v8::Integer::new_from_unsigned(scope, i.port_id.get()).into()
+        }),
+        inside.map_or(undefined, |i| js_str(scope, &i.name).into()),
     ];
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
 /// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct, finish, configure,
-/// error, rejection)`
+/// error, rejection, receive)`
 fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
     let hooks = crate::state::Hooks::from_values(scope, |i| args.get(i as i32));
     ffi::shared(scope).state.borrow_mut().hooks = hooks;
+}
+
+// ----- messages and workers -----
+
+fn number_arg(scope: &mut v8::PinScope, args: &Args, i: i32) -> u32 {
+    args.get(i).uint32_value(scope).unwrap_or(0)
+}
+
+/// `task(f, x)`: calls `f(x)` as a task of its own. Unlike a timer it is not
+/// slowed down.
+fn queue_task(scope: Scope, args: Args, _rv: Ret) {
+    let Ok(function) = v8::Local::<v8::Function>::try_from(args.get(0)) else {
+        return;
+    };
+    let shared = ffi::shared(scope);
+    let queues = &mut *shared.queues.borrow_mut();
+    if queues.tasks.len() >= shared.limits.timers {
+        return throw_dom(scope, "QuotaExceededError", "too many tasks are waiting");
+    }
+    queues.tasks.push_back(Call {
+        function: v8::Global::new(scope, function),
+        args: vec![v8::Global::new(scope, args.get(1))],
+    });
+}
+
+/// `kind(value)`: how `structuredClone` has to treat an object; the numbers
+/// are those in `prelude_work.js`. Unlike `instanceof` it cannot be fooled.
+fn kind_of(_scope: Scope, args: Args, mut rv: Ret) {
+    let v = args.get(0);
+    let kind = if v.is_proxy() || !v.is_object() || v.is_function() {
+        10
+    } else if v.is_array() {
+        1
+    } else if v.is_date() {
+        2
+    } else if v.is_reg_exp() {
+        3
+    } else if v.is_map() {
+        4
+    } else if v.is_set() {
+        5
+    } else if v.is_array_buffer() {
+        6
+    } else if v.is_array_buffer_view() {
+        7
+    } else if v.is_native_error() {
+        8
+    } else if v.is_number_object()
+        || v.is_string_object()
+        || v.is_boolean_object()
+        || v.is_big_int_object()
+    {
+        9
+    } else if v.is_shared_array_buffer()
+        || v.is_symbol_object()
+        || v.is_promise()
+        || v.is_weak_map()
+        || v.is_weak_set()
+        || v.is_weak_ref()
+        || v.is_generator_object()
+        || v.is_map_iterator()
+        || v.is_set_iterator()
+        || v.is_external()
+        || v.is_module_namespace_object()
+        || v.is_wasm_memory_object()
+        || v.is_wasm_module_object()
+        || v8::Local::<v8::Object>::try_from(v).is_ok_and(|o| o.internal_field_count() > 0)
+    {
+        10
+    } else {
+        0
+    };
+    rv.set_int32(kind);
+}
+
+/// Whether this is a worker made with a module.
+fn is_module_worker(scope: Scope, _args: Args, mut rv: Ret) {
+    let inside = ffi::shared(scope).inside.as_ref();
+    rv.set_bool(inside.is_some_and(|i| i.module));
+}
+
+/// `clone(value, buffers)`
+fn clone_value(scope: Scope, args: Args, mut rv: Ret) {
+    if let Some(value) = messages::clone(scope, args.get(0), args.get(1)) {
+        rv.set(value);
+    }
+}
+
+/// `ports()`: the numbers of two ports that belong together.
+fn port_pair(scope: Scope, _args: Args, mut rv: Ret) {
+    let pair = ffi::shared(scope).ports.borrow_mut().pair();
+    let Some((a, b)) = pair else {
+        return throw_dom(scope, "QuotaExceededError", "too many message ports");
+    };
+    let ids = [a, b].map(|id| v8::Integer::new_from_unsigned(scope, id).into());
+    rv.set(v8::Array::new_with_elements(scope, &ids).into());
+}
+
+fn start_port(scope: Scope, args: Args, _rv: Ret) {
+    let id = number_arg(scope, &args, 0);
+    let shared = ffi::shared(scope);
+    shared.ports.borrow().start(id, &shared.mail);
+}
+
+fn close_port(scope: Scope, args: Args, _rv: Ret) {
+    let id = number_arg(scope, &args, 0);
+    ffi::shared(scope).ports.borrow_mut().close(id);
+}
+
+/// `send(port, value, buffers, ports)`
+fn send_message(scope: Scope, args: Args, _rv: Ret) {
+    let port = number_arg(scope, &args, 0);
+    messages::send(scope, port, args.get(1), args.get(2), args.get(3));
+}
+
+/// `join(name)`: the number of a new broadcast channel.
+fn join_channel(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(name) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    match messages::join(scope, name) {
+        Some(id) => rv.set_uint32(id),
+        None => throw_dom(scope, "QuotaExceededError", "too many broadcast channels"),
+    }
+}
+
+fn leave_channel(scope: Scope, args: Args, _rv: Ret) {
+    let id = number_arg(scope, &args, 0);
+    messages::leave(scope, id);
+}
+
+/// `broadcast(channel, value)`
+fn broadcast(scope: Scope, args: Args, _rv: Ret) {
+    let id = number_arg(scope, &args, 0);
+    messages::broadcast(scope, id, args.get(1));
+}
+
+/// `worker(url, module, name, credentials, source)`: the numbers of the worker
+/// and of its port, or a text that says why there is none.
+fn create_worker(scope: Scope, args: Args, mut rv: Ret) {
+    let (Some(url), Some(name)) = (to_text(scope, args.get(0)), to_text(scope, args.get(2))) else {
+        return;
+    };
+    let credentials = match number_arg(scope, &args, 3) {
+        1 => FetchCredentials::Omit,
+        2 => FetchCredentials::Include,
+        _ => FetchCredentials::SameOrigin,
+    };
+    let source = match args.get(4) {
+        source if source.is_string() => Some(source.to_rust_string_lossy(scope)),
+        _ => None,
+    };
+    let module = args.get(1).is_true();
+    match workers::create(ffi::shared(scope), &url, module, name, credentials, source) {
+        Ok((worker, port)) => {
+            let ids = [worker, port].map(|id| v8::Integer::new_from_unsigned(scope, id).into());
+            rv.set(v8::Array::new_with_elements(scope, &ids).into());
+        }
+        Err(why) => rv.set(js_str(scope, &why).into()),
+    }
+}
+
+fn terminate_worker(scope: Scope, args: Args, _rv: Ret) {
+    let id = number_arg(scope, &args, 0);
+    workers::terminate(ffi::shared(scope), id);
+}
+
+/// `import(url, source)`: `importScripts` with an absolute URL. The source is
+/// given if it is that of a blob of the worker.
+fn import_script(scope: Scope, args: Args, _rv: Ret) {
+    let Some(url) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let known = match args.get(1) {
+        source if source.is_string() => Some(source.to_rust_string_lossy(scope)),
+        _ => None,
+    };
+    workers::import_script(scope, &url, known);
+}
+
+/// `close()` in a worker: what runs goes on, nothing else begins.
+fn close_worker(scope: Scope, _args: Args, _rv: Ret) {
+    if let Some(inside) = &ffi::shared(scope).inside {
+        inside.closing.set(true);
+    }
 }
 
 fn performance_now(scope: Scope, _args: Args, mut rv: Ret) {

@@ -53,7 +53,7 @@
     confirm(m) { native.log(2, `confirm: ${m}`); return false; },
     prompt(m) { native.log(2, `prompt: ${m}`); return null; },
     reportError(e) { native.report(e); },
-    postMessage(data, options) {
+    postMessage(data, options, transfer) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
       let target = typeof options === 'object' && options !== null ? options.targetOrigin : options;
       target = target === undefined ? '/' : `${target}`;
@@ -63,9 +63,12 @@
         // Opaque origins, "null", are equal to none.
         target = url[10] === 'null' ? '' : url[10];
       }
-      const event = new window.MessageEvent('message', { data: structuredClone(data), origin: parts.origin, source: window });
-      later(() => {
-        if (target === '*' || target === '/' || target === parts.origin) dispatch(window, event, true);
+      const list = arguments.length > 2 ? transfer : typeof options === 'object' ? options?.transfer : undefined;
+      const { clone, transferOf, fireMessage } = work();
+      const message = clone(data, transferOf(list));
+      native.task(() => {
+        if (target !== '*' && target !== '/' && target !== parts.origin) return;
+        fireMessage(window, message, { origin: parts.origin, source: window });
       });
     },
     requestIdleCallback(f) {
@@ -103,17 +106,24 @@
     delete window.SharedArrayBuffer;
   };
   hideSharedMemory();
+  // Makes the global object that of a worker, or fixes the document. A context
+  // for a snapshot, which has no URL, stays open for both.
+  const finish = () => {
+    if (workerPort !== undefined) work().enterWorker(workerPort, workerName);
+    else defineProperty(window, 'document', { configurable: false });
+  };
   const configure = () => {
     hideSharedMemory();
-    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
+    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio, workerPort, workerName] = native.environment();
     href = startUrl;
     splitUrl();
     followClock();
     resetTiming();
     applyEnvironment();
+    finish();
   };
   expose('console', console);
-  defineProperty(window, 'document', { value: document, enumerable: true });
+  defineProperty(window, 'document', { value: document, enumerable: true, writable: false, configurable: true });
 
   native.hooks(
     (name, message) => new DOMException(message, name),
@@ -129,5 +139,7 @@
       new window.ErrorEvent('error', { cancelable: true, message, filename, lineno, colno, error }), true),
     (promise, reason) => !dispatch(window,
       new window.PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise, reason }), true),
+    (...args) => work().receive(...args),
   );
+  if (startUrl !== 'about:blank') finish();
 })

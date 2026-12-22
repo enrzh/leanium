@@ -221,6 +221,8 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
         lean_dom::Document::new(),
         "about:blank",
         refused,
+        None,
+        Default::default(),
     );
     ffi::set_shared(&mut isolate, &shared);
     {
@@ -261,6 +263,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
                 &hooks.configure,
                 &hooks.error,
                 &hooks.rejection,
+                &hooks.receive,
             ]
             .iter()
             .map(|h| match h {

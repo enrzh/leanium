@@ -16,6 +16,7 @@ use crate::ffi::{self, Slot};
 use crate::host::JsHost;
 use crate::html::Interfaces;
 use crate::limits::JsLimits;
+use crate::messages::{Mailbox, Ports};
 use crate::modules::ModuleMap;
 use crate::mutation::{ChangeLog, MutationRecord, Mutations};
 use crate::node::TreeIndex;
@@ -25,6 +26,7 @@ use crate::policy::Policy;
 use crate::scripts::ResourceRequest;
 use crate::selector::SelectorList;
 use crate::strings::StringCaches;
+use crate::workers::{Inside, Workers};
 
 /// Everything callbacks can reach. Borrow rule: never hold a borrow of a cell
 /// while calling into JavaScript.
@@ -37,6 +39,12 @@ pub(crate) struct Shared {
     pub interfaces: RefCell<Interfaces>,
     pub modules: RefCell<ModuleMap>,
     pub caches: RefCell<CodeCaches>,
+    /// What came from other threads.
+    pub mail: Arc<Mailbox>,
+    pub ports: RefCell<Ports>,
+    pub workers: RefCell<Workers>,
+    /// Set in the runtime of a worker.
+    pub inside: Option<Rc<Inside>>,
     pub interrupt: OnceCell<v8::IsolateHandle>,
     /// Set to the original heap limit when the limit was hit.
     pub out_of_memory: Cell<Option<usize>>,
@@ -71,6 +79,11 @@ impl Shared {
     /// Milliseconds on the clock that all of the page's times come from.
     pub fn now(&self) -> f64 {
         self.host.borrow_mut().now() + self.skipped.get()
+    }
+
+    /// Whether this is a worker that has to end.
+    pub fn ended(&self) -> bool {
+        self.mail.is_stopped() || self.inside.as_ref().is_some_and(|i| i.closing.get())
     }
 
     /// The same as Unix time, if the host says how they relate.
@@ -163,6 +176,9 @@ pub(crate) struct Hooks {
     pub error: Option<v8::Global<v8::Function>>,
     /// `(promise, reason) -> handled`: fires `unhandledrejection`.
     pub rejection: Option<v8::Global<v8::Function>>,
+    /// `(event, id, ...)`: what came for a port, a channel or a worker, see
+    /// `messages::Event`.
+    pub receive: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -188,6 +204,7 @@ impl Hooks {
             configure: function(8),
             error: function(9),
             rejection: function(10),
+            receive: function(11),
         }
     }
 }

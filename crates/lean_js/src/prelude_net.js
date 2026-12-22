@@ -1,5 +1,5 @@
 
-  // ===== prelude_net.js: URL, encodings, binary data, fetch, messaging =====
+  // ===== prelude_net.js: URL, encodings, binary data, fetch =====
 
   // ----- URL -----
 
@@ -222,67 +222,25 @@
   const crypto = new Crypto(only);
   expose('crypto', crypto);
 
-  // ----- structuredClone -----
-
-  const structuredClone = (value) => {
-    const seen = new Map();
-    const refuse = (v) => { throw new DOMException(`${typeof v === 'object' ? tagOf(v) : String(v)} could not be cloned.`, 'DataCloneError'); };
-    const tagOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
-    const copy = (v) => {
-      if (typeof v === 'function' || typeof v === 'symbol') refuse(v);
-      if (typeof v !== 'object' || v === null) return v;
-      if (seen.has(v)) return seen.get(v);
-      const keep = (c) => { seen.set(v, c); return c; };
-      if (v instanceof EventTarget || v instanceof Promise || v instanceof WeakMap || v instanceof WeakSet) refuse(v);
-      if (Array.isArray(v)) {
-        const c = keep(new Array(v.length));
-        for (const k of Object.keys(v)) c[k] = copy(v[k]);
-        return c;
-      }
-      if (v instanceof Date) return keep(new Date(v.getTime()));
-      if (v instanceof RegExp) return keep(new RegExp(v.source, v.flags));
-      if (v instanceof Map) {
-        const c = keep(new Map());
-        for (const [k, x] of [...v]) c.set(copy(k), copy(x));
-        return c;
-      }
-      if (v instanceof Set) {
-        const c = keep(new Set());
-        for (const x of [...v]) c.add(copy(x));
-        return c;
-      }
-      if (v instanceof ArrayBuffer) return keep(v.slice(0));
-      if (ArrayBuffer.isView(v)) {
-        const buffer = copy(v.buffer);
-        return keep(new v.constructor(buffer, v.byteOffset, v.length ?? v.byteLength));
-      }
-      if (v instanceof Blob) return v;
-      if (v instanceof Error) {
-        const make = { EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[v.name] ?? Error;
-        const c = keep(new make(v.message));
-        defineProperty(c, 'stack', { value: v.stack, configurable: true, writable: true });
-        if ('cause' in v) c.cause = copy(v.cause);
-        return c;
-      }
-      if (v instanceof Number || v instanceof String || v instanceof Boolean) return keep(Object(v.valueOf()));
-      const c = keep({});
-      for (const k of Object.keys(v)) c[k] = copy(v[k]);
-      return c;
-    };
-    return copy(value);
-  };
-  expose('structuredClone', structuredClone);
-
   // ----- blobs and forms -----
 
   class Blob {
     #bytes; #type;
     constructor(chunks = [], options) {
+      // Bytes that nobody else has.
+      if (chunks === only) {
+        this.#bytes = options.bytes;
+        this.#type = options.type;
+        return;
+      }
       this.#bytes = joinBytes([...chunks].map((c) => (c instanceof Blob ? c.#bytes
         : ArrayBuffer.isView(c) || c instanceof ArrayBuffer ? bytesOf(c) : native.encode(`${c}`))));
       this.#type = `${options?.type ?? ''}`.toLowerCase();
     }
-    static { internals.blobBytes = (b) => b.#bytes; }
+    static {
+      internals.blobBytes = (b) => b.#bytes;
+      internals.isBlob = (b) => #bytes in b;
+    }
     get size() { return this.#bytes.length; }
     get type() { return this.#type; }
     slice(start = 0, end = this.size, type = '') { return new Blob([this.#bytes.slice(start, end)], { type }); }
@@ -987,7 +945,7 @@
     get responseURL() { return this.#finalUrl; }
     get responseType() { return this.#type; }
     set responseType(v) {
-      if (['', 'arraybuffer', 'blob', 'document', 'json', 'text'].includes(v)) this.#type = v;
+      if (['', 'arraybuffer', 'blob', 'json', 'text'].includes(v) || (v === 'document' && !inWorker)) this.#type = v;
     }
     #event(type, loaded = 0) {
       const event = type === 'readystatechange' ? new Event(type)
@@ -1112,42 +1070,8 @@
   expose('XMLHttpRequestUpload', XMLHttpRequestUpload);
   expose('XMLHttpRequest', XMLHttpRequest);
 
-  // ----- messaging -----
+  // ----- connections -----
 
-  class MessagePort extends EventTarget {
-    #other = null; #open = true;
-    constructor(key) { guard(key); super(); }
-    static { internals.join = (a, b) => { a.#other = b; b.#other = a; }; }
-    postMessage(data) {
-      const to = this.#other;
-      if (!to) return;
-      data = structuredClone(data);
-      later(() => { if (to.#open) dispatch(to, new window.MessageEvent('message', { data }), true); });
-    }
-    start() {}
-    close() { this.#open = false; }
-  }
-  defineHandlers([MessagePort.prototype], ['message', 'messageerror']);
-  tag(MessagePort);
-  expose('MessagePort', MessagePort);
-  class MessageChannel {
-    port1 = new MessagePort(only);
-    port2 = new MessagePort(only);
-    constructor() { internals.join(this.port1, this.port2); }
-  }
-  tag(MessageChannel);
-  expose('MessageChannel', MessageChannel);
-  lazy('BroadcastChannel', () => {
-    // There is no other page to talk to.
-    class BroadcastChannel extends EventTarget {
-      constructor(name) { super(); this.name = `${name}`; }
-      postMessage() {}
-      close() {}
-    }
-    defineHandlers([BroadcastChannel.prototype], ['message', 'messageerror']);
-    tag(BroadcastChannel);
-    return BroadcastChannel;
-  });
   // Connections that stay open are not supported: they fail at once, as if the
   // server could not be reached.
   for (const [name, states] of [['WebSocket', ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']],

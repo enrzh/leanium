@@ -181,11 +181,7 @@ impl Before {
 ///
 /// Scripts, style sheets and `<base>` of the parser are the embedder's
 /// business, as they are in a document that arrives complete.
-pub(crate) fn step<R>(
-    shared: &Shared,
-    state: &mut State,
-    f: impl FnOnce(&mut Document) -> R,
-) -> R {
+pub(crate) fn step<R>(shared: &Shared, state: &mut State, f: impl FnOnce(&mut Document) -> R) -> R {
     state.index.ensure(&state.doc, &mut state.wrappers);
     let mut before = Before::new(state);
     let result = f(&mut state.doc);
@@ -424,12 +420,7 @@ fn report_new(shared: &Shared, state: &mut State, before: &Before, new: &[NodeId
 /// Tells observers of new siblings and of all new nodes below them, one record
 /// for the children of each node. A parser inserts them one by one, so pages
 /// expect to find every node among the added ones.
-fn observe_run(
-    state: &mut State,
-    parent: NodeId,
-    first: NodeId,
-    is_new: &impl Fn(NodeId) -> bool,
-) {
+fn observe_run(state: &mut State, parent: NodeId, first: NodeId, is_new: &impl Fn(NodeId) -> bool) {
     let mut todo = vec![(parent, first)];
     while let Some((parent, first)) = todo.pop() {
         let doc = &state.doc;
@@ -440,9 +431,7 @@ fn observe_run(
             next = doc.next_sibling(n);
         }
         let siblings = (doc.prev_sibling(first), next);
-        state
-            .observers
-            .children(doc, parent, &added, &[], siblings);
+        state.observers.children(doc, parent, &added, &[], siblings);
         for &n in added.iter().rev() {
             if let Some(child) = doc.first_child(n) {
                 // Behind something that was moved there, there is nothing new.

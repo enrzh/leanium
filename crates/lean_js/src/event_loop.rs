@@ -5,7 +5,9 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use crate::error::{JsError, JsErrorKind};
 use crate::ffi;
+use crate::messages::{self, Mail};
 use crate::strings::js_str;
+use crate::workers;
 
 /// What is left after [`JsRuntime::run_until_idle`](crate::JsRuntime::run_until_idle).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,13 +54,19 @@ pub struct Pending {
     pub timers: usize,
     /// Animation frame callbacks.
     pub frames: usize,
+    /// Workers that are starting or at work.
+    pub workers: usize,
 }
 
 impl Pending {
     /// Whether nothing would be cut short by [`Activity::Frozen`]. Animation
     /// frames do not count: they stop in the background in any case.
     pub fn can_freeze(&self) -> bool {
-        self.tasks == 0 && self.fetches == 0 && self.resources == 0 && self.timers == 0
+        self.tasks == 0
+            && self.fetches == 0
+            && self.resources == 0
+            && self.timers == 0
+            && self.workers == 0
     }
 }
 
@@ -108,6 +116,9 @@ pub(crate) struct Queues {
     /// Nesting level of the timer that is running.
     nesting: u32,
     pub tasks: VecDeque<Call>,
+    /// Whether timers have a turn before tasks and messages. They alternate, as
+    /// messages that lead to more messages would keep timers from running.
+    timers_first: bool,
     pub frames: Vec<(u32, v8::Global<v8::Function>)>,
     running_frames: VecDeque<(u32, v8::Global<v8::Function>)>,
     next_frame: u32,
@@ -265,8 +276,14 @@ impl Queues {
     /// Starts a request; it counts as in flight until it is taken out of
     /// `fetches`.
     pub fn next_fetch_id(&mut self, url: &str) -> u32 {
+        let id = self.reserve_fetch_id();
+        self.fetches.insert(id, url.to_owned());
+        id
+    }
+
+    /// A number for a request that is somebody else's.
+    pub fn reserve_fetch_id(&mut self) -> u32 {
         self.next_fetch = self.next_fetch.wrapping_add(1);
-        self.fetches.insert(self.next_fetch, url.to_owned());
         self.next_fetch
     }
 
@@ -292,7 +309,7 @@ pub(crate) fn now(scope: &v8::Isolate) -> f64 {
 /// Runs the next due task or timer. Returns whether there was one.
 pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
     let shared = ffi::shared(scope);
-    if shared.queues.borrow().activity == Activity::Frozen {
+    if shared.queues.borrow().activity == Activity::Frozen || shared.ended() {
         return false;
     }
     let now = now(scope);
@@ -302,16 +319,41 @@ pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
         checkpoint(scope);
         return true;
     }
+    let timers_first = std::mem::take(&mut shared.queues.borrow_mut().timers_first);
+    if timers_first && run_timer(scope, now) {
+        return true;
+    }
     let task = shared.queues.borrow_mut().tasks.pop_front();
     if let Some(call) = task {
         run_call(scope, &call);
-        return true;
+    } else if let Some(mail) = shared.mail.take() {
+        run_mail(scope, mail);
+    } else {
+        return !timers_first && run_timer(scope, now);
     }
+    shared.queues.borrow_mut().timers_first = true;
+    true
+}
+
+fn run_timer(scope: &mut v8::PinScope, now: f64) -> bool {
+    let shared = ffi::shared(scope);
     let timer = shared.queues.borrow_mut().take_due(now);
     let Some(call) = timer else { return false };
     run_call(scope, &call);
     shared.queues.borrow_mut().nesting = 0;
     true
+}
+
+/// Deals with something that came from another thread, as one task.
+fn run_mail(scope: &mut v8::PinScope, mail: Mail) {
+    v8::scope!(let scope, scope);
+    match mail {
+        Mail::Port(id) => messages::deliver(scope, id),
+        Mail::Broadcast(id, data) => messages::deliver_broadcast(scope, id, &data),
+        Mail::Report(worker, report) => workers::on_report(scope, worker, report),
+        Mail::Order(order) => workers::on_order(scope, order),
+    }
+    checkpoint(scope);
 }
 
 /// Runs the callbacks requested for this frame.
@@ -482,6 +524,26 @@ fn ask<'s>(
     handled
 }
 
+/// Calls a hook of the prelude and reports what it throws. Returns whether it
+/// answered `true`.
+pub(crate) fn ask_or_report<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    hook: &v8::Global<v8::Function>,
+    args: &[v8::Local<'s, v8::Value>],
+) -> bool {
+    let hook = v8::Local::new(scope, hook);
+    let this = v8::undefined(scope).into();
+    v8::tc_scope!(let tc, scope);
+    match hook.call(tc, this, args) {
+        Some(answer) => answer.is_true(),
+        None => {
+            let error = caught(tc);
+            report(tc, error);
+            false
+        }
+    }
+}
+
 /// Fires `error` at the window. Returns whether a listener dealt with it, so
 /// that it need not be reported.
 pub(crate) fn fire_error(scope: &mut v8::PinScope, thrown: &Thrown) -> bool {
@@ -550,8 +612,12 @@ pub(crate) fn describe(
 
 /// Lifts a termination and says why it happened.
 fn terminated(isolate: &v8::Isolate) -> JsError {
-    isolate.cancel_terminate_execution();
-    if ffi::shared(isolate).out_of_memory.get().is_some() {
+    let shared = ffi::shared(isolate);
+    // In a worker that has to end, nothing else may run.
+    if !shared.mail.is_stopped() {
+        isolate.cancel_terminate_execution();
+    }
+    if shared.out_of_memory.get().is_some() {
         JsError::new(JsErrorKind::OutOfMemory, "script exceeded the heap limit")
     } else {
         JsError::new(JsErrorKind::Terminated, "script was interrupted")

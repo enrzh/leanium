@@ -109,7 +109,7 @@ const bag = {
 };
 
 const value = () => {
-  switch (random(30)) {
+  switch (random(34)) {
     case 0: return undefined;
     case 1: return null;
     case 2: return pick([0, -1, 1, 3, 255, 1e10, 2 ** 32, -(2 ** 31), NaN, Infinity, -0, 0.5]);
@@ -137,6 +137,10 @@ const value = () => {
     case 24: return pick(selectors);
     case 25: return bag;
     case 26: return new Uint8Array(random(9));
+    case 27: return new MessageChannel().port1;
+    case 28: return pick([[new ArrayBuffer(8)], { transfer: [new MessageChannel().port2] }, [evil, evil], { transfer: evil }]);
+    case 29: return pick([new Blob(['postMessage(1)']), new Map([[evil, bag]]), new Error('e', { cause: bag }), new Date(NaN)]);
+    case 30: return pick([new Uint8Array(random(9)).buffer, new DataView(new ArrayBuffer(3)), new Float64Array(2)]);
     default: return any();
   }
 };

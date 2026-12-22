@@ -63,7 +63,10 @@ fn visit(host: &Host) -> CodeCacheStats {
         .unwrap();
     // Too short to be worth it.
     js.eval("var tiny = 1", "tiny.js").unwrap();
-    let inline = format!("import {{ b }} from './b.js'; {}\nwindow.c = b + d;", script("d"));
+    let inline = format!(
+        "import {{ b }} from './b.js'; {}\nwindow.c = b + d;",
+        script("d")
+    );
     let module = js.add_module_script(scripts[1], "https://a.b/", Some(&inline));
     assert_eq!(js.take_module_requests(), ["https://a.b/b.js"]);
     let source = format!("{}\nexport {{ b }}", script("b"));
@@ -113,10 +116,7 @@ fn damaged_and_mixed_up_caches_do_no_harm() {
     ];
     for damage in damages {
         let host = Host::default();
-        host.0.borrow_mut().files = files
-            .iter()
-            .map(|(k, v)| (*k, damage(v).into()))
-            .collect();
+        host.0.borrow_mut().files = files.iter().map(|(k, v)| (*k, damage(v).into())).collect();
         let stats = visit(&host);
         assert_eq!((stats.hits, stats.rejected, stats.stored), (0, 3, 3));
         // They have been replaced by good ones.
