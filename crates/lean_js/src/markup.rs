@@ -89,10 +89,12 @@ struct Stack {
     /// How many there are of the names that share a slot. Zero means that
     /// there is no need to look for one.
     names: [u32; SLOTS],
-    /// Formatting elements closed by something else than their end tag. The
-    /// parser keeps at most three that are alike.
+    /// Formatting elements that something else than their end tag has closed, or
+    /// may have. The parser keeps at most three that are alike.
     leaked: HashMap<u64, usize>,
     leaked_count: usize,
+    /// So many of the elements, from the outermost on, are counted there.
+    counted: usize,
 }
 
 fn slot(name: Name) -> usize {
@@ -104,6 +106,22 @@ impl Stack {
     fn push(&mut self, element: Open) {
         self.names[slot(element.name)] += 1;
         self.elements.push(element);
+    }
+
+    fn leak(&mut self, formatting: u64) {
+        let count = self.leaked.entry(formatting).or_insert(0);
+        *count += 1;
+        self.leaked_count += usize::from(*count <= 3);
+    }
+
+    /// Something may have closed any of the open elements.
+    fn leak_all(&mut self) {
+        for i in self.counted..self.elements.len() {
+            if self.elements[i].class & FORMATTING != 0 {
+                self.leak(self.elements[i].formatting);
+            }
+        }
+        self.counted = self.elements.len();
     }
 
     /// Closes the innermost element of a name and what is in it, if all of
@@ -127,14 +145,21 @@ impl Stack {
             let Some(o) = self.elements.pop() else { break };
             let count = &mut self.names[slot(o.name)];
             *count = count.saturating_sub(1);
-            if left > 0 && o.class & FORMATTING != 0 {
-                let count = self.leaked.entry(o.formatting).or_insert(0);
-                if *count < 3 {
-                    *count += 1;
-                    self.leaked_count += 1;
+            let counted = self.elements.len() < self.counted;
+            if o.class & FORMATTING == 0 {
+                continue;
+            }
+            if left > 0 && !counted {
+                self.leak(o.formatting);
+            } else if left == 0 && counted {
+                // Its own end tag: it was open all the time.
+                if let Some(count) = self.leaked.get_mut(&o.formatting) {
+                    self.leaked_count -= usize::from(*count <= 3);
+                    *count -= 1;
                 }
             }
         }
+        self.counted = self.counted.min(self.elements.len());
         above
     }
 }
@@ -172,9 +197,77 @@ fn find(text: &[u8], from: usize, what: &[u8]) -> usize {
     text.len()
 }
 
+fn is_space(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}
+
+/// Whether a tag of this name starts here, `open` being `<` or `</`.
+fn is_tag(text: &[u8], open: &[u8], name: &[u8]) -> bool {
+    text.strip_prefix(open).is_some_and(|t| {
+        t.get(..name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name))
+            && t.get(name.len()).is_some_and(|&b| is_space(b) || b == b'/' || b == b'>')
+    })
+}
+
+/// Where a tag ends whose name is at `from`: at its `>`, or the end of the
+/// text. `None` if that takes more than `budget` bytes, which are taken off.
+fn end_of_tag(text: &[u8], from: usize, budget: &mut usize) -> Option<usize> {
+    let rest = &text[from..text.len().min(from.saturating_add(*budget))];
+    let skip = |at: usize, on: &dyn Fn(u8) -> bool| at + rest[at..].iter().take_while(|&&b| on(b)).count();
+    let mut at = skip(0, &|b| !is_space(b) && !matches!(b, b'/' | b'>'));
+    let end = loop {
+        at = skip(at, &|b| is_space(b) || b == b'/');
+        if rest.get(at).is_none_or(|&b| b == b'>') {
+            break at;
+        }
+        // A name may start with a `=`.
+        at = skip(at + 1, &|b| !is_space(b) && !matches!(b, b'/' | b'>' | b'='));
+        let value = skip(at, &is_space);
+        if rest.get(value) != Some(&b'=') {
+            continue;
+        }
+        at = skip(value + 1, &is_space);
+        at = match rest.get(at) {
+            // Only here do quotes mean anything.
+            Some(&quote @ (b'"' | b'\'')) => (skip(at + 1, &|b| b != quote) + 1).min(rest.len()),
+            _ => skip(at, &|b| !is_space(b) && b != b'>'),
+        };
+    };
+    *budget -= end;
+    (end < rest.len() || from + end == text.len()).then_some(from + end)
+}
+
+/// Where the end tag of a script is, or the end of the text, also if that takes
+/// more than `budget`. In what looks like a comment, scripts can be nested.
+fn end_of_script(text: &[u8], from: usize, budget: &mut usize) -> usize {
+    let (mut escaped, mut nested) = (false, false);
+    let mut at = from;
+    while let Some(i) = text.get(at..).and_then(|t| t.iter().position(|b| matches!(b, b'<' | b'-'))) {
+        let Some(left) = budget.checked_sub(i + 1) else { return text.len() };
+        *budget = left;
+        at += i;
+        let here = &text[at..];
+        if here.starts_with(b"-->") {
+            (escaped, nested) = (false, false);
+        } else if here.starts_with(b"<!--") {
+            escaped = true;
+        } else if is_tag(here, b"</", b"script") {
+            if !nested {
+                return at;
+            }
+            nested = false;
+        } else if is_tag(here, b"<", b"script") {
+            nested = escaped;
+        }
+        at += 1;
+    }
+    text.len()
+}
+
 /// About how many nodes the parser makes of `html`; `None` if it would take
-/// too long or make more than `most`.
-pub(crate) fn estimate(html: &str, most: usize) -> Option<usize> {
+/// too long or make more than `most`. Script is held to this by the engine; an
+/// embedder can ask the same about a document before it parses that.
+pub fn estimate(html: &str, most: usize) -> Option<usize> {
     let text = html.as_bytes();
     if text.len() <= SMALL {
         // Every tag takes at least three bytes and comes with one text.
@@ -191,13 +284,20 @@ pub(crate) fn estimate(html: &str, most: usize) -> Option<usize> {
         names: [0; SLOTS],
         leaked: HashMap::new(),
         leaked_count: 0,
+        counted: 0,
     };
     let (mut nodes, mut steps) = (1usize, 0usize);
-    // Up to here, end tags may be just text.
+    // Up to here, what looks like a tag may be text. It counts, and end tags may
+    // or may not close something. From here on, the tokenizer of the parser is known to
+    // be between tags. That is what everything depends on: if it were not,
+    // markup could hide in what is skipped.
     let mut doubtful = 0;
     let (mut comment, mut bang) = (Finder::new(b"-->"), Finder::new(b"--!>"));
-    let mut tag_end = Finder::new(b">");
-    let mut quotes = [Finder::new(b"\""), Finder::new(b"'")];
+    let (mut tag_end, mut cdata) = (Finder::new(b">"), Finder::new(b"]]>"));
+    // Every tag is read once, or a few times where that is doubtful.
+    let mut budget = text.len().saturating_mul(4);
+    // Only in SVG and MathML there can be tags in a script.
+    let mut foreign = false;
     // Where the content of raw elements ends, by name.
     let mut raw: Vec<(Name, usize)> = Vec::new();
     let mut at = 0;
@@ -211,12 +311,11 @@ pub(crate) fn estimate(html: &str, most: usize) -> Option<usize> {
         }
         if text[at..].starts_with(b"<!--") {
             let end = comment.next(text, at + 2).min(bang.next(text, at + 2));
-            // Whether this is a comment depends on where it is, so tags in it
-            // count; only end tags are not relied on.
             doubtful = doubtful.max(end);
             at += 4;
             continue;
         }
+        let certain = at >= doubtful;
         let closing = next == b'/';
         let start = at + 1 + usize::from(closing);
         let length = text[start..]
@@ -225,47 +324,53 @@ pub(crate) fn estimate(html: &str, most: usize) -> Option<usize> {
             .unwrap_or(text.len() - start);
         let written = &text[start..start + length];
         if !written.first().is_some_and(u8::is_ascii_alphabetic) {
+            if closing || matches!(next, b'!' | b'?') {
+                // Some kind of comment. CDATA sections are only that in HTML.
+                let section = text[at..].starts_with(b"<![CDATA[");
+                let finder = if section { &mut cdata } else { &mut tag_end };
+                doubtful = doubtful.max(finder.next(text, at));
+            }
             at += 1;
             continue;
         }
         let name = name_of(written, &hasher);
+        let end = end_of_tag(text, start, &mut budget);
+        doubtful = doubtful.max(end.unwrap_or(text.len()));
+        // What looks like a tag in the quotes of a tag is none.
+        at = end.filter(|_| certain).unwrap_or(start + length);
         if closing {
-            if at >= doubtful {
+            if certain {
                 let walked = open.close(name, |o| o & BARRIER == 0);
                 steps = steps.saturating_add(walked);
+            } else {
+                open.leak_all();
             }
-            at = start + length;
             continue;
         }
-        let mut end = tag_end.next(text, start);
-        let attributes = &text[start + length..end];
-        if let Some(other) = attributes.iter().position(|&b| b == b'<') {
-            // Looks like a tag in a tag.
-            doubtful = doubtful.max(end);
-            end = start + length + other;
-        }
-        let attributes = &text[start + length..end];
-        // A `>` in quotes is not the end of the tag.
-        let odd = attributes.iter().fold([false; 2], |[a, b], &c| [a ^ (c == b'"'), b ^ (c == b'\'')]);
-        for (finder, _) in quotes.iter_mut().zip(odd).filter(|x| x.1) {
-            doubtful = doubtful.max(finder.next(text, end));
-        }
+        let end = end.unwrap_or(text.len());
         let class = class_of(name);
+        foreign |= name == const { short_name(b"svg") } || name == const { short_name(b"math") };
         if class & RAW != 0 {
             let known = raw.iter().position(|r| r.0 == name).unwrap_or_else(|| {
                 raw.push((name, 0));
                 raw.len() - 1
             });
             let until = &mut raw[known].1;
-            if *until < end {
-                let closes = |w: &[u8]| {
-                    w.starts_with(b"</") && w.get(2..2 + length).is_some_and(|n| n.eq_ignore_ascii_case(written))
-                };
-                *until = (end..text.len()).find(|&i| closes(&text[i..])).unwrap_or(text.len());
+            if written.eq_ignore_ascii_case(b"script") {
+                *until = end_of_script(text, end, &mut budget);
+            } else if *until < end {
+                *until = (end..text.len()).find(|&i| is_tag(&text[i..], b"</", written)).unwrap_or(text.len());
             }
             doubtful = doubtful.max(*until);
+            if certain && !foreign && written.eq_ignore_ascii_case(b"script") {
+                at = *until;
+            }
         }
         if class & VOID == 0 {
+            if class & FORMATTING == 0 || class & SINGLE != 0 {
+                // Many of these close a paragraph or the like.
+                open.leak_all();
+            }
             if class & IMPLIED != 0 {
                 open.close(name, |o| o & IMPLIED != 0);
             }
@@ -277,15 +382,13 @@ pub(crate) fn estimate(html: &str, most: usize) -> Option<usize> {
             };
             open.push(Open { name, class, formatting });
         }
-        // Not to `end`: that may be in quotes, and what follows it a tag.
-        at = start + length;
     }
     Some(nodes)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::estimate;
+    use super::{end_of_script, end_of_tag, estimate};
 
     const MOST: usize = 2_000_000;
 
@@ -298,10 +401,58 @@ mod tests {
             ("<div><font color=red>x</div>", 3),
             ("<div><a href=x>x</div>", 3),
             ("<tr><td>a<td><b>b</b><br><img src='a>b'>", 7),
+            // An apostrophe is no quote in quotes, names and values.
+            ("<p><code><a href=\"#it's\">x</a></code></p>", 4),
+            ("<p><b title=\"a <i>'s\">x</b><u x=it's '>y</u></p>", 7),
+            ("<p><b title=\"<script>, <title> and <i>\">x</b></p>", 4),
             ("<!-- <b> --><script>if (a<b) x('</b>')</script>", 5),
         ] {
             let nodes = estimate(&html.repeat(20_000), MOST).unwrap();
             assert!(nodes <= tags * 20_000 * 6, "{html}: {nodes}");
+        }
+    }
+
+    #[test]
+    fn tags_end_where_they_do() {
+        for (tag, rest) in [
+            ("a", ""), ("a a", ""), ("a/", ""), ("a a=1", " b"), ("a a='>'", ""), ("a a = \">'\" b", ""), ("a a='1'b=\">\"", ""),
+            ("a a=it's", "'"), ("a 'a", "'"), ("a =a", "'"), ("a ='", "'"), ("a a=", "'"), ("a a/='", "'"), ("a a=/", ""), ("a\n<b", "'"),
+            ("a<b='", "'"), ("a='", "'"),
+        ] {
+            let text = format!("{tag}>{rest}>");
+            assert_eq!(end_of_tag(text.as_bytes(), 0, &mut 100), Some(tag.len()), "{text}");
+        }
+        assert_eq!(end_of_tag(b"a a='>", 0, &mut 100), Some(6));
+        assert_eq!(end_of_tag(b"a a='>", 0, &mut 5), None);
+        let mut budget = 9;
+        assert_eq!((end_of_tag(b"<b a=1>x", 1, &mut budget), budget), (Some(6), 4));
+    }
+
+    #[test]
+    fn scripts_end_where_they_do() {
+        for script in [
+            "", "<script>", "</scriptx>", "<!--", "<!-- -->", "<!--><script>", "<!-- --><script>", "<!--<scripts>",
+            "<!--<script></SCRIPT >", "<!--<script></script><script/></script>", "<!--<script>-->", "<!-- <!-- <script> --> ",
+        ] {
+            let text = format!("{script}</script>");
+            assert_eq!(end_of_script(text.as_bytes(), 0, &mut 1000), script.len(), "{text}");
+            assert_eq!(end_of_script(text.as_bytes(), 0, &mut 0), text.len(), "{text}");
+        }
+    }
+
+    /// Markup that only looks as if it was in the quotes of a tag.
+    #[test]
+    fn nothing_hides_in_quotes() {
+        let open: String = (0..5000).map(|i| format!("<b id={i}>")).collect();
+        let bomb = format!("<p>{open}</p>{}", "<p>x</p>".repeat(20_000));
+        for before in [
+            "</x a=\"<i c='\">", "<x a=\"<i c='\">", "<!x <i c='>", "<?x <i c='>", "</ <i c='>", "<!--<i c='-->",
+            "<!doctype html \"<i c='>", "<svg><![CDATA[><i c=']]></svg>", "<title><i c='</title>", "<title></titlex><i c='</title>",
+            "<title a='</title>'><i c='</title>", "<textarea><i c='</textarea>", "<style><i c='</style>", "<script><i c='</script>",
+            "<script><!--<script></script><i c='</script>", "<noscript><script><!--<script></script></noscript><i c='</script>",
+            "<svg><title><i c='</title>'></title></svg><!--<i c='-->", "<x<y='>", "<x y=z'>", "<x 'y>", "<x ='>", "<1 '", "< i c='",
+        ] {
+            assert_eq!(estimate(&format!("{before}{bomb}'>"), MOST), None, "{before}");
         }
     }
 
@@ -316,6 +467,13 @@ mod tests {
             format!("<p>{open}</p><!--{close}-->{blocks}"),
             format!("<p>{open}</p><i title='>{close}'>{blocks}"),
             format!("<p>{open}</p><style>{close}</style>{blocks}"),
+            format!("<p>{open}</p><i title = \"'>{close}\">{blocks}"),
+            format!("<p>{open}</p></i title='{close}'>{blocks}"),
+            format!("<p>{open}</p><!x {close}{blocks}").replace("</b>", "</b "),
+            format!("<p>{open}</p><i a='1'title='>{close}'>{blocks}"),
+            format!("<p>{open}{}", "<p>x".repeat(20_000)),
+            format!("<p>{open}{}", "<div>x</div>".repeat(20_000)),
+            format!("<a>{open}{}", "<a>x".repeat(20_000)),
             (0..5000).map(|i| format!("<div><b id={i}></div>")).collect::<String>() + &blocks,
             "<div>".repeat(200_000),
             format!("{}{}", "<div>".repeat(100_000), "</span>".repeat(100_000)),
@@ -323,12 +481,16 @@ mod tests {
             assert_eq!(estimate(&html, MOST), None, "{}", &html[..60]);
         }
         // Nor does looking at it take long.
-        for odd in ["<!--", "<a", "<script>", "<a '", "<a \"<", "</b", "<", "<li>"] {
+        for odd in ["<!--", "<a", "<script>", "<a '", "<a \"<", "</b", "<", "<li>", "<a x='", "<a x=\"<a x='", "<a =", "<a x= "] {
             estimate(&odd.repeat(1_000_000), MOST);
         }
         let links: String = (0..20_000).map(|i| format!("<div><a href={i}>x</div>")).collect();
         assert!(estimate(&links, MOST).is_some());
-        // Properly closed, it is fine.
+        // Properly closed, it is fine, whatever is in it.
+        let each: String = (0..20_000).map(|i| format!("<b id={i}><div>x</div></b><!--</b>-->")).collect();
+        assert!(estimate(&each, MOST).is_some());
+        let script = "<script>x = '<title><b></i>' + \"<!--\"</script>";
+        assert!(estimate(&format!("{script}{each}"), MOST).is_some());
         assert!(estimate(&format!("<p>{open}{close}</p>{blocks}"), MOST).is_some());
     }
 }

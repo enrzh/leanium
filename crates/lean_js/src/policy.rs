@@ -82,6 +82,25 @@ pub(crate) fn start(scope: &v8::PinScope<'_, '_, ()>, context: v8::Local<v8::Con
     }
 }
 
+/// Whether an element is a `<meta>` that can set a policy.
+pub(crate) fn may_be_set_by(doc: &Document, node: NodeId) -> bool {
+    doc.is_alive(node)
+        && doc.tag(node) == Some(atoms::META)
+        && (doc.attr(node, atoms::HTTP_EQUIV).is_some()
+            || doc.attr(node, atoms::NAME).is_some_and(|n| n.trim().eq_ignore_ascii_case("referrer")))
+}
+
+/// Has the host read the policies of `<meta>` elements again. With the first
+/// one, the questions begin.
+pub(crate) fn meta_changed(scope: &mut v8::PinScope) {
+    let shared = ffi::shared(scope);
+    shared.host.borrow_mut().meta_changed(&shared.state.borrow().doc);
+    if !shared.policed.get() {
+        let context = scope.get_current_context();
+        start(scope, context);
+    }
+}
+
 /// Asks the host.
 fn ask(shared: &Shared, check: ContentCheck) -> bool {
     shared.host.borrow_mut().allows(&check)
@@ -266,8 +285,8 @@ pub(crate) fn admit_module(shared: &Shared, url: &str, integrity: &str, meta: &S
         )
 }
 
-/// Hides the nonce of a `<link>` that came into the document.
-pub(crate) fn admit_link(shared: &Shared, state: &mut State, node: NodeId) {
+/// Hides the nonce of an element that came into the document.
+pub(crate) fn hide_arrived_nonce(shared: &Shared, state: &mut State, node: NodeId) {
     if state.policy.on {
         hide_nonce(shared, state, node);
     }

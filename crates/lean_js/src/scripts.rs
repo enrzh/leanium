@@ -117,6 +117,11 @@ fn settle_now(scope: &mut v8::PinScope) {
         for reaction in reactions {
             react(scope, reaction);
         }
+        // Before anything that came with it. Once for all, as reading the
+        // policies takes a walk through the document.
+        if arrived.iter().any(|&n| policy::may_be_set_by(&shared.state.borrow().doc, n)) {
+            policy::meta_changed(scope);
+        }
         for node in arrived {
             if let Some(source) = prepare(scope, node) {
                 run_inline(scope, node, &source);
@@ -155,10 +160,14 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         if !sheet || state.doc.attr(node, atoms::DISABLED).is_some() {
             return None;
         }
-        policy::admit_link(shared, state, node);
+        policy::hide_arrived_nonce(shared, state, node);
         let href = state.doc.attr(node, atoms::HREF)?.to_owned();
         (ResourceKind::Stylesheet, href)
     } else {
+        if state.doc.tag(node) == Some(atoms::SCRIPT) {
+            // Also of one that does not run, now or ever.
+            policy::hide_arrived_nonce(shared, state, node);
+        }
         if state.doc.tag(node) != Some(atoms::SCRIPT) || state.started_scripts.contains(&node) {
             return None;
         }

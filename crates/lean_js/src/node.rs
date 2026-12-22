@@ -120,6 +120,7 @@ impl TreeIndex {
                 if let Some(tag) = doc.tag(n) {
                     if tag == atoms::SCRIPT
                         || tag == atoms::LINK
+                        || tag == atoms::META
                         || (policed && policy::is_watched(doc, n))
                     {
                         self.arrived.push(n);
@@ -497,6 +498,8 @@ impl State {
             }
         } else if name == atoms::NONCE {
             policy::nonce_changed(self, el);
+        } else if self.doc.tag(el) == Some(atoms::META) && self.index.bit(el) {
+            self.index.arrived.push(el);
         }
         self.record(MutationRecord::Attribute { element: el, name });
     }

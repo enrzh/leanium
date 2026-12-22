@@ -235,11 +235,19 @@ pub trait JsHost {
         None
     }
 
-    /// Whether the document has a content security policy. Asked once per
-    /// document; if there is none, the runtime never calls
-    /// [`allows`](JsHost::allows), and nonces stay readable.
+    /// Whether the document has a content security policy. Asked at the start
+    /// of a document and after [`meta_changed`](JsHost::meta_changed); while
+    /// there is none, the runtime never calls [`allows`](JsHost::allows), and
+    /// nonces stay readable.
     fn has_content_policy(&mut self) -> bool {
         false
+    }
+
+    /// Script has put a `<meta>` into the document, or changed one there, that
+    /// may set a content security policy or a referrer policy. What it says
+    /// counts from now on, also for the rest of the running script.
+    fn meta_changed(&mut self, document: &Document) {
+        let _ = document;
     }
 
     /// Whether the policy allows some content. The host reports violations.

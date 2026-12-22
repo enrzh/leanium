@@ -58,6 +58,7 @@ pub use host::{
     FetchRedirect, FetchRequest, FetchResponse, JsHost, LogLevel, ResponseInfo, ResponseKind,
 };
 pub use limits::JsLimits;
+pub use markup::estimate as estimate_markup;
 pub use modules::ModuleScript;
 pub use mutation::{MutationRecord, Mutations};
 pub use platform::JsMode;
