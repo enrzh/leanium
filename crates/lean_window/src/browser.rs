@@ -440,6 +440,11 @@ pub struct Browser {
     showing: Showing,
     entered: Option<Entered>,
     returns: Vec<Return>,
+    /// When the window got a size that the page was not told yet, and one that
+    /// it was told but is not shown at yet.
+    resized: (Option<Instant>, Option<Instant>),
+    /// Times until it was, in ms.
+    resizes: Vec<f32>,
     pressure: OsPressure,
     /// When to look at the memory again.
     tend_at: Instant,
@@ -522,6 +527,8 @@ impl Browser {
             showing: Showing::default(),
             entered: None,
             returns: Vec::new(),
+            resized: (None, None),
+            resizes: Vec::new(),
             pressure,
             tend_at: Instant::now() + TEND,
             trimmed: false,
@@ -555,6 +562,7 @@ impl Browser {
         }
         self.set_size(size, scale);
         self.resize_at.get_or_insert(now);
+        self.resized.0.get_or_insert(now);
         self.refresh_tiles();
     }
 
@@ -733,6 +741,12 @@ impl Browser {
             .collect()
     }
 
+    /// Times from a new window size to the first frame with a layout that takes
+    /// it into account, in ms.
+    pub fn resize_latency(&self) -> impl Iterator<Item = f32> + '_ {
+        self.resizes.iter().copied()
+    }
+
     /// How long it took to show tabs again.
     pub fn returns(&self) -> &[Return] {
         &self.returns
@@ -838,6 +852,7 @@ impl Browser {
     }
 
     fn leave_tab(&mut self, now: Instant) {
+        self.resized = (None, None);
         self.adopt_layout(self.active);
         self.take_picture();
         self.entered = None;
@@ -1073,6 +1088,7 @@ impl Browser {
                 } else if s.asked != viewport {
                     s.asked = viewport;
                     s.page.send(Command::Resize(viewport));
+                    self.resized.1 = self.resized.0.take();
                     self.resize_at = Some(now + RESIZE_BEAT);
                 }
             }
@@ -2205,6 +2221,11 @@ impl Browser {
 
     /// Records the times of the frame that [`draw`](Self::draw) composed.
     pub fn frame_done(&mut self, started: Instant, presented: Instant, period: Duration) {
+        if self.shown().is_some_and(|s| s.asked == s.info.viewport) {
+            if let Some(at) = self.resized.1.take().filter(|_| self.resizes.len() < 1000) {
+                self.resizes.push(presented.saturating_duration_since(at).as_secs_f32() * 1000.0);
+            }
+        }
         if let Some(e) = &mut self.entered {
             let after = presented.saturating_duration_since(e.at);
             let page = self.showing == Showing::Page && self.gaps == Gaps::default();

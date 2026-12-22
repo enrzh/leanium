@@ -567,6 +567,7 @@ impl Runner {
             .object("frame_interval_ms", spread(b.stats.intervals()))
             .object("input_latency_ms", spread(b.stats.latency()))
             .object("update_latency_ms", spread(Spread::of(b.update_latency())))
+            .object("resize_ms", spread(Spread::of(b.resize_latency())))
             .object(
                 "wait_loaded_ms",
                 spread(Spread::of(self.loads_ms.iter().copied())),
