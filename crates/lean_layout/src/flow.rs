@@ -237,7 +237,7 @@ impl Engine<'_> {
                 (k.x, k.y) = (cx - px, y);
             } else if b.has(FLOAT) {
                 self.place_float(c, fl, px, cx, cw, ch, None, full);
-            } else {
+            } else if b.extra & LEGEND == 0 {
                 crate::engine::deep(|| self.flow_block(c, id, fl, px, cx, cw, ch, full));
             }
             c = b.next;

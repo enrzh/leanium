@@ -7,7 +7,7 @@ use std::rc::Rc;
 use lean_paint::{
     BaseDirection, FontContext, FontFamily, FontRequest, GenericFamily, ShapeOptions, ShapedRun,
 };
-use lean_style::{ComputedStyle, FontStyle, LineHeight, TextStyle};
+use lean_style::{ComputedStyle, FontStyle, FontVariantCaps, LineHeight, TextStyle};
 
 use crate::boxes::NONE;
 use crate::words::{Joins, Words};
@@ -31,7 +31,12 @@ pub struct FontInfo {
     pub space: f32,
     pub letter_spacing: f32,
     pub word_spacing: f32,
+    /// Lowercase letters are shown as small capitals.
+    pub small_caps: bool,
 }
+
+/// Size of small capitals.
+const SMALL: f32 = 0.8;
 
 impl FontInfo {
     pub fn line_height(&self) -> f32 {
@@ -42,7 +47,7 @@ impl FontInfo {
         let i = self;
         let f = f32::to_bits;
         [
-            i.request,
+            i.request | u32::from(i.small_caps) << 31,
             f(i.size),
             f(i.ascent),
             f(i.descent),
@@ -227,6 +232,7 @@ impl TextCache {
             space: space + t.word_spacing,
             letter_spacing: t.letter_spacing,
             word_spacing: t.word_spacing,
+            small_caps: t.font_variant_caps == FontVariantCaps::SmallCaps,
         }
     }
 
@@ -239,6 +245,81 @@ impl TextCache {
         fonts: &FontContext,
     ) -> Vec<ShapedRun> {
         let i = &self.infos[info as usize];
+        if i.small_caps && text.chars().any(char::is_lowercase) {
+            return self.small_caps(i, rtl, text, fonts);
+        }
+        // The levels only disagree with the letters when `unicode-bidi` or a
+        // control character turns them around.
+        let turned = text.chars().any(|c| match rtl {
+            true => c.is_ascii_alphanumeric(),
+            false => matches!(c as u32, 0x590..=0x8FF),
+        });
+        if turned {
+            let mark = if rtl { '\u{202E}' } else { '\u{202D}' };
+            let mut runs = self.shape_as(i, i.size, rtl, &format!("{mark}{text}"), fonts);
+            for r in &mut runs {
+                r.glyphs.retain(|g| g.cluster >= 3);
+                for g in &mut r.glyphs {
+                    g.cluster -= 3;
+                }
+                let range = r.text_range.clone();
+                r.text_range = range.start.saturating_sub(3)..range.end.saturating_sub(3);
+                r.advance = r.glyphs.iter().map(|g| g.x_advance).sum();
+            }
+            runs.retain(|r| !r.glyphs.is_empty());
+            return runs;
+        }
+        self.shape_as(i, i.size, rtl, text, fonts)
+    }
+
+    /// Shapes lowercase letters as smaller capital ones.
+    fn small_caps(
+        &self,
+        i: &FontInfo,
+        rtl: bool,
+        text: &str,
+        fonts: &FontContext,
+    ) -> Vec<ShapedRun> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            let rest = &text[at..];
+            let small = rest.starts_with(char::is_lowercase);
+            let end = rest.find(|c: char| c.is_lowercase() != small);
+            let part = &rest[..end.unwrap_or(rest.len())];
+            // Where each byte of the shaped text comes from.
+            let (mut upper, mut from) = (String::new(), Vec::new());
+            for (k, c) in part.char_indices() {
+                if small {
+                    upper.extend(c.to_uppercase());
+                } else {
+                    upper.push(c);
+                }
+                from.resize(upper.len(), at + k);
+            }
+            from.push(at + part.len());
+            let size = if small { i.size * SMALL } else { i.size };
+            let source = |b: usize| from[b.min(from.len() - 1)];
+            for mut r in self.shape_as(i, size, rtl, &upper, fonts) {
+                for g in &mut r.glyphs {
+                    g.cluster = source(g.cluster as usize) as u32;
+                }
+                r.text_range = source(r.text_range.start)..source(r.text_range.end);
+                out.push(r);
+            }
+            at += part.len();
+        }
+        out
+    }
+
+    fn shape_as(
+        &self,
+        i: &FontInfo,
+        size: f32,
+        rtl: bool,
+        text: &str,
+        fonts: &FontContext,
+    ) -> Vec<ShapedRun> {
         let options = ShapeOptions {
             direction: if rtl {
                 BaseDirection::Rtl
@@ -249,7 +330,7 @@ impl TextCache {
             word_spacing: i.word_spacing,
             ..Default::default()
         };
-        fonts.shape_with(text, &self.requests[i.request as usize], i.size, &options)
+        fonts.shape_with(text, &self.requests[i.request as usize], size, &options)
     }
 
     /// Shapes text of one style and direction.

@@ -151,6 +151,15 @@ impl Painter<'_> {
         if self.probe.is_some() {
             return self.touch(id, r, None);
         }
+        // The border of a fieldset starts at the middle of its legend.
+        let mut top = 0.0;
+        if b.first != NONE && b.kind == Kind::Block && !b.has(INLINE_KIDS) {
+            let l = self.t.b(b.first);
+            if l.extra & LEGEND != 0 {
+                top = ((l.h - st.visual.border_top_width) / 2.0).max(0.0);
+            }
+        }
+        let r = Rect::new(r.x, r.y + top, r.width, (r.height - top).max(0.0));
         let v = &st.visual;
         let mut e = self.edges(id);
         let mut corners = radii(st, r);
@@ -217,7 +226,89 @@ impl Painter<'_> {
                 }
             }
         }
+        let legend = b.first != NONE
+            && matches!(b.kind, Kind::Block)
+            && !b.has(INLINE_KIDS)
+            && self.t.b(b.first).extra & LEGEND != 0;
+        if legend {
+            // The border makes room for the legend.
+            let l = self.t.b(b.first);
+            let (left, right) = (r.x + l.x, r.x + l.x + l.w);
+            let end = r.y - top + l.y + l.h;
+            for part in [
+                Rect::new(r.x, r.y, left - r.x, r.height),
+                Rect::new(right, r.y, r.right() - right, r.height),
+                Rect::new(left, end, right - left, r.bottom() - end),
+            ] {
+                if part.width > 0.0 && part.height > 0.0 {
+                    self.list.push_clip_rect(part);
+                    self.border(id, r, corners, &e);
+                    self.list.pop_clip();
+                }
+            }
+            return;
+        }
         self.border(id, r, corners, &e);
+        if b.kind == Kind::Block && crate::update::has_columns(st) {
+            self.column_rules(id, r, &e);
+        }
+    }
+
+    /// The lines between columns.
+    fn column_rules(&mut self, id: u32, r: Rect, e: &Edges) {
+        let st = self.st(id);
+        let v = &st.rare;
+        let c = color(v.column_rule_color, st);
+        let side = border_side(v.column_rule_width, v.column_rule_style, c, 3);
+        if side.width <= 0.0 || side.color.a == 0 || r.height <= e.y() {
+            return;
+        }
+        let cw = r.width - e.x();
+        let (n, w, gap) = crate::columns::columns(st, cw);
+        // Only between columns that have something in them.
+        let reach = |t: &Tree, k: u32| match t.b(k).has(INLINE_KIDS) {
+            true => {
+                t.lines_of(k)
+                    .iter()
+                    .flat_map(|l| {
+                        let all = &t.frags[l.frag_start as usize..l.frag_end as usize];
+                        all.iter().map(|f| f.x)
+                    })
+                    .fold(0.0, f32::max)
+                    + t.b(k).x
+            }
+            false => t.b(k).x,
+        };
+        let mut last = 0.0f32;
+        let mut stack = vec![(id, 0.0)];
+        while let Some((at, x)) = stack.pop() {
+            let own = if at == id { 0.0 } else { x + self.t.b(at).x };
+            last = last.max(own).max(own - self.t.b(at).x + reach(self.t, at));
+            if !self.t.b(at).has(INLINE_KIDS) && stack.len() < 1000 {
+                stack.extend(self.t.children(at).map(|k| (k, own)));
+            }
+        }
+        for i in 1..n {
+            let x = e.left() + i as f32 * (w + gap) - gap / 2.0;
+            if x > last {
+                break;
+            }
+            self.list.border(Border {
+                rect: Rect::new(
+                    r.x + x - side.width / 2.0,
+                    r.y + e.top(),
+                    side.width,
+                    r.height - e.y(),
+                ),
+                radii: CornerRadii::ZERO,
+                sides: [
+                    BorderSide::new(0.0, side.color, side.style),
+                    BorderSide::new(0.0, side.color, side.style),
+                    BorderSide::new(0.0, side.color, side.style),
+                    side,
+                ],
+            });
+        }
     }
 
     /// The background of the canvas, on all of `area`.

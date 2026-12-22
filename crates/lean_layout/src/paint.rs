@@ -659,7 +659,7 @@ impl<'a> Painter<'a> {
         let lines = &t.lines[ifc.line_start as usize..ifc.line_end as usize];
         let mut top = self.visible.y - y - LINE_SLACK;
         let mut bottom = self.visible.bottom() - y + LINE_SLACK;
-        if t.b(id).extra & TALL_LINES != 0 {
+        if t.b(id).extra & (TALL_LINES | SHUFFLED) != 0 {
             (top, bottom) = (f32::NEG_INFINITY, f32::INFINITY);
         }
         let from = lines.partition_point(|l| l.y + l.h < top);
@@ -781,6 +781,9 @@ impl<'a> Painter<'a> {
                 .text_run(run.font_id, run.size_px, ink, at, f.w, none, Some(*d));
         }
         let end = self.runs(info, text, f, x, y, ink, lines.first().copied());
+        if f.hyphen {
+            self.runs(info, "-", f, end, y, ink, None);
+        }
         if f.ellipsis {
             let dots = self.texts.shape(info, false, "\u{2026}", self.fonts);
             let mut x = end;

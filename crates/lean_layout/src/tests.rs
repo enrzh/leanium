@@ -964,3 +964,145 @@ fn many_grid_items_and_floats() {
         "<i style='float:left;width:9px;height:9px'></i>".repeat(20_000)
     ));
 }
+
+// ----- quotes, directions, small capitals, hyphens, legends, columns -----
+
+#[test]
+fn quotes_follow_depth_language_and_style() {
+    let text = |html: &str| page(html).lines().concat();
+    assert_eq!(
+        text("<q>a<q>b</q></q>"),
+        "\u{201C}a\u{2018}b\u{2019}\u{201D}"
+    );
+    assert_eq!(
+        text("<p lang=de-AT><q>a<q>b</q></q>"),
+        "\u{201E}a\u{201A}b\u{2018}\u{201C}"
+    );
+    // The last pair is used for everything deeper.
+    let deep = "<p style=\"quotes:'<' '>' '(' ')'\"><q>a<q>b<q>c</q></q></q>";
+    assert_eq!(text(deep), "<a(b(c))>");
+    assert_eq!(text("<p style='quotes:none'><q>a</q>"), "a");
+}
+
+#[test]
+fn bdo_turns_letters_around() {
+    // Where the parts of the text start, from left to right.
+    let order = |html: &str| {
+        let p = page(html);
+        let t = &p.out.tree;
+        let mut all: Vec<_> = t
+            .frags
+            .iter()
+            .filter(|f| f.kind == FragKind::Text)
+            .collect();
+        all.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let text = |f: &&boxes::Frag| t.text[f.a as usize..(f.a + f.b) as usize].to_owned();
+        all.iter().map(text).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        order("<bdo dir=rtl><i>one</i><b>two</b></bdo>"),
+        ["two", "one"]
+    );
+    assert_eq!(
+        order("<bdo dir=ltr><i>\u{5d0}</i><b>\u{5d1}</b></bdo>"),
+        ["\u{5d0}", "\u{5d1}"]
+    );
+    // Glyphs of one run are turned, too: "i" is now right of "W".
+    let first = |html: &str| {
+        let list = page(html).paint();
+        let run = &list.text_runs()[0];
+        list.glyphs(run)[0].id
+    };
+    assert_eq!(first("<bdo dir=rtl>iW</bdo>"), first("W"));
+    // An isolated part does not reorder what is around it.
+    let isolated = "<span>\u{5d0}</span><bdi><i>1</i></bdi><b>\u{5d1}</b>";
+    assert_eq!(order(isolated).len(), 3);
+}
+
+#[test]
+fn small_capitals_are_smaller_capitals() {
+    let w = |t: &str, s: &str| {
+        let p = page(&format!("<span id=a style='{s}'>{t}</span>"));
+        p.rect("a").width
+    };
+    let small = "font-variant:small-caps";
+    assert!((w("abc", small) - w("ABC", "font-size:12.8px")).abs() < 0.3);
+    assert!((w("ABC 12", small) - w("ABC 12", "")).abs() < 0.1);
+    let mixed = w("A", "") + w("BC", "font-size:12.8px");
+    assert!((w("Abc", small) - mixed).abs() < 1.0);
+}
+
+#[test]
+fn soft_hyphens_show_only_at_line_ends() {
+    let p = page("<span id=a>co&shy;op</span>");
+    assert!((p.rect("a").width - width("coop")).abs() < 0.6);
+    let hyphens = |html: &str| {
+        let p = page(html);
+        let t = &p.out.tree;
+        (t.lines.len(), t.frags.iter().filter(|f| f.hyphen).count())
+    };
+    let wide = width("extra-") + 1.0;
+    let at = |w: f32, s: &str| hyphens(&format!("<p style='width:{w}px;{s}'>extra&shy;ordinary"));
+    assert_eq!(at(wide.max(width("ordinary") + 1.0), ""), (2, 1));
+    assert_eq!(at(700.0, ""), (1, 0));
+    assert_eq!(at(wide, "hyphens:none").1, 0);
+    // The narrowest width has room for the hyphen.
+    let p = page("<div id=a style='width:min-content'>mmmm&shy;i</div>");
+    assert!((p.rect("a").width - width("mmmm-")).abs() < 0.6);
+}
+
+#[test]
+fn legends_sit_on_the_border() {
+    let field = "margin:0;padding:5px;border:2px solid;width:300px";
+    let p = page(&format!(
+        "<fieldset id=f style='{field}'><legend id=l style='padding:0;width:80px'>x</legend>
+         <div id=d style='height:10px'></div></fieldset>"
+    ));
+    p.at("l", [7.0, 0.0, 80.0, 20.0]);
+    // Border, the rest of the legend, padding.
+    p.at("d", [7.0, 25.0, 300.0, 10.0]);
+    p.at("f", [0.0, 0.0, 314.0, 42.0]);
+    // Only a first legend, and only in a fieldset, is special.
+    let p = page("<div><legend id=l style='padding:0'>x</legend></div>");
+    p.at("l", [0.0, 0.0, 800.0, 20.0]);
+}
+
+#[test]
+fn columns_are_balanced() {
+    let block = |id: &str| format!("<div id={id} style='height:40px'></div>");
+    let all: String = ["a", "b", "c", "d", "e"].map(block).concat();
+    let p = page(&format!(
+        "<div id=m style='column-count:3;column-gap:10px;width:320px'>{all}</div><p id=n style='margin:0'>x"
+    ));
+    p.at("a", [0.0, 0.0, 100.0, 40.0]);
+    p.at("b", [0.0, 40.0, 100.0, 40.0]);
+    p.at("c", [110.0, 0.0, 100.0, 40.0]);
+    p.at("e", [220.0, 0.0, 100.0, 40.0]);
+    p.at("m", [0.0, 0.0, 320.0, 80.0]);
+    p.at("n", [0.0, 80.0, 800.0, 20.0]);
+    // A width makes as many as fit.
+    let p = page(&format!(
+        "<div style='column-width:150px;column-gap:10px;width:320px'>{all}</div>"
+    ));
+    p.at("d", [165.0, 0.0, 155.0, 40.0]);
+    // From right to left.
+    let p = page(&format!(
+        "<div style='columns:2;column-gap:10px;width:210px;direction:rtl'>{all}</div>"
+    ));
+    p.at("a", [110.0, 0.0, 100.0, 40.0]);
+    p.at("d", [0.0, 0.0, 100.0, 40.0]);
+}
+
+#[test]
+fn columns_cut_paragraphs_between_lines() {
+    let p = page(
+        "<div id=m style='columns:2;column-gap:10px;width:210px'><p id=p style='margin:0'>
+         a<br>b<br>c<br><img id=i style='width:9px;height:9px'></div>",
+    );
+    p.at("m", [0.0, 0.0, 210.0, 40.0]);
+    let i = p.rect("i");
+    assert!(i.x == 110.0 && i.y >= 20.0 && i.y < 40.0, "{i:?}");
+    let list = p.paint();
+    let at: Vec<_> = list.text_runs().iter().map(|r| r.origin.x).collect();
+    assert_eq!(at, [0.0, 0.0, 110.0]);
+}

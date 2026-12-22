@@ -597,6 +597,33 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Puts a legend onto the upper border of its fieldset and returns how
+    /// much room it takes below that.
+    fn place_legend(&mut self, id: u32, w: f32, outer: &Edges, full: bool) -> f32 {
+        let cw = (w - outer.x()).max(0.0);
+        let e = self.edges(id, cw);
+        let m = self.margins(id, cw);
+        let avail = cw - m[1] - m[3];
+        let own = match self.st(id).layout.width {
+            Dim::Auto => {
+                let (min, max) = self.outer_sizes(id);
+                max.min(avail.max(min))
+            }
+            _ => self.used_width(id, cw, avail, &e),
+        };
+        let h = self
+            .layout_root(id, own, None, Cb { w: cw, h: None }, full)
+            .h;
+        let x = match self.st(self.t.b(id).parent).text.direction {
+            lean_style::Direction::Rtl => w - outer.right() - m[1] - own,
+            _ => outer.left() + m[3],
+        };
+        let border = outer.border[0];
+        let b = self.t.m(id);
+        (b.x, b.y) = (x, ((border - h) / 2.0).max(0.0));
+        (h - border).max(0.0)
+    }
+
     /// Positions inside the box were changed from outside.
     pub fn forget(&mut self, id: u32) {
         if let Some(m) = self.memo.get_mut(&id) {
@@ -634,7 +661,13 @@ impl<'a> Engine<'a> {
             Kind::Control => return self.layout_control(id, key.w, key.h, e, full),
             _ => {}
         }
+        if crate::update::has_columns(self.st(id)) && !b.has(BUTTON) {
+            return self.layout_columns(id, key.w, key.h, e);
+        }
         let mut fl = Flow::new(e.top());
+        if b.first != NONE && !b.has(INLINE_KIDS) && self.t.b(b.first).extra & LEGEND != 0 {
+            fl = Flow::new(e.top() + self.place_legend(b.first, key.w, e, full));
+        }
         let inner = key.h.map(|h| (h - e.y()).max(0.0));
         let cw = (key.w - e.x()).max(0.0);
         self.flow_inside(id, &mut fl, 0.0, e.left(), cw, inner, full);

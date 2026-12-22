@@ -28,6 +28,7 @@ mod background;
 mod boxes;
 mod breaks;
 mod build;
+mod columns;
 mod engine;
 mod finish;
 mod flex;

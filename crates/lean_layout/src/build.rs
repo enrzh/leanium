@@ -11,8 +11,8 @@ use std::rc::Rc;
 use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_style::{
     BackgroundImage, ComputedStyle, Content, ContentItem, Display, Float, LengthOrAuto,
-    LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Rgba, Size, StyleMap,
-    TextStyle, TextTransform, WhiteSpace, ZIndex,
+    LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Quotes, Rgba, Size,
+    StyleMap, TextStyle, TextTransform, WhiteSpace, ZIndex,
 };
 
 use crate::boxes::*;
@@ -459,10 +459,26 @@ impl<'a> Builder<'a> {
         if html && tag == a::BUTTON {
             flags |= BUTTON | BFC;
         }
-        if is_root {
+        if is_root || html && tag == a::FIELDSET {
             flags |= BFC;
         }
         self.open(kind, class_of(&st), style, Some(node), flags);
+        if html && tag == a::LEGEND && kind == Kind::Block {
+            let id = self.top().id;
+            let b = *self.tree.b(id);
+            let outer = self.doc.parent(node).filter(|p| {
+                b.parent != NONE && {
+                    let p = p.index() as u32;
+                    self.tree.b(b.parent).node == p && self.tree.b(b.parent).kind == Kind::Block
+                }
+            });
+            let first = b.parent != NONE && self.tree.b(b.parent).first == id;
+            if first && b.in_flow() && outer.is_some_and(|p| self.doc.tag(p) == Some(a::FIELDSET)) {
+                let b = self.tree.m(id);
+                b.extra |= LEGEND;
+                b.flags |= BFC;
+            }
+        }
         if matches!(kind, Kind::Cell | Kind::Column | Kind::ColumnGroup) && html {
             let span = |name, max: u32| {
                 let v = self
@@ -1380,23 +1396,15 @@ impl<'a> Builder<'a> {
                     self.text(&t, style, deco, None);
                 }
                 ContentItem::OpenQuote => {
-                    let q = if self.quotes == 0 {
-                        "\u{201C}"
-                    } else {
-                        "\u{2018}"
-                    };
+                    let q = self.quote(node, style, 0);
                     self.quotes += 1;
-                    self.text(q, style, deco, None);
+                    self.text(&q, style, deco, None);
                 }
                 ContentItem::CloseQuote => {
                     self.entangled |= self.part && self.quotes == 0;
                     self.quotes = self.quotes.saturating_sub(1);
-                    let q = if self.quotes == 0 {
-                        "\u{201D}"
-                    } else {
-                        "\u{2019}"
-                    };
-                    self.text(q, style, deco, None);
+                    let q = self.quote(node, style, 1);
+                    self.text(&q, style, deco, None);
                 }
                 ContentItem::NoOpenQuote => self.quotes += 1,
                 ContentItem::NoCloseQuote => self.quotes = self.quotes.saturating_sub(1),
@@ -1405,6 +1413,37 @@ impl<'a> Builder<'a> {
         if boxed {
             self.close_ctx();
         }
+    }
+
+    /// The quotation mark for the current depth: 0 opens, 1 closes.
+    fn quote(&self, node: NodeId, style: u32, side: usize) -> Rc<str> {
+        let depth = self.quotes;
+        match &self.styles[style as usize].text.quotes {
+            Quotes::None => return "".into(),
+            Quotes::Pairs(p) => {
+                let pair = p.get(depth.min(p.len().saturating_sub(1)));
+                return pair.map_or("".into(), |p| [&p.0, &p.1][side].clone());
+            }
+            Quotes::Auto => {}
+        }
+        let mut up = std::iter::once(node).chain(self.doc.ancestors(node));
+        let lang = up.find_map(|n| self.doc.attr(n, a::LANG)).unwrap_or("");
+        let lang = lang.split('-').next().unwrap_or("").to_ascii_lowercase();
+        let marks = match &*lang {
+            "de" | "cs" | "sk" | "sl" | "et" | "lt" | "is" => {
+                ["\u{201E}\u{201C}", "\u{201A}\u{2018}"]
+            }
+            "pl" | "ro" | "hu" => ["\u{201E}\u{201D}", "\u{AB}\u{BB}"],
+            "fr" | "it" | "es" | "pt" | "el" | "no" | "nb" | "nn" => {
+                ["\u{AB}\u{BB}", "\u{201C}\u{201D}"]
+            }
+            "ru" | "uk" | "be" | "bg" => ["\u{AB}\u{BB}", "\u{201E}\u{201C}"],
+            "sv" | "fi" => ["\u{201D}\u{201D}", "\u{2019}\u{2019}"],
+            "ja" | "zh" => ["\u{300C}\u{300D}", "\u{300E}\u{300F}"],
+            _ => ["\u{201C}\u{201D}", "\u{2018}\u{2019}"],
+        };
+        let mark = marks[depth.min(1)].chars().nth(side);
+        mark.map_or("".into(), |c| c.to_string().into())
     }
 
     /// Applies `counter-reset` and `counter-increment`.

@@ -21,9 +21,9 @@ impl Random {
     }
 }
 
-const TAGS: [&str; 20] = [
+const TAGS: [&str; 24] = [
     "div", "span", "p", "table", "tr", "td", "ul", "li", "a", "img", "button", "input", "b",
-    "center", "br", "tbody", "caption", "select", "h1", "pre",
+    "center", "br", "tbody", "caption", "select", "h1", "pre", "fieldset", "legend", "bdo", "q",
 ];
 pub const PROPS: &[&str] = &[
     "display:flex",
@@ -82,13 +82,20 @@ pub const PROPS: &[&str] = &[
     "position:sticky",
     "text-indent:40px",
     "clip:rect(0,5px,5px,0)",
+    "column-count:3",
+    "columns:90px;column-rule:2px solid",
+    "font-variant:small-caps",
+    "unicode-bidi:bidi-override;direction:rtl",
+    "unicode-bidi:isolate",
+    "quotes:'<' '>'",
 ];
-const WORDS: [&str; 7] = [
+const WORDS: [&str; 8] = [
     "x ",
     "hello world ",
     "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ",
     "\n",
     "supercalifragilistic",
+    "super\u{ad}cali\u{ad}fragi\u{ad}listic ",
     "\u{65e5}\u{672c}\u{8a9e} ",
     " ",
 ];

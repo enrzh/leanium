@@ -79,6 +79,10 @@ pub const FLOATED: u8 = 1 << 3;
 pub const DEAD: u8 = 1 << 4;
 /// In `BoxRec::extra`: more than the box can be scrolled to.
 pub const SPILLS: u8 = 1 << 5;
+/// In `BoxRec::extra`: the legend of a fieldset, always its first child.
+pub const LEGEND: u8 = 1 << 6;
+/// In `BoxRec::extra`: the lines are in columns, so not sorted by position.
+pub const SHUFFLED: u8 = 1 << 7;
 
 /// A box. `x`/`y` give the border box relative to the border box of the nearest
 /// ancestor that is not [`Kind::Inline`].
@@ -177,6 +181,8 @@ pub struct Frag {
     pub rtl: bool,
     /// The text continues with an ellipsis.
     pub ellipsis: bool,
+    /// A word is cut here; a hyphen follows.
+    pub hyphen: bool,
 }
 
 /// Natural size of replaced content and its picture.
@@ -359,6 +365,13 @@ impl Tree {
             tree: self,
             at: self.b(id).first,
         }
+    }
+
+    /// The lines of a box with inline content.
+    pub fn lines_of(&self, id: u32) -> &[Line] {
+        let ifc = self.ifcs.get(self.b(id).aux as usize);
+        let lines = ifc.and_then(|i| self.lines.get(i.line_start as usize..i.line_end as usize));
+        lines.unwrap_or(&[])
     }
 
     /// The nearest ancestor that `x`/`y` are relative to.

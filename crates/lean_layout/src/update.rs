@@ -149,6 +149,11 @@ impl Index {
     }
 }
 
+/// Whether the content goes into columns.
+pub fn has_columns(st: &ComputedStyle) -> bool {
+    st.rare.column_count.is_some() || st.rare.column_width.is_some()
+}
+
 /// Why a unit cannot be laid out alone.
 enum Stop {
     /// This box must be the unit, or contain it.
@@ -571,7 +576,7 @@ impl Update<'_> {
                 | Kind::Column
                 | Kind::ColumnGroup
         );
-        if b.node == 0 || part || b.has(FLOAT | ABS | ATOMIC | CAPTION) {
+        if b.node == 0 || part || b.extra & LEGEND != 0 || b.has(FLOAT | ABS | ATOMIC | CAPTION) {
             return false;
         }
         if id == self.r.root.0 || id == self.r.root.1 || b.extra & DEAD != 0 {
@@ -803,7 +808,11 @@ impl Update<'_> {
     fn around(&self, p: u32) -> Result<Around, Stop> {
         let b = self.b(p);
         let st = self.st(p);
-        if b.has(PCT_H | MARKER) || has_percent_padding(st) || st.rare.aspect_ratio.ratio.is_some()
+        let legend = b.first != NONE && self.b(b.first).extra & LEGEND != 0;
+        if legend
+            || b.has(PCT_H | MARKER)
+            || has_percent_padding(st)
+            || st.rare.aspect_ratio.ratio.is_some()
         {
             return Err(Stop::Climb(p));
         }
@@ -1143,7 +1152,7 @@ impl Update<'_> {
             let st = self.st(x);
             let l = &st.layout;
             let climb = Err(Stop::Climb(x));
-            if keyword_width(st) && !same_widths {
+            if keyword_width(st) && !same_widths || has_columns(st) {
                 return climb;
             }
             if self.closed(x) {

@@ -7,14 +7,16 @@
 
 use lean_paint::visual_order;
 use lean_style::{
-    BorderStyle, Clear, Color, ComputedStyle, Direction, OverflowWrap, TextAlign, TextOverflow,
-    VerticalAlign, WhiteSpace, WordBreak,
+    BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, OverflowWrap, TextAlign,
+    TextOverflow, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
 };
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Engine};
 use crate::flow::Flow;
 use crate::text::FontInfo;
+
+const SHY: &str = "\u{AD}";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Is {
@@ -100,6 +102,7 @@ struct Entry {
     part: Part,
     level: u8,
     ellipsis: bool,
+    hyphen: bool,
     /// Box: first line of the box.
     fresh: bool,
     group: u16,
@@ -144,6 +147,8 @@ pub struct Scratch {
     frags: Vec<Frag>,
     bidi: bool,
     rtl: bool,
+    /// The text has soft hyphens.
+    soft: bool,
     /// Next item to put on a line.
     next: usize,
 }
@@ -214,11 +219,116 @@ fn may_need_bidi(text: &str) -> bool {
         })
 }
 
+/// The levels of a text with control characters added at some offsets.
+fn marked_levels(text: &str, marks: &[(u32, char)], base: unicode_bidi::Level) -> Vec<u8> {
+    let mut marked = String::with_capacity(text.len() + marks.len() * 3);
+    // Whether a byte is one of `text`.
+    let mut own = Vec::with_capacity(marked.capacity());
+    let mut at = 0;
+    for (off, c) in marks {
+        let off = (*off as usize).min(text.len());
+        if let Some(part) = text.get(at..off) {
+            marked.push_str(part);
+            own.resize(marked.len(), true);
+            at = off;
+        }
+        marked.push(*c);
+        own.resize(marked.len(), false);
+    }
+    marked.push_str(text.get(at..).unwrap_or(""));
+    own.resize(marked.len(), true);
+    let info = unicode_bidi::BidiInfo::new(&marked, Some(base));
+    let levels = info.levels.iter().zip(own);
+    levels.filter(|l| l.1).map(|l| l.0.number()).collect()
+}
+
+/// The control characters that do what `unicode-bidi` asks for, at the start
+/// and the end of a box.
+fn controls(st: &ComputedStyle) -> (&'static [char], &'static [char]) {
+    let rtl = st.text.direction == Direction::Rtl;
+    match st.rare.unicode_bidi {
+        UnicodeBidi::Normal => (&[], &[]),
+        UnicodeBidi::Embed if rtl => (&['\u{202B}'], &['\u{202C}']),
+        UnicodeBidi::Embed => (&['\u{202A}'], &['\u{202C}']),
+        UnicodeBidi::Isolate if rtl => (&['\u{2067}'], &['\u{2069}']),
+        UnicodeBidi::Isolate => (&['\u{2066}'], &['\u{2069}']),
+        UnicodeBidi::BidiOverride if rtl => (&['\u{202E}'], &['\u{202C}']),
+        UnicodeBidi::BidiOverride => (&['\u{202D}'], &['\u{202C}']),
+        UnicodeBidi::IsolateOverride if rtl => {
+            (&['\u{2068}', '\u{202E}'], &['\u{202C}', '\u{2069}'])
+        }
+        UnicodeBidi::IsolateOverride => (&['\u{2068}', '\u{202D}'], &['\u{202C}', '\u{2069}']),
+        UnicodeBidi::Plaintext => (&['\u{2068}'], &['\u{2069}']),
+    }
+}
+
 fn nowrap(ws: WhiteSpace) -> bool {
     matches!(ws, WhiteSpace::Nowrap | WhiteSpace::Pre)
 }
 
 impl Engine<'_> {
+    /// Control characters for the inline boxes with `unicode-bidi`, by offset
+    /// in the text.
+    fn direction_marks(&self, id: u32) -> Vec<(u32, char)> {
+        let mut out = Vec::new();
+        let mut add = |off: u32, chars: &[char]| out.extend(chars.iter().map(|c| (off, *c)));
+        let own = match self.st(id).rare.unicode_bidi {
+            // Blocks are isolated anyway.
+            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride => controls(self.st(id)),
+            _ => (&[][..], &[][..]),
+        };
+        add(0, own.0);
+        let (mut off, mut parent, mut at) = (0, id, self.t.b(id).first);
+        loop {
+            if at == NONE {
+                if parent == id {
+                    break;
+                }
+                add(off, controls(self.st(parent)).1);
+                (at, parent) = (self.t.b(parent).next, self.t.b(parent).parent);
+                continue;
+            }
+            let k = self.t.b(at);
+            match k.kind {
+                _ if k.has(ABS | FLOAT) => {}
+                Kind::Inline => {
+                    add(off, controls(self.st(at)).0);
+                    (parent, at) = (at, k.first);
+                    continue;
+                }
+                Kind::Text => off += k.aux,
+                Kind::Break => off += 1,
+                _ => off += 3,
+            }
+            at = k.next;
+        }
+        add(off, own.1);
+        out
+    }
+
+    /// Whether the text before `q` ends with a soft hyphen, which shows when
+    /// the line ends there, and the width of the hyphen.
+    fn hyphen(&mut self, s: &Scratch, base: u32, q: u32) -> f32 {
+        let text = &self.t.text.as_bytes()[base as usize..];
+        if !s.soft || q < 2 || text.get(q as usize - 2..q as usize) != Some(SHY.as_bytes()) {
+            return 0.0;
+        }
+        let i = s.items.partition_point(|k| k.off < q);
+        let text = s.items[..i].iter().rev().find(|k| k.is == Is::Text);
+        let Some(id) = text.map(|k| k.id) else {
+            return 0.0;
+        };
+        let st = self.st(id);
+        if st.text.hyphens == Hyphens::None {
+            return 0.0;
+        }
+        let info = self
+            .texts
+            .index(self.t.b(id).style, self.styles, self.fonts);
+        let runs = self.texts.shape(info, false, "-", self.fonts);
+        runs.iter().map(|r| r.advance).sum()
+    }
+
     /// Collects the content of a block container and measures it. Without
     /// `cb` the content is only prepared for intrinsic sizes.
     fn gather(&mut self, id: u32, s: &mut Scratch, cb: Option<Cb>, full: bool) {
@@ -231,14 +341,20 @@ impl Engine<'_> {
         let range = base..base + ifc.text_len as usize;
         s.rtl = self.st(id).text.direction == Direction::Rtl;
         let text = self.t.text.get(range.clone()).unwrap_or("");
-        s.bidi = s.rtl || may_need_bidi(text);
+        let marks = self.direction_marks(id);
+        s.bidi = s.rtl || !marks.is_empty() || may_need_bidi(text);
+        s.soft = !text.is_ascii() && text.contains(SHY);
         let levels = if s.bidi {
             let level = match s.rtl {
                 true => unicode_bidi::Level::rtl(),
                 false => unicode_bidi::Level::ltr(),
             };
-            let info = unicode_bidi::BidiInfo::new(text, Some(level));
-            info.levels.iter().map(|l| l.number()).collect()
+            if marks.is_empty() {
+                let info = unicode_bidi::BidiInfo::new(text, Some(level));
+                info.levels.iter().map(|l| l.number()).collect()
+            } else {
+                marked_levels(text, &marks, level)
+            }
         } else {
             Vec::new()
         };
@@ -622,7 +738,8 @@ impl Engine<'_> {
             } else {
                 w - give - trail
             };
-            min = min.max(word + if p == 0 { indent } else { 0.0 });
+            let hyphen = self.hyphen(&s, base, q);
+            min = min.max(word + hyphen + if p == 0 { indent } else { 0.0 });
             line += w;
             max = max.max(line - trail);
             if forced {
@@ -813,6 +930,25 @@ impl Engine<'_> {
             }
             let mut w = s.width(p, q) + take_extras(&s.extras, &mut extra_at, q, last).0;
             let mut tail = s.width(self.trimmed(base, p, q, s), q);
+            if s.soft && !last {
+                let hyphen = self.hyphen(s, base, q);
+                if hyphen > 0.0 {
+                    // No hyphen if the rest of the word fits, too.
+                    let mut k = i + 1;
+                    let mut end = q;
+                    while end == q || self.hyphen(s, base, end) > 0.0 {
+                        end = s.breaks.get(k).map_or(len, |b| b.0);
+                        k += 1;
+                        if end == len {
+                            break;
+                        }
+                    }
+                    let whole = s.width(p, self.trimmed(base, p, end, s));
+                    if used + whole > r - l - indent + EPS {
+                        tail -= hyphen;
+                    }
+                }
+            }
             loop {
                 let room = r - l - indent;
                 if used + w - tail <= room + EPS || (p == q && start == p) {
@@ -1103,6 +1239,15 @@ impl Engine<'_> {
             }
             s.next += 1;
         }
+        if s.soft && how == End::Soft {
+            let w = self.hyphen(s, base, end);
+            let text = s.entries.iter_mut().rfind(|e| e.part == Part::Text);
+            if let (Some(e), true) = (text, w > 0.0) {
+                e.hyphen = true;
+                e.w += w;
+                pen += w;
+            }
+        }
         let n = s.entries.len() as u32;
         for o in &s.open {
             if let Some(e) = s.entries.get_mut(o.entry as usize) {
@@ -1186,6 +1331,7 @@ impl Engine<'_> {
                     kind: FragKind::Text,
                     rtl: e.level % 2 == 1,
                     ellipsis: e.ellipsis,
+                    hyphen: e.hyphen,
                 }),
                 Part::Atom => {
                     let a = s.atoms[e.a as usize];
@@ -1202,6 +1348,7 @@ impl Engine<'_> {
                         kind: FragKind::Atom,
                         rtl: false,
                         ellipsis: false,
+                        hyphen: false,
                     });
                 }
                 Part::Box => {
@@ -1263,6 +1410,7 @@ impl Engine<'_> {
                 kind: FragKind::Box,
                 rtl: false,
                 ellipsis: false,
+                hyphen: false,
             });
         }
     }
@@ -1413,6 +1561,7 @@ impl Entry {
         part: Part::Space,
         level: 0,
         ellipsis: false,
+        hyphen: false,
         fresh: false,
         group: 0,
         id: 0,
