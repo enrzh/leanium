@@ -1407,7 +1407,10 @@ dependencies = [
 name = "lean_js"
 version = "0.0.1"
 dependencies = [
+ "encoding_rs",
+ "getrandom 0.4.4",
  "lean_dom",
+ "url",
  "v8",
 ]
 
@@ -1492,6 +1495,7 @@ version = "0.0.1"
 dependencies = [
  "encoding_rs",
  "lean_dom",
+ "lean_js",
  "lean_layout",
  "lean_net",
  "lean_paint",

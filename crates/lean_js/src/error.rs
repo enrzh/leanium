@@ -62,7 +62,7 @@ impl JsError {
         }
         if let Some(line) = message.get_line_number(scope) {
             err.line = line as u32;
-            err.column = message.get_start_column() as u32 + 1;
+            err.column = (message.get_start_column() as u32).wrapping_add(1);
         }
         // Reading `stack` could run a user-defined getter; only native errors
         // have the internal one.
