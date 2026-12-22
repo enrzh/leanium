@@ -1382,3 +1382,47 @@ fn details_and_summary() {
     assert_eq!(p.rect("p").y, 56.0);
     assert!(p.lines()[0].starts_with('\u{25BE}'), "{:?}", p.lines());
 }
+
+#[test]
+fn background_image_after_a_shorthand_without_one() {
+    let p = page("<style>div{background:white top right no-repeat;background-size:25px auto}div{background-image:url(a-24x24r.png)}</style><div style='height:50px'>x");
+    assert_eq!(
+        p.paint().images()[0].dest,
+        Rect::new(775.0, 0.0, 25.0, 25.0)
+    );
+}
+
+#[test]
+fn quirky_lines_of_list_items() {
+    let html = "<li id=a>x<br><span style='font-size:10px;line-height:10px'>y</span></li><p id=b style='margin:0'>x<br><span style='font-size:10px;line-height:10px'>y</span></p>";
+    let p = quirky(html);
+    assert_eq!(p.rect("b").height, 30.0);
+    assert!(p.rect("a").height >= 40.0);
+    // Line breaks count inside of inline elements.
+    let p = quirky(
+        "<div id=a><img width=9 height=9><br></div><div id=b><img width=9 height=9><b><br></b></div>",
+    );
+    assert_eq!(p.rect("a").height, 9.0);
+    assert!(p.rect("b").height > 13.0);
+}
+
+#[test]
+fn balanced_lines() {
+    let text = "<p style='width:200px;margin:0;WRAP'>aaaa aaaa aaaa aaaa aaaa aaaa aaaa</p>";
+    let lines = |css: &str| {
+        let p = page(&text.replace("WRAP", css));
+        let l = p.lines();
+        l.iter().map(|l| l.trim_end().len()).collect::<Vec<_>>()
+    };
+    let plain = lines("");
+    assert_eq!(plain.len(), 2);
+    assert!(plain[0] > plain[1] + 5, "{plain:?}");
+    let even = lines("text-wrap:balance");
+    assert_eq!(even.len(), 2);
+    assert!(even[0] - even[1] <= 5, "{even:?}");
+    assert_eq!(lines("text-wrap:nowrap balance").len(), 1);
+    // The box keeps its width, and centred lines their middle.
+    let p =
+        page("<div id=a style='text-wrap:balance;width:200px'>aaaa aaaa aaaa aaaa aaaa aaaa</div>");
+    assert_eq!(p.rect("a").width, 200.0);
+}

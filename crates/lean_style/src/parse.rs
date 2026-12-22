@@ -217,6 +217,7 @@ keyword_parsers! {
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill,
     break_inside: BreakInside, writing_mode: WritingMode, text_wrap_mode: TextWrapMode,
+    text_wrap_style: TextWrapStyle,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
     text_overflow: TextOverflow, flex_direction: FlexDirection, flex_wrap: FlexWrap,

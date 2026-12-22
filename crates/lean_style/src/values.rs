@@ -286,7 +286,10 @@ keywords! {
         SidewaysRl = "sideways-rl", SidewaysLr = "sideways-lr",
     }
     /// `text-wrap-mode`. The computed `white-space` already includes it.
-    TextWrapMode { Wrap = "wrap" | "balance" | "pretty" | "stable" | "auto", Nowrap = "nowrap", }
+    TextWrapMode { Wrap = "wrap", Nowrap = "nowrap", }
+    /// `text-wrap-style`; the finer points of `pretty` and `stable` are not
+    /// told apart from `auto`.
+    TextWrapStyle { Auto = "auto" | "pretty" | "stable", Balance = "balance", }
 }
 
 impl Display {

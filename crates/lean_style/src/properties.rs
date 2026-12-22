@@ -174,6 +174,8 @@ longhands! {
         "writing-mode" writing_mode: WritingMode = WritingMode::HorizontalTb, WritingMode, p::writing_mode;
         /// Whether lines wrap; `white_space` has this worked in.
         "text-wrap-mode" text_wrap_mode: TextWrapMode = TextWrapMode::Wrap, TextWrapMode, p::text_wrap_mode;
+        /// Whether the lines of a block are made equally long.
+        "text-wrap-style" text_wrap_style: TextWrapStyle = TextWrapStyle::Auto, TextWrapStyle, p::text_wrap_style;
         /// The font size came from a keyword (possibly scaled by `em`), so it
         /// follows the smaller default of monospace fonts.
         "-lean-size-from-keyword" size_from_keyword: bool = true, SizeFromKeyword, internal;

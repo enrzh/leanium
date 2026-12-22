@@ -8,7 +8,7 @@
 use lean_paint::visual_order;
 use lean_style::{
     BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, OverflowWrap, TextAlign,
-    TextOverflow, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
+    TextOverflow, TextWrapStyle, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
 };
 
 use crate::boxes::*;
@@ -63,6 +63,9 @@ struct Atom {
     top: f32,
 }
 
+/// Rounding when content is compared with the room for it.
+const EPS: f32 = 0.05;
+
 /// Extra width at an offset, from edges of inline boxes.
 #[derive(Clone, Copy, Debug)]
 struct Extra {
@@ -86,6 +89,8 @@ struct Open {
     dx: f32,
     dy: f32,
     entry: u32,
+    /// The line has content inside of it.
+    filled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -905,11 +910,13 @@ impl Engine<'_> {
                 dx: 0.0,
                 dy: 0.0,
                 entry: NONE,
+                filled: false,
             },
             align: st.text.text_align,
             ellipsis: self.t.b(owner).has(CLIP)
                 && self.st(owner).rare.text_overflow == TextOverflow::Ellipsis,
-            quirks: self.quirks,
+            // List items have full lines even then.
+            quirks: self.quirks && self.st(id).layout.display != lean_style::Display::ListItem,
         };
         let strut = font.line_height().max(1.0);
         let mut indent = finite(st.text.text_indent.resolve(cw));
@@ -925,7 +932,14 @@ impl Engine<'_> {
         let mut extra_at = 0;
         let mut lines = 0;
         let mut i = 0;
-        const EPS: f32 = 0.05;
+        // `text-wrap: balance` breaks earlier than it has to.
+        let balanced = st.text.text_wrap_style == TextWrapStyle::Balance
+            && (l, r) == (cx, cx + cw)
+            && clamp == u32::MAX;
+        let measure = match balanced {
+            true => self.balanced_width(s, base, cw, indent),
+            false => f32::INFINITY,
+        };
 
         'text: while i <= s.breaks.len() {
             let last = i == s.breaks.len();
@@ -971,7 +985,7 @@ impl Engine<'_> {
                 }
             }
             loop {
-                let room = r - l - indent;
+                let room = (r - l).min(measure) - indent;
                 if used + w - tail <= room + EPS || (p == q && start == p) {
                     break;
                 }
@@ -1057,6 +1071,52 @@ impl Engine<'_> {
         }
     }
 
+    /// The smallest width at which a few lines of plain text do not become
+    /// more than at `cw`; infinite if the text is not that simple.
+    fn balanced_width(&self, s: &Scratch, base: u32, cw: f32, indent: f32) -> f32 {
+        /// Longer paragraphs are left alone.
+        const MOST: u32 = 6;
+        let odd = s.soft
+            || s.breaks.iter().any(|b| b.1)
+            || s.extras.iter().any(|e| e.w != 0.0)
+            || s.items.iter().any(|k| k.is == Is::Float);
+        if odd {
+            return f32::INFINITY;
+        }
+        let len = s.sums.len() as u32 - 1;
+        // Lines at some width, or `None` if they are too many or a word is
+        // too long.
+        let lines = |most: u32, room: f32| {
+            let (mut n, mut start, mut last) = (1, 0, 0);
+            let mut left = room - indent;
+            for q in s.breaks.iter().map(|b| b.0).chain([len]) {
+                if s.width(start, self.trimmed(base, last, q, s)) > left + EPS {
+                    if last == start {
+                        return None;
+                    }
+                    (n, start, left) = (n + 1, last, room);
+                    if n > most || s.width(start, self.trimmed(base, last, q, s)) > left + EPS {
+                        return None;
+                    }
+                }
+                last = q;
+            }
+            Some(n)
+        };
+        let Some(n) = lines(MOST, cw).filter(|n| *n > 1) else {
+            return f32::INFINITY;
+        };
+        let (mut low, mut high) = (cw / n as f32 / 2.0, cw);
+        while high - low > 1.0 {
+            let middle = (low + high) / 2.0;
+            match lines(n, middle) {
+                Some(_) => high = middle,
+                None => low = middle,
+            }
+        }
+        high
+    }
+
     /// `<br clear>`.
     fn clear_after_break(&mut self, s: &Scratch, fl: &mut Flow) {
         let Some(k) = s.items[..s.next].iter().rev().find(|k| k.is != Is::Close) else {
@@ -1085,6 +1145,7 @@ impl Engine<'_> {
             dx: parent.dx + dx,
             dy: parent.dy + dy,
             entry: NONE,
+            filled: false,
         };
         let (shift, group) = vertical(
             &st.layout.vertical_align,
@@ -1160,7 +1221,7 @@ impl Engine<'_> {
             }
             s.open[i] = o;
         }
-        let mut solid = false;
+        let (mut solid, mut filled) = (false, false);
         while let Some(&k) = s.items.get(s.next) {
             let past = k.off >= end && !(k.is == Is::Close && k.off == end);
             if past && how != End::Last {
@@ -1175,6 +1236,7 @@ impl Engine<'_> {
                     // Spaces that vanish do not make a line high.
                     let kept = |ws| !matches!(ws, WhiteSpace::Normal | WhiteSpace::Nowrap);
                     if cx.quirks && (a < z || kept(self.st(k.id).text.white_space)) {
+                        *s.open.last_mut().map_or(&mut filled, |o| &mut o.filled) = true;
                         let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
                         add(&mut s.groups, o.group, t, b, &mut empty);
                     }
@@ -1185,15 +1247,16 @@ impl Engine<'_> {
                 }
                 Is::Break => {
                     solid = true;
-                    // In quirks mode it only makes lines high that it has for
-                    // itself.
-                    if !cx.quirks || empty[0] {
+                    // In quirks mode it makes lines high only if its box has
+                    // nothing else there.
+                    if !cx.quirks || !s.open.last().map_or(filled, |o| o.filled) {
                         let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
                         add(&mut s.groups, o.group, t, b, &mut empty);
                     }
                 }
                 Is::Atom => {
                     solid = true;
+                    *s.open.last_mut().map_or(&mut filled, |o| &mut o.filled) = true;
                     let a = s.atoms[k.len as usize];
                     let st = self.st(k.id);
                     let font = self.font(self.t.b(k.id).style);
@@ -1249,6 +1312,7 @@ impl Engine<'_> {
                         pen += k.w;
                     }
                     s.open.pop();
+                    *s.open.last_mut().map_or(&mut filled, |o| &mut o.filled) |= o.filled;
                     let n = s.entries.len() as u32;
                     if let Some(e) = s.entries.get_mut(o.entry as usize) {
                         e.w = pen - e.x;

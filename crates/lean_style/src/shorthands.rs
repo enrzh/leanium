@@ -94,6 +94,7 @@ shorthands! {
     FlexFlow "flex-flow" | "-webkit-flex-flow" => [FlexDirection, FlexWrap];
     Gap "gap" | "grid-gap" => [RowGap, ColumnGap, ColumnGapNormal];
     ColumnGap "column-gap" | "grid-column-gap" | "-webkit-column-gap" => [ColumnGap, ColumnGapNormal];
+    TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
     WhiteSpace "white-space" => [WhiteSpace, TextWrapMode];
     PlaceContent "place-content" => [AlignContent, JustifyContent];
     PlaceItems "place-items" => [AlignItems, JustifyItems];
@@ -115,7 +116,6 @@ shorthands! {
 const ALIASES: &[(&str, PropertyId)] = &[
     ("word-wrap", P::OverflowWrap),
     ("grid-row-gap", P::RowGap),
-    ("text-wrap", P::TextWrapMode),
     ("page-break-before", P::BreakBefore),
     ("page-break-after", P::BreakAfter),
     ("page-break-inside", P::BreakInside),
@@ -454,6 +454,20 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             out.extend([Value::ColumnGap(gap), Value::ColumnGapNormal(normal)]);
             Ok(())
         }
+        S::TextWrap => {
+            let (mut mode, mut style) = (None, None);
+            while set(&mut mode, i, |i| p::text_wrap_mode(i, cx))
+                || set(&mut style, i, |i| p::text_wrap_style(i, cx))
+            {}
+            if mode.is_none() && style.is_none() {
+                return err();
+            }
+            out.extend([
+                Value::TextWrapMode(mode.unwrap_or(TextWrapMode::Wrap)),
+                Value::TextWrapStyle(style.unwrap_or(TextWrapStyle::Auto)),
+            ]);
+            Ok(())
+        }
         S::WhiteSpace => {
             let v = p::white_space(i, cx)?;
             let mode = match v {
@@ -686,6 +700,24 @@ fn border_radius(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
     Ok(())
 }
 
+const REPEAT: BackgroundRepeat = BackgroundRepeat {
+    x: RepeatMode::Repeat,
+    y: RepeatMode::Repeat,
+};
+const CORNER: Position2D = Position2D {
+    x: LengthPercentage::Percent(0.0),
+    y: LengthPercentage::Percent(0.0),
+};
+const AUTO_SIZE: BackgroundSize = BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto);
+
+/// Empties a list that says no more than the initial value. Others stay even
+/// without an image: a later `background-image` may bring one.
+fn clear_initial<T: PartialEq>(list: &mut Vec<T>, initial: &T) {
+    if list.iter().all(|v| v == initial) {
+        list.clear();
+    }
+}
+
 fn background(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
     let mut color = None;
     let (mut images, mut repeats, mut positions, mut sizes) = (vec![], vec![], vec![], vec![]);
@@ -718,33 +750,23 @@ fn background(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
             return err();
         }
         images.push(image.unwrap_or(BackgroundImage::None));
-        repeats.push(repeat.unwrap_or(BackgroundRepeat {
-            x: RepeatMode::Repeat,
-            y: RepeatMode::Repeat,
-        }));
-        positions.push(position.unwrap_or(Position2D {
-            x: LengthPercentage::Percent(0.0),
-            y: LengthPercentage::Percent(0.0),
-        }));
-        sizes.push(size.unwrap_or(BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto)));
+        repeats.push(repeat.unwrap_or(REPEAT));
+        positions.push(position.unwrap_or(CORNER));
+        sizes.push(size.unwrap_or(AUTO_SIZE));
         attachments.push(attachment.unwrap_or(BackgroundAttachment::Scroll));
         clips.push(clip.or(origin).unwrap_or(BackgroundBox::BorderBox));
         origins.push(origin.unwrap_or(BackgroundBox::PaddingBox));
         Ok(())
     })?;
-    // Without an image the other lists do nothing; keep the initial, empty ones.
-    let plain = images.iter().all(|i| *i == BackgroundImage::None);
-    let clip_matters = clips.iter().any(|c| *c != BackgroundBox::BorderBox);
-    if plain {
+    // Most backgrounds are just a colour; initial values allocate nothing.
+    if images.iter().all(|i| *i == BackgroundImage::None) {
         images.clear();
-        repeats.clear();
-        positions.clear();
-        sizes.clear();
-        attachments.clear();
-        origins.clear();
-        if !clip_matters {
-            clips.clear();
-        }
+        clear_initial(&mut repeats, &REPEAT);
+        clear_initial(&mut positions, &CORNER);
+        clear_initial(&mut sizes, &AUTO_SIZE);
+        clear_initial(&mut attachments, &BackgroundAttachment::Scroll);
+        clear_initial(&mut origins, &BackgroundBox::PaddingBox);
+        clear_initial(&mut clips, &BackgroundBox::BorderBox);
     }
     out.extend([
         Value::BackgroundColor(color.unwrap_or(Color::TRANSPARENT)),
@@ -795,26 +817,20 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
             return err();
         }
         images.push(image.unwrap_or(BackgroundImage::None));
-        repeats.push(repeat.unwrap_or(BackgroundRepeat {
-            x: RepeatMode::Repeat,
-            y: RepeatMode::Repeat,
-        }));
-        positions.push(position.unwrap_or(Position2D {
-            x: LengthPercentage::Percent(0.0),
-            y: LengthPercentage::Percent(0.0),
-        }));
-        sizes.push(size.unwrap_or(BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto)));
+        repeats.push(repeat.unwrap_or(REPEAT));
+        positions.push(position.unwrap_or(CORNER));
+        sizes.push(size.unwrap_or(AUTO_SIZE));
         clips.push(clip.or(origin).unwrap_or(BackgroundBox::BorderBox));
         origins.push(origin.unwrap_or(BackgroundBox::BorderBox));
         Ok(())
     })?;
     if images.iter().all(|i| *i == BackgroundImage::None) {
         images.clear();
-        repeats.clear();
-        positions.clear();
-        sizes.clear();
-        origins.clear();
-        clips.clear();
+        clear_initial(&mut repeats, &REPEAT);
+        clear_initial(&mut positions, &CORNER);
+        clear_initial(&mut sizes, &AUTO_SIZE);
+        clear_initial(&mut origins, &BackgroundBox::BorderBox);
+        clear_initial(&mut clips, &BackgroundBox::BorderBox);
     }
     out.extend([
         Value::MaskImage(images.into()),

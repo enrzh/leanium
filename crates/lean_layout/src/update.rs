@@ -388,7 +388,8 @@ impl Update<'_> {
             match (gone, c) {
                 (Some((parent, id)), _) => self.removed(parent, id)?,
                 (_, Change::Content(n)) => self.content(n)?,
-                (_, Change::Inserted(n) | Change::Style(n, _)) => self.element(n)?,
+                (_, Change::Inserted(n)) => self.element(n, true)?,
+                (_, Change::Style(n, _)) => self.element(n, false)?,
                 _ => {}
             }
         }
@@ -480,7 +481,7 @@ impl Update<'_> {
     }
 
     /// A node was inserted or has a very different style.
-    fn element(&mut self, node: NodeId) -> Option<()> {
+    fn element(&mut self, node: NodeId, new: bool) -> Option<()> {
         let Some(parent) = self.doc.parent(node) else {
             return Some(());
         };
@@ -507,9 +508,10 @@ impl Update<'_> {
             }
             return self.unit(node);
         }
-        // Boxes inside: it was split, or had `display: contents`.
+        // Boxes inside: it was split, or had `display: contents`. In that case
+        // it may also have had only generated text, which nobody knows of.
         let lone = self.doc.descendants(node).any(|n| self.box_of(n) != NONE);
-        if hidden && !lone {
+        if hidden && !lone && new {
             return Some(());
         }
         if !lone && st.is_some_and(|s| build::is_block(s)) {
