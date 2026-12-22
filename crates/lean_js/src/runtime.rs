@@ -1,0 +1,616 @@
+//! The runtime the embedder drives.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::fmt;
+use std::rc::Rc;
+use std::time::Duration;
+
+use lean_dom::{Document, NodeId};
+
+use crate::bindings::{wrap, Templates};
+use crate::error::{JsError, JsErrorKind};
+use crate::event_loop::{self, IdleState, Queues};
+use crate::ffi::{self, Entered};
+use crate::host::{FetchResponse, JsHost};
+use crate::mutation::Mutations;
+use crate::platform::{self, JsMode};
+use crate::state::{Shared, State, MIN_COLLECT};
+use crate::strings::js_str;
+
+const PRELUDE: &str = include_str!("prelude.js");
+
+/// Settings of a [`JsRuntime`].
+#[derive(Clone, Debug)]
+pub struct JsConfig {
+    /// With or without JIT; the same for all runtimes of a process.
+    pub mode: JsMode,
+    /// Limit for long-lived objects in bytes. `None` leaves V8's default
+    /// (gigabytes). A script that hits it is stopped with
+    /// [`JsErrorKind::OutOfMemory`].
+    pub max_old_space: Option<usize>,
+    /// Size of one semi-space in bytes: the buffer for new objects. Smaller
+    /// saves up to three times this amount, but collects more often.
+    pub semi_space: Option<usize>,
+    /// Stack V8 may use, in bytes from the start of the thread's stack. Like
+    /// the mode, the first runtime of a process decides for all. `None`
+    /// leaves that value, or V8's default of just under 1 MB.
+    pub stack_size: Option<usize>,
+    /// `navigator.userAgent`
+    pub user_agent: String,
+    /// `navigator.language`
+    pub language: String,
+    /// `window.innerWidth` and `innerHeight`
+    pub viewport: (u32, u32),
+}
+
+impl Default for JsConfig {
+    /// For a foreground tab: JIT, V8's own heap sizing.
+    fn default() -> Self {
+        JsConfig {
+            mode: JsMode::Jit,
+            max_old_space: None,
+            semi_space: None,
+            stack_size: None,
+            user_agent: "Mozilla/5.0 (compatible; Leanium/0.0)".to_owned(),
+            language: "en-US".to_owned(),
+            viewport: (1280, 720),
+        }
+    }
+}
+
+impl JsConfig {
+    /// Reduced heap: 1 MB semi-spaces and at most 128 MB of old space.
+    pub fn small() -> Self {
+        JsConfig {
+            max_old_space: Some(128 << 20),
+            semi_space: Some(1 << 20),
+            ..Self::default()
+        }
+    }
+}
+
+/// The result of a script, copied out of the JavaScript heap.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsValue {
+    /// `undefined`
+    Undefined,
+    /// `null`
+    Null,
+    /// A boolean.
+    Bool(bool),
+    /// A number.
+    Number(f64),
+    /// A string. Lone surrogates become U+FFFD.
+    String(String),
+    /// Anything else, as V8 describes it (`#<Object>`, `[object Array]`).
+    Other(String),
+}
+
+impl fmt::Display for JsValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JsValue::Undefined => f.write_str("undefined"),
+            JsValue::Null => f.write_str("null"),
+            JsValue::Bool(b) => b.fmt(f),
+            JsValue::Number(n) => n.fmt(f),
+            JsValue::String(s) | JsValue::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+/// Memory of one runtime, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JsMemory {
+    /// Live and not yet collected objects on the V8 heap.
+    pub heap_used: usize,
+    /// Memory V8 has reserved for its heap.
+    pub heap_total: usize,
+    /// The part of `heap_total` that is resident.
+    pub heap_physical: usize,
+    /// Memory outside the heap that V8 objects keep alive, such as array
+    /// buffers and static node lists.
+    pub external: usize,
+    /// Memory V8 allocated with `malloc`.
+    pub malloced: usize,
+    /// Machine code and its metadata.
+    pub code: usize,
+    /// Bytecode and its metadata.
+    pub bytecode: usize,
+    /// V8's handle blocks, mostly one handle per node wrapper.
+    pub global_handles: usize,
+    /// Nodes that have a wrapper object.
+    pub wrappers: usize,
+    /// Rust-side tables: wrapper table, tree index, collections.
+    pub wrapper_table: usize,
+}
+
+/// Stops a running script from another thread.
+#[derive(Clone)]
+pub struct InterruptHandle(v8::IsolateHandle);
+
+impl InterruptHandle {
+    /// Makes the running script fail with [`JsErrorKind::Terminated`]. If none
+    /// runs, the next one is hit. Returns false if the runtime is gone.
+    pub fn interrupt(&self) -> bool {
+        self.0.terminate_execution()
+    }
+}
+
+/// A V8 isolate with the context of one document.
+///
+/// Several runtimes may live on one thread. The type is not `Send`.
+pub struct JsRuntime {
+    // Dropped first: handles become inert once the isolate is gone.
+    context: v8::Global<v8::Context>,
+    isolate: v8::OwnedIsolate,
+    shared: Rc<Shared>,
+}
+
+impl JsRuntime {
+    /// Creates the isolate and a context for `document`.
+    pub fn new(
+        config: JsConfig,
+        mut host: Box<dyn JsHost>,
+        document: Document,
+        url: &str,
+    ) -> Result<JsRuntime, JsError> {
+        platform::ensure_initialized(config.mode, config.stack_size)?;
+        let mut params = v8::CreateParams::default();
+        if let Some(bytes) = config.max_old_space {
+            params = params.set_max_old_generation_size_in_bytes(bytes);
+        }
+        if let Some(bytes) = config.semi_space {
+            // V8 divides the young generation into three such parts.
+            params = params.set_max_young_generation_size_in_bytes(bytes * 3);
+        }
+        let mut isolate = v8::Isolate::new(params);
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
+
+        let mut state = State::new(document, url);
+        state.user_agent = config.user_agent;
+        state.language = config.language;
+        state.viewport = config.viewport;
+        let time_origin = Cell::new(host.now());
+        let shared = Rc::new(Shared {
+            state: RefCell::new(state),
+            queues: RefCell::new(Queues::default()),
+            host: RefCell::new(host),
+            templates: OnceCell::new(),
+            interrupt: OnceCell::new(),
+            out_of_memory: Cell::new(None),
+            time_origin,
+        });
+        ffi::set_shared(&mut isolate, &shared);
+        // The cells are fresh, so `set` cannot fail.
+        let _ = shared.interrupt.set(isolate.thread_safe_handle());
+        isolate.set_promise_reject_callback(ffi::promise_rejected);
+        ffi::watch_heap_limit(&mut isolate, &shared);
+
+        let context = {
+            v8::scope!(let scope, &mut isolate);
+            let _ = shared.templates.set(Templates::new(scope));
+            new_context(scope)
+        };
+        ffi::leave_new(&isolate);
+        let context = match context {
+            Ok(context) => context,
+            Err(error) => {
+                ffi::enter_for_drop(&isolate);
+                return Err(error);
+            }
+        };
+        Ok(JsRuntime {
+            context,
+            isolate,
+            shared,
+        })
+    }
+
+    /// Runs `f` inside the context, then restores the heap limit if the script
+    /// had run into it.
+    fn with_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
+        let entered = Entered::new(&mut self.isolate);
+        let result = {
+            v8::scope_with_context!(let scope, &mut *entered.0, &self.context);
+            f(scope)
+        };
+        if let Some(limit) = self.shared.out_of_memory.take() {
+            entered.0.low_memory_notification();
+            ffi::reset_heap_limit(entered.0, &self.shared, limit);
+        }
+        result
+    }
+
+    /// Runs a classic script and then the microtasks it queued.
+    ///
+    /// `url` names the script in errors.
+    pub fn eval(&mut self, source: &str, url: &str) -> Result<JsValue, JsError> {
+        self.with_scope(|scope| {
+            let result = eval(scope, source, url);
+            event_loop::checkpoint(scope);
+            result
+        })
+    }
+
+    // ----- event loop -----
+
+    /// Runs due tasks and timers until none is left or `budget` has passed.
+    ///
+    /// Never sleeps, and only checks the time between tasks; use
+    /// [`JsRuntime::interrupt_handle`] to stop a script that does not return.
+    pub fn run_until_idle(&mut self, budget: Duration) -> IdleState {
+        self.with_scope(|scope| {
+            let end = event_loop::now(scope) + budget.as_secs_f64() * 1e3;
+            platform::pump(scope);
+            loop {
+                if !event_loop::run_one(scope) {
+                    let now = event_loop::now(scope);
+                    let next = ffi::shared(scope).queues.borrow_mut().next_due();
+                    return match next {
+                        None => IdleState::Idle,
+                        // Became due just now.
+                        Some(at) if at <= now && now < end => continue,
+                        Some(at) => IdleState::WaitingForTimer {
+                            due_in_ms: (at - now).max(0.0),
+                        },
+                    };
+                }
+                if event_loop::now(scope) >= end {
+                    return IdleState::DeadlineReached;
+                }
+            }
+        })
+    }
+
+    /// Whether any timer is set.
+    pub fn has_pending_timers(&self) -> bool {
+        self.shared.queues.borrow().has_timers()
+    }
+
+    /// Whether script waits for an animation frame.
+    pub fn wants_animation_frame(&self) -> bool {
+        !self.shared.queues.borrow().frames.is_empty()
+    }
+
+    /// Runs the `requestAnimationFrame` callbacks. Call it once per frame,
+    /// before style and layout.
+    pub fn run_animation_frame(&mut self) {
+        let origin = self.shared.time_origin.get();
+        self.with_scope(|scope| {
+            let time = event_loop::now(scope) - origin;
+            event_loop::run_frame(scope, time);
+        });
+    }
+
+    /// Queues the settling of a `fetch()` promise as a task.
+    ///
+    /// `id` is the one of the [`FetchRequest`](crate::FetchRequest); unknown
+    /// ids are ignored.
+    pub fn complete_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
+        self.with_scope(|scope| {
+            let shared = ffi::shared(scope);
+            let Some(function) = shared.state.borrow().hooks.fetch_done.clone() else {
+                return;
+            };
+            let id = v8::Integer::new_from_unsigned(scope, id).into();
+            let args: Vec<v8::Local<v8::Value>> = match result {
+                Err(reason) => vec![id, js_str(scope, &reason).into()],
+                Ok(r) => {
+                    let flat: Vec<v8::Local<v8::Value>> = r
+                        .headers
+                        .iter()
+                        .flat_map(|(k, v)| [k, v])
+                        .map(|s| js_str(scope, s).into())
+                        .collect();
+                    vec![
+                        id,
+                        v8::null(scope).into(),
+                        v8::Integer::new(scope, r.status.into()).into(),
+                        js_str(scope, &r.url).into(),
+                        v8::Array::new_with_elements(scope, &flat).into(),
+                        js_str(scope, &String::from_utf8_lossy(&r.body)).into(),
+                    ]
+                }
+            };
+            let args = args
+                .into_iter()
+                .map(|a| v8::Global::new(scope, a))
+                .collect();
+            shared
+                .queues
+                .borrow_mut()
+                .tasks
+                .push_back(event_loop::Call { function, args });
+        });
+    }
+
+    // ----- document lifecycle -----
+
+    /// Sets `readyState` to `interactive` and fires `DOMContentLoaded`. Call
+    /// it when parsing and deferred scripts are done.
+    pub fn fire_dom_content_loaded(&mut self) {
+        self.shared.state.borrow_mut().ready_state = "interactive";
+        self.fire(Target::Document, "readystatechange", false, false);
+        self.fire(Target::Document, "DOMContentLoaded", true, false);
+    }
+
+    /// Sets `readyState` to `complete` and fires `load` on the window. Call it
+    /// when all sub-resources are there.
+    pub fn fire_load(&mut self) {
+        self.shared.state.borrow_mut().ready_state = "complete";
+        self.fire(Target::Document, "readystatechange", false, false);
+        self.fire(Target::Window, "load", false, false);
+    }
+
+    /// Dispatches a trusted, cancelable event at a node, e.g. `click`. Returns false if a
+    /// listener prevented the default action.
+    pub fn dispatch_event(&mut self, node: NodeId, name: &str, bubbles: bool) -> bool {
+        self.fire(Target::Node(node), name, bubbles, true)
+    }
+
+    fn fire(&mut self, target: Target, name: &str, bubbles: bool, cancelable: bool) -> bool {
+        self.with_scope(|scope| {
+            let shared = ffi::shared(scope);
+            let target: v8::Local<v8::Value> = match target {
+                Target::Window => {
+                    let context = scope.get_current_context();
+                    context.global(scope).into()
+                }
+                Target::Document | Target::Node(_) => {
+                    let state = &mut *shared.state.borrow_mut();
+                    let node = match target {
+                        Target::Node(node) => node,
+                        _ => state.doc.root(),
+                    };
+                    match wrap(scope, state, node) {
+                        Some(object) => object.into(),
+                        None => return true,
+                    }
+                }
+            };
+            let fire = shared
+                .state
+                .borrow()
+                .hooks
+                .fire
+                .as_ref()
+                .map(|f| v8::Local::new(scope, f));
+            let Some(fire) = fire else { return true };
+            let args = [
+                target,
+                js_str(scope, name).into(),
+                v8::Boolean::new(scope, bubbles).into(),
+                v8::Boolean::new(scope, cancelable).into(),
+            ];
+            let go_on = {
+                v8::tc_scope!(let tc, scope);
+                let this = v8::undefined(tc).into();
+                match fire.call(tc, this, &args) {
+                    Some(result) => !result.is_false(),
+                    None => {
+                        let error = event_loop::caught(tc);
+                        event_loop::report(tc, error);
+                        true
+                    }
+                }
+            };
+            event_loop::checkpoint(scope);
+            go_on
+        })
+    }
+
+    /// Replaces the document (a navigation): new context, all timers and
+    /// pending work dropped, old wrappers cut off. Returns the old document.
+    pub fn replace_document(&mut self, document: Document, url: &str) -> Result<Document, JsError> {
+        let now = self.shared.host.borrow_mut().now();
+        self.shared.time_origin.set(now);
+        let old = self.with_scope(|scope| {
+            let shared = ffi::shared(scope);
+            shared.queues.borrow_mut().clear();
+            let state = &mut *shared.state.borrow_mut();
+            for wrapper in state.wrappers.drain() {
+                // Field 0 becomes "no node", which every callback checks.
+                ffi::set_field(v8::Local::new(scope, wrapper), 0, 0);
+            }
+            state.collections.clear();
+            state.selectors.clear();
+            state.strings.clear();
+            state.index.invalidate();
+            state.mutations = Mutations::default();
+            state.hooks = Default::default();
+            state.ready_state = "loading";
+            state.collect_at = MIN_COLLECT;
+            state.url = url.to_owned();
+            std::mem::replace(&mut state.doc, document)
+        });
+        let entered = Entered::new(&mut self.isolate);
+        v8::scope!(let scope, &mut *entered.0);
+        self.context = new_context(scope)?;
+        scope.context_disposed_notification(v8::ContextDependants::NoDependants);
+        Ok(old)
+    }
+
+    // ----- the document -----
+
+    /// Runs `f` with the document.
+    pub fn with_document<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
+        f(&self.shared.state.borrow().doc)
+    }
+
+    /// Runs `f` with the document for changes that do not come from script,
+    /// such as nodes the parser adds. They are not in the mutation record.
+    ///
+    /// Do not free nodes with `Document::remove`, as script may hold wrappers
+    /// for them; use [`JsRuntime::remove_node`].
+    pub fn with_document_mut<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
+        let state = &mut *self.shared.state.borrow_mut();
+        let result = f(&mut state.doc);
+        state.index.invalidate();
+        state.strings.forget_values();
+        result
+    }
+
+    /// Takes a node out of the document. Its memory is freed at once if script
+    /// never saw the tree, else when script lets go of it.
+    pub fn remove_node(&mut self, node: NodeId) {
+        // Handles may be dropped, which needs no scope.
+        let state = &mut *self.shared.state.borrow_mut();
+        if node != state.doc.root() && state.doc.parent(node).is_some() {
+            state.detach(node);
+            state.discard(node);
+        }
+    }
+
+    /// The DOM changes since the last call. Call it after each task.
+    pub fn take_mutations(&mut self) -> Mutations {
+        std::mem::take(&mut self.shared.state.borrow_mut().mutations)
+    }
+
+    // ----- control and memory -----
+
+    /// A handle to stop a running script from another thread.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        InterruptHandle(self.isolate.thread_safe_handle())
+    }
+
+    /// Runs a full GC, frees detached trees script no longer reaches and
+    /// returns unused heap pages. Takes milliseconds; meant for idle time and
+    /// for tabs that go to the background.
+    pub fn collect_garbage(&mut self) {
+        self.with_scope(|scope| {
+            crate::collect::collect(scope);
+            scope.memory_pressure_notification(v8::MemoryPressureLevel::Critical);
+            scope.memory_pressure_notification(v8::MemoryPressureLevel::None);
+        });
+    }
+
+    /// Heap statistics and the size of the binding tables.
+    pub fn memory_usage(&mut self) -> JsMemory {
+        let entered = Entered::new(&mut self.isolate);
+        let heap = entered.0.get_heap_statistics();
+        let code = entered.0.get_heap_code_and_metadata_statistics();
+        let state = self.shared.state.borrow();
+        JsMemory {
+            heap_used: heap.used_heap_size(),
+            heap_total: heap.total_heap_size(),
+            heap_physical: heap.total_physical_size(),
+            external: heap.external_memory(),
+            malloced: heap.malloced_memory(),
+            code: code.as_ref().map_or(0, |c| c.code_and_metadata_size()),
+            bytecode: code.as_ref().map_or(0, |c| c.bytecode_and_metadata_size()),
+            global_handles: heap.total_global_handles_size(),
+            wrappers: state.wrappers.len(),
+            wrapper_table: state.wrappers.bytes() + state.index.bytes() + state.collections.bytes(),
+        }
+    }
+}
+
+impl Drop for JsRuntime {
+    fn drop(&mut self) {
+        ffi::enter_for_drop(&self.isolate);
+    }
+}
+
+impl fmt::Debug for JsRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsRuntime").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Window,
+    Document,
+    Node(NodeId),
+}
+
+/// Creates a context for the document in the shared state and runs the
+/// prelude in it.
+fn new_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::Context>, JsError> {
+    let failed = || JsError::new(JsErrorKind::Config, "could not set up the context");
+    let shared = ffi::shared(scope);
+    let templates = shared.templates.get().ok_or_else(failed)?;
+    let context = v8::Context::new(
+        scope,
+        v8::ContextOptions {
+            global_template: Some(templates.global(scope)),
+            ..Default::default()
+        },
+    );
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let window = context.global(scope);
+    let native = templates.install(scope, window).ok_or_else(failed)?;
+    let document = {
+        let state = &mut *shared.state.borrow_mut();
+        let root = state.doc.root();
+        wrap(scope, state, root).ok_or_else(failed)?
+    };
+    let key = js_str(scope, "document");
+    window.set(scope, key.into(), document.into());
+
+    v8::tc_scope!(let tc, scope);
+    let run = run_script(tc, PRELUDE, "lean_js:prelude")
+        .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+        .and_then(|f| f.call(tc, window.into(), &[native.into(), window.into()]));
+    if run.is_none() {
+        return Err(event_loop::caught(tc));
+    }
+    Ok(v8::Global::new(tc, context))
+}
+
+fn run_script<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: &str,
+    url: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    compile(scope, source, url)?.run(scope)
+}
+
+fn compile<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: &str,
+    url: &str,
+) -> Option<v8::Local<'s, v8::Script>> {
+    let source = js_str(scope, source);
+    let name = js_str(scope, url).into();
+    let origin = v8::ScriptOrigin::new(
+        scope, name, 0, 0, false, -1, None, false, false, false, None,
+    );
+    v8::Script::compile(scope, source, Some(&origin))
+}
+
+fn eval(scope: &mut v8::PinScope, source: &str, url: &str) -> Result<JsValue, JsError> {
+    v8::tc_scope!(let tc, scope);
+    let Some(script) = compile(tc, source, url) else {
+        let mut error = event_loop::caught(tc);
+        if error.kind == JsErrorKind::Exception {
+            error.kind = JsErrorKind::Compile;
+        }
+        return Err(error);
+    };
+    match script.run(tc) {
+        Some(value) => Ok(to_value(tc, value)),
+        None => Err(event_loop::caught(tc)),
+    }
+}
+
+fn to_value(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> JsValue {
+    if value.is_undefined() {
+        JsValue::Undefined
+    } else if value.is_null() {
+        JsValue::Null
+    } else if value.is_boolean() {
+        JsValue::Bool(value.is_true())
+    } else if value.is_number() {
+        JsValue::Number(value.number_value(scope).unwrap_or(f64::NAN))
+    } else if value.is_string() {
+        JsValue::String(value.to_rust_string_lossy(scope))
+    } else {
+        // Does not run user code, unlike `ToString`.
+        let text = value
+            .to_detail_string(scope)
+            .map_or(String::new(), |s| s.to_rust_string_lossy(scope));
+        JsValue::Other(text)
+    }
+}

@@ -1,0 +1,373 @@
+//! The DOM bindings.
+mod common;
+use common::*;
+use lean_js::MutationRecord as M;
+
+const HTML: &str = "<!DOCTYPE html><html><head><title> A  title </title></head><body>\
+    <div id=main class='a b'><p>One</p><!--c--><p class=b>Two</p>tail</div>\
+    <template><i>in</i></template><svg viewBox='0 0 1 1'></svg></body></html>";
+
+#[test]
+fn navigation() {
+    let (mut js, _) = page(HTML);
+    js.eval("var main = document.getElementById('main')", "a")
+        .unwrap();
+    check(
+        &mut js,
+        &[
+            ("[document.nodeType, document.nodeName].join()", "9,#document"),
+            ("document.documentElement.tagName + document.head.tagName + document.body.tagName", "HTMLHEADBODY"),
+            ("document.title", "A title"),
+            ("document.title = 'New'; document.title", "New"),
+            ("[main.tagName, main.localName, main.nodeName, main.nodeType].join()", "DIV,div,DIV,1"),
+            ("main.childNodes.length", "4"),
+            ("[...main.childNodes].map(n => n.nodeName).join()", "P,#comment,P,#text"),
+            ("main.children.length + main.childElementCount", "4"),
+            ("main.firstChild === main.childNodes[0] && main.lastChild === main.childNodes.item(3)", "true"),
+            ("main.firstChild.nextSibling.nextSibling.previousSibling.data", "c"),
+            ("main.firstElementChild.nextElementSibling.textContent", "Two"),
+            ("main.lastElementChild.previousElementSibling.textContent", "One"),
+            ("main.parentNode === document.body && main.parentElement === main.parentNode", "true"),
+            ("document.documentElement.parentElement", "null"),
+            ("document.documentElement.parentNode === document", "true"),
+            ("main.ownerDocument === document && document.ownerDocument === null", "true"),
+            ("main.textContent", "OneTwotail"),
+            ("document.textContent", "null"),
+            ("main.contains(main.firstChild.firstChild) && main.contains(main) && !main.contains(null)", "true"),
+            ("main.getRootNode() === document && main.isConnected", "true"),
+            ("main.hasChildNodes()", "true"),
+            ("main.childNodes[9]", "undefined"),
+            ("main.childNodes.item(9)", "null"),
+            ("2 in main.childNodes && !(4 in main.childNodes)", "true"),
+            ("Object.keys(main.children).join()", "0,1"),
+            ("main.lastChild.length", "4"),
+            ("document.doctype", "undefined"),
+            ("document.childNodes[0].name", "html"),
+            ("document.readyState + document.compatMode", "loadingCSS1Compat"),
+        ],
+    );
+}
+
+#[test]
+fn interfaces() {
+    let (mut js, _) = page(HTML);
+    check(
+        &mut js,
+        &[
+            ("main = document.querySelector('div'); [main instanceof HTMLElement, main instanceof Element, main instanceof Node, main instanceof EventTarget].join()", "true,true,true,true"),
+            ("document.querySelector('svg') instanceof SVGElement && !(document.querySelector('svg') instanceof HTMLElement)", "true"),
+            ("document.querySelector('svg').tagName + document.querySelector('svg').namespaceURI", "svghttp://www.w3.org/2000/svg"),
+            ("document.querySelector('svg').getAttribute('viewBox')", "0 0 1 1"),
+            ("`${main} ${document}`", "[object HTMLElement] [object Document]"),
+            ("Node.TEXT_NODE + main.ELEMENT_NODE", "4"),
+            ("new Element()", "!Uncaught TypeError: Illegal constructor"),
+            ("Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get.call({})", "!Uncaught TypeError: Illegal invocation"),
+            ("Element.prototype.getAttribute.call(document, 'x')", "!Uncaught TypeError: Illegal invocation"),
+            ("main.appendChild({})", "!Uncaught TypeError: parameter 1 is not of type 'Node'"),
+            ("main.appendChild(new Uint8Array(2))", "!Uncaught TypeError: parameter 1 is not of type 'Node'"),
+            ("main.appendChild(main.childNodes)", "!Uncaught TypeError: parameter 1 is not of type 'Node'"),
+            ("main.appendChild(window)", "!Uncaught TypeError: parameter 1 is not of type 'Node'"),
+            ("main.contains({})", "false"),
+        ],
+    );
+}
+
+#[test]
+fn mutation() {
+    let (mut js, _) = page("<body><ul id=l></ul></body>");
+    js.eval("var l = document.getElementById('l'); var mk = (t, x) => { const e = document.createElement(t); e.textContent = x; return e }", "a").unwrap();
+    check(
+        &mut js,
+        &[
+            ("const a = mk('LI', 'a'); l.appendChild(a) === a", "true"),
+            ("const c = mk('li', 'c'); l.appendChild(c); l.insertBefore(mk('li', 'b'), c); l.textContent", "abc"),
+            ("l.innerHTML", "<li>a</li><li>b</li><li>c</li>"),
+            ("l.insertBefore(c, null) === c && l.lastChild === c", "true"),
+            ("l.appendChild(a); l.textContent", "bca"),
+            ("l.replaceChild(mk('li', 'x'), c) === c; l.textContent", "bxa"),
+            ("l.replaceChild(a, l.firstChild); l.textContent", "ax"),
+            ("l.replaceChild(l.lastChild, a); l.textContent", "x"),
+            ("l.removeChild(a)", "!Uncaught NotFoundError: reference node is not a child of the parent"),
+            ("try { l.appendChild(document.body) } catch (e) { [e.name, e.code, e instanceof DOMException, e instanceof Error].join() }", "HierarchyRequestError,3,true,true"),
+            ("document.appendChild(document.createElement('html'))", "!Uncaught HierarchyRequestError: node cannot be inserted there"),
+            ("const f = document.createDocumentFragment(); f.appendChild(mk('li', 1)); f.append(mk('li', 2), 'txt'); l.appendChild(f); [l.textContent, f.childNodes.length].join()", "x12txt,0"),
+            ("l.replaceChildren('only'); l.innerHTML", "only"),
+            ("l.prepend(mk('li', 'p')); l.firstChild.after('A', mk('b', 'B')); l.firstChild.before('0'); l.innerHTML", "0<li>p</li>A<b>B</b>only"),
+            ("l.querySelector('li').replaceWith('q'); l.innerHTML", "0qA<b>B</b>only"),
+            ("l.querySelector('b').remove(); l.normalize === undefined && l.childNodes.length", "4"),
+            ("l.textContent = '<&>'; l.innerHTML", "&lt;&amp;&gt;"),
+            ("l.textContent = null; l.firstChild", "null"),
+            ("const t = document.createTextNode('ä'); t.data += '€'; t.nodeValue + t.length", "ä€2"),
+            ("document.createComment('x').nodeType", "8"),
+            ("document.createElement('a b')", "!Uncaught InvalidCharacterError: the tag name provided is not a valid name"),
+            ("document.createElementNS('http://www.w3.org/2000/svg', 'linearGradient').tagName", "linearGradient"),
+            ("while (l.firstChild) l.removeChild(l.firstChild); l.append('a', 'b'); const kids = l.childNodes; while (kids.length) l.removeChild(kids[0]); l.childNodes.length", "0"),
+            ("const deep = mk('div', ''); deep.setAttribute('k', 'v'); deep.append(mk('p', 'x')); const k = deep.cloneNode(true); [k.outerHTML, deep.cloneNode().outerHTML, k.firstChild === deep.firstChild].join()", "<div k=\"v\"><p>x</p></div>,<div k=\"v\"></div>,false"),
+            ("document.cloneNode(true)", "!Uncaught NotSupportedError: documents cannot be cloned"),
+        ],
+    );
+}
+
+#[test]
+fn attributes_and_classes() {
+    let (mut js, _) = page("<p id=x class='a  b' DATA-K=v>t</p>");
+    js.eval("var x = document.getElementById('x')", "a")
+        .unwrap();
+    check(
+        &mut js,
+        &[
+            ("x.getAttribute('data-k') + x.getAttribute('DATA-K')", "vv"),
+            ("x.getAttribute('nope')", "null"),
+            ("x.setAttribute('Foo', 1); [x.getAttribute('foo'), x.hasAttribute('FOO'), x.getAttributeNames().join('|')].join()", "1,true,id|class|data-k|foo"),
+            ("x.setAttribute('foo', 'two'); x.getAttribute('foo')", "two"),
+            ("x.removeAttribute('foo'); [x.getAttribute('foo'), x.hasAttribute('foo')].join()", ",false"),
+            ("x.setAttribute('a b', 1)", "!Uncaught InvalidCharacterError: the attribute name is not a valid name"),
+            ("x.toggleAttribute('hidden') && x.hasAttribute('hidden') && !x.toggleAttribute('hidden')", "true"),
+            ("x.id = 'y'; [document.getElementById('x'), document.getElementById('y') === x, x.id].join()", ",true,y"),
+            ("x.className", "a  b"),
+            ("x.classList === x.classList && x.classList.contains('a')", "true"),
+            ("x.classList.add('c', 'a'); x.classList.remove('b'); x.className", "a c"),
+            ("[x.classList.toggle('c'), x.classList.toggle('d'), x.classList.toggle('d', true), x.classList.length].join()", "false,true,true,2"),
+            ("x.classList.replace('d', 'e') && [...x.classList].join()", "a,e"),
+            ("x.classList.add('')", "!Uncaught SyntaxError: the token must not be empty"),
+            ("x.className = 'q'; document.getElementsByClassName('q')[0] === x", "true"),
+        ],
+    );
+}
+
+#[test]
+fn queries_and_live_collections() {
+    let (mut js, _) = page(HTML);
+    js.eval("var main = document.getElementById('main')", "a")
+        .unwrap();
+    check(
+        &mut js,
+        &[
+            ("document.querySelector('#main > p.b').textContent", "Two"),
+            ("document.querySelector('.none')", "null"),
+            ("document.querySelectorAll('p, svg').length", "3"),
+            ("[...document.querySelectorAll('p')].map(p => p.textContent).join()", "One,Two"),
+            ("let n = 0; document.querySelectorAll('p').forEach((p, i, l) => { n += i + l.length }); n", "5"),
+            ("document.querySelector(':hover')", "!Uncaught SyntaxError: ':hover' is not a valid or supported selector"),
+            ("const p = document.querySelector('p'); p.matches('div > p') && p.closest('.a') === main && p.closest('ul')", "null"),
+            ("const live = document.getElementsByTagName('p'), fixed = document.querySelectorAll('p'), kids = main.children; main.append(document.createElement('p')); [live.length, fixed.length, kids.length].join()", "3,2,3"),
+            ("const byClass = document.getElementsByClassName('a b'); byClass.length", "1"),
+            ("p.className = 'b a'; byClass.length", "2"),
+            ("document.getElementsByTagName('*').length > 5", "true"),
+            ("document.getElementsByTagName('P').namedItem('zz')", "null"),
+            ("main.getElementsByTagName('div').length", "0"),
+            ("fixed[0].remove(); main.remove(); [fixed.length, fixed[0].textContent, live.length].join()", "2,One,0"),
+            ("document.getElementById('main')", "null"),
+            ("const d = document.createElement('u'); d.id = 'dup'; const e = d.cloneNode(); document.body.append(d, e); document.getElementById('dup') === d", "true"),
+            ("d.remove(); document.getElementById('dup') === e", "true"),
+            ("document.body.prepend(d); document.getElementById('dup') === d", "true"),
+        ],
+    );
+}
+
+#[test]
+fn events() {
+    let (mut js, host) = page("<div id=o><p id=i></p></div>");
+    js.eval(
+        "var log = [], o = document.getElementById('o'), i = document.getElementById('i');
+         for (const [n, t] of [['w', window], ['d', document], ['o', o], ['i', i]]) {
+           t.addEventListener('x', (e) => log.push(n + 'c' + e.eventPhase), true);
+           t.addEventListener('x', function (e) { log.push(n + e.eventPhase); if (this !== e.currentTarget) log.push('?') });
+         }",
+        "a",
+    )
+    .unwrap();
+    check(
+        &mut js,
+        &[
+            ("i.dispatchEvent(new Event('x', { bubbles: true })); log.join(' ')", "wc1 dc1 oc1 ic2 i2 o3 d3 w3"),
+            ("log = []; i.dispatchEvent(new Event('x')); log.join(' ')", "wc1 dc1 oc1 ic2 i2"),
+            ("log = []; o.addEventListener('x', (e) => { log.push('stop'); e.stopPropagation() }, true); i.dispatchEvent(new Event('x', { bubbles: true })); log.join(' ')", "wc1 dc1 oc1 stop"),
+            ("const f = (e) => { log.push(e.detail); e.preventDefault() }; log = []; i.addEventListener('y', f); i.addEventListener('y', f); const r = i.dispatchEvent(new CustomEvent('y', { detail: 7, cancelable: true })); [log, r].join()", "7,false"),
+            ("i.removeEventListener('y', f); i.dispatchEvent(new CustomEvent('y', { cancelable: true }))", "true"),
+            ("log = []; i.addEventListener('z', () => log.push(1), { once: true }); i.dispatchEvent(new Event('z')); i.dispatchEvent(new Event('z')); log.length", "1"),
+            ("log = []; i.onq = () => false; i.addEventListener('q', { handleEvent() { log.push('h') } }); i.dispatchEvent(new Event('q', { cancelable: true })) + log.join()", "falseh"),
+            ("i.dispatchEvent({})", "!Uncaught TypeError: parameter 1 is not of type 'Event'"),
+            ("class T extends EventTarget {} const t = new T(); let hit = 0; t.addEventListener('a', () => hit++); t.dispatchEvent(new Event('a')); hit", "1"),
+            ("const ac = new AbortController(); t.addEventListener('b', () => hit++, { signal: ac.signal }); ac.abort(); t.dispatchEvent(new Event('b')); [hit, ac.signal.aborted].join()", "1,true"),
+            ("log = []; addEventListener('g', () => log.push('g')); dispatchEvent(new Event('g')); log.join()", "g"),
+            ("i.addEventListener('t', () => { throw new Error('listener') }); i.addEventListener('t', () => log.push('after')); i.dispatchEvent(new Event('t')); log.join()", "g,after"),
+        ],
+    );
+    assert_eq!(
+        host.0.borrow().errors[0].message,
+        "Uncaught Error: listener"
+    );
+    let i = js
+        .with_document(|d| {
+            d.descendants(d.root())
+                .find(|&n| d.attr_by_name(n, "id") == Some("i"))
+        })
+        .unwrap();
+    js.eval(
+        "i.addEventListener('click', (e) => { log = [e.isTrusted]; e.preventDefault() })",
+        "a",
+    )
+    .unwrap();
+    assert!(!js.dispatch_event(i, "click", true));
+    check(&mut js, &[("log[0]", "true")]);
+}
+
+#[test]
+fn lifecycle_events() {
+    let (mut js, _) = page("<p>");
+    js.eval(
+        "var log = [];
+         document.addEventListener('DOMContentLoaded', () => log.push('dcl ' + document.readyState));
+         window.addEventListener('DOMContentLoaded', () => log.push('win'));
+         window.onload = () => log.push('load ' + document.readyState);
+         document.addEventListener('load', () => log.push('never'));",
+        "a",
+    )
+    .unwrap();
+    js.fire_dom_content_loaded();
+    js.fire_load();
+    check(
+        &mut js,
+        &[("log.join()", "dcl interactive,win,load complete")],
+    );
+}
+
+#[test]
+fn mutations_are_recorded() {
+    let (mut js, _) = page("<p id=x>t</p>");
+    js.eval(
+        "var x = document.getElementById('x'); x.textContent; x.className",
+        "a",
+    )
+    .unwrap();
+    assert!(js.take_mutations().is_empty());
+    js.eval(
+        "x.setAttribute('title', 'a'); x.setAttribute('title', 'a'); x.firstChild.data = 'u';
+         const b = document.createElement('b'); x.appendChild(b); x.removeChild(b); x.removeAttribute('zz')",
+        "a",
+    )
+    .unwrap();
+    let records = js.take_mutations().records;
+    js.with_document(|d| {
+        let x = d
+            .descendants(d.root())
+            .find(|&n| d.tag_name(n) == Some("p"))
+            .unwrap();
+        let text = d.first_child(x).unwrap();
+        let M::ChildInserted { child: b, .. } = records[2] else {
+            panic!("{records:?}")
+        };
+        assert_eq!(
+            records,
+            [
+                M::Attribute {
+                    element: x,
+                    name: d.atom("title").unwrap()
+                },
+                M::Text { node: text },
+                M::ChildInserted {
+                    parent: x,
+                    child: b
+                },
+                M::ChildRemoved {
+                    parent: x,
+                    child: b
+                },
+            ]
+        );
+    });
+    // Unseen nodes are freed at once, and the record says so.
+    js.eval("document.body.innerHTML; const w = document.createElement('div'); w.append('1', '2'); document.body.appendChild(w)", "a").unwrap();
+    js.take_mutations();
+}
+
+#[test]
+fn embedder_changes_are_seen() {
+    let (mut js, _) = page("<p id=x>t</p>");
+    check(
+        &mut js,
+        &[
+            ("document.getElementById('x').getAttribute('k')", "null"),
+            ("document.getElementById('n')", "null"),
+        ],
+    );
+    let x = js.with_document_mut(|d| {
+        let x = d
+            .descendants(d.root())
+            .find(|&n| d.tag_name(n) == Some("p"))
+            .unwrap();
+        d.set_attr(x, "k", "v").unwrap();
+        let n = d.create_element("i");
+        d.set_attr(n, "id", "n").unwrap();
+        d.append_child(x, n).unwrap();
+        x
+    });
+    check(
+        &mut js,
+        &[(
+            "var n = document.getElementById('n'); n.parentNode.getAttribute('k') + n.isConnected",
+            "vtrue",
+        )],
+    );
+    js.remove_node(x);
+    check(
+        &mut js,
+        &[(
+            "[n.isConnected, n.parentNode.id, document.getElementById('n')].join()",
+            "false,x,",
+        )],
+    );
+}
+
+#[test]
+fn unreachable_detached_trees_are_freed() {
+    let (mut js, _) = page("<div id=keep></div>");
+    js.eval(
+        "var keep = document.getElementById('keep'); keep.expando = 'e';
+         var inner; { const t = document.createElement('div'); t.expando = 'parent';
+           inner = document.createElement('p'); t.append('x', inner);
+           const wm = window.wm = new WeakMap(); wm.set(t, 'weak'); }
+         for (let i = 0; i < 1000; i++) { const d = document.createElement('div');
+           d.append(document.createElement('p')); d.self = d; d.addEventListener('x', () => d); }
+         keep = null;",
+        "a",
+    )
+    .unwrap();
+    assert!(js.memory_usage().wrappers >= 2000);
+    js.collect_garbage();
+    let nodes = js.with_document(|d| d.node_count());
+    assert!(nodes < 20, "{nodes} nodes left");
+    assert!(js.memory_usage().wrappers < 10);
+    check(
+        &mut js,
+        &[
+            // Data on nodes in the document survives without references.
+            ("document.getElementById('keep').expando", "e"),
+            // So does data on any node of a reachable detached tree.
+            ("[inner.parentNode.expando, wm.get(inner.parentNode), inner.previousSibling.data].join()", "parent,weak,x"),
+        ],
+    );
+    js.eval("var list = (() => { const t = document.createElement('div'); t.append(document.createElement('q')); return t.querySelectorAll('q') })(); inner = null", "a").unwrap();
+    js.collect_garbage();
+    check(
+        &mut js,
+        &[("list[0].nodeName + list[0].parentNode.nodeName", "QDIV")],
+    );
+}
+
+#[test]
+fn long_tasks_do_not_pile_up_garbage() {
+    let (mut js, _) = page("");
+    js.eval(
+        "const e = document.createElement('p'); document.body.append(e);
+         for (let i = 0; i < 200000; i++) { const d = document.createElement('div'); d.textContent = 'x'; }
+         for (let i = 0; i < 100000; i++) { e.textContent = 'text ' + i; }",
+        "a",
+    )
+    .unwrap();
+    let nodes = js.with_document(|d| d.node_capacity());
+    assert!(nodes < 100_000, "{nodes} slots");
+    check(&mut js, &[("e.textContent", "text 99999")]);
+    assert!(js.take_mutations().overflowed);
+}

@@ -1,0 +1,129 @@
+//! Every `unsafe` operation of this crate, in small functions.
+
+use std::ffi::c_void;
+use std::rc::Rc;
+
+use lean_dom::NodeId;
+
+use crate::state::Shared;
+
+/// Isolate data slot holding `*const Shared`.
+const SHARED_SLOT: u32 = 0;
+/// Type tag for the pointers stored in wrapper objects.
+const FIELD_TAG: u16 = 1;
+
+/// Makes `shared` reachable from callbacks. The caller must keep an `Rc` to it
+/// for as long as the isolate can run code; `JsRuntime` owns both and disposes
+/// the isolate first.
+pub(crate) fn set_shared(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
+    isolate.set_data(SHARED_SLOT, Rc::as_ptr(shared) as *mut c_void);
+}
+
+/// The runtime's state, from inside a callback.
+#[inline(always)]
+pub(crate) fn shared<'a>(isolate: &v8::Isolate) -> &'a Shared {
+    // SAFETY: `set_shared` ran before any callback was installed, and the
+    // pointee outlives the isolate (see there). `Shared` is only ever accessed
+    // through shared references; its cells check borrows at run time.
+    unsafe { &*(isolate.get_data(SHARED_SLOT) as *const Shared) }
+}
+
+/// Stores a number in an internal field, encoded as a fake aligned pointer.
+/// This avoids a V8 handle per read.
+#[inline]
+pub(crate) fn set_field(object: v8::Local<v8::Object>, field: i32, value: u32) {
+    object.set_aligned_pointer_in_internal_field(
+        field,
+        std::ptr::without_provenance((value as usize) << 1),
+        FIELD_TAG,
+    );
+}
+
+/// Reads a field written by [`set_field`].
+///
+/// Callers must only pass objects made from this crate's templates: either a
+/// V8 signature has checked the receiver, or [`is_wrapper`] did.
+#[inline(always)]
+pub(crate) fn field(object: v8::Local<v8::Object>, field: i32) -> u32 {
+    // SAFETY: per the contract above the field exists and was written with
+    // `set_field`. The result is never dereferenced.
+    let raw = unsafe { object.get_aligned_pointer_from_internal_field(field, FIELD_TAG) };
+    (raw.addr() >> 1) as u32
+}
+
+/// Whether the object has the internal layout of a node wrapper.
+#[inline]
+pub(crate) fn is_wrapper(object: v8::Local<v8::Object>) -> bool {
+    object.internal_field_count() == 1 && object.is_api_wrapper()
+}
+
+/// The node a wrapper stands for; `None` once it was invalidated.
+#[inline(always)]
+pub(crate) fn wrapper_node(object: v8::Local<v8::Object>) -> Option<NodeId> {
+    NodeId::from_index(field(object, 0) as usize)
+}
+
+/// An isolate that is entered for as long as the guard lives, so that several
+/// runtimes can share a thread and be dropped in any order.
+pub(crate) struct Entered<'a>(pub &'a mut v8::OwnedIsolate);
+
+impl<'a> Entered<'a> {
+    pub fn new(isolate: &'a mut v8::OwnedIsolate) -> Self {
+        // SAFETY: we are on the isolate's thread (it is not `Send`), and
+        // `drop` undoes this.
+        unsafe { isolate.enter() };
+        Entered(isolate)
+    }
+}
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        // SAFETY: matches `enter` in `new`; guards nest strictly because each
+        // is a local of one runtime method.
+        unsafe { self.0.exit() };
+    }
+}
+
+/// Leaves an isolate that was just created (V8 hands it over entered).
+pub(crate) fn leave_new(isolate: &v8::OwnedIsolate) {
+    // SAFETY: called once right after creation, when it is the current one.
+    unsafe { isolate.exit() };
+}
+
+/// Enters an isolate right before it is dropped, as its `Drop` exits it.
+pub(crate) fn enter_for_drop(isolate: &v8::OwnedIsolate) {
+    // SAFETY: on the isolate's thread; `OwnedIsolate::drop` calls `exit`.
+    unsafe { isolate.enter() };
+}
+
+/// Installs the callback that turns heap exhaustion into termination instead
+/// of a process abort.
+pub(crate) fn watch_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
+    isolate.add_near_heap_limit_callback(near_heap_limit, Rc::as_ptr(shared) as *mut c_void);
+}
+
+/// Puts the heap limit back after [`near_heap_limit`] raised it.
+pub(crate) fn reset_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>, limit: usize) {
+    isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
+    watch_heap_limit(isolate, shared);
+}
+
+unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
+    // SAFETY: `data` is the `Shared` passed in `watch_heap_limit`, which
+    // outlives the isolate.
+    let shared = unsafe { &*(data as *const Shared) };
+    shared.out_of_memory.set(Some(initial));
+    if let Some(handle) = shared.interrupt.get() {
+        handle.terminate_execution();
+    }
+    // Room for the script to unwind. If it does not get there within several
+    // times the limit, V8 ends the process rather than eating all memory.
+    let most = initial.saturating_mul(4).saturating_add(64 << 20);
+    (current + current / 4 + (16 << 20)).min(most).max(current)
+}
+
+pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
+    // SAFETY: V8 passes a message that is valid for the whole callback.
+    v8::callback_scope!(unsafe scope, &message);
+    crate::event_loop::on_promise_rejected(scope, &message);
+}

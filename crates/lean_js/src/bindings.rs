@@ -1,0 +1,1609 @@
+//! The native half of the DOM API: templates and their callbacks.
+//!
+//! Callbacks are plain functions on prototype templates. A V8 signature checks
+//! the receiver before a callback runs, and the receiver's internal field
+//! gives the `NodeId` without a table lookup.
+
+use lean_dom::{atoms, DomError, Namespace, NodeId, NodeKind};
+
+use crate::collect::maybe_collect;
+use crate::collections::{self, Collections, Key, Kind};
+use crate::event_loop::{now, Call};
+use crate::ffi;
+use crate::host::{FetchRequest, LogLevel};
+use crate::state::State;
+use crate::strings::{js_name, js_str, to_js_string, with_str};
+
+type Scope<'a, 's, 'i> = &'a mut v8::PinScope<'s, 'i>;
+type Args<'s> = v8::FunctionCallbackArguments<'s>;
+type Ret<'s> = v8::ReturnValue<'s, v8::Value>;
+
+/// Templates live as long as the isolate and serve all its contexts.
+pub(crate) struct Templates {
+    global: v8::Global<v8::ObjectTemplate>,
+    natives: v8::Global<v8::ObjectTemplate>,
+    /// Interfaces exposed on `window`, by name.
+    interfaces: Vec<(&'static str, v8::Global<v8::FunctionTemplate>)>,
+    document: v8::Global<v8::ObjectTemplate>,
+    fragment: v8::Global<v8::ObjectTemplate>,
+    doctype: v8::Global<v8::ObjectTemplate>,
+    text: v8::Global<v8::ObjectTemplate>,
+    comment: v8::Global<v8::ObjectTemplate>,
+    element: v8::Global<v8::ObjectTemplate>,
+    html_element: v8::Global<v8::ObjectTemplate>,
+    svg_element: v8::Global<v8::ObjectTemplate>,
+    node_list: v8::Global<v8::ObjectTemplate>,
+    html_collection: v8::Global<v8::ObjectTemplate>,
+}
+
+// ----- building templates -----
+
+/// Adds members to the prototype of one interface.
+struct Interface<'s> {
+    template: v8::Local<'s, v8::FunctionTemplate>,
+    proto: v8::Local<'s, v8::ObjectTemplate>,
+    signature: v8::Local<'s, v8::Signature>,
+}
+
+impl<'s> Interface<'s> {
+    fn new(
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        parent: Option<&Interface<'s>>,
+        fields: usize,
+    ) -> Self {
+        let template = if name == "EventTarget" {
+            v8::FunctionTemplate::new(scope, construct_event_target)
+        } else {
+            v8::FunctionTemplate::new(scope, illegal_constructor)
+        };
+        template.set_class_name(js_name(scope, name));
+        template
+            .instance_template(scope)
+            .set_internal_field_count(fields);
+        if let Some(parent) = parent {
+            template.inherit(parent.template);
+        }
+        Interface {
+            template,
+            proto: template.prototype_template(scope),
+            signature: v8::Signature::new(scope, template),
+        }
+    }
+
+    fn function(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        callback: impl v8::MapFnTo<v8::FunctionCallback>,
+        length: i32,
+    ) -> v8::Local<'s, v8::FunctionTemplate> {
+        v8::FunctionTemplate::builder(callback)
+            .signature(self.signature)
+            .length(length)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope)
+    }
+
+    fn method(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        length: i32,
+        callback: impl v8::MapFnTo<v8::FunctionCallback>,
+    ) {
+        let f = self.function(scope, callback, length);
+        self.proto.set(js_name(scope, name).into(), f.into());
+    }
+
+    fn getter(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        get: impl v8::MapFnTo<v8::FunctionCallback>,
+    ) {
+        let get = self.function(scope, get, 0);
+        self.proto.set_accessor_property(
+            js_name(scope, name).into(),
+            Some(get),
+            None,
+            v8::PropertyAttribute::NONE,
+        );
+    }
+
+    fn accessor(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        get: impl v8::MapFnTo<v8::FunctionCallback>,
+        set: impl v8::MapFnTo<v8::FunctionCallback>,
+    ) {
+        let get = self.function(scope, get, 0);
+        let set = self.function(scope, set, 1);
+        self.proto.set_accessor_property(
+            js_name(scope, name).into(),
+            Some(get),
+            Some(set),
+            v8::PropertyAttribute::NONE,
+        );
+    }
+
+    fn instance(&self, scope: &v8::PinScope<'s, '_, ()>) -> v8::Global<v8::ObjectTemplate> {
+        v8::Global::new(scope, self.template.instance_template(scope))
+    }
+}
+
+/// Members shared by `Document`, `DocumentFragment` and `Element`.
+fn parent_node<'s>(scope: &v8::PinScope<'s, '_, ()>, i: &Interface<'s>) {
+    i.getter(scope, "children", children);
+    i.getter(scope, "childElementCount", child_element_count);
+    i.getter(scope, "firstElementChild", first_element_child);
+    i.getter(scope, "lastElementChild", last_element_child);
+    i.method(scope, "querySelector", 1, query_selector);
+    i.method(scope, "querySelectorAll", 1, query_selector_all);
+}
+
+impl Templates {
+    pub fn new(scope: &v8::PinScope<'_, '_, ()>) -> Templates {
+        let s = scope;
+        let event_target = Interface::new(s, "EventTarget", None, 0);
+
+        let node = Interface::new(s, "Node", Some(&event_target), 1);
+        node.getter(s, "nodeType", node_type);
+        node.getter(s, "nodeName", node_name);
+        node.accessor(s, "nodeValue", data, set_data);
+        node.accessor(s, "textContent", text_content, set_text_content);
+        node.getter(s, "parentNode", parent_node_getter);
+        node.getter(s, "parentElement", parent_element);
+        node.getter(s, "childNodes", child_nodes);
+        node.getter(s, "firstChild", first_child);
+        node.getter(s, "lastChild", last_child);
+        node.getter(s, "previousSibling", previous_sibling);
+        node.getter(s, "nextSibling", next_sibling);
+        node.getter(s, "ownerDocument", owner_document);
+        node.getter(s, "isConnected", is_connected);
+        node.method(s, "appendChild", 1, append_child);
+        node.method(s, "insertBefore", 2, insert_before);
+        node.method(s, "removeChild", 1, remove_child);
+        node.method(s, "replaceChild", 2, replace_child);
+        node.method(s, "contains", 1, contains);
+        node.method(s, "hasChildNodes", 0, has_child_nodes);
+        node.method(s, "getRootNode", 0, get_root_node);
+        node.method(s, "cloneNode", 0, clone_node);
+
+        let document = Interface::new(s, "Document", Some(&node), 1);
+        parent_node(s, &document);
+        document.getter(s, "documentElement", document_element);
+        document.getter(s, "head", head);
+        document.getter(s, "body", body);
+        document.accessor(s, "title", title, set_title);
+        document.getter(s, "readyState", ready_state);
+        document.getter(s, "compatMode", compat_mode);
+        document.getter(s, "URL", document_url);
+        document.getter(s, "documentURI", document_url);
+        document.method(s, "createElement", 1, create_element);
+        document.method(s, "createElementNS", 2, create_element_ns);
+        document.method(s, "createTextNode", 1, create_text_node);
+        document.method(s, "createComment", 1, create_comment);
+        document.method(s, "createDocumentFragment", 0, create_document_fragment);
+        document.method(s, "getElementById", 1, get_element_by_id);
+        document.method(s, "getElementsByTagName", 1, get_elements_by_tag_name);
+        document.method(s, "getElementsByClassName", 1, get_elements_by_class_name);
+
+        let fragment = Interface::new(s, "DocumentFragment", Some(&node), 1);
+        parent_node(s, &fragment);
+        fragment.method(s, "getElementById", 1, get_element_by_id);
+
+        let doctype = Interface::new(s, "DocumentType", Some(&node), 1);
+        doctype.getter(s, "name", node_name);
+        doctype.method(s, "remove", 0, remove);
+
+        let chardata = Interface::new(s, "CharacterData", Some(&node), 1);
+        chardata.accessor(s, "data", data, set_data);
+        chardata.getter(s, "length", data_length);
+        chardata.getter(s, "nextElementSibling", next_element_sibling);
+        chardata.getter(s, "previousElementSibling", previous_element_sibling);
+        chardata.method(s, "remove", 0, remove);
+        let text = Interface::new(s, "Text", Some(&chardata), 1);
+        let comment = Interface::new(s, "Comment", Some(&chardata), 1);
+
+        let element = Interface::new(s, "Element", Some(&node), 1);
+        parent_node(s, &element);
+        element.getter(s, "tagName", node_name);
+        element.getter(s, "localName", local_name);
+        element.getter(s, "namespaceURI", namespace_uri);
+        element.accessor(s, "id", id, set_id);
+        element.accessor(s, "className", class_name, set_class_name);
+        element.method(s, "getAttribute", 1, get_attribute);
+        element.method(s, "setAttribute", 2, set_attribute);
+        element.method(s, "removeAttribute", 1, remove_attribute);
+        element.method(s, "hasAttribute", 1, has_attribute);
+        element.method(s, "hasAttributes", 0, has_attributes);
+        element.method(s, "getAttributeNames", 0, get_attribute_names);
+        element.getter(s, "nextElementSibling", next_element_sibling);
+        element.getter(s, "previousElementSibling", previous_element_sibling);
+        element.getter(s, "innerHTML", inner_html);
+        element.getter(s, "outerHTML", outer_html);
+        element.method(s, "matches", 1, matches);
+        element.method(s, "closest", 1, closest);
+        element.method(s, "remove", 0, remove);
+        element.method(s, "getElementsByTagName", 1, get_elements_by_tag_name);
+        element.method(s, "getElementsByClassName", 1, get_elements_by_class_name);
+        let html_element = Interface::new(s, "HTMLElement", Some(&element), 1);
+        let svg_element = Interface::new(s, "SVGElement", Some(&element), 1);
+
+        let node_list = collection(s, "NodeList");
+        let html_collection = collection(s, "HTMLCollection");
+        html_collection.method(s, "namedItem", 1, named_item);
+
+        let natives = v8::ObjectTemplate::new(s);
+        let global = v8::ObjectTemplate::new(s);
+        natives_into(s, natives);
+        window_functions(s, global);
+
+        let interfaces = [
+            ("EventTarget", &event_target),
+            ("Node", &node),
+            ("Document", &document),
+            ("DocumentFragment", &fragment),
+            ("DocumentType", &doctype),
+            ("CharacterData", &chardata),
+            ("Text", &text),
+            ("Comment", &comment),
+            ("Element", &element),
+            ("HTMLElement", &html_element),
+            ("SVGElement", &svg_element),
+            ("NodeList", &node_list),
+            ("HTMLCollection", &html_collection),
+        ]
+        .map(|(name, i)| (name, v8::Global::new(s, i.template)))
+        .into();
+        Templates {
+            global: v8::Global::new(s, global),
+            natives: v8::Global::new(s, natives),
+            interfaces,
+            document: document.instance(s),
+            fragment: fragment.instance(s),
+            doctype: doctype.instance(s),
+            text: text.instance(s),
+            comment: comment.instance(s),
+            element: element.instance(s),
+            html_element: html_element.instance(s),
+            svg_element: svg_element.instance(s),
+            node_list: node_list.instance(s),
+            html_collection: html_collection.instance(s),
+        }
+    }
+
+    pub fn global<'s>(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+    ) -> v8::Local<'s, v8::ObjectTemplate> {
+        v8::Local::new(scope, &self.global)
+    }
+
+    /// Defines the interfaces on `window` and returns the object with the
+    /// native functions the prelude uses.
+    pub fn install<'s>(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+        window: v8::Local<v8::Object>,
+    ) -> Option<v8::Local<'s, v8::Object>> {
+        for (name, template) in &self.interfaces {
+            let function = v8::Local::new(scope, template).get_function(scope)?;
+            window.define_own_property(
+                scope,
+                js_name(scope, name).into(),
+                function.into(),
+                v8::PropertyAttribute::DONT_ENUM,
+            )?;
+        }
+        v8::Local::new(scope, &self.natives).new_instance(scope)
+    }
+}
+
+fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s> {
+    let i = Interface::new(scope, name, None, collections::FIELDS);
+    i.getter(scope, "length", collection_length);
+    i.method(scope, "item", 1, collection_item);
+    let handler = v8::IndexedPropertyHandlerConfiguration::new()
+        .getter(indexed_getter)
+        .query(indexed_query)
+        .enumerator(indexed_enumerator);
+    i.template
+        .instance_template(scope)
+        .set_indexed_property_handler(handler);
+    i
+}
+
+/// Functions only the prelude sees.
+fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+    fn add(
+        s: &v8::PinScope<'_, '_, ()>,
+        natives: v8::Local<v8::ObjectTemplate>,
+        name: &str,
+        callback: impl v8::MapFnTo<v8::FunctionCallback>,
+    ) {
+        let f = v8::FunctionTemplate::new(s, callback);
+        natives.set(js_name(s, name).into(), f.into());
+    }
+    add(s, natives, "eventPath", event_path);
+    add(s, natives, "classToken", class_token);
+    add(s, natives, "log", log);
+    add(s, natives, "report", report_error);
+    add(s, natives, "fetch", start_fetch);
+    add(s, natives, "environment", environment);
+    add(s, natives, "hooks", set_hooks);
+    add(s, natives, "now", performance_now);
+}
+
+fn window_functions(s: &v8::PinScope<'_, '_, ()>, global: v8::Local<v8::ObjectTemplate>) {
+    fn add(
+        s: &v8::PinScope<'_, '_, ()>,
+        global: v8::Local<v8::ObjectTemplate>,
+        name: &str,
+        length: i32,
+        callback: impl v8::MapFnTo<v8::FunctionCallback>,
+    ) {
+        let f = v8::FunctionTemplate::builder(callback)
+            .length(length)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(s);
+        global.set(js_name(s, name).into(), f.into());
+    }
+    add(s, global, "setTimeout", 1, set_timeout);
+    add(s, global, "setInterval", 1, set_interval);
+    add(s, global, "clearTimeout", 0, clear_timer);
+    add(s, global, "clearInterval", 0, clear_timer);
+    add(s, global, "queueMicrotask", 1, queue_microtask);
+    add(
+        s,
+        global,
+        "requestAnimationFrame",
+        1,
+        request_animation_frame,
+    );
+    add(s, global, "cancelAnimationFrame", 1, cancel_animation_frame);
+}
+
+// ----- wrappers -----
+
+/// The wrapper of a node, created on first use.
+#[inline]
+pub(crate) fn wrap<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut State,
+    node: NodeId,
+) -> Option<v8::Local<'s, v8::Object>> {
+    if let Some(known) = state.wrappers.get(node) {
+        return Some(v8::Local::new(scope, known));
+    }
+    new_wrapper(scope, state, node)
+}
+
+fn new_wrapper<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    state: &mut State,
+    node: NodeId,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let t = ffi::shared(scope).templates.get()?;
+    let template = match state.doc.kind(node)? {
+        NodeKind::Element => match state.doc.namespace(node) {
+            Some(Namespace::Html) => &t.html_element,
+            Some(Namespace::Svg) => &t.svg_element,
+            _ => &t.element,
+        },
+        NodeKind::Text => &t.text,
+        NodeKind::Comment => &t.comment,
+        NodeKind::Document => &t.document,
+        NodeKind::DocumentFragment => &t.fragment,
+        NodeKind::Doctype => &t.doctype,
+    };
+    let object = v8::Local::new(scope, template).new_instance(scope)?;
+    ffi::set_field(object, 0, node.index() as u32);
+    let connected = state.is_connected(node);
+    state.wrappers.insert(node, v8::Global::new(scope, object));
+    state.wrappers.detached += !connected as usize;
+    Some(object)
+}
+
+#[inline]
+fn return_node<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    rv: &mut Ret,
+    state: &mut State,
+    node: Option<NodeId>,
+) {
+    match node.and_then(|n| wrap(scope, state, n)) {
+        Some(object) => rv.set(object.into()),
+        None => rv.set_null(),
+    }
+}
+
+/// The receiver's node. The signature guarantees that it is a node wrapper.
+#[inline(always)]
+fn this(args: &Args) -> Option<NodeId> {
+    ffi::wrapper_node(args.this())
+}
+
+/// The node an arbitrary value wraps.
+fn node_arg(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<NodeId> {
+    let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+    if !ffi::is_wrapper(object) {
+        return None;
+    }
+    let node = ffi::wrapper_node(object)?;
+    let state = ffi::shared(scope).state.borrow();
+    let known = state.wrappers.get(node)?;
+    (object == *known).then_some(node)
+}
+
+/// Like [`node_arg`], but throws a `TypeError` if the value is not a node.
+fn require_node(scope: &mut v8::PinScope, args: &Args, index: i32) -> Option<NodeId> {
+    let node = node_arg(scope, args.get(index));
+    if node.is_none() {
+        throw_type_error(
+            scope,
+            &format!("parameter {} is not of type 'Node'", index + 1),
+        );
+    }
+    node
+}
+
+// ----- errors -----
+
+fn throw_type_error(scope: &v8::PinScope, message: &str) {
+    let message = js_str(scope, message);
+    let error = v8::Exception::type_error(scope, message);
+    scope.throw_exception(error);
+}
+
+/// Throws a `DOMException` with the given name.
+fn throw_dom(scope: &mut v8::PinScope, name: &str, message: &str) {
+    let factory = {
+        let state = ffi::shared(scope).state.borrow();
+        state
+            .hooks
+            .dom_exception
+            .as_ref()
+            .map(|f| v8::Local::new(scope, f))
+    };
+    let (name, message) = (js_str(scope, name), js_str(scope, message));
+    let this = v8::undefined(scope).into();
+    if let Some(error) = factory.and_then(|f| f.call(scope, this, &[name.into(), message.into()])) {
+        scope.throw_exception(error);
+    }
+}
+
+/// Throws for a failed document operation; returns whether it succeeded.
+fn check(scope: &mut v8::PinScope, result: Result<(), DomError>) -> bool {
+    let Err(error) = result else { return true };
+    let name = match error {
+        DomError::NotAChild => "NotFoundError",
+        DomError::StaleNode => "InvalidStateError",
+        DomError::Hierarchy | DomError::WrongKind => "HierarchyRequestError",
+    };
+    throw_dom(scope, name, &error.to_string());
+    false
+}
+
+fn illegal_constructor(scope: Scope, _args: Args, _rv: Ret) {
+    throw_type_error(scope, "Illegal constructor");
+}
+
+fn construct_event_target(scope: Scope, args: Args, _rv: Ret) {
+    if !args.is_construct_call() {
+        throw_type_error(scope, "Please use the 'new' operator");
+    }
+}
+
+/// Defines a callback for a getter that maps the receiver to another node.
+macro_rules! node_getters {
+    ($($name:ident = |$state:ident, $node:ident| $body:expr;)*) => {$(
+        fn $name(scope: Scope, args: Args, mut rv: Ret) {
+            let Some($node) = this(&args) else { return };
+            let $state = &mut *ffi::shared(scope).state.borrow_mut();
+            let found = $body;
+            return_node(scope, &mut rv, $state, found);
+        }
+    )*};
+}
+
+node_getters! {
+    parent_node_getter = |s, n| s.doc.parent(n);
+    parent_element = |s, n| s.doc.parent_element(n);
+    first_child = |s, n| s.doc.first_child(n);
+    last_child = |s, n| s.doc.last_child(n);
+    previous_sibling = |s, n| s.doc.prev_sibling(n);
+    next_sibling = |s, n| s.doc.next_sibling(n);
+    first_element_child = |s, n| s.doc.first_element_child(n);
+    last_element_child = |s, n| s.doc.last_element_child(n);
+    next_element_sibling = |s, n| s.doc.next_element_sibling(n);
+    previous_element_sibling = |s, n| s.doc.prev_element_sibling(n);
+    owner_document = |s, n| Some(s.doc.root()).filter(|&d| d != n);
+    document_element = |s, _n| s.doc.document_element();
+    head = |s, _n| section(s, &[atoms::HEAD]);
+    body = |s, _n| section(s, &[atoms::BODY, atoms::FRAMESET]);
+}
+
+/// The first child of the root element with one of these tags.
+fn section(state: &State, tags: &[lean_dom::Atom]) -> Option<NodeId> {
+    let doc = &state.doc;
+    let html = doc
+        .document_element()
+        .filter(|&e| doc.tag(e) == Some(atoms::HTML))?;
+    let found = doc
+        .children(html)
+        .find(|&c| doc.tag(c).is_some_and(|t| tags.contains(&t)));
+    found
+}
+
+// ----- Node -----
+
+fn node_type(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    rv.set_int32(match state.doc.kind(node) {
+        Some(NodeKind::Element) => 1,
+        Some(NodeKind::Text) => 3,
+        Some(NodeKind::Comment) => 8,
+        Some(NodeKind::Document) => 9,
+        Some(NodeKind::Doctype) => 10,
+        Some(NodeKind::DocumentFragment) => 11,
+        None => 0,
+    });
+}
+
+fn node_name(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    let name = match doc.kind(node) {
+        Some(NodeKind::Element) => match strings.tag_name(scope, doc, node) {
+            Some(name) => name,
+            None => return,
+        },
+        Some(NodeKind::Text) => js_name(scope, "#text"),
+        Some(NodeKind::Comment) => js_name(scope, "#comment"),
+        Some(NodeKind::Document) => js_name(scope, "#document"),
+        Some(NodeKind::DocumentFragment) => js_name(scope, "#document-fragment"),
+        Some(NodeKind::Doctype) => js_str(scope, doc.doctype(node).map_or("", |d| &d.name)),
+        None => return,
+    };
+    rv.set(name.into());
+}
+
+fn data(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    match state.doc.text(node) {
+        Some(text) => rv.set(js_str(scope, text).into()),
+        None => rv.set_null(),
+    }
+}
+
+fn data_length(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    let text = state.doc.text(node).unwrap_or("");
+    rv.set_uint32(if text.is_ascii() {
+        text.len() as u32
+    } else {
+        text.encode_utf16().count() as u32
+    });
+}
+
+/// The first argument as a string; null becomes the empty string.
+fn nullable_string<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::String>> {
+    if value.is_null() {
+        Some(v8::String::empty(scope))
+    } else {
+        to_js_string(scope, value)
+    }
+}
+
+fn set_data(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(text) = nullable_string(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    // Setting `nodeValue` of a node without data does nothing, per the spec.
+    let _ = with_str(scope, text, |text| state.set_data(node, text));
+}
+
+fn text_content(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    let doc = &state.doc;
+    let text = match doc.kind(node) {
+        Some(NodeKind::Document | NodeKind::Doctype) | None => return rv.set_null(),
+        Some(NodeKind::Text | NodeKind::Comment) => js_str(scope, doc.text(node).unwrap_or("")),
+        _ => match doc.first_child(node) {
+            None => v8::String::empty(scope),
+            // The usual case, without building the string twice.
+            Some(only) if doc.is_text(only) && doc.next_sibling(only).is_none() => {
+                js_str(scope, doc.text(only).unwrap_or(""))
+            }
+            Some(_) => js_str(scope, &doc.text_content(node)),
+        },
+    };
+    rv.set(text.into());
+}
+
+fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(text) = nullable_string(scope, args.get(0)) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        with_str(scope, text, |text| state.set_text_content(node, text))
+    };
+    check(scope, result);
+}
+
+fn is_connected(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    rv.set_bool(ffi::shared(scope).state.borrow_mut().is_connected(node));
+}
+
+fn has_child_nodes(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    rv.set_bool(state.doc.first_child(node).is_some());
+}
+
+fn get_root_node(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let root = state.doc.ancestors(node).last().unwrap_or(node);
+    return_node(scope, &mut rv, state, Some(root));
+}
+
+fn append_child(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(parent) = this(&args) else { return };
+    let Some(child) = require_node(scope, &args, 0) else {
+        return;
+    };
+    let result = ffi::shared(scope)
+        .state
+        .borrow_mut()
+        .insert(parent, child, None);
+    if check(scope, result) {
+        rv.set(args.get(0));
+    }
+}
+
+fn insert_before(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(parent) = this(&args) else { return };
+    let Some(child) = require_node(scope, &args, 0) else {
+        return;
+    };
+    let reference = if args.get(1).is_null_or_undefined() {
+        None
+    } else {
+        match require_node(scope, &args, 1) {
+            Some(r) => Some(r),
+            None => return,
+        }
+    };
+    let result = ffi::shared(scope)
+        .state
+        .borrow_mut()
+        .insert(parent, child, reference);
+    if check(scope, result) {
+        rv.set(args.get(0));
+    }
+}
+
+fn remove_child(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(parent) = this(&args) else { return };
+    let Some(child) = require_node(scope, &args, 0) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        if state.doc.parent(child) == Some(parent) {
+            state.detach(child);
+            Ok(())
+        } else {
+            Err(DomError::NotAChild)
+        }
+    };
+    if check(scope, result) {
+        rv.set(args.get(0));
+    }
+}
+
+fn replace_child(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(parent) = this(&args) else { return };
+    let Some(new) = require_node(scope, &args, 0) else {
+        return;
+    };
+    let Some(old) = require_node(scope, &args, 1) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        replace(state, parent, new, old)
+    };
+    if check(scope, result) {
+        rv.set(args.get(1));
+    }
+}
+
+fn replace(state: &mut State, parent: NodeId, new: NodeId, old: NodeId) -> Result<(), DomError> {
+    if state.doc.parent(old) != Some(parent) {
+        return Err(DomError::NotAChild);
+    }
+    if new == old {
+        return Ok(());
+    }
+    // Take the old node out first, so that replacing the root element does not
+    // look like a second one; put it back if the new one does not fit.
+    let mut next = state.doc.next_sibling(old);
+    if next == Some(new) {
+        next = state.doc.next_sibling(new);
+    }
+    let after = state.doc.next_sibling(old);
+    state.detach(old);
+    state.insert(parent, new, next).inspect_err(|_| {
+        // Cannot fail: this restores the previous state.
+        let _ = state.insert(parent, old, after);
+    })
+}
+
+fn remove(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    ffi::shared(scope).state.borrow_mut().detach(node);
+}
+
+fn contains(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let other = node_arg(scope, args.get(0));
+    let state = ffi::shared(scope).state.borrow();
+    rv.set_bool(other.is_some_and(|o| o == node || state.doc.ancestors(o).any(|a| a == node)));
+}
+
+fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
+    maybe_collect(scope);
+    let Some(node) = this(&args) else { return };
+    let deep = args.get(0).boolean_value(scope);
+    let copy = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let copy = state.clone_node(node, deep);
+        if copy.is_some() {
+            return_node(scope, &mut rv, state, copy);
+        }
+        copy
+    };
+    if copy.is_none() {
+        throw_dom(scope, "NotSupportedError", "documents cannot be cloned");
+    }
+}
+
+// ----- Document -----
+
+fn title_element(state: &State) -> Option<NodeId> {
+    let doc = &state.doc;
+    let found = doc
+        .descendants(doc.root())
+        .find(|&n| doc.tag(n) == Some(atoms::TITLE) && doc.is_html_element(n));
+    found
+}
+
+fn title(scope: Scope, _args: Args, mut rv: Ret) {
+    let state = ffi::shared(scope).state.borrow();
+    let text = title_element(&state).map_or(String::new(), |t| state.doc.text_content(t));
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    rv.set(js_str(scope, &words.join(" ")).into());
+}
+
+fn set_title(scope: Scope, args: Args, _rv: Ret) {
+    let Some(text) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let element = title_element(state).or_else(|| {
+        let head = section(state, &[atoms::HEAD])?;
+        let title = state.doc.create_element("title");
+        state.insert(head, title, None).ok()?;
+        Some(title)
+    });
+    if let Some(element) = element {
+        // Cannot fail: a live element accepts text.
+        let _ = with_str(scope, text, |text| state.set_text_content(element, text));
+    }
+}
+
+fn ready_state(scope: Scope, _args: Args, mut rv: Ret) {
+    let state = ffi::shared(scope).state.borrow();
+    rv.set(js_name(scope, state.ready_state).into());
+}
+
+fn compat_mode(scope: Scope, _args: Args, mut rv: Ret) {
+    let state = ffi::shared(scope).state.borrow();
+    let quirks = state.doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
+    rv.set(js_name(scope, if quirks { "BackCompat" } else { "CSS1Compat" }).into());
+}
+
+fn document_url(scope: Scope, _args: Args, mut rv: Ret) {
+    let state = ffi::shared(scope).state.borrow();
+    rv.set(js_str(scope, &state.url).into());
+}
+
+/// Whether a string can be an element name: a letter, then anything that
+/// would not end the name in markup.
+fn valid_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == ':' || !c.is_ascii())
+        && !name.contains(['\0', '\t', '\n', '\x0c', '\r', ' ', '/', '>'])
+}
+
+fn create_element(scope: Scope, args: Args, mut rv: Ret) {
+    maybe_collect(scope);
+    let Some(name) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let created = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let State { doc, strings, .. } = state;
+        // The cache may hold names from other calls, so the check comes after
+        // the lookup.
+        let tag = strings.atom(scope, doc, name, true, true);
+        let tag = tag.filter(|&t| valid_name(doc.atom_str(t)));
+        if let Some(tag) = tag {
+            let node = doc.create_element_ns(Namespace::Html, tag);
+            return_node(scope, &mut rv, state, Some(node));
+        }
+        tag.is_some()
+    };
+    if !created {
+        throw_dom(
+            scope,
+            "InvalidCharacterError",
+            "the tag name provided is not a valid name",
+        );
+    }
+}
+
+fn create_element_ns(scope: Scope, args: Args, mut rv: Ret) {
+    maybe_collect(scope);
+    let Some(ns) = nullable_string(scope, args.get(0)) else {
+        return;
+    };
+    let Some(name) = to_js_string(scope, args.get(1)) else {
+        return;
+    };
+    let namespace = with_str(scope, ns, Namespace::from_url);
+    let created = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let tag = with_str(scope, name, |name| {
+            // `lean_dom` stores local names only; a prefix is dropped.
+            let local = name.rsplit(':').next().unwrap_or(name);
+            valid_name(local).then(|| state.doc.intern(local))
+        });
+        if let Some(tag) = tag {
+            let node = state
+                .doc
+                .create_element_ns(namespace.unwrap_or_default(), tag);
+            return_node(scope, &mut rv, state, Some(node));
+        }
+        tag.is_some()
+    };
+    if !created {
+        throw_dom(
+            scope,
+            "InvalidCharacterError",
+            "the qualified name provided is not a valid name",
+        );
+    }
+}
+
+fn create_text_node(scope: Scope, args: Args, mut rv: Ret) {
+    maybe_collect(scope);
+    let Some(text) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let node = with_str(scope, text, |text| state.doc.create_text(text));
+    return_node(scope, &mut rv, state, Some(node));
+}
+
+fn create_comment(scope: Scope, args: Args, mut rv: Ret) {
+    maybe_collect(scope);
+    let Some(text) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let node = with_str(scope, text, |text| state.doc.create_comment(text));
+    return_node(scope, &mut rv, state, Some(node));
+}
+
+fn create_document_fragment(scope: Scope, _args: Args, mut rv: Ret) {
+    maybe_collect(scope);
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let node = state.doc.create_fragment();
+    return_node(scope, &mut rv, state, Some(node));
+}
+
+fn get_element_by_id(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(name) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let State { doc, strings, .. } = state;
+    let id = strings
+        .atom(scope, doc, name, false, false)
+        .filter(|&a| a != lean_dom::Atom::EMPTY);
+    let found = id.and_then(|id| {
+        if node == state.doc.root() {
+            state.element_by_id(id)
+        } else {
+            let doc = &state.doc;
+            let found = doc.descendants(node).find(|&n| doc.id(n) == Some(id));
+            found
+        }
+    });
+    return_node(scope, &mut rv, state, found);
+}
+
+// ----- Element -----
+
+fn local_name(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    rv.set(js_name(scope, state.doc.tag_name(node).unwrap_or("")).into());
+}
+
+fn namespace_uri(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    match state.doc.namespace(node) {
+        None | Some(Namespace::None) => rv.set_null(),
+        Some(ns) => rv.set(js_name(scope, ns.url()).into()),
+    }
+}
+
+/// Returns a reflected attribute: its value, or the empty string.
+#[inline]
+fn reflect(scope: Scope, args: Args, mut rv: Ret, name: lean_dom::Atom) {
+    let Some(node) = this(&args) else { return };
+    let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    match strings.attr_value(scope, doc, node, name) {
+        Some(value) => rv.set(value.into()),
+        None => rv.set_empty_string(),
+    }
+}
+
+fn set_reflected(scope: Scope, args: Args, name: lean_dom::Atom) {
+    let Some(node) = this(&args) else { return };
+    let Some(value) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    // Cannot fail: the receiver is a live element.
+    let _ = with_str(scope, value, |value| state.set_attribute(node, name, value));
+}
+
+fn id(scope: Scope, args: Args, rv: Ret) {
+    reflect(scope, args, rv, atoms::ID);
+}
+
+fn set_id(scope: Scope, args: Args, _rv: Ret) {
+    set_reflected(scope, args, atoms::ID);
+}
+
+fn class_name(scope: Scope, args: Args, rv: Ret) {
+    reflect(scope, args, rv, atoms::CLASS);
+}
+
+fn set_class_name(scope: Scope, args: Args, _rv: Ret) {
+    set_reflected(scope, args, atoms::CLASS);
+}
+
+fn get_attribute(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(name) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    let lower = doc.is_html_element(node);
+    let value = strings
+        .atom(scope, doc, name, lower, false)
+        .and_then(|name| strings.attr_value(scope, doc, node, name));
+    match value {
+        Some(value) => rv.set(value.into()),
+        None => rv.set_null(),
+    }
+}
+
+fn has_attribute(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(name) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
+    let lower = doc.is_html_element(node);
+    let name = strings.atom(scope, doc, name, lower, false);
+    rv.set_bool(name.is_some_and(|n| doc.attr(node, n).is_some()));
+}
+
+fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(name) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let Some(value) = to_js_string(scope, args.get(1)) else {
+        return;
+    };
+    let valid = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let State { doc, strings, .. } = state;
+        let lower = doc.is_html_element(node);
+        let name = strings
+            .atom(scope, doc, name, lower, true)
+            .filter(|&n| valid_attribute_name(doc.atom_str(n)));
+        if let Some(name) = name {
+            // Cannot fail: the receiver is a live element.
+            let _ = with_str(scope, value, |value| state.set_attribute(node, name, value));
+        }
+        name.is_some()
+    };
+    if !valid {
+        throw_dom(
+            scope,
+            "InvalidCharacterError",
+            "the attribute name is not a valid name",
+        );
+    }
+}
+
+fn valid_attribute_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['\0', '\t', '\n', '\x0c', '\r', ' ', '/', '=', '>'])
+}
+
+fn remove_attribute(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(name) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let State { doc, strings, .. } = state;
+    let lower = doc.is_html_element(node);
+    if let Some(name) = strings.atom(scope, doc, name, lower, false) {
+        // Cannot fail: the receiver is a live element.
+        let _ = state.remove_attribute(node, name);
+    }
+}
+
+fn has_attributes(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    rv.set_bool(state.doc.attrs(node).len() > 0);
+}
+
+fn get_attribute_names(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    let names: Vec<v8::Local<v8::Value>> = state
+        .doc
+        .attrs(node)
+        .map(|a| js_name(scope, state.doc.atom_str(a.name)).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &names).into());
+}
+
+fn inner_html(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    let doc = &state.doc;
+    let container = doc.template_contents(node).unwrap_or(node);
+    let html: String = doc
+        .children(container)
+        .map(|c| lean_dom::serialize(doc, c))
+        .collect();
+    rv.set(js_str(scope, &html).into());
+}
+
+fn outer_html(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    rv.set(js_str(scope, &lean_dom::serialize(&state.doc, node)).into());
+}
+
+/// `classToken(element, token, op)`: 0 tests, 1 adds, 2 removes a class.
+/// Returns whether the element had it.
+fn class_token(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let Ok(token) = v8::Local::<v8::String>::try_from(args.get(1)) else {
+        return;
+    };
+    let op = args.get(2).uint32_value(scope).unwrap_or(0);
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let State { doc, strings, .. } = state;
+    let atom = strings.atom(scope, doc, token, false, op == 1);
+    let had = atom.is_some_and(|a| doc.has_class(node, a));
+    rv.set_bool(had);
+    let Some(atom) = atom.filter(|_| (op == 1 && !had) || (op == 2 && had)) else {
+        return;
+    };
+    let mut value = String::new();
+    let kept = doc.classes(node).iter().filter(|&&c| c != atom);
+    for &class in kept.chain((op == 1).then_some(&atom)) {
+        if !value.is_empty() {
+            value.push(' ');
+        }
+        value.push_str(doc.atom_str(class));
+    }
+    // Cannot fail: `node` is a live element.
+    let _ = state.set_attribute(node, atoms::CLASS, &value);
+}
+
+// ----- selectors -----
+
+/// Parses the selector argument and runs `f` with it. Throws on bad selectors.
+fn with_selector<R>(
+    scope: &mut v8::PinScope,
+    args: &Args,
+    f: impl FnOnce(&mut State, &crate::selector::SelectorList) -> R,
+) -> Option<R> {
+    let source = to_js_string(scope, args.get(0))?;
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let State { doc, selectors, .. } = state;
+        with_str(scope, source, |s| selectors.get(s, doc)).map(|list| f(state, &list))
+    };
+    match result {
+        Ok(r) => Some(r),
+        Err(message) => {
+            throw_dom(scope, "SyntaxError", &message);
+            None
+        }
+    }
+}
+
+fn query_selector(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(root) = this(&args) else { return };
+    let found = with_selector(scope, &args, |state, list| match list.as_id() {
+        Some(id) if root == state.doc.root() => state.element_by_id(id),
+        _ => {
+            let found = list.query(&state.doc, root).next();
+            found
+        }
+    });
+    if let Some(found) = found {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        return_node(scope, &mut rv, state, found);
+    }
+}
+
+fn query_selector_all(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(root) = this(&args) else { return };
+    let found = with_selector(scope, &args, |state, list| {
+        list.query(&state.doc, root).collect::<Vec<_>>()
+    });
+    let Some(nodes) = found else { return };
+    let id = ffi::shared(scope)
+        .state
+        .borrow_mut()
+        .collections
+        .next_list_id();
+    let key = Key {
+        root,
+        kind: Kind::Static,
+        arg: id,
+    };
+    if let Some(list) = new_collection(scope, key, args.this()) {
+        let weak = v8::Weak::new(scope, list);
+        let change = ffi::shared(scope)
+            .state
+            .borrow_mut()
+            .collections
+            .attach(id, weak, nodes);
+        rv.set(list.into());
+        // V8 only sees a tiny object; telling it about the ids makes it
+        // collect dropped lists in time.
+        scope.adjust_amount_of_external_allocated_memory(change);
+    }
+}
+
+fn matches(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    if let Some(hit) = with_selector(scope, &args, |state, list| {
+        list.matches(&state.doc, node, node)
+    }) {
+        rv.set_bool(hit);
+    }
+}
+
+fn closest(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let found = with_selector(scope, &args, |state, list| {
+        let doc = &state.doc;
+        let found = std::iter::once(node)
+            .chain(doc.ancestors(node))
+            .find(|&n| doc.is_element(n) && list.matches(doc, n, node));
+        found
+    });
+    if let Some(found) = found {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        return_node(scope, &mut rv, state, found);
+    }
+}
+
+// ----- collections -----
+
+fn new_collection<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    key: Key,
+    root: v8::Local<v8::Object>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let t = ffi::shared(scope).templates.get()?;
+    let template = match key.kind {
+        Kind::ChildNodes | Kind::Static => &t.node_list,
+        _ => &t.html_collection,
+    };
+    let object = v8::Local::new(scope, template).new_instance(scope)?;
+    key.store(object);
+    object.set_internal_field(collections::FIELDS - 1, root.into());
+    Some(object)
+}
+
+/// Returns a live collection, reusing a recent object for the same key.
+fn return_collection(scope: Scope, args: &Args, mut rv: Ret, key: Key) {
+    {
+        let state = ffi::shared(scope).state.borrow();
+        if let Some(object) = state.collections.cached_object(key) {
+            let object = v8::Local::new(scope, object);
+            return rv.set(object.into());
+        }
+    }
+    if let Some(object) = new_collection(scope, key, args.this()) {
+        let global = v8::Global::new(scope, object);
+        ffi::shared(scope)
+            .state
+            .borrow_mut()
+            .collections
+            .cache_object(key, global);
+        rv.set(object.into());
+    }
+}
+
+fn child_nodes(scope: Scope, args: Args, rv: Ret) {
+    let Some(root) = this(&args) else { return };
+    let key = Key {
+        root,
+        kind: Kind::ChildNodes,
+        arg: 0,
+    };
+    return_collection(scope, &args, rv, key);
+}
+
+fn children(scope: Scope, args: Args, rv: Ret) {
+    let Some(root) = this(&args) else { return };
+    let key = Key {
+        root,
+        kind: Kind::Children,
+        arg: 0,
+    };
+    return_collection(scope, &args, rv, key);
+}
+
+fn child_element_count(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let state = ffi::shared(scope).state.borrow();
+    let doc = &state.doc;
+    rv.set_uint32(doc.children(node).filter(|&c| doc.is_element(c)).count() as u32);
+}
+
+fn named_collection(scope: Scope, args: &Args, rv: Ret, kind: Kind) {
+    let Some(root) = this(args) else { return };
+    let Some(name) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let arg = {
+        let State {
+            doc, collections, ..
+        } = &mut *ffi::shared(scope).state.borrow_mut();
+        with_str(scope, name, |name| Collections::arg(collections, doc, name))
+    };
+    return_collection(scope, args, rv, Key { root, kind, arg });
+}
+
+fn get_elements_by_tag_name(scope: Scope, args: Args, rv: Ret) {
+    named_collection(scope, &args, rv, Kind::Tag);
+}
+
+fn get_elements_by_class_name(scope: Scope, args: Args, rv: Ret) {
+    named_collection(scope, &args, rv, Kind::Class);
+}
+
+fn collection_length(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(key) = Key::load(args.this()) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    rv.set_uint32(collections::with_nodes(state, key, |n| n.len()) as u32);
+}
+
+fn collection_item(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(key) = Key::load(args.this()) else {
+        return;
+    };
+    let Some(index) = args.get(0).uint32_value(scope) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let node = collections::item(state, key, index);
+    return_node(scope, &mut rv, state, node);
+}
+
+fn named_item(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(key) = Key::load(args.this()) else {
+        return;
+    };
+    let Some(name) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let nodes = collections::with_nodes(state, key, <[NodeId]>::to_vec);
+    let doc = &state.doc;
+    let found = with_str(scope, name, |name| {
+        nodes.into_iter().find(|&n| {
+            !name.is_empty()
+                && (doc.attr(n, atoms::ID) == Some(name) || doc.attr(n, atoms::NAME) == Some(name))
+        })
+    });
+    return_node(scope, &mut rv, state, found);
+}
+
+fn indexed_getter(
+    scope: &mut v8::PinScope,
+    index: u32,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) -> v8::Intercepted {
+    let Some(key) = Key::load(args.holder()) else {
+        return v8::Intercepted::kNo;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let object = collections::item(state, key, index).and_then(|n| wrap(scope, state, n));
+    match object {
+        Some(object) => {
+            rv.set(object.into());
+            v8::Intercepted::kYes
+        }
+        None => v8::Intercepted::kNo,
+    }
+}
+
+fn indexed_query(
+    scope: &mut v8::PinScope,
+    index: u32,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Integer>,
+) -> v8::Intercepted {
+    let Some(key) = Key::load(args.holder()) else {
+        return v8::Intercepted::kNo;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    if collections::item(state, key, index).is_none() {
+        return v8::Intercepted::kNo;
+    }
+    rv.set_int32(v8::PropertyAttribute::READ_ONLY.as_u32() as i32);
+    v8::Intercepted::kYes
+}
+
+fn indexed_enumerator(
+    scope: &mut v8::PinScope,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Array>,
+) {
+    let Some(key) = Key::load(args.holder()) else {
+        return;
+    };
+    let len = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        collections::with_nodes(state, key, |n| n.len()) as u32
+    };
+    let keys: Vec<v8::Local<v8::Value>> = (0..len)
+        .map(|i| v8::Integer::new_from_unsigned(scope, i).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &keys));
+}
+
+// ----- timers -----
+
+fn function_arg<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    args: &Args<'s>,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let function = v8::Local::<v8::Function>::try_from(args.get(0)).ok();
+    if function.is_none() {
+        throw_type_error(scope, "parameter 1 is not of type 'Function'");
+    }
+    function
+}
+
+fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
+    let function = match v8::Local::<v8::Function>::try_from(args.get(0)) {
+        Ok(f) => f,
+        Err(_) => {
+            // A string is compiled now and run later.
+            let Some(source) = to_js_string(scope, args.get(0)) else {
+                return;
+            };
+            let mut source = v8::script_compiler::Source::new(source, None);
+            let Some(f) = v8::script_compiler::compile_function(
+                scope,
+                &mut source,
+                &[],
+                &[],
+                v8::script_compiler::CompileOptions::NoCompileOptions,
+                v8::script_compiler::NoCacheReason::NoReason,
+            ) else {
+                return;
+            };
+            f
+        }
+    };
+    let Some(delay) = args.get(1).number_value(scope) else {
+        return;
+    };
+    let call = Call {
+        function: v8::Global::new(scope, function),
+        args: (2..args.length())
+            .map(|i| v8::Global::new(scope, args.get(i)))
+            .collect(),
+    };
+    let now = now(scope);
+    let id = ffi::shared(scope)
+        .queues
+        .borrow_mut()
+        .set_timer(call, delay, repeat, now);
+    rv.set_uint32(id);
+}
+
+fn set_timeout(scope: Scope, args: Args, rv: Ret) {
+    set_timer(scope, args, rv, false);
+}
+
+fn set_interval(scope: Scope, args: Args, rv: Ret) {
+    set_timer(scope, args, rv, true);
+}
+
+fn clear_timer(scope: Scope, args: Args, _rv: Ret) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        ffi::shared(scope).queues.borrow_mut().clear_timer(id);
+    }
+}
+
+fn queue_microtask(scope: Scope, args: Args, _rv: Ret) {
+    if let Some(function) = function_arg(scope, &args) {
+        scope.enqueue_microtask(function);
+    }
+}
+
+fn request_animation_frame(scope: Scope, args: Args, mut rv: Ret) {
+    if let Some(function) = function_arg(scope, &args) {
+        let function = v8::Global::new(scope, function);
+        let id = ffi::shared(scope)
+            .queues
+            .borrow_mut()
+            .request_frame(function);
+        rv.set_uint32(id);
+    }
+}
+
+fn cancel_animation_frame(scope: Scope, args: Args, _rv: Ret) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        ffi::shared(scope).queues.borrow_mut().cancel_frame(id);
+    }
+}
+
+// ----- functions for the prelude -----
+
+/// `eventPath(target)`: the target followed by those of its ancestors that
+/// have a wrapper. Nodes script never saw cannot have listeners. `undefined`
+/// if the target is not a node.
+fn event_path(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let state = ffi::shared(scope).state.borrow();
+    let path: Vec<v8::Local<v8::Value>> = std::iter::once(node)
+        .chain(state.doc.ancestors(node))
+        .filter_map(|n| state.wrappers.get(n))
+        .map(|g| v8::Local::new(scope, g).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &path).into());
+}
+
+/// `log(level, message)`
+fn log(scope: Scope, args: Args, _rv: Ret) {
+    let level = match args.get(0).uint32_value(scope) {
+        Some(0) => LogLevel::Debug,
+        Some(2) => LogLevel::Info,
+        Some(3) => LogLevel::Warn,
+        Some(4) => LogLevel::Error,
+        _ => LogLevel::Log,
+    };
+    let message = args.get(1).to_rust_string_lossy(scope);
+    ffi::shared(scope).host.borrow_mut().log(level, &message);
+}
+
+/// `report(exception)`: an exception from an event listener.
+fn report_error(scope: Scope, args: Args, _rv: Ret) {
+    let error = crate::event_loop::describe(scope, args.get(0), "Uncaught");
+    crate::event_loop::report(scope, error);
+}
+
+/// `fetch(url, method, headers, body)`: returns the request id, or a string
+/// saying why the host refused. `headers` is a flat array of strings.
+fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    let id = shared.queues.borrow_mut().next_fetch_id();
+    let mut headers = Vec::new();
+    if let Ok(flat) = v8::Local::<v8::Array>::try_from(args.get(2)) {
+        let text = |i| {
+            flat.get_index(scope, i)
+                .map_or(String::new(), |v| v.to_rust_string_lossy(scope))
+        };
+        for i in 0..flat.length() / 2 {
+            headers.push((text(i * 2), text(i * 2 + 1)));
+        }
+    }
+    let body = args.get(3);
+    let request = FetchRequest {
+        id,
+        url: args.get(0).to_rust_string_lossy(scope),
+        method: args.get(1).to_rust_string_lossy(scope),
+        headers,
+        body: (!body.is_null_or_undefined()).then(|| body.to_rust_string_lossy(scope)),
+    };
+    let result = shared.host.borrow_mut().fetch(request);
+    match result {
+        Ok(()) => rv.set_uint32(id),
+        Err(reason) => rv.set(js_str(scope, &reason).into()),
+    }
+}
+
+/// `environment()`: values the prelude's `navigator`, `location` and window
+/// size are made of.
+fn environment(scope: Scope, _args: Args, mut rv: Ret) {
+    let state = ffi::shared(scope).state.borrow();
+    let values: [v8::Local<v8::Value>; 5] = [
+        js_str(scope, &state.user_agent).into(),
+        js_str(scope, &state.language).into(),
+        js_str(scope, &state.url).into(),
+        v8::Integer::new_from_unsigned(scope, state.viewport.0).into(),
+        v8::Integer::new_from_unsigned(scope, state.viewport.1).into(),
+    ];
+    rv.set(v8::Array::new_with_elements(scope, &values).into());
+}
+
+/// `hooks(domException, fire, fetchDone)`
+fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
+    let function = |i| {
+        v8::Local::<v8::Function>::try_from(args.get(i))
+            .ok()
+            .map(|f| v8::Global::new(scope, f))
+    };
+    let hooks = crate::state::Hooks {
+        dom_exception: function(0),
+        fire: function(1),
+        fetch_done: function(2),
+    };
+    ffi::shared(scope).state.borrow_mut().hooks = hooks;
+}
+
+fn performance_now(scope: Scope, _args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    let now = shared.host.borrow_mut().now();
+    rv.set_double(now - shared.time_origin.get());
+}

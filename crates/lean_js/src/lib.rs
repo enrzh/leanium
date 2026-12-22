@@ -1,1 +1,49 @@
-//! lean_js: see ARCHITECTURE.md.
+//! `lean_js`: JavaScript for Leanium, on V8.
+//!
+//! A [`JsRuntime`] owns one V8 isolate and the context of one
+//! [`lean_dom::Document`]. The embedder drives it: it evaluates scripts, runs
+//! due tasks and drains the list of DOM changes after each of them.
+//!
+//! ```
+//! use lean_js::{ConsoleHost, JsConfig, JsRuntime};
+//! let doc = lean_dom::parse_html(b"<p id=x>Hi</p>", None);
+//! let mut js = JsRuntime::new(JsConfig::default(), Box::new(ConsoleHost), doc, "about:blank").unwrap();
+//! let v = js.eval("document.getElementById('x').textContent + '!'", "inline").unwrap();
+//! assert_eq!(v.to_string(), "Hi!");
+//! ```
+//!
+//! # Wrapper lifetime
+//!
+//! Every node that script has seen has exactly one wrapper object, found
+//! through a table keyed by `NodeId`. Wrappers of nodes in the document are
+//! kept alive, because script may have attached data to them (properties,
+//! listeners, `WeakMap` entries) that must still be there when the node is
+//! looked up again. Wrappers of detached trees are only kept while script can
+//! reach some node of the tree: a collection pass turns their handles weak,
+//! runs the V8 GC and then frees the trees that nothing refers to any more.
+//! The pass runs when enough detached wrappers have piled up, and from
+//! [`JsRuntime::collect_garbage`].
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(missing_docs)]
+
+mod bindings;
+mod collect;
+mod collections;
+mod error;
+mod event_loop;
+mod ffi;
+mod host;
+mod mutation;
+mod node;
+mod platform;
+mod runtime;
+mod selector;
+mod state;
+mod strings;
+
+pub use error::{JsError, JsErrorKind};
+pub use event_loop::IdleState;
+pub use host::{ConsoleHost, FetchRequest, FetchResponse, JsHost, LogLevel};
+pub use mutation::{MutationRecord, Mutations};
+pub use platform::JsMode;
+pub use runtime::{InterruptHandle, JsConfig, JsMemory, JsRuntime, JsValue};

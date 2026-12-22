@@ -1,0 +1,196 @@
+//! Moving strings between V8 and the document without needless copies.
+
+use lean_dom::{Atom, Document, NodeId};
+
+/// Creates a V8 string. ASCII becomes a one-byte string.
+pub(crate) fn js_str<'s>(scope: &v8::PinScope<'s, '_, ()>, s: &str) -> v8::Local<'s, v8::String> {
+    let made = if s.is_ascii() {
+        v8::String::new_from_one_byte(scope, s.as_bytes(), v8::NewStringType::Normal)
+    } else {
+        v8::String::new_from_utf8(scope, s.as_bytes(), v8::NewStringType::Normal)
+    };
+    // Only fails above V8's maximum string length (512 MB).
+    made.unwrap_or_else(|| v8::String::empty(scope))
+}
+
+/// Creates or finds the unique V8 string with this content. For names.
+pub(crate) fn js_name<'s>(scope: &v8::PinScope<'s, '_, ()>, s: &str) -> v8::Local<'s, v8::String> {
+    v8::String::new_from_utf8(scope, s.as_bytes(), v8::NewStringType::Internalized)
+        .unwrap_or_else(|| v8::String::empty(scope))
+}
+
+/// Runs `f` on the string's contents: borrowed from the V8 heap if ASCII,
+/// transcoded otherwise. `f` must not touch V8, which its arguments ensure.
+#[inline]
+pub(crate) fn with_str<R>(
+    isolate: &mut v8::Isolate,
+    s: v8::Local<v8::String>,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    let view = v8::ValueView::new(isolate, s);
+    match view.as_str() {
+        Some(s) => f(s),
+        None => f(&view.to_cow_lossy()),
+    }
+}
+
+/// `ToString(value)`; `None` if that threw.
+#[inline]
+pub(crate) fn to_js_string<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::String>> {
+    match v8::Local::<v8::String>::try_from(value) {
+        Ok(s) => Some(s),
+        Err(_) => value.to_string(scope),
+    }
+}
+
+const NAME_SLOTS: usize = 512;
+const VALUE_SLOTS: usize = 512;
+/// Longer attribute values are not worth keeping alive in the cache.
+const MAX_CACHED_VALUE: usize = 128;
+/// Bound for the tag name table; pages use a few dozen names.
+const MAX_TAGS: usize = 1024;
+
+struct ValueEntry {
+    node: NodeId,
+    name: Atom,
+    value: v8::Global<v8::String>,
+}
+
+/// Caches that let repeated DOM calls skip hashing, copying and allocation.
+/// All are bounded and only hold strings.
+pub(crate) struct StringCaches {
+    /// Name string -> atom, indexed by V8's string hash.
+    names: Vec<Option<(v8::Global<v8::String>, Atom)>>,
+    /// (node, attribute) -> value string.
+    values: Vec<Option<ValueEntry>>,
+    /// Atom -> `tagName` spelling.
+    tags: std::collections::HashMap<Atom, v8::Global<v8::String>>,
+}
+
+impl StringCaches {
+    pub fn new() -> Self {
+        StringCaches {
+            names: std::iter::repeat_with(|| None).take(NAME_SLOTS).collect(),
+            values: std::iter::repeat_with(|| None).take(VALUE_SLOTS).collect(),
+            tags: Default::default(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::new();
+    }
+
+    /// The atom for a name given by script, ASCII-lowercased if `lower`.
+    /// With `create` unset, `None` means the document does not know the name.
+    #[inline]
+    pub fn atom(
+        &mut self,
+        scope: &mut v8::Isolate,
+        doc: &mut Document,
+        name: v8::Local<v8::String>,
+        lower: bool,
+        create: bool,
+    ) -> Option<Atom> {
+        let key: v8::Local<v8::Name> = name.into();
+        let slot = key.get_identity_hash().get() as u32 as usize % NAME_SLOTS;
+        if let Some((cached, atom)) = &self.names[slot] {
+            if name == *cached {
+                return Some(*atom);
+            }
+        }
+        let (atom, cacheable) = with_str(scope, name, |s| {
+            let upper = s.bytes().any(|b| b.is_ascii_uppercase());
+            let folded;
+            let s = if upper && lower {
+                folded = s.to_ascii_lowercase();
+                &folded
+            } else {
+                s
+            };
+            let atom = if create {
+                Some(doc.intern(s))
+            } else {
+                doc.atom(s)
+            };
+            // Names with capitals mean different atoms with and without
+            // `lower`, so they stay out of the cache.
+            (atom, !upper && s.len() <= MAX_CACHED_VALUE)
+        });
+        let atom = atom?;
+        if cacheable {
+            self.names[slot] = Some((v8::Global::new(scope, name), atom));
+        }
+        Some(atom)
+    }
+
+    fn value_slot(node: NodeId, name: Atom) -> usize {
+        (node.index().wrapping_mul(31) ^ name.index() as usize) % VALUE_SLOTS
+    }
+
+    /// The value of an attribute as a V8 string.
+    #[inline]
+    pub fn attr_value<'s>(
+        &mut self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        doc: &Document,
+        node: NodeId,
+        name: Atom,
+    ) -> Option<v8::Local<'s, v8::String>> {
+        let slot = &mut self.values[Self::value_slot(node, name)];
+        if let Some(e) = slot {
+            if e.node == node && e.name == name {
+                return Some(v8::Local::new(scope, &e.value));
+            }
+        }
+        let value = doc.attr(node, name)?;
+        let made = js_str(scope, value);
+        if value.len() <= MAX_CACHED_VALUE {
+            *slot = Some(ValueEntry {
+                node,
+                name,
+                value: v8::Global::new(scope, made),
+            });
+        }
+        Some(made)
+    }
+
+    /// Must be called when an attribute changes.
+    pub fn forget_attr(&mut self, node: NodeId, name: Atom) {
+        let slot = &mut self.values[Self::value_slot(node, name)];
+        if slot
+            .as_ref()
+            .is_some_and(|e| e.node == node && e.name == name)
+        {
+            *slot = None;
+        }
+    }
+
+    /// Must be called when nodes are freed or changed behind our back.
+    pub fn forget_values(&mut self) {
+        self.values.iter_mut().for_each(|v| *v = None);
+    }
+
+    /// `tagName`: uppercase for HTML elements.
+    pub fn tag_name<'s>(
+        &mut self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        doc: &Document,
+        node: NodeId,
+    ) -> Option<v8::Local<'s, v8::String>> {
+        let tag = doc.tag(node)?;
+        if !doc.is_html_element(node) {
+            return Some(js_str(scope, doc.atom_str(tag)));
+        }
+        if let Some(cached) = self.tags.get(&tag) {
+            return Some(v8::Local::new(scope, cached));
+        }
+        let made = js_name(scope, &doc.atom_str(tag).to_ascii_uppercase());
+        if self.tags.len() < MAX_TAGS {
+            self.tags.insert(tag, v8::Global::new(scope, made));
+        }
+        Some(made)
+    }
+}

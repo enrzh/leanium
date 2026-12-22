@@ -1,0 +1,71 @@
+//! Shared helpers: a host with virtual time that records what it is told.
+#![allow(dead_code)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use lean_js::{FetchRequest, JsConfig, JsError, JsHost, JsRuntime, LogLevel};
+
+#[derive(Default)]
+pub struct Record {
+    pub now: f64,
+    pub log: Vec<(LogLevel, String)>,
+    pub errors: Vec<JsError>,
+    pub fetches: Vec<FetchRequest>,
+    pub online: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct TestHost(pub Rc<RefCell<Record>>);
+
+impl JsHost for TestHost {
+    fn log(&mut self, level: LogLevel, message: &str) {
+        self.0.borrow_mut().log.push((level, message.to_owned()));
+    }
+    fn uncaught(&mut self, error: &JsError) {
+        self.0.borrow_mut().errors.push(error.clone());
+    }
+    fn now(&mut self) -> f64 {
+        self.0.borrow().now
+    }
+    fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
+        let mut r = self.0.borrow_mut();
+        if !r.online {
+            return Err("offline".to_owned());
+        }
+        r.fetches.push(request);
+        Ok(())
+    }
+}
+
+pub fn page_with(config: JsConfig, html: &str) -> (JsRuntime, TestHost) {
+    let host = TestHost::default();
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let js = JsRuntime::new(
+        config,
+        Box::new(host.clone()),
+        doc,
+        "https://example.com:8080/a/b?q=1#top",
+    )
+    .unwrap();
+    (js, host)
+}
+
+pub fn page(html: &str) -> (JsRuntime, TestHost) {
+    page_with(JsConfig::default(), html)
+}
+
+/// Evaluates and formats the result; errors become their message.
+pub fn run(js: &mut JsRuntime, source: &str) -> String {
+    match js.eval(source, "test.js") {
+        Ok(v) => v.to_string(),
+        Err(e) => format!("!{}", e.message),
+    }
+}
+
+/// Checks a list of `(expression, expected result)`.
+pub fn check(js: &mut JsRuntime, cases: &[(&str, &str)]) {
+    for (source, want) in cases {
+        assert_eq!(run(js, source), *want, "{source}");
+    }
+}
