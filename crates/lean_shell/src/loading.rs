@@ -18,7 +18,8 @@
 //! style sheets and scripts. These requests obey the policies so far and those
 //! of the `<meta>` tags on the way. The result is only used if the parser finds
 //! the same element later, and if by then no policy is in force that the
-//! request was not checked against; otherwise it is made again.
+//! request was not checked against; otherwise it is made again. Elements that
+//! scripts make never get it. See [`crate::security`] for the whole rule.
 
 use super::*;
 use crate::arrive::{Incoming, Text};
@@ -700,10 +701,16 @@ impl<'a> Loading<'a> {
                 request.integrity = [&known.request.integrity[..], &new].concat();
             } else if !real {
                 return;
-            } else if request.is_like(&known.request) && page.asks_no_more_than(&known.page) {
+            } else if request.is_like(&known.request)
+                && page.asks_no_more_than(&known.page)
+                && (!known.here || self.services.borrow().css.contains_key(&url))
+            {
+                // Unless an element of a script has made its own request.
                 return self.claim_sheet(&url);
             }
-            self.services.borrow_mut().css.remove(&url);
+            let services = &mut *self.services.borrow_mut();
+            services.css.remove(&url);
+            services.guessed.remove(&url);
         }
         request.accept = ACCEPT_CSS;
         let job = Job {
@@ -732,6 +739,7 @@ impl<'a> Loading<'a> {
             left.extend(sheet.imports.iter().cloned());
             let services = &mut *self.services.borrow_mut();
             services.arrivals += u64::from(sheet.here);
+            services.guessed.remove(&url);
             if let Some(message) = sheet.error.take() {
                 services.errors.push(ResourceError { url, kind: ResourceKind::Stylesheet, message });
             }
@@ -763,7 +771,12 @@ impl<'a> Loading<'a> {
                 let message = message.clone();
                 services.errors.push(ResourceError { url: url.clone(), kind: ResourceKind::Stylesheet, message });
             }
-            services.css.insert(url, css.ok());
+            if real {
+                services.css.insert(url, css.ok());
+            } else if !services.css.contains_key(&url) {
+                services.css.insert(url.clone(), css.ok());
+                services.guessed.insert(url);
+            }
         }
         for request in imports.iter().filter_map(|u| import_request(u)) {
             self.want_sheet(request, real, depth + 1, &page);

@@ -11,6 +11,39 @@
 //!   requests.
 //! * `navigate`: fetching the document.
 //!
+//! # Requests ahead of time
+//!
+//! The page is faster if it sends for files before it is sure to need them. Two
+//! kinds of this are told apart, by where the element stands:
+//!
+//! * In front of the first script that holds up the parser, every element is
+//!   there to stay, and no script can have added a policy. Images, fonts and
+//!   preloads are fetched as soon as the parser has made the element.
+//! * Behind it, elements are guesses from the text. Only style sheets, scripts
+//!   and `modulepreload`s are fetched, as the page can hardly do without them;
+//!   for hosts of others there is at most a connection, without a request.
+//!
+//! What holds for all of them:
+//!
+//! * They are the requests that the element would make: same mode, credentials,
+//!   nonce, integrity and referrer policy, through [`fetch_subresource`]. So they
+//!   carry no cookies that the element would not send, and from a public page
+//!   they do not reach private addresses, also not by redirects or by
+//!   connections alone.
+//! * They obey the policies of the header and of every `<meta>` in front of the
+//!   element, guessed or not.
+//! * A guess is used only if the parser finds the element, if that asks for
+//!   exactly the same, and if no policy was added meanwhile. Otherwise the element
+//!   makes a request of its own, or is refused. Elements that scripts insert and
+//!   `import()` never get one that was not used so far.
+//! * Script does not learn of a guess that was not used: there is no event, no
+//!   entry in `performance`, and styles and sizes do not change.
+//!
+//! What a policy that a script adds later would have forbidden has then been
+//! requested, but not used. This is what other browsers do too; the server
+//! learns no more than that the page was loaded, from a request that the markup
+//! asks for.
+//!
 //! There is no switch that turns any of this off. Tests that need a "public"
 //! server on 127.0.0.1 say so to the network client
 //! ([`lean_net::ClientConfig::test_address_spaces`]).

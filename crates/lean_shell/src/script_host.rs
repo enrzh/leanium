@@ -2,7 +2,7 @@
 //! about style and layout.
 
 use std::cell::{Ref, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -100,6 +100,11 @@ pub(crate) struct Services {
     /// What `sheets` was made from, see [`Services::refresh_sheets`].
     pub signature: u64,
     pub css: CssCache,
+    /// Those in it that were sent for on a guess and that no element has asked
+    /// for: nobody may use them without the checks of [`Loading`].
+    ///
+    /// [`Loading`]: crate::scripts::loading::Loading
+    pub guessed: HashSet<String>,
     /// Counts style sheets that have arrived for elements of the document.
     pub arrivals: u64,
     /// The parser, while the document is not complete.
@@ -141,6 +146,7 @@ impl Services {
             sheets: SheetSet::default(),
             signature: 0,
             css: CssCache::new(),
+            guessed: HashSet::new(),
             arrivals: 0,
             feed: None,
             errors: Vec::new(),

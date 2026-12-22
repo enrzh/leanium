@@ -8,8 +8,6 @@
 //! page all of them may use as much heap as the page alone; beyond that the
 //! largest one is ended. The page hears of an `error` event in each case.
 
-use std::collections::{HashMap, HashSet};
-
 use super::*;
 
 /// A worker of a hidden page may compute for this long without a break.

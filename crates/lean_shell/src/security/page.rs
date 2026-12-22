@@ -7,7 +7,7 @@ use lean_net::AddressSpace;
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
-use super::fetch::Preflights;
+use super::fetch::{Preflights, SubresourceRequest};
 use super::navigate::{FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::script::ScriptTables;
@@ -189,6 +189,17 @@ impl PageSecurity {
             }
         }
         blocked
+    }
+
+    /// Whether an element may have a style sheet that is here already.
+    pub(crate) fn allows_sheet(&self, request: &SubresourceRequest) -> Result<(), String> {
+        let subject = CspSubject {
+            nonce: &request.nonce,
+            integrity: "",
+            parser_inserted: request.parser_inserted,
+            redirected: false,
+        };
+        self.check_url(CspUse::Style, &request.url, subject)
     }
 
     /// Whether the page may use a font that another page of its site has fetched.

@@ -15,7 +15,7 @@
 //! `lean_js`. Both use the [`ScriptContext`] in [`Services`].
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -427,7 +427,9 @@ struct Driver<'a> {
     /// runtime asks for the source.
     module_requests: HashMap<String, SubresourceRequest>,
     /// Module scripts that scripts inserted, waiting for their graphs.
-    inserted_modules: Vec<ModuleScript>,
+    inserted_modules: Vec<(ModuleScript, String)>,
+    /// URLs of modules that did not arrive.
+    lost_modules: HashSet<String>,
     /// Not yet delivered.
     answers: VecDeque<Answer>,
     /// Requests under way that the `load` event waits for.
@@ -546,6 +548,7 @@ impl<'a> Driver<'a> {
             wanted: Vec::new(),
             module_requests: HashMap::new(),
             inserted_modules: Vec::new(),
+            lost_modules: HashSet::new(),
             answers: VecDeque::new(),
             blocking: 0,
             received: 0,
@@ -626,7 +629,7 @@ impl<'a> Driver<'a> {
                     }
                     self.js.add_module_script(request.node, &request.url, None)
                 };
-                self.inserted_modules.push(script);
+                self.inserted_modules.push((script, request.url));
                 continue;
             }
             let Some(url) = url else {
@@ -642,7 +645,20 @@ impl<'a> Driver<'a> {
             wanted.parser_inserted = false;
             let mut job = script_job(wanted, self.opts);
             if sheet {
-                let known = self.services.borrow().css.get(&request.url).map(Option::is_some);
+                if let Err(why) = self.security.allows_sheet(&job.request) {
+                    // Not even one that is here. It stays for the element that
+                    // was allowed to have it.
+                    self.resource_error(request.url, ResourceKind::Stylesheet, why);
+                    self.answers.push_back(Answer::Resource(request.node, false));
+                    continue;
+                }
+                let known = {
+                    let services = &mut *self.services.borrow_mut();
+                    if services.guessed.remove(&request.url) {
+                        services.css.remove(&request.url);
+                    }
+                    services.css.get(&request.url).map(Option::is_some)
+                };
                 if let (Some(loaded), true) = (known, job.request.integrity.is_empty()) {
                     self.answers.push_back(Answer::Resource(request.node, loaded));
                     continue;
@@ -712,6 +728,9 @@ impl<'a> Driver<'a> {
         while let Some(answer) = self.answers.pop_front() {
             if self.left.is_zero() {
                 return;
+            }
+            if let Answer::Module(url, Err(_)) = &answer {
+                self.lost_modules.insert(url.clone());
             }
             self.enter(|js| {
                 match answer {
@@ -865,7 +884,8 @@ impl<'a> Driver<'a> {
             Source::Module(script) => {
                 self.report.executed += 1;
                 self.enter(|js| js.run_module(&script));
-                (true, None)
+                let lost = |r: &SubresourceRequest| self.lost_modules.contains(r.url.as_str());
+                (!self.scripts[i].request.as_ref().is_some_and(lost), None)
             }
             Source::Waiting | Source::Done => return,
         };
@@ -892,13 +912,14 @@ impl<'a> Driver<'a> {
             }
         }
         let mut waiting = std::mem::take(&mut self.inserted_modules);
-        waiting.retain(|script| {
+        waiting.retain(|(script, url)| {
             if !self.js.is_module_ready(script) {
                 return true;
             }
             self.report.executed += 1;
             self.enter(|js| js.run_module(script));
-            self.answers.push_back(Answer::Resource(script.node, true));
+            let loaded = !self.lost_modules.contains(url);
+            self.answers.push_back(Answer::Resource(script.node, loaded));
             false
         });
         self.inserted_modules.append(&mut waiting);

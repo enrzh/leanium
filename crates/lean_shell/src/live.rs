@@ -39,6 +39,8 @@ pub(crate) struct Live<'a> {
     activity: Activity,
     /// A hidden page does nothing until then.
     rest: Option<Instant>,
+    /// No timer wakes a page that was just hidden before this.
+    quiet: Option<Instant>,
     /// When code caches are made next.
     code: Option<Instant>,
 }
@@ -55,6 +57,7 @@ impl<'a> Live<'a> {
             timer: None,
             activity: Activity::Active,
             rest: None,
+            quiet: None,
             code: None,
         })
     }
@@ -195,7 +198,7 @@ impl<'a> Live<'a> {
             IdleState::WaitingForTimer { due_in_ms } => {
                 // Far timers are looked at again once a day.
                 let wait = Duration::from_secs_f64(due_in_ms.clamp(0.0, 86_400_000.0) / 1000.0);
-                Some(Instant::now() + wait)
+                self.quiet.max(Some(Instant::now() + wait))
             }
         };
     }
@@ -241,6 +244,12 @@ impl<'a> Live<'a> {
         self.activity = activity;
         self.d.js.set_activity(activity);
         (self.rest, self.stirred) = (None, true);
+        self.quiet = match activity {
+            Activity::Background { min_interval } => {
+                Some(Instant::now() + Duration::from_secs_f64(min_interval.clamp(0.0, 60_000.0) / 1000.0))
+            }
+            _ => None,
+        };
         if activity == Activity::Frozen {
             // It would go on, and nobody would look after it.
             self.stop_busy(Duration::ZERO, "the page was frozen");

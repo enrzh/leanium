@@ -1249,3 +1249,103 @@ fn partial_layouts_obey_the_policy() {
         assert_eq!(files(&w.outside), ["good.png"]);
     });
 }
+
+/// Behind a script that takes its time, style sheets, scripts and modules are
+/// sent for on a guess. If that script adds a policy, none of it is used, also
+/// not by elements that script makes for the same URL, and script learns nothing.
+const GUESSED: &str = "<title>-</title><script src=/slow.js></script><link rel=stylesheet href=/a.css><link rel=modulepreload href=/m.js>
+    <script src=/t.js nonce=x></script><script type=module src=/m.js></script><p id=p>x</p>
+    <script nonce=n>
+      const seen = [getComputedStyle(p).width === '7px'], ask = (tag, more) => new Promise(done => {
+        const e = Object.assign(document.createElement(tag), more);
+        e.onload = () => done('loaded'); e.onerror = () => done('refused'); document.head.append(e) });
+      onload = async () => {
+        seen.push(await ask('link', { rel: 'stylesheet', href: '/a.css' }));
+        seen.push(getComputedStyle(p).width === '7px');
+        seen.push(await ask('script', { type: 'module', src: '/m.js' }));
+        seen.push(await import('/m.js').then(() => 'loaded', e => e.name));
+        seen.push(performance.getEntriesByType?.('resource').length ?? 0);
+        document.title += ' ' + seen.join(' ') };
+    </script>";
+const ADD_POLICY: &str = "document.head.append(Object.assign(document.createElement('meta'), { httpEquiv: 'content-security-policy',
+    content: \"script-src 'nonce-n'; style-src 'none'\" }));
+    const early = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/a.css' });
+    early.onload = () => document.title += 'loaded'; early.onerror = () => document.title += 'refused'; document.head.append(early);";
+const GUESSED_RESULT: &str = "-refused false refused false refused TypeError 0";
+
+fn guessed(url: &str) -> (&'static str, &'static str) {
+    match url.rsplit('/').next() {
+        Some("") => ("text/html", GUESSED),
+        Some("slow.js") => {
+            // The others have arrived by then.
+            std::thread::sleep(Duration::from_millis(200));
+            ("text/javascript", ADD_POLICY)
+        }
+        Some("a.css") => ("text/css", "p { display: block; width: 7px }"),
+        _ => ("text/javascript", "document.title += ' forbidden'"),
+    }
+}
+
+/// Requests on a guess go where those of the elements would go, and with the
+/// same cookies: not with those of another site, and not into a private network
+/// from a public page.
+const GUESSED_ELSEWHERE: &str = "<title>-</title><script src=/slow.js></script>
+    <link rel=stylesheet href=http://b.test/b.css><script src=http://b.test/b.js></script><script src=/own.js></script>
+    <link rel=stylesheet crossorigin href=http://www.a.test/anon.css><script crossorigin src=http://www.a.test/anon.js></script>
+    <link rel=modulepreload href=http://www.a.test/anon.mjs><script src=http://www.a.test/same.js></script>
+    <script src=http://me:secret@b.test/named.js></script>
+    <link rel=stylesheet href=http://inside.test/i.css><script src=http://inside.test/i.js></script>
+    <link rel=modulepreload href=http://inside.test/i.mjs><script src=/into.js></script><link rel=stylesheet href=/into.css>";
+
+/// File names of requests with their cookies.
+fn with_cookies<'a>(all: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+    let mut all: Vec<_> = all.map(|(url, cookie)| format!("{} {cookie}", url.rsplit('/').next().unwrap())).collect();
+    all.sort();
+    all
+}
+
+const GUESSED_COOKIES: [&str; 10] = [
+    " strict=1; plain=1", "anon.css -", "anon.js -", "anon.mjs -", "b.css -", "b.js -", "into.css strict=1; plain=1",
+    "into.js strict=1; plain=1", "own.js strict=1; plain=1", "same.js strict=1; plain=1",
+];
+
+#[test]
+fn what_was_guessed_and_then_forbidden_is_not_used() {
+    let w = world(|r| {
+        let (kind, body) = guessed(&r.url);
+        (200, format!("content-type: {kind}"), body.into())
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while p.eval("document.title.split(' ').length") == "1" && Instant::now() < end {}
+        assert_eq!(p.eval("document.title"), GUESSED_RESULT);
+    });
+    assert_eq!(files(&w.outside), ["a.css", "m.js", "slow.js", "t.js"]);
+}
+
+#[test]
+fn guesses_have_no_more_rights_than_elements() {
+    let w = world(|r| {
+        let file = r.url.rsplit('/').next().unwrap_or("");
+        let domain = if r.url.contains("a.test") { "a.test" } else { "b.test" };
+        match file {
+            "set" => html(&format!("set-cookie: strict=1; SameSite=Strict; Domain={domain}\nset-cookie: plain=1; Domain={domain}"), ""),
+            "" => html("", GUESSED_ELSEWHERE),
+            "slow.js" => {
+                std::thread::sleep(Duration::from_millis(300));
+                open_to_all("text/javascript", "document.title = [...document.scripts].length")
+            }
+            "into.js" | "into.css" => (302, format!("location: http://inside.test/{file}"), String::new()),
+            _ => open_to_all(if file.ends_with("css") { "text/css" } else { "text/javascript" }, ""),
+        }
+    });
+    for url in ["http://a.test/set", "http://b.test/set"] {
+        visit(&w.client, &Navigation::to(url), |_| ());
+    }
+    w.outside.take();
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| assert_eq!(p.eval("document.title"), "1"));
+    let seen = w.outside.take();
+    let all = with_cookies(seen.iter().filter(|r| !r.url.ends_with("slow.js")).map(|r| (&*r.url, r.header("cookie"))));
+    assert_eq!(all, GUESSED_COOKIES);
+    assert!(seen.iter().all(|r| r.header("authorization") == "-") && w.inside.take().is_empty());
+}
