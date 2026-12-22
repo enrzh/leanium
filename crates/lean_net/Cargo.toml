@@ -17,3 +17,4 @@ percent-encoding = "2"
 
 [dev-dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
+webpki-roots = "1"

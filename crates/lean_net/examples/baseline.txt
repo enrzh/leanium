@@ -1,0 +1,18 @@
+# baseline before net2 changes (stock ureq agent, 2026-12-22, HN RTT ~165 ms)
+news.ycombinator.com: addrs=2 dns=5.1 tcp=161.2 tls=166.1 (Some(TLSv1_3)) ttfb=155.2 body=155.7 bytes=32314 total=643.9 ms
+stock ureq agent, 10 requests: resolver calls=10 connector calls=1 total 2047 ms
+seq x10 https://news.ycombinator.com/news.css: total 1931 ms
+seq x10 https://news.ycombinator.com/news.css: total 1992 ms
+seq x10 https://news.ycombinator.com/news.css: total 1904 ms
+seq x10 https://news.ycombinator.com/news.css: total 1971 ms
+seq x10 https://news.ycombinator.com/news.css: total 1947 ms
+hn: document 488 ms (200 31589B), css 159 ms (200 7456B), svg 158 ms (200 315B), total 806 ms
+hn: document 492 ms (200 31589B), css 162 ms (200 7456B), svg 158 ms (200 315B), total 812 ms
+hn: document 793 ms (200 31589B), css 161 ms (200 7456B), svg 158 ms (200 315B), total 1113 ms
+hn: document 495 ms (200 31589B), css 182 ms (200 7456B), svg 156 ms (200 315B), total 832 ms
+hn: document 516 ms (200 31589B), css 165 ms (200 7456B), svg 165 ms (200 315B), total 845 ms
+hnwave: document 496 css 157 images wave 509 ms (each [509, 508, 163]) total 1163 ms
+hnwave: document 498 css 158 images wave 497 ms (each [497, 160, 491]) total 1153 ms
+hnwave: document 524 css 164 images wave 511 ms (each [166, 511, 511]) total 1199 ms
+hnwave: document 512 css 166 images wave 504 ms (each [489, 163, 504]) total 1182 ms
+hnwave: document 495 css 158 images wave 513 ms (each [509, 162, 512]) total 1166 ms
