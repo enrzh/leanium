@@ -676,3 +676,20 @@ fn the_surface_for_timing_and_identity_is_small() {
         println!("{name}: {}", run(&mut js, &format!("JSON.stringify(navigator.{name})")));
     }
 }
+
+#[test]
+fn rejections_that_are_only_passed_on() {
+    // No script runs when these are reported, so there is no stack to look at.
+    let (mut js, _) = world("", World::default());
+    js.eval(
+        "var n = 0; onunhandledrejection = (e) => { n += e.reason; e.preventDefault() };
+         for (let i = 0; i < 20000; i++) {
+           let reject; new Promise((_, r) => { reject = r }).then((x) => [x]); setTimeout(() => reject(1), 0);
+           Promise.reject(1).finally(() => {}).then(() => 0);
+         }",
+        "a",
+    )
+    .unwrap();
+    js.run_until_idle(Duration::from_secs(20));
+    check(&mut js, &[("n", "40000")]);
+}

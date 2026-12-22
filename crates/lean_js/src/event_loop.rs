@@ -482,8 +482,11 @@ pub(crate) fn on_promise_rejected(scope: &mut v8::PinScope, message: &v8::Promis
             let value = message
                 .get_value()
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            // A value that is no error object does not know its script.
+            // A value that is no error object does not know its script. When
+            // a rejection is only passed on, no script runs, and V8 does not
+            // check the index of the frame it is asked for.
             let muted = v8::StackTrace::current_stack_trace(scope, 1)
+                .filter(|s| s.get_frame_count() > 0)
                 .and_then(|s| s.get_frame(scope, 0))
                 .and_then(|f| f.get_script_name(scope))
                 .map(|url| url.to_rust_string_lossy(scope))
