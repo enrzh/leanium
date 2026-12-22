@@ -4,16 +4,36 @@ namespace ltools
 @derive(cli.Command)
 @cli.Command(name: "leanium-tools")
 pub enum Args {
-    /// Render real pages with both engines, score the pairs and list the worst first.
+    /// Times and memory of Leanium and Chrome (tools/bench/README.md).
+    Bench { action: ltools.bench.Args }
+    /// Render real pages with both engines, score the pairs and list the worst first (tools/corpus/README.md).
     Corpus { action: ltools.corpus.Args }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    provide { std.tasks.PoolTasks } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+    provide { std.tasks.PoolTasks, ltools.proc.Host } {
         cli.run<Args> { args =>
-            match args {
-                .Corpus { action } => ltools.corpus.run(action)
+            let code: Result<u8, Failure> = try dispatch(args)
+            match code {
+                .Ok { value } => value
+                .Err { error } => {
+                    std.sys.Stdio.eprintln(error.why)
+                    1
+                }
             }
         }
     }
+}
+
+priv fn dispatch(args: Args) -> u8 needs { ltools.proc.Machine, std.sys.Signals, std.tasks.Tasks } fails { Failure } {
+    let browsers = match args {
+        .Bench { action } => action.starts_browsers()
+        .Corpus { action } => action.starts_browsers()
+    }
+    if browsers && !ltools.guard.is_inside() { return ltools.guard.run()? }
+    match args {
+        .Bench { action } => ltools.bench.run(action)?
+        .Corpus { action } => ltools.corpus.run(action)?
+    }
+    0
 }

@@ -1,0 +1,308 @@
+namespace ltools.bench
+
+// The verdicts, results.md and sheet.html, all computed from results.json.
+
+const SCALING_LIMIT: f64 = 2.3
+
+priv fn median(p: std.json.Value, path: str) -> Option<f64> { ltools.js.num(p, "$path.median") }
+
+/// `median [min-max]`.
+priv fn range(p: std.json.Value, path: str, digits: u64) -> str {
+    let .Some(m) = median(p, path) else { return "n/a" }
+    "${ltools.js.fixed(m, digits)} [${ltools.js.fixed(ltools.js.num(p, "$path.min") ?? 0.0, digits)}-${ltools.js.fixed(ltools.js.num(p, "$path.max") ?? 0.0, digits)}]"
+}
+
+/// `x` with `digits` decimals and `unit`, or `none`.
+priv fn or_text(x: Option<f64>, digits: u64, unit: str, none: str) -> str {
+    if x is .Some(v) { "${ltools.js.fixed(v, digits)}$unit" } else { none.clone() }
+}
+
+/// The pages in the order they were measured.
+priv fn names_of(results: std.json.Value) -> Vec<str> { ltools.js.keys(results, "pages") }
+
+priv fn page_of(results: std.json.Value, name: str) -> Option<view std.json.Value> from { results } {
+    let .Some(pages) = results.get_view("pages") else { return .None }
+    pages.get_view(name)
+}
+
+priv fn verdict(a: Option<f64>, b: Option<f64>, allowed: f64) -> (Option<f64>, str) {
+    if a is .Some(x) && b is .Some(y) {
+        let r = x / y
+        (.Some(r), if r <= allowed { "PASS" } else { "FAIL" })
+    } else {
+        (.None, "n/a")
+    }
+}
+
+/// The M1 verdicts, from the summaries of the pages and the scaling tables.
+pub fn evaluate(results: std.json.Value) -> std.json.Value {
+    let out = ltools.js.obj()
+    for (name, limit) in [("example", 40u64), ("hackernews", 40), ("wikipedia", 120)] {
+        let value: Option<f64> = if page_of(results, name) is .Some(p) { median(p, "leanium.summary.footprint_mb") } else { .None }
+        let v = ltools.js.obj()
+        ltools.js.set(mut v, "limit_mb", ltools.js.u(limit))
+        ltools.js.set(mut v, "value", ltools.js.opt_f(value))
+        ltools.js.set(mut v, "verdict", ltools.js.s(if value is .Some(x) { if x < limit.to_f64() { "PASS" } else { "FAIL" } } else { "n/a" }))
+        ltools.js.set(mut out, "mem_$name", move v)
+    }
+    for (name, allowed) in [("example", 1.0f64), ("hackernews", 1.0), ("wikipedia", 1.5), ("wikipedia-js", 1.5)] {
+        let v = ltools.js.obj()
+        if page_of(results, name) is .Some(p) {
+            let settled = median(p, "leanium.summary.pixels_ms")
+            // B compares pictures taken at the same point: right after `load`
+            let at_load = median(p, "leanium_load.summary.pixels_ms")
+            let picture = if (at_load ?? 0.0) != 0.0 { at_load } else { settled }
+            let cdp = median(p, "chrome.summary.nav_to_pixels_ms")
+            let (ra, va) = verdict(median(p, "leanium.summary.wall_ms"), median(p, "chrome.summary.oneshot_wall_ms"), allowed)
+            let (rb, vb) = verdict(picture, cdp, allowed)
+            let (rs, _) = verdict(settled, cdp, allowed)
+            ltools.js.set(mut v, "allowed_ratio", ltools.js.f(allowed))
+            ltools.js.set(mut v, "A_ratio", ltools.js.opt_f(ra))
+            ltools.js.set(mut v, "A_verdict", ltools.js.s(va))
+            ltools.js.set(mut v, "B_ratio", ltools.js.opt_f(rb))
+            ltools.js.set(mut v, "B_verdict", ltools.js.s(vb))
+            ltools.js.set(mut v, "B_settled_ratio", ltools.js.opt_f(rs))
+            ltools.js.set(mut v, "verdict", ltools.js.s(va))
+        } else {
+            ltools.js.set(mut v, "verdict", ltools.js.s("n/a"))
+        }
+        ltools.js.set(mut out, "load_$name", move v)
+    }
+    if results.get_view("scaling") is .Some(s) {
+        if s is .Object { keys, values } {
+            for k in 0..keys.len() { ltools.js.set(mut out, "scaling_${keys.get(k)}", values.get(k).clone()) }
+        }
+    }
+    out
+}
+
+/// A size of a generated page and the name it was measured under.
+struct Step {
+    size: u64
+    name: str
+}
+
+/// The ratio of the engine times of two sizes, as if the size had exactly doubled.
+pub fn per_doubling(slower: f64, faster: f64, size: u64, before: u64) -> f64 {
+    std.f64.pow(slower / faster, std.f64.ln(2.0) / std.f64.ln(size.to_f64() / before.to_f64()))
+}
+
+/// Per generator: the engine time at each size (the minimum of the runs) and how it grows.
+pub fn scaling_tables(results: std.json.Value) -> std.json.Value {
+    let generators: Vec<str> = []
+    for name in names_of(results) {
+        let .Some(p) = page_of(results, name) else { continue }
+        if (ltools.js.text(p, "kind") ?? "") == "scaling" {
+            let g = ltools.js.text(p, "generator") ?? ""
+            if !generators.contains(g) { generators.push(g) }
+        }
+    }
+    let out = ltools.js.obj()
+    for g in generators { ltools.js.set(mut out, g, scaling_of(results, g)) }
+    out
+}
+
+priv fn scaling_of(results: std.json.Value, generator: str) -> std.json.Value {
+    let steps: Vec<Step> = []
+    let busy: u64 = 0
+    let half = 0.5 * std.f64.max(ltools.js.num(results, "meta.cpus") ?? 1.0, 1.0)
+    for name in names_of(results) {
+        let .Some(p) = page_of(results, name) else { continue }
+        if (ltools.js.text(p, "generator") ?? "") == generator {
+            if (ltools.js.text(p, "kind") ?? "") == "scaling" { steps.push(Step { size: (ltools.js.num(p, "size") ?? 0.0).to_u64(), name: name.clone() }) }
+            if ltools.js.at(p, "loadavg_end") is .Some(l) {
+                if l.at_view(0) is .Some(x) {
+                    if (x.as_f64() ?? 0.0) > half { busy += 1 }
+                }
+            }
+        }
+    }
+    steps.sort_by { a, b => a.size.cmp(b.size) }
+    let rows = ltools.js.list([])
+    let notes: Vec<str> = []
+    let worst: f64 = 0.0
+    let state = "n/a"
+    let invalid = false
+    let earlier: Option<(u64, Option<f64>, Option<f64>)> = .None
+    for step in steps {
+        let .Some(p) = page_of(results, step.name) else { continue }
+        let engine = ltools.js.num(p, "leanium.summary.engine_ms.min")
+        let nodes: Option<f64> = if ltools.js.at(p, "leanium.runs") is .Some(runs) {
+            if runs.at_view(0) is .Some(r) { ltools.js.num(r, "counts.nodes") } else { .None }
+        } else { .None }
+        let ratio: Option<f64> = .None
+        if earlier is .Some((size, before, count)) {
+            if engine is .Some(e) && before is .Some(b) {
+                if b > 0.0 {
+                    let r = per_doubling(e, b, step.size, size)
+                    ratio = .Some(r)
+                    worst = std.f64.max(worst, r)
+                }
+            }
+            if nodes is .Some(n) && count is .Some(c) {
+                if n > 0.0 && c > 0.0 && !(n / c >= 1.8 && n / c <= 2.2) {
+                    notes.push("node count grew ${ltools.js.fixed(n / c, 2)}x between $size and ${step.size}, not 2x")
+                    invalid = true
+                }
+            }
+            if ratio is .Some(r) {
+                if r < 1.0 { notes.push("time fell from size $size to ${step.size} (noise)") }
+            }
+        }
+        let row = ltools.js.obj()
+        ltools.js.set(mut row, "size", ltools.js.u(step.size))
+        ltools.js.set(mut row, "nodes", if nodes is .Some(n) { ltools.js.u(n.to_u64()) } else { ltools.js.nil() })
+        ltools.js.set(mut row, "engine_ms", ltools.js.opt_f(engine))
+        ltools.js.set(mut row, "wall_ms", ltools.js.opt_f(median(p, "leanium.summary.wall_ms")))
+        ltools.js.set(mut row, "ratio", ltools.js.opt_f(ratio))
+        ltools.js.set(mut row, "chrome_nav_to_load_ms", ltools.js.opt_f(median(p, "chrome.summary.nav_to_load_ms")))
+        ltools.js.push(mut rows, move row)
+        earlier = .Some((step.size, engine, nodes))
+    }
+    if worst != 0.0 { state = if worst < SCALING_LIMIT { "PASS" } else { "FAIL" } }
+    if invalid { state = "INVALID" }
+    if busy > 0 { notes.push("machine was busy while measuring $busy of ${steps.len()} sizes") }
+    if notes.len() > 0 && (state == "PASS" || state == "FAIL") { state.push(" (unreliable)") }
+    let out = ltools.js.obj()
+    ltools.js.set(mut out, "rows", move rows)
+    ltools.js.set(mut out, "worst_ratio", if worst != 0.0 { ltools.js.f(worst) } else { ltools.js.nil() })
+    ltools.js.set(mut out, "verdict", ltools.js.s(state))
+    ltools.js.set(mut out, "notes", ltools.js.strings(notes))
+    out
+}
+
+/// A row of the memory and time tables: whose records of which page are compared.
+struct Pair {
+    label: str
+    page: str
+    engine: str
+    reference: str
+}
+
+/// The main pair of every page, then the other script modes and moments that were measured.
+priv fn pairs_of(results: std.json.Value) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for name in names_of(results) {
+        let .Some(p) = page_of(results, name) else { continue }
+        let off = ltools.js.has(p, "chrome_nojs")
+        out.push(Pair { label: name.clone(), page: name.clone(), engine: "leanium", reference: "chrome" })
+        if off { out.push(Pair { label: "$name (Chrome JS off)", page: name.clone(), engine: "leanium", reference: "chrome_nojs" }) }
+        if ltools.js.has(p, "leanium_load") { out.push(Pair { label: "$name (Leanium at load, B)", page: name.clone(), engine: "leanium_load", reference: "chrome" }) }
+        if ltools.js.has(p, "leanium_nojs") { out.push(Pair { label: "$name (Leanium --no-js)", page: name.clone(), engine: "leanium_nojs", reference: if off { "chrome_nojs" } else { "chrome" } }) }
+    }
+    out
+}
+
+const REVIEW: str = "Screenshot flags are a coarse smoke test; the M1 rendering criterion is always a human review."
+
+/// results.md.
+pub fn markdown(results: std.json.Value) -> str {
+    let l: Vec<str> = []
+    let meta = if ltools.js.at(results, "meta") is .Some(m) { m.to_owned() } else { ltools.js.obj() }
+    l.push("# Leanium benchmark results\n")
+    l.push("Generated ${ltools.js.shown(meta, "date")}. Mode: **${ltools.js.shown(meta, "mode")}**, runs: ${ltools.js.shown(meta, "runs")} (+1 discarded warm-up per page and browser), Chrome JS: ${ltools.js.shown(meta, "chrome_js")}, Chrome: `${ltools.js.shown(meta, "chrome_version")}`.\n")
+    l.push("> **Engine state (detected from the binary at run time):** ${ltools.js.text(results, "meta.leanium_caps.statement") ?? "capabilities not probed"}\n")
+    if ltools.js.flag(results, "meta.leanium_caps.js") {
+        l.push("> Leanium script mode: `${ltools.js.shown(meta, "leanium_js_mode")}`, Chrome JS: `${ltools.js.shown(meta, "chrome_js")}`. $REVIEW\n")
+    } else {
+        l.push("> Chrome executes the page's scripts (Chrome JS: `${ltools.js.shown(meta, "chrome_js")}`; `off` or `both` removes the advantage), Leanium runs none, so JS-driven pages differ by construction. $REVIEW\n")
+    }
+    let idle = ltools.js.num(results, "meta.wait_idle") ?? 0.0
+    if idle != 0.0 { l.push("> `--wait-idle ${ltools.js.fixed(idle, 2)}`: each measured page waited for the 1-minute load average to drop below the threshold.\n") }
+    l.push("## M1 exit criteria\n")
+    l.push("| Criterion | Value | Limit | Verdict |")
+    l.push("|---|---|---|---|")
+    l.push("| Renders recognisably like Chrome | see screenshot flags below | human review | **HUMAN REVIEW** (never auto-pass) |")
+    for name in ["example", "hackernews", "wikipedia"] {
+        let e = "m1.mem_$name"
+        if ltools.js.has(results, e) {
+            l.push("| Peak footprint, $name | ${or_text(ltools.js.num(results, "$e.value"), 1, " MB", "n/a")} | < ${ltools.js.shown(results, "$e.limit_mb")} MB | **${ltools.js.shown(results, "$e.verdict")}** |")
+        }
+    }
+    for name in ["example", "hackernews", "wikipedia", "wikipedia-js"] {
+        let e = "m1.load_$name"
+        let .Some(allowed) = ltools.js.num(results, "$e.allowed_ratio") else { continue }
+        let limit = "<= ${ltools.js.fixed(allowed, 1)}x"
+        let b = or_text(ltools.js.num(results, "$e.B_ratio"), 2, "x", "n/a")
+        if ltools.js.num(results, "$e.B_settled_ratio") is .Some(s) {
+            if ltools.js.flag(results, "meta.pairing_b_at_load") { b.push(" (settled: ${ltools.js.fixed(s, 2)}x)") }
+        }
+        l.push("| Load-to-pixels, $name (A: Leanium wall / Chrome one-shot wall) | ${or_text(ltools.js.num(results, "$e.A_ratio"), 2, "x", "n/a")} | $limit | **${ltools.js.shown(results, "$e.A_verdict")}** |")
+        l.push("| &nbsp;&nbsp;same, stricter pairing B (Leanium wall-minus-encode, picture at load / Chrome CDP navigate-to-screenshot) | $b | $limit | ${ltools.js.shown(results, "$e.B_verdict")} (informational) |")
+    }
+    let generators = ltools.js.keys(results, "scaling")
+    for g in generators {
+        l.push("| Linear scaling, $g (worst time ratio per doubling of parse+style+layout) | ${or_text(ltools.js.num(results, "scaling.$g.worst_ratio"), 2, "", "n/a")} | < ${ltools.js.fixed(SCALING_LIMIT, 1)} | **${ltools.js.shown(results, "scaling.$g.verdict")}** |")
+    }
+    l.push("\nM1 verdict uses pairing **A**: both sides are a fresh process from start to PNG on disk. Pairing B is stricter for Leanium (Chrome's browser start-up is excluded, Leanium's is included). Definitions are in README.md.\n")
+
+    l.push("## Memory (macOS physical footprint, MB, median [min-max])\n")
+    l.push("| Page | Leanium peak footprint | Leanium max RSS (time -l / --stats) | Chrome total (peak sample) | Chrome total (settled) | Chrome processes | Chrome renderer(s) sum | Chrome largest renderer |")
+    l.push("|---|---|---|---|---|---|---|---|")
+    for row in pairs_of(results) {
+        let .Some(p) = page_of(results, row.page) else { continue }
+        let label = row.label.clone()
+        let a = row.engine.clone()
+        let c = row.reference.clone()
+        l.push("| $label | ${range(p, "$a.summary.footprint_mb", 1)} | ${range(p, "$a.summary.rss_time_mb", 1)} / ${range(p, "$a.summary.stats_peak_rss_mb", 1)} | ${range(p, "$c.summary.mem_total_mb", 1)} | ${range(p, "$c.summary.mem_settled_mb", 1)} | ${range(p, "$c.summary.n_procs", 0)} | ${range(p, "$c.summary.renderer_mb", 1)} | ${range(p, "$c.summary.largest_renderer_mb", 1)} |")
+    }
+    l.push("\n## Time (ms, median [min-max])\n")
+    l.push("| Page | Leanium wall (A) | Leanium minus encode | Leanium parse+style+layout | Chrome one-shot wall (A) | Chrome CDP navigate->load | Chrome CDP navigate->screenshot (B) | Chrome launch->DevTools ready |")
+    l.push("|---|---|---|---|---|---|---|---|")
+    for row in pairs_of(results) {
+        let .Some(p) = page_of(results, row.page) else { continue }
+        let label = row.label.clone()
+        let a = row.engine.clone()
+        let c = row.reference.clone()
+        l.push("| $label | ${range(p, "$a.summary.wall_ms", 1)} | ${range(p, "$a.summary.pixels_ms", 1)} | ${range(p, "$a.summary.engine_ms", 2)} | ${range(p, "$c.summary.oneshot_wall_ms", 1)} | ${range(p, "$c.summary.nav_to_load_ms", 1)} | ${range(p, "$c.summary.nav_to_pixels_ms", 1)} | ${range(p, "$c.summary.launch_ready_ms", 1)} |")
+    }
+    if ltools.js.has(results, "leanium_startup") {
+        l.push("\nLeanium start-up floor (`data:` URL page, wall ms): ${range(results, "leanium_startup", 1)}.\n")
+    }
+    l.push("\n## Scaling (Leanium parse+style+layout ms from --stats, **minimum of ${ltools.js.shown(meta, "runs")} runs** per size; ratio = per-doubling ratio of minima)\n")
+    for g in generators {
+        l.push("**$g**\n")
+        for n in ltools.js.texts(results, "scaling.$g.notes") { l.push("- note: $n") }
+        l.push("")
+        l.push("| Size | nodes | engine ms (min) | ratio vs previous size | Leanium wall ms | Chrome navigate->load ms |")
+        l.push("|---|---|---|---|---|---|")
+        if ltools.js.at(results, "scaling.$g.rows") is .Some(rows) {
+            for k in 0..rows.len() {
+                if rows.at_view(k) is .Some(r) {
+                    l.push("| ${ltools.js.shown(r, "size")} | ${ltools.js.shown(r, "nodes")} | ${or_text(ltools.js.num(r, "engine_ms"), 2, "", "n/a")} | ${or_text(ltools.js.num(r, "ratio"), 2, "", "")} | ${or_text(ltools.js.num(r, "wall_ms"), 1, "", "n/a")} | ${or_text(ltools.js.num(r, "chrome_nav_to_load_ms"), 1, "", "n/a")} |")
+                }
+            }
+        }
+        l.push("")
+    }
+    l.push("## Screenshots (coarse smoke test, not proof of correct rendering)\n")
+    l.push("| Page | flag | grid diff | ink diff | ink Leanium | ink Chrome |")
+    l.push("|---|---|---|---|---|---|")
+    for name in names_of(results) {
+        let .Some(p) = page_of(results, name) else { continue }
+        if ltools.js.has(p, "compare.flag") {
+            l.push("| $name | ${ltools.js.shown(p, "compare.flag")} | ${or_text(ltools.js.num(p, "compare.grid_diff"), 3, "", "")} | ${or_text(ltools.js.num(p, "compare.ink_diff"), 3, "", "")} | ${or_text(ltools.js.num(p, "compare.ink_a"), 4, "", "")} | ${or_text(ltools.js.num(p, "compare.ink_b"), 4, "", "")} |")
+        } else {
+            l.push("| $name | ${ltools.js.text(p, "compare.error") ?? "n/a"} | | | | |")
+        }
+    }
+    l.push("\n## Run integrity\n")
+    let warnings = ltools.js.texts(results, "warnings")
+    for w in warnings { l.push("- $w") }
+    if warnings.len() == 0 { l.push("- no warnings") }
+    "${std.text.join(l, "\n")}\n"
+}
+
+/// sheet.html: the screenshots of both browsers next to each other. `now` is printed as the time.
+pub fn sheet(results: std.json.Value, now: str) -> str {
+    let rows = ""
+    for name in names_of(results) {
+        let .Some(p) = page_of(results, name) else { continue }
+        let n = ltools.js.escape(name)
+        let flag = if ltools.js.text(p, "compare.flag") is .Some(f) { f } else { ltools.js.text(p, "compare.error") ?? "n/a" }
+        let grid = if ltools.js.has(p, "compare.grid_diff") { ltools.js.shown(p, "compare.grid_diff") } else { "" }
+        let ink = if ltools.js.has(p, "compare.ink_diff") { ltools.js.shown(p, "compare.ink_diff") } else { "" }
+        rows.push("<tr><td colspan=2><b>$n</b> &mdash; ${ltools.js.escape(flag)} (grid $grid, ink $ink)</td></tr><tr><td><div>Leanium</div><img src='shots/$n.leanium.png'></td><td><div>Chrome</div><img src='shots/$n.chrome.png'></td></tr>")
+    }
+    "<!doctype html><meta charset=utf-8><title>Leanium vs Chrome</title><style>body{font:14px sans-serif;margin:12px}img{width:620px;border:1px solid #888}td{vertical-align:top;padding:4px}</style><h1>Leanium vs Chrome screenshots</h1><p>Flags are a coarse smoke test; judge by eye. Generated $now.</p><table>$rows</table>"
+}

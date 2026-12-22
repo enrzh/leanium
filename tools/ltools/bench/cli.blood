@@ -1,0 +1,148 @@
+namespace ltools.bench
+
+/// Measure Leanium and Chrome on snapshots of pages.
+@derive(cli.Command)
+pub enum Args {
+    /// Measure Leanium and Chrome, write results.json, results.md and sheet.html.
+    Run {
+        @cli.Command(help: "pages.json (default: tools/bench/pages.json)")
+        pages: Option<str>
+        @cli.Command(default: "5")
+        runs: u64
+        @cli.Command(help: "output directory (default: tools/bench/out)")
+        out: Option<str>
+        @cli.Command(help: "leanium binary (or env LEANIUM_BENCH_LEANIUM)")
+        leanium: Option<str>
+        @cli.Command(help: "Chrome binary (or env LEANIUM_BENCH_CHROME)")
+        chrome: Option<str>
+        @cli.Command(help: "snapshot directory (default: tools/bench/snapshots)")
+        snapshots: Option<str>
+        @cli.Command(help: "use the live URLs instead of local snapshots")
+        live: bool
+        @cli.Command(default: "on", help: "Chrome with scripts on/off; 'both' adds a JS-off row next to every JS-on row")
+        chrome_js: Scripts
+        @cli.Command(default: "auto", help: "Leanium script mode; auto = both modes if `leanium --help` lists --no-js, else default")
+        leanium_js: EngineScripts
+        @cli.Command(default: "0", value_name: "LOAD", help: "before each measured page/run wait until the 1-minute load average is below LOAD")
+        wait_idle: f64
+        @cli.Command(default: "300", help: "seconds to wait at most (then measure anyway and warn)")
+        wait_idle_timeout: f64
+        @cli.Command(default: "1.5", help: "seconds Chrome idles before the last footprint sample")
+        settle: f64
+        @cli.Command(help: "comma separated page names or generator names")
+        only: Option<str>
+        skip_chrome: bool
+        @cli.Command(help: "do not run Chrome on generated scaling pages")
+        skip_chrome_scaling: bool
+    }
+    /// Recompute the verdicts of a results directory and rewrite all its reports.
+    Report {
+        @cli.Command(positional: true)
+        dir: str
+    }
+    /// Write sheet.html (side by side) from a results directory.
+    Sheet {
+        @cli.Command(positional: true)
+        dir: str
+    }
+    /// Serve a snapshot directory on 127.0.0.1.
+    Serve {
+        @cli.Command(positional: true, help: "snapshot directory (with manifest.json)")
+        dir: str
+        @cli.Command(default: "0", help: "port; 0 picks a free one")
+        port: u16
+        @cli.Command(hidden: true, help: "end when standard input ends")
+        with_stdin: bool
+    }
+    /// Coarse similarity of two 1280x720 PNGs.
+    Compare {
+        @cli.Command(positional: true)
+        leanium_png: str
+        @cli.Command(positional: true)
+        chrome_png: str
+    }
+}
+
+/// Which references Chrome renders.
+@derive(cli.Value, Copy)
+pub enum Scripts { On, Off, Both }
+
+pub fn Scripts.text(s: Scripts) -> str {
+    match s {
+        .On => "on"
+        .Off => "off"
+        .Both => "both"
+    }
+}
+
+/// How Leanium treats scripts.
+@derive(cli.Value, Copy)
+pub enum EngineScripts {
+    Auto
+    Default
+    @cli.Value(name: "nojs")
+    NoJs
+    Both
+}
+
+priv fn EngineScripts.text(s: EngineScripts) -> str {
+    match s {
+        .Auto => "auto"
+        .Default => "default"
+        .NoJs => "nojs"
+        .Both => "both"
+    }
+}
+
+/// Whether a command starts browsers and so needs [[ltools.guard]].
+pub fn Args.starts_browsers(a: Args) -> bool { a is .Run { .. } }
+
+pub fn run(args: Args) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    match move args.clone() {
+        .Run { pages, runs, out, leanium, chrome, snapshots, live, chrome_js, leanium_js, wait_idle, wait_idle_timeout, settle, only, skip_chrome, skip_chrome_scaling } => {
+            run_all(Options {
+                pages, runs, out, leanium, chrome, snapshots, live, chrome_js: chrome_js.text(), leanium_js: leanium_js.text(),
+                wait_idle, wait_idle_timeout, settle, only, skip_chrome, skip_chrome_scaling,
+            })?
+        }
+        .Report { dir } => {
+            let results = load_results(dir)?
+            conclude(mut results)
+            write_all(results, dir) catch { e => fail ltools.io_failure(e) }
+            say("$dir/results.md")
+        }
+        .Sheet { dir } => {
+            let results = load_results(dir)?
+            std.sys.write_text("$dir/sheet.html", sheet(results, ltools.engine.local_time("%Y-%m-%d %H:%M"))) catch { e => fail ltools.io_failure(e) }
+            say("$dir/sheet.html")
+        }
+        .Serve { dir, port, with_stdin } => {
+            let site = ltools.site.load(dir)?
+            ltools.site.serve(mut site, port, with_stdin) catch { e => fail ltools.io_failure(e) }
+        }
+        .Compare { leanium_png, chrome_png } => {
+            let c = ltools.score.compare(leanium_png, chrome_png, 1280, 720) catch { e => fail ltools.Failure { why: e.text() } }
+            say(ltools.js.pretty(comparison(c)).into_str_lossy())
+        }
+    }
+}
+
+priv fn load_results(dir: str) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    ltools.js.load("$dir/results.json") catch {
+        std.json.Bad { .. } => fail ltools.Failure { why: "$dir/results.json is not JSON" }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+    }
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+/// A comparison as the member `compare` of results.json.
+pub fn comparison(c: ltools.score.Comparison) -> std.json.Value {
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "grid_diff", ltools.js.f(c.grid_diff))
+    ltools.js.set(mut v, "ink_diff", ltools.js.f(c.ink_diff))
+    ltools.js.set(mut v, "ink_a", ltools.js.f(c.ink_a))
+    ltools.js.set(mut v, "ink_b", ltools.js.f(c.ink_b))
+    ltools.js.set(mut v, "flag", ltools.js.s(c.flag))
+    v
+}

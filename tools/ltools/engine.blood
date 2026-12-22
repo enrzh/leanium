@@ -1,0 +1,234 @@
+namespace ltools.engine
+
+// What the Leanium binary can do, one run of it, and waiting for a quiet machine.
+
+pub const MB: f64 = 1048576.0
+
+/// Found out from `--help` and the `--stats` of a trivial page, never written by hand.
+pub struct Abilities {
+    pub flags: Vec<str>
+    pub scripts: bool
+    pub no_js_flag: bool
+    pub stages: Vec<str>
+    pub statement: str
+}
+
+pub fn Abilities.has(a: Abilities, flag: str) -> bool { a.flags.contains(flag) }
+
+/// As the member `leanium_caps` of the results.
+pub fn Abilities.record(a: Abilities) -> std.json.Value {
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "flags", ltools.js.strings(a.flags))
+    ltools.js.set(mut v, "js", ltools.js.b(a.scripts))
+    ltools.js.set(mut v, "no_js_flag", ltools.js.b(a.no_js_flag))
+    ltools.js.set(mut v, "stages", ltools.js.strings(a.stages))
+    ltools.js.set(mut v, "statement", ltools.js.s(a.statement))
+    v
+}
+
+priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' }
+
+/// Every `--flag` in a help text, sorted, each once.
+pub fn flags_in(help: str) -> Vec<str> {
+    let d: [u8] = help
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 2 < d.len() {
+        if d[i] != '-' || d[i + 1] != '-' || d[i + 2] < 'a' || d[i + 2] > 'z' {
+            i += 1
+            continue
+        }
+        let end = i + 3
+        while end < d.len() && is_name(d[end]) { end += 1 }
+        let flag = help[i..end].clone()
+        if !out.contains(flag) { out.push(flag) }
+        i = end
+    }
+    out.sort()
+    out
+}
+
+/// Whether a flag, stage or counter is about scripts: `script`, or `js` as a word between `separator`s.
+priv fn about_scripts(name: str, separator: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("script") { return true }
+    for part in std.text.split(low, separator) {
+        if part == "js" { return true }
+    }
+    false
+}
+
+/// The JSON object on the last line of a `--stats` run.
+pub fn last_line_json(out: str) -> Option<std.json.Value> {
+    let lines = std.text.lines(std.text.trim(out))
+    if lines.len() == 0 { return .None }
+    let v = std.json.Value.parse(lines[lines.len() - 1]) catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+pub fn describe(help: str, stats: std.json.Value) -> Abilities {
+    let flags = flags_in(help)
+    let stages = ltools.js.keys(stats, "time_ms")
+    stages.sort()
+    let names = stages.clone()
+    names.append_move(ltools.js.keys(stats, "counts"))
+    let counters = [n.clone() for n in names if about_scripts(n, "_") || std.text.ascii_lower_str(n).contains("v8") || std.text.ascii_lower_str(n).contains("eval")]
+    let no_js_flag = flags.contains("--no-js")
+    let scripts = no_js_flag || counters.len() > 0
+    for f in flags { scripts = scripts || about_scripts(f, "-") }
+    let help_says = if no_js_flag { "lists --no-js" } else { "has no --no-js/script flag" }
+    let stats_say = if counters.len() > 0 { "reports script counters: ${std.text.join(counters, ", ")}" } else { "has no script stage" }
+    let statement = "JavaScript: ${if scripts { "supported" } else { "not supported" }} (`--help` $help_says; `--stats` $stats_say)."
+    if stages.len() > 0 { statement.push(" Pipeline stages reported by --stats: ${std.text.join(stages, ", ")}.") }
+    Abilities { flags, scripts, no_js_flag, stages, statement }
+}
+
+pub fn probe(leanium: str) -> Abilities needs { ltools.proc.Machine } {
+    let help = try {
+        let r = ltools.proc.run([leanium.clone(), "--help"], 20.0)?
+        "${r.out}${r.err}"
+    } catch { std.sys.IoError { .. } => "" }
+    let stats = try {
+        let r = ltools.proc.run([leanium.clone(), "--headless", "--screenshot", "/dev/null", "--stats", "data:text/html,<p>x</p>"], 30.0)?
+        last_line_json(r.out)
+    } catch { std.sys.IoError { .. } => .None }
+    describe(help, if stats is .Some(v) { v } else { ltools.js.obj() })
+}
+
+/// The command line of a 1280x720 screenshot with `--stats`.
+pub fn screenshot_command(leanium: str, url: str, png: str, extra: [str]) -> Vec<str> {
+    let argv: Vec<str> = [leanium.clone(), "--headless", "--screenshot", png.clone(), "--width", "1280", "--height", "720", "--stats"]
+    for e in extra { argv.push(e.clone()) }
+    argv.push(url.clone())
+    argv
+}
+
+/// The number before `label` in the output of `/usr/bin/time -l`.
+pub fn time_value(err: str, label: str) -> Option<f64> {
+    for line in std.text.lines(err) {
+        let row = std.text.trim(line)
+        if !row.ends_with(label) { continue }
+        let words = std.text.split_whitespace(row)
+        let n = std.num.parse_u64(words[0]) catch { std.Malformed { .. } | std.Overflow {} => continue }
+        return .Some(n.to_f64())
+    }
+    .None
+}
+
+// --------------------------------------------------------------- quiet machine
+
+/// How long a measurement waited for the machine to become quiet.
+pub struct Waited {
+    pub seconds: f64
+    pub load: f64
+    pub timed_out: bool
+}
+
+pub fn Waited.record(w: Waited) -> std.json.Value {
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "waited_s", ltools.js.f(w.seconds))
+    ltools.js.set(mut v, "load", ltools.js.f(w.load))
+    ltools.js.set(mut v, "timed_out", ltools.js.b(w.timed_out))
+    v
+}
+
+/// Waits until the 1-minute load average is below `threshold` (0 does nothing), at most `limit_s`.
+pub fn wait_idle(threshold: f64, limit_s: f64, quiet: bool) -> Waited needs { ltools.proc.Machine } {
+    let load = ltools.proc.loads()[0]
+    if threshold <= 0.0 { return Waited { seconds: 0.0, load, timed_out: false } }
+    let start = std.sys.Clock.now()
+    let told = quiet
+    loop {
+        load = ltools.proc.loads()[0]
+        let seconds = ltools.proc.ms_since(start) / 1000.0
+        if load < threshold { return Waited { seconds, load, timed_out: false } }
+        if seconds >= limit_s { return Waited { seconds, load, timed_out: true } }
+        if !told {
+            std.sys.Stdio.eprintln("waiting for load average ${ltools.js.fixed(load, 2)} < ${ltools.js.fixed(threshold, 2)} ...")
+            told = true
+        }
+        ltools.proc.pause(2.0)
+    }
+}
+
+// ---------------------------------------------------------------- environment
+
+/// `path` from the working directory; an absolute path stays.
+pub fn absolute(path: str) -> str needs { ltools.proc.Machine } {
+    if path.starts_with("/") { return path.clone() }
+    let here = std.sys.Fs.resolve(".") ?? "."
+    "$here/$path"
+}
+
+pub fn is_program(path: str) -> bool needs { ltools.proc.Machine } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    (s.mode & 0o111) != 0
+}
+
+/// The repository's `tools` directory: above the working directory, else above this program.
+pub fn tools_dir() -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
+    for start in [std.sys.Fs.resolve(".") ?? "", std.sys.Process.self_path() ?? ""] {
+        let dir = start.clone()
+        while dir.len() > 1 {
+            if std.sys.Fs.exists("$dir/tools/bench/pages.json") ?? false { return "$dir/tools" }
+            let up = dir.rsplit_once("/") catch { NotFound {} => break }
+            dir = up.before
+        }
+    }
+    fail ltools.Failure { why: "the repository's tools directory was not found: run this inside the repository" }
+}
+
+/// The Chrome to use, from the option or the environment.
+pub fn chrome_path(arg: Option<str>) -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let .Some(path) = (if arg.is_some() { arg } else { std.sys.Env.var("LEANIUM_BENCH_CHROME") }) else {
+        fail ltools.Failure { why: "Chrome path not set: pass --chrome PATH or set LEANIUM_BENCH_CHROME" }
+    }
+    if !is_program(path) { fail ltools.Failure { why: "Chrome not executable: $path" } }
+    path
+}
+
+/// The engine to use, from the option, the environment or (with `search`) the usual build directories.
+pub fn leanium_path(arg: Option<str>, search: bool) -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let options: Vec<str> = []
+    if (if arg.is_some() { arg } else { std.sys.Env.var("LEANIUM_BENCH_LEANIUM") }) is .Some(p) {
+        options.push(p)
+    } else if search {
+        if std.sys.Env.var("CARGO_TARGET_DIR") is .Some(d) { options.push("$d/release/leanium") }
+        options.push("${tools_dir()?}/../target/release/leanium")
+    }
+    for p in options {
+        if is_program(p) { return p.clone() }
+    }
+    fail ltools.Failure { why: "leanium binary not found: pass --leanium PATH or set LEANIUM_BENCH_LEANIUM" }
+}
+
+/// Local time as `%Y-%m-%d %H:%M:%S` or any other such format.
+pub fn local_time(format: str) -> str needs { ltools.proc.Machine } {
+    let now = std.sys.Clock.wall()
+    std.time.format_civil(std.time.local(now) ?? std.time.utc(now), format)
+}
+
+/// What a small system program prints, trimmed; empty when it fails.
+pub fn ask(argv: [str]) -> str needs { ltools.proc.Machine } {
+    let r = ltools.proc.run(argv, 20.0) catch { std.sys.IoError { .. } => return "" }
+    std.text.trim(r.out)
+}
+
+pub fn cpus() -> u64 needs { ltools.proc.Machine } { std.num.parse_u64(ask(["/usr/sbin/sysctl", "-n", "hw.ncpu"])) ?? 1 }
+
+pub fn loads_record() -> std.json.Value needs { ltools.proc.Machine } {
+    let l = ltools.proc.loads()
+    ltools.js.list([ltools.js.f(l[0]), ltools.js.f(l[1]), ltools.js.f(l[2])])
+}
+
+/// Runs a command of the Python tools: fetching pages needs HTTPS, which stays there.
+pub fn python(script: str, args: [str], limit_s: f64) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let argv: Vec<str> = ["/usr/bin/env", "python3", "${tools_dir()?}/$script"]
+    for a in args { argv.push(a.clone()) }
+    let r = ltools.proc.run(argv, limit_s) catch { e => fail ltools.io_failure(e) }
+    if r.timed_out { fail ltools.Failure { why: "$script ${args[0]} exceeded ${limit_s.to_u64()}s" } }
+    if r.rc != 0 {
+        let lines = std.text.lines(std.text.trim(r.err))
+        fail ltools.Failure { why: if lines.len() > 0 { lines[lines.len() - 1].clone() } else { "$script ${args[0]} failed" } }
+    }
+}

@@ -1,0 +1,301 @@
+namespace ltools.net
+
+// Blocking-with-deadline sockets to 127.0.0.1, a plain HTTP GET and a DevTools websocket client
+// (RFC 6455, text frames). `pkg/http` has both, but brings TLS and `std.crypto` along.
+
+/// A non-blocking connection to this machine and what was read ahead from it.
+pub struct Line {
+    fd: i32
+    poller: std.sys.Poller
+    inbox: std.bytes.Bytes
+}
+
+priv fn failed(why: str) -> ltools.Failure { ltools.Failure { why: why.clone() } }
+
+pub fn dial(port: u16) -> Line needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port)
+    let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { e => fail ltools.io_failure(e) }
+    let ready: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(fd, true)
+    let raw = std.os.into_raw(move fd)
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try {
+        if ready is .Err(e) { fail e }
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        p
+    }
+    match move opened {
+        .Ok { value } => Line { fd: raw, poller: move value, inbox: std.bytes.Bytes.new() }
+        .Err { error } => {
+            std.sys.Net.close_quiet(std.os.from_raw(raw))
+            fail ltools.io_failure(error)
+        }
+    }
+}
+
+/// Closing twice is harmless.
+pub fn Line.hang_up(mut l: Line) needs { ltools.proc.Machine } {
+    if l.fd < 0 { return }
+    std.sys.Poll.close(mut l.poller) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(l.fd))
+    l.fd = -1
+}
+
+/// Reads once onto the end of the inbox; `false` at the end of the stream. Fails when nothing has
+/// come before the monotonic time `until`.
+priv fn Line.more(mut l: Line, until: u64) -> bool needs { ltools.proc.Machine } fails { ltools.Failure } {
+    if l.fd < 0 { fail failed("connection closed") }
+    loop {
+        let fd = std.os.from_raw(l.fd)
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut l.inbox, 1048576)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok { value } => return value > 0
+            .Err { error } => if !(error.kind is .WouldBlock) { fail ltools.io_failure(error) }
+        }
+        let now = std.sys.Clock.now()
+        if now >= until { fail failed("timeout") }
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut l.poller, mut events, .Some(until - now)) catch { e => fail ltools.io_failure(e) }
+    }
+}
+
+priv fn Line.write(mut l: Line, bytes: std.bytes.Bytes) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    if l.fd < 0 { fail failed("connection closed") }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let fd = std.os.from_raw(l.fd)
+        let put: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, bytes, at)
+        let _ = std.os.into_raw(move fd)
+        match put {
+            .Ok { value } => { at += value }
+            .Err { error } => {
+                if !(error.kind is .WouldBlock) { fail ltools.io_failure(error) }
+                ltools.proc.pause(0.001)
+            }
+        }
+    }
+}
+
+/// Where the header block ends (after the blank line), if it is complete.
+pub fn head_end(d: [u8]) -> Option<u64> {
+    let at = std.bytes.find(d, 0, d.len(), b"\r\n\r\n")
+    if at < d.len() { .Some(at + 4) } else { .None }
+}
+
+/// The body of `http://127.0.0.1:{port}{path}`; anything but a 200 is a failure.
+pub fn get(port: u16, path: str, limit_s: f64) -> std.bytes.Bytes needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let line = dial(port)?
+    let got: Result<std.bytes.Bytes, ltools.Failure> = try fetch(mut line, port, path, limit_s)
+    line.hang_up()
+    match move got {
+        .Ok { value } => move value
+        .Err { error } => fail error
+    }
+}
+
+priv fn fetch(mut line: Line, port: u16, path: str, limit_s: f64) -> std.bytes.Bytes needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let until = std.sys.Clock.now() + ltools.proc.nanos(limit_s)
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    line.write(request)?
+    let start: u64 = loop {
+        if head_end(line.inbox.view_of()) is .Some(end) { break end }
+        if !line.more(until)? { fail failed("connection closed in the response header") }
+    }
+    let head = line.inbox.to_str_range(0, start) catch { std.Malformed { .. } => fail failed("bad response header") }
+    if !head.starts_with("HTTP/1.1 200 ") { fail failed("unexpected answer: ${ltools.js.head(head, 40)}") }
+    let length: Option<u64> = .None
+    for row in std.text.lines_views(head) {
+        let at = row.find(":") catch { NotFound {} => continue }
+        if std.text.eq_ignore_ascii_case(row[..at], "content-length") {
+            length = .Some(std.num.parse_u64(std.text.trim(row[at + 1..])) catch { std.Malformed { .. } | std.Overflow {} => fail failed("bad content length") })
+        }
+    }
+    line.inbox.consume(start)
+    loop {
+        if length is .Some(n) {
+            if line.inbox.len() >= n {
+                line.inbox.truncate(n)
+                break
+            }
+        }
+        if !line.more(until)? {
+            if length.is_some() { fail failed("connection closed in the body") }
+            break
+        }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(line.inbox.view_of())
+    body
+}
+
+// ------------------------------------------------------------------ websocket
+
+/// What the start of a frame says.
+@derive(Eq)
+pub struct Frame {
+    pub fin: bool
+    pub opcode: u8
+    pub mask: Option<[u8; 4]>
+    /// Bytes before the payload, and of the payload.
+    pub head: u64
+    pub size: u64
+}
+
+/// The frame at the start of `d`, once its header is complete.
+pub fn frame_at(d: [u8]) -> Option<Frame> {
+    if d.len() < 2 { return .None }
+    let short = (d[1] & 127).to_u64()
+    let extra: u64 = if short == 126 { 2 } else if short == 127 { 8 } else { 0 }
+    let masked = (d[1] & 128) != 0
+    let head = 2 + extra + (if masked { 4u64 } else { 0 })
+    if d.len() < head { return .None }
+    let size: u64 = short
+    if extra > 0 {
+        size = 0
+        for i in 2..2 + extra { size = (size << 8) | d[i].to_u64() }
+    }
+    let mask: Option<[u8; 4]> = if masked { .Some([d[head - 4], d[head - 3], d[head - 2], d[head - 1]]) } else { .None }
+    .Some(Frame { fin: (d[0] & 128) != 0, opcode: d[0] & 15, mask, head, size })
+}
+
+/// A final frame as a client must send it: masked.
+pub fn frame(opcode: u8, payload: [u8], mask: [u8; 4]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 14)
+    out.push_byte(128 | opcode)
+    let n = payload.len()
+    if n < 126 {
+        out.push_byte(128 | n.to_u8())
+    } else if n < 65536 {
+        out.push_byte(254)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(255)
+        out.push_u64_be(n)
+    }
+    for i in 0..4u64 { out.push_byte(mask[i]) }
+    for i in 0..n { out.push_byte(payload[i] ^ mask[i % 4]) }
+    out
+}
+
+/// An event the browser sent, with the monotonic time it was read.
+pub struct Event {
+    pub at: u64
+    pub message: std.json.Value
+}
+
+/// A blocking DevTools protocol session.
+pub struct Cdp {
+    line: Line
+    next_id: u64
+    events: Vec<Event>
+}
+
+/// Longest message accepted; a full-page screenshot is a few megabytes.
+const MESSAGE_LIMIT: u64 = 536870912
+
+/// Connects to `ws://127.0.0.1:{port}{path}`.
+pub fn open_cdp(port: u16, path: str) -> Cdp needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let line = dial(port)?
+    let shaken: Result<(), ltools.Failure> = try shake_hands(mut line, port, path)
+    if shaken is .Err(e) {
+        line.hang_up()
+        fail e
+    }
+    Cdp { line: move line, next_id: 0, events: [] }
+}
+
+priv fn random4() -> [u8; 4] needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let r = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => fail failed("no random bytes") }
+    [r[0], r[1], r[2], r[3]]
+}
+
+priv fn shake_hands(mut line: Line, port: u16, path: str) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let key = std.enc.base64_str(std.sys.Random.bytes(16) catch { std.os.Errno { .. } => fail failed("no random bytes") }, .Standard)
+    // Chrome refuses connections with an Origin header unless told otherwise, so there is none.
+    let request = std.bytes.Bytes.new()
+    request.push_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    line.write(request)?
+    let until = std.sys.Clock.now() + ltools.proc.nanos(60.0)
+    let end: u64 = loop {
+        if head_end(line.inbox.view_of()) is .Some(end) { break end }
+        if !line.more(until)? { fail failed("connection closed during handshake") }
+    }
+    if !line.inbox.view_of().starts_with(b"HTTP/1.1 101 ") { fail failed("websocket handshake refused") }
+    line.inbox.consume(end)
+}
+
+/// The next whole message. Pings are answered on the way.
+priv fn Cdp.receive(mut c: Cdp, until: u64) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let message = std.bytes.Bytes.new()
+    loop {
+        let f: Frame = loop {
+            if frame_at(c.line.inbox.view_of()) is .Some(f) {
+                if f.size > MESSAGE_LIMIT { fail failed("message too large") }
+                if c.line.inbox.len() >= f.head + f.size { break f }
+            }
+            if !c.line.more(until)? { fail failed("connection closed") }
+        }
+        let from = message.len()
+        if f.opcode < 8 {
+            message.push_bytes(c.line.inbox.view_range(f.head, f.head + f.size))
+            if f.mask is .Some(m) {
+                for i in from..message.len() { message.set(i, message.byte(i) ^ m[(i - from) % 4]) }
+            }
+        } else if f.opcode == 9 {
+            c.line.write(frame(10, c.line.inbox.view_range(f.head, f.head + f.size), random4()?))?
+        } else if f.opcode == 8 {
+            fail failed("closed by peer")
+        }
+        c.line.inbox.consume(f.head + f.size)
+        if f.opcode < 8 && f.fin {
+            return std.json.Value.parse_bytes(message.view_of()) catch { std.json.Bad { .. } => fail failed("message is not JSON") }
+        }
+    }
+}
+
+/// Calls `method` and answers its `result`. Events that arrive meanwhile are kept.
+pub fn Cdp.call(mut c: Cdp, method: str, move params: std.json.Value) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    c.next_id += 1
+    let id = c.next_id
+    let request = ltools.js.obj()
+    ltools.js.set(mut request, "id", ltools.js.u(id))
+    ltools.js.set(mut request, "method", ltools.js.s(method))
+    ltools.js.set(mut request, "params", move params)
+    c.line.write(frame(1, request.encode(), random4()?))?
+    let until = std.sys.Clock.now() + ltools.proc.nanos(120.0)
+    loop {
+        let m = c.receive(until) catch { ltools.Failure { why } => fail failed("$why waiting for $method") }
+        if ltools.js.num(m, "id") == .Some(id.to_f64()) {
+            if ltools.js.at(m, "error") is .Some(e) { fail failed("$method: ${e.encode()}") }
+            return if ltools.js.at(m, "result") is .Some(r) { r.to_owned() } else { ltools.js.obj() }
+        }
+        if ltools.js.has(m, "method") { c.events.push(Event { at: std.sys.Clock.now(), message: move m }) }
+    }
+}
+
+pub fn Cdp.forget_events(mut c: Cdp) { c.events.clear() }
+
+/// Waits for the first event `name`, also among those already here, and answers when it was read.
+pub fn Cdp.wait_event(mut c: Cdp, name: str, limit_s: f64) -> u64 needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let until = std.sys.Clock.now() + ltools.proc.nanos(limit_s)
+    let seen: u64 = 0
+    loop {
+        while seen < c.events.len() {
+            if (ltools.js.text(c.events[seen].message, "method") ?? "") == name {
+                let at = c.events[seen].at
+                let _ = c.events.remove(seen) ?? Event { at, message: ltools.js.nil() }
+                return at
+            }
+            seen += 1
+        }
+        let m = c.receive(until) catch { ltools.Failure { why } => fail failed("$why waiting for event $name") }
+        if ltools.js.has(m, "method") { c.events.push(Event { at: std.sys.Clock.now(), message: move m }) }
+    }
+}
+
+pub fn Cdp.close(mut c: Cdp) needs { ltools.proc.Machine } {
+    let mask: [u8; 4] = [1, 2, 3, 4]
+    c.line.write(frame(8, [], mask)) ?? ()
+    c.line.hang_up()
+}

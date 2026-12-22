@@ -1,0 +1,9 @@
+namespace ltools.chrome
+
+test "a footprint report that misses a process is not trusted" {
+    let r = std.json.Value.parse("{\"total footprint\":30,\"processes\":[{\"pid\":7,\"footprint\":10,\"auxiliary\":{\"phys_footprint_peak\":15}},{\"pid\":8,\"footprint\":20}],\"errors\":[]}") catch { std.json.Bad { .. } => ltools.js.nil() }
+    let all = read_footprint(r, [7, 8])
+    assert all.ok && all.total == 30 && all.peak_sum == 35 && all.largest == 20
+    let some = read_footprint(r, [7, 8, 9])
+    assert !some.ok && some.error == "missing pids [9]"
+}

@@ -1,0 +1,71 @@
+namespace ltools.guard
+
+// Chrome runs in process groups of its own, so it survives a tool that is interrupted, killed or
+// stopped by a trap (Blood does not unwind). The commands that start browsers therefore run in a
+// child process, and this parent ends whatever is left when the child is gone.
+
+/// Set in the working child: the process id of the guarding parent.
+pub const OWNER: str = "LEANIUM_TOOLS_OWNER"
+
+/// Whether this process is the guarded one.
+pub fn is_inside() -> bool needs { std.sys.Env } { std.sys.Env.var(OWNER).is_some() }
+
+/// Runs this program again with the same arguments, waits for it, and cleans up. Answers the exit
+/// code; 130 after Ctrl-C or a termination signal.
+pub fn run() -> u8 needs { ltools.proc.Machine, std.sys.Signals } fails { ltools.Failure } {
+    let argv: Vec<str> = [std.sys.Process.self_path() catch { e => fail ltools.io_failure(e) }]
+    argv.append_move(std.os.args())
+    let me = "${std.sys.Process.pid()}"
+    let cmd = ltools.proc.command(argv)
+    let vars: Vec<str> = ["$OWNER=$me"]
+    for v in std.sys.Env.vars_bytes() {
+        let key = v.key.to_str() catch { std.Malformed { .. } => continue }
+        let value = v.value.to_str() catch { std.Malformed { .. } => continue }
+        vars.push("$key=$value")
+    }
+    cmd.env = .Some(vars)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail ltools.io_failure(e) }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, options)
+    match move spawned {
+        .Err { error } => {
+            std.sys.Signals.close(move signals) ?? ()
+            fail ltools.io_failure(error)
+        }
+        .Ok { value } => {
+            let child = value
+            let pid = child.pid().to_u64()
+            let code: u8 = loop {
+                if (child.try_wait() ?? .None) is .Some(e) {
+                    break if e is .Code(c) { c } else { 1 }
+                }
+                let caught: Option<std.sys.Signal> = std.sys.Signals.wait(signals, .Some(ltools.proc.nanos(0.05))) ?? .None
+                if caught.is_some() {
+                    std.sys.Stdio.eprintln("stopping")
+                    break 130
+                }
+            }
+            sweep(me, if code == 130 { pid } else { 0 })
+            ltools.proc.end_group(move child)
+            std.sys.Signals.close(move signals) ?? ()
+            code
+        }
+    }
+}
+
+/// Kills the browsers of the run `owner` and, unless it is 0, everything below `root`; then removes
+/// the profiles and footprint reports of that run.
+pub fn sweep(owner: str, root: u64) needs { ltools.proc.Machine } {
+    let rows = ltools.proc.table() catch { std.sys.IoError { .. } => [] }
+    let mine = "${ltools.chrome.MARK}$owner-"
+    let doomed = [r.pid for r in rows if r.command.contains(mine)]
+    if root > 0 {
+        for p in ltools.proc.tree(rows, root) { doomed.push(p) }
+    }
+    for p in doomed { std.sys.Process.kill(p, ltools.proc.SIGKILL) ?? () }
+    let temp = std.sys.temp_dir()
+    for e in std.sys.Fs.list(temp) ?? [] {
+        if e.name.starts_with(mine) { ltools.chrome.remove_profile("$temp/${e.name}") }
+        if e.name.starts_with("lbench-fp-$owner-") { std.sys.Fs.remove("$temp/${e.name}") ?? () }
+    }
+}

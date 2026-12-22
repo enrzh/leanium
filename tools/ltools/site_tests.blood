@@ -1,0 +1,15 @@
+namespace ltools.site
+
+test "request lines" {
+    assert parse_request("GET /a?b HTTP/1.1\r\nHost: x\r\n\r\n") == .Some(Request { method: "GET", target: "/a?b", keep: true })
+    assert parse_request("GET / HTTP/1.1\r\nconnection: Close\r\n\r\n") == .Some(Request { method: "GET", target: "/", keep: false })
+    assert parse_request("GET / HTTP/1.0\r\n\r\n") == .Some(Request { method: "GET", target: "/", keep: false })
+    for bad in ["", "\r\n", "GET /\r\n", "GET x HTTP/1.1\r\n", "G E T / HTTP/1.1\r\n"] { assert parse_request(bad).is_none() }
+}
+
+test "any bytes are answered or refused, never a trap" {
+    verify.property(.{ name: "request bytes", trials: 300 }) { t =>
+        let text = "GET / HTTP/1.1\r\n${t.utf8(40)}\r\n\r\n"
+        parse_request(t.utf8(60)).is_none() || parse_request(text).is_some()
+    }
+}

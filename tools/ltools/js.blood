@@ -99,6 +99,17 @@ pub fn texts(v: std.json.Value, path: str) -> Vec<str> {
     out
 }
 
+/// The member names of the object at `path` in order.
+pub fn keys(v: std.json.Value, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if at(v, path) is .Some(o) {
+        if o is .Object { keys, .. } {
+            for k in 0..keys.len() { out.push(keys.get(k).clone()) }
+        }
+    }
+    out
+}
+
 /// What Python's `str()` prints for a scalar.
 pub fn shown(v: std.json.Value, path: str) -> str {
     let .Some(x) = at(v, path) else { return "None" }

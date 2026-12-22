@@ -3,6 +3,52 @@ namespace ltools.corpus
 /// Snapshot pages, render them with Leanium and Chrome, score the pairs and report the worst first.
 @derive(cli.Command)
 pub enum Args {
+    /// Render the pages, score, report.
+    Run {
+        @cli.Command(help: "output directory (default: tools/corpus/out)")
+        out: Option<str>
+        @cli.Command(help: "pages.json (default: tools/corpus/pages.json)")
+        pages: Option<str>
+        @cli.Command(help: "comma separated page names")
+        only: Option<str>
+        @cli.Command(help: "comma separated categories")
+        category: Option<str>
+        @cli.Command(help: "snapshot directory (default: tools/corpus/snapshots)")
+        snapshots: Option<str>
+        @cli.Command(help: "fetch the snapshots again")
+        refresh: bool
+        @cli.Command(help: "leanium binary (or env LEANIUM_BENCH_LEANIUM)")
+        leanium: Option<str>
+        @cli.Command(help: "Chrome binary (or env LEANIUM_BENCH_CHROME)")
+        chrome: Option<str>
+        @cli.Command(help: "engine only (no similarity, no reference)")
+        no_chrome: bool
+        @cli.Command(default: "both", help: "reference renders: JS off only, or also JS on (tells which pages need scripts)")
+        chrome_js: ltools.bench.Scripts
+        @cli.Command(default: "auto", help: "if `leanium --help` lists --no-js: auto/both run it with and without scripts")
+        leanium_js: EngineScripts
+        @cli.Command(default: "60", help: "seconds per Leanium invocation (hang limit)")
+        timeout: f64
+        @cli.Command(default: "45", help: "seconds Chrome waits for the load event")
+        load_timeout: f64
+        @cli.Command(default: "0.4", help: "seconds between the load event and the pictures")
+        settle: f64
+        @cli.Command(default: "3", help: "viewport runs per page; the report shows the minimum time")
+        ms_runs: u64
+        @cli.Command(default: "3000", help: "top rows of full-page shots analysed")
+        full_cap: u64
+        @cli.Command(default: "0", value_name: "LOAD", help: "before each page wait until the 1-minute load average is below LOAD")
+        wait_idle: f64
+        @cli.Command(default: "300", help: "seconds to wait at most")
+        wait_idle_timeout: f64
+        @cli.Command(default: "3", help: "threads for scoring (after rendering)")
+        workers: u64
+    }
+    /// Print the corpus.
+    List {
+        @cli.Command(help: "pages.json (default: tools/corpus/pages.json)")
+        pages: Option<str>
+    }
     /// Re-score and rewrite the reports of an existing out directory.
     Report {
         @cli.Command(positional: true, help: "output directory of an earlier run")
@@ -12,6 +58,15 @@ pub enum Args {
         @cli.Command(default: "3", help: "threads for scoring")
         workers: u64
     }
+}
+
+/// Whether Leanium also runs with scripts.
+@derive(cli.Value, Eq, Copy)
+pub enum EngineScripts {
+    Auto
+    @cli.Value(name: "nojs")
+    NoJs
+    Both
 }
 
 /// Scores the raw records under `out` and writes `report.md`, `report.html` and `report.json`.
@@ -50,21 +105,37 @@ pub fn build_reports(out: str, full_cap: u64, workers: u64, only: Option<Vec<str
     std.sys.Stdio.eprintln("wrote $out/report.md")
 }
 
-/// Runs one parsed command; the exit code is 1 when a file cannot be read, written or parsed.
-pub fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+/// Whether a command starts browsers and so needs [[ltools.guard]].
+pub fn Args.starts_browsers(a: Args) -> bool { a is .Run { .. } }
+
+pub fn run(args: Args) needs { ltools.proc.Machine, std.tasks.Tasks } fails { ltools.Failure } {
     try {
-        match args {
-            .Report { dir, full_cap, workers } => build_reports(dir, full_cap, workers, .None)?
+        match move args.clone() {
+            .Run { out, pages, only, category, snapshots, refresh, leanium, chrome, no_chrome, chrome_js, leanium_js, timeout, load_timeout, settle, ms_runs, full_cap, wait_idle, wait_idle_timeout, workers } => {
+                run_all(Options {
+                    out, pages, only, category, snapshots, refresh, leanium, chrome, no_chrome, chrome_scripts: !(chrome_js is .Off), leanium_scripts: !(leanium_js is .NoJs),
+                    timeout, load_timeout, settle, ms_runs, full_cap, wait_idle, wait_idle_timeout, workers,
+                })?
+            }
+            .List { pages } => {
+                for p in load_pages(pages, .None, .None)? {
+                    let name = pad(ltools.js.text(p, "name") ?? "", 16)
+                    let category = pad(ltools.js.text(p, "category") ?? "", 16)
+                    ltools.bench.say("$name $category ${ltools.js.text(p, "url") ?? ""}")
+                }
+            }
+            .Report { dir, full_cap, workers } => build_reports(ltools.engine.absolute(dir), full_cap, workers, .None)?
         }
-        0
     } catch {
-        std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("cannot access $path")
-            1
-        }
-        std.json.Bad { .. } => {
-            std.sys.Stdio.eprintln("a JSON file of the run is damaged")
-            1
-        }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+        ltools.Failure { why } => fail ltools.Failure { why }
+        std.json.Bad { .. } => fail ltools.Failure { why: "a JSON file of the run is damaged" }
     }
+}
+
+/// `x` filled with spaces to `width`.
+priv fn pad(x: str, width: u64) -> str {
+    let out = x.clone()
+    while out.len() < width { out.push(" ") }
+    out
 }

@@ -1,0 +1,31 @@
+namespace ltools.proc
+
+test "output, errors and status of a program" {
+    provide { std.sys.Host, Host } {
+        let r = run(["/bin/sh", "-c", "echo out; echo err >&2; exit 7"], 10.0)?
+        assert r.rc == 7 && r.out == "out\n" && r.err == "err\n" && !r.timed_out
+        assert run(["/bin/sh", "-c", "kill -TERM $$$$"], 10.0)?.rc == -15
+    }
+}
+
+test "a pipe that fills up does not block the other" {
+    provide { std.sys.Host, Host } {
+        let r = run(["/bin/sh", "-c", "head -c 400000 /dev/zero | tr '\\0' e >&2; echo done"], 20.0)?
+        assert r.err.len() == 400000 && r.out == "done\n"
+    }
+}
+
+test "a program over its limit is killed with its children and keeps what it wrote" {
+    provide { std.sys.Host, Host } {
+        let start = std.sys.Clock.now()
+        let r = run(["/bin/sh", "-c", "echo before; sleep 60 & sleep 60"], 0.3)?
+        assert r.timed_out && r.rc == -9 && r.out == "before\n"
+        assert ms_since(start) < 5000.0
+    }
+}
+
+test "the process table" {
+    let rows = parse_table("    1     0 /sbin/launchd\n  200     1 /Applications/A B.app/x --type=renderer\n  201   200 y\nbroken\n")
+    assert rows.len() == 3 && rows[1].command == "/Applications/A B.app/x --type=renderer"
+    assert tree(rows, 200) == [200u64, 201]
+}

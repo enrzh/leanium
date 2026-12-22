@@ -1,0 +1,26 @@
+namespace ltools
+
+/// Why a command stopped or a measurement did not happen, in words for the reader of the report.
+@derive(Eq, Show)
+pub struct Failure { pub why: str }
+
+/// `e` as text, with the path or program it is about.
+pub fn io_text(e: std.sys.IoError) -> str {
+    let what = match e.kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .Invalid => "invalid"
+        .NotEmpty => "not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "ended early"
+        .WouldBlock => "would block"
+        .Other { code } => "error $code"
+    }
+    if e.path.len() > 0 { "${e.path}: $what" } else { what }
+}
+
+pub fn io_failure(e: std.sys.IoError) -> Failure { Failure { why: io_text(e) } }

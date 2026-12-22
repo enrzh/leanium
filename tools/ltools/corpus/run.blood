@@ -1,0 +1,301 @@
+namespace ltools.corpus
+
+// Renders every page with both browsers and keeps one raw record per page (`raw/<page>.json`),
+// which [[build_reports]] scores.
+
+/// The options of `corpus run`.
+pub struct Options {
+    pub out: Option<str>
+    pub pages: Option<str>
+    pub only: Option<str>
+    pub category: Option<str>
+    pub snapshots: Option<str>
+    pub refresh: bool
+    pub leanium: Option<str>
+    pub chrome: Option<str>
+    pub no_chrome: bool
+    /// Also render the reference with scripts on (or Leanium with scripts, below).
+    pub chrome_scripts: bool
+    pub leanium_scripts: bool
+    pub timeout: f64
+    pub load_timeout: f64
+    pub settle: f64
+    pub ms_runs: u64
+    pub full_cap: u64
+    pub wait_idle: f64
+    pub wait_idle_timeout: f64
+    pub workers: u64
+}
+
+priv fn log(text: str) needs { ltools.proc.Machine } { std.sys.Stdio.eprintln(text) }
+
+/// The pages of a pages.json, filtered by comma separated names and categories.
+pub fn pages_in(spec: std.json.Value, only: Option<str>, category: Option<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = ltools.js.at(spec, "pages") else { return out }
+    for k in 0..list.len() {
+        let .Some(p) = list.at_view(k) else { continue }
+        if only is .Some(names) {
+            if !std.text.split(names, ",").contains(ltools.js.text(p, "name") ?? "") { continue }
+        }
+        if category is .Some(names) {
+            if !std.text.split(names, ",").contains(ltools.js.text(p, "category") ?? "") { continue }
+        }
+        out.push(p.to_owned())
+    }
+    out
+}
+
+pub fn load_pages(path: Option<str>, only: Option<str>, category: Option<str>) -> Vec<std.json.Value> needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let file = path ?? "${ltools.engine.tools_dir()?}/corpus/pages.json"
+    pages_in(ltools.js.load(file) catch {
+        std.json.Bad { .. } => fail ltools.Failure { why: "$file is not JSON" }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+    }, only, category)
+}
+
+// ------------------------------------------------------------- one Leanium run
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+/// Whether `word` (lower case) is in `line` as a whole word, in any case.
+pub fn has_word(line: str, word: str) -> bool {
+    let low = std.text.ascii_lower_str(line)
+    let d: [u8] = low
+    let w: [u8] = word
+    let n = w.len()
+    let i: u64 = 0
+    while i + n <= d.len() {
+        if d[i..].starts_with(w) && (i == 0 || !is_word(d[i - 1])) && (i + n == d.len() || !is_word(d[i + n])) { return true }
+        i += 1
+    }
+    false
+}
+
+/// A row that `/usr/bin/time -l` wrote: a number first.
+pub fn is_statistic(line: str) -> bool {
+    let d: [u8] = line
+    let i: u64 = 0
+    while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+    let from = i
+    while i < d.len() && ((d[i] >= '0' && d[i] <= '9') || d[i] == '.') { i += 1 }
+    let to = i
+    while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+    to > from && i > to && i < d.len() && (from > 0 || line[to..].starts_with(" real"))
+}
+
+/// How a run went wrong, or nothing.
+pub fn crash_kind(r: ltools.proc.Ran, png: bool) -> Option<str> {
+    let panicked = r.err.contains("panicked at") || r.err.contains("has overflowed its stack") || r.err.contains("RUST_BACKTRACE")
+    if r.timed_out { .Some("hang") }
+    else if panicked || r.rc == 101 { .Some("panic") }
+    else if r.rc < 0 || r.rc > 128 { .Some("signal") }
+    else if r.rc != 0 { .Some("error-exit") }
+    else if !png { .Some("no-output") }
+    else { .None }
+}
+
+/// The record of a run: exit status, crash kind, `--stats`, what stderr said, time and peak footprint.
+pub fn describe(r: ltools.proc.Ran, png: bool) -> std.json.Value {
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "rc", ltools.js.i(r.rc))
+    ltools.js.set(mut v, "hang", ltools.js.b(r.timed_out))
+    ltools.js.set(mut v, "wall_ms", ltools.js.f(r.wall_ms))
+    ltools.js.set(mut v, "png", ltools.js.b(png))
+    if ltools.engine.time_value(r.err, "peak memory footprint") is .Some(f) { ltools.js.set(mut v, "footprint_mb", ltools.js.f(f / ltools.engine.MB)) }
+    let lines = [l.clone() for l in std.text.lines(r.err) if std.text.trim_view(l).len() > 0 && !is_statistic(l)]
+    let warnings = [std.text.trim(l) for l in lines if has_word(l, "warning")]
+    let errors = [std.text.trim(l) for l in lines if has_word(l, "error") || std.text.ascii_lower_str(l).contains("panicked") || std.text.ascii_lower_str(l).contains("overflowed")]
+    ltools.js.set(mut v, "warnings", ltools.js.strings(warnings))
+    ltools.js.set(mut v, "errors", ltools.js.strings(errors))
+    let from = if lines.len() > 12 { lines.len() - 12 } else { 0 }
+    let last = [lines[k].clone() for k in from..lines.len()]
+    ltools.js.set(mut v, "stderr_tail", ltools.js.s(ltools.js.tail(std.text.join(last, "\n"), 1500)))
+    ltools.js.set(mut v, "stats", if ltools.engine.last_line_json(r.out) is .Some(s) { s.clone() } else { ltools.js.nil() })
+    ltools.js.set(mut v, "crash_kind", ltools.js.opt_s(crash_kind(r, png)))
+    v
+}
+
+/// One run of the engine; a run that fails in any way is a record, not an error.
+priv fn engine_run(leanium: str, url: str, png: str, extra: Vec<str>, limit_s: f64, full: bool, memory: bool) -> std.json.Value needs { ltools.proc.Machine } {
+    std.sys.Fs.remove(png) ?? ()
+    let options: Vec<str> = if full { ["--full-page"] } else { [] }
+    for e in extra { options.push(e.clone()) }
+    let argv: Vec<str> = if memory { ["/usr/bin/time", "-l"] } else { [] }
+    argv.append_move(ltools.engine.screenshot_command(leanium, url, png, options))
+    let r = ltools.proc.run(argv, limit_s) catch { e => ltools.proc.Ran { rc: 127, out: "", err: ltools.io_text(e), wall_ms: 0.0, timed_out: false } }
+    describe(r, std.sys.Fs.exists(png) ?? false)
+}
+
+priv fn reference_run(chrome: str, url: str, prefix: str, scripts: bool, o: Options) -> std.json.Value needs { ltools.proc.Machine } {
+    let viewport = "$prefix.vp.png"
+    let page = "$prefix.full.png"
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "js", ltools.js.b(scripts))
+    let setup = ltools.chrome.Setup { path: chrome.clone(), hermetic: true, scripts }
+    let shot: Result<std.json.Value, ltools.Failure> = try {
+        let inner: Result<std.json.Value, ltools.Failure> = ltools.chrome.with_session<Result<std.json.Value, ltools.Failure>>(setup, { s => try s.corpus_shoot(url, viewport, page, o.settle, o.load_timeout) })?
+        match move inner {
+            .Ok { value } => move value
+            .Err { error } => fail error
+        }
+    }
+    match move shot {
+        .Ok { value } => {
+            for key in ["nav_error", "load_timeout", "load_ms", "doc_height"] { ltools.js.set(mut v, key, copy_of(value, key)) }
+            ltools.js.set(mut v, "footprint_mb", ltools.js.f((ltools.js.num(value, "memory.total") ?? 0.0) / ltools.engine.MB))
+            ltools.js.set(mut v, "n_procs", copy_of(value, "memory.n_procs"))
+            ltools.js.set(mut v, "memory_ok", copy_of(value, "memory.ok"))
+            let wrong = ltools.js.text(value, "nav_error")
+            ltools.js.set(mut v, "ok", ltools.js.b((std.sys.Fs.exists(viewport) ?? false) && wrong.is_none()))
+            if wrong is .Some(w) { ltools.js.set(mut v, "error", ltools.js.s("navigation: $w")) }
+        }
+        .Err { error } => {
+            ltools.js.set(mut v, "ok", ltools.js.b(false))
+            ltools.js.set(mut v, "error", ltools.js.s(ltools.js.head(error.why, 300)))
+        }
+    }
+    ltools.js.set(mut v, "vp", ltools.js.s(viewport))
+    ltools.js.set(mut v, "full", ltools.js.s(page))
+    v
+}
+
+// ------------------------------------------------------------------ pages
+
+/// Makes the snapshot of a page unless it is there; answers what is in it.
+priv fn snapshot_of(url: str, dir: str, refresh: bool) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    if refresh { std.sys.Fs.remove_tree(dir) ?? () }
+    if !(std.sys.Fs.exists("$dir/manifest.json") ?? false) {
+        ltools.engine.python("bench/bench.py", ["snapshot", url.clone(), dir.clone()], SNAPSHOT_LIMIT_S)?
+    }
+    let m = ltools.js.load("$dir/manifest.json") catch {
+        std.json.Bad { .. } => fail ltools.Failure { why: "$dir/manifest.json is not JSON" }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+    }
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "ok", ltools.js.b(true))
+    ltools.js.set(mut v, "resources", ltools.js.i(ltools.js.keys(m, "resources").len().to_i64() - 1))
+    ltools.js.set(mut v, "failed", ltools.js.u(if ltools.js.at(m, "failed") is .Some(f) { f.len() } else { 0 }))
+    ltools.js.set(mut v, "bytes", copy_of(m, "total_bytes"))
+    v
+}
+
+const SNAPSHOT_LIMIT_S: f64 = 300.0
+
+/// One way of running the engine: the member of the page's record and the options that make it.
+struct Mode {
+    name: str
+    extra: Vec<str>
+}
+
+priv fn render_engine(leanium: str, url: str, prefix: str, mode: Mode, o: Options) -> std.json.Value needs { ltools.proc.Machine } {
+    let viewport = engine_run(leanium, url, "$prefix.vp.png", mode.extra, o.timeout, false, true)
+    ltools.js.set(mut viewport, "png_path", ltools.js.s("$prefix.vp.png"))
+    // timing is noisy on a shared machine: the minimum of several runs
+    let walls: Vec<f64> = [ltools.js.num(viewport, "wall_ms") ?? 0.0]
+    while walls.len() < o.ms_runs {
+        let again = engine_run(leanium, url, "$prefix.vp.png", mode.extra, o.timeout, false, false)
+        walls.push(ltools.js.num(again, "wall_ms") ?? 0.0)
+    }
+    let least = walls[0]
+    for w in walls { least = std.f64.min(least, w) }
+    ltools.js.set(mut viewport, "wall_ms_min", ltools.js.f(least))
+    ltools.js.set(mut viewport, "wall_ms_all", ltools.js.list([ltools.js.f(w) for w in walls]))
+    ltools.js.set(mut viewport, "loadavg", ltools.js.f(ltools.proc.loads()[0]))
+    let full = engine_run(leanium, url, "$prefix.full.png", mode.extra, o.timeout, true, false)
+    ltools.js.set(mut full, "png_path", ltools.js.s("$prefix.full.png"))
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "viewport", move viewport)
+    ltools.js.set(mut v, "full", move full)
+    ltools.js.set(mut v, "extra", ltools.js.strings(mode.extra))
+    v
+}
+
+priv fn render_page(page: std.json.Value, o: Options, leanium: str, chrome: Option<str>, modes: Vec<Mode>, references: Vec<str>, out: str, snapshots: str) -> std.json.Value needs { ltools.proc.Machine } {
+    let name = ltools.js.text(page, "name") ?? ""
+    let rec = ltools.js.obj()
+    for key in ["name", "category", "url", "note"] { ltools.js.set(mut rec, key, copy_of(page, key)) }
+    ltools.js.set(mut rec, "leanium", ltools.js.obj())
+    ltools.js.set(mut rec, "chrome", ltools.js.obj())
+    let dir = "$snapshots/$name"
+    let got: Result<std.json.Value, ltools.Failure> = try snapshot_of(ltools.js.text(page, "url") ?? "", dir, o.refresh)
+    match move got {
+        .Ok { value } => ltools.js.set(mut rec, "snapshot", move value)
+        .Err { error } => {
+            let v = ltools.js.obj()
+            ltools.js.set(mut v, "ok", ltools.js.b(false))
+            ltools.js.set(mut v, "error", ltools.js.s(ltools.js.head(error.why, 220)))
+            ltools.js.set(mut rec, "snapshot", move v)
+            return rec
+        }
+    }
+    ltools.js.set(mut rec, "idle", ltools.engine.wait_idle(o.wait_idle, o.wait_idle_timeout, false).record())
+    let rendered: Result<std.json.Value, ltools.Failure> = try ltools.site.while_served<std.json.Value>(dir, { port =>
+        let url = "http://127.0.0.1:$port/"
+        let ours = ltools.js.obj()
+        for m in modes { ltools.js.set(mut ours, m.name, render_engine(leanium, url, "$out/shots/$name.leanium-${m.name}", m, o)) }
+        let theirs = ltools.js.obj()
+        if chrome is .Some(c) {
+            for key in references { ltools.js.set(mut theirs, key, reference_run(c, url, "$out/shots/$name.chrome-$key", key == "on", o)) }
+        }
+        let v = ltools.js.obj()
+        ltools.js.set(mut v, "leanium", move ours)
+        ltools.js.set(mut v, "chrome", move theirs)
+        ltools.js.set(mut v, "server", try { std.json.Value.parse_bytes(ltools.net.get(port, "/__stats", 5.0)?.view_of())? } catch {
+            ltools.Failure { .. } | std.json.Bad { .. } => ltools.js.nil()
+        })
+        v
+    })
+    match move rendered {
+        .Ok { value } => {
+            for key in ["leanium", "chrome", "server"] { ltools.js.set(mut rec, key, copy_of(value, key)) }
+        }
+        .Err { error } => {
+            let v = ltools.js.obj()
+            ltools.js.set(mut v, "ok", ltools.js.b(false))
+            ltools.js.set(mut v, "error", ltools.js.s(error.why))
+            ltools.js.set(mut rec, "snapshot", move v)
+        }
+    }
+    rec
+}
+
+pub fn run_all(o: Options) needs { ltools.proc.Machine, std.tasks.Tasks } fails { ltools.Failure, std.sys.IoError, std.json.Bad } {
+    let leanium = ltools.engine.leanium_path(o.leanium, false)?
+    let chrome: Option<str> = if o.no_chrome { .None } else { .Some(ltools.engine.chrome_path(o.chrome)?) }
+    let corpus = "${ltools.engine.tools_dir()?}/corpus"
+    let out = ltools.engine.absolute(o.out ?? "$corpus/out")
+    for sub in ["shots", "raw", "thumbs"] { std.sys.Fs.make_dir_all("$out/$sub")? }
+    let snapshots = ltools.engine.absolute(o.snapshots ?? "$corpus/snapshots")
+    let pages = load_pages(o.pages, o.only, o.category)?
+    let able = ltools.engine.probe(leanium)
+    let modes: Vec<Mode> = [Mode { name: "nojs", extra: if able.no_js_flag { ["--no-js"] } else { [] } }]
+    if able.no_js_flag && o.leanium_scripts { modes.push(Mode { name: "js", extra: [] }) }
+    let references: Vec<str> = if o.chrome_scripts { ["off", "on"] } else { ["off"] }
+
+    let meta = ltools.js.obj()
+    ltools.js.set(mut meta, "date", ltools.js.s(ltools.engine.local_time("%Y-%m-%d %H:%M:%S")))
+    ltools.js.set(mut meta, "viewport", ltools.js.list([ltools.js.u(VIEW_W), ltools.js.u(VIEW_H)]))
+    ltools.js.set(mut meta, "full_cap_rows", ltools.js.u(o.full_cap))
+    ltools.js.set(mut meta, "leanium_caps", able.record())
+    ltools.js.set(mut meta, "leanium_modes", ltools.js.list([ltools.js.s(m.name) for m in modes]))
+    ltools.js.set(mut meta, "chrome_keys", ltools.js.strings(references))
+    ltools.js.set(mut meta, "chrome_version", if chrome is .Some(c) { ltools.js.s(ltools.chrome.version(c)) } else { ltools.js.nil() })
+    ltools.js.set(mut meta, "timeout_s", ltools.js.f(o.timeout))
+    ltools.js.set(mut meta, "cpus", ltools.js.u(ltools.engine.cpus()))
+    ltools.js.set(mut meta, "loadavg_start", ltools.engine.loads_record())
+    ltools.js.set(mut meta, "pages", ltools.js.u(pages.len()))
+    log("engine: ${able.statement}")
+    let names: Vec<str> = []
+    for k in 0..pages.len() {
+        let name = ltools.js.text(pages[k], "name") ?? ""
+        log("== [${k + 1}/${pages.len()}] $name")
+        ltools.js.save("$out/raw/$name.json", render_page(pages[k], o, leanium, chrome, modes, references, out, snapshots))?
+        names.push(name)
+    }
+    let left = ltools.chrome.leftovers()
+    if left.len() > 0 { log("WARNING: leftover Chrome processes: ${ltools.chrome.pids_text(left)}") }
+    ltools.js.set(mut meta, "leftover_chrome", ltools.js.u(left.len()))
+    ltools.js.save("$out/meta.json", meta)?
+    build_reports(out, o.full_cap, o.workers, .Some(names))?
+}

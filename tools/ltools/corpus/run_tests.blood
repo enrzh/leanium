@@ -1,0 +1,22 @@
+namespace ltools.corpus
+
+priv fn ran(rc: i64, err: str) -> ltools.proc.Ran {
+    ltools.proc.Ran { rc, out: "", err: err.clone(), wall_ms: 1.0, timed_out: false }
+}
+
+test "how a run failed" {
+    assert crash_kind(ran(0, ""), true) == .None
+    assert crash_kind(ran(0, ""), false) == .Some("no-output")
+    assert crash_kind(ran(2, "error: x"), false) == .Some("error-exit")
+    assert crash_kind(ran(-11, ""), false) == .Some("signal")
+    assert crash_kind(ran(134, "thread 'main' has overflowed its stack"), false) == .Some("panic")
+    assert crash_kind(ran(101, ""), false) == .Some("panic")
+}
+
+test "stderr without the rows of time -l" {
+    let v = describe(ran(0, "leanium: Warning: a\nan error here\nterror\n        0.10 real         0.05 user\n     4096  maximum resident set size\n 2097152  peak memory footprint\n"), true)
+    assert ltools.js.texts(v, "warnings") == ["leanium: Warning: a"]
+    assert ltools.js.texts(v, "errors") == ["an error here"]
+    assert ltools.js.text(v, "stderr_tail") == .Some("leanium: Warning: a\nan error here\nterror")
+    assert ltools.js.num(v, "footprint_mb") == .Some(2.0)
+}

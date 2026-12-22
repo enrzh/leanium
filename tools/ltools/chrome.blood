@@ -1,0 +1,383 @@
+namespace ltools.chrome
+
+// Launching Chrome with a throw-away profile, driving it over DevTools, and measuring the macOS
+// physical footprint of all its processes.
+
+const FLAGS: [str; 12] = [
+    "--headless=new", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "--use-mock-keychain",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-breakpad", "--disable-crash-reporter",
+    "--force-device-scale-factor=1", "--window-size=1280,720",
+]
+const HERMETIC: str = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost"
+/// In the name of every profile directory, and so in the command line of every Chrome process.
+pub const MARK: str = "lbench-prof-"
+
+/// How a Chrome is started.
+pub struct Setup {
+    pub path: str
+    /// Block every host but this machine.
+    pub hermetic: bool
+    pub scripts: bool
+}
+
+/// A running Chrome with one page.
+pub struct Session {
+    pid: u64
+    token: str
+    scripts: bool
+    cdp: ltools.net.Cdp
+    /// From the spawn until DevTools answered.
+    pub ready_ms: f64
+}
+
+priv fn failed(why: str) -> ltools.Failure { ltools.Failure { why: why.clone() } }
+
+pub fn version(path: str) -> str needs { ltools.proc.Machine } {
+    let r = ltools.proc.run([path.clone(), "--version"], 20.0) catch { e => return "unknown (${ltools.io_text(e)})" }
+    std.text.trim(r.out)
+}
+
+/// The part of a profile name that says which run of the tool made it (see [[ltools.guard]]).
+pub fn owner() -> str needs { ltools.proc.Machine } {
+    std.sys.Env.var(ltools.guard.OWNER) ?? "${std.sys.Process.pid()}"
+}
+
+priv fn new_profile() -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let dir = "${std.sys.temp_dir()}/$MARK${owner()}-${std.sys.Clock.now()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail ltools.io_failure(e) }
+    dir
+}
+
+/// Chrome's helpers may still write while they die, so a removal that fails is tried again.
+pub fn remove_profile(dir: str) needs { ltools.proc.Machine } {
+    for _ in 0..20 {
+        let gone: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
+        if gone is .Ok(_) || !(std.sys.Fs.exists(dir) ?? true) { return }
+        ltools.proc.pause(0.05)
+    }
+}
+
+priv fn arguments(setup: Setup, profile: str, own: [str]) -> Vec<str> {
+    let argv: Vec<str> = [setup.path.clone()]
+    for f in FLAGS { argv.push(f.clone()) }
+    argv.push("--user-data-dir=$profile")
+    for a in own { argv.push(a.clone()) }
+    if setup.hermetic { argv.push(HERMETIC.clone()) }
+    argv
+}
+
+/// Starts Chrome, runs `body` with the session, and ends every process of it whatever happened.
+@inline
+pub fn with_session<T>(setup: Setup, body: |mut Session| -> T) -> T needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let profile = new_profile()?
+    let argv = arguments(setup, profile, ["--remote-debugging-port=0"])
+    argv.push("about:blank")
+    let start = std.sys.Clock.now()
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(ltools.proc.command(argv), ltools.proc.options(false))
+    match move spawned {
+        .Err { error } => {
+            remove_profile(profile)
+            fail ltools.io_failure(error)
+        }
+        .Ok { value } => {
+            let child = value
+            let opened: Result<Session, ltools.Failure> = try connect(mut child, profile, setup.scripts, start)
+            match move opened {
+                .Err { error } => {
+                    ltools.proc.end_group(move child)
+                    remove_profile(profile)
+                    fail error
+                }
+                .Ok { value } => {
+                    let s = value
+                    let got = body(mut s)
+                    s.cdp.close()
+                    ltools.proc.end_group(move child)
+                    remove_profile(profile)
+                    got
+                }
+            }
+        }
+    }
+}
+
+pub fn connect(mut child: std.sys.IoChild, profile: str, scripts: bool, start: u64) -> Session needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let until = start + ltools.proc.nanos(60.0)
+    let port: u16 = loop {
+        if (child.try_wait() ?? .None) is .Some(e) { fail failed("Chrome exited early (code ${ltools.proc.status_of(e)})") }
+        if std.sys.Clock.now() > until { fail failed("DevToolsActivePort did not appear") }
+        let text = std.sys.Fs.read_text("$profile/DevToolsActivePort") ?? ""
+        let lines = std.text.split(text, "\n")
+        if lines.len() >= 2 {
+            let n = std.num.parse_u64(lines[0]) ?? 0
+            if n > 0 && n < 65536 { break n.to_u16() }
+        }
+        ltools.proc.pause(0.005)
+    }
+    let path: str = loop {
+        if std.sys.Clock.now() > until { fail failed("no page target") }
+        if page_target(port) is .Some(p) { break p }
+        ltools.proc.pause(0.005)
+    }
+    let parts = std.text.split(profile, "/")
+    let token = parts[parts.len() - 1].clone()
+    let cdp = ltools.net.open_cdp(port, path)?
+    let on: Result<std.json.Value, ltools.Failure> = try cdp.call("Page.enable", ltools.js.obj())
+    if on is .Err(e) {
+        cdp.close()
+        fail e
+    }
+    Session { pid: child.pid().to_u64(), token, scripts, cdp: move cdp, ready_ms: ltools.proc.ms_since(start) }
+}
+
+/// The websocket path of the first page, once there is one.
+priv fn page_target(port: u16) -> Option<str> needs { ltools.proc.Machine } {
+    let body = ltools.net.get(port, "/json/list", 5.0) catch { ltools.Failure { .. } => return .None }
+    let list = std.json.Value.parse_bytes(body.view_of()) catch { std.json.Bad { .. } => return .None }
+    for k in 0..list.len() {
+        if list.at_view(k) is .Some(t) {
+            if (ltools.js.text(t, "type") ?? "") != "page" { continue }
+            let url = ltools.js.text(t, "webSocketDebuggerUrl") ?? ""
+            let at = url.find("/devtools/") catch { NotFound {} => continue }
+            return .Some(url[at..].clone())
+        }
+    }
+    .None
+}
+
+// -------------------------------------------------------------------- memory
+
+/// What `footprint` said about some processes.
+pub struct Footprint {
+    pub total: u64
+    pub peak_sum: u64
+    pub largest: u64
+    pub ok: bool
+    pub error: str
+}
+
+/// Reads the JSON report of `footprint` for `pids`. `ok` is false when a process is missing.
+pub fn read_footprint(report: std.json.Value, pids: Vec<u64>) -> Footprint {
+    let out = Footprint { total: whole(report, "total footprint"), peak_sum: 0, largest: 0, ok: true, error: "" }
+    let seen: Vec<u64> = []
+    if ltools.js.at(report, "processes") is .Some(list) {
+        for k in 0..list.len() {
+            if list.at_view(k) is .Some(p) {
+                let now = whole(p, "footprint")
+                seen.push(whole(p, "pid"))
+                out.peak_sum += if ltools.js.has(p, "auxiliary.phys_footprint_peak") { whole(p, "auxiliary.phys_footprint_peak") } else { now }
+                out.largest = std.num.max(out.largest, now)
+            }
+        }
+    }
+    let missing = [p for p in pids if !seen.contains(p)]
+    if missing.len() > 0 {
+        out.ok = false
+        out.error = "missing pids ${pids_text(missing)}"
+    } else if ltools.js.at(report, "errors") is .Some(e) {
+        if e.len() > 0 {
+            out.ok = false
+            out.error = e.encode()
+        }
+    }
+    out
+}
+
+priv fn whole(v: std.json.Value, path: str) -> u64 { (ltools.js.num(v, path) ?? 0.0).to_u64() }
+
+/// `[1, 2]`.
+pub fn pids_text(pids: Vec<u64>) -> str {
+    let parts = ["$p" for p in pids]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// The physical footprint of `pids`, shared memory counted once.
+pub fn footprint(pids: Vec<u64>) -> Footprint needs { ltools.proc.Machine } {
+    if pids.len() == 0 { return Footprint { total: 0, peak_sum: 0, largest: 0, ok: false, error: "no pids" } }
+    let file = "${std.sys.temp_dir()}/lbench-fp-${owner()}-${std.sys.Clock.now()}.json"
+    let argv: Vec<str> = ["/usr/bin/footprint", "-f", "bytes", "-j", file.clone()]
+    for p in pids {
+        argv.push("-p")
+        argv.push("$p")
+    }
+    let said = ""
+    let report = try {
+        said = ltools.proc.run(argv, 120.0)?.err
+        ltools.js.load(file)?
+    } catch {
+        std.sys.IoError { .. } | std.json.Bad { .. } => ltools.js.nil()
+    }
+    std.sys.Fs.remove(file) ?? ()
+    if report.is_null() { return Footprint { total: 0, peak_sum: 0, largest: 0, ok: false, error: "footprint failed: ${ltools.js.head(said, 200)}" } }
+    read_footprint(report, pids)
+}
+
+/// The footprint of the whole browser and of its renderers. The processes are the tree below the
+/// one that was started and all with the profile's name in their command line; `mismatch` counts
+/// those only one of the two ways finds.
+pub fn Session.memory(s: Session) -> std.json.Value needs { ltools.proc.Machine } {
+    let rows = ltools.proc.table() catch { std.sys.IoError { .. } => [] }
+    let below = ltools.proc.tree(rows, s.pid)
+    let named = [r.pid for r in rows if r.command.contains(s.token)]
+    let all = below.clone()
+    for p in named {
+        if !all.contains(p) { all.push(p) }
+    }
+    all.sort()
+    let renderers = [r.pid for r in rows if all.contains(r.pid) && r.command.contains("--type=renderer")]
+    let sum = footprint(all)
+    let page = footprint(renderers)
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "total", ltools.js.u(sum.total))
+    ltools.js.set(mut v, "peak_sum", ltools.js.u(sum.peak_sum))
+    ltools.js.set(mut v, "n_procs", ltools.js.u(all.len()))
+    ltools.js.set(mut v, "ok", ltools.js.b(sum.ok))
+    ltools.js.set(mut v, "error", ltools.js.s(sum.error))
+    ltools.js.set(mut v, "renderer_total", ltools.js.u(page.total))
+    ltools.js.set(mut v, "n_renderers", ltools.js.u(renderers.len()))
+    ltools.js.set(mut v, "renderer_ok", ltools.js.b(page.ok))
+    ltools.js.set(mut v, "largest_renderer", ltools.js.u(page.largest))
+    let m = ltools.js.obj()
+    ltools.js.set(mut m, "tree_only", ltools.js.u(all.len() - named.len()))
+    ltools.js.set(mut m, "token_only", ltools.js.u(all.len() - below.len()))
+    ltools.js.set(mut v, "mismatch", move m)
+    v
+}
+
+/// Chrome processes any run of the tools left behind.
+pub fn leftovers() -> Vec<u64> needs { ltools.proc.Machine } {
+    let rows = ltools.proc.table() catch { std.sys.IoError { .. } => return [] }
+    [r.pid for r in rows if r.command.contains(MARK)]
+}
+
+// --------------------------------------------------------------------- pages
+
+priv fn params(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => ltools.js.obj() } }
+
+/// Fixes the viewport, the light colour scheme (the machine may be dark) and scripts on or off.
+priv fn Session.prepare(mut s: Session) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let _ = s.cdp.call("Emulation.setDeviceMetricsOverride", params("{\"width\":1280,\"height\":720,\"deviceScaleFactor\":1,\"mobile\":false}"))?
+    let _ = s.cdp.call("Emulation.setEmulatedMedia", params("{\"features\":[{\"name\":\"prefers-color-scheme\",\"value\":\"light\"}]}"))?
+    if !s.scripts { let _ = s.cdp.call("Emulation.setScriptExecutionDisabled", params("{\"value\":true}"))? }
+    s.cdp.forget_events()
+}
+
+priv fn Session.evaluate(mut s: Session, script: str) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let p = ltools.js.obj()
+    ltools.js.set(mut p, "returnByValue", ltools.js.b(true))
+    ltools.js.set(mut p, "expression", ltools.js.s(script))
+    let r = s.cdp.call("Runtime.evaluate", move p)?
+    if ltools.js.at(r, "result.value") is .Some(v) { v.to_owned() } else { ltools.js.nil() }
+}
+
+/// Takes a picture with the given `captureScreenshot` parameters; answers the PNG.
+priv fn Session.shoot(mut s: Session, how: str) -> Vec<u8> needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let r = s.cdp.call("Page.captureScreenshot", params(how))?
+    std.enc.base64_decode_vec(ltools.js.text(r, "data") ?? "", .Standard) catch { std.Malformed { .. } => fail failed("screenshot is not base64") }
+}
+
+priv fn save(path: str, bytes: Vec<u8>) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    std.sys.Fs.write(path, bytes) catch { e => fail ltools.io_failure(e) }
+}
+
+priv fn go_to(url: str) -> std.json.Value {
+    let p = ltools.js.obj()
+    ltools.js.set(mut p, "url", ltools.js.s(url))
+    p
+}
+
+const PLAIN: str = "{\"format\":\"png\",\"fromSurface\":true}"
+const TIMING: str = "(()=>{const n=performance.getEntriesByType('navigation')[0]||{};const f=performance.getEntriesByName('first-contentful-paint')[0];return {responseEnd:n.responseEnd,dcl:n.domContentLoadedEventEnd,load:n.loadEventEnd,fcp:f?f.startTime:null,w:innerWidth,h:innerHeight,dpr:devicePixelRatio}})()"
+
+/// Benchmark run: navigate, take a picture right after `load`, then sample memory three times over
+/// `settle` seconds. The members are those of a `chrome` run in results.json.
+pub fn Session.navigate_and_shoot(mut s: Session, url: str, shot: str, settle: f64) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    s.prepare()?
+    let start = std.sys.Clock.now()
+    let _ = s.cdp.call("Page.navigate", go_to(url))?
+    let loaded = s.cdp.wait_event("Page.loadEventFired", 120.0)?
+    let r = s.cdp.call("Page.captureScreenshot", params(PLAIN))?
+    let pixels_ms = ltools.proc.ms_since(start)
+    save(shot, std.enc.base64_decode_vec(ltools.js.text(r, "data") ?? "", .Standard) catch { std.Malformed { .. } => fail failed("screenshot is not base64") })?
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "launch_ready_ms", ltools.js.f(s.ready_ms))
+    ltools.js.set(mut v, "nav_to_load_ms", ltools.js.f((loaded - start).to_f64() / 1000000.0))
+    ltools.js.set(mut v, "nav_to_pixels_ms", ltools.js.f(pixels_ms))
+    ltools.js.set(mut v, "nav_timing", s.evaluate(TIMING)?)
+    let samples: Vec<std.json.Value> = [s.memory()]
+    for _ in 0..2 {
+        ltools.proc.pause(settle / 2.0)
+        samples.push(s.memory())
+    }
+    // a sample is only trusted if footprint knew every process; prefer those
+    let any_ok = false
+    for m in samples { any_ok = any_ok || ltools.js.flag(m, "ok") }
+    let best: u64 = 0
+    let last: u64 = 0
+    let most: f64 = -1.0
+    for k in 0..samples.len() {
+        if any_ok && !ltools.js.flag(samples[k], "ok") { continue }
+        last = k
+        let total = ltools.js.num(samples[k], "total") ?? 0.0
+        if total > most {
+            most = total
+            best = k
+        }
+    }
+    ltools.js.set(mut v, "memory_samples", ltools.js.list(samples.clone()))
+    ltools.js.set(mut v, "memory", samples[best].clone())
+    ltools.js.set(mut v, "settled", samples[last].clone())
+    v
+}
+
+/// Corpus run: navigate, read the document height, write the viewport to `viewport` and the page
+/// (its top 6000 px) to `page`, sample memory once. A page that never finishes loading is not an
+/// error: what is on the screen is taken.
+pub fn Session.corpus_shoot(mut s: Session, url: str, viewport: str, page: str, settle: f64, load_limit: f64) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    s.prepare()?
+    let start = std.sys.Clock.now()
+    let nav = s.cdp.call("Page.navigate", go_to(url))?
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "nav_error", ltools.js.opt_s(ltools.js.text(nav, "errorText")))
+    let loaded: Result<u64, ltools.Failure> = try s.cdp.wait_event("Page.loadEventFired", load_limit)
+    ltools.js.set(mut v, "load_timeout", ltools.js.b(loaded is .Err(_)))
+    ltools.js.set(mut v, "load_ms", ltools.js.f(ltools.proc.ms_since(start)))
+    ltools.proc.pause(settle)
+    let tall = s.evaluate("Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0)")?
+    let height = (tall.as_f64() ?? 0.0).to_u64()
+    ltools.js.set(mut v, "doc_height", ltools.js.u(height))
+    let small = s.shoot(PLAIN)?
+    save(viewport, small)?
+    if height > 720 {
+        let part = std.num.min(height, 6000)
+        save(page, s.shoot("{\"format\":\"png\",\"fromSurface\":true,\"captureBeyondViewport\":true,\"clip\":{\"x\":0,\"y\":0,\"width\":1280,\"height\":$part,\"scale\":1}}")?)?
+    } else {
+        save(page, small)?
+    }
+    ltools.js.set(mut v, "memory", s.memory())
+    v
+}
+
+/// `chrome --headless=new --screenshot`: milliseconds from the spawn to the exit, or `.None` when it
+/// took longer than 90 seconds or could not start.
+pub fn oneshot(setup: Setup, url: str, png: str) -> Option<f64> needs { ltools.proc.Machine } {
+    let profile = new_profile() catch { ltools.Failure { .. } => return .None }
+    let argv = arguments(setup, profile, ["--screenshot=$png"])
+    argv.push(url.clone())
+    let start = std.sys.Clock.now()
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(ltools.proc.command(argv), ltools.proc.options(false))
+    let took: Option<f64> = .None
+    if move spawned is .Ok(c) {
+        let child = move c
+        while ltools.proc.ms_since(start) < 90000.0 {
+            if (child.try_wait() ?? .None) is .Some(_) {
+                took = .Some(ltools.proc.ms_since(start))
+                break
+            }
+            ltools.proc.pause(0.0005)
+        }
+        ltools.proc.end_group(move child)
+    }
+    remove_profile(profile)
+    took
+}

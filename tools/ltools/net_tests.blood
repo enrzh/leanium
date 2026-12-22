@@ -1,0 +1,21 @@
+namespace ltools.net
+
+test "frames of every length come back" {
+    verify.property(.{ name: "websocket frame", trials: 120 }) { t =>
+        let n = [0u64, 1, 125, 126, 127, 65535, 65536, 70000][t.pick(8)] + t.pick(3)
+        let mask: [u8; 4] = [t.pick(256).to_u8(), t.pick(256).to_u8(), t.pick(256).to_u8(), t.pick(256).to_u8()]
+        let payload: Vec<u8> = [((i * 7 + 3) % 256).to_u8() for i in 0..n]
+        let bytes = frame(1, payload, mask)
+        let .Some(f) = frame_at(bytes.view_of()) else { return false }
+        if f.size != n || !f.fin || f.opcode != 1 || bytes.len() != f.head + n { return false }
+        let whole = true
+        for i in 0..n { whole = whole && (bytes.byte(f.head + i) ^ mask[i % 4]) == payload[i] }
+        whole
+    }
+}
+
+test "a frame header that is not complete is no frame" {
+    assert frame_at([129]).is_none()
+    assert frame_at([129, 126, 1]).is_none()
+    assert frame_at([129, 2]) is .Some(f) && f.size == 2 && f.head == 2 && f.mask.is_none()
+}

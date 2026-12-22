@@ -1,0 +1,168 @@
+namespace ltools.bench
+
+// One measured run of each browser, and the statistics over the runs. Every record is a member of
+// results.json; the meaning of each number is in tools/bench/README.md.
+
+/// Median, minimum and maximum. `whole` prints counts as integers.
+pub fn summary(move values: Vec<f64>, whole: bool) -> std.json.Value {
+    let v = values
+    if v.len() == 0 { return ltools.js.nil() }
+    std.slice.sort_f64_stable(mut v)
+    let n = v.len()
+    let odd = n % 2 == 1
+    let median = if odd { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+    let out = ltools.js.obj()
+    ltools.js.set(mut out, "median", number(median, whole && odd))
+    ltools.js.set(mut out, "min", number(v[0], whole))
+    ltools.js.set(mut out, "max", number(v[n - 1], whole))
+    ltools.js.set(mut out, "n", ltools.js.u(n))
+    out
+}
+
+priv fn number(x: f64, whole: bool) -> std.json.Value { if whole { ltools.js.i(x.to_i64()) } else { ltools.js.f(x) } }
+
+/// The number at `path` of every record that has one, divided by `scale`.
+priv fn collect(runs: Vec<view std.json.Value>, path: str, scale: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in runs {
+        if ltools.js.num(r, path) is .Some(x) { out.push(x / scale) }
+    }
+    out
+}
+
+priv fn failed_run(why: str) -> std.json.Value {
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "ok", ltools.js.b(false))
+    ltools.js.set(mut v, "error", ltools.js.s(why))
+    v
+}
+
+/// Wall clock around the whole process: from the spawn to the exit with the PNG written.
+pub fn leanium_timed(leanium: str, url: str, png: str, extra: [str]) -> std.json.Value needs { ltools.proc.Machine } {
+    let r = ltools.proc.run(ltools.engine.screenshot_command(leanium, url, png, extra), 180.0) catch { e => return failed_run(ltools.io_text(e)) }
+    if r.timed_out { return failed_run("timeout") }
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "ok", ltools.js.b(r.rc == 0))
+    ltools.js.set(mut v, "wall_ms", ltools.js.f(r.wall_ms))
+    ltools.js.set(mut v, "returncode", ltools.js.i(r.rc))
+    if r.rc != 0 {
+        ltools.js.set(mut v, "error", ltools.js.s(ltools.js.tail(r.err, 300)))
+        return v
+    }
+    let .Some(stats) = ltools.engine.last_line_json(r.out) else {
+        ltools.js.set(mut v, "ok", ltools.js.b(false))
+        ltools.js.set(mut v, "error", ltools.js.s("bad --stats JSON"))
+        return v
+    }
+    let encode = ltools.js.num(stats, "time_ms.encode") ?? 0.0
+    let engine = (ltools.js.num(stats, "time_ms.parse") ?? 0.0) + (ltools.js.num(stats, "time_ms.style") ?? 0.0) + (ltools.js.num(stats, "time_ms.layout") ?? 0.0)
+    ltools.js.set(mut v, "encode_ms", ltools.js.f(encode))
+    ltools.js.set(mut v, "pixels_ms", ltools.js.f(r.wall_ms - encode))
+    ltools.js.set(mut v, "stats_total_ms", part(stats, "time_ms.total"))
+    ltools.js.set(mut v, "engine_ms", ltools.js.f(engine))
+    ltools.js.set(mut v, "stage_ms", part_or_empty(stats, "time_ms"))
+    ltools.js.set(mut v, "counts", part_or_empty(stats, "counts"))
+    ltools.js.set(mut v, "stats_rss_mb", ltools.js.f((ltools.js.num(stats, "memory_bytes.rss") ?? 0.0) / ltools.engine.MB))
+    ltools.js.set(mut v, "stats_peak_rss_mb", ltools.js.f((ltools.js.num(stats, "memory_bytes.peak_rss") ?? 0.0) / ltools.engine.MB))
+    ltools.js.set(mut v, "png_ok", ltools.js.b(std.sys.Fs.exists(png) ?? false))
+    ltools.js.set(mut v, "http_status", part(stats, "http_status"))
+    ltools.js.set(mut v, "bytes_downloaded", part(stats, "bytes_downloaded"))
+    v
+}
+
+priv fn part(v: std.json.Value, path: str) -> std.json.Value { if ltools.js.at(v, path) is .Some(x) { x.to_owned() } else { ltools.js.nil() } }
+priv fn part_or_empty(v: std.json.Value, path: str) -> std.json.Value { if ltools.js.at(v, path) is .Some(x) { x.to_owned() } else { ltools.js.obj() } }
+
+/// A timed run, then a second one under `/usr/bin/time -l` for the lifetime peaks of the physical
+/// footprint and the RSS; the RSS is checked against what `--stats` says.
+pub fn leanium_run(leanium: str, url: str, png: str, extra: [str]) -> std.json.Value needs { ltools.proc.Machine } {
+    let v = leanium_timed(leanium, url, png, extra)
+    if !ltools.js.flag(v, "ok") { return v }
+    let dir = png.rsplit_once("/") catch { NotFound {} => std.text.Pair { before: ".", after: "" } }
+    let argv: Vec<str> = ["/usr/bin/time", "-l"]
+    argv.append_move(ltools.engine.screenshot_command(leanium, url, "${dir.before}/.mem.png", extra))
+    let r = ltools.proc.run(argv, 180.0) catch { e => ltools.proc.Ran { rc: -1, out: "", err: ltools.io_text(e), wall_ms: 0.0, timed_out: false } }
+    let footprint = ltools.engine.time_value(r.err, "peak memory footprint")
+    let rss = ltools.engine.time_value(r.err, "maximum resident set size")
+    if r.rc == 0 && footprint is .Some(f) && rss is .Some(m) {
+        let a = ltools.js.num(v, "stats_peak_rss_mb") ?? 0.0
+        let b = m / ltools.engine.MB
+        ltools.js.set(mut v, "memory_ok", ltools.js.b(true))
+        ltools.js.set(mut v, "footprint_mb", ltools.js.f(f / ltools.engine.MB))
+        ltools.js.set(mut v, "rss_time_mb", ltools.js.f(b))
+        ltools.js.set(mut v, "rss_crosscheck_diff", ltools.js.f((a - b).abs() / std.f64.max(std.f64.max(a, b), 1e-9)))
+    } else {
+        ltools.js.set(mut v, "memory_ok", ltools.js.b(false))
+        ltools.js.set(mut v, "memory_error", ltools.js.s("time -l failed: rc=${r.rc} ${ltools.js.tail(r.err, 200)}"))
+    }
+    v
+}
+
+/// One DevTools session (cold start, navigate, picture, memory) and one separate `--screenshot`
+/// process. Without scripts Chrome's `--screenshot` writes no PNG, so that part is left out.
+pub fn chrome_run(setup: ltools.chrome.Setup, url: str, shot: str, settle: f64) -> std.json.Value needs { ltools.proc.Machine } {
+    let session: Result<std.json.Value, ltools.Failure> = try {
+        let inner: Result<std.json.Value, ltools.Failure> = ltools.chrome.with_session<Result<std.json.Value, ltools.Failure>>(setup, { s => try s.navigate_and_shoot(url, shot, settle) })?
+        match move inner {
+            .Ok { value } => move value
+            .Err { error } => fail error
+        }
+    }
+    let v = match move session {
+        .Ok { value } => {
+            let done = value
+            ltools.js.set(mut done, "ok", ltools.js.b(true))
+            let w = ltools.js.shown(done, "nav_timing.w")
+            let h = ltools.js.shown(done, "nav_timing.h")
+            if w != "1280" || h != "720" { ltools.js.set(mut done, "viewport_warning", ltools.js.s("viewport ${w}x$h")) }
+            done
+        }
+        .Err { error } => failed_run(ltools.js.head(error.why, 300))
+    }
+    if setup.scripts {
+        let png = "$shot.oneshot.png"
+        let took = ltools.chrome.oneshot(setup, url, png)
+        let written = std.sys.Fs.exists(png) ?? false
+        ltools.js.set(mut v, "oneshot_wall_ms", if written { ltools.js.opt_f(took) } else { ltools.js.nil() })
+        std.sys.Fs.remove(png) ?? ()
+    }
+    v
+}
+
+priv fn good_runs(runs: std.json.Value, path: str) -> Vec<view std.json.Value> {
+    let out: Vec<view std.json.Value> = []
+    for k in 0..runs.len() {
+        if runs.at_view(k) is .Some(r) {
+            if path.len() == 0 || ltools.js.flag(r, path) { out.push(r.clone()) }
+        }
+    }
+    out
+}
+
+pub fn aggregate_leanium(runs: std.json.Value) -> std.json.Value {
+    let ok = good_runs(runs, "ok")
+    let v = ltools.js.obj()
+    for key in ["wall_ms", "pixels_ms", "encode_ms", "engine_ms", "stats_total_ms", "footprint_mb", "rss_time_mb", "stats_peak_rss_mb", "rss_crosscheck_diff"] {
+        ltools.js.set(mut v, key, summary(collect(ok, key, 1.0), false))
+    }
+    v
+}
+
+pub fn aggregate_chrome(runs: std.json.Value) -> std.json.Value {
+    let ok = good_runs(runs, "ok")
+    let measured = good_runs(runs, "memory.ok")
+    let v = ltools.js.obj()
+    for key in ["launch_ready_ms", "nav_to_load_ms", "nav_to_pixels_ms"] { ltools.js.set(mut v, key, summary(collect(ok, key, 1.0), false)) }
+    ltools.js.set(mut v, "oneshot_wall_ms", summary(collect(good_runs(runs, ""), "oneshot_wall_ms", 1.0), false))
+    for (key, from) in [("nt_response_end_ms", "responseEnd"), ("nt_dcl_ms", "dcl"), ("nt_load_ms", "load"), ("fcp_ms", "fcp")] {
+        ltools.js.set(mut v, key, summary(collect(ok, "nav_timing.$from", 1.0), false))
+    }
+    ltools.js.set(mut v, "mem_total_mb", summary(collect(measured, "memory.total", ltools.engine.MB), false))
+    ltools.js.set(mut v, "mem_settled_mb", summary(collect(measured, "settled.total", ltools.engine.MB), false))
+    ltools.js.set(mut v, "mem_peaksum_mb", summary(collect(measured, "memory.peak_sum", ltools.engine.MB), false))
+    ltools.js.set(mut v, "n_procs", summary(collect(measured, "memory.n_procs", 1.0), true))
+    ltools.js.set(mut v, "renderer_mb", summary(collect(measured, "memory.renderer_total", ltools.engine.MB), false))
+    ltools.js.set(mut v, "n_renderers", summary(collect(measured, "memory.n_renderers", 1.0), true))
+    ltools.js.set(mut v, "largest_renderer_mb", summary(collect(measured, "memory.largest_renderer", ltools.engine.MB), false))
+    v
+}

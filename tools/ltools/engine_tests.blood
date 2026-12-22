@@ -1,0 +1,20 @@
+namespace ltools.engine
+
+test "flags of a help text" {
+    assert flags_in("  --no-js   x\n -a, --stats: see --no-js, --A ---local-only --") == ["--local-only", "--no-js", "--stats"]
+}
+
+test "what the engine can do" {
+    let none = describe("--stats", ltools.js.obj())
+    assert !none.scripts && none.statement == "JavaScript: not supported (`--help` has no --no-js/script flag; `--stats` has no script stage)."
+    let stats = std.json.Value.parse("{\"time_ms\":{\"parse\":1,\"js\":2},\"counts\":{\"nodes\":3}}") catch { std.json.Bad { .. } => ltools.js.nil() }
+    let some = describe("--no-js", stats)
+    assert some.scripts && some.stages == ["js", "parse"]
+    assert some.statement == "JavaScript: supported (`--help` lists --no-js; `--stats` reports script counters: js). Pipeline stages reported by --stats: js, parse."
+}
+
+test "numbers of time -l" {
+    let text = "        0.12 real\n            12345  maximum resident set size\n   99  peak memory footprint\n"
+    assert time_value(text, "peak memory footprint") == .Some(99.0)
+    assert time_value(text, "page faults") == .None
+}

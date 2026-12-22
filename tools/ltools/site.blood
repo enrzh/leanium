@@ -1,0 +1,283 @@
+namespace ltools.site
+
+// Serves a snapshot directory (see tools/bench/README.md) from memory on 127.0.0.1: one thread, one
+// readiness queue, keep-alive. A slow or idle connection costs a table entry, not a thread.
+
+struct Resource {
+    kind: str
+    body: Vec<u8>
+}
+
+/// The snapshot and what was asked of it.
+pub struct Site {
+    index: Map<str, u64>
+    resources: Vec<Resource>
+    requests: u64
+    not_found: Vec<str>
+}
+
+/// One client: what it sent and is not handled yet, and the answer on its way out.
+struct Client {
+    inbox: std.bytes.Bytes
+    head: std.bytes.Bytes
+    body: Body
+    sent: u64
+    close_after: bool
+}
+
+/// Where the body of an answer is: nowhere, in the snapshot, or made for this answer.
+enum Body {
+    Nothing
+    Stored { at: u64 }
+    Made { text: str }
+}
+
+/// Request headers longer than this end the connection.
+const HEAD_LIMIT: u64 = 65536
+
+/// Loads `dir/manifest.json` and every file it names.
+pub fn load(dir: str) -> Site needs { std.sys.Fs } fails { ltools.Failure } {
+    let manifest = ltools.js.load("$dir/manifest.json") catch {
+        std.json.Bad { .. } => fail ltools.Failure { why: "$dir/manifest.json is not JSON" }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+    }
+    let site = Site { index: Map.new(), resources: [], requests: 0, not_found: [] }
+    if ltools.js.at(manifest, "resources") is .Some(list) {
+        if list is .Object { keys, values } {
+            for k in 0..keys.len() {
+                let file = ltools.js.text(values.get(k), "file") ?? ""
+                let body = std.sys.Fs.read("$dir/$file") catch { e => fail ltools.io_failure(e) }
+                site.index.insert(keys.get(k).clone(), site.resources.len())
+                site.resources.push(Resource { kind: ltools.js.text(values.get(k), "type") ?? "", body: move body })
+            }
+        }
+    }
+    site
+}
+
+/// One parsed request line; `keep` is false when the client asks to close.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str
+    pub target: str
+    pub keep: bool
+}
+
+pub fn parse_request(head: str) -> Option<Request> {
+    let lines = std.text.lines(head)
+    if lines.len() == 0 { return .None }
+    let words = std.text.split(lines[0], " ")
+    if words.len() != 3 || !words[2].starts_with("HTTP/1.") || !words[1].starts_with("/") { return .None }
+    let keep = words[2] != "HTTP/1.0"
+    for k in 1..lines.len() {
+        let at = lines[k].find(":") catch { NotFound {} => continue }
+        if std.text.eq_ignore_ascii_case(lines[k][..at], "connection") {
+            if std.text.eq_ignore_ascii_case(std.text.trim_view(lines[k][at + 1..]), "close") { keep = false }
+        }
+    }
+    .Some(Request { method: words[0].clone(), target: words[1].clone(), keep })
+}
+
+priv fn before(s: str, mark: str) -> str from {} {
+    let at = s.find(mark) catch { NotFound {} => return s.clone() }
+    s[..at].clone()
+}
+
+priv fn Site.size_of(s: Site, b: Body) -> u64 {
+    match b {
+        .Nothing => 0
+        .Stored { at } => s.resources[at].body.len()
+        .Made { text } => text.len()
+    }
+}
+
+/// Prepares the answer to the request at the start of the inbox, if a whole one is there.
+priv fn Site.answer(mut s: Site, mut c: Client) -> bool {
+    let .Some(end) = ltools.net.head_end(c.inbox.view_of()) else {
+        if c.inbox.len() > HEAD_LIMIT { c.close_after = true }
+        return false
+    }
+    let head = c.inbox.to_str_range(0, end) ?? ""
+    c.inbox.consume(end)
+    let status = "200 OK"
+    let kind = "text/plain"
+    let body = Body.Nothing
+    let head_only = false
+    if parse_request(head) is .Some(r) {
+        c.close_after = !r.keep
+        head_only = r.method == "HEAD"
+        if r.method != "GET" && !head_only {
+            status = "501 Not Implemented"
+            c.close_after = true
+        } else {
+            let whole = before(r.target, "#")
+            let path = before(whole, "?")
+            if path == "/__stats" {
+                kind = "application/json"
+                body = Body.Made { text: s.stats().encode() }
+            } else {
+                s.requests += 1
+                if path == "/index.html" { path = "/" }
+                // what `record` adds is stored with its query
+                let at = s.index.get(whole) ?? (s.index.get(path) ?? s.resources.len())
+                if at < s.resources.len() {
+                    kind = s.resources[at].kind.clone()
+                    body = Body.Stored { at }
+                } else {
+                    s.not_found.push(path)
+                    status = "404 Not Found"
+                    body = Body.Made { text: "not found" }
+                }
+            }
+        }
+    } else {
+        status = "400 Bad Request"
+        c.close_after = true
+    }
+    let size = s.size_of(body)
+    c.head.clear()
+    c.head.push_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: $size\r\nCache-Control: no-store\r\n")
+    if c.close_after { c.head.push_str("Connection: close\r\n") }
+    c.head.push_str("\r\n")
+    c.body = if head_only { Body.Nothing } else { move body }
+    c.sent = 0
+    true
+}
+
+/// `{"requests": n, "notfound": [...]}`, which `/__stats` answers.
+pub fn Site.stats(s: Site) -> std.json.Value {
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "requests", ltools.js.u(s.requests))
+    ltools.js.set(mut v, "notfound", ltools.js.strings(s.not_found))
+    v
+}
+
+/// One write of what is left of the answer.
+priv fn Site.push_out(s: Site, c: Client, fd: std.os.Fd) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let head_left = if c.sent < c.head.len() { c.head.view_range(c.sent, c.head.len()) } else { c.head.view_range(0, 0) }
+    let from = if c.sent > c.head.len() { c.sent - c.head.len() } else { 0 }
+    match c.body {
+        .Nothing => std.sys.Net.send_vectored2(fd, head_left, [])?
+        .Stored { at } => std.sys.Net.send_vectored2(fd, head_left, s.resources[at].body.view_of()[from..])?
+        .Made { text } => {
+            let bytes: [u8] = text
+            std.sys.Net.send_vectored2(fd, head_left, bytes[from..])?
+        }
+    }
+}
+
+/// Whether the client is waiting for more of an answer.
+priv fn Site.busy(s: Site, c: Client) -> bool { c.sent < c.head.len() + s.size_of(c.body) }
+
+/// What a client wants to be told about next.
+enum Next { Read, Write, Close }
+
+/// Reads and answers until the socket has nothing more to give or takes nothing more.
+priv fn Site.advance(mut s: Site, mut c: Client, fd: std.os.Fd) -> Next needs { std.sys.Net } {
+    loop {
+        if s.busy(c) {
+            let put: Result<u64, std.sys.IoError> = try s.push_out(c, fd)
+            match put {
+                .Ok { value } => { c.sent += value }
+                .Err { error } => return if error.kind is .WouldBlock { .Write } else { .Close }
+            }
+            continue
+        }
+        if c.close_after { return .Close }
+        if s.answer(mut c) { continue }
+        if c.close_after { return .Close }
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut c.inbox, 65536)
+        match got {
+            .Ok { value } => if value == 0 { return .Close }
+            .Err { error } => return if error.kind is .WouldBlock { .Read } else { .Close }
+        }
+    }
+}
+
+const LISTENER: u64 = 1
+const PARENT: u64 = 2
+const FIRST_CLIENT: u64 = 16
+
+/// Serves `site` on 127.0.0.1 (`port` 0 picks one) and prints `PORT n` once it accepts connections.
+/// With `with_stdin` it ends when standard input does: the tool that started it is gone.
+pub fn serve(mut site: Site, port: u16, with_stdin: bool) needs { ltools.proc.Machine } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port), std.sys.ListenOptions {})?
+    let served: Result<(), std.sys.IoError> = try accept_and_answer(mut site, listener, with_stdin)
+    std.sys.Net.close_quiet(move listener)
+    if served is .Err(e) { fail e }
+}
+
+priv fn accept_and_answer(mut site: Site, listener: std.os.Fd, with_stdin: bool) needs { ltools.proc.Machine } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    if with_stdin { std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: PARENT }, std.sys.Interest.of(.Readable))? }
+    std.sys.Stdio.write_out("PORT ${std.sys.Net.local_port(listener)?}\n")?
+    let clients: Map<i32, Client> = Map.new()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+        for event in events {
+            if event.token.raw == PARENT { return }
+            if event.token.raw == LISTENER {
+                loop {
+                    let fd = std.sys.Net.accept_nonblocking(listener) catch { std.sys.IoError { .. } => break }
+                    let raw = std.os.into_raw(move fd)
+                    clients.insert(raw, Client { inbox: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(), body: .Nothing, sent: 0, close_after: false })
+                    tend(mut site, mut clients, mut poller, raw, true)
+                }
+            } else {
+                tend(mut site, mut clients, mut poller, (event.token.raw - FIRST_CLIENT).to_i32(), false)
+            }
+        }
+    }
+}
+
+priv fn tend(mut site: Site, mut clients: Map<i32, Client>, mut poller: std.sys.Poller, raw: i32, fresh: bool) needs { ltools.proc.Machine } {
+    let .Some(client) = clients.remove(raw) else { return }
+    let c = client
+    let fd = std.os.from_raw(raw)
+    let next = site.advance(mut c, fd)
+    let token = std.sys.Token { raw: FIRST_CLIENT + raw.to_u64() }
+    let interest = if next is .Write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let watched: Result<(), std.sys.IoError> = try {
+        if fresh { std.sys.Poll.register(mut poller, raw, token, interest)? } else { std.sys.Poll.modify(mut poller, raw, token, interest)? }
+    }
+    if next is .Close || watched is .Err(_) {
+        std.sys.Poll.deregister(mut poller, raw) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    } else {
+        let _ = std.os.into_raw(move fd)
+        clients.insert(raw, move c)
+    }
+}
+
+// ------------------------------------------------------------- as a child process
+
+/// Serves `dir` in a child process while `body` runs, so that its CPU time is not in this process,
+/// and passes the port.
+@inline
+pub fn while_served<T>(dir: str, body: |u16| -> T) -> T needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let me = std.sys.Process.self_path() catch { e => fail ltools.io_failure(e) }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(ltools.proc.command([me, "bench", "serve", dir.clone(), "--with-stdin"]), options) catch { e => fail ltools.io_failure(e) }
+    let port: Result<u16, ltools.Failure> = try port_of(mut child)
+    if port is .Ok(p) {
+        let got = body(p)
+        ltools.proc.end_group(move child)
+        return got
+    }
+    ltools.proc.end_group(move child)
+    fail ltools.Failure { why: "server did not start" }
+}
+
+pub fn port_of(mut child: std.sys.IoChild) -> u16 fails { ltools.Failure } {
+    let line = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(line.view_of(), '\n').is_none() {
+        let n = child.read_stdout_within(mut line, ltools.proc.nanos(30.0)) catch { e => fail ltools.io_failure(e) }
+        if n == 0 { fail ltools.Failure { why: "server did not start" } }
+    }
+    let text = line.into_str_lossy()
+    let number = text.strip_prefix("PORT ") catch { NotFound {} => fail ltools.Failure { why: "server did not start" } }
+    (std.num.parse_u64(std.text.trim(number)) catch { std.Malformed { .. } | std.Overflow {} => fail ltools.Failure { why: "server did not start" } }).to_u16()
+}

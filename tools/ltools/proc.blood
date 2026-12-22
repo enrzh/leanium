@@ -1,0 +1,165 @@
+namespace ltools.proc
+
+// Child processes: run to the end with a time limit and measure, or find and end whole groups.
+
+/// The C library calls `std.sys` has no safe form of: process groups and all three load averages.
+pub extern service Host {
+    fn killpg(group: i32, sig: i32) -> i32 = "killpg"
+    fn getloadavg(mut out: Loads, count: i32) -> i32 = "getloadavg"
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Loads { pub vals: [f64; 3] }
+
+/// Everything the measuring half of the tools needs from the operating system.
+pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Stdio, Host }
+
+pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
+
+/// What a finished program left behind.
+pub struct Ran {
+    /// Exit status; minus the signal number when a signal ended it.
+    pub rc: i64
+    pub out: str
+    pub err: str
+    /// From just before the spawn until the program was reaped.
+    pub wall_ms: f64
+    pub timed_out: bool
+}
+
+pub fn ms_since(start: u64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start).to_f64() / 1000000.0
+}
+
+/// `seconds` as nanoseconds; nothing below zero.
+pub fn nanos(seconds: f64) -> u64 { if seconds > 0.0 { (seconds * 1e9).to_u64() } else { 0 } }
+
+pub fn pause(seconds: f64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(nanos(seconds)))
+}
+
+pub fn command(argv: [str]) -> std.sys.Command {
+    std.sys.Command { program: argv[0].clone(), args: [argv[k].clone() for k in 1..argv.len()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+}
+
+/// A child in its own process group whose output is captured (`true`) or dropped.
+pub fn options(captured: bool) -> std.sys.SpawnOptions {
+    if captured {
+        std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    } else {
+        std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+    }
+}
+
+pub fn status_of(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 0 - number.to_i64()
+        .Unknown => -1
+    }
+}
+
+/// Runs `argv` in its own process group. After `limit_s` seconds the whole group is killed; what the
+/// program had written until then is kept.
+pub fn run(argv: [str], limit_s: f64) -> Ran needs { Machine } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let child = std.sys.spawn_io(command(argv), options(true))?
+    let group = child.pid().to_i32()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let budget = nanos(limit_s)
+    let timed_out = false
+    for from_stdout in [true, false] {
+        loop {
+            let spent = std.sys.Clock.now() - start
+            // once killed, only what is still in the pipes is read
+            let left = if timed_out { nanos(5.0) } else if spent < budget { budget - spent } else { 0 }
+            let got: Result<u64, std.sys.IoError> = if from_stdout {
+                try child.read_stdout_within(mut out, left)
+            } else {
+                try child.read_stderr_within(mut err, left)
+            }
+            if got is .Ok(n) {
+                if n == 0 { break }
+            } else {
+                if timed_out { break }
+                timed_out = true
+                let _ = signal_group(group, SIGKILL)
+            }
+        }
+    }
+    let done = std.sys.IoChild.close(move child)?
+    let wall_ms = ms_since(start)
+    out.push_str(done.stdout)
+    err.push_str(done.stderr)
+    Ran { rc: status_of(done.status), out: out.into_str_lossy(), err: err.into_str_lossy(), wall_ms, timed_out }
+}
+
+/// Signals a process group (`0` only asks); `false` when nothing in it can be signalled any more.
+pub fn signal_group(group: i32, sig: i32) -> bool needs { Machine } {
+    group > 1 && Host.killpg(group, sig) == 0
+}
+
+/// Ends a child and everything in its group: SIGTERM, up to three seconds of patience, then SIGKILL.
+pub fn end_group(move child: std.sys.IoChild) needs { Machine } {
+    let c = child
+    let group = c.pid().to_i32()
+    if signal_group(group, SIGTERM) {
+        let start = std.sys.Clock.now()
+        while ms_since(start) < 3000.0 {
+            let _ = c.try_wait() ?? .None
+            if !signal_group(group, 0) { break }
+            pause(0.01)
+        }
+        let _ = signal_group(group, SIGKILL)
+    }
+    std.sys.IoChild.abort(move c)
+}
+
+/// The 1, 5 and 15 minute load averages.
+pub fn loads() -> [f64; 3] needs { Machine } {
+    let out = Loads { vals: [0.0, 0.0, 0.0] }
+    Host.getloadavg(mut out, 3)
+    out.vals
+}
+
+/// One line of the process table.
+pub struct Row {
+    pub pid: u64
+    pub parent: u64
+    pub command: str
+}
+
+pub fn parse_table(text: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for line in std.text.lines_views(text) {
+        let words = std.text.words_views(line)
+        if words.len() < 2 { continue }
+        let pid = std.num.parse_u64(words[0]) catch { std.Malformed { .. } | std.Overflow {} => continue }
+        let parent = std.num.parse_u64(words[1]) catch { std.Malformed { .. } | std.Overflow {} => continue }
+        let rest = std.text.trim_start_view(line)
+        let rest = std.text.trim_start_view(rest[words[0].len()..])
+        rows.push(Row { pid, parent, command: std.text.trim_start(rest[words[1].len()..]) })
+    }
+    rows
+}
+
+pub fn table() -> Vec<Row> needs { Machine } fails { std.sys.IoError } {
+    parse_table(run(["/bin/ps", "-axww", "-o", "pid=,ppid=,command="], 60.0)?.out)
+}
+
+/// `root` and everything below it in the process tree.
+pub fn tree(rows: Vec<Row>, root: u64) -> Vec<u64> {
+    let found: Vec<u64> = [root]
+    let at: u64 = 0
+    while at < found.len() {
+        let parent = found[at]
+        for r in rows {
+            if r.parent == parent && !found.contains(r.pid) { found.push(r.pid) }
+        }
+        at += 1
+    }
+    found
+}

@@ -1,0 +1,370 @@
+namespace ltools.bench
+
+// The `run` command: snapshots, servers, both browsers in turn, and the report.
+
+/// The options of `bench run`.
+pub struct Options {
+    pub pages: Option<str>
+    pub runs: u64
+    pub out: Option<str>
+    pub leanium: Option<str>
+    pub chrome: Option<str>
+    pub snapshots: Option<str>
+    pub live: bool
+    pub chrome_js: str
+    pub leanium_js: str
+    pub wait_idle: f64
+    pub wait_idle_timeout: f64
+    pub settle: f64
+    pub only: Option<str>
+    pub skip_chrome: bool
+    pub skip_chrome_scaling: bool
+}
+
+/// A page to measure: a real one with its address, or a generated one with its size.
+@derive(Eq, Show)
+pub struct Page {
+    pub name: str
+    pub kind: str
+    pub url: str
+    pub generator: str
+    pub size: u64
+    /// The snapshot this page is recorded from, or nothing.
+    pub record: str
+}
+
+/// The pages of a pages.json; every size of a generated family is a page of its own.
+pub fn pages_in(spec: std.json.Value) -> Vec<Page> {
+    let out: Vec<Page> = []
+    let .Some(list) = ltools.js.at(spec, "pages") else { return out }
+    for k in 0..list.len() {
+        let .Some(p) = list.at_view(k) else { continue }
+        let name = ltools.js.text(p, "name") ?? ""
+        let kind = ltools.js.text(p, "kind") ?? "real"
+        let generator = ltools.js.text(p, "generator") ?? ""
+        if kind != "scaling" {
+            out.push(Page { name, kind, url: ltools.js.text(p, "url") ?? "", generator, size: 0, record: ltools.js.text(p, "record") ?? "" })
+            continue
+        }
+        if ltools.js.at(p, "sizes") is .Some(sizes) {
+            for i in 0..sizes.len() {
+                if sizes.at_view(i) is .Some(n) {
+                    let size = n.as_u64() ?? 0
+                    out.push(Page { name: "$name-$size", kind: kind.clone(), url: "", generator: generator.clone(), size, record: "" })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One way of running a browser on each page: the member of the page's record, and what is special.
+struct Mode {
+    key: str
+    extra: Vec<str>
+    scripts: bool
+}
+
+priv fn log(text: str) needs { ltools.proc.Machine } { std.sys.Stdio.eprintln(text) }
+
+priv fn saved(dir: str) -> bool needs { ltools.proc.Machine } { std.sys.Fs.exists("$dir/manifest.json") ?? false }
+
+/// The snapshot directory of `page`; makes it first when it is missing (the Python tool does that).
+priv fn ensure_snapshot(page: Page, snapshots: str, leanium: str) -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let dir = "$snapshots/${page.name}"
+    if saved(dir) { return dir }
+    if page.generator.len() > 0 {
+        log("generating ${page.name}")
+        ltools.engine.python("bench/bench.py", ["gen", page.generator.clone(), "${page.size}", dir.clone()], 600.0)?
+        return dir
+    }
+    let base = if page.record.len() > 0 { "$snapshots/${page.record}" } else { dir.clone() }
+    if !saved(base) {
+        log("snapshotting ${page.url} (needs network once)")
+        ltools.engine.python("bench/bench.py", ["snapshot", page.url.clone(), base.clone()], 1800.0)?
+    }
+    if page.record.len() > 0 {
+        log("recording what the scripts of ${page.url} load (needs network once)")
+        ltools.engine.python("bench/bench.py", ["record", base, dir.clone(), "--leanium", leanium.clone()], 1800.0)?
+    }
+    dir
+}
+
+/// Everything the measurement of one page needs.
+struct Plan {
+    leanium: str
+    chrome: Option<str>
+    engines: Vec<Mode>
+    references: Vec<Mode>
+    runs: u64
+    settle: f64
+    wait_idle: f64
+    wait_idle_timeout: f64
+    hermetic: bool
+    shots: str
+}
+
+priv fn Plan.engine_run(plan: Plan, page: Page, mode: Mode, url: str) -> std.json.Value needs { ltools.proc.Machine } {
+    let suffix = if mode.key == "leanium" { "" } else { ".${mode.key[8..]}.png" }
+    leanium_run(plan.leanium, url, "${plan.shots}/${page.name}.leanium.png$suffix", mode.extra)
+}
+
+priv fn Plan.reference_run(plan: Plan, chrome: str, page: Page, mode: Mode, url: str) -> std.json.Value needs { ltools.proc.Machine } {
+    let suffix = if mode.key == "chrome" { "" } else { ".nojs.png" }
+    let setup = ltools.chrome.Setup { path: chrome.clone(), hermetic: plan.hermetic, scripts: mode.scripts }
+    chrome_run(setup, url, "${plan.shots}/${page.name}.chrome.png$suffix", plan.settle)
+}
+
+/// Warm-up runs first (kept, but not counted), then the browsers in turn, never two at once. Answers
+/// the page's record without its summaries.
+priv fn measure(plan: Plan, page: Page, url: str) -> std.json.Value needs { ltools.proc.Machine } {
+    let entry = ltools.js.obj()
+    ltools.js.set(mut entry, "kind", ltools.js.s(page.kind))
+    ltools.js.set(mut entry, "generator", if page.generator.len() > 0 { ltools.js.s(page.generator) } else { ltools.js.nil() })
+    ltools.js.set(mut entry, "size", if page.size > 0 { ltools.js.u(page.size) } else { ltools.js.nil() })
+    let waited = ltools.engine.wait_idle(plan.wait_idle, plan.wait_idle_timeout, false)
+    let warmups: Vec<std.json.Value> = [plan.engine_run(page, m, url) for m in plan.engines]
+    let runs: Vec<std.json.Value> = [ltools.js.list([]) for _ in plan.engines]
+    let warm_references: Vec<std.json.Value> = []
+    let references: Vec<std.json.Value> = [ltools.js.list([]) for _ in plan.references]
+    if plan.chrome is .Some(c) {
+        for m in plan.references { warm_references.push(plan.reference_run(c, page, m, url)) }
+    }
+    for _ in 0..plan.runs {
+        if plan.wait_idle > 0.0 {
+            // the limit is a budget per page, shared by all its runs
+            let w = ltools.engine.wait_idle(plan.wait_idle, std.f64.max(0.0, plan.wait_idle_timeout - waited.seconds), true)
+            waited.seconds += w.seconds
+            waited.timed_out = waited.timed_out || w.timed_out
+        }
+        for k in 0..plan.engines.len() {
+            ltools.js.push(mut runs[k], plan.engine_run(page, plan.engines[k], url))
+            if plan.engines[k].key == "leanium" && plan.chrome is .Some(c) {
+                for r in 0..plan.references.len() { ltools.js.push(mut references[r], plan.reference_run(c, page, plan.references[r], url)) }
+            }
+        }
+    }
+    for k in 0..plan.engines.len() {
+        let v = ltools.js.obj()
+        ltools.js.set(mut v, "runs", runs[k].clone())
+        ltools.js.set(mut v, "warmup", warmups[k].clone())
+        ltools.js.set(mut v, "summary", aggregate_leanium(runs[k]))
+        ltools.js.set(mut entry, plan.engines[k].key, move v)
+    }
+    for k in 0..plan.references.len() {
+        let v = ltools.js.obj()
+        ltools.js.set(mut v, "runs", references[k].clone())
+        if k < warm_references.len() { ltools.js.set(mut v, "warmup", warm_references[k].clone()) }
+        ltools.js.set(mut v, "summary", aggregate_chrome(references[k]))
+        ltools.js.set(mut entry, plan.references[k].key, move v)
+    }
+    ltools.js.set(mut entry, "idle", waited.record())
+    entry
+}
+
+/// `['a', 'b']`.
+priv fn quoted(xs: Vec<str>) -> str {
+    let parts = ["'$x'" for x in xs]
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// What was wrong with the runs of a page, for the "Run integrity" part of the report.
+pub fn problems(name: str, entry: std.json.Value, engines: Vec<str>, references: Vec<str>, wait_idle: f64) -> Vec<str> {
+    let out: Vec<str> = []
+    if ltools.js.flag(entry, "idle.timed_out") {
+        out.push("$name: --wait-idle ${ltools.js.fixed(wait_idle, 2)} timed out after ${ltools.js.fixed(ltools.js.num(entry, "idle.waited_s") ?? 0.0, 0)}s (load ${ltools.js.fixed(ltools.js.num(entry, "idle.load") ?? 0.0, 2)})")
+    }
+    let missing = ltools.js.texts(entry, "server_stats.notfound")
+    if missing.len() > 0 {
+        let n = missing.len()
+        missing.sort()
+        missing.dedup()
+        missing.truncate(3)
+        out.push("$name: $n request(s) answered 404 by the local server, e.g. ${quoted(missing)}")
+    }
+    for key in engines {
+        let .Some(runs) = ltools.js.at(entry, "$key.runs") else { continue }
+        for k in 0..runs.len() {
+            let .Some(r) = runs.at_view(k) else { continue }
+            let off = ltools.js.num(r, "rss_crosscheck_diff") ?? 0.0
+            if !ltools.js.flag(r, "ok") {
+                out.push("$name: Leanium run failed ($key): ${ltools.js.shown(r, "error")}")
+            } else if off > 0.10 {
+                out.push("$name: Leanium max RSS differs ${ltools.js.fixed(off * 100.0, 0)}% between `time -l` and --stats")
+            } else if !ltools.js.flag(r, "png_ok") {
+                out.push("$name: Leanium wrote no PNG")
+            }
+        }
+    }
+    for key in references {
+        let .Some(runs) = ltools.js.at(entry, "$key.runs") else { continue }
+        for k in 0..runs.len() {
+            let .Some(r) = runs.at_view(k) else { continue }
+            if !ltools.js.flag(r, "ok") {
+                out.push("$name: Chrome CDP run failed ($key): ${ltools.js.shown(r, "error")}")
+                continue
+            }
+            if !ltools.js.flag(r, "memory.ok") { out.push("$name: Chrome footprint incomplete: ${ltools.js.shown(r, "memory.error")}") }
+            let tree = ltools.js.shown(r, "memory.mismatch.tree_only")
+            let token = ltools.js.shown(r, "memory.mismatch.token_only")
+            if tree != "0" || token != "0" {
+                out.push("$name: Chrome process discovery disagrees (ppid tree vs profile token): {'tree_only': $tree, 'token_only': $token}")
+            }
+            if ltools.js.text(r, "viewport_warning") is .Some(w) { out.push("$name: Chrome $w") }
+            if key == "chrome" && !ltools.js.has(r, "oneshot_wall_ms") && r.get_view("oneshot_wall_ms").is_some() {
+                out.push("$name: Chrome one-shot --screenshot produced no PNG")
+            }
+        }
+    }
+    out
+}
+
+pub fn run_all(o: Options) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let leanium = ltools.engine.leanium_path(o.leanium, true)?
+    let chrome: Option<str> = if o.skip_chrome { .None } else { .Some(ltools.engine.chrome_path(o.chrome)?) }
+    let bench = "${ltools.engine.tools_dir()?}/bench"
+    let out = ltools.engine.absolute(o.out ?? "$bench/out")
+    let shots = "$out/shots"
+    std.sys.Fs.make_dir_all(shots) catch { e => fail ltools.io_failure(e) }
+    let snapshots = ltools.engine.absolute(o.snapshots ?? "$bench/snapshots")
+    let list = o.pages ?? "$bench/pages.json"
+    let pages = pages_in(ltools.js.load(list) catch {
+        std.json.Bad { .. } => fail ltools.Failure { why: "$list is not JSON" }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+    })
+    if o.only is .Some(names) {
+        let want = std.text.split(names, ",")
+        pages = [p.clone() for p in pages if want.contains(p.name) || want.contains(p.generator)]
+    }
+    let able = ltools.engine.probe(leanium)
+    let mode = if o.leanium_js != "auto" { o.leanium_js.clone() } else if able.no_js_flag { "both" } else { "default" }
+    if (mode == "nojs" || mode == "both") && !able.no_js_flag {
+        fail ltools.Failure { why: "--leanium-js $mode needs a leanium with --no-js (see `leanium --help`)" }
+    }
+    // Pairing B: Chrome's screenshot is taken right after `load`, so Leanium's is too.
+    let at_load = able.has("--screenshot-at") && mode != "nojs"
+    let local_only = able.has("--local-only")
+    let cpus = ltools.engine.cpus()
+
+    let meta = ltools.js.obj()
+    ltools.js.set(mut meta, "date", ltools.js.s(ltools.engine.local_time("%Y-%m-%d %H:%M:%S")))
+    ltools.js.set(mut meta, "mode", ltools.js.s(if o.live { "live" } else { "snapshot" }))
+    ltools.js.set(mut meta, "runs", ltools.js.u(o.runs))
+    ltools.js.set(mut meta, "chrome_js", ltools.js.s(o.chrome_js))
+    ltools.js.set(mut meta, "settle_s", ltools.js.f(o.settle))
+    ltools.js.set(mut meta, "machine", ltools.js.s(ltools.engine.ask(["/usr/bin/uname", "-m"])))
+    ltools.js.set(mut meta, "cpus", ltools.js.u(cpus))
+    ltools.js.set(mut meta, "loadavg_start", ltools.engine.loads_record())
+    ltools.js.set(mut meta, "macos", ltools.js.s(ltools.engine.ask(["/usr/bin/sw_vers", "-productVersion"])))
+    let program = leanium.rsplit_once("/") catch { NotFound {} => std.text.Pair { before: "", after: leanium.clone() } }
+    ltools.js.set(mut meta, "leanium_binary", ltools.js.s(program.after))
+    ltools.js.set(mut meta, "chrome_version", if chrome is .Some(c) { ltools.js.s(ltools.chrome.version(c)) } else { ltools.js.nil() })
+    ltools.js.set(mut meta, "leanium_caps", able.record())
+    ltools.js.set(mut meta, "leanium_js_mode", ltools.js.s(mode))
+    ltools.js.set(mut meta, "wait_idle", ltools.js.f(o.wait_idle))
+    ltools.js.set(mut meta, "pairing_b_at_load", ltools.js.b(at_load))
+    let warnings: Vec<str> = []
+    // Chrome runs with every other host blocked; without the same, scripts of a snapshot fetch from
+    // the internet and that is what gets measured.
+    if !o.live && !local_only {
+        warnings.push("this leanium has no --local-only: scripts in snapshots may have used the real network (Chrome's cannot)")
+    }
+
+    // the floor: a page with nothing in it
+    let floor: Vec<f64> = []
+    for k in 0..o.runs + 1 {
+        let r = leanium_timed(leanium, "data:text/html,<p>x</p>", "$shots/.startup.png", [])
+        if k > 0 && ltools.js.flag(r, "ok") { floor.push(ltools.js.num(r, "wall_ms") ?? 0.0) }
+    }
+    let results = ltools.js.obj()
+    ltools.js.set(mut results, "meta", move meta)
+    ltools.js.set(mut results, "pages", ltools.js.obj())
+    ltools.js.set(mut results, "warnings", ltools.js.list([]))
+    ltools.js.set(mut results, "leanium_startup", summary(floor, false))
+
+    let measured = ltools.js.obj()
+    for page in pages {
+        if o.live && page.record.len() > 0 { continue }  // live, that is the same page again
+        log("== ${page.name}")
+        let engines: Vec<Mode> = []
+        if mode != "nojs" { engines.push(Mode { key: "leanium", extra: [], scripts: true }) }
+        if mode == "nojs" { engines.push(Mode { key: "leanium", extra: ["--no-js"], scripts: false }) }
+        if mode == "both" { engines.push(Mode { key: "leanium_nojs", extra: ["--no-js"], scripts: false }) }
+        if at_load && page.kind != "scaling" { engines.push(Mode { key: "leanium_load", extra: ["--screenshot-at", "load"], scripts: true }) }
+        if local_only && !o.live {
+            for k in 0..engines.len() { engines[k].extra.push("--local-only") }
+        }
+        let references: Vec<Mode> = [Mode { key: "chrome", extra: [], scripts: o.chrome_js != "off" }]
+        if o.chrome_js == "both" { references.push(Mode { key: "chrome_nojs", extra: [], scripts: false }) }
+        let engine_keys = [m.key.clone() for m in engines]
+        let reference_keys = [m.key.clone() for m in references]
+        let with_chrome = chrome.is_some() && !(o.skip_chrome_scaling && page.kind == "scaling")
+        let plan = Plan {
+            leanium: leanium.clone(), chrome: if with_chrome { chrome.clone() } else { .None }, engines: move engines, references: move references,
+            runs: o.runs, settle: o.settle, wait_idle: o.wait_idle, wait_idle_timeout: o.wait_idle_timeout, hermetic: !o.live, shots: shots.clone(),
+        }
+        let entry = if o.live && page.generator.len() == 0 {
+            measure(plan, page, page.url)
+        } else {
+            let dir = ensure_snapshot(page, snapshots, leanium)?
+            ltools.site.while_served<std.json.Value>(dir, { port =>
+                let e = measure(plan, page, "http://127.0.0.1:$port/")
+                let stats = try { std.json.Value.parse_bytes(ltools.net.get(port, "/__stats", 5.0)?.view_of())? } catch {
+                    ltools.Failure { .. } | std.json.Bad { .. } => ltools.js.nil()
+                }
+                ltools.js.set(mut e, "server_stats", move stats)
+                e
+            })?
+        }
+        for w in problems(page.name, entry, engine_keys, reference_keys, o.wait_idle) { warnings.push(w.clone()) }
+        // the pictures of the last run; sizes must be exactly 1280x720
+        let ours = "$shots/${page.name}.leanium.png"
+        let theirs = "$shots/${page.name}.chrome.png"
+        let similar = ltools.js.obj()
+        if !(std.sys.Fs.exists(theirs) ?? false) {
+            ltools.js.set(mut similar, "error", ltools.js.s("skipped (no Chrome run)"))
+        } else if !(std.sys.Fs.exists(ours) ?? false) {
+            ltools.js.set(mut similar, "error", ltools.js.s("missing screenshot"))
+        } else {
+            similar = try { comparison(ltools.score.compare(ours, theirs, 1280, 720)?) } catch {
+                e => {
+                    warnings.push("${page.name}: screenshot comparison failed: ${e.text()}")
+                    let v = ltools.js.obj()
+                    ltools.js.set(mut v, "error", ltools.js.s(e.text()))
+                    v
+                }
+            }
+        }
+        ltools.js.set(mut entry, "compare", move similar)
+        ltools.js.set(mut entry, "loadavg_end", ltools.engine.loads_record())
+        let load = ltools.proc.loads()[0]
+        if load > 0.5 * cpus.to_f64() {
+            warnings.push("${page.name}: machine busy (1-min load ${ltools.js.fixed(load, 1)} on $cpus CPUs); timings are noisy")
+        }
+        ltools.js.set(mut measured, page.name, move entry)
+        ltools.js.set(mut results, "pages", measured.clone())
+        ltools.js.set(mut results, "warnings", ltools.js.strings(warnings))
+        ltools.js.save("$out/results.json", results) catch { e => fail ltools.io_failure(e) }
+    }
+    conclude(mut results)
+    let left = ltools.chrome.leftovers()
+    if left.len() > 0 { warnings.push("leftover Chrome processes after run: ${ltools.chrome.pids_text(left)}") }
+    ltools.js.set(mut results, "warnings", ltools.js.strings(warnings))
+    write_all(results, out) catch { e => fail ltools.io_failure(e) }
+    log("wrote $out/results.md")
+    say(markdown(results))
+}
+
+/// Adds the scaling tables and the verdicts.
+pub fn conclude(mut results: std.json.Value) {
+    let tables = scaling_tables(results)
+    ltools.js.set(mut results, "scaling", move tables)
+    let verdicts = evaluate(results)
+    ltools.js.set(mut results, "m1", move verdicts)
+}
+
+pub fn write_all(results: std.json.Value, out: str) needs { ltools.proc.Machine } fails { std.sys.IoError } {
+    ltools.js.save("$out/results.json", results)?
+    std.sys.write_text("$out/results.md", markdown(results))?
+    std.sys.write_text("$out/sheet.html", sheet(results, ltools.engine.local_time("%Y-%m-%d %H:%M")))?
+}
