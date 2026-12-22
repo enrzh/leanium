@@ -51,6 +51,16 @@ pub struct LoadOptions {
     pub overall_deadline: Duration,
     /// Parallel fetches.
     pub workers: usize,
+    /// How far below the viewport `loading=lazy` images are still loaded, in
+    /// viewport heights.
+    pub lazy_margin: f32,
+    /// Fetch the fonts of `@font-face` rules that the page uses.
+    pub load_fonts: bool,
+    /// Size limit of one font file.
+    pub max_font_bytes: usize,
+    /// How long a page without its fonts waits for them before it is drawn
+    /// with others.
+    pub font_deadline: Duration,
     /// Bytes of decoded pixels the image store keeps at once.
     pub image_decoded_budget: usize,
     /// Scripts.
@@ -105,6 +115,10 @@ impl Default for LoadOptions {
             request_timeout: Duration::from_secs(15),
             overall_deadline: Duration::from_secs(30),
             workers: 8,
+            lazy_margin: 3.0,
+            load_fonts: true,
+            max_font_bytes: 8 << 20,
+            font_deadline: Duration::from_secs(3),
             image_decoded_budget: 32 << 20,
             scripts: ScriptOptions::default(),
             initiator: None,
@@ -159,6 +173,11 @@ impl Budget {
         }
     }
 
+    /// For what the document itself contains: takes no request slot.
+    pub fn grant_local(&self, per_request: Duration, per_resource_bytes: usize) -> Result<Grant, Refused> {
+        self.check(per_request, per_resource_bytes)
+    }
+
     /// Reserves a request slot. The timeout is clamped to the deadline and the
     /// size to what is left of the byte budget.
     pub fn grant(
@@ -166,6 +185,16 @@ impl Budget {
         per_request: Duration,
         per_resource_bytes: usize,
     ) -> Result<Grant, Refused> {
+        let grant = self.check(per_request, per_resource_bytes)?;
+        let n = self.requested.fetch_add(1, Ordering::Relaxed);
+        if n >= self.max_resources {
+            self.requested.fetch_sub(1, Ordering::Relaxed);
+            return Err(Refused::ResourceLimit);
+        }
+        Ok(grant)
+    }
+
+    fn check(&self, per_request: Duration, per_resource_bytes: usize) -> Result<Grant, Refused> {
         let now = Instant::now();
         if now >= self.deadline {
             return Err(Refused::Deadline);
@@ -175,11 +204,6 @@ impl Budget {
             .saturating_sub(self.used_bytes.load(Ordering::Relaxed));
         if left == 0 {
             return Err(Refused::ByteBudget);
-        }
-        let n = self.requested.fetch_add(1, Ordering::Relaxed);
-        if n >= self.max_resources {
-            self.requested.fetch_sub(1, Ordering::Relaxed);
-            return Err(Refused::ResourceLimit);
         }
         Ok(Grant {
             timeout: per_request.min(self.deadline - now),

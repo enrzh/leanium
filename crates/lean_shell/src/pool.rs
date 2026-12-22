@@ -20,16 +20,30 @@ type Fetched = Result<SubresourceResponse, String>;
 
 /// Fetch threads that outlive a single batch: results come back one by one,
 /// tagged, while the caller does other work.
-pub(crate) struct Fetcher<T> {
+pub(crate) struct Fetcher<T, R = SubresourceResponse> {
     jobs: mpsc::Sender<(T, Job, Arc<PageSecurity>)>,
     page: Arc<PageSecurity>,
-    results: mpsc::Receiver<(T, Fetched)>,
+    results: mpsc::Receiver<(T, Result<R, String>)>,
 }
 
-impl<T: Send + 'static> Fetcher<T> {
+impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
     /// Starts `workers` threads. They end when the fetcher is dropped; a
     /// request in flight finishes in the background and is thrown away.
-    pub fn new(client: &Arc<Client>, page: &Arc<PageSecurity>, budget: &Arc<Budget>, workers: usize) -> Fetcher<T> {
+    pub fn new(client: &Arc<Client>, page: &Arc<PageSecurity>, budget: &Arc<Budget>, workers: usize) -> Self
+    where
+        R: From<SubresourceResponse>,
+    {
+        Self::with(client, page, budget, workers, |_, response| Ok(response.into()))
+    }
+
+    /// The same, with work to do on each response before it is handed over.
+    pub fn with(
+        client: &Arc<Client>,
+        page: &Arc<PageSecurity>,
+        budget: &Arc<Budget>,
+        workers: usize,
+        prepare: fn(&Job, SubresourceResponse) -> Result<R, String>,
+    ) -> Self {
         let (jobs, queue) = mpsc::channel::<(T, Job, Arc<PageSecurity>)>();
         let (tx, results) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
@@ -40,7 +54,8 @@ impl<T: Send + 'static> Fetcher<T> {
                 // wait for the same thing.
                 let next = queue.lock().map(|q| q.recv());
                 let Ok(Ok((tag, job, page))) = next else { break };
-                if tx.send((tag, fetch_one(&client, &page, &job, &budget))).is_err() {
+                let result = fetch_one(&client, &page, &job, &budget).and_then(|r| prepare(&job, r));
+                if tx.send((tag, result)).is_err() {
                     break;
                 }
             });
@@ -60,7 +75,7 @@ impl<T: Send + 'static> Fetcher<T> {
     }
 
     /// The next result, waiting at most `wait`.
-    pub fn next(&self, wait: Duration) -> Option<(T, Fetched)> {
+    pub fn next(&self, wait: Duration) -> Option<(T, Result<R, String>)> {
         if wait.is_zero() {
             self.results.try_recv().ok()
         } else {
@@ -114,8 +129,12 @@ pub(crate) fn fetch_all(
 /// One request, with the budget applied. Also used for sheets requested late
 /// from the main thread.
 pub(crate) fn fetch_one(client: &Client, page: &PageSecurity, job: &Job, budget: &Budget) -> Fetched {
-    let grant = budget
-        .grant(job.timeout, job.max_bytes)
+    let grant = if job.request.url.scheme() == "data" {
+        budget.grant_local(job.timeout, job.max_bytes)
+    } else {
+        budget.grant(job.timeout, job.max_bytes)
+    };
+    let grant = grant
         .map_err(|r| r.message().to_owned())?;
     let fetched = fetch_subresource(client, page, &job.request, grant.timeout, grant.max_bytes)?;
     let network = matches!(job.request.url.scheme(), "http" | "https");

@@ -5,11 +5,13 @@
 //! the events.
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_layout::HitResult;
 use lean_paint::Rect;
 use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign, Url};
 
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, TextKind};
+use super::hit::{Gesture, Selection};
 use super::{connected, displayed, js_string, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
 use crate::security::ReferrerPolicy;
 use std::time::{Duration, Instant};
@@ -87,6 +89,16 @@ pub(super) struct Input {
     clicks: u32,
     last_click: Option<(Instant, (f32, f32))>,
     popup: Option<NodeId>,
+    /// Text of the page that is selected, and whether the pointer still does.
+    pub(super) selection: Option<Selection>,
+    pub(super) selecting_page: bool,
+    /// Its rectangles in a layout.
+    pub(super) marks: Option<(Selection, u64, Vec<Rect>)>,
+    pub(super) gesture: Gesture,
+    /// The pointer is over an element that can be scrolled.
+    pub(super) over_scroller: bool,
+    /// Scripts may keep the wheel from scrolling.
+    pub(super) blocking_wheel: bool,
 }
 
 /// What a click on an element does.
@@ -250,9 +262,15 @@ impl PageSession<'_> {
         }
         let moved = self.input.point != point;
         self.input.point = point;
-        let target = if kind == MouseKind::Leave { None } else { self.hit(point) };
-        self.hover(target, mods);
-        let Some(target) = target else { return };
+        let hit = if kind == MouseKind::Leave { None } else { self.hit(point) };
+        let over = hit.is_some_and(|h| h.scroll_node.is_some());
+        if over != self.input.over_scroller {
+            self.input.over_scroller = over;
+            self.update_listens();
+        }
+        self.hover(hit, mods);
+        let Some(hit) = hit else { return };
+        let target = hit.node;
         match kind {
             MouseKind::Leave => {}
             MouseKind::Move => {
@@ -261,15 +279,18 @@ impl PageSession<'_> {
                 }
                 if self.input.selecting {
                     self.place_caret(point, true);
+                } else if self.input.selecting_page && self.input.buttons & 1 != 0 {
+                    self.select_to(point);
                 }
             }
-            MouseKind::Down(button) => self.pressed(target, button, mods, now),
+            MouseKind::Down(button) => self.pressed(hit, button, mods, now),
             MouseKind::Up(button) => self.released(target, button, mods),
         }
     }
 
     /// The pointer is over another element now.
-    fn hover(&mut self, target: Option<NodeId>, mods: Mods) {
+    fn hover(&mut self, hit: Option<HitResult>, mods: Mods) {
+        let target = hit.map(|h| h.node);
         let old = self.input.hover.filter(|&n| self.engine.doc(|d| connected(d, n)));
         if old != target {
             self.input.hover = target;
@@ -277,7 +298,7 @@ impl PageSession<'_> {
             self.restated(changes);
             self.fire_crossing(old, target, mods);
         }
-        let told = target.map(|t| self.under_pointer(t)).unwrap_or((Cursor::Default, None));
+        let told = hit.map(|h| self.under_pointer(h)).unwrap_or((Cursor::Default, None));
         if self.input.told.as_ref() != Some(&told) {
             self.updates.push(Update::Hover { cursor: told.0, link: told.1.clone() });
             self.input.told = Some(told);
@@ -328,17 +349,15 @@ impl PageSession<'_> {
     }
 
     /// The shape of the pointer over an element, and the link there.
-    fn under_pointer(&self, node: NodeId) -> (Cursor, Option<String>) {
+    fn under_pointer(&self, hit: HitResult) -> (Cursor, Option<String>) {
+        let (node, link) = (hit.node, hit.link_href_node);
         let v = self.view.borrow();
         let set = v.styles.as_ref().and_then(|s| s.get(node)).map(|s| s.text.cursor);
         self.engine.doc(|doc| {
-            let link = std::iter::once(node)
-                .chain(doc.ancestors(node))
-                .find(|&n| matches!(doc.tag(n), Some(a::A | a::AREA)) && doc.attr(n, a::HREF).is_some());
             let cursor = match set.unwrap_or(Cursor::Auto) {
                 Cursor::Auto if forms::text_kind(doc, node).is_some() => Cursor::Text,
                 Cursor::Auto if link.is_some() => Cursor::Pointer,
-                Cursor::Auto => Cursor::Default,
+                Cursor::Auto => hit.cursor,
                 other => other,
             };
             let href = link.and_then(|l| resolve_link(self.page_url, &self.base, doc.attr(l, a::HREF)?));
@@ -346,7 +365,8 @@ impl PageSession<'_> {
         })
     }
 
-    fn pressed(&mut self, target: NodeId, button: u8, mods: Mods, now: Instant) {
+    fn pressed(&mut self, hit: HitResult, button: u8, mods: Mods, now: Instant) {
+        let target = hit.node;
         self.input.buttons |= [1, 4, 2].get(button as usize).copied().unwrap_or(0);
         let point = self.input.point;
         let again = self.input.last_click.is_some_and(|(t, p)| {
@@ -382,6 +402,16 @@ impl PageSession<'_> {
                     _ => {}
                 }
             }
+            if self.input.edit.as_ref().map(|e| e.node) != to || to.is_none() {
+                // Links and controls are pressed, not selected.
+                let at = hit.text_offset.filter(|_| {
+                    hit.link_href_node.is_none() && self.engine.doc(|d| action_of(d, target)).is_none()
+                });
+                self.select_from(at, mods.shift);
+                if let Some(at) = at.filter(|_| self.input.clicks > 1) {
+                    self.select_around(at, self.input.clicks > 2);
+                }
+            }
             let select = to.filter(|&n| self.engine.doc(|d| d.tag(n) == Some(a::SELECT)));
             if let Some(select) = select.filter(|s| had_popup != Some(*s)) {
                 self.open_popup(select);
@@ -396,6 +426,10 @@ impl PageSession<'_> {
     fn released(&mut self, target: NodeId, button: u8, mods: Mods) {
         self.input.buttons &= ![1, 4, 2].get(button as usize).copied().unwrap_or(0);
         self.input.selecting = false;
+        if std::mem::take(&mut self.input.selecting_page) && self.selection().is_none() {
+            self.input.selection = None;
+            self.update_listens();
+        }
         let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_active(d, None));
         self.restated(changes);
         let detail = self.input.clicks.max(1);
@@ -423,10 +457,11 @@ impl PageSession<'_> {
         }
     }
 
-    pub(super) fn wheel(&mut self, point: (f32, f32), delta: (f32, f32), mods: Mods, notched: bool) {
+    pub(super) fn wheel(&mut self, point: (f32, f32), delta: (f32, f32), mods: Mods, notched: bool, now: Instant) {
         self.input.point = point;
-        let go = match self.hit(point) {
-            Some(target) if self.listens.wheel => {
+        let target = self.hit(point).map(|h| h.node);
+        let go = match target {
+            Some(target) if self.heard(&["wheel"]) => {
                 let fields = format!(
                     "{},deltaX:{},deltaY:{},deltaZ:0,deltaMode:0",
                     self.mouse_fields(target, 0, 0, mods),
@@ -438,7 +473,13 @@ impl PageSession<'_> {
             _ => true,
         };
         // Nobody can prevent an event whose listeners are all passive.
-        if go || !self.listens.blocking_wheel {
+        if go || !self.input.blocking_wheel {
+            // Without a wait the browser has scrolled the page already.
+            let inside = self.listens.blocking_wheel
+                && target.is_some_and(|t| self.engine.doc(|d| connected(d, t)) && self.wheel_inside(t, delta, now));
+            if inside {
+                return;
+            }
             self.updates.push(Update::WheelDefault { delta, notched });
         }
     }
@@ -834,6 +875,15 @@ impl PageSession<'_> {
             self.focus_next(mods.shift);
             return true;
         }
+        if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c")) {
+            if let Some(text) = self.selected_text() {
+                let node = self.key_target();
+                if node.is_none_or(|n| self.fire(n, "copy", "ClipboardEvent", true, "clipboardData:\"\"", None)) {
+                    self.updates.push(Update::Clipboard(text));
+                }
+                return true;
+            }
+        }
         let Some(focus) = self.input.focus else { return false };
         if self.input.edit.is_some() {
             return self.edit_key(key, mods, paste);
@@ -1110,7 +1160,8 @@ impl PageSession<'_> {
     pub fn overlay(&mut self) -> Overlay {
         self.sync_edit();
         let mut out = Overlay::default();
-        let Some(focus) = self.input.focus else { return out };
+        out.selection = self.selection_marks();
+        let Some(focus) = self.input.focus.filter(|_| out.selection.is_empty()) else { return out };
         let Some((rect, fixed)) = self.rect_of(focus) else { return out };
         out.fixed = fixed;
         // Controls that the page has styled show the focus themselves.

@@ -44,22 +44,26 @@ pub fn default_renderer() -> Renderer {
 }
 
 /// Resolves images of the loaded page for `lean_layout`.
-struct PageImages<'a>(&'a LoadedPage);
+struct PageImages<'a>(&'a LoadedPage, &'a StyleMap);
 
 impl lean_layout::ImageResolver for PageImages<'_> {
-    fn element_image(&self, _doc: &Document, element: NodeId) -> Option<lean_layout::ResolvedImage> {
-        self.0.images.for_node(element).map(resolved)
+    fn element_image(&self, doc: &Document, element: NodeId) -> Option<lean_layout::ResolvedImage> {
+        let images = &self.0.images;
+        if doc.tag(element) == Some(a::SVG) {
+            return images.drawings.borrow_mut().picture(doc, self.1, &images.store, element);
+        }
+        images.for_node(element).map(|i| resolved(i, images.density(element)))
     }
 
     fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {
-        self.0.images.get(url).map(resolved)
+        self.0.images.get(url).map(|i| resolved(i, 1.0))
     }
 }
 
-fn resolved(image: &crate::page::LoadedImage) -> lean_layout::ResolvedImage {
+pub(crate) fn resolved(image: &crate::page::LoadedImage, density: f32) -> lean_layout::ResolvedImage {
     lean_layout::ResolvedImage {
         id: image.id,
-        size: lean_layout::Size { width: image.width as f32, height: image.height as f32 },
+        size: lean_layout::Size { width: image.width as f32 / density, height: image.height as f32 / density },
     }
 }
 
@@ -71,7 +75,10 @@ pub fn layout_renderer(
     viewport: Viewport,
 ) -> RenderOutput {
     let size = lean_layout::Size { width: viewport.width, height: viewport.height };
-    let result = lean_layout::layout_document(&page.document, styles, fonts, &PageImages(page), size);
+    page.images.register_fonts(&page.url.origin().ascii_serialization(), fonts);
+    page.images.drawings.borrow_mut().begin();
+    let result = lean_layout::layout_document(&page.document, styles, fonts, &PageImages(page, styles), size);
+    page.images.drawings.borrow_mut().end(&page.images.store);
     let content = result.content_size();
     let width = content.width.max(viewport.width);
     let height = content.height.max(viewport.height);

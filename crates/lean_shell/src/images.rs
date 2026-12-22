@@ -1,28 +1,36 @@
-//! Images: finding the URLs a page uses, fetching them in parallel, registering them.
+//! Images: finding the URLs a page uses, fetching them in parallel with its
+//! fonts, registering them.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_layout::{layout_document, LayoutResult, NoImages, Size};
 use lean_net::Client;
-use lean_paint::{ImageError, ImageStore};
-use lean_style::{BackgroundImage, Display, MediaQueryList, StyleContext, StyleMap, Url};
+use lean_paint::{unpack_font, FontContext, ImageError, ImageStore};
+use lean_style::{
+    BackgroundImage, ComputedStyle, Content, ContentItem, FontFace, MediaQueryList, StyleContext, StyleMap, Url,
+};
 
+use crate::fonts::{self, walk_displayed};
 use crate::options::{Budget, LoadOptions};
-use crate::page::{LoadedImage, LoadedImages, ResourceError, ResourceKind};
-use crate::pool::{fetch_all, Job};
+use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, ResourceKind};
+use crate::pool::{Fetcher, Job};
 use crate::security::{Destination, PageSecurity, SubresourceRequest};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
 
 /// Formats the image store can decode.
-pub(crate) const ACCEPT_IMAGE: &str = "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.5,*/*;q=0.1";
+pub(crate) const ACCEPT_IMAGE: &str = "image/webp,image/svg+xml,image/png,image/jpeg,image/gif,image/*;q=0.5,*/*;q=0.1";
 
 /// Image types a `<source type>` may name that the store can decode.
 fn type_supported(mime: &str) -> bool {
     let essence = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     matches!(
         essence.as_str(),
-        "image/png" | "image/apng" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/gif" | "image/webp"
+        "image/png" | "image/apng" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/gif" | "image/webp" | "image/svg+xml"
     )
 }
 
@@ -32,6 +40,11 @@ fn type_supported(mime: &str) -> bool {
 /// `cx` carries the viewport and device pixel ratio for `media`, `sizes` and
 /// density selection.
 pub fn pick_image_source(doc: &Document, img: NodeId, cx: &StyleContext) -> Option<String> {
+    pick(doc, img, cx).map(|p| p.0)
+}
+
+/// The same with the density of the choice.
+fn pick(doc: &Document, img: NodeId, cx: &StyleContext) -> Option<(String, f32)> {
     let matches = |m: &str| MediaQueryList::parse(m).matches(cx);
     let slot = |sizes: Option<&str>| slot_width(sizes.unwrap_or(""), cx.viewport.0, &matches);
     if let Some(picture) = doc.parent(img).filter(|&p| doc.tag(p) == Some(a::PICTURE)) {
@@ -46,15 +59,16 @@ pub fn pick_image_source(doc: &Document, img: NodeId, cx: &StyleContext) -> Opti
                 continue;
             }
             let cands = parse_srcset(doc.attr(source, a::SRCSET).unwrap_or(""));
-            if let Some(c) = select_candidate(&cands, cx.device_pixel_ratio, slot(doc.attr(source, a::SIZES))) {
-                return Some(c.url.clone());
+            let slot = slot(doc.attr(source, a::SIZES));
+            if let Some(c) = select_candidate(&cands, cx.device_pixel_ratio, slot) {
+                return Some((c.url.clone(), density(c, slot)));
             }
         }
     }
     let src = doc.attr(img, a::SRC).map(str::trim).filter(|s| !s.is_empty());
     let mut cands = parse_srcset(doc.attr(img, a::SRCSET).unwrap_or(""));
     if cands.is_empty() {
-        return src.map(str::to_owned);
+        return src.map(|s| (s.to_owned(), 1.0));
     }
     // `src` counts as a 1x candidate unless the set uses widths or has a 1x already.
     let widths = cands.iter().any(|c| matches!(c.descriptor, Descriptor::Width(_)));
@@ -67,138 +81,293 @@ pub fn pick_image_source(doc: &Document, img: NodeId, cx: &StyleContext) -> Opti
             descriptor: Descriptor::None,
         });
     }
-    select_candidate(&cands, cx.device_pixel_ratio, slot(doc.attr(img, a::SIZES))).map(|c| c.url.clone())
+    let slot = slot(doc.attr(img, a::SIZES));
+    select_candidate(&cands, cx.device_pixel_ratio, slot).map(|c| (c.url.clone(), density(c, slot)))
 }
 
-/// True if the element or one of its ancestors has `display: none`.
-fn hidden(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
-    std::iter::once(node)
-        .chain(doc.ancestors(node))
-        .any(|n| styles.get(n).is_some_and(|s| s.layout.display == Display::None))
+/// Pixels per CSS px of a chosen candidate.
+fn density(c: &Candidate, slot: f32) -> f32 {
+    let density = match c.descriptor {
+        Descriptor::Density(d) => d,
+        Descriptor::Width(w) => w as f32 / slot,
+        Descriptor::None => 1.0,
+    };
+    if density.is_finite() && density > 0.0 { density } else { 1.0 }
 }
 
-/// Everything the page wants, in discovery order: `<img>` first, then CSS backgrounds.
-struct Wanted {
-    order: Vec<SubresourceRequest>,
-    index: HashMap<String, usize>,
-    nodes: Vec<(NodeId, usize)>,
+/// An image or a font on its way.
+pub(crate) enum Asset {
+    /// The picture of a URL.
+    Image(String),
+    /// The font of an `@font-face` rule, from the source with this number.
+    Font {
+        rule: usize,
+        source: usize,
+        url: String,
+    },
 }
 
-impl Wanted {
-    /// An image used twice is fetched as its first user asks for it.
-    fn add(&mut self, request: SubresourceRequest) -> usize {
-        if let Some(&i) = self.index.get(request.url.as_str()) {
-            return i;
+/// Fetches images and fonts and hands over their contents, fonts unpacked.
+pub(crate) type AssetFetcher = Fetcher<Asset, Vec<u8>>;
+
+/// See [`AssetFetcher`].
+pub(crate) fn asset_fetcher(
+    client: &Arc<Client>,
+    page: &Arc<PageSecurity>,
+    budget: &Arc<Budget>,
+    workers: usize,
+) -> AssetFetcher {
+    Fetcher::with(client, page, budget, workers, |job, response| {
+        let response = response.into_internal();
+        if !(200..300).contains(&response.status) {
+            return Err(format!("HTTP {}", response.status));
         }
-        let i = self.order.len();
-        self.index.insert(request.url.to_string(), i);
-        self.order.push(request);
-        i
+        match job.request.destination {
+            Destination::Font => unpack_font(response.body).map_err(|e| e.to_string()),
+            _ => Ok(response.body),
+        }
+    })
+}
+
+/// The job for a picture.
+pub(crate) fn image_job(mut request: SubresourceRequest, opts: &LoadOptions) -> (Asset, Job) {
+    request.accept = ACCEPT_IMAGE;
+    let asset = Asset::Image(request.url.to_string());
+    (asset, Job { request, max_bytes: opts.max_image_bytes, timeout: opts.request_timeout })
+}
+
+/// The job for the font of a rule, from its first usable source from
+/// `source` on.
+pub(crate) fn font_job(rules: &[FontFace], rule: usize, source: usize, opts: &LoadOptions) -> Option<(Asset, Job)> {
+    let (source, request) = fonts::source(rules.get(rule)?, source)?;
+    let asset = Asset::Font { rule, source, url: request.url.to_string() };
+    Some((asset, Job { request, max_bytes: opts.max_font_bytes, timeout: opts.font_deadline }))
+}
+
+/// An element that shows a picture from a URL.
+pub(crate) struct Element {
+    pub node: NodeId,
+    /// What it loads, or the reference that does not resolve.
+    pub request: Result<SubresourceRequest, String>,
+    /// Pixels of the picture per CSS px.
+    pub density: f32,
+    /// Whether it may wait until it is near the viewport.
+    pub lazy: bool,
+}
+
+/// The pictures that a page shows.
+#[derive(Default)]
+pub(crate) struct Found {
+    pub elements: Vec<Element>,
+    /// Those that styles name.
+    pub styles: Vec<SubresourceRequest>,
+}
+
+/// The reference of an element that shows a picture, with its density and
+/// what it is requested as.
+fn reference(doc: &Document, node: NodeId, cx: &StyleContext) -> Option<(String, f32, Destination)> {
+    let attr = |name| doc.attr(node, name).map(str::trim).filter(|v| !v.is_empty());
+    // Other contents are fetched for nothing.
+    let picture = |href: &str| match attr(a::TYPE) {
+        Some(kind) => type_supported(kind),
+        None => {
+            let path = href.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase();
+            [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].iter().any(|e| path.ends_with(e))
+                || path.starts_with("data:image/")
+        }
+    };
+    let plain = |href: &str, destination| Some((href.to_owned(), 1.0, destination));
+    match doc.tag(node)? {
+        a::IMG => pick(doc, node, cx).map(|(href, density)| (href, density, Destination::Image)),
+        a::INPUT if attr(a::TYPE).is_some_and(|t| t.eq_ignore_ascii_case("image")) => {
+            plain(attr(a::SRC)?, Destination::Image)
+        }
+        a::VIDEO => plain(attr(a::POSTER)?, Destination::Image),
+        a::OBJECT => attr(a::DATA).filter(|h| picture(h)).and_then(|h| plain(h, Destination::Object)),
+        a::EMBED => attr(a::SRC).filter(|h| picture(h)).and_then(|h| plain(h, Destination::Object)),
+        _ => None,
     }
 }
 
-/// Fetches the page's images in parallel and registers them in a new store.
+/// The image URLs of a style.
+pub(crate) fn style_urls(style: &ComputedStyle) -> impl Iterator<Item = &str> {
+    let layers = style.visual.background_image.iter().chain(style.rare.mask_image.iter());
+    let layers = layers.filter_map(|layer| match layer {
+        BackgroundImage::Url(u) => Some(&**u),
+        _ => None,
+    });
+    let items = match &style.rare.content {
+        Content::Items(items) => &items[..],
+        _ => &[],
+    };
+    let items = items.iter().filter_map(|item| match item {
+        ContentItem::Url(u) => Some(&**u),
+        _ => None,
+    });
+    layers.chain(items).chain(style.text.list_style_image.as_deref())
+}
+
+/// Finds the pictures of all displayed elements below `roots`.
+pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleContext, roots: &[NodeId]) -> Found {
+    let mut found = Found::default();
+    let mut left: HashSet<*const ComputedStyle> =
+        styles.styles().iter().filter(|s| style_urls(s).next().is_some()).map(|s| Rc::as_ptr(s)).collect();
+    let mut look = |node: NodeId, style: Option<&Rc<ComputedStyle>>| {
+        if doc.is_html_element(node) {
+            if let Some((href, density, destination)) = reference(doc, node, cx) {
+                let request = match resolve_url(Some(base), &href) {
+                    Some(url) => Ok(SubresourceRequest::of_element(url, destination, doc, node)),
+                    None => Err(href),
+                };
+                let lazy = doc.tag(node) == Some(a::IMG)
+                    && doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));
+                found.elements.push(Element { node, request, density, lazy });
+            }
+        }
+        if left.is_empty() {
+            return;
+        }
+        for style in [style, styles.before(node), styles.after(node)].into_iter().flatten() {
+            if left.remove(&Rc::as_ptr(style)) {
+                let urls = style_urls(style).filter_map(|u| resolve_url(Some(base), u));
+                found.styles.extend(urls.map(|u| SubresourceRequest::new(u, Destination::Image)));
+            }
+        }
+    };
+    for &root in roots {
+        walk_displayed(doc, styles, root, &mut look);
+    }
+    found
+}
+
+/// Whether an element, or for one without a box the closest around it, is
+/// above `bottom`. Without any, it could appear anywhere.
+pub(crate) fn is_above(doc: &Document, layout: &LayoutResult, node: NodeId, bottom: f32) -> bool {
+    std::iter::once(node)
+        .chain(doc.ancestors(node))
+        .find_map(|n| layout.node_rect(n))
+        .is_none_or(|r| r.y <= bottom)
+}
+
+/// Fetches the page's images and fonts in parallel. The images are registered
+/// in a new store, the fonts kept for the first renderer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_images(
-    client: &Client,
-    page: &PageSecurity,
+    client: &Arc<Client>,
+    page: &Arc<PageSecurity>,
     doc: &Document,
     styles: &StyleMap,
     base: &Url,
     cx: &StyleContext,
     opts: &LoadOptions,
-    budget: &Budget,
+    budget: &Arc<Budget>,
     errors: &mut Vec<ResourceError>,
 ) -> LoadedImages {
+    let started = Instant::now();
     let mut images = LoadedImages::new(ImageStore::new(opts.image_decoded_budget));
-    if !opts.load_images {
-        return images;
+    let rules = styles.font_faces();
+    let mut jobs: Vec<(Asset, Job)> = Vec::new();
+    if opts.load_fonts {
+        jobs.extend(fonts::needed(doc, styles, &[doc.root()]).into_iter().filter_map(|rule| font_job(rules, rule, 0, opts)));
     }
-    let mut wanted = Wanted {
-        order: Vec::new(),
-        index: HashMap::new(),
-        nodes: Vec::new(),
-    };
-    let unresolved = |href: &str, errors: &mut Vec<ResourceError>| {
-        // Relative references in a `data:` document have nothing to resolve against.
-        if base.cannot_be_a_base() && Url::parse(href.trim()).is_err() {
-            errors.push(ResourceError {
-                url: href.trim().chars().take(120).collect(),
-                kind: ResourceKind::Image,
-                message: "relative URL in a document without a base".into(),
-            });
-        }
-    };
-    for node in doc.descendants(doc.root()) {
-        if doc.tag(node) != Some(a::IMG) || !doc.is_html_element(node) || hidden(doc, styles, node) {
-            continue;
-        }
-        let Some(href) = pick_image_source(doc, node, cx) else { continue };
-        match resolve_url(Some(base), &href) {
-            Some(url) => {
-                let i = wanted.add(SubresourceRequest::of_element(url, Destination::Image, doc, node));
-                wanted.nodes.push((node, i));
-            }
-            None => unresolved(&href, errors),
-        }
-    }
-    for style in styles.styles() {
-        for layer in style.visual.background_image.iter() {
-            if let BackgroundImage::Url(u) = layer {
-                if let Some(url) = resolve_url(Some(base), u) {
-                    wanted.add(SubresourceRequest::new(url, Destination::Image));
+    let found = if opts.load_images { find(doc, styles, base, cx, &[doc.root()]) } else { Found::default() };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut later = Vec::new();
+    for element in found.elements {
+        let request = match element.request {
+            Ok(request) => request,
+            Err(href) => {
+                // Relative references in a `data:` document have nothing to
+                // resolve against.
+                if base.cannot_be_a_base() && Url::parse(href.trim()).is_err() {
+                    errors.push(ResourceError {
+                        url: href.trim().chars().take(120).collect(),
+                        kind: ResourceKind::Image,
+                        message: "relative URL in a document without a base".into(),
+                    });
                 }
-            }
-        }
-    }
-
-    let jobs: Vec<Job> = wanted
-        .order
-        .into_iter()
-        .map(|mut request| {
-            request.accept = ACCEPT_IMAGE;
-            Job {
-                request,
-                max_bytes: opts.max_image_bytes,
-                timeout: opts.request_timeout,
-            }
-        })
-        .collect();
-    let results = fetch_all(client, page, &jobs, opts.workers, budget);
-    let mut fail = |url: &str, message: String| {
-        errors.push(ResourceError {
-            url: url.chars().take(160).collect(),
-            kind: ResourceKind::Image,
-            message,
-        });
-    };
-    for (job, res) in jobs.iter().zip(results) {
-        let url = job.request.url.as_str();
-        let resp = match res.map(|r| r.into_internal()) {
-            Ok(r) if (200..300).contains(&r.status) => r,
-            Ok(r) => {
-                fail(url, format!("HTTP {}", r.status));
-                continue;
-            }
-            Err(m) => {
-                fail(url, m);
                 continue;
             }
         };
-        let bytes = resp.body.len();
-        match images.store.add(Arc::<[u8]>::from(resp.body)) {
-            Ok(id) => {
-                let (width, height) = images.store.size(id).unwrap_or((0, 0));
-                images.by_url.insert(url.to_owned(), LoadedImage { id, width, height, bytes });
-            }
-            Err(ImageError::Unsupported(why)) => fail(url, format!("unsupported image: {why}")),
-            Err(e) => fail(url, e.to_string()),
+        images.by_node.insert(element.node, (request.url.to_string(), element.density));
+        if element.lazy && opts.lazy_margin.is_finite() {
+            later.push((element.node, request));
+        } else if seen.insert(request.url.to_string()) {
+            // An image used twice is fetched as its first user asks for it.
+            jobs.push(image_job(request, opts));
         }
     }
-    for (node, i) in wanted.nodes {
-        images.by_node.insert(node, jobs[i].request.url.to_string());
+    for request in found.styles {
+        if seen.insert(request.url.to_string()) {
+            jobs.push(image_job(request, opts));
+        }
     }
+    if jobs.is_empty() && later.is_empty() {
+        return images;
+    }
+
+    let fetcher = asset_fetcher(client, page, budget, opts.workers.min(jobs.len() + later.len()));
+    let mut in_flight = jobs.len();
+    for (asset, job) in jobs {
+        fetcher.submit(asset, job);
+    }
+    if !later.is_empty() {
+        // The other images have no size yet, so this page is rather too short
+        // and lets in some more than needed.
+        let size = Size::new(cx.viewport.0, cx.viewport.1);
+        let layout = layout_document(doc, styles, &FontContext::new(), &NoImages, size);
+        let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
+        for (node, request) in later {
+            if is_above(doc, &layout, node, bottom) && seen.insert(request.url.to_string()) {
+                in_flight += 1;
+                let (asset, job) = image_job(request, opts);
+                fetcher.submit(asset, job);
+            }
+        }
+    }
+    let mut fail = |url: &str, kind: ResourceKind, message: String| {
+        errors.push(ResourceError { url: url.chars().take(160).collect(), kind, message });
+    };
+    let mut fonts = Vec::new();
+    while in_flight > 0 {
+        // Every request has a limit of its own; this is for a lost thread.
+        let Some((asset, result)) = fetcher.next(opts.overall_deadline) else { break };
+        in_flight -= 1;
+        match asset {
+            Asset::Image(url) => match result.map(|body| add(&images.store, body)) {
+                Ok(Ok(image)) => {
+                    images.by_url.insert(url, image);
+                }
+                Ok(Err(why)) => fail(&url, ResourceKind::Image, why),
+                Err(why) => fail(&url, ResourceKind::Image, why),
+            },
+            Asset::Font { rule, source, url } => match result {
+                Ok(data) => fonts.push(PendingFont { rule, face: rules[rule].clone(), url, data }),
+                Err(why) => {
+                    fail(&url, ResourceKind::Font, why);
+                    let more = started.elapsed() < opts.font_deadline;
+                    if let Some((asset, job)) = font_job(rules, rule, source + 1, opts).filter(|_| more) {
+                        in_flight += 1;
+                        fetcher.submit(asset, job);
+                    }
+                }
+            },
+        }
+    }
+    fonts.sort_by_key(|f| f.rule);
+    images.fonts = RefCell::new(fonts);
     images
+}
+
+/// Registers a picture.
+pub(crate) fn add(store: &ImageStore, body: Vec<u8>) -> Result<LoadedImage, String> {
+    let bytes = body.len();
+    let id = store.add(Arc::<[u8]>::from(body)).map_err(|e| match e {
+        ImageError::Unsupported(why) => format!("unsupported image: {why}"),
+        e => e.to_string(),
+    })?;
+    let (width, height) = store.size(id).unwrap_or((0, 0));
+    Ok(LoadedImage { id, width, height, bytes })
 }
 
 #[cfg(test)]
@@ -214,6 +383,28 @@ mod tests {
         let mut cx = StyleContext::new(1000.0, 800.0);
         cx.device_pixel_ratio = dpr;
         pick_image_source(&doc, img, &cx)
+    }
+
+    #[test]
+    fn all_kinds_of_pictures_are_found() {
+        let html = "<!doctype html><style>.m{mask-image:url(m.svg)} li{list-style-image:url(l.png)} .c::before{content:url(c.png)}\
+             .s{background-image:image-set('s.png' 1x,'s2.png' 2x)} .gone{background-image:url(gone.png)} .no{display:none}</style>\
+             <video poster=v.png></video><input type=image src=i.png><object data=o.svg></object><object data=o.pdf></object>\
+             <embed src=e type=image/png><embed src=f.swf><img src=a.png loading=lazy><img srcset='w.png 2x'>\
+             <ul><li class=m></ul><p class=c></p><p class=s></p><div class='gone no'><img src=x.png></div>";
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let base = Url::parse("https://a.test/").unwrap();
+        let cx = StyleContext::new(1000.0, 800.0).with_base_url("https://a.test/");
+        let found = find(&doc, &lean_style::compute_styles(&doc, &cx), &base, &cx, &[doc.root()]);
+        let name = |r: &SubresourceRequest| r.url.path()[1..].to_owned();
+        let elements: Vec<_> = found.elements.iter().map(|e| name(e.request.as_ref().unwrap())).collect();
+        assert_eq!(elements, ["v.png", "i.png", "o.svg", "e", "a.png", "w.png"]);
+        assert_eq!(found.elements.iter().map(|e| e.lazy).collect::<Vec<_>>(), [false, false, false, false, true, false]);
+        assert_eq!(found.elements[5].density, 2.0);
+        assert_eq!(found.elements[2].request.as_ref().unwrap().destination, Destination::Object);
+        let mut styles: Vec<_> = found.styles.iter().map(name).collect();
+        styles.sort();
+        assert_eq!(styles, ["c.png", "l.png", "m.svg", "s.png"]);
     }
 
     #[test]
@@ -236,6 +427,6 @@ mod tests {
                  <source srcset='w.webp' type='image/webp'><img src=f.png></picture>";
         assert_eq!(pick(h, 1.0).as_deref(), Some("w.webp"));
         let h = "<picture><source srcset=x.svg type=image/svg+xml><img src=f.png></picture>";
-        assert_eq!(pick(h, 1.0).as_deref(), Some("f.png"));
+        assert_eq!(pick(h, 1.0).as_deref(), Some("x.svg"));
     }
 }

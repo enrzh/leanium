@@ -35,10 +35,10 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, parse_html_with, Document, NodeId, ParseOptions};
 use lean_js::{InterruptHandle, MutationRecord, Mutations};
-use lean_layout::LayoutResult;
+use lean_layout::{Change, LayoutResult};
 use lean_net::{Client, Response};
 use lean_paint::{FontContext, ImageStore, Rect};
-use lean_style::{BackgroundImage, Damage, Display, ElementStates, StyleChange, StyleContext, StyleMap, Url};
+use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
 pub use edit::{Motion, TextEdit};
 pub use input::{MouseKind, Overlay, Popup};
@@ -46,19 +46,17 @@ pub use keys::{Key, Mods};
 pub use lean_style::Cursor;
 
 use crate::css::{document_base, load_sheets, CssCache};
-use crate::images::{pick_image_source, ACCEPT_IMAGE};
+use crate::fonts;
+use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
 use crate::loader::clear_noscript;
 use crate::options::{Budget, LoadOptions, Viewport};
-use crate::page::{LoadedImage, PageError, ResourceError};
-use crate::pool::{Fetcher, Job};
+use crate::page::{PageError, PendingFont, ResourceError};
+use crate::pool::Fetcher;
 use crate::script_host::{too_deep, Services, ShellHost};
 use crate::scripts::live::{no_scripts, Live};
-use crate::scripts::{plan, start_fetches, DriverInput};
-use crate::security::{
-    fetch_document, Destination, Initiator, PageSecurity, Policy, ReferrerPolicy, SubresourceRequest,
-};
-use crate::urls::{parse_input_url, resolve_url};
-use hit::{BoxHits, HitTest, Scene};
+use crate::scripts::{plan, start_fetches, DriverInput, Step};
+use crate::security::{fetch_document, Initiator, PageSecurity, Policy, ReferrerPolicy, SubresourceRequest};
+use crate::urls::parse_input_url;
 use view::{refresh_sheets, Images, LiveHost, View};
 
 /// The script that connects a page to its session.
@@ -68,8 +66,16 @@ const BRIDGE: &str = include_str!("session/bridge.js");
 const SLICE: Duration = Duration::from_millis(8);
 /// Threads that fetch for a page that is loaded.
 const IDLE_WORKERS: usize = 2;
-/// Parallel image requests.
-const IMAGE_WORKERS: usize = 6;
+/// Parallel requests for images and fonts.
+const ASSET_WORKERS: usize = 6;
+/// Fonts that arrive within this time are shown together.
+const FONT_ROUND: Duration = Duration::from_millis(100);
+/// The first frame waits this long for scripts that block the parser, and
+/// this long for those that do not.
+const SCRIPT_PATIENCE: Duration = Duration::from_millis(1000);
+const DEFER_PATIENCE: Duration = Duration::from_millis(50);
+/// More new or changed boxes than this are laid out faster together.
+const MANY_CHANGES: usize = 500;
 
 /// How a live page behaves.
 #[derive(Clone, Debug)]
@@ -81,7 +87,7 @@ pub struct SessionOptions {
     pub hidden_interval: Duration,
     /// A page hidden for this long is frozen: no timers, no network.
     pub freeze_after: Duration,
-    /// The first frame waits this long for images.
+    /// The first frame waits this long for images and fonts.
     pub image_patience: Duration,
 }
 
@@ -93,7 +99,7 @@ impl Default for SessionOptions {
             load,
             hidden_interval: Duration::from_secs(1),
             freeze_after: Duration::from_secs(300),
-            image_patience: Duration::from_millis(500),
+            image_patience: Duration::from_millis(100),
         }
     }
 }
@@ -442,8 +448,10 @@ struct Pending {
     changes: Vec<StyleChange>,
     /// The changes are not known; style everything.
     all: bool,
-    /// Something changed that shows even with the same styles.
+    /// The page has to be laid out from scratch.
     layout: bool,
+    /// Elements whose picture has arrived.
+    arrived: Vec<NodeId>,
     /// Pictures may have come or gone.
     images: bool,
     title: bool,
@@ -451,7 +459,7 @@ struct Pending {
 
 impl Pending {
     fn any(&self) -> bool {
-        self.all || self.layout || self.images || self.title || !self.changes.is_empty()
+        self.all || self.layout || self.images || self.title || !self.changes.is_empty() || !self.arrived.is_empty()
     }
 }
 
@@ -496,6 +504,10 @@ fn may_become(page: &Url, to: &Url) -> bool {
     let file = page.scheme() == "file";
     let web = matches!(page.scheme(), "http" | "https");
     site(page) == site(to) && (web || page.path() == to.path() && (file || page.query() == to.query()))
+}
+
+fn origin(url: &Url) -> String {
+    url.origin().ascii_serialization()
 }
 
 /// Whether there are inline event handlers. They need scripts without a
@@ -567,6 +579,29 @@ fn random_name() -> String {
     format!("lean{:016x}{:016x}", part(), part())
 }
 
+/// Images and fonts of the page.
+#[derive(Default)]
+struct Assets {
+    fetcher: Option<AssetFetcher>,
+    in_flight: usize,
+    /// The rules whose fonts were sent for.
+    faces: Vec<FontFace>,
+    fonts_in_flight: usize,
+    /// Fonts that are here but not in use yet, and since when.
+    fonts: Vec<PendingFont>,
+    fonts_since: Option<Instant>,
+    /// Pictures that are fetched when their element comes close.
+    lazy: Vec<(NodeId, SubresourceRequest)>,
+    /// The first frame is on screen.
+    shown: bool,
+}
+
+impl Assets {
+    fn waiting(&self) -> bool {
+        self.in_flight > 0 || !self.fonts.is_empty()
+    }
+}
+
 /// A live page. See the module documentation.
 pub struct PageSession<'a> {
     engine: Engine<'a>,
@@ -594,9 +629,9 @@ pub struct PageSession<'a> {
     pending: Pending,
     /// The layout that was reported last.
     seen: u64,
-    hits: Box<dyn HitTest>,
-    pictures: Option<Fetcher<String>>,
-    pictures_in_flight: usize,
+    /// Boxes of elements in the current layout, as looked up.
+    rects: RefCell<(u64, HashMap<NodeId, Option<Rect>>)>,
+    assets: Assets,
     /// When results from the network are looked for again. They wake nobody.
     poll_at: Instant,
     poll: Duration,
@@ -684,6 +719,8 @@ impl<'a> PageSession<'a> {
             styles: None,
             layout: None,
             old: None,
+            edited: false,
+            scrolls: HashMap::new(),
             generation: 0,
             style_version: None,
             layout_version: None,
@@ -693,12 +730,14 @@ impl<'a> PageSession<'a> {
                 store: ImageStore::new(opts.image_decoded_budget),
                 by_url: HashMap::new(),
                 by_node: HashMap::new(),
+                drawings: RefCell::default(),
             },
             scroll: (0.0, 0.0),
             secret: random_name(),
             messages: Vec::new(),
             probing: false,
             probed: None,
+            measuring: None,
             console: Vec::new(),
         }));
 
@@ -734,7 +773,25 @@ impl<'a> PageSession<'a> {
             let secret = view.borrow().secret.clone();
             let source = format!("{BRIDGE}(\"{}\", \"{secret}\", \"{}\")", bridge.name, bridge.probe);
             connected = live.eval(&source).is_ok();
-            live.run_document(&|| cancel.is_cancelled());
+            let begin = Instant::now();
+            let mut deferred = None;
+            live.begin_document();
+            loop {
+                let until = if live.only_deferred() {
+                    *deferred.get_or_insert_with(|| Instant::now() + DEFER_PATIENCE)
+                } else {
+                    begin + SCRIPT_PATIENCE
+                };
+                let left = until.saturating_duration_since(Instant::now());
+                // What is not here in time runs from `run`, after the page
+                // was shown.
+                if left.is_zero() || live.step_document(left.min(Duration::from_millis(10))) == Step::Done {
+                    break;
+                }
+                if cancel.is_cancelled() {
+                    return None;
+                }
+            }
             if cancel.is_cancelled() {
                 return None;
             }
@@ -770,9 +827,8 @@ impl<'a> PageSession<'a> {
             before: None,
             pending: Pending { all: true, title: true, ..Pending::default() },
             seen: 0,
-            hits: Box::new(BoxHits::default()),
-            pictures: None,
-            pictures_in_flight: 0,
+            rects: RefCell::default(),
+            assets: Assets::default(),
             poll_at: now,
             poll: Duration::from_millis(2),
             visible,
@@ -821,17 +877,26 @@ impl<'a> PageSession<'a> {
                     v.style_all(doc, &services.sheets);
                 }
             });
+            // Fonts that the page before had too.
+            if let (Some(fonts), Some(styles)) = (&v.fonts, &v.styles) {
+                let rules = styles.font_faces();
+                let here = fonts::reuse(fonts, &origin(self.page_url), rules);
+                self.assets.faces.extend(here.into_iter().map(|i| rules[i].clone()));
+            }
         }
-        self.find_images();
+        let root = self.engine.doc(|d| d.root());
+        self.find_assets(&[root]);
         let until = Instant::now() + self.options.image_patience;
-        while self.pictures_in_flight > 0 && Instant::now() < until {
+        while self.assets.in_flight > 0 && Instant::now() < until {
             if cancel.is_cancelled() {
                 return false;
             }
-            self.receive_images(Duration::from_millis(10));
+            self.receive_assets(Duration::from_millis(10));
         }
+        self.use_fonts(true);
         self.pending.images = false;
         self.refresh();
+        self.assets.shown = true;
         !cancel.is_cancelled()
     }
 
@@ -878,10 +943,13 @@ impl<'a> PageSession<'a> {
         v.layout.as_ref().map(|l| f(l, fonts, &v.images.store))
     }
 
-    /// The layout before the current one, for finding out what changed. Drop
-    /// it soon.
+    /// The layout before the current one, for finding out what changed; `None`
+    /// if that one was changed in place, so that anything may look different.
+    /// Drop it soon.
     pub fn take_old_layout(&self) -> Option<LayoutResult> {
-        self.view.borrow_mut().old.take()
+        let v = &mut *self.view.borrow_mut();
+        let old = v.old.take();
+        if std::mem::take(&mut v.edited) { None } else { old }
     }
 
     /// Viewport rectangles of the outermost `position: fixed` elements.
@@ -937,7 +1005,7 @@ impl<'a> PageSession<'a> {
             Engine::Live(l) => l.in_flight() > 0 || !l.loaded(),
             Engine::Still(_) => false,
         };
-        scripts || self.pictures_in_flight > 0
+        scripts || self.assets.waiting()
     }
 
     /// Whether the page is frozen.
@@ -978,7 +1046,7 @@ impl<'a> PageSession<'a> {
                 add(Some(self.poll_at));
             }
         }
-        if self.pictures_in_flight > 0 {
+        if self.assets.waiting() {
             add(Some(self.poll_at));
         }
         if !self.visible {
@@ -1034,7 +1102,7 @@ impl<'a> PageSession<'a> {
     pub fn command(&mut self, command: Command, now: Instant) {
         match command {
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
-            Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched),
+            Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => self.key(key, mods, down, paste),
             Command::Choose(option) => self.choose(option),
             Command::Scroll(x, y) => self.scrolled(x, y),
@@ -1091,9 +1159,10 @@ impl<'a> PageSession<'a> {
             }
             self.after_script();
         }
-        arrived |= self.receive_images(Duration::ZERO);
+        arrived |= self.receive_assets(Duration::ZERO);
+        self.use_fonts(false);
         // The longer nothing comes, the less often it is worth looking.
-        self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(Duration::from_millis(32)) };
+        self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;
     }
 
@@ -1117,7 +1186,7 @@ impl<'a> PageSession<'a> {
             };
             self.absorb(mutations);
             if std::mem::take(&mut self.metas) && read_policies(&mut self.engine, &mut self.security) {
-                if let Some(p) = &mut self.pictures {
+                if let Some(p) = &mut self.assets.fetcher {
                     p.set_page(&self.security);
                 }
             }
@@ -1148,7 +1217,7 @@ impl<'a> PageSession<'a> {
                 self.update_listens();
             }
             "wheel" => {
-                self.listens.blocking_wheel = true;
+                self.input.blocking_wheel = true;
                 self.update_listens();
             }
             "focus" => self.focus_moved(node),
@@ -1193,6 +1262,11 @@ impl<'a> PageSession<'a> {
                     self.follow_fragment();
                 }
             }
+            "scrolled" => {
+                if let Some(n) = node {
+                    self.was_scrolled(n);
+                }
+            }
             "scroll" => self.updates.push(Update::ScrollTo(number(0) as f32, number(1) as f32)),
             "show" => self.show = node.map(|n| (n, arg(0))),
             _ => {}
@@ -1202,9 +1276,12 @@ impl<'a> PageSession<'a> {
     fn update_listens(&mut self) {
         let has = |t: &str| self.known.contains(t);
         let now = Listens {
-            keys: has("keydown") || has("keypress") || has("keyup") || self.input.focus.is_some(),
-            wheel: has("wheel") || has("mousewheel"),
-            blocking_wheel: self.listens.blocking_wheel,
+            keys: has("keydown") || has("keypress") || has("keyup")
+                || self.input.focus.is_some()
+                || self.input.selection.is_some(),
+            // Over an element that scrolls, the page decides who moves.
+            wheel: has("wheel") || has("mousewheel") || self.input.over_scroller,
+            blocking_wheel: self.input.blocking_wheel || self.input.over_scroller,
             editing: self.input.edit.is_some(),
         };
         let told = self.updates.iter().rev().find_map(|u| match u {
@@ -1260,8 +1337,6 @@ impl<'a> PageSession<'a> {
         let view = self.view.clone();
         let mut view = view.borrow_mut();
         let v = &mut *view;
-        let styles = v.styles.as_ref();
-        let shown = |doc: &Document, n| styles.is_none_or(|s| displayed(doc, s, n));
         let mut inserted = HashSet::new();
         self.engine.doc(|doc| {
             for record in &m.records {
@@ -1275,9 +1350,11 @@ impl<'a> PageSession<'a> {
                             continue;
                         }
                         let name = doc.atom_str(name);
-                        let known = shows_itself(name);
-                        p.layout |= known;
-                        p.images |= known && matches!(doc.tag(element), Some(a::IMG | a::SOURCE));
+                        if shows_itself(name) {
+                            // Its picture may be another one now.
+                            v.images.by_node.remove(&element);
+                            p.images = true;
+                        }
                         p.changes.push(StyleChange::Attribute { node: element, name: name.into(), old });
                         if name.starts_with("on") {
                             let event = name[2..].to_owned();
@@ -1294,8 +1371,6 @@ impl<'a> PageSession<'a> {
                         if inserted.insert(child) {
                             before.put_tree(doc, child);
                             p.changes.push(StyleChange::Inserted { node: child });
-                            p.layout |= shown(doc, parent);
-                            p.images = true;
                         }
                     }
                     MutationRecord::ChildRemoved { parent, child } => {
@@ -1303,7 +1378,6 @@ impl<'a> PageSession<'a> {
                             continue;
                         }
                         p.title |= matches!(doc.tag(parent), Some(a::TITLE | a::HEAD));
-                        p.layout |= shown(doc, parent);
                         let mut nodes = vec![child];
                         if doc.is_alive(child) && !connected(doc, child) {
                             nodes.extend(doc.descendants(child));
@@ -1319,12 +1393,12 @@ impl<'a> PageSession<'a> {
                         }
                         let parent = doc.parent(node);
                         p.title |= parent.is_some_and(|p| doc.tag(p) == Some(a::TITLE));
-                        p.layout |= parent.is_some_and(|p| shown(doc, p));
                         p.changes.push(StyleChange::Text { node });
                     }
                     MutationRecord::Freed { node } => {
                         v.states.remove(node);
                         v.images.by_node.remove(&node);
+                        v.scrolls.remove(&node);
                     }
                 }
             }
@@ -1356,7 +1430,6 @@ impl<'a> PageSession<'a> {
 
     /// The document was changed behind the back of script.
     fn touched(&mut self) {
-        self.pending.layout = true;
         self.restate();
     }
 
@@ -1385,26 +1458,29 @@ impl<'a> PageSession<'a> {
         }
         let version = if self.view.borrow().computed { self.version() } else { None };
         let pending = std::mem::take(&mut self.pending);
-        let deep = self.engine.doc(too_deep);
-        if !deep {
-            self.restyle(&pending, version);
-            // New styles can bring backgrounds or show pictures that were hidden.
-            if pending.images || self.pending.layout {
-                self.find_images();
+        if !self.engine.doc(too_deep) {
+            let changes = self.restyle(&pending, version);
+            // New styles can bring backgrounds or show pictures that were
+            // hidden, and new text can need another font.
+            let roots = self.engine.doc(|doc| self.places(doc, changes.as_deref()));
+            if !roots.is_empty() {
+                self.find_assets(&roots);
             }
-        }
-        let mut lay_out = !deep;
-        {
             let v = &mut *self.view.borrow_mut();
             // A script may have asked for this very layout already.
             let done = v.computed && version.is_some() && v.layout_version == version;
-            lay_out &= !done && (self.pending.layout || pending.all || v.layout.is_none());
             v.computed = false;
-            if lay_out {
-                self.engine.doc(|d| v.lay_out(d));
-            }
+            let full = pending.all || pending.layout || v.layout.is_none();
+            self.engine.doc(|doc| match changes {
+                _ if done && !pending.layout => {}
+                Some(changes) if !full => {
+                    if !changes.is_empty() {
+                        v.update(doc, &changes);
+                    }
+                }
+                _ => v.lay_out(doc),
+            });
         }
-        self.pending.layout = false;
         if pending.title {
             self.update_title();
         }
@@ -1412,7 +1488,6 @@ impl<'a> PageSession<'a> {
         let new = generation != self.seen;
         self.seen = generation;
         if new {
-            self.hits.reset();
             self.base = self.engine.doc(|d| allowed_base(d, self.page_url, &self.security));
         }
         if self.has_scripts() {
@@ -1423,6 +1498,7 @@ impl<'a> PageSession<'a> {
             }
         }
         if new {
+            self.load_near();
             self.tell_scroll();
             if self.pending.any() {
                 self.restate();
@@ -1434,38 +1510,80 @@ impl<'a> PageSession<'a> {
         new
     }
 
-    /// Applies the changes to the styles. Sets `self.pending.layout` if the
-    /// boxes are out of date.
-    fn restyle(&mut self, pending: &Pending, version: Option<u64>) {
+    /// Applies the changes to the styles. Returns what that means for the
+    /// layout; `None` if everything may be different.
+    fn restyle(&mut self, pending: &Pending, version: Option<u64>) -> Option<Vec<Change>> {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
         let live = matches!(self.engine, Engine::Live(_));
-        let need = &mut self.pending.layout;
-        *need |= pending.layout;
         self.engine.doc(|doc| {
             if live && refresh_sheets(services, &v.cx, doc) {
                 v.style_version = None;
             }
             if v.computed && version.is_some() && v.style_version == version {
                 // Styled for a script, after the last change.
-                *need = true;
-                return;
+                return None;
             }
             let cx = v.cx.clone();
             let cx = cx.with_states(&v.states);
-            match v.styles.as_mut().filter(|_| !pending.all && !v.computed) {
-                Some(styles) => {
-                    let result = styles.restyle(doc, &cx, &services.sheets, &pending.changes);
-                    // SEAM: `Damage::Repaint` needs no layout once
-                    // `lean_layout` can take new styles without one.
-                    *need |= result.full || result.damage().is_some_and(|d| d != Damage::Invisible);
-                }
-                None => {
-                    v.style_all(doc, &services.sheets);
-                    *need = true;
-                }
+            let Some(styles) = v.styles.as_mut().filter(|_| !pending.all && !v.computed) else {
+                v.style_all(doc, &services.sheets);
+                return None;
+            };
+            let result = styles.restyle(doc, &cx, &services.sheets, &pending.changes);
+            if result.changed.iter().filter(|c| c.1 == Damage::Relayout).count() > MANY_CHANGES {
+                return None;
             }
-        });
+            let mut changes = Change::list(&pending.changes, &result);
+            changes.extend(pending.arrived.iter().map(|n| Change::Content(*n)));
+            // A drawing is one picture: whatever happens inside changes it.
+            let mut drawings = HashSet::new();
+            changes.retain(|c| {
+                let node = match *c {
+                    Change::Style(_, Damage::Invisible) => return true,
+                    Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => n,
+                    Change::Removed { parent, .. } => parent,
+                    _ => return true,
+                };
+                let svg = |n: &NodeId| doc.tag(*n) == Some(a::SVG);
+                if let Some(outer) = doc.ancestors(node).filter(svg).last() {
+                    drawings.insert(outer);
+                    return false;
+                }
+                let own = matches!(c, Change::Style(..) | Change::Removed { .. }) && svg(&node);
+                if own {
+                    drawings.insert(node);
+                }
+                !matches!(c, Change::Removed { .. }) || !own
+            });
+            changes.extend(drawings.into_iter().map(Change::Content));
+            Some(changes)
+        })
+    }
+
+    /// The outermost displayed elements that changes may have given new
+    /// pictures or text.
+    fn places(&self, doc: &Document, changes: Option<&[Change]>) -> Vec<NodeId> {
+        let everything = || vec![doc.root()];
+        let Some(changes) = changes else { return everything() };
+        if self.assets.shown && changes.len() > MANY_CHANGES {
+            return everything();
+        }
+        let v = self.view.borrow();
+        let Some(styles) = &v.styles else { return Vec::new() };
+        let nodes: HashSet<NodeId> = changes
+            .iter()
+            .filter_map(|c| match *c {
+                Change::Style(_, Damage::Invisible) => None,
+                Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => Some(n),
+                _ => None,
+            })
+            .filter_map(|n| if doc.is_element(n) { Some(n) } else { doc.parent(n) })
+            // A `<source>` decides about its neighbour.
+            .map(|n| if doc.tag(n) == Some(a::SOURCE) { doc.parent(n).unwrap_or(n) } else { n })
+            .collect();
+        let outermost = |n: &NodeId| !doc.ancestors(*n).any(|a| nodes.contains(&a));
+        nodes.iter().copied().filter(outermost).filter(|n| displayed(doc, styles, *n)).collect()
     }
 
     fn update_title(&mut self) {
@@ -1512,91 +1630,189 @@ impl<'a> PageSession<'a> {
         raw.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    // ----- images -----
+    // ----- images and fonts -----
 
-    /// Looks for pictures that are not there yet and sends for them.
-    fn find_images(&mut self) {
-        if !self.options.load.load_images {
-            return;
-        }
-        let mut wanted: Vec<SubresourceRequest> = Vec::new();
-        {
-            let v = &mut *self.view.borrow_mut();
-            let Some(styles) = &v.styles else { return };
-            let (cx, base, images) = (&v.cx, &self.base, &mut v.images);
-            self.engine.doc(|doc| {
-                for n in doc.descendants(doc.root()) {
-                    if doc.tag(n) != Some(a::IMG) || !doc.is_html_element(n) || !displayed(doc, styles, n) {
-                        continue;
-                    }
-                    let url = pick_image_source(doc, n, cx).and_then(|href| resolve_url(Some(base), &href));
-                    match url {
-                        Some(url) => {
-                            let key = url.to_string();
-                            if !images.by_url.contains_key(&key) {
-                                images.by_url.insert(key.clone(), None);
-                                wanted.push(SubresourceRequest::of_element(url, Destination::Image, doc, n));
-                            }
-                            images.by_node.insert(n, key);
-                        }
-                        None => {
-                            images.by_node.remove(&n);
-                        }
-                    }
-                }
-            });
-            for style in styles.styles() {
-                for layer in style.visual.background_image.iter() {
-                    let BackgroundImage::Url(u) = layer else { continue };
-                    let Some(url) = resolve_url(Some(base), u) else { continue };
-                    if !images.by_url.contains_key(url.as_str()) {
-                        images.by_url.insert(url.to_string(), None);
-                        wanted.push(SubresourceRequest::new(url, Destination::Image));
-                    }
-                }
-            }
-        }
-        if wanted.is_empty() {
-            return;
-        }
+    /// Results from the network are looked for at least this often. While the
+    /// page loads, scripts wait for each other.
+    fn longest_poll(&self) -> Duration {
+        let loading = matches!(&self.engine, Engine::Live(l) if !l.loaded());
+        Duration::from_millis(if loading { 4 } else { 32 })
+    }
+
+    fn fetch(&mut self, asset: Asset, job: crate::pool::Job) {
         let (client, security, budget) = (&self.client, &self.security, &self.budget);
-        let pool = self.pictures.get_or_insert_with(|| Fetcher::new(client, security, budget, IMAGE_WORKERS));
-        let opts = &self.options.load;
-        for mut request in wanted {
-            self.pictures_in_flight += 1;
-            request.accept = ACCEPT_IMAGE;
-            let url = request.url.to_string();
-            pool.submit(url, Job { request, max_bytes: opts.max_image_bytes, timeout: opts.request_timeout });
-        }
+        let pool = self
+            .assets
+            .fetcher
+            .get_or_insert_with(|| asset_fetcher(client, security, budget, ASSET_WORKERS));
+        self.assets.in_flight += 1;
+        self.assets.fonts_in_flight += usize::from(matches!(asset, Asset::Font { .. }));
+        pool.submit(asset, job);
         self.poll = Duration::from_millis(2);
         self.poll_at = Instant::now();
     }
 
-    /// Takes pictures that have arrived. Returns whether there were any.
-    fn receive_images(&mut self, wait: Duration) -> bool {
+    /// Looks below `roots` for pictures and fonts that are not there yet and
+    /// sends for them.
+    fn find_assets(&mut self, roots: &[NodeId]) {
+        let opts = &self.options.load;
+        let mut jobs = Vec::new();
+        {
+            let v = &mut *self.view.borrow_mut();
+            let Some(styles) = &v.styles else { return };
+            let assets = &mut self.assets;
+            let (cx, base, images) = (&v.cx, &self.base, &mut v.images);
+            self.engine.doc(|doc| {
+                let rules = styles.font_faces();
+                if opts.load_fonts && rules.iter().any(|r| !assets.faces.contains(r)) {
+                    for i in fonts::needed(doc, styles, roots) {
+                        if !assets.faces.contains(&rules[i]) {
+                            assets.faces.push(rules[i].clone());
+                            jobs.extend(font_job(&assets.faces, assets.faces.len() - 1, 0, opts));
+                        }
+                    }
+                }
+                if !opts.load_images {
+                    return;
+                }
+                let found = images::find(doc, styles, base, cx, roots);
+                for e in found.elements {
+                    let Ok(request) = e.request else {
+                        images.by_node.remove(&e.node);
+                        continue;
+                    };
+                    let key = request.url.to_string();
+                    if !images.by_url.contains_key(&key) {
+                        if e.lazy {
+                            assets.lazy.retain(|l| l.0 != e.node);
+                            assets.lazy.push((e.node, request));
+                        } else {
+                            images.by_url.insert(key.clone(), None);
+                            jobs.push(image_job(request, opts));
+                        }
+                    }
+                    images.by_node.insert(e.node, (key, e.density));
+                }
+                for request in found.styles {
+                    if !images.by_url.contains_key(request.url.as_str()) {
+                        images.by_url.insert(request.url.to_string(), None);
+                        jobs.push(image_job(request, opts));
+                    }
+                }
+            });
+        }
+        for (asset, job) in jobs {
+            self.fetch(asset, job);
+        }
+    }
+
+    /// Sends for lazy pictures that are not far from the viewport any more.
+    fn load_near(&mut self) {
+        if self.assets.lazy.is_empty() {
+            return;
+        }
+        let opts = &self.options.load;
+        let mut jobs = Vec::new();
+        {
+            let v = &mut *self.view.borrow_mut();
+            let height = v.viewport().height;
+            let bottom = v.scroll.1 + height * (1.0 + opts.lazy_margin);
+            let (Some(layout), images) = (&v.layout, &mut v.images) else { return };
+            let assets = &mut self.assets;
+            self.engine.doc(|doc| {
+                assets.lazy.retain(|(node, request)| {
+                    if !connected(doc, *node) {
+                        return false;
+                    }
+                    if !is_above(doc, layout, *node, bottom) {
+                        return true;
+                    }
+                    if !images.by_url.contains_key(request.url.as_str()) {
+                        images.by_url.insert(request.url.to_string(), None);
+                        jobs.push(image_job(request.clone(), opts));
+                    }
+                    false
+                });
+            });
+        }
+        for (asset, job) in jobs {
+            self.fetch(asset, job);
+        }
+    }
+
+    /// Takes what has arrived. Returns whether there was anything.
+    fn receive_assets(&mut self, wait: Duration) -> bool {
         let mut any = false;
         let mut wait = wait;
-        while let Some((url, result)) = self.pictures.as_ref().and_then(|p| p.next(wait)) {
+        while let Some((asset, result)) = self.assets.fetcher.as_ref().and_then(|p| p.next(wait)) {
             wait = Duration::ZERO;
             any = true;
-            self.pictures_in_flight = self.pictures_in_flight.saturating_sub(1);
-            let Some(resp) = result.ok().map(|r| r.into_internal()).filter(|r| (200..300).contains(&r.status)) else { continue };
-            let view = self.view.clone();
-            let v = &mut *view.borrow_mut();
-            let images = &mut v.images;
-            let bytes = resp.body.len();
-            if let Ok(id) = images.store.add(Arc::<[u8]>::from(resp.body)) {
-                let (width, height) = images.store.size(id).unwrap_or((0, 0));
-                images.by_url.insert(url, Some(LoadedImage { id, width, height, bytes }));
-                self.pending.layout = true;
-                // A layout made for a script lacks the picture.
-                v.layout_version = None;
+            self.assets.in_flight = self.assets.in_flight.saturating_sub(1);
+            match asset {
+                Asset::Image(url) => {
+                    let v = &mut *self.view.borrow_mut();
+                    let Some(image) = result.ok().and_then(|body| images::add(&v.images.store, body).ok()) else {
+                        continue;
+                    };
+                    let shows = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n);
+                    let before = self.pending.arrived.len();
+                    self.pending.arrived.extend(shows);
+                    // Styles look their pictures up when the page is laid out.
+                    let styles = v.styles.as_ref();
+                    let named = |s: &lean_style::ComputedStyle| {
+                        images::style_urls(s).any(|u| u.split('#').next() == Some(url.as_str()))
+                    };
+                    if before == self.pending.arrived.len() || styles.is_some_and(|s| s.styles().iter().any(|s| named(s))) {
+                        self.pending.layout = true;
+                    }
+                    v.images.by_url.insert(url, Some(image));
+                    // A layout made for a script lacks the picture.
+                    v.layout_version = None;
+                }
+                Asset::Font { rule, source, url } => {
+                    self.assets.fonts_in_flight = self.assets.fonts_in_flight.saturating_sub(1);
+                    match result {
+                        Ok(data) => {
+                            let face = self.assets.faces[rule].clone();
+                            // `optional` means: now or not on this visit.
+                            if !(self.assets.shown && &*face.display == "optional") {
+                                self.assets.fonts.push(PendingFont { rule, face, url, data });
+                                self.assets.fonts_since.get_or_insert_with(Instant::now);
+                            }
+                        }
+                        Err(_) => {
+                            let next = font_job(&self.assets.faces, rule, source + 1, &self.options.load);
+                            if let Some((asset, job)) = next {
+                                self.fetch(asset, job);
+                            }
+                        }
+                    }
+                }
             }
         }
-        if self.pictures_in_flight == 0 {
-            self.pictures = None;
+        if self.assets.in_flight == 0 {
+            self.assets.fetcher = None;
         }
         any
+    }
+
+    /// Registers the fonts that are here once all are, or some have waited a
+    /// while, so that the page is laid out once and not for each.
+    fn use_fonts(&mut self, now: bool) {
+        let waited = self.assets.fonts_since.is_some_and(|t| t.elapsed() >= FONT_ROUND);
+        if self.assets.fonts.is_empty() || !(now || waited || self.assets.fonts_in_flight == 0) {
+            return;
+        }
+        self.assets.fonts_since = None;
+        let mut new = std::mem::take(&mut self.assets.fonts);
+        new.sort_by_key(|f| f.rule);
+        let v = &mut *self.view.borrow_mut();
+        let context = v.fonts.get_or_insert_with(FontContext::new);
+        let origin = origin(self.page_url);
+        for f in new {
+            self.pending.layout |= fonts::register(context, &origin, &f.face, &f.url, f.data);
+        }
+        v.layout_version = None;
     }
 
     // ----- size, scrolling, visibility -----
@@ -1651,6 +1867,7 @@ impl<'a> PageSession<'a> {
 
     fn scrolled(&mut self, x: f32, y: f32) {
         let old = std::mem::replace(&mut self.view.borrow_mut().scroll, (x, y));
+        self.load_near();
         if old == (x, y) || self.bridge.is_none() {
             return;
         }
@@ -1661,47 +1878,6 @@ impl<'a> PageSession<'a> {
             let root = self.engine.doc(|d| d.root());
             self.fire_plain(root, "scroll", true);
         }
-    }
-
-    /// Scrolls so that an element is in view.
-    fn scroll_into_view(&mut self, node: NodeId, block: &str) {
-        let Some((rect, false)) = self.rect_of(node) else { return };
-        let (view, (x, y)) = {
-            let v = self.view.borrow();
-            (v.viewport(), v.scroll)
-        };
-        let (top, bottom) = (rect.y, rect.bottom());
-        let to = match block {
-            "center" => (top + bottom - view.height) / 2.0,
-            "end" => bottom - view.height,
-            "nearest" if top < y => top,
-            "nearest" if bottom > y + view.height => bottom - view.height,
-            "nearest" => y,
-            _ => top,
-        };
-        let max = self.limits();
-        let to = to.clamp(0.0, max.1);
-        if to != y {
-            self.updates.push(Update::ScrollTo(x, to));
-        }
-    }
-
-    /// The box of an element, and whether it is relative to the viewport.
-    fn rect_of(&self, node: NodeId) -> Option<(Rect, bool)> {
-        let v = &mut *self.view.borrow_mut();
-        let fonts = v.fonts.get_or_insert_with(FontContext::new);
-        let (styles, layout) = (v.styles.as_ref()?, v.layout.as_ref()?);
-        let rect = self.engine.doc(|doc| self.hits.rect(&Scene { doc, styles, layout, fonts }, node))?;
-        let fixed = self.engine.doc(|doc| v.is_fixed(doc, node));
-        Some((rect, fixed))
-    }
-
-    /// The innermost element at a point of the viewport.
-    fn hit(&self, point: (f32, f32)) -> Option<NodeId> {
-        let v = &mut *self.view.borrow_mut();
-        let fonts = v.fonts.get_or_insert_with(FontContext::new);
-        let (styles, layout, scroll) = (v.styles.as_ref()?, v.layout.as_ref()?, v.scroll);
-        self.engine.doc(|doc| self.hits.hit(&Scene { doc, styles, layout, fonts }, point, scroll))
     }
 
     fn set_visible(&mut self, on: bool, now: Instant) {
@@ -1724,7 +1900,11 @@ impl<'a> PageSession<'a> {
     /// text.
     pub fn drop_caches(&mut self) {
         let v = &mut *self.view.borrow_mut();
-        v.fonts = None;
+        // What the page brought cannot be found again like system fonts.
+        match &v.fonts {
+            Some(f) if f.memory_usage().registered_font_bytes > 0 => drop(f.purge()),
+            _ => v.fonts = None,
+        }
         v.old = None;
         v.images.store.purge_decoded();
         if let Some(l) = &v.layout {
@@ -1804,6 +1984,12 @@ impl<'a> PageSession<'a> {
     fn follow_fragment(&mut self) {
         self.mark_target();
         self.refresh();
+        let fragment = self.url.fragment().unwrap_or("").to_owned();
+        if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
+            if self.rect_of(target).is_some() {
+                return self.scroll_into_view(target, "start");
+            }
+        }
         if let Some(y) = self.anchor() {
             let y = y.clamp(0.0, self.limits().1);
             let x = self.view.borrow().scroll.0;

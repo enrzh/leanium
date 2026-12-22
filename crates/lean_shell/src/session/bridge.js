@@ -252,12 +252,31 @@
   method(window, 'scrollBy', scroller(true));
   const E = window.Element.prototype;
   const isRoot = (e) => e === document.documentElement;
-  getter(E, 'scrollTop', function () { return isRoot(this) ? window.scrollY : 0; },
-    function (v) { if (isRoot(this)) scrollTo(window.scrollX, v); });
-  getter(E, 'scrollLeft', function () { return isRoot(this) ? window.scrollX : 0; },
-    function (v) { if (isRoot(this)) scrollTo(v, window.scrollY); });
+  // Offset and size of the content of an element that scrolls, as x, y, width
+  // and height; all zero for others. With arguments it is scrolled there.
+  const measure = (element, ...to) => {
+    if (to.length) post('scrollbox', number(to[0]), number(to[1]));
+    else post('measure');
+    return apply(rect, element, []);
+  };
+  getter(E, 'scrollTop', function () { return isRoot(this) ? window.scrollY : measure(this).y; },
+    function (v) { if (isRoot(this)) scrollTo(window.scrollX, v); else measure(this, measure(this).x, v); });
+  getter(E, 'scrollLeft', function () { return isRoot(this) ? window.scrollX : measure(this).x; },
+    function (v) { if (isRoot(this)) scrollTo(v, window.scrollY); else measure(this, v, measure(this).y); });
   for (const key of ['scrollTo', 'scroll', 'scrollBy']) {
-    method(E, key, function (...args) { if (isRoot(this)) window[key](...args); });
+    method(E, key, function (x, y) {
+      if (isRoot(this)) return window[key](x, y);
+      if (typeof x === 'object' && x !== null) ({ left: x, top: y } = x);
+      const now = measure(this);
+      if (key === 'scrollBy') measure(this, now.x + number(x ?? 0), now.y + number(y ?? 0));
+      else measure(this, x ?? now.x, y ?? now.y);
+    });
+  }
+  for (const [key, size] of [['scrollWidth', 'width'], ['scrollHeight', 'height']]) {
+    const d = own(E, key);
+    getter(E, key, function () {
+      return (isRoot(this) ? 0 : Math.round(measure(this)[size])) || (d?.get ? apply(d.get, this, []) : 0);
+    });
   }
   method(E, 'scrollIntoView', function scrollIntoView(how) {
     const block = how === false ? 'end' : how?.block ?? 'start';

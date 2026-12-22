@@ -147,7 +147,7 @@ pub(crate) fn decode_css(url: &str, res: Result<Response, String>) -> Result<Loa
     let (text, _, _) = encoding.decode(&resp.body);
     let final_url = (resp.final_url != url).then_some(resp.final_url);
     Ok(LoadedCss {
-        text: text.into_owned(),
+        text: crate::svg::expose(text.into_owned()),
         final_url,
     })
 }

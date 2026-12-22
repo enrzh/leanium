@@ -537,6 +537,26 @@ const NO_COMPILER: &str = r#"(evalAllowed, handlersAllowed) => {
   }
 }"#;
 
+/// How far the scripts of a document have come.
+struct Course {
+    started: Instant,
+    /// `async` scripts whose place in the document was not reached yet.
+    held: VecDeque<usize>,
+    phase: When,
+    at: usize,
+}
+
+/// What [`Driver::step_document`] did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// A script ran, or something has arrived.
+    Ran,
+    /// The next script is not here yet.
+    Waiting,
+    /// `DOMContentLoaded` was fired.
+    Done,
+}
+
 impl<'a> Driver<'a> {
     /// Starts the engine and applies the policies that concern the compiler,
     /// before anything of the page runs. A failure gives the document back.
@@ -919,9 +939,15 @@ impl<'a> Driver<'a> {
         started.elapsed() >= self.opts.overall_deadline
     }
 
-    /// Runs the scripts of the document up to `DOMContentLoaded`. Returns early
-    /// when `cancelled` says so.
-    fn run_document(&mut self, cancelled: &dyn Fn() -> bool) {
+    /// Runs the scripts of the document up to `DOMContentLoaded`.
+    fn run_document(&mut self) {
+        let mut course = self.begin_document();
+        while self.step_document(&mut course, Duration::from_millis(20)) != Step::Done {}
+    }
+
+    /// Prepares running the scripts of the document one by one with
+    /// [`step_document`](Self::step_document).
+    fn begin_document(&mut self) -> Course {
         let started = Instant::now();
         for i in 0..self.scripts.len() {
             let script = &mut self.scripts[i];
@@ -940,57 +966,63 @@ impl<'a> Driver<'a> {
         // An `async` script can be here before the first script runs, but the
         // parser would have run the ones in front of it by then. Until those
         // are done it counts as one in order, so that nobody starts it.
-        let mut held: VecDeque<usize> =
+        let held: VecDeque<usize> =
             (0..self.scripts.len()).filter(|i| self.scripts[*i].when == When::Async).collect();
         for i in &held {
             self.scripts[*i].when = When::InOrder;
         }
         self.collect();
         self.deliver();
+        Course { started, held, phase: When::InOrder, at: 0 }
+    }
 
-        for phase in [When::InOrder, When::Deferred] {
-            for i in 0..self.scripts.len() {
-                if held.front() == Some(&i) {
-                    held.pop_front();
-                    self.scripts[i].when = When::Async;
-                    if self.is_ready(i) {
-                        self.run(i);
-                    }
+    /// Runs the next script of the document, or waits for it for `wait`.
+    fn step_document(&mut self, course: &mut Course, wait: Duration) -> Step {
+        loop {
+            let i = course.at;
+            if i >= self.scripts.len() {
+                if course.phase == When::InOrder {
+                    (course.phase, course.at) = (When::Deferred, 0);
                     continue;
                 }
-                if self.scripts[i].when != phase {
-                    continue;
-                }
-                // Waiting here is waiting for the page itself, so it is not
-                // charged to the budget, only to the load as a whole.
-                while !self.is_ready(i)
-                    && self.in_flight > 0
-                    && !self.left.is_zero()
-                    && !self.overall_deadline_passed(started)
-                {
-                    if cancelled() {
-                        return;
-                    }
-                    self.receive(Duration::from_millis(20));
-                }
-                while self.receive(Duration::ZERO) {}
                 self.run_ready_modules();
-                if cancelled() {
-                    return;
-                }
-                self.run(i);
+                self.enter(|js| {
+                    js.fire_dom_content_loaded();
+                    Ok(())
+                });
+                return Step::Done;
             }
+            if course.held.front() == Some(&i) {
+                course.held.pop_front();
+                course.at += 1;
+                self.scripts[i].when = When::Async;
+                if self.is_ready(i) {
+                    self.run(i);
+                    return Step::Ran;
+                }
+                continue;
+            }
+            if self.scripts[i].when != course.phase {
+                course.at += 1;
+                continue;
+            }
+            // Waiting here is waiting for the page itself, so it is not
+            // charged to the budget, only to the load as a whole.
+            let hopeful = self.in_flight > 0 && !self.left.is_zero() && !self.overall_deadline_passed(course.started);
+            if !self.is_ready(i) && hopeful {
+                return if self.receive(wait) { Step::Ran } else { Step::Waiting };
+            }
+            while self.receive(Duration::ZERO) {}
+            self.run_ready_modules();
+            course.at += 1;
+            self.run(i);
+            return Step::Ran;
         }
-        self.run_ready_modules();
-        self.enter(|js| {
-            js.fire_dom_content_loaded();
-            Ok(())
-        });
     }
 
     /// The whole life of the page.
     fn page(&mut self) {
-        self.run_document(&|| false);
+        self.run_document();
 
         // `load` waits for async scripts and for what scripts inserted.
         while self.pending_before_load() && !self.left.is_zero() {

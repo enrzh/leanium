@@ -6,12 +6,13 @@ use std::fmt;
 use std::time::Duration;
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_paint::{ImageId, ImageStore};
-use lean_style::{SheetSet, StyleMap, Url};
+use lean_paint::{FontContext, ImageId, ImageStore};
+use lean_style::{FontFace, SheetSet, StyleMap, Url};
 
 use crate::options::Viewport;
 use crate::scripts::ScriptReport;
 use crate::security::{Initiator, PageSecurity};
+use crate::svg::Drawings;
 
 /// What kind of resource an error is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +25,8 @@ pub enum ResourceKind {
     Image,
     /// A script or module.
     Script,
+    /// A web font.
+    Font,
 }
 
 /// A sub-resource that could not be used. The page still renders.
@@ -124,7 +127,21 @@ pub struct LoadedImages {
     /// Holds the encoded files; decodes them when painting.
     pub store: ImageStore,
     pub(crate) by_url: HashMap<String, LoadedImage>,
-    pub(crate) by_node: HashMap<NodeId, String>,
+    /// The URL an element shows, and its pixels per CSS px.
+    pub(crate) by_node: HashMap<NodeId, (String, f32)>,
+    /// Pictures made from inline `<svg>` elements.
+    pub(crate) drawings: RefCell<Drawings>,
+    /// The fonts of the page until they are registered.
+    pub(crate) fonts: RefCell<Vec<PendingFont>>,
+}
+
+/// An unpacked web font.
+pub(crate) struct PendingFont {
+    /// The number of its rule.
+    pub rule: usize,
+    pub face: FontFace,
+    pub url: String,
+    pub data: Vec<u8>,
 }
 
 impl LoadedImages {
@@ -133,22 +150,37 @@ impl LoadedImages {
             store,
             by_url: HashMap::new(),
             by_node: HashMap::new(),
+            drawings: RefCell::default(),
+            fonts: RefCell::default(),
         }
     }
 
     /// The image at an absolute URL.
     pub fn get(&self, url: &str) -> Option<&LoadedImage> {
-        self.by_url.get(url)
+        self.by_url.get(url).or_else(|| self.by_url.get(url.split_once('#')?.0))
     }
 
-    /// The image an `<img>` element shows after `srcset`/`<picture>` selection.
+    /// Pixels of that image per CSS px of the element.
+    pub fn density(&self, node: NodeId) -> f32 {
+        self.by_node.get(&node).map_or(1.0, |u| u.1)
+    }
+
+    /// Hands the web fonts of the page over to a font context. Does nothing
+    /// the second time.
+    pub fn register_fonts(&self, origin: &str, fonts: &FontContext) {
+        for f in self.fonts.take() {
+            crate::fonts::register(fonts, origin, &f.face, &f.url, f.data);
+        }
+    }
+
+    /// The image an element shows, for `<img>` after `srcset`/`<picture>` selection.
     pub fn for_node(&self, node: NodeId) -> Option<&LoadedImage> {
-        self.by_node.get(&node).and_then(|u| self.by_url.get(u))
+        self.by_node.get(&node).and_then(|u| self.by_url.get(&u.0))
     }
 
-    /// The URL chosen for an `<img>` element, even if it failed to load.
+    /// The URL chosen for an element, even if it failed to load.
     pub fn url_for_node(&self, node: NodeId) -> Option<&str> {
-        self.by_node.get(&node).map(String::as_str)
+        self.by_node.get(&node).map(|u| u.0.as_str())
     }
 
     /// Number of distinct images.

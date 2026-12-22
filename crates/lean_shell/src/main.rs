@@ -110,6 +110,7 @@ fn run(args: &Args) -> ExitCode {
         viewport,
         load_images: !args.no_images,
         scripts: args.scripts.clone(),
+        lazy_margin: if args.full_page { f32::INFINITY } else { LoadOptions::default().lazy_margin },
         ..LoadOptions::default()
     };
     if let Some(secs) = args.timeout {

@@ -1,0 +1,453 @@
+//! Web fonts: which faces of the page's `@font-face` rules its text needs, and
+//! from where.
+//!
+//! A face is fetched only if some displayed text asks for its family with a
+//! weight and slant it is the best match for, and its `unicode-range` has a
+//! character of that text. `lean_paint` ranks the faces the same way when it
+//! draws.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use lean_dom::{atoms as a, Document, NodeId, NodeKind};
+use lean_paint::{FontContext, FontFaceStyle};
+use lean_style::{
+    ComputedStyle, Content, ContentItem, Display, FontFace, FontFamily, FontSource, FontStyle, StyleMap,
+    TextTransform, Url,
+};
+
+use crate::security::{Destination, SubresourceRequest};
+
+/// Unpacked fonts that stay registered from one page of a site to the next.
+const KEEP: usize = 12 << 20;
+
+/// Calls `visit` for `root` and every element below it that is not inside
+/// `display: none`. What is around `root` is not looked at.
+pub(crate) fn walk_displayed<'a>(
+    doc: &'a Document,
+    styles: &'a StyleMap,
+    root: NodeId,
+    mut visit: impl FnMut(NodeId, Option<&'a Rc<ComputedStyle>>),
+) {
+    let mut node = root;
+    loop {
+        let element = doc.is_element(node);
+        let style = if element { styles.get(node) } else { None };
+        let shown = style.is_none_or(|s| s.layout.display != Display::None);
+        if element && shown {
+            visit(node, style);
+        }
+        if let Some(child) = doc.first_child(node).filter(|_| shown) {
+            node = child;
+            continue;
+        }
+        loop {
+            if node == root {
+                return;
+            }
+            if let Some(next) = doc.next_sibling(node) {
+                node = next;
+                break;
+            }
+            let Some(parent) = doc.parent(node) else { return };
+            node = parent;
+        }
+    }
+}
+
+/// A set of characters.
+#[derive(Default)]
+struct Characters {
+    /// One bit for each of the first 65,536, in blocks of 64.
+    basic: Vec<u64>,
+    other: HashSet<char>,
+}
+
+impl Characters {
+    fn add(&mut self, text: &str, transform: TextTransform) {
+        if self.basic.is_empty() {
+            self.basic = vec![0; 1024];
+        }
+        for c in text.chars() {
+            if c.is_whitespace() || c.is_control() {
+                continue;
+            }
+            self.insert(c);
+            if transform != TextTransform::None && c.is_alphabetic() {
+                c.to_uppercase().chain(c.to_lowercase()).for_each(|c| self.insert(c));
+            }
+        }
+    }
+
+    fn insert(&mut self, c: char) {
+        match self.basic.get_mut(c as usize >> 6) {
+            Some(block) => *block |= 1 << (c as u32 & 63),
+            None => {
+                self.other.insert(c);
+            }
+        }
+    }
+
+    /// The bits of the block starting at `64 * i` that lie in the ranges.
+    fn mask(ranges: &[(u32, u32)], i: usize) -> u64 {
+        if ranges.is_empty() {
+            return u64::MAX;
+        }
+        let start = i as u32 * 64;
+        let mut mask = 0;
+        for &(low, high) in ranges {
+            if low > start + 63 || high < start {
+                continue;
+            }
+            let (from, to) = (low.max(start) - start, high.min(start + 63) - start);
+            mask |= (u64::MAX >> (63 - to)) & (u64::MAX << from);
+        }
+        mask
+    }
+
+    fn intersects(&self, ranges: &[(u32, u32)]) -> bool {
+        self.basic.iter().enumerate().any(|(i, b)| *b != 0 && b & Self::mask(ranges, i) != 0)
+            || self.other.iter().any(|c| in_ranges(ranges, *c as u32))
+    }
+
+    fn remove(&mut self, ranges: &[(u32, u32)]) {
+        for (i, b) in self.basic.iter_mut().enumerate().filter(|(_, b)| **b != 0) {
+            *b &= !Self::mask(ranges, i);
+        }
+        self.other.retain(|c| !in_ranges(ranges, *c as u32));
+    }
+
+    /// Leaves only characters without a meaning of their own, which icon fonts
+    /// use: no system font has them.
+    fn keep_private(&mut self) {
+        for (i, b) in self.basic.iter_mut().enumerate() {
+            *b &= Self::mask(&[(0xe000, 0xf8ff)], i);
+        }
+        self.other.retain(|c| *c as u32 >= 0xf0000);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.basic.iter().all(|b| *b == 0) && self.other.is_empty()
+    }
+}
+
+fn in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
+    ranges.is_empty() || ranges.iter().any(|r| (r.0..=r.1).contains(&c))
+}
+
+fn slant(face: &FontFace) -> FontFaceStyle {
+    match face.style {
+        Some(FontStyle::Italic) => FontFaceStyle::Italic,
+        Some(FontStyle::Oblique) => FontFaceStyle::Oblique,
+        _ => FontFaceStyle::Normal,
+    }
+}
+
+/// How well a face fits, best first: slant, side of the weight, distance.
+fn rank(face: &FontFace, weight: u16, italic: bool) -> (u8, u8, u16) {
+    let style = match (italic, slant(face)) {
+        (true, FontFaceStyle::Italic) | (false, FontFaceStyle::Normal) => 0,
+        (_, FontFaceStyle::Oblique) => 1,
+        _ => 2,
+    };
+    let (low, high) = face.weight;
+    if low > weight {
+        // Up to 500 counts as regular; light text prefers lighter faces.
+        let side = match weight {
+            0..400 => 2,
+            400..=500 if low > 500 => 3,
+            _ => 1,
+        };
+        (style, side, low - weight)
+    } else if high < weight {
+        (style, if weight < 400 { 1 } else { 2 }, weight - high)
+    } else {
+        (style, 0, 0)
+    }
+}
+
+/// Text that asks for the same font.
+struct Use {
+    families: Rc<ComputedStyle>,
+    weight: u16,
+    italic: bool,
+    characters: Characters,
+}
+
+/// Indices of the rules in `styles.font_faces()` that the text below `roots`
+/// needs, in their order.
+pub(crate) fn needed(doc: &Document, styles: &StyleMap, roots: &[NodeId]) -> Vec<usize> {
+    let faces = styles.font_faces();
+    if faces.is_empty() {
+        return Vec::new();
+    }
+    let mut families: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, face) in faces.iter().enumerate() {
+        // `lean_paint` knows no widths; of a family that has several, only
+        // the normal one is used.
+        families.entry(face.family.trim().to_lowercase()).or_default().push(i);
+    }
+    for list in families.values_mut() {
+        let normal = |i: &usize| (faces[*i].stretch.0..=faces[*i].stretch.1).contains(&1.0);
+        if list.iter().any(normal) {
+            list.retain(normal);
+        }
+    }
+
+    let mut uses: Vec<Use> = Vec::new();
+    // By style; `None` if it names no family that has rules.
+    let mut known: HashMap<*const ComputedStyle, Option<usize>> = HashMap::new();
+    let mut add = |style: &Rc<ComputedStyle>, text: &str| {
+        if text.trim_ascii().is_empty() {
+            return;
+        }
+        let slot = *known.entry(Rc::as_ptr(style)).or_insert_with(|| {
+            let t = &style.text;
+            let named = |f: &FontFamily| matches!(f, FontFamily::Named(n) if families.contains_key(&n.trim().to_lowercase()));
+            if !t.font_family.iter().any(named) {
+                return None;
+            }
+            let (weight, italic) = (t.font_weight, t.font_style != FontStyle::Normal);
+            let same = |u: &Use| {
+                (u.weight, u.italic) == (weight, italic) && u.families.text.font_family == t.font_family
+            };
+            Some(uses.iter().position(same).unwrap_or_else(|| {
+                uses.push(Use { families: style.clone(), weight, italic, characters: Characters::default() });
+                uses.len() - 1
+            }))
+        });
+        if let Some(i) = slot {
+            uses[i].characters.add(text, style.text.text_transform);
+        }
+    };
+    let mut look = |node: NodeId, style: Option<&Rc<ComputedStyle>>| {
+        let Some(style) = style else { return };
+        for child in doc.children(node).filter(|&c| doc.kind(c) == Some(NodeKind::Text)) {
+            add(style, doc.text(child).unwrap_or(""));
+        }
+        if matches!(doc.tag(node), Some(a::INPUT | a::TEXTAREA)) {
+            for name in [a::VALUE, a::PLACEHOLDER] {
+                add(style, doc.attr(node, name).unwrap_or(""));
+            }
+        }
+        if style.layout.display == Display::ListItem {
+            add(style, "0123456789.");
+        }
+        for pseudo in [styles.before(node), styles.after(node)].into_iter().flatten() {
+            let Content::Items(items) = &pseudo.rare.content else { continue };
+            for item in items.iter() {
+                match item {
+                    ContentItem::String(s) => add(pseudo, s),
+                    ContentItem::Attr(name) => add(pseudo, doc.attr_by_name(node, name).unwrap_or("")),
+                    ContentItem::Url(_) => {}
+                    _ => add(pseudo, "0123456789\u{201c}\u{201d}\u{2018}\u{2019}"),
+                }
+            }
+        }
+    };
+    for &root in roots {
+        walk_displayed(doc, styles, root, &mut look);
+    }
+
+    let mut out = vec![false; faces.len()];
+    for mut u in uses {
+        for family in u.families.text.font_family.iter() {
+            let FontFamily::Named(name) = family else {
+                // The system has every character that is not private.
+                u.characters.keep_private();
+                continue;
+            };
+            let Some(list) = families.get(&name.trim().to_lowercase()) else { continue };
+            let best = list.iter().map(|i| rank(&faces[*i], u.weight, u.italic)).min();
+            let group = || list.iter().filter(|i| Some(rank(&faces[**i], u.weight, u.italic)) == best);
+            for &i in group() {
+                out[i] |= u.characters.intersects(&faces[i].unicode_range);
+            }
+            for &i in group() {
+                u.characters.remove(&faces[i].unicode_range);
+            }
+            if u.characters.is_empty() {
+                break;
+            }
+        }
+    }
+    (0..faces.len()).filter(|i| out[*i]).collect()
+}
+
+/// The first usable source from `from` on, and its position. `format()` rules
+/// out what cannot be read without fetching it.
+///
+/// `local()` is passed over: `lean_paint` cannot give a system font another
+/// name. The rest of the `font-family` list usually names the same font.
+pub(crate) fn source(face: &FontFace, from: usize) -> Option<(usize, SubresourceRequest)> {
+    face.sources.iter().enumerate().skip(from).find_map(|(i, source)| {
+        let FontSource::Url { url, format } = source else { return None };
+        let format = format.as_deref().unwrap_or("");
+        let known = matches!(
+            format.strip_suffix("-variations").unwrap_or(format),
+            "" | "woff2" | "woff" | "truetype" | "opentype" | "collection"
+        );
+        let url = Url::parse(url).ok().filter(|_| known)?;
+        // Old pages list files that no engine reads any more.
+        let old = [".eot", ".svg", ".svgz"].iter().any(|e| url.path().to_ascii_lowercase().ends_with(e));
+        let mut request = SubresourceRequest::new(url, Destination::Font);
+        request.accept = "font/woff2,font/woff;q=0.9,*/*;q=0.8";
+        (!old).then_some((i, request))
+    })
+}
+
+/// The descriptors as `lean_paint` takes them.
+pub(crate) fn descriptors(face: &FontFace) -> lean_paint::FontFace {
+    lean_paint::FontFace {
+        family: face.family.trim().to_owned(),
+        weight: face.weight,
+        style: slant(face),
+        unicode_range: face.unicode_range.clone(),
+    }
+}
+
+// ----- from page to page -----
+
+/// A registered face: what the page's rule said, and where it came from.
+#[derive(Clone, PartialEq)]
+struct Kept {
+    face: lean_paint::FontFace,
+    url: String,
+}
+
+#[derive(Default)]
+struct Registry {
+    /// The origin of the pages that may use them.
+    origin: String,
+    faces: Vec<Kept>,
+    /// What the context reports for exactly these.
+    bytes: usize,
+}
+
+thread_local! {
+    /// What is registered in the font context of this thread. A context has no
+    /// list of its own; the number of bytes tells whether this is the one.
+    static REGISTRY: RefCell<Registry> = RefCell::default();
+}
+
+/// Registers the font of a rule, fetched for a page of `origin`.
+pub(crate) fn register(fonts: &FontContext, origin: &str, rule: &FontFace, url: &str, data: Vec<u8>) -> bool {
+    let face = descriptors(rule);
+    let before = fonts.memory_usage().registered_font_bytes;
+    if fonts.register_font_face(data, face.clone()).is_err() {
+        return false;
+    }
+    REGISTRY.with_borrow_mut(|r| {
+        if r.origin != origin || r.bytes != before {
+            *r = Registry { origin: origin.to_owned(), ..Registry::default() };
+        }
+        r.faces.push(Kept { face, url: url.to_owned() });
+        r.bytes = fonts.memory_usage().registered_font_bytes;
+    });
+    true
+}
+
+/// Before a page is drawn with a context that another page has used: keeps the
+/// faces registered if the rules of this page ask for all of them too, else
+/// drops them, so that they cannot stand in for other fonts. Returns the rules
+/// that have their font.
+pub(crate) fn reuse(fonts: &FontContext, origin: &str, rules: &[FontFace]) -> Vec<usize> {
+    let bytes = fonts.memory_usage().registered_font_bytes;
+    if bytes == 0 {
+        return Vec::new();
+    }
+    let found = REGISTRY.with_borrow(|r| {
+        if r.origin != origin || r.bytes != bytes || bytes > KEEP {
+            return None;
+        }
+        let names = |rule: &FontFace, url: &str| {
+            rule.sources.iter().any(|s| matches!(s, FontSource::Url { url: u, .. } if **u == *url))
+        };
+        let position =
+            |k: &Kept| rules.iter().position(|rule| names(rule, &k.url) && descriptors(rule) == k.face);
+        r.faces.iter().map(position).collect::<Option<Vec<usize>>>()
+    });
+    found.unwrap_or_else(|| {
+        fonts.clear_font_faces();
+        REGISTRY.take();
+        Vec::new()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lean_style::StyleContext;
+
+    fn needs(css: &str, body: &str) -> Vec<usize> {
+        let html = format!("<!doctype html><style>{css}</style><body>{body}");
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let cx = StyleContext::new(400.0, 300.0).with_base_url("https://a.test/");
+        needed(&doc, &lean_style::compute_styles(&doc, &cx), &[doc.root()])
+    }
+
+    const FACES: &str = "@font-face{font-family:A;src:url(0)} \
+         @font-face{font-family:A;font-weight:700;src:url(1)} \
+         @font-face{font-family:A;font-style:italic;src:url(2)} \
+         @font-face{font-family:B;src:url(3);unicode-range:U+0-ff} \
+         @font-face{font-family:B;src:url(4);unicode-range:U+400-4ff} \
+         @font-face{font-family:C;src:url(5)} \
+         @font-face{font-family:Icons;src:url(6)}";
+
+    #[test]
+    fn only_faces_with_text() {
+        assert_eq!(needs(FACES, "nothing uses them"), []);
+        assert_eq!(needs(FACES, "<p style='font-family:a'> </p><p style='font-family:A;display:none'>x</p>"), []);
+        assert_eq!(needs(FACES, "<p style='font-family:a'>x</p>"), [0]);
+        assert_eq!(needs(FACES, "<p style='font-family:A'>x <b>y</b> <i>z</i></p>"), [0, 1, 2]);
+        // 500 falls back to 400, 600 to 700.
+        assert_eq!(needs(FACES, "<p style='font-family:A;font-weight:500'>x</p>"), [0]);
+        assert_eq!(needs(FACES, "<p style='font-family:A;font-weight:600'>x</p>"), [1]);
+    }
+
+    #[test]
+    fn ranges_and_fallbacks() {
+        assert_eq!(needs(FACES, "<p style='font-family:B'>latin</p>"), [3]);
+        assert_eq!(needs(FACES, "<p style='font-family:B'>\u{416}</p>"), [4]);
+        assert_eq!(needs(FACES, "<p style='font-family:B'>x\u{416}</p>"), [3, 4]);
+        // C is for what B lacks, but not behind a system font.
+        assert_eq!(needs(FACES, "<p style='font-family:B,C'>x</p>"), [3]);
+        assert_eq!(needs(FACES, "<p style='font-family:B,C'>x\u{4e00}</p>"), [3, 5]);
+        assert_eq!(needs(FACES, "<p style='font-family:sans-serif,C'>x\u{4e00}</p>"), []);
+        assert_eq!(needs(FACES, "<p style='font-family:sans-serif,Icons'>x\u{e001}\u{f0001}</p>"), [6]);
+        assert_eq!(needs(FACES, "<p style='font-family:B;text-transform:uppercase'>\u{ff}</p>"), [3]);
+    }
+
+    #[test]
+    fn generated_text_and_forms_count() {
+        let css = format!("{FACES} .i::before{{content:'\\e001';font-family:Icons}} .e::before{{font-family:C}}");
+        assert_eq!(needs(&css, "<i class=i></i><i class=e></i>"), [6]);
+        assert_eq!(needs(FACES, "<input placeholder=x style='font-family:C'>"), [5]);
+    }
+
+    #[test]
+    fn sources_in_order() {
+        let css = "@font-face{font-family:A;src:local(A),url(a.eot),url(a.x) format('embedded-opentype'),\
+                   url(a.woff2) format('woff2'),url(a.ttf)}";
+        let html = format!("<style>{css}</style>");
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let cx = StyleContext::new(400.0, 300.0).with_base_url("https://a.test/");
+        let styles = lean_style::compute_styles(&doc, &cx);
+        let face = &styles.font_faces()[0];
+        let (i, first) = source(face, 0).unwrap();
+        assert_eq!(first.url.as_str(), "https://a.test/a.woff2");
+        let (i, second) = source(face, i + 1).unwrap();
+        assert_eq!(second.url.as_str(), "https://a.test/a.ttf");
+        assert!(source(face, i + 1).is_none());
+    }
+
+    #[test]
+    fn masks() {
+        assert_eq!(Characters::mask(&[], 3), u64::MAX);
+        assert_eq!(Characters::mask(&[(0, 0)], 0), 1);
+        assert_eq!(Characters::mask(&[(63, 64)], 0), 1 << 63);
+        assert_eq!(Characters::mask(&[(63, 64)], 1), 1);
+        assert_eq!(Characters::mask(&[(0, u32::MAX)], 1023), u64::MAX);
+    }
+}

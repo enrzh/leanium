@@ -32,6 +32,10 @@ pub enum Destination {
     Style,
     /// An image.
     Image,
+    /// A font of an `@font-face` rule.
+    Font,
+    /// What `<object>` or `<embed>` shows.
+    Object,
     /// `fetch` and `XMLHttpRequest`: the page's own code reads it.
     Connect,
 }
@@ -42,6 +46,8 @@ impl Destination {
             Destination::Script | Destination::Module => CspUse::Script,
             Destination::Style => CspUse::Style,
             Destination::Image => CspUse::Image,
+            Destination::Font => CspUse::Font,
+            Destination::Object => CspUse::Object,
             Destination::Connect => CspUse::Connect,
         }
     }
@@ -102,7 +108,7 @@ impl SubresourceRequest {
     /// A `GET` with the mode and credentials that elements without a
     /// `crossorigin` attribute, or `fetch()` without options, use.
     pub fn new(url: Url, destination: Destination) -> SubresourceRequest {
-        let cors = matches!(destination, Destination::Module | Destination::Connect);
+        let cors = matches!(destination, Destination::Module | Destination::Font | Destination::Connect);
         SubresourceRequest {
             url,
             destination,
@@ -502,7 +508,7 @@ fn type_check(response: &Response, destination: Destination) -> Result<(), Strin
             never || (nosniff && !is_javascript(kind))
         }
         Destination::Style => nosniff && kind != "text/css",
-        Destination::Image | Destination::Connect => false,
+        Destination::Image | Destination::Font | Destination::Object | Destination::Connect => false,
     };
     if !bad {
         return Ok(());

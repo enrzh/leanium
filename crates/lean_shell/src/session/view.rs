@@ -6,10 +6,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{atoms, Document, NodeId};
 use lean_js::{DomView, FetchRequest, JsError, JsHost, LogLevel};
-use lean_layout::{layout_document, LayoutResult, ResolvedImage, Size};
-use lean_paint::{FontContext, ImageStore};
+use lean_layout::{layout_document, Change, LayoutResult, ResolvedImage, Size, Updated};
+use lean_paint::{FontContext, ImageStore, Point};
 use lean_style::{
     compute_styles_with, ElementStates, MediaQueryList, Position, SheetSet, StyleContext, StyleMap,
 };
@@ -17,7 +17,9 @@ use lean_style::{
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache};
 use crate::page::LoadedImage;
+use crate::render::resolved;
 use crate::script_host::{too_deep, Services, ShellHost};
+use crate::svg::Drawings;
 
 /// Scripts can have style and layout computed for this long per task. After
 /// that they get the last answers, however old.
@@ -30,26 +32,30 @@ pub(crate) struct Images {
     pub store: ImageStore,
     /// By absolute URL; `None` for those that are on their way or failed.
     pub by_url: HashMap<String, Option<LoadedImage>>,
-    /// What `<img>` elements show.
-    pub by_node: HashMap<NodeId, String>,
+    /// What elements show, and its pixels per CSS px.
+    pub by_node: HashMap<NodeId, (String, f32)>,
+    /// Pictures made from inline `<svg>` elements.
+    pub drawings: RefCell<Drawings>,
 }
 
 impl Images {
     fn at(&self, url: &str) -> Option<&LoadedImage> {
-        self.by_url.get(url)?.as_ref()
+        self.by_url.get(url).or_else(|| self.by_url.get(url.split_once('#')?.0))?.as_ref()
     }
 }
 
-fn resolved(image: &LoadedImage) -> ResolvedImage {
-    ResolvedImage { id: image.id, size: Size::new(image.width as f32, image.height as f32) }
-}
+struct Resolver<'a>(&'a Images, &'a StyleMap);
 
-impl lean_layout::ImageResolver for Images {
-    fn element_image(&self, _: &Document, element: NodeId) -> Option<ResolvedImage> {
-        self.at(self.by_node.get(&element)?).map(resolved)
+impl lean_layout::ImageResolver for Resolver<'_> {
+    fn element_image(&self, doc: &Document, element: NodeId) -> Option<ResolvedImage> {
+        if doc.tag(element) == Some(atoms::SVG) {
+            return self.0.drawings.borrow_mut().picture(doc, self.1, &self.0.store, element);
+        }
+        let (url, density) = self.0.by_node.get(&element)?;
+        self.0.at(url).map(|i| resolved(i, *density))
     }
     fn url_image(&self, url: &str) -> Option<ResolvedImage> {
-        self.at(url).map(resolved)
+        self.0.at(url).map(|i| resolved(i, 1.0))
     }
 }
 
@@ -70,6 +76,11 @@ pub(crate) struct View {
     pub layout: Option<LayoutResult>,
     /// The layout before the current one, until the session has compared them.
     pub old: Option<LayoutResult>,
+    /// The current layout was changed in place since `old` was last taken, so
+    /// `old` says nothing about what was painted.
+    pub edited: bool,
+    /// Offsets of scrolled elements.
+    pub scrolls: HashMap<NodeId, Point>,
     /// Counts layouts.
     pub generation: u64,
     /// The versions of the document that styles and layout belong to. `None`
@@ -87,6 +98,9 @@ pub(crate) struct View {
     /// The next question for a rectangle only names a node and a version.
     pub probing: bool,
     pub probed: Option<u64>,
+    /// The next question for a rectangle asks for scroll offset and size of
+    /// the content, after scrolling there.
+    pub measuring: Option<Option<(f32, f32)>>,
     pub console: Vec<(LogLevel, String)>,
 }
 
@@ -106,12 +120,58 @@ impl View {
         let size = self.viewport();
         let Some(styles) = &self.styles else { return };
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
-        let new = layout_document(doc, styles, fonts, &self.images, size);
+        self.images.drawings.borrow_mut().begin();
+        let mut new = layout_document(doc, styles, fonts, &Resolver(&self.images, styles), size);
+        self.images.drawings.borrow_mut().end(&self.images.store);
+        self.scrolls.retain(|node, at| {
+            *at = new.scroll_to(*node, *at);
+            *at != Point::new(0.0, 0.0)
+        });
         let old = self.layout.replace(new);
-        if self.old.is_none() {
+        if self.old.is_none() && !self.edited {
             self.old = old;
         }
         self.generation += 1;
+    }
+
+    /// Brings the layout up to date with changes to the document and its
+    /// styles.
+    pub fn update(&mut self, doc: &Document, changes: &[Change]) {
+        let (Some(styles), Some(layout)) = (&self.styles, &mut self.layout) else { return self.lay_out(doc) };
+        let fonts = self.fonts.get_or_insert_with(FontContext::new);
+        self.images.drawings.borrow_mut().changed();
+        let updated = layout.update(doc, styles, fonts, &Resolver(&self.images, styles), changes);
+        if updated != Updated::Nothing {
+            self.moved();
+        }
+    }
+
+    /// The layout looks different now, without being a new one.
+    fn moved(&mut self) {
+        self.old = None;
+        self.edited = true;
+        self.generation += 1;
+    }
+
+    /// Scrolls the content of an element. Returns the offset it has now.
+    pub fn scroll_box(&mut self, node: NodeId, to: Point) -> Point {
+        let Some(layout) = &mut self.layout else { return Point::new(0.0, 0.0) };
+        let old = self.scrolls.get(&node).copied().unwrap_or_default();
+        let now = layout.scroll_to(node, to);
+        if now != old {
+            self.scrolls.insert(node, now);
+            self.moved();
+        }
+        now
+    }
+
+    /// How far the elements around a node have scrolled it.
+    pub fn shift(&self, doc: &Document, node: NodeId) -> (f32, f32) {
+        if self.scrolls.is_empty() {
+            return (0.0, 0.0);
+        }
+        let around = doc.ancestors(node).filter_map(|n| self.scrolls.get(&n));
+        around.fold((0.0, 0.0), |sum, p| (sum.0 + p.x, sum.1 + p.y))
     }
 
     /// Whether an element is in a box that does not scroll.
@@ -126,6 +186,11 @@ impl View {
         let mut parts = text.split(' ').map(|p| crate::session::decode(p, false));
         let kind = parts.next().unwrap_or_default();
         let args: Vec<String> = parts.collect();
+        if kind == "measure" || kind == "scrollbox" {
+            let number = |i: usize| args.get(i).and_then(|a| a.parse::<f32>().ok());
+            self.measuring = Some(number(0).zip(number(1)));
+            return;
+        }
         let missing = match kind.as_str() {
             "focus" | "activate" | "reset" | "show" => 1,
             "submit" if args.first().is_some_and(|a| a == "1") => 2,
@@ -178,7 +243,23 @@ impl LiveHost {
         let v = self.view.borrow();
         let r = v.layout.as_ref()?.node_rect(node)?;
         let (x, y) = if v.is_fixed(doc, node) { (0.0, 0.0) } else { v.scroll };
-        Some([r.x - x, r.y - y, r.width, r.height].map(f64::from))
+        let (dx, dy) = v.shift(doc, node);
+        Some([r.x - x - dx, r.y - y - dy, r.width, r.height].map(f64::from))
+    }
+
+    /// Scrolls an element if asked to. Returns its offset and the size of its
+    /// content; `None` if it cannot be scrolled.
+    fn measure(&self, node: NodeId, to: Option<(f32, f32)>) -> Option<[f64; 4]> {
+        let v = &mut *self.view.borrow_mut();
+        let found = v.layout.as_ref()?.scroll_boxes().into_iter().find(|b| b.node == node)?;
+        let mut at = found.offset;
+        if let Some((x, y)) = to {
+            at = v.scroll_box(node, Point::new(x, y));
+            if at != found.offset {
+                v.messages.push(Message { kind: "scrolled".into(), args: Vec::new(), nodes: vec![node], missing: 0 });
+            }
+        }
+        Some([at.x, at.y, found.content.width, found.content.height].map(f64::from))
     }
 }
 
@@ -238,6 +319,11 @@ impl JsHost for LiveHost {
                 return None;
             }
         }
+        let measuring = self.view.borrow_mut().measuring.take();
+        if let Some(to) = measuring {
+            self.update(dom, true);
+            return self.measure(node, to);
+        }
         self.update(dom, true);
         self.rect(dom.document, node)
     }
@@ -260,8 +346,9 @@ impl JsHost for LiveHost {
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
         let v = self.view.borrow();
-        let image = v.images.at(v.images.by_node.get(&node)?)?;
-        Some((image.width, image.height))
+        let (url, density) = v.images.by_node.get(&node)?;
+        let size = resolved(v.images.at(url)?, *density).size;
+        Some((size.width.round() as u32, size.height.round() as u32))
     }
 
     fn now(&mut self) -> f64 {

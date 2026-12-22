@@ -23,6 +23,7 @@
 
 mod computed;
 mod css;
+mod fonts;
 mod images;
 mod json;
 mod loader;
@@ -36,6 +37,7 @@ mod scripts;
 pub mod security;
 pub mod session;
 mod stats;
+mod svg;
 pub mod sys;
 mod urls;
 

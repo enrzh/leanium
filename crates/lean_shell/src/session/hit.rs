@@ -1,316 +1,298 @@
-//! Finding the element under a point.
-//!
-//! `lean_layout` will answer this itself ([`HitTest`] is what the session
-//! needs from it). Until then [`BoxHits`] goes down the document with
-//! `LayoutResult::node_rect`, which looks at every box of the page; so the
-//! rectangles asked for are kept until the next layout.
+//! What is under the pointer, where elements are, and what scrolls: boxes
+//! inside the page, elements into view, and selected text.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_layout::LayoutResult;
-use lean_paint::{Color, FontContext, Rect};
-use lean_style::{ComputedStyle, Display, Overflow, Position, StyleMap, Visibility, ZIndex};
+use lean_layout::{HitResult, ScrollBox, TextPosition};
+use lean_paint::{FontContext, Point, Rect};
+use lean_style::{Display, UserSelect};
 
-/// A page as it is on screen.
-pub(crate) struct Scene<'a> {
-    pub doc: &'a Document,
-    pub styles: &'a StyleMap,
-    pub layout: &'a LayoutResult,
-    pub fonts: &'a FontContext,
+use super::{connected, PageSession, Update};
+
+/// Wheel events closer together than this belong to one movement.
+const GESTURE: Duration = Duration::from_millis(200);
+
+/// Text that the user has selected on the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Selection {
+    /// Where the pointer went down.
+    pub from: TextPosition,
+    /// Where it is now.
+    pub to: TextPosition,
 }
 
-/// Finds elements by position. SEAM: `lean_layout::hit_test`.
-pub(crate) trait HitTest {
-    /// The innermost element at a point of the viewport.
-    fn hit(&self, page: &Scene, point: (f32, f32), scroll: (f32, f32)) -> Option<NodeId>;
-    /// The box of an element: in page coordinates, or in those of the
-    /// viewport inside `position: fixed`.
-    fn rect(&self, page: &Scene, node: NodeId) -> Option<Rect>;
-    /// The layout has changed.
-    fn reset(&mut self);
-}
+/// What the wheel moves at the moment, and since when.
+pub(super) type Gesture = Option<(Option<NodeId>, Instant)>;
 
-/// An element that is painted over the normal flow.
-struct Layer {
-    node: NodeId,
-    fixed: bool,
-    /// Stack levels from the outermost stacking context to the element, each
-    /// with the position in the document.
-    order: Vec<(i32, usize)>,
-}
-
-/// See the module documentation.
-#[derive(Default)]
-pub(crate) struct BoxHits {
-    rects: RefCell<HashMap<NodeId, Option<Rect>>>,
-    layers: RefCell<Option<Vec<Layer>>>,
-}
-
-/// Whether a box is transparent to the pointer. SEAM: `pointer-events` is not
-/// known yet. Pages use it for invisible layers over their content, so those
-/// are skipped; invisible controls under a drawn one are meant to be hit.
-fn unseen(doc: &Document, node: NodeId, st: &ComputedStyle) -> bool {
-    st.rare.opacity <= 0.0 && !matches!(doc.tag(node), Some(a::INPUT | a::SELECT | a::TEXTAREA))
-}
-
-fn inside(r: &Rect, (x, y): (f32, f32)) -> bool {
-    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
-}
-
-/// The stack level of a box that is taken out of the normal flow.
-fn level(st: &ComputedStyle) -> Option<i32> {
-    let z = match st.layout.z_index {
-        ZIndex::Auto => 0,
-        ZIndex::Index(z) => z,
-    };
-    match st.layout.position {
-        Position::Static => None,
-        Position::Relative => (z > 0).then_some(z),
-        _ => Some(z),
+/// The offset that brings `from..to` into a window of `size` at `offset`.
+fn into_view(block: &str, (from, to): (f32, f32), size: f32, offset: f32) -> f32 {
+    match block {
+        "center" => (from + to - size) / 2.0,
+        "end" => to - size,
+        "nearest" if from < offset => from,
+        "nearest" if to > offset + size => (to - size).min(from),
+        "nearest" => offset,
+        _ => from,
     }
 }
 
-impl BoxHits {
-    fn find_layers(page: &Scene) -> Vec<Layer> {
-        let mut out: Vec<Layer> = Vec::new();
-        if !page.styles.styles().iter().any(|s| level(s).is_some()) {
-            return out;
-        }
-        let mut known: HashMap<NodeId, usize> = HashMap::new();
-        for (i, node) in page.doc.descendants(page.doc.root()).enumerate() {
-            let Some(st) = page.styles.get(node) else { continue };
-            let Some(z) = level(st).filter(|_| st.layout.display != Display::None) else { continue };
-            let outer = page.doc.ancestors(node).find_map(|n| known.get(&n));
-            let outer = outer.and_then(|i| out.get(*i));
-            let mut order = outer.map(|o| o.order.clone()).unwrap_or_default();
-            order.push((z, i));
-            let fixed = st.layout.position == Position::Fixed || outer.is_some_and(|o| o.fixed);
-            known.insert(node, out.len());
-            out.push(Layer { node, fixed, order });
-        }
-        // Fixed boxes are composed over the page, whatever their level.
-        out.sort_by(|x, y| y.fixed.cmp(&x.fixed).then_with(|| y.order.cmp(&x.order)));
-        out
+impl PageSession<'_> {
+    /// What is at a point of the viewport.
+    pub(super) fn hit(&self, point: (f32, f32)) -> Option<HitResult> {
+        let v = &mut *self.view.borrow_mut();
+        let size = v.viewport();
+        let fonts = v.fonts.get_or_insert_with(FontContext::new);
+        let layout = v.layout.as_ref()?;
+        let visible = Rect::new(v.scroll.0, v.scroll.1, size.width, size.height);
+        self.engine.doc(|doc| layout.hit_test(doc, fonts, visible, Point::new(point.0, point.1)))
     }
 
-    /// Whether an ancestor cuts off the point.
-    fn clipped(&self, page: &Scene, node: NodeId, point: (f32, f32)) -> bool {
-        page.doc.ancestors(node).any(|n| {
-            let Some(st) = page.styles.get(n) else { return false };
-            let clips = st.layout.overflow_x != Overflow::Visible || st.layout.overflow_y != Overflow::Visible;
-            // The overflow of the root and the body belongs to the viewport.
-            clips
-                && !matches!(page.doc.tag(n), Some(a::HTML | a::BODY))
-                && self.rect(page, n).is_some_and(|r| !inside(&r, point))
-        })
-    }
-
-    /// The innermost element below `node` at the point.
-    fn descend(&self, page: &Scene, node: NodeId, point: (f32, f32)) -> Option<NodeId> {
-        let doc = page.doc;
-        let mut child = doc.last_child(node);
-        while let Some(c) = child {
-            child = doc.prev_sibling(c);
-            let Some(st) = page.styles.get(c) else { continue };
-            if st.layout.display == Display::None || unseen(doc, c, st) || level(st).is_some() {
-                continue;
+    /// The box of an element, and whether it is relative to the viewport.
+    pub(super) fn rect_of(&self, node: NodeId) -> Option<(Rect, bool)> {
+        let v = self.view.borrow();
+        let layout = v.layout.as_ref()?;
+        let rect = {
+            // Looking for it takes a look at every box.
+            let (generation, known) = &mut *self.rects.borrow_mut();
+            if *generation != v.generation {
+                *generation = v.generation;
+                known.clear();
             }
-            let Some(r) = self.rect(page, c) else {
-                // No box of its own, but its children may have one.
-                if let Some(found) = self.descend(page, c, point) {
-                    return Some(found);
-                }
-                continue;
-            };
-            let empty = r.width <= 0.0 || r.height <= 0.0;
-            if !inside(&r, point) && !(empty && st.layout.overflow_y == Overflow::Visible) {
-                continue;
-            }
-            if let Some(found) = self.descend(page, c, point) {
-                return Some(found);
-            }
-            let wrapped = st.layout.display == Display::Inline
-                && !matches!(doc.tag(c), Some(a::IMG | a::SVG | a::VIDEO | a::CANVAS))
-                && r.height > 2.0 * st.text.font_size;
-            let hidden = st.text.visibility != Visibility::Visible;
-            if empty || hidden || (wrapped && !paints_text(page, point, st)) {
-                continue;
-            }
-            return Some(c);
-        }
-        None
-    }
-}
-
-impl HitTest for BoxHits {
-    fn hit(&self, page: &Scene, point: (f32, f32), scroll: (f32, f32)) -> Option<NodeId> {
-        if self.layers.borrow().is_none() {
-            let found = Self::find_layers(page);
-            self.layers.replace(Some(found));
-        }
-        let on_page = (point.0 + scroll.0, point.1 + scroll.1);
-        let layers = self.layers.borrow();
-        let layers = layers.as_deref().unwrap_or_default();
-        let try_layer = |l: &Layer| {
-            let p = if l.fixed { point } else { on_page };
-            let st = page.styles.get(l.node)?;
-            if unseen(page.doc, l.node, st) || self.clipped(page, l.node, p) {
-                return None;
-            }
-            let own = self.rect(page, l.node).is_some_and(|r| inside(&r, p));
-            // Content of an empty box can stick out; other overflow is rare.
-            let empty = self.rect(page, l.node).is_none_or(|r| r.width <= 0.0 || r.height <= 0.0);
-            if !own && !empty {
-                return None;
-            }
-            self.descend(page, l.node, p)
-                .or_else(|| (own && st.text.visibility == Visibility::Visible).then_some(l.node))
+            (*known.entry(node).or_insert_with(|| layout.node_rect(node)))?
         };
-        let below = |l: &&Layer| !l.fixed && l.order.iter().any(|o| o.0 < 0);
-        layers
-            .iter()
-            .filter(|l| !below(l))
-            .find_map(try_layer)
-            .or_else(|| self.descend(page, page.doc.root(), on_page).filter(|&n| page.doc.tag(n) != Some(a::HTML)))
-            .or_else(|| layers.iter().filter(below).find_map(try_layer))
-            .or_else(|| page.doc.document_element())
-    }
-
-    fn rect(&self, page: &Scene, node: NodeId) -> Option<Rect> {
-        if let Some(known) = self.rects.borrow().get(&node) {
-            return *known;
-        }
-        let rect = page.layout.node_rect(node);
-        self.rects.borrow_mut().insert(node, rect);
-        rect
-    }
-
-    fn reset(&mut self) {
-        self.rects = RefCell::default();
-        self.layers = RefCell::default();
-    }
-}
-
-/// Whether text in the colour of `st` is painted at a point. The box around an
-/// inline element that wraps over several lines also covers what stands next
-/// to it; the painted text tells them apart.
-fn paints_text(page: &Scene, (x, y): (f32, f32), st: &ComputedStyle) -> bool {
-    let c = st.text.color;
-    let color = Color::rgba(c.r, c.g, c.b, c.a);
-    let pad = st.text.font_size.clamp(1.0, 200.0);
-    let area = Rect::new(x - pad, y - pad, 2.0 * pad, 2.0 * pad);
-    let list = page.layout.display_list(page.fonts, area);
-    list.text_runs()
-        .iter()
-        .rev()
-        .find(|r| {
-            let (dx, dy) = (pad - r.origin.x, pad - r.origin.y);
-            dx >= 0.0 && dx < r.width && dy > -r.size && dy < 0.35 * r.size
+        self.engine.doc(|doc| {
+            let (dx, dy) = v.shift(doc, node);
+            Some((Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), v.is_fixed(doc, node)))
         })
-        .is_some_and(|r| r.color == color)
+    }
+
+    // ----- scrolling -----
+
+    /// The elements around `node`, itself included, that can be scrolled,
+    /// innermost first.
+    fn scrollers(&self, node: NodeId) -> Vec<ScrollBox> {
+        let v = self.view.borrow();
+        let Some(layout) = &v.layout else { return Vec::new() };
+        let all = layout.scroll_boxes();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        self.engine.doc(|doc| {
+            let around = std::iter::once(node).chain(doc.ancestors(node));
+            around.filter_map(|n| all.iter().find(|b| b.node == n).copied()).collect()
+        })
+    }
+
+    /// Scrolls the innermost element around `node` that can move that way.
+    /// Returns false if it is up to the page.
+    pub(super) fn wheel_inside(&mut self, node: NodeId, delta: (f32, f32), now: Instant) -> bool {
+        let user: Vec<ScrollBox> = self.scrollers(node).into_iter().filter(|b| b.scroll_x || b.scroll_y).collect();
+        let moves = |b: &ScrollBox| {
+            let one = |on: bool, d: f32, at: f32, max: f32| on && (d < 0.0 && at > 0.0 || d > 0.0 && at < max - 0.5);
+            one(b.scroll_x, delta.0, b.offset.x, b.content.width - b.rect.width)
+                || one(b.scroll_y, delta.1, b.offset.y, b.content.height - b.rect.height)
+        };
+        // One movement stays with what it began to scroll, also at its end.
+        let held = self.input.gesture.filter(|g| now.saturating_duration_since(g.1) < GESTURE).map(|g| g.0);
+        let target = match held {
+            Some(None) => None,
+            Some(Some(n)) if user.iter().any(|b| b.node == n) => user.iter().find(|b| b.node == n),
+            _ => user.iter().find(|b| moves(b)),
+        };
+        self.input.gesture = Some((target.map(|b| b.node), now));
+        let Some(b) = target.copied() else { return false };
+        let step = |on: bool, d: f32| if on { d } else { 0.0 };
+        let to = Point::new(b.offset.x + step(b.scroll_x, delta.0), b.offset.y + step(b.scroll_y, delta.1));
+        self.scroll_inside(b.node, to);
+        true
+    }
+
+    /// Scrolls the content of an element and tells its scripts.
+    fn scroll_inside(&mut self, node: NodeId, to: Point) {
+        let old = self.view.borrow().generation;
+        self.view.borrow_mut().scroll_box(node, to);
+        if self.view.borrow().generation != old {
+            self.was_scrolled(node);
+        }
+    }
+
+    /// The content of an element has moved.
+    pub(super) fn was_scrolled(&mut self, node: NodeId) {
+        if self.known.contains("scroll") {
+            self.fire_plain(node, "scroll", false);
+        }
+    }
+
+    /// Scrolls so that an element is in view: first the elements around it,
+    /// then the page.
+    pub(super) fn scroll_into_view(&mut self, node: NodeId, block: &str) {
+        for b in self.scrollers(node).into_iter().filter(|b| b.node != node) {
+            // Both are where they would be without the offsets further out.
+            let (Some((rect, _)), Some((port, _))) = (self.rect_of(node), self.rect_of(b.node)) else { return };
+            let (dx, dy) = (b.offset.x - port.x - (b.rect.width - port.width) / 2.0, b.offset.y - port.y);
+            let (top, left) = (rect.y + dy, rect.x + dx);
+            let y = into_view(block, (top, top + rect.height), b.rect.height, b.offset.y);
+            let x = into_view("nearest", (left, left + rect.width), b.rect.width, b.offset.x);
+            self.scroll_inside(b.node, Point::new(x, y));
+        }
+        let Some((rect, false)) = self.rect_of(node) else { return };
+        let (view, (x, y)) = {
+            let v = self.view.borrow();
+            (v.viewport(), v.scroll)
+        };
+        let to = into_view(block, (rect.y, rect.bottom()), view.height, y).clamp(0.0, self.limits().1);
+        if to != y {
+            self.updates.push(Update::ScrollTo(x, to));
+        }
+    }
+
+    // ----- selected text -----
+
+    /// The place in the text at a point of the viewport, or close to it on the
+    /// same line.
+    fn text_at(&self, point: (f32, f32)) -> Option<TextPosition> {
+        [0.0, -12.0, 12.0, -48.0, 48.0, -160.0, 160.0]
+            .into_iter()
+            .find_map(|dx| self.hit((point.0 + dx, point.1))?.text_offset)
+    }
+
+    /// Starts to select text with the pointer. Returns whether there is any.
+    pub(super) fn select_from(&mut self, at: Option<TextPosition>, extend: bool) {
+        let old = self.input.selection.filter(|_| extend);
+        self.input.selection = at.map(|to| Selection { from: old.map_or(to, |s| s.from), to });
+        self.input.selecting_page = at.is_some();
+        self.update_listens();
+    }
+
+    /// Selects the word there, or with `whole` all of its text.
+    pub(super) fn select_around(&mut self, at: TextPosition, whole: bool) {
+        let range = self.engine.doc(|d| {
+            let text = d.text(at.node)?;
+            if whole {
+                return Some((0, text.len()));
+            }
+            let word = |c: &char| c.is_alphanumeric() || *c == '_';
+            let (before, after) = (text.get(..at.offset)?, text.get(at.offset..)?);
+            let left: usize = before.chars().rev().take_while(word).map(char::len_utf8).sum();
+            let right: usize = after.chars().take_while(word).map(char::len_utf8).sum();
+            Some((at.offset - left, at.offset + right))
+        });
+        if let Some((from, to)) = range {
+            let place = |offset| TextPosition { node: at.node, offset };
+            self.input.selection = Some(Selection { from: place(from), to: place(to) });
+            self.input.selecting_page = false;
+        }
+    }
+
+    /// The pointer moved while text is being selected.
+    pub(super) fn select_to(&mut self, point: (f32, f32)) {
+        if let Some(to) = self.text_at(point) {
+            if let Some(s) = &mut self.input.selection {
+                s.to = to;
+            }
+        }
+    }
+
+    /// The selection, unless it is empty or its text is gone.
+    pub(super) fn selection(&self) -> Option<Selection> {
+        let s = self.input.selection.filter(|s| s.from != s.to)?;
+        let holds = |d: &Document, p: TextPosition| {
+            connected(d, p.node) && d.text(p.node).is_some_and(|t| t.is_char_boundary(p.offset))
+        };
+        self.engine.doc(|d| holds(d, s.from) && holds(d, s.to)).then_some(s)
+    }
+
+    /// Its rectangles, in page coordinates.
+    pub(super) fn selection_marks(&mut self) -> Vec<Rect> {
+        let Some(s) = self.selection() else { return Vec::new() };
+        let generation = self.generation();
+        if let Some((of, at, rects)) = &self.input.marks {
+            if (*of, *at) == (s, generation) {
+                return rects.clone();
+            }
+        }
+        let rects = {
+            let v = &mut *self.view.borrow_mut();
+            let fonts = v.fonts.get_or_insert_with(FontContext::new);
+            let Some(layout) = &v.layout else { return Vec::new() };
+            self.engine.doc(|doc| layout.selection_rects(doc, fonts, s.from, s.to))
+        };
+        self.input.marks = Some((s, generation, rects.clone()));
+        rects
+    }
+
+    /// The selected text, with a line for every block.
+    pub(super) fn selected_text(&self) -> Option<String> {
+        let s = self.selection()?;
+        let v = self.view.borrow();
+        let styles = v.styles.as_ref()?;
+        self.engine.doc(|doc| {
+            let mut out = String::new();
+            // What came first is known when the walk meets it.
+            let mut open: Option<TextPosition> = None;
+            let mut gap = false;
+            let mut walk = doc.descendants(doc.root());
+            while let Some(n) = walk.next() {
+                let Some(text) = doc.text(n).filter(|_| doc.is_text(n)) else {
+                    let Some(style) = styles.get(n) else { continue };
+                    if style.layout.display == Display::None {
+                        walk.skip_subtree(n);
+                    } else if style.layout.display != Display::Inline || doc.tag(n) == Some(a::BR) {
+                        gap = true;
+                    }
+                    continue;
+                };
+                let (mut start, mut end) = (0, text.len());
+                let mut last = false;
+                if open.is_none() {
+                    let first = [s.from, s.to].into_iter().filter(|p| p.node == n);
+                    let Some(p) = first.min_by_key(|p| p.offset) else { continue };
+                    start = p.offset;
+                    open = Some(if p == s.from { s.to } else { s.from });
+                }
+                if let Some(p) = open.filter(|p| p.node == n) {
+                    (end, last) = (p.offset, true);
+                }
+                let style = doc.parent(n).and_then(|p| styles.get(p));
+                if style.is_none_or(|s| s.text.user_select != UserSelect::None) {
+                    if std::mem::take(&mut gap) && !out.is_empty() && !out.ends_with('\n') {
+                        out.truncate(out.trim_end_matches(' ').len());
+                        out.push('\n');
+                    }
+                    let folds = style.is_none_or(|s| {
+                        matches!(s.text.white_space, lean_style::WhiteSpace::Normal | lean_style::WhiteSpace::Nowrap)
+                    });
+                    for c in text.get(start..end).unwrap_or("").chars() {
+                        if !(folds && c.is_ascii_whitespace()) {
+                            out.push(c);
+                        } else if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                            out.push(' ');
+                        }
+                    }
+                }
+                if last {
+                    break;
+                }
+            }
+            Some(out)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lean_layout::{layout_document, NoImages, Size};
-
-    struct Page {
-        doc: Document,
-        styles: StyleMap,
-        layout: LayoutResult,
-        fonts: FontContext,
-        hits: BoxHits,
-    }
-
-    fn page(html: &str) -> Page {
-        let doc = lean_dom::parse_html(html.as_bytes(), None);
-        let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(400.0, 300.0));
-        let fonts = FontContext::new();
-        let layout = layout_document(&doc, &styles, &fonts, &NoImages, Size::new(400.0, 300.0));
-        Page { doc, styles, layout, fonts, hits: BoxHits::default() }
-    }
-
-    impl Page {
-        fn scene(&self) -> Scene<'_> {
-            Scene { doc: &self.doc, styles: &self.styles, layout: &self.layout, fonts: &self.fonts }
-        }
-        /// The id of the element, or of the closest ancestor that has one.
-        fn hit(&self, x: f32, y: f32, scroll: f32) -> &str {
-            let n = self.hits.hit(&self.scene(), (x, y), (0.0, scroll)).unwrap();
-            std::iter::once(n)
-                .chain(self.doc.ancestors(n))
-                .find_map(|n| self.doc.id(n))
-                .map_or("", |id| self.doc.atom_str(id))
-        }
-        fn rect(&self, id: &str) -> Rect {
-            let id = self.doc.atom(id);
-            let n = self.doc.descendants(self.doc.root()).find(|&n| self.doc.id(n) == id).unwrap();
-            self.layout.node_rect(n).unwrap()
-        }
-    }
 
     #[test]
-    fn nested_scrolled_and_positioned() {
-        let p = page(
-            "<!doctype html><body style='margin:0'><div style='height:100px'></div>\
-             <span id=one>one <b id=b>bold</b></span> text\
-             <div id=box style='position:relative;height:50px'>\
-             <p id=under>under</p><a id=big style='position:absolute;top:0;left:0;width:100px;height:50px'></a></div>",
-        );
-        let (one, b) = (p.rect("one"), p.rect("b"));
-        assert_eq!(p.hit(one.x + 3.0, one.y + 5.0, 0.0), "one");
-        assert_eq!(p.hit(b.x + 3.0, b.y + 5.0, 0.0), "b");
-        assert_eq!(p.hit(one.right() + 10.0, one.y + 5.0, 0.0), "");
-        assert_eq!(p.hit(one.x + 3.0, one.y + 5.0 - 80.0, 80.0), "one");
-        assert_eq!(p.hit(90.0, p.rect("box").y + 20.0, 0.0), "big");
-        assert_eq!(p.hit(200.0, p.rect("box").y + 45.0, 0.0), "box");
-    }
-
-    #[test]
-    fn stacking_fixed_and_hidden() {
-        let p = page(
-            "<!doctype html><body style='margin:0'>\
-             <div id=low style='position:absolute;z-index:1;top:0;left:0;width:50px;height:50px'></div>\
-             <div id=high style='position:absolute;z-index:2;top:0;left:0;width:20px;height:20px'></div>\
-             <div id=gone style='position:absolute;z-index:3;opacity:0;top:0;left:0;width:90px;height:90px'></div>\
-             <div id=none style='position:absolute;z-index:3;display:none;top:0;left:0;width:90px;height:90px'></div>\
-             <div id=bar style='position:fixed;top:60px;left:0;width:100px;height:20px'><i id=in>x</i></div>\
-             <input id=box style='position:absolute;opacity:0;top:130px;left:300px;width:30px;height:30px'>\
-             <div id=back style='position:absolute;z-index:-1;top:0;left:0;width:200px;height:200px'></div>\
-             <div id=flow style='height:120px;width:120px'></div><div style='height:2000px'></div>",
-        );
-        assert_eq!(p.hit(10.0, 10.0, 0.0), "high");
-        assert_eq!(p.hit(40.0, 40.0, 0.0), "low");
-        assert_eq!(p.hit(80.0, 10.0, 0.0), "flow");
-        assert_eq!(p.hit(190.0, 10.0, 0.0), "", "a block spans the width");
-        assert_eq!(p.hit(310.0, 140.0, 0.0), "box");
-        assert_eq!(p.hit(2.0, 70.0, 700.0), "in");
-        assert_eq!(p.hit(80.0, 70.0, 700.0), "bar");
-    }
-
-    #[test]
-    fn wrapped_inline_elements_do_not_cover_their_neighbours() {
-        let p = page(
-            "<!doctype html><body style='margin:0;font-size:20px'><p id=p style='margin:0;width:200px'>plain words here then \
-             <a href=wrap id=wrap>a link that wraps over lines</a> and more plain text",
-        );
-        let r = p.rect("wrap");
-        assert!(r.height > 40.0, "{r:?}");
-        assert_eq!(p.hit(5.0, r.y + 5.0, 0.0), "p");
-        assert_eq!(p.hit(5.0, r.y + 32.0, 0.0), "wrap");
-    }
-
-    #[test]
-    fn clipped_and_zero_height_boxes() {
-        let p = page(
-            "<!doctype html><body style='margin:0'>\
-             <div style='height:0;overflow:hidden'><a id=c>cccc</a></div>\
-             <div style='height:0'><div id=f style='float:left;width:50px;height:50px'></div></div>",
-        );
-        assert_eq!(p.hit(5.0, 5.0, 0.0), "f");
-        assert_eq!(p.hit(45.0, 45.0, 0.0), "f");
+    fn blocks_of_scroll_into_view() {
+        assert_eq!(into_view("start", (500.0, 520.0), 100.0, 0.0), 500.0);
+        assert_eq!(into_view("end", (500.0, 520.0), 100.0, 0.0), 420.0);
+        assert_eq!(into_view("center", (500.0, 520.0), 100.0, 0.0), 460.0);
+        assert_eq!(into_view("nearest", (500.0, 520.0), 100.0, 0.0), 420.0);
+        assert_eq!(into_view("nearest", (500.0, 520.0), 100.0, 450.0), 450.0);
+        assert_eq!(into_view("nearest", (500.0, 520.0), 100.0, 600.0), 500.0);
+        // Higher than the window: its beginning.
+        assert_eq!(into_view("nearest", (500.0, 900.0), 100.0, 0.0), 500.0);
     }
 }

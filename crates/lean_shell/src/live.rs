@@ -16,6 +16,10 @@ pub(crate) fn no_scripts() -> Plan {
 /// The scripts of a page and their event loop.
 pub(crate) struct Live<'a> {
     d: Driver<'a>,
+    /// The scripts of the document, until all have run.
+    course: Option<Course>,
+    /// The next one of them is on its way.
+    waiting: bool,
     /// `load` has been fired.
     loaded: bool,
     /// Script ran since timers were last looked at.
@@ -27,7 +31,7 @@ pub(crate) struct Live<'a> {
 impl<'a> Live<'a> {
     /// Starts the engine. A failure gives the document back.
     pub fn new(input: DriverInput<'a>) -> Result<Live<'a>, Box<(String, Document)>> {
-        Ok(Live { d: Driver::start(input)?, loaded: false, stirred: true, timer: None })
+        Ok(Live { d: Driver::start(input)?, course: None, waiting: false, loaded: false, stirred: true, timer: None })
     }
 
     /// Requests from now on are checked against these policies.
@@ -72,10 +76,30 @@ impl<'a> Live<'a> {
             .map_err(|e| e.to_string())
     }
 
-    /// See [`Driver::run_document`].
-    pub fn run_document(&mut self, cancelled: &dyn Fn() -> bool) {
+    /// Gets ready to run the scripts of the document.
+    pub fn begin_document(&mut self) {
         self.renew();
-        self.d.run_document(cancelled);
+        self.course = Some(self.d.begin_document());
+    }
+
+    /// Runs the next script of the document, or waits for it for `wait`.
+    pub fn step_document(&mut self, wait: Duration) -> Step {
+        let Some(mut course) = self.course.take() else { return Step::Done };
+        self.renew();
+        let step = self.d.step_document(&mut course, wait);
+        self.waiting = step == Step::Waiting;
+        if step == Step::Done {
+            self.run(|js| js.hide_unslotted());
+        } else {
+            self.course = Some(course);
+        }
+        step
+    }
+
+    /// Whether only scripts are left that run after the document is parsed
+    /// (`defer`, modules).
+    pub fn only_deferred(&self) -> bool {
+        self.course.as_ref().is_none_or(|c| c.phase == When::Deferred)
     }
 
     /// Handles what has arrived and what is due, for about `slice` at most.
@@ -88,7 +112,11 @@ impl<'a> Live<'a> {
             while self.d.receive(Duration::ZERO) && Instant::now() < end {}
             self.d.run_ready_modules();
         }
-        if !self.loaded && !self.d.pending_before_load() {
+        if self.course.is_some() {
+            let end = now + slice;
+            while self.step_document(Duration::ZERO) == Step::Ran && Instant::now() < end {}
+        }
+        if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
             self.loaded = true;
             self.run(|js| js.fire_load());
         }
@@ -116,7 +144,11 @@ impl<'a> Live<'a> {
 
     /// When [`turn`](Self::turn) has work next, results from the network aside.
     pub fn due(&self, now: Instant) -> Option<Instant> {
-        if self.stirred || !self.loaded && !self.d.pending_before_load() {
+        let ready = match self.course {
+            Some(_) => !self.waiting,
+            None => !self.loaded && !self.d.pending_before_load(),
+        };
+        if self.stirred || ready {
             return Some(now);
         }
         self.timer
