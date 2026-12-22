@@ -88,7 +88,12 @@ struct Jar {
     used: usize,
     budget: usize,
     seq: u64,
+    /// Most cookies kept in total (`usize::MAX`: only the byte budget limits).
+    max_count: usize,
 }
+
+/// Called after a change that affects cookies with an expiry (the ones a profile persists).
+pub(crate) type ChangeHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// A thread-safe in-memory cookie jar with a byte budget (default 256 KiB).
 ///
@@ -101,6 +106,8 @@ struct Jar {
 /// ```
 pub struct MemoryCookieJar {
     jar: Mutex<Jar>,
+    /// Set by a [`crate::Profile`] that persists this jar.
+    on_change: Option<ChangeHook>,
 }
 
 impl Default for MemoryCookieJar {
@@ -117,7 +124,78 @@ impl MemoryCookieJar {
 
     /// A jar that keeps at most about `bytes` bytes of cookie data.
     pub fn with_budget(bytes: usize) -> Self {
-        MemoryCookieJar { jar: Mutex::new(Jar { cookies: Vec::new(), used: 0, budget: bytes, seq: 0 }) }
+        MemoryCookieJar { jar: Mutex::new(Jar { cookies: Vec::new(), used: 0, budget: bytes, seq: 0, max_count: usize::MAX }), on_change: None }
+    }
+
+    /// A jar for a profile: limits of `budget` bytes and `max_count` cookies, and a hook that is
+    /// called after every change that touches a cookie with an expiry.
+    pub(crate) fn persistent(budget: usize, max_count: usize, on_change: ChangeHook) -> Self {
+        MemoryCookieJar {
+            jar: Mutex::new(Jar { cookies: Vec::new(), used: 0, budget, seq: 0, max_count }),
+            on_change: Some(on_change),
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(h) = &self.on_change {
+            h();
+        }
+    }
+
+    /// Loads cookies read from a profile file, oldest first. Expired cookies, session cookies,
+    /// and what does not fit the limits are skipped. Does not call the change hook.
+    pub(crate) fn load_bulk(&self, items: Vec<CookieInfo>, now: SystemTime) {
+        let mut j = self.jar();
+        let mut per_domain: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for info in items {
+            if expired(&info, now) || info.expires.is_none() || info.name.is_empty() {
+                continue;
+            }
+            let n = per_domain.entry(info.domain.clone()).or_insert(0);
+            if *n >= MAX_PER_DOMAIN {
+                continue;
+            }
+            let cost = info.name.len() + info.value.len() + info.domain.len() + info.path.len() + 96;
+            if j.used + cost > j.budget || j.cookies.len() >= j.max_count {
+                continue;
+            }
+            *n += 1;
+            j.seq += 1;
+            let seq = j.seq;
+            j.used += cost;
+            j.cookies.push(Stored { info, created: seq, last_access: seq, cost });
+        }
+    }
+
+    /// The cookies a profile writes to disk: unexpired ones with an expiry (session cookies
+    /// are never persisted), in creation order.
+    pub(crate) fn persistent_cookies(&self) -> Vec<CookieInfo> {
+        let now = SystemTime::now();
+        let j = self.jar();
+        let mut v: Vec<&Stored> = j.cookies.iter().filter(|c| c.info.expires.is_some() && !expired(&c.info, now)).collect();
+        v.sort_by_key(|c| c.created);
+        v.into_iter().map(|c| c.info.clone()).collect()
+    }
+
+    /// Removes the cookies of `site` (a registrable domain, also matching its subdomains).
+    pub(crate) fn remove_site(&self, site: &str) {
+        let mut j = self.jar();
+        let mut removed_persistent = false;
+        let mut used = j.used;
+        j.cookies.retain(|c| {
+            let d = c.info.domain.trim_start_matches('.');
+            let hit = d == site || d.ends_with(&format!(".{site}"));
+            if hit {
+                used -= c.cost;
+                removed_persistent |= c.info.expires.is_some();
+            }
+            !hit
+        });
+        j.used = used;
+        drop(j);
+        if removed_persistent {
+            self.changed();
+        }
     }
 
     fn jar(&self) -> MutexGuard<'_, Jar> {
@@ -142,8 +220,13 @@ impl MemoryCookieJar {
     /// Remove all cookies.
     pub fn clear(&self) {
         let mut j = self.jar();
+        let had_persistent = j.cookies.iter().any(|c| c.info.expires.is_some());
         j.cookies.clear();
         j.used = 0;
+        drop(j);
+        if had_persistent {
+            self.changed();
+        }
     }
 
     /// Copies of all unexpired cookies, oldest first.
@@ -187,6 +270,7 @@ impl MemoryCookieJar {
             c.info.name == parsed.name && c.info.domain == parsed.domain && c.info.host_only == parsed.host_only && c.info.path == parsed.path
         };
         let existing = j.cookies.iter().position(same);
+        let mut dirty = parsed.expires.is_some();
         if let Some(i) = existing {
             let old = &j.cookies[i].info;
             // An insecure origin must not overwrite a Secure cookie; scripts must not overwrite HttpOnly.
@@ -199,6 +283,7 @@ impl MemoryCookieJar {
             Some(i) => {
                 let old = j.cookies.remove(i);
                 j.used -= old.cost;
+                dirty |= old.info.expires.is_some();
                 old.created
             }
             None => {
@@ -218,10 +303,18 @@ impl MemoryCookieJar {
             expires: parsed.expires,
         };
         if expired(&info, now) {
+            drop(j);
+            if dirty {
+                self.changed();
+            }
             return true; // accepted: it deleted the cookie
         }
         let cost = info.name.len() + info.value.len() + info.domain.len() + info.path.len() + 96;
         if j.budget == 0 || cost > j.budget / 2 {
+            drop(j);
+            if dirty {
+                self.changed();
+            }
             return false;
         }
         j.seq += 1;
@@ -231,11 +324,15 @@ impl MemoryCookieJar {
         j.cookies.push(Stored { info, created, last_access, cost });
         // Per-domain limit.
         while j.cookies.iter().filter(|c| c.info.domain == domain).count() > MAX_PER_DOMAIN {
-            evict_one(&mut j, now, Some(&domain));
+            dirty |= evict_one(&mut j, now, Some(&domain));
         }
-        // Byte budget.
-        while j.used > j.budget && !j.cookies.is_empty() {
-            evict_one(&mut j, now, None);
+        // Total count and byte budget.
+        while (j.used > j.budget || j.cookies.len() > j.max_count) && !j.cookies.is_empty() {
+            dirty |= evict_one(&mut j, now, None);
+        }
+        drop(j);
+        if dirty {
+            self.changed();
         }
         true
     }
@@ -335,7 +432,7 @@ fn expired(c: &CookieInfo, now: SystemTime) -> bool {
 
 /// Drop one cookie: an expired one first, else the least recently used (restricted to
 /// `domain` if given).
-fn evict_one(j: &mut Jar, now: SystemTime, domain: Option<&str>) {
+fn evict_one(j: &mut Jar, now: SystemTime, domain: Option<&str>) -> bool {
     let in_scope = |c: &Stored| domain.is_none_or(|d| c.info.domain == d);
     let victim = j
         .cookies
@@ -347,7 +444,9 @@ fn evict_one(j: &mut Jar, now: SystemTime, domain: Option<&str>) {
     if let Some(i) = victim {
         let c = j.cookies.remove(i);
         j.used -= c.cost;
+        return c.info.expires.is_some();
     }
+    false
 }
 
 fn host_of(url: &Url) -> Option<String> {
