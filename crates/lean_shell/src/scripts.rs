@@ -72,6 +72,8 @@ pub(crate) mod live;
 
 /// The page counts as finished when it has not changed for this long.
 const QUIET: Duration = Duration::from_millis(300);
+/// See [`Driver::send_for_pictures`].
+const PICTURE_PATIENCE: Duration = Duration::from_millis(4);
 /// Timers further away than this are not waited for.
 const TIMER_CAP_MS: f64 = 500.0;
 /// Animation frames run after `load`. Endless animations end here.
@@ -431,6 +433,9 @@ struct Driver<'a> {
     js: JsRuntime,
     clock: Clock,
     loaded: Option<Instant>,
+    /// How much longer the loaded page has to wait for the network until
+    /// [`Driver::send_for_pictures`] is called.
+    pictures_due: Option<Duration>,
     services: Rc<RefCell<Services>>,
     watchdog: Watchdog,
     orders: Orders,
@@ -567,6 +572,7 @@ impl<'a> Driver<'a> {
             js,
             clock,
             loaded: None,
+            pictures_due: None,
             services,
             orders,
             page_url,
@@ -983,10 +989,11 @@ impl<'a> Driver<'a> {
 
         let loaded = Instant::now();
         self.loaded = Some(loaded);
-        self.send_for_pictures();
+        self.pictures_due = Some(PICTURE_PATIENCE);
         self.orders.watch();
         let before = self.spent();
         self.settle();
+        self.pictures_due = None;
         self.report.settle_time = loaded.elapsed();
         self.report.settle = self.spent().since(&before);
         self.report.settle.requests = self.orders.watched(loaded);
@@ -1086,7 +1093,15 @@ impl<'a> Driver<'a> {
         let from = (Instant::now(), self.report.script_time);
         let waited = if self.awaits() {
             // Workers are looked after in between.
-            self.receive(time.min(Duration::from_millis(50)));
+            let most = self.pictures_due.unwrap_or(Duration::from_millis(50));
+            self.receive(time.min(most));
+            if let Some(left) = &mut self.pictures_due {
+                *left = left.saturating_sub(from.0.elapsed());
+                if left.is_zero() {
+                    self.pictures_due = None;
+                    self.send_for_pictures();
+                }
+            }
             // Script time inside is already charged.
             self.waited_since(from)
         } else {
@@ -1151,7 +1166,8 @@ impl<'a> Driver<'a> {
     }
 
     /// The page is loaded: sends for the pictures and fonts it shows, while its
-    /// scripts go on.
+    /// scripts wait for answers. If these come at once it is not worth it, as
+    /// the page has to be styled and laid out for it.
     fn send_for_pictures(&mut self) {
         let opts = self.opts;
         if self.opts.scripts.until == Until::Load || !(opts.load_images || opts.load_fonts) {
