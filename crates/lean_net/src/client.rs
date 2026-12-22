@@ -79,6 +79,40 @@ impl RequestCookies {
     }
 }
 
+/// How a request uses the HTTP cache ([`Request::cache_mode`]); the names follow the Fetch
+/// standard's `RequestCache`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheMode {
+    /// Fresh entries answer, stale ones are revalidated, responses are stored.
+    #[default]
+    Default,
+    /// Skip the cache for reading (no entry answers, no validators are sent) but store the response.
+    /// Adds `Cache-Control: no-cache` and `Pragma: no-cache` to the request.
+    Reload,
+    /// Neither read nor store, in memory or on disk. Adds `Cache-Control: no-cache` and
+    /// `Pragma: no-cache` to the request.
+    NoStore,
+    /// Never answer from a fresh entry without asking the server: an entry with validators is
+    /// revalidated (`304` serves it), one without is fetched. The response is stored. Entries
+    /// marked `immutable` are still served while fresh.
+    NoCache,
+    /// Any stored entry answers, stale ones too, without contacting the server; no entry means
+    /// the network. The response is stored.
+    ForceCache,
+    /// Any stored entry answers, stale ones too; no entry gives [`NetError::NotCached`] and the
+    /// network is never touched.
+    OnlyIfCached,
+}
+
+impl CacheMode {
+    fn reads(self) -> bool {
+        !matches!(self, CacheMode::Reload | CacheMode::NoStore)
+    }
+    fn stores(self) -> bool {
+        self != CacheMode::NoStore
+    }
+}
+
 /// Client configuration.
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -200,6 +234,12 @@ pub struct Request {
     pub addresses: AddressPolicy,
     /// Only cache entries stored with the same value answer this request.
     pub cache_partition: Option<String>,
+    /// How the request uses the cache. Default: [`CacheMode::Default`].
+    pub cache_mode: CacheMode,
+    /// Whether the profile's disk tier may take part (read and write). Default `true`. Set it to
+    /// `false` for one-off partitions (a private context, an opaque origin) whose entries could
+    /// never be hit again after a restart anyway; the in-memory cache still works.
+    pub disk_cache: bool,
 }
 
 impl Request {
@@ -217,6 +257,8 @@ impl Request {
             cookies: RequestCookies::Send(CookieContext::SameSite),
             addresses: AddressPolicy::Any,
             cache_partition: None,
+            cache_mode: CacheMode::Default,
+            disk_cache: true,
         }
     }
 }
@@ -885,6 +927,14 @@ impl Client {
         head.map(|r| (r, size)).ok_or_else(|| NetError::Io("no response".into()))
     }
 
+    /// Answers from a stored response.
+    fn serve_cached(&self, sink: &mut Sink<'_>, mut r: Stored, start: &Url, space: Option<AddressSpace>) -> Result<Fetched, NetError> {
+        r.head.final_url = with_fragment_of(&r.head.final_url, start);
+        add(&self.net.counters.cache_hits, 1);
+        sink.whole(&r.head, space, &r.body)?;
+        Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r.head, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None, address_space: space })
+    }
+
     /// Value of request header `name` as this client would send it (for `Vary` matching).
     fn request_value(&self, name: &str, req: &Request, url: &Url) -> Option<String> {
         if let Some((_, v)) = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
@@ -925,8 +975,9 @@ impl Client {
             Some(p) => format!("{p} {plain_url}"),
             None => plain_url.clone(),
         };
+        let mode = req.cache_mode;
         let mut stale: Option<Validators> = None;
-        if cacheable_req {
+        if cacheable_req && mode.reads() {
             let cur = |n: &str| self.request_value(n, req, &start);
             let mut cache = self.cache();
             let mut space = cache.space(&cache_key);
@@ -935,7 +986,7 @@ impl Client {
             let mut found = if usable { cache.lookup(&cache_key, &cur, Instant::now()) } else { Lookup::Miss };
             drop(cache);
             // Second tier: the profile's disk cache. No lock is held while it reads.
-            if matches!(found, Lookup::Miss) {
+            if matches!(found, Lookup::Miss) && req.disk_cache {
                 if let Some(d) = self.profile.disk_lookup(req.cache_partition.as_deref(), &plain_url, &cur) {
                     let allowed = d.space.map_or(req.addresses == AddressPolicy::Any, |s| req.addresses.allows(s));
                     let validators = Validators::from_headers(&d.response.head.headers);
@@ -950,18 +1001,31 @@ impl Client {
                     }
                 }
             }
-            match found {
-                Lookup::Fresh(mut r) if r.body.len() <= limit => {
-                    r.head.final_url = with_fragment_of(&r.head.final_url, &start);
-                    add(&self.net.counters.cache_hits, 1);
-                    sink.whole(&r.head, space, &r.body)?;
-                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r.head, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None, address_space: space });
+            // `no-cache` asks the server even about a fresh entry, unless it is immutable.
+            if mode == CacheMode::NoCache {
+                let again = match &found {
+                    Lookup::Fresh(r) if !crate::cache::is_immutable(&r.head.headers) => {
+                        let validators = Validators::from_headers(&r.head.headers);
+                        Some(if validators.is_empty() { Lookup::Miss } else { Lookup::Stale { response: r.clone(), validators } })
+                    }
+                    _ => None,
+                };
+                if let Some(a) = again {
+                    found = a;
                 }
+            }
+            let serve_stale = matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached);
+            match found {
+                Lookup::Fresh(r) if r.body.len() <= limit => return self.serve_cached(sink, r, &start, space),
+                Lookup::Stale { response, .. } if serve_stale && response.body.len() <= limit => return self.serve_cached(sink, response, &start, space),
                 // Only an entry stored for exactly this URL can be revalidated here: validators
                 // belong to the final URL of a redirect chain, not to its first hop.
                 Lookup::Stale { response, validators } if response.head.final_url == plain_url => stale = Some(validators),
                 _ => {}
             }
+        }
+        if mode == CacheMode::OnlyIfCached {
+            return Err(NetError::NotCached);
         }
 
         let timeout = req.timeout.or(self.config.default_timeout);
@@ -1017,10 +1081,13 @@ impl Client {
                 let merged = self.cache().refresh(&cache_key, &hop.head.headers, SystemTime::now(), Instant::now());
                 let merged = match merged {
                     Some(m) => {
-                        self.profile.disk_refresh_async(req.cache_partition.as_deref(), &plain_url, &hop.head.headers);
+                        if req.disk_cache {
+                            self.profile.disk_refresh_async(req.cache_partition.as_deref(), &plain_url, &hop.head.headers);
+                        }
                         Some(m)
                     }
-                    None => self.profile.disk_refresh_now(req.cache_partition.as_deref(), &plain_url, &hop.head.headers),
+                    None if req.disk_cache => self.profile.disk_refresh_now(req.cache_partition.as_deref(), &plain_url, &hop.head.headers),
+                    None => None,
                 };
                 if let Some(mut r) = merged {
                     if r.body.len() > limit {
@@ -1081,8 +1148,8 @@ impl Client {
             }
             // Final response. What the caches may take is decided by its head.
             let allow_sc = self.config.cache_set_cookie_responses;
-            let policy = if cacheable_req && status == 200 { policy_with(&hop.head.headers, SystemTime::now(), allow_sc) } else { None };
-            let room = policy.map_or(0, |_| self.profile.disk_limit(hop.space).max(self.config.cache_budget_bytes / 2));
+            let policy = if cacheable_req && mode.stores() && status == 200 { policy_with(&hop.head.headers, SystemTime::now(), allow_sc) } else { None };
+            let room = policy.map_or(0, |_| (if req.disk_cache { self.profile.disk_limit(hop.space) } else { 0 }).max(self.config.cache_budget_bytes / 2));
             let mut kept = (room > 0).then(PageVec::<u8>::new);
 
             let mut begun = !hop.head.mime.is_empty();
@@ -1129,7 +1196,9 @@ impl Client {
                         (n, v)
                     })
                     .collect();
-                self.profile.disk_store(req.cache_partition.as_deref(), &plain_url, &stored, p.fresh_for, &vary, space);
+                if req.disk_cache {
+                    self.profile.disk_store(req.cache_partition.as_deref(), &plain_url, &stored, p.fresh_for, &vary, space);
+                }
                 let mut cache = self.cache();
                 cache.insert(&cache_key, stored, p, vary, Instant::now());
                 cache.set_space(&cache_key, space);
@@ -1165,6 +1234,18 @@ impl Client {
         }
         if !has("accept-encoding") {
             all.push(("Accept-Encoding".into(), ACCEPT_ENCODING.into()));
+        }
+        match fetch.cache_mode {
+            CacheMode::Reload | CacheMode::NoStore => {
+                if !has("cache-control") {
+                    all.push(("Cache-Control".into(), "no-cache".into()));
+                }
+                if !has("pragma") {
+                    all.push(("Pragma".into(), "no-cache".into()));
+                }
+            }
+            CacheMode::NoCache if !has("cache-control") => all.push(("Cache-Control".into(), "max-age=0".into())),
+            _ => {}
         }
         if let Some(r) = fetch.referrer.as_deref().and_then(|r| referrer_header(r, url)) {
             if !has("referer") {

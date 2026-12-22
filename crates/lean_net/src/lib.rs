@@ -196,7 +196,7 @@ mod mime;
 mod profile;
 
 pub use address::{AddressPolicy, AddressSpace};
-pub use client::{CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
+pub use client::{CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
 pub use conn::{NetStats, TestResolver};
 pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, MemoryCookieJar, SameSite};
 pub use error::NetError;

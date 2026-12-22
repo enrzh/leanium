@@ -258,6 +258,11 @@ const MAX_FRESH: Duration = Duration::from_secs(31_536_000);
 /// Cap of heuristic freshness, one day.
 const MAX_HEURISTIC: Duration = Duration::from_secs(86_400);
 
+/// Whether the response says `Cache-Control: immutable`.
+pub(crate) fn is_immutable(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| k == "cache-control" && v.split(',').any(|d| d.trim().eq_ignore_ascii_case("immutable")))
+}
+
 /// Names of the request headers a response varies on, lower case. `None` when
 /// `Vary: *` (never reusable).
 pub(crate) fn vary_names(headers: &[(String, String)]) -> Option<Vec<String>> {

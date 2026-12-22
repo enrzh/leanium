@@ -32,6 +32,8 @@ pub enum NetError {
     Blocked(String),
     /// A callback of [`crate::Client::fetch_streaming`] ended the request.
     Cancelled,
+    /// [`crate::CacheMode::OnlyIfCached`] and nothing usable is in the cache.
+    NotCached,
 }
 
 impl fmt::Display for NetError {
@@ -49,6 +51,7 @@ impl fmt::Display for NetError {
             NetError::Blocked(s) => write!(f, "blocked: {s}"),
             NetError::Io(s) => write!(f, "I/O error: {s}"),
             NetError::Cancelled => write!(f, "cancelled"),
+            NetError::NotCached => write!(f, "not in the cache"),
         }
     }
 }
