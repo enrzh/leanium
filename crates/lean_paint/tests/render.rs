@@ -713,7 +713,6 @@ fn tiles_match_the_full_render() {
     let full = render(&list, &images, &fonts, w * 2, h * 2, 2.0, Color::WHITE).unwrap();
     save("showcase.png", &full);
     let tile = 128;
-    let (mut worst, mut visible) = (0, 0);
     for ty in (0..h * 2).step_by(tile) {
         for tx in (0..w * 2).step_by(tile) {
             let region = DeviceRect {
@@ -726,19 +725,11 @@ fn tiles_match_the_full_render() {
             for y in 0..region.height {
                 for x in 0..region.width {
                     let (a, b) = (px(&part, x, y), px(&full, tx + x, ty + y));
-                    let diff = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max();
-                    worst = worst.max(diff.unwrap_or(0));
-                    visible += usize::from(diff > Some(8));
+                    assert_eq!(a, b, "pixel {},{}", tx + x, ty + y);
                 }
             }
         }
     }
-    // tiny-skia samples path edges on a 4x4 grid, and a sample can fall on the
-    // other side when a curve is cut at a tile edge. Nothing else may differ.
-    assert!(
-        worst <= 64 && visible < 400,
-        "{visible} pixels, up to {worst}"
-    );
 }
 
 #[test]

@@ -1,30 +1,30 @@
 //! The software rasteriser: plays a display list into a pixmap.
 //!
 //! Coordinates are handled in absolute device pixels. Each surface (the
-//! region being painted, or an opacity group inside it) knows its own offset,
-//! so a tile gives the same pixels as the matching part of a full render.
+//! region being painted, or an opacity group inside it) knows its own offset.
+//! Coverage and colours of a pixel depend on its absolute position only, so a
+//! tile is identical to the matching part of a full render.
 //!
 //! Boxes that stay axis-aligned are snapped to whole pixels, which keeps
 //! edges crisp and lets fills and rectangular clips run without masks.
 
+use crate::canvas::{visible, Clip, Solid, Surface, MAX_AREA};
 use crate::display_list::{
-    Border, BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList, ImageDraw,
-    LineStyle, LinearGradient, Sampling, TextRun,
+    Border, BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList, GradientKind,
+    GradientStop, ImageDraw, LineStyle, Sampling, TextRun, TiledImage, Tiling,
 };
 use crate::fonts::FontContext;
-use crate::geometry::{div255, Affine, Color, CornerRadii, DeviceRect, IRect, Point, Rect};
-use crate::glyphs::{
-    flatten_cubic, flatten_quad, GlyphImage, GlyphKey, MAX_CACHED_PPEM, SUBPIXELS,
-};
-use crate::images::ImageStore;
+use crate::geometry::{Affine, Color, CornerRadii, DeviceRect, IRect, Point, Rect};
+use crate::glyphs::{GlyphImage, GlyphKey, MAX_CACHED_PPEM, SUBPIXELS};
+use crate::images::{ImageId, ImageStore};
+use crate::scan::{add_box, add_polygon, box_arcs, Arc, Outline, Rule, Scanner, SpanMask};
+use crate::shade::{Axis, GradientShade, ImageShade, Map, Period};
+use crate::svg::{Request, PIECE};
 use image::{ExtendedColorType, ImageEncoder};
-use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
-use tiny_skia::{
-    FillRule, FilterQuality, LineCap, Mask, Paint, Path, PathBuilder, PathSegment, Pattern, Pixmap,
-    PixmapRef, Shader, SpreadMode, Stroke, StrokeDash, Transform,
-};
+use tiny_skia::{LineCap, Path, PathBuilder, Pixmap, PixmapRef, Stroke, StrokeDash};
 
 /// Why nothing could be rendered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,7 +46,6 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
-const MAX_AREA: u64 = 1 << 27;
 /// Deeper opacity groups are painted without an own surface.
 const MAX_LAYERS: usize = 32;
 /// Largest blur, as the standard deviation in device pixels.
@@ -108,6 +107,9 @@ pub fn render_region(
         transforms: Vec::new(),
         layers: Vec::new(),
         alpha: 1.0,
+        scanner: Scanner::default(),
+        needs: image_needs(list, images, scale),
+        blurred: None,
     };
     painter.run();
     Ok(painter.surface.pixmap)
@@ -140,82 +142,6 @@ pub fn encode_png(pixmap: &Pixmap) -> Vec<u8> {
     out
 }
 
-struct Surface {
-    pixmap: Pixmap,
-    /// The device area it covers.
-    rect: IRect,
-}
-
-impl Surface {
-    fn new(rect: IRect) -> Option<Self> {
-        if rect.is_empty() || u64::from(rect.width()) * u64::from(rect.height()) > MAX_AREA {
-            return None;
-        }
-        Some(Self {
-            pixmap: Pixmap::new(rect.width(), rect.height())?,
-            rect,
-        })
-    }
-
-    /// Moves device coordinates to the pixmap's.
-    fn offset(&self) -> Transform {
-        Transform::from_translate(-(self.rect.l as f32), -(self.rect.t as f32))
-    }
-}
-
-/// The current clip: a pixel rectangle and, for rounded or rotated clips, a
-/// coverage mask with the geometry of the current surface.
-#[derive(Clone)]
-struct Clip {
-    rect: IRect,
-    mask: Option<Rc<Mask>>,
-    /// `mask` limited to `rect`, for drawing calls that only take a mask.
-    combined: OnceCell<Option<Rc<Mask>>>,
-}
-
-impl Clip {
-    fn new(rect: IRect) -> Self {
-        Self {
-            rect,
-            mask: None,
-            combined: OnceCell::new(),
-        }
-    }
-
-    /// Coverage at a device pixel of `surface`, ignoring `rect`.
-    fn row<'a>(&'a self, surface: &IRect, y: i32, l: i32, r: i32) -> Option<&'a [u8]> {
-        let mask = self.mask.as_ref()?;
-        let start = (y - surface.t) as usize * mask.width() as usize;
-        mask.data()
-            .get(start + (l - surface.l) as usize..start + (r - surface.l) as usize)
-    }
-
-    /// The mask needed so that a shape with these bounds stays inside.
-    fn mask_for(&self, bounds: &IRect, surface: &IRect) -> Option<Rc<Mask>> {
-        if self.rect.contains(&bounds.intersect(surface)) {
-            return self.mask.clone();
-        }
-        self.combined
-            .get_or_init(|| {
-                let w = surface.width() as usize;
-                let mut out = Mask::new(surface.width(), surface.height())?;
-                let r = self.rect.intersect(surface);
-                for y in r.t..r.b {
-                    let start = (y - surface.t) as usize * w;
-                    let range =
-                        start + (r.l - surface.l) as usize..start + (r.r - surface.l) as usize;
-                    let row = out.data_mut().get_mut(range)?;
-                    match self.row(surface, y, r.l, r.r) {
-                        Some(src) => row.copy_from_slice(src),
-                        None => row.fill(255),
-                    }
-                }
-                Some(Rc::new(out))
-            })
-            .clone()
-    }
-}
-
 /// State to return to when an opacity group ends.
 enum Layer {
     /// The group was painted straight onto the parent with this outer alpha.
@@ -241,6 +167,141 @@ struct Painter<'a> {
     layers: Vec<Layer>,
     /// Opacity of folded groups.
     alpha: f32,
+    scanner: Scanner,
+    /// Largest size each raster image is drawn at anywhere in the list.
+    needs: HashMap<ImageId, (f32, f32)>,
+    /// The last shadow mask; lists of cards use the same one over and over.
+    blurred: Option<(BlurKey, Rc<Blurred>)>,
+}
+
+/// Finds the decoding size for each image. Going by the whole list, and not
+/// by what is visible, gives each tile the same pixels and avoids decoding
+/// an image twice that is drawn at two sizes.
+fn image_needs(
+    list: &DisplayList,
+    images: &ImageStore,
+    scale: f32,
+) -> HashMap<ImageId, (f32, f32)> {
+    let mut needs: HashMap<ImageId, (f32, f32)> = HashMap::new();
+    if list.images().is_empty() && list.tiled_images().is_empty() {
+        return needs;
+    }
+    let mut ts = Affine::scale(scale, scale);
+    let mut stack = Vec::new();
+    for command in list.commands() {
+        let (id, need) = match *command {
+            Command::PushTransform(n) => {
+                stack.push(ts);
+                if let Some(t) = list.transforms().get(n as usize) {
+                    ts = ts.concat(t);
+                }
+                continue;
+            }
+            Command::PopTransform => {
+                ts = stack.pop().unwrap_or(ts);
+                continue;
+            }
+            Command::Image(n) => {
+                let Some(d) = list.images().get(n as usize) else {
+                    continue;
+                };
+                let need = images.size(d.image).and_then(|size| {
+                    let place = Placement::new(&ts, d, size)?;
+                    Some(place.need(size, d.sampling))
+                });
+                (d.image, need)
+            }
+            Command::TiledImage(n) => {
+                let Some(d) = list.tiled_images().get(n as usize) else {
+                    continue;
+                };
+                let tile = d.tiling.tile;
+                let need = match d.sampling {
+                    Sampling::Smooth => Some((
+                        tile.width * ts.a.hypot(ts.b),
+                        tile.height * ts.c.hypot(ts.d),
+                    )),
+                    Sampling::Pixelated => images.size(d.image).map(|(w, h)| (w as f32, h as f32)),
+                };
+                (d.image, need)
+            }
+            _ => continue,
+        };
+        if let Some((w, h)) = need.filter(|n| n.0.is_finite() && n.1.is_finite()) {
+            let known = needs.entry(id).or_default();
+            *known = (known.0.max(w), known.1.max(h));
+        }
+    }
+    needs
+}
+
+/// Where an image goes.
+struct Placement {
+    /// The destination box, snapped if it is upright.
+    dest: Rect,
+    /// The part of it that shows the image.
+    area: Rect,
+    /// The transform of both.
+    ts: Affine,
+    src: Rect,
+    /// Box units per image pixel.
+    scale: (f32, f32),
+}
+
+impl Placement {
+    fn new(ts: &Affine, d: &ImageDraw, (w, h): (u32, u32)) -> Option<Self> {
+        let (w, h) = (w as f32, h as f32);
+        let src = d.src.unwrap_or(Rect::new(0.0, 0.0, w, h));
+        let (dest, _, ts) = device_box(ts, d.dest, CornerRadii::ZERO);
+        if src.is_empty() || dest.is_empty() {
+            return None;
+        }
+        // Parts of `dest` outside the image stay empty.
+        let inside = Rect::from_edges(
+            src.x.max(0.0),
+            src.y.max(0.0),
+            src.right().min(w),
+            src.bottom().min(h),
+        );
+        if inside.is_empty() {
+            return None;
+        }
+        let scale = (dest.width / src.width, dest.height / src.height);
+        let area = Affine::translate(dest.x, dest.y)
+            .concat(&Affine::scale(scale.0, scale.1))
+            .concat(&Affine::translate(-src.x, -src.y))
+            .map_rect(&inside);
+        Some(Self {
+            dest,
+            area,
+            ts,
+            src,
+            scale,
+        })
+    }
+
+    /// Device pixels that the whole image covers.
+    fn need(&self, (w, h): (u32, u32), sampling: Sampling) -> (f32, f32) {
+        let (w, h) = (w as f32, h as f32);
+        match sampling {
+            Sampling::Pixelated => (w, h),
+            Sampling::Smooth => (
+                w * self.scale.0 * self.ts.a.hypot(self.ts.b),
+                h * self.scale.1 * self.ts.c.hypot(self.ts.d),
+            ),
+        }
+    }
+}
+
+/// Device geometry of a box. In the usual case it is snapped to pixels and
+/// needs no further transform.
+fn device_box(ts: &Affine, rect: Rect, radii: CornerRadii) -> (Rect, CornerRadii, Affine) {
+    if ts.is_scale_translate() {
+        let device = ts.map_rect(&rect).snap().to_rect();
+        (device, radii.scale(ts.a, ts.d), Affine::IDENTITY)
+    } else {
+        (rect, radii, *ts)
+    }
 }
 
 impl Painter<'_> {
@@ -256,11 +317,7 @@ impl Painter<'_> {
                     Some(r) => self.push_clip(r.rect, r.radii),
                     None => self.clips.push(self.clip.clone()),
                 },
-                Command::PopClip => {
-                    if let Some(clip) = self.clips.pop() {
-                        self.clip = clip;
-                    }
-                }
+                Command::PopClip => self.pop_clip(),
                 Command::PushTransform(n) => {
                     self.transforms.push(self.ts);
                     if let Some(t) = list.transforms().get(n as usize) {
@@ -322,7 +379,27 @@ impl Painter<'_> {
             }
             Command::LinearGradient(n) => {
                 if let Some(g) = list.gradients().get(n as usize) {
-                    self.gradient(g);
+                    let kind = GradientKind::Linear {
+                        start: g.start,
+                        end: g.end,
+                    };
+                    self.gradient(g.rect, &kind, false, None, list.stops(g));
+                }
+            }
+            Command::Gradient(n) => {
+                if let Some(g) = list.any_gradients().get(n as usize) {
+                    let stops = list.gradient_stops(g);
+                    self.gradient(g.area, &g.kind, g.repeating, g.tile.as_ref(), stops);
+                }
+            }
+            Command::TiledImage(n) => {
+                if let Some(d) = list.tiled_images().get(n as usize) {
+                    self.tiled_image(d);
+                }
+            }
+            Command::InsetShadow(n) => {
+                if let Some(s) = list.inset_shadows().get(n as usize) {
+                    self.inset_shadow(s);
                 }
             }
             Command::BoxShadow(n) => {
@@ -339,40 +416,36 @@ impl Painter<'_> {
     fn push_clip(&mut self, rect: Rect, radii: CornerRadii) {
         self.clips.push(self.clip.clone());
         if rect.is_empty() || !self.ts.is_finite() {
-            self.clip = Clip::new(IRect {
-                l: 0,
-                t: 0,
-                r: 0,
-                b: 0,
-            });
+            self.clip = Clip::new(IRect::EMPTY);
             return;
         }
         if self.ts.is_scale_translate() && radii.is_zero() {
             let snapped = self.ts.map_rect(&rect).snap();
             self.clip.rect = self.clip.rect.intersect(&snapped);
-            self.clip.combined = OnceCell::new();
             return;
         }
-        let (rect, radii, ts) = self.device_box(rect, radii);
-        let bounds = ts.map_rect(&rect).round_out();
-        self.clip.rect = self.clip.rect.intersect(&bounds);
-        self.clip.combined = OnceCell::new();
-        if self.clip.rect.is_empty() {
+        let (rect, radii, ts) = device_box(&self.ts, rect, radii);
+        self.clip.rect = self.clip.rect.intersect(&ts.map_rect(&rect).round_out());
+        self.begin(&ts);
+        add_box(&mut self.scanner, &rect, &radii);
+        self.clip_to_shape(Rule::NonZero);
+    }
+
+    /// Intersects the clip with the shape in the scanner.
+    fn clip_to_shape(&mut self, rule: Rule) {
+        let area = self.clip.rect;
+        if area.is_empty() {
             return;
         }
-        let Some(path) = box_path(rect, radii) else {
-            return;
-        };
-        let ts = ts.to_skia().post_concat(self.surface.offset());
-        let r = self.surface.rect;
-        let Some(mut mask) = Mask::new(r.width(), r.height()) else {
-            return;
-        };
-        fill_mask(&mut mask, &path, ts);
-        if let Some(outer) = &self.clip.mask {
-            multiply(mask.data_mut(), outer.data());
+        let mask = SpanMask::new(&mut self.scanner, &area, rule, self.clip.mask.as_deref());
+        // Away from the corners the rectangle does it all.
+        self.clip.mask = (!mask.is_solid(&area)).then(|| Rc::new(mask));
+    }
+
+    fn pop_clip(&mut self) {
+        if let Some(clip) = self.clips.pop() {
+            self.clip = clip;
         }
-        self.clip.mask = Some(Rc::new(mask));
     }
 
     /// Starts the group whose content begins at command `start`. Returns the
@@ -420,12 +493,7 @@ impl Painter<'_> {
     /// Finds the end of a group (the index of its `PopLayer`), the device
     /// area it can touch, and how many drawing commands it has.
     fn measure_group(&self, start: usize) -> (usize, IRect, usize) {
-        let mut area = IRect {
-            l: 0,
-            t: 0,
-            r: 0,
-            b: 0,
-        };
+        let mut area = IRect::EMPTY;
         let (mut depth, mut draws) = (0usize, 0);
         let mut ts = self.ts;
         let mut stack = Vec::new();
@@ -471,8 +539,10 @@ impl Painter<'_> {
                 self.clip = clip;
                 self.clips = clips;
                 self.alpha = alpha;
-                self.blit_rgba(
+                self.surface.blit(
+                    &self.clip,
                     group.pixmap.data(),
+                    &group.rect,
                     &group.rect,
                     (opacity * alpha * 255.0).round() as u8,
                 );
@@ -480,129 +550,53 @@ impl Painter<'_> {
         }
     }
 
-    // --- Pixel loops ---
-
-    /// Calls `f(x, coverage, pixel)` for the visible pixels of `area`.
-    fn for_pixels(&mut self, area: &IRect, mut f: impl FnMut(i32, i32, u32, &mut [u8])) {
-        let s = self.surface.rect;
-        let a = area.intersect(&self.clip.rect).intersect(&s);
-        if a.is_empty() {
-            return;
-        }
-        let stride = s.width() as usize * 4;
-        for y in a.t..a.b {
-            let start = (y - s.t) as usize * stride;
-            let range = start + (a.l - s.l) as usize * 4..start + (a.r - s.l) as usize * 4;
-            let mask = self.clip.row(&s, y, a.l, a.r);
-            let Some(row) = self.surface.pixmap.data_mut().get_mut(range) else {
-                return;
-            };
-            for (i, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let clip = mask.map_or(255, |m| m.get(i).copied().unwrap_or(0));
-                if clip > 0 {
-                    f(a.l + i as i32, y, u32::from(clip), px);
-                }
-            }
-        }
-    }
-
-    fn fill_pixels(&mut self, area: &IRect, color: Color) {
-        if color.a == 0 {
-            return;
-        }
-        let src = color.premultiplied();
-        self.for_pixels(area, |_, _, clip, px| blend(px, src, clip));
-    }
-
-    /// Composites premultiplied RGBA pixels that cover `area`.
-    fn blit_rgba(&mut self, data: &[u8], area: &IRect, alpha: u8) {
-        let w = area.width() as usize;
-        let (l, t) = (area.l, area.t);
-        self.for_pixels(area, |x, y, clip, px| {
-            let i = ((y - t) as usize * w + (x - l) as usize) * 4;
-            if let Some(&[r, g, b, a]) = data.get(i..i + 4) {
-                if a > 0 {
-                    blend(px, [r, g, b, a], u32::from(div255(clip * u32::from(alpha))));
-                }
-            }
-        });
-    }
-
-    /// Composites one colour through a coverage mask that covers `area`.
-    fn blit_coverage(&mut self, data: &[u8], area: &IRect, color: Color) {
-        let w = area.width() as usize;
-        let (l, t) = (area.l, area.t);
-        let src = color.premultiplied();
-        self.for_pixels(area, |x, y, clip, px| {
-            let i = (y - t) as usize * w + (x - l) as usize;
-            let cover = data.get(i).copied().unwrap_or(0);
-            if cover > 0 {
-                blend(px, src, u32::from(div255(u32::from(cover) * clip)));
-            }
-        });
-    }
-
     // --- Shapes ---
 
-    /// Device geometry of a box. In the usual case it is snapped to pixels
-    /// and needs no further transform.
-    fn device_box(&self, rect: Rect, radii: CornerRadii) -> (Rect, CornerRadii, Affine) {
-        if self.ts.is_scale_translate() {
-            let device = self.ts.map_rect(&rect).snap().to_rect();
-            let radii = radii.scale(self.ts.a, self.ts.d);
-            (device, radii, Affine::IDENTITY)
-        } else {
-            (rect, radii, self.ts)
-        }
+    /// Starts a shape under the current clip.
+    fn begin(&mut self, ts: &Affine) {
+        let area = self.clip.rect.intersect(&self.surface.rect);
+        self.scanner.begin(ts, &area);
+    }
+
+    /// Fills the shape in the scanner.
+    fn fill_shape(&mut self, rule: Rule, shade: &mut impl crate::canvas::Shade) {
+        let area = self.clip.rect.intersect(&self.surface.rect);
+        let (surface, clip) = (&mut self.surface, &self.clip);
+        self.scanner.scan(&area, rule, |y, l, r, cover| {
+            surface.span(clip, (y, l, r), cover, shade);
+        });
     }
 
     fn fill_box(&mut self, rect: Rect, radii: CornerRadii, color: Color) {
-        let (rect, radii, ts) = self.device_box(rect, radii);
-        if radii.is_zero() && ts == Affine::IDENTITY {
-            return self.fill_pixels(&rect.snap(), color);
-        }
-        if let Some(path) = box_path(rect, radii) {
-            self.fill_path(&path, &solid(color), FillRule::Winding, &ts);
-        }
+        let Some(color) = visible(color) else {
+            return;
+        };
+        let (rect, radii, ts) = device_box(&self.ts, rect, radii);
+        self.shade_box(&rect, &radii, &ts, &mut Solid(color));
     }
 
-    fn fill_path(&mut self, path: &Path, paint: &Paint, rule: FillRule, ts: &Affine) {
-        self.fill_path_masked(path, paint, rule, ts, None);
-    }
-
-    /// Fills a path, optionally limited by a mask that already includes the clip.
-    fn fill_path_masked(
+    /// Fills a box from [`device_box`].
+    fn shade_box(
         &mut self,
-        path: &Path,
-        paint: &Paint,
-        rule: FillRule,
+        rect: &Rect,
+        radii: &CornerRadii,
         ts: &Affine,
-        mask: Option<&Mask>,
+        shade: &mut impl crate::canvas::Shade,
     ) {
-        let b = path.bounds();
-        let b = Rect::from_edges(b.left(), b.top(), b.right(), b.bottom());
-        let bounds = ts.map_rect(&b).round_out().inflate(1);
-        let s = self.surface.rect;
-        if bounds.intersect(&self.clip.rect).intersect(&s).is_empty() {
-            return;
+        if *ts == Affine::IDENTITY && radii.is_zero() {
+            return self.surface.fill(&self.clip, &rect.snap(), shade);
         }
-        let clip = match mask {
-            Some(_) => None,
-            None => self.clip.mask_for(&bounds, &s),
-        };
-        let mut paint = paint.clone();
-        paint.shader.transform(self.surface.offset());
-        let to_surface = ts.to_skia().post_concat(self.surface.offset());
-        let Some(path) = local_path(path, to_surface, s.width(), s.height()) else {
-            return;
-        };
-        self.surface.pixmap.fill_path(
-            &path,
-            &paint,
-            rule,
-            Transform::identity(),
-            mask.or(clip.as_deref()),
-        );
+        self.begin(ts);
+        add_box(&mut self.scanner, rect, radii);
+        self.fill_shape(Rule::NonZero, shade);
+    }
+
+    fn fill_path(&mut self, path: &Path, color: Color, ts: &Affine) {
+        if let Some(color) = visible(color) {
+            self.begin(ts);
+            self.scanner.add_path(path);
+            self.fill_shape(Rule::NonZero, &mut Solid(color));
+        }
     }
 
     fn stroke(&mut self, path: &Path, stroke: &Stroke, color: Color, ts: &Affine) {
@@ -615,166 +609,358 @@ impl Painter<'_> {
             None => path.clone(),
         };
         if let Some(outline) = dashed.stroke(stroke, scale) {
-            self.fill_path(&outline, &solid(color), FillRule::Winding, ts);
+            self.fill_path(&outline, color, ts);
         }
     }
 
-    fn gradient(&mut self, g: &LinearGradient) {
-        let stops = self.list.stops(g);
-        let mut last = 0.0f32;
-        let mut skia_stops = Vec::with_capacity(stops.len());
-        for s in stops {
-            // CSS: a stop placed before its predecessor moves up to it.
-            last = if s.offset.is_finite() {
-                last.max(s.offset.clamp(0.0, 1.0))
-            } else {
-                last
-            };
-            let color = s.color.fade(self.alpha).to_skia();
-            skia_stops.push(tiny_skia::GradientStop::new(last, color));
-        }
-        let (start, end) = (g.start, g.end);
-        let same = (end.x - start.x).hypot(end.y - start.y) < 1e-4;
-        let shader = if same {
-            // CSS: a line without length paints the last colour.
-            stops
-                .last()
-                .map(|s| Shader::SolidColor(s.color.fade(self.alpha).to_skia()))
-        } else {
-            tiny_skia::LinearGradient::new(
-                tiny_skia::Point::from_xy(start.x, start.y),
-                tiny_skia::Point::from_xy(end.x, end.y),
-                skia_stops,
-                SpreadMode::Pad,
-                self.ts.to_skia(),
-            )
+    fn gradient(
+        &mut self,
+        area: Rect,
+        kind: &GradientKind,
+        repeating: bool,
+        tiling: Option<&Tiling>,
+        stops: &[GradientStop],
+    ) {
+        let tile = match tiling {
+            Some(t) => match periods(t) {
+                Some(p) => Some(p),
+                None => return,
+            },
+            None => None,
         };
-        if let Some(shader) = shader {
-            self.fill_shader(g.rect, shader);
+        let shade = GradientShade::new(kind, stops, repeating, &self.ts, tile, self.alpha);
+        if let Some(mut shade) = shade {
+            let (rect, radii, ts) = device_box(&self.ts, area, CornerRadii::ZERO);
+            if !rect.is_empty() {
+                self.shade_box(&rect, &radii, &ts, &mut shade);
+            }
         }
     }
 
-    /// Fills a box with a shader whose coordinates are device pixels.
-    fn fill_shader(&mut self, rect: Rect, shader: Shader) {
-        let paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        let (rect, _, ts) = self.device_box(rect, CornerRadii::ZERO);
-        let rect = if ts == Affine::IDENTITY {
-            // Only the visible part; needs no mask for rectangular clips.
-            rect.snap()
-                .intersect(&self.clip.rect)
-                .intersect(&self.surface.rect)
-                .to_rect()
-        } else {
-            rect
-        };
-        if let Some(path) = box_path(rect, CornerRadii::ZERO) {
-            self.fill_path(&path, &paint, FillRule::Winding, &ts);
-        }
-    }
+    // --- Images ---
 
     fn image(&mut self, d: &ImageDraw) {
-        let Some((w, h)) = self.images.size(d.image) else {
+        let Some(size) = self.images.size(d.image) else {
             return;
         };
-        let (w, h) = (w as f32, h as f32);
-        let src = d.src.unwrap_or(Rect::new(0.0, 0.0, w, h));
-        if src.is_empty() {
+        let Some(place) = Placement::new(&self.ts, d, size) else {
             return;
-        }
-        // Map image pixels to the snapped box, so that edges line up.
-        let (dest, _, ts) = self.device_box(d.dest, CornerRadii::ZERO);
-        if dest.is_empty() {
-            return;
-        }
-        let (sx, sy) = (dest.width / src.width, dest.height / src.height);
-        let to_device = ts
-            .concat(&Affine::translate(dest.x, dest.y))
-            .concat(&Affine::scale(sx, sy))
-            .concat(&Affine::translate(-src.x, -src.y));
-        let need = (
-            w * to_device.a.hypot(to_device.b),
-            h * to_device.c.hypot(to_device.d),
-        );
-        // Parts of `dest` outside the image stay empty.
-        let inside = Rect::from_edges(
-            src.x.max(0.0),
-            src.y.max(0.0),
-            src.right().min(w),
-            src.bottom().min(h),
-        );
-        if inside.is_empty() {
-            return;
-        }
-        let area = Affine::translate(dest.x, dest.y)
-            .concat(&Affine::scale(sx, sy))
-            .concat(&Affine::translate(-src.x, -src.y))
-            .map_rect(&inside);
-        let need = match d.sampling {
-            Sampling::Smooth => need,
-            Sampling::Pixelated => (w, h),
         };
         let images = self.images;
+        if images.is_vector(d.image) {
+            if place.ts == Affine::IDENTITY {
+                return self.drawing(d.image, &place, size);
+            }
+            let need = place.need(size, Sampling::Smooth);
+            let request = Self::bounded_drawing(images, need);
+            images.with_drawing(d.image, request, |pixels| {
+                self.placed(pixels, &place, size, Sampling::Smooth);
+            });
+            return;
+        }
+        let own = place.need(size, d.sampling);
+        let need = self.needs.get(&d.image).copied().unwrap_or(own);
         images.with_pixels(d.image, need.0, need.1, |pixels| {
-            let shrink = Affine::scale(w / pixels.width() as f32, h / pixels.height() as f32);
-            self.pattern(pixels, &to_device.concat(&shrink), &area, &ts, d.sampling);
+            self.placed(pixels, &place, size, d.sampling);
         });
     }
 
-    /// Fills `area` (under `ts`) with pixels mapped to the device by `map`.
-    fn pattern(
+    /// Draws `pixels`, a version of an image of size `size`, in its place.
+    fn placed(
         &mut self,
         pixels: PixmapRef,
-        map: &Affine,
-        area: &Rect,
-        ts: &Affine,
+        place: &Placement,
+        size: (u32, u32),
         sampling: Sampling,
     ) {
-        let one_to_one = map.is_scale_translate()
-            && (map.a - 1.0).abs() < 1e-4
-            && (map.d - 1.0).abs() < 1e-4
-            && map.e.fract() == 0.0
-            && map.f.fract() == 0.0;
-        let quality = if one_to_one || sampling == Sampling::Pixelated {
-            FilterQuality::Nearest
-        } else {
-            FilterQuality::Bilinear
+        let smooth = sampling == Sampling::Smooth;
+        let axis = |dest: f32, length: f32, src: (f32, f32), scale: f32, of: u32, have: u32| {
+            let shrink = f64::from(have) / f64::from(of);
+            let (low, high) = (f64::from(src.0) * shrink, f64::from(src.1) * shrink);
+            let last = have.max(1) - 1;
+            let low = (low.floor().max(0.0) as u32).min(last);
+            Axis {
+                period: Period {
+                    origin: f64::from(dest),
+                    size: f64::from(length),
+                    step: None,
+                },
+                start: f64::from(src.0) * shrink,
+                scale: shrink / f64::from(scale),
+                low,
+                high: (high.ceil().max(1.0) as u32 - 1).clamp(low, last),
+                smooth,
+            }
         };
-        let shader = Pattern::new(pixels, SpreadMode::Pad, quality, self.alpha, map.to_skia());
-        let paint = Paint {
-            shader,
-            ..Paint::default()
-        };
-        let area = if *ts == Affine::IDENTITY {
-            area.snap()
+        let (dest, src) = (&place.dest, &place.src);
+        let x = axis(
+            dest.x,
+            dest.width,
+            (src.x, src.right()),
+            place.scale.0,
+            size.0,
+            pixels.width(),
+        );
+        let y = axis(
+            dest.y,
+            dest.height,
+            (src.y, src.bottom()),
+            place.scale.1,
+            size.1,
+            pixels.height(),
+        );
+        self.sampled(pixels, x, y, &place.area, &place.ts);
+    }
+
+    /// Fills `area` with sampled pixels.
+    fn sampled(&mut self, pixels: PixmapRef, x: Axis, y: Axis, area: &Rect, ts: &Affine) {
+        let alpha = (self.alpha * 255.0).round() as u8;
+        if alpha == 0 {
+            return;
+        }
+        if *ts == Affine::IDENTITY {
+            let area = area
+                .snap()
                 .intersect(&self.clip.rect)
-                .intersect(&self.surface.rect)
-                .to_rect()
-        } else {
-            *area
+                .intersect(&self.surface.rect);
+            if !area.is_empty() {
+                let mut shade = ImageShade::upright(pixels, x, y, area.l, area.r);
+                self.surface
+                    .fill_faded(&self.clip, &area, alpha, &mut shade);
+            }
+        } else if let Some(map) = Map::inverse(ts) {
+            self.begin(ts);
+            add_box(&mut self.scanner, area, &CornerRadii::ZERO);
+            // The edge pixels of a rotated image are centred outside of it.
+            let grow = |mut a: Axis| {
+                let pad = 2.0 / f64::from(ts.mean_scale().max(1e-6));
+                if a.period.step.is_none() {
+                    a.period.origin -= pad;
+                    a.period.size += 2.0 * pad;
+                    a.start -= pad * a.scale;
+                }
+                a
+            };
+            let mut shade = ImageShade::mapped(pixels, grow(x), grow(y), map);
+            let clip_area = self.clip.rect.intersect(&self.surface.rect);
+            let (surface, clip) = (&mut self.surface, &self.clip);
+            self.scanner
+                .scan(&clip_area, Rule::NonZero, |y, l, r, cover| {
+                    surface.span(clip, (y, l, r), crate::scan::mul(cover, alpha), &mut shade);
+                });
+        }
+    }
+
+    /// Draws an SVG document pixel by pixel, in pieces that are made when they
+    /// are visible.
+    fn drawing(&mut self, id: ImageId, place: &Placement, (w, h): (u32, u32)) {
+        let alpha = (self.alpha * 255.0).round() as u8;
+        let left = place.dest.x - place.src.x * place.scale.0;
+        let top = place.dest.y - place.src.y * place.scale.1;
+        let limit = place.area.snap();
+        let seen = limit
+            .intersect(&self.clip.rect)
+            .intersect(&self.surface.rect);
+        let near = |v: f32| v.is_finite() && v.abs() < 1e9;
+        if seen.is_empty() || !near(left) || !near(top) {
+            return;
+        }
+        let (x, y) = (left.floor(), top.floor());
+        let size = (w as f32 * place.scale.0, h as f32 * place.scale.1);
+        let piece = PIECE as i32;
+        let index = |v: i32, start: f32| ((v - start as i32).max(0) / piece) as u32;
+        for row in index(seen.t, y)..=index(seen.b - 1, y) {
+            for column in index(seen.l, x)..=index(seen.r - 1, x) {
+                let request = Request::piece(size, (left - x, top - y), column, row);
+                let (l, t) = (
+                    x as i32 + column as i32 * piece,
+                    y as i32 + row as i32 * piece,
+                );
+                let images = self.images;
+                images.with_drawing(id, request, |pixels| {
+                    let area = IRect {
+                        l,
+                        t,
+                        r: l + pixels.width() as i32,
+                        b: t + pixels.height() as i32,
+                    };
+                    self.surface
+                        .blit(&self.clip, pixels.data(), &area, &limit, alpha);
+                });
+            }
+        }
+    }
+
+    /// The whole of an SVG document for further scaling, not larger than a
+    /// quarter of the image budget.
+    fn bounded_drawing(images: &ImageStore, (w, h): (f32, f32)) -> Request {
+        const SIDE: f32 = 4096.0;
+        let (w, h) = (w.max(1.0), h.max(1.0));
+        let most = (images.budget() / 16).max(1 << 16) as f32;
+        let shrink = (most / w / h).sqrt().min(SIDE / w).min(SIDE / h).min(1.0);
+        let side = |v: f32| (v * shrink).ceil().clamp(1.0, SIDE) as u32;
+        Request::whole(side(w), side(h))
+    }
+
+    fn tiled_image(&mut self, d: &TiledImage) {
+        let t = &d.tiling;
+        let (Some(size), Some(_)) = (self.images.size(d.image), periods(t)) else {
+            return;
         };
-        if let Some(path) = box_path(area, CornerRadii::ZERO) {
-            self.fill_path(&path, &paint, FillRule::Winding, ts);
+        if !(t.repeat_x || t.repeat_y) {
+            // A single image, cut off at the area.
+            self.push_clip(d.area, CornerRadii::ZERO);
+            self.image(&ImageDraw {
+                image: d.image,
+                dest: t.tile,
+                src: None,
+                sampling: d.sampling,
+            });
+            return self.pop_clip();
+        }
+        let upright = self.ts.is_scale_translate();
+        let (sx, sy) = (self.ts.a.hypot(self.ts.b), self.ts.c.hypot(self.ts.d));
+        // Upright tiles are laid out in device pixels, sheared ones in their own.
+        let tiling = if upright {
+            Tiling {
+                tile: self.ts.map_rect(&t.tile),
+                spacing: Point::new(t.spacing.x * sx, t.spacing.y * sy),
+                ..*t
+            }
+        } else {
+            *t
+        };
+        let Some([px, py]) = periods(&tiling) else {
+            return;
+        };
+        let (area, _, ts) = device_box(&self.ts, d.area, CornerRadii::ZERO);
+        let smooth = d.sampling == Sampling::Smooth;
+        let need = (t.tile.width * sx, t.tile.height * sy);
+        let images = self.images;
+        let known = self.needs.get(&d.image).copied();
+        let paint = |pixels: PixmapRef| {
+            let axis = |period: Period, have: u32| Axis {
+                period,
+                start: 0.0,
+                scale: f64::from(have) / period.size,
+                low: 0,
+                high: have.max(1) - 1,
+                smooth,
+            };
+            let (x, y) = (axis(px, pixels.width()), axis(py, pixels.height()));
+            self.sampled(pixels, x, y, &area, &ts);
+        };
+        if images.is_vector(d.image) {
+            // Less than a pixel more than needed still counts as exact.
+            let near = |v: f32| {
+                if (v - v.round()).abs() < 1e-3 {
+                    v.round()
+                } else {
+                    v
+                }
+            };
+            let request = Self::bounded_drawing(images, (near(need.0), near(need.1)));
+            images.with_drawing(d.image, request, paint);
+        } else {
+            let need = known.unwrap_or(match smooth {
+                true => need,
+                false => (size.0 as f32, size.1 as f32),
+            });
+            images.with_pixels(d.image, need.0, need.1, paint);
         }
     }
 
     // --- Shadows ---
 
-    fn shadow(&mut self, s: &BoxShadow) {
-        let color = s.color.fade(self.alpha);
-        if color.a == 0
-            || !(s.spread.is_finite() && s.offset.x.is_finite() && s.offset.y.is_finite())
-        {
-            return;
-        }
-        let scale = self.ts.mean_scale();
-        let sigma = (s.blur.max(0.0) / 2.0 * scale).min(MAX_SIGMA);
-        let boxes = blur_boxes(sigma);
+    /// The blurred mask of a box, if it is not empty.
+    fn blurred(
+        &mut self,
+        rect: &Rect,
+        radii: &CornerRadii,
+        ts: &Affine,
+        blur: f32,
+    ) -> Option<Rc<Blurred>> {
+        let boxes = blur_boxes((blur.max(0.0) / 2.0 * self.ts.mean_scale()).min(MAX_SIGMA));
         let reach: i32 = boxes.iter().map(|b| b.0.max(b.1) as i32).sum();
+        if rect.is_empty() {
+            return None;
+        }
+        let bounds = ts.map_rect(rect).round_out();
+        if *ts != Affine::IDENTITY {
+            // Pixels outside the clip still blur into it, up to `reach` away.
+            let seen = self.clip.rect.intersect(&self.surface.rect).inflate(reach);
+            let area = bounds.inflate(reach).intersect(&seen);
+            let data = blurred_box(&mut self.scanner, &area, rect, radii, ts, &boxes)?;
+            return Some(Rc::new(Blurred {
+                data,
+                area,
+                cut: None,
+            }));
+        }
+        // Between the corners all rows and columns are the same, so only one
+        // of each is made.
+        let radii = radii.fit(rect);
+        let corners = radii.corners();
+        let most = |a: f32, b: f32| a.max(b).ceil() as i32;
+        let split = |size: u32, start: i32, end: i32| {
+            let keep = i64::from(start) + i64::from(end) + 2 * i64::from(reach) + 1;
+            (start + reach, (i64::from(size) - keep).max(0) as i32)
+        };
+        let (middle_x, extra_x) = split(
+            bounds.width(),
+            most(corners[0].0, corners[3].0),
+            most(corners[1].0, corners[2].0),
+        );
+        let (middle_y, extra_y) = split(
+            bounds.height(),
+            most(corners[0].1, corners[1].1),
+            most(corners[3].1, corners[2].1),
+        );
+        let (w, h) = (
+            bounds.width() as i32 - extra_x,
+            bounds.height() as i32 - extra_y,
+        );
+        let key = BlurKey {
+            size: (w, h),
+            radii,
+            boxes,
+        };
+        let known = self.blurred.as_ref().filter(|b| b.0 == key);
+        let small = IRect {
+            l: 0,
+            t: 0,
+            r: w,
+            b: h,
+        };
+        let area = small.inflate(reach);
+        let data = match known {
+            Some((_, b)) => b.data.clone(),
+            None => blurred_box(
+                &mut self.scanner,
+                &area,
+                &small.to_rect(),
+                &radii,
+                ts,
+                &boxes,
+            )?,
+        };
+        let out = Rc::new(Blurred {
+            data,
+            area,
+            cut: Some(Cut {
+                origin: (bounds.l, bounds.t),
+                middle: (middle_x, middle_y),
+                extra: (extra_x, extra_y),
+            }),
+        });
+        self.blurred = Some((key, out.clone()));
+        Some(out)
+    }
 
-        let (hole, hole_radii, hole_ts) = self.device_box(s.rect, s.radii);
+    fn shadow(&mut self, s: &BoxShadow) {
+        let Some(color) = shadow_color(s, self.alpha) else {
+            return;
+        };
         let grown = s.rect.inflate(s.spread);
         let cast = Rect::new(
             grown.x + s.offset.x,
@@ -782,51 +968,78 @@ impl Painter<'_> {
             grown.width,
             grown.height,
         );
-        if cast.is_empty() {
+        let radii = grow_radii(&s.radii.fit(&s.rect), s.spread);
+        let (cast, radii, ts) = device_box(&self.ts, cast, radii);
+        let Some(mask) = self.blurred(&cast, &radii, &ts, s.blur) else {
+            return;
+        };
+        let area = mask
+            .bounds()
+            .intersect(&self.clip.rect)
+            .intersect(&self.surface.rect);
+        if area.is_empty() {
             return;
         }
-        // Sharp corners stay sharp when the shadow grows.
-        let radii = s.radii.fit(&s.rect).map(|_, (x, y)| {
-            if x > 0.0 && y > 0.0 {
-                ((x + s.spread).max(0.0), (y + s.spread).max(0.0))
-            } else {
-                (0.0, 0.0)
+        let (hole, radii, ts) = device_box(&self.ts, s.rect, s.radii);
+        self.scanner.begin(&ts, &area);
+        add_box(&mut self.scanner, &hole, &radii);
+        let hole = SpanMask::new(&mut self.scanner, &area, Rule::NonZero, None);
+        for y in area.t..area.b {
+            let mut paint = |l: i32, r: i32, scale: u8| {
+                if l < r && scale > 0 {
+                    self.surface
+                        .coverage_span(&self.clip, (y, l, r), color, scale, |x, out| {
+                            mask.row(x, y, out);
+                        });
+                }
+            };
+            let mut at = area.l;
+            for s in hole.row(y) {
+                paint(at, s.l, 255);
+                paint(s.l, s.r, 255 - s.cover);
+                at = s.r;
             }
+            paint(at, area.r, 255);
+        }
+    }
+
+    fn inset_shadow(&mut self, s: &BoxShadow) {
+        let Some(color) = shadow_color(s, self.alpha) else {
+            return;
+        };
+        let shrunk = s.rect.inflate(-s.spread);
+        let gap = Rect::new(
+            shrunk.x + s.offset.x,
+            shrunk.y + s.offset.y,
+            shrunk.width,
+            shrunk.height,
+        );
+        let radii = grow_radii(&s.radii.fit(&s.rect), -s.spread);
+        let (gap, radii, ts) = device_box(&self.ts, gap, radii);
+        // Without a gap the shadow covers the whole box.
+        let mask = self.blurred(&gap, &radii, &ts, s.blur);
+        let (frame, radii, ts) = device_box(&self.ts, s.rect, s.radii);
+        self.begin(&ts);
+        add_box(&mut self.scanner, &frame, &radii);
+        let area = self.clip.rect.intersect(&self.surface.rect);
+        let (surface, clip) = (&mut self.surface, &self.clip);
+        self.scanner.scan(&area, Rule::NonZero, |y, l, r, cover| {
+            surface.coverage_span(clip, (y, l, r), color, cover, |x, out| {
+                match &mask {
+                    Some(m) => m.row(x, y, out),
+                    None => out.fill(0),
+                }
+                for v in out {
+                    *v = 255 - *v;
+                }
+            });
         });
-        let (cast, radii, cast_ts) = self.device_box(cast, radii);
-        let visible = self.clip.rect.intersect(&self.surface.rect);
-        // Pixels outside the clip still blur into it, up to `reach` away.
-        let area = cast_ts
-            .map_rect(&cast)
-            .round_out()
-            .inflate(reach)
-            .intersect(&visible.inflate(reach));
-        let (w, h) = (area.width(), area.height());
-        if area.is_empty() || u64::from(w) * u64::from(h) > MAX_AREA {
-            return;
-        }
-        let to_mask = Transform::from_translate(-(area.l as f32), -(area.t as f32));
-        let Some(mut mask) = Mask::new(w, h) else {
-            return;
-        };
-        let Some(path) = box_path(cast, radii) else {
-            return;
-        };
-        fill_mask(&mut mask, &path, cast_ts.to_skia().post_concat(to_mask));
-        blur(mask.data_mut(), w as usize, h as usize, &boxes);
-        if let (Some(path), Some(mut under)) = (box_path(hole, hole_radii), Mask::new(w, h)) {
-            fill_mask(&mut under, &path, hole_ts.to_skia().post_concat(to_mask));
-            for (m, u) in mask.data_mut().iter_mut().zip(under.data()) {
-                *m = div255(u32::from(*m) * u32::from(255 - u));
-            }
-        }
-        self.blit_coverage(mask.data(), &area, color);
     }
 
     // --- Borders ---
 
     fn border(&mut self, b: &Border) {
-        let (rect, radii, ts) = self.device_box(b.rect, b.radii);
+        let (rect, radii, ts) = device_box(&self.ts, b.rect, b.radii);
         if rect.is_empty() {
             return;
         }
@@ -864,12 +1077,7 @@ impl Painter<'_> {
         let dashes = |s: LineStyle| matches!(s, LineStyle::Dashed | LineStyle::Dotted);
 
         if uniform && !dashes(sides[0].style) {
-            for band in bands(&sides[0]) {
-                if let Some(path) = ring(&rect, &radii, &sides, band) {
-                    self.fill_path(&path, &solid(sides[0].color), FillRule::EvenOdd, &ts);
-                }
-            }
-            return;
+            return self.fill_ring(&rect, &radii, &sides, 0, &ts);
         }
         if uniform && same_width && !radii.is_zero() {
             let half = sides[0].width / 2.0;
@@ -890,7 +1098,11 @@ impl Painter<'_> {
                 continue;
             }
             if dashes(side.style) {
-                self.dashed_side(&rect, i, &side, &ts);
+                if radii.is_zero() {
+                    self.dashed_side(&rect, i, &side, &ts);
+                } else {
+                    self.dashed_curve(&rect, &radii, &sides, i, &ts);
+                }
                 continue;
             }
             // Sides that look alike share one path, so no seam shows where
@@ -902,17 +1114,19 @@ impl Painter<'_> {
                 done[j] |= alike[j];
             }
             if radii.is_zero() {
-                let mut path = PathBuilder::new();
+                self.begin(&ts);
                 for j in (i..4).filter(|j| alike[*j]) {
                     for band in bands(&sides[j]) {
-                        add_polygon(&mut path, &side_quad(&rect, &sides, j, band));
+                        add_polygon(&mut self.scanner, &side_quad(&rect, &sides, j, band));
                     }
                 }
-                if let Some(path) = path.finish() {
-                    self.fill_path(&path, &solid(side.color), FillRule::Winding, &ts);
-                }
+                self.fill_shape(Rule::NonZero, &mut Solid(side.color.premultiplied()));
             } else {
-                self.rounded_sides(&rect, &radii, &sides, alike, &ts);
+                // The ring, limited to the wedges of these sides.
+                self.clips.push(self.clip.clone());
+                self.clip_to_sides(&rect, &sides, alike, &ts);
+                self.fill_ring(&rect, &radii, &sides, i, &ts);
+                self.pop_clip();
             }
         }
     }
@@ -958,37 +1172,78 @@ impl Painter<'_> {
         }
     }
 
-    /// Some sides of a rounded border, all with one style and colour: the
-    /// ring, limited to the wedges of those sides.
-    fn rounded_sides(
+    /// A dashed or dotted side of a rounded border. It runs along the middle
+    /// of the border, from the middle of one corner to that of the next.
+    fn dashed_curve(
         &mut self,
         rect: &Rect,
         radii: &CornerRadii,
         sides: &[BorderSide; 4],
+        i: usize,
+        ts: &Affine,
+    ) {
+        let (middle, middle_radii) = inset(rect, radii, sides, 0.5);
+        let side = &sides[i];
+        if middle.is_empty() {
+            return self.dashed_side(rect, i, side, ts);
+        }
+        let arcs = box_arcs(&middle, &middle_radii);
+        let (first, last) = (arcs[i].split().1, arcs[(i + 1) % 4].split().0);
+        let mut path = PathBuilder::new();
+        path.move_to(first.from.0, first.from.1);
+        Outline::cubic_to(&mut path, first.a, first.b, first.to);
+        path.line_to(last.from.0, last.from.1);
+        Outline::cubic_to(&mut path, last.a, last.b, last.to);
+        let line = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
+        // An eighth of a circle is this much longer than its chord.
+        let arc = |a: &Arc| line(a.from, a.to) * 1.026;
+        let length = line(first.to, last.from) + arc(&first) + arc(&last);
+        let (Some(path), Some(stroke)) = (path.finish(), dash_stroke(side, length, false)) else {
+            return;
+        };
+        self.clips.push(self.clip.clone());
+        let mut which = [false; 4];
+        which[i] = true;
+        self.clip_to_sides(rect, sides, which, ts);
+        // Next to a thinner side the border tapers off.
+        self.begin(ts);
+        add_ring(&mut self.scanner, rect, radii, sides, (0.0, 1.0));
+        self.clip_to_shape(Rule::EvenOdd);
+        self.stroke(&path, &stroke, side.color, ts);
+        self.pop_clip();
+    }
+
+    /// Limits the clip to the parts of a border that belong to some sides.
+    fn clip_to_sides(
+        &mut self,
+        rect: &Rect,
+        sides: &[BorderSide; 4],
         which: [bool; 4],
         ts: &Affine,
     ) {
-        let s = self.surface.rect;
-        let mut wedges = PathBuilder::new();
+        self.begin(ts);
         for i in (0..4).filter(|i| which[*i]) {
-            add_polygon(&mut wedges, &side_wedge(rect, sides, i));
+            add_polygon(&mut self.scanner, &side_wedge(rect, sides, i));
         }
-        let (Some(wedges), Some(first)) = (wedges.finish(), which.iter().position(|w| *w)) else {
-            return;
-        };
-        let Some(mut mask) = Mask::new(s.width(), s.height()) else {
-            return;
-        };
-        let to_surface = ts.to_skia().post_concat(self.surface.offset());
-        fill_mask(&mut mask, &wedges, to_surface);
-        if let Some(clip) = self.clip.mask_for(&s, &s) {
-            multiply(mask.data_mut(), clip.data());
-        }
-        for band in bands(&sides[first]) {
-            if let Some(path) = ring(rect, radii, sides, band) {
-                let paint = solid(sides[first].color);
-                self.fill_path_masked(&path, &paint, FillRule::EvenOdd, ts, Some(&mask));
-            }
+        let bounds = ts.map_rect(rect).round_out();
+        self.clip.rect = self.clip.rect.intersect(&bounds);
+        self.clip_to_shape(Rule::NonZero);
+    }
+
+    /// Fills a border all around in the style and colour of side `i`.
+    fn fill_ring(
+        &mut self,
+        rect: &Rect,
+        radii: &CornerRadii,
+        sides: &[BorderSide; 4],
+        i: usize,
+        ts: &Affine,
+    ) {
+        let mut color = Solid(sides[i].color.premultiplied());
+        for band in bands(&sides[i]) {
+            self.begin(ts);
+            add_ring(&mut self.scanner, rect, radii, sides, band);
+            self.fill_shape(Rule::EvenOdd, &mut color);
         }
     }
 
@@ -1058,9 +1313,12 @@ impl Painter<'_> {
             b: t.saturating_add(image.height as i32),
         };
         if image.color {
-            self.blit_rgba(&image.data, &area, color.a);
+            self.surface
+                .blit(&self.clip, &image.data, &area, &area, color.a);
         } else {
-            self.blit_coverage(&image.data, &area, color);
+            let color = color.premultiplied();
+            self.surface
+                .blit_coverage(&self.clip, &image.data, &area, color);
         }
     }
 
@@ -1070,7 +1328,7 @@ impl Painter<'_> {
         if !self.fonts.has_bitmap(run.font, glyph) {
             // The curves are exact at any scale, so the CSS size will do.
             if let Some(path) = self.fonts.glyph_path(run.font, glyph, run.size) {
-                self.fill_path(&path, &solid(color), FillRule::Winding, &place);
+                self.fill_path(&path, color, &place);
             }
             return;
         }
@@ -1089,8 +1347,20 @@ impl Painter<'_> {
             .concat(&Affine::scale(k, k))
             .concat(&Affine::translate(image.left as f32, image.top as f32));
         let area = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
+        let axis = |have: u32| Axis {
+            period: Period {
+                origin: 0.0,
+                size: f64::from(have),
+                step: None,
+            },
+            start: 0.0,
+            scale: 1.0,
+            low: 0,
+            high: have.max(1) - 1,
+            smooth: true,
+        };
         let alpha = std::mem::replace(&mut self.alpha, f32::from(color.a) / 255.0);
-        self.pattern(pixels, &map, &area, &map, Sampling::Smooth);
+        self.sampled(pixels, axis(image.width), axis(image.height), &area, &map);
         self.alpha = alpha;
     }
 
@@ -1158,178 +1428,28 @@ impl Painter<'_> {
                 CornerRadii::ZERO,
             );
             self.stroke(&path, &stroke, color, &ts);
-            if let Some(clip) = self.clips.pop() {
-                self.clip = clip;
-            }
+            self.pop_clip();
         }
     }
 }
 
-/// Source-over with a premultiplied source scaled by `coverage` (0 to 255).
-#[inline]
-fn blend(dst: &mut [u8], src: [u8; 4], coverage: u32) {
-    if coverage == 255 && src[3] == 255 {
-        dst.copy_from_slice(&src);
-        return;
-    }
-    let keep = 255 - u32::from(div255(u32::from(src[3]) * coverage));
-    for (d, s) in dst.iter_mut().zip(src) {
-        // One rounding for the sum keeps it at or below 255.
-        *d = div255((u32::from(s) * coverage + u32::from(*d) * keep).min(255 * 255));
-    }
-}
-
-fn multiply(mask: &mut [u8], by: &[u8]) {
-    for (m, b) in mask.iter_mut().zip(by) {
-        *m = div255(u32::from(*m) * u32::from(*b));
-    }
-}
-
-fn fill_mask(mask: &mut Mask, path: &Path, ts: Transform) {
-    if let Some(path) = local_path(path, ts, mask.width(), mask.height()) {
-        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
-    }
-}
-
-/// Transforms a path into the coordinates of a surface.
-///
-/// `tiny-skia` computes edges in 16.16 fixed point at four times the
-/// resolution, so coordinates some 8000 pixels out overflow. Tall page boxes
-/// get there easily. Paths that reach far outside are therefore flattened
-/// and clipped to the surroundings of the surface first.
-fn local_path(path: &Path, ts: Transform, width: u32, height: u32) -> Option<Path> {
-    const NEAR: f32 = 1000.0;
-    const MARGIN: f32 = 8.0;
-    let path = path.clone().transform(ts)?;
-    let b = path.bounds();
-    let (w, h) = (width as f32, height as f32);
-    if b.right() <= 0.0 || b.bottom() <= 0.0 || b.left() >= w || b.top() >= h {
+/// Turns tiles into periods, or `None` if they are empty.
+fn periods(t: &Tiling) -> Option<[Period; 2]> {
+    if t.tile.is_empty() {
         return None;
     }
-    if b.left() > -NEAR && b.top() > -NEAR && b.right() < w + NEAR && b.bottom() < h + NEAR {
-        return Some(path);
-    }
-    let mut out = PathBuilder::new();
-    let mut contour: Vec<(f32, f32)> = Vec::new();
-    let mut finish = |contour: &mut Vec<(f32, f32)>| {
-        // One side at a time (Sutherland and Hodgman). Edges along the limits
-        // keep the winding inside unchanged.
-        for (axis, limit, sign) in [
-            (0, -MARGIN, 1.0f32),
-            (0, w + MARGIN, -1.0),
-            (1, -MARGIN, 1.0),
-            (1, h + MARGIN, -1.0),
-        ] {
-            clip_contour(contour, axis, limit, sign);
-        }
-        if contour.len() > 2 {
-            out.move_to(contour[0].0, contour[0].1);
-            for p in &contour[1..] {
-                out.line_to(p.0, p.1);
-            }
-            out.close();
-        }
-        contour.clear();
-    };
-    let mut at = (0.0, 0.0);
-    let mut start = at;
-    for segment in path.segments() {
-        let point = |p: tiny_skia::Point| (p.x, p.y);
-        match segment {
-            PathSegment::MoveTo(p) => {
-                finish(&mut contour);
-                start = point(p);
-                contour.push(start);
-                at = start;
-            }
-            PathSegment::LineTo(p) => {
-                at = point(p);
-                contour.push(at);
-            }
-            PathSegment::QuadTo(c, p) => {
-                at = flatten_quad(at, point(c), point(p), |_, p| contour.push(p));
-            }
-            PathSegment::CubicTo(c, d, p) => {
-                at = flatten_cubic(at, point(c), point(d), point(p), |_, p| contour.push(p));
-            }
-            PathSegment::Close => {
-                finish(&mut contour);
-                contour.push(start);
-                at = start;
-            }
-        }
-    }
-    finish(&mut contour);
-    out.finish()
-}
-
-/// Cuts off the part of a closed contour where `sign * coordinate` is below
-/// `sign * limit`.
-fn clip_contour(contour: &mut Vec<(f32, f32)>, axis: usize, limit: f32, sign: f32) {
-    let get = |p: (f32, f32)| if axis == 0 { p.0 } else { p.1 };
-    let inside = |p: (f32, f32)| (get(p) - limit) * sign >= 0.0;
-    if contour.iter().all(|p| inside(*p)) {
-        return;
-    }
-    let mut out = Vec::with_capacity(contour.len() + 4);
-    let Some(mut prev) = contour.last().copied() else {
-        return;
-    };
-    for &p in contour.iter() {
-        if inside(p) != inside(prev) {
-            // `f64` keeps the cut exact for far away ends.
-            let (a, b) = (f64::from(get(prev)), f64::from(get(p)));
-            let t = (f64::from(limit) - a) / (b - a);
-            let mix = |a: f32, b: f32| (f64::from(a) + (f64::from(b) - f64::from(a)) * t) as f32;
-            out.push(if axis == 0 {
-                (limit, mix(prev.1, p.1))
-            } else {
-                (mix(prev.0, p.0), limit)
-            });
-        }
-        if inside(p) {
-            out.push(p);
-        }
-        prev = p;
-    }
-    *contour = out;
-}
-
-fn solid(color: Color) -> Paint<'static> {
-    Paint {
-        shader: Shader::SolidColor(color.to_skia()),
-        ..Paint::default()
-    }
-}
-
-/// Adds a box to a path, with elliptical arcs as cubic curves.
-fn add_box(path: &mut PathBuilder, r: &Rect, radii: &CornerRadii) {
-    if r.is_empty() {
-        return;
-    }
-    let [tl, tr, br, bl] = radii.fit(r).corners();
-    let (l, t, right, b) = (r.x, r.y, r.right(), r.bottom());
-    // Control points this far from the corner approximate a quarter circle.
-    const K: f32 = 1.0 - 0.552_284_8;
-    path.move_to(l + tl.0, t);
-    let mut corner = |cx: f32, cy: f32, from: (f32, f32), to: (f32, f32)| {
-        path.line_to(from.0, from.1);
-        if from != to {
-            path.cubic_to(
-                cx + (from.0 - cx) * K,
-                cy + (from.1 - cy) * K,
-                cx + (to.0 - cx) * K,
-                cy + (to.1 - cy) * K,
-                to.0,
-                to.1,
-            );
+    let axis = |origin: f32, size: f32, repeat: bool, gap: f32| {
+        let step = f64::from(size) + f64::from(if gap > 0.0 { gap } else { 0.0 });
+        Period {
+            origin: f64::from(origin),
+            size: f64::from(size),
+            step: (repeat && step.is_finite()).then_some(step),
         }
     };
-    corner(right, t, (right - tr.0, t), (right, t + tr.1));
-    corner(right, b, (right, b - br.1), (right - br.0, b));
-    corner(l, b, (l + bl.0, b), (l, b - bl.1));
-    corner(l, t, (l, t + tl.1), (l + tl.0, t));
-    path.close();
+    Some([
+        axis(t.tile.x, t.tile.width, t.repeat_x, t.spacing.x),
+        axis(t.tile.y, t.tile.height, t.repeat_y, t.spacing.y),
+    ])
 }
 
 fn box_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
@@ -1338,12 +1458,133 @@ fn box_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
     path.finish()
 }
 
-fn add_polygon(path: &mut PathBuilder, points: &[(f32, f32); 4]) {
-    path.move_to(points[0].0, points[0].1);
-    for p in &points[1..] {
-        path.line_to(p.0, p.1);
+/// The colour of a shadow, or `None` if there is nothing to draw.
+fn shadow_color(s: &BoxShadow, alpha: f32) -> Option<[u8; 4]> {
+    let finite = [s.spread, s.offset.x, s.offset.y]
+        .iter()
+        .all(|v| v.is_finite());
+    visible(s.color.fade(alpha)).filter(|_| finite)
+}
+
+/// Radii of a box after moving its edges out by `d`. Sharp corners stay sharp.
+fn grow_radii(radii: &CornerRadii, d: f32) -> CornerRadii {
+    radii.map(|_, (x, y)| {
+        if x > 0.0 && y > 0.0 {
+            ((x + d).max(0.0), (y + d).max(0.0))
+        } else {
+            (0.0, 0.0)
+        }
+    })
+}
+
+/// What a mask made by [`Painter::blurred`] depends on.
+#[derive(PartialEq)]
+struct BlurKey {
+    size: (i32, i32),
+    radii: CornerRadii,
+    boxes: [(usize, usize); 3],
+}
+
+/// The coverage of a blurred box.
+struct Blurred {
+    data: Rc<[u8]>,
+    /// The pixels in `data`: device pixels or, with `cut`, those of a smaller
+    /// box at the origin.
+    area: IRect,
+    cut: Option<Cut>,
+}
+
+/// How a smaller box stands in for the real one.
+struct Cut {
+    /// Top left of the real box.
+    origin: (i32, i32),
+    /// The column and row to repeat, counted from there.
+    middle: (i32, i32),
+    /// How often they are repeated.
+    extra: (i32, i32),
+}
+
+impl Blurred {
+    /// The device area with any coverage.
+    fn bounds(&self) -> IRect {
+        match &self.cut {
+            None => self.area,
+            Some(c) => IRect {
+                l: self.area.l.saturating_add(c.origin.0),
+                t: self.area.t.saturating_add(c.origin.1),
+                r: (self.area.r + c.extra.0).saturating_add(c.origin.0),
+                b: (self.area.b + c.extra.1).saturating_add(c.origin.1),
+            },
+        }
     }
-    path.close();
+
+    /// Writes the coverage of the pixels from `(x, y)` on.
+    fn row(&self, x: i32, y: i32, out: &mut [u8]) {
+        let bounds = self.bounds();
+        if y < bounds.t || y >= bounds.b {
+            return out.fill(0);
+        }
+        // Undoes the repetition along one axis.
+        let squeeze = |v: i32, middle: i32, extra: i32| {
+            if v <= middle {
+                v
+            } else {
+                (v - extra).max(middle)
+            }
+        };
+        let row = match &self.cut {
+            None => y,
+            Some(c) => squeeze(y - c.origin.1, c.middle.1, c.extra.1),
+        };
+        let w = self.area.width() as usize;
+        let start = (row - self.area.t) as usize * w;
+        let Some(row) = self.data.get(start..start + w) else {
+            return out.fill(0);
+        };
+        let get = |i: i32| row.get((i - self.area.l) as usize).copied().unwrap_or(0);
+        match &self.cut {
+            None => {
+                for (x, v) in (x..).zip(out) {
+                    *v = get(x);
+                }
+            }
+            Some(c) => {
+                let (middle, extra) = (c.middle.0, c.extra.0);
+                // Long stretches between the corners need one lookup.
+                let first = x - c.origin.0;
+                if first >= middle && first + out.len() as i32 - 1 <= middle + extra {
+                    return out.fill(get(middle));
+                }
+                for (x, v) in (first..).zip(out) {
+                    *v = get(squeeze(x, middle, extra));
+                }
+            }
+        }
+    }
+}
+
+/// Draws a box into a mask for `area` and blurs it.
+fn blurred_box(
+    scanner: &mut Scanner,
+    area: &IRect,
+    rect: &Rect,
+    radii: &CornerRadii,
+    ts: &Affine,
+    boxes: &[(usize, usize); 3],
+) -> Option<Rc<[u8]>> {
+    if area.is_empty() || u64::from(area.width()) * u64::from(area.height()) > MAX_AREA {
+        return None;
+    }
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    let mut data = vec![0u8; w * h];
+    scanner.begin(ts, area);
+    add_box(scanner, rect, radii);
+    scanner.scan(area, Rule::NonZero, |y, l, r, cover| {
+        let row = (y - area.t) as usize * w;
+        data[row + (l - area.l) as usize..row + (r - area.l) as usize].fill(cover);
+    });
+    blur(&mut data, w, h, boxes);
+    Some(data.into())
 }
 
 /// The painted parts of a border side, as fractions of its width from outside.
@@ -1370,19 +1611,18 @@ fn inset(rect: &Rect, radii: &CornerRadii, sides: &[BorderSide; 4], f: f32) -> (
     (rect, radii)
 }
 
-/// The area between two depths of the border. Fill it with the even-odd rule.
-fn ring(
+/// Adds the area between two depths of the border, for the even-odd rule.
+fn add_ring(
+    out: &mut impl Outline,
     rect: &Rect,
     radii: &CornerRadii,
     sides: &[BorderSide; 4],
     (from, to): (f32, f32),
-) -> Option<Path> {
-    let mut path = PathBuilder::new();
+) {
     for f in [from, to] {
         let (rect, radii) = inset(rect, radii, sides, f);
-        add_box(&mut path, &rect, &radii);
+        add_box(out, &rect, &radii);
     }
-    path.finish()
 }
 
 fn corners(r: &Rect) -> [(f32, f32); 4] {
@@ -1552,18 +1792,6 @@ mod tests {
                 })
                 .sum();
             assert!((variance.sqrt() / sigma - 1.0).abs() < 0.2, "{sigma}");
-        }
-    }
-
-    #[test]
-    fn blending_never_exceeds_alpha() {
-        for a in 0..=255u8 {
-            for cover in [1, 100, 254, 255] {
-                let src = Color::rgba(255, 255, 255, a).premultiplied();
-                let mut px = [200, 200, 200, 200];
-                blend(&mut px, src, cover);
-                assert!(px[0] <= px[3] && px[3] >= 200 - 1, "{a} {cover} {px:?}");
-            }
         }
     }
 }

@@ -14,5 +14,22 @@ harfrust = "0.16"
 skrifa = "0.50"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# JPEG at 1/2, 1/4 or 1/8 size without decoding all of it.
+jpeg-decoder = { version = "0.3", default-features = false }
+# PNG row by row. The same version that `image` uses.
+png = "0.18"
+# SVG. No text, no file access; embedded images go through the decoders above.
+resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
+usvg = { version = "0.51", default-features = false }
+# WOFF2 table transforms; Brotli comes from the version `lean_net` uses.
+wuff = { version = "0.2.10", default-features = false }
+brotli-decompressor = "5"
+flate2 = "1"
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
+
+[dev-dependencies]
+# Peak heap measurements in `examples/bench.rs` and `tests/memory.rs`.
+peak_alloc = "0.3"
+# Makes WOFF2 files from installed fonts.
+ttf2woff2 = { version = "0.14", default-features = false }

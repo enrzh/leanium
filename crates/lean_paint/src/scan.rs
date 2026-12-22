@@ -1,0 +1,628 @@
+//! Scan conversion: turns outlines into anti-aliased spans.
+//!
+//! Outlines are given in absolute device pixels and kept in 24.8 fixed point.
+//! Every edge adds the signed area it covers to the pixels it crosses; a
+//! running sum along the row then gives exact coverage. All of it is integer
+//! arithmetic on absolute coordinates, so clipping to a tile cannot change the
+//! coverage of any pixel inside it.
+
+use crate::geometry::{Affine, CornerRadii, IRect, Point, Rect};
+use crate::glyphs::{flatten_cubic, flatten_quad};
+use tiny_skia::{Path, PathBuilder, PathSegment};
+
+const ONE: i32 = 256;
+/// Covered area of a whole pixel, in units of cover times double width.
+const FULL: i64 = (ONE * ONE * 2) as i64;
+/// Coordinates further out than this many pixels are moved in.
+const LIMIT: f32 = 4_000_000.0;
+
+/// How overlapping contours combine.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rule {
+    NonZero,
+    EvenOdd,
+}
+
+/// Receives an outline.
+pub(crate) trait Outline {
+    fn move_to(&mut self, x: f32, y: f32);
+    fn line_to(&mut self, x: f32, y: f32);
+    fn cubic_to(&mut self, a: (f32, f32), b: (f32, f32), end: (f32, f32));
+    fn close(&mut self);
+}
+
+impl Outline for PathBuilder {
+    fn move_to(&mut self, x: f32, y: f32) {
+        PathBuilder::move_to(self, x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        PathBuilder::line_to(self, x, y);
+    }
+    fn cubic_to(&mut self, a: (f32, f32), b: (f32, f32), end: (f32, f32)) {
+        PathBuilder::cubic_to(self, a.0, a.1, b.0, b.1, end.0, end.1);
+    }
+    fn close(&mut self) {
+        PathBuilder::close(self);
+    }
+}
+
+/// A line that goes down from `(x0, y0)` to `(x1, y1)`.
+#[derive(Clone, Copy)]
+struct Edge {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    /// 1, or -1 if the outline runs upwards here.
+    sign: i32,
+}
+
+impl Edge {
+    /// Where the edge crosses a height between its ends.
+    fn x_at(&self, y: i32) -> i32 {
+        if self.x0 == self.x1 || y <= self.y0 {
+            return self.x0;
+        }
+        if y >= self.y1 {
+            return self.x1;
+        }
+        let dx = i64::from(self.x1) - i64::from(self.x0);
+        let dy = i64::from(self.y1) - i64::from(self.y0);
+        self.x0 + (i64::from(y - self.y0) * dx / dy) as i32
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cell {
+    x: i32,
+    cover: i32,
+    /// Part of `cover` that lies left of the edge inside this pixel.
+    area: i32,
+}
+
+/// Collects outlines and converts them to spans. Buffers are reused.
+#[derive(Default)]
+pub(crate) struct Scanner {
+    edges: Vec<Edge>,
+    active: Vec<Edge>,
+    cells: Vec<Cell>,
+    start: (f32, f32),
+    at: (f32, f32),
+    ts: Option<Affine>,
+    /// The area to be scanned, a little enlarged: left, top, right, bottom.
+    near: [f32; 4],
+}
+
+impl Outline for Scanner {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.close();
+        self.start = self.map(x, y);
+        self.at = self.start;
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        let to = self.map(x, y);
+        self.edge(self.at, to);
+        self.at = to;
+    }
+    fn cubic_to(&mut self, a: (f32, f32), b: (f32, f32), end: (f32, f32)) {
+        let (a, b, end) = (
+            self.map(a.0, a.1),
+            self.map(b.0, b.1),
+            self.map(end.0, end.1),
+        );
+        let [left, top, right, bottom] = self.near;
+        let points = [self.at, a, b, end];
+        let hidden = points.iter().all(|p| p.1 < top)
+            || points.iter().all(|p| p.1 > bottom)
+            || points.iter().all(|p| p.0 > right);
+        if hidden || points.iter().all(|p| p.0 < left) {
+            // Left of the area only the height counts, not the shape.
+            if !hidden {
+                self.edge(self.at, end);
+            }
+            self.at = end;
+            return;
+        }
+        self.at = flatten_cubic(self.at, a, b, end, |p, q| self.edge(p, q));
+    }
+    fn close(&mut self) {
+        self.edge(self.at, self.start);
+        self.at = self.start;
+    }
+}
+
+impl Scanner {
+    /// Starts a new shape whose points are mapped by `ts`. Parts outside of
+    /// `area`, the clip for the next scan, may be left out.
+    pub fn begin(&mut self, ts: &Affine, area: &IRect) {
+        let r = area.to_rect().inflate(1.0);
+        self.near = [r.x, r.y, r.right(), r.bottom()];
+        self.edges.clear();
+        self.ts = (*ts != Affine::IDENTITY).then_some(*ts);
+        self.start = (0.0, 0.0);
+        self.at = self.start;
+    }
+
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        match &self.ts {
+            None => (x, y),
+            Some(ts) => {
+                let p = ts.apply(Point::new(x, y));
+                (p.x, p.y)
+            }
+        }
+    }
+
+    fn edge(&mut self, a: (f32, f32), b: (f32, f32)) {
+        let fixed = |v: f32| (v.clamp(-LIMIT, LIMIT) * ONE as f32).round() as i32;
+        let (ay, by) = (fixed(a.1), fixed(b.1));
+        if ay == by {
+            return;
+        }
+        let (ax, bx) = (fixed(a.0), fixed(b.0));
+        self.edges.push(if ay < by {
+            Edge {
+                x0: ax,
+                y0: ay,
+                x1: bx,
+                y1: by,
+                sign: 1,
+            }
+        } else {
+            Edge {
+                x0: bx,
+                y0: by,
+                x1: ax,
+                y1: ay,
+                sign: -1,
+            }
+        });
+    }
+
+    pub fn add_path(&mut self, path: &Path) {
+        for segment in path.segments() {
+            match segment {
+                PathSegment::MoveTo(p) => self.move_to(p.x, p.y),
+                PathSegment::LineTo(p) => self.line_to(p.x, p.y),
+                PathSegment::QuadTo(c, p) => {
+                    let (c, p) = (self.map(c.x, c.y), self.map(p.x, p.y));
+                    self.at = flatten_quad(self.at, c, p, |a, b| self.edge(a, b));
+                }
+                PathSegment::CubicTo(a, b, p) => self.cubic_to((a.x, a.y), (b.x, b.y), (p.x, p.y)),
+                PathSegment::Close => self.close(),
+            }
+        }
+    }
+
+    /// Calls `emit(y, left, right, coverage)` for each run of equal, non-zero
+    /// coverage inside `clip`, from top to bottom and left to right.
+    pub fn scan(&mut self, clip: &IRect, rule: Rule, mut emit: impl FnMut(i32, i32, i32, u8)) {
+        self.close();
+        if clip.is_empty() || self.edges.is_empty() {
+            return;
+        }
+        self.edges.sort_unstable_by_key(|e| e.y0);
+        self.active.clear();
+        let bottom = self.edges.iter().map(|e| e.y1).max().unwrap_or(0);
+        let bottom = ((bottom + ONE - 1) >> 8).min(clip.b);
+        let mut y = (self.edges[0].y0 >> 8).max(clip.t);
+        let mut next = 0;
+        while y < bottom {
+            let (top, end) = (y * ONE, (y + 1) * ONE);
+            while let Some(e) = self.edges.get(next).filter(|e| e.y0 < end) {
+                if e.y1 > top && e.x0.min(e.x1) >> 8 < clip.r {
+                    self.active.push(*e);
+                }
+                next += 1;
+            }
+            self.active.retain(|e| e.y1 > top);
+            if self.active.is_empty() {
+                // Jump over rows without edges.
+                match self.edges.get(next) {
+                    Some(e) => y = (e.y0 >> 8).max(y + 1),
+                    None => return,
+                }
+                continue;
+            }
+            self.cells.clear();
+            for e in &self.active {
+                let (a, b) = (e.y0.max(top), e.y1.min(end));
+                add_row(&mut self.cells, clip, e.x_at(a), e.x_at(b), b - a, e.sign);
+            }
+            sweep(&mut self.cells, clip, rule, |l, r, cover| {
+                emit(y, l, r, cover)
+            });
+            y += 1;
+        }
+    }
+}
+
+/// Adds the part of an edge inside one row. It spans `height` of the row
+/// between two horizontal positions.
+fn add_row(cells: &mut Vec<Cell>, clip: &IRect, xa: i32, xb: i32, height: i32, sign: i32) {
+    let (x0, x1) = (xa.min(xb), xa.max(xb));
+    let first = x0 >> 8;
+    if first == x1 >> 8 {
+        // The usual case: the edge stays inside one pixel.
+        if first >= clip.r {
+            return;
+        }
+        let (x, area) = if first < clip.l {
+            (clip.l, 0)
+        } else {
+            (first, height * ((x0 & 255) + (x1 & 255)))
+        };
+        cells.push(Cell {
+            x,
+            cover: height * sign,
+            area: area * sign,
+        });
+        return;
+    }
+    // How much of the height lies left of a position.
+    let done = |x: i32| {
+        if x >= x1 {
+            height
+        } else {
+            (i64::from(height) * i64::from(x - x0) / i64::from(x1 - x0)) as i32
+        }
+    };
+    let (mut from, mut before) = (x0, 0);
+    if first < clip.l {
+        from = (clip.l * ONE).min(x1);
+        before = done(from);
+        cells.push(Cell {
+            x: clip.l,
+            cover: before * sign,
+            area: 0,
+        });
+    }
+    while from < x1 {
+        let x = from >> 8;
+        if x >= clip.r {
+            return;
+        }
+        let to = ((x + 1) * ONE).min(x1);
+        let after = done(to);
+        let part = after - before;
+        cells.push(Cell {
+            x,
+            cover: part * sign,
+            area: part * (from + to - 2 * x * ONE) * sign,
+        });
+        (from, before) = (to, after);
+    }
+}
+
+/// Turns the cells of a row into runs of equal coverage.
+fn sweep(cells: &mut [Cell], clip: &IRect, rule: Rule, mut emit: impl FnMut(i32, i32, u8)) {
+    let coverage = |sum: i64| {
+        let v = match rule {
+            Rule::NonZero => sum.abs().min(FULL),
+            Rule::EvenOdd => {
+                let v = sum.rem_euclid(2 * FULL);
+                v.min(2 * FULL - v)
+            }
+        };
+        ((v * 255 + FULL / 2) / FULL) as u8
+    };
+    cells.sort_unstable_by_key(|c| c.x);
+    let (mut l, mut r, mut value) = (clip.l, clip.l, 0u8);
+    let mut run = |to: i32, v: u8| {
+        if v != value {
+            if value > 0 && l < r {
+                emit(l, r, value);
+            }
+            (l, value) = (r, v);
+        }
+        r = to;
+    };
+    let mut cover = 0i64;
+    let mut i = 0;
+    while let Some(&Cell { x, .. }) = cells.get(i) {
+        let mut area = 0i64;
+        run(x, coverage(cover * 2 * i64::from(ONE)));
+        while let Some(c) = cells.get(i).filter(|c| c.x == x) {
+            cover += i64::from(c.cover);
+            area += i64::from(c.area);
+            i += 1;
+        }
+        run(x + 1, coverage(cover * 2 * i64::from(ONE) - area));
+    }
+    run(clip.r, coverage(cover * 2 * i64::from(ONE)));
+    if value > 0 && l < r {
+        emit(l, r, value);
+    }
+}
+
+/// Pixels `l..r` of a row with one coverage.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Span {
+    pub l: i32,
+    pub r: i32,
+    pub cover: u8,
+}
+
+/// Coverage of a shape as spans per row. A box with round corners needs a few
+/// spans per row, whatever its width.
+pub(crate) struct SpanMask {
+    top: i32,
+    /// Start of each row in `spans`, and the end of the last one.
+    rows: Vec<u32>,
+    spans: Vec<Span>,
+}
+
+impl SpanMask {
+    /// Collects the shape in `scanner`, limited to `area` and multiplied by
+    /// `outer`, which must cover the rows of `area`.
+    pub fn new(scanner: &mut Scanner, area: &IRect, rule: Rule, outer: Option<&Self>) -> Self {
+        let mut out = Self {
+            top: area.t,
+            rows: Vec::with_capacity(area.height() as usize + 1),
+            spans: Vec::new(),
+        };
+        scanner.scan(area, rule, |y, l, r, cover| {
+            out.start_row(y);
+            match outer {
+                None => out.spans.push(Span { l, r, cover }),
+                Some(o) => o.overlap(y, l, r, |l, r, c| {
+                    let cover = mul(cover, c);
+                    if cover > 0 {
+                        out.spans.push(Span { l, r, cover });
+                    }
+                }),
+            }
+        });
+        out.start_row(area.b);
+        out.spans.shrink_to_fit();
+        out
+    }
+
+    fn start_row(&mut self, y: i32) {
+        let rows = (i64::from(y) - i64::from(self.top) + 1).max(0) as usize;
+        if self.rows.len() < rows {
+            self.rows.resize(rows, self.spans.len() as u32);
+        }
+    }
+
+    pub fn row(&self, y: i32) -> &[Span] {
+        let i = (i64::from(y) - i64::from(self.top)) as usize;
+        match (self.rows.get(i), self.rows.get(i.wrapping_add(1))) {
+            (Some(a), Some(b)) => self.spans.get(*a as usize..*b as usize).unwrap_or_default(),
+            _ => &[],
+        }
+    }
+
+    /// Calls `f(left, right, coverage)` for the covered parts of `l..r`.
+    #[inline]
+    pub fn overlap(&self, y: i32, l: i32, r: i32, mut f: impl FnMut(i32, i32, u8)) {
+        let row = self.row(y);
+        let first = if row.len() > 8 {
+            row.partition_point(|s| s.r <= l)
+        } else {
+            0
+        };
+        for s in &row[first..] {
+            if s.l >= r {
+                break;
+            }
+            let (a, b) = (s.l.max(l), s.r.min(r));
+            if a < b {
+                f(a, b, s.cover);
+            }
+        }
+    }
+
+    /// True if every pixel of `area` is fully covered.
+    pub fn is_solid(&self, area: &IRect) -> bool {
+        (area.t..area.b).all(|y| {
+            let mut row = self.row(y).iter();
+            row.any(|s| s.cover == 255 && s.l <= area.l && s.r >= area.r)
+        })
+    }
+}
+
+/// The product of two coverages.
+#[inline]
+pub(crate) fn mul(a: u8, b: u8) -> u8 {
+    if b == 255 {
+        return a;
+    }
+    crate::geometry::div255(u32::from(a) * u32::from(b))
+}
+
+/// Control points this far from the corner approximate a quarter circle.
+const CORNER: f32 = 1.0 - 0.552_284_8;
+
+/// A corner of a rounded box: the arc between two points around `corner`.
+#[derive(Clone, Copy)]
+pub(crate) struct Arc {
+    pub from: (f32, f32),
+    pub a: (f32, f32),
+    pub b: (f32, f32),
+    pub to: (f32, f32),
+}
+
+impl Arc {
+    fn new(corner: (f32, f32), from: (f32, f32), to: (f32, f32)) -> Self {
+        let near = |p: (f32, f32)| {
+            (
+                corner.0 + (p.0 - corner.0) * CORNER,
+                corner.1 + (p.1 - corner.1) * CORNER,
+            )
+        };
+        Self {
+            from,
+            a: near(from),
+            b: near(to),
+            to,
+        }
+    }
+
+    /// The two halves, each with the same direction.
+    pub fn split(&self) -> (Self, Self) {
+        let mid = |p: (f32, f32), q: (f32, f32)| ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
+        let (p, q, r) = (
+            mid(self.from, self.a),
+            mid(self.a, self.b),
+            mid(self.b, self.to),
+        );
+        let (s, t) = (mid(p, q), mid(q, r));
+        let m = mid(s, t);
+        (
+            Self {
+                from: self.from,
+                a: p,
+                b: s,
+                to: m,
+            },
+            Self {
+                from: m,
+                a: t,
+                b: r,
+                to: self.to,
+            },
+        )
+    }
+}
+
+/// The corners of a box in clockwise order from the top left. Each arc goes
+/// clockwise and is a point where the corner is square.
+pub(crate) fn box_arcs(r: &Rect, radii: &CornerRadii) -> [Arc; 4] {
+    let [tl, tr, br, bl] = radii.fit(r).corners();
+    let (l, t, right, b) = (r.x, r.y, r.right(), r.bottom());
+    [
+        Arc::new((l, t), (l, t + tl.1), (l + tl.0, t)),
+        Arc::new((right, t), (right - tr.0, t), (right, t + tr.1)),
+        Arc::new((right, b), (right, b - br.1), (right - br.0, b)),
+        Arc::new((l, b), (l + bl.0, b), (l, b - bl.1)),
+    ]
+}
+
+/// Adds a box, with elliptical corners as cubic curves.
+pub(crate) fn add_box(out: &mut impl Outline, r: &Rect, radii: &CornerRadii) {
+    if r.is_empty() {
+        return;
+    }
+    let arcs = box_arcs(r, radii);
+    out.move_to(arcs[0].to.0, arcs[0].to.1);
+    for arc in [arcs[1], arcs[2], arcs[3], arcs[0]] {
+        out.line_to(arc.from.0, arc.from.1);
+        if arc.from != arc.to {
+            out.cubic_to(arc.a, arc.b, arc.to);
+        }
+    }
+    out.close();
+}
+
+pub(crate) fn add_polygon(out: &mut impl Outline, points: &[(f32, f32); 4]) {
+    out.move_to(points[0].0, points[0].1);
+    for p in &points[1..] {
+        out.line_to(p.0, p.1);
+    }
+    out.close();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AREA: IRect = IRect {
+        l: 0,
+        t: 0,
+        r: 99,
+        b: 99,
+    };
+
+    fn dense(scanner: &mut Scanner, clip: IRect, rule: Rule) -> Vec<u8> {
+        let w = clip.width() as usize;
+        let mut out = vec![0; w * clip.height() as usize];
+        scanner.scan(&clip, rule, |y, l, r, c| {
+            let row = (y - clip.t) as usize * w;
+            out[row + (l - clip.l) as usize..row + (r - clip.l) as usize].fill(c);
+        });
+        out
+    }
+
+    fn rect(l: i32, t: i32, r: i32, b: i32) -> IRect {
+        IRect { l, t, r, b }
+    }
+
+    #[test]
+    fn coverage_is_exact_area() {
+        let mut s = Scanner::default();
+        s.begin(&Affine::IDENTITY, &AREA);
+        // Covers x 0.5..2.25 and y 0..1.5.
+        let r = Rect::new(0.5, 0.0, 1.75, 1.5);
+        add_box(&mut s, &r, &CornerRadii::ZERO);
+        let got = dense(&mut s, rect(0, 0, 4, 2), Rule::NonZero);
+        assert_eq!(got, [128, 255, 64, 0, 64, 128, 32, 0]);
+        s.begin(&Affine::IDENTITY, &AREA);
+        add_polygon(&mut s, &[(0.0, 0.0), (2.0, 2.0), (0.0, 2.0), (0.0, 1.0)]);
+        let got = dense(&mut s, rect(0, 0, 2, 2), Rule::NonZero);
+        assert_eq!(got, [128, 0, 255, 128]);
+    }
+
+    #[test]
+    fn rules_differ_where_contours_overlap() {
+        let mut s = Scanner::default();
+        for (rule, want) in [
+            (Rule::NonZero, [255, 255, 255]),
+            (Rule::EvenOdd, [255, 0, 255]),
+        ] {
+            s.begin(&Affine::IDENTITY, &AREA);
+            for x in [0.0, 1.0] {
+                add_box(&mut s, &Rect::new(x, 0.0, 2.0, 1.0), &CornerRadii::ZERO);
+            }
+            assert_eq!(dense(&mut s, rect(0, 0, 3, 1), rule), want);
+        }
+    }
+
+    #[test]
+    fn clipping_never_changes_coverage() {
+        let mut s = Scanner::default();
+        let all = rect(-20, -20, 140, 140);
+        for i in 0..40 {
+            let shape = |s: &mut Scanner, clip: IRect| {
+                let ts = Affine::translate(60.0, 60.0)
+                    .concat(&Affine::rotate_degrees(i as f32 * 13.7))
+                    .concat(&Affine::scale(1.0 + i as f32 * 0.07, 0.8));
+                s.begin(&ts, &clip);
+                let radii = CornerRadii::circular(i as f32, 3.0, 17.0, 0.0);
+                add_box(s, &Rect::new(-40.3, -25.1, 77.7, 51.9), &radii);
+                add_box(s, &Rect::new(-20.3, -15.1, 37.7, 21.9), &radii);
+            };
+            shape(&mut s, all);
+            let full = dense(&mut s, all, Rule::EvenOdd);
+            for (l, t, w, h) in [(-20, -20, 50, 31), (17, 40, 64, 64), (60, 60, 1, 1)] {
+                let clip = rect(l, t, l + w, t + h);
+                shape(&mut s, clip);
+                let tile = dense(&mut s, clip, Rule::EvenOdd);
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = ((t + y + 20) * 160 + l + x + 20) as usize;
+                        assert_eq!(tile[(y * w + x) as usize], full[at], "{i}: {x},{y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masks_multiply() {
+        let mut s = Scanner::default();
+        let area = rect(0, 0, 4, 2);
+        let mut half = |x: f32, outer: Option<&SpanMask>| {
+            s.begin(&Affine::IDENTITY, &AREA);
+            add_box(&mut s, &Rect::new(x, 0.0, 9.0, 9.0), &CornerRadii::ZERO);
+            SpanMask::new(&mut s, &area, Rule::NonZero, outer)
+        };
+        let a = half(0.5, None);
+        let b = half(0.5, Some(&a));
+        let span = |l, r, cover| Span { l, r, cover };
+        assert_eq!(b.row(1), [span(0, 1, 64), span(1, 4, 255)]);
+        assert_eq!(b.row(2), []);
+        assert_eq!(b.row(-1), []);
+        assert!(!b.is_solid(&area) && b.is_solid(&rect(1, 0, 4, 2)));
+    }
+}

@@ -14,18 +14,25 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod canvas;
 mod display_list;
 mod fonts;
 mod geometry;
 mod glyphs;
 mod images;
 mod raster;
+mod scan;
+mod shade;
 mod shape;
+mod svg;
+mod svg_depth;
+mod webfont;
 
 pub use display_list::{
-    linear_gradient_line, Border, BorderSide, BoxShadow, Command, Decoration, DecorationLines,
-    DisplayList, GradientStop, ImageDraw, LineStyle, LinearGradient, PositionedGlyph, RoundedRect,
-    Sampling, TextRun,
+    background_tiling, linear_gradient_line, radial_gradient_radii, BackgroundRepeat, Border,
+    BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList, Gradient,
+    GradientKind, GradientStop, ImageDraw, LineStyle, LinearGradient, PositionedGlyph,
+    RadialExtent, RoundedRect, Sampling, TextRun, TiledImage, Tiling,
 };
 pub use fonts::{
     FontBudget, FontContext, FontFamily, FontId, FontMemory, FontMetrics, FontRequest,
@@ -35,4 +42,6 @@ pub use geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
 pub use images::{ImageError, ImageId, ImageMemory, ImageStore};
 pub use raster::{encode_png, render, render_region, RenderError};
 pub use shape::{visual_order, BaseDirection, Glyph, ShapeOptions, ShapedRun};
+pub use svg::IntrinsicSize;
 pub use tiny_skia::Pixmap;
+pub use webfont::{parse_unicode_range, unpack_font, FontError, FontFace, FontFaceStyle};

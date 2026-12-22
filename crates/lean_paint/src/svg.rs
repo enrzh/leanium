@@ -1,0 +1,312 @@
+//! SVG images: size, and rasterising at the size they are painted at.
+//!
+//! Parsing and drawing are done by `usvg` and `resvg`. Scripts and links to
+//! other files are never followed, and text is not drawn.
+
+use crate::images::Pixels;
+use crate::svg_depth::is_shallow;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use tiny_skia::{Pixmap, Transform};
+use usvg::roxmltree::{Document, Node, ParsingOptions};
+use usvg::{ImageHrefResolver, Options, Resolvers, Tree};
+
+/// Large images are drawn in square pieces of this size, as needed.
+pub(crate) const PIECE: u32 = 1024;
+/// Nesting allowed in a file. Parsing and drawing recurse.
+const MAX_DEPTH: u32 = 128;
+const MAX_NODES: u32 = 500_000;
+/// Nesting of drawings embedded in drawings.
+const MAX_EMBEDDED: u32 = 2;
+/// Pixels of an embedded photo; `resvg` always decodes all of them.
+const MAX_EMBEDDED_PIXELS: u64 = 64 << 20;
+
+/// What to draw: the image scaled to `width` x `height` device pixels and
+/// moved by `shift`, as `f32` bits, and which piece of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Request {
+    size: [u32; 2],
+    shift: [u32; 2],
+    /// Column and row in units of [`PIECE`], or `None` to draw all of it.
+    piece: Option<[u32; 2]>,
+}
+
+impl Request {
+    pub fn piece(size: (f32, f32), shift: (f32, f32), column: u32, row: u32) -> Self {
+        Self {
+            size: [size.0.to_bits(), size.1.to_bits()],
+            shift: [shift.0.to_bits(), shift.1.to_bits()],
+            piece: Some([column, row]),
+        }
+    }
+
+    /// The whole image at a whole number of pixels.
+    pub fn whole(width: u32, height: u32) -> Self {
+        Self {
+            size: [(width as f32).to_bits(), (height as f32).to_bits()],
+            shift: [0; 2],
+            piece: None,
+        }
+    }
+}
+
+/// The dimensions a file declares, in CSS pixels.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct IntrinsicSize {
+    /// Natural width, if there is one.
+    pub width: Option<f32>,
+    /// Natural height, if there is one.
+    pub height: Option<f32>,
+    /// Width divided by height, if known.
+    pub ratio: Option<f32>,
+}
+
+/// Cheap test for something that could be an SVG document.
+pub(crate) fn looks_like_svg(data: &[u8]) -> bool {
+    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
+    let data = data.trim_ascii_start();
+    // Comments and a document type can come before the root element.
+    let head = &data[..data.len().min(1 << 16)];
+    data.starts_with(b"<") && head.windows(4).any(|w| w == b"<svg" || w == b":svg")
+}
+
+fn parse(text: &str) -> Option<Document<'_>> {
+    let options = ParsingOptions {
+        allow_dtd: true,
+        nodes_limit: MAX_NODES,
+        ..ParsingOptions::default()
+    };
+    let doc = Document::parse_with_options(text, options).ok()?;
+    (doc.root_element().tag_name().name() == "svg").then_some(doc)
+}
+
+/// Reads the declared size. Gives `None` for documents that cannot be drawn.
+pub(crate) fn intrinsic_size(data: &[u8]) -> Option<IntrinsicSize> {
+    let doc = parse(std::str::from_utf8(data).ok()?)?;
+    if !is_shallow(&doc) {
+        return None;
+    }
+    let root = doc.root_element();
+    let side = |name| root.attribute(name).and_then(length);
+    let (width, height) = (side("width"), side("height"));
+    let ratio = match (width, height, view_box(&root)) {
+        (Some(w), Some(h), _) => Some(w / h),
+        (_, _, Some((w, h))) => Some(w / h),
+        _ => None,
+    };
+    let ratio = ratio.filter(|r| r.is_finite() && *r > 0.0);
+    Some(IntrinsicSize {
+        width: width.or(height.zip(ratio).map(|(h, r)| h * r)),
+        height: height.or(width.zip(ratio).map(|(w, r)| w / r)),
+        ratio,
+    })
+}
+
+/// The size to use where one is required: the declared one, else that of the
+/// `viewBox`, else the CSS default of 300 x 150.
+pub(crate) fn natural_size(data: &[u8], size: &IntrinsicSize) -> (f32, f32) {
+    if let (Some(w), Some(h)) = (size.width, size.height) {
+        return (w, h);
+    }
+    let text = std::str::from_utf8(data).unwrap_or_default();
+    let view = parse(text).and_then(|d| view_box(&d.root_element()));
+    let (w, h) = view.unwrap_or((300.0, 150.0));
+    (size.width.unwrap_or(w), size.height.unwrap_or(h))
+}
+
+fn view_box(root: &Node) -> Option<(f32, f32)> {
+    let mut numbers = root
+        .attribute("viewBox")?
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>().ok());
+    let size = (numbers.nth(2)??, numbers.next()??);
+    let ok = |v: f32| v.is_finite() && v > 0.0;
+    (ok(size.0) && ok(size.1)).then_some(size)
+}
+
+/// An absolute CSS length in pixels. Percentages give `None`.
+fn length(text: &str) -> Option<f32> {
+    let text = text.trim();
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    let factor = match text[digits.len()..].to_ascii_lowercase().as_str() {
+        "" | "px" => 1.0,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        "em" | "rem" => 16.0,
+        "ex" | "ch" => 8.0,
+        _ => return None,
+    };
+    let value = digits.trim_end().parse::<f32>().ok()? * factor;
+    (value.is_finite() && value > 0.0).then_some(value)
+}
+
+/// Loads images embedded as `data:` URLs, with limits that `usvg` lacks.
+fn embedded_images() -> ImageHrefResolver<'static> {
+    let load = ImageHrefResolver::default_data_resolver();
+    let depth = AtomicU32::new(0);
+    ImageHrefResolver {
+        resolve_data: Box::new(move |mime, data, options, resolvers| {
+            if let Ok(text) = std::str::from_utf8(&data) {
+                // A drawing, which may embed further ones.
+                if depth.load(Relaxed) >= MAX_EMBEDDED || !is_shallow(&parse(text)?) {
+                    return None;
+                }
+                depth.fetch_add(1, Relaxed);
+                let image = load("image/svg+xml", data, options, resolvers);
+                depth.fetch_sub(1, Relaxed);
+                return image;
+            }
+            let reader = image::ImageReader::new(std::io::Cursor::new(&data[..]));
+            let (w, h) = reader.with_guessed_format().ok()?.into_dimensions().ok()?;
+            if u64::from(w) * u64::from(h) > MAX_EMBEDDED_PIXELS {
+                return None;
+            }
+            load(mime, data, options, resolvers)
+        }),
+        // Never read files.
+        resolve_string: Box::new(|_, _, _| None),
+    }
+}
+
+/// Draws one piece of an image that passed [`intrinsic_size`].
+pub(crate) fn rasterize(data: &[u8], request: &Request) -> Option<Pixels> {
+    let [w, h] = request.size.map(f32::from_bits);
+    let [dx, dy] = request.shift.map(f32::from_bits);
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let text = with_viewport(std::str::from_utf8(data).ok()?, w, h)?;
+    let doc = parse(&text)?;
+    let options = Options {
+        default_size: usvg::Size::from_wh(300.0, 150.0)?,
+        max_depth: MAX_DEPTH,
+        ..Options::default()
+    };
+    let resolvers = Resolvers {
+        image_href: embedded_images(),
+    };
+    let tree = Tree::from_xmltree(&doc, &options, &resolvers).ok()?;
+    drop(doc);
+    let scale = (w / tree.size().width(), h / tree.size().height());
+    let (all_w, all_h) = ((dx + w).ceil() as u32, (dy + h).ceil() as u32);
+    let (x, y, width, height) = match request.piece {
+        None => (0, 0, all_w, all_h),
+        Some([column, row]) => {
+            let (x, y) = (column.checked_mul(PIECE)?, row.checked_mul(PIECE)?);
+            let side = |all: u32, at: u32| all.saturating_sub(at).min(PIECE);
+            (x, y, side(all_w, x), side(all_h, y))
+        }
+    };
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut pixmap = Pixmap::new(width, height)?;
+    let ts = Transform::from_row(scale.0, 0.0, 0.0, scale.1, dx - x as f32, dy - y as f32);
+    resvg::render(&tree, ts, &mut pixmap.as_mut());
+    Some(Pixels {
+        width,
+        height,
+        data: pixmap.take(),
+    })
+}
+
+/// Sets the size of the viewport if its proportions differ from the declared
+/// ones, so that `preserveAspectRatio` decides how the content is placed.
+/// Without a `viewBox` the content is stretched instead.
+fn with_viewport(text: &str, w: f32, h: f32) -> Option<Cow<'_, str>> {
+    let doc = parse(text)?;
+    let root = doc.root_element();
+    let Some(view) = view_box(&root) else {
+        return Some(Cow::Borrowed(text));
+    };
+    let side = |name| root.attribute(name).and_then(length);
+    let declared = match (side("width"), side("height")) {
+        (Some(w), Some(h)) => w / h,
+        _ => view.0 / view.1,
+    };
+    // Less than half a pixel of difference comes from snapping the box.
+    let fits = |a: f32, b: f32| (a / b - declared).abs() <= declared * 0.5 / w.min(h).max(1.0);
+    if fits(w, h) {
+        return Some(Cow::Borrowed(text));
+    }
+    // Replaces the attributes from the back, so that ranges stay valid.
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let start = root.range().start;
+    let name = text.get(start..)?;
+    let name_end = start + name.find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')?;
+    for (name, value) in [("width", w), ("height", h)] {
+        let attribute = root
+            .attributes()
+            .find(|a| a.name() == name && a.namespace().is_none());
+        let new = format!("{name}=\"{value}\"");
+        edits.push(match attribute {
+            Some(a) => (a.range(), new),
+            None => (name_end..name_end, format!(" {new}")),
+        });
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    let mut out = text.to_owned();
+    for (range, new) in edits {
+        if !out.is_char_boundary(range.start) || !out.is_char_boundary(range.end) {
+            return None;
+        }
+        out.replace_range(range, &new);
+    }
+    Some(Cow::Owned(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_read() {
+        let size = |attributes: &str| {
+            let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' {attributes}/>");
+            let i = intrinsic_size(svg.as_bytes()).unwrap();
+            (i, natural_size(svg.as_bytes(), &i))
+        };
+        let (i, n) = size("width='1in' height='48'");
+        assert_eq!(
+            (i.width, i.height, i.ratio),
+            (Some(96.0), Some(48.0), Some(2.0))
+        );
+        assert_eq!(n, (96.0, 48.0));
+        let (i, n) = size("viewBox='0 0 24 12' width='100%'");
+        assert_eq!((i.width, i.height, i.ratio), (None, None, Some(2.0)));
+        assert_eq!(n, (24.0, 12.0));
+        let (i, n) = size("viewBox='0,0,24,12' height='6px'");
+        assert_eq!((i.width, i.height), (Some(12.0), Some(6.0)));
+        assert_eq!(n, (12.0, 6.0));
+        assert_eq!(size("").1, (300.0, 150.0));
+        assert_eq!(size("width='-3' viewBox='0 0 x 1'").1, (300.0, 150.0));
+    }
+
+    #[test]
+    fn viewport_edits_keep_the_document_valid() {
+        for (open, close) in [
+            ("<svg xmlns='a' viewBox='0 0 2 1'>", "</svg>"),
+            (
+                "<svg width='4' xmlns='a' viewBox='0 0 2 1' height = '2'>",
+                "</svg>",
+            ),
+            (
+                "<x:svg\nxmlns:x='a' height='3' viewBox='0 0 2 1'>",
+                "</x:svg>",
+            ),
+        ] {
+            let text = format!("<!-- <svg> -->{open}ü{close}");
+            let out = with_viewport(&text, 100.0, 90.0).unwrap();
+            let doc = Document::parse(&out).unwrap();
+            assert_eq!(doc.root_element().attribute("width"), Some("100"));
+            assert_eq!(doc.root_element().attribute("height"), Some("90"));
+            let same = with_viewport(&text, 100.0, 50.0);
+            assert!(matches!(same, Some(Cow::Borrowed(_))) || open.contains("height='3'"));
+        }
+    }
+}

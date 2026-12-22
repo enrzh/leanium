@@ -1,7 +1,5 @@
 //! Small value types shared by the display list and the rasteriser.
 
-use tiny_skia::Transform;
-
 /// A straight-alpha sRGB colour, 8 bits per channel.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Color {
@@ -309,6 +307,14 @@ impl Affine {
 
     /// The bounding box of the mapped rectangle.
     pub fn map_rect(&self, r: &Rect) -> Rect {
+        if self.is_scale_translate() {
+            return Rect::from_edges(
+                self.a * r.x + self.e,
+                self.d * r.y + self.f,
+                self.a * r.right() + self.e,
+                self.d * r.bottom() + self.f,
+            );
+        }
         let points = [
             self.apply(Point::new(r.x, r.y)),
             self.apply(Point::new(r.right(), r.y)),
@@ -342,10 +348,6 @@ impl Affine {
     /// The square root of the area scale.
     pub(crate) fn mean_scale(&self) -> f32 {
         (self.a * self.d - self.b * self.c).abs().sqrt()
-    }
-
-    pub(crate) fn to_skia(self) -> Transform {
-        Transform::from_row(self.a, self.b, self.c, self.d, self.e, self.f)
     }
 }
 
@@ -400,9 +402,12 @@ impl IRect {
         }
     }
 
-    pub(crate) fn contains(&self, o: &Self) -> bool {
-        self.l <= o.l && self.t <= o.t && self.r >= o.r && self.b >= o.b
-    }
+    pub(crate) const EMPTY: Self = Self {
+        l: 0,
+        t: 0,
+        r: 0,
+        b: 0,
+    };
 
     pub(crate) fn inflate(&self, d: i32) -> Self {
         Self {

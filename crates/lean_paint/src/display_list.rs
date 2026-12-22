@@ -42,6 +42,12 @@ pub enum Command {
     PushTransform(u32),
     /// Undoes the last transform.
     PopTransform,
+    /// Draws entry `.0` of [`DisplayList::inset_shadows`].
+    InsetShadow(u32),
+    /// Draws entry `.0` of [`DisplayList::any_gradients`].
+    Gradient(u32),
+    /// Draws entry `.0` of [`DisplayList::tiled_images`].
+    TiledImage(u32),
 }
 
 /// A rectangle with rounded corners.
@@ -220,6 +226,89 @@ pub struct LinearGradient {
     pub(crate) stop_len: u32,
 }
 
+/// The geometry of a gradient.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GradientKind {
+    /// Along a line. [`linear_gradient_line`] has the CSS angle rules.
+    Linear {
+        /// Where offset 0 is.
+        start: Point,
+        /// Where offset 1 is.
+        end: Point,
+    },
+    /// Outwards from a point. [`radial_gradient_radii`] has the CSS size rules.
+    Radial {
+        /// Where offset 0 is.
+        center: Point,
+        /// Horizontal and vertical distance of offset 1.
+        radii: (f32, f32),
+    },
+    /// Clockwise around a point; offset 1 is a full turn.
+    Conic {
+        /// The centre.
+        center: Point,
+        /// Where offset 0 is; 0 points up and 90 to the right.
+        from_degrees: f32,
+    },
+}
+
+/// A gradient of any kind, optionally repeating and tiled.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Gradient {
+    /// The painted area.
+    pub area: Rect,
+    /// The geometry, in the coordinates of `area` and `tile`.
+    pub kind: GradientKind,
+    /// Repeats the range between the first and last stop endlessly.
+    pub repeating: bool,
+    /// The box to repeat, or `None` to fill `area` once.
+    pub tile: Option<Tiling>,
+    pub(crate) stop_start: u32,
+    pub(crate) stop_len: u32,
+}
+
+/// One background tile and how it repeats.
+///
+/// [`background_tiling`] computes it from the CSS background properties.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tiling {
+    /// Position and size of one tile.
+    pub tile: Rect,
+    /// Repeats the tile left and right.
+    pub repeat_x: bool,
+    /// Repeats the tile up and down.
+    pub repeat_y: bool,
+    /// Gaps between tiles.
+    pub spacing: Point,
+}
+
+/// An image painted as background tiles.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TiledImage {
+    /// The image; each tile shows all of it.
+    pub image: ImageId,
+    /// The painted area; tiles are cut off at its edges.
+    pub area: Rect,
+    /// The tiles.
+    pub tiling: Tiling,
+    /// The filter.
+    pub sampling: Sampling,
+}
+
+/// A CSS `background-repeat` keyword for one axis.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BackgroundRepeat {
+    /// `repeat`: tiles touch and are cut off at the edges.
+    #[default]
+    Repeat,
+    /// `no-repeat`: one tile.
+    NoRepeat,
+    /// `space`: whole tiles with equal gaps.
+    Space,
+    /// `round`: the tile size changes so that whole tiles fit.
+    Round,
+}
+
 /// An outer box shadow. It is not drawn under the box itself.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct BoxShadow {
@@ -254,6 +343,9 @@ pub struct DisplayList {
     stops: Vec<GradientStop>,
     shadows: Vec<BoxShadow>,
     transforms: Vec<Affine>,
+    inset_shadows: Vec<BoxShadow>,
+    any_gradients: Vec<Gradient>,
+    tiled_images: Vec<TiledImage>,
 }
 
 /// Appends and returns the index. Beyond 1 MB the vector grows by 1 MB at a
@@ -387,10 +479,7 @@ impl DisplayList {
         end: Point,
         stops: &[GradientStop],
     ) {
-        let stop_start = self.stops.len() as u32;
-        for s in stops {
-            push(&mut self.stops, *s);
-        }
+        let (stop_start, stop_len) = self.push_stops(stops);
         let i = push(
             &mut self.gradients,
             LinearGradient {
@@ -398,10 +487,88 @@ impl DisplayList {
                 start,
                 end,
                 stop_start,
-                stop_len: stops.len() as u32,
+                stop_len,
             },
         );
         push(&mut self.commands, Command::LinearGradient(i));
+    }
+
+    fn push_stops(&mut self, stops: &[GradientStop]) -> (u32, u32) {
+        let start = self.stops.len() as u32;
+        for s in stops {
+            push(&mut self.stops, *s);
+        }
+        (start, stops.len() as u32)
+    }
+
+    /// Fills `area` with a gradient of any kind. With `repeating`, the stops
+    /// repeat endlessly in both directions.
+    pub fn gradient(
+        &mut self,
+        area: Rect,
+        kind: GradientKind,
+        repeating: bool,
+        stops: &[GradientStop],
+    ) {
+        self.push_gradient(area, kind, repeating, None, stops);
+    }
+
+    /// Fills `area` with tiles that each show a gradient. The points in `kind`
+    /// are given for the tile at `tiling.tile`.
+    pub fn tiled_gradient(
+        &mut self,
+        area: Rect,
+        tiling: Tiling,
+        kind: GradientKind,
+        repeating: bool,
+        stops: &[GradientStop],
+    ) {
+        self.push_gradient(area, kind, repeating, Some(tiling), stops);
+    }
+
+    fn push_gradient(
+        &mut self,
+        area: Rect,
+        kind: GradientKind,
+        repeating: bool,
+        tile: Option<Tiling>,
+        stops: &[GradientStop],
+    ) {
+        let (stop_start, stop_len) = self.push_stops(stops);
+        let i = push(
+            &mut self.any_gradients,
+            Gradient {
+                area,
+                kind,
+                repeating,
+                tile,
+                stop_start,
+                stop_len,
+            },
+        );
+        push(&mut self.commands, Command::Gradient(i));
+    }
+
+    /// Fills `area` with copies of an image.
+    pub fn tiled_image(&mut self, image: ImageId, area: Rect, tiling: Tiling, sampling: Sampling) {
+        let i = push(
+            &mut self.tiled_images,
+            TiledImage {
+                image,
+                area,
+                tiling,
+                sampling,
+            },
+        );
+        push(&mut self.commands, Command::TiledImage(i));
+    }
+
+    /// Draws an inset box shadow. `rect` and `radii` are the padding box and
+    /// its corners; the shadow falls inwards from its edges, `spread` grows it
+    /// inwards and `offset` moves it.
+    pub fn inset_box_shadow(&mut self, shadow: BoxShadow) {
+        let i = push(&mut self.inset_shadows, shadow);
+        push(&mut self.commands, Command::InsetShadow(i));
     }
 
     /// Draws an outer box shadow.
@@ -501,10 +668,34 @@ impl DisplayList {
 
     /// The stops of a gradient from [`gradients`](Self::gradients).
     pub fn stops(&self, gradient: &LinearGradient) -> &[GradientStop] {
-        let start = gradient.stop_start as usize;
+        self.stop_range(gradient.stop_start, gradient.stop_len)
+    }
+
+    fn stop_range(&self, start: u32, len: u32) -> &[GradientStop] {
+        let start = start as usize;
         self.stops
-            .get(start..start + gradient.stop_len as usize)
+            .get(start..start + len as usize)
             .unwrap_or_default()
+    }
+
+    /// Side table for [`Command::Gradient`].
+    pub fn any_gradients(&self) -> &[Gradient] {
+        &self.any_gradients
+    }
+
+    /// The stops of a gradient from [`any_gradients`](Self::any_gradients).
+    pub fn gradient_stops(&self, gradient: &Gradient) -> &[GradientStop] {
+        self.stop_range(gradient.stop_start, gradient.stop_len)
+    }
+
+    /// Side table for tiled images.
+    pub fn tiled_images(&self) -> &[TiledImage] {
+        &self.tiled_images
+    }
+
+    /// Side table for inset shadows.
+    pub fn inset_shadows(&self) -> &[BoxShadow] {
+        &self.inset_shadows
     }
 
     /// Side table for shadows.
@@ -530,6 +721,9 @@ impl DisplayList {
         self.stops.shrink_to_fit();
         self.shadows.shrink_to_fit();
         self.transforms.shrink_to_fit();
+        self.inset_shadows.shrink_to_fit();
+        self.any_gradients.shrink_to_fit();
+        self.tiled_images.shrink_to_fit();
     }
 
     /// Heap bytes held by the list.
@@ -548,6 +742,9 @@ impl DisplayList {
             + bytes(&self.stops)
             + bytes(&self.shadows)
             + bytes(&self.transforms)
+            + bytes(&self.inset_shadows)
+            + bytes(&self.any_gradients)
+            + bytes(&self.tiled_images)
     }
 
     /// Area a drawing command can touch, in its own coordinates. `None` for
@@ -575,6 +772,9 @@ impl DisplayList {
                 let r = s.rect.inflate(s.spread + s.blur.max(0.0) * 1.5 + 2.0);
                 Rect::new(r.x + s.offset.x, r.y + s.offset.y, r.width, r.height)
             }
+            Command::InsetShadow(i) => self.inset_shadows.get(i as usize)?.rect,
+            Command::Gradient(i) => self.any_gradients.get(i as usize)?.area,
+            Command::TiledImage(i) => self.tiled_images.get(i as usize)?.area,
             _ => return None,
         })
     }
@@ -590,6 +790,101 @@ pub fn linear_gradient_line(rect: Rect, degrees: f32) -> (Point, Point) {
         Point::new(cx - sin * half, cy + cos * half),
         Point::new(cx + sin * half, cy - cos * half),
     )
+}
+
+/// How far a CSS radial gradient reaches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RadialExtent {
+    /// `closest-side`
+    ClosestSide,
+    /// `farthest-side`
+    FarthestSide,
+    /// `closest-corner`
+    ClosestCorner,
+    /// `farthest-corner`
+    #[default]
+    FarthestCorner,
+}
+
+/// The radii of a CSS radial gradient around `center` (CSS Images 3 section
+/// 3.2.2), as a circle or an ellipse.
+pub fn radial_gradient_radii(
+    rect: Rect,
+    center: Point,
+    circle: bool,
+    extent: RadialExtent,
+) -> (f32, f32) {
+    use RadialExtent::*;
+    let near = |a: f32, b: f32| a.abs().min(b.abs());
+    let far = |a: f32, b: f32| a.abs().max(b.abs());
+    let (left, right) = (center.x - rect.x, rect.right() - center.x);
+    let (top, bottom) = (center.y - rect.y, rect.bottom() - center.y);
+    let (x, y) = match extent {
+        ClosestSide | ClosestCorner => (near(left, right), near(top, bottom)),
+        FarthestSide | FarthestCorner => (far(left, right), far(top, bottom)),
+    };
+    match (circle, extent) {
+        (true, ClosestSide) => (x.min(y), x.min(y)),
+        (true, FarthestSide) => (x.max(y), x.max(y)),
+        (true, _) => (x.hypot(y), x.hypot(y)),
+        (false, ClosestSide | FarthestSide) => (x, y),
+        // The ellipse through the corner with the proportions of the matching
+        // `*-side` one: scaled by the square root of two.
+        (false, _) => (x * std::f32::consts::SQRT_2, y * std::f32::consts::SQRT_2),
+    }
+}
+
+/// Lays out background tiles (CSS Backgrounds 3 sections 3.4 to 3.9).
+///
+/// `positioning` is the background positioning area, `size` the resolved
+/// `background-size`, and `position` the resolved offset of the tile from the
+/// top left of that area.
+pub fn background_tiling(
+    positioning: Rect,
+    size: (f32, f32),
+    position: Point,
+    repeat_x: BackgroundRepeat,
+    repeat_y: BackgroundRepeat,
+) -> Tiling {
+    // Returns start, size, whether to repeat, and the gap.
+    let axis = |start: f32, room: f32, size: f32, offset: f32, repeat| {
+        let fits = room / size;
+        match repeat {
+            BackgroundRepeat::NoRepeat => (start + offset, size, false, 0.0),
+            BackgroundRepeat::Round if size > 0.0 && room > 0.0 => {
+                (start + offset, room / fits.round().max(1.0), true, 0.0)
+            }
+            // A small tolerance keeps rounding from losing the last tile.
+            BackgroundRepeat::Space if fits + 1e-3 >= 2.0 => {
+                let count = (fits + 1e-3).floor();
+                let gap = (room - count * size).max(0.0) / (count - 1.0);
+                (start, size, true, gap)
+            }
+            // Only one fits: it is placed by `background-position`.
+            BackgroundRepeat::Space => (start + offset, size, false, 0.0),
+            _ => (start + offset, size, true, 0.0),
+        }
+    };
+    let (x, width, repeat_x, gap_x) = axis(
+        positioning.x,
+        positioning.width,
+        size.0,
+        position.x,
+        repeat_x,
+    );
+    let (y, height, repeat_y, gap_y) = axis(
+        positioning.y,
+        positioning.height,
+        size.1,
+        position.y,
+        repeat_y,
+    );
+    Tiling {
+        tile: Rect::new(x, y, width, height),
+        repeat_x,
+        repeat_y,
+        spacing: Point::new(gap_x, gap_y),
+    }
 }
 
 #[cfg(test)]
@@ -614,6 +909,35 @@ mod tests {
         assert!(list.memory_usage() - used <= 1 << 20);
         list.shrink_to_fit();
         assert_eq!(list.memory_usage(), used);
+    }
+
+    #[test]
+    fn radial_sizes_follow_css() {
+        let r = Rect::new(0.0, 0.0, 100.0, 60.0);
+        let c = Point::new(20.0, 30.0);
+        let radii = |circle, extent| radial_gradient_radii(r, c, circle, extent);
+        assert_eq!(radii(true, RadialExtent::ClosestSide), (20.0, 20.0));
+        assert_eq!(radii(true, RadialExtent::FarthestSide), (80.0, 80.0));
+        assert_eq!(radii(false, RadialExtent::FarthestSide), (80.0, 30.0));
+        let (x, _) = radii(true, RadialExtent::FarthestCorner);
+        assert!((x - 80f32.hypot(30.0)).abs() < 1e-3);
+        // The corner lies on the ellipse.
+        let (x, y) = radii(false, RadialExtent::FarthestCorner);
+        assert!(((80.0 / x).powi(2) + (30.0 / y).powi(2) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn background_tiles_follow_css() {
+        use BackgroundRepeat::*;
+        let area = Rect::new(10.0, 0.0, 100.0, 100.0);
+        let at = Point::new(5.0, 7.0);
+        let t = background_tiling(area, (30.0, 30.0), at, Space, NoRepeat);
+        assert_eq!(t.tile, Rect::new(10.0, 7.0, 30.0, 30.0));
+        assert!((t.spacing.x - 5.0).abs() < 1e-3);
+        assert!(t.repeat_x && !t.repeat_y);
+        let t = background_tiling(area, (30.0, 60.0), at, Round, Space);
+        assert!((t.tile.width - 100.0 / 3.0).abs() < 1e-3);
+        assert_eq!((t.tile.y, t.repeat_y), (7.0, false));
     }
 
     #[test]

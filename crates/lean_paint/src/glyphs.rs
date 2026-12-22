@@ -6,6 +6,7 @@ use image::imageops::FilterType;
 use skrifa::font::glyph::bitmap::{BitmapSource, Origin, Pixels};
 use skrifa::{DrawMemory, Font, GlyphId, PathSink, ScalerFont};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 use tiny_skia::{Path, PathBuilder, PathSegment, Point};
 
@@ -16,13 +17,43 @@ pub(crate) const MAX_CACHED_PPEM: f32 = 200.0;
 /// Largest side of a glyph image.
 const MAX_SIDE: f32 = 1024.0;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GlyphKey {
     pub font: FontId,
     pub ppem_bits: u32,
     pub glyph: u16,
     pub subpixel: u8,
 }
+
+impl Hash for GlyphKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let size = u64::from(self.ppem_bits) ^ u64::from(self.font.0).rotate_left(20);
+        let glyph = u64::from(self.glyph) << 8 | u64::from(self.subpixel);
+        state.write_u64(size << 32 | (size >> 32) << 24 | glyph);
+    }
+}
+
+/// Hashes one integer with a multiplication, several times faster than the
+/// default. The cache is small, so crafted collisions cannot do much harm.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct QuickHasher(u64);
+
+impl Hasher for QuickHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.write_u64(u64::from(*b));
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        let product = u128::from(self.0 ^ v ^ 0x9E37_79B9_7F4A_7C15) * 0xD6E8_FEB8_6659_FD93;
+        self.0 = product as u64 ^ (product >> 64) as u64;
+    }
+}
+
+type GlyphMap = HashMap<GlyphKey, Rc<GlyphImage>, BuildHasherDefault<QuickHasher>>;
 
 /// A rasterised glyph. `left` and `top` place it relative to the pen, y down.
 pub(crate) struct GlyphImage {
@@ -52,8 +83,8 @@ impl GlyphImage {
 /// When that fills half the budget, it becomes the old one and the previous
 /// old one is dropped. That approximates LRU without per-entry links.
 pub(crate) struct GlyphCache {
-    young: HashMap<GlyphKey, Rc<GlyphImage>>,
-    old: HashMap<GlyphKey, Rc<GlyphImage>>,
+    young: GlyphMap,
+    old: GlyphMap,
     young_bytes: usize,
     old_bytes: usize,
     budget: usize,
@@ -66,8 +97,8 @@ impl GlyphCache {
 
     pub fn new(budget: usize) -> Self {
         Self {
-            young: HashMap::new(),
-            old: HashMap::new(),
+            young: GlyphMap::default(),
+            old: GlyphMap::default(),
             young_bytes: 0,
             old_bytes: 0,
             budget,
@@ -257,6 +288,11 @@ fn rasterize_path(path: &Path) -> Option<GlyphImage> {
     })
 }
 
+/// Much faster than `hypot`, which guards against overflow.
+fn length(x: f32, y: f32) -> f32 {
+    (x * x + y * y).sqrt()
+}
+
 /// Passes a quadratic curve to `line` as (from, to) pairs. Returns its end.
 pub(crate) fn flatten_quad(
     a: (f32, f32),
@@ -264,7 +300,7 @@ pub(crate) fn flatten_quad(
     c: (f32, f32),
     line: impl FnMut((f32, f32), (f32, f32)),
 ) -> (f32, f32) {
-    let bend = (a.0 - 2.0 * b.0 + c.0).hypot(a.1 - 2.0 * b.1 + c.1);
+    let bend = length(a.0 - 2.0 * b.0 + c.0, a.1 - 2.0 * b.1 + c.1);
     flatten(a, c, bend / 4.0, line, |t| {
         let u = 1.0 - t;
         let f = |a: f32, b: f32, c: f32| u * u * a + 2.0 * u * t * b + t * t * c;
@@ -280,8 +316,8 @@ pub(crate) fn flatten_cubic(
     d: (f32, f32),
     line: impl FnMut((f32, f32), (f32, f32)),
 ) -> (f32, f32) {
-    let bend1 = (a.0 - 2.0 * b.0 + c.0).hypot(a.1 - 2.0 * b.1 + c.1);
-    let bend2 = (b.0 - 2.0 * c.0 + d.0).hypot(b.1 - 2.0 * c.1 + d.1);
+    let bend1 = length(a.0 - 2.0 * b.0 + c.0, a.1 - 2.0 * b.1 + c.1);
+    let bend2 = length(b.0 - 2.0 * c.0 + d.0, b.1 - 2.0 * c.1 + d.1);
     flatten(a, d, bend1.max(bend2) * 0.75, line, |t| {
         let u = 1.0 - t;
         let f = |a: f32, b: f32, c: f32, d: f32| {

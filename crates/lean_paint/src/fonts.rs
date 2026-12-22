@@ -6,6 +6,7 @@
 //! pressure, so only the small record per id is permanent.
 
 use crate::glyphs::GlyphCache;
+use crate::webfont::{matching, unpack_font, FontError, FontFace, FontFaceStyle, WebFace};
 use fontique::{
     Attributes, Blob, Collection, CollectionOptions, FallbackKey, FamilyId, FontInfoOverride,
     FontStyle, FontWeight, FontWidth, Language, ScriptExt, SourceCache, SourceCacheOptions,
@@ -187,11 +188,19 @@ pub struct FontContext {
     pub(crate) glyphs: RefCell<GlyphCache>,
 }
 
+/// Where a face comes from.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    /// A face of a system family or one added with `register_font`.
+    Family(FamilyId, usize),
+    /// Index of a face added with `register_font_face`.
+    Web(u32),
+}
+
 /// Everything needed to load a face again after eviction.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RecordKey {
-    family: FamilyId,
-    index: usize,
+    source: Source,
     /// Axis settings as tag and `f32` bits.
     axes: Vec<([u8; 4], u32)>,
     embolden: bool,
@@ -227,6 +236,10 @@ pub(crate) struct Stack {
 pub(crate) struct Inner {
     collection: Collection,
     sources: SourceCache,
+    /// Faces from `@font-face` rules. Entries stay, their data may go.
+    web: Vec<WebFace>,
+    /// Lowercase family names and the faces they have.
+    web_families: HashMap<String, Vec<u32>>,
     records: Vec<Record>,
     ids: HashMap<RecordKey, FontId>,
     loaded: HashMap<FontId, Loaded>,
@@ -293,6 +306,8 @@ impl FontContext {
                 // The shared store holds weak references: two faces of one
                 // file map it once, and eviction really unmaps it.
                 sources: SourceCache::new(SourceCacheOptions { shared: true }),
+                web: Vec::new(),
+                web_families: HashMap::new(),
                 records: Vec::new(),
                 ids: HashMap::new(),
                 loaded: HashMap::new(),
@@ -308,10 +323,16 @@ impl FontContext {
         }
     }
 
-    /// Adds TrueType or OpenType data (`ttf`, `otf`, `ttc`), for example from
-    /// `@font-face`, optionally under another family name. Returns the number
-    /// of faces found; malformed data gives zero.
+    /// Adds a font file (`ttf`, `otf`, `ttc`, `woff` or `woff2`), optionally
+    /// under another family name. Returns the number of faces found; malformed
+    /// data gives zero.
+    ///
+    /// Weight and style come from the font itself. Use
+    /// [`register_font_face`](Self::register_font_face) for `@font-face` rules.
     pub fn register_font(&self, data: Vec<u8>, family: Option<&str>) -> usize {
+        let Ok(data) = unpack_font(data) else {
+            return 0;
+        };
         let inner = &mut *self.inner.borrow_mut();
         let len = data.len();
         let added = inner.collection.register_fonts(
@@ -328,8 +349,10 @@ impl FontContext {
             // that records use. Resolve them to their new places.
             for (family, fonts) in &added {
                 for record in inner.records.iter_mut() {
-                    if record.key.family == *family {
-                        record.key.index += fonts.len();
+                    if let Source::Family(f, index) = &mut record.key.source {
+                        if f == family {
+                            *index += fonts.len();
+                        }
                     }
                 }
             }
@@ -342,6 +365,67 @@ impl FontContext {
             inner.clear_stacks();
         }
         faces
+    }
+
+    /// Adds the font of an `@font-face` rule: `ttf`, `otf`, `woff` or `woff2`
+    /// data, or the first face of a `ttc`.
+    ///
+    /// Once a family name has a face, it hides a system family of that name.
+    /// Register faces in the order of their rules: where several match and
+    /// have a character, the last one is used.
+    pub fn register_font_face(&self, data: Vec<u8>, face: FontFace) -> Result<(), FontError> {
+        let data = Arc::new(unpack_font(data)?);
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+        let font = Font::new(blob, 0).ok_or(FontError::Unsupported)?;
+        if font.num_glyphs() == 0 || font.units_per_em() == 0 {
+            return Err(FontError::Unsupported);
+        }
+        let axis = |tag: &[u8; 4]| {
+            let axis = font.axes().get_by_tag(skrifa::Tag::new(tag))?;
+            let (min, max) = (axis.min_value(), axis.max_value());
+            (min <= max).then_some((min, max))
+        };
+        let slant = match (axis(b"ital"), axis(b"slnt")) {
+            (Some((_, max)), _) if max >= 1.0 => Some((*b"ital", 1.0)),
+            (_, Some((min, max))) => Some((*b"slnt", (-14f32).clamp(min, max))),
+            _ => None,
+        };
+        let web = WebFace {
+            weight_axis: axis(b"wght"),
+            size_axis: axis(b"opsz"),
+            slant,
+            data: Some(data.clone()),
+            face,
+        };
+        let inner = &mut *self.inner.borrow_mut();
+        inner.registered_bytes += data.len();
+        let name = web.face.family.trim().to_lowercase();
+        let index = inner.web.len() as u32;
+        inner.web_families.entry(name).or_default().push(index);
+        inner.web.push(web);
+        inner.clear_stacks();
+        Ok(())
+    }
+
+    /// Forgets all faces from [`register_font_face`](Self::register_font_face)
+    /// and frees their data, for when a page is left. Display lists that still
+    /// use them paint no text there.
+    pub fn clear_font_faces(&self) {
+        let inner = &mut *self.inner.borrow_mut();
+        for face in &mut inner.web {
+            if let Some(data) = face.data.take() {
+                inner.registered_bytes -= data.len();
+            }
+            face.face.unicode_range = Vec::new();
+        }
+        inner.web_families = HashMap::new();
+        let records = &inner.records;
+        inner.loaded.retain(|id, _| {
+            let record = records.get(id.0 as usize);
+            record.is_some_and(|r| matches!(r.key.source, Source::Family(..)))
+        });
+        inner.clear_stacks();
+        self.glyphs.borrow_mut().clear();
     }
 
     /// The font that sets the line metrics for a request: the first available
@@ -372,8 +456,10 @@ impl FontContext {
     /// Family name of a font, for diagnostics.
     pub fn family_name(&self, font: FontId) -> Option<String> {
         let inner = &mut *self.inner.borrow_mut();
-        let family = inner.records.get(font.0 as usize)?.key.family;
-        inner.collection.family_name(family).map(str::to_owned)
+        match inner.records.get(font.0 as usize)?.key.source {
+            Source::Family(family, _) => inner.collection.family_name(family).map(str::to_owned),
+            Source::Web(i) => Some(inner.web.get(i as usize)?.face.family.clone()),
+        }
     }
 
     /// Bytes held, by category.
@@ -473,6 +559,7 @@ impl Inner {
         let mut fonts = Vec::new();
         for family in &request.families {
             match family {
+                FontFamily::Named(name) if self.push_web(name, request, &mut fonts) => {}
                 FontFamily::Named(name) => {
                     let id = self.collection.family_id(name);
                     fonts.extend(id.and_then(|f| self.face(f, request)));
@@ -525,6 +612,48 @@ impl Inner {
         }
     }
 
+    /// Adds the matching web fonts of a family. Returns false if it has none.
+    fn push_web(&mut self, family: &str, request: &FontRequest, out: &mut Vec<FontId>) -> bool {
+        if self.web_families.is_empty() {
+            return false;
+        }
+        let Some(faces) = self.web_families.get(&family.trim().to_lowercase()) else {
+            return false;
+        };
+        let faces: Vec<(u32, &WebFace)> = faces
+            .iter()
+            .filter_map(|i| Some((*i, self.web.get(*i as usize)?)))
+            .collect();
+        let weight = request.weight.clamp(1, 1000);
+        for i in matching(&faces, weight, request.italic) {
+            let web = &self.web[i as usize];
+            let (low, high) = web.face.weight;
+            let mut axes = Vec::new();
+            if let Some((min, max)) = web.weight_axis {
+                let v = weight.max(low).min(high.max(low));
+                axes.push((*b"wght", f32::from(v).clamp(min, max).to_bits()));
+            }
+            let slanted = web.face.style != FontFaceStyle::Normal;
+            let mut skew = 0;
+            // A face declared as italic is taken to be drawn that way, unless
+            // an axis controls it.
+            match web.slant {
+                Some((tag, v)) if request.italic || slanted => axes.push((tag, v.to_bits())),
+                None if request.italic && !slanted => skew = 14,
+                _ => {}
+            }
+            let key = RecordKey {
+                source: Source::Web(i),
+                axes,
+                embolden: weight >= 600 && high < 600,
+                skew,
+            };
+            let size_axis = web.size_axis;
+            out.push(self.intern(key, size_axis));
+        }
+        true
+    }
+
     /// Best face of a family. Does not load the font.
     fn face(&mut self, family: FamilyId, request: &FontRequest) -> Option<FontId> {
         let attributes = Attributes::new(
@@ -552,8 +681,7 @@ impl Inner {
             .collect();
         Some(self.intern(
             RecordKey {
-                family,
-                index,
+                source: Source::Family(family, index),
                 axes,
                 embolden: synthesis.embolden(),
                 skew: synthesis.skew().unwrap_or(0.0) as i8,
@@ -596,15 +724,22 @@ impl Inner {
         let clock = self.clock;
         if !self.loaded.contains_key(&id) {
             let key = &self.records.get(id.0 as usize)?.key;
-            let family = self.collection.family(key.family)?;
-            let info = family.fonts().get(key.index)?;
-            let blob = info.load(Some(&mut self.sources));
-            // Keep only the weak reference; `Font` owns the data from here.
-            self.sources.prune(0, false);
-            let blob = blob?;
-            let bytes = blob.as_ref().len();
-            let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(blob);
-            let mut font = Font::new(data, info.index())?;
+            type Data = Arc<dyn AsRef<[u8]> + Send + Sync>;
+            let (data, index, bytes): (Data, u32, usize) = match key.source {
+                Source::Family(family, index) => {
+                    let family = self.collection.family(family)?;
+                    let info = family.fonts().get(index)?;
+                    let blob = info.load(Some(&mut self.sources));
+                    // Keep only the weak reference; `Font` owns the data from here.
+                    self.sources.prune(0, false);
+                    let blob = blob?;
+                    let bytes = blob.as_ref().len();
+                    (Arc::new(blob), info.index(), bytes)
+                }
+                // Counted when it was registered.
+                Source::Web(i) => (self.web.get(i as usize)?.data.clone()?, 0, 0),
+            };
+            let mut font = Font::new(data, index)?;
             if !key.axes.is_empty() {
                 let settings = key
                     .axes
@@ -645,20 +780,35 @@ impl Inner {
         }
     }
 
-    fn covers(&mut self, id: FontId, c: char) -> bool {
-        self.load(id)
-            .is_some_and(|l| l.font.charmap().map_unicode(c).is_some())
+    /// Whether the unicode range of a font includes a character.
+    fn allows(&self, id: FontId, c: char) -> bool {
+        match self.records.get(id.0 as usize).map(|r| r.key.source) {
+            Some(Source::Web(i)) => self.web.get(i as usize).is_some_and(|w| w.allows(c)),
+            _ => true,
+        }
     }
 
-    /// First font of a stack that can be loaded.
+    fn covers(&mut self, id: FontId, c: char) -> bool {
+        self.allows(id, c)
+            && self
+                .load(id)
+                .is_some_and(|l| l.font.charmap().map_unicode(c).is_some())
+    }
+
+    /// First font of a stack that can be loaded. Its unicode range has to
+    /// include the space, unless no font has that.
     pub fn primary(&mut self, stack: usize) -> Option<FontId> {
+        let mut other = None;
         for i in 0..self.stacks[stack].fonts.len() {
             let id = self.stacks[stack].fonts[i];
             if self.load(id).is_some() {
-                return Some(id);
+                if self.allows(id, ' ') {
+                    return Some(id);
+                }
+                other.get_or_insert(id);
             }
         }
-        None
+        other
     }
 
     pub fn stack_lang(&self, stack: usize) -> Option<harfrust::Language> {
@@ -669,7 +819,12 @@ impl Inner {
     pub fn ascii_font(&mut self, stack: usize) -> Option<FontId> {
         let id = self.primary(stack)?;
         if self.stacks[stack].ascii.is_none() {
-            let ok = (' '..='~').all(|c| self.covers(id, c));
+            // A font before the primary one may be meant for some letters.
+            let before = self.stacks[stack].fonts.iter().take_while(|f| **f != id);
+            let ok = !before
+                .copied()
+                .any(|f| (' '..='~').any(|c| self.allows(f, c)))
+                && (' '..='~').all(|c| self.covers(id, c));
             self.stacks[stack].ascii = Some(ok);
         }
         self.stacks[stack].ascii.unwrap_or(false).then_some(id)
