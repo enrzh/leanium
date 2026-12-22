@@ -1,0 +1,81 @@
+# Leanium architecture
+
+Leanium is an independent browser engine: low memory first, full speed where it
+matters. Rust for everything that touches untrusted input (parsing, DOM, style,
+layout, paint, network); proven C/C++ components where rewriting makes no sense
+(V8 for JavaScript, system or FFmpeg codecs for media, optionally Skia GPU).
+
+It is written from the web specifications and from first principles. No code
+from other browser projects is copied in. Third-party code enters only as a
+normal dependency with a permissive licence (MIT, Apache-2.0, BSD, ISC, Zlib;
+MPL-2.0 is accepted for unmodified dependencies such as `cssparser`/`selectors`).
+
+## Pipeline
+
+    URL -> lean_net (fetch) -> lean_dom (HTML parse, arena DOM)
+        -> lean_style (CSS parse, cascade, computed styles)
+        -> lean_layout (box tree, block/inline/flex/grid, text shaping)   [milestone 1, wave 2]
+        -> lean_paint (display list -> pixels)
+        -> lean_shell (headless CLI, later a window)                      [wave 2]
+    lean_js (V8 binding, DOM bindings, event loop)                        [milestone 2]
+
+Dependencies point one way only, left to right. A crate never reaches back.
+
+## Memory rules (these are the point of the project)
+
+Measured on another Rust engine before this project started: a DOM node of 872
+bytes, a GC table that doubled to 59 MB, 24 MB of freed-but-retained heap at
+idle, and per-append work that scanned all siblings. Leanium avoids each by design:
+
+1. Small, dense nodes. `lean_dom` nodes live in one arena, addressed by a
+   `NodeId(NonZeroU32)`. Target: 32 bytes for the fixed part of a node. Tree links are
+   `u32`. Rare data (attributes beyond class/id, listeners, shadow roots) sits
+   in side tables keyed by `NodeId`. A `size_of` test pins the size.
+2. Interned names and strings. Tag names, attribute names, class names and
+   CSS identifiers are `Atom(u32)`. Text is stored once, in a shared byte arena.
+3. Shared computed styles. Elements with equal computed values share one
+   `Rc<ComputedStyle>`; inherited and non-inherited groups are split so that
+   siblings share the inherited half.
+4. No quadratic work. Insert, remove and style invalidation are O(changed
+   nodes). Every such path has a test that runs 100k operations.
+5. Bounded growth. Large vectors grow in chunks, not by doubling, once they
+   pass 1 MB. Caches have explicit byte budgets and an eviction policy.
+6. Give memory back. After load and when idle, release freed pages to the OS.
+7. One process per browser by default; process isolation is a later, opt-in
+   mode, because it is the largest single memory cost in other browsers.
+
+## Crate contracts for milestone 1, wave 1
+
+Each crate owns its public types. Later crates are written against what the
+earlier ones export, so keep the public surface small and documented.
+
+- `lean_dom`: `Document`, `NodeId`, `NodeKind`, `Atom`; tree navigation
+  (`parent`, `first_child`, `last_child`, `next_sibling`, `prev_sibling`,
+  `children`, `descendants`), mutation (`create_element`, `create_text`,
+  `append_child`, `insert_before`, `remove`), element data (`tag`, `attr`,
+  `attrs`, `id`, `classes`), `text`. `parse_html(bytes, encoding_hint) ->
+  Document` via `html5ever`. Implements what `selectors::Element` needs through
+  a thin `ElementRef<'a>` wrapper (or exposes enough for `lean_style` to do it).
+- `lean_net`: blocking `fetch(&Request) -> Result<Response, NetError>` for
+  `http`, `https`, `file` and `data` URLs; redirects, gzip/brotli/deflate,
+  timeouts, a response size limit, and a small in-memory cache with a byte budget.
+- `lean_style`: CSS parsing with `cssparser`, selector matching with
+  `selectors`, a user-agent sheet, the cascade (origin, specificity, order,
+  `!important`, inheritance, `var()`), and `ComputedStyle` for the properties
+  layout and paint need. Output: `StyleMap` giving `Rc<ComputedStyle>` per
+  element `NodeId`.
+- `lean_paint`: a `DisplayList` (fill rect, rounded rect, border, text run,
+  image, clip, opacity layer, transform) and a software rasteriser to RGBA
+  with `tiny-skia`; PNG encode. Text runs carry glyph ids and positions; font
+  loading and glyph outlines are owned here.
+
+## Engineering rules
+
+- Each change keeps `cargo test -p <crate>` green and adds tests for new behaviour.
+- No `unsafe` outside `lean_js` FFI and documented, tested arena internals.
+- No panics on untrusted input: parse errors become values.
+- Public items have doc comments. Commit messages: `area: what changed`.
+- Parallel work: one agent per crate folder. Use your own target dir
+  (`CARGO_TARGET_DIR=/Volumes/Predator/Caches/cargo-target/leanium-<crate>`).
+  Only the coordinator edits the root `Cargo.toml`, `ARCHITECTURE.md` and
+  `MILESTONES.md`.
