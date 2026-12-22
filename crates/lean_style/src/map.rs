@@ -14,6 +14,7 @@ use crate::engine::{Basis, Engine};
 use crate::properties::ComputedStyle;
 use crate::stylesheet::FontFace;
 use crate::values::{Field, Rgba};
+use crate::vars::NamesUsed;
 
 pub(crate) const NONE: u32 = u32::MAX;
 
@@ -26,6 +27,7 @@ pub struct StyleMap {
     /// By style index: whether a declaration inherited something that does
     /// not inherit by itself.
     pub(crate) explicit: Bits,
+    pub(crate) names: NamesUsed,
     /// Sorted by node index.
     pub(crate) pseudo: PageVec<PseudoStyles>,
     pub(crate) font_faces: Vec<FontFace>,
@@ -214,7 +216,8 @@ impl StyleMap {
             index_bytes: self.index.bytes(),
             style_bytes: self.styles.capacity() * 8
                 + self.styles.len() * (16 + size_of::<ComputedStyle>())
-                + self.explicit.bytes(),
+                + self.explicit.bytes()
+                + self.names.bytes(),
             other_bytes: self.pseudo.bytes()
                 + self.font_faces.capacity() * size_of::<FontFace>()
                 + self.revealed.capacity() * 4

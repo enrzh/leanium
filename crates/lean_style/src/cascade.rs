@@ -13,7 +13,7 @@ use crate::properties::*;
 use crate::rules::Origin;
 use crate::shorthands::{parse_property, Property, Shorthand};
 use crate::values::*;
-use crate::vars::{self, CustomProperties};
+use crate::vars::{self, CustomProperties, Names};
 use PropertyId as P;
 
 /// A block that applies to the element.
@@ -31,6 +31,8 @@ pub(crate) struct Computed {
     pub explicit: bool,
     /// What was asked about the containers around it.
     pub asks: Vec<Question>,
+    /// The custom properties that were declared or looked at.
+    pub names: Names,
 }
 
 impl Styler {
@@ -62,11 +64,13 @@ impl Styler {
         // inherited properties that count then.
         let explicit = Cell::new(false);
         let mut asks = Vec::new();
+        let mut names = Names::default();
         matched.retain(|m| match &m.block.query {
             None => true,
             Some(q) => {
                 explicit.set(true);
                 self.questions.list(q, &mut asks);
+                q.names(&mut |n| names.add(n));
                 !is_root && q.matches(parent_style, &self.containers, &self.questions)
             }
         });
@@ -83,6 +87,7 @@ impl Styler {
                 Some(Settled::Value(Value::Direction(d))) => d,
                 Some(_) => Direction::Ltr,
             };
+            names.add_all(&cascade.names.get());
             if own != guess {
                 cascade = Cascade::new(self, &matched, own);
             }
@@ -158,7 +163,9 @@ impl Styler {
         if font.values.measures.get() || rest.values.measures.get() {
             asks.push(UNITS);
         }
+        names.add_all(&cascade.names.get());
         Computed {
+            names,
             explicit: explicit.get(),
             asks,
             style,
@@ -180,6 +187,8 @@ struct Cascade<'s> {
     winners: [Option<(Matched<'s>, &'s Decl)>; PROPERTY_COUNT],
     touched: Vec<PropertyId>,
     custom: HashMap<&'s str, &'s vars::CustomValue>,
+    /// See [`Computed::names`].
+    names: Cell<Names>,
 }
 
 fn decl_id(d: &Decl) -> Option<PropertyId> {
@@ -211,6 +220,7 @@ impl<'s> Cascade<'s> {
             winners: [None; PROPERTY_COUNT],
             touched: Vec::new(),
             custom: HashMap::new(),
+            names: Cell::default(),
         };
         for m in matched {
             c.take(m, m.block.normal());
@@ -259,7 +269,11 @@ impl<'s> Cascade<'s> {
         if self.custom.is_empty() {
             CustomProperties::inherited(parent.custom.as_ref()).cloned()
         } else {
-            vars::resolve(parent.custom.as_ref(), &self.custom, &self.styler.registry)
+            let mut names = self.names.get();
+            let (inherited, registry) = (parent.custom.as_ref(), &self.styler.registry);
+            let set = vars::resolve(inherited, &self.custom, registry, &mut names);
+            self.names.set(names);
+            set
         }
     }
 
@@ -472,7 +486,14 @@ impl<'c, 's> Resolver<'c, 's> {
         let mut text = &*late.text;
         if late.has_var {
             let vars = self.vars.as_ref();
-            match vars::substitute(text, &mut |n| vars.and_then(|v| v.get(n)).cloned()) {
+            let mut names = self.cascade.names.get();
+            let mut value = |n: &str| {
+                names.add(n);
+                vars.and_then(|v| v.get(n)).cloned()
+            };
+            let text_now = vars::substitute(text, &mut value);
+            self.cascade.names.set(names);
+            match text_now {
                 Some(s) => replaced = s,
                 None => return LateResult::Invalid,
             }

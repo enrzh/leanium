@@ -252,6 +252,22 @@ impl StyleQuery {
         })
     }
 
+    /// Calls `f` with the custom properties it or those around it ask for.
+    pub fn names(&self, f: &mut dyn FnMut(&str)) {
+        if self.custom {
+            let f = RefCell::new(&mut *f);
+            self.condition.any(&|c| {
+                if let Condition::Custom(name, _) = c {
+                    (f.borrow_mut())(name);
+                }
+                false
+            });
+        }
+        if let Some(o) = &self.outer {
+            o.names(f);
+        }
+    }
+
     /// Whether it asks for a size.
     pub fn asks_size(&self) -> bool {
         self.size

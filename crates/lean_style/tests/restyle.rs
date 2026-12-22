@@ -523,10 +523,11 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
             let differs = was.is_none_or(|w| (0..4).any(|i| !same(w[i].as_ref(), now[i].as_ref())));
             let visible = now[0].is_some();
             if visible {
-                // What refers to the size of a container may be listed though
+                // What asks for the size of a container may be listed though
                 // it is as before.
                 let is = listed.contains_key(&n);
-                assert!(differs == is || is && css.contains("cq"), "{n:?} {what}");
+                let asks = css.contains("cq") || css.contains("@container");
+                assert!(differs == is || is && asks, "{n:?} {what}");
             }
             if let (Some(Some(a)), Some(b), Some(d)) = (was.map(|w| &w[0]), &now[0], listed.get(&n))
             {

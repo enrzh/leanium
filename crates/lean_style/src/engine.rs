@@ -29,7 +29,7 @@ use crate::selector::{PseudoElement, Tree};
 use crate::slots::Slots;
 use crate::stylesheet::Stylesheet;
 use crate::values::*;
-use crate::vars::{CustomProperties, Registry};
+use crate::vars::{CustomProperties, Names, NamesUsed, Registry};
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Caches keyed by element data are dropped when they pass this many bytes.
@@ -108,6 +108,7 @@ pub(crate) fn compute_in(
     map.styles = take(&mut engine.styler.styles);
     map.styles.shrink_to_fit();
     map.explicit = take(&mut engine.styler.explicit);
+    map.names = take(&mut engine.styler.names);
     map.containers = take(&mut engine.styler.containers);
     map.pseudo.sort_unstable_by_key(|p| p.node);
     map.pseudo.shrink_to_fit();
@@ -498,6 +499,9 @@ pub(crate) struct Styler {
     results: FastMap<ResultKey, u32>,
     /// The styles of containers, by those without a size and scopes.
     entered: FastMap<(u32, u16), u32>,
+    /// What [`Styler::shift`] made, by the style before and the parent's
+    /// styles; for one restyle.
+    pub shifted: FastMap<(u32, u32, u32), u32>,
     pub containers: Containers,
     pub questions: Questions,
     cache_bytes: usize,
@@ -511,6 +515,8 @@ pub(crate) struct Styler {
     pub dark: bool,
     pub styles: Vec<Rc<ComputedStyle>>,
     pub explicit: Bits,
+    /// As in [`StyleMap`].
+    pub names: NamesUsed,
     /// The `@property` rules by name.
     pub registry: Registry,
     pools: Pools,
@@ -540,6 +546,7 @@ impl Styler {
             attr_env,
             results: FastMap::default(),
             entered: FastMap::default(),
+            shifted: FastMap::default(),
             containers: Containers::default(),
             questions: Questions::default(),
             cache_bytes: 0,
@@ -555,6 +562,7 @@ impl Styler {
             dark: cx.color_scheme == ColorScheme::Dark,
             styles: Vec::new(),
             explicit: Bits::default(),
+            names: NamesUsed::default(),
             registry: Registry::new(),
             pools,
             key: String::new(),
@@ -705,6 +713,7 @@ impl Styler {
             }
             let i = self.style([element, list | PSEUDO, NONE, NONE], lists);
             all[which] = i;
+            self.names.copy(element, i);
             match self.styles[i as usize].rare.content {
                 Content::Items(_) => i,
                 _ if is_marker => i,
@@ -767,6 +776,7 @@ impl Styler {
         let c = self.compute(parent, list, hint, inline);
         let i = self.add(c.style, c.explicit);
         self.containers.style_asks(i, c.asks);
+        self.names.add(i, &c.names);
         self.cache_bytes += size_of::<(ResultKey, u32)>() + 8;
         self.results.insert(key, i);
         i
@@ -788,9 +798,57 @@ impl Styler {
         }
         let mut with = (*own).clone();
         with.set(&Value::Container(scope));
-        let i = self.add(with, self.explicit.get(style as usize));
+        let i = self.add_like(style, with);
         self.entered.insert((style, scope), i);
         i
+    }
+
+    /// Adds a style that came about like another one.
+    fn add_like(&mut self, other: u32, style: ComputedStyle) -> u32 {
+        let i = self.add(style, self.explicit.get(other as usize));
+        self.names.copy(i, other);
+        i
+    }
+
+    /// The styles of an element that only inherits something else than before:
+    /// the number of the container and custom properties it did not look at.
+    /// The parent has the style `to` instead of `from`; `names` are the
+    /// properties that differ. `None` if there is more to it.
+    pub fn shift(&mut self, old: Styled, from: u32, to: u32, names: &Names) -> Option<Styled> {
+        if self.names.get(old.element).is_some_and(|n| n.meets(names)) {
+            return None;
+        }
+        let element = self.shift_one(old.element, from, to, names)?;
+        let mut pseudo = old.pseudo;
+        for p in pseudo.iter_mut().filter(|p| **p != NONE) {
+            *p = self.shift_one(*p, old.element, element, names)?;
+        }
+        Some(Styled { element, pseudo })
+    }
+
+    fn shift_one(&mut self, style: u32, from: u32, to: u32, names: &Names) -> Option<u32> {
+        if from == to {
+            return Some(style);
+        }
+        if let Some(&i) = self.shifted.get(&(style, from, to)) {
+            return Some(i);
+        }
+        let set = |i: u32| CustomProperties::inherited(self.styles[i as usize].custom.as_ref());
+        let own = &self.styles[style as usize];
+        let old_scope = self.styles[from as usize].text.container;
+        if own.text.container != old_scope {
+            return None;
+        }
+        let custom = CustomProperties::on_top_of(own.custom.as_ref(), set(from), set(to), names)?;
+        let mut new = (**own).clone();
+        new.custom = custom;
+        let scope = self.styles[to as usize].text.container;
+        if scope != old_scope {
+            new.set(&Value::Container(scope));
+        }
+        let i = self.add_like(style, new);
+        self.shifted.insert((style, from, to), i);
+        Some(i)
     }
 
     /// The number of a style, which is new or like an earlier one.

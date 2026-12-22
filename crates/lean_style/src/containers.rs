@@ -152,6 +152,12 @@ impl Containers {
         self.asked.contains_key(&(node.index() as u32))
     }
 
+    /// Whether an element depends on a container or is one.
+    pub fn involves(&self, node: NodeId) -> bool {
+        let i = node.index() as u32;
+        self.users.contains_key(&i) || self.sizes.contains_key(&i)
+    }
+
     pub fn forget(&mut self, node: NodeId) {
         let i = node.index() as u32;
         self.sizes.remove(&i);

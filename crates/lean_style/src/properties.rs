@@ -507,6 +507,15 @@ impl Default for ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// Whether inherited values are equal, apart from the container.
+    pub(crate) fn same_text_but_container(&self, other: &Self) -> bool {
+        let mut text = other.text.clone();
+        if text.container != self.text.container {
+            Rc::make_mut(&mut text).container = self.text.container;
+        }
+        text == self.text
+    }
+
     /// The value of a custom property (`--name`, with the dashes).
     pub fn custom_property(&self, name: &str) -> Option<&str> {
         self.custom.as_ref()?.get(name).map(|v| &**v)

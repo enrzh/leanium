@@ -17,6 +17,7 @@ use crate::properties::{ComputedStyle, PropertyId as P};
 use crate::selector::Tree;
 use crate::state::ElementState;
 use crate::values::*;
+use crate::vars::{CustomProperties, Names};
 use crate::StyleContext;
 
 /// Bytes of match lists kept between restyles.
@@ -117,8 +118,8 @@ pub enum Damage {
 pub struct RestyleResult {
     /// The elements whose style, or that of `::before` or `::after`, is
     /// different now. New elements are [`Damage::Relayout`]; removed ones are
-    /// not listed. With units like `cqw`, a few may be listed that are as
-    /// before.
+    /// not listed. With container queries, a few may be listed that are
+    /// as before.
     pub changed: Vec<(NodeId, Damage)>,
     /// How many elements were matched again.
     pub restyled: usize,
@@ -274,7 +275,9 @@ enum Children {
     Marked,
     /// Those that inherit something unusual as well.
     Explicit,
-    /// All, because inherited values changed.
+    /// All, because the container around them or custom properties changed.
+    Shift,
+    /// All, because other inherited values changed.
     Inherit,
     /// All, and everything below, for the first time.
     New,
@@ -289,6 +292,8 @@ enum Kids {
 
 struct Frame {
     style: u32,
+    /// The style before.
+    was: u32,
     mark: usize,
     why: Children,
     kids: Kids,
@@ -413,10 +418,12 @@ impl StyleMap {
         let result = if marks.path.get(root.index()) {
             std::mem::swap(&mut self.styles, &mut engine.styler.styles);
             std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+            std::mem::swap(&mut self.names, &mut engine.styler.names);
             std::mem::swap(&mut self.containers, &mut engine.styler.containers);
             let result = self.restyle_marked(&tree, cx, &mut engine, root, marks);
             std::mem::swap(&mut self.styles, &mut engine.styler.styles);
             std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+            std::mem::swap(&mut self.names, &mut engine.styler.names);
             std::mem::swap(&mut self.containers, &mut engine.styler.containers);
             result
         } else {
@@ -587,13 +594,15 @@ impl StyleMap {
         let mut result = RestyleResult::default();
         let mut pseudo = Vec::new();
         let mut complete = true;
+        let mut differences: HashMap<[Option<_>; 2], Names> = HashMap::new();
+        styler.shifted.clear();
 
         let mut open: Vec<Frame> = Vec::new();
         let mut cur = root;
         loop {
-            let (parent, why) = match open.last() {
-                Some(f) => (Some(f.style), f.why),
-                None => (None, Children::Marked),
+            let (parent, was, why) = match open.last() {
+                Some(f) => (Some(f.style), f.was, f.why),
+                None => (None, NONE, Children::Marked),
             };
             let i = cur.index();
             let new = why == Children::New || marks.fresh.get(i);
@@ -603,12 +612,35 @@ impl StyleMap {
             let visit = new
                 || why == Children::Inherit
                 || marks.dirty.get(i)
-                || (why == Children::Explicit && self.is_explicit(styler, cur));
-            if visit || old == NONE {
-                let found = matcher.find(cur);
+                || (matches!(why, Children::Explicit | Children::Shift)
+                    && self.is_explicit(styler, cur));
+            let mut now = None;
+            if why == Children::Shift && !visit && old != NONE {
+                // Most elements do not ask for what changed around them.
+                if let Some(to) = parent.filter(|_| !styler.containers.involves(cur)) {
+                    let set = |i: u32| {
+                        let s = styler.styles.get(i as usize);
+                        s.and_then(|s| s.custom.as_ref())
+                    };
+                    let (a, b) = (set(was), set(to));
+                    let key = [a, b].map(|c| c.map(Rc::as_ptr));
+                    let names = differences
+                        .entry(key)
+                        .or_insert_with(|| CustomProperties::difference(a, b));
+                    let own = Styled {
+                        element: old,
+                        pseudo: self.pseudo(cur).map_or([NONE; 3], |p| p.styles),
+                    };
+                    now = styler.shift(own, was, to, names);
+                }
+            }
+            if visit || why == Children::Shift || old == NONE {
                 let body = styler.body_color;
-                let now = styler.element(doc, cur, parent, &found, &matcher.lists);
-                result.restyled += 1;
+                let now = now.unwrap_or_else(|| {
+                    let found = matcher.find(cur);
+                    result.restyled += 1;
+                    styler.element(doc, cur, parent, &found, &matcher.lists)
+                });
                 if body != styler.body_color {
                     complete = false;
                     break;
@@ -659,6 +691,7 @@ impl StyleMap {
                 };
                 open.push(Frame {
                     style,
+                    was: old,
                     mark: matcher.open(cur),
                     why: inner,
                     kids,
@@ -678,6 +711,7 @@ impl StyleMap {
                         let wanted = |n: &NodeId| {
                             f.why == Children::New
                                 || f.why == Children::Inherit
+                                || f.why == Children::Shift
                                 || marks.path.get(n.index())
                                 || f.why == Children::Explicit
                         };
@@ -769,6 +803,7 @@ impl StyleMap {
         }
         self.styles = kept;
         self.explicit = explicit;
+        self.names.renumber(&place);
         self.containers.renumber(&place);
         styler.adopt(&mut self.styles);
         styler.live_styles = self.styles.len();
@@ -801,6 +836,7 @@ impl StyleMap {
         path.reverse();
         std::mem::swap(&mut self.styles, &mut engine.styler.styles);
         std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+        std::mem::swap(&mut self.names, &mut engine.styler.names);
         std::mem::swap(&mut self.containers, &mut engine.styler.containers);
         self.index
             .resize(self.index.len().max(doc.node_capacity() + 1), NONE);
@@ -858,6 +894,7 @@ impl StyleMap {
         *lists = take(&mut matcher.lists);
         std::mem::swap(&mut self.styles, &mut engine.styler.styles);
         std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+        std::mem::swap(&mut self.names, &mut engine.styler.names);
         std::mem::swap(&mut self.containers, &mut engine.styler.containers);
         self.update_pseudo(pseudo);
         self.engine = Some(engine);
@@ -891,8 +928,13 @@ fn children_of(styles: &[Rc<ComputedStyle>], old: u32, new: u32) -> Children {
         let l = &*s.layout;
         (l.display.blockifies_children(), l.holds_items)
     };
-    if Rc::ptr_eq(&a.text, &b.text) && same_custom && blockifies(a) == blockifies(b) {
+    let same_text = Rc::ptr_eq(&a.text, &b.text);
+    if blockifies(a) != blockifies(b) {
+        Children::Inherit
+    } else if same_text && same_custom {
         Children::Explicit
+    } else if same_text || a.same_text_but_container(b) {
+        Children::Shift
     } else {
         Children::Inherit
     }
