@@ -28,6 +28,9 @@ pub(crate) struct Early {
     pub in_flight: usize,
     /// URLs of the pictures among them.
     pub images: Vec<String>,
+    /// Those sent for after scripts had run, and under which policies. If there
+    /// are others now, they have to be asked for again.
+    pub late: Option<(Vec<String>, Arc<PageSecurity>)>,
     pub fonts: EarlyFonts,
 }
 
@@ -53,6 +56,11 @@ pub(crate) enum Known {
 }
 
 impl EarlyFonts {
+    /// Has a file fetched again.
+    fn forget(&mut self, url: &str) {
+        self.0.remove(url);
+    }
+
     /// A file was sent for.
     pub fn flies(&mut self, url: &str) {
         self.0.insert(url.to_owned(), State::Flying);
@@ -229,7 +237,7 @@ pub(crate) fn look(
 impl Early {
     pub fn new(client: &Arc<Client>, security: &Arc<PageSecurity>, budget: &Arc<Budget>, wake: &Wake) -> Early {
         let fetcher = asset_fetcher(client, security, budget, WORKERS, wake);
-        Early { fetcher, in_flight: 0, images: Vec::new(), fonts: EarlyFonts::default() }
+        Early { fetcher, in_flight: 0, images: Vec::new(), late: None, fonts: EarlyFonts::default() }
     }
 
     /// Sends for something that [`look`] has found.
@@ -242,6 +250,42 @@ impl Early {
         self.in_flight += 1;
         self.fetcher.submit(asset, job);
     }
+}
+
+impl Early {
+    /// Drops what was asked for after scripts had run if a policy was added
+    /// since.
+    pub fn follow(&mut self, page: &PageSecurity) {
+        let Some((urls, then)) = self.late.take() else { return };
+        if !page.asks_no_more_than(&then) {
+            self.images.retain(|url| !urls.contains(url));
+            urls.iter().for_each(|url| self.fonts.forget(url));
+        }
+    }
+}
+
+/// Sends for what a page shows at its `load` event. The results are kept in the
+/// budget with those of the requests before.
+pub(crate) fn send_late(
+    jobs: Vec<(Asset, Job)>,
+    client: &Arc<Client>,
+    budget: &Arc<Budget>,
+    page: &Arc<PageSecurity>,
+    opts: &LoadOptions,
+) {
+    let mut early = budget.take_early().unwrap_or_else(|| Early::new(client, page, budget, &Wake::default()));
+    early.fetcher.set_page(page);
+    early.fetcher.set_workers(opts.workers);
+    let mut urls = Vec::new();
+    for (asset, job) in jobs {
+        let url = job.request.url.to_string();
+        if !early.images.contains(&url) && !early.fonts.0.contains_key(&url) && !urls.contains(&url) {
+            urls.push(url);
+            early.send(asset, job);
+        }
+    }
+    early.late = Some((urls, page.clone()));
+    budget.keep_early(Some(early));
 }
 
 #[cfg(test)]

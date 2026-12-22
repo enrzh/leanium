@@ -634,7 +634,7 @@ mod tests {
     fn draw(html: &str) -> (String, (f32, f32)) {
         let doc = lean_dom::parse_html(html.as_bytes(), None);
         let cx = StyleContext::new(400.0, 300.0);
-        let sheets = crate::css::sheets_from_cache(&doc, &cx, &Default::default(), false);
+        let sheets = crate::css::sheets_from_cache(&doc, &cx, &Default::default(), false).0;
         let styles = lean_style::compute_styles_with(&doc, &cx, &sheets);
         let svg = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::SVG)).last().unwrap();
         let out = serialize(&doc, &styles, svg, true, &mut Shared::default()).unwrap();

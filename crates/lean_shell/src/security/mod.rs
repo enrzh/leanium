@@ -15,7 +15,7 @@
 //! # Requests ahead of time
 //!
 //! The page is faster if it sends for files before it is sure to need them. Two
-//! kinds of this are told apart, by where the element stands:
+//! kinds of this are told apart while it is parsed, by where the element stands:
 //!
 //! * In front of the first script that holds up the parser, every element is
 //!   there to stay, and no script can have added a policy. Images, fonts and
@@ -23,6 +23,11 @@
 //! * Behind it, elements are guesses from the text. Only style sheets, scripts
 //!   and `modulepreload`s are fetched, as the page can hardly do without them;
 //!   for hosts of others there is at most a connection, without a request.
+//!
+//! A page that is captured also sends for the images and fonts that it shows at
+//! its `load` event, under the policies of then, and does not wait for its
+//! scripts to come to rest. If a policy was added until then, these are thrown
+//! away and asked for again, or refused.
 //!
 //! What holds for all of them:
 //!

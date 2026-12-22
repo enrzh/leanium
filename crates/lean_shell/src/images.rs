@@ -244,6 +244,44 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
     found
 }
 
+/// Whether there are pictures that depend on the layout.
+pub(crate) fn has_lazy(doc: &Document) -> bool {
+    doc.descendants(doc.root()).any(|n| {
+        doc.tag(n) == Some(a::IMG) && doc.attr(n, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"))
+    })
+}
+
+/// The requests that [`load_images`] would make now.
+pub(crate) fn ahead(
+    doc: &Document,
+    styles: &StyleMap,
+    layout: Option<&LayoutResult>,
+    base: &Url,
+    cx: &StyleContext,
+    opts: &LoadOptions,
+) -> Vec<(Asset, Job)> {
+    let mut jobs = Vec::new();
+    if opts.load_fonts {
+        let rules = fonts::needed(doc, styles, &[doc.root()]);
+        for (_, job) in rules.into_iter().filter_map(|rule| font_job(styles.font_faces(), rule, 0, opts)) {
+            jobs.push((Asset::EarlyFont(job.request.url.to_string()), job));
+        }
+    }
+    if opts.load_images {
+        let found = find(doc, styles, base, cx, &[doc.root()]);
+        let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
+        for element in found.elements {
+            let near = || layout.is_some_and(|l| is_above(doc, l, element.node, bottom));
+            if !element.lazy || !opts.lazy_margin.is_finite() || near() {
+                jobs.extend(element.request.ok().map(|r| image_job(r, opts)));
+            }
+        }
+        jobs.extend(found.styles.into_iter().map(|r| image_job(r, opts)));
+    }
+    jobs.retain(|j| j.1.request.url.scheme() != "data");
+    jobs
+}
+
 /// Whether an element, or for one without a box the closest around it, is
 /// above `bottom`. Without any, it could appear anywhere.
 pub(crate) fn is_above(doc: &Document, layout: &LayoutResult, node: NodeId, bottom: f32) -> bool {
@@ -261,6 +299,7 @@ pub(crate) fn load_images(
     page: &Arc<PageSecurity>,
     doc: &Document,
     styles: &StyleMap,
+    known: Option<LayoutResult>,
     base: &Url,
     cx: &StyleContext,
     opts: &LoadOptions,
@@ -312,6 +351,7 @@ pub(crate) fn load_images(
     let mut early_images = HashSet::new();
     let mut early = budget.take_early();
     if let Some(e) = &mut early {
+        e.follow(page);
         early_images.extend(std::mem::take(&mut e.images));
         early_fonts = std::mem::take(&mut e.fonts);
     }
@@ -347,8 +387,10 @@ pub(crate) fn load_images(
         // The other images have no size yet, so this page is rather too short
         // and lets in some more than needed.
         let size = Size::new(cx.viewport.0, cx.viewport.1);
-        let context = context.get_or_insert_with(FontContext::new);
-        let layout = layout_document(doc, styles, context, &NoImages, size);
+        let layout = known.unwrap_or_else(|| {
+            let context = context.get_or_insert_with(FontContext::new);
+            layout_document(doc, styles, context, &NoImages, size)
+        });
         let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
         for (node, request) in later {
             if is_above(doc, &layout, node, bottom) && seen.insert(request.url.to_string()) {

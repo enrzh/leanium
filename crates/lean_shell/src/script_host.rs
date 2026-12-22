@@ -2,7 +2,7 @@
 //! about style and layout.
 
 use std::cell::{Ref, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -13,7 +13,7 @@ use lean_js::{
     BroadcastGroup, CodeCache, CodeCacheKey, ContentCheck, DomView, FetchMode, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, SocketMessage, SocketRequest, Waker, WorkerRequest,
     WorkerScriptKind, WriteOutcome,
 };
-use lean_layout::{LayoutResult, Size};
+use lean_layout::{LayoutResult, Size, Updated};
 use lean_paint::FontContext;
 use lean_style::{MediaQueryList, SheetSet, StyleContext, StyleMap};
 
@@ -23,7 +23,6 @@ use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache};
 use crate::feed::Feed;
 use crate::incremental::Look;
-use crate::options::Viewport;
 use crate::page::ResourceError;
 use crate::pool::Wake;
 use crate::scripts::{Patience, SocketOrder};
@@ -93,6 +92,34 @@ impl Bell {
     }
 }
 
+/// What [`Services::bring_up`] is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    /// Styles for a renderer, which lays the page out and looks after size
+    /// containers by itself.
+    Bare,
+    Styles,
+    Layout,
+}
+
+/// Styles and layout, and the versions of the document they belong to.
+#[derive(Default)]
+pub(crate) struct Boxes {
+    pub styles: Option<StyleMap>,
+    pub layout: Option<LayoutResult>,
+    style_version: u64,
+    layout_version: u64,
+    look: Look,
+}
+
+impl Boxes {
+    /// Whether the styles and the layout are those of this version.
+    pub fn are_of(&self, version: u64) -> (bool, bool) {
+        let styled = self.styles.is_some() && self.style_version == version;
+        (styled, self.layout.is_some() && self.layout_version == version)
+    }
+}
+
 /// Lives in both the host and the script driver.
 pub(crate) struct Services {
     /// What the document allows. Every host asks here, whether the page is
@@ -101,6 +128,13 @@ pub(crate) struct Services {
     pub sheets: SheetSet,
     /// What `sheets` was made from, see [`Services::refresh_sheets`].
     pub signature: u64,
+    /// Whether everything that `sheets` need was there.
+    complete: bool,
+    /// What a page that is only captured looks like, without pictures. A page
+    /// that stays open has a view of its own.
+    pub boxes: Boxes,
+    /// Why whole pages were laid out, with counts.
+    pub rebuilt: BTreeMap<&'static str, usize>,
     pub css: CssCache,
     /// Those in it that were sent for on a guess and that no element has asked
     /// for: nobody may use them without the checks of [`Loading`].
@@ -152,6 +186,9 @@ impl Services {
             page,
             sheets: SheetSet::default(),
             signature: 0,
+            complete: true,
+            boxes: Boxes::default(),
+            rebuilt: BTreeMap::new(),
             css: CssCache::new(),
             guessed: HashSet::new(),
             arrivals: 0,
@@ -183,7 +220,7 @@ impl Services {
         if signature == self.signature {
             return false;
         }
-        self.sheets = sheets_from_cache(doc, cx, &self.css, doc.scripting_enabled());
+        (self.sheets, self.complete) = sheets_from_cache(doc, cx, &self.css, doc.scripting_enabled());
         self.signature = signature;
         true
     }
@@ -192,9 +229,67 @@ impl Services {
         sheet_signature(doc) ^ (self.arrivals + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
     }
 
-    /// Whether `sheets` are those of the document as it is.
+    /// Whether `sheets` are those of the document as it is, and complete.
     pub fn is_fresh(&self, doc: &Document) -> bool {
-        self.sign(doc) == self.signature
+        self.complete && self.sign(doc) == self.signature
+    }
+
+    /// Brings styles and, if asked for, layout up to date with the document.
+    /// It must not be too deep.
+    pub fn bring_up(&mut self, view: &DomView, cx: &StyleContext<'static>, need: Need) {
+        let (t, doc) = (Instant::now(), view.document);
+        let (is_styled, is_laid) = self.boxes.are_of(view.version);
+        if !is_styled && self.refresh_sheets(cx, doc) && need == Need::Bare {
+            // Nobody asks what is different, and this is faster then.
+            self.boxes = Boxes::default();
+        }
+        let boxes = &mut self.boxes;
+        if !is_styled {
+            boxes.look.gather(view);
+            boxes.look.restyle(&mut boxes.styles, doc, cx, &self.sheets, Vec::new());
+            boxes.style_version = view.version;
+        }
+        let styled = Instant::now();
+        self.cost.restyle += styled - t;
+        let Some(styles) = &mut boxes.styles else { return };
+        // `@container` rules are part of the styles.
+        if is_laid || need == Need::Bare || need == Need::Styles && !styles.has_containers() {
+            return;
+        }
+        let fonts = self.fonts.get_or_insert_with(FontContext::new);
+        let changes = boxes.look.for_layout();
+        let rebuilt = match (changes, &mut boxes.layout) {
+            (Some(changes), Some(layout)) => {
+                let new = layout.update(doc, styles, fonts, &NoImages, &changes) == Updated::Rebuilt;
+                layout.rebuilt_because().filter(|_| new)
+            }
+            (changes, layout) => {
+                let why = if layout.is_none() { "first layout" } else { "too many changes to tell" };
+                debug_assert!(layout.is_none() || changes.is_none());
+                let size = Size { width: cx.viewport.0, height: cx.viewport.1 };
+                *layout = Some(lean_layout::layout_document(doc, styles, fonts, &NoImages, size));
+                Some(why)
+            }
+        };
+        if let Some(why) = rebuilt {
+            *self.rebuilt.entry(why).or_default() += 1;
+        }
+        let laid = Instant::now();
+        self.cost.layout += laid - styled;
+        if let Some(layout) = &mut boxes.layout {
+            lean_layout::settle_containers(
+                layout,
+                styles,
+                fonts,
+                |styles, sizes| styles.resize_containers(doc, cx, &self.sheets, sizes),
+                |layout, styles, changes| {
+                    layout.update(doc, styles, fonts, &NoImages, changes);
+                },
+            );
+        }
+        self.cost.containers += laid.elapsed();
+        boxes.layout_version = view.version;
+        self.layouts += 1;
     }
 
     /// Counts an error. Returns whether it is new.
@@ -215,14 +310,7 @@ pub(crate) struct ShellHost {
     pub services: Rc<RefCell<Services>>,
     clock: Clock,
     cx: StyleContext<'static>,
-    viewport: Viewport,
     console: bool,
-    /// Styles and boxes, and the versions of the document they belong to.
-    styles: Option<StyleMap>,
-    layout: Option<LayoutResult>,
-    style_version: u64,
-    layout_version: u64,
-    look: Look,
     /// Layout may take this long in total. After that, scripts get the last
     /// answers, however old: a page that measures in a loop must not hang.
     layout_budget: Duration,
@@ -233,7 +321,6 @@ impl ShellHost {
         services: Rc<RefCell<Services>>,
         clock: Clock,
         cx: StyleContext<'static>,
-        viewport: Viewport,
         console: bool,
         layout_budget: Duration,
     ) -> ShellHost {
@@ -241,23 +328,13 @@ impl ShellHost {
             services,
             clock,
             cx,
-            viewport,
             console,
-            styles: None,
-            layout: None,
-            style_version: 0,
-            layout_version: 0,
-            look: Look::default(),
             layout_budget,
         }
     }
 
     fn security(&self) -> Ref<'_, PageSecurity> {
         Ref::map(self.services.borrow(), |s| &*s.page.security)
-    }
-
-    fn exhausted(&self) -> bool {
-        self.services.borrow().layout_time >= self.layout_budget
     }
 
     /// Brings the styles up to date with the document, if there is time.
@@ -270,61 +347,22 @@ impl ShellHost {
     }
 
     fn update(&mut self, view: &DomView, layout: bool) {
-        let doc = view.document;
-        let styled = self.styles.is_some() && self.style_version == view.version;
-        let laid = self.layout.is_some() && self.layout_version == view.version;
+        let services = &mut *self.services.borrow_mut();
+        let (styled, laid) = services.boxes.are_of(view.version);
         if styled && (laid || !layout) {
             return;
         }
-        let answer = self.styles.is_some() && (self.layout.is_some() || !layout);
-        if (answer && self.exhausted()) || too_deep(doc) {
+        let answer = services.boxes.styles.is_some() && (services.boxes.layout.is_some() || !layout);
+        if (answer && services.layout_time >= self.layout_budget) || too_deep(view.document) {
             return;
         }
         let t = Instant::now();
-        let services = &mut *self.services.borrow_mut();
-        if !styled {
-            services.refresh_sheets(&self.cx, doc);
-            self.look.gather(view);
-            self.look.restyle(&mut self.styles, doc, &self.cx, &services.sheets, Vec::new());
-            self.style_version = view.version;
-        }
-        let styled = Instant::now();
-        services.cost.restyle += styled - t;
-        let Some(styles) = &mut self.styles else { return };
-        // `@container` rules are part of the styles.
-        if layout || styles.has_containers() {
-            let fonts = services.fonts.get_or_insert_with(FontContext::new);
-            match (self.look.for_layout(), &mut self.layout) {
-                (Some(changes), Some(layout)) => {
-                    layout.update(doc, styles, fonts, &NoImages, &changes);
-                }
-                (_, layout) => {
-                    let size = Size { width: self.viewport.width, height: self.viewport.height };
-                    *layout = Some(lean_layout::layout_document(doc, styles, fonts, &NoImages, size));
-                }
-            }
-            let laid = Instant::now();
-            services.cost.layout += laid - styled;
-            if let Some(layout) = &mut self.layout {
-                lean_layout::settle_containers(
-                    layout,
-                    styles,
-                    fonts,
-                    |styles, sizes| styles.resize_containers(doc, &self.cx, &services.sheets, sizes),
-                    |layout, styles, changes| {
-                        layout.update(doc, styles, fonts, &NoImages, changes);
-                    },
-                );
-            }
-            services.cost.containers += laid.elapsed();
-            self.layout_version = view.version;
-            services.layouts += 1;
-        }
+        services.bring_up(view, &self.cx, if layout { Need::Layout } else { Need::Styles });
         services.layout_time += t.elapsed();
     }
 
     fn rect(&self, node: NodeId) -> Option<[f64; 4]> {
-        let r = self.layout.as_ref()?.node_rect(node)?;
+        let r = self.services.borrow().boxes.layout.as_ref()?.node_rect(node)?;
         Some([r.x, r.y, r.width, r.height].map(f64::from))
     }
 }
@@ -542,7 +580,7 @@ impl JsHost for ShellHost {
         } else {
             None
         };
-        computed_value(self.styles.as_ref()?.get(node)?, property, border_box)
+        computed_value(self.services.borrow().boxes.styles.as_ref()?.get(node)?, property, border_box)
     }
 
     fn match_media(&mut self, query: &str) -> bool {

@@ -304,10 +304,17 @@ pub(crate) fn load_sheets(
 
 /// Collects the sheets of `doc` from texts that are already here. For layout
 /// questions of a running script, which must not wait for the network.
-/// With `hide`, `<noscript>` is not displayed.
-pub(crate) fn sheets_from_cache(doc: &Document, cx: &StyleContext, cache: &CssCache, hide: bool) -> SheetSet {
-    let loader = |url: &str| -> Option<LoadedCss> { cache.get(url).cloned().flatten() };
-    collect(doc, &cx.clone().with_loader(&loader), hide)
+/// With `hide`, `<noscript>` is not displayed. Also returns whether nothing was
+/// missing; what could not be loaded is not.
+pub(crate) fn sheets_from_cache(doc: &Document, cx: &StyleContext, cache: &CssCache, hide: bool) -> (SheetSet, bool) {
+    let complete = Cell::new(true);
+    let loader = |url: &str| -> Option<LoadedCss> {
+        let known = cache.get(url);
+        complete.set(complete.get() && known.is_some());
+        known.cloned().flatten()
+    };
+    let sheets = collect(doc, &cx.clone().with_loader(&loader), hide);
+    (sheets, complete.get())
 }
 
 /// Whether there is an element whose content is only for pages without

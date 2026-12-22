@@ -264,6 +264,47 @@ fn requests_are_sent_ahead_of_the_style_sheet() {
     assert_eq!(page.counts.images, 3, "{:?}", page.errors);
 }
 
+/// What a page shows when it is loaded is on its way while scripts go on.
+#[test]
+fn pictures_do_not_wait_for_scripts_to_rest() {
+    let page = |more: &str| {
+        format!(
+            "<!doctype html><style>.b{{background:url(b.png)}} .n{{display:none}}</style><script>0</script><img src=/a.png><p class=b>x
+             <p class=n><img src=/hidden.png></p><img loading=lazy src=/near.png><div style='height:20000px'></div><img loading=lazy src=/far.png>
+             <script>onload = () => fetch('/slow').then(() => {{ {more} }})</script>"
+        )
+    };
+    let pictures = ["/a.png", "/b.png", "/hidden.png", "/near.png", "/far.png", "/c.png"];
+    let start = |more: &str| {
+        let mut routes = vec![route("/p.html", "text/html", page(more)), route("/slow", "text/plain", "x").after(400)];
+        routes.extend(pictures.map(|p| route(p, "image/png", png(5, 5))));
+        Server::start(routes)
+    };
+    let server = start("const i = new Image; i.src = '/c.png'; document.body.prepend(i)");
+    let shown = load(&server, "/p.html");
+    assert_eq!(pictures.map(|p| server.hits(p)), [1, 1, 0, 1, 0, 1]);
+    for path in ["/a.png", "/b.png", "/near.png"] {
+        assert!(server.at(path) < server.at("/slow") + Duration::from_millis(300), "{path}");
+    }
+    assert_eq!(shown.counts.images, 4, "{:?}", shown.errors);
+    // A policy that comes later counts for them too.
+    let server = start("const m = document.createElement('meta'); m.httpEquiv = 'content-security-policy'; m.content = \"img-src 'none'\"; document.head.append(m)");
+    assert_eq!(load(&server, "/p.html").counts.images, 0);
+}
+
+/// Styles that scripts had computed are those of the page only if they know
+/// all its style sheets.
+#[test]
+fn sheets_that_scripts_insert_last_are_loaded() {
+    let page = "<!doctype html><p id=p>x</p><script>onload = () => { p.offsetWidth; const s = document.createElement('style');
+        s.textContent = '@import \"/i.css\";'; document.head.append(s); document.title = getComputedStyle(p).width }</script><noscript><p>no</p></noscript>";
+    let server = Server::start(vec![route("/p.html", "text/html", page), route("/i.css", "text/css", "p{width:77px}")]);
+    let page = load(&server, "/p.html");
+    let styles = style(&page, viewport());
+    let p = page.document.descendants(page.document.root()).find(|n| page.document.tag_name(*n) == Some("p")).unwrap();
+    assert!(format!("{:?}", styles.get(p).unwrap().layout.width).contains("77"));
+}
+
 struct Live<'a> {
     s: PageSession<'a>,
 }

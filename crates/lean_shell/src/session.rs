@@ -1000,7 +1000,7 @@ impl<'a> PageSession<'a> {
         let opts = &options.load;
         let clock = Clock::real();
         let cx = view.borrow().cx.clone();
-        let shell = ShellHost::new(services.clone(), clock, cx, opts.viewport, opts.scripts.console, opts.scripts.budget);
+        let shell = ShellHost::new(services.clone(), clock, cx, opts.scripts.console, opts.scripts.budget);
         let host = Box::new(LiveHost { shell, services: services.clone(), view: view.clone() });
         let input = DriverInput { document, loading, page_url: self.page_url, opts, services: services.clone(), clock, host };
         let mut live = match Live::new(input) {

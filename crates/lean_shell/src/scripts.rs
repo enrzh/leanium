@@ -25,16 +25,18 @@ use lean_js::{
     script_kind, FetchResponse, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
+use lean_layout::LayoutResult;
 use lean_net::{CacheMode, Client};
 use lean_paint::FontContext;
-use lean_style::{SheetSet, StyleContext, Url};
+use lean_style::{SheetSet, StyleContext, StyleMap, Url};
 
 use crate::clock::Clock;
 use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions, Until};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
-use crate::script_host::{LayoutCost, Services, ShellHost};
+use crate::images::{ahead, has_lazy};
+use crate::script_host::{too_deep, LayoutCost, Need, Services, ShellHost};
 use crate::security::{
     element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse, Tainting,
 };
@@ -162,6 +164,8 @@ pub struct ScriptReport {
     pub layouts: usize,
     /// Their time, styling included.
     pub layout_time: Duration,
+    /// Why the whole page was laid out for scripts, with counts.
+    pub rebuilt: Vec<(&'static str, usize)>,
     /// Full style computations and layouts of the page itself after scripts.
     pub restyles: usize,
     /// Whether the time was up before the page came to rest.
@@ -359,6 +363,10 @@ pub(crate) struct ScriptOutcome {
     pub loaded: Option<Instant>,
     /// Fonts that layout for scripts has loaded.
     pub fonts: Option<FontContext>,
+    /// The styles of the document with `sheets`, and its layout without
+    /// pictures, if they are there and up to date.
+    pub styles: Option<StyleMap>,
+    pub layout: Option<LayoutResult>,
     /// When the document had arrived, and how long it took to parse.
     pub timings: Option<(Option<Instant>, Duration)>,
 }
@@ -452,6 +460,8 @@ struct Driver<'a> {
     blocking: usize,
     /// How many were answered.
     received: usize,
+    /// What styles depend on.
+    cx: StyleContext<'static>,
     minder: Minder,
     streams: Streams,
     sockets: Sockets,
@@ -486,7 +496,7 @@ pub(crate) fn run_scripts<'a>(
 ) -> Result<ScriptOutcome, Box<Failed<'a>>> {
     let console = opts.scripts.console;
     let clock = Clock::skipping();
-    let host = ShellHost::new(services.clone(), clock, cx.clone(), opts.viewport, console, opts.scripts.budget / 3);
+    let host = ShellHost::new(services.clone(), clock, cx.clone(), console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
     let host = Box::new(host);
     let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host })?;
@@ -551,6 +561,7 @@ impl<'a> Driver<'a> {
         let import_maps = std::mem::take(&mut loading.import_maps);
         let bell = services.borrow().bell.clone();
         let streams = Streams::new(&orders.client, &orders.budget, bell, opts.workers, !clock.skips());
+        let cx = loading.context().clone();
         let mut d = Driver {
             watchdog: Watchdog::new(js.interrupt_handle()),
             js,
@@ -572,6 +583,7 @@ impl<'a> Driver<'a> {
             answers: VecDeque::new(),
             blocking: 0,
             received: 0,
+            cx,
             minder: Minder::default(),
             streams,
             sockets: Sockets::default(),
@@ -971,6 +983,7 @@ impl<'a> Driver<'a> {
 
         let loaded = Instant::now();
         self.loaded = Some(loaded);
+        self.send_for_pictures();
         self.orders.watch();
         let before = self.spent();
         self.settle();
@@ -1137,6 +1150,31 @@ impl<'a> Driver<'a> {
         false
     }
 
+    /// The page is loaded: sends for the pictures and fonts it shows, while its
+    /// scripts go on.
+    fn send_for_pictures(&mut self) {
+        let opts = self.opts;
+        if self.opts.scripts.until == Until::Load || !(opts.load_images || opts.load_fonts) {
+            return;
+        }
+        let Some(base) = self.loading.as_ref().map(|l| l.base().clone()) else { return };
+        let (services, cx, orders, page) = (&self.services, &self.cx, &self.orders, &self.security);
+        self.js.with_view(|view| {
+            let services = &mut *services.borrow_mut();
+            if too_deep(view.document) {
+                return;
+            }
+            services.bring_up(view, cx, if has_lazy(view.document) { Need::Layout } else { Need::Bare });
+            // Without all style sheets nobody knows what is shown.
+            if !services.is_fresh(view.document) {
+                return;
+            }
+            let Some(styles) = &services.boxes.styles else { return };
+            let jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, opts);
+            crate::warm::send_late(jobs, &orders.client, &orders.budget, page, opts);
+        });
+    }
+
     fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<Failed<'a>>> {
         self.watchdog.arm(Instant::now() + Duration::from_millis(200));
         self.js.hide_unslotted();
@@ -1154,6 +1192,17 @@ impl<'a> Driver<'a> {
         report.heap_used = memory.heap_used;
         report.heap_total = memory.heap_total;
         drop(self.watchdog);
+        // Styles are needed in any case; most of the time little has changed.
+        let mut up = (false, false);
+        if !self.js.with_document(too_deep) {
+            let (services, cx) = (&self.services, &self.cx);
+            up = self.js.with_view(|view| {
+                let services = &mut *services.borrow_mut();
+                let layout = services.boxes.layout.is_some() && has_lazy(view.document);
+                services.bring_up(view, cx, if layout { Need::Layout } else { Need::Bare });
+                services.boxes.are_of(view.version)
+            });
+        }
         // The host inside holds the other reference to the services.
         let mut document = self.js.into_document();
         if max_depth > 0 {
@@ -1169,7 +1218,9 @@ impl<'a> Driver<'a> {
         report.workers = services.workers;
         report.errors = std::mem::take(&mut services.messages).into_iter().collect();
         report.errors.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+        report.rebuilt = std::mem::take(&mut services.rebuilt).into_iter().collect();
         let fresh = services.is_fresh(&document);
+        let boxes = std::mem::take(&mut services.boxes);
         Ok(ScriptOutcome {
             document,
             fresh,
@@ -1178,6 +1229,8 @@ impl<'a> Driver<'a> {
             mutations: self.mutations,
             loaded: self.loaded,
             fonts: services.fonts.take(),
+            styles: boxes.styles.filter(|_| fresh && up.0),
+            layout: boxes.layout.filter(|_| fresh && up.1),
             timings,
         })
     }

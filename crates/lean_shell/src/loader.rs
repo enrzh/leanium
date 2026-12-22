@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_net::{Client, ClientConfig, MemoryCookieJar};
-use lean_style::{compute_styles_with, StyleContext, StyleMap, Url};
+use lean_style::{compute_styles_with, StyleChange, StyleContext, StyleMap, Url};
 
 use crate::arrive::{Ask, Incoming};
 use crate::codestore::SiteCode;
@@ -191,6 +191,7 @@ impl PageLoader {
             base_url = final_url.clone();
         }
         let mut late_fetches = 0;
+        let (styled, laid) = outcome.as_mut().map_or((None, None), |done| (done.styles.take(), done.layout.take()));
         let sheets = match &mut outcome {
             Some(done) if done.fresh => std::mem::take(&mut done.sheets),
             _ => {
@@ -206,25 +207,27 @@ impl PageLoader {
         timings.to_load = started.elapsed();
         let mut fonts = None;
         let scripts = outcome.map(|mut done| {
-            // SEAM: incremental restyling. `done.mutations` lists what the
-            // scripts changed. The styles below are computed from scratch, as
-            // none exist yet; once they are computed before the scripts (to
-            // start image requests early), pass both to `lean_style` here.
             drop(done.mutations);
-            done.report.restyles = 1;
+            done.report.restyles = usize::from(styled.is_none());
             fonts = done.fonts;
             if let Some(at) = done.loaded {
                 timings.to_load = at - started;
             }
             done.report
         });
-        if scripting {
-            clear_noscript(&mut document);
-        }
+        let changes = if scripting { clear_noscript(&mut document) } else { Vec::new() };
 
         // Styles, needed here to find `background-image` URLs.
         let t = Instant::now();
-        let styles = compute_styles_with(&document, &cx, &sheets);
+        let styles = match styled {
+            Some(mut styles) => {
+                if !changes.is_empty() {
+                    styles.restyle(&document, &cx, &sheets, &changes);
+                }
+                styles
+            }
+            None => compute_styles_with(&document, &cx, &sheets),
+        };
         timings.style = t.elapsed();
 
         // Images.
@@ -234,6 +237,7 @@ impl PageLoader {
             &security,
             &document,
             &styles,
+            laid,
             &base_url,
             &cx,
             opts,
@@ -271,19 +275,24 @@ impl PageLoader {
 }
 
 /// Empties `<noscript>`. With scripting on, its content is one piece of text
-/// that must not show.
-pub(crate) fn clear_noscript(doc: &mut lean_dom::Document) {
+/// that must not show. Returns what that is for styles; for layout it is
+/// nothing.
+fn clear_noscript(doc: &mut lean_dom::Document) -> Vec<StyleChange> {
+    let mut changes = Vec::new();
     let all: Vec<_> = doc
         .descendants(doc.root())
         .filter(|&n| doc.tag(n) == Some(lean_dom::atoms::NOSCRIPT) && doc.is_html_element(n))
         .collect();
     for node in all {
         while let Some(child) = doc.first_child(node) {
+            let nodes = std::iter::once(child).chain(doc.descendants(child)).collect();
+            changes.push(StyleChange::Removed { parent: node, next: doc.next_sibling(child), nodes });
             if doc.remove(child).is_err() {
                 break;
             }
         }
     }
+    changes
 }
 
 /// Computes the styles of a loaded page for `viewport`.

@@ -128,6 +128,11 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         self.page = page.clone();
     }
 
+    /// How many threads there may be from now on.
+    pub fn set_workers(&mut self, workers: usize) {
+        self.workers = workers.max(1);
+    }
+
     /// The next result, waiting at most `wait`. Returns early, with nothing,
     /// if something else arrives that has the same [`Wake`].
     pub fn next(&self, wait: Duration) -> Option<(T, Result<R, String>)> {

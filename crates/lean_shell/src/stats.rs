@@ -205,6 +205,7 @@ pub fn stats_json(s: &StatsInput) -> String {
                 .float("layout_for_script_ms", ms(js.layout_time))
                 .float("restyle_for_script_ms", ms(js.layout_cost.restyle))
                 .float("containers_for_script_ms", ms(js.layout_cost.containers))
+                .object("rebuilt", js.rebuilt.iter().fold(JsonObject::new(), |o, (why, n)| o.uint(why, *n as u64)))
                 .object("settle", settle)
                 .uint("restyles", js.restyles as u64)
                 .boolean("timed_out", js.timed_out)

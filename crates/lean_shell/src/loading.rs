@@ -397,6 +397,16 @@ impl<'a> Loading<'a> {
         (loading, document)
     }
 
+    /// The base of the URLs in the document.
+    pub(super) fn base(&self) -> &Url {
+        &self.base
+    }
+
+    /// What styles depend on.
+    pub(super) fn context(&self) -> &StyleContext<'static> {
+        &self.cx
+    }
+
     /// Whether the parser is done.
     pub fn is_parsed(&self) -> bool {
         self.parsed
