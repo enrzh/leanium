@@ -1,23 +1,32 @@
 //! `leanium`: the headless command line.
 
+use std::net::IpAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_paint::{Color, FontContext};
+use lean_net::{ClientConfig, MemoryCookieJar, TestResolver};
+use lean_paint::Color;
 use lean_shell::{
     capture, default_renderer, stats_json, style, sys, CaptureOptions, LoadOptions, PageLoader,
-    ProcessMemory, ScriptOptions, StatsInput, Viewport,
+    ProcessMemory, ScriptOptions, StatsInput, Until, Viewport,
 };
 
 const USAGE: &str =
     "usage: leanium --headless --screenshot OUT.png [--width N] [--height N] [--scale F]
                [--full-page] [--stats] [--timeout SECONDS] [--no-images]
-               [--no-js] [--jitless] [--js-budget-ms N] [--js-console] <url>
+               [--no-js] [--jitless] [--js-budget-ms N] [--js-console]
+               [--screenshot-at load|settled] [--local-only] <url>
   <url> is an http(s) URL, a file path, or a file: or data: URL.
   --no-js         do not run scripts
   --jitless       run scripts without generating machine code
   --js-budget-ms  time for scripts and what they wait for (default 3000)
-  --js-console    print the console, script errors and security decisions to stderr";
+  --js-console    print the console, script errors and security decisions to stderr
+  --screenshot-at load     take the picture as soon as the load event has been
+                  handled; settled (the default) runs timers, animation
+                  frames and requests that follow it first, within limits
+  --local-only    contact this machine only; no other host is found (for
+                  benchmarks and tests on saved pages)";
 
 struct Args {
     screenshot: Option<String>,
@@ -28,6 +37,7 @@ struct Args {
     stats: bool,
     timeout: Option<f64>,
     no_images: bool,
+    local_only: bool,
     scripts: ScriptOptions,
     url: String,
 }
@@ -42,6 +52,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         stats: false,
         timeout: None,
         no_images: false,
+        local_only: false,
         scripts: ScriptOptions::default(),
         url: String::new(),
     };
@@ -65,6 +76,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--full-page" => a.full_page = true,
             "--stats" => a.stats = true,
             "--no-images" => a.no_images = true,
+            "--screenshot-at" => {
+                a.scripts.until = match value("--screenshot-at")?.as_str() {
+                    "load" => Until::Load,
+                    "settled" => Until::Settled,
+                    v => return Err(format!("--screenshot-at is load or settled, not '{v}'")),
+                }
+            }
+            "--local-only" => a.local_only = true,
             "--no-js" => a.scripts.enabled = false,
             "--jitless" => a.scripts.jitless = true,
             "--js-console" => a.scripts.console = true,
@@ -83,6 +102,27 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     a.url = url.ok_or("missing <url>")?;
     Ok(a)
+}
+
+/// Finds this machine and nothing else.
+fn local_only() -> TestResolver {
+    Arc::new(|host, _| {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let local = host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback());
+        (!local).then(Vec::new)
+    })
+}
+
+fn loader(args: &Args) -> PageLoader {
+    let cookies = Arc::new(MemoryCookieJar::new());
+    PageLoader::with_config(ClientConfig {
+        // Each URL is fetched once per page, see `PageLoader::new`.
+        cache_budget_bytes: 0,
+        cookie_jar: Some(cookies.clone()),
+        test_resolver: args.local_only.then(local_only),
+        ..ClientConfig::default()
+    })
+    .with_script_cookies(cookies)
 }
 
 fn main() -> ExitCode {
@@ -119,7 +159,7 @@ fn run(args: &Args) -> ExitCode {
         opts.request_timeout = opts.request_timeout.min(limit);
     }
 
-    let loader = PageLoader::new();
+    let loader = loader(args);
     let page = match loader.load(&args.url, &opts) {
         Ok(p) => p,
         Err(e) => {
@@ -147,7 +187,7 @@ fn run(args: &Args) -> ExitCode {
     let styles = style(&page, viewport);
     let style_call = t.elapsed();
 
-    let mut fonts = FontContext::new();
+    let mut fonts = page.take_fonts();
     let cap = match capture(
         &page,
         &styles,

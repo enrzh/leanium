@@ -7,7 +7,7 @@
 //! Order: classic scripts in document order; `async` ones whenever they have
 //! arrived; then `defer` scripts and modules in order; `DOMContentLoaded`;
 //! what scripts inserted; `load`; then the event loop until the page is quiet
-//! or the time is up.
+//! or the time is up. Waits for timers and frames are skipped, see [`Clock`].
 //!
 //! What scripts may load, read and run is decided in [`crate::security`]: here
 //! for what the shell fetches, in [`ShellHost`] for what happens inside
@@ -25,10 +25,12 @@ use lean_js::{
     JsRuntime, ModuleScript, Mutations, ScriptKind,
 };
 use lean_net::Client;
+use lean_paint::FontContext;
 use lean_style::{SheetSet, StyleContext, Url};
 
+use crate::clock::{Clock, DATE_FOLLOWS};
 use crate::css::{decode_css, sheet_response, CssCache, ACCEPT_CSS};
-use crate::options::{Budget, LoadOptions};
+use crate::options::{Budget, LoadOptions, Until};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
 use crate::script_host::{Services, ShellHost};
@@ -60,6 +62,18 @@ pub struct ScriptReport {
     pub requests: usize,
     /// Time in script, with the layouts it asked for.
     pub script_time: Duration,
+    /// Time nothing could go on without an answer from the network.
+    pub fetch_wait: Duration,
+    /// Time waited for timers. The waits that were skipped are in `skipped`.
+    pub timer_wait: Duration,
+    /// The same for animation frames.
+    pub frame_wait: Duration,
+    /// Time between the `load` event and the end of the scripts.
+    pub settle_time: Duration,
+    /// How far the clock of the page was put forward instead of waiting.
+    pub skipped: Duration,
+    /// Animation frames run.
+    pub frames: u32,
     /// Uncaught exceptions, promise rejections included.
     pub exceptions: usize,
     /// The uncaught errors by message, most frequent first.
@@ -329,6 +343,10 @@ pub(crate) struct ScriptOutcome {
     pub report: ScriptReport,
     /// What scripts changed, for incremental styling.
     pub mutations: Mutations,
+    /// When the `load` event had been handled.
+    pub loaded: Option<Instant>,
+    /// Fonts that layout for scripts has loaded.
+    pub fonts: Option<FontContext>,
 }
 
 impl ScriptOutcome {
@@ -342,6 +360,8 @@ impl ScriptOutcome {
             css: CssCache::new(),
             report: ScriptReport::default(),
             mutations: Mutations::default(),
+            loaded: None,
+            fonts: None,
         }
     }
 }
@@ -415,8 +435,18 @@ enum Answer {
     Fetch(u32, Result<FetchResponse, String>),
 }
 
+/// What the driver waits for, for the report.
+#[derive(Clone, Copy)]
+enum For {
+    Network,
+    Timer,
+    Frame,
+}
+
 struct Driver<'a> {
     js: JsRuntime,
+    clock: Rc<Clock>,
+    loaded: Option<Instant>,
     services: Rc<RefCell<Services>>,
     watchdog: Watchdog,
     fetcher: Fetcher<Tag>,
@@ -457,6 +487,8 @@ pub(crate) struct DriverInput<'a> {
     pub opts: &'a LoadOptions,
     pub fetcher: Fetcher<Tag>,
     pub services: Rc<RefCell<Services>>,
+    /// The clock of the host.
+    pub clock: Rc<Clock>,
     pub host: Box<dyn JsHost>,
     pub errors: &'a mut Vec<ResourceError>,
 }
@@ -480,7 +512,8 @@ pub(crate) fn run_scripts(
     } = input;
     let services = Rc::new(RefCell::new(Services::new(page, sheets, css, &document)));
     let console = opts.scripts.console;
-    let host = ShellHost::new(services.clone(), cx.clone(), opts.viewport, console, opts.scripts.budget / 3);
+    let clock = Rc::new(Clock::skipping());
+    let host = ShellHost::new(services.clone(), clock.clone(), cx.clone(), opts.viewport, console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
     let mut d = Driver::start(DriverInput {
         document,
@@ -489,6 +522,7 @@ pub(crate) fn run_scripts(
         opts,
         fetcher,
         services,
+        clock,
         host: Box::new(host),
         errors,
     })?;
@@ -520,7 +554,7 @@ impl<'a> Driver<'a> {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
     fn start(input: DriverInput<'a>) -> Result<Driver<'a>, Box<(String, Document)>> {
-        let DriverInput { document, plan, page_url, opts, fetcher, services, host, errors } = input;
+        let DriverInput { document, plan, page_url, opts, fetcher, services, clock, host, errors } = input;
         let security = services.borrow().page.security.clone();
         let vp = opts.viewport;
         let config = JsConfig {
@@ -544,6 +578,8 @@ impl<'a> Driver<'a> {
         let mut d = Driver {
             watchdog: Watchdog::new(js.interrupt_handle()),
             js,
+            clock,
+            loaded: None,
             services,
             fetcher,
             page_url,
@@ -563,6 +599,9 @@ impl<'a> Driver<'a> {
             mutations: Mutations::default(),
             errors,
         };
+        if d.clock.skips() {
+            d.enter(|js| js.eval(DATE_FOLLOWS, "leanium:clock").map(drop));
+        }
         for map in &plan.import_maps {
             d.enter(|js| js.set_import_map(map));
         }
@@ -976,7 +1015,10 @@ impl<'a> Driver<'a> {
             // charged to the budget, only to the load as a whole.
             let hopeful = self.in_flight > 0 && !self.left.is_zero() && !self.overall_deadline_passed(course.started);
             if !self.is_ready(i) && hopeful {
-                return if self.receive(wait) { Step::Ran } else { Step::Waiting };
+                let before = (Instant::now(), self.report.script_time);
+                let step = if self.receive(wait) { Step::Ran } else { Step::Waiting };
+                self.report.fetch_wait += self.waited_since(before);
+                return step;
             }
             while self.receive(Duration::ZERO) {}
             self.run_ready_modules();
@@ -992,37 +1034,69 @@ impl<'a> Driver<'a> {
 
         // `load` waits for async scripts and for what scripts inserted.
         while self.pending_before_load() && !self.left.is_zero() {
-            self.turn();
+            self.turn(None);
         }
         self.enter(|js| {
             js.fire_load();
             Ok(())
         });
 
-        let mut frames = 0;
-        let mut last_change = Instant::now();
+        let loaded = Instant::now();
+        self.loaded = Some(loaded);
+        self.settle();
+        self.report.settle_time = loaded.elapsed();
+    }
+
+    /// Runs the event loop after `load`.
+    fn settle(&mut self) {
+        if self.opts.scripts.until == Until::Load {
+            self.deliver();
+            self.enter(|js| {
+                js.run_until_idle(Duration::from_millis(100));
+                Ok(())
+            });
+            if self.js.wants_animation_frame() {
+                self.frame();
+            }
+            return;
+        }
+        let mut last_change = self.clock.now();
+        // When the next animation frame is due, if the page wants one.
+        let mut frame_due = None;
         loop {
             if self.left.is_zero() {
                 self.report.timed_out = true;
                 break;
             }
             let before = self.report.mutations;
-            let mut idle = self.turn();
-            if self.js.wants_animation_frame() && frames < MAX_FRAMES {
-                frames += 1;
-                self.wait(FRAME);
-                self.enter(|js| {
-                    js.run_animation_frame();
-                    Ok(())
-                });
-                idle = false;
+            if self.wants_frame() {
+                frame_due.get_or_insert(self.clock.now() + FRAME);
+            } else {
+                frame_due = None;
+            }
+            let idle = self.turn(frame_due) && !self.wants_frame();
+            if frame_due.is_some_and(|at| self.clock.now() >= at) {
+                frame_due = None;
+                self.frame();
             }
             if self.report.mutations != before {
-                last_change = Instant::now();
-            } else if (idle && self.in_flight == 0) || last_change.elapsed() >= QUIET && self.in_flight == 0 {
+                last_change = self.clock.now();
+            } else if self.in_flight == 0 && (idle || self.clock.now() - last_change >= QUIET) {
                 break;
             }
         }
+    }
+
+    fn wants_frame(&self) -> bool {
+        self.report.frames < MAX_FRAMES && self.js.wants_animation_frame()
+    }
+
+    fn frame(&mut self) {
+        self.report.frames += 1;
+        self.enter(|js| {
+            js.run_animation_frame();
+            Ok(())
+        });
     }
 
     fn pending_before_load(&self) -> bool {
@@ -1031,25 +1105,42 @@ impl<'a> Driver<'a> {
             && (self.blocking > 0 || !self.inserted_modules.is_empty() || self.scripts.iter().any(waiting))
     }
 
-    /// Sleeps, or handles a result that comes in; charged to the budget.
-    fn wait(&mut self, time: Duration) {
-        let time = time.min(self.left);
-        let t = Instant::now();
-        if self.in_flight > 0 {
-            let before = self.report.script_time;
-            self.receive(time);
-            // Script time inside is already charged.
-            let script = self.report.script_time - before;
-            self.left = self.left.saturating_sub(t.elapsed().saturating_sub(script));
-        } else {
-            std::thread::sleep(time);
-            self.left = self.left.saturating_sub(time);
-        }
+    /// Time since `from` without the script that ran in it; `from` also has the
+    /// script time of then.
+    fn waited_since(&self, from: (Instant, Duration)) -> Duration {
+        from.0.elapsed().saturating_sub(self.report.script_time - from.1)
     }
 
-    /// One round of the event loop. Returns whether nothing is left to do
-    /// that is worth waiting for.
-    fn turn(&mut self) -> bool {
+    /// Lets time pass, or handles a result that comes in; charged to the
+    /// budget. While requests are under way time is real, as nobody knows how
+    /// long they take.
+    fn wait(&mut self, time: Duration, why: For) {
+        let time = time.min(self.left);
+        let from = (Instant::now(), self.report.script_time);
+        let waited = if self.in_flight > 0 {
+            self.receive(time);
+            // Script time inside is already charged.
+            self.waited_since(from)
+        } else {
+            self.clock.wait(time);
+            if self.clock.skips() {
+                self.report.skipped += time;
+            }
+            time
+        };
+        self.left = self.left.saturating_sub(waited);
+        let real = self.waited_since(from);
+        *match why {
+            For::Network => &mut self.report.fetch_wait,
+            For::Timer => &mut self.report.timer_wait,
+            For::Frame => &mut self.report.frame_wait,
+        } += real;
+    }
+
+    /// One round of the event loop. If nothing is due, waits for what comes
+    /// first: a timer, the network, or the animation frame at `frame`. Returns
+    /// whether nothing is left to do that is worth waiting for.
+    fn turn(&mut self, frame: Option<Duration>) -> bool {
         self.deliver();
         while self.receive(Duration::ZERO) {}
         let mut state = IdleState::Idle;
@@ -1060,21 +1151,28 @@ impl<'a> Driver<'a> {
             Ok(())
         });
         self.run_ready_modules();
-        match state {
-            IdleState::DeadlineReached => false,
+        let timer = match state {
+            IdleState::DeadlineReached => return false,
             IdleState::WaitingForTimer { due_in_ms } if due_in_ms <= TIMER_CAP_MS => {
-                self.wait(Duration::from_secs_f64(due_in_ms / 1000.0).max(Duration::from_micros(200)));
-                false
+                Some(Duration::from_secs_f64(due_in_ms / 1000.0).max(Duration::from_micros(200)))
             }
-            IdleState::Idle | IdleState::WaitingForTimer { .. } => {
+            IdleState::Idle | IdleState::WaitingForTimer { .. } => None,
+        };
+        let frame = frame.map(|at| at.saturating_sub(self.clock.now()));
+        match (timer, frame) {
+            (Some(timer), None) => self.wait(timer, For::Timer),
+            (Some(timer), Some(frame)) if timer < frame => self.wait(timer, For::Timer),
+            (_, Some(frame)) => self.wait(frame, For::Frame),
+            (None, None) => {
                 let waiting = self.in_flight;
                 if waiting > 0 {
-                    self.wait(Duration::from_millis(50));
+                    self.wait(Duration::from_millis(50), For::Network);
                 }
                 // What came in may have queued tasks.
-                self.in_flight == waiting
+                return self.in_flight == waiting;
             }
         }
+        false
     }
 
     fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<(String, Document)>> {
@@ -1110,6 +1208,8 @@ impl<'a> Driver<'a> {
             css: services.css,
             report,
             mutations: self.mutations,
+            loaded: self.loaded,
+            fonts: services.fonts,
         })
     }
 }

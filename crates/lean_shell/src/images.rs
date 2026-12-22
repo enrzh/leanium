@@ -264,6 +264,7 @@ pub(crate) fn load_images(
     cx: &StyleContext,
     opts: &LoadOptions,
     budget: &Arc<Budget>,
+    context: &mut Option<FontContext>,
     errors: &mut Vec<ResourceError>,
 ) -> LoadedImages {
     let started = Instant::now();
@@ -345,7 +346,8 @@ pub(crate) fn load_images(
         // The other images have no size yet, so this page is rather too short
         // and lets in some more than needed.
         let size = Size::new(cx.viewport.0, cx.viewport.1);
-        let layout = layout_document(doc, styles, &FontContext::new(), &NoImages, size);
+        let context = context.get_or_insert_with(FontContext::new);
+        let layout = layout_document(doc, styles, context, &NoImages, size);
         let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
         for (node, request) in later {
             if is_above(doc, &layout, node, bottom) && seen.insert(request.url.to_string()) {

@@ -45,6 +45,7 @@ pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use lean_style::Cursor;
 
+use crate::clock::Clock;
 use crate::css::{document_base, load_sheets, CssCache};
 use crate::fonts;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
@@ -765,8 +766,9 @@ impl<'a> PageSession<'a> {
 
         let mut engine = match (plan, fetcher) {
             (Some(plan), Some(fetcher)) => {
+                let clock = Rc::new(Clock::real());
                 let shell =
-                    ShellHost::new(services.clone(), cx, vp, opts.scripts.console, opts.scripts.budget);
+                    ShellHost::new(services.clone(), clock.clone(), cx, vp, opts.scripts.console, opts.scripts.budget);
                 let host = LiveHost { shell, services: services.clone(), view: view.clone() };
                 let input = DriverInput {
                     document,
@@ -775,6 +777,7 @@ impl<'a> PageSession<'a> {
                     opts,
                     fetcher,
                     services: services.clone(),
+                    clock,
                     host: Box::new(host),
                     errors,
                 };

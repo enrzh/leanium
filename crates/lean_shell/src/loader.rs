@@ -158,6 +158,8 @@ impl PageLoader {
 
         // Scripts.
         let mut scripts = None;
+        let mut fonts = None;
+        timings.to_load = started.elapsed();
         if let (Some(plan), Some(fetcher)) = (plan, fetcher) {
             let t = Instant::now();
             let input = ScriptInput {
@@ -210,6 +212,9 @@ impl PageLoader {
             drop(outcome.mutations);
             outcome.report.restyles = 1;
             scripts = Some(outcome.report);
+            fonts = outcome.fonts;
+            let loaded = outcome.loaded.map(|at| at - started);
+            timings.to_load = loaded.unwrap_or_else(|| started.elapsed());
             timings.scripts = t.elapsed();
         }
         if scripting {
@@ -232,9 +237,11 @@ impl PageLoader {
             &cx,
             opts,
             &budget,
+            &mut fonts,
             &mut errors,
         );
         timings.fetch_images = t.elapsed();
+        timings.to_first_paint_ready = started.elapsed();
 
         let counts = LoadCounts {
             bytes_downloaded: budget.downloaded(),
@@ -257,6 +264,7 @@ impl PageLoader {
             scripts,
             security: Arc::unwrap_or_clone(security),
             styles: RefCell::new(Some((vp, styles))),
+            fonts: RefCell::new(fonts),
         })
     }
 }

@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod clock;
 mod computed;
 mod css;
 mod fonts;
@@ -45,7 +46,7 @@ mod warm;
 pub use images::pick_image_source;
 pub use json::JsonObject;
 pub use loader::{style, PageLoader};
-pub use options::{LoadOptions, ScriptOptions, Viewport};
+pub use options::{LoadOptions, ScriptOptions, Until, Viewport};
 pub use page::{
     LoadCounts, LoadedImage, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind,
     Timings,

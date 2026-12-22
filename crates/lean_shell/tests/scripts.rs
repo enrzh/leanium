@@ -10,7 +10,7 @@ use lean_dom::{atoms, NodeId};
 use lean_paint::{encode_png, FontContext, Pixmap};
 use lean_shell::{
     capture, default_renderer, style, CaptureOptions, LoadOptions, LoadedPage, PageLoader,
-    ResourceKind, ScriptOptions, ScriptReport, Viewport,
+    ResourceKind, ScriptOptions, ScriptReport, Until, Viewport,
 };
 
 /// Path, MIME type, body, delay in ms.
@@ -388,4 +388,97 @@ fn async_scripts_run_after_the_ones_in_front() {
     let (origin, _) = serve(vec![route("/", "text/html", html)]);
     let page = PageLoader::new().load(&origin, &options()).unwrap();
     assert_eq!(page.title().as_deref(), Some("module number,number"));
+}
+
+/// Waits for timers and frames are skipped, and all clocks agree on it.
+#[test]
+fn waits_are_skipped_on_every_clock() {
+    let html = r#"<!doctype html><body><p id=order></p><p id=clocks></p><p id=dates></p><script>
+        const say = (t) => { order.textContent += t + ';' };
+        const from = [Date.now(), performance.now(), +new Date()];
+        let last = 0, back = 0;
+        const look = () => { const n = Date.now(); if (n < last) back++; last = n; };
+        let steps = 0;
+        const step = () => { look(); order.title = steps; if (++steps < 9) setTimeout(step, 400); else {
+          const d = [Date.now() - from[0], performance.now() - from[1], new Date() - from[2]];
+          clocks.textContent = d.every((x) => x >= 3190 && x < 5000 && Math.abs(x - d[1]) < 3) + ' ' + back;
+        } };
+        step();
+        setTimeout(() => say('b'), 300); setTimeout(() => say('a'), 200);
+        const D = Date, d = new Date(0);
+        class Mine extends Date {}
+        dates.textContent = [d.getTime(), d instanceof Date, d.constructor === D, new Mine(5).getTime(),
+          new Mine() instanceof Mine, typeof Date(), new Date(2020, 1, 2).getFullYear(), Date.UTC(1970, 0, 1),
+          Object.prototype.toString.call(new Date()), Date.length].join();
+        </script></body>"#;
+    let mut opts = options();
+    opts.scripts.budget = Duration::from_secs(20);
+    let t = Instant::now();
+    let (page, _) = load_with(html, Vec::new(), &opts);
+    let r = report(&page);
+    assert_eq!(r.errors, []);
+    assert_eq!(text(&page, "order"), "a;b;");
+    assert_eq!(text(&page, "clocks"), "true 0");
+    assert_eq!(text(&page, "dates"), "0,true,true,5,true,string,2020,0,[object Date],7");
+    assert!(r.skipped >= Duration::from_secs(3), "{r:?}");
+    // Real time is far below that of the page, also on a busy machine.
+    assert!(t.elapsed() < r.skipped, "{:?} {r:?}", t.elapsed());
+}
+
+/// Skipping has the limits that waiting had.
+#[test]
+fn endless_pages_end() {
+    let html = r#"<!doctype html><body><p id=p></p><p id=q></p><script>
+        const frame = () => { p.textContent = +p.textContent + 1; requestAnimationFrame(frame) };
+        requestAnimationFrame(frame);
+        setInterval(() => { q.textContent += 'x' }, 50);
+        setTimeout(() => { q.textContent = 'too far' }, 60000);
+        </script></body>"#;
+    let t = Instant::now();
+    let page = load(html, Vec::new());
+    let r = report(&page);
+    assert!(r.timed_out, "{r:?}");
+    assert_eq!((text(&page, "p").as_str(), r.frames), ("10", 10));
+    let ticks = text(&page, "q");
+    assert!(ticks.chars().all(|c| c == 'x') && (20..=60).contains(&ticks.len()), "{ticks}");
+    assert!(r.skipped <= options().scripts.budget, "{r:?}");
+    assert!(t.elapsed() < options().scripts.budget, "{:?}", t.elapsed());
+}
+
+/// While a request is under way, timers run in real time: a timeout must not
+/// win against an answer that is on its way.
+#[test]
+fn requests_take_real_time() {
+    let html = r#"<!doctype html><body><p id=p></p><script>
+        const timeout = new Promise((r) => setTimeout(() => r('timeout'), 450));
+        const answer = fetch('/slow').then((r) => r.text());
+        Promise.race([timeout, answer]).then((t) => { p.textContent = t });
+        </script></body>"#;
+    let (page, _) = load_with(html, vec![("/slow", "text/plain", b"answer".to_vec(), 60)], &options());
+    assert_eq!(text(&page, "p"), "answer");
+    let r = report(&page);
+    assert!(r.fetch_wait + r.timer_wait >= Duration::from_millis(40), "{r:?}");
+}
+
+#[test]
+fn pictures_at_load_or_settled() {
+    let html = r#"<!doctype html><body><p id=p></p><script src=/a.js></script><script>
+        const say = (t) => { p.textContent += t + ';' };
+        addEventListener('load', () => { say('load'); setTimeout(() => say('soon'));
+          requestAnimationFrame(() => { say('frame'); requestAnimationFrame(() => say('second')) });
+          setTimeout(() => say('late'), 100) });
+        </script></body>"#;
+    let at = |until| {
+        let mut opts = options();
+        opts.scripts.until = until;
+        load_with(html, vec![slow("/a.js", "", 20)], &opts).0
+    };
+    let page = at(Until::Load);
+    assert_eq!(text(&page, "p"), "load;soon;frame;");
+    assert_eq!(report(&page).executed, 2);
+    let t = page.timings;
+    assert!(t.to_load >= Duration::from_millis(20) && t.to_load <= t.to_first_paint_ready, "{t:?}");
+    let page = at(Until::Settled);
+    let all = text(&page, "p");
+    assert!(all.starts_with("load;soon;frame;second;") && all.ends_with("late;"), "{all}");
 }

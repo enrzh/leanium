@@ -15,6 +15,7 @@ use lean_layout::{LayoutResult, Size};
 use lean_paint::FontContext;
 use lean_style::{compute_styles_with, MediaQueryList, SheetSet, StyleContext, StyleMap};
 
+use crate::clock::Clock;
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache};
 use crate::options::Viewport;
@@ -40,6 +41,9 @@ pub(crate) struct Services {
     /// How often layout ran for a script, and for how long.
     pub layouts: usize,
     pub layout_time: Duration,
+    /// What layout for scripts has loaded. The page itself uses it afterwards:
+    /// finding the first font of a process takes longer than most layouts.
+    pub fonts: Option<FontContext>,
 }
 
 impl Services {
@@ -54,6 +58,7 @@ impl Services {
             messages: HashMap::new(),
             layouts: 0,
             layout_time: Duration::ZERO,
+            fonts: None,
         }
     }
 
@@ -73,14 +78,13 @@ impl Services {
 
 pub(crate) struct ShellHost {
     pub services: Rc<RefCell<Services>>,
-    started: Instant,
+    clock: Rc<Clock>,
     cx: StyleContext<'static>,
     viewport: Viewport,
     console: bool,
     /// Styles and boxes with the document version they belong to.
     styles: Option<(u64, StyleMap)>,
     layout: Option<(u64, LayoutResult)>,
-    fonts: Option<FontContext>,
     /// Layout may take this long in total. After that, scripts get the last
     /// answers, however old: a page that measures in a loop must not hang.
     layout_budget: Duration,
@@ -89,6 +93,7 @@ pub(crate) struct ShellHost {
 impl ShellHost {
     pub fn new(
         services: Rc<RefCell<Services>>,
+        clock: Rc<Clock>,
         cx: StyleContext<'static>,
         viewport: Viewport,
         console: bool,
@@ -96,13 +101,12 @@ impl ShellHost {
     ) -> ShellHost {
         ShellHost {
             services,
-            started: Instant::now(),
+            clock,
             cx,
             viewport,
             console,
             styles: None,
             layout: None,
-            fonts: None,
             layout_budget,
         }
     }
@@ -128,9 +132,11 @@ impl ShellHost {
             services.sheets = sheets_from_cache(view.document, &self.cx, &services.css);
             services.signature = signature;
         }
-        // SEAM: incremental styling. `lean_js` lists the changes since the
-        // last call (`take_mutations`); until `lean_style` can use them, every
-        // version is styled from scratch.
+        // SEAM: incremental styling and layout. `StyleMap::restyle` and
+        // `LayoutResult::update` need every change since the last answer, but
+        // `DomView` only tells that there were some, and `take_mutations`
+        // cannot be called while a script runs. So every version is done from
+        // scratch.
         let styles = compute_styles_with(view.document, &self.cx, &services.sheets);
         services.layout_time += t.elapsed();
         self.styles = Some((view.version, styles));
@@ -149,14 +155,14 @@ impl ShellHost {
             return;
         }
         let t = Instant::now();
-        let fonts = self.fonts.get_or_insert_with(FontContext::new);
+        let services = &mut *self.services.borrow_mut();
+        let fonts = services.fonts.get_or_insert_with(FontContext::new);
         let size = Size {
             width: self.viewport.width,
             height: self.viewport.height,
         };
         let layout = lean_layout::layout_document(view.document, styles, fonts, &NoImages, size);
         self.layout = Some((view.version, layout));
-        let mut services = self.services.borrow_mut();
         services.layouts += 1;
         services.layout_time += t.elapsed();
     }
@@ -301,6 +307,6 @@ impl JsHost for ShellHost {
     }
 
     fn now(&mut self) -> f64 {
-        self.started.elapsed().as_secs_f64() * 1000.0
+        self.clock.now().as_secs_f64() * 1000.0
     }
 }

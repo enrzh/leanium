@@ -89,6 +89,19 @@ pub struct ScriptOptions {
     pub max_script_bytes: usize,
     /// Limit of the script heap; array buffers have a limit of the same size.
     pub max_heap: usize,
+    /// When the page is far enough to be shown.
+    pub until: Until,
+}
+
+/// How long the scripts of a page that is only captured run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Until {
+    /// Until the `load` event has been handled, with the tasks that were due
+    /// by then and one animation frame.
+    Load,
+    /// Until nothing happens any more, within limits on time and frames.
+    #[default]
+    Settled,
 }
 
 impl Default for ScriptOptions {
@@ -100,6 +113,7 @@ impl Default for ScriptOptions {
             console: false,
             max_script_bytes: 16 << 20,
             max_heap: 512 << 20,
+            until: Until::default(),
         }
     }
 }

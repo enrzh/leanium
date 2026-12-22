@@ -86,6 +86,11 @@ pub struct Timings {
     pub style: Duration,
     /// Fetching images and registering them.
     pub fetch_images: Duration,
+    /// From the start until the `load` event had been handled, or could have
+    /// been on a page without scripts. Images are fetched after it.
+    pub to_load: Duration,
+    /// From the start until everything was here that the first picture needs.
+    pub to_first_paint_ready: Duration,
 }
 
 /// Counts from a load.
@@ -226,6 +231,8 @@ pub struct LoadedPage {
     pub security: PageSecurity,
     /// Styles computed during the load, kept for the first [`style`](crate::style) call.
     pub(crate) styles: RefCell<Option<(Viewport, StyleMap)>>,
+    /// Fonts that were needed during the load.
+    pub(crate) fonts: RefCell<Option<FontContext>>,
 }
 
 impl LoadedPage {
@@ -235,6 +242,12 @@ impl LoadedPage {
             url: self.url.clone(),
             referrer_policy: self.security.referrer_policy(),
         }
+    }
+
+    /// Fonts for the first rendering, those that the load has already used
+    /// included. Later calls give a new context.
+    pub fn take_fonts(&self) -> FontContext {
+        self.fonts.take().unwrap_or_else(FontContext::new)
     }
 
     /// The text of the first `<title>`, whitespace collapsed.
