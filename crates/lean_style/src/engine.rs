@@ -24,8 +24,9 @@ use crate::map::{Bits, PseudoStyles, StyleMap, NONE};
 use crate::matching::{match_all, Found, Lists, Matched, Matcher, Plan, MAX_HAS_DEPTH};
 use crate::parse::Env;
 use crate::properties::*;
-use crate::rules::{AtomCache, FastMap, Origin, Rank, Rule, RuleSet};
+use crate::rules::{AtomCache, FastMap, Mix, Origin, Rank, Rule, RuleSet};
 use crate::selector::{PseudoElement, Tree};
+use crate::slots::Slots;
 use crate::stylesheet::Stylesheet;
 use crate::values::*;
 use crate::vars::{CustomProperties, Registry};
@@ -371,56 +372,72 @@ impl Source for (&Matched, &Lists) {
 
 /// Finds an equal value that already exists. The last answer is kept, because
 /// groups that nothing was set in come again and again.
-struct Pool<T>(HashMap<u64, Vec<Rc<T>>>, Option<Rc<T>>);
+struct Pool<T> {
+    slots: Slots,
+    items: Vec<Rc<T>>,
+    last: Option<Rc<T>>,
+}
+
+impl<T> Default for Pool<T> {
+    fn default() -> Self {
+        Pool {
+            slots: Slots::default(),
+            items: Vec::new(),
+            last: None,
+        }
+    }
+}
 
 impl<T: Field + PartialEq> Pool<T> {
     fn intern(&mut self, rc: Rc<T>) -> Rc<T> {
-        if self.1.as_ref().is_some_and(|last| Rc::ptr_eq(last, &rc)) {
+        if self.last.as_ref().is_some_and(|last| Rc::ptr_eq(last, &rc)) {
             return rc;
         }
         let rc = self.find(rc);
-        self.1 = Some(rc.clone());
+        self.last = Some(rc.clone());
         rc
     }
 
     fn find(&mut self, rc: Rc<T>) -> Rc<T> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         rc.feed(&mut h);
-        let same = self.0.entry(h.finish()).or_default();
-        if let Some(old) = same.iter().find(|o| Rc::ptr_eq(o, &rc) || ***o == *rc) {
-            return old.clone();
+        let (h, items) = (h.finish(), &mut self.items);
+        let same = |n: u32| {
+            let old = &items[n as usize];
+            Rc::ptr_eq(old, &rc) || **old == *rc
+        };
+        if let Some(n) = self.slots.find(h, same) {
+            return items[n as usize].clone();
         }
-        same.push(rc.clone());
+        self.slots.insert(h, items.len() as u32);
+        items.push(rc.clone());
         rc
     }
 
     fn bytes(&self) -> usize {
-        self.0.capacity() * 33 + self.0.values().map(|v| v.capacity() * 8).sum::<usize>()
+        self.slots.bytes() + self.items.capacity() * 8
     }
 }
 
+#[derive(Default)]
 struct Pools {
     text: Pool<TextStyle>,
     layout: Pool<BoxStyle>,
     visual: Pool<VisualStyle>,
     rare: Pool<RareStyle>,
     custom: Pool<CustomProperties>,
-    /// Group addresses to the style made of them.
-    styles: HashMap<[usize; 5], u32>,
+    /// The numbers of the styles by the addresses of their groups.
+    styles: Slots,
+}
+
+/// A hash of the addresses of a style's groups.
+fn hash_groups(groups: &[usize; 5]) -> u64 {
+    let mut h = Mix::default();
+    groups.iter().for_each(|g| h.write_usize(*g));
+    h.finish()
 }
 
 impl Pools {
-    fn new() -> Self {
-        Pools {
-            text: Pool(HashMap::new(), None),
-            layout: Pool(HashMap::new(), None),
-            visual: Pool(HashMap::new(), None),
-            rare: Pool(HashMap::new(), None),
-            custom: Pool(HashMap::new(), None),
-            styles: HashMap::new(),
-        }
-    }
-
     fn intern(&mut self, s: ComputedStyle) -> (ComputedStyle, [usize; 5]) {
         let s = ComputedStyle {
             text: self.text.intern(s.text),
@@ -501,7 +518,7 @@ impl Styler {
             quirks: tree.quirks(),
             ua: false,
         });
-        let mut pools = Pools::new();
+        let mut pools = Pools::default();
         let initial = pools.intern(initial).0;
         Styler {
             blocks: Vec::new(),
@@ -547,13 +564,17 @@ impl Styler {
     pub fn adopt(&mut self, styles: &mut [Rc<ComputedStyle>]) {
         self.results.clear();
         self.entered.clear();
-        self.pools = Pools::new();
-        for (i, s) in styles.iter_mut().enumerate() {
-            let (shared, key) = self.pools.intern((**s).clone());
-            if key != groups(s) {
-                *s = Rc::new(shared);
+        self.pools = Pools::default();
+        for i in 0..styles.len() {
+            let (shared, key) = self.pools.intern((*styles[i]).clone());
+            if key != groups(&styles[i]) {
+                styles[i] = Rc::new(shared);
             }
-            self.pools.styles.entry(key).or_insert(i as u32);
+            let h = hash_groups(&key);
+            let same = |n: u32| groups(&styles[n as usize]) == key;
+            if self.pools.styles.find(h, same).is_none() {
+                self.pools.styles.insert(h, i as u32);
+            }
         }
         self.initial = self.pools.intern(self.initial.clone()).0;
     }
@@ -753,11 +774,14 @@ impl Styler {
 
     /// The number of a style, which is new or like an earlier one.
     fn add(&mut self, style: ComputedStyle, explicit: bool) -> u32 {
-        let (style, groups) = self.pools.intern(style);
-        let styles = &mut self.styles;
-        let i = *self.pools.styles.entry(groups).or_insert_with(|| {
+        let (style, key) = self.pools.intern(style);
+        let (styles, h) = (&mut self.styles, hash_groups(&key));
+        let same = |n: u32| groups(&styles[n as usize]) == key;
+        let i = self.pools.styles.find(h, same).unwrap_or_else(|| {
             styles.push(Rc::new(style));
-            styles.len() as u32 - 1
+            let i = styles.len() as u32 - 1;
+            self.pools.styles.insert(h, i);
+            i
         });
         if explicit {
             self.explicit.set(i as usize);
@@ -773,7 +797,7 @@ impl Styler {
             + self.pools.visual.bytes()
             + self.pools.rare.bytes()
             + self.pools.custom.bytes()
-            + self.pools.styles.capacity() * 49
+            + self.pools.styles.bytes()
     }
 }
 

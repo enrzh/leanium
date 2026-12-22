@@ -38,6 +38,7 @@ mod properties;
 mod restyle;
 mod rules;
 mod selector;
+mod slots;
 mod shorthands;
 mod state;
 mod stylesheet;
