@@ -136,7 +136,7 @@ impl PageSession<'_> {
         self.drop_caches();
         self.strip();
         if let Engine::Live(l) = &mut self.engine {
-            l.set_activity(Activity::Frozen);
+            l.set_activity(lean_js::Activity::Frozen);
             l.low_memory(lean_js::MemoryPressure::Critical);
         }
         self.engine.edit(|doc| doc.shrink_to_fit());
