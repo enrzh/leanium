@@ -455,6 +455,9 @@ pub(crate) fn run_scripts(
             JsMode::Jit
         },
         max_old_space: Some(opts.scripts.max_heap),
+        // Costs no measurable time on real pages, but keeps the heap from
+        // growing to more than twice its live size (bbc.com: 160 to 100 MB).
+        semi_space: Some(2 << 20),
         max_array_buffers: opts.scripts.max_heap,
         viewport: (vp.width as u32, vp.height as u32),
         device_pixel_ratio: f64::from(vp.device_pixel_ratio),
