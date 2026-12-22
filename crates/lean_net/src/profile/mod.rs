@@ -12,7 +12,31 @@
 //! profile.flush(); // before the process ends: `panic = "abort"` and `exit` skip `Drop`
 //! ```
 //!
+//! # Using it from a shell
+//!
+//! 1. `let profile = Profile::open(dir)?;` and look at [`Profile::mode`]: it is
+//!    [`ProfileMode::ReadOnly`] when another process holds the profile (nothing will be saved).
+//!    Private windows use [`Profile::ephemeral`].
+//! 2. Pass `profile: Some(profile.clone())` and `cookie_jar: Some(profile.cookie_jar())` in
+//!    [`ClientConfig`](crate::ClientConfig). The disk tier works with `cache_budget_bytes: 0`
+//!    too (then every hit comes from disk).
+//! 3. Set [`Request::cache_partition`](crate::Request::cache_partition) to the top-level site on
+//!    every request, or all sites share one partition.
+//! 4. Clear with `Client::clear_data(what, site)` (memory tier and profile), not
+//!    [`Profile::clear`] alone. Call [`Profile::flush`] before the process ends.
+//!
+//! HSTS is on in every `Client` (also without a profile, in memory): an `http://` request to a
+//! known host is sent as `https://`, and `final_url` shows it without any redirect.
+//!
+//! # Why files and not SQLite
+//!
+//! One checksummed file per cache entry and a compact index give crash safety by construction (a
+//! torn file fails its CRC and is dropped; the index can always be rebuilt from the files) and
+//! need no new native dependency, no query language and no second durability model. SQLite was
+//! not measured and not needed: the cache needs lookups by one key and LRU, nothing else.
+//!
 //! # What is stored
+//!
 //!
 //! | file | content | written |
 //! |---|---|---|

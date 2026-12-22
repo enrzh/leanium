@@ -1,0 +1,99 @@
+Leanium disk measurements: release build, macOS, Thunderbolt NVMe (APFS), OS page cache warm, live network (home line)
+date: Tue Dec 22 15:08:04 CET 2026
+
+== wikipedia-default  (env {})
+-- cold: empty profile directory, fresh process each
+  page total_ms=205 doc_ms=94 open_ms=6.3 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282597 disk_hits=0 disk_stores=2 flush_ms=11
+  page total_ms=192 doc_ms=92 open_ms=5.6 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282597 disk_hits=0 disk_stores=2 flush_ms=16
+  page total_ms=218 doc_ms=101 open_ms=7.4 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282597 disk_hits=0 disk_stores=2 flush_ms=19
+  page total_ms=194 doc_ms=90 open_ms=7.1 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282837 disk_hits=0 disk_stores=2 flush_ms=23
+  page total_ms=201 doc_ms=94 open_ms=44.5 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=283307 disk_hits=0 disk_stores=2 flush_ms=125
+  page total_ms=199 doc_ms=96 open_ms=44.5 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282837 disk_hits=0 disk_stores=2 flush_ms=49
+-- warm: fresh process on the filled profile (the filling run is not counted)
+  page total_ms=204 doc_ms=90 open_ms=0.2 resources=17 (doc Network): wire_requests=15 (network 15 + revalidated 0) memory_or_disk_hits=2 errors=0 wire_bytes=277125 disk_hits=2 disk_stores=6 flush_ms=13
+  page total_ms=172 doc_ms=87 open_ms=0.2 resources=17 (doc Network): wire_requests=9 (network 9 + revalidated 0) memory_or_disk_hits=8 errors=0 wire_bytes=166219 disk_hits=8 disk_stores=0 flush_ms=14
+  page total_ms=179 doc_ms=93 open_ms=0.2 resources=17 (doc Network): wire_requests=9 (network 9 + revalidated 0) memory_or_disk_hits=8 errors=0 wire_bytes=166219 disk_hits=8 disk_stores=0 flush_ms=8
+  page total_ms=191 doc_ms=93 open_ms=0.2 resources=17 (doc Network): wire_requests=9 (network 9 + revalidated 0) memory_or_disk_hits=8 errors=0 wire_bytes=166219 disk_hits=8 disk_stores=0 flush_ms=6
+  page total_ms=184 doc_ms=92 open_ms=0.2 resources=17 (doc Network): wire_requests=9 (network 9 + revalidated 0) memory_or_disk_hits=8 errors=0 wire_bytes=166219 disk_hits=8 disk_stores=0 flush_ms=12
+wikipedia-default cold: total_ms min 192 / median 201 / max 218; wire_requests min 17 / median 17 / max 17; wire_bytes min 282597 / median 282597 / max 283307; disk_hits min 0 / median 0 / max 0
+wikipedia-default warm: total_ms min 172 / median 184 / max 204; wire_requests min 9 / median 9 / max 15; wire_bytes min 166219 / median 166219 / max 277125; disk_hits min 2 / median 8 / max 8
+
+== wikipedia-cache_set_cookie_responses  (env {'DISKPROBE_SETCOOKIE': '1'})
+-- cold: empty profile directory, fresh process each
+  page total_ms=196 doc_ms=97 open_ms=3.0 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282597 disk_hits=0 disk_stores=16 flush_ms=6
+  page total_ms=655 doc_ms=377 open_ms=3.1 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282632 disk_hits=0 disk_stores=16 flush_ms=11
+  page total_ms=211 doc_ms=93 open_ms=3.2 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282857 disk_hits=0 disk_stores=16 flush_ms=12
+  page total_ms=224 doc_ms=99 open_ms=2.9 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282857 disk_hits=0 disk_stores=16 flush_ms=6
+  page total_ms=206 doc_ms=94 open_ms=3.0 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282597 disk_hits=0 disk_stores=16 flush_ms=6
+  page total_ms=201 doc_ms=90 open_ms=2.9 resources=17 (doc Network): wire_requests=17 (network 17 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=282597 disk_hits=0 disk_stores=16 flush_ms=8
+-- warm: fresh process on the filled profile (the filling run is not counted)
+  page total_ms=176 doc_ms=100 open_ms=0.2 resources=17 (doc Network): wire_requests=2 (network 2 + revalidated 0) memory_or_disk_hits=15 errors=0 wire_bytes=79427 disk_hits=15 disk_stores=1 flush_ms=7
+  page total_ms=163 doc_ms=90 open_ms=0.2 resources=17 (doc Network): wire_requests=2 (network 2 + revalidated 0) memory_or_disk_hits=15 errors=0 wire_bytes=79239 disk_hits=15 disk_stores=1 flush_ms=3
+  page total_ms=176 doc_ms=100 open_ms=0.4 resources=17 (doc Network): wire_requests=2 (network 2 + revalidated 0) memory_or_disk_hits=15 errors=0 wire_bytes=79239 disk_hits=15 disk_stores=1 flush_ms=3
+  page total_ms=190 doc_ms=105 open_ms=0.6 resources=17 (doc Network): wire_requests=2 (network 2 + revalidated 0) memory_or_disk_hits=15 errors=0 wire_bytes=79239 disk_hits=15 disk_stores=1 flush_ms=5
+  page total_ms=180 doc_ms=100 open_ms=0.5 resources=17 (doc Network): wire_requests=2 (network 2 + revalidated 0) memory_or_disk_hits=15 errors=0 wire_bytes=79239 disk_hits=15 disk_stores=1 flush_ms=4
+wikipedia-cache_set_cookie_responses cold: total_ms min 196 / median 211 / max 655; wire_requests min 17 / median 17 / max 17; wire_bytes min 282597 / median 282632 / max 282857; disk_hits min 0 / median 0 / max 0
+wikipedia-cache_set_cookie_responses warm: total_ms min 163 / median 176 / max 190; wire_requests min 2 / median 2 / max 2; wire_bytes min 79239 / median 79239 / max 79427; disk_hits min 15 / median 15 / max 15
+
+== hackernews-default  (env {})
+-- cold: empty profile directory, fresh process each
+  page total_ms=683 doc_ms=516 open_ms=3.1 resources=5 (doc Network): wire_requests=5 (network 5 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=11269 disk_hits=0 disk_stores=4 flush_ms=4
+  page total_ms=675 doc_ms=509 open_ms=3.6 resources=5 (doc Network): wire_requests=5 (network 5 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=11269 disk_hits=0 disk_stores=4 flush_ms=3
+  page total_ms=649 doc_ms=490 open_ms=3.3 resources=5 (doc Network): wire_requests=5 (network 5 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=11269 disk_hits=0 disk_stores=4 flush_ms=10
+  page total_ms=687 doc_ms=522 open_ms=3.1 resources=5 (doc Network): wire_requests=5 (network 5 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=11269 disk_hits=0 disk_stores=4 flush_ms=7
+  page total_ms=667 doc_ms=506 open_ms=3.4 resources=5 (doc Network): wire_requests=5 (network 5 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=11269 disk_hits=0 disk_stores=4 flush_ms=4
+  page total_ms=653 doc_ms=494 open_ms=3.7 resources=5 (doc Network): wire_requests=5 (network 5 + revalidated 0) memory_or_disk_hits=0 errors=0 wire_bytes=11269 disk_hits=0 disk_stores=4 flush_ms=5
+-- warm: fresh process on the filled profile (the filling run is not counted)
+  page total_ms=503 doc_ms=503 open_ms=0.5 resources=5 (doc Network): wire_requests=1 (network 1 + revalidated 0) memory_or_disk_hits=4 errors=0 wire_bytes=5807 disk_hits=4 disk_stores=0 flush_ms=5
+  page total_ms=490 doc_ms=490 open_ms=0.1 resources=5 (doc Network): wire_requests=1 (network 1 + revalidated 0) memory_or_disk_hits=4 errors=0 wire_bytes=5807 disk_hits=4 disk_stores=0 flush_ms=4
+  page total_ms=509 doc_ms=508 open_ms=0.2 resources=5 (doc Network): wire_requests=1 (network 1 + revalidated 0) memory_or_disk_hits=4 errors=0 wire_bytes=5807 disk_hits=4 disk_stores=0 flush_ms=9
+  page total_ms=515 doc_ms=515 open_ms=0.1 resources=5 (doc Network): wire_requests=1 (network 1 + revalidated 0) memory_or_disk_hits=4 errors=0 wire_bytes=5807 disk_hits=4 disk_stores=0 flush_ms=4
+  page total_ms=503 doc_ms=503 open_ms=0.2 resources=5 (doc Network): wire_requests=1 (network 1 + revalidated 0) memory_or_disk_hits=4 errors=0 wire_bytes=5807 disk_hits=4 disk_stores=0 flush_ms=4
+hackernews-default cold: total_ms min 649 / median 675 / max 687; wire_requests min 5 / median 5 / max 5; wire_bytes min 11269 / median 11269 / max 11269; disk_hits min 0 / median 0 / max 0
+hackernews-default warm: total_ms min 490 / median 503 / max 515; wire_requests min 1 / median 1 / max 1; wire_bytes min 5807 / median 5807 / max 5807; disk_hits min 4 / median 4 / max 4
+
+== build: 10000 entries (synthetic: 90% text, 10% incompressible 'images'), 3000 cookies over 120 hosts, 4 fetch threads, local server
+  build entries=10000 decoded_MB=154.9 fetch+queue_ms=301 until_on_disk_ms=1737 => 5757 entries/s, 89.2 MB/s decoded; file bytes=69.8 MB, allocated (4K blocks)=91.2 MB, ratio decoded/file=2.22, decoded/allocated=1.70; cookies=3000 cookie_flush_ms=14.4 cookie_file=232048 B; writes dropped=0
+  build entries=10000 decoded_MB=154.9 fetch+queue_ms=263 until_on_disk_ms=1648 => 6069 entries/s, 94.0 MB/s decoded; file bytes=69.8 MB, allocated (4K blocks)=91.2 MB, ratio decoded/file=2.22, decoded/allocated=1.70; cookies=3000 cookie_flush_ms=15.2 cookie_file=232048 B; writes dropped=0
+  build entries=10000 decoded_MB=154.9 fetch+queue_ms=263 until_on_disk_ms=1586 => 6305 entries/s, 97.7 MB/s decoded; file bytes=69.8 MB, allocated (4K blocks)=91.2 MB, ratio decoded/file=2.22, decoded/allocated=1.70; cookies=3000 cookie_flush_ms=20.0 cookie_file=232048 B; writes dropped=0
+  build entries=10000 decoded_MB=154.9 fetch+queue_ms=248 until_on_disk_ms=1655 => 6043 entries/s, 93.6 MB/s decoded; file bytes=69.8 MB, allocated (4K blocks)=91.2 MB, ratio decoded/file=2.22, decoded/allocated=1.70; cookies=3000 cookie_flush_ms=15.9 cookie_file=232048 B; writes dropped=0
+  build entries=10000 decoded_MB=154.9 fetch+queue_ms=246 until_on_disk_ms=1593 => 6277 entries/s, 97.3 MB/s decoded; file bytes=69.8 MB, allocated (4K blocks)=91.2 MB, ratio decoded/file=2.22, decoded/allocated=1.70; cookies=3000 cookie_flush_ms=10.0 cookie_file=232048 B; writes dropped=0
+build until_on_disk_ms: min 1586 / median 1648 / max 1737; MB/s decoded: min 89 / median 94 / max 98
+ratio decoded/file (median): 2.22; decoded/allocated 4K blocks (median): 1.7
+
+== open: 10k entries + 3k cookies
+  open 1.47 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 5424 (+3280); profile.memory_usage=1512 KB; threads=2
+  open 1.67 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 5440 (+3296); profile.memory_usage=1512 KB; threads=2
+  open 1.63 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 5424 (+3280); profile.memory_usage=1512 KB; threads=2
+  open 1.60 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 5440 (+3296); profile.memory_usage=1512 KB; threads=2
+  open 1.56 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 5440 (+3296); profile.memory_usage=1512 KB; threads=2
+open after-clean-shutdown-or-flush: ms min 1.47 / median 1.60 / max 1.67; rss growth KB median 3296
+  open 8.80 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 6912 (+4768); profile.memory_usage=1512 KB; threads=2
+  open 11.05 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 6896 (+4752); profile.memory_usage=1512 KB; threads=2
+  open 9.67 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 6928 (+4784); profile.memory_usage=1512 KB; threads=2
+  open 12.60 ms (cache entries 10000, cookies 3000); rss KB before 2128, after 6912 (+4784); profile.memory_usage=1512 KB; threads=2
+  open 8.64 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 6912 (+4768); profile.memory_usage=1512 KB; threads=2
+open after-crash (marker present, index kept: reconcile scan): ms min 8.64 / median 9.67 / max 12.60; rss growth KB median 4768
+  open 254.26 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 7664 (+5520); profile.memory_usage=1512 KB; threads=2
+  open 268.24 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 7648 (+5504); profile.memory_usage=1512 KB; threads=2
+  open 263.53 ms (cache entries 10000, cookies 3000); rss KB before 2128, after 7664 (+5536); profile.memory_usage=1512 KB; threads=2
+  open 219.82 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 7664 (+5520); profile.memory_usage=1512 KB; threads=2
+  open 251.25 ms (cache entries 10000, cookies 3000); rss KB before 2144, after 7632 (+5488); profile.memory_usage=1512 KB; threads=2
+open index-lost (rebuilt from entry heads): ms min 219.82 / median 254.26 / max 268.24; rss growth KB median 5520
+
+Notes
+- Produced by `examples/diskprobe.rs` (page / build / open), driven by a small script: one fresh process per run, medians of 5 (min/median/max shown).
+  Page runs: cold = empty profile directory; warm = new process, same profile, memory tier empty, so every hit comes from disk. The OS page cache is warm in both.
+  Network noise is large (cold documents and sub-resources: +-10 percent, one 655 ms outlier in 5 runs); request and byte counts are exact and repeat.
+- Wikipedia with defaults: warm needs 9 requests and 166 KB instead of 17 and 283 KB, because Wikipedia sends `Set-Cookie` on every response while the client has no cookie yet,
+  and responses with Set-Cookie are not stored by default. Once the first cookie is in the persisted jar, the server stops sending it and those resources become cacheable
+  (that is why the first warm run of the default setting needs 15 requests and the rest 9). With `cache_set_cookie_responses: true` (header stripped before storing)
+  warm needs 2 requests and 79 KB: the document (private, max-age=0, revalidates) and the one resource without freshness. Recommendation for the shell: true.
+- Hacker News: the document is `Cache-Control: private, max-age=0`; the 4 sub-resources are served from disk, the document is fetched again (5 requests -> 1, 11.2 KB -> 5.8 KB).
+  The warm run is faster by the 4 sub-resource round trips (about 160 ms of 650).
+- build: synthetic bodies (text words in random order, about 2.5 to 3 times compressible, plus 10 percent incompressible 'image' noise) - the compression ratio is that of this mix, not of the web.
+  Real pages: see the Wikipedia warm rows (bytes on disk are not measured there). Throughput is limited by DEFLATE level 3 on one writer thread, not by the disk.
+- open: 'after clean shutdown or flush' is the normal case (flush() removes the open marker); 'after crash' reconciles by scanning the shard directories;
+  'index lost' reads the head of each of the 10000 entry files. RSS growth is the resident size after open minus before (ps), 3.3 MB for 10k entries + 3k cookies.
+- SQLite was not measured and not used: files with a checksum each plus a 36-byte-per-entry index cover this; SQLite would add a C dependency with its own
+  build step and a second durability story, in a project that otherwise has no C code, for features (queries, transactions across entries) the cache does not need.
