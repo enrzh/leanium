@@ -407,8 +407,12 @@ impl Client {
             for (origin, kind, left) in profile.protocols() {
                 h2.import(&origin, if kind == ProtocolKind::H2 { Proto::H2 } else { Proto::H1 }, left);
             }
-            let p = profile.clone();
-            h2.on_verdict(Box::new(move |origin, proto| p.protocol_note(origin, if proto == Proto::H2 { ProtocolKind::H2 } else { ProtocolKind::H1 })));
+            let weak = profile.downgrade();
+            h2.on_verdict(Box::new(move |origin, proto| {
+                if let Some(p) = weak.upgrade() {
+                    p.protocol_note(origin, if proto == Proto::H2 { ProtocolKind::H2 } else { ProtocolKind::H1 });
+                }
+            }));
         }
         Client { agent, config, cache, profile, net, gate, spaces }
     }

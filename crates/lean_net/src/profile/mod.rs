@@ -298,6 +298,16 @@ pub struct Profile {
     h: Arc<Handle>,
 }
 
+/// See [`Profile::downgrade`].
+#[derive(Clone)]
+pub(crate) struct WeakProfile(std::sync::Weak<Handle>);
+
+impl WeakProfile {
+    pub(crate) fn upgrade(&self) -> Option<Profile> {
+        self.0.upgrade().map(|h| Profile { h })
+    }
+}
+
 impl fmt::Debug for Profile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Profile").field("mode", &self.h.st.mode).field("dir", &self.h.st.dir).finish()
@@ -449,6 +459,13 @@ impl Profile {
         &self.h.st
     }
 
+    /// A reference that does not keep the profile open (for callbacks stored inside long-lived
+    /// objects such as the connection layer, which must not delay the final write and the
+    /// release of the lock).
+    pub(crate) fn downgrade(&self) -> WeakProfile {
+        WeakProfile(Arc::downgrade(&self.h))
+    }
+
     /// Whether this profile writes.
     pub fn mode(&self) -> ProfileMode {
         self.st().mode
@@ -494,6 +511,8 @@ impl Profile {
         let site = site.map(site_of_key);
         let site = site.as_deref();
         if matches!(what, ClearWhat::Cache | ClearWhat::All) {
+            // Writes still queued would otherwise bring the data back right after.
+            self.flush();
             if let Some(d) = &st.disk {
                 d.clear(site);
             }
