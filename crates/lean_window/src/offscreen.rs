@@ -28,11 +28,13 @@ pub fn run(
     let mut browser = Browser::new(options, size, scale, waker);
     let mut runner = Runner::new(script);
     let mut frame_due = Instant::now();
+    // Like the buffer of a window, it is kept from frame to frame.
+    let mut pixels = Vec::new();
     loop {
         let now = Instant::now();
         browser.update(now);
         if browser.needs_frame() && now >= frame_due {
-            let mut pixels = vec![0; size.0 as usize * size.1 as usize];
+            pixels.resize(size.0 as usize * size.1 as usize, 0);
             browser.draw(&mut pixels, now);
             browser.frame_done(now, Instant::now(), period);
             frame_due = (frame_due + period).max(now + period / 2);
