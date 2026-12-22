@@ -11,12 +11,15 @@
 //! | `tab N` | shows tab N, counted from 1 |
 //! | `close-tab` | closes the active tab |
 //! | `wait-loaded` | waits until the page is loaded and painted (60 s at most) |
+//! | `wait-idle` | like `wait-loaded`, and no script may be due either (10 s at most) |
+//! | `wait-for TEXT` | waits until the visible text of the page contains TEXT (10 s at most) |
 //! | `wait MS` | waits |
+//! | `eval JS` | runs a script in the page and prints the result |
 //! | `scroll DY` | one trackpad event |
 //! | `scroll-to Y` | jumps |
 //! | `glide DY SPEED` | scrolls at SPEED px per second, one step per frame |
 //! | `click X Y` | moves the pointer there and clicks |
-//! | `move X Y` | moves the pointer |
+//! | `mouse-move X Y`, `move X Y` | moves the pointer |
 //! | `click-link TEXT` | scrolls to the first link whose text or address contains TEXT and clicks it |
 //! | `key NAME` | presses a key: `PageDown`, `cmd+l`, `shift+Space` |
 //! | `type TEXT` | types text |
@@ -45,6 +48,11 @@ use crate::urlbar::interpret;
 
 /// Longest wait for a page.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// Longest wait for a script of a page.
+const SCRIPT_PATIENCE: Duration = Duration::from_secs(10);
+/// A page that is complete but never at rest, because of an animation for
+/// example, counts as loaded after this time.
+const RESTLESS: Duration = Duration::from_secs(2);
 
 /// One line of a script.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +64,9 @@ pub enum Command {
     Tab(usize),
     CloseTab,
     WaitLoaded,
+    WaitIdle,
+    WaitFor(String),
+    Eval(String),
     Wait(u64),
     Scroll(f32),
     ScrollTo(f32),
@@ -115,6 +126,9 @@ fn parse_line(line: &str) -> Option<Command> {
         "tab" => Command::Tab(rest.parse().ok().filter(|n| *n > 0)?),
         "close-tab" => Command::CloseTab,
         "wait-loaded" => Command::WaitLoaded,
+        "wait-idle" => Command::WaitIdle,
+        "wait-for" => Command::WaitFor(text()?),
+        "eval" => Command::Eval(text()?),
         "wait" => Command::Wait(rest.parse().ok()?),
         "scroll" => Command::Scroll(number(rest)?),
         "scroll-to" => Command::ScrollTo(number(rest)?),
@@ -122,7 +136,7 @@ fn parse_line(line: &str) -> Option<Command> {
             .filter(|p| p.1 > 0.0)
             .map(|(a, b)| Command::Glide(a, b))?,
         "click" => pair().map(|(a, b)| Command::Click(a, b))?,
-        "move" => pair().map(|(a, b)| Command::Move(a, b))?,
+        "move" | "mouse-move" => pair().map(|(a, b)| Command::Move(a, b))?,
         "click-link" => Command::ClickLink(text()?),
         "key" => parse_key(rest).map(|(k, m)| Command::Key(k, m))?,
         "type" => Command::Type(text()?),
@@ -284,12 +298,17 @@ impl Runner {
             Command::ClickLink(text) => b.find_link(text),
             Command::Key(k, m) => {
                 b.key(k, *m, now);
+                b.key_up(k, *m);
             }
             Command::Type(text) => {
                 for c in text.chars() {
-                    b.key(&Key::Text(c.into()), Mods::default(), now);
+                    let key = Key::Text(c.into());
+                    b.key(&key, Mods::default(), now);
+                    b.key_up(&key, Mods::default());
                 }
             }
+            Command::Eval(source) => b.eval(source),
+            Command::WaitFor(text) => b.ask_contains(text),
             Command::Back => b.traverse(-1, now),
             Command::Forward => b.traverse(1, now),
             Command::Reload => b.reload(now),
@@ -310,7 +329,7 @@ impl Runner {
                     peak: lean_sys::peak_footprint_bytes().unwrap_or(m.peak_resident_bytes),
                     resident: m.resident_bytes,
                     tiles: b.tile_usage().0,
-                    pages: b.tab_memory().iter().map(|t| t.page.total()).sum(),
+                    pages: b.tab_memory().iter().map(|t| total(&t.page)).sum(),
                 });
             }
             Command::ResetStats => b.stats.reset(),
@@ -345,6 +364,7 @@ impl Runner {
                 expect(b.tab_count().0 == *n, format!("{} tabs", b.tab_count().0))?
             }
             Command::WaitLoaded
+            | Command::WaitIdle
             | Command::Wait(_)
             | Command::Screenshot(_)
             | Command::Resize(..)
@@ -365,7 +385,7 @@ impl Runner {
         let soon = now + period;
         match command {
             Command::WaitLoaded => {
-                if b.settled() {
+                if b.settled() || (b.complete() && now - since > RESTLESS) {
                     return Ok(None);
                 }
                 if now - since > PATIENCE {
@@ -373,6 +393,38 @@ impl Runner {
                 }
                 Ok(Some(soon))
             }
+            Command::WaitIdle => {
+                if b.settled() {
+                    return Ok(None);
+                }
+                if now - since > SCRIPT_PATIENCE {
+                    return Err("the page does not come to rest".into());
+                }
+                Ok(Some(soon))
+            }
+            Command::Eval(_) => match b.take_evaluated() {
+                Some(Ok(value)) => {
+                    println!("{value}");
+                    Ok(None)
+                }
+                Some(Err(e)) => Err(e),
+                None if now - since > SCRIPT_PATIENCE => Err("no answer".into()),
+                None => Ok(Some(soon)),
+            },
+            Command::WaitFor(text) => match b.take_contains() {
+                Some(true) => Ok(None),
+                _ if now - since > SCRIPT_PATIENCE => Err(format!("the page does not show {text:?}")),
+                Some(false) => {
+                    b.ask_contains(text);
+                    Ok(Some(now + Duration::from_millis(30)))
+                }
+                // The page may have been replaced since.
+                None if (now - since).as_millis() % 500 < 20 => {
+                    b.ask_contains(text);
+                    Ok(Some(now + Duration::from_millis(30)))
+                }
+                None => Ok(Some(soon)),
+            },
             Command::Wait(ms) => {
                 let until = since + Duration::from_millis(*ms);
                 Ok((now < until).then_some(until))
@@ -449,6 +501,7 @@ impl Runner {
                 .uint("images_encoded", t.page.images_encoded as u64)
                 .uint("images_decoded", t.page.images_decoded as u64)
                 .uint("fonts", t.page.fonts as u64)
+                .uint("script", t.page.script as u64)
                 .uint("tiles", t.tiles as u64);
             tabs = tabs.object(&(i + 1).to_string(), o);
         }
@@ -461,6 +514,7 @@ impl Runner {
             .object("frame_work_ms", spread(b.stats.work()))
             .object("frame_interval_ms", spread(b.stats.intervals()))
             .object("input_latency_ms", spread(b.stats.latency()))
+            .object("update_latency_ms", spread(Spread::of(b.update_latency())))
             .object(
                 "wait_loaded_ms",
                 spread(Spread::of(self.loads_ms.iter().copied())),
@@ -488,6 +542,11 @@ impl Runner {
         }
         out.finish()
     }
+}
+
+/// Bytes of a page, all parts.
+pub(crate) fn total(m: &crate::page::PageMemory) -> usize {
+    m.dom + m.styles + m.layout + m.images_encoded + m.images_decoded + m.fonts + m.script
 }
 
 fn click(b: &mut Browser, x: f32, y: f32, now: Instant) {
@@ -519,7 +578,7 @@ mod tests {
     fn parsing() {
         let s = parse(
             "# comment\n\nopen https://a.test/\nwait-loaded\nscroll -20.5\nglide 100 500\n click 1 2 \nkey cmd+l\n\
-             type two words\nresize 800 600\nexpect-pointer link\nquit",
+             type two words\neval 1 + 1\nwait-for some text\nmouse-move 3 4\nresize 800 600\nexpect-pointer link\nquit",
         )
         .unwrap();
         assert_eq!(s[0], (3, Command::Open("https://a.test/".into())));

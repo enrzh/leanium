@@ -270,6 +270,8 @@ pub struct Listens {
     pub wheel: bool,
     /// Scripts may keep the wheel from scrolling.
     pub blocking_wheel: bool,
+    /// A text field has the focus.
+    pub editing: bool,
 }
 
 /// Bytes a live page holds.
@@ -807,6 +809,29 @@ impl<'a> PageSession<'a> {
         self.url.as_str()
     }
 
+    /// The number of the current history entry; see [`Command::Travel`].
+    pub fn entry(&self) -> u32 {
+        self.entry
+    }
+
+    /// The box of the first link whose text or address contains `text`, in
+    /// page coordinates.
+    pub fn find_link(&self, text: &str) -> Option<Rect> {
+        let links = self.engine.doc(|d| {
+            let link = |&n: &NodeId| d.tag(n) == Some(a::A) && d.attr(n, a::HREF).is_some();
+            let has = |&n: &NodeId| {
+                d.attr(n, a::HREF).is_some_and(|h| h.contains(text)) || d.text_content(n).contains(text)
+            };
+            d.descendants(d.root()).filter(link).filter(has).collect::<Vec<_>>()
+        });
+        links.into_iter().filter_map(|n| self.rect_of(n)).map(|r| r.0).find(|r| r.width > 0.0 && r.height > 0.0)
+    }
+
+    /// The scroll offset, as last told.
+    pub fn scroll(&self) -> (f32, f32) {
+        self.view.borrow().scroll
+    }
+
     /// The title, or an empty string.
     pub fn title(&self) -> &str {
         &self.title
@@ -1140,6 +1165,7 @@ impl<'a> PageSession<'a> {
             keys: has("keydown") || has("keypress") || has("keyup") || self.input.focus.is_some(),
             wheel: has("wheel") || has("mousewheel"),
             blocking_wheel: self.listens.blocking_wheel,
+            editing: self.input.edit.is_some(),
         };
         let told = self.updates.iter().rev().find_map(|u| match u {
             Update::Listens(l) => Some(*l),
@@ -1190,7 +1216,9 @@ impl<'a> PageSession<'a> {
         let p = &mut self.pending;
         let mut fresh = Before::default();
         let before = self.before.as_mut().unwrap_or(&mut fresh);
-        let v = &mut *self.view.borrow_mut();
+        let view = self.view.clone();
+        let mut view = view.borrow_mut();
+        let v = &mut *view;
         let styles = v.styles.as_ref();
         let shown = |doc: &Document, n| styles.is_none_or(|s| displayed(doc, s, n));
         let mut inserted = HashSet::new();
@@ -1257,10 +1285,11 @@ impl<'a> PageSession<'a> {
                 }
             }
         });
+        drop(view);
         if self.input.focus.is_some_and(|n| !self.engine.doc(|d| connected(d, n))) {
-            drop(inserted);
             self.input.focus = None;
             self.input.edit = None;
+            self.update_listens();
         }
     }
 

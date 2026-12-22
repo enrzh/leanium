@@ -1,131 +1,9 @@
-//! The address bar: a one-line text editor, and what typed text means.
+//! The address bar: what typed text means. The editor is the one of text
+//! fields in pages.
 
 use lean_style::Url;
 
-/// A line of text with a caret and a selection. Offsets are byte offsets on
-/// character boundaries.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LineEdit {
-    text: String,
-    caret: usize,
-    anchor: usize,
-}
-
-/// A caret movement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Motion {
-    /// One character left.
-    Left,
-    /// One character right.
-    Right,
-    /// To the start of the word on the left.
-    WordLeft,
-    /// To the end of the word on the right.
-    WordRight,
-    /// To the start of the line.
-    Start,
-    /// To the end of the line.
-    End,
-}
-
-impl LineEdit {
-    /// The text.
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-
-    /// Caret position.
-    pub fn caret(&self) -> usize {
-        self.caret
-    }
-
-    /// The selected range, start before end; empty if nothing is selected.
-    pub fn selection(&self) -> std::ops::Range<usize> {
-        self.caret.min(self.anchor)..self.caret.max(self.anchor)
-    }
-
-    /// Replaces everything and puts the caret at the end.
-    pub fn set(&mut self, text: &str) {
-        self.text = text.chars().filter(|c| !c.is_control()).collect();
-        self.caret = self.text.len();
-        self.anchor = self.caret;
-    }
-
-    /// Selects all text.
-    pub fn select_all(&mut self) {
-        self.anchor = 0;
-        self.caret = self.text.len();
-    }
-
-    /// The selected text.
-    pub fn selected(&self) -> &str {
-        &self.text[self.selection()]
-    }
-
-    /// Types or pastes text over the selection. Control characters (line
-    /// breaks in pasted text) are left out.
-    pub fn insert(&mut self, text: &str) {
-        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-        let sel = self.selection();
-        self.text.replace_range(sel.clone(), &clean);
-        self.caret = sel.start + clean.len();
-        self.anchor = self.caret;
-    }
-
-    /// Where a motion leads from the caret.
-    fn target(&self, motion: Motion) -> usize {
-        let (before, after) = self.text.split_at(self.caret);
-        let word = |c: char| c.is_alphanumeric();
-        match motion {
-            Motion::Left => before.char_indices().next_back().map_or(0, |(i, _)| i),
-            Motion::Right => self.caret + after.chars().next().map_or(0, char::len_utf8),
-            Motion::Start => 0,
-            Motion::End => self.text.len(),
-            Motion::WordLeft => {
-                let end = before.trim_end_matches(|c| !word(c));
-                end.trim_end_matches(word).len()
-            }
-            Motion::WordRight => {
-                let rest = after.trim_start_matches(|c| !word(c));
-                self.text.len() - rest.trim_start_matches(word).len()
-            }
-        }
-    }
-
-    /// Moves the caret; `extend` keeps the other end of the selection.
-    pub fn move_caret(&mut self, motion: Motion, extend: bool) {
-        let sel = self.selection();
-        self.caret = match motion {
-            // Without shift, an arrow first collapses the selection.
-            Motion::Left if !extend && !sel.is_empty() => sel.start,
-            Motion::Right if !extend && !sel.is_empty() => sel.end,
-            _ => self.target(motion),
-        };
-        if !extend {
-            self.anchor = self.caret;
-        }
-    }
-
-    /// Deletes the selection, or else what `motion` moves over.
-    pub fn delete(&mut self, motion: Motion) {
-        if self.selection().is_empty() {
-            self.caret = self.target(motion);
-        }
-        self.insert("");
-    }
-
-    /// Puts the caret at an offset (rounded down to a character boundary).
-    pub fn place(&mut self, offset: usize, extend: bool) {
-        let mut at = offset.min(self.text.len());
-        while !self.text.is_char_boundary(at) {
-            at -= 1;
-        }
-        self.caret = at;
-        if !extend {
-            self.anchor = at;
-        }
-    }
-}
+pub use lean_shell::session::{resolve_link, Motion, TextEdit as LineEdit};
 
 /// Percent-encodes a query value.
 fn encode_query(text: &str) -> String {
@@ -190,27 +68,6 @@ pub fn interpret(input: &str, search_url: &str) -> Option<String> {
         }
     }
     search()
-}
-
-/// Where a link on the page at `page` leads; `base` is what relative links
-/// refer to, which `<base href>` can set to anything. `None` if it must not be
-/// followed: other schemes (`javascript:`, `mailto:`), web pages linking to
-/// local files, and `data:` documents.
-pub fn resolve_link(page: &Url, base: &Url, href: &str) -> Option<Url> {
-    let href = href.trim();
-    // Fragments of a `data:` document cannot be joined to other bases.
-    let base = if page.scheme() == "data" && href.starts_with('#') {
-        page
-    } else {
-        base
-    };
-    let url = base.join(href).ok()?;
-    match url.scheme() {
-        "http" | "https" => Some(url),
-        "file" => (page.scheme() == "file").then_some(url),
-        "data" => (page.scheme() == "data" && href.starts_with('#')).then_some(url),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

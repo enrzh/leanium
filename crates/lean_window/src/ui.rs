@@ -18,6 +18,9 @@ const TOOLBAR: f32 = 40.0;
 /// Height of both.
 pub const HEIGHT: f32 = TABS + TOOLBAR;
 
+/// Height of an entry in the list of a `<select>`.
+pub const ROW: f32 = 22.0;
+
 const TEXT: f32 = 13.0;
 const TAB_MAX: f32 = 220.0;
 const NEW_TAB: f32 = 34.0;
@@ -312,6 +315,38 @@ impl Toolbar {
             }
         }
         best.1
+    }
+
+    /// Draws `rows` entries of a list, from `marked.1` on; the entry
+    /// `marked.0` is highlighted. Returns the pixels and their size.
+    pub fn list(
+        &self,
+        options: &[(String, bool)],
+        marked: (usize, usize),
+        rows: usize,
+        width: f32,
+        scale: f32,
+    ) -> (Box<[u32]>, (u32, u32)) {
+        let height = rows as f32 * ROW;
+        let mut l = DisplayList::new();
+        l.fill_rect(Rect::new(0.0, 0.0, width, height), Color::rgb(118, 118, 118));
+        l.fill_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), SURFACE);
+        l.push_clip_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0));
+        for (i, (label, usable)) in options.iter().enumerate().skip(marked.1).take(rows) {
+            let y = (i - marked.1) as f32 * ROW;
+            let on = i == marked.0 && *usable;
+            if on {
+                l.fill_rect(Rect::new(1.0, y, width - 2.0, ROW), ACCENT);
+            }
+            let color = if on { SURFACE } else if *usable { INK } else { FAINT };
+            self.text(&mut l, label, TEXT, 7.0, y + ROW / 2.0, color);
+        }
+        l.pop_clip();
+        let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
+        match render(&l, &self.images, &self.fonts, w, h, scale, Color::TRANSPARENT) {
+            Ok(p) => (to_argb(&p), (w, h)),
+            Err(_) => (Box::default(), (0, 0)),
+        }
     }
 
     /// Draws lines of text on a dark panel. Returns the pixels and their size.

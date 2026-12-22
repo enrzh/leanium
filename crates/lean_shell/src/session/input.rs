@@ -50,6 +50,8 @@ pub struct Overlay {
     pub fixed: bool,
     /// The caret in the focused text field.
     pub caret: Option<Rect>,
+    /// Its colour as red, green, blue: that of the text.
+    pub ink: [u8; 3],
     /// Selected text.
     pub selection: Vec<Rect>,
     /// Around the focused element.
@@ -1105,6 +1107,7 @@ impl PageSession<'_> {
         let native = {
             let v = self.view.borrow();
             let style = v.styles.as_ref().and_then(|s| s.get(focus));
+            out.ink = style.map_or([0; 3], |s| [s.text.color.r, s.text.color.g, s.text.color.b]);
             style.is_some_and(|s| s.rare.appearance != Appearance::None)
         };
         if self.input.ring || (self.input.edit.is_some() && native) {

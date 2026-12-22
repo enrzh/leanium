@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_window::input::{Key, Mods};
+use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
 use lean_window::{offscreen, Browser, Options};
 use winit::application::ApplicationHandler;
@@ -27,6 +28,8 @@ usage: leanium-window [OPTIONS] [URL]
   --search-url URL    search engine; %s stands for the search term
   --http-cache-mb N   size of the HTTP cache (default 8, 0 turns it off)
   --no-images         do not load images
+  --console           print what pages write to the console
+  --freeze-after S    freeze pages in background tabs after S seconds (default 300)
   --script FILE       run a script (see lean_window::script), then quit
   --offscreen         with --script: do not open a window
 
@@ -89,6 +92,14 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or(format!("not a size: {v}"))?;
                 a.options.http_cache_bytes = mb << 20;
             }
+            "--freeze-after" => {
+                let v = value()?;
+                let seconds = v.parse().ok().and_then(|s| Duration::try_from_secs_f64(s).ok());
+                a.options.freeze_after = seconds
+                    .filter(|d| d.as_secs() < 1 << 30)
+                    .ok_or(format!("not a time: {v}"))?;
+            }
+            "--console" => a.options.console = true,
             "--no-images" => a.options.load_images = false,
             "--script" => {
                 let file = value()?;
@@ -268,13 +279,7 @@ impl App {
             o.window.set_title(&title);
             o.title = title;
         }
-        let cursor = if o.browser.over_link() {
-            CursorIcon::Pointer
-        } else if o.browser.over_text() {
-            CursorIcon::Text
-        } else {
-            CursorIcon::Default
-        };
+        let cursor = icon(o.browser.cursor());
         if cursor != o.cursor {
             o.window.set_cursor(cursor);
             o.cursor = cursor;
@@ -299,6 +304,19 @@ impl App {
         self.exit = code;
         el.exit();
     }
+}
+
+/// The pointer shapes of CSS and of the window library have the same names.
+fn icon(cursor: Cursor) -> CursorIcon {
+    let name = format!("{cursor:?}");
+    let mut css = String::new();
+    for (i, c) in name.char_indices() {
+        if c.is_ascii_uppercase() && i > 0 {
+            css.push('-');
+        }
+        css.push(c.to_ascii_lowercase());
+    }
+    css.parse().unwrap_or(CursorIcon::Default)
 }
 
 fn key_of(key: &WinitKey) -> Option<Key> {
@@ -371,7 +389,7 @@ impl ApplicationHandler<Wake> for App {
             }
             // While a script runs, only the script operates the browser.
             _ if self.runner.is_some() => {}
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event, .. } => {
                 // Shortcuts go by the key; text goes by what it produces.
                 let typed = event
                     .text
@@ -385,8 +403,10 @@ impl ApplicationHandler<Wake> for App {
                     }
                     (k, _) => key_of(k),
                 };
-                if let Some(k) = key {
-                    keep = b.key(&k, self.mods, now);
+                match (key, event.state) {
+                    (Some(k), ElementState::Pressed) => keep = b.key(&k, self.mods, now),
+                    (Some(k), ElementState::Released) => b.key_up(&k, self.mods),
+                    _ => {}
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -400,8 +420,9 @@ impl ApplicationHandler<Wake> for App {
                 (MouseButton::Left, ElementState::Released) => {
                     b.pointer_released(self.mods.primary(), now)
                 }
-                (MouseButton::Middle, ElementState::Pressed) => b.middle_pressed(),
+                (MouseButton::Middle, ElementState::Pressed) => b.middle_pressed(now),
                 (MouseButton::Middle, ElementState::Released) => b.pointer_released(true, now),
+                (MouseButton::Right, state) => b.secondary(state == ElementState::Pressed, self.mods, now),
                 (MouseButton::Back, ElementState::Pressed) => b.traverse(-1, now),
                 (MouseButton::Forward, ElementState::Pressed) => b.traverse(1, now),
                 _ => {}

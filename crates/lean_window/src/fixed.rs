@@ -25,17 +25,59 @@ pub const SHIFT: f32 = 8192.0;
 /// Room around a box for its shadow and overflowing content.
 const MARGIN: f32 = 24.0;
 
-/// Paints the fixed boxes. Returns pictures that do not overlap, with their
-/// position in the viewport in device pixels.
-pub fn paint(
+/// The fixed boxes, recorded but not painted.
+pub struct Recorded {
+    list: DisplayList,
+    parts: Vec<PxRect>,
+    scale: f32,
+}
+
+impl Recorded {
+    /// Whether painting `other` gives the same pictures.
+    pub fn same(&self, other: &Recorded) -> bool {
+        self.parts == other.parts && self.scale == other.scale && equal(&self.list, &other.list)
+    }
+
+    /// Paints pictures that do not overlap, with their position in the
+    /// viewport in device pixels.
+    pub fn paint(&self, fonts: &FontContext, images: &ImageStore) -> Vec<(PxRect, Pixmap)> {
+        let paint = |r: &PxRect| {
+            let region = DeviceRect { x: r.x, y: r.y, width: r.w as u32, height: r.h as u32 };
+            render_region(&self.list, images, fonts, self.scale, Color::TRANSPARENT, region).ok()
+        };
+        self.parts.iter().filter_map(|r| Some((*r, paint(r)?))).collect()
+    }
+}
+
+/// Whether two lists paint the same. SEAM: `DisplayList` cannot be compared,
+/// but its description is complete.
+pub fn equal(a: &DisplayList, b: &DisplayList) -> bool {
+    use std::fmt::Write;
+    /// Accepts only a given text.
+    struct Expect<'a>(&'a str);
+    impl Write for Expect<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.strip_prefix(s).ok_or(std::fmt::Error)?;
+            Ok(())
+        }
+    }
+    if a.commands().len() != b.commands().len() || a.commands() != b.commands() {
+        return false;
+    }
+    let text = format!("{a:?}");
+    let mut rest = Expect(&text);
+    write!(rest, "{b:?}").is_ok() && rest.0.is_empty()
+}
+
+/// Records the fixed boxes. `None` if there are none.
+pub fn record(
     layout: &LayoutResult,
     fonts: &FontContext,
-    images: &ImageStore,
     boxes: &[Rect],
     viewport: Viewport,
-) -> Vec<(PxRect, Pixmap)> {
+) -> Option<Recorded> {
     if boxes.is_empty() {
-        return Vec::new();
+        return None;
     }
     let scale = viewport.device_pixel_ratio;
     let screen = PxRect::new(
@@ -47,20 +89,7 @@ pub fn paint(
     let below = layout.content_size().height + 100_000.0;
     let area = Rect::new(0.0, below, viewport.width, viewport.height);
     let list = without_canvas(&layout.display_list(fonts, area), area);
-    merge(boxes, scale, screen)
-        .into_iter()
-        .filter_map(|r| {
-            let region = DeviceRect {
-                x: r.x,
-                y: r.y,
-                width: r.w as u32,
-                height: r.h as u32,
-            };
-            let pixmap =
-                render_region(&list, images, fonts, scale, Color::TRANSPARENT, region).ok()?;
-            Some((r, pixmap))
-        })
-        .collect()
+    Some(Recorded { list, parts: merge(boxes, scale, screen), scale })
 }
 
 /// Device rectangles that cover the boxes, joined until none overlap.
@@ -238,13 +267,11 @@ mod tests {
             height: 100.0,
             device_pixel_ratio: 1.0,
         };
-        let layers = paint(
-            &layout,
-            &fonts,
-            &images,
-            &[Rect::new(0.0, 0.0, 200.0, 20.0)],
-            viewport,
-        );
+        let boxes = [Rect::new(0.0, 0.0, 200.0, 20.0)];
+        let recorded = record(&layout, &fonts, &boxes, viewport).unwrap();
+        assert!(recorded.same(&record(&layout, &fonts, &boxes, viewport).unwrap()));
+        assert!(!recorded.same(&record(&layout, &fonts, &[Rect::new(0.0, 9.0, 90.0, 9.0)], viewport).unwrap()));
+        let layers = recorded.paint(&fonts, &images);
         assert_eq!(layers.len(), 1);
         let (rect, pixmap) = &layers[0];
         assert_eq!((rect.w, rect.h), (200, 44));

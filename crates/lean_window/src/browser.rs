@@ -11,14 +11,13 @@ use std::time::{Duration, Instant};
 
 use lean_net::{Client, ClientConfig, MemoryCookieJar};
 use lean_paint::Rect;
+use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::Viewport;
 
 use crate::clipboard;
 use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
-use crate::page::{
-    HitPurpose, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Query, Shared, Waker,
-};
+use crate::page::{Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::scroll::Scroll;
 use crate::stats::{FrameSample, FrameStats};
 use crate::threads::Threads;
@@ -34,6 +33,13 @@ const RESIZE_DELAY: Duration = Duration::from_millis(80);
 const TIDY_DELAY: Duration = Duration::from_secs(2);
 /// Time between frames of the loading indicator.
 const LOADING_FRAME: Duration = Duration::from_millis(50);
+/// After scrolling, the page learns what is under the pointer once it has
+/// been still for this long.
+const HOVER_DELAY: Duration = Duration::from_millis(100);
+/// A page that wants to see the wheel first gets this long to answer.
+const WHEEL_PATIENCE: Duration = Duration::from_millis(150);
+/// Scripts can open tabs for this long after a click or key press.
+const ACTIVATION: Duration = Duration::from_secs(5);
 /// Vertical distance of an arrow key press or wheel notch in CSS px.
 pub const LINE: f32 = 40.0;
 
@@ -46,6 +52,10 @@ pub struct Options {
     pub load_images: bool,
     /// Bytes of the shared HTTP cache, which makes going back fast.
     pub http_cache_bytes: usize,
+    /// Print what pages write to the console.
+    pub console: bool,
+    /// Pages in background tabs are frozen after this time.
+    pub freeze_after: Duration,
 }
 
 impl Default for Options {
@@ -54,6 +64,8 @@ impl Default for Options {
             search_url: "https://html.duckduckgo.com/html/?q=%s".into(),
             load_images: true,
             http_cache_bytes: 8 << 20,
+            console: false,
+            freeze_after: Duration::from_secs(300),
         }
     }
 }
@@ -62,8 +74,22 @@ impl Default for Options {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     New,
+    /// In place of the current entry.
+    Replace,
     Reload,
     Traverse(usize),
+}
+
+/// What a page has told about itself.
+#[derive(Default)]
+struct Live {
+    listens: Listens,
+    cursor: Option<Cursor>,
+    link: Option<String>,
+    overlay: Overlay,
+    popup: Option<Popup>,
+    /// The entry of the list that Enter chooses, and the first one in sight.
+    marked: (usize, usize),
 }
 
 /// A page on its way. The current page stays visible until it can be shown.
@@ -76,6 +102,7 @@ struct Loading {
     loaded: bool,
     info: Option<Box<LayoutInfo>>,
     scroll: (f32, f32),
+    live: Live,
 }
 
 /// The page on screen.
@@ -84,9 +111,27 @@ struct Shown {
     info: Box<LayoutInfo>,
     /// A layout for another window size, shown once its tiles are painted.
     next: Option<Box<LayoutInfo>>,
+    /// Where the page wants to be scrolled to with `next`.
+    next_scroll: Option<(f32, f32)>,
     /// The viewport last asked for.
     asked: Viewport,
     scroll: Scroll,
+    live: Live,
+    /// Wheel movements the page looks at first: number of the command, how
+    /// long to wait, distance, and whether the wheel has notches.
+    wheel: VecDeque<(u64, Instant, (f32, f32), bool)>,
+    /// The last click or key press.
+    touched: Option<Instant>,
+}
+
+impl Shown {
+    /// Where the page is scrolled to when the next layout is shown.
+    fn scroll_after(&self, next: &LayoutInfo) -> (f32, f32) {
+        match self.next_scroll {
+            Some((x, y)) => Scroll::at(x, y, limits(next)).offset(),
+            None => moved_scroll(&self.info, next, self.scroll.offset()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -125,11 +170,6 @@ impl Tab {
     }
 }
 
-/// Without its fragment.
-fn document_url(url: &str) -> &str {
-    url.split('#').next().unwrap_or(url)
-}
-
 fn limits(info: &LayoutInfo) -> (f32, f32) {
     (
         info.content.0 - info.viewport.width,
@@ -146,6 +186,30 @@ fn view_of(info: &LayoutInfo, scroll: (f32, f32), area: PxRect) -> PxRect {
         area.w,
         area.h,
     )
+}
+
+/// Where a scroll offset is in a new layout: at the same fraction of the page
+/// if the width changed.
+fn moved_scroll(old: &LayoutInfo, new: &LayoutInfo, (x, y): (f32, f32)) -> (f32, f32) {
+    let y = if old.viewport.width == new.viewport.width || old.content.1 <= 0.0 {
+        y
+    } else {
+        y * new.content.1 / old.content.1
+    };
+    Scroll::at(x, y, limits(new)).offset()
+}
+
+/// The tiles that a layout still needs, given what the one on screen shares
+/// with it.
+fn lacks(tiles: &TileCache, info: &LayoutInfo, keys: &[TileKey]) -> Vec<TileKey> {
+    let (from, same) = &info.same;
+    let there = |k: &TileKey| {
+        tiles.contains(k)
+            || (k.layout == info.layout
+                && same.contains(&(k.col, k.row))
+                && tiles.contains(&TileKey { layout: *from, ..*k }))
+    };
+    keys.iter().filter(|k| !there(k)).copied().collect()
 }
 
 /// The debug panel as drawn last.
@@ -184,9 +248,16 @@ pub struct Browser {
     focused: bool,
     hover: Option<Zone>,
     pointer: (f32, f32),
-    pressed: Option<(f32, f32)>,
+    /// The button that went down in the page, and with which modifiers.
+    pressed: Option<(u8, Mods)>,
     selecting: bool,
-    over_link: bool,
+    hover_at: Option<Instant>,
+    /// When the oldest input came whose effect on the page is not shown yet.
+    acted_at: Option<Instant>,
+    /// Times from input to the frame that shows its effect, in ms.
+    updates: VecDeque<f32>,
+    /// The frame drawn next shows an update of the page.
+    updated: bool,
     /// Paint tiles before they are visible; off while nothing moves.
     prefetch: bool,
     resize_at: Option<Instant>,
@@ -196,6 +267,8 @@ pub struct Browser {
     panel_on: bool,
     panel: Option<Panel>,
     found_link: Option<Option<Rect>>,
+    evaluated: Option<Result<String, String>>,
+    contains: Option<bool>,
     missing: usize,
     /// Frame times.
     pub stats: FrameStats,
@@ -212,11 +285,10 @@ impl Browser {
             max_idle_connections: 6,
             ..ClientConfig::default()
         });
-        let shared = Shared {
-            client: Arc::new(client),
-            threads: Threads::default(),
-            load_images: options.load_images,
-        };
+        let mut session = SessionOptions { freeze_after: options.freeze_after, ..SessionOptions::default() };
+        session.load.load_images = options.load_images;
+        session.load.scripts.console = options.console;
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), session };
         let mut b = Browser {
             options,
             shared: Arc::new(shared),
@@ -236,7 +308,10 @@ impl Browser {
             pointer: (-1.0, -1.0),
             pressed: None,
             selecting: false,
-            over_link: false,
+            hover_at: None,
+            acted_at: None,
+            updates: VecDeque::new(),
+            updated: false,
             prefetch: true,
             resize_at: None,
             tidy_at: None,
@@ -245,6 +320,8 @@ impl Browser {
             panel_on: false,
             panel: None,
             found_link: None,
+            evaluated: None,
+            contains: None,
             missing: 0,
             stats: FrameStats::default(),
         };
@@ -320,6 +397,8 @@ impl Browser {
             self.resize_at,
             self.tidy_at,
             self.loading_at,
+            self.hover_at,
+            self.shown().and_then(|s| s.wheel.front()).map(|w| w.1),
         ]
         .into_iter()
         .flatten()
@@ -331,12 +410,28 @@ impl Browser {
         self.tab().is_some_and(|t| t.loading.is_some())
     }
 
-    /// Whether everything is loaded, laid out and painted and nothing moves.
+    /// Whether the page is loaded and complete on screen, whatever its scripts
+    /// are doing.
+    pub fn complete(&self) -> bool {
+        self.tab().is_some_and(|t| t.loading.is_none() && t.shown.is_some())
+            && self.resize_at.is_none()
+            && !self.moving()
+            && self.missing == 0
+    }
+
+    /// Whether everything is loaded, laid out and painted, nothing moves and
+    /// no script will run for a while.
     pub fn settled(&self) -> bool {
+        // Before the inbox: a page posts first and rests then.
+        let quiet = |t: &Tab| t.shown.as_ref().is_none_or(|s| s.page.quiet() && s.wheel.is_empty());
+        if !self.tabs.iter().all(quiet) {
+            return false;
+        }
         let laid_out = |s: &Shown| s.next.is_none() && s.asked == s.info.viewport;
         let idle = |t: &Tab| t.loading.is_none() && t.shown.as_ref().is_none_or(laid_out);
         self.tabs.iter().all(idle)
             && self.resize_at.is_none()
+            && self.hover_at.is_none()
             && !self.needs_frame()
             && !self.moving()
             && self.missing == 0
@@ -427,7 +522,21 @@ impl Browser {
 
     /// Whether the pointer is over a link.
     pub fn over_link(&self) -> bool {
-        self.over_link && self.hover.is_none()
+        self.hover.is_none() && self.shown().is_some_and(|s| s.live.link.is_some())
+    }
+
+    /// The shape of the pointer.
+    pub fn cursor(&self) -> Cursor {
+        match self.hover {
+            Some(Zone::UrlBar) => Cursor::Text,
+            Some(_) => Cursor::Default,
+            None => self.shown().and_then(|s| s.live.cursor).unwrap_or(Cursor::Default),
+        }
+    }
+
+    /// Times from input to the frame that shows what a page made of it, in ms.
+    pub fn update_latency(&self) -> impl Iterator<Item = f32> + '_ {
+        self.updates.iter().copied()
     }
 
     /// Whether the pointer is over the address bar.
@@ -453,7 +562,7 @@ impl Browser {
             // A new empty tab is for typing an address.
             self.focused = url == "about:newtab";
         }
-        self.load(at, url, Kind::New, now);
+        self.load(at, Navigation::to(url), Kind::New, now);
     }
 
     /// Shows another tab. The one left keeps its document and drops its tiles
@@ -468,12 +577,17 @@ impl Browser {
 
     fn leave_tab(&mut self) {
         self.tiles.clear();
-        self.over_link = false;
         self.focused = false;
+        self.pressed = None;
+        self.acted_at = None;
         if let Some(t) = self.tabs.get_mut(self.active) {
             if let Some(s) = &mut t.shown {
                 let (x, y) = s.scroll.offset();
                 s.scroll.jump(x, y);
+                s.wheel.clear();
+                if s.live.popup.take().is_some() {
+                    s.page.send(Command::Choose(None));
+                }
                 s.page.set_visible(false);
             }
             if let Some(l) = &t.loading {
@@ -489,7 +603,7 @@ impl Browser {
                 s.page.set_visible(true);
                 if s.asked != viewport {
                     s.asked = viewport;
-                    s.page.relayout(viewport);
+                    s.page.send(Command::Resize(viewport));
                 }
             }
             if let Some(l) = &t.loading {
@@ -509,7 +623,6 @@ impl Browser {
         }
         if index == self.active {
             self.tiles.clear();
-            self.over_link = false;
             self.focused = false;
         }
         self.tabs.remove(index);
@@ -535,37 +648,31 @@ impl Browser {
             return self.open_tab(url, false, now);
         }
         self.focused = false;
-        self.load(self.active, url, Kind::New, now);
+        self.load(self.active, Navigation::to(url), Kind::New, now);
     }
 
-    fn load(&mut self, index: usize, url: &str, kind: Kind, now: Instant) {
+    fn load(&mut self, index: usize, to: Navigation, kind: Kind, now: Instant) {
         let viewport = self.viewport();
         let visible = index == self.active;
         let Some(t) = self.tabs.get_mut(index) else {
             return;
         };
         let scroll = match (kind, &t.shown) {
-            (Kind::New, _) => (0.0, 0.0),
+            (Kind::New | Kind::Replace, _) => (0.0, 0.0),
             (Kind::Reload, Some(s)) => s.scroll.offset(),
             (Kind::Reload, None) => t.history.current().map_or((0.0, 0.0), |e| e.scroll),
             (Kind::Traverse(i), _) => t.history.get(i).map_or((0.0, 0.0), |e| e.scroll),
         };
         // Replacing `loading` drops the handle of the old load, which cancels it.
         t.loading = Some(Loading {
-            page: PageHandle::load(
-                &self.shared,
-                url,
-                viewport,
-                visible,
-                &self.inbox,
-                &self.waker,
-            ),
-            url: url.to_owned(),
+            url: to.url.clone(),
+            page: PageHandle::load(&self.shared, to, viewport, visible, &self.inbox, &self.waker),
             kind,
             started: now,
             loaded: false,
             info: None,
             scroll,
+            live: Live::default(),
         });
         if visible {
             self.loading_at = Some(now + LOADING_FRAME);
@@ -600,13 +707,14 @@ impl Browser {
             Some(s) if s.page.id == entry.document => {
                 t.loading = None;
                 t.history.go_to(to);
+                s.page.send(Command::Travel { url: entry.url.clone(), state: entry.state });
                 s.info.url = entry.url;
                 s.scroll.jump(entry.scroll.0, entry.scroll.1);
                 self.after_move(now);
                 self.sync_address();
                 self.toolbar_dirty = true;
             }
-            _ => self.load(self.active, &entry.url, Kind::Traverse(to), now),
+            _ => self.load(self.active, Navigation::to(entry.url), Kind::Traverse(to), now),
         }
     }
 
@@ -615,7 +723,7 @@ impl Browser {
         self.shared.client.clear_cache();
         let url = self.url().to_owned();
         if !url.is_empty() {
-            self.load(self.active, &url, Kind::Reload, now);
+            self.load(self.active, Navigation::to(url), Kind::Reload, now);
         }
     }
 
@@ -628,20 +736,6 @@ impl Browser {
         self.sync_address();
         self.toolbar_dirty = true;
         self.refresh_tiles();
-    }
-
-    /// Follows a link of the current page.
-    fn follow(&mut self, url: &str, new_tab: bool, now: Instant) {
-        if new_tab {
-            return self.open_tab(url, true, now);
-        }
-        if let (Some(s), Some((base, fragment))) = (self.shown(), url.split_once('#')) {
-            if base == document_url(&s.info.url) {
-                s.page.ask(Query::Anchor(fragment.to_owned()));
-                return;
-            }
-        }
-        self.navigate(url, now);
     }
 
     fn sync_address(&mut self) {
@@ -658,6 +752,8 @@ impl Browser {
 
     /// Handles what pages reported and every timer that is due.
     pub fn update(&mut self, now: Instant) {
+        // Before the inbox, so that all events of these commands are in it.
+        let done = self.shown().filter(|s| !s.wheel.is_empty()).map(|s| (s.page.id, s.page.done()));
         let events: VecDeque<_> =
             std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()));
         for (id, event) in events {
@@ -676,12 +772,17 @@ impl Browser {
             if let Some(s) = self.shown_mut() {
                 if s.asked != viewport {
                     s.asked = viewport;
-                    s.page.relayout(viewport);
+                    s.page.send(Command::Resize(viewport));
                 }
             }
             if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()) {
-                l.page.relayout(viewport);
+                l.page.send(Command::Resize(viewport));
             }
+        }
+        self.settle_wheel(done, now);
+        if self.hover_at.is_some_and(|t| now >= t) {
+            self.hover_at = None;
+            self.send_pointer(MouseKind::Move, Mods::default());
         }
         if self.shown_mut().is_some_and(|s| s.scroll.tick(now)) {
             self.after_move(now);
@@ -736,36 +837,168 @@ impl Browser {
                     self.adopt_layout(index);
                 }
             }
-            PageEvent::Hit { purpose, href } if active && !from_loading => match (purpose, href) {
-                (HitPurpose::Hover, href) => self.over_link = href.is_some(),
-                (HitPurpose::Click, Some(url)) => self.follow(&url, false, now),
-                (HitPurpose::ClickNewTab, Some(url)) => self.follow(&url, true, now),
-                _ => {}
-            },
-            PageEvent::Anchor {
-                fragment,
-                y: Some(y),
-            } if !from_loading => {
-                t.save_scroll();
-                if let Some(s) = &mut t.shown {
-                    s.info.url = format!("{}#{fragment}", document_url(&s.info.url));
-                    t.history.push(Entry {
-                        url: s.info.url.clone(),
-                        title: s.info.title.clone(),
-                        scroll: (0.0, y),
-                        document: id,
-                    });
-                    let x = s.scroll.offset().0;
-                    s.scroll.jump(x, y);
+            PageEvent::Overlay(o) => {
+                match (&mut t.loading, &mut t.shown) {
+                    (Some(l), _) if from_loading => l.live.overlay = o,
+                    (_, Some(s)) => match &mut s.next {
+                        Some(n) => n.overlay = o,
+                        None => s.live.overlay = o,
+                    },
+                    _ => {}
                 }
-                if active {
-                    self.after_move(now);
-                    self.sync_address();
-                }
+                self.show_update(active);
             }
+            PageEvent::Update(command, update) => self.on_update(index, from_loading, command, update, now),
             PageEvent::LinkRect(r) => self.found_link = Some(r),
             PageEvent::Memory(m) if !from_loading || t.shown.is_none() => t.memory = m,
             _ => {}
+        }
+    }
+
+    /// A page has something for the browser to do.
+    fn on_update(&mut self, index: usize, from_loading: bool, command: u64, update: Update, now: Instant) {
+        let active = index == self.active;
+        let Some(t) = self.tabs.get_mut(index) else { return };
+        let live = match (&mut t.loading, &mut t.shown) {
+            (Some(l), _) if from_loading => &mut l.live,
+            (_, Some(s)) => &mut s.live,
+            _ => return,
+        };
+        match update {
+            Update::Listens(l) => live.listens = l,
+            Update::Hover { cursor, link } => (live.cursor, live.link) = (Some(cursor), link),
+            Update::Popup(p) => {
+                live.marked = p.as_ref().and_then(|p| p.selected).map_or((0, 0), |i| (i, i.saturating_sub(5)));
+                live.popup = p;
+                self.show_update(active);
+            }
+            Update::Navigate { to, new_tab: true, .. } => {
+                // A page that nobody has touched opens no tabs.
+                let touched = t.shown.as_mut().filter(|_| !from_loading).and_then(|s| s.touched.take());
+                if touched.is_some_and(|at| now.saturating_duration_since(at) < ACTIVATION) {
+                    let at = self.tabs.len();
+                    self.tabs.push(Tab::default());
+                    self.load(at, to, Kind::New, now);
+                }
+            }
+            Update::Navigate { to, replace, .. } => {
+                let kind = match &t.loading {
+                    Some(l) if from_loading => l.kind,
+                    _ if replace => Kind::Replace,
+                    _ => Kind::New,
+                };
+                self.load(index, to, kind, now);
+            }
+            Update::Reload => {
+                if let Some(s) = t.shown.as_ref().filter(|_| !from_loading) {
+                    let to = Navigation::to(&*s.info.url);
+                    self.load(index, to, Kind::Reload, now);
+                }
+            }
+            Update::Travel(delta) if active && !from_loading => self.traverse(delta as isize, now),
+            Update::SameDocument { url, state, push } => match (&mut t.loading, &mut t.shown) {
+                (Some(l), _) if from_loading => {
+                    if let Some(i) = &mut l.info {
+                        (i.url, i.state) = (url, state);
+                    }
+                }
+                (_, Some(s)) => {
+                    let entry = Entry {
+                        url: url.clone(),
+                        title: s.info.title.clone(),
+                        scroll: s.scroll.offset(),
+                        document: s.page.id,
+                        state,
+                    };
+                    s.info.url = url;
+                    if push {
+                        t.save_scroll();
+                        t.history.push(entry);
+                    } else if let Some(e) = t.history.current_mut() {
+                        *e = entry;
+                    }
+                    if active {
+                        self.sync_address();
+                    }
+                }
+                _ => {}
+            },
+            Update::ScrollTo(x, y) => match (&mut t.loading, &mut t.shown) {
+                (Some(l), _) if from_loading => {
+                    l.scroll = l.info.as_ref().map_or((x, y), |i| Scroll::at(x, y, limits(i)).offset());
+                    self.refresh_tiles();
+                }
+                (_, Some(s)) => {
+                    if s.next.is_some() {
+                        s.next_scroll = Some((x, y));
+                    } else {
+                        s.scroll.jump(x, y);
+                    }
+                    if active {
+                        self.after_move(now);
+                    }
+                }
+                _ => {}
+            },
+            Update::Title(title) => {
+                match (&mut t.loading, &mut t.shown) {
+                    (Some(l), _) if from_loading => {
+                        if let Some(i) = &mut l.info {
+                            i.title = title;
+                        }
+                    }
+                    (_, Some(s)) => {
+                        if let Some(n) = &mut s.next {
+                            n.title.clone_from(&title);
+                        }
+                        if let Some(e) = t.history.current_mut().filter(|e| e.document == s.page.id) {
+                            e.title.clone_from(&title);
+                        }
+                        s.info.title = title;
+                    }
+                    _ => {}
+                }
+                self.toolbar_dirty = true;
+            }
+            Update::Clipboard(text) if active && !from_loading => clipboard::write(&text),
+            Update::KeyDefault(key, mods) if active && !from_loading => self.scroll_key(&key, mods, now),
+            Update::WheelDefault { delta, notched } => {
+                // The answer may come too late.
+                if let Some(s) = t.shown.as_mut().filter(|_| !from_loading) {
+                    if let Some(i) = s.wheel.iter().position(|w| w.0 == command) {
+                        s.wheel.remove(i);
+                        if active {
+                            self.scroll_now(delta, notched, now);
+                        }
+                    }
+                }
+            }
+            Update::Evaluated(result) => self.evaluated = Some(result),
+            Update::Contains(yes) => self.contains = Some(yes),
+            _ => {}
+        }
+    }
+
+    /// Drops wheel movements that the page has prevented, and goes on with
+    /// those that it takes too long to look at.
+    fn settle_wheel(&mut self, done: Option<(u64, u64)>, now: Instant) {
+        let Some(s) = self.shown_mut() else { return };
+        if let Some((_, done)) = done.filter(|d| d.0 == s.page.id) {
+            s.wheel.retain(|w| w.0 > done);
+        }
+        while let Some((_, _, delta, notched)) = self.shown_mut().and_then(|s| {
+            let late = s.wheel.front().is_some_and(|w| now >= w.1);
+            if late { s.wheel.pop_front() } else { None }
+        }) {
+            self.scroll_now(delta, notched, now);
+        }
+    }
+
+    /// The next frame shows what the page made of the last input.
+    fn show_update(&mut self, active: bool) {
+        if active {
+            self.dirty = true;
+            self.updated = true;
         }
     }
 
@@ -780,8 +1013,9 @@ impl Browser {
             page,
             url: _,
             kind,
-            info: Some(info),
+            info: Some(mut info),
             scroll,
+            mut live,
             ..
         }) = t.loading.take()
         else {
@@ -793,12 +1027,13 @@ impl Browser {
             title: info.title.clone(),
             scroll,
             document: page.id,
+            state: info.state,
         };
         // Opening the current address again does not add an entry.
         let same = t.history.current().is_some_and(|e| e.url == entry.url);
         match kind {
             Kind::New if !same => t.history.push(entry),
-            Kind::New | Kind::Reload => match t.history.current_mut() {
+            Kind::New | Kind::Replace | Kind::Reload => match t.history.current_mut() {
                 Some(e) => *e = entry,
                 None => t.history.push(entry),
             },
@@ -812,21 +1047,28 @@ impl Browser {
         t.memory = PageMemory::default();
         let asked = info.viewport;
         let limit = limits(&info);
+        page.show(info.layout);
+        page.send(Command::Scroll(scroll.0, scroll.1));
+        live.overlay = std::mem::take(&mut info.overlay);
         // Dropping the old page ends its thread.
         let s = t.shown.insert(Shown {
             page,
             info,
             next: None,
+            next_scroll: None,
             asked,
             scroll: Scroll::at(scroll.0, scroll.1, limit),
+            live,
+            wheel: VecDeque::new(),
+            touched: None,
         });
         if active {
             if s.asked != viewport && self.resize_at.is_none() {
                 s.asked = viewport;
-                s.page.relayout(viewport);
+                s.page.send(Command::Resize(viewport));
             }
             self.loading_at = None;
-            self.over_link = false;
+            self.pressed = None;
             self.sync_address();
             self.after_move(now);
         }
@@ -838,28 +1080,20 @@ impl Browser {
         let Some(s) = self.tabs.get_mut(index).and_then(|t| t.shown.as_mut()) else {
             return;
         };
-        let Some(next) = s.next.take() else { return };
-        let (x, y) = Self::moved_scroll(&s.info, &next, s.scroll.offset());
+        let Some(mut next) = s.next.take() else { return };
+        let (x, y) = s.scroll_after(&next);
+        s.next_scroll = None;
+        self.tiles.rename(next.same.0, next.layout, &next.same.1);
         s.scroll.set_limits(limits(&next));
         if (x, y) != s.scroll.offset() {
             s.scroll.jump(x, y);
         }
         // The URL may have got another fragment since the page was loaded.
-        let url = std::mem::take(&mut s.info.url);
+        next.url = std::mem::take(&mut s.info.url);
+        s.live.overlay = std::mem::take(&mut next.overlay);
         s.info = next;
-        s.info.url = url;
-        self.dirty = true;
-    }
-
-    /// Where a scroll offset is in a new layout: at the same fraction of the
-    /// page if the width changed.
-    fn moved_scroll(old: &LayoutInfo, new: &LayoutInfo, (x, y): (f32, f32)) -> (f32, f32) {
-        let y = if old.viewport.width == new.viewport.width || old.content.1 <= 0.0 {
-            y
-        } else {
-            y * new.content.1 / old.content.1
-        };
-        Scroll::at(x, y, limits(new)).offset()
+        s.page.show(s.info.layout);
+        self.show_update(index == self.active);
     }
 
     // ----- tiles -----
@@ -877,10 +1111,7 @@ impl Browser {
             shown_layout = s.info.layout;
             views.push((s.info.layout, view_of(&s.info, s.scroll.offset(), area)));
             if let Some(n) = &s.next {
-                views.push((
-                    n.layout,
-                    view_of(n, Self::moved_scroll(&s.info, n, s.scroll.offset()), area),
-                ));
+                views.push((n.layout, view_of(n, s.scroll_after(n), area)));
             }
             new.append(&mut s.page.take_tiles());
         }
@@ -904,9 +1135,8 @@ impl Browser {
             self.dirty |= self.tiles.insert(key, tile, *view) && on_screen;
         }
         let complete = |info: &LayoutInfo, scroll| {
-            visible(view_of(info, scroll, area), info.content_px, info.layout)
-                .iter()
-                .all(|k| self.tiles.contains(k))
+            let keys = visible(view_of(info, scroll, area), info.content_px, info.layout);
+            lacks(&self.tiles, info, &keys).is_empty()
         };
         let commit = t
             .loading
@@ -915,10 +1145,7 @@ impl Browser {
             == Some(true);
         let adopt = t.shown.as_ref().and_then(|s| {
             let n = s.next.as_ref()?;
-            Some(complete(
-                n,
-                Self::moved_scroll(&s.info, n, s.scroll.offset()),
-            ))
+            Some(complete(n, s.scroll_after(n)))
         }) == Some(true);
         if commit {
             self.commit(self.active, now);
@@ -940,16 +1167,17 @@ impl Browser {
         if let Some(l) = &t.loading {
             if let Some(i) = &l.info {
                 keep.extend(visible(view_of(i, l.scroll, area), i.content_px, i.layout));
-                l.page.want_tiles(self.absent(&keep));
+                l.page.want_tiles(lacks(&self.tiles, i, &keep));
             }
         }
         if let Some(s) = &t.shown {
             let from = keep.len();
             if let Some(n) = &s.next {
                 // The page can only paint its newest layout.
-                let scroll = Self::moved_scroll(&s.info, n, s.scroll.offset());
-                keep.extend(visible(view_of(n, scroll, area), n.content_px, n.layout));
-                s.page.want_tiles(self.absent(&keep[from..]));
+                keep.extend(visible(view_of(n, s.scroll_after(n), area), n.content_px, n.layout));
+                s.page.want_tiles(lacks(&self.tiles, n, &keep[from..]));
+                let old = |&(col, row): &(u32, u32)| TileKey { layout: n.same.0, col, row };
+                keep.extend(n.same.1.iter().map(old).filter(|k| self.tiles.contains(k)));
                 keep.extend(visible(
                     view_of(&s.info, s.scroll.offset(), area),
                     s.info.content_px,
@@ -963,18 +1191,11 @@ impl Browser {
                     let dir = s.scroll.direction();
                     keep.extend(ahead(view, s.info.content_px, s.info.layout, dir, room));
                 }
-                s.page.want_tiles(self.absent(&keep[from..]));
+                s.page.want_tiles(lacks(&self.tiles, &s.info, &keep[from..]));
             }
         }
         let keep: std::collections::HashSet<TileKey> = keep.into_iter().collect();
         self.tiles.retain(|k| keep.contains(k));
-    }
-
-    fn absent(&self, keys: &[TileKey]) -> Vec<TileKey> {
-        keys.iter()
-            .filter(|k| !self.tiles.contains(k))
-            .copied()
-            .collect()
     }
 
     /// The page was scrolled.
@@ -983,7 +1204,13 @@ impl Browser {
         self.prefetch = true;
         self.tidy_at = Some(now + TIDY_DELAY);
         self.refresh_tiles();
-        self.ask_hover();
+        if let Some(s) = self.shown() {
+            let (x, y) = s.scroll.offset();
+            s.page.send(Command::Scroll(x, y));
+        }
+        if self.in_page() {
+            self.hover_at = Some(now + HOVER_DELAY);
+        }
     }
 
     // ----- input -----
@@ -1002,46 +1229,138 @@ impl Browser {
             self.hover = zone;
             self.toolbar_dirty = true;
         }
-        self.ask_hover();
+        if let Some(row) = self.popup_row() {
+            if let Some(s) = self.shown_mut() {
+                s.live.marked.0 = row;
+                self.dirty = true;
+            }
+        } else if self.in_page() || self.pressed.is_some() {
+            self.hover_at = None;
+            let mods = self.pressed.map_or_else(Mods::default, |p| p.1);
+            self.send_pointer(MouseKind::Move, mods);
+        } else {
+            self.leave_page();
+        }
     }
 
     /// The pointer left the window.
     pub fn pointer_left(&mut self) {
         self.pointer = (-1.0, -1.0);
-        self.over_link = false;
+        self.hover_at = None;
+        self.leave_page();
         if self.hover.take().is_some() {
             self.toolbar_dirty = true;
         }
     }
 
-    /// The pointer relative to the page area, if it is inside.
-    fn page_point(&self) -> Option<(f32, f32)> {
-        let (x, y) = self.pointer;
-        (x >= 0.0 && y >= ui::HEIGHT).then_some((x, y - ui::HEIGHT))
-    }
-
-    fn ask_hover(&mut self) {
-        match self.page_point() {
-            Some(_) => self.ask_hit(HitPurpose::Hover),
-            None => self.over_link = false,
+    /// Nothing of the page is under the pointer any more.
+    fn leave_page(&mut self) {
+        if let Some(s) = self.shown_mut() {
+            if s.live.cursor.take().is_some() {
+                s.live.link = None;
+                let (point, mods) = ((-1.0, -1.0), Mods::default());
+                s.page.send(Command::Mouse { kind: MouseKind::Leave, point, mods });
+            }
         }
     }
 
-    fn ask_hit(&self, purpose: HitPurpose) {
-        if let (Some(point), Some(s)) = (self.page_point(), self.shown()) {
-            s.page.ask(Query::Hit {
-                point,
-                scroll: s.scroll.offset(),
-                purpose,
-            });
+    /// Whether the pointer is over the page.
+    fn in_page(&self) -> bool {
+        self.pointer.0 >= 0.0 && self.pointer.1 >= ui::HEIGHT
+    }
+
+    /// Tells the page what the pointer does.
+    fn send_pointer(&mut self, kind: MouseKind, mods: Mods) {
+        let point = (self.pointer.0, self.pointer.1 - ui::HEIGHT);
+        if let Some(s) = self.shown() {
+            s.page.send(Command::Mouse { kind, point, mods });
         }
+    }
+
+    /// The user does something to the page.
+    fn touch(&mut self, now: Instant) {
+        self.acted_at.get_or_insert(now);
+        if let Some(s) = self.shown_mut() {
+            s.touched = Some(now);
+        }
+    }
+
+    /// A button went down in the page.
+    fn press(&mut self, button: u8, mods: Mods, now: Instant) {
+        if self.shown().is_some_and(|s| s.live.popup.is_some()) {
+            let row = self.popup_row();
+            return self.choose(row);
+        }
+        self.touch(now);
+        self.pressed = Some((button, mods));
+        self.send_pointer(MouseKind::Down(button), mods);
+    }
+
+    /// The secondary button went down, or up.
+    pub fn secondary(&mut self, down: bool, mods: Mods, now: Instant) {
+        if down && self.in_page() {
+            self.press(2, mods, now);
+        } else if self.pressed.take_if(|p| p.0 == 2).is_some() {
+            self.send_pointer(MouseKind::Up(2), mods);
+        }
+    }
+
+    /// Ends the list of a `<select>`.
+    fn choose(&mut self, option: Option<usize>) {
+        if let Some(s) = self.shown_mut() {
+            let usable = |p: &Popup| option.is_none_or(|i| p.options.get(i).is_some_and(|o| o.1));
+            if s.live.popup.as_ref().is_some_and(usable) {
+                s.live.popup = None;
+                s.page.send(Command::Choose(option));
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Where the open list is in the window (CSS px).
+    fn popup_rect(&self) -> Option<(Rect, usize)> {
+        let s = self.shown()?;
+        let p = s.live.popup.as_ref()?;
+        let (x, y) = if p.fixed { (0.0, 0.0) } else { s.scroll.offset() };
+        let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
+        let (left, top) = (p.rect.x - x, p.rect.y - y + ui::HEIGHT);
+        let below = h - top - p.rect.height;
+        let above = top - ui::HEIGHT;
+        let up = below < 4.0 * ui::ROW && above > below;
+        let room = (if up { above } else { below } / ui::ROW).floor().max(1.0) as usize;
+        let rows = p.options.len().clamp(1, room.min(20));
+        let height = rows as f32 * ui::ROW;
+        let width = p.rect.width.max(80.0).min(w);
+        let y = if up { top - height } else { top + p.rect.height };
+        Some((Rect::new(left.clamp(0.0, (w - width).max(0.0)), y, width, height), rows))
+    }
+
+    /// The entry of the open list under the pointer.
+    fn popup_row(&self) -> Option<usize> {
+        let (r, _) = self.popup_rect()?;
+        let live = &self.shown()?.live;
+        let (x, y) = (self.pointer.0 - r.x, self.pointer.1 - r.y);
+        let inside = x >= 0.0 && y >= 0.0 && x < r.width && y < r.height;
+        let row = live.marked.1 + (y / ui::ROW) as usize;
+        (inside && row < live.popup.as_ref()?.options.len()).then_some(row)
+    }
+
+    /// Moves the mark in the open list and keeps it in sight.
+    fn mark(&mut self, step: isize) {
+        let rows = self.popup_rect().map_or(1, |p| p.1);
+        let Some(s) = self.shown_mut() else { return };
+        let Some(p) = &s.live.popup else { return };
+        let last = p.options.len().saturating_sub(1);
+        let (at, top) = s.live.marked;
+        let at = at.saturating_add_signed(step).min(last);
+        s.live.marked = (at, top.clamp((at + 1).saturating_sub(rows), at));
+        self.dirty = true;
     }
 
     /// The primary button went down. Returns false if the last tab was closed.
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
         let (x, y) = self.pointer;
-        self.pressed = Some(self.pointer);
         let zone = ui::zone_at(self.size.0 as f32 / self.scale, self.tabs.len(), x, y);
         if zone != Some(Zone::UrlBar) && self.focused {
             self.focused = false;
@@ -1062,47 +1381,71 @@ impl Browser {
                 self.toolbar_dirty = true;
             }
             Some(Zone::UrlBar) => self.focus_address(),
+            None if y >= ui::HEIGHT => self.press(0, mods, now),
             None => {}
         }
         true
     }
 
-    /// A button went up: a click if the pointer has not moved. `new_tab` is
-    /// for the middle button and for the shortcut modifier.
+    /// The primary or middle button went up. `new_tab` is for the middle
+    /// button and for the shortcut modifier.
     pub fn pointer_released(&mut self, new_tab: bool, now: Instant) {
         self.selecting = false;
-        let Some((x, y)) = self.pressed.take() else {
-            return;
-        };
-        let near = (x - self.pointer.0).hypot(y - self.pointer.1) < 5.0;
-        if near && y >= ui::HEIGHT {
-            self.input_at.get_or_insert(now);
-            self.ask_hit(if new_tab {
-                HitPurpose::ClickNewTab
+        let Some((button, mut mods)) = self.pressed.take_if(|p| p.0 != 2) else { return };
+        self.input_at.get_or_insert(now);
+        self.touch(now);
+        if new_tab && button == 0 {
+            if cfg!(target_os = "macos") {
+                mods.meta = true;
             } else {
-                HitPurpose::Click
-            });
+                mods.ctrl = true;
+            }
         }
+        self.send_pointer(MouseKind::Up(button), mods);
     }
 
     /// The middle button went down.
-    pub fn middle_pressed(&mut self) {
-        self.pressed = Some(self.pointer);
+    pub fn middle_pressed(&mut self, now: Instant) {
+        if self.in_page() {
+            self.press(1, Mods::default(), now);
+        }
     }
 
     /// Trackpad movement in CSS px; positive is further down the page.
     pub fn scroll_pixels(&mut self, dx: f32, dy: f32, now: Instant) {
-        self.input_at.get_or_insert(now);
-        if self.shown_mut().is_some_and(|s| s.scroll.by(dx, dy)) {
-            self.after_move(now);
-        }
+        self.wheel((dx, dy), false, now);
     }
 
     /// Wheel notches; positive is further down the page.
     pub fn scroll_lines(&mut self, dx: f32, dy: f32, now: Instant) {
+        self.wheel((dx * LINE, dy * LINE), true, now);
+    }
+
+    fn wheel(&mut self, delta: (f32, f32), notched: bool, now: Instant) {
         self.input_at.get_or_insert(now);
-        if let Some(s) = self.shown_mut() {
-            s.scroll.ease_by(dx * LINE, dy * LINE, now);
+        if self.shown().is_some_and(|s| s.live.popup.is_some()) {
+            return self.mark(if delta.1 > 0.0 { 1 } else { -1 });
+        }
+        let point = (self.pointer.0, self.pointer.1 - ui::HEIGHT);
+        let Some(s) = self.shown_mut() else { return };
+        let listens = s.live.listens;
+        if listens.wheel {
+            let mods = Mods::default();
+            let number = s.page.send(Command::Wheel { point, delta, mods, notched });
+            if listens.blocking_wheel {
+                s.wheel.push_back((number, now + WHEEL_PATIENCE, delta, notched));
+                return;
+            }
+        }
+        self.scroll_now(delta, notched, now);
+    }
+
+    fn scroll_now(&mut self, (dx, dy): (f32, f32), notched: bool, now: Instant) {
+        let Some(s) = self.shown_mut() else { return };
+        if notched {
+            s.scroll.ease_by(dx, dy, now);
+        } else if s.scroll.by(dx, dy) {
+            self.after_move(now);
         }
     }
 
@@ -1123,6 +1466,7 @@ impl Browser {
     }
 
     fn focus_address(&mut self) {
+        self.choose(None);
         self.focused = true;
         self.edit.select_all();
         self.toolbar_dirty = true;
@@ -1142,9 +1486,18 @@ impl Browser {
         true
     }
 
+    /// A key was released.
+    pub fn key_up(&mut self, key: &Key, mods: Mods) {
+        if let Some(s) = self.shown().filter(|s| !self.focused && s.live.listens.keys) {
+            s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
+        }
+    }
+
     /// Keys that work everywhere. `None` if the key is none of them.
     fn shortcut(&mut self, key: &Key, mods: Mods, now: Instant) -> Option<bool> {
         let count = self.tabs.len().max(1);
+        // In a text field these move by words.
+        let editing = self.focused || self.shown().is_some_and(|s| s.live.listens.editing);
         match key {
             Key::F(5) => self.reload(now),
             Key::F(12) => {
@@ -1156,8 +1509,8 @@ impl Browser {
                 let step = if mods.shift { count - 1 } else { 1 };
                 self.select_tab((self.active + step) % count);
             }
-            Key::Left if mods.alt && !self.focused => self.traverse(-1, now),
-            Key::Right if mods.alt && !self.focused => self.traverse(1, now),
+            Key::Left if mods.alt && !editing => self.traverse(-1, now),
+            Key::Right if mods.alt && !editing => self.traverse(1, now),
             Key::Text(t) if mods.primary() && !mods.alt => match t.to_lowercase().as_str() {
                 "l" => self.focus_address(),
                 "t" => self.open_tab("about:newtab", false, now),
@@ -1231,6 +1584,36 @@ impl Browser {
             return self.stop();
         }
         let Some(s) = self.shown_mut() else { return };
+        if let Some(p) = &s.live.popup {
+            let page = p.options.len().min(10) as isize;
+            match key {
+                Key::Up => self.mark(-1),
+                Key::Down => self.mark(1),
+                Key::PageUp => self.mark(-page),
+                Key::PageDown => self.mark(page),
+                Key::Enter => {
+                    let at = s.live.marked.0;
+                    self.touch(now);
+                    self.choose(Some(at));
+                }
+                Key::Escape | Key::Tab => self.choose(None),
+                _ => {}
+            }
+            return;
+        }
+        // Scrolling does not wait for a page that has no use for keys.
+        if !s.live.listens.keys && *key != Key::Tab {
+            return self.scroll_key(key, mods, now);
+        }
+        let pastes = s.live.listens.editing && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
+        let paste = pastes.then(clipboard::read);
+        s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
+        self.touch(now);
+    }
+
+    /// Keys that scroll.
+    fn scroll_key(&mut self, key: &Key, mods: Mods, now: Instant) {
+        let Some(s) = self.shown_mut() else { return };
         // Keep some of the old view in sight.
         let page = (s.info.viewport.height * 0.875).max(LINE);
         let x = s.scroll.offset().0;
@@ -1258,8 +1641,36 @@ impl Browser {
     pub fn find_link(&mut self, text: &str) {
         self.found_link = None;
         if let Some(s) = self.shown() {
-            s.page.ask(Query::FindLink(text.to_owned()));
+            s.page.find_link(text);
         }
+    }
+
+    /// Runs a script in the page; [`take_evaluated`](Self::take_evaluated)
+    /// has the result later.
+    pub fn eval(&mut self, source: &str) {
+        self.evaluated = None;
+        if let Some(s) = self.shown() {
+            s.page.send(Command::Eval(source.to_owned()));
+        }
+    }
+
+    /// The result of [`eval`](Self::eval), once it is there.
+    pub fn take_evaluated(&mut self) -> Option<Result<String, String>> {
+        self.evaluated.take()
+    }
+
+    /// Asks whether the visible text of the page contains `text`;
+    /// [`take_contains`](Self::take_contains) has the answer later.
+    pub fn ask_contains(&mut self, text: &str) {
+        self.contains = None;
+        if let Some(s) = self.shown() {
+            s.page.send(Command::Contains(text.to_owned()));
+        }
+    }
+
+    /// The answer to [`ask_contains`](Self::ask_contains), once it is there.
+    pub fn take_contains(&mut self) -> Option<bool> {
+        self.contains.take()
     }
 
     /// The answer to [`find_link`](Self::find_link) in page coordinates, once it is there.
@@ -1324,11 +1735,20 @@ impl Browser {
                         area,
                     );
                 }
+                draw_overlay(&mut f, area, (view.x, view.y), &s.live.overlay, self.scale);
                 if let Some(bar) = scrollbar(area, view.y, i.content_px.1 as i32, self.scale) {
                     f.blend_rect(bar, area, 0x7030_3030);
                 }
             }
             None => f.fill(area, bounds, 0xffff_ffff),
+        }
+
+        if let (Some((r, rows)), Some(s)) = (self.popup_rect(), self.shown()) {
+            if let Some(p) = &s.live.popup {
+                let (pixels, size) = self.toolbar.list(&p.options, s.live.marked, rows, r.width, self.scale);
+                let px = |v: f32| (v * self.scale).round() as i32;
+                f.blend(px(r.x), px(r.y), &pixels, size.0, area);
+            }
         }
 
         let (toolbar, size) = self.toolbar.pixels();
@@ -1382,6 +1802,14 @@ impl Browser {
             moving: self.moving(),
             input: self.input_at.take(),
         };
+        if std::mem::take(&mut self.updated) {
+            if let Some(at) = self.acted_at.take() {
+                if self.updates.len() >= 1000 {
+                    self.updates.pop_front();
+                }
+                self.updates.push_back((presented - at).as_secs_f32() * 1000.0);
+            }
+        }
         self.stats.record(sample, period);
     }
 
@@ -1410,10 +1838,42 @@ impl Browser {
             out.push(format!(
                 "{mark}{} {title}: {:.1} MB",
                 i + 1,
-                mb(t.page.total() + t.tiles)
+                mb(crate::script::total(&t.page) + t.tiles)
             ));
         }
         out
+    }
+}
+
+/// Draws selection, caret and focus ring of a page scrolled by `scroll`
+/// device pixels.
+fn draw_overlay(f: &mut Frame, area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32) {
+    let (dx, dy) = if o.fixed { (0, 0) } else { scroll };
+    let px = |r: &Rect| {
+        let edge = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
+        let (x, y) = (edge(r.x), edge(r.y));
+        PxRect::new(area.x + x - dx, area.y + y - dy, edge(r.right()) - x, edge(r.bottom()) - y)
+    };
+    for r in &o.selection {
+        f.blend_rect(px(r), area, 0x5a09_2951);
+    }
+    if let Some(c) = &o.caret {
+        let mut r = px(c);
+        r.w = (scale.round() as i32).max(1);
+        let [red, green, blue] = o.ink;
+        f.blend_rect(r, area, u32::from_be_bytes([255, red, green, blue]));
+    }
+    if let Some(r) = &o.ring {
+        let (r, t) = (px(r), (2.0 * scale).round() as i32);
+        let (w, h) = (r.w + 2 * t, r.h + 2 * t);
+        for side in [
+            PxRect::new(r.x - t, r.y - t, w, t),
+            PxRect::new(r.x - t, r.y + r.h, w, t),
+            PxRect::new(r.x - t, r.y, t, h - 2 * t),
+            PxRect::new(r.x + r.w, r.y, t, h - 2 * t),
+        ] {
+            f.blend_rect(side, area, 0xff1a_73e8);
+        }
     }
 }
 
@@ -1449,10 +1909,5 @@ mod tests {
         assert_eq!((top.y, top.h), (76, 28));
         let end = scrollbar(area, 59_400, 60_000, 1.0).unwrap();
         assert_eq!(end.y + end.h, 74 + 600 - 2);
-    }
-
-    #[test]
-    fn documents_ignore_fragments() {
-        assert_eq!(document_url("https://a.test/x#y"), "https://a.test/x");
     }
 }

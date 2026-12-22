@@ -251,6 +251,17 @@ impl TileCache {
         self.cache.insert(key, tile, cost).is_ok()
     }
 
+    /// Moves tiles that look the same to another layout.
+    pub fn rename(&mut self, from: u64, to: u64, same: &std::collections::HashSet<(u32, u32)>) {
+        for &(col, row) in same {
+            if let Some(tile) = self.cache.remove(&TileKey { layout: from, col, row }) {
+                let cost = tile.bytes();
+                // Fits, as it was there before.
+                let _ = self.cache.insert(TileKey { layout: to, col, row }, tile, cost);
+            }
+        }
+    }
+
     /// Drops the tiles for which `keep` is false.
     pub fn retain(&mut self, keep: impl Fn(&TileKey) -> bool) {
         let gone: Vec<TileKey> = self

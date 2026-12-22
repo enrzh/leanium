@@ -15,6 +15,8 @@ pub struct Entry {
     /// Which loaded document this entry belongs to. Entries that differ only
     /// in the fragment share it, so moving between them needs no load.
     pub document: u64,
+    /// The number the page knows the entry by; it belongs to `document`.
+    pub state: u32,
 }
 
 /// A list of entries and the current position in it.
@@ -92,6 +94,7 @@ mod tests {
             title: String::new(),
             scroll: (0.0, 0.0),
             document: 0,
+            state: 0,
         }
     }
 
