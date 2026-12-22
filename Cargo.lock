@@ -1503,7 +1503,9 @@ dependencies = [
  "lean_paint",
  "lean_style",
  "nix",
+ "rcgen",
  "ring",
+ "rustls",
 ]
 
 [[package]]
