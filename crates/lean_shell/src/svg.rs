@@ -9,8 +9,7 @@
 //! `lean_style` does not know the paint properties of SVG. [`expose`] repeats
 //! them in the text of a style sheet as custom properties, which cascade,
 //! inherit and resolve `var()` the same way.
-//! SEAM: goes away once `lean_style` has `fill`. Until then `<style>` elements
-//! of the page are not seen, only linked sheets.
+//! SEAM: goes away once `lean_style` has `fill`.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -24,8 +23,10 @@ use lean_style::{ComputedStyle, Display, Rgba, StyleMap, Visibility};
 
 use crate::security::PageSecurity;
 
-/// Inherited paint properties and the custom properties that carry them.
-const PAINT: [(&str, &str); 9] = [
+/// Paint properties and the custom properties that carry them. The last ones
+/// are not inherited, but those only matter on elements without children.
+const PAINT: [(&str, &str); 14] = [
+    ("clip-rule", "--lean-clip-rule"),
     ("fill", "--lean-fill"),
     ("fill-opacity", "--lean-fill-opacity"),
     ("fill-rule", "--lean-fill-rule"),
@@ -35,6 +36,10 @@ const PAINT: [(&str, &str); 9] = [
     ("stroke-linejoin", "--lean-stroke-linejoin"),
     ("stroke-opacity", "--lean-stroke-opacity"),
     ("stroke-width", "--lean-stroke-width"),
+    ("stroke-dashoffset", "--lean-stroke-dashoffset"),
+    ("stroke-miterlimit", "--lean-stroke-miterlimit"),
+    ("stop-color", "--lean-stop-color"),
+    ("stop-opacity", "--lean-stop-opacity"),
 ];
 /// Bytes of drawings kept that the last layout did not use.
 const BUDGET: usize = 2 << 20;
@@ -94,9 +99,14 @@ fn skip(b: &[u8], i: usize) -> usize {
     }
 }
 
+/// Whether a style sheet may have paint properties.
+pub(crate) fn has_paint(css: &str) -> bool {
+    ["fill", "stroke", "stop-", "clip-rule"].iter().any(|p| css.contains(p))
+}
+
 /// Repeats the paint properties of a style sheet as custom properties.
 pub(crate) fn expose(css: String) -> String {
-    if !css.contains("fill") && !css.contains("stroke") {
+    if !has_paint(&css) {
         return css;
     }
     let b = css.as_bytes();
@@ -110,7 +120,7 @@ pub(crate) fn expose(css: String) -> String {
             b'{' | b'}' | b';' => (fresh, i) = (true, i + 1),
             c if c.is_ascii_whitespace() => i += 1,
             b'/' if b.get(i + 1) == Some(&b'*') => i = skip(b, i),
-            b'f' | b's' if fresh => {
+            b'c' | b'f' | b's' if fresh => {
                 fresh = false;
                 let len = b[i..].iter().take_while(|c| c.is_ascii_lowercase() || **c == b'-').count();
                 let known = PAINT.iter().find(|p| p.0.as_bytes() == &b[i..i + len]);
@@ -194,9 +204,51 @@ fn css_color(c: Rgba) -> String {
     }
 }
 
+/// What drawings of one page have in common.
+#[derive(Default)]
+struct Shared {
+    /// The elements with an id, once someone has asked.
+    ids: Option<Ids>,
+    /// Colours that only `lean_style` can read, and what they are.
+    colors: HashMap<(String, Rgba), Option<String>>,
+}
+
+impl Shared {
+    /// `usvg` knows the colours of CSS Color 3. The others are worked out as
+    /// the colour of an element.
+    fn color(&mut self, value: &str, current: Rgba) -> Option<String> {
+        let open = value.find('(')?;
+        let name = value[..open].trim_start();
+        if name.eq_ignore_ascii_case("url") || ["rgb", "rgba"].contains(&name) && value.contains(',') {
+            return None;
+        }
+        if self.colors.len() > 2000 {
+            self.colors.clear();
+        }
+        let work_out = |(value, current): &(String, Rgba)| {
+            let mut doc = lean_dom::parse_html(b"<b>", None);
+            let b = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("b"))?;
+            let css = format!("color:{};background-color:{value}", css_color(*current));
+            doc.set_attr(b, "style", &css).ok()?;
+            let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(1.0, 1.0));
+            let color = styles.get(b)?.visual.background_color.resolve(*current);
+            // Also what a value that is none leaves behind.
+            (color != Rgba::TRANSPARENT).then(|| css_color(color))
+        };
+        // `lean_style` takes it for black inside of functions.
+        let mut value = value.to_owned();
+        while let Some(at) = value.to_ascii_lowercase().find("currentcolor") {
+            value.replace_range(at..at + "currentcolor".len(), &css_color(current));
+        }
+        let key = (value, current);
+        self.colors.entry(key).or_insert_with_key(work_out).clone()
+    }
+}
+
 struct Writer<'a> {
     doc: &'a Document,
     styles: &'a StyleMap,
+    shared: &'a mut Shared,
     /// Whether pictures may be embedded.
     images: bool,
     out: String,
@@ -207,6 +259,44 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// A value of a paint property as `usvg` reads it.
+    fn paint(&mut self, property: &str, value: &str, style: Option<&ComputedStyle>) -> String {
+        let value = substitute(value, style);
+        let value = plain(&value);
+        if matches!(property, "fill" | "stroke" | "stop-color") {
+            let current = style.map_or(Rgba::BLACK, |s| s.text.color);
+            if let Some(color) = self.shared.color(value, current) {
+                return color;
+            }
+        }
+        value.to_owned()
+    }
+
+    /// The declarations of a `style` attribute.
+    fn declarations(&mut self, text: &str, style: Option<&ComputedStyle>, css: &mut String) {
+        let (b, mut at) = (text.as_bytes(), 0);
+        while at < b.len() {
+            let mut end = at;
+            while end < b.len() && b[end] != b';' {
+                end = skip(b, end);
+            }
+            if let Some((name, value)) = text.get(at..end).and_then(|d| d.split_once(':')) {
+                let name = name.trim();
+                // These are part of the computed style.
+                let done = ["color", "transform", "translate", "rotate", "scale", "transform-origin"].contains(&name);
+                if is_name(name.trim_start_matches('-')) && !name.starts_with("--") && !done {
+                    let (value, important) = match value.rsplit_once('!') {
+                        Some((v, i)) if i.trim().eq_ignore_ascii_case("important") => (v, true),
+                        _ => (value, false),
+                    };
+                    let value = self.paint(name, value, style);
+                    let _ = write!(css, "{name}:{value}{};", if important { "!important" } else { "" });
+                }
+            }
+            at = end + 1;
+        }
+    }
+
     /// Notes `url(#id)`.
     fn refer(&mut self, value: &str) {
         for part in value.split("url(").skip(1) {
@@ -280,18 +370,24 @@ impl Writer<'_> {
                 let outer = doc.parent(node).and_then(|p| self.styles.get(p)).and_then(|p| p.custom_property(custom));
                 let own = doc.attr_by_name(node, property).is_some() && outer == Some(value);
                 if !inherited && !own {
-                    let _ = write!(css, "{property}:{};", plain(value));
+                    let value = self.paint(property, value, style);
+                    let _ = write!(css, "{property}:{value};");
                 }
             }
+        }
+        let moved = style.filter(|_| !root).and_then(matrix);
+        if let Some(m) = &moved {
+            self.attribute("transform", m);
         }
         for attr in doc.attrs(node) {
             let name = doc.atom_str(attr.name);
             let skipped = name.starts_with("on")
+                || moved.is_some() && name == "transform"
                 || root && matches!(name, "width" | "height" | "x" | "y" | "transform")
                 || !is_name(name);
             match attr.namespace {
                 _ if skipped => continue,
-                Namespace::None if name == "style" => css.push_str(&substitute(attr.value, style)),
+                Namespace::None if name == "style" => self.declarations(attr.value, style, &mut css),
                 Namespace::None if name == "id" => {
                     self.written.insert(attr.value.to_owned());
                     self.attribute(name, attr.value);
@@ -308,8 +404,12 @@ impl Writer<'_> {
                         self.wanted.extend(value.strip_prefix('#').map(str::to_owned));
                     }
                     let name = if attr.namespace == Namespace::XLink { &*format!("xlink:{name}") } else { name };
-                    let value = substitute(attr.value, style);
-                    self.attribute(name, if PAINT.iter().any(|p| p.0 == name) { plain(&value) } else { &value });
+                    let value = if PAINT.iter().any(|p| p.0 == name) {
+                        self.paint(name, attr.value, style)
+                    } else {
+                        substitute(attr.value, style)
+                    };
+                    self.attribute(name, &value);
                 }
                 _ => {}
             }
@@ -332,6 +432,35 @@ impl Writer<'_> {
     fn close(&mut self, name: &str) {
         let _ = write!(self.out, "</{name}>");
     }
+}
+
+/// The transform that style sheets give an element inside a drawing. It
+/// replaces the attribute.
+fn matrix(style: &ComputedStyle) -> Option<String> {
+    use lean_style::TransformOp as T;
+    if !style.is_transformed() {
+        return None;
+    }
+    let mut all = String::new();
+    // SEAM: percentages refer to the box of the shape, which nobody knows
+    // here. `lean_style` cannot tell its default origin, the centre, from one
+    // that was set; for shapes the default is the origin of the drawing.
+    let (x, y) = (style.rare.transform_origin.x.to_px(), style.rare.transform_origin.y.to_px());
+    let (x, y) = (x.unwrap_or(0.0), y.unwrap_or(0.0));
+    let _ = write!(all, "translate({x} {y})");
+    for step in style.transforms() {
+        let _ = match step {
+            T::Matrix([a, b, c, d, e, f]) => write!(all, " matrix({a} {b} {c} {d} {e} {f})"),
+            T::Translate(x, y) => write!(all, " translate({} {})", x.resolve(0.0), y.resolve(0.0)),
+            T::Scale(x, y) => write!(all, " scale({x} {y})"),
+            T::Rotate(angle) => write!(all, " rotate({angle})"),
+            T::Skew(x, y) => {
+                write!(all, " matrix(1 {} {} 1 0 0)", y.to_radians().tan(), x.to_radians().tan())
+            }
+        };
+    }
+    let _ = write!(all, " translate({} {})", -x, -y);
+    Some(all)
 }
 
 /// The numbers of a `viewBox` that give a size.
@@ -383,18 +512,18 @@ fn serialize(
     styles: &StyleMap,
     svg: NodeId,
     images: bool,
-    ids: &mut Option<Ids>,
+    shared: &mut Shared,
 ) -> Option<(String, (f32, f32))> {
     let size = size_of(doc, styles.get(svg).map(|s| &**s), svg);
     let mut w =
-        Writer { doc, styles, images, out: String::new(), written: HashSet::new(), wanted: Vec::new(), failed: false };
+        Writer { doc, styles, shared, images, out: String::new(), written: HashSet::new(), wanted: Vec::new(), failed: false };
     w.element(svg, Some(size), 0);
     let mut inlined = 0;
     while let Some(id) = w.wanted.pop() {
         if w.failed || inlined >= MAX_REFERENCES || w.written.contains(&id) {
             continue;
         }
-        let ids = ids.get_or_insert_with(|| ids_of(doc));
+        let ids = w.shared.ids.get_or_insert_with(|| ids_of(doc));
         let target = doc.atom(&id).and_then(|id| ids.get(&id)).copied();
         // An element around this one would contain itself.
         if let Some(target) = target.filter(|&t| t != svg && !doc.ancestors(svg).any(|n| n == t)) {
@@ -421,14 +550,14 @@ pub(crate) struct Drawings {
     /// Whether the page allows pictures inside them.
     images: bool,
     known: HashMap<u64, Drawing>,
-    ids: Option<Ids>,
+    shared: Shared,
     bytes: usize,
     pass: u64,
 }
 
 impl Drawings {
     pub fn new(page: &PageSecurity) -> Drawings {
-        Drawings { images: page.allows_embedded_images(), known: HashMap::new(), ids: None, bytes: 0, pass: 0 }
+        Drawings { images: page.allows_embedded_images(), known: HashMap::new(), shared: Shared::default(), bytes: 0, pass: 0 }
     }
 
     /// The page has other policies now.
@@ -444,7 +573,7 @@ impl Drawings {
         store: &ImageStore,
         svg: NodeId,
     ) -> Option<ResolvedImage> {
-        let (text, (width, height)) = serialize(doc, styles, svg, self.images, &mut self.ids)?;
+        let (text, (width, height)) = serialize(doc, styles, svg, self.images, &mut self.shared)?;
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let (pass, total) = (self.pass, &mut self.bytes);
@@ -461,19 +590,19 @@ impl Drawings {
 
     /// The document has changed.
     pub fn changed(&mut self) {
-        self.ids = None;
+        self.shared.ids = None;
     }
 
     /// Before the whole page is laid out.
     pub fn begin(&mut self) {
         self.pass += 1;
-        self.ids = None;
+        self.shared.ids = None;
     }
 
     /// After the whole page was laid out: forgets what it does not use, if
     /// that has become much.
     pub fn end(&mut self, store: &ImageStore) {
-        self.ids = None;
+        self.shared.ids = None;
         if self.bytes <= BUDGET {
             return;
         }
@@ -503,17 +632,12 @@ mod tests {
     use lean_style::StyleContext;
 
     fn draw(html: &str) -> (String, (f32, f32)) {
-        // As if every sheet was a linked one.
-        let html = html.replace("<style>", "\0").replace("</style>", "\0");
-        let parts: Vec<&str> = html.split('\0').collect();
-        let html: String = match parts[..] {
-            [a, css, b] => format!("{a}<style>{}</style>{b}", expose(css.into())),
-            _ => html.clone(),
-        };
         let doc = lean_dom::parse_html(html.as_bytes(), None);
-        let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
+        let cx = StyleContext::new(400.0, 300.0);
+        let sheets = crate::css::sheets_from_cache(&doc, &cx, &Default::default());
+        let styles = lean_style::compute_styles_with(&doc, &cx, &sheets);
         let svg = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::SVG)).last().unwrap();
-        let out = serialize(&doc, &styles, svg, true, &mut None).unwrap();
+        let out = serialize(&doc, &styles, svg, true, &mut Shared::default()).unwrap();
         assert!(add(&ImageStore::new(1 << 20), out.0.clone()).is_some(), "{}", out.0);
         out
     }
@@ -553,6 +677,27 @@ mod tests {
         assert!(text.contains("fill=\"none\" stroke=\"currentColor\""), "{text}");
     }
 
+    /// Classes as Tailwind makes them, with colours that `usvg` cannot read.
+    #[test]
+    fn any_color_works() {
+        let (text, _) = draw(
+            "<style>@layer theme{:root{--sky:oklch(74.6% .16 232.661)}} @layer u{.a{fill:var(--sky)} .b{stroke:hsl(120deg 100% 50% / .5)}
+             .c{fill:#0006;fill:color-mix(in srgb,currentColor 50%,transparent)} .w{stroke-width:3} .n{fill:nonsense(1)}}
+             .t{transform:translate(2px,3px) rotate(90deg);transform-origin:4px 0} .h{display:none} .o{opacity:.5} stop{stop-color:lab(0% 0 0)}</style>
+             <svg width=8 height=8 style='color:#fff'><path class=a d='M0 0h9v9z'/><path class='b w' fill=none d='M0 0h9'/>
+             <path class=c d='M0 0h1v1z'/><path class='n' d='M0 0h1v1z'/><g class=t transform='scale(9)'><rect class=o width=1 height=1 style='fill:hwb(0 0% 0%)!important;--x:1'/></g>
+             <path class=h id=gone d=''/><path fill='oklab(1 0 0)' stroke='url(#g)'/><linearGradient id=g><stop/></linearGradient></svg>",
+        );
+        for part in [
+            "style=\"fill:#00bc", "stroke:rgba(0,255,0,0.502);stroke-width:3;", "fill:rgba(255,255,255,0.502);",
+            "transform=\"translate(4 0) translate(2 3) rotate(90) translate(-4 -0)\"", "opacity:0.5;fill:#ff0000!important;\"",
+            "fill=\"#ffffff\"", "stop-color:#000000;",
+        ] {
+            assert!(text.contains(part), "{part} is not in {text}");
+        }
+        assert!(!text.contains("gone") && !text.contains("scale(9)") && !text.contains("--x"), "{text}");
+    }
+
     #[test]
     fn symbols_are_inlined_once() {
         let (text, size) = draw(
@@ -576,7 +721,7 @@ mod tests {
         let doc = lean_dom::parse_html(deep.as_bytes(), None);
         let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
         let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
-        assert!(serialize(&doc, &styles, svg, true, &mut None).is_none());
+        assert!(serialize(&doc, &styles, svg, true, &mut Shared::default()).is_none());
     }
 
     #[test]

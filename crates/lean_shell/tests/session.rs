@@ -621,10 +621,11 @@ fn containers_follow_the_window() {
 /// Pictures move and change with the elements around them.
 #[test]
 fn drawings_follow_updates() {
-    let html = "<style>svg{width:20px;height:20px} .big{padding:10px}</style><p id=a>a</p><svg id=s viewBox='0 0 4 4' fill=currentColor><rect id=r width=4 height=4 /></svg><p>b</p><script>0</script>";
+    let html = "<style>svg{width:20px;height:20px} .big{padding:10px} .ink{fill:oklch(60% .2 30)} body[lang] rect{stroke:red}</style><p id=a>a</p><svg id=s viewBox='0 0 4 4' fill=currentColor><rect id=r width=4 height=4 /></svg><p>b</p><script>0</script>";
     with(html, |p| {
         let steps = [
             "a.textContent='longer '.repeat(90)", "s.style.color='red'", "r.setAttribute('width',2)", "a.className='big'",
+            "r.setAttribute('class','ink')", "document.body.lang='x'",
             "s.innerHTML='<circle r=2 />'", "(window.k=s).remove()", "document.body.append(k)", "k.style.width='70px'",
         ];
         for step in steps {

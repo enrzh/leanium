@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use lean_dom::{atoms as a, Document, NodeKind};
+use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_net::{Client, Response};
 use lean_style::{
     collect_sheets, LoadedCss, MediaQueryList, SheetOptions, SheetSet, StyleContext, Stylesheet,
@@ -277,7 +277,7 @@ pub(crate) fn load_sheets(
             }
         }
     };
-    let sheets = collect_sheets(doc, &cx.clone().with_loader(&loader));
+    let sheets = collect(doc, &cx.clone().with_loader(&loader));
     errors.extend(late_errors.into_inner());
     CssOutcome {
         sheets,
@@ -289,7 +289,46 @@ pub(crate) fn load_sheets(
 /// questions of a running script, which must not wait for the network.
 pub(crate) fn sheets_from_cache(doc: &Document, cx: &StyleContext, cache: &CssCache) -> SheetSet {
     let loader = |url: &str| -> Option<LoadedCss> { cache.get(url).cloned().flatten() };
-    collect_sheets(doc, &cx.clone().with_loader(&loader))
+    collect(doc, &cx.clone().with_loader(&loader))
+}
+
+/// `collect_sheets`, with the paint properties of SVG in `<style>` elements
+/// repeated like those in linked sheets. The document stays as it is, for
+/// scripts can read it: a small one with the same sheets takes its place.
+fn collect(doc: &Document, cx: &StyleContext) -> SheetSet {
+    let ours = |id: &NodeId| matches!(doc.tag(*id), Some(a::STYLE | a::LINK | a::BASE));
+    let paints = |id: NodeId| {
+        doc.tag(id) == Some(a::STYLE) && doc.children(id).filter_map(|c| doc.text(c)).any(crate::svg::has_paint)
+    };
+    if !doc.descendants(doc.root()).any(paints) {
+        return collect_sheets(doc, cx);
+    }
+    let mut copy = lean_dom::parse_html(b"<!doctype html><head></head>", None);
+    copy.set_quirks_mode(doc.quirks_mode());
+    let Some(head) = copy.descendants(copy.root()).find(|&n| copy.tag(n) == Some(a::HEAD)) else {
+        return collect_sheets(doc, cx);
+    };
+    for id in doc.descendants(doc.root()).filter(ours) {
+        let tag = doc.tag(id);
+        // Only HTML elements count, and `<style>` in a drawing.
+        if tag != Some(a::STYLE) && !doc.is_html_element(id) {
+            continue;
+        }
+        let new = copy.create_element(doc.tag_name(id).unwrap_or(""));
+        for name in [a::TYPE, a::MEDIA, a::REL, a::HREF, a::DISABLED] {
+            if let Some(value) = doc.attr(id, name) {
+                let _ = copy.set_attr(new, doc.atom_str(name), value);
+            }
+        }
+        if tag == Some(a::STYLE) {
+            let css: String =
+                doc.children(id).filter(|&c| doc.kind(c) == Some(NodeKind::Text)).filter_map(|c| doc.text(c)).collect();
+            let text = copy.create_text(&crate::svg::expose(css));
+            let _ = copy.append_child(new, text);
+        }
+        let _ = copy.append_child(head, new);
+    }
+    collect_sheets(&copy, cx)
 }
 
 /// A hash over everything `collect_sheets` reads: if it stays the same, the

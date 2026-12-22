@@ -228,8 +228,8 @@ pub(crate) fn for_layout(
     // A drawing is one picture: whatever happens inside changes it.
     let mut drawings = HashSet::new();
     changes.retain(|c| {
+        // Also custom properties, which carry the paint of drawings.
         let node = match *c {
-            Change::Style(_, Damage::Invisible) => return true,
             Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => n,
             Change::Removed { parent, .. } => parent,
             _ => return true,
