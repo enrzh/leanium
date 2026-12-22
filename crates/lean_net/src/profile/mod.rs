@@ -43,6 +43,7 @@
 //! | `layout` | format version and the per-profile secret salt | once |
 //! | `lock` | the exclusive lock (`flock`) | never |
 //! | `cache/` | disk tier of the HTTP cache (see `diskcache.rs`) | by a background thread, no fsync |
+//! | `blobs/` | blob store for other layers (V8 code caches): size-capped, LRU, see `blobs.rs` | on `blob_put`, no fsync |
 //! | `cookies` | cookies **with an expiry**; session cookies are never written | 2 s after a change, fsync |
 //! | `hsts` | HSTS hosts | 2 s after a change, fsync |
 //! | `protocols` | remembered protocol (h2 or HTTP/1.1) per origin | 2 s after a change, no fsync |
@@ -50,8 +51,10 @@
 //! Directories are `0700`, files `0600`. Files are replaced atomically (temporary file in the
 //! same directory, then rename), so a crash leaves the old or the new file. Every file ends in or
 //! carries a CRC-32; a file that fails it is treated as empty (the cache: the entry is dropped).
-//! Nothing here is encrypted: the cookie file holds session tokens in the clear and relies on the
-//! file permissions and the disk's own encryption. Keychain integration is future work.
+//! Without [`Profile::open_with_key`] nothing here is encrypted: the cookie file holds session tokens
+//! in the clear and relies on the file permissions and the disk's own encryption. With a key every
+//! file except `layout` and `lock` is sealed ([`Profile::is_encrypted`]). Keychain integration is
+//! future work.
 //!
 //! # Two processes
 //!
@@ -71,6 +74,7 @@
 //! from their files, damaged ones dropped), and cookies changed in the last two seconds are lost.
 
 pub(crate) mod bin;
+pub(crate) mod blobs;
 pub(crate) mod diskcache;
 pub(crate) mod fsutil;
 pub(crate) mod hsts;
@@ -96,6 +100,7 @@ use fsutil::{atomic_write_mkdir, create_private_dir, open_private_rw, read_cappe
 use hsts::HstsStore;
 use small::{ProtoKind, ProtoStore};
 
+pub use blobs::{BlobLimits, BlobUsage};
 pub(crate) use diskcache::{site_of_key, site_of_url};
 pub(crate) use small::ProtoKind as ProtocolKind;
 
@@ -198,8 +203,12 @@ pub enum ProfileError {
     Locked,
     /// The profile was written by a newer version of this format.
     UnsupportedLayout(u32),
-    /// The profile is read-only (another process holds it).
+    /// The profile is read-only (another process holds it) or ephemeral (nothing is kept).
     ReadOnly,
+    /// A blob is larger than its namespace allows ([`BlobLimits::max_blob_bytes`]).
+    TooLarge,
+    /// A blob namespace or key is empty or longer than [`blobs::MAX_NAME`] bytes.
+    BadName,
 }
 
 impl fmt::Display for ProfileError {
@@ -209,6 +218,8 @@ impl fmt::Display for ProfileError {
             ProfileError::Locked => f.write_str("profile is in use by another process"),
             ProfileError::UnsupportedLayout(v) => write!(f, "profile layout version {v} is newer than this build understands ({LAYOUT_VERSION})"),
             ProfileError::ReadOnly => f.write_str("profile is read-only"),
+            ProfileError::TooLarge => f.write_str("blob larger than its namespace allows"),
+            ProfileError::BadName => f.write_str("blob namespace or key is empty or too long"),
         }
     }
 }
@@ -236,12 +247,16 @@ pub struct DiskUsage {
     pub hsts_bytes: u64,
     /// Everything else: cache index, protocol file, layout.
     pub other_bytes: u64,
+    /// Blobs in the blob store ([`Profile::blob_put`]).
+    pub blob_entries: usize,
+    /// Size of the blob files together.
+    pub blob_bytes: u64,
 }
 
 impl DiskUsage {
     /// All files together (`cache_bytes` + the small files).
     pub fn total_bytes(&self) -> u64 {
-        self.cache_bytes + self.cookies_bytes + self.hsts_bytes + self.other_bytes
+        self.cache_bytes + self.cookies_bytes + self.hsts_bytes + self.other_bytes + self.blob_bytes
     }
 }
 
@@ -287,6 +302,7 @@ struct State {
     opts: ProfileOptions,
     _lock: Option<File>,
     disk: Option<DiskTier>,
+    blobs: Option<blobs::BlobStore>,
     jar: Arc<MemoryCookieJar>,
     hsts: Mutex<HstsStore>,
     protos: Mutex<ProtoStore>,
@@ -432,6 +448,7 @@ impl Profile {
         if writable {
             if wipe_cache {
                 let _ = fs::remove_dir_all(dir.join("cache"));
+                let _ = fs::remove_dir_all(dir.join("blobs"));
             }
             if let Ok(rd) = fs::read_dir(&dir) {
                 for f in rd.flatten() {
@@ -441,6 +458,7 @@ impl Profile {
                 }
             }
         }
+        let blobs = Some(blobs::BlobStore::new(&dir, salt, writable, seal.clone()));
         let disk = (opts.cache_budget_bytes > 0).then(|| DiskTier::open_keyed(dir.join("cache"), salt, opts.cache_budget_bytes, opts.max_entry_bytes, writable, seal.clone()));
         let now = unix_now();
         let read_small = |name: &str| read_capped(&dir.join(name), SMALL_FILE_MAX).and_then(|d| match &seal {
@@ -468,6 +486,7 @@ impl Profile {
             opts,
             _lock: Some(lock_file),
             disk,
+            blobs,
             jar,
             hsts: Mutex::new(hsts),
             protos: Mutex::new(protos),
@@ -502,6 +521,7 @@ impl Profile {
             opts,
             _lock: None,
             disk: None,
+            blobs: None,
             jar,
             tx: Mutex::new(None),
             pending: AtomicUsize::new(0),
@@ -526,6 +546,11 @@ impl Profile {
     /// Whether this profile writes.
     pub fn mode(&self) -> ProfileMode {
         self.st().mode
+    }
+
+    /// Whether the profile's files are encrypted ([`Profile::open_with_key`]).
+    pub fn is_encrypted(&self) -> bool {
+        self.st().seal.is_some()
     }
 
     /// The profile directory (`None` when ephemeral).
@@ -573,6 +598,15 @@ impl Profile {
             if let Some(d) = &st.disk {
                 d.clear(site);
             }
+            if let Some(b) = &st.blobs {
+                b.clear(site);
+            }
+            // Code caches that an earlier build of the shell wrote straight into the profile
+            // directory (`code/<hash of site>/...`): their names cannot be matched to a site, so a
+            // cache clear removes them all. They are only caches.
+            if let Some(dir) = &st.dir {
+                let _ = fs::remove_dir_all(dir.join("code"));
+            }
         }
         if matches!(what, ClearWhat::Cookies | ClearWhat::All) {
             match site {
@@ -603,6 +637,60 @@ impl Profile {
         Ok(())
     }
 
+    // ------------------------------------------------------------------ blob store
+
+    /// Sets the size caps of a blob namespace (see [`BlobLimits`]; not persisted, set them at
+    /// start). Lowering a cap takes effect at the next [`blob_put`](Self::blob_put) into it.
+    pub fn blob_set_limits(&self, namespace: &str, limits: BlobLimits) {
+        if let Some(b) = &self.st().blobs {
+            b.set_limits(namespace, limits);
+        }
+    }
+
+    /// Stores `bytes` under `(namespace, partition, key)` in the profile directory, replacing an
+    /// earlier blob of that name, and evicts least recently used blobs of the partition and the
+    /// namespace until their caps hold. `partition` is a site such as `https://example.com`
+    /// ([`Profile::clear`] with a site removes the blobs of that site); it may be empty for data
+    /// that belongs to no site. The write is atomic, the file `0600`, and with a profile key
+    /// ([`Profile::open_with_key`]) names and bytes are encrypted.
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileError::ReadOnly`] for ephemeral and read-only profiles (nothing is kept),
+    /// [`ProfileError::TooLarge`] over [`BlobLimits::max_blob_bytes`], [`ProfileError::BadName`]
+    /// for an empty or over-long namespace or key, [`ProfileError::Io`] otherwise.
+    pub fn blob_put(&self, namespace: &str, partition: &str, key: &str, bytes: &[u8]) -> Result<(), ProfileError> {
+        let Some(b) = &self.st().blobs else { return Err(ProfileError::ReadOnly) };
+        b.put(namespace, partition, key, bytes).map_err(|e| match e {
+            blobs::PutError::ReadOnly => ProfileError::ReadOnly,
+            blobs::PutError::Name => ProfileError::BadName,
+            blobs::PutError::TooLarge => ProfileError::TooLarge,
+            blobs::PutError::Io(e) => ProfileError::Io(e),
+        })
+    }
+
+    /// The blob stored under `(namespace, partition, key)`. `None` if there is none, it is larger
+    /// than the namespace's cap now, or the file is damaged (it is removed then). Works on
+    /// read-only profiles, which just never refresh the recency of what they read.
+    pub fn blob_get(&self, namespace: &str, partition: &str, key: &str) -> Option<Vec<u8>> {
+        self.st().blobs.as_ref()?.get(namespace, partition, key)
+    }
+
+    /// Removes one blob; whether there was one.
+    pub fn blob_remove(&self, namespace: &str, partition: &str, key: &str) -> bool {
+        self.st().blobs.as_ref().is_some_and(|b| b.remove(namespace, partition, key))
+    }
+
+    /// Removes all blobs of one partition of a namespace; returns how many.
+    pub fn blob_remove_partition(&self, namespace: &str, partition: &str) -> usize {
+        self.st().blobs.as_ref().map_or(0, |b| b.remove_partition(namespace, partition))
+    }
+
+    /// What the blob store holds, of one namespace or of all (`None`).
+    pub fn blob_usage(&self, namespace: Option<&str>) -> BlobUsage {
+        self.st().blobs.as_ref().map(|b| b.usage(namespace)).unwrap_or_default()
+    }
+
     /// Bytes this profile occupies on disk.
     pub fn disk_usage(&self) -> DiskUsage {
         let st = self.st();
@@ -619,6 +707,11 @@ impl Profile {
             u.hsts_bytes = size(dir.join(HSTS_FILE));
             u.other_bytes = size(dir.join(PROTOS_FILE)) + size(dir.join("layout")) + size(dir.join("cache").join("index"));
         }
+        if let Some(b) = &st.blobs {
+            let bu = b.usage(None);
+            u.blob_entries = bu.blobs;
+            u.blob_bytes = bu.bytes;
+        }
         u
     }
 
@@ -626,6 +719,7 @@ impl Profile {
     pub fn memory_usage(&self) -> usize {
         let st = self.st();
         st.disk.as_ref().map_or(0, DiskTier::memory_bytes)
+            + st.blobs.as_ref().map_or(0, blobs::BlobStore::memory_bytes)
             + st.jar.used_bytes()
             + lock(&st.hsts).memory_bytes()
             + lock(&st.protos).map.len() * 96
