@@ -1,0 +1,711 @@
+//! HTTP/2 tests against a local TLS server built with the `h2` server API and `tokio-rustls`,
+//! using a self-signed certificate generated at test time (trusted through
+//! `ClientConfig::test_root_certs` only).
+
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use lean_net::{Client, ClientConfig, NetError, NetProtocol, Request};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    delay: Duration,
+}
+
+impl Reply {
+    fn ok(body: &[u8]) -> Reply {
+        Reply { status: 200, headers: Vec::new(), body: body.to_vec(), delay: Duration::ZERO }
+    }
+}
+
+struct Seen {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+type Handler = Arc<dyn Fn(&Seen) -> Reply + Send + Sync>;
+
+struct Config {
+    alpn: Vec<Vec<u8>>,
+    max_streams: Option<u32>,
+    /// Send GOAWAY after this many requests on one connection.
+    goaway_after: Option<usize>,
+    /// Close the TCP connection without GOAWAY after this many requests on it.
+    abort_after: Option<usize>,
+    /// Drop the connection without answering when the Nth request on it arrives.
+    drop_on: Option<usize>,
+    /// Refuse (RST_STREAM REFUSED_STREAM) this many requests, server wide, before serving.
+    refuse_first: AtomicUsize,
+    handler: Handler,
+}
+
+impl Config {
+    fn h2(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Config {
+        Config { alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), handler: Arc::new(handler) }
+    }
+    fn h1_only(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Config {
+        Config { alpn: vec![b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), handler: Arc::new(handler) }
+    }
+}
+
+struct Server {
+    port: u16,
+    cert_der: Vec<u8>,
+    /// TCP connections accepted.
+    accepted: Arc<AtomicUsize>,
+    /// Requests handled.
+    #[allow(dead_code)]
+    requests: Arc<AtomicUsize>,
+    /// Requests being handled at the same time, right now and at most.
+    #[allow(dead_code)]
+    inflight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Server {
+    fn url(&self, path: &str) -> String {
+        format!("https://localhost:{}{}", self.port, path)
+    }
+    fn client(&self) -> Client {
+        self.client_with(ClientConfig::default())
+    }
+    fn client_with(&self, mut cfg: ClientConfig) -> Client {
+        cfg.test_root_certs = vec![self.cert_der.clone()];
+        cfg.cache_budget_bytes = 0;
+        Client::new(cfg)
+    }
+}
+
+fn start(cfg: Config) -> Server {
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = ck.cert.der().to_vec();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key)
+        .unwrap();
+    tls.alpn_protocols = cfg.alpn.clone();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let inflight = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (port_tx, port_rx) = std::sync::mpsc::channel();
+    let (a, r, i, p) = (accepted.clone(), requests.clone(), inflight.clone(), peak.clone());
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            port_tx.send(listener.local_addr().unwrap().port()).unwrap();
+            let cfg = Arc::new(cfg);
+            let accept_loop = async {
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else { continue };
+                    a.fetch_add(1, Ordering::SeqCst);
+                    let (acceptor, cfg) = (acceptor.clone(), cfg.clone());
+                    let (r, i, p) = (r.clone(), i.clone(), p.clone());
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(sock).await else { return };
+                        let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                        if is_h2 {
+                            serve_h2(tls, cfg, r, i, p).await;
+                        } else {
+                            serve_h1(tls, cfg, r, i, p).await;
+                        }
+                    });
+                }
+            };
+            run_until_stopped(accept_loop, stop_rx).await;
+        });
+    });
+    let port = port_rx.recv().unwrap();
+    Server { port, cert_der, accepted, requests, inflight, peak, _stop: stop_tx }
+}
+
+// `tokio::select!` needs the `macros` feature, which is not enabled; a tiny helper instead.
+async fn run_until_stopped<F: std::future::Future<Output = ()>>(work: F, stop: tokio::sync::oneshot::Receiver<()>) {
+    let mut work = std::pin::pin!(work);
+    let mut stop = std::pin::pin!(stop);
+    std::future::poll_fn(|cx| {
+        if stop.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(());
+        }
+        let _ = work.as_mut().poll(cx);
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+fn track(inflight: &AtomicUsize, peak: &AtomicUsize) {
+    let n = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+    peak.fetch_max(n, Ordering::SeqCst);
+}
+
+async fn serve_h2(
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    cfg: Arc<Config>,
+    requests: Arc<AtomicUsize>,
+    inflight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+) {
+    let mut b = h2::server::Builder::new();
+    if let Some(n) = cfg.max_streams {
+        b.max_concurrent_streams(n);
+    }
+    b.initial_window_size(65_535);
+    let Ok(mut conn) = b.handshake::<_, Bytes>(tls).await else { return };
+    let mut served = 0usize;
+    while let Some(next) = conn.accept().await {
+        let Ok((req, mut respond)) = next else { break };
+        served += 1;
+        requests.fetch_add(1, Ordering::SeqCst);
+        if cfg.drop_on == Some(served) {
+            return;
+        }
+        let left = cfg.refuse_first.load(Ordering::SeqCst);
+        if left > 0 && cfg.refuse_first.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            respond.send_reset(h2::Reason::REFUSED_STREAM);
+            continue;
+        }
+        let handler = cfg.handler.clone();
+        let (inflight, peak) = (inflight.clone(), peak.clone());
+        if cfg.goaway_after == Some(served) {
+            conn.graceful_shutdown();
+        }
+        tokio::spawn(async move {
+            let (parts, mut body) = req.into_parts();
+            let mut data = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let Ok(chunk) = chunk else { return };
+                let _ = body.flow_control().release_capacity(chunk.len());
+                data.extend_from_slice(&chunk);
+            }
+            let seen = Seen {
+                method: parts.method.to_string(),
+                path: parts.uri.path_and_query().map(|p| p.to_string()).unwrap_or_default(),
+                headers: parts.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string())).collect(),
+                body: data,
+            };
+            track(&inflight, &peak);
+            let reply = handler(&seen);
+            if !reply.delay.is_zero() {
+                tokio::time::sleep(reply.delay).await;
+            }
+            let mut rb = http::Response::builder().status(reply.status);
+            for (k, v) in &reply.headers {
+                rb = rb.header(k.as_str(), v.as_str());
+            }
+            let resp = rb.body(()).unwrap();
+            let end = reply.body.is_empty();
+            if let Ok(mut send) = respond.send_response(resp, end) {
+                if !end {
+                    send_all(&mut send, &reply.body).await;
+                }
+            }
+            inflight.fetch_sub(1, Ordering::SeqCst);
+        });
+        if cfg.abort_after == Some(served) {
+            // Keep driving the connection so the response goes out, then drop it abruptly.
+            let _ = tokio::time::timeout(Duration::from_millis(60), async { while conn.accept().await.is_some() {} }).await;
+            return;
+        }
+    }
+}
+
+async fn send_all(send: &mut h2::SendStream<Bytes>, body: &[u8]) {
+    let mut sent = 0;
+    while sent < body.len() {
+        send.reserve_capacity(body.len() - sent);
+        let cap = match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+            Some(Ok(c)) => c,
+            _ => return,
+        };
+        let n = cap.min(body.len() - sent);
+        if n == 0 {
+            continue;
+        }
+        if send.send_data(Bytes::copy_from_slice(&body[sent..sent + n]), sent + n == body.len()).is_err() {
+            return;
+        }
+        sent += n;
+    }
+}
+
+/// Minimal HTTP/1.1 over TLS (no keep-alive tricks): for the ALPN fallback test.
+async fn serve_h1(
+    mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    cfg: Arc<Config>,
+    requests: Arc<AtomicUsize>,
+    inflight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+) {
+    let mut buf = Vec::new();
+    loop {
+        let end = loop {
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p;
+            }
+            let mut tmp = [0u8; 4096];
+            match tls.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+        buf.drain(..end + 4);
+        let mut lines = head.split("\r\n");
+        let first = lines.next().unwrap_or("").to_string();
+        let mut parts = first.split(' ');
+        let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+        let headers = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect();
+        requests.fetch_add(1, Ordering::SeqCst);
+        track(&inflight, &peak);
+        let reply = (cfg.handler)(&Seen { method, path, headers, body: Vec::new() });
+        inflight.fetch_sub(1, Ordering::SeqCst);
+        let mut out = format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\n", reply.status, reply.body.len());
+        for (k, v) in &reply.headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(&reply.body);
+        if tls.write_all(&bytes).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn pattern(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i % 251) as u8).collect()
+}
+
+fn header<'a>(s: &'a Seen, n: &str) -> Option<&'a str> {
+    s.headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str())
+}
+
+// ------------------------------------------------------------------ tests
+
+#[test]
+fn h2_basic_get_reports_protocol_and_counters() {
+    let srv = start(Config::h2(|s| {
+        let mut r = Reply::ok(format!("hello {}", s.path).as_bytes());
+        r.headers.push(("content-type".into(), "text/plain; charset=utf-8".into()));
+        r.headers.push(("set-cookie".into(), "a=1".into()));
+        r.headers.push(("set-cookie".into(), "b=2".into()));
+        r
+    }));
+    let c = srv.client();
+    let f = c.fetch_detailed(&Request::get(srv.url("/x?y=1"))).unwrap();
+    assert_eq!(f.protocol, NetProtocol::Http2);
+    assert_eq!(f.response.status, 200);
+    assert_eq!(f.response.body, b"hello /x?y=1");
+    assert_eq!(f.response.mime, "text/plain");
+    assert_eq!(f.response.headers.iter().filter(|(k, _)| k == "set-cookie").count(), 2);
+    assert!(f.wire_bytes >= 12 && f.decoded_bytes == 12);
+    let s = c.stats();
+    assert_eq!((s.h2_connections, s.h2_streams, s.tls_handshakes, s.connections_opened), (1, 1, 1, 1));
+    assert_eq!(s.requests, 1);
+    // The second request reuses the connection.
+    let f = c.fetch_detailed(&Request::get(srv.url("/y"))).unwrap();
+    assert_eq!(f.protocol, NetProtocol::Http2);
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(c.stats().h2_streams, 2);
+}
+
+#[test]
+fn multiplexing_many_requests_one_connection() {
+    let srv = start(Config::h2(|s| {
+        let mut r = Reply::ok(s.path.as_bytes());
+        r.delay = Duration::from_millis(150);
+        r
+    }));
+    let c = srv.client();
+    // Learn the protocol first (as a page's document request does).
+    assert_eq!(c.fetch(&Request::get(srv.url("/doc"))).unwrap().body, b"/doc");
+    let reqs: Vec<Request> = (0..24).map(|i| Request::get(srv.url(&format!("/r{i}")))).collect();
+    let t = Instant::now();
+    let out = c.fetch_many(&reqs, 24);
+    let took = t.elapsed();
+    for (i, r) in out.iter().enumerate() {
+        assert_eq!(r.as_ref().unwrap().body, format!("/r{i}").as_bytes());
+    }
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1, "all requests share one connection");
+    assert!(srv.peak.load(Ordering::SeqCst) >= 20, "server saw {} concurrent streams", srv.peak.load(Ordering::SeqCst));
+    assert!(took < Duration::from_millis(1000), "24 x 150 ms sequentially would be 3.6 s; took {took:?}");
+    let s = c.stats();
+    assert_eq!(s.h2_connections, 1);
+    assert!(s.h2_peak_streams >= 20, "{s:?}");
+    assert!(s.peak_host_concurrency <= 1, "the per-host gate is for HTTP/1.1 only: {s:?}");
+}
+
+#[test]
+fn cold_parallel_requests_share_the_first_connection() {
+    let srv = start(Config::h2(|s| Reply::ok(s.path.as_bytes())));
+    let c = srv.client();
+    let reqs: Vec<Request> = (0..8).map(|i| Request::get(srv.url(&format!("/c{i}")))).collect();
+    // Nothing is known about the origin: the first request opens the connection, the others wait for it.
+    let out = c.fetch_many(&reqs, 8);
+    assert!(out.iter().all(|r| r.is_ok()), "{out:?}");
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(c.stats().tls_handshakes, 1);
+}
+
+#[test]
+fn stream_limit_queues_the_rest() {
+    let mut cfg = Config::h2(|s| {
+        let mut r = Reply::ok(s.path.as_bytes());
+        r.delay = Duration::from_millis(80);
+        r
+    });
+    cfg.max_streams = Some(2);
+    let srv = start(cfg);
+    let c = srv.client();
+    c.fetch(&Request::get(srv.url("/warm"))).unwrap();
+    let reqs: Vec<Request> = (0..8).map(|i| Request::get(srv.url(&format!("/q{i}")))).collect();
+    let t = Instant::now();
+    let out = c.fetch_many(&reqs, 8);
+    let took = t.elapsed();
+    assert!(out.iter().all(|r| r.is_ok()), "{out:?}");
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+    assert!(srv.peak.load(Ordering::SeqCst) <= 2, "server limit exceeded: {}", srv.peak.load(Ordering::SeqCst));
+    assert!(took >= Duration::from_millis(300), "8 requests, 2 at a time, 80 ms each: {took:?}");
+}
+
+#[test]
+fn goaway_retries_on_a_new_connection() {
+    let mut cfg = Config::h2(|s| Reply::ok(s.path.as_bytes()));
+    cfg.goaway_after = Some(2);
+    let srv = start(cfg);
+    let c = srv.client();
+    for i in 0..6 {
+        let r = c.fetch(&Request::get(srv.url(&format!("/g{i}")))).unwrap();
+        assert_eq!(r.body, format!("/g{i}").as_bytes());
+    }
+    // 2 requests per connection: at least 3 connections, and every request succeeded.
+    assert!(srv.accepted.load(Ordering::SeqCst) >= 3, "accepted {}", srv.accepted.load(Ordering::SeqCst));
+    let s = c.stats();
+    assert!(s.h2_connections >= 3, "{s:?}");
+}
+
+#[test]
+fn goaway_during_a_parallel_batch_loses_nothing() {
+    let mut cfg = Config::h2(|s| {
+        let mut r = Reply::ok(s.path.as_bytes());
+        r.delay = Duration::from_millis(40);
+        r
+    });
+    cfg.goaway_after = Some(5);
+    let srv = start(cfg);
+    let c = srv.client();
+    c.fetch(&Request::get(srv.url("/warm"))).unwrap();
+    let reqs: Vec<Request> = (0..30).map(|i| Request::get(srv.url(&format!("/p{i}")))).collect();
+    let out = c.fetch_many(&reqs, 16);
+    for (i, r) in out.iter().enumerate() {
+        assert_eq!(r.as_ref().unwrap_or_else(|e| panic!("request {i}: {e}")).body, format!("/p{i}").as_bytes());
+    }
+    let s = c.stats();
+    assert!(s.h2_connections >= 2, "{s:?}");
+}
+
+#[test]
+fn large_bodies_cross_flow_control_windows() {
+    let big = pattern(6 * 1024 * 1024);
+    let expect = big.clone();
+    let srv = start(Config::h2(move |s| {
+        if s.method == "POST" {
+            Reply::ok(&(s.body.len() as u64).to_be_bytes())
+        } else {
+            Reply::ok(&big)
+        }
+    }));
+    let c = srv.client();
+    let r = c.fetch(&Request::get(srv.url("/big"))).unwrap();
+    assert_eq!(r.body.len(), expect.len());
+    assert!(r.body == expect, "body differs");
+    // Upload of 3 MiB: more than the initial window (65535) the test server advertises.
+    let mut post = Request::get(srv.url("/up"));
+    post.method = "POST".into();
+    post.body = pattern(3 * 1024 * 1024);
+    let r = c.fetch(&post).unwrap();
+    assert_eq!(u64::from_be_bytes(r.body[..8].try_into().unwrap()), 3 * 1024 * 1024);
+    // Several large downloads at once.
+    let reqs: Vec<Request> = (0..4).map(|i| Request::get(srv.url(&format!("/big{i}")))).collect();
+    let t = Instant::now();
+    for r in c.fetch_many(&reqs, 4) {
+        assert_eq!(r.unwrap().body.len(), expect.len());
+    }
+    assert!(t.elapsed() < Duration::from_secs(10));
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn size_limit_cancels_the_stream() {
+    let srv = start(Config::h2(|_| Reply::ok(&pattern(2_000_000))));
+    let c = srv.client();
+    let mut req = Request::get(srv.url("/big"));
+    req.max_response_bytes = Some(10_000);
+    assert_eq!(c.fetch(&req), Err(NetError::TooLarge { limit: 10_000 }));
+    // The connection is still good.
+    req.max_response_bytes = None;
+    assert_eq!(c.fetch(&req).unwrap().body.len(), 2_000_000);
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn alpn_falls_back_to_http1_and_remembers() {
+    let srv = start(Config::h1_only(|s| Reply::ok(s.path.as_bytes())));
+    let c = srv.client();
+    let f = c.fetch_detailed(&Request::get(srv.url("/a"))).unwrap();
+    assert_eq!((f.protocol, f.response.body.as_slice()), (NetProtocol::Http1, b"/a".as_slice()));
+    // The probe's TLS connection was used for the request: one connection, one handshake.
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(c.stats().alpn_http1, 1);
+    let f = c.fetch_detailed(&Request::get(srv.url("/b"))).unwrap();
+    assert_eq!(f.protocol, NetProtocol::Http1);
+    assert_eq!(c.stats().h2_connections, 0);
+    // Parallel requests to the HTTP/1.1 origin still work (and use the per-host limit).
+    let reqs: Vec<Request> = (0..6).map(|i| Request::get(srv.url(&format!("/m{i}")))).collect();
+    assert!(c.fetch_many(&reqs, 6).iter().all(|r| r.is_ok()));
+}
+
+#[test]
+fn http2_can_be_disabled() {
+    let srv = start(Config::h2(|s| Reply::ok(s.path.as_bytes())));
+    let c = srv.client_with(ClientConfig { http2: false, ..ClientConfig::default() });
+    let f = c.fetch_detailed(&Request::get(srv.url("/a"))).unwrap();
+    // The server offers h2, but the client only advertises http/1.1: the server speaks HTTP/1.1 then.
+    assert_eq!(f.protocol, NetProtocol::Http1);
+    assert_eq!(c.stats().h2_connections, 0);
+}
+
+#[test]
+fn untrusted_certificate_is_a_tls_error() {
+    let srv = start(Config::h2(|_| Reply::ok(b"x")));
+    // No test root: the self-signed certificate is rejected.
+    let c = Client::new(ClientConfig { cache_budget_bytes: 0, ..ClientConfig::default() });
+    assert!(matches!(c.fetch(&Request::get(srv.url("/"))), Err(NetError::Tls(_))), "{:?}", c.fetch(&Request::get(srv.url("/"))));
+}
+
+#[test]
+fn timeout_on_a_slow_response_and_the_connection_survives() {
+    let srv = start(Config::h2(|s| {
+        let mut r = Reply::ok(b"late");
+        if s.path == "/slow" {
+            r.delay = Duration::from_secs(5);
+        }
+        r
+    }));
+    let c = srv.client();
+    c.fetch(&Request::get(srv.url("/fast"))).unwrap();
+    let mut req = Request::get(srv.url("/slow"));
+    req.timeout = Some(Duration::from_millis(300));
+    let t = Instant::now();
+    assert_eq!(c.fetch(&req), Err(NetError::Timeout));
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    // Cancelled stream does not poison the connection.
+    assert_eq!(c.fetch(&Request::get(srv.url("/fast"))).unwrap().body, b"late");
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn request_headers_cookies_redirects_and_content_decoding() {
+    use std::io::Write;
+    let seen: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>> = Arc::default();
+    let seen2 = seen.clone();
+    let srv = start(Config::h2(move |s| {
+        seen2.lock().unwrap().push((s.path.clone(), header(s, "cookie").map(String::from), header(s, "referer").map(String::from)));
+        match s.path.as_str() {
+            "/start" => Reply { status: 302, headers: vec![("location".into(), "/gz".into()), ("set-cookie".into(), "k=v; Path=/".into())], body: Vec::new(), delay: Duration::ZERO },
+            "/gz" => {
+                let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                e.write_all(&vec![b'z'; 50_000]).unwrap();
+                let mut r = Reply::ok(&e.finish().unwrap());
+                r.headers.push(("content-encoding".into(), "gzip".into()));
+                r.headers.push(("content-type".into(), "text/css".into()));
+                r
+            }
+            _ => Reply::ok(b"?"),
+        }
+    }));
+    let jar = Arc::new(lean_net::MemoryCookieJar::new());
+    let c = srv.client_with(ClientConfig { cookie_jar: Some(jar), ..ClientConfig::default() });
+    let mut req = Request::get(srv.url("/start"));
+    req.referrer = Some("https://example.com/page#frag".into());
+    let f = c.fetch_detailed(&req).unwrap();
+    assert_eq!(f.protocol, NetProtocol::Http2);
+    assert_eq!(f.response.body, vec![b'z'; 50_000]);
+    assert_eq!(f.response.mime, "text/css");
+    assert!(f.response.final_url.ends_with("/gz"));
+    assert!(f.wire_bytes < 5_000, "compressed on the wire: {}", f.wire_bytes);
+    assert_eq!(f.decoded_bytes, 50_000);
+    let log = seen.lock().unwrap();
+    assert_eq!(log[0].2.as_deref(), Some("https://example.com/page"));
+    assert_eq!(log[1].1.as_deref(), Some("k=v"), "cookie from the redirect hop is sent on the next one: {log:?}");
+}
+
+#[test]
+fn cache_validation_works_over_h2() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c2 = calls.clone();
+    let srv = start(Config::h2(move |s| {
+        c2.fetch_add(1, Ordering::SeqCst);
+        if header(s, "if-none-match") == Some("\"v1\"") {
+            return Reply { status: 304, headers: vec![("etag".into(), "\"v1\"".into())], body: Vec::new(), delay: Duration::ZERO };
+        }
+        let mut r = Reply::ok(b"cached body");
+        r.headers.push(("etag".into(), "\"v1\"".into()));
+        r.headers.push(("cache-control".into(), "no-cache".into()));
+        r
+    }));
+    let c = srv.client_with(ClientConfig { cache_budget_bytes: 1 << 20, ..ClientConfig::default() });
+    // `client_with` resets the budget; set it again through a direct client.
+    let mut cfg = ClientConfig { cache_budget_bytes: 1 << 20, ..ClientConfig::default() };
+    cfg.test_root_certs = vec![srv.cert_der.clone()];
+    drop(c);
+    let c = Client::new(cfg);
+    let a = c.fetch_detailed(&Request::get(srv.url("/r"))).unwrap();
+    assert_eq!(a.cache, lean_net::CacheOutcome::Network);
+    let b = c.fetch_detailed(&Request::get(srv.url("/r"))).unwrap();
+    assert_eq!(b.cache, lean_net::CacheOutcome::Revalidated);
+    assert_eq!(b.response.body, b"cached body");
+    assert_eq!(b.protocol, NetProtocol::Http2);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn connection_loss_is_retried_for_idempotent_requests() {
+    let mut cfg = Config::h2(|s| Reply::ok(s.path.as_bytes()));
+    cfg.abort_after = Some(1);
+    let srv = start(cfg);
+    let c = srv.client();
+    // Every connection dies after its first request; the next request must find that out and
+    // go to a new connection without the caller seeing an error.
+    for i in 0..5 {
+        assert_eq!(c.fetch(&Request::get(srv.url(&format!("/l{i}")))).unwrap().body, format!("/l{i}").as_bytes());
+        // The server drops the connection about 60 ms after the response.
+        std::thread::sleep(Duration::from_millis(if i % 2 == 0 { 150 } else { 70 }));
+    }
+    assert!(srv.accepted.load(Ordering::SeqCst) >= 5);
+}
+
+#[test]
+fn post_with_a_body_is_sent_once() {
+    // A POST with a body goes out as one stream with a content-length.
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h2c = hits.clone();
+    let srv = start(Config::h2(move |s| {
+        if s.method == "POST" {
+            h2c.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut r = Reply::ok(b"ok");
+        if s.method == "POST" {
+            r.delay = Duration::from_millis(300);
+        }
+        r
+    }));
+    let c = srv.client();
+    let mut post = Request::get(srv.url("/post"));
+    post.method = "POST".into();
+    post.body = b"data".to_vec();
+    // Plain case: works and is sent once.
+    assert_eq!(c.fetch(&post).unwrap().body, b"ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn idle_connection_is_closed_and_reopened() {
+    let srv = start(Config::h2(|s| Reply::ok(s.path.as_bytes())));
+    let c = srv.client_with(ClientConfig { h2_idle_timeout: Duration::from_millis(200), ..ClientConfig::default() });
+    c.fetch(&Request::get(srv.url("/a"))).unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    c.fetch(&Request::get(srv.url("/b"))).unwrap();
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(c.stats().h2_connections, 2);
+}
+
+#[test]
+fn preconnect_opens_one_h2_connection() {
+    let srv = start(Config::h2(|s| Reply::ok(s.path.as_bytes())));
+    let c = srv.client();
+    c.preconnect_many(&srv.url("/"), 4);
+    let t = Instant::now();
+    while c.stats().h2_connections == 0 && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(c.stats().h2_connections, 1);
+    let reqs: Vec<Request> = (0..6).map(|i| Request::get(srv.url(&format!("/p{i}")))).collect();
+    assert!(c.fetch_many(&reqs, 6).iter().all(|r| r.is_ok()));
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn server_errors_status_and_head() {
+    let srv = start(Config::h2(|s| match s.path.as_str() {
+        "/404" => Reply { status: 404, headers: vec![], body: b"nope".to_vec(), delay: Duration::ZERO },
+        _ => Reply::ok(b"body"),
+    }));
+    let c = srv.client();
+    let r = c.fetch(&Request::get(srv.url("/404"))).unwrap();
+    assert_eq!((r.status, r.body.as_slice()), (404, b"nope".as_slice()));
+    let mut head = Request::get(srv.url("/h"));
+    head.method = "HEAD".into();
+    let r = c.fetch(&head).unwrap();
+    assert!(r.body.is_empty());
+}
+
+#[test]
+fn refused_streams_are_retried() {
+    let mut cfg = Config::h2(|s| Reply::ok(s.path.as_bytes()));
+    cfg.refuse_first = AtomicUsize::new(2);
+    let srv = start(cfg);
+    let c = srv.client();
+    // Even a POST: a refused stream was never processed, so sending it again is safe.
+    let mut post = Request::get(srv.url("/refused"));
+    post.method = "POST".into();
+    post.body = b"x".to_vec();
+    assert_eq!(c.fetch(&post).unwrap().body, b"/refused");
+    assert_eq!(c.stats().h2_retries, 2);
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn lost_connection_retries_get_but_not_post() {
+    let mut cfg = Config::h2(|s| Reply::ok(s.path.as_bytes()));
+    cfg.drop_on = Some(2);
+    let srv = start(cfg);
+    let c = srv.client();
+    assert_eq!(c.fetch(&Request::get(srv.url("/a"))).unwrap().body, b"/a");
+    // Second request on the connection: the server drops the connection. GET goes again.
+    assert_eq!(c.fetch(&Request::get(srv.url("/b"))).unwrap().body, b"/b");
+    assert_eq!(c.stats().h2_retries, 1);
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
+    // The next one is again the second request on a connection (the retry was the first on
+    // the new one, /c is its second): a POST must not be replayed.
+    let mut post = Request::get(srv.url("/c"));
+    post.method = "POST".into();
+    post.body = b"x".to_vec();
+    assert!(c.fetch(&post).is_err());
+    assert_eq!(c.stats().h2_retries, 1);
+    // And the client recovers on a fresh connection.
+    assert_eq!(c.fetch(&Request::get(srv.url("/d"))).unwrap().body, b"/d");
+}
