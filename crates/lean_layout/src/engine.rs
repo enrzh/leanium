@@ -8,7 +8,9 @@ use lean_paint::FontContext;
 use lean_style::{
     Appearance, BoxSizing, ColumnSpan, ComputedStyle, Contain, LengthPercentage, Size as Dim,
 };
+use lean_sys::PageVec;
 
+use crate::box_map::BoxMap;
 use crate::boxes::*;
 use crate::flow::Flow;
 use crate::text::{FontInfo, TextCache};
@@ -73,12 +75,26 @@ struct Key {
     through: Option<f32>,
 }
 
-#[derive(Default)]
+/// The latest results for a box, at most [`MEMOS`].
+#[derive(Clone, Copy)]
 struct Memo {
-    sizes: Vec<(Key, Laid)>,
     /// The key that the positions inside the box were computed for.
     placed: Option<Key>,
-    turn: usize,
+    /// The first in a list of results.
+    first: u32,
+    len: u8,
+    /// The next to replace when there are as many as allowed.
+    turn: u8,
+}
+
+const MEMOS: u8 = 6;
+
+/// A result and the number of the next one of the same box.
+#[derive(Clone, Copy)]
+struct Known {
+    key: Key,
+    laid: Laid,
+    next: u32,
 }
 
 pub struct Engine<'a> {
@@ -100,8 +116,9 @@ pub struct Engine<'a> {
     /// Left edge and width of the content box of the columns around, for
     /// `column-span`.
     pub across: Option<(f32, f32)>,
-    content: HashMap<u32, (f32, f32)>,
-    memo: HashMap<u32, Memo>,
+    content: BoxMap<(f32, f32)>,
+    memo: BoxMap<Memo>,
+    memos: PageVec<Known>,
     pub scratch: Vec<crate::inline::Scratch>,
     pub grids: HashMap<u32, Rc<crate::table::Grid>>,
 }
@@ -141,8 +158,9 @@ impl<'a> Engine<'a> {
             natural: false,
             dry: false,
             across: None,
-            content: HashMap::new(),
-            memo: HashMap::new(),
+            content: BoxMap::default(),
+            memo: BoxMap::default(),
+            memos: PageVec::new(),
             scratch: Vec::new(),
             grids: HashMap::new(),
         }
@@ -478,7 +496,7 @@ impl<'a> Engine<'a> {
     /// Min-content and max-content width of the border box, as if `width`,
     /// `min-width` and `max-width` were not set. Cached.
     pub fn content_sizes(&mut self, id: u32) -> (f32, f32) {
-        if let Some(v) = self.content.get(&id) {
+        if let Some(v) = self.content.get(id) {
             return *v;
         }
         let v = deep(|| self.compute_content_sizes(id));
@@ -726,10 +744,10 @@ impl<'a> Engine<'a> {
         let keep = self.probing > 0 || b.has(PCT_H);
         let known = self
             .memo
-            .get(&id)
+            .get(id)
             .filter(|m| !full || m.placed == Some(key))
-            .and_then(|m| m.sizes.iter().find(|(k, _)| *k == key))
-            .map(|(_, laid)| *laid);
+            .and_then(|m| self.memo_of(m, |s| s.key == key))
+            .map(|i| self.memos[i as usize].laid);
         let laid = match known {
             Some(laid) => laid,
             None => {
@@ -737,16 +755,7 @@ impl<'a> Engine<'a> {
                 let laid = deep(|| self.layout_inside(id, key, &e, full));
                 self.across = outer;
                 if keep {
-                    let m = self.memo.entry(id).or_default();
-                    m.placed = full.then_some(key);
-                    match m.sizes.iter().position(|(k, _)| *k == key) {
-                        Some(i) => m.sizes[i].1 = laid,
-                        None if m.sizes.len() < 6 => m.sizes.push((key, laid)),
-                        None => {
-                            m.sizes[m.turn % 6] = (key, laid);
-                            m.turn += 1;
-                        }
-                    }
+                    self.remember(id, key, laid, full);
                 }
                 laid
             }
@@ -792,9 +801,53 @@ impl<'a> Engine<'a> {
         (h - border).max(0.0)
     }
 
+    /// The first of a box's results that fits.
+    fn memo_of(&self, m: &Memo, mut fits: impl FnMut(&Known) -> bool) -> Option<u32> {
+        let mut at = m.first;
+        while let Some(s) = self.memos.get(at as usize) {
+            if fits(s) {
+                return Some(at);
+            }
+            at = s.next;
+        }
+        None
+    }
+
+    fn remember(&mut self, id: u32, key: Key, laid: Laid, full: bool) {
+        let mut m = self.memo.get(id).copied().unwrap_or(Memo {
+            placed: None,
+            first: NONE,
+            len: 0,
+            turn: 0,
+        });
+        m.placed = full.then_some(key);
+        let mut old = self.memo_of(&m, |s| s.key == key);
+        if old.is_none() && m.len == MEMOS {
+            // The newest comes first.
+            let mut skip = MEMOS - 1 - m.turn;
+            old = self.memo_of(&m, |_| {
+                skip = skip.wrapping_sub(1);
+                skip == u8::MAX
+            });
+            m.turn = (m.turn + 1) % MEMOS;
+        }
+        match old {
+            Some(i) => {
+                let s = &mut self.memos[i as usize];
+                (s.key, s.laid) = (key, laid);
+            }
+            None => {
+                let next = std::mem::replace(&mut m.first, self.memos.len() as u32);
+                self.memos.push(Known { key, laid, next });
+                m.len += 1;
+            }
+        }
+        self.memo.insert(id, m);
+    }
+
     /// Positions inside the box were changed from outside.
     pub fn forget(&mut self, id: u32) {
-        if let Some(m) = self.memo.get_mut(&id) {
+        if let Some(m) = self.memo.get_mut(id) {
             m.placed = None;
         }
     }

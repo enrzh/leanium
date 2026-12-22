@@ -1000,7 +1000,7 @@ impl<'a> Painter<'a> {
         }
         // Innermost decoration first.
         let mut lines: Vec<Decoration> = Vec::new();
-        let mut d = b.deco;
+        let mut d = b.deco();
         while let Some(k) = t.decos.get(d as usize) {
             d = k.parent;
             lines.push(decoration(&self.r.styles[k.style as usize], &dim));

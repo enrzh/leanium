@@ -7,6 +7,8 @@ use lean_style::{
     VerticalAlign,
 };
 
+use lean_sys::PageVec;
+
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Laid};
 
@@ -43,7 +45,7 @@ struct Column {
 pub struct Grid {
     rows: Vec<Row>,
     /// In row order.
-    cells: Vec<Cell>,
+    cells: PageVec<Cell>,
     columns: Vec<Column>,
     captions: Vec<u32>,
     /// Boxes of `<col>`, with their first column and span.
@@ -91,13 +93,13 @@ impl Engine<'_> {
                     groups[i].push(c);
                 }
                 Kind::Row => groups[1].push(c),
-                Kind::Column => add_column(&mut g, c, b.deco, &mut column),
+                Kind::Column => add_column(&mut g, c, self.t.span(c), &mut column),
                 Kind::ColumnGroup => {
                     if b.first == NONE {
-                        add_column(&mut g, c, b.deco, &mut column);
+                        add_column(&mut g, c, self.t.span(c), &mut column);
                     }
                     for k in self.t.children(c) {
-                        add_column(&mut g, k, self.t.b(k).deco, &mut column);
+                        add_column(&mut g, k, self.t.span(k), &mut column);
                     }
                 }
                 _ => {}
@@ -127,9 +129,9 @@ impl Engine<'_> {
                         while busy.get(col as usize).is_some_and(|v| *v > r) {
                             col += 1;
                         }
-                        let (cols, rows) = match cell.deco {
-                            NONE => (1, 1),
-                            v => (v >> 16, v & 0xFFFF),
+                        let (cols, rows) = match self.t.span(k) {
+                            None => (1, 1),
+                            Some(v) => (v >> 16, v & 0xFFFF),
                         };
                         let cols = cols.min(MAX_COLUMNS.saturating_sub(col)).max(1);
                         let rows = if rows == 0 { 65534 } else { rows };
@@ -638,12 +640,8 @@ impl Engine<'_> {
     }
 }
 
-fn add_column(g: &mut Grid, id: u32, span: u32, column: &mut u32) {
-    let span = if span == NONE {
-        1
-    } else {
-        span.min(MAX_COLUMNS)
-    };
+fn add_column(g: &mut Grid, id: u32, span: Option<u32>, column: &mut u32) {
+    let span = span.unwrap_or(1).min(MAX_COLUMNS);
     if *column < MAX_COLUMNS {
         g.cols.push((id, *column, span));
     }

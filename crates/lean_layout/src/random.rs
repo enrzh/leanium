@@ -153,8 +153,10 @@ fn random_documents() {
         let html = format!("{doctype}{}", random_html(&mut rng, PROPS, 40));
         let p = std::panic::catch_unwind(|| survives(&html)).unwrap_or_else(|_| panic!("{html}"));
         for b in &p.out.tree.boxes {
-            let ok = [b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite());
-            assert!(ok && b.w >= 0.0 && b.h >= 0.0, "{b:?} in {html}");
+            // Text has no height of its own.
+            let h = if b.kind == Kind::Text { 0.0 } else { b.h };
+            let ok = [b.x, b.y, b.w, h].iter().all(|v| v.is_finite());
+            assert!(ok && b.w >= 0.0 && h >= 0.0, "{b:?} in {html}");
         }
     }
 }

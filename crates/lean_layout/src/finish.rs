@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use lean_paint::{Affine, Color, Point, Rect};
+use lean_sys::PageVec;
 use lean_style::{BlendMode, ComputedStyle, FilterFunction, Position, TransformOp, ZIndex};
 
 use crate::boxes::*;
@@ -123,7 +124,7 @@ pub const CHUNK: u32 = 64;
 pub const SLACK: f32 = 32.0;
 
 impl Open {
-    fn count(&mut self, id: u32, reach: Option<Reach>, done: &mut Vec<Chunk>) {
+    fn count(&mut self, id: u32, reach: Option<Reach>, done: &mut PageVec<Chunk>) {
         if self.kids.is_multiple_of(CHUNK) {
             if self.kids > 0 {
                 done.push(self.current());
@@ -193,7 +194,7 @@ fn clear(t: &mut Tree) {
 /// it and of what can be scrolled to. `record` stores what painting needs.
 pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool) -> (Reach, Reach) {
     let mut stack = vec![open(t, styles, root, root)];
-    let mut chunks = Vec::new();
+    let mut chunks = PageVec::new();
     while let Some(top) = stack.last_mut() {
         if top.child != NONE {
             let id = top.child;
@@ -237,9 +238,7 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
         let Some(done) = stack.pop() else { break };
         if record && done.kids > CHUNK && !t.b(done.id).has(INLINE_KIDS) {
             let start = t.chunks.len() as u32;
-            for c in chunks.drain(done.chunks..) {
-                push(&mut t.chunks, c);
-            }
+            t.chunks.extend_from_slice(&chunks[done.chunks..]);
             push(&mut t.chunks, done.current());
             let end = t.chunks.len() as u32;
             t.indexes.push((done.id, start, end));
@@ -408,7 +407,7 @@ fn compact(t: &mut Tree) {
     if used + used / 4 >= t.lines.len() {
         return;
     }
-    let (mut lines, mut frags) = (Vec::with_capacity(used), Vec::new());
+    let (mut lines, mut frags) = (PageVec::with_capacity(used), PageVec::new());
     for i in &mut t.ifcs {
         let old = i.line_start as usize..i.line_end as usize;
         i.line_start = lines.len() as u32;

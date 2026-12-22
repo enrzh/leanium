@@ -8,6 +8,7 @@ description = "Box tree, layout and display list construction for Leanium"
 
 [dependencies]
 lean_dom = { path = "../lean_dom" }
+lean_sys = { path = "../lean_sys" }
 lean_style = { path = "../lean_style" }
 lean_paint = { path = "../lean_paint" }
 # Flexbox and grid algorithms, driven through their low-level tree traits.

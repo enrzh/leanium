@@ -16,6 +16,8 @@ use taffy::{
     NodeId, RepetitionCount, RequestedAxis, RunMode, SizingMode, TrackSizingFunction,
 };
 
+use lean_sys::PageVec;
+
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Laid};
 
@@ -52,12 +54,12 @@ fn explicit_rows(list: &[GridTemplateComponent<Name>]) -> Option<usize> {
 /// so spans several rows and is exactly as high as they are; items that span
 /// even more rows then put their height into the wrong ones. Specks in the
 /// rows of such an item set a limit early. They have no box (`NONE`).
-fn settle_rows(style: &Style, items: &mut Vec<(u32, Style)>) {
+fn settle_rows(style: &Style, items: &mut Items) {
     let several = |s: &Style| {
         matches!(s.grid_row.start, GridPlacement::Line(_))
             && !matches!(s.grid_row.end, GridPlacement::Auto)
     };
-    if !items.iter().any(|i| several(&i.1)) {
+    if !items.styles.iter().any(several) {
         return;
     }
     let Some(rows) = explicit_rows(&style.grid_template_rows).filter(|n| *n > 1) else {
@@ -85,7 +87,7 @@ fn settle_rows(style: &Style, items: &mut Vec<(u32, Style)>) {
     // The most rows of an item in a row; items of one row settle it.
     let mut longest = vec![0; rows];
     let mut settled = vec![false; rows];
-    for (a, z) in items.iter().filter_map(|i| range(&i.1)) {
+    for (a, z) in items.iter().filter_map(|i| range(i.1)) {
         longest[a..z].iter_mut().for_each(|n| *n = (z - a).max(*n));
         settled[a] |= z == a + 1;
     }
@@ -113,10 +115,44 @@ fn settle_rows(style: &Style, items: &mut Vec<(u32, Style)>) {
                 justify_self: Some(AlignItems::START),
                 ..Style::DEFAULT
             };
-            specks.push((NONE, speck));
+            specks.push(speck);
         }
     }
-    items.extend(specks);
+    for speck in specks {
+        items.push(NONE, speck);
+    }
+}
+
+/// Items with their styles. Neighbours are mostly alike, and a style takes
+/// half a kilobyte, so equal ones in a row are stored once.
+#[derive(Clone, Default)]
+struct Items {
+    /// Box, or `NONE`, and index into `styles`.
+    list: PageVec<(u32, u32)>,
+    styles: Vec<Style>,
+}
+
+impl Items {
+    fn push(&mut self, id: u32, style: Style) {
+        if self.styles.last() != Some(&style) {
+            self.styles.push(style);
+        }
+        self.list.push((id, self.styles.len() as u32 - 1));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, &Style)> {
+        self.list
+            .iter()
+            .map(|&(id, s)| (id, &self.styles[s as usize]))
+    }
+
+    fn style(&self, i: usize) -> Option<&Style> {
+        self.styles.get(self.list.get(i)?.1 as usize)
+    }
+
+    fn id(&self, i: usize) -> Option<u32> {
+        self.list.get(i).map(|i| i.0)
+    }
 }
 
 /// One container and its items, as `taffy` sees them. Node 0 is the
@@ -124,7 +160,7 @@ fn settle_rows(style: &Style, items: &mut Vec<(u32, Style)>) {
 struct Container<'e, 'a> {
     engine: &'e mut Engine<'a>,
     style: Style,
-    items: Vec<(u32, Style)>,
+    items: Items,
 }
 
 fn node(i: usize) -> NodeId {
@@ -135,7 +171,7 @@ impl Container<'_, '_> {
     fn style_of(&self, id: NodeId) -> &Style {
         match usize::from(id) {
             0 => &self.style,
-            i => self.items.get(i - 1).map_or(&self.style, |v| &v.1),
+            i => self.items.style(i - 1).unwrap_or(&self.style),
         }
     }
 }
@@ -147,10 +183,10 @@ impl taffy::TraversePartialTree for Container<'_, '_> {
         Self: 'a;
 
     fn child_ids(&self, _: NodeId) -> Self::ChildIter<'_> {
-        (1..self.items.len() + 1).map(node as fn(usize) -> NodeId)
+        (1..self.items.list.len() + 1).map(node as fn(usize) -> NodeId)
     }
     fn child_count(&self, _: NodeId) -> usize {
-        self.items.len()
+        self.items.list.len()
     }
     fn get_child_id(&self, _: NodeId, index: usize) -> NodeId {
         node(index + 1)
@@ -169,27 +205,27 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
     }
 
     fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
-        let Some((id, _)) = usize::from(id)
+        let Some(id) = usize::from(id)
             .checked_sub(1)
-            .and_then(|i| self.items.get(i))
-            .filter(|i| i.0 != NONE)
+            .and_then(|i| self.items.id(i))
+            .filter(|i| *i != NONE)
         else {
             return;
         };
         self.engine
-            .set_size(*id, finite(layout.size.width), layout.size.height);
-        let b = self.engine.t.m(*id);
+            .set_size(id, finite(layout.size.width), layout.size.height);
+        let b = self.engine.t.m(id);
         (b.x, b.y) = (finite(layout.location.x), finite(layout.location.y));
     }
 
     fn compute_child_layout(&mut self, id: NodeId, input: LayoutInput) -> LayoutOutput {
         let item = usize::from(id)
             .checked_sub(1)
-            .and_then(|i| self.items.get(i));
+            .and_then(|i| self.items.id(i));
         match item {
-            Some((NONE, _)) => output(0.0, SPECK, None, None),
-            Some((id, _)) if input.run_mode != RunMode::PerformHiddenLayout => {
-                self.engine.layout_item(*id, &input)
+            Some(NONE) => output(0.0, SPECK, None, None),
+            Some(id) if input.run_mode != RunMode::PerformHiddenLayout => {
+                self.engine.layout_item(id, &input)
             }
             _ => LayoutOutput::HIDDEN,
         }
@@ -721,10 +757,10 @@ impl<'a> Engine<'a> {
                 style.max_size.height = Lpa::length(limits.1);
             }
         }
-        let mut items = list
-            .iter()
-            .map(|&c| (c, self.item_style(c, grid, Some(cw), ch)))
-            .collect();
+        let mut items = Items::default();
+        for &c in &list {
+            items.push(c, self.item_style(c, grid, Some(cw), ch));
+        }
         if grid {
             settle_rows(&style, &mut items);
         }
@@ -774,7 +810,7 @@ impl<'a> Engine<'a> {
     fn run_taffy(
         &mut self,
         style: Style,
-        items: Vec<(u32, Style)>,
+        items: Items,
         grid: bool,
         input: LayoutInput,
     ) -> LayoutOutput {
@@ -868,10 +904,10 @@ impl<'a> Engine<'a> {
                 return (out.0 + e.x(), out.1 + e.x());
             }
             let style = self.container_style(id, None, None, &e);
-            let items: Vec<(u32, Style)> = list
-                .iter()
-                .map(|&c| (c, self.item_style(c, true, None, None)))
-                .collect();
+            let mut items = Items::default();
+            for &c in &list {
+                items.push(c, self.item_style(c, true, None, None));
+            }
             let mut size = |space: AvailableSpace| {
                 let input = LayoutInput {
                     run_mode: RunMode::ComputeSize,

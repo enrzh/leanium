@@ -14,6 +14,7 @@ use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 use lean_paint::FontContext;
+use lean_sys::PageVec;
 use lean_style::{
     ComputedStyle, Damage, Display, LengthOrAuto, Position, RestyleResult, Size as Dim,
     StyleChange, StyleMap, WhiteSpace, ZIndex,
@@ -97,7 +98,7 @@ pub enum Updated {
 #[derive(Default)]
 pub struct Index {
     /// The first box of a node, by arena index.
-    nodes: Vec<u32>,
+    nodes: PageVec<u32>,
     /// Positions of styles by address.
     styles: HashMap<usize, u32>,
     /// Boxes that are not part of the page any more.
@@ -108,7 +109,7 @@ pub struct Index {
 
 impl Index {
     pub fn memory(&self) -> usize {
-        self.nodes.capacity() * 4 + self.styles.capacity() * 16
+        self.nodes.bytes() + self.styles.capacity() * 16
     }
 
     /// Makes the boxes from `from` on known.
@@ -143,8 +144,10 @@ impl Index {
         for (i, st) in r.styles.iter().enumerate() {
             styles.entry(Rc::as_ptr(st) as usize).or_insert(i as u32);
         }
+        let mut nodes = PageVec::new();
+        nodes.resize(doc.node_capacity() + 1, NONE);
         let mut out = Index {
-            nodes: vec![NONE; doc.node_capacity() + 1],
+            nodes,
             styles,
             dead: 0,
             first_boxes: r.tree.boxes.len(),
@@ -231,6 +234,7 @@ struct Mark {
     tables: usize,
     markers: usize,
     decos: usize,
+    spans: usize,
     collapsed: usize,
     abs: usize,
     counted: usize,
@@ -687,6 +691,7 @@ impl Update<'_> {
             tables: t.tables.len(),
             markers: t.markers.len(),
             decos: t.decos.len(),
+            spans: t.spans.len(),
             collapsed: t.collapsed.len(),
             abs: t.abs.len(),
             counted: self.r.counted.len(),
@@ -705,6 +710,7 @@ impl Update<'_> {
         t.tables.truncate(m.tables);
         t.markers.truncate(m.markers);
         t.decos.truncate(m.decos);
+        t.spans.truncate(m.spans);
         t.collapsed.truncate(m.collapsed);
         t.abs.truncate(m.abs);
         self.r.counted.truncate(m.counted);
@@ -1761,7 +1767,7 @@ impl Update<'_> {
         let known_before = r.styles.len();
         let new = *known
             .entry(Rc::as_ptr(&st) as usize)
-            .or_insert_with(|| push(&mut r.styles, st.clone()));
+            .or_insert_with(|| build::push_style(&mut r.styles, st.clone()));
         build::style_images(&r.styles[known_before..], self.images, &mut r.images);
 
         // Generated boxes do not know where they come from, and pieces of
@@ -1788,7 +1794,7 @@ impl Update<'_> {
                 let k = t.b(*k);
                 k.kind == Kind::Text && k.style == b.style
             });
-            let Some(d) = text.map(|k| t.b(k).deco) else {
+            let Some(d) = text.map(|k| t.b(k).deco()) else {
                 return self.unit(node);
             };
             match self.r.tree.decos.get_mut(d as usize) {

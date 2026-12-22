@@ -2,6 +2,7 @@
 
 use lean_dom::NodeId;
 use lean_paint::ImageId;
+use lean_sys::{PageString, PageVec};
 
 /// "No box" / "no index".
 pub const NONE: u32 = u32::MAX;
@@ -85,7 +86,8 @@ pub const LEGEND: u8 = 1 << 6;
 pub const SHUFFLED: u8 = 1 << 7;
 
 /// A box. `x`/`y` give the border box relative to the border box of the nearest
-/// ancestor that is not [`Kind::Inline`].
+/// ancestor that is not [`Kind::Inline`]. Text has no such rectangle and keeps
+/// something else in `h`, see [`BoxRec::deco`].
 #[derive(Clone, Copy, Debug)]
 pub struct BoxRec {
     pub next: u32,
@@ -95,9 +97,6 @@ pub struct BoxRec {
     /// Arena index of the DOM node; 0 for anonymous boxes.
     pub node: u32,
     pub style: u32,
-    /// Text: decoration chain, see `Tree::decos`. Table cells: `colspan`
-    /// in the upper and `rowspan` in the lower half. Columns: `span`.
-    pub deco: u32,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -117,7 +116,6 @@ impl BoxRec {
             aux: NONE,
             node: node.map_or(0, |n| n.index() as u32),
             style,
-            deco: NONE,
             x: 0.0,
             y: 0.0,
             w: 0.0,
@@ -126,6 +124,20 @@ impl BoxRec {
             extra: 0,
             flags: 0,
         }
+    }
+
+    /// Text: its decoration chain, see `Tree::decos`.
+    pub fn deco(&self) -> u32 {
+        match self.kind {
+            Kind::Text => self.h.to_bits(),
+            _ => NONE,
+        }
+    }
+
+    /// For text only.
+    pub fn set_deco(&mut self, deco: u32) {
+        debug_assert_eq!(self.kind, Kind::Text);
+        self.h = f32::from_bits(deco);
     }
 
     pub fn has(&self, flag: u16) -> bool {
@@ -311,29 +323,33 @@ pub struct Chunk {
     pub bottom: f32,
 }
 
-/// Everything layout produces, in flat vectors.
+/// Everything layout produces, in flat vectors of plain records. The long ones
+/// own their pages, so that dropping a page gives its memory back.
 #[derive(Default)]
 pub struct Tree {
-    pub boxes: Vec<BoxRec>,
+    pub boxes: PageVec<BoxRec>,
     /// White-space processed text of all inline formatting contexts, markers, ...
-    pub text: String,
-    pub ifcs: Vec<Ifc>,
-    pub lines: Vec<Line>,
-    pub frags: Vec<Frag>,
-    pub replaced: Vec<Replaced>,
-    pub controls: Vec<Control>,
-    pub tables: Vec<TableArea>,
-    pub markers: Vec<Marker>,
-    pub decos: Vec<Deco>,
-    pub collapsed: Vec<CollapsedBorder>,
-    pub layers: Vec<Layer>,
+    pub text: PageString,
+    pub ifcs: PageVec<Ifc>,
+    pub lines: PageVec<Line>,
+    pub frags: PageVec<Frag>,
+    pub replaced: PageVec<Replaced>,
+    pub controls: PageVec<Control>,
+    pub tables: PageVec<TableArea>,
+    pub markers: PageVec<Marker>,
+    pub decos: PageVec<Deco>,
+    /// Table cells and columns that span several, sorted by id. Cells have
+    /// `colspan` in the upper and `rowspan` in the lower half.
+    pub spans: PageVec<(u32, u32)>,
+    pub collapsed: PageVec<CollapsedBorder>,
+    pub layers: PageVec<Layer>,
     /// Absolutely positioned boxes, ancestors first.
-    pub abs: Vec<Abs>,
-    pub chunks: Vec<Chunk>,
+    pub abs: PageVec<Abs>,
+    pub chunks: PageVec<Chunk>,
     /// Sorted by id.
-    pub scrollers: Vec<Scroller>,
+    pub scrollers: PageVec<Scroller>,
     /// Boxes with [`INDEXED`] and the range of their chunks, sorted by id.
-    pub indexes: Vec<(u32, u32, u32)>,
+    pub indexes: PageVec<(u32, u32, u32)>,
     /// The boxes of the root element and the body in quirks mode, or 0.
     pub root: u32,
     pub body: u32,
@@ -345,25 +361,13 @@ pub struct Tree {
     pub sticky: bool,
     /// Elements without a box of their own whose `::before` or `::after` has
     /// one.
-    pub loose: Vec<u32>,
+    pub loose: PageVec<u32>,
 }
 
-/// Appends; beyond 1 MB the vector grows by 1 MB (or an eighth) at a time.
-pub fn push<T>(v: &mut Vec<T>, item: T) -> u32 {
-    let size = size_of::<T>().max(1);
-    if v.len() == v.capacity() && v.len() * size >= 1 << 20 {
-        v.reserve_exact(((1 << 20) / size).max(v.len() / 8));
-    }
+/// Appends and returns the position.
+pub fn push<T: Copy>(v: &mut PageVec<T>, item: T) -> u32 {
     v.push(item);
     (v.len() - 1) as u32
-}
-
-/// `push_str` with the same growth rule.
-pub fn push_text(s: &mut String, t: &str) {
-    if s.len() + t.len() > s.capacity() && s.len() >= 1 << 20 {
-        s.reserve_exact((1 << 20).max(t.len()).max(s.len() / 8));
-    }
-    s.push_str(t);
 }
 
 impl Tree {
@@ -373,6 +377,12 @@ impl Tree {
 
     pub fn m(&mut self, id: u32) -> &mut BoxRec {
         &mut self.boxes[id as usize]
+    }
+
+    /// See [`Tree::spans`].
+    pub fn span(&self, id: u32) -> Option<u32> {
+        let i = self.spans.binary_search_by_key(&id, |s| s.0).ok()?;
+        Some(self.spans[i].1)
     }
 
     pub fn children(&self, id: u32) -> Kids<'_> {
@@ -453,11 +463,11 @@ impl Tree {
     }
 
     pub fn memory(&self) -> usize {
-        fn bytes<T>(v: &Vec<T>) -> usize {
-            v.capacity() * size_of::<T>()
+        fn bytes<T: Copy>(v: &PageVec<T>) -> usize {
+            v.bytes()
         }
         bytes(&self.boxes)
-            + self.text.capacity()
+            + self.text.bytes_held()
             + bytes(&self.ifcs)
             + bytes(&self.lines)
             + bytes(&self.frags)
@@ -466,6 +476,7 @@ impl Tree {
             + bytes(&self.tables)
             + bytes(&self.markers)
             + bytes(&self.decos)
+            + bytes(&self.spans)
             + bytes(&self.collapsed)
             + bytes(&self.layers)
             + bytes(&self.abs)
@@ -541,7 +552,7 @@ mod tests {
 
     #[test]
     fn record_sizes_are_pinned() {
-        assert_eq!(size_of::<BoxRec>(), 48);
+        assert_eq!(size_of::<BoxRec>(), 44);
         assert_eq!(size_of::<Line>(), 16);
         assert_eq!(size_of::<Frag>(), 32);
         assert_eq!(size_of::<Ifc>(), 16);

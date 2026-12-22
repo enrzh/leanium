@@ -8,6 +8,7 @@ use lean_paint::{
     BaseDirection, FontContext, FontFamily, FontRequest, GenericFamily, ShapeOptions, ShapedRun,
 };
 use lean_style::{ComputedStyle, FontStyle, FontVariantCaps, LineHeight, TextStyle};
+use lean_sys::PageVec;
 
 use crate::boxes::NONE;
 use crate::words::{Joins, Words};
@@ -92,7 +93,7 @@ type Shelf = HashMap<u64, Entry, BuildHasherDefault<Identity>>;
 
 pub struct TextCache {
     /// Font info per style index.
-    by_style: Vec<u32>,
+    by_style: PageVec<u32>,
     by_text: HashMap<usize, u32>,
     by_info: HashMap<[u32; 10], u32>,
     infos: Vec<FontInfo>,
@@ -123,8 +124,10 @@ pub fn hash(info: u32, rtl: bool, text: &str) -> u64 {
 
 impl TextCache {
     pub fn new(styles: usize) -> Self {
+        let mut by_style = PageVec::new();
+        by_style.resize(styles, NONE);
         TextCache {
-            by_style: vec![NONE; styles],
+            by_style,
             by_text: HashMap::new(),
             by_info: HashMap::new(),
             infos: Vec::new(),
@@ -385,7 +388,7 @@ impl TextCache {
     }
 
     pub fn memory(&self) -> usize {
-        self.by_style.capacity() * 4
+        self.by_style.bytes()
             + self.by_text.capacity() * 16
             + self.by_info.capacity() * 48
             + self.infos.capacity() * size_of::<FontInfo>()

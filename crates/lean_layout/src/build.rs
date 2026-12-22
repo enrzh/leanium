@@ -16,6 +16,7 @@ use lean_style::{
     TransformOp, VerticalAlign, WhiteSpace, WritingMode, ZIndex,
 };
 
+use lean_sys::PageVec;
 use lean_paint::IntrinsicSize;
 
 use crate::boxes::*;
@@ -35,11 +36,17 @@ pub struct Built {
     pub root: u32,
     pub body: u32,
     pub derived: Derived,
-    pub counted: Vec<u32>,
+    pub counted: PageVec<u32>,
 }
 
 /// Anonymous styles by parent style and variant.
 pub type Derived = HashMap<(u32, u8), u32>;
+
+/// Appends a style and returns its number.
+pub fn push_style(styles: &mut Vec<Rc<ComputedStyle>>, st: Rc<ComputedStyle>) -> u32 {
+    styles.push(st);
+    styles.len() as u32 - 1
+}
 
 /// What is needed to build a single element of a page again.
 pub struct Part<'a> {
@@ -48,7 +55,7 @@ pub struct Part<'a> {
     pub derived: &'a mut Derived,
     /// Positions in `styles` by address.
     pub known: &'a mut HashMap<usize, u32>,
-    pub counted: &'a mut Vec<u32>,
+    pub counted: &'a mut PageVec<u32>,
     pub root: u32,
     pub body: u32,
     /// The box that gets the element's box as its only child.
@@ -132,7 +139,7 @@ struct Builder<'a> {
     /// Styles of pseudo-elements, or of everything when `part` is set.
     known: HashMap<usize, u32>,
     /// Elements with counters.
-    counted: Vec<u32>,
+    counted: PageVec<u32>,
     /// Only one element is built.
     part: bool,
     /// Its number as a list item.
@@ -163,7 +170,7 @@ impl<'a> Builder<'a> {
             styles: Vec::new(),
             derived: HashMap::new(),
             known: HashMap::new(),
-            counted: Vec::new(),
+            counted: PageVec::new(),
             part: false,
             number: None,
             entangled: false,
@@ -368,7 +375,7 @@ impl<'a> Builder<'a> {
         if let Some(&i) = self.known.get(&key) {
             return i;
         }
-        let i = push(&mut self.styles, st.clone());
+        let i = push_style(&mut self.styles, st.clone());
         self.known.insert(key, i);
         i
     }
@@ -532,8 +539,11 @@ impl<'a> Builder<'a> {
                 Kind::Cell => span(a::COLSPAN, 1000).max(1) << 16 | span(a::ROWSPAN, 65534),
                 _ => span(a::SPAN, 1000).max(1),
             };
-            let id = self.top().id;
-            self.tree.m(id).deco = spans;
+            let default = if kind == Kind::Cell { 1 << 16 | 1 } else { 1 };
+            if spans != default {
+                let id = self.top().id;
+                self.tree.spans.push((id, spans));
+            }
         }
         if is_root {
             self.root = self.top().id;
@@ -1004,14 +1014,14 @@ impl<'a> Builder<'a> {
         let mut rec = BoxRec::new(Kind::Text, style, node);
         rec.first = start as u32;
         rec.aux = len as u32;
-        rec.deco = deco;
+        rec.set_deco(deco);
         self.link_top(rec);
     }
 
     /// Stores text that is not part of a line.
     fn keep_text(&mut self, text: &str) -> (u32, u32) {
         let start = self.tree.text.len() as u32;
-        push_text(&mut self.tree.text, text);
+        self.tree.text.push_str(text);
         (start, text.len() as u32)
     }
 
@@ -1376,7 +1386,7 @@ impl<'a> Builder<'a> {
         };
         if owner != NONE {
             let text = self.tree.text.len() as u32;
-            push_text(&mut self.tree.text, &buf.text);
+            self.tree.text.push_str(&buf.text);
             let ifc = push(
                 &mut self.tree.ifcs,
                 Ifc {
@@ -2035,7 +2045,7 @@ pub fn derive(
     if matches!(variant, CLOSED | OPENED) {
         triangle(&mut st, variant == OPENED);
     }
-    let i = push(styles, Rc::new(st));
+    let i = push_style(styles, Rc::new(st));
     derived.insert((style, variant), i);
     i
 }

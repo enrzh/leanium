@@ -25,6 +25,7 @@
 
 mod abs;
 mod background;
+mod box_map;
 mod boxes;
 mod breaks;
 mod build;
@@ -53,6 +54,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
+use lean_sys::PageVec;
 use lean_paint::{Color, DisplayList, FontContext, ImageId, IntrinsicSize};
 use lean_style::{ComputedStyle, ContainerSize, ContainerType, RestyleResult, StyleMap};
 
@@ -231,7 +233,7 @@ pub struct LayoutResult {
     pub(crate) root: (u32, u32),
     pub(crate) derived: build::Derived,
     /// Elements that touch counters, by arena index.
-    pub(crate) counted: Vec<u32>,
+    pub(crate) counted: PageVec<u32>,
     /// Scroll offsets of elements, by arena index.
     pub(crate) scrolled: HashMap<u32, Point>,
     /// Built by the first update.
@@ -402,6 +404,7 @@ impl LayoutResult {
     pub fn memory_usage(&self) -> usize {
         self.tree.memory()
             + self.styles.capacity() * size_of::<Rc<ComputedStyle>>()
+            + self.counted.bytes()
             + self.texts.borrow().memory()
             + self.index.as_ref().map_or(0, |i| i.memory())
     }

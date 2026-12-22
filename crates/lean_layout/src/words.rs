@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use lean_paint::{FontContext, ShapedRun};
+use lean_sys::PageVec;
 
 use crate::text::{hash, TextCache};
 
@@ -27,11 +28,11 @@ struct Word {
 /// Prefix sums of words, addressed by open hashing.
 #[derive(Default)]
 pub struct Words {
-    slots: Vec<u32>,
-    words: Vec<Word>,
-    bytes: Vec<u8>,
+    slots: PageVec<u32>,
+    words: PageVec<Word>,
+    bytes: PageVec<u8>,
     /// `sums[at + i]` is the width of a word up to and including byte `i`.
-    sums: Vec<f32>,
+    sums: PageVec<f32>,
 }
 
 impl Words {
@@ -75,10 +76,7 @@ impl Words {
     }
 
     pub fn memory(&self) -> usize {
-        self.slots.capacity() * 4
-            + self.words.capacity() * size_of::<Word>()
-            + self.bytes.capacity()
-            + self.sums.capacity() * 4
+        self.slots.bytes() + self.words.bytes() + self.bytes.bytes() + self.sums.bytes()
     }
 }
 
@@ -171,7 +169,7 @@ impl TextCache {
         }
         if ok && t.checks > 0 && digits.len() > 2 {
             t.checks -= 1;
-            let mut real = Vec::new();
+            let mut real = PageVec::new();
             let runs = self.shape_now(info, false, word, fonts);
             prefix_sums(&runs, word.len(), &mut real);
             let same = |(a, b): (&f64, &f32)| (a - origin - f64::from(*b)).abs() < 0.01;
@@ -334,7 +332,7 @@ impl TextCache {
 }
 
 /// Appends the width up to the end of each byte, from zero.
-fn prefix_sums(runs: &[ShapedRun], len: usize, sums: &mut Vec<f32>) {
+fn prefix_sums(runs: &[ShapedRun], len: usize, sums: &mut PageVec<f32>) {
     let off = sums.len();
     sums.resize(off + len, f32::NAN);
     // The width before byte `i` is stored at `i - 1`.
