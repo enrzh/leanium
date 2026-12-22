@@ -28,6 +28,8 @@ pub enum NetError {
     Protocol(String),
     /// Local I/O failure (`file:` URLs).
     Io(String),
+    /// The request may not contact the address it leads to ([`crate::AddressPolicy`]).
+    Blocked(String),
 }
 
 impl fmt::Display for NetError {
@@ -42,6 +44,7 @@ impl fmt::Display for NetError {
             NetError::TooLarge { limit } => write!(f, "response larger than {limit} bytes"),
             NetError::UnsupportedScheme(s) => write!(f, "unsupported scheme: {s}"),
             NetError::Protocol(s) => write!(f, "HTTP protocol error: {s}"),
+            NetError::Blocked(s) => write!(f, "blocked: {s}"),
             NetError::Io(s) => write!(f, "I/O error: {s}"),
         }
     }

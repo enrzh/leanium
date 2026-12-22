@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::io::{self, Read};
-use std::net::TcpStream as StdTcp;
+use std::net::{SocketAddr, TcpStream as StdTcp};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -50,6 +50,7 @@ use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::Resolver;
 
+use crate::address::{AddressPolicy, AddressSpace, Spaces};
 use crate::conn::{add, background_timeout, connect_happy, lock, micros, CachingResolver, Counters, LeanTls};
 use crate::NetError;
 
@@ -93,6 +94,7 @@ pub(crate) struct Env {
     pub connect_timeout: Option<Duration>,
     pub happy_delay: Duration,
     pub idle_timeout: Duration,
+    pub spaces: Spaces,
     pub park: ParkFn,
 }
 
@@ -107,10 +109,14 @@ pub(crate) struct H2Request {
     pub deadline: Option<Instant>,
     /// Longest wait for the next chunk of the response (a stalled server).
     pub read_timeout: Option<Duration>,
+    /// Which addresses the request may contact.
+    pub policy: AddressPolicy,
 }
 
 pub(crate) struct H2Response {
     pub status: u16,
+    /// The other end of the connection and where that is.
+    pub peer: (SocketAddr, AddressSpace),
     /// Header names are lower case; duplicates (`set-cookie`) are separate entries.
     pub headers: Vec<(String, String)>,
     pub body: H2Body,
@@ -125,7 +131,7 @@ pub(crate) enum H2Outcome {
 // ---------------------------------------------------------------- messages and cancellation
 
 enum Msg {
-    Head { status: u16, headers: Vec<(String, String)> },
+    Head { status: u16, peer: SocketAddr, headers: Vec<(String, String)> },
     Data(Bytes),
     Done,
     Fail(NetError),
@@ -338,8 +344,9 @@ impl H2Manager {
         let cmd = ReqCmd { req, target: target.clone(), tx, cancel, tries: 0 };
         inner.submit(cmd);
         match wait_for(&rx, head_limit) {
-            Ok(Msg::Head { status, headers }) => Ok(H2Outcome::Response(H2Response {
+            Ok(Msg::Head { status, peer, headers }) => Ok(H2Outcome::Response(H2Response {
                 status,
+                peer: (peer, self.env.spaces.of(peer)),
                 headers,
                 body: H2Body { rx, cur: Bytes::new(), done: false, deadline, read_timeout, _cancel: guard },
             })),
@@ -355,7 +362,7 @@ impl H2Manager {
     /// the ALPN probe; if the origin turns out to be HTTP/1.1 only, the connection is parked.
     pub(crate) fn preconnect(&self, target: Target) {
         if let Some(inner) = self.inner() {
-            inner.ensure_connecting(&target);
+            inner.ensure_connecting(&target, AddressPolicy::Any);
         }
     }
 }
@@ -386,6 +393,7 @@ type SendReq = h2::client::SendRequest<Bytes>;
 struct Session {
     id: u64,
     send: SendReq,
+    peer: SocketAddr,
     active: usize,
     idle_since: Option<Instant>,
 }
@@ -425,6 +433,10 @@ struct Fail {
     /// The connection is unusable; drop it from the table.
     kill: bool,
     goaway: bool,
+}
+
+fn blocked() -> NetError {
+    NetError::Blocked(crate::client::ADDRESS_BLOCKED.into())
 }
 
 fn idempotent(method: &str) -> bool {
@@ -514,27 +526,33 @@ impl Inner {
         let mut st = lock(&self.state);
         let o = st.origins.entry(key).or_default();
         if let Some(s) = o.session.as_mut() {
+            // The connection may be somebody else's, to an address this request must not use.
+            if !cmd.req.policy.allows(self.env.spaces.of(s.peer)) {
+                let _ = cmd.tx.send(Msg::Fail(blocked()));
+                return;
+            }
             s.active += 1;
             s.idle_since = None;
             self.env.counters.h2_peak_streams.fetch_max(s.active as u64, Ordering::Relaxed);
-            let (id, send) = (s.id, s.send.clone());
+            let (id, send, peer) = (s.id, s.send.clone(), s.peer);
             drop(st);
-            self.spawn_stream(id, send, cmd);
+            self.spawn_stream(id, send, peer, cmd);
             return;
         }
-        let target = cmd.target.clone();
+        let (target, policy) = (cmd.target.clone(), cmd.req.policy);
         o.queue.push(cmd);
         drop(st);
-        self.ensure_connecting(&target);
+        self.ensure_connecting(&target, policy);
     }
 
-    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, cmd: ReqCmd) {
+    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, cmd: ReqCmd) {
         let me = self.clone();
-        self.handle.spawn(async move { me.run_stream(id, send, cmd).await });
+        self.handle.spawn(async move { me.run_stream(id, send, peer, cmd).await });
     }
 
-    /// Start a connection attempt for the origin unless one exists or is under way.
-    fn ensure_connecting(self: &Arc<Self>, target: &Target) {
+    /// Start a connection attempt for the origin, to an address `policy` allows, unless a
+    /// connection exists or is under way.
+    fn ensure_connecting(self: &Arc<Self>, target: &Target, policy: AddressPolicy) {
         {
             let mut st = lock(&self.state);
             let o = st.origins.entry(target.key.clone()).or_default();
@@ -545,7 +563,7 @@ impl Inner {
         }
         let (me, t) = (self.clone(), target.clone());
         let spawned = std::thread::Builder::new().name("lean-h2-connect".into()).spawn(move || {
-            let dialed = me.dial(&t);
+            let dialed = me.dial(&t, policy);
             let m2 = me.clone();
             me.handle.spawn(async move { m2.on_connected(t, dialed).await });
         });
@@ -555,14 +573,18 @@ impl Inner {
     }
 
     /// DNS (shared cache) and TCP (happy eyeballs) on the connecting thread.
-    fn dial(&self, t: &Target) -> Result<StdTcp, NetError> {
+    fn dial(&self, t: &Target, policy: AddressPolicy) -> Result<StdTcp, NetError> {
         let env = &self.env;
         let addrs = env
             .resolver
             .resolve(&t.uri, &env.ucfg, background_timeout(env.connect_timeout))
             .map_err(|e| crate::client::map_ureq_error(&e))?;
+        let allowed: Vec<SocketAddr> = addrs.iter().copied().filter(|a| policy.allows(env.spaces.of(*a))).collect();
+        if allowed.is_empty() && !addrs.is_empty() {
+            return Err(blocked());
+        }
         let started = Instant::now();
-        let s = connect_happy(&addrs, env.connect_timeout, env.happy_delay, true).map_err(|e| {
+        let s = connect_happy(&allowed, env.connect_timeout, env.happy_delay, true).map_err(|e| {
             if e.kind() == io::ErrorKind::TimedOut {
                 NetError::Timeout
             } else {
@@ -573,7 +595,7 @@ impl Inner {
         Ok(s)
     }
 
-    fn connection_failed(&self, key: &str, err: NetError) {
+    fn connection_failed(self: &Arc<Self>, key: &str, err: NetError) {
         let queue = {
             let mut st = lock(&self.state);
             match st.origins.get_mut(key) {
@@ -585,18 +607,26 @@ impl Inner {
             }
         };
         for c in queue {
-            let _ = c.tx.send(Msg::Fail(err.clone()));
+            // Refused for the request that started the attempt, not for one that may go anywhere.
+            if matches!(err, NetError::Blocked(_)) && c.req.policy == AddressPolicy::Any {
+                self.submit(c);
+            } else {
+                let _ = c.tx.send(Msg::Fail(err.clone()));
+            }
         }
     }
 
     async fn on_connected(self: Arc<Self>, t: Target, dialed: Result<StdTcp, NetError>) {
         let result = match dialed {
-            Ok(std) => self.handshake(&t, std).await,
+            Ok(std) => match std.peer_addr() {
+                Ok(peer) => self.handshake(&t, std).await.map(|c| (c, peer)),
+                Err(e) => Err(NetError::Connect(e.to_string())),
+            },
             Err(e) => Err(e),
         };
         match result {
             Err(e) => self.connection_failed(&t.key, e),
-            Ok(Connected::H1(tls)) => {
+            Ok((Connected::H1(tls), _)) => {
                 self.protos.set(&t.key, Proto::H1);
                 add(&self.env.counters.alpn_http1, 1);
                 let (tcp, conn) = tls.into_inner();
@@ -619,7 +649,7 @@ impl Inner {
                     let _ = c.tx.send(Msg::Fallback);
                 }
             }
-            Ok(Connected::H2(send, conn)) => {
+            Ok((Connected::H2(send, conn), peer)) => {
                 self.protos.set(&t.key, Proto::H2);
                 add(&self.env.counters.h2_connections, 1);
                 let (id, queue) = {
@@ -627,7 +657,7 @@ impl Inner {
                     st.next_id += 1;
                     let id = st.next_id;
                     let o = st.origins.entry(t.key.clone()).or_default();
-                    o.session = Some(Session { id, send, active: 0, idle_since: Some(Instant::now()) });
+                    o.session = Some(Session { id, send, peer, active: 0, idle_since: Some(Instant::now()) });
                     o.connecting = false;
                     (id, std::mem::take(&mut o.queue))
                 };
@@ -639,29 +669,10 @@ impl Inner {
                 let (me, key) = (self.clone(), t.key.clone());
                 tokio::spawn(async move { me.reap_when_idle(key, id).await });
                 for c in queue {
-                    self.dispatch(&t.key, c);
+                    self.submit(c);
                 }
             }
         }
-    }
-
-    /// Send a queued request on the origin's (new) session, or queue it again.
-    fn dispatch(self: &Arc<Self>, key: &str, cmd: ReqCmd) {
-        if cmd.dead() {
-            return;
-        }
-        let mut st = lock(&self.state);
-        let Some(s) = st.origins.get_mut(key).and_then(|o| o.session.as_mut()) else {
-            drop(st);
-            self.submit(cmd);
-            return;
-        };
-        s.active += 1;
-        s.idle_since = None;
-        self.env.counters.h2_peak_streams.fetch_max(s.active as u64, Ordering::Relaxed);
-        let (id, send) = (s.id, s.send.clone());
-        drop(st);
-        self.spawn_stream(id, send, cmd);
     }
 
     /// TLS (ALPN `h2, http/1.1`) and, if the server chose h2, the HTTP/2 handshake.
@@ -757,10 +768,10 @@ impl Inner {
         }
     }
 
-    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, mut cmd: ReqCmd) {
+    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, mut cmd: ReqCmd) {
         add(&self.env.counters.h2_streams, 1);
         let cancel = cmd.cancel.clone();
-        let outcome = unless_cancelled(&cancel, self.stream_inner(id, send, &cmd)).await;
+        let outcome = unless_cancelled(&cancel, self.stream_inner(id, send, peer, &cmd)).await;
         self.stream_done(&cmd.target.key, id);
         let Some(Err(f)) = outcome else { return };
         if f.kill {
@@ -778,7 +789,7 @@ impl Inner {
 
     /// One attempt. `Err` means nothing was handed to the caller yet; once the head went out,
     /// later failures are reported through the channel and this returns `Ok`.
-    async fn stream_inner(&self, id: u64, send: SendReq, cmd: &ReqCmd) -> Result<(), Fail> {
+    async fn stream_inner(&self, id: u64, send: SendReq, peer: SocketAddr, cmd: &ReqCmd) -> Result<(), Fail> {
         let send = send.ready().await;
         let mut send = send.map_err(|e| Fail::before_send(&e))?;
         let req = build_request(cmd).map_err(Fail::never)?;
@@ -794,7 +805,7 @@ impl Inner {
         for (k, v) in &parts.headers {
             headers.push((k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()));
         }
-        if cmd.tx.send(Msg::Head { status: parts.status.as_u16(), headers }).is_err() {
+        if cmd.tx.send(Msg::Head { status: parts.status.as_u16(), peer, headers }).is_err() {
             return Ok(());
         }
         let mut flow = recv.flow_control().clone();

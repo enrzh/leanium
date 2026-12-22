@@ -27,6 +27,8 @@ use ureq::unversioned::transport::{
 };
 use ureq::Error as UError;
 
+use crate::address::{permitted, use_peer, Spaces};
+
 /// Counters of the connection layer. All values are totals since the client was created.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetStats {
@@ -156,23 +158,40 @@ const DNS_CACHE_MAX: usize = 256;
 
 /// System resolver with a short-lived cache. `ureq` calls the resolver for every request,
 /// also when the connection is reused, and spawns a thread per lookup when a timeout is set.
-#[derive(Debug)]
 pub(crate) struct CachingResolver {
     inner: DefaultResolver,
+    test: Option<TestResolver>,
     ttl: Duration,
     map: Mutex<HashMap<String, (Instant, ResolvedSocketAddrs)>>,
     counters: Arc<Counters>,
 }
 
+/// Answers for host and port; `None` asks the system. See [`crate::ClientConfig::test_resolver`].
+pub type TestResolver = Arc<dyn Fn(&str, u16) -> Option<Vec<SocketAddr>> + Send + Sync>;
+
+impl std::fmt::Debug for CachingResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachingResolver").field("ttl", &self.ttl).finish()
+    }
+}
+
 impl CachingResolver {
-    pub(crate) fn new(ttl: Duration, counters: Arc<Counters>) -> Self {
-        CachingResolver { inner: DefaultResolver::default(), ttl, map: Mutex::new(HashMap::new()), counters }
+    pub(crate) fn new(ttl: Duration, counters: Arc<Counters>, test: Option<TestResolver>) -> Self {
+        CachingResolver { inner: DefaultResolver::default(), test, ttl, map: Mutex::new(HashMap::new()), counters }
     }
 }
 
 impl Resolver for CachingResolver {
     fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, UError> {
         let key = format!("{}://{}", uri.scheme_str().unwrap_or(""), uri.authority().map(|a| a.as_str()).unwrap_or(""));
+        if let Some(test) = &self.test {
+            let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+            if let Some(found) = test(uri.host().unwrap_or(""), port) {
+                let mut addrs = self.empty();
+                found.into_iter().take(16).for_each(|a| addrs.push(a));
+                return Ok(addrs);
+            }
+        }
         let now = Instant::now();
         if !self.ttl.is_zero() {
             if let Some((at, addrs)) = lock(&self.map).get(&key) {
@@ -291,6 +310,7 @@ pub(crate) fn connect_happy(
 /// A TCP socket as a `ureq` transport (the stock one is not constructible from outside).
 pub(crate) struct LeanTcpTransport {
     stream: TcpStream,
+    peer: Option<SocketAddr>,
     buffers: LazyBuffers,
     timeout_read: Option<Duration>,
     timeout_write: Option<Duration>,
@@ -372,6 +392,11 @@ impl Transport for LeanTcpTransport {
     }
 
     fn is_open(&mut self) -> bool {
+        // Asked before each reuse, so this is where a pooled connection meets the policy of
+        // the request that wants it.
+        if !use_peer(self.peer) {
+            return false;
+        }
         if self.stream.set_nonblocking(true).is_err() {
             return false;
         }
@@ -410,8 +435,12 @@ impl<In: Transport> Connector<In> for HappyTcp {
             }
         })?;
         add(&self.counters.tcp_micros, micros(t.elapsed()));
+        let peer = stream.peer_addr().ok();
+        if !use_peer(peer) {
+            return Err(refused());
+        }
         let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-        Ok(Some(Either::B(LeanTcpTransport { stream, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls(), used: false })))
+        Ok(Some(Either::B(LeanTcpTransport { stream, peer, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls(), used: false })))
     }
 }
 
@@ -611,6 +640,7 @@ pub(crate) fn tls_h1_transport(stream: TcpStream, conn: ClientConnection, config
     use ureq::unversioned::transport::time::Instant as UInstant;
     let buffers = LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size());
     let tcp = LeanTcpTransport {
+        peer: stream.peer_addr().ok(),
         stream,
         buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
         timeout_read: None,
@@ -630,6 +660,14 @@ pub(crate) struct SharedOpts {
     pub http2: bool,
     pub h2_idle_timeout: Duration,
     pub extra_roots: Vec<Vec<u8>>,
+    pub spaces: Spaces,
+    pub test_resolver: Option<TestResolver>,
+}
+
+/// The error for an address the request may not contact. Callers recognise it by
+/// `PolicyGuard::blocked`.
+fn refused() -> UError {
+    UError::Io(io::Error::new(io::ErrorKind::PermissionDenied, "address not allowed"))
 }
 
 #[derive(Debug)]
@@ -654,7 +692,7 @@ impl Shared {
         let tcp = HappyTcp { delay: o.happy_delay, counters: counters.clone() };
         let tls = LeanTls::with_roots(counters.clone(), o.extra_roots);
         let chain = ().chain(ConnectProxyConnector::default()).chain(tcp).chain(tls.clone());
-        let resolver = Arc::new(CachingResolver::new(o.dns_ttl, counters.clone()));
+        let resolver = Arc::new(CachingResolver::new(o.dns_ttl, counters.clone(), o.test_resolver));
         let stash = Arc::new(StashCell { m: Mutex::new(Stash::default()), changed: Condvar::new() });
         let h2 = if o.http2 && config.proxy().is_none() {
             let (park_stash, park_config) = (stash.clone(), config.clone());
@@ -671,6 +709,7 @@ impl Shared {
                 connect_timeout: o.connect_timeout,
                 happy_delay: o.happy_delay,
                 idle_timeout: o.h2_idle_timeout,
+                spaces: o.spaces,
                 park,
             }))
         } else {
@@ -702,6 +741,11 @@ impl Shared {
         let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host).to_string();
         let uri: Uri = format!("{key}/").parse().ok()?;
         Some(crate::h2conn::Target { key, uri, host })
+    }
+
+    /// Whether requests go through an HTTP proxy, which then resolves names and connects.
+    pub(crate) fn proxied(&self) -> bool {
+        self.config.proxy().is_some()
     }
 
     /// Whether the origin is known to speak HTTP/2 (then the per-host connection limit does
@@ -868,7 +912,13 @@ pub(crate) struct SharedResolver(pub(crate) Arc<CachingResolver>);
 
 impl Resolver for SharedResolver {
     fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, UError> {
-        self.0.resolve(uri, config, timeout)
+        let all = self.0.resolve(uri, config, timeout)?;
+        let mut allowed = self.empty();
+        all.iter().filter(|a| permitted(**a)).for_each(|a| allowed.push(*a));
+        if allowed.is_empty() && !all.is_empty() {
+            return Err(refused());
+        }
+        Ok(allowed)
     }
 }
 
@@ -941,6 +991,7 @@ mod tests {
         let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (server, _) = l.accept().unwrap();
         let t = LeanTcpTransport {
+            peer: client.peer_addr().ok(),
             stream: client,
             buffers: LazyBuffers::new(1024, 1024),
             timeout_read: None,

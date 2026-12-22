@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::Response;
+use crate::{AddressSpace, Response};
 
 /// Validators of a stored response, sent back in a conditional request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -55,6 +55,8 @@ struct Entry {
     expires: Instant,
     validators: Validators,
     vary: VaryValues,
+    /// Where the response came from.
+    space: Option<AddressSpace>,
     tick: u64,
     cost: usize,
 }
@@ -121,6 +123,17 @@ impl Cache {
         }
     }
 
+    /// Where the stored response came from.
+    pub(crate) fn space(&self, key: &str) -> Option<AddressSpace> {
+        self.map.get(key)?.space
+    }
+
+    pub(crate) fn set_space(&mut self, key: &str, space: Option<AddressSpace>) {
+        if let Some(e) = self.map.get_mut(key) {
+            e.space = space;
+        }
+    }
+
     /// Plain fresh lookup ignoring `Vary` (tests).
     #[cfg(test)]
     pub(crate) fn get(&mut self, key: &str, now: Instant) -> Option<Response> {
@@ -153,7 +166,7 @@ impl Cache {
         self.lru.insert(self.tick, key.to_string());
         self.map.insert(
             key.to_string(),
-            Entry { response, expires: now + policy.fresh_for, validators, vary, tick: self.tick, cost },
+            Entry { response, expires: now + policy.fresh_for, validators, vary, space: None, tick: self.tick, cost },
         );
         self.used += cost;
     }

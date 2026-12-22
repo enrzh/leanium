@@ -59,6 +59,15 @@
 //! `preconnect_many` yet; the place is the start of `PageLoader::load`. A single sequential
 //! request cannot get below 1 RTT without HTTP/2 or QUIC.
 //!
+//! # For the security model of the embedder
+//!
+//! The rules of the web (origins, CORS, content policies) live in `lean_shell`; this crate
+//! gives it what they need. Per [`Request`]: [`RedirectMode::Manual`] returns every 3xx to the
+//! caller, [`RequestCookies`] says whether and in which `SameSite` context cookies take part,
+//! [`AddressPolicy`] restricts the addresses contacted (checked after name resolution and
+//! again for each reused connection), and `cache_partition` separates cache entries.
+//! [`Fetched::address_space`] says where a response came from.
+//!
 //! # HTTP/2
 //!
 //! https origins are tried with HTTP/2 first ([`ClientConfig::http2`], default on). The first
@@ -119,9 +128,11 @@
 //!
 //! # Limits
 //!
-//! Proxies other than environment CONNECT proxies, WebSocket, HTTP/3 (see the note above), a full public suffix
-//! list for cookies, and cookie partitioning are out of scope here.
+//! Proxies other than environment CONNECT proxies, WebSocket, HTTP/3 (see the note above) and
+//! cookie partitioning are out of scope here. Behind a proxy an [`AddressPolicy`] can only look
+//! at the URL, because the proxy resolves the name.
 
+mod address;
 mod cache;
 mod client;
 mod conn;
@@ -132,8 +143,9 @@ mod error;
 mod h2conn;
 mod mime;
 
-pub use client::{CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, Request, Response, MAX_REDIRECTS};
-pub use conn::NetStats;
-pub use cookies::{CookieContext, CookieInfo, MemoryCookieJar, SameSite};
+pub use address::{AddressPolicy, AddressSpace};
+pub use client::{CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
+pub use conn::{NetStats, TestResolver};
+pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, MemoryCookieJar, SameSite};
 pub use error::NetError;
 pub use mime::{parse_content_type, sniff_mime};

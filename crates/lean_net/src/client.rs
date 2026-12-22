@@ -2,14 +2,17 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use url::Url;
 
+use crate::address::{AddressPolicy, AddressSpace, PolicyGuard, Spaces};
 use crate::cache::{policy, vary_names, Cache, Lookup, Validators};
-use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts};
+use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
+use crate::cookies::CookieContext;
 use crate::h2conn::{H2Body, H2Outcome, H2Request};
 use crate::decode::{read_limited, wrap_decoders};
 use crate::mime::{parse_content_type, sniff_mime};
@@ -21,6 +24,8 @@ const ACCEPT_ENCODING: &str = "gzip, deflate, br";
 /// Maximum number of redirects followed per fetch.
 pub const MAX_REDIRECTS: usize = 20;
 
+pub(crate) const ADDRESS_BLOCKED: &str = "the address is on a more private network than the page";
+
 /// Cookie jar hook. The client calls [`CookieJar::cookies_for`] before each HTTP(S) hop
 /// (including every redirect hop) and [`CookieJar::store`] with every `Set-Cookie` value of
 /// each response, redirects included. [`crate::MemoryCookieJar`] is the implementation that
@@ -30,6 +35,45 @@ pub trait CookieJar: Send + Sync {
     fn cookies_for(&self, url: &Url) -> Option<String>;
     /// Called with all `Set-Cookie` header values of a response received from `url`.
     fn store(&self, url: &Url, set_cookie: &[String]);
+    /// Like [`cookies_for`](Self::cookies_for) for a request with a known `SameSite` context.
+    /// A jar that does not implement it takes part in same-site requests only.
+    fn cookies_in(&self, url: &Url, ctx: CookieContext) -> Option<String> {
+        (ctx == CookieContext::SameSite).then(|| self.cookies_for(url)).flatten()
+    }
+    /// Like [`store`](Self::store) for a request with a known `SameSite` context.
+    fn store_in(&self, url: &Url, set_cookie: &[String], ctx: CookieContext) {
+        if ctx == CookieContext::SameSite {
+            self.store(url, set_cookie);
+        }
+    }
+}
+
+/// What happens when a server redirects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RedirectMode {
+    /// Follow, up to [`MAX_REDIRECTS`] times.
+    #[default]
+    Follow,
+    /// Return the 3xx response with its `Location`; the caller decides.
+    Manual,
+}
+
+/// How cookies take part in a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestCookies {
+    /// Neither sent nor stored.
+    Omit,
+    /// Sent and stored as this context allows.
+    Send(CookieContext),
+}
+
+impl RequestCookies {
+    fn context(self) -> Option<CookieContext> {
+        match self {
+            RequestCookies::Omit => None,
+            RequestCookies::Send(ctx) => Some(ctx),
+        }
+    }
 }
 
 /// Client configuration.
@@ -70,6 +114,12 @@ pub struct ClientConfig {
     /// Extra trusted root certificates (DER), added to the built-in web roots. For tests that
     /// run their own TLS server; production code leaves this empty.
     pub test_root_certs: Vec<Vec<u8>>,
+    /// Tests only: treats these socket addresses as if they were in the given space, so that a
+    /// server on 127.0.0.1 can play a public one. Production code leaves this empty.
+    pub test_address_spaces: Vec<(SocketAddr, AddressSpace)>,
+    /// Tests only: resolves names instead of the system. Not cached. Production code leaves
+    /// this empty.
+    pub test_resolver: Option<TestResolver>,
 }
 
 impl Default for ClientConfig {
@@ -91,6 +141,8 @@ impl Default for ClientConfig {
             http2: true,
             h2_idle_timeout: Duration::from_secs(60),
             test_root_certs: Vec::new(),
+            test_address_spaces: Vec::new(),
+            test_resolver: None,
         }
     }
 }
@@ -112,6 +164,15 @@ pub struct Request {
     pub max_response_bytes: Option<usize>,
     /// Referring URL; sent as `Referer` (without fragment and credentials, never on https to http).
     pub referrer: Option<String>,
+    /// What to do with redirects. Default: follow.
+    pub redirects: RedirectMode,
+    /// Whether and in which context cookies are used. Default: a same-site request.
+    pub cookies: RequestCookies,
+    /// Addresses the request may contact. Default: all. A response that is refused for this
+    /// is a [`NetError::Blocked`], and the address was not contacted.
+    pub addresses: AddressPolicy,
+    /// Only cache entries stored with the same value answer this request.
+    pub cache_partition: Option<String>,
 }
 
 impl Request {
@@ -125,6 +186,10 @@ impl Request {
             timeout: None,
             max_response_bytes: None,
             referrer: None,
+            redirects: RedirectMode::Follow,
+            cookies: RequestCookies::Send(CookieContext::SameSite),
+            addresses: AddressPolicy::Any,
+            cache_partition: None,
         }
     }
 }
@@ -195,6 +260,10 @@ pub struct Fetched {
     /// Protocol of the last network hop (the one that produced `response`); `None` when
     /// nothing went over the network. A revalidated entry reports the protocol of the 304.
     pub protocol: NetProtocol,
+    /// Where the server of the final response is; `None` for local schemes, and for
+    /// names (not addresses) behind a proxy.
+    /// Cache hits report where the stored response came from.
+    pub address_space: Option<AddressSpace>,
 }
 
 /// Limits requests in flight per origin (scheme, host, port).
@@ -266,6 +335,7 @@ struct Hop {
     set_cookies: Vec<String>,
     wire_bytes: u64,
     protocol: NetProtocol,
+    space: Option<AddressSpace>,
 }
 
 /// Status, headers, body and protocol of a response, from either transport.
@@ -287,6 +357,7 @@ pub struct Client {
     cache: Mutex<Cache>,
     net: Arc<Shared>,
     gate: HostGate,
+    spaces: Spaces,
 }
 
 impl Client {
@@ -303,6 +374,7 @@ impl Client {
             .max_idle_connections_per_host(config.max_idle_connections.min(config.max_connections_per_host.max(1)))
             .max_idle_age(Duration::from_secs(30))
             .build();
+        let spaces = Spaces(config.test_address_spaces.clone());
         let net = Shared::new(
             ucfg.clone(),
             counters,
@@ -313,12 +385,14 @@ impl Client {
                 http2: config.http2,
                 h2_idle_timeout: config.h2_idle_timeout,
                 extra_roots: config.test_root_certs.clone(),
+                spaces: spaces.clone(),
+                test_resolver: config.test_resolver.clone(),
             },
         );
         let agent = ureq::Agent::with_parts(ucfg, LeanConnector(net.clone()), crate::conn::SharedResolver(net.resolver.clone()));
         let cache = Mutex::new(Cache::new(config.cache_budget_bytes));
         let gate = HostGate { limit: config.max_connections_per_host, state: Mutex::new(HashMap::new()), freed: Condvar::new() };
-        Client { agent, config, cache, net, gate }
+        Client { agent, config, cache, net, gate, spaces }
     }
 
     /// Bytes currently held by the response cache.
@@ -387,6 +461,7 @@ impl Client {
             wire_bytes: 0,
             cache: CacheOutcome::Network,
             protocol: NetProtocol::None,
+            address_space: None,
         };
         match url.scheme() {
             "http" | "https" => self.fetch_http(req, url, limit),
@@ -566,10 +641,14 @@ impl Client {
             "accept" => Some(self.config.accept.clone()),
             "accept-encoding" => Some(ACCEPT_ENCODING.to_string()),
             "user-agent" => Some(self.config.user_agent.clone()),
-            "cookie" => self.config.cookie_jar.as_ref().and_then(|j| j.cookies_for(url)),
+            "cookie" => self.cookies(req, url),
             "referer" => req.referrer.as_deref().and_then(|r| referrer_header(r, url)),
             _ => None,
         }
+    }
+
+    fn cookies(&self, req: &Request, url: &Url) -> Option<String> {
+        self.config.cookie_jar.as_ref()?.cookies_in(url, req.cookies.context()?)
     }
 
     fn fetch_http(&self, req: &Request, start: Url, limit: usize) -> Result<Fetched, NetError> {
@@ -581,23 +660,34 @@ impl Client {
                     .iter()
                     .any(|n| k.eq_ignore_ascii_case(n))
             });
-        let cache_key = {
+        let plain_url = {
             let mut u = start.clone();
             u.set_fragment(None);
             u.to_string()
         };
+        // No URL contains a space, so partitions cannot collide with each other.
+        let cache_key = match &req.cache_partition {
+            Some(p) => format!("{p} {plain_url}"),
+            None => plain_url.clone(),
+        };
         let mut stale: Option<Validators> = None;
         if cacheable_req {
             let cur = |n: &str| self.request_value(n, req, &start);
-            match self.cache().lookup(&cache_key, &cur, Instant::now()) {
+            let mut cache = self.cache();
+            let space = cache.space(&cache_key);
+            // A response from an address this request may not contact is not there for it.
+            let usable = space.map_or(req.addresses == AddressPolicy::Any, |s| req.addresses.allows(s));
+            let found = if usable { cache.lookup(&cache_key, &cur, Instant::now()) } else { Lookup::Miss };
+            drop(cache);
+            match found {
                 Lookup::Fresh(mut r) if r.body.len() <= limit => {
                     r.final_url = with_fragment_of(&r.final_url, &start);
                     add(&self.net.counters.cache_hits, 1);
-                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None });
+                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None, address_space: space });
                 }
                 // Only an entry stored for exactly this URL can be revalidated here: validators
                 // belong to the final URL of a redirect chain, not to its first hop.
-                Lookup::Stale { response, validators } if response.final_url == cache_key => stale = Some(validators),
+                Lookup::Stale { response, validators } if response.final_url == plain_url => stale = Some(validators),
                 _ => {}
             }
         }
@@ -629,12 +719,12 @@ impl Client {
             if let (true, Some(v)) = (conditional, &stale) {
                 hop_headers.extend(v.request_headers());
             }
-            let hop = self.one_hop(&url, &method, &hop_headers, &body, req.referrer.as_deref(), hop_timeout, deadline, limit)?;
+            let hop = self.one_hop(req, &url, &method, &hop_headers, &body, hop_timeout, deadline, limit)?;
             wire_bytes += hop.wire_bytes;
             protocol = hop.protocol;
-            if let Some(jar) = &self.config.cookie_jar {
+            if let (Some(jar), Some(ctx)) = (&self.config.cookie_jar, req.cookies.context()) {
                 if !hop.set_cookies.is_empty() {
-                    jar.store(&url, &hop.set_cookies);
+                    jar.store_in(&url, &hop.set_cookies, ctx);
                 }
             }
             let resp = hop.response;
@@ -647,13 +737,13 @@ impl Client {
                     }
                     r.final_url = with_fragment_of(&r.final_url, &start);
                     add(&self.net.counters.cache_revalidated, 1);
-                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes, cache: CacheOutcome::Revalidated, protocol });
+                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes, cache: CacheOutcome::Revalidated, protocol, address_space: hop.space });
                 }
                 // The entry vanished meanwhile (evicted): fetch again without validators.
                 stale = None;
                 continue;
             }
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if matches!(status, 301 | 302 | 303 | 307 | 308) && req.redirects == RedirectMode::Follow {
                 if let Some(loc) = resp.header("location").map(str::to_owned) {
                     redirects += 1;
                     if redirects > MAX_REDIRECTS {
@@ -701,21 +791,23 @@ impl Client {
                             (n, v)
                         })
                         .collect();
-                    self.cache().insert(&cache_key, resp.clone(), p, vary, Instant::now());
+                    let mut cache = self.cache();
+                    cache.insert(&cache_key, resp.clone(), p, vary, Instant::now());
+                    cache.set_space(&cache_key, hop.space);
                 }
             }
-            return Ok(Fetched { decoded_bytes: resp.body.len() as u64, response: resp, wire_bytes, cache: CacheOutcome::Network, protocol });
+            return Ok(Fetched { decoded_bytes: resp.body.len() as u64, response: resp, wire_bytes, cache: CacheOutcome::Network, protocol, address_space: hop.space });
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn one_hop(
         &self,
+        fetch: &Request,
         url: &Url,
         method: &str,
         extra: &[(String, String)],
         body: &[u8],
-        referrer: Option<&str>,
         timeout: Option<Duration>,
         deadline: Option<Instant>,
         limit: usize,
@@ -735,22 +827,25 @@ impl Client {
         if !has("accept-encoding") {
             all.push(("Accept-Encoding".into(), ACCEPT_ENCODING.into()));
         }
-        if let Some(r) = referrer.and_then(|r| referrer_header(r, url)) {
+        if let Some(r) = fetch.referrer.as_deref().and_then(|r| referrer_header(r, url)) {
             if !has("referer") {
                 all.push(("Referer".into(), r));
             }
         }
-        if let Some(jar) = &self.config.cookie_jar {
-            if !has("cookie") {
-                if let Some(c) = jar.cookies_for(url) {
-                    all.push(("Cookie".into(), c));
-                }
+        if !has("cookie") {
+            if let Some(c) = self.cookies(fetch, url) {
+                all.push(("Cookie".into(), c));
             }
+        }
+        let proxied = self.net.proxied();
+        if proxied && !literal_space(url).is_none_or(|s| fetch.addresses.allows(s)) {
+            return Err(NetError::Blocked(ADDRESS_BLOCKED.into()));
         }
 
         // HTTP/2 first when the origin may speak it: no per-host connection limit there, the
         // peer's stream limit applies. `Fallback` means the server chose HTTP/1.1.
         let mut wire: Option<WireHead> = None;
+        let mut space = None;
         if let Some(target) = uri.as_ref().and_then(|u| self.net.h2_target(u)) {
             let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
             let req = H2Request {
@@ -760,10 +855,12 @@ impl Client {
                 body: body.to_vec(),
                 deadline: deadline.or_else(|| timeout.map(|t| Instant::now() + t)),
                 read_timeout: self.config.read_timeout,
+                policy: fetch.addresses,
             };
             match h2.request(&target, req)? {
                 H2Outcome::Response(r) => {
                     add(&self.net.counters.requests, 1);
+                    space = Some(r.peer.1);
                     wire = Some((r.status, r.headers, WireBody::H2(r.body), NetProtocol::Http2));
                 }
                 H2Outcome::Fallback => {}
@@ -779,6 +876,9 @@ impl Client {
                     None => timeout,
                 };
                 add(&self.net.counters.requests, 1);
+                // The proxy is where the user put it; only its targets are restricted, above.
+                let policy = if proxied { AddressPolicy::Any } else { fetch.addresses };
+                let guard = PolicyGuard::new(policy, &self.spaces);
                 let mut b = ureq::http::Request::builder().method(method).uri(url.as_str());
                 for (k, v) in &all {
                     b = b.header(k.as_str(), v.as_str());
@@ -798,7 +898,9 @@ impl Client {
                     let request = self.agent.configure_request(request).timeout_global(timeout).build();
                     self.agent.run(request)
                 }
-                .map_err(|e| map_ureq_error(&e))?;
+                .map_err(|e| if guard.blocked() { NetError::Blocked(ADDRESS_BLOCKED.into()) } else { map_ureq_error(&e) })?;
+                // Behind a proxy the address is unknown unless the URL names it.
+                space = if proxied { literal_space(url) } else { guard.peer().map(|p| self.spaces.of(p)) };
                 let (parts, ubody) = response.into_parts();
                 let hs = parts
                     .headers
@@ -851,7 +953,20 @@ impl Client {
             set_cookies,
             wire_bytes,
             protocol,
+            space,
         })
+    }
+}
+
+/// The space of a URL that names an address directly.
+fn literal_space(url: &Url) -> Option<AddressSpace> {
+    match url.host()? {
+        url::Host::Domain(d) => {
+            let d = d.trim_end_matches('.');
+            (d == "localhost" || d.ends_with(".localhost")).then_some(AddressSpace::Loopback)
+        }
+        url::Host::Ipv4(a) => Some(AddressSpace::of(a.into())),
+        url::Host::Ipv6(a) => Some(AddressSpace::of(a.into())),
     }
 }
 

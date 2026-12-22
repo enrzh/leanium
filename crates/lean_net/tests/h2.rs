@@ -709,3 +709,34 @@ fn lost_connection_retries_get_but_not_post() {
     // And the client recovers on a fresh connection.
     assert_eq!(c.fetch(&Request::get(srv.url("/d"))).unwrap().body, b"/d");
 }
+
+#[test]
+fn address_policy_applies_to_shared_connections() {
+    use lean_net::{AddressPolicy, AddressSpace};
+    let srv = start(Config::h2(|_| Reply::ok(b"x")));
+    let c = srv.client();
+    let strict = |path: &str| Request { addresses: AddressPolicy::AtLeast(AddressSpace::Public), ..Request::get(srv.url(path)) };
+    // No connection yet: none is made.
+    assert!(matches!(c.fetch(&strict("/a")), Err(NetError::Blocked(_))));
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 0);
+    // A live connection that somebody else opened is not used either.
+    let f = c.fetch_detailed(&Request::get(srv.url("/b"))).unwrap();
+    assert_eq!((f.protocol, f.address_space), (NetProtocol::Http2, Some(AddressSpace::Loopback)));
+    assert!(matches!(c.fetch(&strict("/c")), Err(NetError::Blocked(_))));
+    assert_eq!(srv.requests.load(Ordering::SeqCst), 1);
+    // Both kinds at once: the refusal of one must not reach the other.
+    let c = srv.client();
+    std::thread::scope(|s| {
+        for i in 0..16 {
+            let (c, srv, strict) = (&c, &srv, &strict);
+            s.spawn(move || {
+                if i % 2 == 0 {
+                    assert!(matches!(c.fetch(&strict("/d")), Err(NetError::Blocked(_))));
+                } else {
+                    assert_eq!(c.fetch(&Request::get(srv.url("/e"))).unwrap().status, 200);
+                }
+            });
+        }
+    });
+    assert_eq!(srv.requests.load(Ordering::SeqCst), 9);
+}

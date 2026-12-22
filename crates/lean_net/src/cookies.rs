@@ -4,9 +4,8 @@
 //!
 //! Simplifications, all documented here so they are easy to find later:
 //!
-//! * The public-suffix check rejects a `Domain` that is a bare top-level label
-//!   (`com`, `uk`) and a short built-in list of common second-level suffixes
-//!   (`co.uk`, `com.au`, ...). A full public suffix list is future work.
+//! * The public-suffix check uses the list compiled into the `psl` crate, so it is as old as
+//!   the locked version of that crate.
 //! * A `Set-Cookie` without `=` or with an empty name is ignored (the draft allows
 //!   nameless cookies; browsers differ and nobody needs them).
 //! * `Secure` cookies can be set from `https:` only (no loopback exception).
@@ -39,7 +38,7 @@ pub enum SameSite {
     Strict,
     /// Also sent on top-level cross-site navigations (default when unspecified).
     Lax,
-    /// Always sent (requires `Secure` in browsers; not enforced here).
+    /// Always sent. Requires `Secure`; without it the cookie is refused.
     None,
 }
 
@@ -294,6 +293,23 @@ impl MemoryCookieJar {
 }
 
 impl CookieJar for MemoryCookieJar {
+    fn cookies_in(&self, url: &Url, ctx: CookieContext) -> Option<String> {
+        self.cookie_header(url, ctx)
+    }
+
+    fn store_in(&self, url: &Url, set_cookie: &[String], ctx: CookieContext) {
+        let now = SystemTime::now();
+        for sc in set_cookie {
+            // RFC 6265bis section 5.7: a cross-site sub-resource sets `SameSite=None` cookies only.
+            if ctx == CookieContext::CrossSiteSubresource
+                && parse_set_cookie(sc, url, now).is_none_or(|p| p.same_site != SameSite::None)
+            {
+                continue;
+            }
+            self.store_at(url, sc, false, now);
+        }
+    }
+
     fn cookies_for(&self, url: &Url) -> Option<String> {
         self.cookie_header(url, CookieContext::SameSite)
     }
@@ -370,16 +386,19 @@ fn default_path(request_path: &str) -> String {
     }
 }
 
-/// Second-level public suffixes that matter most. Not a substitute for the real list.
-const SECOND_LEVEL_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "com.au", "net.au", "org.au", "co.jp", "ne.jp", "or.jp", "co.nz", "co.za", "com.br",
-    "com.cn", "com.hk", "com.tw", "com.mx", "com.tr", "co.in", "co.kr", "co.il", "github.io", "herokuapp.com", "appspot.com",
-    "blogspot.com", "cloudfront.net", "netlify.app", "vercel.app", "pages.dev", "workers.dev",
-];
+/// Whether nobody owns `domain` as a whole (`com`, `co.uk`, `github.io`), after the Public
+/// Suffix List. Expects a lower-case ASCII name without a trailing dot.
+pub fn is_public_suffix(domain: &str) -> bool {
+    !domain.is_empty() && psl::suffix_str(domain).is_some_and(|s| s == domain)
+}
 
-/// Simple public-suffix test: a bare top-level label or a listed second-level suffix.
-pub(crate) fn is_public_suffix(domain: &str) -> bool {
-    !domain.contains('.') || SECOND_LEVEL_SUFFIXES.contains(&domain)
+/// The part of a host name that one party owns: its public suffix plus one label
+/// (`a.b.example.co.uk` gives `example.co.uk`). `None` for public suffixes and IP addresses.
+pub fn registrable_domain(host: &str) -> Option<&str> {
+    if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    psl::domain_str(host.trim_end_matches('.'))
 }
 
 struct Parsed {
@@ -489,6 +508,9 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
         None => (host.clone(), true),
     };
     let path = path_attr.unwrap_or_else(|| default_path(url.path()));
+    if same_site == SameSite::None && !secure {
+        return None;
+    }
     // Name prefixes (RFC 6265bis section 4.1.3).
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("__secure-") && !secure {
@@ -722,6 +744,39 @@ mod tests {
         assert_eq!(h(CookieContext::SameSite), "strict=1; lax=1; def=1; none=1");
         assert_eq!(h(CookieContext::CrossSiteNavigation), "lax=1; def=1; none=1");
         assert_eq!(h(CookieContext::CrossSiteSubresource), "none=1");
+    }
+
+    #[test]
+    fn cross_site_responses_and_insecure_none() {
+        let jar = MemoryCookieJar::new();
+        let url = u("https://a.test/");
+        assert!(!jar.store_at(&url, "n=1; SameSite=None", false, t(NOW)));
+        let all = ["a=1".to_string(), "b=1; SameSite=Lax".into(), "c=1; SameSite=None; Secure".into()];
+        jar.store_in(&url, &all, CookieContext::CrossSiteSubresource);
+        assert_eq!(jar.cookies_for(&url).as_deref(), Some("c=1"));
+        jar.store_in(&url, &all, CookieContext::CrossSiteNavigation);
+        assert_eq!(jar.len(), 3);
+    }
+
+    #[test]
+    fn public_suffixes() {
+        for s in ["com", "co.uk", "github.io", "uk", "unknowntld", "x.kawasaki.jp", "xn--p1ai"] {
+            assert!(is_public_suffix(s), "{s}");
+            assert_eq!(registrable_domain(s), None, "{s}");
+        }
+        for (host, site) in [
+            ("a.b.example.co.uk", Some("example.co.uk")),
+            ("example.com", Some("example.com")),
+            ("me.github.io", Some("me.github.io")),
+            ("a.test", Some("a.test")),
+            ("www.a.test.", Some("a.test")),
+            ("127.0.0.1", None),
+            ("[::1]", None),
+            ("", None),
+        ] {
+            assert_eq!(registrable_domain(host), site, "{host}");
+            assert!(!is_public_suffix(host) || host.starts_with('['), "{host}");
+        }
     }
 
     #[test]
