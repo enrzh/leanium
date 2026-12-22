@@ -37,6 +37,8 @@ pub(crate) struct Cx<'a> {
     pub zero: f32,
     pub rem: f32,
     pub viewport: (f32, f32),
+    /// What `cqw` and `cqh` are a hundredth of.
+    pub container: (f32, f32),
     /// The `medium` font size.
     pub medium: f32,
     pub parent: &'a TextStyle,
@@ -92,6 +94,7 @@ impl<'a> Cx<'a> {
             zero: 0.5,
             rem: 16.0,
             viewport: (1280.0, 720.0),
+            container: (1280.0, 720.0),
             medium: 16.0,
             parent,
             dark: false,
@@ -111,6 +114,7 @@ impl<'a> Cx<'a> {
             zero: self.zero,
             rem: self.rem,
             viewport: self.viewport,
+            container: self.container,
             medium: self.medium,
             dark: self.dark,
             body_color: self.body_color,
@@ -125,7 +129,7 @@ impl<'a> Cx<'a> {
     }
 
     pub fn length(&self, v: f32, unit: &str) -> Option<f32> {
-        let (vw, vh) = self.viewport;
+        let (mut vw, mut vh) = self.viewport;
         let dep = |x: f32| {
             self.dependent.set(true);
             x
@@ -164,13 +168,13 @@ impl<'a> Cx<'a> {
         } else if u("rlh") {
             dep(self.rem) * 1.2
         } else {
-            // Viewport units with optional s/l/d prefix; container units fall
-            // back to the small viewport, as the spec says without a container.
+            // Viewport units with optional s/l/d prefix, and container units.
             let b = unit.as_bytes();
             let axis = match b {
                 [p, a, c @ ..]
                     if p.eq_ignore_ascii_case(&b'c') && a.eq_ignore_ascii_case(&b'q') =>
                 {
+                    (vw, vh) = self.container;
                     c
                 }
                 [p, a, c @ ..]
@@ -2035,6 +2039,24 @@ pub(crate) fn auto_color(input: &mut Parser, cx: &Cx) -> Res<Option<Color>> {
         return Ok(None);
     }
     color(input, cx).map(Some)
+}
+
+/// `none` or names; stops in front of anything else.
+pub(crate) fn container_name(input: &mut Parser, _: &Cx) -> Res<ContainerNames> {
+    if try_word(input, "none") {
+        return Ok(ContainerNames(None));
+    }
+    let mut names: Vec<Rc<str>> = Vec::new();
+    while let Ok(name) = input.try_parse(|i| i.expect_ident_cloned()) {
+        if ["none", "and", "or", "not"].iter().any(|w| name.eq_ignore_ascii_case(w)) {
+            return err();
+        }
+        names.push((&*name).into());
+    }
+    match names.is_empty() {
+        true => err(),
+        false => Ok(ContainerNames(Some(Rc::new(names)))),
+    }
 }
 
 pub(crate) fn quotes(input: &mut Parser, _: &Cx) -> Res<Quotes> {

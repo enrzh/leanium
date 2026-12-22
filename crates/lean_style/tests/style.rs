@@ -98,7 +98,7 @@ fn style_record_is_small() {
         std::mem::size_of::<VisualStyle>()
     );
     assert!(
-        std::mem::size_of::<RareStyle>() <= 704,
+        std::mem::size_of::<RareStyle>() <= 712,
         "{}",
         std::mem::size_of::<RareStyle>()
     );
@@ -761,7 +761,7 @@ fn line_widths_are_whole_pixels_and_ch_depends_on_the_font() {
 }
 
 #[test]
-fn container_rules_do_not_apply() {
+fn size_queries_need_sizes_from_layout() {
     let p = sheet(
         "p { color: red } @container (min-width: 1px) { p { color: blue } }\
          @container side (width > 1px) { p { color: blue } } #x { @container (width) { color: blue } left: 1px } p { top: 2px }",
@@ -769,6 +769,76 @@ fn container_rules_do_not_apply() {
     let y = p.style("y");
     assert_eq!((y.text.color, &y.layout.top), (RED, &px(2.0)));
     assert_eq!(p.style("x").layout.left, px(1.0));
+}
+
+#[test]
+fn size_queries_ask_the_nearest_container() {
+    let css = "
+        .c { container-type: inline-size } #side { container: side big / size; font-size: 20px }
+        @container (min-width: 400px) { p { left: 1px } }
+        @container (width < 400px) { p { left: 2px } }
+        @container side (300px <= inline-size <= 500px) { p { top: 3px } }
+        @container big (min-width: 15em) and (max-width: 15rem) { p { top: 4px } }
+        @container (min-width: 15em) { p { right: 5px } }
+        @container (height > 90px) { p { bottom: 6px } @container (min-width: 1px) { p { z-index: 7 } } }
+        @container (orientation: landscape) and (aspect-ratio > 2/1) { p { order: 8 } }
+        @container not (width > 1px) { p { order: 9 } }
+        @container other (width > 0px) { p { order: 10 } }
+        @container (hover) { p { order: 11 } }
+        p { width: 50cqw; height: calc(10cqh + 1px); margin-left: 1cqi; font-size: 10cqmin }
+        #a::before { content: ''; width: 100cqw }";
+    let html = format!(
+        "<!doctype html><style>{css}</style><p id=o></p><div class=c id=a><p id=x></p>\
+         <div id=side><p id=y></p><div class=c id=b><p id=z></p></div></div></div>",
+    );
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let id = |s: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(s)).unwrap()
+    };
+    let cx = StyleContext::new(1000.0, 800.0);
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    assert!(map.has_containers());
+    assert_eq!(map.get(id("x")).unwrap().layout.left, LengthOrAuto::Auto);
+    assert_eq!(map.get(id("x")).unwrap().layout.width, Size::Length(PX(500.0)));
+    let size = |s: &str, width, height| ContainerSize { node: id(s), width, height };
+    let sizes = [size("a", 600.0, 50.0), size("side", 310.0, 100.0), size("b", 200.0, 500.0)];
+    let r = map.resize_containers(&doc, &cx, &sheets, &sizes);
+    assert!(r.relayout().any(|n| n == id("x")) && !r.relayout().any(|n| n == id("o")));
+    let get = |map: &StyleMap, s: &str| map.get(id(s)).unwrap().clone();
+    let o = get(&map, "o");
+    assert_eq!((&o.layout.left, &o.layout.width), (&LengthOrAuto::Auto, &Size::Length(PX(500.0))));
+    let x = get(&map, "x");
+    assert_eq!((&x.layout.left, &x.layout.right), (&px(1.0), &px(5.0)));
+    assert_eq!((&x.layout.top, &x.layout.bottom), (&LengthOrAuto::Auto, &LengthOrAuto::Auto));
+    assert_eq!((&x.layout.width, &x.layout.height), (&Size::Length(PX(300.0)), &Size::Length(PX(81.0))));
+    assert_eq!((&x.layout.margin_left, x.text.font_size), (&px(6.0), 60.0));
+    let before = map.before(id("a")).unwrap().layout.width.clone();
+    assert_eq!(before, Size::Length(PX(600.0)));
+    let y = get(&map, "y");
+    assert_eq!((&y.layout.left, &y.layout.top), (&px(2.0), &px(3.0)));
+    assert_eq!((&y.layout.right, &y.layout.bottom), (&px(5.0), &px(6.0)));
+    assert_eq!((y.layout.z_index, y.rare.order), (ZIndex::Index(7), 8));
+    assert_eq!((&y.layout.width, y.text.font_size), (&Size::Length(PX(155.0)), 10.0));
+    // The height is that of the next one further out that has it.
+    let z = get(&map, "z");
+    assert_eq!((&z.layout.top, &z.layout.right), (&px(3.0), &LengthOrAuto::Auto));
+    assert_eq!((z.layout.z_index, &z.layout.height), (ZIndex::Index(7), &Size::Length(PX(11.0))));
+
+    // Only what is in a container of another size is styled again.
+    let r = map.resize_containers(&doc, &cx, &sheets, &sizes);
+    assert_eq!((r.restyled, r.changed.len()), (0, 0));
+    let next = [sizes[0], sizes[1], size("b", 450.0, 9.0)];
+    let r = map.resize_containers(&doc, &cx, &sheets, &next);
+    assert_eq!(r.restyled, 2);
+    assert_eq!(get(&map, "z").layout.left, px(1.0));
+    // Another viewport keeps them, and without sizes it is as before.
+    let wide = StyleContext::new(1100.0, 800.0);
+    assert!(map.restyle(&doc, &wide, &sheets, &[]).full);
+    assert_eq!(get(&map, "x").layout.left, px(1.0));
+    map.resize_containers(&doc, &wide, &sheets, &[]);
+    assert_eq!(get(&map, "x").layout.left, LengthOrAuto::Auto);
 }
 
 #[test]

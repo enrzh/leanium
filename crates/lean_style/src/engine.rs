@@ -16,6 +16,7 @@ use selectors::parser::AncestorHashes;
 use url::Url;
 
 use crate::collect::{collect_sheets, SheetSet};
+use crate::containers::Containers;
 use crate::declarations::{parse_style_attribute, Block, Decl};
 use crate::hints::{hint_key, HintContext};
 use crate::invalidate::Deps;
@@ -71,6 +72,16 @@ fn ua_sheets() -> [Rc<Stylesheet>; 2] {
 /// Large documents are matched on several threads (see
 /// [`StyleContext::threads`]); the result does not depend on that.
 pub fn compute_styles_with(doc: &Document, cx: &StyleContext, sheets: &SheetSet) -> StyleMap {
+    compute_in(doc, cx, sheets, Containers::default())
+}
+
+/// Computes styles with what is known about containers.
+pub(crate) fn compute_in(
+    doc: &Document,
+    cx: &StyleContext,
+    sheets: &SheetSet,
+    containers: Containers,
+) -> StyleMap {
     let mut map = StyleMap {
         font_faces: sheets.font_faces(cx),
         basis: Basis::new(doc, cx, sheets),
@@ -80,10 +91,12 @@ pub fn compute_styles_with(doc: &Document, cx: &StyleContext, sheets: &SheetSet)
         map.dropped.merge(&e.sheet.dropped);
     }
     let Some(root) = doc.document_element() else {
+        map.containers = containers;
         return map;
     };
     let tree = Tree::new(doc, cx.states);
     let mut engine = Engine::new(&tree, cx, sheets, false);
+    engine.styler.containers = containers;
     map.index = vec![NONE; doc.node_capacity() + 1];
     map.root = Some(root);
     map.link = engine.styler.hint_cx.link;
@@ -91,6 +104,7 @@ pub fn compute_styles_with(doc: &Document, cx: &StyleContext, sheets: &SheetSet)
     map.styles = take(&mut engine.styler.styles);
     map.styles.shrink_to_fit();
     map.explicit = take(&mut engine.styler.explicit);
+    map.containers = take(&mut engine.styler.containers);
     map.pseudo.sort_unstable_by_key(|p| p.node);
     map.pseudo.shrink_to_fit();
     map
@@ -453,6 +467,9 @@ pub(crate) struct Styler {
     pub hint_cx: HintContext,
     pub attr_env: Rc<Env>,
     results: FastMap<ResultKey, u32>,
+    /// The styles of containers, by those without a size and scopes.
+    entered: FastMap<(u32, u16), u32>,
+    pub containers: Containers,
     cache_bytes: usize,
     pub initial: ComputedStyle,
     pub root_font_size: f32,
@@ -492,6 +509,8 @@ impl Styler {
             hint_cx: HintContext::new(tree.doc, attr_env.clone()),
             attr_env,
             results: FastMap::default(),
+            entered: FastMap::default(),
+            containers: Containers::default(),
             cache_bytes: 0,
             initial,
             root_font_size: size,
@@ -525,6 +544,7 @@ impl Styler {
     /// forgets everything that refers to others.
     pub fn adopt(&mut self, styles: &mut [Rc<ComputedStyle>]) {
         self.results.clear();
+        self.entered.clear();
         self.pools = Pools::new();
         for (i, s) in styles.iter_mut().enumerate() {
             let (shared, key) = self.pools.intern((**s).clone());
@@ -623,7 +643,12 @@ impl Styler {
             inline = self.inline_block(doc, id);
         }
         let parent = parent.unwrap_or(NONE);
-        let element = self.style([parent, found.element, hint, inline], lists);
+        let mut element = self.style([parent, found.element, hint, inline], lists);
+        if !self.containers.is_empty() {
+            if let Some(size) = self.containers.size(id) {
+                element = self.enter(element, size);
+            }
+        }
         if self.quirks && doc.tag(id) == Some(lean_dom::atoms::BODY) {
             let root = doc.document_element();
             if root.is_some() && doc.parent(id) == root {
@@ -701,6 +726,31 @@ impl Styler {
         let [parent, list, hint, inline] = key;
         let list = &lists.lists[(list & !PSEUDO) as usize];
         let (style, explicit) = self.compute(parent, list, hint, inline);
+        let i = self.add(style, explicit);
+        self.cache_bytes += size_of::<(ResultKey, u32)>() + 8;
+        self.results.insert(key, i);
+        i
+    }
+
+    /// The style of a container of this size.
+    fn enter(&mut self, style: u32, size: (f32, f32)) -> u32 {
+        let own = self.styles[style as usize].clone();
+        let scope = self.containers.enter(&own, size);
+        if scope == own.text.container {
+            return style;
+        }
+        if let Some(&i) = self.entered.get(&(style, scope)) {
+            return i;
+        }
+        let mut with = (*own).clone();
+        with.set(&Value::Container(scope));
+        let i = self.add(with, self.explicit.get(style as usize));
+        self.entered.insert((style, scope), i);
+        i
+    }
+
+    /// The number of a style, which is new or like an earlier one.
+    fn add(&mut self, style: ComputedStyle, explicit: bool) -> u32 {
         let (style, groups) = self.pools.intern(style);
         let styles = &mut self.styles;
         let i = *self.pools.styles.entry(groups).or_insert_with(|| {
@@ -710,8 +760,6 @@ impl Styler {
         if explicit {
             self.explicit.set(i as usize);
         }
-        self.cache_bytes += size_of::<(ResultKey, u32)>() + 8;
-        self.results.insert(key, i);
         i
     }
 

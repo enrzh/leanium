@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use cssparser::{Parser, Token};
 
+use crate::containers::Containers;
 use crate::parse::{self as p, err, Cx, Env, Res};
 use crate::properties::{ComputedStyle, TextStyle};
 use crate::{ColorScheme, MediaType, StyleContext};
@@ -38,6 +39,8 @@ enum Condition {
     Or(Vec<Condition>),
     /// A range test: feature value (op) constant.
     Range(Feature, Op, f32),
+    /// The same with a length, for the size of a container.
+    Length(Feature, Op, Amount),
     /// A test whose outcome is known, such as `(hover: hover)`.
     Fixed(bool),
     /// `(prefers-color-scheme: dark)` when true.
@@ -59,6 +62,14 @@ enum Feature {
     Resolution,
 }
 
+/// A length whose font sizes are not known yet: parts in px, em and rem.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Amount {
+    px: f32,
+    em: f32,
+    rem: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     Eq,
@@ -66,6 +77,18 @@ enum Op {
     Le,
     Gt,
     Ge,
+}
+
+impl Op {
+    fn holds(self, actual: f32, v: f32) -> bool {
+        match self {
+            Op::Eq => (actual - v).abs() < 1e-4,
+            Op::Lt => actual < v,
+            Op::Le => actual <= v,
+            Op::Gt => actual > v,
+            Op::Ge => actual >= v,
+        }
+    }
 }
 
 impl MediaQueryList {
@@ -141,13 +164,7 @@ impl Condition {
                     Feature::AspectRatio => w / h.max(f32::MIN_POSITIVE),
                     Feature::Resolution => cx.device_pixel_ratio,
                 };
-                Some(match op {
-                    Op::Eq => (actual - v).abs() < 1e-4,
-                    Op::Lt => actual < *v,
-                    Op::Le => actual <= *v,
-                    Op::Gt => actual > *v,
-                    Op::Ge => actual >= *v,
-                })
+                Some(op.holds(actual, *v))
             }
             Condition::Fixed(b) => Some(*b),
             Condition::Dark(d) => Some((cx.color_scheme == ColorScheme::Dark) == *d),
@@ -165,18 +182,29 @@ impl Condition {
     }
 }
 
-/// An `@container` rule that asks for custom properties, and the ones it is
-/// in. Every element is a container for these, so the parent answers.
+/// The condition of an `@container` rule, and those it is in. For custom
+/// properties every element is a container, so the parent answers; the size
+/// is that of the nearest container that has one.
 #[derive(Debug)]
 pub(crate) struct StyleQuery {
     pub outer: Option<Rc<StyleQuery>>,
+    name: Option<Rc<str>>,
     condition: Condition,
+    /// Whether it asks for a size, and for the height.
+    size: bool,
+    height: bool,
 }
 
 impl StyleQuery {
-    /// Reads all of the prelude. `None` if the rule can never apply: sizes
-    /// are not known while styling, and names are not kept.
+    /// Reads all of the prelude. `None` if the rule can never apply.
     pub fn parse(input: &mut Parser, outer: Option<&Rc<StyleQuery>>) -> Option<StyleQuery> {
+        let name = input.try_parse(|i| -> Res<Rc<str>> {
+            let name = i.expect_ident_cloned()?;
+            match ["none", "and", "or", "not"].iter().any(|w| name.eq_ignore_ascii_case(w)) {
+                true => err(),
+                false => Ok((&*name).into()),
+            }
+        });
         let condition = input
             .try_parse(|i| -> Res<Condition> {
                 let c = condition(i, 0, &container_feature)?;
@@ -185,33 +213,79 @@ impl StyleQuery {
             })
             .ok();
         while input.next().is_ok() {}
-        let condition = condition.filter(|c| c.any(&|c| matches!(c, Condition::Custom(..))))?;
-        Some(StyleQuery {
+        let condition = condition?;
+        let size = condition.any(&|c| {
+            matches!(c, Condition::Range(..) | Condition::Length(..) | Condition::Landscape(_))
+        });
+        let height = condition.any(&|c| match c {
+            Condition::Length(f, ..) => *f == Feature::Height,
+            c => matches!(c, Condition::Range(..) | Condition::Landscape(_)),
+        });
+        // The names of elements without a size are not kept.
+        let custom = name.is_err() && condition.any(&|c| matches!(c, Condition::Custom(..)));
+        (size || custom).then(|| StyleQuery {
             outer: outer.cloned(),
+            name: name.ok(),
             condition,
+            size,
+            height,
         })
     }
 
-    pub fn matches(&self, container: &ComputedStyle) -> bool {
+    pub fn matches(&self, parent: &ComputedStyle, containers: &Containers, rem: f32) -> bool {
+        let scope = match self.size {
+            true => match containers.find(parent.text.container, self.name.as_deref(), self.height)
+            {
+                None => return false,
+                s => s,
+            },
+            false => None,
+        };
         let leaf = |c: &Condition| {
-            let Condition::Custom(name, want) = c else {
-                return None;
-            };
-            let has = container.custom.as_ref().and_then(|c| c.get(name));
-            Some(match want {
-                None => has.is_some(),
-                Some(v) if v.eq_ignore_ascii_case("initial") => has.is_none(),
-                Some(v) => has.is_some_and(|h| h.split_whitespace().eq(v.split_whitespace())),
-            })
+            if let Condition::Custom(name, want) = c {
+                let has = parent.custom.as_ref().and_then(|c| c.get(name));
+                return Some(match want {
+                    None => has.is_some(),
+                    Some(v) if v.eq_ignore_ascii_case("initial") => has.is_none(),
+                    Some(v) => has.is_some_and(|h| h.split_whitespace().eq(v.split_whitespace())),
+                });
+            }
+            let s = scope?;
+            match c {
+                Condition::Length(f, op, v) => {
+                    let actual = match f {
+                        Feature::Width => s.width,
+                        _ => s.height?,
+                    };
+                    Some(op.holds(actual, v.px + v.em * s.em + v.rem * rem))
+                }
+                Condition::Range(Feature::AspectRatio, op, v) => {
+                    Some(op.holds(s.width / s.height?.max(f32::MIN_POSITIVE), *v))
+                }
+                Condition::Landscape(l) => Some((s.width > s.height?) == *l),
+                Condition::Fixed(b) => Some(*b),
+                _ => None,
+            }
         };
         self.condition.walk(&leaf) == Some(true)
-            && self.outer.as_ref().is_none_or(|o| o.matches(container))
+            && self
+                .outer
+                .as_ref()
+                .is_none_or(|o| o.matches(parent, containers, rem))
     }
 }
 
 /// What is in one pair of parentheses of a container query.
 fn container_feature(input: &mut Parser, function: Option<&str>) -> Condition {
-    if !function.is_some_and(|f| f.eq_ignore_ascii_case("style")) {
+    let Some(f) = function else {
+        return match input.try_parse(|i| plain_feature(i, true)) {
+            Ok(c) => c,
+            Err(_) => input
+                .try_parse(|i| range_feature(i, true))
+                .unwrap_or(Condition::Unknown),
+        };
+    };
+    if !f.eq_ignore_ascii_case("style") {
         return consume_unknown(input);
     }
     match input.try_parse(custom_feature) {
@@ -362,14 +436,24 @@ fn feature(input: &mut Parser, function: Option<&str>) -> Condition {
         while input.next().is_ok() {}
         return Condition::Unknown;
     }
-    match input.try_parse(plain_feature) {
+    match input.try_parse(|i| plain_feature(i, false)) {
         Ok(c) => c,
-        Err(_) => input.try_parse(range_feature).unwrap_or(Condition::Unknown),
+        Err(_) => input
+            .try_parse(|i| range_feature(i, false))
+            .unwrap_or(Condition::Unknown),
     }
 }
 
-fn range_name(name: &str) -> Option<Feature> {
+fn range_name(name: &str, container: bool) -> Option<Feature> {
     let is = |s: &str| name.eq_ignore_ascii_case(s);
+    if container {
+        return Some(match () {
+            _ if is("width") || is("inline-size") => Feature::Width,
+            _ if is("height") || is("block-size") => Feature::Height,
+            _ if is("aspect-ratio") => Feature::AspectRatio,
+            _ => return None,
+        });
+    }
     Some(match () {
         _ if is("width") || is("device-width") => Feature::Width,
         _ if is("height") || is("device-height") => Feature::Height,
@@ -413,8 +497,35 @@ fn feature_value(input: &mut Parser, f: Feature) -> Res<f32> {
     }
 }
 
+/// Reads a value and tests a feature with it.
+fn range(input: &mut Parser, f: Feature, op: Op, container: bool) -> Res<Condition> {
+    if !container || !matches!(f, Feature::Width | Feature::Height) {
+        return Ok(Condition::Range(f, op, feature_value(input, f)?));
+    }
+    // Font sizes are those of the container, so take the value apart.
+    let env = Env::default();
+    let text = TextStyle::default();
+    let state = input.state();
+    let mut read = |em: f32, rem: f32| {
+        input.reset(&state);
+        let cx = Cx {
+            em,
+            rem,
+            ..Cx::probe(&env, &text)
+        };
+        p::length(input, &cx)
+    };
+    let (px, rem, em) = (read(0.0, 0.0)?, read(0.0, 1.0)?, read(1.0, 0.0)?);
+    let amount = Amount {
+        px,
+        em: em - px,
+        rem: rem - px,
+    };
+    Ok(Condition::Length(f, op, amount))
+}
+
 /// `(name)` or `(name: value)`.
-fn plain_feature(input: &mut Parser) -> Res<Condition> {
+fn plain_feature(input: &mut Parser, container: bool) -> Res<Condition> {
     let name = input.expect_ident()?.to_ascii_lowercase();
     let boolean = input.is_exhausted();
     if !boolean {
@@ -432,17 +543,27 @@ fn plain_feature(input: &mut Parser) -> Res<Condition> {
     } else {
         (Op::Eq, rest)
     };
-    if let Some(f) = range_name(&format!("{vendor}{bare}")) {
+    if let Some(f) = range_name(&format!("{vendor}{bare}"), container) {
         if boolean {
-            return if op == Op::Eq {
-                Ok(Condition::Range(f, Op::Gt, 0.0))
-            } else {
-                err()
+            let zero = Amount {
+                px: 0.0,
+                em: 0.0,
+                rem: 0.0,
+            };
+            return match op {
+                Op::Eq if container && f != Feature::AspectRatio => {
+                    Ok(Condition::Length(f, Op::Gt, zero))
+                }
+                Op::Eq => Ok(Condition::Range(f, Op::Gt, 0.0)),
+                _ => err(),
             };
         }
-        let v = feature_value(input, f)?;
+        let c = range(input, f, op, container)?;
         input.expect_exhausted()?;
-        return Ok(Condition::Range(f, op, v));
+        return Ok(c);
+    }
+    if container && name != "orientation" {
+        return err();
     }
     // Discrete features: the value that is true here, and whether the bare
     // feature name is true.
@@ -529,10 +650,11 @@ fn flip(op: Op) -> Op {
 }
 
 /// `(width >= 600px)`, `(600px <= width)`, `(400px <= width <= 700px)`.
-fn range_feature(input: &mut Parser) -> Res<Condition> {
+fn range_feature(input: &mut Parser, container: bool) -> Res<Condition> {
+    let range_name = |n: &str| range_name(n, container);
     if let Some(f) = p::try_ident(input, range_name) {
         let op = operator(input)?;
-        return Ok(Condition::Range(f, op, feature_value(input, f)?));
+        return range(input, f, op, container);
     }
     // The value comes first; find the feature name to know how to read it.
     let state = input.state();
@@ -546,18 +668,18 @@ fn range_feature(input: &mut Parser) -> Res<Condition> {
         }
     };
     input.reset(&state);
-    let low = feature_value(input, f)?;
-    let op = flip(operator(input)?);
+    // The operator is on the other side of it.
+    let mut first = range(input, f, Op::Eq, container)?;
+    let turned = flip(operator(input)?);
+    if let Condition::Range(_, op, _) | Condition::Length(_, op, _) = &mut first {
+        *op = turned;
+    }
     input.expect_ident()?;
-    let first = Condition::Range(f, op, low);
     if input.is_exhausted() {
         return Ok(first);
     }
     let op = operator(input)?;
-    Ok(Condition::And(vec![
-        first,
-        Condition::Range(f, op, feature_value(input, f)?),
-    ]))
+    Ok(Condition::And(vec![first, range(input, f, op, container)?]))
 }
 
 /// Evaluates an `@supports` prelude.

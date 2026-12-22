@@ -179,6 +179,9 @@ longhands! {
         /// The font size came from a keyword (possibly scaled by `em`), so it
         /// follows the smaller default of monospace fonts.
         "-lean-size-from-keyword" size_from_keyword: bool = true, SizeFromKeyword, internal;
+        /// The number of the innermost container around the content of the
+        /// element that queries can ask for its size; 0 is none.
+        "-lean-container" container: u16 = 0, Container, internal;
     }
 
     /// Box generation, size and position.
@@ -399,6 +402,8 @@ longhands! {
         "will-change" will_change: Effect = Effect::None, WillChange, p::will_change;
         /// Whether container queries can ask for the size of the box.
         "container-type" container_type: ContainerType = ContainerType::Normal, ContainerType, p::container_type;
+        /// Names that container queries can ask for.
+        "container-name" container_name: ContainerNames = ContainerNames(None), ContainerName, p::container_name;
         /// Column break before the box.
         "break-before" break_before: BreakBetween = BreakBetween::Auto, BreakBefore, p::break_between;
         /// Column break after the box.

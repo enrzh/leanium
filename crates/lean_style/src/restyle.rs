@@ -7,7 +7,8 @@ use std::rc::Rc;
 use lean_dom::{Document, NodeId, NodeKind};
 
 use crate::collect::SheetSet;
-use crate::engine::{compute_styles_with, Basis, Engine, Styled, Styler};
+use crate::containers::ContainerSize;
+use crate::engine::{compute_in, Basis, Engine, Styled, Styler};
 use crate::hints::HintContext;
 use crate::invalidate::{Invalidator, Marks};
 use crate::map::{Bits, PseudoStyles, StyleMap, NONE};
@@ -154,6 +155,8 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
     old.for_each_difference(new, |id| {
         let d = match id {
             P::Cursor | P::SizeFromKeyword | P::PointerEvents | P::UserSelect => Damage::Invisible,
+            // What this does to other values shows there.
+            P::Container | P::ContainerName => Damage::Invisible,
             P::Color
             | P::TextShadow
             | P::EmptyCells
@@ -291,6 +294,49 @@ impl StyleMap {
         sheets: &SheetSet,
         changes: &[StyleChange],
     ) -> RestyleResult {
+        self.restyle_with(doc, cx, sheets, changes, &[])
+    }
+
+    /// Whether an element is a container for queries about its size, or was
+    /// one before the last change; then
+    /// [`resize_containers`](Self::resize_containers) wants to know the sizes.
+    pub fn has_containers(&self) -> bool {
+        let is = |s: &Rc<ComputedStyle>| s.rare.container_type != ContainerType::Normal;
+        !self.containers.is_empty() || self.styles.iter().any(is)
+    }
+
+    /// Takes the sizes of all elements with a `container-type` from layout and
+    /// styles again what is in those that have another size than before:
+    /// `@container` rules and units like `cqw` refer to them. Until the first
+    /// call no such rule about sizes applies, and the units refer to the
+    /// viewport. The sizes are kept for later restyling.
+    pub fn resize_containers(
+        &mut self,
+        doc: &Document,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+        sizes: &[ContainerSize],
+    ) -> RestyleResult {
+        let changed = self.containers.resize(sizes);
+        if changed.is_empty() {
+            return RestyleResult::default();
+        }
+        if self.containers.is_crowded() {
+            self.containers = take(&mut self.containers).renewed();
+            return self.restyle_all(doc, cx, sheets);
+        }
+        self.restyle_with(doc, cx, sheets, &[], &changed)
+    }
+
+    /// `also` are elements that need a new style without a change.
+    fn restyle_with(
+        &mut self,
+        doc: &Document,
+        cx: &StyleContext,
+        sheets: &SheetSet,
+        changes: &[StyleChange],
+        also: &[NodeId],
+    ) -> RestyleResult {
         self.conceal();
         self.forget_removed(doc, changes);
         let root = doc.document_element();
@@ -321,6 +367,11 @@ impl StyleMap {
         if !mark_changes(doc, &mut engine, &mut marks, root, changes) {
             return self.restyle_all(doc, cx, sheets);
         }
+        for &n in also {
+            if doc.is_alive(n) && self.style_index(n).is_some() {
+                marks.mark(doc, n);
+            }
+        }
         // Restyling runs on one thread, a full run on several.
         let nodes = doc.node_count();
         if cx.threads != 1 && nodes >= MIN_NODES && marks.links.len() > nodes / 3 {
@@ -332,9 +383,11 @@ impl StyleMap {
         let result = if marks.path.get(root.index()) {
             std::mem::swap(&mut self.styles, &mut engine.styler.styles);
             std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+            std::mem::swap(&mut self.containers, &mut engine.styler.containers);
             let result = self.restyle_marked(&tree, cx, &mut engine, root, marks);
             std::mem::swap(&mut self.styles, &mut engine.styler.styles);
             std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+            std::mem::swap(&mut self.containers, &mut engine.styler.containers);
             result
         } else {
             Ok(RestyleResult::default())
@@ -364,7 +417,8 @@ impl StyleMap {
         cx: &StyleContext,
         sheets: &SheetSet,
     ) -> RestyleResult {
-        let old = std::mem::replace(self, compute_styles_with(doc, cx, sheets));
+        let mut old = take(self);
+        *self = compute_in(doc, cx, sheets, take(&mut old.containers));
         let mut cache = DamageCache::default();
         let mut result = RestyleResult {
             changed: Vec::new(),
@@ -416,6 +470,7 @@ impl StyleMap {
             if let StyleChange::Removed { nodes, .. } = c {
                 for n in nodes.iter() {
                     self.clear(n.index(), &mut pseudo);
+                    self.containers.forget(*n);
                 }
             }
         }
@@ -702,6 +757,7 @@ impl StyleMap {
         path.reverse();
         std::mem::swap(&mut self.styles, &mut engine.styler.styles);
         std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+        std::mem::swap(&mut self.containers, &mut engine.styler.containers);
         self.index
             .resize(self.index.len().max(doc.node_capacity() + 1), NONE);
         let Engine {
@@ -758,6 +814,7 @@ impl StyleMap {
         *lists = take(&mut matcher.lists);
         std::mem::swap(&mut self.styles, &mut engine.styler.styles);
         std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+        std::mem::swap(&mut self.containers, &mut engine.styler.containers);
         self.update_pseudo(pseudo);
         self.engine = Some(engine);
     }

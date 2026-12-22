@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use lean_dom::NodeId;
 
+use crate::containers::Containers;
 use crate::dropped::{Counter, DroppedCss};
 use crate::engine::{Basis, Engine};
 use crate::properties::ComputedStyle;
@@ -38,6 +39,8 @@ pub struct StyleMap {
     /// Hidden elements styled on request, by node index.
     pub(crate) revealed: Vec<u32>,
     pub(crate) dropped: Counter,
+    /// In the engine while styles are computed.
+    pub(crate) containers: Containers,
 }
 
 impl fmt::Debug for StyleMap {
@@ -213,6 +216,7 @@ impl StyleMap {
                 + self.font_faces.capacity() * size_of::<FontFace>()
                 + self.revealed.capacity() * 4
                 + self.basis.bytes()
+                + self.containers.bytes()
                 + self.dropped.bytes(),
             cache_bytes: self.engine.as_ref().map_or(0, |e| e.bytes()),
             ..Default::default()

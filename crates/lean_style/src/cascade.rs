@@ -62,7 +62,7 @@ impl Styler {
             None => true,
             Some(q) => {
                 explicit.set(true);
-                !is_root && q.matches(parent_style)
+                !is_root && q.matches(parent_style, &self.containers, self.root_font_size)
             }
         });
 
@@ -367,6 +367,9 @@ impl<'c, 's> Resolver<'c, 's> {
                 styler.root_font_size
             },
             viewport: styler.viewport,
+            container: styler
+                .containers
+                .units(parent.text.container, styler.viewport),
             medium,
             dark: styler.dark,
             body_color: styler.body_color,

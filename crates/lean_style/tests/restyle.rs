@@ -114,11 +114,14 @@ fn declarations(r: &mut Rng) -> String {
     (0..n)
         .map(|_| {
             let k = r.below(9);
-            match r.below(24) {
+            match r.below(27) {
                 19 => format!("--reg: {k}px"),
                 20 => "margin-right: var(--reg)".into(),
                 21 => format!("display: {}", r.pick(&["contents", "list-item", "grid"])),
                 22 => format!("float: {}; clear: both", r.pick(&["left", "none"])),
+                24 => format!("container-type: {}", r.pick(&["size", "inline-size"])),
+                25 => format!("container: {} / size", r.pick(&["one", "two"])),
+                26 => format!("{}: {k}{}", r.pick(&["width", "font-size"]), r.pick(&["cqw", "cqh"])),
                 0 => format!("color: rgb({k},0,0)"),
                 1 => format!("font-size: {}%", 95 + k),
                 2 => format!("width: {k}em"),
@@ -170,7 +173,12 @@ fn stylesheet(r: &mut Rng) -> String {
         } else {
             String::new()
         };
-        let rule = format!("{sel} {{ {}{nested} }}\n", declarations(r));
+        let mut rule = format!("{sel} {{ {}{nested} }}\n", declarations(r));
+        if r.chance(15) {
+            let name = r.pick(&["", "", "one"]);
+            let (axis, k) = (r.pick(&["min-width", "max-width", "height"]), r.below(3));
+            rule = format!("@container {name} ({axis}: {k}00px) {{ {rule} }}\n");
+        }
         // `rem` changes restyle everything; keep them out of most rules.
         css.push_str(&rule);
     }
@@ -375,6 +383,21 @@ fn same(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> bool {
     }
 }
 
+/// The same without the numbers of the containers, which depend on history.
+fn alike(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> bool {
+    let plain = |s: &Rc<ComputedStyle>| {
+        let mut s = (**s).clone();
+        Rc::make_mut(&mut s.text).container = 0;
+        Rc::new(s)
+    };
+    match (a, b) {
+        (Some(x), Some(y)) if x.text.container != y.text.container => {
+            same(Some(&plain(x)), Some(&plain(y)))
+        }
+        (a, b) => same(a, b),
+    }
+}
+
 /// The lines of the debug output that differ.
 fn difference(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> String {
     let (a, b) = (format!("{a:#?}"), format!("{b:#?}"));
@@ -412,7 +435,7 @@ fn check(page: &Page, map: &StyleMap, fresh: &StyleMap, what: &str) {
             ("marker", map.marker(n), fresh.marker(n)),
         ] {
             assert!(
-                same(a, b),
+                alike(a, b),
                 "{k} of {n:?} <{:?} {:?}>: {}\n{what}",
                 page.doc.tag_name(n),
                 page.doc.attr_by_name(n, "class"),
@@ -443,6 +466,7 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
     let sheets = collect_sheets(&page.doc, &base);
     let mut map = compute_styles_with(&page.doc, &base.clone().with_states(&page.states), &sheets);
     let (mut matched, mut full) = (0, 0);
+    let mut sizes: Vec<ContainerSize> = Vec::new();
     for step in 0..steps {
         let old = snapshot(&page, &map);
         let count = if r.chance(5) { 30 } else { 1 + r.below(3) };
@@ -453,11 +477,18 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
             threads: 3,
             ..cx.clone()
         };
-        let fresh = compute_styles_with(
+        // As the map does: nodes may get their number again.
+        for c in &changes {
+            if let StyleChange::Removed { nodes, .. } = c {
+                sizes.retain(|s| !nodes.contains(&s.node));
+            }
+        }
+        let mut fresh = compute_styles_with(
             &page.doc,
             if step % 4 == 0 { &parallel } else { &cx },
             &sheets,
         );
+        fresh.resize_containers(&page.doc, &cx, &sheets, &sizes);
         let what = format!("seed {seed} step {step} {changes:?}\n{css}");
         check(&page, &map, &fresh, &what);
         if result.full {
@@ -496,6 +527,24 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
                     assert_eq!(*d, Damage::Relayout);
                 }
             }
+        }
+
+        // Now and then, layout finds other sizes.
+        if r.chance(30) {
+            let is = |n: &NodeId| {
+                let s = map.get(*n);
+                s.is_some_and(|s| s.rare.container_type != ContainerType::Normal)
+            };
+            let mut size = |node| ContainerSize {
+                node,
+                width: 100.0 * r.below(3) as f32,
+                height: 100.0 * r.below(3) as f32,
+            };
+            sizes = page.elements().into_iter().filter(is).map(&mut size).collect();
+            map.resize_containers(&page.doc, &cx, &sheets, &sizes);
+            let mut fresh = compute_styles_with(&page.doc, &cx, &sheets);
+            fresh.resize_containers(&page.doc, &cx, &sheets, &sizes);
+            check(&page, &map, &fresh, &format!("resized, {what}"));
         }
     }
     (matched / (steps - full).max(1), full)

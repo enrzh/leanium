@@ -866,6 +866,28 @@ pub struct ClipRect {
     pub left: LengthOrAuto,
 }
 
+/// `container-name`. Rare, so it is only a pointer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContainerNames(pub(crate) Option<Rc<Vec<Rc<str>>>>);
+
+impl ContainerNames {
+    /// Whether this is one of the names.
+    pub fn has(&self, name: &str) -> bool {
+        let names = self.0.iter().flat_map(|n| n.iter());
+        names.into_iter().any(|n| **n == *name)
+    }
+}
+
+impl Field for ContainerNames {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.0.hash(h)
+    }
+    fn heap(&self) -> usize {
+        let names = self.0.iter().flat_map(|n| n.iter());
+        names.map(|n| 32 + n.len()).sum::<usize>() + self.0.as_ref().map_or(0, |_| 40)
+    }
+}
+
 /// `clip-path`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClipPath {
