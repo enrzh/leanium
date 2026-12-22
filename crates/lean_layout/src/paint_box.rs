@@ -1,23 +1,19 @@
 //! Backgrounds, borders, shadows, pictures and form controls.
 
-use lean_paint::{
-    linear_gradient_line, Border, BorderSide, BoxShadow, Color, CornerRadii, GradientStop,
-    LineStyle, Point, Rect, Sampling,
-};
+use lean_paint::{Border, BorderSide, BoxShadow, Color, CornerRadii, LineStyle, Point, Rect};
 use lean_style::{
-    BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize, BorderStyle, ComputedStyle,
-    GradientDirection, LengthOrAuto, LengthPercentage, LinearGradient, ObjectFit, Position2D,
-    RepeatMode,
+    Appearance, BackgroundBox, BorderStyle, ComputedStyle, LengthPercentage, ObjectFit, Position2D,
+    Rgba,
 };
 
+use crate::background::{nth, sampling};
 use crate::boxes::*;
 use crate::engine::{finite, Edges};
 use crate::paint::Painter;
 
-/// Tiles drawn for one background layer at most.
-const MAX_TILES: f32 = 4096.0;
-
-const GRAY: Color = Color::rgb(118, 118, 118);
+const GRAY: Color = Color::rgb(140, 144, 151);
+/// Border of form controls in the user-agent style sheet.
+const CONTROL_EDGE: Rgba = Rgba::rgb(140, 144, 151);
 const ACCENT: Color = Color::rgb(0, 117, 255);
 
 /// A style color as a paint color.
@@ -72,6 +68,9 @@ pub fn radii(st: &ComputedStyle, r: Rect) -> CornerRadii {
         bottom_left: corner(&v.border_bottom_left_radius),
     };
     if out.is_zero() {
+        if st.rare.appearance != Appearance::None && untouched(st) {
+            return CornerRadii::uniform(4.0f32.min(r.height / 2.0).min(r.width / 2.0));
+        }
         return out;
     }
     let fit = |a: f32, b: f32, room: f32| if a + b > room { room / (a + b) } else { 1.0 };
@@ -90,6 +89,21 @@ pub fn radii(st: &ComputedStyle, r: Rect) -> CornerRadii {
         }
     }
     out
+}
+
+/// A form control that kept its default border: it gets round corners. Like
+/// in other browsers a page that styles the border starts from square ones.
+fn untouched(st: &ComputedStyle) -> bool {
+    let v = &st.visual;
+    let edge = lean_style::Color::Rgba(CONTROL_EDGE);
+    v.border_top_width == 1.0
+        && v.border_bottom_width == 1.0
+        && [
+            v.border_top_color,
+            v.border_right_color,
+            v.border_bottom_color,
+            v.border_left_color,
+        ] == [edge; 4]
 }
 
 /// Radii of a box that is smaller by `by` on each side.
@@ -145,6 +159,9 @@ impl Painter<'_> {
             (e.border[1], e.padding[1]) = (0.0, 0.0);
             (corners.top_right, corners.bottom_right) = ((0.0, 0.0), (0.0, 0.0));
         }
+        if !st.rare.mask_image.is_empty() && self.mask(st, r, &e, corners) {
+            return;
+        }
         for s in st.rare.box_shadow.iter().rev().filter(|s| !s.inset) {
             let c = color(s.color, st);
             if c.a > 0 {
@@ -160,9 +177,9 @@ impl Painter<'_> {
         }
         if id != self.r.canvas.source {
             let n = v.background_image.len();
-            let clip = |i: usize| match v.background_clip.len() {
-                0 => BackgroundBox::BorderBox,
-                k => v.background_clip[i % k],
+            let clip = |i: usize| {
+                let b = nth(&v.background_clip, i).copied();
+                b.unwrap_or(BackgroundBox::BorderBox)
             };
             let c = color(v.background_color, st);
             let last = clip(n.saturating_sub(1));
@@ -178,6 +195,22 @@ impl Painter<'_> {
                 if clip(i) != BackgroundBox::Text {
                     let (area, corner) = clip_area(r, corners, &e, clip(i));
                     self.background_layer(st, i, r, &e, area, corner);
+                }
+            }
+        }
+        if st.rare.box_shadow.iter().any(|s| s.inset) {
+            let (rect, radii) = clip_area(r, corners, &e, BackgroundBox::PaddingBox);
+            for s in st.rare.box_shadow.iter().rev().filter(|s| s.inset) {
+                let c = color(s.color, st);
+                if c.a > 0 && rect.width > 0.0 && rect.height > 0.0 {
+                    self.list.inset_box_shadow(BoxShadow {
+                        rect,
+                        radii,
+                        offset: Point::new(s.x, s.y),
+                        blur: s.blur,
+                        spread: s.spread,
+                        color: c,
+                    });
                 }
             }
         }
@@ -200,196 +233,6 @@ impl Painter<'_> {
         for i in (0..st.visual.background_image.len()).rev() {
             self.background_layer(st, i, r, &e, area, CornerRadii::ZERO);
         }
-    }
-
-    fn background_layer(
-        &mut self,
-        st: &ComputedStyle,
-        i: usize,
-        r: Rect,
-        e: &Edges,
-        clip: Rect,
-        corners: CornerRadii,
-    ) {
-        let v = &st.visual;
-        let (picture, gradient) = match &v.background_image[i] {
-            BackgroundImage::Url(url) => match self.r.images.get(url) {
-                Some(p) => (Some(*p), None),
-                None => return,
-            },
-            BackgroundImage::LinearGradient(g) => (None, Some(g.clone())),
-            _ => return,
-        };
-        let origin = match v.background_origin.len() {
-            0 => BackgroundBox::PaddingBox,
-            n => v.background_origin[i % n],
-        };
-        let fixed = !v.background_attachment.is_empty()
-            && v.background_attachment[i % v.background_attachment.len()]
-                == lean_style::BackgroundAttachment::Fixed;
-        let area = if fixed {
-            Rect::new(0.0, 0.0, self.r.viewport.width, self.r.viewport.height)
-        } else {
-            clip_area(r, CornerRadii::ZERO, e, origin).0
-        };
-        let natural = picture.map(|p| (p.size.width, p.size.height));
-        let size = match v.background_size.len() {
-            0 => BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto),
-            n => v.background_size[i % n].clone(),
-        };
-        let (w, h) = tile_size(&size, natural, area);
-        if !(w > 0.0 && h > 0.0) {
-            return;
-        }
-        let (px, py) = match v.background_position.len() {
-            0 => (0.0, 0.0),
-            n => place(
-                &v.background_position[i % n],
-                area.width - w,
-                area.height - h,
-            ),
-        };
-        let repeat = match v.background_repeat.len() {
-            0 => BackgroundRepeat {
-                x: RepeatMode::Repeat,
-                y: RepeatMode::Repeat,
-            },
-            n => v.background_repeat[i % n],
-        };
-        let Some(seen) = intersect(clip, self.visible) else {
-            return;
-        };
-        let span = |mode: RepeatMode, start: f32, size: f32, from: f32, to: f32| {
-            if mode == RepeatMode::NoRepeat {
-                return (start, 1.0);
-            }
-            let first = start + ((from - start) / size).floor() * size;
-            (first, ((to - first) / size).ceil().max(1.0))
-        };
-        let (mut w, mut h) = (w, h);
-        let (x, mut nx) = span(repeat.x, area.x + px, w, seen.x, seen.right());
-        let (y, mut ny) = span(repeat.y, area.y + py, h, seen.y, seen.bottom());
-        if nx * ny > MAX_TILES {
-            // Very small tiles are mostly plain stripes: stretch them.
-            if w <= 2.0 {
-                (w, nx) = (w * nx, 1.0);
-            }
-            if h <= 2.0 {
-                (h, ny) = (h * ny, 1.0);
-            }
-            let k = (MAX_TILES / (nx * ny)).sqrt().min(1.0);
-            (nx, ny) = ((nx * k).max(1.0), (ny * k).max(1.0));
-        }
-        let covers = |v: f32, n: f32, size: f32, from: f32, to: f32| {
-            v >= from - 0.01 && v + n * size <= to + 0.01
-        };
-        let inside = corners.is_zero()
-            && covers(x, nx, w, clip.x, clip.right())
-            && covers(y, ny, h, clip.y, clip.bottom());
-        if !inside {
-            self.list.push_clip_rounded_rect(clip, corners);
-        }
-        for iy in 0..ny as u32 {
-            for ix in 0..nx as u32 {
-                let tile = Rect::new(x + ix as f32 * w, y + iy as f32 * h, w, h);
-                if let Some(p) = picture {
-                    self.list.image(p.id, tile, None, Sampling::default());
-                } else if let Some(g) = &gradient {
-                    self.gradient(g, tile, st);
-                }
-            }
-        }
-        if !inside {
-            self.list.pop_clip();
-        }
-    }
-
-    fn gradient(&mut self, g: &LinearGradient, r: Rect, st: &ComputedStyle) {
-        let degrees = match g.direction {
-            GradientDirection::Angle(d) => d,
-            GradientDirection::Corner(right, bottom) => {
-                // The 50% line runs through the two other corners.
-                let a = (r.height / r.width.max(0.01)).atan().to_degrees();
-                match (right, bottom) {
-                    (true, false) => a,
-                    (true, true) => 180.0 - a,
-                    (false, true) => 180.0 + a,
-                    (false, false) => 360.0 - a,
-                }
-            }
-        };
-        let (start, end) = linear_gradient_line(r, degrees);
-        let len = ((end.x - start.x).powi(2) + (end.y - start.y).powi(2)).sqrt();
-        if g.stops.is_empty() || !len.is_finite() {
-            return;
-        }
-        let mut at: Vec<Option<f32>> = g
-            .stops
-            .iter()
-            .map(|s| {
-                let p = s.position.as_ref()?;
-                Some(finite(p.resolve(len)) / len.max(0.001))
-            })
-            .collect();
-        let n = at.len();
-        at[0] = at[0].or(Some(0.0));
-        at[n - 1] = at[n - 1].or(Some(1.0));
-        // Positions never go back.
-        let mut most = f32::NEG_INFINITY;
-        for v in at.iter_mut().flatten() {
-            most = most.max(*v);
-            *v = most;
-        }
-        // Missing ones are spread evenly.
-        let mut i = 0;
-        while i < n {
-            if at[i].is_none() {
-                let end = (i..n).find(|&j| at[j].is_some()).unwrap_or(n - 1);
-                let (a, b) = (at[i - 1].unwrap_or(0.0), at[end].unwrap_or(1.0));
-                let steps = (end - i + 1) as f32;
-                for (k, v) in at[i..end].iter_mut().enumerate() {
-                    *v = Some(a + (b - a) * (k + 1) as f32 / steps);
-                }
-                i = end;
-            }
-            i += 1;
-        }
-        let mut stops: Vec<GradientStop> = g
-            .stops
-            .iter()
-            .zip(&at)
-            .map(|(s, at)| GradientStop {
-                offset: at.unwrap_or(0.0),
-                color: color(s.color, st),
-            })
-            .collect();
-        let (first, last) = (stops[0].offset, stops[n - 1].offset);
-        let period = last - first;
-        if g.repeating && period > 0.002 && (first > 0.0 || last < 1.0) {
-            let base = stops.clone();
-            stops.clear();
-            let mut k = -(first / period).ceil();
-            while first + k * period < 1.0 && stops.len() < 4096 {
-                stops.extend(base.iter().map(|s| GradientStop {
-                    offset: s.offset + k * period,
-                    ..*s
-                }));
-                k += 1.0;
-            }
-        }
-        // The list wants offsets from 0 to 1: move the ends of the line.
-        let (a, z) = (stops[0].offset, stops[stops.len() - 1].offset);
-        let (mut start, mut end) = (start, end);
-        if a < 0.0 || z > 1.0 {
-            let (dx, dy) = (end.x - start.x, end.y - start.y);
-            let (a, z) = (a.min(0.0), z.max(1.0));
-            end = Point::new(start.x + dx * z, start.y + dy * z);
-            start = Point::new(start.x + dx * a, start.y + dy * a);
-            for s in &mut stops {
-                s.offset = (s.offset - a) / (z - a);
-            }
-        }
-        self.list.linear_gradient(r, start, end, &stops);
     }
 
     fn border(&mut self, id: u32, r: Rect, corners: CornerRadii, e: &Edges) {
@@ -464,6 +307,8 @@ impl Painter<'_> {
         let Some(image) = p.image else {
             if p.broken {
                 self.missing_picture(id, area, p.alt);
+            } else if p.video {
+                self.video(area);
             }
             return;
         };
@@ -488,7 +333,7 @@ impl Painter<'_> {
         if clip {
             self.list.push_clip_rounded_rect(area, corners);
         }
-        self.list.image(image, dest, None, Sampling::default());
+        self.list.image(image, dest, None, sampling(st));
         if clip {
             self.list.pop_clip();
         }
@@ -517,6 +362,28 @@ impl Painter<'_> {
         }
     }
 
+    /// A film without a picture: a dark screen with a play button.
+    fn video(&mut self, r: Rect) {
+        self.list.fill_rect(r, Color::rgb(32, 33, 36));
+        let d = (r.width.min(r.height) * 0.4).min(56.0).round();
+        if d < 16.0 {
+            return;
+        }
+        let (x, y) = (r.x + (r.width - d) / 2.0, r.y + (r.height - d) / 2.0);
+        let round = CornerRadii::uniform(d / 2.0);
+        let button = Rect::new(x, y, d, d);
+        self.list
+            .fill_rounded_rect(button, round, Color::rgba(255, 255, 255, 48));
+        // The triangle is made of upright bars.
+        let (n, w) = (12, d * 0.36 / 12.0);
+        for i in 0..n {
+            let h = d * 0.42 * (n - i) as f32 / n as f32;
+            let left = x + d * 0.36 + i as f32 * w;
+            let bar = Rect::new(left, y + (d - h) / 2.0, w, h);
+            self.list.fill_rect(bar, Color::WHITE);
+        }
+    }
+
     // ----- form controls -----
 
     pub fn control(&mut self, id: u32, r: Rect) {
@@ -525,7 +392,8 @@ impl Painter<'_> {
         let Some(c) = self.t.controls.get(b.aux as usize).copied() else {
             return;
         };
-        let native = st.rare.appearance != lean_style::Appearance::None;
+        let native = st.rare.appearance != Appearance::None;
+        let accent = st.text.accent_color.map_or(ACCENT, |c| color(c, st));
         let ink = color(lean_style::Color::Current, st);
         let mid = r.y + r.height / 2.0;
         let ring = |color: Color, radius: f32, width: f32| Border {
@@ -537,7 +405,7 @@ impl Painter<'_> {
             ControlKind::Check if native => {
                 if c.value > 0.0 {
                     self.list
-                        .fill_rounded_rect(r, CornerRadii::uniform(2.5), ACCENT);
+                        .fill_rounded_rect(r, CornerRadii::uniform(2.5), accent);
                     // A check mark made of two bars.
                     let k = r.width / 13.0;
                     let turn = lean_paint::Affine::translate(r.x + 5.4 * k, r.y + 9.6 * k)
@@ -559,19 +427,19 @@ impl Painter<'_> {
                 self.list
                     .fill_rounded_rect(r, CornerRadii::uniform(round), Color::WHITE);
                 if c.value > 0.0 {
-                    self.list.border(ring(ACCENT, round, r.width / 13.0 * 3.5));
+                    self.list.border(ring(accent, round, r.width / 13.0 * 3.5));
                 } else {
                     self.list.border(ring(GRAY, round, 1.0));
                 }
             }
-            ControlKind::Select => {
-                // A small triangle made of shrinking bars.
-                let x = r.right() - 14.0;
-                for i in 0..4 {
-                    let i = i as f32;
-                    let bar = Rect::new(x + i, mid - 2.0 + i, 8.0 - 2.0 * i, 1.0);
-                    self.list.fill_rect(bar, ink);
-                }
+            ControlKind::Select if native => {
+                // Two bars that meet in a corner pointing down.
+                let turn = lean_paint::Affine::translate(r.right() - 11.0, mid + 2.5)
+                    .concat(&lean_paint::Affine::rotate_degrees(45.0));
+                self.list.push_transform(turn);
+                self.list.fill_rect(Rect::new(-6.0, -1.5, 6.0, 1.5), ink);
+                self.list.fill_rect(Rect::new(-1.5, -6.0, 1.5, 4.5), ink);
+                self.list.pop_transform();
             }
             ControlKind::Range if native => {
                 let v = c.value.clamp(0.0, 1.0);
@@ -581,10 +449,10 @@ impl Painter<'_> {
                 self.list
                     .fill_rounded_rect(track, round, Color::rgb(225, 225, 225));
                 let done = Rect::new(r.x, mid - 2.5, (x - r.x).max(0.0), 5.0);
-                self.list.fill_rounded_rect(done, round, ACCENT);
+                self.list.fill_rounded_rect(done, round, accent);
                 let knob = Rect::new(x - 8.0, mid - 8.0, 16.0, 16.0);
                 self.list
-                    .fill_rounded_rect(knob, CornerRadii::uniform(8.0), ACCENT);
+                    .fill_rounded_rect(knob, CornerRadii::uniform(8.0), accent);
             }
             ControlKind::Progress | ControlKind::Meter if native => {
                 let round = CornerRadii::uniform(r.height.min(8.0) / 2.0);
@@ -594,7 +462,7 @@ impl Painter<'_> {
                 let done = Rect::new(r.x, r.y, r.width * v, r.height);
                 let fill = match c.kind {
                     ControlKind::Meter => Color::rgb(16, 124, 16),
-                    _ => ACCENT,
+                    _ => accent,
                 };
                 if done.width > 0.0 {
                     self.list.fill_rounded_rect(done, round, fill);
@@ -610,7 +478,12 @@ impl Painter<'_> {
 }
 
 /// The area and corners for a `background-clip` or `background-origin` value.
-fn clip_area(r: Rect, corners: CornerRadii, e: &Edges, b: BackgroundBox) -> (Rect, CornerRadii) {
+pub fn clip_area(
+    r: Rect,
+    corners: CornerRadii,
+    e: &Edges,
+    b: BackgroundBox,
+) -> (Rect, CornerRadii) {
     let by = match b {
         BackgroundBox::PaddingBox => e.border,
         BackgroundBox::ContentBox => [e.top(), e.right(), e.bottom(), e.left()],
@@ -619,38 +492,9 @@ fn clip_area(r: Rect, corners: CornerRadii, e: &Edges, b: BackgroundBox) -> (Rec
     (shrink(r, by), inner_radii(corners, by))
 }
 
-fn place(p: &Position2D, dx: f32, dy: f32) -> (f32, f32) {
+pub fn place(p: &Position2D, dx: f32, dy: f32) -> (f32, f32) {
     let f = |l: &LengthPercentage, room: f32| finite(l.resolve(room));
     (f(&p.x, dx), f(&p.y, dy))
-}
-
-fn tile_size(size: &BackgroundSize, natural: Option<(f32, f32)>, area: Rect) -> (f32, f32) {
-    let ratio = natural
-        .filter(|n| n.0 > 0.0 && n.1 > 0.0)
-        .map(|n| n.0 / n.1);
-    let (fit_w, fit_h) = (area.width, area.height);
-    match (size, ratio) {
-        (BackgroundSize::Cover | BackgroundSize::Contain, None) => (fit_w, fit_h),
-        (BackgroundSize::Cover, Some(q)) => {
-            let w = fit_w.max(fit_h * q);
-            (w, w / q)
-        }
-        (BackgroundSize::Contain, Some(q)) => {
-            let w = fit_w.min(fit_h * q);
-            (w, w / q)
-        }
-        (BackgroundSize::Size(w, h), _) => {
-            let w = w.resolve(fit_w).map(|v| finite(v).max(0.0));
-            let h = h.resolve(fit_h).map(|v| finite(v).max(0.0));
-            match (w, h, ratio) {
-                (Some(w), Some(h), _) => (w, h),
-                (Some(w), None, Some(q)) => (w, w / q),
-                (None, Some(h), Some(q)) => (h * q, h),
-                (None, None, Some(_)) => natural.unwrap_or((fit_w, fit_h)),
-                (w, h, None) => (w.unwrap_or(fit_w), h.unwrap_or(fit_h)),
-            }
-        }
-    }
 }
 
 fn border_side(width: f32, style: BorderStyle, c: Color, side: u8) -> BorderSide {

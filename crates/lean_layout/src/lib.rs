@@ -24,6 +24,7 @@
 #![warn(missing_docs)]
 
 mod abs;
+mod background;
 mod boxes;
 mod build;
 mod engine;
@@ -82,7 +83,7 @@ pub trait ImageResolver {
     /// the source (`src`, `srcset`, `<picture>`).
     fn element_image(&self, doc: &Document, element: NodeId) -> Option<ResolvedImage>;
 
-    /// The picture for a URL in a style (`background-image`,
+    /// The picture for a URL in a style (`background-image`, `mask-image`,
     /// `list-style-image`, `content`), already absolute.
     fn url_image(&self, url: &str) -> Option<ResolvedImage>;
 }

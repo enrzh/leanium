@@ -172,6 +172,8 @@ pub struct Replaced {
     pub ratio: Option<f32>,
     /// Draw a frame because the image is missing.
     pub broken: bool,
+    /// A film; without a picture it shows a play button.
+    pub video: bool,
     /// Alternative text in `Tree::text`.
     pub alt: (u32, u32),
 }

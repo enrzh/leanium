@@ -7,8 +7,11 @@ use lean_paint::{
     Color, Decoration, DecorationLines, DisplayList, FontContext, LineStyle, Point,
     PositionedGlyph, Rect, Sampling, ShapedRun,
 };
-use lean_style::{ComputedStyle, LengthPercentage, Position, TextDecorationStyle, Visibility};
+use lean_style::{
+    BackgroundBox, ComputedStyle, LengthPercentage, Position, TextDecorationStyle, Visibility,
+};
 
+use crate::background::average;
 use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
 use crate::finish::{is_item, stacks, transform};
@@ -496,7 +499,10 @@ impl<'a> Painter<'a> {
             c.a = (f32::from(c.a) * fade).round() as u8;
             c
         };
-        let ink = dim(color(lean_style::Color::Current, st));
+        let mut ink = dim(color(lean_style::Color::Current, st));
+        if ink.a == 0 {
+            ink = dim(self.behind(f.id).unwrap_or(ink));
+        }
         // Innermost decoration first.
         let mut lines: Vec<Decoration> = Vec::new();
         let mut d = b.deco;
@@ -507,10 +513,21 @@ impl<'a> Painter<'a> {
                 break;
             }
         }
-        for s in st.text.text_shadow.iter().rev().filter(|s| s.blur <= 1.0) {
+        for s in st.text.text_shadow.iter().rev() {
             let c = dim(color(s.color, st));
-            if c.a > 0 {
-                self.runs(&runs, text, f, x + s.x, y + s.y, c, None);
+            if c.a == 0 {
+                continue;
+            }
+            let (x, y) = (x + s.x, y + s.y);
+            if s.blur <= 1.0 {
+                self.runs(&runs, text, f, x, y, c, None);
+                continue;
+            }
+            // No blurred text to paint with: a few faint copies side by side.
+            let d = (s.blur * 0.4).min(size * 0.5);
+            let c = Color::rgba(c.r, c.g, c.b, (u16::from(c.a) / 4) as u8);
+            for (dx, dy) in [(0.0, 0.0), (d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)] {
+                self.runs(&runs, text, f, x + dx, y + dy, c, None);
             }
         }
         // Under- and overlines go below the text, line-through on top.
@@ -530,6 +547,23 @@ impl<'a> Painter<'a> {
                 x += r.advance;
             }
         }
+    }
+
+    /// The color for see-through text in front of a background that is cut
+    /// into its shape (`background-clip: text`).
+    fn behind(&self, id: u32) -> Option<Color> {
+        let mut p = self.t.b(id).parent;
+        for _ in 0..4 {
+            if p == NONE {
+                break;
+            }
+            let st = self.st(p);
+            if st.visual.background_clip.contains(&BackgroundBox::Text) {
+                return average(st);
+            }
+            p = self.t.b(p).parent;
+        }
+        None
     }
 
     /// Draws runs in visual order and returns where they end.

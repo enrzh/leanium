@@ -34,8 +34,15 @@ impl ImageResolver for Pictures {
             size: Size::new(200.0, 100.0),
         })
     }
-    fn url_image(&self, _: &str) -> Option<ResolvedImage> {
-        None
+    /// `NAME-30x20.png` is a picture of that size.
+    fn url_image(&self, url: &str) -> Option<ResolvedImage> {
+        let size = url.rsplit_once('-')?.1.strip_suffix(".png")?;
+        let (w, h) = size.split_once('x')?;
+        let store = lean_paint::ImageStore::new(1024);
+        Some(ResolvedImage {
+            id: store.add_rgba(1, 1, vec![0; 4]).ok()?,
+            size: Size::new(w.parse().ok()?, h.parse().ok()?),
+        })
     }
 }
 
@@ -579,6 +586,14 @@ fn flex_rows() {
 }
 
 #[test]
+fn flex_items_do_not_float() {
+    let p = page("<div id=a style='display:flex'><div id=b style='float:right;width:9px;height:9px;background:red'></div></div>");
+    p.at("a", [0.0, 0.0, 800.0, 9.0]);
+    p.at("b", [0.0, 0.0, 9.0, 9.0]);
+    assert_eq!(p.fills(), [RED]);
+}
+
+#[test]
 fn flex_columns_and_shrinking() {
     let p = page(
         "<div style='display:flex;flex-direction:column;height:100px;width:200px'><div id=a style='height:20px'></div><div id=b style='flex:1'></div><div id=c style='margin-top:auto'>x</div></div>
@@ -719,6 +734,102 @@ fn canvas_background() {
     assert_eq!(p.out.canvas_color(), Color::rgb(255, 0, 0));
     let p = page("<style>html{background:lime} body{background:blue;height:10px}</style>");
     assert_eq!(p.fills(), [LIME, BLUE]);
+}
+
+#[test]
+fn background_tiles() {
+    let p = page(
+        "<div style='width:100px;height:50px;background:url(http://x/a-30x20.png) space'></div>
+         <div style='width:100px;height:50px;background:url(http://x/a-30x20.png) round'></div>
+         <div style='width:100px;height:50px;background:url(http://x/a-30x20.png) round no-repeat;background-size:30px auto'></div>
+         <div style='width:100px;height:50px;background:url(http://x/a-30x20.png) no-repeat right 5px bottom 10%/60px'></div>",
+    );
+    let list = p.paint();
+    let t: Vec<_> = list.tiled_images().iter().map(|t| t.tiling).collect();
+    assert_eq!(t.len(), 3);
+    assert_eq!(t[0].tile, Rect::new(0.0, 0.0, 30.0, 20.0));
+    assert_eq!((t[0].spacing.x, t[0].spacing.y), (5.0, 10.0));
+    assert_eq!(t[1].tile, Rect::new(0.0, 50.0, 100.0 / 3.0, 50.0 / 3.0));
+    let h = t[2].tile.height;
+    assert!(
+        (h - 100.0 / 3.0 / 1.5).abs() < 0.01 && !t[2].repeat_y,
+        "{h}"
+    );
+    // One copy is a plain image.
+    assert_eq!(list.images()[0].dest, Rect::new(35.0, 159.0, 60.0, 40.0));
+}
+
+#[test]
+fn gradients_and_inset_shadows() {
+    let p = page(
+        "<div style='width:100px;height:50px;background:radial-gradient(circle 20px at 10px 50%,red 10px,blue)'></div>
+         <div style='width:100px;height:50px;background:conic-gradient(from 90deg,red,lime 25%,blue) 0 0/50px 50px'></div>
+         <div style='width:100px;height:50px;background:repeating-linear-gradient(90deg,red 0 5px,blue 5px 10px)'></div>
+         <div style='width:100px;height:50px;border:5px solid;box-shadow:inset 1px 2px 3px 4px red,0 0 2px blue'></div>",
+    );
+    use lean_paint::GradientKind as G;
+    let list = p.paint();
+    let g = list.any_gradients();
+    let Some(G::Radial { center, radii }) = g.first().map(|g| g.kind) else {
+        panic!("{g:?}")
+    };
+    assert_eq!((center.x, center.y, radii), (10.0, 25.0, (20.0, 20.0)));
+    let offsets = |i: usize| list.gradient_stops(&g[i]).iter().map(|s| s.offset);
+    assert!(offsets(0).eq([0.5, 1.0]));
+    assert!(matches!(g[1].kind, G::Conic { from_degrees, .. } if from_degrees == 90.0));
+    assert_eq!(g[1].tile.map(|t| t.tile.width), Some(50.0));
+    assert!(offsets(1).eq([0.0, 0.25, 1.0]));
+    assert!(g[2].repeating && g[2].tile.is_none());
+    assert_eq!((list.inset_shadows().len(), list.shadows().len()), (1, 1));
+    assert_eq!(
+        list.inset_shadows()[0].rect,
+        Rect::new(5.0, 155.0, 100.0, 50.0)
+    );
+}
+
+#[test]
+fn masked_icons_are_no_squares() {
+    let style = "width:40px;height:40px;background:red;border:1px solid blue";
+    let p = page(&format!(
+        "<div style='{style};-webkit-mask:url(http://x/i-20x20.png) center/contain no-repeat content-box'></div>
+         <div style='{style};mask-image:url(http://x/missing.png)'>text</div>
+         <div style='{style};border:0;mask-image:linear-gradient(red,transparent)'></div>"
+    ));
+    let list = p.paint();
+    // Only the box with the soft edge is a square.
+    assert_eq!(p.fills(), [RED]);
+    assert_eq!(list.images().len(), 1);
+    assert_eq!(list.images()[0].dest, Rect::new(1.0, 1.0, 40.0, 40.0));
+    assert_eq!(list.text_runs().len(), 1);
+}
+
+#[test]
+fn controls_look_modern() {
+    let p = page(
+        "<input><input style='border:1px solid red'><video controls></video><hr>
+         <p style='accent-color:lime'><progress value=1></progress>",
+    );
+    let list = p.paint();
+    let borders: Vec<_> = list
+        .commands()
+        .iter()
+        .filter(|c| matches!(c, Command::Border(_)))
+        .collect();
+    assert!(borders.len() >= 3);
+    let round = |c: &Command| matches!(c, Command::FillRoundedRect(..));
+    assert!(list.commands().iter().any(round));
+    let red = page("<input style='border:1px solid red'>").paint();
+    assert!(!red.commands().iter().any(round));
+    // The dark screen and the triangle.
+    assert!(p.fills().len() > 5);
+}
+
+#[test]
+fn see_through_text_shows_its_background() {
+    let p = page("<div style='background:linear-gradient(red,red);-webkit-background-clip:text;color:transparent'>x</div>");
+    let list = p.paint();
+    assert!(list.any_gradients().is_empty());
+    assert_eq!(list.text_runs()[0].color, Color::rgb(255, 0, 0));
 }
 
 #[test]

@@ -1,0 +1,401 @@
+//! Background and mask layers: images and gradients with their size, place
+//! and repetition (CSS Backgrounds 3, Images 3 and 4, Masking 1).
+
+use lean_paint::{
+    background_tiling, linear_gradient_line, radial_gradient_radii, BackgroundRepeat as Fit, Color,
+    CornerRadii, GradientKind, GradientStop, Point, RadialExtent, Rect, Sampling, Tiling,
+};
+use lean_style::{
+    BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize, ColorStop, ComputedStyle,
+    ConicGradient, GradientDirection, ImageRendering, LengthOrAuto, LinearGradient, Position2D,
+    RadialGradient, RadialSize, RepeatMode,
+};
+
+use crate::engine::{finite, Edges};
+use crate::paint::Painter;
+use crate::paint_box::{clip_area, color, intersect, place};
+
+/// One layer of `background-*` or `mask-*`.
+struct Layer<'a> {
+    image: &'a BackgroundImage,
+    size: Option<&'a BackgroundSize>,
+    position: Option<&'a Position2D>,
+    repeat: Option<&'a BackgroundRepeat>,
+}
+
+/// Layer `i` of a list that is repeated as often as needed.
+pub fn nth<T>(v: &[T], i: usize) -> Option<&T> {
+    v.get(i % v.len().max(1))
+}
+
+/// How to scale the pictures of a box.
+pub fn sampling(st: &ComputedStyle) -> Sampling {
+    match st.text.image_rendering {
+        ImageRendering::Pixelated => Sampling::Pixelated,
+        _ => Sampling::Smooth,
+    }
+}
+
+/// The first solid color of a layer, to stand for all of it.
+pub fn average(st: &ComputedStyle) -> Option<Color> {
+    let v = &st.visual;
+    let stops = match v.background_image.first() {
+        Some(BackgroundImage::LinearGradient(g)) => &g.stops,
+        Some(BackgroundImage::RadialGradient(g)) => &g.stops,
+        Some(BackgroundImage::ConicGradient(g)) => &g.stops,
+        _ => return Some(color(v.background_color, st)),
+    };
+    let n = stops.len() as u32;
+    let mut sum = [0u32; 4];
+    for s in stops.iter() {
+        let c = color(s.color, st);
+        for (a, b) in sum.iter_mut().zip([c.r, c.g, c.b, c.a]) {
+            *a += u32::from(b);
+        }
+    }
+    let [r, g, b, a] = sum.map(|v| (v / n.max(1)) as u8);
+    (n > 0).then_some(Color::rgba(r, g, b, a))
+}
+
+impl Painter<'_> {
+    /// Background layer `i` inside of `clip`, for a box with border box `r`.
+    pub fn background_layer(
+        &mut self,
+        st: &ComputedStyle,
+        i: usize,
+        r: Rect,
+        e: &Edges,
+        clip: Rect,
+        corners: CornerRadii,
+    ) {
+        let v = &st.visual;
+        let Some(image) = v.background_image.get(i) else {
+            return;
+        };
+        let fixed = nth(&v.background_attachment, i)
+            .is_some_and(|a| *a == lean_style::BackgroundAttachment::Fixed);
+        let area = if fixed {
+            Rect::new(0.0, 0.0, self.r.viewport.width, self.r.viewport.height)
+        } else {
+            let origin = nth(&v.background_origin, i).copied();
+            let origin = origin.unwrap_or(BackgroundBox::PaddingBox);
+            clip_area(r, CornerRadii::ZERO, e, origin).0
+        };
+        let layer = Layer {
+            image,
+            size: nth(&v.background_size, i),
+            position: nth(&v.background_position, i),
+            repeat: nth(&v.background_repeat, i),
+        };
+        self.fill_layer(st, &layer, area, clip, corners);
+    }
+
+    /// Stands in for `mask-image`. The painter has no masks, but nearly all
+    /// of them are icons on an otherwise empty box: a one-colored background
+    /// cut into the shape of a picture. The picture itself is painted instead
+    /// of the background, in its own color. Returns whether that happened.
+    /// Gradient masks (soft edges) are ignored.
+    pub fn mask(&mut self, st: &ComputedStyle, r: Rect, e: &Edges, corners: CornerRadii) -> bool {
+        let m = &st.rare;
+        let is_url = |i: &BackgroundImage| matches!(i, BackgroundImage::Url(_));
+        if !m.mask_image.iter().any(is_url) {
+            return false;
+        }
+        let ink = match color(st.visual.background_color, st).a {
+            0 if !st.visual.background_image.is_empty() => 255,
+            a => a,
+        };
+        if ink == 0 {
+            return true;
+        }
+        if ink < 255 {
+            self.list.push_opacity(f32::from(ink) / 255.0);
+        }
+        for (i, image) in m.mask_image.iter().enumerate().rev() {
+            if !is_url(image) {
+                continue;
+            }
+            let area = |b: Option<&BackgroundBox>| {
+                let b = b.copied().unwrap_or(BackgroundBox::BorderBox);
+                clip_area(r, corners, e, b)
+            };
+            let origin = area(nth(&m.mask_origin, i)).0;
+            let (clip, corners) = area(nth(&m.mask_clip, i));
+            let layer = Layer {
+                image,
+                size: nth(&m.mask_size, i),
+                position: nth(&m.mask_position, i),
+                repeat: nth(&m.mask_repeat, i),
+            };
+            self.fill_layer(st, &layer, origin, clip, corners);
+        }
+        if ink < 255 {
+            self.list.pop_layer();
+        }
+        true
+    }
+
+    fn fill_layer(
+        &mut self,
+        st: &ComputedStyle,
+        l: &Layer,
+        area: Rect,
+        clip: Rect,
+        corners: CornerRadii,
+    ) {
+        if intersect(clip, self.visible).is_none() {
+            return;
+        }
+        let picture = match l.image {
+            BackgroundImage::Url(url) => match self.r.images.get(url) {
+                Some(p) => Some(*p),
+                None => return,
+            },
+            BackgroundImage::LinearGradient(_)
+            | BackgroundImage::RadialGradient(_)
+            | BackgroundImage::ConicGradient(_) => None,
+            _ => return,
+        };
+        let natural = picture.map(|p| (p.size.width, p.size.height));
+        let Some(t) = tiling(l, natural, area) else {
+            return;
+        };
+        let tile = t.tile;
+        let reaches = |repeat: bool, a: f32, z: f32, from: f32, to: f32| {
+            !repeat || (a <= from + 0.01 && z >= to - 0.01)
+        };
+        let single = reaches(t.repeat_x, tile.x, tile.right(), clip.x, clip.right())
+            && reaches(t.repeat_y, tile.y, tile.bottom(), clip.y, clip.bottom());
+        let Some(shown) = (if single {
+            intersect(clip, tile)
+        } else {
+            Some(clip)
+        }) else {
+            return;
+        };
+        let cut = !corners.is_zero()
+            || picture.is_some()
+                && single
+                && (shown.width, shown.height) != (tile.width, tile.height);
+        if cut {
+            self.list.push_clip_rounded_rect(clip, corners);
+        }
+        match (picture, l.image) {
+            (Some(p), _) if single => self.list.image(p.id, tile, None, sampling(st)),
+            (Some(p), _) => self.list.tiled_image(p.id, clip, t, sampling(st)),
+            (_, BackgroundImage::LinearGradient(g)) => {
+                self.gradient(linear(g, tile, st), g.repeating, shown, t, single);
+            }
+            (_, BackgroundImage::RadialGradient(g)) => {
+                self.gradient(radial(g, tile, st), g.repeating, shown, t, single);
+            }
+            (_, BackgroundImage::ConicGradient(g)) => {
+                self.gradient(conic(g, tile, st), g.repeating, shown, t, single);
+            }
+            _ => {}
+        }
+        if cut {
+            self.list.pop_clip();
+        }
+    }
+
+    fn gradient(
+        &mut self,
+        (kind, stops): (GradientKind, Vec<GradientStop>),
+        repeating: bool,
+        area: Rect,
+        t: Tiling,
+        single: bool,
+    ) {
+        if stops.is_empty() {
+            return;
+        }
+        if single {
+            self.list.gradient(area, kind, repeating, &stops);
+        } else {
+            self.list.tiled_gradient(area, t, kind, repeating, &stops);
+        }
+    }
+}
+
+/// Size, place and repetition of a layer; `None` if there is nothing to see.
+fn tiling(l: &Layer, natural: Option<(f32, f32)>, area: Rect) -> Option<Tiling> {
+    let auto = BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto);
+    let size = l.size.unwrap_or(&auto);
+    let (mut w, mut h) = tile_size(size, natural, area);
+    let visible = |v: f32| v.is_finite() && v > 0.0;
+    if !visible(w) || !visible(h) {
+        return None;
+    }
+    let repeat = l.repeat.copied().unwrap_or(BackgroundRepeat {
+        x: RepeatMode::Repeat,
+        y: RepeatMode::Repeat,
+    });
+    // `round` changes the size; an automatic other side keeps the proportions.
+    let fitted = |v: f32, room: f32| match room > 0.0 {
+        true => room / (room / v).round().max(1.0),
+        false => v,
+    };
+    let is_auto = |x: bool| match size {
+        BackgroundSize::Size(w, h) => *(if x { w } else { h }) == LengthOrAuto::Auto,
+        _ => false,
+    };
+    let round = |m| m == RepeatMode::Round;
+    let ratio = w / h;
+    if round(repeat.x) {
+        w = fitted(w, area.width);
+        if is_auto(false) && !round(repeat.y) && natural.is_some() {
+            h = w / ratio;
+        }
+    }
+    if round(repeat.y) {
+        h = fitted(h, area.height);
+        if is_auto(true) && !round(repeat.x) && natural.is_some() {
+            w = h * ratio;
+        }
+    }
+    if !visible(w) || !visible(h) {
+        return None;
+    }
+    let (x, y) = l
+        .position
+        .map_or((0.0, 0.0), |p| place(p, area.width - w, area.height - h));
+    let mode = |m| match m {
+        RepeatMode::Repeat => Fit::Repeat,
+        RepeatMode::NoRepeat => Fit::NoRepeat,
+        RepeatMode::Space => Fit::Space,
+        RepeatMode::Round => Fit::Round,
+    };
+    let at = Point::new(x, y);
+    Some(background_tiling(
+        area,
+        (w, h),
+        at,
+        mode(repeat.x),
+        mode(repeat.y),
+    ))
+}
+
+fn tile_size(size: &BackgroundSize, natural: Option<(f32, f32)>, area: Rect) -> (f32, f32) {
+    let ratio = natural
+        .filter(|n| n.0 > 0.0 && n.1 > 0.0)
+        .map(|n| n.0 / n.1);
+    let (fit_w, fit_h) = (area.width, area.height);
+    match (size, ratio) {
+        (BackgroundSize::Cover | BackgroundSize::Contain, None) => (fit_w, fit_h),
+        (BackgroundSize::Cover, Some(q)) => {
+            let w = fit_w.max(fit_h * q);
+            (w, w / q)
+        }
+        (BackgroundSize::Contain, Some(q)) => {
+            let w = fit_w.min(fit_h * q);
+            (w, w / q)
+        }
+        (BackgroundSize::Size(w, h), _) => {
+            let w = w.resolve(fit_w).map(|v| finite(v).max(0.0));
+            let h = h.resolve(fit_h).map(|v| finite(v).max(0.0));
+            match (w, h, ratio) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some(q)) => (w, w / q),
+                (None, Some(h), Some(q)) => (h * q, h),
+                (None, None, Some(_)) => natural.unwrap_or((fit_w, fit_h)),
+                (w, h, None) => (w.unwrap_or(fit_w), h.unwrap_or(fit_h)),
+            }
+        }
+    }
+}
+
+type Shape = (GradientKind, Vec<GradientStop>);
+
+fn linear(g: &LinearGradient, r: Rect, st: &ComputedStyle) -> Shape {
+    let degrees = match g.direction {
+        GradientDirection::Angle(d) => d,
+        GradientDirection::Corner(right, bottom) => {
+            // The 50% line runs through the two other corners.
+            let a = (r.height / r.width.max(0.01)).atan().to_degrees();
+            match (right, bottom) {
+                (true, false) => a,
+                (true, true) => 180.0 - a,
+                (false, true) => 180.0 + a,
+                (false, false) => 360.0 - a,
+            }
+        }
+    };
+    let (start, end) = linear_gradient_line(r, degrees);
+    let len = (end.x - start.x).hypot(end.y - start.y);
+    (
+        GradientKind::Linear { start, end },
+        stops(&g.stops, len, st),
+    )
+}
+
+fn radial(g: &RadialGradient, r: Rect, st: &ComputedStyle) -> Shape {
+    let (x, y) = place(&g.position, r.width, r.height);
+    let center = Point::new(r.x + x, r.y + y);
+    let extent = |e| radial_gradient_radii(r, center, g.circle, e);
+    let radii = match &g.size {
+        RadialSize::ClosestSide => extent(RadialExtent::ClosestSide),
+        RadialSize::ClosestCorner => extent(RadialExtent::ClosestCorner),
+        RadialSize::FarthestSide => extent(RadialExtent::FarthestSide),
+        RadialSize::FarthestCorner => extent(RadialExtent::FarthestCorner),
+        RadialSize::Radii(x, y) => (
+            finite(x.resolve(r.width)).max(0.0),
+            finite(y.resolve(r.height)).max(0.0),
+        ),
+    };
+    let len = radii.0;
+    (
+        GradientKind::Radial { center, radii },
+        stops(&g.stops, len, st),
+    )
+}
+
+fn conic(g: &ConicGradient, r: Rect, st: &ComputedStyle) -> Shape {
+    let (x, y) = place(&g.position, r.width, r.height);
+    let kind = GradientKind::Conic {
+        center: Point::new(r.x + x, r.y + y),
+        from_degrees: g.from,
+    };
+    (kind, stops(&g.stops, 1.0, st))
+}
+
+/// Positions of all stops along a gradient of a length (CSS Images 3 section
+/// 3.4.3).
+fn stops(list: &[ColorStop], len: f32, st: &ComputedStyle) -> Vec<GradientStop> {
+    if list.is_empty() || !len.is_finite() {
+        return Vec::new();
+    }
+    let len = len.max(0.001);
+    let mut at: Vec<Option<f32>> = list
+        .iter()
+        .map(|s| Some(finite(s.position.as_ref()?.resolve(len)) / len))
+        .collect();
+    let n = at.len();
+    at[0] = at[0].or(Some(0.0));
+    at[n - 1] = at[n - 1].or(Some(1.0));
+    // Positions never go back.
+    let mut most = f32::NEG_INFINITY;
+    for v in at.iter_mut().flatten() {
+        most = most.max(*v);
+        *v = most;
+    }
+    // Missing ones are spread evenly.
+    let mut i = 0;
+    while i < n {
+        if at[i].is_none() {
+            let end = (i..n).find(|&j| at[j].is_some()).unwrap_or(n - 1);
+            let (a, b) = (at[i - 1].unwrap_or(0.0), at[end].unwrap_or(1.0));
+            let steps = (end - i + 1) as f32;
+            for (k, v) in at[i..end].iter_mut().enumerate() {
+                *v = Some(a + (b - a) * (k + 1) as f32 / steps);
+            }
+            i = end;
+        }
+        i += 1;
+    }
+    let stop = |(s, at): (&ColorStop, &Option<f32>)| GradientStop {
+        offset: at.unwrap_or(0.0),
+        color: color(s.color, st),
+    };
+    list.iter().zip(&at).map(stop).collect()
+}

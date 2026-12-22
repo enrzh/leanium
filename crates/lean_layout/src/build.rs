@@ -472,7 +472,8 @@ impl<'a> Builder<'a> {
                 self.replaced(node, style, class, r);
             }
             a::VIDEO | a::IFRAME | a::EMBED => {
-                let r = self.natural(node, Some(300.0), Some(150.0));
+                let mut r = self.natural(node, Some(300.0), Some(150.0));
+                r.video = tag == a::VIDEO;
                 self.replaced(node, style, class, r);
             }
             a::AUDIO => {
@@ -543,6 +544,7 @@ impl<'a> Builder<'a> {
                 _ => None,
             },
             broken: false,
+            video: false,
             alt: (0, 0),
         }
     }
@@ -833,7 +835,8 @@ impl<'a> Builder<'a> {
         rec.parent = parent;
         let st = &self.styles[rec.style as usize];
         if flex {
-            rec.flags |= BFC;
+            // `float` has no effect on flex and grid items.
+            rec.flags = rec.flags & !FLOAT | BFC;
             if st.layout.z_index != ZIndex::Auto {
                 rec.flags |= LAYER;
             }
@@ -1225,6 +1228,7 @@ impl<'a> Builder<'a> {
                             h: Some(i.size.height),
                             ratio: (i.size.height > 0.0).then(|| i.size.width / i.size.height),
                             broken: false,
+                            video: false,
                             alt: (0, 0),
                         };
                         let aux = push(&mut self.tree.replaced, r);
@@ -1401,7 +1405,8 @@ impl<'a> Builder<'a> {
     fn style_images(&self) -> HashMap<Rc<str>, ResolvedImage> {
         let mut out = HashMap::new();
         for st in &self.styles {
-            for layer in st.visual.background_image.iter() {
+            let layers = st.visual.background_image.iter();
+            for layer in layers.chain(st.rare.mask_image.iter()) {
                 if let BackgroundImage::Url(u) = layer {
                     if !out.contains_key(u) {
                         if let Some(i) = self.images.url_image(u) {
