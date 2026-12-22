@@ -1,13 +1,14 @@
 //! Glyph outlines, rasterisation and the glyph cache.
 
-use crate::fonts::{FontContext, FontId};
+use crate::fonts::{clean_size, scaled_metrics, FontContext, FontId, FontMetrics, SharedFont};
 use crate::images::decode_rgba;
+use crate::shared::FontSnapshot;
 use image::imageops::FilterType;
+use lean_mem::BudgetedCache;
 use skrifa::font::glyph::bitmap::{BitmapSource, Origin, Pixels};
 use skrifa::{DrawMemory, Font, GlyphId, PathSink, ScalerFont};
-use lean_mem::BudgetedCache;
+use std::cell::RefCell;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::rc::Rc;
 use tiny_skia::{Path, PathBuilder, PathSegment, Point};
 
 /// Horizontal subpixel positions per pixel.
@@ -17,9 +18,21 @@ pub(crate) const MAX_CACHED_PPEM: f32 = 200.0;
 /// Largest side of a glyph image.
 const MAX_SIDE: f32 = 1024.0;
 
+/// The fonts of a display list, as the painter sees them. The context of the
+/// page thread and the snapshot of a raster thread both provide it.
+pub(crate) trait Fonts {
+    /// Calls `f` with the image of a glyph, from the cache if possible.
+    fn glyph(&self, key: GlyphKey, f: &mut dyn FnMut(&GlyphImage));
+    /// The shared parts of a font, for what is not cached.
+    fn face(&self, id: FontId) -> Option<SharedFont>;
+    /// Metrics of a font at a size.
+    fn font_metrics(&self, id: FontId, size_px: f32) -> FontMetrics;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GlyphKey {
-    pub font: FontId,
+    /// A [`FontId`], or the number of the face in the cache of a raster thread.
+    pub font: u32,
     pub ppem_bits: u32,
     pub glyph: u16,
     pub subpixel: u8,
@@ -27,14 +40,14 @@ pub(crate) struct GlyphKey {
 
 impl Hash for GlyphKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        let size = u64::from(self.ppem_bits) ^ u64::from(self.font.0).rotate_left(20);
+        let size = u64::from(self.ppem_bits) ^ u64::from(self.font).rotate_left(20);
         let glyph = u64::from(self.glyph) << 8 | u64::from(self.subpixel);
         state.write_u64(size << 32 | (size >> 32) << 24 | glyph);
     }
 }
 
 /// Hashes one integer with a multiplication, several times faster than the
-/// default. The cache is small, so crafted collisions cannot do much harm.
+/// default. For small tables whose keys a page does not choose freely.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct QuickHasher(u64);
 
@@ -47,12 +60,16 @@ impl Hasher for QuickHasher {
             self.write_u64(u64::from(*b));
         }
     }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
     fn write_u64(&mut self, v: u64) {
         let product = u128::from(self.0 ^ v ^ 0x9E37_79B9_7F4A_7C15) * 0xD6E8_FEB8_6659_FD93;
         self.0 = product as u64 ^ (product >> 64) as u64;
     }
 }
 
+pub(crate) type QuickState = BuildHasherDefault<QuickHasher>;
 type GlyphHasher = BuildHasherDefault<QuickHasher>;
 
 /// A rasterised glyph. `left` and `top` place it relative to the pen, y down.
@@ -85,14 +102,10 @@ impl GlyphImage {
 /// small and its keys come from the page's own text, so the multiplicative
 /// [`QuickHasher`] stays.
 pub(crate) struct GlyphCache {
-    cache: BudgetedCache<GlyphKey, Rc<GlyphImage>, GlyphHasher>,
+    cache: BudgetedCache<GlyphKey, GlyphImage, GlyphHasher>,
 }
 
 impl GlyphCache {
-    /// Bytes charged for the shared image header; the entry record itself is
-    /// charged by the cache.
-    const HEADER: usize = size_of::<GlyphImage>() + 2 * size_of::<usize>();
-
     pub fn new(budget: usize) -> Self {
         Self {
             cache: BudgetedCache::with_hasher(budget, GlyphHasher::default()),
@@ -114,57 +127,103 @@ impl GlyphCache {
         self.cache.trim_to(bytes)
     }
 
+    /// Calls `f` with a cached image, or with a new one that is then cached.
+    /// A hit costs no lock and no reference count.
     #[inline]
-    fn get(&self, key: &GlyphKey) -> Option<Rc<GlyphImage>> {
-        self.cache.get(key).cloned()
+    pub fn with(
+        cache: &RefCell<Self>,
+        key: GlyphKey,
+        make: impl FnOnce() -> Option<GlyphImage>,
+        f: &mut dyn FnMut(&GlyphImage),
+    ) {
+        if let Some(hit) = cache.borrow().cache.get(&key) {
+            return f(hit);
+        }
+        let image = make().unwrap_or_else(GlyphImage::empty);
+        f(&image);
+        cache.borrow_mut().insert(key, image);
     }
 
-    fn insert(&mut self, key: GlyphKey, image: Rc<GlyphImage>) {
-        let cost = Self::HEADER + image.data.len();
+    fn insert(&mut self, key: GlyphKey, image: GlyphImage) {
+        let cost = image.data.len();
         // A glyph that does not fit is simply not cached.
         let _ = self.cache.insert(key, image, cost);
     }
 }
 
-impl FontContext {
-    /// The image of a glyph, from the cache if possible.
-    pub(crate) fn glyph_image(&self, key: GlyphKey) -> Rc<GlyphImage> {
-        if let Some(hit) = self.glyphs.borrow().get(&key) {
-            return hit;
-        }
-        let image = Rc::new(self.rasterize(key).unwrap_or_else(GlyphImage::empty));
-        self.glyphs.borrow_mut().insert(key, image.clone());
-        image
+impl Fonts for FontContext {
+    fn glyph(&self, key: GlyphKey, f: &mut dyn FnMut(&GlyphImage)) {
+        let make = || self.share(FontId(key.font))?.rasterize(&key);
+        GlyphCache::with(&self.glyphs, key, make, f);
     }
 
-    fn rasterize(&self, key: GlyphKey) -> Option<GlyphImage> {
-        let font = self.font(key.font)?;
+    fn face(&self, id: FontId) -> Option<SharedFont> {
+        self.share(id)
+    }
+
+    fn font_metrics(&self, id: FontId, size_px: f32) -> FontMetrics {
+        self.metrics(id, size_px)
+    }
+}
+
+/// A snapshot with the glyph cache of the thread that paints.
+pub(crate) struct SharedFonts<'a> {
+    pub fonts: &'a FontSnapshot,
+    pub glyphs: &'a RefCell<GlyphCache>,
+}
+
+impl Fonts for SharedFonts<'_> {
+    fn glyph(&self, key: GlyphKey, f: &mut dyn FnMut(&GlyphImage)) {
+        let Some(font) = self.fonts.get(FontId(key.font)) else {
+            return;
+        };
+        let key = GlyphKey {
+            font: font.face,
+            ..key
+        };
+        GlyphCache::with(self.glyphs, key, || font.rasterize(&key), f);
+    }
+
+    fn face(&self, id: FontId) -> Option<SharedFont> {
+        self.fonts.get(id).cloned()
+    }
+
+    fn font_metrics(&self, id: FontId, size_px: f32) -> FontMetrics {
+        let font = self.fonts.get(id);
+        font.map_or_else(FontMetrics::default, |f| {
+            scaled_metrics(&f.font, clean_size(size_px))
+        })
+    }
+}
+
+impl SharedFont {
+    fn rasterize(&self, key: &GlyphKey) -> Option<GlyphImage> {
         let ppem = f32::from_bits(key.ppem_bits);
-        if let Some(image) = bitmap_glyph(&font, key.glyph, ppem) {
+        if let Some(image) = bitmap_glyph(&self.font, key.glyph, ppem) {
             return Some(image);
         }
         let shift = f32::from(key.subpixel) / f32::from(SUBPIXELS);
-        let (bold, skew) = self.synthesis(key.font);
-        rasterize_path(&outline(&font, key.glyph, ppem, shift, bold, skew)?)
+        rasterize_path(&self.outline(key.glyph, ppem, shift)?)
+    }
+
+    fn outline(&self, glyph: u16, ppem: f32, shift: f32) -> Option<Path> {
+        outline(&self.font, glyph, ppem, shift, self.embolden, self.skew)
     }
 
     /// Whether the glyph is an embedded colour bitmap.
-    pub(crate) fn has_bitmap(&self, id: FontId, glyph: u16) -> bool {
-        self.font(id).is_some_and(|font| {
-            let strikes = font.bitmap_strikes();
-            matches!(
-                strikes.source(),
-                Some(BitmapSource::Sbix | BitmapSource::Cbdt)
-            ) && strikes
-                .select_bitmap(GlyphId::from(glyph), None)
-                .is_some_and(|b| !matches!(b.pixels(), Pixels::Mask(_)))
-        })
+    pub fn has_bitmap(&self, glyph: u16) -> bool {
+        let strikes = self.font.bitmap_strikes();
+        matches!(
+            strikes.source(),
+            Some(BitmapSource::Sbix | BitmapSource::Cbdt)
+        ) && strikes
+            .select_bitmap(GlyphId::from(glyph), None)
+            .is_some_and(|b| !matches!(b.pixels(), Pixels::Mask(_)))
     }
 
     /// The outline of a glyph at the origin, y down.
-    pub(crate) fn glyph_path(&self, id: FontId, glyph: u16, ppem: f32) -> Option<Path> {
-        let (bold, skew) = self.synthesis(id);
-        outline(&self.font(id)?, glyph, ppem, 0.0, bold, skew)
+    pub fn glyph_path(&self, glyph: u16, ppem: f32) -> Option<Path> {
+        self.outline(glyph, ppem, 0.0)
     }
 }
 
@@ -496,16 +555,16 @@ mod tests {
         let mut cache = GlyphCache::new(10_000);
         for i in 0..1000u16 {
             let key = GlyphKey {
-                font: FontId(0),
+                font: 0,
                 ppem_bits: 0,
                 glyph: i,
                 subpixel: 0,
             };
             let mut image = GlyphImage::empty();
             image.data = vec![0; 100].into_boxed_slice();
-            cache.insert(key, Rc::new(image));
+            cache.insert(key, image);
             assert!(cache.bytes() <= 10_000);
-            assert!(cache.get(&key).is_some());
+            assert!(cache.cache.get(&key).is_some());
         }
     }
 }

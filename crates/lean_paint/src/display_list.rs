@@ -48,6 +48,9 @@ pub enum Command {
     Gradient(u32),
     /// Draws entry `.0` of [`DisplayList::tiled_images`].
     TiledImage(u32),
+    /// Starts a group that is composited through mask `.0`, whose layers
+    /// [`DisplayList::mask_parts`] lists. [`PopLayer`](Self::PopLayer) ends it.
+    PushMask(u32),
 }
 
 /// A rectangle with rounded corners.
@@ -295,6 +298,54 @@ pub struct TiledImage {
     pub sampling: Sampling,
 }
 
+/// What a mask is made of.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum MaskImage<'a> {
+    /// An image; each tile shows all of it.
+    Image(ImageId, Sampling),
+    /// A gradient, given for the tile at [`Tiling::tile`].
+    Gradient {
+        /// The geometry.
+        kind: GradientKind,
+        /// Repeats the range between the first and last stop endlessly.
+        repeating: bool,
+        /// The colour stops.
+        stops: &'a [GradientStop],
+    },
+}
+
+/// Which property of a mask image decides how much stays visible.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MaskMode {
+    /// Its alpha (CSS `mask-mode: alpha`, and `match-source` for all images).
+    #[default]
+    Alpha,
+    /// Its brightness times its alpha (CSS `mask-mode: luminance`).
+    Luminance,
+}
+
+/// One layer of a mask.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MaskLayer<'a> {
+    /// The image or gradient.
+    pub image: MaskImage<'a>,
+    /// Where the layer is painted (CSS `mask-clip`); it is empty elsewhere.
+    pub area: Rect,
+    /// Position, size and repetition; see [`background_tiling`].
+    pub tiling: Tiling,
+    /// How it is read.
+    pub mode: MaskMode,
+}
+
+/// A recorded mask layer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MaskPart {
+    /// A [`Command::TiledImage`] or [`Command::Gradient`] that draws it.
+    pub content: Command,
+    /// How the result is read.
+    pub mode: MaskMode,
+}
+
 /// A CSS `background-repeat` keyword for one axis.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum BackgroundRepeat {
@@ -346,6 +397,9 @@ pub struct DisplayList {
     inset_shadows: Vec<BoxShadow>,
     any_gradients: Vec<Gradient>,
     tiled_images: Vec<TiledImage>,
+    /// Ranges in `mask_parts`.
+    masks: Vec<(u32, u32)>,
+    mask_parts: Vec<MaskPart>,
 }
 
 /// Appends and returns the index. Beyond 1 MB the vector grows by 1 MB at a
@@ -510,7 +564,8 @@ impl DisplayList {
         repeating: bool,
         stops: &[GradientStop],
     ) {
-        self.push_gradient(area, kind, repeating, None, stops);
+        let i = self.push_gradient(area, kind, repeating, None, stops);
+        push(&mut self.commands, Command::Gradient(i));
     }
 
     /// Fills `area` with tiles that each show a gradient. The points in `kind`
@@ -523,7 +578,8 @@ impl DisplayList {
         repeating: bool,
         stops: &[GradientStop],
     ) {
-        self.push_gradient(area, kind, repeating, Some(tiling), stops);
+        let i = self.push_gradient(area, kind, repeating, Some(tiling), stops);
+        push(&mut self.commands, Command::Gradient(i));
     }
 
     fn push_gradient(
@@ -533,9 +589,9 @@ impl DisplayList {
         repeating: bool,
         tile: Option<Tiling>,
         stops: &[GradientStop],
-    ) {
+    ) -> u32 {
         let (stop_start, stop_len) = self.push_stops(stops);
-        let i = push(
+        push(
             &mut self.any_gradients,
             Gradient {
                 area,
@@ -545,8 +601,7 @@ impl DisplayList {
                 stop_start,
                 stop_len,
             },
-        );
-        push(&mut self.commands, Command::Gradient(i));
+        )
     }
 
     /// Fills `area` with copies of an image.
@@ -601,7 +656,66 @@ impl DisplayList {
         push(&mut self.commands, Command::PushOpacity(opacity));
     }
 
-    /// Ends the last opacity group.
+    /// Shows what follows, until [`pop_mask`](Self::pop_mask), only as far as
+    /// a mask allows. The mask is placed and tiled like a background; where it
+    /// paints nothing, or if its image is missing, nothing shows.
+    ///
+    /// `area` is the CSS `mask-clip` box. For an element with a mask, push it
+    /// outside of the element's own backgrounds, borders and children.
+    pub fn push_mask(&mut self, image: MaskImage, area: Rect, tiling: Tiling, mode: MaskMode) {
+        self.push_mask_layers(&[MaskLayer {
+            image,
+            area,
+            tiling,
+            mode,
+        }]);
+    }
+
+    /// Like [`push_mask`](Self::push_mask) with several layers, which are
+    /// added up (CSS `mask-composite: add`). No layers hide everything.
+    pub fn push_mask_layers(&mut self, layers: &[MaskLayer]) {
+        let start = self.mask_parts.len() as u32;
+        for l in layers {
+            let content = match l.image {
+                MaskImage::Image(image, sampling) => Command::TiledImage(push(
+                    &mut self.tiled_images,
+                    TiledImage {
+                        image,
+                        area: l.area,
+                        tiling: l.tiling,
+                        sampling,
+                    },
+                )),
+                MaskImage::Gradient {
+                    kind,
+                    repeating,
+                    stops,
+                } => Command::Gradient(self.push_gradient(
+                    l.area,
+                    kind,
+                    repeating,
+                    Some(l.tiling),
+                    stops,
+                )),
+            };
+            push(
+                &mut self.mask_parts,
+                MaskPart {
+                    content,
+                    mode: l.mode,
+                },
+            );
+        }
+        let i = push(&mut self.masks, (start, layers.len() as u32));
+        push(&mut self.commands, Command::PushMask(i));
+    }
+
+    /// Ends the last mask. The same as [`pop_layer`](Self::pop_layer).
+    pub fn pop_mask(&mut self) {
+        self.pop_layer();
+    }
+
+    /// Ends the last opacity group or mask.
     pub fn pop_layer(&mut self) {
         push(&mut self.commands, Command::PopLayer);
     }
@@ -693,6 +807,14 @@ impl DisplayList {
         &self.tiled_images
     }
 
+    /// The layers of mask `mask`, for [`Command::PushMask`].
+    pub fn mask_parts(&self, mask: u32) -> &[MaskPart] {
+        let (start, len) = self.masks.get(mask as usize).copied().unwrap_or_default();
+        self.mask_parts
+            .get(start as usize..(start + len) as usize)
+            .unwrap_or_default()
+    }
+
     /// Side table for inset shadows.
     pub fn inset_shadows(&self) -> &[BoxShadow] {
         &self.inset_shadows
@@ -724,6 +846,8 @@ impl DisplayList {
         self.inset_shadows.shrink_to_fit();
         self.any_gradients.shrink_to_fit();
         self.tiled_images.shrink_to_fit();
+        self.masks.shrink_to_fit();
+        self.mask_parts.shrink_to_fit();
     }
 
     /// Heap bytes held by the list.
@@ -745,6 +869,169 @@ impl DisplayList {
             + bytes(&self.inset_shadows)
             + bytes(&self.any_gradients)
             + bytes(&self.tiled_images)
+            + bytes(&self.masks)
+            + bytes(&self.mask_parts)
+    }
+
+    /// The area in which this list and `other` may paint different pixels, or
+    /// `None` if they paint the same. Everything counts as changed if clips,
+    /// groups or transforms do not match.
+    ///
+    /// Compares the commands at the start and at the end and takes the bounds
+    /// of what is left in between, so it needs one pass over both lists.
+    pub fn changed_area(&self, other: &Self) -> Option<Rect> {
+        let (a, b) = (&self.commands, &other.commands);
+        let same = |(x, y): (&Command, &Command)| self.same_command(x, other, y);
+        let head = a.iter().zip(b).take_while(|p| same(*p)).count();
+        if head == a.len() && head == b.len() {
+            return None;
+        }
+        let (a, b) = (&a[head..], &b[head..]);
+        let tail = a.iter().rev().zip(b.iter().rev());
+        let tail = tail.take_while(|p| same(*p)).count();
+        let mut ts = Affine::IDENTITY;
+        let mut stack = Vec::new();
+        for command in &self.commands[..head] {
+            self.follow(command, &mut ts, &mut stack);
+        }
+        let everything = Rect::new(-1e9, -1e9, 2e9, 2e9);
+        let mut area: Option<Rect> = None;
+        for (list, middle) in [(self, &a[..a.len() - tail]), (other, &b[..b.len() - tail])] {
+            // Open clips, groups and transforms.
+            let mut open = [0i32; 3];
+            let (mut ts, mut stack) = (ts, Vec::new());
+            for command in middle {
+                let (kind, step) = match command {
+                    Command::PushClipRect(_) | Command::PushClipRoundedRect(_) => (0, 1),
+                    Command::PopClip => (0, -1),
+                    Command::PushOpacity(_) | Command::PushMask(_) => (1, 1),
+                    Command::PopLayer => (1, -1),
+                    Command::PushTransform(_) => (2, 1),
+                    Command::PopTransform => (2, -1),
+                    _ => (0, 0),
+                };
+                open[kind] += step;
+                if open[kind] < 0 {
+                    return Some(everything);
+                }
+                list.follow(command, &mut ts, &mut stack);
+                let Some(b) = list.bounds(command).filter(|b| !b.is_empty()) else {
+                    continue;
+                };
+                let b = ts.map_rect(&b);
+                if !(b.x + b.y + b.width + b.height).is_finite() {
+                    return Some(everything);
+                }
+                area = Some(area.map_or(b, |a| {
+                    Rect::from_edges(
+                        a.x.min(b.x),
+                        a.y.min(b.y),
+                        a.right().max(b.right()),
+                        a.bottom().max(b.bottom()),
+                    )
+                }));
+            }
+            if open != [0; 3] {
+                return Some(everything);
+            }
+        }
+        area
+    }
+
+    /// Applies transform commands to `ts`.
+    fn follow(&self, command: &Command, ts: &mut Affine, stack: &mut Vec<Affine>) {
+        match *command {
+            Command::PushTransform(n) => {
+                stack.push(*ts);
+                if let Some(t) = self.transforms.get(n as usize) {
+                    *ts = ts.concat(t);
+                }
+            }
+            Command::PopTransform => *ts = stack.pop().unwrap_or(*ts),
+            _ => {}
+        }
+    }
+
+    /// Whether two commands, each with what it refers to, are the same.
+    fn same_command(&self, a: &Command, other: &Self, b: &Command) -> bool {
+        fn entry<T: PartialEq>(x: &[T], i: u32, y: &[T], j: u32) -> bool {
+            x.get(i as usize) == y.get(j as usize)
+        }
+        match (*a, *b) {
+            (Command::FillRoundedRect(i, c), Command::FillRoundedRect(j, d)) => {
+                c == d && entry(&self.rounded, i, &other.rounded, j)
+            }
+            (Command::PushClipRoundedRect(i), Command::PushClipRoundedRect(j)) => {
+                entry(&self.rounded, i, &other.rounded, j)
+            }
+            (Command::Border(i), Command::Border(j)) => entry(&self.borders, i, &other.borders, j),
+            (Command::Image(i), Command::Image(j)) => entry(&self.images, i, &other.images, j),
+            (Command::BoxShadow(i), Command::BoxShadow(j)) => {
+                entry(&self.shadows, i, &other.shadows, j)
+            }
+            (Command::InsetShadow(i), Command::InsetShadow(j)) => {
+                entry(&self.inset_shadows, i, &other.inset_shadows, j)
+            }
+            (Command::PushTransform(i), Command::PushTransform(j)) => {
+                entry(&self.transforms, i, &other.transforms, j)
+            }
+            (Command::TiledImage(i), Command::TiledImage(j)) => {
+                entry(&self.tiled_images, i, &other.tiled_images, j)
+            }
+            (Command::TextRun(i), Command::TextRun(j)) => {
+                let (Some(s), Some(t)) = (self.texts.get(i as usize), other.texts.get(j as usize))
+                else {
+                    return false;
+                };
+                // Where the glyphs and decorations are stored does not matter.
+                let place = |r: &TextRun| TextRun {
+                    glyph_start: 0,
+                    decoration: 0,
+                    ..*r
+                };
+                place(s) == place(t)
+                    && self.decoration(s) == other.decoration(t)
+                    && self.glyphs(s) == other.glyphs(t)
+            }
+            (Command::LinearGradient(i), Command::LinearGradient(j)) => {
+                let (Some(s), Some(t)) = (
+                    self.gradients.get(i as usize),
+                    other.gradients.get(j as usize),
+                ) else {
+                    return false;
+                };
+                (s.rect, s.start, s.end) == (t.rect, t.start, t.end)
+                    && self.stops(s) == other.stops(t)
+            }
+            (Command::Gradient(i), Command::Gradient(j)) => {
+                let (Some(s), Some(t)) = (
+                    self.any_gradients.get(i as usize),
+                    other.any_gradients.get(j as usize),
+                ) else {
+                    return false;
+                };
+                (s.area, s.kind, s.repeating, s.tile) == (t.area, t.kind, t.repeating, t.tile)
+                    && self.gradient_stops(s) == other.gradient_stops(t)
+            }
+            (Command::PushMask(i), Command::PushMask(j)) => {
+                let (s, t) = (self.mask_parts(i), other.mask_parts(j));
+                s.len() == t.len()
+                    && s.iter().zip(t).all(|(s, t)| {
+                        s.mode == t.mode && self.same_command(&s.content, other, &t.content)
+                    })
+            }
+            // The rest refers to nothing.
+            (
+                Command::FillRect(..)
+                | Command::PushClipRect(_)
+                | Command::PopClip
+                | Command::PushOpacity(_)
+                | Command::PopLayer
+                | Command::PopTransform,
+                _,
+            ) => a == b,
+            _ => false,
+        }
     }
 
     /// Area a drawing command can touch, in its own coordinates. `None` for

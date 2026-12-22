@@ -8,7 +8,12 @@
 //! 3. [`render`] (or [`render_region`] for one tile) turns the list into a
 //!    premultiplied RGBA [`Pixmap`]; [`encode_png`] writes that out.
 //!
-//! All caches live in [`FontContext`] and [`ImageStore`]. Each has a byte
+//! To paint on other threads, wrap the list in an `Arc`, collect what it needs
+//! in [`RasterAssets`] on the thread that made it, and give both to a
+//! [`Rasterizer`] per thread. Font files and encoded images are shared; every
+//! rasteriser has its own glyph cache, and all of them share [`DecodedImages`].
+//!
+//! Otherwise all caches live in [`FontContext`] and [`ImageStore`]. Each has a byte
 //! budget, and `memory_usage()` reports what it holds.
 
 #![forbid(unsafe_code)]
@@ -25,6 +30,7 @@ mod reclaim;
 mod scan;
 mod shade;
 mod shape;
+mod shared;
 mod svg;
 mod svg_depth;
 mod webfont;
@@ -32,18 +38,20 @@ mod webfont;
 pub use display_list::{
     background_tiling, linear_gradient_line, radial_gradient_radii, BackgroundRepeat, Border,
     BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList, Gradient,
-    GradientKind, GradientStop, ImageDraw, LineStyle, LinearGradient, PositionedGlyph,
-    RadialExtent, RoundedRect, Sampling, TextRun, TiledImage, Tiling,
+    GradientKind, GradientStop, ImageDraw, LineStyle, LinearGradient, MaskImage, MaskLayer,
+    MaskMode, MaskPart, PositionedGlyph, RadialExtent, RoundedRect, Sampling, TextRun, TiledImage,
+    Tiling,
 };
 pub use fonts::{
     FontBudget, FontContext, FontFamily, FontId, FontMemory, FontMetrics, FontRequest,
     GenericFamily,
 };
 pub use geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
-pub use images::{ImageError, ImageId, ImageMemory, ImageStore};
-pub use reclaim::{FontReclaim, ImageReclaim};
+pub use images::{DecodedImages, ImageError, ImageId, ImageMemory, ImageStore};
 pub use raster::{encode_png, render, render_region, RenderError};
+pub use reclaim::{FontReclaim, ImageReclaim};
 pub use shape::{visual_order, BaseDirection, Glyph, ShapeOptions, ShapedRun};
-pub use svg::IntrinsicSize;
+pub use shared::{RasterAssets, Rasterizer};
+pub use svg::{InlineSvg, IntrinsicSize};
 pub use tiny_skia::Pixmap;
 pub use webfont::{parse_unicode_range, unpack_font, FontError, FontFace, FontFaceStyle};

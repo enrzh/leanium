@@ -934,3 +934,104 @@ fn large_pages_paint_in_reasonable_time() {
         assert!(time.as_secs() < 15, "{name}: {time:?}");
     }
 }
+
+/// A list with everything there is, wrapped for other threads.
+fn shared_showcase() -> (FontContext, ImageStore, DisplayList) {
+    let (fonts, images) = (FontContext::new(), ImageStore::default());
+    let mut list = showcase(&fonts, &images);
+    let icon = "<svg viewBox='0 0 24 24'><path d='M12 2l10 20H2z'/></svg>";
+    let icon = images.add_svg_with(icon, &InlineSvg::default()).unwrap();
+    let area = Rect::new(300.0, 20.0, 200.0, 120.0);
+    let tiling = Tiling {
+        tile: Rect::new(300.0, 20.0, 31.0, 29.0),
+        repeat_x: true,
+        repeat_y: true,
+        spacing: ORIGIN,
+    };
+    let image = MaskImage::Image(icon, Sampling::Smooth);
+    list.push_mask(image, area, tiling, MaskMode::Alpha);
+    list.fill_rect(area, GREEN);
+    list.pop_mask();
+    (fonts, images, list)
+}
+
+#[test]
+fn threads_paint_the_same_pixels() {
+    use std::sync::Arc;
+    const TILE: u32 = 64;
+    let (scale, w, h) = (2.0, 1220, 640);
+    let (fonts, images, list) = shared_showcase();
+    let full = render(&list, &images, &fonts, w, h, scale, Color::WHITE).unwrap();
+    let assets = RasterAssets::new(&list, &fonts, &images);
+    // Nothing of the page is needed any more, not even the store.
+    drop((fonts, images));
+    let list = Arc::new(list);
+    let decoded = DecodedImages::new(32 << 20);
+    // Both threads visit neighbouring tiles, so they use the same images and
+    // glyphs at the same time.
+    let threads: Vec<_> = (0..2u32)
+        .map(|n| {
+            let (list, assets) = (list.clone(), assets.clone());
+            let rasterizer = Rasterizer::new(1 << 20, decoded.clone());
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                for i in (0..w.div_ceil(TILE) * h.div_ceil(TILE)).filter(|i| i % 2 == n) {
+                    let (x, y) = (i % w.div_ceil(TILE) * TILE, i / w.div_ceil(TILE) * TILE);
+                    let region = DeviceRect {
+                        x: x as i32,
+                        y: y as i32,
+                        width: TILE.min(w - x),
+                        height: TILE.min(h - y),
+                    };
+                    let tile = rasterizer
+                        .render_region(&list, &assets, scale, Color::WHITE, region)
+                        .unwrap();
+                    out.push((x, y, tile));
+                }
+                assert!(rasterizer.glyph_bytes() > 0);
+                out
+            })
+        })
+        .collect();
+    let mut seen = 0;
+    for thread in threads {
+        for (x, y, tile) in thread.join().unwrap() {
+            for ty in 0..tile.height() {
+                for tx in 0..tile.width() {
+                    let (a, b) = (px(&tile, tx, ty), px(&full, x + tx, y + ty));
+                    assert_eq!(a, b, "pixel {},{}", x + tx, y + ty);
+                }
+            }
+            seen += tile.width() * tile.height();
+        }
+    }
+    assert_eq!(seen, w * h);
+    assert!(decoded.bytes() > 0);
+    decoded.trim(0);
+    assert_eq!(decoded.bytes(), 0);
+}
+
+#[test]
+fn assets_are_reused_and_survive_the_page() {
+    let (fonts, images, list) = shared_showcase();
+    let first = RasterAssets::new(&list, &fonts, &images);
+    // Another context uses the same ids for other faces.
+    let (other_fonts, other_images, other) = shared_showcase();
+    let like = RasterAssets::like(&first, &other, &other_fonts, &other_images);
+    let rasterizer = Rasterizer::new(1 << 20, DecodedImages::new(1 << 20));
+    let region = DeviceRect {
+        x: 0,
+        y: 0,
+        width: 610,
+        height: 320,
+    };
+    let paint = |list: &DisplayList, assets: &RasterAssets| {
+        rasterizer
+            .render_region(list, assets, 1.0, Color::WHITE, region)
+            .unwrap()
+    };
+    let a = paint(&list, &first);
+    assert!(a == paint(&other, &like));
+    // Without assets there is no text, but the shapes are there.
+    assert!(a != paint(&list, &RasterAssets::default()));
+}

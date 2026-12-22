@@ -7,15 +7,17 @@
 //! Reduced sizes avoid a full-size copy where the format allows it: JPEG skips
 //! the high frequencies of its blocks, and PNG is averaged row by row.
 
-use crate::svg::{self, IntrinsicSize, Request};
+use crate::glyphs::QuickState;
+use crate::svg::{self, InlineSvg, IntrinsicSize, Request};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use lean_mem::BudgetedCache;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use tiny_skia::PixmapRef;
 
 /// Identifies an image in an [`ImageStore`]. Ids are never reused.
@@ -64,27 +66,74 @@ pub(crate) struct Pixels {
     pub data: Vec<u8>,
 }
 
-struct Entry {
-    /// `None` for images added as raw pixels.
-    encoded: Option<Arc<[u8]>>,
+impl Pixels {
+    pub fn view(&self) -> Option<PixmapRef<'_>> {
+        PixmapRef::from_bytes(&self.data, self.width, self.height)
+    }
+}
+
+/// The images of a display list, as the painter sees them. The store of the
+/// page thread and the snapshot of a raster thread both provide it.
+pub(crate) trait Images {
+    /// Natural size in pixels.
+    fn natural(&self, id: ImageId) -> Option<(u32, u32)>;
+    /// Whether an image is an SVG document.
+    fn is_vector(&self, id: ImageId) -> bool;
+    /// The limit for decoded pixels.
+    fn budget(&self) -> usize;
+    /// Pixels at least `min` large, or at natural size if that is smaller.
+    /// They may be a reduced version of the image, whose size depends only on
+    /// the arguments. Not for SVG documents.
+    fn pixels(&self, id: ImageId, min: (f32, f32)) -> Option<Arc<Pixels>>;
+    /// A drawing of an SVG document.
+    fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>>;
+}
+
+/// What an image is made from. Cheap to clone and usable from any thread.
+#[derive(Clone)]
+pub(crate) enum Source {
+    /// A file. The buffer is shared with whoever passed it in.
+    File(Arc<[u8]>),
+    /// Added as pixels.
+    Raw(Arc<Pixels>),
+}
+
+/// An image without its decoded pixels.
+#[derive(Clone)]
+pub(crate) struct Entry {
+    source: Source,
+    /// Names the image among those of all stores.
+    serial: u64,
     /// Size after applying the EXIF orientation.
-    width: u32,
-    height: u32,
-    ///
-    /// Only for raw images; decoded pixels of encoded ones live in the cache.
-    pixels: Option<Pixels>,
+    pub width: u32,
+    pub height: u32,
     /// Set for SVG documents.
-    vector: Option<IntrinsicSize>,
-    /// The body is damaged; do not try again.
-    failed: bool,
+    pub vector: Option<IntrinsicSize>,
+}
+
+impl Entry {
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    fn new(source: Source, width: u32, height: u32) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            source,
+            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+            width,
+            height,
+            vector: None,
+        }
+    }
 }
 
 /// What is decoded from one encoded image: the pixels of a bitmap, or the
 /// drawings of an SVG document (oldest first). One cache entry per image.
 #[derive(Default)]
 struct Decoded {
-    pixels: Option<Pixels>,
-    drawings: Vec<(Request, Pixels)>,
+    pixels: Option<Arc<Pixels>>,
+    drawings: Vec<(Request, Arc<Pixels>)>,
 }
 
 impl Decoded {
@@ -94,37 +143,150 @@ impl Decoded {
     }
 }
 
-type DecodedCache = BudgetedCache<ImageId, Decoded>;
+/// Which decoded form of an image is wanted.
+#[derive(Clone, Copy)]
+enum Form {
+    /// Divided by this factor.
+    Reduced(u32),
+    Drawing(Request),
+}
 
-impl Entry {
-    fn new(encoded: Option<Arc<[u8]>>, width: u32, height: u32) -> Self {
-        Self {
-            encoded,
-            width,
-            height,
-            pixels: None,
-            vector: None,
-            failed: false,
+impl Form {
+    fn make(&self, file: &[u8]) -> Option<Pixels> {
+        match self {
+            Form::Reduced(factor) => decode(file, *factor),
+            Form::Drawing(request) => svg::rasterize(file, request),
         }
     }
 }
 
-struct Inner {
-    entries: HashMap<ImageId, Entry>,
-    next: u32,
-    /// `decoded_bytes` is not kept here; see [`Inner::decoded_pixel_bytes`].
-    memory: ImageMemory,
+type DecodedCache = BudgetedCache<u64, Decoded>;
+
+/// Decoded images within a byte budget, by [`Entry::serial`].
+struct Decodes {
     budget: usize,
-    /// Decoded pixels of encoded images, evicted least recently used first.
-    decoded: DecodedCache,
+    /// Evicted least recently used first.
+    cache: DecodedCache,
     /// The newest decode if it alone exceeds the budget: the image being
     /// painted always stays, even if it is larger. Dropped at the next decode.
-    oversize: Option<(ImageId, Decoded)>,
+    oversize: Option<(u64, Decoded)>,
+    /// Images with a damaged body; do not try again.
+    failed: HashSet<u64>,
+}
+
+impl Decodes {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            cache: BudgetedCache::new(budget),
+            oversize: None,
+            failed: HashSet::new(),
+        }
+    }
+
+    /// The decoded data of an image; marks it as used.
+    fn get(&self, serial: u64) -> Option<&Decoded> {
+        match &self.oversize {
+            Some((i, d)) if *i == serial => Some(d),
+            _ => self.cache.get(&serial),
+        }
+    }
+
+    fn find(&self, entry: &Entry, form: &Form) -> Option<Arc<Pixels>> {
+        let decoded = self.get(entry.serial)?;
+        match form {
+            // Keeping to one size, even if there is a finer one, makes the
+            // result independent of what was painted before.
+            Form::Reduced(f) => decoded.pixels.as_ref().filter(|p| {
+                p.width == entry.width.div_ceil(*f) && p.height == entry.height.div_ceil(*f)
+            }),
+            Form::Drawing(r) => decoded.drawings.iter().find(|d| d.0 == *r).map(|d| &d.1),
+        }
+        .cloned()
+    }
+
+    /// Before decoding: another size of a bitmap goes first, so that both are
+    /// never held at once.
+    fn prepare(&mut self, serial: u64, form: &Form) {
+        if let Form::Reduced(_) = form {
+            self.take(serial);
+        }
+    }
+
+    /// Keeps a new decode. `None` marks the image as damaged.
+    fn finish(&mut self, serial: u64, form: &Form, pixels: Option<Pixels>) -> Option<Arc<Pixels>> {
+        let Some(pixels) = pixels.map(Arc::new) else {
+            self.failed.insert(serial);
+            return None;
+        };
+        let mut decoded = Decoded::default();
+        match form {
+            Form::Reduced(_) => decoded.pixels = Some(pixels.clone()),
+            Form::Drawing(request) => {
+                decoded = self.take(serial).unwrap_or_default();
+                decoded.drawings.push((*request, pixels.clone()));
+                // Too much for the budget: older drawings of the same document go.
+                while decoded.bytes() + DecodedCache::OVERHEAD > self.budget
+                    && decoded.drawings.len() > 1
+                {
+                    decoded.drawings.remove(0);
+                }
+            }
+        }
+        self.oversize = None;
+        let cost = decoded.bytes();
+        if let Err(decoded) = self.cache.insert(serial, decoded, cost) {
+            self.oversize = Some((serial, decoded));
+        }
+        Some(pixels)
+    }
+
+    /// Removes the decoded data of an image.
+    fn take(&mut self, serial: u64) -> Option<Decoded> {
+        if self.oversize.as_ref().is_some_and(|o| o.0 == serial) {
+            return self.oversize.take().map(|o| o.1);
+        }
+        self.cache.remove(&serial)
+    }
+
+    fn trim(&mut self, keep: usize) -> usize {
+        let mut freed = self.cache.trim_to(keep);
+        if keep == 0 {
+            freed += self.oversize.take().map_or(0, |(_, d)| d.bytes());
+        }
+        freed
+    }
+
+    /// Pixel bytes held: what the cache charges, minus its bookkeeping.
+    fn bytes(&self) -> usize {
+        self.cache.bytes() - self.cache.len() * DecodedCache::OVERHEAD
+            + self.oversize.as_ref().map_or(0, |o| o.1.bytes())
+    }
+}
+
+struct Inner {
+    entries: HashMap<ImageId, Entry, QuickState>,
+    next: u32,
+    /// `decoded_bytes` is not kept here; see [`Decodes::bytes`].
+    memory: ImageMemory,
+    decodes: Decodes,
+    inline: Inline,
+}
+
+/// Inline SVG fragments that are in the store.
+#[derive(Default)]
+struct Inline {
+    /// By the hash of the finished document: the image and when it was asked
+    /// for last.
+    known: HashMap<u64, (ImageId, u64)>,
+    clock: u64,
+    bytes: usize,
 }
 
 /// Holds images and decodes them on demand.
 ///
-/// Methods take `&self`; the cache uses interior mutability.
+/// Methods take `&self`; the cache uses interior mutability. To paint on
+/// another thread, hand it [`RasterAssets`](crate::RasterAssets).
 pub struct ImageStore {
     inner: RefCell<Inner>,
 }
@@ -141,12 +303,11 @@ impl ImageStore {
     pub fn new(decoded_budget: usize) -> Self {
         Self {
             inner: RefCell::new(Inner {
-                entries: HashMap::new(),
+                entries: HashMap::default(),
                 next: 0,
                 memory: ImageMemory::default(),
-                budget: decoded_budget,
-                decoded: BudgetedCache::new(decoded_budget),
-                oversize: None,
+                decodes: Decodes::new(decoded_budget),
+                inline: Inline::default(),
             }),
         }
     }
@@ -169,8 +330,7 @@ impl ImageStore {
         drop(decoder);
         check_size(width, height)?;
         let inner = &mut *self.inner.borrow_mut();
-        inner.memory.encoded_bytes += encoded.len();
-        Ok(inner.insert(Entry::new(Some(encoded), width, height)))
+        Ok(inner.insert(Entry::new(Source::File(encoded), width, height)))
     }
 
     fn add_svg(&self, encoded: Arc<[u8]>) -> Result<ImageId, ImageError> {
@@ -180,11 +340,65 @@ impl ImageStore {
         let side = |v: f32| v.round().max(1.0) as u32;
         check_size(side(w), side(h))?;
         let inner = &mut *self.inner.borrow_mut();
-        inner.memory.encoded_bytes += encoded.len();
         Ok(inner.insert(Entry {
             vector: Some(intrinsic),
-            ..Entry::new(Some(encoded), side(w), side(h))
+            ..Entry::new(Source::File(encoded), side(w), side(h))
         }))
+    }
+
+    /// Adds an inline `<svg>` element, given as its serialised subtree, or
+    /// finds it if the same one was added before.
+    ///
+    /// The text has to be well-formed XML; the SVG and XLink namespaces are
+    /// declared if they are not. `currentColor` and `<use>` references inside
+    /// the fragment work. See [`InlineSvg`] for what the page decides.
+    ///
+    /// Equal fragments share one image, so layout can call this each time.
+    /// Fragments that have not been asked for the longest are forgotten when
+    /// all of them take more than a quarter of the image budget.
+    pub fn add_svg_with(&self, source: &str, style: &InlineSvg) -> Result<ImageId, ImageError> {
+        let text = svg::inline_document(source, style)
+            .ok_or_else(|| ImageError::Unsupported("damaged SVG element".into()))?;
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(text.as_bytes(), &mut hasher);
+        let hash = std::hash::Hasher::finish(&hasher);
+        let limit = {
+            let inner = &mut *self.inner.borrow_mut();
+            inner.inline.clock += 1;
+            let clock = inner.inline.clock;
+            if let Some((id, used)) = inner.inline.known.get_mut(&hash) {
+                let same =
+                    |e: &Entry| matches!(&e.source, Source::File(f) if **f == *text.as_bytes());
+                if inner.entries.get(id).is_some_and(same) {
+                    *used = clock;
+                    return Ok(*id);
+                }
+            }
+            inner.decodes.budget / 4
+        };
+        let bytes = text.len();
+        let id = self.add_svg(text.into_bytes().into())?;
+        let gone: Vec<ImageId> = {
+            let inline = &mut self.inner.borrow_mut().inline;
+            inline.bytes += bytes;
+            let clock = inline.clock;
+            let mut gone = Vec::new();
+            // Two fragments with one hash: the older one stays in the store.
+            inline.known.insert(hash, (id, clock));
+            if inline.bytes > limit {
+                let mut old: Vec<(u64, ImageId)> =
+                    inline.known.values().map(|v| (v.1, v.0)).collect();
+                old.sort_unstable_by_key(|o| o.0);
+                old.pop();
+                old.truncate(old.len().div_ceil(2));
+                gone.extend(old.into_iter().map(|o| o.1));
+            }
+            gone
+        };
+        for id in gone {
+            self.remove(id);
+        }
+        Ok(id)
     }
 
     /// Adds straight-alpha RGBA pixels, four bytes each, row by row.
@@ -199,16 +413,13 @@ impl ImageStore {
             return Err(ImageError::BadSize);
         }
         premultiply(&mut rgba);
+        let pixels = Pixels {
+            width,
+            height,
+            data: rgba,
+        };
         let inner = &mut *self.inner.borrow_mut();
-        inner.memory.raw_bytes += rgba.len();
-        Ok(inner.insert(Entry {
-            pixels: Some(Pixels {
-                width,
-                height,
-                data: rgba,
-            }),
-            ..Entry::new(None, width, height)
-        }))
+        Ok(inner.insert(Entry::new(Source::Raw(Arc::new(pixels)), width, height)))
     }
 
     /// Natural size in pixels, with the EXIF orientation applied.
@@ -231,15 +442,10 @@ impl ImageStore {
         }))
     }
 
-    /// Whether an image is an SVG document.
-    pub(crate) fn is_vector(&self, id: ImageId) -> bool {
-        let inner = self.inner.borrow();
-        inner.entries.get(&id).is_some_and(|e| e.vector.is_some())
-    }
-
-    /// The limit for decoded pixels.
-    pub(crate) fn budget(&self) -> usize {
-        self.inner.borrow().budget
+    /// An image for use on any thread. It stays valid after
+    /// [`remove`](Self::remove).
+    pub(crate) fn share(&self, id: ImageId) -> Option<Entry> {
+        self.inner.borrow().entries.get(&id).cloned()
     }
 
     /// Forgets an image. Display lists that still use it paint nothing there.
@@ -248,12 +454,21 @@ impl ImageStore {
         let Some(entry) = inner.entries.remove(&id) else {
             return;
         };
-        match entry.encoded {
-            Some(e) => {
+        match &entry.source {
+            Source::File(e) => {
                 inner.memory.encoded_bytes -= e.len();
-                inner.take_decoded(id);
+                inner.decodes.take(entry.serial);
+                inner.decodes.failed.remove(&entry.serial);
+                if entry.vector.is_some() {
+                    let inline = &mut inner.inline;
+                    let before = inline.known.len();
+                    inline.known.retain(|_, v| v.0 != id);
+                    if inline.known.len() < before {
+                        inline.bytes -= e.len();
+                    }
+                }
             }
-            None => inner.memory.raw_bytes -= entry.pixels.map_or(0, |p| p.data.len()),
+            Source::Raw(p) => inner.memory.raw_bytes -= p.data.len(),
         }
     }
 
@@ -266,145 +481,183 @@ impl ImageStore {
     /// Drops least recently used decoded pixels until at most `keep` bytes
     /// remain (0 for all). Returns the bytes freed.
     pub fn trim_decoded(&self, keep: usize) -> usize {
-        let inner = &mut *self.inner.borrow_mut();
-        let mut freed = inner.decoded.trim_to(keep);
-        if keep == 0 {
-            freed += inner.oversize.take().map_or(0, |(_, d)| d.bytes());
-        }
-        freed
+        self.inner.borrow_mut().decodes.trim(keep)
     }
 
     /// Bytes held, by category.
     pub fn memory_usage(&self) -> ImageMemory {
         let inner = self.inner.borrow();
         ImageMemory {
-            decoded_bytes: inner.decoded_pixel_bytes(),
+            decoded_bytes: inner.decodes.bytes(),
             ..inner.memory
         }
     }
 
-    /// Calls `f` with pixels at least `min_width` x `min_height` large, or at
-    /// natural size if that is smaller. They may be a reduced version of the
-    /// image, whose size depends only on the arguments. Not for SVG documents.
-    pub(crate) fn with_pixels<R>(
-        &self,
-        id: ImageId,
-        min_width: f32,
-        min_height: f32,
-        f: impl FnOnce(PixmapRef<'_>) -> R,
-    ) -> Option<R> {
+    /// `None` if the image is not there or damaged.
+    fn form(&self, id: ImageId, form: impl FnOnce(&Entry) -> Form) -> Option<Arc<Pixels>> {
         let inner = &mut *self.inner.borrow_mut();
         let entry = inner.entries.get(&id)?;
-        let Some(encoded) = entry.encoded.clone() else {
-            // Raw pixels: always there, never evicted.
-            let p = entry.pixels.as_ref()?;
-            return PixmapRef::from_bytes(&p.data, p.width, p.height).map(f);
+        let file = match &entry.source {
+            Source::File(f) => f,
+            Source::Raw(p) => return Some(p.clone()),
         };
-        let factor = reduction(entry.width, entry.height, min_width, min_height);
-        let (width, height, failed) = (entry.width, entry.height, entry.failed);
-        // Keeping to one size, even if there is a finer one, makes the result
-        // independent of what was painted before.
-        let usable = inner
-            .decoded(id)
-            .and_then(|d| d.pixels.as_ref())
-            .is_some_and(|p| p.width == width.div_ceil(factor) && p.height == height.div_ceil(factor));
-        if !usable {
-            if failed {
-                return None;
-            }
-            // The old size goes first, so that both are never held at once.
-            inner.take_decoded(id);
-            let Some(pixels) = decode(&encoded, factor) else {
-                inner.entries.get_mut(&id)?.failed = true;
-                return None;
-            };
-            inner.store(
-                id,
-                Decoded {
-                    pixels: Some(pixels),
-                    drawings: Vec::new(),
-                },
-            );
+        let form = form(entry);
+        let decodes = &mut inner.decodes;
+        if let Some(p) = decodes.find(entry, &form) {
+            return Some(p);
         }
-        let pixels = inner.decoded(id)?.pixels.as_ref()?;
-        PixmapRef::from_bytes(&pixels.data, pixels.width, pixels.height).map(f)
+        if decodes.failed.contains(&entry.serial) {
+            return None;
+        }
+        decodes.prepare(entry.serial, &form);
+        decodes.finish(entry.serial, &form, form.make(file))
     }
+}
 
-    /// Calls `f` with a drawing of an SVG document.
-    pub(crate) fn with_drawing<R>(
-        &self,
-        id: ImageId,
-        request: Request,
-        f: impl FnOnce(PixmapRef<'_>) -> R,
-    ) -> Option<R> {
-        let inner = &mut *self.inner.borrow_mut();
-        let entry = inner.entries.get(&id)?;
-        let (encoded, failed) = (entry.encoded.clone()?, entry.failed);
-        let present = inner
-            .decoded(id)
-            .is_some_and(|d| d.drawings.iter().any(|d| d.0 == request));
-        if !present {
-            if failed {
-                return None;
-            }
-            let Some(pixels) = svg::rasterize(&encoded, &request) else {
-                inner.entries.get_mut(&id)?.failed = true;
-                return None;
-            };
-            let mut decoded = inner.take_decoded(id).unwrap_or_default();
-            decoded.drawings.push((request, pixels));
-            // Too much for the budget: older drawings of the same document go.
-            while decoded.bytes() + DecodedCache::OVERHEAD > inner.budget && decoded.drawings.len() > 1
-            {
-                decoded.drawings.remove(0);
-            }
-            inner.store(id, decoded);
-        }
-        let drawings = &inner.decoded(id)?.drawings;
-        let pixels = &drawings.iter().find(|d| d.0 == request)?.1;
-        PixmapRef::from_bytes(&pixels.data, pixels.width, pixels.height).map(f)
+/// The reduced size to decode for a wanted size.
+fn reduced(entry: &Entry, min: (f32, f32)) -> Form {
+    Form::Reduced(reduction(entry.width, entry.height, min.0, min.1))
+}
+
+impl Images for ImageStore {
+    fn natural(&self, id: ImageId) -> Option<(u32, u32)> {
+        self.size(id)
+    }
+    fn is_vector(&self, id: ImageId) -> bool {
+        let inner = self.inner.borrow();
+        inner.entries.get(&id).is_some_and(|e| e.vector.is_some())
+    }
+    fn budget(&self) -> usize {
+        self.inner.borrow().decodes.budget
+    }
+    fn pixels(&self, id: ImageId, min: (f32, f32)) -> Option<Arc<Pixels>> {
+        self.form(id, |e| reduced(e, min))
+    }
+    fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>> {
+        self.form(id, |_| Form::Drawing(request))
     }
 }
 
 impl Inner {
     fn insert(&mut self, entry: Entry) -> ImageId {
+        match &entry.source {
+            Source::File(f) => self.memory.encoded_bytes += f.len(),
+            Source::Raw(p) => self.memory.raw_bytes += p.data.len(),
+        }
         let id = ImageId(self.next);
         self.next += 1;
         self.entries.insert(id, entry);
         id
     }
+}
 
-    /// The decoded data of an image; marks it as used.
-    fn decoded(&self, id: ImageId) -> Option<&Decoded> {
-        match &self.oversize {
-            Some((i, d)) if *i == id => Some(d),
-            _ => self.decoded.get(&id),
-        }
+/// Decoded images of raster threads, within a byte budget of their own.
+///
+/// Clones share one cache. It is locked to look an image up, once per image
+/// drawn, but not while an image is decoded or painted. Threads that need the
+/// same image at the same time decode it once.
+#[derive(Clone)]
+pub struct DecodedImages(Arc<Shared>);
+
+struct Shared {
+    state: Mutex<SharedState>,
+    /// Signalled after each decode.
+    decoded: Condvar,
+    budget: usize,
+}
+
+struct SharedState {
+    decodes: Decodes,
+    /// Images that some thread decodes now.
+    busy: HashSet<u64>,
+}
+
+/// Failures remembered before starting over; the images may be long gone.
+const MAX_FAILED: usize = 4096;
+
+impl DecodedImages {
+    /// An empty cache that keeps up to `budget` bytes of pixels. An image that
+    /// is larger stays until the next one is decoded.
+    pub fn new(budget: usize) -> Self {
+        Self(Arc::new(Shared {
+            state: Mutex::new(SharedState {
+                decodes: Decodes::new(budget),
+                busy: HashSet::new(),
+            }),
+            decoded: Condvar::new(),
+            budget,
+        }))
     }
 
-    /// Removes the decoded data of an image.
-    fn take_decoded(&mut self, id: ImageId) -> Option<Decoded> {
-        if self.oversize.as_ref().is_some_and(|o| o.0 == id) {
-            return self.oversize.take().map(|o| o.1);
-        }
-        self.decoded.remove(&id)
+    fn lock(&self) -> MutexGuard<'_, SharedState> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Caches decoded data, evicting the least recently used. Data too large
-    /// for the budget is kept until the next decode.
-    fn store(&mut self, id: ImageId, decoded: Decoded) {
-        self.oversize = None;
-        let cost = decoded.bytes();
-        if let Err(decoded) = self.decoded.insert(id, decoded, cost) {
-            self.oversize = Some((id, decoded));
-        }
+    /// Bytes of decoded pixels.
+    pub fn bytes(&self) -> usize {
+        self.lock().decodes.bytes()
     }
 
-    /// Pixel bytes held in decoded data: what the cache charges, minus its
-    /// bookkeeping.
-    fn decoded_pixel_bytes(&self) -> usize {
-        self.decoded.bytes() - self.decoded.len() * DecodedCache::OVERHEAD
-            + self.oversize.as_ref().map_or(0, |o| o.1.bytes())
+    /// Drops least recently used pixels until at most `keep` bytes remain.
+    /// Returns the bytes freed.
+    pub fn trim(&self, keep: usize) -> usize {
+        self.lock().decodes.trim(keep)
+    }
+
+    pub(crate) fn budget(&self) -> usize {
+        self.0.budget
+    }
+
+    pub(crate) fn pixels(&self, entry: &Entry, min: (f32, f32)) -> Option<Arc<Pixels>> {
+        self.form(entry, reduced(entry, min))
+    }
+
+    pub(crate) fn drawing(&self, entry: &Entry, request: Request) -> Option<Arc<Pixels>> {
+        self.form(entry, Form::Drawing(request))
+    }
+
+    fn form(&self, entry: &Entry, form: Form) -> Option<Arc<Pixels>> {
+        let file = match &entry.source {
+            Source::File(f) => f,
+            Source::Raw(p) => return Some(p.clone()),
+        };
+        let serial = entry.serial;
+        let mut state = self.lock();
+        loop {
+            if let Some(p) = state.decodes.find(entry, &form) {
+                return Some(p);
+            }
+            if state.decodes.failed.contains(&serial) {
+                return None;
+            }
+            if state.busy.insert(serial) {
+                break;
+            }
+            state = self
+                .0
+                .decoded
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        state.decodes.prepare(serial, &form);
+        drop(state);
+        let _busy = Busy(self, serial);
+        let pixels = form.make(file);
+        let mut state = self.lock();
+        if state.decodes.failed.len() >= MAX_FAILED {
+            state.decodes.failed.clear();
+        }
+        state.decodes.finish(serial, &form, pixels)
+    }
+}
+
+/// Ends a decode, even one that panics.
+struct Busy<'a>(&'a DecodedImages, u64);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.lock().busy.remove(&self.1);
+        self.0 .0.decoded.notify_all();
     }
 }
 

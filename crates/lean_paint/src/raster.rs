@@ -11,12 +11,12 @@
 use crate::canvas::{visible, Clip, Solid, Surface, MAX_AREA};
 use crate::display_list::{
     Border, BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList, GradientKind,
-    GradientStop, ImageDraw, LineStyle, Sampling, TextRun, TiledImage, Tiling,
+    GradientStop, ImageDraw, LineStyle, MaskMode, Sampling, TextRun, TiledImage, Tiling,
 };
 use crate::fonts::FontContext;
-use crate::geometry::{Affine, Color, CornerRadii, DeviceRect, IRect, Point, Rect};
-use crate::glyphs::{GlyphImage, GlyphKey, MAX_CACHED_PPEM, SUBPIXELS};
-use crate::images::{ImageId, ImageStore};
+use crate::geometry::{div255, Affine, Color, CornerRadii, DeviceRect, IRect, Point, Rect};
+use crate::glyphs::{Fonts, GlyphImage, GlyphKey, QuickState, MAX_CACHED_PPEM, SUBPIXELS};
+use crate::images::{ImageId, ImageStore, Images, Pixels};
 use crate::scan::{add_box, add_polygon, box_arcs, Arc, Outline, Rule, Scanner, SpanMask};
 use crate::shade::{Axis, GradientShade, ImageShade, Map, Period};
 use crate::svg::{Request, PIECE};
@@ -24,6 +24,7 @@ use image::{ExtendedColorType, ImageEncoder};
 use std::collections::HashMap;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc as Shared;
 use tiny_skia::{LineCap, Path, PathBuilder, Pixmap, PixmapRef, Stroke, StrokeDash};
 
 /// Why nothing could be rendered.
@@ -79,6 +80,18 @@ pub fn render_region(
     list: &DisplayList,
     images: &ImageStore,
     fonts: &FontContext,
+    scale: f32,
+    background: Color,
+    region: DeviceRect,
+) -> Result<Pixmap, RenderError> {
+    paint(list, images, fonts, scale, background, region)
+}
+
+/// Paints a region with fonts and images from any provider.
+pub(crate) fn paint(
+    list: &DisplayList,
+    images: &dyn Images,
+    fonts: &dyn Fonts,
     scale: f32,
     background: Color,
     region: DeviceRect,
@@ -151,14 +164,22 @@ enum Layer {
         clip: Clip,
         clips: Vec<Clip>,
         alpha: f32,
-        opacity: f32,
+        effect: Effect,
     },
+}
+
+/// What happens to a group when it is composited.
+#[derive(Clone, Copy)]
+enum Effect {
+    Opacity(f32),
+    /// The number of the mask, and the transform it was pushed under.
+    Mask(u32, Affine),
 }
 
 struct Painter<'a> {
     list: &'a DisplayList,
-    images: &'a ImageStore,
-    fonts: &'a FontContext,
+    images: &'a dyn Images,
+    fonts: &'a dyn Fonts,
     surface: Surface,
     clip: Clip,
     clips: Vec<Clip>,
@@ -169,7 +190,7 @@ struct Painter<'a> {
     alpha: f32,
     scanner: Scanner,
     /// Largest size each raster image is drawn at anywhere in the list.
-    needs: HashMap<ImageId, (f32, f32)>,
+    needs: HashMap<ImageId, (f32, f32), QuickState>,
     /// The last shadow mask; lists of cards use the same one over and over.
     blurred: Option<(BlurKey, Rc<Blurred>)>,
 }
@@ -179,41 +200,30 @@ struct Painter<'a> {
 /// an image twice that is drawn at two sizes.
 fn image_needs(
     list: &DisplayList,
-    images: &ImageStore,
+    images: &dyn Images,
     scale: f32,
-) -> HashMap<ImageId, (f32, f32)> {
-    let mut needs: HashMap<ImageId, (f32, f32)> = HashMap::new();
+) -> HashMap<ImageId, (f32, f32), QuickState> {
+    let mut needs: HashMap<ImageId, (f32, f32), QuickState> = HashMap::default();
     if list.images().is_empty() && list.tiled_images().is_empty() {
         return needs;
     }
     let mut ts = Affine::scale(scale, scale);
     let mut stack = Vec::new();
-    for command in list.commands() {
+    let mut add = |ts: &Affine, command: &Command| {
         let (id, need) = match *command {
-            Command::PushTransform(n) => {
-                stack.push(ts);
-                if let Some(t) = list.transforms().get(n as usize) {
-                    ts = ts.concat(t);
-                }
-                continue;
-            }
-            Command::PopTransform => {
-                ts = stack.pop().unwrap_or(ts);
-                continue;
-            }
             Command::Image(n) => {
                 let Some(d) = list.images().get(n as usize) else {
-                    continue;
+                    return;
                 };
-                let need = images.size(d.image).and_then(|size| {
-                    let place = Placement::new(&ts, d, size)?;
+                let need = images.natural(d.image).and_then(|size| {
+                    let place = Placement::new(ts, d, size)?;
                     Some(place.need(size, d.sampling))
                 });
                 (d.image, need)
             }
             Command::TiledImage(n) => {
                 let Some(d) = list.tiled_images().get(n as usize) else {
-                    continue;
+                    return;
                 };
                 let tile = d.tiling.tile;
                 let need = match d.sampling {
@@ -221,15 +231,34 @@ fn image_needs(
                         tile.width * ts.a.hypot(ts.b),
                         tile.height * ts.c.hypot(ts.d),
                     )),
-                    Sampling::Pixelated => images.size(d.image).map(|(w, h)| (w as f32, h as f32)),
+                    Sampling::Pixelated => {
+                        images.natural(d.image).map(|(w, h)| (w as f32, h as f32))
+                    }
                 };
                 (d.image, need)
             }
-            _ => continue,
+            _ => return,
         };
         if let Some((w, h)) = need.filter(|n| n.0.is_finite() && n.1.is_finite()) {
             let known = needs.entry(id).or_default();
             *known = (known.0.max(w), known.1.max(h));
+        }
+    };
+    for command in list.commands() {
+        match *command {
+            Command::PushTransform(n) => {
+                stack.push(ts);
+                if let Some(t) = list.transforms().get(n as usize) {
+                    ts = ts.concat(t);
+                }
+            }
+            Command::PopTransform => ts = stack.pop().unwrap_or(ts),
+            Command::PushMask(n) => {
+                for part in list.mask_parts(n) {
+                    add(&ts, &part.content);
+                }
+            }
+            _ => add(&ts, command),
         }
     }
     needs
@@ -329,7 +358,8 @@ impl Painter<'_> {
                         self.ts = ts;
                     }
                 }
-                Command::PushOpacity(opacity) => i = self.push_layer(i, opacity),
+                Command::PushOpacity(opacity) => i = self.push_opacity(i, opacity),
+                Command::PushMask(n) => i = self.push_mask(i, n),
                 Command::PopLayer => self.pop_layer(),
                 _ => self.draw(command),
             }
@@ -450,7 +480,7 @@ impl Painter<'_> {
 
     /// Starts the group whose content begins at command `start`. Returns the
     /// index of the next command to run.
-    fn push_layer(&mut self, start: usize, opacity: f32) -> usize {
+    fn push_opacity(&mut self, start: usize, opacity: f32) -> usize {
         let opacity = if opacity.is_nan() {
             1.0
         } else {
@@ -475,8 +505,34 @@ impl Painter<'_> {
         if draws <= 1 {
             return fold(self);
         }
-        let Some(surface) = Surface::new(area) else {
+        if !self.begin_group(area, Effect::Opacity(opacity)) {
             return fold(self);
+        }
+        start
+    }
+
+    /// Like [`push_opacity`](Self::push_opacity), for a mask. What cannot be
+    /// masked is not painted at all.
+    fn push_mask(&mut self, start: usize, mask: u32) -> usize {
+        let (end, bounds, _) = self.measure_group(start);
+        let mut covered = IRect::EMPTY;
+        for part in self.list.mask_parts(mask) {
+            if let Some(b) = self.list.bounds(&part.content).filter(|b| !b.is_empty()) {
+                covered = covered.union(&self.ts.map_rect(&b).round_out().inflate(1));
+            }
+        }
+        let area = bounds.intersect(&covered).intersect(&self.clip.rect);
+        let skip = area.is_empty() || !self.ts.is_finite() || self.layers.len() >= MAX_LAYERS;
+        if skip || !self.begin_group(area, Effect::Mask(mask, self.ts)) {
+            return end + 1;
+        }
+        start
+    }
+
+    /// Paints onto a new surface until the matching `PopLayer`.
+    fn begin_group(&mut self, area: IRect, effect: Effect) -> bool {
+        let Some(surface) = Surface::new(area) else {
+            return false;
         };
         let parent = std::mem::replace(&mut self.surface, surface);
         let clip = std::mem::replace(&mut self.clip, Clip::new(area));
@@ -485,9 +541,45 @@ impl Painter<'_> {
             clip,
             clips: std::mem::take(&mut self.clips),
             alpha: std::mem::replace(&mut self.alpha, 1.0),
-            opacity,
+            effect,
         });
-        start
+        true
+    }
+
+    /// Multiplies a group with a mask. Everything the mask does not cover
+    /// becomes transparent.
+    fn apply_mask(&mut self, group: &mut Surface, mask: u32, ts: Affine) {
+        let area = group.rect;
+        let outer = (
+            std::mem::replace(&mut self.clip, Clip::new(area)),
+            std::mem::replace(&mut self.ts, ts),
+            std::mem::replace(&mut self.alpha, 1.0),
+        );
+        let mut cover = vec![0u8; group.pixmap.data().len() / 4];
+        for part in self.list.mask_parts(mask) {
+            let Some(layer) = Surface::new(area) else {
+                break;
+            };
+            let below = std::mem::replace(&mut self.surface, layer);
+            self.draw(&part.content);
+            let layer = std::mem::replace(&mut self.surface, below);
+            let pixels = layer.pixmap.data().as_chunks::<4>().0;
+            for (c, p) in cover.iter_mut().zip(pixels) {
+                let v = match part.mode {
+                    MaskMode::Alpha => p[3],
+                    MaskMode::Luminance => luminance(p),
+                };
+                // CSS `mask-composite: add`.
+                *c = v + div255(u32::from(*c) * u32::from(255 - v));
+            }
+        }
+        (self.clip, self.ts, self.alpha) = outer;
+        let pixels = group.pixmap.data_mut().as_chunks_mut::<4>().0;
+        for (p, c) in pixels.iter_mut().zip(cover) {
+            if c < 255 {
+                *p = p.map(|v| div255(u32::from(v) * u32::from(c)));
+            }
+        }
     }
 
     /// Finds the end of a group (the index of its `PopLayer`), the device
@@ -500,7 +592,7 @@ impl Painter<'_> {
         let commands = self.list.commands();
         for (i, command) in commands.iter().enumerate().skip(start) {
             match *command {
-                Command::PushOpacity(_) => depth += 1,
+                Command::PushOpacity(_) | Command::PushMask(_) => depth += 1,
                 Command::PopLayer if depth == 0 => return (i, area, draws),
                 Command::PopLayer => depth -= 1,
                 Command::PushTransform(n) => {
@@ -533,12 +625,19 @@ impl Painter<'_> {
                 clip,
                 clips,
                 alpha,
-                opacity,
+                effect,
             }) => {
-                let group = std::mem::replace(&mut self.surface, parent);
+                let mut group = std::mem::replace(&mut self.surface, parent);
                 self.clip = clip;
                 self.clips = clips;
                 self.alpha = alpha;
+                let opacity = match effect {
+                    Effect::Opacity(o) => o,
+                    Effect::Mask(mask, ts) => {
+                        self.apply_mask(&mut group, mask, ts);
+                        1.0
+                    }
+                };
                 self.surface.blit(
                     &self.clip,
                     group.pixmap.data(),
@@ -640,7 +739,7 @@ impl Painter<'_> {
     // --- Images ---
 
     fn image(&mut self, d: &ImageDraw) {
-        let Some(size) = self.images.size(d.image) else {
+        let Some(size) = self.images.natural(d.image) else {
             return;
         };
         let Some(place) = Placement::new(&self.ts, d, size) else {
@@ -653,26 +752,23 @@ impl Painter<'_> {
             }
             let need = place.need(size, Sampling::Smooth);
             let request = Self::bounded_drawing(images, need);
-            images.with_drawing(d.image, request, |pixels| {
-                self.placed(pixels, &place, size, Sampling::Smooth);
-            });
+            if let Some(p) = images.drawing(d.image, request) {
+                self.placed(&p, &place, size, Sampling::Smooth);
+            }
             return;
         }
         let own = place.need(size, d.sampling);
         let need = self.needs.get(&d.image).copied().unwrap_or(own);
-        images.with_pixels(d.image, need.0, need.1, |pixels| {
-            self.placed(pixels, &place, size, d.sampling);
-        });
+        if let Some(p) = images.pixels(d.image, need) {
+            self.placed(&p, &place, size, d.sampling);
+        }
     }
 
     /// Draws `pixels`, a version of an image of size `size`, in its place.
-    fn placed(
-        &mut self,
-        pixels: PixmapRef,
-        place: &Placement,
-        size: (u32, u32),
-        sampling: Sampling,
-    ) {
+    fn placed(&mut self, pixels: &Pixels, place: &Placement, size: (u32, u32), sampling: Sampling) {
+        let Some(pixels) = pixels.view() else {
+            return;
+        };
         let smooth = sampling == Sampling::Smooth;
         let axis = |dest: f32, length: f32, src: (f32, f32), scale: f32, of: u32, have: u32| {
             let shrink = f64::from(have) / f64::from(of);
@@ -776,24 +872,24 @@ impl Painter<'_> {
                     x as i32 + column as i32 * piece,
                     y as i32 + row as i32 * piece,
                 );
-                let images = self.images;
-                images.with_drawing(id, request, |pixels| {
-                    let area = IRect {
-                        l,
-                        t,
-                        r: l + pixels.width() as i32,
-                        b: t + pixels.height() as i32,
-                    };
-                    self.surface
-                        .blit(&self.clip, pixels.data(), &area, &limit, alpha);
-                });
+                let Some(pixels) = self.images.drawing(id, request) else {
+                    continue;
+                };
+                let area = IRect {
+                    l,
+                    t,
+                    r: l + pixels.width as i32,
+                    b: t + pixels.height as i32,
+                };
+                self.surface
+                    .blit(&self.clip, &pixels.data, &area, &limit, alpha);
             }
         }
     }
 
     /// The whole of an SVG document for further scaling, not larger than a
     /// quarter of the image budget.
-    fn bounded_drawing(images: &ImageStore, (w, h): (f32, f32)) -> Request {
+    fn bounded_drawing(images: &dyn Images, (w, h): (f32, f32)) -> Request {
         const SIDE: f32 = 4096.0;
         let (w, h) = (w.max(1.0), h.max(1.0));
         let most = (images.budget() / 16).max(1 << 16) as f32;
@@ -804,7 +900,7 @@ impl Painter<'_> {
 
     fn tiled_image(&mut self, d: &TiledImage) {
         let t = &d.tiling;
-        let (Some(size), Some(_)) = (self.images.size(d.image), periods(t)) else {
+        let (Some(size), Some(_)) = (self.images.natural(d.image), periods(t)) else {
             return;
         };
         if !(t.repeat_x || t.repeat_y) {
@@ -838,7 +934,10 @@ impl Painter<'_> {
         let need = (t.tile.width * sx, t.tile.height * sy);
         let images = self.images;
         let known = self.needs.get(&d.image).copied();
-        let paint = |pixels: PixmapRef| {
+        let mut paint = |pixels: Option<Shared<Pixels>>| {
+            let Some(pixels) = pixels.as_ref().and_then(|p| p.view()) else {
+                return;
+            };
             let axis = |period: Period, have: u32| Axis {
                 period,
                 start: 0.0,
@@ -860,13 +959,13 @@ impl Painter<'_> {
                 }
             };
             let request = Self::bounded_drawing(images, (near(need.0), near(need.1)));
-            images.with_drawing(d.image, request, paint);
+            paint(images.drawing(d.image, request));
         } else {
             let need = known.unwrap_or(match smooth {
                 true => need,
                 false => (size.0 as f32, size.1 as f32),
             });
-            images.with_pixels(d.image, need.0, need.1, paint);
+            paint(images.pixels(d.image, need));
         }
     }
 
@@ -1291,14 +1390,16 @@ impl Painter<'_> {
         let steps = f32::from(SUBPIXELS);
         let x = (at.x * steps).round() as i64;
         let key = GlyphKey {
-            font: run.font,
+            font: run.font.0,
             ppem_bits: ppem.to_bits(),
             glyph,
             subpixel: x.rem_euclid(i64::from(SUBPIXELS)) as u8,
         };
-        let image = self.fonts.glyph_image(key);
         let x = x.div_euclid(i64::from(SUBPIXELS)) as i32;
-        self.blit_glyph(&image, x, at.y.round() as i32, color);
+        let fonts = self.fonts;
+        fonts.glyph(key, &mut |image| {
+            self.blit_glyph(image, x, at.y.round() as i32, color);
+        });
     }
 
     fn blit_glyph(&mut self, image: &GlyphImage, x: i32, y: i32, color: Color) {
@@ -1325,24 +1426,34 @@ impl Painter<'_> {
     /// Draws a glyph that is too large to cache, or rotated or skewed.
     fn large_glyph(&mut self, run: &TextRun, glyph: u16, at: Point, color: Color) {
         let place = self.ts.concat(&Affine::translate(at.x, at.y));
-        if !self.fonts.has_bitmap(run.font, glyph) {
+        let fonts = self.fonts;
+        let Some(font) = fonts.face(run.font) else {
+            return;
+        };
+        if !font.has_bitmap(glyph) {
             // The curves are exact at any scale, so the CSS size will do.
-            if let Some(path) = self.fonts.glyph_path(run.font, glyph, run.size) {
+            if let Some(path) = font.glyph_path(glyph, run.size) {
                 self.fill_path(&path, color, &place);
             }
             return;
         }
         let ppem = (run.size * self.ts.mean_scale()).clamp(1.0, MAX_CACHED_PPEM);
-        let image = self.fonts.glyph_image(GlyphKey {
-            font: run.font,
+        let key = GlyphKey {
+            font: run.font.0,
             ppem_bits: ppem.to_bits(),
             glyph,
             subpixel: 0,
+        };
+        fonts.glyph(key, &mut |image| {
+            self.scaled_glyph(image, run.size / ppem, &place, color);
         });
+    }
+
+    /// Draws a glyph image scaled by `k` through a transform.
+    fn scaled_glyph(&mut self, image: &GlyphImage, k: f32, place: &Affine, color: Color) {
         let Some(pixels) = PixmapRef::from_bytes(&image.data, image.width, image.height) else {
             return;
         };
-        let k = run.size / ppem;
         let map = place
             .concat(&Affine::scale(k, k))
             .concat(&Affine::translate(image.left as f32, image.top as f32));
@@ -1369,7 +1480,7 @@ impl Painter<'_> {
             return;
         }
         let color = d.color.fade(self.alpha);
-        let m = self.fonts.metrics(run.font, run.size);
+        let m = self.fonts.font_metrics(run.font, run.size);
         let pixel = 1.0 / self.ts.mean_scale().max(1e-3);
         let (center, natural) = if line == DecorationLines::UNDERLINE {
             (m.underline_offset, m.underline_thickness)
@@ -1431,6 +1542,12 @@ impl Painter<'_> {
             self.pop_clip();
         }
     }
+}
+
+/// Brightness of a premultiplied pixel, times its alpha.
+fn luminance(p: &[u8; 4]) -> u8 {
+    let [r, g, b] = [p[0], p[1], p[2]].map(u32::from);
+    ((r * 13933 + g * 46871 + b * 4732 + (1 << 15)) >> 16) as u8
 }
 
 /// Turns tiles into periods, or `None` if they are empty.

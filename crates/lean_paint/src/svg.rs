@@ -3,6 +3,7 @@
 //! Parsing and drawing are done by `usvg` and `resvg`. Scripts and links to
 //! other files are never followed, and text is not drawn.
 
+use crate::geometry::Color;
 use crate::images::Pixels;
 use crate::svg_depth::is_shallow;
 use std::borrow::Cow;
@@ -59,6 +60,88 @@ pub struct IntrinsicSize {
     pub height: Option<f32>,
     /// Width divided by height, if known.
     pub ratio: Option<f32>,
+}
+
+/// What the page decides for an inline `<svg>` element; see
+/// [`ImageStore::add_svg_with`](crate::ImageStore::add_svg_with).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct InlineSvg {
+    /// The computed `color`, which `currentColor` stands for.
+    pub color: Color,
+    /// The computed `fill` of the element if a style sheet sets it. `None`
+    /// leaves the one in the text, or else black.
+    pub fill: Option<Color>,
+    /// The size of the content box in CSS pixels. `None` leaves the one in the
+    /// text. The image is drawn sharply at any size; this is what its natural
+    /// size and ratio become.
+    pub size: Option<(f32, f32)>,
+}
+
+/// Makes a document of its own from a serialised `<svg>` element.
+pub(crate) fn inline_document(text: &str, style: &InlineSvg) -> Option<String> {
+    let text = text.trim();
+    let name_end = 1 + text
+        .strip_prefix('<')?
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')?;
+    // Without its namespaces the text cannot be parsed, so they come first.
+    // The tag ends at the first `>` outside of quotes.
+    let mut quote = None;
+    let tag_end = text.char_indices().find_map(|(i, c)| match quote {
+        Some(q) => {
+            if c == q {
+                quote = None;
+            }
+            None
+        }
+        None if c == '"' || c == '\'' => {
+            quote = Some(c);
+            None
+        }
+        None => (c == '>').then_some(i),
+    })?;
+    let tag = &text[..tag_end];
+    let mut out = String::with_capacity(text.len() + 128);
+    out.push_str(&text[..name_end]);
+    if !text[1..name_end].contains(':') && !tag.contains("xmlns=") {
+        out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+    }
+    if text.contains("xlink:") && !tag.contains("xmlns:xlink") {
+        out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+    }
+    out.push_str(&text[name_end..]);
+
+    let doc = parse(&out)?;
+    let root = doc.root_element();
+    let css = |c: Color| {
+        let alpha = f32::from(c.a) / 255.0;
+        format!("rgba({},{},{},{alpha})", c.r, c.g, c.b)
+    };
+    // A style attribute wins over all other ways to set a property.
+    let mut rules = root.attribute("style").unwrap_or_default().to_owned();
+    if !rules.trim_end().is_empty() && !rules.trim_end().ends_with(';') {
+        rules.push(';');
+    }
+    rules.push_str(&format!("color:{}", css(style.color)));
+    if let Some(fill) = style.fill {
+        rules.push_str(&format!(";fill:{}", css(fill)));
+    }
+    let mut set = vec![("style", escape(&rules))];
+    if let Some((w, h)) = style.size {
+        if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+            return None;
+        }
+        set.push(("width", w.to_string()));
+        set.push(("height", h.to_string()));
+    }
+    with_attributes(&out, &root, &set)
+}
+
+/// Escapes the value of an attribute.
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;")
 }
 
 /// Cheap test for something that could be an SVG document.
@@ -234,15 +317,22 @@ fn with_viewport(text: &str, w: f32, h: f32) -> Option<Cow<'_, str>> {
     if fits(w, h) {
         return Some(Cow::Borrowed(text));
     }
-    // Replaces the attributes from the back, so that ranges stay valid.
+    let set = [("width", w.to_string()), ("height", h.to_string())];
+    with_attributes(text, &root, &set).map(Cow::Owned)
+}
+
+/// The text of a document with some attributes of its root element replaced.
+/// The values must be escaped.
+fn with_attributes(text: &str, root: &Node, set: &[(&str, String)]) -> Option<String> {
+    // Replaces from the back, so that ranges stay valid.
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let start = root.range().start;
     let name = text.get(start..)?;
     let name_end = start + name.find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')?;
-    for (name, value) in [("width", w), ("height", h)] {
+    for (name, value) in set {
         let attribute = root
             .attributes()
-            .find(|a| a.name() == name && a.namespace().is_none());
+            .find(|a| a.name() == *name && a.namespace().is_none());
         let new = format!("{name}=\"{value}\"");
         edits.push(match attribute {
             Some(a) => (a.range(), new),
@@ -257,7 +347,7 @@ fn with_viewport(text: &str, w: f32, h: f32) -> Option<Cow<'_, str>> {
         }
         out.replace_range(range, &new);
     }
-    Some(Cow::Owned(out))
+    Some(out)
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use harfrust::{Buffer, ShapePlan};
 use skrifa::Font;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 /// Identifies a face with its synthesised settings inside one [`FontContext`].
@@ -182,7 +183,8 @@ pub struct FontMemory {
 /// Finds, loads, shapes with and rasterises fonts.
 ///
 /// Methods take `&self`; the caches use interior mutability. The type is
-/// `Send` but not `Sync`, so use one context per thread.
+/// `Send` but not `Sync`, so use one context per thread. To paint on another
+/// thread, hand it [`RasterAssets`](crate::RasterAssets).
 pub struct FontContext {
     pub(crate) inner: RefCell<Inner>,
     pub(crate) glyphs: RefCell<GlyphCache>,
@@ -211,6 +213,19 @@ pub(crate) struct Record {
     key: RecordKey,
     /// Range of the optical size axis, if the face has one that is not set yet.
     opsz: Option<(f32, f32)>,
+    /// Names the face among those of all contexts.
+    face: u32,
+}
+
+/// What rasterising needs of a font: its parsed file, which is shared, and the
+/// synthesised settings.
+#[derive(Clone)]
+pub(crate) struct SharedFont {
+    pub font: Font,
+    /// Unique in the process, unlike a [`FontId`].
+    pub face: u32,
+    pub embolden: bool,
+    pub skew: i8,
 }
 
 pub(crate) struct Loaded {
@@ -252,6 +267,8 @@ pub(crate) struct Inner {
     /// Reused between shaping calls.
     pub buffer: Option<Buffer>,
 }
+
+static NEXT_FACE: AtomicU32 = AtomicU32::new(0);
 
 /// Fallback results kept per stack before starting over.
 const MAX_CACHED_CHARS: usize = 4096;
@@ -504,17 +521,24 @@ impl FontContext {
         self.glyphs.borrow_mut().trim_to(keep)
     }
 
-    pub(crate) fn font(&self, id: FontId) -> Option<Font> {
-        Some(self.inner.borrow_mut().load(id)?.font.clone())
+    /// The number of the face behind an id.
+    pub(crate) fn face_number(&self, id: FontId) -> Option<u32> {
+        let inner = self.inner.borrow();
+        inner.records.get(id.0 as usize).map(|r| r.face)
     }
 
-    /// Fake bold and slant in degrees for a font.
-    pub(crate) fn synthesis(&self, id: FontId) -> (bool, i8) {
-        self.inner
-            .borrow()
-            .records
-            .get(id.0 as usize)
-            .map_or((false, 0), |r| (r.key.embolden, r.key.skew))
+    /// A font for use on any thread. Loads it if necessary; the copy shares
+    /// the data and stays valid when this context evicts the font.
+    pub(crate) fn share(&self, id: FontId) -> Option<SharedFont> {
+        let inner = &mut *self.inner.borrow_mut();
+        let font = inner.load(id)?.font.clone();
+        let record = inner.records.get(id.0 as usize)?;
+        Some(SharedFont {
+            font,
+            face: record.face,
+            embolden: record.key.embolden,
+            skew: record.key.skew,
+        })
     }
 }
 
@@ -527,7 +551,7 @@ pub(crate) fn clean_size(size: f32) -> f32 {
     }
 }
 
-fn scaled_metrics(font: &Font, size: f32) -> FontMetrics {
+pub(crate) fn scaled_metrics(font: &Font, size: f32) -> FontMetrics {
     let m = font.metrics().scaled_f32(size);
     let s = font.style_metrics().scaled_f32(size);
     let line = m.h_line();
@@ -709,6 +733,7 @@ impl Inner {
         self.records.push(Record {
             key: key.clone(),
             opsz,
+            face: NEXT_FACE.fetch_add(1, Ordering::Relaxed),
         });
         self.ids.insert(key, id);
         id
