@@ -16,6 +16,7 @@ use crate::strings::{js_name, js_str, to_js_string, with_str};
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
     macro_rules! add {
         ($($name:literal: $f:expr,)*) => {$({
+            crate::snapshot::record_function($f);
             let f = v8::FunctionTemplate::new(s, $f);
             natives.set(js_name(s, $name).into(), f.into());
         })*};

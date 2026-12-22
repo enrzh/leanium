@@ -18,7 +18,7 @@ use crate::modules::{self, ModuleScript};
 use crate::mutation::Mutations;
 use crate::platform::{self, JsMode};
 use crate::scripts::{self, ResourceRequest};
-use crate::state::{Shared, State, MIN_COLLECT};
+use crate::state::{Hooks, Shared, State, MIN_COLLECT};
 use crate::strings::js_str;
 
 /// One function; the parts share its scope.
@@ -178,7 +178,7 @@ impl JsRuntime {
     /// Like [`JsRuntime::new`], but a failure gives the document back.
     pub fn new_or_return(
         config: JsConfig,
-        mut host: Box<dyn JsHost>,
+        host: Box<dyn JsHost>,
         document: Document,
         url: &str,
     ) -> Result<JsRuntime, Box<(JsError, Document)>> {
@@ -196,29 +196,17 @@ impl JsRuntime {
             // V8 divides the young generation into three such parts.
             params = params.set_max_young_generation_size_in_bytes(bytes * 3);
         }
+        let snapshot = crate::snapshot::blob(config.mode);
+        if let Some(blob) = snapshot.clone() {
+            params = params
+                .snapshot_blob(blob)
+                .external_references(std::borrow::Cow::Borrowed(crate::snapshot::references()));
+        }
         let mut isolate = v8::Isolate::new(params);
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
 
-        let mut state = State::new(document, url);
-        state.user_agent = config.user_agent;
-        state.language = config.language;
-        state.viewport = config.viewport;
-        state.device_pixel_ratio = config.device_pixel_ratio;
-        let time_origin = Cell::new(host.now());
-        let shared = Rc::new(Shared {
-            state: RefCell::new(state),
-            queues: RefCell::new(Queues::default()),
-            host: RefCell::new(host),
-            templates: OnceCell::new(),
-            interfaces: RefCell::default(),
-            modules: RefCell::default(),
-            interrupt: OnceCell::new(),
-            out_of_memory: Cell::new(None),
-            buffer_refused,
-            limit_raised: Cell::new(None),
-            time_origin,
-        });
+        let shared = new_shared(&config, host, document, url, buffer_refused);
         ffi::set_shared(&mut isolate, &shared);
         // The cells are fresh, so `set` cannot fail.
         let _ = shared.interrupt.set(isolate.thread_safe_handle());
@@ -229,8 +217,13 @@ impl JsRuntime {
 
         let context = {
             v8::scope!(let scope, &mut isolate);
-            let _ = shared.templates.set(Templates::new(scope));
-            new_context(scope)
+            if snapshot.is_some() {
+                // The templates come out of the snapshot with the context.
+                shared.from_snapshot.set(true);
+            } else {
+                let _ = shared.templates.set(Templates::new(scope));
+            }
+            make_context(scope)
         };
         ffi::leave_new(&isolate);
         let context = match context {
@@ -303,6 +296,13 @@ impl JsRuntime {
                 }
             }
         })
+    }
+
+    /// Whether this runtime was made from the embedded startup snapshot. It is
+    /// not if the snapshot is stale or `LEAN_JS_SNAPSHOT=0` is set; the
+    /// behaviour is the same, only start-up is slower.
+    pub fn uses_snapshot(&self) -> bool {
+        self.shared.from_snapshot.get()
     }
 
     /// Whether any timer is set.
@@ -576,7 +576,7 @@ impl JsRuntime {
         });
         let entered = Entered::new(&mut self.isolate);
         v8::scope!(let scope, &mut *entered.0);
-        self.context = new_context(scope)?;
+        self.context = make_context(scope)?;
         scope.context_disposed_notification(v8::ContextDependants::NoDependants);
         Ok(old)
     }
@@ -703,9 +703,94 @@ enum Target {
     Node(NodeId),
 }
 
+/// The state callbacks reach, for a runtime that has just been made.
+pub(crate) fn new_shared(
+    config: &JsConfig,
+    mut host: Box<dyn JsHost>,
+    document: Document,
+    url: &str,
+    buffer_refused: Arc<AtomicBool>,
+) -> Rc<Shared> {
+    let mut state = State::new(document, url);
+    state.user_agent.clone_from(&config.user_agent);
+    state.language.clone_from(&config.language);
+    state.viewport = config.viewport;
+    state.device_pixel_ratio = config.device_pixel_ratio;
+    let time_origin = Cell::new(host.now());
+    Rc::new(Shared {
+        state: RefCell::new(state),
+        queues: RefCell::new(Queues::default()),
+        host: RefCell::new(host),
+        templates: OnceCell::new(),
+        interfaces: RefCell::default(),
+        modules: RefCell::default(),
+        interrupt: OnceCell::new(),
+        out_of_memory: Cell::new(None),
+        buffer_refused,
+        limit_raised: Cell::new(None),
+        time_origin,
+        from_snapshot: Cell::new(false),
+    })
+}
+
+/// A context from the embedded snapshot, set up for the document.
+fn context_from_snapshot(
+    scope: &mut v8::PinScope<'_, '_, ()>,
+) -> Result<v8::Global<v8::Context>, JsError> {
+    let failed = || JsError::new(JsErrorKind::Config, "could not set up the context");
+    let shared = ffi::shared(scope);
+    let context = v8::Context::from_snapshot(scope, 0, v8::ContextOptions::default())
+        .ok_or_else(failed)?;
+    let scope = &mut v8::ContextScope::new(scope, context);
+    if shared.templates.get().is_none() {
+        let templates = Templates::load(scope).ok_or_else(failed)?;
+        let _ = shared.templates.set(templates);
+    }
+    let window = context.global(scope);
+    let key = crate::snapshot::hooks_key(scope);
+    let list = window
+        .get_private(scope, key)
+        .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+        .ok_or_else(failed)?;
+    let hooks = Hooks::from_values(scope, |i| {
+        list.get_index(scope, i).unwrap_or_else(|| v8::undefined(scope).into())
+    });
+    let document = {
+        let key = js_str(scope, "document");
+        let object = window
+            .get(scope, key.into())
+            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            .ok_or_else(failed)?;
+        let state = &mut *shared.state.borrow_mut();
+        let root = state.doc.root();
+        ffi::set_field(object, 0, root.index() as u32);
+        state.wrappers.insert(root, v8::Global::new(scope, object));
+        object
+    };
+    let _ = document;
+    let configure = hooks.configure.clone().ok_or_else(failed)?;
+    shared.state.borrow_mut().hooks = hooks;
+    v8::tc_scope!(let tc, scope);
+    let configure = v8::Local::new(tc, configure);
+    if configure.call(tc, window.into(), &[]).is_none() {
+        return Err(event_loop::caught(tc));
+    }
+    Ok(v8::Global::new(tc, context))
+}
+
+/// Creates a context for the document: from the snapshot if the isolate has
+/// one, else from the templates by running the prelude.
+fn make_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::Context>, JsError> {
+    if ffi::shared(scope).from_snapshot.get() {
+        context_from_snapshot(scope)
+    } else {
+        new_context(scope)
+    }
+}
+
 /// Creates a context for the document in the shared state and runs the
 /// prelude in it.
-fn new_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::Context>, JsError> {
+pub(crate) fn new_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::Context>, JsError> {
     let failed = || JsError::new(JsErrorKind::Config, "could not set up the context");
     let shared = ffi::shared(scope);
     let templates = shared.templates.get().ok_or_else(failed)?;

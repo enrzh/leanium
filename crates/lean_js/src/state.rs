@@ -41,6 +41,9 @@ pub(crate) struct Shared {
     pub limit_raised: Cell<Option<usize>>,
     /// `now()` when the document was loaded.
     pub time_origin: Cell<f64>,
+    /// Whether the isolate was made from a snapshot, so that contexts come
+    /// from it too and the templates are the ones it holds.
+    pub from_snapshot: Cell<bool>,
 }
 
 pub(crate) struct State {
@@ -98,6 +101,34 @@ pub(crate) struct Hooks {
     pub construct: Option<v8::Global<v8::Function>>,
     /// Prepares the document for being shown without its shadow trees.
     pub finish: Option<v8::Global<v8::Function>>,
+    /// Applies the page's URL and the embedder's settings to a context that
+    /// came from a snapshot.
+    pub configure: Option<v8::Global<v8::Function>>,
+}
+
+impl Hooks {
+    /// The hooks from the values `native.hooks` was called with.
+    pub fn from_values<'s>(
+        scope: &v8::PinScope<'s, '_, ()>,
+        get: impl Fn(u32) -> v8::Local<'s, v8::Value>,
+    ) -> Hooks {
+        let function = |i| {
+            v8::Local::<v8::Function>::try_from(get(i))
+                .ok()
+                .map(|f| v8::Global::new(scope, f))
+        };
+        Hooks {
+            dom_exception: function(0),
+            fire: function(1),
+            fetch_done: function(2),
+            deliver: function(3),
+            reactions: function(4),
+            decorate: function(5),
+            construct: function(6),
+            finish: function(7),
+            configure: function(8),
+        }
+    }
 }
 
 impl State {

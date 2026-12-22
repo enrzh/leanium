@@ -103,6 +103,11 @@ pub(crate) struct Interfaces {
 }
 
 impl Interfaces {
+    /// Whether no interface has been made yet.
+    pub fn is_empty(&self) -> bool {
+        self.made.iter().all(Option::is_none)
+    }
+
     /// Prototypes belong to a context; a new one needs its members again.
     pub fn new_context(&mut self) {
         for made in self.made.iter_mut().flatten() {
@@ -217,6 +222,11 @@ pub(crate) fn instance_template<'s>(
         scope,
         &interfaces.made[row].as_ref()?.instance,
     ))
+}
+
+/// Notes the callbacks that [`install`] hands to V8, for snapshots.
+pub(crate) fn record_references() {
+    crate::snapshot::record_lazy(lazy_interface);
 }
 
 /// Defines the interfaces on `window` as properties that resolve on first use.

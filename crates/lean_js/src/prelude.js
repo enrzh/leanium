@@ -15,7 +15,8 @@
     Element, HTMLElement, SVGElement, NodeList, HTMLCollection, DocumentType,
   } = window;
   const document = window.document;
-  const [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
+  // `let`: a runtime made from a snapshot sets them again in `configure`.
+  let [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
 
   const expose = (name, value) =>
     defineProperty(window, name, { value, writable: true, configurable: true, enumerable: false });
@@ -713,12 +714,16 @@ ${source}
   tag(Navigator);
   expose('Navigator', Navigator);
 
-  const timeOrigin = Date.now();
+  let timeOrigin = Date.now();
   const timing = {};
   for (const name of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
     'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
     'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
     'loadEventStart', 'loadEventEnd']) timing[name] = timeOrigin;
+  const resetTiming = () => {
+    timeOrigin = Date.now();
+    for (const name in timing) timing[name] = timeOrigin;
+  };
   const entry = (name, entryType, startTime, duration, detail = null) => ({
     name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
   });

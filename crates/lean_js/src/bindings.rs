@@ -12,6 +12,7 @@ use crate::event_loop::{now, Call};
 use crate::ffi;
 use crate::host::{FetchRequest, LogLevel};
 use crate::scripts::settle;
+use crate::snapshot;
 use crate::state::State;
 use crate::strings::{js_name, js_str, to_js_string, with_str};
 use crate::web;
@@ -39,6 +40,23 @@ pub(crate) struct Templates {
     html_collection: v8::Global<v8::ObjectTemplate>,
 }
 
+/// The interfaces exposed on `window`, in the order `Templates::new` makes them.
+const INTERFACE_NAMES: [&str; 13] = [
+    "EventTarget",
+    "Node",
+    "Document",
+    "DocumentFragment",
+    "DocumentType",
+    "CharacterData",
+    "Text",
+    "Comment",
+    "Element",
+    "HTMLElement",
+    "SVGElement",
+    "NodeList",
+    "HTMLCollection",
+];
+
 // ----- building templates -----
 
 /// Adds members to the prototype of one interface.
@@ -55,6 +73,9 @@ impl<'s> Interface<'s> {
         parent: Option<&Interface<'s>>,
         fields: usize,
     ) -> Self {
+        snapshot::record_function(construct_event_target);
+        snapshot::record_function(construct_html_element);
+        snapshot::record_function(illegal_constructor);
         let template = if name == "EventTarget" {
             v8::FunctionTemplate::new(scope, construct_event_target)
         } else if name == "HTMLElement" {
@@ -79,9 +100,10 @@ impl<'s> Interface<'s> {
     fn function(
         &self,
         scope: &v8::PinScope<'s, '_, ()>,
-        callback: impl v8::MapFnTo<v8::FunctionCallback>,
+        callback: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
+        snapshot::record_function(callback);
         v8::FunctionTemplate::builder(callback)
             .signature(self.signature)
             .length(length)
@@ -94,7 +116,7 @@ impl<'s> Interface<'s> {
         scope: &v8::PinScope<'s, '_, ()>,
         name: &str,
         length: i32,
-        callback: impl v8::MapFnTo<v8::FunctionCallback>,
+        callback: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
     ) {
         let f = self.function(scope, callback, length);
         self.proto.set(js_name(scope, name).into(), f.into());
@@ -104,7 +126,7 @@ impl<'s> Interface<'s> {
         &self,
         scope: &v8::PinScope<'s, '_, ()>,
         name: &str,
-        get: impl v8::MapFnTo<v8::FunctionCallback>,
+        get: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
     ) {
         let get = self.function(scope, get, 0);
         self.proto.set_accessor_property(
@@ -119,8 +141,8 @@ impl<'s> Interface<'s> {
         &self,
         scope: &v8::PinScope<'s, '_, ()>,
         name: &str,
-        get: impl v8::MapFnTo<v8::FunctionCallback>,
-        set: impl v8::MapFnTo<v8::FunctionCallback>,
+        get: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
+        set: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
     ) {
         let get = self.function(scope, get, 0);
         let set = self.function(scope, set, 1);
@@ -248,22 +270,24 @@ impl Templates {
         window_functions(s, global);
 
         let interfaces = [
-            ("EventTarget", &event_target),
-            ("Node", &node),
-            ("Document", &document),
-            ("DocumentFragment", &fragment),
-            ("DocumentType", &doctype),
-            ("CharacterData", &chardata),
-            ("Text", &text),
-            ("Comment", &comment),
-            ("Element", &element),
-            ("HTMLElement", &html_element),
-            ("SVGElement", &svg_element),
-            ("NodeList", &node_list),
-            ("HTMLCollection", &html_collection),
+            &event_target,
+            &node,
+            &document,
+            &fragment,
+            &doctype,
+            &chardata,
+            &text,
+            &comment,
+            &element,
+            &html_element,
+            &svg_element,
+            &node_list,
+            &html_collection,
         ]
-        .map(|(name, i)| (name, v8::Global::new(s, i.template)))
-        .into();
+        .iter()
+        .zip(INTERFACE_NAMES)
+        .map(|(i, name)| (name, v8::Global::new(s, i.template)))
+        .collect();
         Templates {
             global: v8::Global::new(s, global),
             natives: v8::Global::new(s, natives),
@@ -280,6 +304,67 @@ impl Templates {
             node_list: node_list.instance(s),
             html_collection: html_collection.instance(s),
         }
+    }
+
+    /// Adds every template to the isolate's snapshot, in the order
+    /// [`Templates::load`] reads them back.
+    pub fn store(&self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        macro_rules! put {
+            ($($g:expr),* $(,)?) => {$({
+                let local = v8::Local::new(scope, $g);
+                scope.add_isolate_data(local);
+            })*};
+        }
+        put!(&self.global, &self.natives);
+        for (_, template) in &self.interfaces {
+            put!(template);
+        }
+        put!(
+            &self.document,
+            &self.fragment,
+            &self.doctype,
+            &self.text,
+            &self.comment,
+            &self.element,
+            &self.html_element,
+            &self.html_function,
+            &self.svg_element,
+            &self.node_list,
+            &self.html_collection,
+        );
+    }
+
+    /// The templates a snapshot holds; the isolate must have been made from it.
+    pub fn load(scope: &mut v8::PinScope<'_, '_>) -> Option<Templates> {
+        let next = std::cell::Cell::new(0usize);
+        macro_rules! get {
+            ($t:ty) => {{
+                let local = scope.get_isolate_data_from_snapshot_once::<$t>(next.replace(next.get() + 1)).ok()?;
+                v8::Global::new(scope, local)
+            }};
+        }
+        let global = get!(v8::ObjectTemplate);
+        let natives = get!(v8::ObjectTemplate);
+        let interfaces = INTERFACE_NAMES
+            .iter()
+            .map(|&name| Some((name, get!(v8::FunctionTemplate))))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Templates {
+            global,
+            natives,
+            interfaces,
+            document: get!(v8::ObjectTemplate),
+            fragment: get!(v8::ObjectTemplate),
+            doctype: get!(v8::ObjectTemplate),
+            text: get!(v8::ObjectTemplate),
+            comment: get!(v8::ObjectTemplate),
+            element: get!(v8::ObjectTemplate),
+            html_element: get!(v8::ObjectTemplate),
+            html_function: get!(v8::FunctionTemplate),
+            svg_element: get!(v8::ObjectTemplate),
+            node_list: get!(v8::ObjectTemplate),
+            html_collection: get!(v8::ObjectTemplate),
+        })
     }
 
     pub fn global<'s>(
@@ -336,6 +421,7 @@ fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s>
     let i = Interface::new(scope, name, None, collections::FIELDS);
     i.getter(scope, "length", collection_length);
     i.method(scope, "item", 1, collection_item);
+    snapshot::record_indexed(indexed_getter, indexed_query, indexed_enumerator);
     let handler = v8::IndexedPropertyHandlerConfiguration::new()
         .getter(indexed_getter)
         .query(indexed_query)
@@ -352,8 +438,9 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
         s: &v8::PinScope<'_, '_, ()>,
         natives: v8::Local<v8::ObjectTemplate>,
         name: &str,
-        callback: impl v8::MapFnTo<v8::FunctionCallback>,
+        callback: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
     ) {
+        snapshot::record_function(callback);
         let f = v8::FunctionTemplate::new(s, callback);
         natives.set(js_name(s, name).into(), f.into());
     }
@@ -373,8 +460,9 @@ fn window_functions(s: &v8::PinScope<'_, '_, ()>, global: v8::Local<v8::ObjectTe
         global: v8::Local<v8::ObjectTemplate>,
         name: &str,
         length: i32,
-        callback: impl v8::MapFnTo<v8::FunctionCallback>,
+        callback: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
     ) {
+        snapshot::record_function(callback);
         let f = v8::FunctionTemplate::builder(callback)
             .length(length)
             .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -1739,23 +1827,9 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
-/// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct, finish)`
+/// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct, finish, configure)`
 fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
-    let function = |i| {
-        v8::Local::<v8::Function>::try_from(args.get(i))
-            .ok()
-            .map(|f| v8::Global::new(scope, f))
-    };
-    let hooks = crate::state::Hooks {
-        dom_exception: function(0),
-        fire: function(1),
-        fetch_done: function(2),
-        deliver: function(3),
-        reactions: function(4),
-        decorate: function(5),
-        construct: function(6),
-        finish: function(7),
-    };
+    let hooks = crate::state::Hooks::from_values(scope, |i| args.get(i as i32));
     ffi::shared(scope).state.borrow_mut().hooks = hooks;
 }
 

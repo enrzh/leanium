@@ -42,6 +42,7 @@ mod platform;
 mod runtime;
 mod scripts;
 mod selector;
+mod snapshot;
 mod state;
 mod strings;
 mod web;
@@ -53,4 +54,6 @@ pub use modules::ModuleScript;
 pub use mutation::{MutationRecord, Mutations};
 pub use platform::JsMode;
 pub use runtime::{InterruptHandle, JsConfig, JsMemory, JsRuntime, JsValue};
+#[doc(hidden)]
+pub use snapshot::{build as build_snapshot, staleness as snapshot_staleness, Staleness as SnapshotStaleness};
 pub use scripts::{script_kind, ResourceKind, ResourceRequest, ScriptKind};

@@ -39,18 +39,10 @@
     window, self: window, frames: window, parent: window, top: window, length: 0,
     navigator: new Navigator(only), performance, fetch, history: new History(only),
     customElements: new CustomElementRegistry(only),
-    innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
-    devicePixelRatio: pixelRatio, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
+    scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
     screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
-    screen: {
-      width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight,
-      colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() {} },
-    },
-    visualViewport: Object.assign(new EventTarget(), {
-      width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
-    }),
     localStorage: new Storage(only), sessionStorage: new Storage(only),
-    origin: parts.origin, isSecureContext: parts.protocol !== 'http:', crossOriginIsolated: false,
+    crossOriginIsolated: false,
     closed: false, opener: null, frameElement: null, name: '', status: '',
     getComputedStyle, getSelection, CSS,
     matchMedia: (media) => new MediaQueryList(only, `${media}`),
@@ -74,6 +66,28 @@
     },
     cancelIdleCallback(id) { clearTimeout(id); },
   });
+  // What depends on the page's URL and the embedder's settings. A context from
+  // a snapshot is made without them and gets them from `configure`.
+  const applyEnvironment = () => define(window, {
+    innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
+    devicePixelRatio: pixelRatio,
+    screen: {
+      width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight,
+      colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() {} },
+    },
+    visualViewport: Object.assign(new EventTarget(), {
+      width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
+    }),
+    origin: parts.origin, isSecureContext: parts.protocol !== 'http:',
+  });
+  applyEnvironment();
+  const configure = () => {
+    [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
+    href = startUrl;
+    splitUrl();
+    resetTiming();
+    applyEnvironment();
+  };
   expose('console', console);
   defineProperty(window, 'document', { value: document, enumerable: true });
 
@@ -86,5 +100,6 @@
     decorate,
     construct,
     hideUnslotted,
+    configure,
   );
 })

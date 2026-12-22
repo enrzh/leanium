@@ -127,16 +127,22 @@ fn startup(config: JsConfig) {
     let after = footprint();
     let m = first.memory_usage();
     let rounds = 20;
+    let (mut create, mut drop_time) = (f64::INFINITY, f64::INFINITY);
     let t = Instant::now();
     for _ in 0..rounds {
-        drop(new_runtime(config.clone()));
+        let t = Instant::now();
+        let js = new_runtime(config.clone());
+        create = create.min(ms(t));
+        let t = Instant::now();
+        drop(js);
+        drop_time = drop_time.min(ms(t));
     }
     let create_drop = ms(t) / f64::from(rounds);
     let before_more = footprint();
     let more: Vec<_> = (0..10).map(|_| new_runtime(config.clone())).collect();
     let each = (footprint() - before_more) / more.len() as f64;
     println!(
-        "  first runtime {cold:.2} ms (with V8 start), later ones {create_drop:.2} ms incl. drop\n  \
+        "  first runtime {cold:.2} ms (with V8 start), later ones {create_drop:.2} ms incl. drop (best create {create:.2}, best drop {drop_time:.2})\n  \
          footprint {before:.1} -> {after:.1} MB (+{:.1}); each further runtime +{each:.2} MB\n  \
          V8 heap used {} KB, total {} KB, malloc {} KB, handles {} KB",
         after - before,

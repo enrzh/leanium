@@ -230,3 +230,29 @@ pub(crate) fn limited_allocator(
     // and `budget_drop` frees it.
     unsafe { v8::new_rust_allocator(budget, &VTABLE) }
 }
+
+/// The addresses of native callbacks that a snapshot may refer to.
+pub(crate) struct References(Vec<v8::ExternalReference>);
+
+// SAFETY: the entries are addresses of functions, which are immutable and
+// valid in all threads.
+unsafe impl Send for References {}
+// SAFETY: as above; the list is never changed after it is made.
+unsafe impl Sync for References {}
+
+impl References {
+    /// Keeps the first of equal addresses, in order.
+    pub fn new(all: Vec<v8::ExternalReference>) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        References(
+            all.into_iter()
+                // SAFETY: all fields of the union are one pointer wide.
+                .filter(|r| seen.insert(unsafe { r.pointer } as usize))
+                .collect(),
+        )
+    }
+
+    pub fn list(&self) -> &[v8::ExternalReference] {
+        &self.0
+    }
+}
