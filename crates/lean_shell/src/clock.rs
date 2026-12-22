@@ -1,79 +1,48 @@
 //! The time a page lives in.
 
-use std::cell::Cell;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The clock behind timers, animation frames and `performance.now`.
+/// Where the time of a page begins, as its script host tells the runtime.
 ///
 /// Nobody watches a page that is only captured, so while nothing is on its way
-/// from the network its clock is put forward to the next timer or frame
-/// instead of waiting for it. It never goes back, and runs on by itself while
-/// scripts work and while the network is waited for.
+/// from the network its time is put forward to the next timer or frame instead
+/// of waiting for it. The runtime does that itself
+/// ([`JsRuntime::run_timers_at`](lean_js::JsRuntime::run_timers_at)), and time
+/// runs on by itself while scripts work and while the network is waited for.
+#[derive(Clone, Copy)]
 pub(crate) struct Clock {
     started: Instant,
-    skipped: Cell<Duration>,
+    /// The Unix time of then, in milliseconds.
+    origin: f64,
     skips: bool,
 }
 
 impl Clock {
-    /// Shows the time that really passes, for pages that someone looks at.
+    /// The time that really passes, for pages that someone looks at.
     pub fn real() -> Clock {
-        Clock { started: Instant::now(), skipped: Cell::default(), skips: false }
+        let origin = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        Clock { started: Instant::now(), origin: origin.as_secs_f64() * 1000.0, skips: false }
     }
 
-    /// Skips waits.
+    /// Has waits skipped.
     pub fn skipping() -> Clock {
         Clock { skips: true, ..Clock::real() }
     }
 
-    /// Whether [`wait`](Self::wait) takes no time.
-    pub fn skips(&self) -> bool {
+    /// Whether waits are skipped.
+    pub fn skips(self) -> bool {
         self.skips
     }
 
-    /// The time since the page began.
-    pub fn now(&self) -> Duration {
-        self.started.elapsed() + self.skipped.get()
+    /// Real time since the page began. The runtime adds what it skipped.
+    pub fn now(self) -> Duration {
+        self.started.elapsed()
     }
 
-    /// Lets `time` pass.
-    pub fn wait(&self, time: Duration) {
-        if self.skips {
-            self.skipped.set(self.skipped.get() + time);
-        } else {
-            std::thread::sleep(time);
-        }
-    }
-}
-
-/// Has `Date` follow the clock. The script engine takes it from the system;
-/// `performance.now` already asks the host.
-pub(crate) const DATE_FOLLOWS: &str = r"(() => {
-  const Real = Date, { construct } = Reflect, { floor } = Math;
-  const origin = performance.timeOrigin, clock = performance.now.bind(performance);
-  const { now } = { now() { return floor(origin + clock()); } };
-  Object.defineProperty(Real, 'now', { value: now, writable: true, enumerable: false, configurable: true });
-  const Ours = new Proxy(Real, {
-    construct: (target, args, by) => construct(target, args.length ? args : [now()], by),
-    apply: () => `${new Real(now())}`,
-  });
-  Real.prototype.constructor = Ours;
-  globalThis.Date = Ours;
-})()";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn waits_are_skipped() {
-        let (clock, t) = (Clock::skipping(), Instant::now());
-        let before = clock.now();
-        clock.wait(Duration::from_secs(3600));
-        assert!(clock.now() - before >= Duration::from_secs(3600));
-        assert!(t.elapsed() < Duration::from_secs(60));
-        let clock = Clock::real();
-        clock.wait(Duration::from_millis(5));
-        assert!(clock.now() >= Duration::from_millis(5));
+    /// For [`JsHost::unix_time_origin`](lean_js::JsHost::unix_time_origin).
+    /// `None` if no time is skipped: `Date` then asks the system, which is
+    /// right even after the computer has slept or its clock was set.
+    pub fn unix_origin(self) -> Option<f64> {
+        self.skips.then_some(self.origin)
     }
 }

@@ -78,7 +78,7 @@ impl Services {
 
 pub(crate) struct ShellHost {
     pub services: Rc<RefCell<Services>>,
-    clock: Rc<Clock>,
+    clock: Clock,
     cx: StyleContext<'static>,
     viewport: Viewport,
     console: bool,
@@ -93,7 +93,7 @@ pub(crate) struct ShellHost {
 impl ShellHost {
     pub fn new(
         services: Rc<RefCell<Services>>,
-        clock: Rc<Clock>,
+        clock: Clock,
         cx: StyleContext<'static>,
         viewport: Viewport,
         console: bool,
@@ -308,5 +308,9 @@ impl JsHost for ShellHost {
 
     fn now(&mut self) -> f64 {
         self.clock.now().as_secs_f64() * 1000.0
+    }
+
+    fn unix_time_origin(&mut self) -> Option<f64> {
+        self.clock.unix_origin()
     }
 }

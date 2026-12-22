@@ -772,9 +772,9 @@ impl<'a> PageSession<'a> {
 
         let mut engine = match (plan, fetcher) {
             (Some(plan), Some(fetcher)) => {
-                let clock = Rc::new(Clock::real());
+                let clock = Clock::real();
                 let shell =
-                    ShellHost::new(services.clone(), clock.clone(), cx, vp, opts.scripts.console, opts.scripts.budget);
+                    ShellHost::new(services.clone(), clock, cx, vp, opts.scripts.console, opts.scripts.budget);
                 let host = LiveHost { shell, services: services.clone(), view: view.clone() };
                 let input = DriverInput {
                     document,

@@ -335,6 +335,18 @@ fn layout_on_demand() {
     assert_eq!(report(&page).layouts, 2);
 }
 
+/// `Date`, `performance` and timers tell one time.
+#[test]
+fn one_time_for_all() {
+    let html = r#"<!doctype html><p id=p></p><script>
+        const off = () => Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 3;
+        const list = [off()], from = performance.now();
+        setTimeout(() => { list.push(off(), performance.now() - from >= 200);
+          requestAnimationFrame((t) => { list.push(off(), Math.abs(t - performance.now()) < 20); p.textContent = list.join() }) }, 200);
+        </script>"#;
+    assert_eq!(text(&load(html, vec![]), "p"), "true,true,true,true,true");
+}
+
 #[test]
 fn requests_carry_only_cookies_that_were_set() {
     let html = r#"<!doctype html><p id=p></p><script>

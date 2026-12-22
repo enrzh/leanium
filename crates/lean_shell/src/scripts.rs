@@ -28,7 +28,7 @@ use lean_net::Client;
 use lean_paint::FontContext;
 use lean_style::{SheetSet, StyleContext, Url};
 
-use crate::clock::{Clock, DATE_FOLLOWS};
+use crate::clock::Clock;
 use crate::css::{decode_css, sheet_response, CssCache, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions, Until};
 use crate::page::{ResourceError, ResourceKind};
@@ -49,6 +49,8 @@ const TIMER_CAP_MS: f64 = 500.0;
 /// Animation frames run after `load`. Endless animations end here.
 const MAX_FRAMES: u32 = 10;
 const FRAME: Duration = Duration::from_millis(16);
+/// One round of the event loop ends after the task that reaches this.
+const SLICE: Duration = Duration::from_millis(100);
 
 /// What the scripts of a page did.
 #[derive(Clone, Debug, Default)]
@@ -445,7 +447,7 @@ enum For {
 
 struct Driver<'a> {
     js: JsRuntime,
-    clock: Rc<Clock>,
+    clock: Clock,
     loaded: Option<Instant>,
     services: Rc<RefCell<Services>>,
     watchdog: Watchdog,
@@ -488,7 +490,7 @@ pub(crate) struct DriverInput<'a> {
     pub fetcher: Fetcher<Tag>,
     pub services: Rc<RefCell<Services>>,
     /// The clock of the host.
-    pub clock: Rc<Clock>,
+    pub clock: Clock,
     pub host: Box<dyn JsHost>,
     pub errors: &'a mut Vec<ResourceError>,
 }
@@ -512,8 +514,8 @@ pub(crate) fn run_scripts(
     } = input;
     let services = Rc::new(RefCell::new(Services::new(page, sheets, css, &document)));
     let console = opts.scripts.console;
-    let clock = Rc::new(Clock::skipping());
-    let host = ShellHost::new(services.clone(), clock.clone(), cx.clone(), opts.viewport, console, opts.scripts.budget / 3);
+    let clock = Clock::skipping();
+    let host = ShellHost::new(services.clone(), clock, cx.clone(), opts.viewport, console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
     let mut d = Driver::start(DriverInput {
         document,
@@ -599,9 +601,6 @@ impl<'a> Driver<'a> {
             mutations: Mutations::default(),
             errors,
         };
-        if d.clock.skips() {
-            d.enter(|js| js.eval(DATE_FOLLOWS, "leanium:clock").map(drop));
-        }
         for map in &plan.import_maps {
             d.enter(|js| js.set_import_map(map));
         }
@@ -1060,7 +1059,7 @@ impl<'a> Driver<'a> {
             }
             return;
         }
-        let mut last_change = self.clock.now();
+        let mut last_change = self.now();
         // When the next animation frame is due, if the page wants one.
         let mut frame_due = None;
         loop {
@@ -1070,21 +1069,26 @@ impl<'a> Driver<'a> {
             }
             let before = self.report.mutations;
             if self.wants_frame() {
-                frame_due.get_or_insert(self.clock.now() + FRAME);
+                frame_due.get_or_insert(self.now() + FRAME);
             } else {
                 frame_due = None;
             }
             let idle = self.turn(frame_due) && !self.wants_frame();
-            if frame_due.is_some_and(|at| self.clock.now() >= at) {
+            if frame_due.is_some_and(|at| self.now() >= at) {
                 frame_due = None;
                 self.frame();
             }
             if self.report.mutations != before {
-                last_change = self.clock.now();
-            } else if self.in_flight == 0 && (idle || self.clock.now() - last_change >= QUIET) {
+                last_change = self.now();
+            } else if self.in_flight == 0 && (idle || self.now() - last_change >= QUIET) {
                 break;
             }
         }
+    }
+
+    /// The time of the page, with what was skipped.
+    fn now(&self) -> Duration {
+        Duration::try_from_secs_f64(self.js.now() / 1000.0).unwrap_or_default()
     }
 
     fn wants_frame(&self) -> bool {
@@ -1122,9 +1126,15 @@ impl<'a> Driver<'a> {
             // Script time inside is already charged.
             self.waited_since(from)
         } else {
-            self.clock.wait(time);
             if self.clock.skips() {
                 self.report.skipped += time;
+                let at = self.js.now() + time.as_secs_f64() * 1000.0;
+                self.enter(|js| {
+                    js.run_timers_at(at, SLICE);
+                    Ok(())
+                });
+            } else {
+                std::thread::sleep(time);
             }
             time
         };
@@ -1144,10 +1154,9 @@ impl<'a> Driver<'a> {
         self.deliver();
         while self.receive(Duration::ZERO) {}
         let mut state = IdleState::Idle;
-        let slice = Duration::from_millis(100);
         // The slice ends between tasks; a single task may take longer.
         self.enter(|js| {
-            state = js.run_until_idle(slice);
+            state = js.run_until_idle(SLICE);
             Ok(())
         });
         self.run_ready_modules();
@@ -1158,7 +1167,7 @@ impl<'a> Driver<'a> {
             }
             IdleState::Idle | IdleState::WaitingForTimer { .. } => None,
         };
-        let frame = frame.map(|at| at.saturating_sub(self.clock.now()));
+        let frame = frame.map(|at| at.saturating_sub(self.now()));
         match (timer, frame) {
             (Some(timer), None) => self.wait(timer, For::Timer),
             (Some(timer), Some(frame)) if timer < frame => self.wait(timer, For::Timer),

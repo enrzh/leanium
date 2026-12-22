@@ -399,4 +399,8 @@ impl JsHost for LiveHost {
     fn now(&mut self) -> f64 {
         self.shell.now()
     }
+
+    fn unix_time_origin(&mut self) -> Option<f64> {
+        self.shell.unix_time_origin()
+    }
 }
