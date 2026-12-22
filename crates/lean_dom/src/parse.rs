@@ -280,7 +280,7 @@ impl HtmlParser {
     /// Parses `bytes` after all earlier input. Returns early, keeping a copy
     /// of the rest, when a script is to be run; [`HtmlParser::run`] goes on.
     pub fn feed(&mut self, bytes: &[u8]) -> Progress {
-        let idle = self.done == self.pending.len();
+        let idle = self.done == self.pending.len() && !self.has_insertion_point();
         if !idle || (self.decoder.is_none() && bytes.len() < encoding::PRESCAN_BYTES) {
             self.push(bytes);
             return self.run(None);
@@ -316,22 +316,101 @@ impl HtmlParser {
     }
 
     /// Parses queued input until it is used up, or until about the time
-    /// `until`.
+    /// `until`. Between [`HtmlParser::enter_script`] and
+    /// [`HtmlParser::leave_script`] this is [`HtmlParser::run_inserted`].
     pub fn run(&mut self, until: Option<Instant>) -> Progress {
         self.run_pending(until, self.closed)
     }
 
-    /// Inserts text right after the input parsed so far, before the rest, as
-    /// `document.write` does during a pause at a script.
+    /// Inserts text right after the input parsed so far, before the rest. Of
+    /// two calls without a [`HtmlParser::run`] in between, the second text
+    /// comes first; `document.write` is [`HtmlParser::write`].
     pub fn insert(&mut self, text: &str) {
-        let grown = self.received.saturating_add(text.len());
-        if grown > self.max_bytes {
-            self.text.guard().stop(LimitHit::Bytes);
-            return;
+        if self.admit_text(text) {
+            self.text.insert(text);
         }
-        self.received = grown;
-        self.text.guard().allow_bytes(grown);
-        self.text.insert(text);
+    }
+
+    /// Says that a script which the parser waits for begins to run: the
+    /// *insertion point* of the HTML standard is now where the parser stands,
+    /// right after the script's end tag. [`HtmlParser::write`] inserts there,
+    /// and no text behind it is parsed before [`HtmlParser::leave_script`].
+    ///
+    /// Calls nest. Markup that a script writes may contain a script; when that
+    /// one runs, still inside the call of `document.write`, it has an insertion
+    /// point of its own, and the outer one is back when it is done:
+    ///
+    /// ```
+    /// # use lean_dom::{serialize, Document, HtmlParser, ParseLimits, ParseOptions, Progress};
+    /// /// Stands for the script engine: "runs" a script whose text is what it
+    /// /// passes to `document.write`.
+    /// fn run_script(parser: &mut HtmlParser, script: lean_dom::NodeId) {
+    ///     let markup = parser.document().text_content(script);
+    ///     parser.enter_script();
+    ///     document_write(parser, &markup);
+    ///     parser.leave_script();
+    /// }
+    ///
+    /// fn document_write(parser: &mut HtmlParser, markup: &str) {
+    ///     parser.write(markup);
+    ///     // A script that has to be fetched first would end this loop: then the
+    ///     // rest of what was written waits until that script has run.
+    ///     while let Progress::Script(inner) = parser.run_inserted(None) {
+    ///         run_script(parser, inner);
+    ///     }
+    /// }
+    ///
+    /// let options = ParseOptions { scripting: true, ..Default::default() };
+    /// let mut parser = HtmlParser::new(&options, &ParseLimits::default());
+    /// parser.pause_at_scripts(true);
+    /// parser.push(b"<body><script><i>1</i></script><p>2");
+    /// parser.close();
+    /// while let Progress::Script(script) = parser.run(None) {
+    ///     run_script(&mut parser, script);
+    /// }
+    /// let doc = parser.finish();
+    /// let body = doc.last_child(doc.document_element().unwrap()).unwrap();
+    /// assert_eq!(
+    ///     serialize(&doc, body),
+    ///     "<body><script><i>1</i></script><i>1</i><p>2</p></body>"
+    /// );
+    /// ```
+    pub fn enter_script(&mut self) {
+        self.text.enter_script();
+    }
+
+    /// Ends the last [`HtmlParser::enter_script`]: the insertion point is the
+    /// one from before. What was written and not parsed yet, because a script
+    /// in it blocks the parser, is next for [`HtmlParser::run`], or for
+    /// [`HtmlParser::run_inserted`] if an outer script is still running.
+    pub fn leave_script(&mut self) {
+        self.text.leave_script();
+    }
+
+    /// Whether [`HtmlParser::enter_script`] was called and not ended. Only
+    /// then does `document.write` insert into the document that is parsed.
+    pub fn has_insertion_point(&self) -> bool {
+        !self.text.points.is_empty()
+    }
+
+    /// Inserts text at the insertion point, after all that was written there
+    /// before, as `document.write` does. Does not parse it: unless a script
+    /// blocks the parser, call [`HtmlParser::run_inserted`] next.
+    ///
+    /// Without [`HtmlParser::enter_script`] the insertion point is the end of
+    /// what was inserted last, or else where the parser stands.
+    pub fn write(&mut self, text: &str) {
+        if self.admit_text(text) {
+            self.text.write(text);
+        }
+    }
+
+    /// Parses up to the insertion point: exactly the text that was inserted.
+    /// Returns [`Progress::NeedInput`] when it is there. What the text leaves
+    /// unfinished, such as a tag without its `>`, is continued by what is
+    /// written next, or else by the rest of the document.
+    pub fn run_inserted(&mut self, until: Option<Instant>) -> Progress {
+        self.text.run_inserted(until, self.pause_at_scripts)
     }
 
     /// Parses what is left, closes all elements and returns the document.
@@ -339,6 +418,7 @@ impl HtmlParser {
     /// input; [`Document::parse_report`] then says why the parse stopped.
     pub fn finish(mut self) -> Document {
         self.pause_at_scripts = false;
+        self.text.points.clear();
         self.run_pending(None, true);
         // Before anything else is allocated.
         self.pending = PageVec::new();
@@ -349,6 +429,18 @@ impl HtmlParser {
         doc.limit_depth(NodeId::DOCUMENT, self.max_depth);
         doc.shrink_to_fit();
         doc
+    }
+
+    /// Counts inserted text. Returns whether it is within the byte limit.
+    fn admit_text(&mut self, text: &str) -> bool {
+        let grown = self.received.saturating_add(text.len());
+        if grown > self.max_bytes {
+            self.text.guard().stop(LimitHit::Bytes);
+            return false;
+        }
+        self.received = grown;
+        self.text.guard().allow_bytes(grown);
+        true
     }
 
     /// Counts new input and cuts it at the byte limit.
@@ -370,6 +462,9 @@ impl HtmlParser {
     }
 
     fn run_pending(&mut self, until: Option<Instant>, last: bool) -> Progress {
+        if self.has_insertion_point() {
+            return self.run_inserted(until);
+        }
         if self.decoder.is_none() {
             if self.pending.len() < encoding::PRESCAN_BYTES && !last {
                 return Progress::NeedInput;
@@ -416,23 +511,46 @@ impl HtmlParser {
     }
 }
 
+/// Text of which a part has been handed to the tokenizer.
+#[derive(Default)]
+struct Source {
+    text: String,
+    /// What is before this has been handed over.
+    at: usize,
+}
+
+impl Source {
+    fn left(&self) -> usize {
+        self.text.len() - self.at
+    }
+}
+
 /// Feeds text to the tokenizer chunk by chunk. Shared by documents and
 /// fragments.
 struct TextParser {
     tokenizer: Tokenizer<Guard>,
     queue: Rc<BufferQueue>,
-    /// Decoded text; what is before `at` has been handed to the tokenizer.
-    text: String,
-    at: usize,
-    /// The part of `text` that the tokenizer works on ends at `at` and starts
-    /// here.
+    /// Decoded text of the document.
+    main: Source,
+    /// Inserted text. It comes before what is left of `main`.
+    inserted: Source,
+    /// The insertion points of the scripts that are running, innermost last.
+    /// Each is the number of bytes of `inserted` that come after it, which
+    /// neither parsing nor inserting in front of it changes.
+    points: Vec<usize>,
+    /// The same for text that was inserted while no script was running.
+    loose: Option<usize>,
+    /// The chunk that the tokenizer works on ends at `at` of its source and
+    /// starts here.
     chunk: usize,
-    /// Tokens seen before that part.
+    /// Whether that source is `inserted`.
+    chunk_inserted: bool,
+    /// Tokens seen before that chunk.
     tokens: u64,
-    /// Whether the tokenizer has a part that is not finished.
+    /// Whether the tokenizer has a chunk that is not finished.
     busy: bool,
-    /// Whether nothing was read since the start or since a pause, so that the
-    /// next chunk begins a new construct.
+    /// Whether nothing was read since the start, a pause or the last token, so
+    /// that the next chunk begins a new construct.
     fresh: bool,
     /// Follows a tag that began in an earlier chunk.
     scan: Option<TagScan>,
@@ -451,9 +569,12 @@ impl TextParser {
         TextParser {
             tokenizer: Tokenizer::new(guard, options),
             queue,
-            text: String::new(),
-            at: 0,
+            main: Source::default(),
+            inserted: Source::default(),
+            points: Vec::new(),
+            loose: None,
             chunk: 0,
+            chunk_inserted: false,
             tokens: 0,
             busy: false,
             fresh: true,
@@ -471,30 +592,103 @@ impl TextParser {
         &mut self.tokenizer.sink
     }
 
-    /// The text buffer, emptied, with room for `room` bytes. Only call this
-    /// after `run` returned `NeedInput`.
+    /// The buffer for text of the document, emptied, with room for `room`
+    /// bytes. Only call this after `run` returned `NeedInput`.
     fn buffer(&mut self, room: usize) -> &mut String {
-        self.text.clear();
-        self.text.reserve(room);
-        (self.at, self.chunk) = (0, 0);
-        &mut self.text
+        self.main.text.clear();
+        self.main.text.reserve(room);
+        self.main.at = 0;
+        &mut self.main.text
+    }
+
+    /// The source of the current chunk.
+    fn source(&mut self) -> &mut Source {
+        if self.chunk_inserted {
+            &mut self.inserted
+        } else {
+            &mut self.main
+        }
+    }
+
+    /// Takes back what the tokenizer has not read of its chunk, after a pause
+    /// at a script.
+    fn take_back(&mut self) {
+        if !self.busy {
+            return;
+        }
+        let mut unread = 0;
+        while let Some(part) = self.queue.pop_front() {
+            unread += part.len();
+        }
+        self.source().at -= unread;
+        (self.busy, self.fresh, self.scan) = (false, true, None);
     }
 
     /// Puts `text` in front of everything the tokenizer has not read yet.
     fn insert(&mut self, text: &str) {
-        let mut all = String::with_capacity(text.len() + self.text.len());
-        all.push_str(text);
-        while let Some(part) = self.queue.pop_front() {
-            all.push_str(&part);
+        self.take_back();
+        let left = self.inserted.left();
+        if self.points.is_empty() && self.loose.is_none_or(|p| p >= left) {
+            self.loose = Some(left);
         }
-        all.push_str(&self.text[self.at..]);
-        self.text = all;
-        (self.at, self.chunk, self.busy, self.fresh) = (0, 0, false, true);
-        self.scan = None;
+        self.insert_before(left, text);
     }
 
-    /// Parses the text in the buffer.
+    /// Puts `text` at the insertion point.
+    fn write(&mut self, text: &str) {
+        self.take_back();
+        let left = self.inserted.left();
+        let point = self.points.last().copied().or(self.loose).unwrap_or(left).min(left);
+        if self.points.is_empty() {
+            self.loose = Some(point);
+        }
+        self.insert_before(point, text);
+    }
+
+    /// Inserts where `after` bytes of the inserted text follow.
+    fn insert_before(&mut self, after: usize, text: &str) {
+        let Source { text: all, at } = &mut self.inserted;
+        if *at > 0 && (*at == all.len() || *at >= CHUNK) {
+            all.drain(..*at);
+            *at = 0;
+        }
+        all.insert_str(all.len() - after, text);
+    }
+
+    fn enter_script(&mut self) {
+        self.take_back();
+        self.loose = None;
+        self.points.push(self.inserted.left());
+    }
+
+    fn leave_script(&mut self) {
+        self.points.pop();
+    }
+
+    /// Parses inserted text up to the insertion point.
+    fn run_inserted(&mut self, until: Option<Instant>, pause_at_scripts: bool) -> Progress {
+        let end = self.points.last().copied().or(self.loose);
+        let end = end.unwrap_or(usize::MAX);
+        if self.busy && (!self.chunk_inserted || self.inserted.left() < end) {
+            // The chunk goes further than that.
+            self.take_back();
+        }
+        self.run_to(Some(end), until, pause_at_scripts)
+    }
+
+    /// Parses all text there is.
     fn run(&mut self, until: Option<Instant>, pause_at_scripts: bool) -> Progress {
+        self.loose = None;
+        self.run_to(None, until, pause_at_scripts)
+    }
+
+    /// Parses up to where `end` bytes of the inserted text are left, or all.
+    fn run_to(
+        &mut self,
+        end: Option<usize>,
+        until: Option<Instant>,
+        pause_at_scripts: bool,
+    ) -> Progress {
         loop {
             if self.busy {
                 if let TokenizerResult::Script(script) = self.tokenizer.feed(&self.queue) {
@@ -515,32 +709,44 @@ impl TextParser {
             if let Some(why) = self.guard().stopped() {
                 return Progress::Stopped(why);
             }
-            if self.at == self.text.len() {
+            let inserted = self.inserted.left().saturating_sub(end.unwrap_or(0));
+            if inserted == 0 && (end.is_some() || self.main.left() == 0) {
                 return Progress::NeedInput;
             }
             if until.is_some_and(|t| Instant::now() >= t) {
                 return Progress::Yielded;
             }
-            self.next_chunk();
+            self.next_chunk(inserted);
         }
     }
 
-    /// Hands the next part of the text to the tokenizer.
-    fn next_chunk(&mut self) {
-        let end = floor_char_boundary(&self.text, self.at + CHUNK);
-        let part = &self.text[self.at..end];
+    /// Hands the next part of the text to the tokenizer: of the next
+    /// `inserted` bytes of the inserted text, or of the document if that is 0.
+    fn next_chunk(&mut self, inserted: usize) {
+        self.chunk_inserted = inserted > 0;
+        let (source, most) = if self.chunk_inserted {
+            (&mut self.inserted, inserted.min(CHUNK))
+        } else {
+            (&mut self.main, CHUNK)
+        };
+        let mut end = floor_char_boundary(&source.text, source.at + most);
+        if end == source.at {
+            // Cannot happen: insertion points are between characters.
+            end = source.text.len();
+        }
+        let part = &source.text[source.at..end];
         let n = match self.scan.as_mut().map(|s| s.step(part)) {
             Some(Step::Skip(n)) => {
                 self.skipped = true;
-                self.at += n;
+                source.at += n;
                 return;
             }
             Some(Step::Feed(n)) => n,
             None => part.len(),
         };
-        self.chunk = self.at;
-        self.at += n;
-        self.tokens = self.guard().tokens();
+        self.chunk = source.at;
+        source.at += n;
+        self.tokens = self.tokenizer.sink.tokens();
         if n > 0 {
             self.queue.push_back(StrTendril::from_slice(&part[..n]));
             self.busy = true;
@@ -550,8 +756,9 @@ impl TextParser {
     /// Finds out whether the chunk ended inside a tag.
     fn follow_tag(&mut self) {
         let fresh = std::mem::take(&mut self.fresh);
-        let guard = self.guard();
-        let part = &self.text[self.chunk..self.at];
+        let guard = &self.tokenizer.sink;
+        let source = if self.chunk_inserted { &self.inserted } else { &self.main };
+        let part = &source.text[self.chunk..source.at];
         if guard.tokens() == self.tokens {
             // Still the same construct as before the chunk.
             if fresh {
@@ -565,6 +772,7 @@ impl TextParser {
             .and_then(|i| part.get(i..))
             .unwrap_or("");
         self.scan = TagScan::begin(tail, self.max_attributes);
+        self.fresh = tail.is_empty();
     }
 
     /// Ends the input.
