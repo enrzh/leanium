@@ -5,7 +5,7 @@ use crate::images::decode_rgba;
 use image::imageops::FilterType;
 use skrifa::font::glyph::bitmap::{BitmapSource, Origin, Pixels};
 use skrifa::{DrawMemory, Font, GlyphId, PathSink, ScalerFont};
-use std::collections::HashMap;
+use lean_mem::BudgetedCache;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 use tiny_skia::{Path, PathBuilder, PathSegment, Point};
@@ -53,7 +53,7 @@ impl Hasher for QuickHasher {
     }
 }
 
-type GlyphMap = HashMap<GlyphKey, Rc<GlyphImage>, BuildHasherDefault<QuickHasher>>;
+type GlyphHasher = BuildHasherDefault<QuickHasher>;
 
 /// A rasterised glyph. `left` and `top` place it relative to the pen, y down.
 pub(crate) struct GlyphImage {
@@ -79,68 +79,57 @@ impl GlyphImage {
     }
 }
 
-/// A two-generation cache. New and reused entries go to the young generation.
-/// When that fills half the budget, it becomes the old one and the previous
-/// old one is dropped. That approximates LRU without per-entry links.
+/// Rasterised glyphs on a [`BudgetedCache`] (clock eviction, byte budget).
+///
+/// A hit takes `&self`: one hash, one probe and a flag write. The cache is
+/// small and its keys come from the page's own text, so the multiplicative
+/// [`QuickHasher`] stays.
 pub(crate) struct GlyphCache {
-    young: GlyphMap,
-    old: GlyphMap,
-    young_bytes: usize,
-    old_bytes: usize,
-    budget: usize,
+    cache: BudgetedCache<GlyphKey, Rc<GlyphImage>, GlyphHasher>,
 }
 
 impl GlyphCache {
-    /// Estimated cost of a map entry, its key and the shared image header.
-    const ENTRY: usize =
-        size_of::<GlyphKey>() + 2 * size_of::<usize>() + size_of::<GlyphImage>() + 16;
+    /// Bytes charged for the shared image header; the entry record itself is
+    /// charged by the cache.
+    const HEADER: usize = size_of::<GlyphImage>() + 2 * size_of::<usize>();
 
     pub fn new(budget: usize) -> Self {
         Self {
-            young: GlyphMap::default(),
-            old: GlyphMap::default(),
-            young_bytes: 0,
-            old_bytes: 0,
-            budget,
+            cache: BudgetedCache::with_hasher(budget, GlyphHasher::default()),
         }
     }
 
+    /// Bytes held, including the cache's per-entry overhead.
     pub fn bytes(&self) -> usize {
-        self.young_bytes + self.old_bytes
+        self.cache.bytes()
     }
 
-    pub fn clear(&mut self) {
-        *self = Self::new(self.budget);
+    /// Drops all glyphs and returns the table memory. Returns the bytes freed.
+    pub fn clear(&mut self) -> usize {
+        self.cache.purge()
     }
 
-    fn get(&mut self, key: &GlyphKey) -> Option<Rc<GlyphImage>> {
-        if let Some(g) = self.young.get(key) {
-            return Some(g.clone());
-        }
-        let g = self.old.remove(key)?;
-        self.old_bytes -= Self::ENTRY + g.data.len();
-        self.insert(*key, g.clone());
-        Some(g)
+    /// Evicts down to `bytes`; returns the bytes freed.
+    pub fn trim_to(&mut self, bytes: usize) -> usize {
+        self.cache.trim_to(bytes)
+    }
+
+    #[inline]
+    fn get(&self, key: &GlyphKey) -> Option<Rc<GlyphImage>> {
+        self.cache.get(key).cloned()
     }
 
     fn insert(&mut self, key: GlyphKey, image: Rc<GlyphImage>) {
-        let cost = Self::ENTRY + image.data.len();
-        if cost > self.budget / 2 {
-            return;
-        }
-        if self.young_bytes + cost > self.budget / 2 {
-            self.old = std::mem::take(&mut self.young);
-            self.old_bytes = std::mem::take(&mut self.young_bytes);
-        }
-        self.young_bytes += cost;
-        self.young.insert(key, image);
+        let cost = Self::HEADER + image.data.len();
+        // A glyph that does not fit is simply not cached.
+        let _ = self.cache.insert(key, image, cost);
     }
 }
 
 impl FontContext {
     /// The image of a glyph, from the cache if possible.
     pub(crate) fn glyph_image(&self, key: GlyphKey) -> Rc<GlyphImage> {
-        if let Some(hit) = self.glyphs.borrow_mut().get(&key) {
+        if let Some(hit) = self.glyphs.borrow().get(&key) {
             return hit;
         }
         let image = Rc::new(self.rasterize(key).unwrap_or_else(GlyphImage::empty));

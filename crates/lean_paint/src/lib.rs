@@ -21,6 +21,7 @@ mod geometry;
 mod glyphs;
 mod images;
 mod raster;
+mod reclaim;
 mod scan;
 mod shade;
 mod shape;
@@ -40,6 +41,7 @@ pub use fonts::{
 };
 pub use geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
 pub use images::{ImageError, ImageId, ImageMemory, ImageStore};
+pub use reclaim::{FontReclaim, ImageReclaim};
 pub use raster::{encode_png, render, render_region, RenderError};
 pub use shape::{visual_order, BaseDirection, Glyph, ShapeOptions, ShapedRun};
 pub use svg::IntrinsicSize;

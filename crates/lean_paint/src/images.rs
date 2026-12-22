@@ -10,6 +10,7 @@
 use crate::svg::{self, IntrinsicSize, Request};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use lean_mem::BudgetedCache;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -69,15 +70,31 @@ struct Entry {
     /// Size after applying the EXIF orientation.
     width: u32,
     height: u32,
+    ///
+    /// Only for raw images; decoded pixels of encoded ones live in the cache.
     pixels: Option<Pixels>,
     /// Set for SVG documents.
     vector: Option<IntrinsicSize>,
-    /// Drawings of an SVG document, oldest first.
-    drawings: Vec<(Request, Pixels)>,
     /// The body is damaged; do not try again.
     failed: bool,
-    used: u64,
 }
+
+/// What is decoded from one encoded image: the pixels of a bitmap, or the
+/// drawings of an SVG document (oldest first). One cache entry per image.
+#[derive(Default)]
+struct Decoded {
+    pixels: Option<Pixels>,
+    drawings: Vec<(Request, Pixels)>,
+}
+
+impl Decoded {
+    fn bytes(&self) -> usize {
+        let drawings: usize = self.drawings.iter().map(|d| d.1.data.len()).sum();
+        self.pixels.as_ref().map_or(0, |p| p.data.len()) + drawings
+    }
+}
+
+type DecodedCache = BudgetedCache<ImageId, Decoded>;
 
 impl Entry {
     fn new(encoded: Option<Arc<[u8]>>, width: u32, height: u32) -> Self {
@@ -87,24 +104,22 @@ impl Entry {
             height,
             pixels: None,
             vector: None,
-            drawings: Vec::new(),
             failed: false,
-            used: 0,
         }
-    }
-
-    fn pixel_bytes(&self) -> usize {
-        let drawings: usize = self.drawings.iter().map(|d| d.1.data.len()).sum();
-        self.pixels.as_ref().map_or(0, |p| p.data.len()) + drawings
     }
 }
 
 struct Inner {
     entries: HashMap<ImageId, Entry>,
     next: u32,
-    clock: u64,
+    /// `decoded_bytes` is not kept here; see [`Inner::decoded_pixel_bytes`].
     memory: ImageMemory,
     budget: usize,
+    /// Decoded pixels of encoded images, evicted least recently used first.
+    decoded: DecodedCache,
+    /// The newest decode if it alone exceeds the budget: the image being
+    /// painted always stays, even if it is larger. Dropped at the next decode.
+    oversize: Option<(ImageId, Decoded)>,
 }
 
 /// Holds images and decodes them on demand.
@@ -128,9 +143,10 @@ impl ImageStore {
             inner: RefCell::new(Inner {
                 entries: HashMap::new(),
                 next: 0,
-                clock: 0,
                 memory: ImageMemory::default(),
                 budget: decoded_budget,
+                decoded: BudgetedCache::new(decoded_budget),
+                oversize: None,
             }),
         }
     }
@@ -232,25 +248,39 @@ impl ImageStore {
         let Some(entry) = inner.entries.remove(&id) else {
             return;
         };
-        let pixels = entry.pixel_bytes();
         match entry.encoded {
             Some(e) => {
                 inner.memory.encoded_bytes -= e.len();
-                inner.memory.decoded_bytes -= pixels;
+                inner.take_decoded(id);
             }
-            None => inner.memory.raw_bytes -= pixels,
+            None => inner.memory.raw_bytes -= entry.pixels.map_or(0, |p| p.data.len()),
         }
     }
 
-    /// Drops all decoded pixels; they come back on the next paint.
-    pub fn purge_decoded(&self) {
+    /// Drops all decoded pixels; they come back on the next paint. Returns
+    /// the bytes freed, including the cache's own bookkeeping.
+    pub fn purge_decoded(&self) -> usize {
+        self.trim_decoded(0)
+    }
+
+    /// Drops least recently used decoded pixels until at most `keep` bytes
+    /// remain (0 for all). Returns the bytes freed.
+    pub fn trim_decoded(&self, keep: usize) -> usize {
         let inner = &mut *self.inner.borrow_mut();
-        inner.evict(0, None);
+        let mut freed = inner.decoded.trim_to(keep);
+        if keep == 0 {
+            freed += inner.oversize.take().map_or(0, |(_, d)| d.bytes());
+        }
+        freed
     }
 
     /// Bytes held, by category.
     pub fn memory_usage(&self) -> ImageMemory {
-        self.inner.borrow().memory
+        let inner = self.inner.borrow();
+        ImageMemory {
+            decoded_bytes: inner.decoded_pixel_bytes(),
+            ..inner.memory
+        }
     }
 
     /// Calls `f` with pixels at least `min_width` x `min_height` large, or at
@@ -264,34 +294,39 @@ impl ImageStore {
         f: impl FnOnce(PixmapRef<'_>) -> R,
     ) -> Option<R> {
         let inner = &mut *self.inner.borrow_mut();
-        let entry = inner.touch(id)?;
+        let entry = inner.entries.get(&id)?;
+        let Some(encoded) = entry.encoded.clone() else {
+            // Raw pixels: always there, never evicted.
+            let p = entry.pixels.as_ref()?;
+            return PixmapRef::from_bytes(&p.data, p.width, p.height).map(f);
+        };
         let factor = reduction(entry.width, entry.height, min_width, min_height);
-        let known = entry.pixels.as_ref();
+        let (width, height, failed) = (entry.width, entry.height, entry.failed);
         // Keeping to one size, even if there is a finer one, makes the result
         // independent of what was painted before.
-        let usable = entry.encoded.is_none()
-            || known.is_some_and(|p| {
-                p.width == entry.width.div_ceil(factor) && p.height == entry.height.div_ceil(factor)
-            });
+        let usable = inner
+            .decoded(id)
+            .and_then(|d| d.pixels.as_ref())
+            .is_some_and(|p| p.width == width.div_ceil(factor) && p.height == height.div_ceil(factor));
         if !usable {
-            if entry.failed {
+            if failed {
                 return None;
             }
-            let encoded = entry.encoded.clone()?;
-            let old = entry.pixels.take().map_or(0, |p| p.data.len());
-            inner.memory.decoded_bytes -= old;
-            let decoded = decode(&encoded, factor);
-            let entry = inner.entries.get_mut(&id)?;
-            let Some(pixels) = decoded else {
-                entry.failed = true;
+            // The old size goes first, so that both are never held at once.
+            inner.take_decoded(id);
+            let Some(pixels) = decode(&encoded, factor) else {
+                inner.entries.get_mut(&id)?.failed = true;
                 return None;
             };
-            let bytes = pixels.data.len();
-            entry.pixels = Some(pixels);
-            inner.memory.decoded_bytes += bytes;
-            inner.evict(inner.budget, Some(id));
+            inner.store(
+                id,
+                Decoded {
+                    pixels: Some(pixels),
+                    drawings: Vec::new(),
+                },
+            );
         }
-        let pixels = inner.entries.get(&id)?.pixels.as_ref()?;
+        let pixels = inner.decoded(id)?.pixels.as_ref()?;
         PixmapRef::from_bytes(&pixels.data, pixels.width, pixels.height).map(f)
     }
 
@@ -303,29 +338,29 @@ impl ImageStore {
         f: impl FnOnce(PixmapRef<'_>) -> R,
     ) -> Option<R> {
         let inner = &mut *self.inner.borrow_mut();
-        let entry = inner.touch(id)?;
-        if !entry.drawings.iter().any(|d| d.0 == request) {
-            if entry.failed {
+        let entry = inner.entries.get(&id)?;
+        let (encoded, failed) = (entry.encoded.clone()?, entry.failed);
+        let present = inner
+            .decoded(id)
+            .is_some_and(|d| d.drawings.iter().any(|d| d.0 == request));
+        if !present {
+            if failed {
                 return None;
             }
-            let Some(pixels) = svg::rasterize(entry.encoded.as_ref()?, &request) else {
-                entry.failed = true;
+            let Some(pixels) = svg::rasterize(&encoded, &request) else {
+                inner.entries.get_mut(&id)?.failed = true;
                 return None;
             };
-            let bytes = pixels.data.len();
-            entry.drawings.push((request, pixels));
-            inner.memory.decoded_bytes += bytes;
-            inner.evict(inner.budget, Some(id));
-            // Still too much: older drawings of the same document go as well.
-            while inner.memory.decoded_bytes > inner.budget {
-                let entry = inner.entries.get_mut(&id)?;
-                if entry.drawings.len() < 2 {
-                    break;
-                }
-                inner.memory.decoded_bytes -= entry.drawings.remove(0).1.data.len();
+            let mut decoded = inner.take_decoded(id).unwrap_or_default();
+            decoded.drawings.push((request, pixels));
+            // Too much for the budget: older drawings of the same document go.
+            while decoded.bytes() + DecodedCache::OVERHEAD > inner.budget && decoded.drawings.len() > 1
+            {
+                decoded.drawings.remove(0);
             }
+            inner.store(id, decoded);
         }
-        let drawings = &inner.entries.get(&id)?.drawings;
+        let drawings = &inner.decoded(id)?.drawings;
         let pixels = &drawings.iter().find(|d| d.0 == request)?.1;
         PixmapRef::from_bytes(&pixels.data, pixels.width, pixels.height).map(f)
     }
@@ -339,36 +374,37 @@ impl Inner {
         id
     }
 
-    /// Looks an image up and marks it as used.
-    fn touch(&mut self, id: ImageId) -> Option<&mut Entry> {
-        self.clock += 1;
-        let entry = self.entries.get_mut(&id)?;
-        entry.used = self.clock;
-        Some(entry)
+    /// The decoded data of an image; marks it as used.
+    fn decoded(&self, id: ImageId) -> Option<&Decoded> {
+        match &self.oversize {
+            Some((i, d)) if *i == id => Some(d),
+            _ => self.decoded.get(&id),
+        }
     }
 
-    /// Drops least recently used pixels until `limit` holds, sparing `keep`.
-    fn evict(&mut self, limit: usize, keep: Option<ImageId>) {
-        if self.memory.decoded_bytes <= limit {
-            return;
+    /// Removes the decoded data of an image.
+    fn take_decoded(&mut self, id: ImageId) -> Option<Decoded> {
+        if self.oversize.as_ref().is_some_and(|o| o.0 == id) {
+            return self.oversize.take().map(|o| o.1);
         }
-        let mut victims: Vec<(u64, ImageId)> = self
-            .entries
-            .iter()
-            .filter(|(id, e)| e.encoded.is_some() && e.pixel_bytes() > 0 && Some(**id) != keep)
-            .map(|(id, e)| (e.used, *id))
-            .collect();
-        victims.sort_unstable_by_key(|v| v.0);
-        for (_, id) in victims {
-            if self.memory.decoded_bytes <= limit {
-                break;
-            }
-            if let Some(e) = self.entries.get_mut(&id) {
-                self.memory.decoded_bytes -= e.pixel_bytes();
-                e.pixels = None;
-                e.drawings = Vec::new();
-            }
+        self.decoded.remove(&id)
+    }
+
+    /// Caches decoded data, evicting the least recently used. Data too large
+    /// for the budget is kept until the next decode.
+    fn store(&mut self, id: ImageId, decoded: Decoded) {
+        self.oversize = None;
+        let cost = decoded.bytes();
+        if let Err(decoded) = self.decoded.insert(id, decoded, cost) {
+            self.oversize = Some((id, decoded));
         }
+    }
+
+    /// Pixel bytes held in decoded data: what the cache charges, minus its
+    /// bookkeeping.
+    fn decoded_pixel_bytes(&self) -> usize {
+        self.decoded.bytes() - self.decoded.len() * DecodedCache::OVERHEAD
+            + self.oversize.as_ref().map_or(0, |o| o.1.bytes())
     }
 }
 

@@ -484,13 +484,24 @@ impl FontContext {
 
     /// Drops everything that can be rebuilt: glyphs, mapped fonts and
     /// fallback results. Font ids stay valid.
-    pub fn purge(&self) {
-        self.glyphs.borrow_mut().clear();
+    ///
+    /// Returns the bytes released: the glyph cache (heap) plus the font files
+    /// that were mapped (file-backed pages the OS can drop).
+    pub fn purge(&self) -> usize {
+        let glyphs = self.glyphs.borrow_mut().clear();
         let inner = &mut *self.inner.borrow_mut();
+        let mapped = std::mem::take(&mut inner.loaded_bytes);
         inner.loaded = HashMap::new();
-        inner.loaded_bytes = 0;
         inner.clear_stacks();
         inner.buffer = None;
+        glyphs + mapped
+    }
+
+    /// Drops rasterised glyphs only, down to `keep` bytes (0 for all).
+    /// Returns the bytes freed. Cheaper than [`purge`](Self::purge): fonts
+    /// stay loaded, so the next paint only rasterises again.
+    pub fn trim_glyphs(&self, keep: usize) -> usize {
+        self.glyphs.borrow_mut().trim_to(keep)
     }
 
     pub(crate) fn font(&self, id: FontId) -> Option<Font> {
