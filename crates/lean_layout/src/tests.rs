@@ -1539,3 +1539,22 @@ fn borders_in_two_tones() {
     let tones = sides.map(|s| s.map(|s| s.color.r));
     assert_eq!(tones, Some([44, 212, 212, 44]));
 }
+
+#[test]
+fn tables_grow_beyond_their_height() {
+    let p = page(
+        "<style>body{margin:0;font:16px/20px sans-serif}p{margin:0}</style>
+         <table id=a cellspacing=0 cellpadding=0 style='height:20px'><tr><td>x<br>y<br>z</table>
+         <p id=b>after</p>
+         <table id=c cellspacing=0 cellpadding=0 style='height:200px'><caption>c<tr><td>x</table>
+         <p id=d>after</p>",
+    );
+    let rect = |id: &str| {
+        let mut all = p.doc.descendants(p.doc.root());
+        let node = all.find(|n| p.doc.attr_by_name(*n, "id") == Some(id));
+        let r = p.out.node_rect(node.unwrap()).unwrap();
+        (r.y, r.height)
+    };
+    assert_eq!((rect("a"), rect("b")), ((0.0, 60.0), (60.0, 20.0)));
+    assert_eq!((rect("c"), rect("d")), ((80.0, 220.0), (300.0, 20.0)));
+}

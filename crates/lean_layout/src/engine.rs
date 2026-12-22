@@ -721,7 +721,12 @@ impl<'a> Engine<'a> {
                 laid
             }
         };
-        let h = def.unwrap_or(laid.h.min(max).max(min));
+        let h = match def {
+            // Tables grow with their content, and captions come on top.
+            _ if b.kind == Kind::Table => laid.h.max(min),
+            Some(h) => h,
+            None => laid.h.min(max).max(min),
+        };
         self.set_size(id, w, h);
         Laid {
             h,
