@@ -498,7 +498,7 @@ impl StyleMap {
         // Stable, so that the last one of a node stays last.
         updates.sort_by_key(|p| p.node);
         let old = take(&mut self.pseudo);
-        let mut old = old.into_iter().peekable();
+        let mut old = old.iter().copied().peekable();
         let mut updates = updates.into_iter().peekable();
         while let Some(u) = updates.next() {
             if updates.peek().is_some_and(|n| n.node == u.node) {

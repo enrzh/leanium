@@ -97,7 +97,7 @@ pub(crate) fn compute_in(
     let tree = Tree::new(doc, cx.states);
     let mut engine = Engine::new(&tree, cx, sheets, false);
     engine.styler.containers = containers;
-    map.index = vec![NONE; doc.node_capacity() + 1];
+    map.index.resize(doc.node_capacity() + 1, NONE);
     map.root = Some(root);
     map.link = engine.styler.hint_cx.link;
     engine.run(&tree, cx, root, &mut map);

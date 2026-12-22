@@ -5,11 +5,11 @@
 //! step works on small integers. No `Rc` is touched here, which is what lets
 //! several threads match while the cascade stays on one.
 
-use std::mem::size_of;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use lean_dom::{Document, NodeId};
+use lean_sys::PageVec;
 use selectors::bloom::BloomFilter;
 use selectors::context::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
@@ -286,10 +286,10 @@ impl Plan {
 /// The outcome of matching a whole document.
 pub(crate) struct Matched {
     /// By node index.
-    codes: Vec<u32>,
+    codes: PageVec<u32>,
     lists: Vec<Vec<u32>>,
     /// Sorted by node index.
-    pseudo: Vec<(u32, [u32; 3])>,
+    pseudo: PageVec<(u32, [u32; 3])>,
 }
 
 impl Matched {
@@ -329,7 +329,6 @@ struct Shared {
     wake: Condvar,
     /// Idle threads minus queued tasks.
     wanted: AtomicIsize,
-    codes: Vec<AtomicU32>,
 }
 
 impl Shared {
@@ -380,13 +379,15 @@ impl Drop for Finish<'_> {
 struct Worker<'a> {
     matcher: Matcher<'a>,
     shared: &'a Shared,
+    /// Not in `shared`, whose cache lines change hands.
+    codes: &'a [AtomicU32],
     number: u32,
-    pseudo: Vec<(u32, [u32; 3])>,
+    pseudo: PageVec<(u32, [u32; 3])>,
     since: u32,
 }
 
 impl Worker<'_> {
-    fn work(mut self) -> (Lists, Vec<(u32, [u32; 3])>) {
+    fn work(mut self) -> (Lists, PageVec<(u32, [u32; 3])>) {
         while let Some(task) = self.shared.take() {
             let _finish = Finish(self.shared);
             self.run(task);
@@ -404,7 +405,7 @@ impl Worker<'_> {
             code |= PSEUDO;
             self.pseudo.push((id.index() as u32, f.pseudo));
         }
-        self.shared.codes[id.index()].store(code, Ordering::Relaxed);
+        self.codes[id.index()].store(code, Ordering::Relaxed);
     }
 
     fn run(&mut self, task: Task) {
@@ -480,6 +481,7 @@ pub(crate) fn match_all(
     lists: &mut Lists,
 ) -> Option<Matched> {
     let threads = plan.threads.clamp(1, MAX_THREADS);
+    let mut codes = PageVec::<u32>::zeroed(tree.doc.node_capacity() + 1);
     let shared = Shared {
         queue: Mutex::new(Queue {
             tasks: vec![Task {
@@ -490,15 +492,14 @@ pub(crate) fn match_all(
         }),
         wake: Condvar::new(),
         wanted: AtomicIsize::new(-1),
-        codes: std::iter::repeat_with(|| AtomicU32::new(0))
-            .take(tree.doc.node_capacity() + 1)
-            .collect(),
     };
+    let shared_codes = codes.as_atomic();
     let worker = |number: usize| Worker {
         matcher: Matcher::new(tree, rules, link, AtomCache::default(), Lists::default()),
         shared: &shared,
+        codes: shared_codes,
         number: number as u32,
-        pseudo: Vec::new(),
+        pseudo: PageVec::new(),
         since: 0,
     };
     let done = std::thread::scope(|scope| {
@@ -533,13 +534,9 @@ pub(crate) fn match_all(
     })?;
 
     let mut out = Matched {
-        codes: shared
-            .codes
-            .into_iter()
-            .map(AtomicU32::into_inner)
-            .collect(),
+        codes,
         lists: vec![Vec::new(); threads],
-        pseudo: Vec::new(),
+        pseudo: PageVec::new(),
     };
     for (i, (own, pseudo)) in done {
         let numbers: Vec<u32> = own.lists.iter().map(|l| lists.adopt(l)).collect();
@@ -558,8 +555,8 @@ impl Matched {
     /// Bytes held until the cascade is done.
     #[allow(dead_code)] // for measurements
     pub fn bytes(&self) -> usize {
-        self.codes.capacity() * 4
-            + self.pseudo.capacity() * size_of::<(u32, [u32; 3])>()
+        self.codes.bytes()
+            + self.pseudo.bytes()
             + self.lists.iter().map(|l| l.capacity() * 4).sum::<usize>()
     }
 }

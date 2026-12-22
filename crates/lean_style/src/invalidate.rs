@@ -11,6 +11,8 @@ use std::mem::size_of;
 use lean_dom::{atoms as a, Document, NodeId};
 use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selector};
 
+use lean_sys::PageVec;
+
 use crate::map::Bits;
 use crate::rules::{compound_keys, AtomCache, RuleSet};
 use crate::selector::{PseudoClass, Selectors};
@@ -454,7 +456,7 @@ pub(crate) struct Marks {
     /// On the way from the root to a marked element.
     pub path: Bits,
     /// Parent and child for each element in `path`.
-    pub links: Vec<(u32, u32)>,
+    pub links: PageVec<(u32, u32)>,
 }
 
 impl Marks {
@@ -463,7 +465,7 @@ impl Marks {
             dirty: Bits::with_capacity(capacity),
             fresh: Bits::default(),
             path: Bits::with_capacity(capacity),
-            links: Vec::new(),
+            links: PageVec::new(),
         }
     }
 

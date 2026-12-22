@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use cssparser::{Parser, ToCss};
 use lean_dom::{atoms, Atom, Document, Namespace, NodeId, QuirksMode};
+use lean_sys::PageVec;
 use precomputed_hash::PrecomputedHash;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BloomFilter;
@@ -588,7 +589,7 @@ pub(crate) struct Tree<'a> {
     root: Option<NodeId>,
     states: Option<&'a ElementStates>,
     /// One byte per node: its address identifies the node to `selectors`.
-    identities: Vec<u8>,
+    identities: PageVec<u8>,
 }
 
 impl<'a> Tree<'a> {
@@ -603,7 +604,7 @@ impl<'a> Tree<'a> {
             session,
             root: doc.document_element(),
             states,
-            identities: vec![0; doc.node_capacity() + 1],
+            identities: PageVec::<u8>::zeroed(doc.node_capacity() + 1),
         }
     }
 

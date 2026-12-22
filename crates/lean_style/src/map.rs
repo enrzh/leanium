@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::rc::Rc;
 
 use lean_dom::NodeId;
+use lean_sys::PageVec;
 
 use crate::containers::Containers;
 use crate::dropped::{Counter, DroppedCss};
@@ -20,13 +21,13 @@ pub(crate) const NONE: u32 = u32::MAX;
 #[derive(Default)]
 pub struct StyleMap {
     /// Per node index: an index into `styles`, or `NONE`.
-    pub(crate) index: Vec<u32>,
+    pub(crate) index: PageVec<u32>,
     pub(crate) styles: Vec<Rc<ComputedStyle>>,
     /// By style index: whether a declaration inherited something that does
     /// not inherit by itself.
     pub(crate) explicit: Bits,
     /// Sorted by node index.
-    pub(crate) pseudo: Vec<PseudoStyles>,
+    pub(crate) pseudo: PageVec<PseudoStyles>,
     pub(crate) font_faces: Vec<FontFace>,
     pub(crate) elements: usize,
     pub(crate) root: Option<NodeId>,
@@ -62,7 +63,7 @@ pub(crate) struct PseudoStyles {
 
 /// A growing set of small numbers.
 #[derive(Clone, Default)]
-pub(crate) struct Bits(Vec<u64>);
+pub(crate) struct Bits(PageVec<u64>);
 
 impl Bits {
     #[inline]
@@ -81,10 +82,12 @@ impl Bits {
         new
     }
     pub fn with_capacity(n: usize) -> Self {
-        Bits(vec![0; n.div_ceil(64)])
+        let mut words = PageVec::new();
+        words.resize(n.div_ceil(64), 0);
+        Bits(words)
     }
     pub fn bytes(&self) -> usize {
-        self.0.capacity() * 8
+        self.0.bytes()
     }
 }
 
@@ -208,11 +211,11 @@ impl StyleMap {
         let mut m = StyleMemory {
             elements: self.elements,
             distinct_styles: self.styles.len(),
-            index_bytes: self.index.capacity() * 4,
+            index_bytes: self.index.bytes(),
             style_bytes: self.styles.capacity() * 8
                 + self.styles.len() * (16 + size_of::<ComputedStyle>())
                 + self.explicit.bytes(),
-            other_bytes: self.pseudo.capacity() * size_of::<PseudoStyles>()
+            other_bytes: self.pseudo.bytes()
                 + self.font_faces.capacity() * size_of::<FontFace>()
                 + self.revealed.capacity() * 4
                 + self.basis.bytes()

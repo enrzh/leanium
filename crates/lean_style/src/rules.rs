@@ -6,6 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::mem::size_of;
 
 use lean_dom::{Atom, Document, NodeId};
+use lean_sys::PageVec;
 use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::context::QuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
@@ -54,7 +55,6 @@ pub(crate) struct RuleSet {
 /// What the rules know about a name of the document.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AtomInfo {
-    known: bool,
     pub hash: u32,
     id: u32,
     class: u32,
@@ -63,7 +63,16 @@ pub(crate) struct AtomInfo {
 
 /// Per atom index: its hash and buckets, filled on first use.
 #[derive(Default)]
-pub(crate) struct AtomCache(Vec<AtomInfo>);
+pub(crate) struct AtomCache {
+    /// 0 is unknown. Most names of a large document are ids no rule asks for;
+    /// their hash is stored right here, with [`PLAIN`] set. The rest are
+    /// indices into `named`, from 1.
+    atoms: PageVec<u32>,
+    named: Vec<AtomInfo>,
+}
+
+const PLAIN: u32 = 1 << 31;
+const _: () = assert!(BLOOM_HASH_MASK < PLAIN);
 
 pub(crate) enum Key<'s> {
     Id(&'s str),
@@ -242,30 +251,42 @@ impl RuleSet {
 impl AtomCache {
     #[inline]
     pub fn get(&mut self, rules: &RuleSet, doc: &Document, atom: Atom) -> AtomInfo {
-        match self.0.get(atom.index() as usize) {
-            Some(i) if i.known => *i,
-            _ => self.fill(rules, doc, atom),
+        let known = self.atoms.get(atom.index() as usize).copied().unwrap_or(0);
+        if known & PLAIN != 0 {
+            return AtomInfo {
+                hash: known & !PLAIN,
+                ..Default::default()
+            };
+        }
+        match self.named.get((known as usize).wrapping_sub(1)) {
+            Some(i) => *i,
+            None => self.fill(rules, doc, atom),
         }
     }
 
     #[cold]
     fn fill(&mut self, rules: &RuleSet, doc: &Document, atom: Atom) -> AtomInfo {
         let i = atom.index() as usize;
-        if i >= self.0.len() {
-            self.0.resize(i + 1, AtomInfo::default());
+        if i >= self.atoms.len() {
+            self.atoms.resize(i + 1, 0);
         }
         let s = doc.atom_str(atom);
         let lower = s.to_ascii_lowercase();
         let name = if rules.quirks() { &*lower } else { s };
         let find = |m: &HashMap<Box<str>, u32>, k: &str| m.get(k).copied().unwrap_or(0);
-        self.0[i] = AtomInfo {
-            known: true,
+        let info = AtomInfo {
             hash: hash_str(s) & BLOOM_HASH_MASK,
             id: find(&rules.ids, name),
             class: find(&rules.classes, name),
             tag: find(&rules.tags, &lower),
         };
-        self.0[i]
+        self.atoms[i] = if (info.id, info.class, info.tag) == (0, 0, 0) {
+            info.hash | PLAIN
+        } else {
+            self.named.push(info);
+            self.named.len() as u32
+        };
+        info
     }
 
     /// Calls `f` with every bucket an element belongs to, except 0.
@@ -288,7 +309,7 @@ impl AtomCache {
     }
 
     pub fn bytes(&self) -> usize {
-        self.0.capacity() * size_of::<AtomInfo>()
+        self.atoms.bytes() + self.named.capacity() * size_of::<AtomInfo>()
     }
 }
 
