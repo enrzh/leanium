@@ -129,11 +129,17 @@ pub fn inner_radii(r: CornerRadii, by: [f32; 4]) -> CornerRadii {
 pub struct Ends {
     pub start: bool,
     pub end: bool,
+    /// Widths of the fragments before and after this one. Pictures are
+    /// placed as if all of them were in one line.
+    pub before: f32,
+    pub after: f32,
 }
 
 pub const WHOLE: Ends = Ends {
     start: true,
     end: true,
+    before: 0.0,
+    after: 0.0,
 };
 
 impl Painter<'_> {
@@ -203,10 +209,22 @@ impl Painter<'_> {
                     self.list.fill_rounded_rect(area, corner, c);
                 }
             }
+            let (mut all, mut edges) = (r, e);
+            if ends.before + ends.after > 0.0 {
+                all.x -= ends.before;
+                all.width += ends.before + ends.after;
+                let own = self.edges(id);
+                if ends.before > 0.0 {
+                    (edges.border[3], edges.padding[3]) = (own.border[3], own.padding[3]);
+                }
+                if ends.after > 0.0 {
+                    (edges.border[1], edges.padding[1]) = (own.border[1], own.padding[1]);
+                }
+            }
             for i in (0..n).rev() {
                 if clip(i) != BackgroundBox::Text {
                     let (area, corner) = clip_area(r, corners, &e, clip(i));
-                    self.background_layer(st, i, r, &e, area, corner);
+                    self.background_layer(st, i, all, &edges, area, corner);
                 }
             }
         }

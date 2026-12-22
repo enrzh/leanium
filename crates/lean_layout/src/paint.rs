@@ -673,10 +673,15 @@ impl<'a> Painter<'a> {
                     FragKind::Text => self.text(f, fx, fy),
                     FragKind::Box => {
                         let flags = f.b as u16;
-                        let ends = Ends {
+                        let mut ends = Ends {
                             start: flags & NO_START == 0,
                             end: flags & NO_END == 0,
+                            ..WHOLE
                         };
+                        let split = flags & (NO_START | NO_END) != 0;
+                        if split && !self.st(f.id).visual.background_image.is_empty() {
+                            (ends.before, ends.after) = beside(t, ifc, f);
+                        }
                         let r = Rect::new(fx, fy, f.w, f.h);
                         self.decorate(f.id, r, ends);
                         if self.st(f.id).rare.outline_width > 0.0 {
@@ -1022,4 +1027,20 @@ fn decoration(st: &ComputedStyle, dim: &dyn Fn(Color) -> Color) -> Decoration {
         },
         thickness: d.text_decoration_thickness,
     }
+}
+
+/// Widths of the other fragments of an inline box, before and after `f`.
+fn beside(t: &Tree, ifc: &Ifc, f: &Frag) -> (f32, f32) {
+    let lines = &t.lines[ifc.line_start as usize..ifc.line_end as usize];
+    let (mut before, mut after, mut seen) = (0.0, 0.0, false);
+    for l in lines {
+        for k in &t.frags[l.frag_start as usize..l.frag_end as usize] {
+            if std::ptr::eq(k, f) {
+                seen = true;
+            } else if k.kind == FragKind::Box && k.id == f.id {
+                *(if seen { &mut after } else { &mut before }) += k.w;
+            }
+        }
+    }
+    (before, after)
 }

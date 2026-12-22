@@ -1106,3 +1106,29 @@ fn columns_cut_paragraphs_between_lines() {
     let at: Vec<_> = list.text_runs().iter().map(|r| r.origin.x).collect();
     assert_eq!(at, [0.0, 0.0, 110.0]);
 }
+
+#[test]
+fn pictures_of_split_inline_boxes_are_painted_once() {
+    let w = width("wwww") + 25.0;
+    let p = page(&format!(
+        "<div style='width:{w}px'><a style='background:url(a-10x10.png) no-repeat right;padding-right:20px'>wwww wwww</a></div>"
+    ));
+    let list = p.paint();
+    let mut clips = Vec::new();
+    let mut seen = Vec::new();
+    let mut add = |r: Rect, clips: &[Rect]| {
+        let shown = clips
+            .iter()
+            .try_fold(r, |r, c| crate::paint_box::intersect(r, *c));
+        seen.extend(shown.filter(|r| r.width > 0.1 && r.height > 0.1));
+    };
+    for c in list.commands() {
+        match c {
+            Command::PushClipRect(r) => clips.push(*r),
+            Command::PopClip => drop(clips.pop()),
+            Command::Image(i) => add(list.images()[*i as usize].dest, &clips),
+            _ => {}
+        }
+    }
+    assert!(seen.len() == 1 && seen[0].y >= 20.0, "{seen:?}");
+}
