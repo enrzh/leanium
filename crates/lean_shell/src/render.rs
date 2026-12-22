@@ -21,6 +21,7 @@ use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_paint::{Color, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily, Point, Rect};
 use lean_style::{Display, StyleMap};
 
+use crate::loader::context;
 use crate::options::Viewport;
 use crate::page::LoadedPage;
 
@@ -35,7 +36,9 @@ pub struct RenderOutput {
 }
 
 /// Turns a styled page into a display list: layout plus recording.
-pub type Renderer = fn(&LoadedPage, &StyleMap, &mut FontContext, Viewport) -> RenderOutput;
+///
+/// The styles are mutable because `@container` rules depend on the layout.
+pub type Renderer = fn(&LoadedPage, &mut StyleMap, &mut FontContext, Viewport) -> RenderOutput;
 
 /// The renderer the shell uses. THIS IS THE ONE LINE TO CHANGE when
 /// `lean_layout` lands; see the module documentation.
@@ -74,14 +77,27 @@ pub(crate) fn resolved(image: &crate::page::LoadedImage, density: f32) -> lean_l
 /// The real renderer: `lean_layout` lays the page out and records it.
 pub fn layout_renderer(
     page: &LoadedPage,
-    styles: &StyleMap,
+    styles: &mut StyleMap,
     fonts: &mut FontContext,
     viewport: Viewport,
 ) -> RenderOutput {
     let size = lean_layout::Size { width: viewport.width, height: viewport.height };
     page.images.register_fonts(&page.url.origin().ascii_serialization(), fonts);
     page.images.drawings.borrow_mut().begin();
-    let result = lean_layout::layout_document(&page.document, styles, fonts, &PageImages(page, styles), size);
+    let doc = &page.document;
+    let mut result = lean_layout::layout_document(doc, styles, fonts, &PageImages(page, styles), size);
+    if styles.has_containers() {
+        let cx = context(&page.url, viewport);
+        lean_layout::settle_containers(
+            &mut result,
+            styles,
+            fonts,
+            |styles, sizes| styles.resize_containers(doc, &cx, &page.sheets, sizes),
+            |result, styles, changes| {
+                result.update(doc, styles, fonts, &PageImages(page, styles), changes);
+            },
+        );
+    }
     page.images.drawings.borrow_mut().end(&page.images.store);
     let content = result.content_size();
     let width = content.width.max(viewport.width);
@@ -97,7 +113,7 @@ const MAX_LINES: usize = 20_000;
 /// shaped and wrapped word by word. No boxes, colours or images.
 pub fn placeholder_renderer(
     page: &LoadedPage,
-    styles: &StyleMap,
+    styles: &mut StyleMap,
     fonts: &mut FontContext,
     viewport: Viewport,
 ) -> RenderOutput {

@@ -49,6 +49,7 @@ use crate::clock::Clock;
 use crate::css::{document_base, load_sheets, CssCache};
 use crate::fonts;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
+use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::loader::clear_noscript;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
@@ -79,8 +80,9 @@ const FONT_ROUND: Duration = Duration::from_millis(100);
 /// this long for those that do not.
 const SCRIPT_PATIENCE: Duration = Duration::from_millis(1000);
 const DEFER_PATIENCE: Duration = Duration::from_millis(50);
-/// More new or changed boxes than this are laid out faster together.
-const MANY_CHANGES: usize = 500;
+/// Frames without a script that measures, until the page stops being ready for
+/// one.
+const CALM: u32 = 30;
 
 /// How a live page behaves.
 #[derive(Clone, Debug)]
@@ -466,8 +468,8 @@ struct Pending {
     all: bool,
     /// The page has to be laid out from scratch.
     layout: bool,
-    /// Elements whose picture has arrived.
-    arrived: Vec<NodeId>,
+    /// Pictures of elements have arrived.
+    arrived: bool,
     /// Pictures may have come or gone.
     images: bool,
     title: bool,
@@ -475,7 +477,7 @@ struct Pending {
 
 impl Pending {
     fn any(&self) -> bool {
-        self.all || self.layout || self.images || self.title || !self.changes.is_empty() || !self.arrived.is_empty()
+        self.all || self.layout || self.images || self.title || !self.changes.is_empty() || self.arrived
     }
 }
 
@@ -754,6 +756,11 @@ impl<'a> PageSession<'a> {
             style_version: None,
             layout_version: None,
             computed: false,
+            look: Look::default(),
+            touched: None,
+            states_changed: Vec::new(),
+            arrived: Vec::new(),
+            calm: 0,
             fonts,
             images: Images {
                 store: ImageStore::new(opts.image_decoded_budget),
@@ -910,7 +917,11 @@ impl<'a> PageSession<'a> {
                     if matches!(self.engine, Engine::Live(_)) {
                         refresh_sheets(services, &v.cx, doc);
                     }
-                    v.style_all(doc, &services.sheets);
+                    if v.look.is_kept() {
+                        v.follow(doc, &services.sheets);
+                    } else {
+                        v.style_all(doc, &services.sheets);
+                    }
                 }
             });
             // Fonts that the page before had too.
@@ -920,6 +931,10 @@ impl<'a> PageSession<'a> {
                 self.assets.faces.extend(here.into_iter().map(|i| rules[i].clone()));
             }
         }
+        // The styles are up to date from here on.
+        self.pending.all = false;
+        self.pending.changes.clear();
+        self.pending.layout = true;
         let root = self.engine.doc(|d| d.root());
         self.find_assets(&[root]);
         let until = Instant::now() + self.options.image_patience;
@@ -1111,7 +1126,7 @@ impl<'a> PageSession<'a> {
         let css: usize = self.services.borrow().css.values().flatten().map(|c| c.text.len()).sum();
         SessionMemory {
             dom,
-            styles: v.styles.as_ref().map_or(0, |s| s.memory_usage().total()) + css,
+            styles: v.styles.as_ref().map_or(0, |s| s.memory_usage().total()) + css + v.look.memory_usage(),
             layout: v.layout.as_ref().map_or(0, |l| l.memory_usage()),
             images_encoded: images.encoded_bytes,
             images_decoded: images.decoded_bytes,
@@ -1505,6 +1520,7 @@ impl<'a> PageSession<'a> {
         let version = if self.view.borrow().computed { self.version() } else { None };
         let pending = std::mem::take(&mut self.pending);
         if !self.engine.doc(too_deep) {
+            let scripted = self.view.borrow().computed;
             let changes = self.restyle(&pending, version);
             // New styles can bring backgrounds or show pictures that were
             // hidden, and new text can need another font.
@@ -1512,20 +1528,31 @@ impl<'a> PageSession<'a> {
             if !roots.is_empty() {
                 self.find_assets(&roots);
             }
+            let sheets = &self.services.borrow().sheets;
             let v = &mut *self.view.borrow_mut();
-            // A script may have asked for this very layout already.
-            let done = v.computed && version.is_some() && v.layout_version == version;
             v.computed = false;
             let full = pending.all || pending.layout || v.layout.is_none();
             self.engine.doc(|doc| match changes {
-                _ if done && !pending.layout => {}
+                _ if scripted => {
+                    if full {
+                        v.look.relayout();
+                    }
+                    v.catch_up(doc, sheets);
+                }
                 Some(changes) if !full => {
                     if !changes.is_empty() {
-                        v.update(doc, &changes);
+                        v.update(doc, sheets, &changes);
                     }
                 }
-                _ => v.lay_out(doc),
+                _ => v.lay_out(doc, sheets),
             });
+            // A page that measures every frame gets answers from the last one.
+            v.calm = if scripted { 0 } else { v.calm + 1 };
+            if v.calm > CALM {
+                v.look.forget();
+            } else if !scripted && v.look.is_kept() {
+                self.engine.doc(|doc| v.look.note(doc));
+            }
         }
         if pending.title {
             self.update_title();
@@ -1563,47 +1590,30 @@ impl<'a> PageSession<'a> {
         let v = &mut *self.view.borrow_mut();
         let live = matches!(self.engine, Engine::Live(_));
         self.engine.doc(|doc| {
-            if live && refresh_sheets(services, &v.cx, doc) {
+            let sheets_changed = live && refresh_sheets(services, &v.cx, doc);
+            if sheets_changed {
                 v.style_version = None;
             }
-            if v.computed && version.is_some() && v.style_version == version {
-                // Styled for a script, after the last change.
-                return None;
+            if v.computed {
+                // Scripts had this computed, perhaps before the last change.
+                if version.is_none() || v.style_version != version {
+                    v.follow(doc, &services.sheets);
+                }
+                return v.touched.replace(Vec::new());
             }
             let cx = v.cx.clone();
             let cx = cx.with_states(&v.states);
-            let Some(styles) = v.styles.as_mut().filter(|_| !pending.all && !v.computed) else {
+            let Some(styles) = v.styles.as_mut().filter(|_| !pending.all) else {
                 v.style_all(doc, &services.sheets);
                 return None;
             };
-            let result = styles.restyle(doc, &cx, &services.sheets, &pending.changes);
-            if result.changed.iter().filter(|c| c.1 == Damage::Relayout).count() > MANY_CHANGES {
-                return None;
+            v.states_changed.clear();
+            v.touched = Some(Vec::new());
+            if pending.changes.is_empty() && !sheets_changed {
+                return Some(v.arrived.iter().map(|n| Change::Content(*n)).collect());
             }
-            let mut changes = Change::list(&pending.changes, &result);
-            changes.extend(pending.arrived.iter().map(|n| Change::Content(*n)));
-            // A drawing is one picture: whatever happens inside changes it.
-            let mut drawings = HashSet::new();
-            changes.retain(|c| {
-                let node = match *c {
-                    Change::Style(_, Damage::Invisible) => return true,
-                    Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => n,
-                    Change::Removed { parent, .. } => parent,
-                    _ => return true,
-                };
-                let svg = |n: &NodeId| doc.tag(*n) == Some(a::SVG);
-                if let Some(outer) = doc.ancestors(node).filter(svg).last() {
-                    drawings.insert(outer);
-                    return false;
-                }
-                let own = matches!(c, Change::Style(..) | Change::Removed { .. }) && svg(&node);
-                if own {
-                    drawings.insert(node);
-                }
-                !matches!(c, Change::Removed { .. }) || !own
-            });
-            changes.extend(drawings.into_iter().map(Change::Content));
-            Some(changes)
+            let result = styles.restyle(doc, &cx, &services.sheets, &pending.changes);
+            for_layout(doc, &pending.changes, &result, &v.arrived)
         })
     }
 
@@ -1708,7 +1718,7 @@ impl<'a> PageSession<'a> {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
             let assets = &mut self.assets;
-            let (cx, base, images) = (&v.cx, &self.base, &mut v.images);
+            let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
             self.engine.doc(|doc| {
                 let rules = styles.font_faces();
                 if opts.load_fonts && rules.iter().any(|r| !assets.faces.contains(r)) {
@@ -1738,7 +1748,12 @@ impl<'a> PageSession<'a> {
                             jobs.push(image_job(request, opts));
                         }
                     }
-                    images.by_node.insert(e.node, (key, e.density));
+                    let here = matches!(images.by_url.get(&key), Some(Some(_)));
+                    let shown = (key, e.density);
+                    if here && images.by_node.get(&e.node) != Some(&shown) {
+                        arrived.push(e.node);
+                    }
+                    images.by_node.insert(e.node, shown);
                 }
                 for request in found.styles {
                     if !images.by_url.contains_key(request.url.as_str()) {
@@ -1813,7 +1828,9 @@ impl<'a> PageSession<'a> {
                         continue;
                     };
                     let shows = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n);
-                    self.pending.arrived.extend(shows);
+                    let before = v.arrived.len();
+                    v.arrived.extend(shows);
+                    self.pending.arrived |= v.arrived.len() > before;
                     // Styles look their pictures up when the page is laid out.
                     let styles = v.styles.as_ref();
                     let named = |s: &lean_style::ComputedStyle| {
@@ -1821,6 +1838,7 @@ impl<'a> PageSession<'a> {
                     };
                     if styles.is_some_and(|s| s.styles().iter().any(|s| named(s))) {
                         self.pending.layout = true;
+                        v.look.relayout();
                     }
                     v.images.by_url.insert(url, Some(image));
                     // A layout made for a script lacks the picture.
@@ -1877,6 +1895,7 @@ impl<'a> PageSession<'a> {
             self.pending.layout |= fonts::register(context, &origin, &f.face, &f.url, f.data);
         }
         v.layout_version = None;
+        v.look.relayout();
     }
 
     // ----- size, scrolling, visibility -----
@@ -1893,6 +1912,7 @@ impl<'a> PageSession<'a> {
         }
         self.pending.all = true;
         self.pending.images = true;
+        self.view.borrow_mut().look.relayout();
         self.restate();
         self.call(&format!(
             "resized({},{},{})",
@@ -1974,6 +1994,7 @@ impl<'a> PageSession<'a> {
         if let Some(l) = &v.layout {
             l.purge_caches();
         }
+        v.look.forget();
         if let Some(s) = &mut v.styles {
             s.release_caches();
         }
@@ -2071,6 +2092,7 @@ impl<'a> PageSession<'a> {
     /// States of elements have changed.
     fn restated(&mut self, changes: Vec<StyleChange>) {
         if !changes.is_empty() {
+            self.view.borrow_mut().states_changed.extend(changes.iter().cloned());
             self.pending.changes.extend(changes);
             self.restate();
         }

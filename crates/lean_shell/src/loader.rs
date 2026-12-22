@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use lean_dom::{parse_html_with, ParseOptions};
 use lean_net::{Client, ClientConfig, MemoryCookieJar};
-use lean_style::{compute_styles_with, StyleContext, StyleMap};
+use lean_style::{compute_styles_with, StyleContext, StyleMap, Url};
 
 use crate::css::{document_base, load_sheets, sheet_signature, CssCache};
 use crate::images::load_images;
@@ -131,8 +131,7 @@ impl PageLoader {
 
         // Style sheets.
         let vp = opts.viewport;
-        let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(final_url.as_str());
-        cx.device_pixel_ratio = vp.device_pixel_ratio;
+        let cx = context(&final_url, vp);
         let plan = scripting
             .then(|| plan(&document, &base_url, &security))
             .flatten();
@@ -297,8 +296,12 @@ pub fn style(page: &LoadedPage, viewport: Viewport) -> StyleMap {
             return map;
         }
     }
-    let mut cx =
-        StyleContext::new(viewport.width, viewport.height).with_base_url(page.url.as_str());
+    compute_styles_with(&page.document, &context(&page.url, viewport), &page.sheets)
+}
+
+/// What styles depend on besides the document and its sheets.
+pub(crate) fn context(url: &Url, viewport: Viewport) -> StyleContext<'static> {
+    let mut cx = StyleContext::new(viewport.width, viewport.height).with_base_url(url.as_str());
     cx.device_pixel_ratio = viewport.device_pixel_ratio;
-    compute_styles_with(&page.document, &cx, &page.sheets)
+    cx
 }

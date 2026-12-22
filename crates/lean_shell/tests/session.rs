@@ -563,6 +563,61 @@ fn drawn(p: &Page) -> String {
     p.s.paint(|l, f, _| format!("{:?}", l.display_list(f, lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0)))).unwrap()
 }
 
+/// Scripts that measure while they change things get the right answers, and
+/// the page afterwards looks like one made from scratch.
+#[test]
+fn measuring_scripts_leave_a_correct_page() {
+    let html = "<style>.a{height:30px} .b{padding:4px} .a+.b{margin:3px} li:nth-child(odd){font-size:20px} li:hover{height:55px}
+        .box{container-type:inline-size;width:300px} @container (max-width:200px){p{height:44px}} :empty{height:9px}</style>
+        <ul id=l><li>one<li class=a>two<li class=b>three</ul><div id=c class=box><p id=q>q</p></div>
+        <svg id=s width=20 height=20><rect id=r width=4 height=4 /></svg>
+        <script>const h=(e)=>Math.round(e.getBoundingClientRect().height);onmousemove=()=>{l.lang=h(l)}</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("h(q)"), "20");
+        assert_eq!(p.eval("c.style.width='150px';h(q)+' '+getComputedStyle(q).height"), "44 44px");
+        // Only styles are asked for.
+        assert_eq!(p.eval("c.style.width='300px';getComputedStyle(q).lineHeight;c.style.width='100px';h(q)"), "44");
+        p.mouse(MouseKind::Move, 100.0, 5.0 + 16.0);
+        let steps = [
+            "l.children[0].className='a';h(l);l.children[1].className='b';h(l)",
+            "h(l);l.append(l.firstChild);h(l);l.firstChild.remove();h(l)",
+            "for(let i=0;i<40;i++){const n=document.createElement('li');n.textContent=i;l.prepend(n);if(i%3==0)h(l);if(i%2)n.remove()}",
+            "h(s);r.setAttribute('width',9);h(s);l.innerHTML='';h(l)",
+            "h(l);l.innerHTML='<li>x<li>y<li>z'",
+            "c.style.width='400px';h(c);l.firstChild.firstChild.data='new'",
+        ];
+        for step in steps {
+            p.eval(&format!("{{{step}}};0"));
+            let now = drawn(p);
+            let size = |w: f32| Command::Resize(Viewport { width: w, height: 400.0, device_pixel_ratio: 1.0 });
+            p.send(size(500.0));
+            p.send(size(600.0));
+            assert_eq!(now, drawn(p), "after {step}");
+        }
+        // The pointer has moved over an element: the script sees that.
+        p.mouse(MouseKind::Move, 300.0, 390.0);
+        let before = p.eval("h(l.firstChild)");
+        let (x, y) = p.at("li");
+        p.mouse(MouseKind::Move, x, y);
+        assert_ne!(p.eval("h(l.firstChild)"), before);
+        assert_eq!(p.eval("h(l.firstChild)"), "55");
+        assert_eq!(p.eval("l.lang==h(l)"), "true");
+    });
+}
+
+/// `@container` rules follow the size of the container without a script, too.
+#[test]
+fn containers_follow_the_window() {
+    let html = "<style>main{container-type:inline-size} p{margin:0;height:10px} @container (min-width:550px){p{height:70px}}</style><main><p>x</p></main><b id=b>end</b>";
+    with(html, |p| {
+        let y = |p: &mut Page| p.s.paint(|l, _, _| l.content_size().height).unwrap();
+        p.send(Command::Resize(Viewport { width: 600.0, height: 50.0, device_pixel_ratio: 1.0 }));
+        assert_eq!(y(p), 90.0);
+        p.send(Command::Resize(Viewport { width: 500.0, height: 10.0, device_pixel_ratio: 1.0 }));
+        assert_eq!(y(p), 30.0);
+    });
+}
+
 /// Pictures move and change with the elements around them.
 #[test]
 fn drawings_follow_updates() {

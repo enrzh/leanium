@@ -115,9 +115,9 @@ fn load(server: &Server, path: &str) -> Page {
 
 /// The page as it is drawn: width, height, RGBA.
 fn shot(page: &Page) -> Pixmap {
-    let styles = style(page, viewport());
+    let mut styles = style(page, viewport());
     let options = CaptureOptions { viewport: viewport(), full_page: false, background: lean_paint::Color::WHITE };
-    let cap = capture(page, &styles, default_renderer(), &mut FontContext::new(), &options).unwrap();
+    let cap = capture(page, &mut styles, default_renderer(), &mut FontContext::new(), &options).unwrap();
     Pixmap::decode_png(&cap.png).unwrap()
 }
 

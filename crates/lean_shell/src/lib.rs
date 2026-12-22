@@ -26,6 +26,7 @@ mod computed;
 mod css;
 mod fonts;
 mod images;
+mod incremental;
 mod json;
 mod loader;
 mod options;

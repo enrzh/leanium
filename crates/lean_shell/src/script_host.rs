@@ -13,11 +13,12 @@ use lean_js::{
 };
 use lean_layout::{LayoutResult, Size};
 use lean_paint::FontContext;
-use lean_style::{compute_styles_with, MediaQueryList, SheetSet, StyleContext, StyleMap};
+use lean_style::{MediaQueryList, SheetSet, StyleContext, StyleMap};
 
 use crate::clock::Clock;
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache};
+use crate::incremental::Look;
 use crate::options::Viewport;
 use crate::security::{PageSecurity, ScriptContext};
 
@@ -82,9 +83,12 @@ pub(crate) struct ShellHost {
     cx: StyleContext<'static>,
     viewport: Viewport,
     console: bool,
-    /// Styles and boxes with the document version they belong to.
-    styles: Option<(u64, StyleMap)>,
-    layout: Option<(u64, LayoutResult)>,
+    /// Styles and boxes, and the versions of the document they belong to.
+    styles: Option<StyleMap>,
+    layout: Option<LayoutResult>,
+    style_version: u64,
+    layout_version: u64,
+    look: Look,
     /// Layout may take this long in total. After that, scripts get the last
     /// answers, however old: a page that measures in a loop must not hang.
     layout_budget: Duration,
@@ -107,6 +111,9 @@ impl ShellHost {
             console,
             styles: None,
             layout: None,
+            style_version: 0,
+            layout_version: 0,
+            look: Look::default(),
             layout_budget,
         }
     }
@@ -121,54 +128,67 @@ impl ShellHost {
 
     /// Brings the styles up to date with the document, if there is time.
     fn update_styles(&mut self, view: &DomView) {
-        let fresh = self.styles.as_ref().is_some_and(|s| s.0 == view.version);
-        if fresh || (self.styles.is_some() && self.exhausted()) || too_deep(view.document) {
-            return;
-        }
-        let t = Instant::now();
-        let services = &mut *self.services.borrow_mut();
-        let signature = sheet_signature(view.document);
-        if signature != services.signature {
-            services.sheets = sheets_from_cache(view.document, &self.cx, &services.css);
-            services.signature = signature;
-        }
-        // SEAM: incremental styling and layout. `StyleMap::restyle` and
-        // `LayoutResult::update` need every change since the last answer, but
-        // `DomView` only tells that there were some, and `take_mutations`
-        // cannot be called while a script runs. So every version is done from
-        // scratch.
-        let styles = compute_styles_with(view.document, &self.cx, &services.sheets);
-        services.layout_time += t.elapsed();
-        self.styles = Some((view.version, styles));
+        self.update(view, false);
     }
 
     fn update_layout(&mut self, view: &DomView) {
-        let fresh = self.layout.as_ref().is_some_and(|l| l.0 == view.version);
-        if fresh || (self.layout.is_some() && self.exhausted()) || too_deep(view.document) {
+        self.update(view, true);
+    }
+
+    fn update(&mut self, view: &DomView, layout: bool) {
+        let doc = view.document;
+        let styled = self.styles.is_some() && self.style_version == view.version;
+        let laid = self.layout.is_some() && self.layout_version == view.version;
+        if styled && (laid || !layout) {
             return;
         }
-        self.update_styles(view);
-        let Some((version, styles)) = &self.styles else {
-            return;
-        };
-        if *version != view.version {
+        let answer = self.styles.is_some() && (self.layout.is_some() || !layout);
+        if (answer && self.exhausted()) || too_deep(doc) {
             return;
         }
         let t = Instant::now();
         let services = &mut *self.services.borrow_mut();
-        let fonts = services.fonts.get_or_insert_with(FontContext::new);
-        let size = Size {
-            width: self.viewport.width,
-            height: self.viewport.height,
-        };
-        let layout = lean_layout::layout_document(view.document, styles, fonts, &NoImages, size);
-        self.layout = Some((view.version, layout));
-        services.layouts += 1;
+        if !styled {
+            let signature = sheet_signature(doc);
+            if signature != services.signature {
+                services.sheets = sheets_from_cache(doc, &self.cx, &services.css);
+                services.signature = signature;
+            }
+            self.look.restyle(&mut self.styles, doc, &self.cx, &services.sheets, Vec::new());
+            self.style_version = view.version;
+        }
+        let Some(styles) = &mut self.styles else { return };
+        // `@container` rules are part of the styles.
+        if layout || styles.has_containers() {
+            let fonts = services.fonts.get_or_insert_with(FontContext::new);
+            match (self.look.for_layout(), &mut self.layout) {
+                (Some(changes), Some(layout)) => {
+                    layout.update(doc, styles, fonts, &NoImages, &changes);
+                }
+                (_, layout) => {
+                    let size = Size { width: self.viewport.width, height: self.viewport.height };
+                    *layout = Some(lean_layout::layout_document(doc, styles, fonts, &NoImages, size));
+                }
+            }
+            if let Some(layout) = &mut self.layout {
+                lean_layout::settle_containers(
+                    layout,
+                    styles,
+                    fonts,
+                    |styles, sizes| styles.resize_containers(doc, &self.cx, &services.sheets, sizes),
+                    |layout, styles, changes| {
+                        layout.update(doc, styles, fonts, &NoImages, changes);
+                    },
+                );
+            }
+            self.layout_version = view.version;
+            services.layouts += 1;
+        }
         services.layout_time += t.elapsed();
     }
 
     fn rect(&self, node: NodeId) -> Option<[f64; 4]> {
-        let r = self.layout.as_ref()?.1.node_rect(node)?;
+        let r = self.layout.as_ref()?.node_rect(node)?;
         Some([r.x, r.y, r.width, r.height].map(f64::from))
     }
 }
@@ -298,8 +318,7 @@ impl JsHost for ShellHost {
         } else {
             None
         };
-        let (_, styles) = self.styles.as_ref()?;
-        computed_value(styles.get(node)?, property, border_box)
+        computed_value(self.styles.as_ref()?.get(node)?, property, border_box)
     }
 
     fn match_media(&mut self, query: &str) -> bool {

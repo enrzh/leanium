@@ -83,10 +83,11 @@ impl fmt::Display for CaptureError {
 
 impl std::error::Error for CaptureError {}
 
-/// Runs the renderer, rasterises the list and encodes a PNG.
+/// Runs the renderer, rasterises the list and encodes a PNG. Afterwards the
+/// styles are those that the picture shows, with `@container` rules applied.
 pub fn capture(
     page: &LoadedPage,
-    styles: &StyleMap,
+    styles: &mut StyleMap,
     renderer: Renderer,
     fonts: &mut FontContext,
     opts: &CaptureOptions,

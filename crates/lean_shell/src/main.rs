@@ -209,13 +209,13 @@ fn run(args: &Args, loader: &PageLoader, started: Instant) -> ExitCode {
     }
 
     let t = Instant::now();
-    let styles = style(&page, viewport);
+    let mut styles = style(&page, viewport);
     let style_call = t.elapsed();
 
     let mut fonts = page.take_fonts();
     let cap = match capture(
         &page,
-        &styles,
+        &mut styles,
         default_renderer(),
         &mut fonts,
         &CaptureOptions {

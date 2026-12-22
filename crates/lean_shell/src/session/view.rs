@@ -11,11 +11,12 @@ use lean_js::{ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost
 use lean_layout::{layout_document, Change, LayoutResult, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point};
 use lean_style::{
-    compute_styles_with, ElementStates, MediaQueryList, Position, SheetSet, StyleContext, StyleMap,
+    compute_styles_with, ElementStates, MediaQueryList, Position, SheetSet, StyleChange, StyleContext, StyleMap,
 };
 
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache};
+use crate::incremental::Look;
 use crate::page::LoadedImage;
 use crate::render::resolved;
 use crate::script_host::{too_deep, Services, ShellHost};
@@ -92,6 +93,16 @@ pub(crate) struct View {
     pub layout_version: Option<u64>,
     /// A script had styles or layout computed since this was last reset.
     pub computed: bool,
+    /// For bringing them up to date while a script runs.
+    pub look: Look,
+    /// What that has changed since then; `None` for everything.
+    pub touched: Option<Vec<Change>>,
+    /// States that the styles do not know yet.
+    pub states_changed: Vec<StyleChange>,
+    /// Elements whose picture has arrived since the last layout.
+    pub arrived: Vec<NodeId>,
+    /// Frames since a script had anything computed.
+    pub calm: u32,
     pub fonts: Option<FontContext>,
     pub images: Images,
     pub scroll: (f32, f32),
@@ -116,15 +127,49 @@ impl View {
     pub fn style_all(&mut self, doc: &Document, sheets: &SheetSet) {
         let cx = self.cx.clone();
         self.styles = Some(compute_styles_with(doc, &cx.with_states(&self.states), sheets));
+        self.look.forget();
+        self.states_changed.clear();
+    }
+
+    /// Brings the styles up to date with a document that has changed in ways
+    /// nobody told, as while a script runs.
+    pub fn follow(&mut self, doc: &Document, sheets: &SheetSet) {
+        let cx = self.cx.clone();
+        let states = std::mem::take(&mut self.states_changed);
+        self.look.restyle(&mut self.styles, doc, &cx.with_states(&self.states), sheets, states);
+        let new = self.look.behind().map(<[Change]>::to_vec);
+        self.touched = match (self.touched.take(), new) {
+            (Some(mut all), Some(new)) if all.len() + new.len() < 4000 => {
+                all.extend(new);
+                Some(all)
+            }
+            _ => None,
+        };
+    }
+
+    /// Brings the layout up to date with the styles after
+    /// [`follow`](Self::follow).
+    pub fn catch_up(&mut self, doc: &Document, sheets: &SheetSet) {
+        match self.look.for_layout() {
+            Some(mut changes) if self.layout.is_some() => {
+                changes.extend(self.arrived.drain(..).map(Change::Content));
+                if !changes.is_empty() {
+                    self.update(doc, sheets, &changes);
+                }
+            }
+            _ => self.lay_out(doc, sheets),
+        }
     }
 
     /// Lays the document out. The styles must be up to date.
-    pub fn lay_out(&mut self, doc: &Document) {
+    pub fn lay_out(&mut self, doc: &Document, sheets: &SheetSet) {
         let size = self.viewport();
-        let Some(styles) = &self.styles else { return };
+        let Some(styles) = &mut self.styles else { return };
+        self.arrived.clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().begin();
         let mut new = layout_document(doc, styles, fonts, &Resolver(&self.images, styles), size);
+        settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
         self.scrolls.retain(|node, at| {
             *at = new.scroll_to(*node, *at);
@@ -139,12 +184,16 @@ impl View {
 
     /// Brings the layout up to date with changes to the document and its
     /// styles.
-    pub fn update(&mut self, doc: &Document, changes: &[Change]) {
-        let (Some(styles), Some(layout)) = (&self.styles, &mut self.layout) else { return self.lay_out(doc) };
+    pub fn update(&mut self, doc: &Document, sheets: &SheetSet, changes: &[Change]) {
+        let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else {
+            return self.lay_out(doc, sheets);
+        };
+        self.arrived.clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().changed();
         let updated = layout.update(doc, styles, fonts, &Resolver(&self.images, styles), changes);
-        if updated != Updated::Nothing {
+        let settled = settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
+        if updated != Updated::Nothing || settled {
             self.moved();
         }
     }
@@ -206,6 +255,32 @@ impl View {
     }
 }
 
+/// Applies `@container` rules. Returns whether anything changed.
+fn settle(
+    layout: &mut LayoutResult,
+    styles: &mut StyleMap,
+    fonts: &FontContext,
+    (doc, sheets): (&Document, &SheetSet),
+    cx: &StyleContext<'static>,
+    states: &ElementStates,
+    images: &Images,
+) -> bool {
+    if !styles.has_containers() {
+        return false;
+    }
+    let cx = cx.clone();
+    let cx = cx.with_states(states);
+    lean_layout::settle_containers(
+        layout,
+        styles,
+        fonts,
+        |styles, sizes| styles.resize_containers(doc, &cx, sheets, sizes),
+        |layout, styles, changes| {
+            layout.update(doc, styles, fonts, &Resolver(images, styles), changes);
+        },
+    )
+}
+
 /// Answers the scripts of a live page.
 pub(crate) struct LiveHost {
     pub shell: ShellHost,
@@ -230,11 +305,12 @@ impl LiveHost {
         let t = Instant::now();
         if !styled {
             refresh_sheets(&mut services, &v.cx, dom.document);
-            v.style_all(dom.document, &services.sheets);
+            v.follow(dom.document, &services.sheets);
             v.style_version = version;
         }
-        if layout {
-            v.lay_out(dom.document);
+        // `@container` rules are part of the styles.
+        if layout || v.styles.as_ref().is_some_and(|s| s.has_containers()) {
+            v.catch_up(dom.document, &services.sheets);
             v.layout_version = version;
             services.layouts += 1;
         }

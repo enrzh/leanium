@@ -152,11 +152,11 @@ fn page_built_by_scripts() {
     }
 
     let opts = options();
-    let styles = style(&page, opts.viewport);
+    let mut styles = style(&page, opts.viewport);
     let mut fonts = FontContext::new();
     let shot = capture(
         &page,
-        &styles,
+        &mut styles,
         default_renderer(),
         &mut fonts,
         &CaptureOptions {
@@ -333,6 +333,25 @@ fn layout_on_demand() {
     let page = load(html, vec![]);
     assert_eq!(text(&page, "p"), "320,30,640,100,100px,true");
     assert_eq!(report(&page).layouts, 2);
+}
+
+/// Rules in `@container` count in the answers and in the picture.
+#[test]
+fn containers_on_demand() {
+    let html = r#"<!doctype html><style>body { margin: 0 } #c { container-type: inline-size; width: 50% }
+        #a { height: 30px } @container (max-width: 400px) { #a { height: 60px; color: rgb(1, 2, 3) } }</style>
+        <div id=c><div id=a></div></div><p id=p></p><script>
+        const now = () => getComputedStyle(a).color + a.offsetHeight;
+        const list = [now()]; c.style.width = '500px'; list.push(now()); c.style.width = '';
+        p.textContent = list.join(' ');
+        </script>"#;
+    let page = load(html, vec![]);
+    assert_eq!(text(&page, "p"), "rgb(1, 2, 3)60 rgb(0, 0, 0)30");
+    let mut styles = style(&page, options().viewport);
+    let out = default_renderer()(&page, &mut styles, &mut FontContext::new(), options().viewport);
+    let a = by_id(&page, "a");
+    assert!(format!("{:?}", styles.get(a).unwrap().layout.height).contains("60"));
+    assert!(out.content_height > 60.0);
 }
 
 /// `Date`, `performance` and timers tell one time.

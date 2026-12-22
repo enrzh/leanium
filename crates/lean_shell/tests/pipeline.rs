@@ -149,11 +149,11 @@ fn loads_everything_once_and_in_parallel() {
     assert_eq!(page.images.for_node(imgs[1]).unwrap().width, 8);
 
     // The pipeline ends in a PNG.
-    let styles = style(&page, opts.viewport);
+    let mut styles = style(&page, opts.viewport);
     let mut fonts = FontContext::new();
     let cap = capture(
         &page,
-        &styles,
+        &mut styles,
         default_renderer(),
         &mut fonts,
         &CaptureOptions {
