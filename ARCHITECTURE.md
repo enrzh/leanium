@@ -1,7 +1,7 @@
 # Leanium architecture
 
-Leanium is an independent browser engine: low memory first, full speed where it
-matters. Rust for everything that touches untrusted input (parsing, DOM, style,
+Leanium is an independent browser engine with two equal goals: low memory and
+full speed. Rust for everything that touches untrusted input (parsing, DOM, style,
 layout, paint, network); proven C/C++ components where rewriting makes no sense
 (V8 for JavaScript, system or FFmpeg codecs for media, optionally Skia GPU).
 
@@ -43,6 +43,28 @@ idle, and per-append work that scanned all siblings. Leanium avoids each by desi
 6. Give memory back. After load and when idle, release freed pages to the OS.
 7. One process per browser by default; process isolation is a later, opt-in
    mode, because it is the largest single memory cost in other browsers.
+
+## Speed rules (equal in weight to the memory rules)
+
+1. JavaScript runs on V8 with its full JIT pipeline for foreground tabs. The
+   binding layer between V8 and the DOM is designed for speed: integer atoms,
+   no string copies for attribute and tag lookups, wrapper objects cached per node.
+2. Everything is incremental. A DOM change invalidates only the affected
+   styles, boxes and display-list ranges; nothing re-walks the whole document
+   per mutation or per frame.
+3. Parallel where it pays: sub-resource fetching and decoding off the main
+   thread, style computation and tile raster across a thread pool, without
+   holding duplicate copies of data.
+4. GPU compositing and raster for the window build; software raster stays as
+   the fallback and for headless.
+5. Cache-friendly data: arenas, indices instead of pointers, struct-of-arrays
+   for hot loops. The memory rules and the speed rules reinforce each other here.
+6. Every crate carries benchmarks (`cargo bench` or timed tests) for its hot
+   paths, and `tools/bench` compares whole-page load time, memory and a JS suite
+   against Chrome. A change that slows a tracked benchmark by more than 5%
+   needs a reason in the commit message.
+7. When memory and speed conflict, the default favours the foreground tab's
+   speed and the background tabs' memory; the policy is configurable per tab.
 
 ## Crate contracts for milestone 1, wave 1
 
