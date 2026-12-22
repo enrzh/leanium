@@ -536,8 +536,8 @@ ${source}
   class DOMTokenList {
     #element;
     constructor(key, element) { guard(key); this.#element = element; }
-    get value() { return this.#element.className; }
-    set value(v) { this.#element.className = v; }
+    get value() { return this.#element.getAttribute('class') ?? ''; }
+    set value(v) { this.#element.setAttribute('class', v); }
     supports() { return false; }
     #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
     get length() { return this.#tokens().length; }
@@ -579,7 +579,7 @@ ${source}
       }
       return list;
     },
-    set classList(v) { this.className = v; },
+    set classList(v) { this.setAttribute('class', v); },
     toggleAttribute(name, force) {
       const had = this.hasAttribute(name);
       const want = force === undefined ? !had : !!force;
@@ -592,7 +592,14 @@ ${source}
   // ----- window, location, navigator -----
 
   function Window() { throw new TypeError('Illegal constructor'); }
-  Window.prototype = create(EventTarget.prototype, {
+  // Elements with an id are readable as globals, unless a variable or an own
+  // property has the name: that is why this sits on the prototype chain.
+  const namedElement = (key) => typeof key === 'string' && key !== '' ? document.getElementById(key) : null;
+  const windowProperties = new Proxy(create(EventTarget.prototype), {
+    has: (target, key) => key in target || namedElement(key) !== null,
+    get: (target, key, receiver) => key in target ? Reflect.get(target, key, receiver) : namedElement(key) ?? undefined,
+  });
+  Window.prototype = create(windowProperties, {
     constructor: { value: Window, configurable: true, writable: true },
   });
   tag(Window);

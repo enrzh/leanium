@@ -38,6 +38,21 @@ fn markup_insertion() {
 }
 
 #[test]
+fn elements_as_globals() {
+    let (mut js, _) = page("<p id=foo>x</p><p id=name>y</p>");
+    check(
+        &mut js,
+        &[
+            ("foo.textContent + window.foo.localName + ('foo' in window)", "xptrue"),
+            ("typeof bar + ('bar' in window) + typeof window.bar + (() => { try { bar } catch (e) { return e.name } })()", "undefinedfalseundefinedReferenceError"),
+            ("typeof name", "string"),
+            ("var foo; foo = 1; foo + document.getElementById('foo').textContent", "1x"),
+            ("window instanceof EventTarget && typeof addEventListener", "function"),
+        ],
+    );
+}
+
+#[test]
 fn inserted_scripts() {
     let (mut js, host) = page("<head></head><body></body>");
     check(
@@ -372,4 +387,83 @@ fn modules() {
     let error = js.run_module(&broken).unwrap_err();
     assert!(error.message.contains("404"), "{error}");
     assert!(host.0.borrow().errors.is_empty());
+}
+
+/// A refused array buffer is an exception, not the end of the script, also
+/// when it happens often.
+#[test]
+fn refused_array_buffers() {
+    let config = lean_js::JsConfig {
+        max_old_space: Some(64 << 20),
+        max_array_buffers: 1 << 20,
+        ..Default::default()
+    };
+    let (mut js, _) = common::page_with(config, "");
+    let source = "n = 0; for (let i = 0; i < 40; i++) try { new ArrayBuffer(1e8) } catch (e) { n += e instanceof RangeError } n";
+    for _ in 0..2 {
+        assert_eq!(js.eval(source, "").unwrap().to_string(), "40");
+    }
+    let full = js.eval("a = []; for (;;) a.push(new Array(1e4).fill({}))", "");
+    assert_eq!(full.unwrap_err().kind, lean_js::JsErrorKind::OutOfMemory);
+    assert_eq!(js.eval("a = null; 1 + 1", "").unwrap().to_string(), "2");
+}
+
+#[test]
+fn shadow_trees_decide_what_shows() {
+    let (mut js, _) =
+        page("<x-a id=a>text<p id=p>p</p><i id=i slot=menu>m</i></x-a><x-b id=b>stays</x-b>");
+    check(
+        &mut js,
+        &[
+            ("a.attachShadow({ mode: 'open' }).innerHTML = '<div><slot></slot></div><slot name=menu hidden></slot>'; b.attachShadow({ mode: 'open' }); 1", "1"),
+        ],
+    );
+    js.hide_unslotted();
+    check(
+        &mut js,
+        &[
+            (
+                "a.textContent + b.textContent + p.hasAttribute('style')",
+                "textpmstaysfalse",
+            ),
+            ("i.getAttribute('style')", ";display:none !important"),
+        ],
+    );
+}
+
+#[test]
+fn geometry_and_svg() {
+    let (mut js, _) = page("<svg id=s class=icon><use id=u xlink:href='#x'/></svg>");
+    check(
+        &mut js,
+        &[
+            ("s.className instanceof SVGAnimatedString && s.className.baseVal", "icon"),
+            ("s.classList.add('big'); s.getAttribute('class') + u.href.baseVal", "icon big#x"),
+            ("u.getAttribute('xlink:href') + u.hasAttribute('xlink:href') + u.hasAttribute('href') + u.attributes[1].name", "#xtruefalsexlink:href"),
+            ("String(new DOMMatrix())", "matrix(1, 0, 0, 1, 0, 0)"),
+            ("m = new DOMMatrix('translate(10px, 5px) scale(2)'); [m.a, m.d, m.e, m.m42, m.is2D].join()", "2,2,10,5,true"),
+            ("p = m.transformPoint({ x: 1, y: 1 }); [p.x, p.y].join()", "12,7"),
+            ("m.multiply(m.inverse()).isIdentity", "true"),
+            ("m.translateSelf(1).e + new WebKitCSSMatrix('none').a", "13"),
+            ("new DOMMatrix([1, 2, 3, 4, 5, 6]).toString()", "matrix(1, 2, 3, 4, 5, 6)"),
+            ("Object.create(CDATASection.prototype) instanceof Text", "true"),
+        ],
+    );
+}
+
+#[test]
+fn microtasks_see_the_current_script() {
+    let (mut js, _) = page("<script id=s></script>");
+    let node = js.with_document(|doc| {
+        doc.descendants(doc.root())
+            .find(|&n| doc.tag(n) == Some(lean_dom::atoms::SCRIPT))
+            .unwrap()
+    });
+    js.run_script(
+        node,
+        "Promise.resolve().then(() => { seen = document.currentScript?.id })",
+        "",
+    )
+    .unwrap();
+    check(&mut js, &[("seen + document.currentScript", "snull")]);
 }

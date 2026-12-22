@@ -379,6 +379,142 @@
     const r = native.rect(element);
     return r === undefined ? new DOMRect() : new DOMRect(r[0], r[1], r[2], r[3]);
   };
+
+  class DOMPointReadOnly {
+    constructor(x = 0, y = 0, z = 0, w = 1) {
+      this.x = x;
+      this.y = y;
+      this.z = z;
+      this.w = w;
+    }
+    matrixTransform(m) { return new window.DOMMatrix(m).transformPoint(this); }
+    toJSON() { return { ...this }; }
+    static fromPoint(p) { return new this(p?.x, p?.y, p?.z, p?.w); }
+  }
+  class DOMPoint extends DOMPointReadOnly {}
+  for (const cls of [DOMPointReadOnly, DOMPoint]) {
+    tag(cls);
+    expose(cls.name, cls);
+  }
+
+  // Sixteen numbers in column order, as `matrix3d()` lists them.
+  const makeMatrix = () => {
+    const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    const from2d = ([a, b, c, d, e, f]) => [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1];
+    const times = (p, q) => identity.map((_, i) => {
+      const row = i % 4;
+      const column = i - row;
+      return p[row] * q[column] + p[row + 4] * q[column + 1] + p[row + 8] * q[column + 2] + p[row + 12] * q[column + 3];
+    });
+    const parse = (text) => {
+      let m = identity;
+      for (const [, name, list] of `${text}`.matchAll(/([a-z0-9]+)\(([^)]*)\)/gi)) {
+        const v = list.split(/[\s,]+/).filter(Boolean).map(parseFloat);
+        if (v.some(Number.isNaN)) throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
+        const step = new DOMMatrix();
+        switch (name.toLowerCase()) {
+          case 'matrix': case 'matrix3d': m = times(m, new DOMMatrix(v).toFloat64Array()); break;
+          case 'translate': case 'translate3d': m = times(m, step.translate(...v).toFloat64Array()); break;
+          case 'translatex': m = times(m, step.translate(v[0]).toFloat64Array()); break;
+          case 'translatey': m = times(m, step.translate(0, v[0]).toFloat64Array()); break;
+          case 'scale': m = times(m, step.scale(...v).toFloat64Array()); break;
+          case 'rotate': m = times(m, step.rotate(v[0]).toFloat64Array()); break;
+          default: throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
+        }
+      }
+      return m;
+    };
+    const axis = { a: 0, b: 1, c: 4, d: 5, e: 12, f: 13 };
+    class DOMMatrix {
+      #m = identity;
+      constructor(init) {
+        if (typeof init === 'string') this.#m = parse(init);
+        else if (init instanceof DOMMatrix) this.#m = init.#m;
+        else if (init?.length === 6) this.#m = from2d(init);
+        else if (init?.length === 16) this.#m = [...init];
+        else if (init !== undefined && init !== null) throw new TypeError('expected 6 or 16 numbers');
+      }
+      static #of(m) { const r = new this(); r.#m = m; return r; }
+      static get(matrix, i) { return matrix.#m[i]; }
+      static put(matrix, i, v) { matrix.#m = matrix.#m.with(i, +v); }
+      static fromMatrix(m) { return new this(m instanceof DOMMatrix ? m : m && [m.a, m.b, m.c, m.d, m.e, m.f]); }
+      static fromFloat32Array(m) { return new this(m); }
+      static fromFloat64Array(m) { return new this(m); }
+      get is2D() { return [2, 3, 6, 7, 8, 9, 11, 14].every((i) => !this.#m[i]) && this.#m[10] === 1 && this.#m[15] === 1; }
+      get isIdentity() { return this.#m.every((v, i) => v === identity[i]); }
+      multiply(other) { return DOMMatrix.#of(times(this.#m, DOMMatrix.fromMatrix(other).#m)); }
+      translate(x = 0, y = 0, z = 0) {
+        return DOMMatrix.#of(times(this.#m, identity.with(12, x).with(13, y).with(14, z)));
+      }
+      scale(x = 1, y = x, z = 1, ox = 0, oy = 0) {
+        const m = times(this.translate(ox, oy).#m, identity.with(0, x).with(5, y).with(10, z));
+        return DOMMatrix.#of(m).translate(-ox, -oy);
+      }
+      rotate(x = 0, y, z) {
+        // Only around the z axis.
+        const angle = (y === undefined && z === undefined ? x : z ?? 0) * Math.PI / 180;
+        const [c, s] = [Math.cos(angle), Math.sin(angle)];
+        return DOMMatrix.#of(times(this.#m, from2d([c, s, -s, c, 0, 0])));
+      }
+      flipX() { return this.scale(-1, 1); }
+      flipY() { return this.scale(1, -1); }
+      inverse() {
+        // Gauss-Jordan on [m | identity], by columns.
+        const m = [0, 1, 2, 3].map((c) => [...this.#m.slice(4 * c, 4 * c + 4), ...identity.slice(4 * c, 4 * c + 4)]);
+        for (let i = 0; i < 4; i++) {
+          let best = i;
+          for (let k = i + 1; k < 4; k++) if (Math.abs(m[k][i]) > Math.abs(m[best][i])) best = k;
+          if (!m[best][i]) return DOMMatrix.#of(identity.map(() => NaN));
+          [m[i], m[best]] = [m[best], m[i]];
+          const pivot = m[i][i];
+          m[i] = m[i].map((v) => v / pivot);
+          for (let k = 0; k < 4; k++) {
+            const factor = m[k][i];
+            if (k !== i && factor) m[k] = m[k].map((v, j) => v - factor * m[i][j]);
+          }
+        }
+        return DOMMatrix.#of(m.flatMap((c) => c.slice(4)));
+      }
+      transformPoint({ x = 0, y = 0, z = 0, w = 1 } = {}) {
+        const m = this.#m;
+        return new DOMPoint(...[0, 1, 2, 3].map((r) => m[r] * x + m[r + 4] * y + m[r + 8] * z + m[r + 12] * w));
+      }
+      toFloat64Array() { return new Float64Array(this.#m); }
+      toFloat32Array() { return new Float32Array(this.#m); }
+      toString() {
+        const m = this.#m;
+        return this.is2D ? `matrix(${[0, 1, 4, 5, 12, 13].map((i) => m[i]).join(', ')})` : `matrix3d(${m.join(', ')})`;
+      }
+    }
+    const access = (i) => ({
+      get() { return get(this, i); }, set(v) { put(this, i, v); }, enumerable: true, configurable: true,
+    });
+    const { get, put } = DOMMatrix;
+    delete DOMMatrix.get;
+    delete DOMMatrix.put;
+    for (const name of ['multiply', 'translate', 'scale', 'rotate']) {
+      define(DOMMatrix.prototype, {
+        [`${name}Self`](...args) {
+          this[name](...args).toFloat64Array().forEach((v, i) => put(this, i, v));
+          return this;
+        },
+      });
+    }
+    for (const name in axis) defineProperty(DOMMatrix.prototype, name, access(axis[name]));
+    for (let i = 0; i < 16; i++) {
+      defineProperty(DOMMatrix.prototype, `m${(i >> 2) + 1}${i % 4 + 1}`, access(i));
+    }
+    tag(DOMMatrix);
+    return DOMMatrix;
+  };
+  for (const name of ['DOMMatrix', 'DOMMatrixReadOnly', 'WebKitCSSMatrix']) {
+    lazy(name, () => {
+      const matrix = makeMatrix();
+      for (const alias of ['DOMMatrix', 'DOMMatrixReadOnly', 'WebKitCSSMatrix']) expose(alias, matrix);
+      return matrix;
+    });
+  }
+
   const isViewport = (element) => element === document.documentElement
     || (element === document.body && document.compatMode === 'BackCompat');
 
@@ -614,6 +750,11 @@
     get wholeText() { return this.data; },
   });
 
+  // Neither can come out of an HTML parser.
+  for (const [name, parent] of [['CDATASection', Text], ['ProcessingInstruction', CharacterData]]) {
+    lazy(name, () => illegal(name, parent));
+  }
+
   // ----- elements -----
 
   const shadows = new WeakMap();
@@ -753,7 +894,24 @@
   };
   define(HTMLElement.prototype, focusMembers);
   define(SVGElement.prototype, focusMembers);
+  class SVGAnimatedString {
+    #element; #name;
+    constructor(key, element, name) {
+      guard(key);
+      this.#element = element;
+      this.#name = name;
+    }
+    get baseVal() { return this.#element.getAttribute(this.#name) ?? ''; }
+    set baseVal(v) { this.#element.setAttribute(this.#name, v); }
+    get animVal() { return this.baseVal; }
+  }
+  tag(SVGAnimatedString);
+  expose('SVGAnimatedString', SVGAnimatedString);
   define(SVGElement.prototype, {
+    get className() { return new SVGAnimatedString(only, this, 'class'); },
+    get href() {
+      return new SVGAnimatedString(only, this, this.hasAttribute('href') ? 'href' : 'xlink:href');
+    },
     get ownerSVGElement() { return this.parentElement?.closest('svg') ?? null; },
     getBBox() { return boxOf(this); },
     getCTM() { return null; },
@@ -841,7 +999,8 @@
   expose('ElementInternals', ElementInternals);
 
   // Shadow trees are fragments: script can build and query them, but they are
-  // not rendered yet. The children of the host are shown instead.
+  // not rendered yet. The children of the host are shown instead, as far as the
+  // shadow tree has a visible slot for them (`hideUnslotted`).
   class ShadowRoot extends DocumentFragment { constructor() { guard(); super(); } }
   tag(ShadowRoot);
   expose('ShadowRoot', ShadowRoot);
@@ -877,7 +1036,30 @@
     setPrototypeOf(root, ShadowRoot.prototype);
     rootInfo.set(root, { host, mode: init?.mode === 'closed' ? 'closed' : 'open', sheets: [] });
     shadows.set(host, root);
+    hosts.push(new WeakRef(host));
     return root;
+  };
+  const hosts = [];
+  // Runs once, when the page is finished, as it changes the light tree.
+  const hideUnslotted = () => {
+    for (const ref of hosts) {
+      const host = ref.deref();
+      const root = host?.isConnected ? shadows.get(host) : null;
+      // An empty tree means that the component did not get to render.
+      if (!root?.firstChild) continue;
+      const visible = new Set();
+      for (const slot of root.querySelectorAll('slot')) {
+        if (!slot.closest('[hidden]')) visible.add(slot.getAttribute('name') ?? '');
+      }
+      for (const child of [...host.childNodes]) {
+        if (child instanceof Element) {
+          if (visible.has(child.getAttribute('slot') ?? '')) continue;
+          child.setAttribute('style', `${child.getAttribute('style') ?? ''};display:none !important`);
+        } else if (child instanceof Text && !visible.has('')) {
+          child.data = '';
+        }
+      }
+    }
   };
 
   // ----- observers -----

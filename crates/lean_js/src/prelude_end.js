@@ -85,5 +85,6 @@
     reactions,
     decorate,
     construct,
+    hideUnslotted,
   );
 })

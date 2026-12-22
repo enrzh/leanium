@@ -174,7 +174,7 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
 /// Runs an inline script inside the script that inserted it.
 fn run_inline(scope: &mut v8::PinScope, node: NodeId, source: &str) {
     let url = ffi::shared(scope).state.borrow().url.clone();
-    if let Err(error) = run(scope, node, source, &url) {
+    if let Err(error) = run(scope, node, source, &url, false) {
         event_loop::report(scope, error);
     }
 }
@@ -185,6 +185,7 @@ pub(crate) fn run(
     node: NodeId,
     source: &str,
     url: &str,
+    outermost: bool,
 ) -> Result<(), JsError> {
     let shared = ffi::shared(scope);
     let before = shared.state.borrow_mut().current_script.replace(node);
@@ -205,6 +206,10 @@ pub(crate) fn run(
             }
         }
     };
+    if outermost {
+        // The microtasks of a script still see it as the current one.
+        event_loop::checkpoint(scope);
+    }
     shared.state.borrow_mut().current_script = before;
     result
 }

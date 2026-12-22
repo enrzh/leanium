@@ -3,6 +3,8 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lean_dom::{Document, NodeId};
@@ -166,13 +168,27 @@ impl JsRuntime {
     /// Creates the isolate and a context for `document`.
     pub fn new(
         config: JsConfig,
-        mut host: Box<dyn JsHost>,
+        host: Box<dyn JsHost>,
         document: Document,
         url: &str,
     ) -> Result<JsRuntime, JsError> {
-        platform::ensure_initialized(config.mode, config.stack_size)?;
-        let mut params = v8::CreateParams::default()
-            .array_buffer_allocator(ffi::limited_allocator(config.max_array_buffers));
+        JsRuntime::new_or_return(config, host, document, url).map_err(|failed| failed.0)
+    }
+
+    /// Like [`JsRuntime::new`], but a failure gives the document back.
+    pub fn new_or_return(
+        config: JsConfig,
+        mut host: Box<dyn JsHost>,
+        document: Document,
+        url: &str,
+    ) -> Result<JsRuntime, Box<(JsError, Document)>> {
+        if let Err(error) = platform::ensure_initialized(config.mode, config.stack_size) {
+            return Err(Box::new((error, document)));
+        }
+        let buffer_refused = Arc::new(AtomicBool::new(false));
+        let mut params = v8::CreateParams::default().array_buffer_allocator(
+            ffi::limited_allocator(config.max_array_buffers, buffer_refused.clone()),
+        );
         if let Some(bytes) = config.max_old_space {
             params = params.set_max_old_generation_size_in_bytes(bytes);
         }
@@ -199,6 +215,8 @@ impl JsRuntime {
             modules: RefCell::default(),
             interrupt: OnceCell::new(),
             out_of_memory: Cell::new(None),
+            buffer_refused,
+            limit_raised: Cell::new(None),
             time_origin,
         });
         ffi::set_shared(&mut isolate, &shared);
@@ -219,7 +237,8 @@ impl JsRuntime {
             Ok(context) => context,
             Err(error) => {
                 ffi::enter_for_drop(&isolate);
-                return Err(error);
+                let document = std::mem::take(&mut shared.state.borrow_mut().doc);
+                return Err(Box::new((error, document)));
             }
         };
         Ok(JsRuntime {
@@ -237,7 +256,8 @@ impl JsRuntime {
             v8::scope_with_context!(let scope, &mut *entered.0, &self.context);
             f(scope)
         };
-        if let Some(limit) = self.shared.out_of_memory.take() {
+        let raised = self.shared.limit_raised.take();
+        if let Some(limit) = self.shared.out_of_memory.take().or(raised) {
             entered.0.low_memory_notification();
             ffi::reset_heap_limit(entered.0, &self.shared, limit);
         }
@@ -364,11 +384,7 @@ impl JsRuntime {
     /// Runs the source of a classic script element, with
     /// `document.currentScript` set, and then the microtasks it queued.
     pub fn run_script(&mut self, node: NodeId, source: &str, url: &str) -> Result<(), JsError> {
-        self.with_scope(|scope| {
-            let result = scripts::run(scope, node, source, url);
-            event_loop::checkpoint(scope);
-            result
-        })
+        self.with_scope(|scope| scripts::run(scope, node, source, url, true))
     }
 
     /// The text of an inline script.
@@ -563,6 +579,22 @@ impl JsRuntime {
         self.context = new_context(scope)?;
         scope.context_disposed_notification(v8::ContextDependants::NoDependants);
         Ok(old)
+    }
+
+    /// Hides what the shadow trees of the page do not show, to be called once
+    /// before [`JsRuntime::into_document`]. The document knows nothing of
+    /// shadow trees: without this, all children of their hosts are visible.
+    pub fn hide_unslotted(&mut self) {
+        let Some(function) = self.shared.state.borrow_mut().hooks.finish.take() else {
+            return;
+        };
+        self.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let function = v8::Local::new(tc, function);
+            let this = v8::undefined(tc).into();
+            // Page code can only fail here in reactions of custom elements.
+            let _ = function.call(tc, this, &[]);
+        });
     }
 
     /// Ends the runtime and hands the document back. All of V8's memory for

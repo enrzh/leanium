@@ -3,6 +3,8 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 
@@ -32,6 +34,11 @@ pub(crate) struct Shared {
     pub interrupt: OnceCell<v8::IsolateHandle>,
     /// Set to the original heap limit when the limit was hit.
     pub out_of_memory: Cell<Option<usize>>,
+    /// Set by the allocator when an array buffer is refused. V8 then collects
+    /// garbage as if the heap were full and reports that it is.
+    pub buffer_refused: Arc<AtomicBool>,
+    /// The heap limit to restore after such a false alarm.
+    pub limit_raised: Cell<Option<usize>>,
     /// `now()` when the document was loaded.
     pub time_origin: Cell<f64>,
 }
@@ -89,6 +96,8 @@ pub(crate) struct Hooks {
     pub decorate: Option<v8::Global<v8::Function>>,
     /// `(new.target) -> element`: the `HTMLElement` constructor.
     pub construct: Option<v8::Global<v8::Function>>,
+    /// Prepares the document for being shown without its shadow trees.
+    pub finish: Option<v8::Global<v8::Function>>,
 }
 
 impl State {

@@ -1082,6 +1082,34 @@ fn set_class_name(scope: Scope, args: Args, _rv: Ret) {
     set_reflected(scope, args, atoms::CLASS);
 }
 
+/// The prefix of an attribute that the parser put into a namespace, as it does
+/// in SVG and MathML.
+fn attribute_prefix(attr: &lean_dom::AttrRef) -> &'static str {
+    match attr.namespace {
+        Namespace::XLink => "xlink:",
+        Namespace::Xml => "xml:",
+        Namespace::XmlNs if attr.name != atoms::XMLNS => "xmlns:",
+        _ => "",
+    }
+}
+
+/// The value of such an attribute by its full name.
+fn prefixed_attribute<'d>(
+    doc: &'d lean_dom::Document,
+    node: NodeId,
+    name: &str,
+) -> Option<&'d str> {
+    if doc.is_html_element(node) || !name.contains(':') {
+        return None;
+    }
+    doc.attrs(node)
+        .find(|a| {
+            let prefix = attribute_prefix(a);
+            !prefix.is_empty() && name.strip_prefix(prefix) == Some(doc.atom_str(a.name))
+        })
+        .map(|a| a.value)
+}
+
 fn get_attribute(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let Some(name) = to_js_string(scope, args.get(0)) else {
@@ -1091,7 +1119,11 @@ fn get_attribute(scope: Scope, args: Args, mut rv: Ret) {
     let lower = doc.is_html_element(node);
     let value = strings
         .atom(scope, doc, name, lower, false)
-        .and_then(|name| strings.attr_value(scope, doc, node, name));
+        .and_then(|name| strings.attr_value(scope, doc, node, name))
+        .or_else(|| {
+            let value = with_str(scope, name, |name| prefixed_attribute(doc, node, name))?;
+            Some(js_str(scope, value))
+        });
     match value {
         Some(value) => rv.set(value.into()),
         None => rv.set_null(),
@@ -1105,8 +1137,12 @@ fn has_attribute(scope: Scope, args: Args, mut rv: Ret) {
     };
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
     let lower = doc.is_html_element(node);
-    let name = strings.atom(scope, doc, name, lower, false);
-    rv.set_bool(name.is_some_and(|n| doc.attr(node, n).is_some()));
+    let atom = strings.atom(scope, doc, name, lower, false);
+    let found = atom.is_some_and(|n| doc.attr(node, n).is_some())
+        || with_str(scope, name, |name| {
+            prefixed_attribute(doc, node, name).is_some()
+        });
+    rv.set_bool(found);
 }
 
 fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
@@ -1173,7 +1209,10 @@ fn get_attribute_names(scope: Scope, args: Args, mut rv: Ret) {
     let names: Vec<v8::Local<v8::Value>> = state
         .doc
         .attrs(node)
-        .map(|a| js_name(scope, state.doc.atom_str(a.name)).into())
+        .map(|a| match attribute_prefix(&a) {
+            "" => js_name(scope, state.doc.atom_str(a.name)).into(),
+            prefix => js_str(scope, &format!("{prefix}{}", state.doc.atom_str(a.name))).into(),
+        })
         .collect();
     rv.set(v8::Array::new_with_elements(scope, &names).into());
 }
@@ -1700,7 +1739,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
-/// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct)`
+/// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct, finish)`
 fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
     let function = |i| {
         v8::Local::<v8::Function>::try_from(args.get(i))
@@ -1715,6 +1754,7 @@ fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
         reactions: function(4),
         decorate: function(5),
         construct: function(6),
+        finish: function(7),
     };
     ffi::shared(scope).state.borrow_mut().hooks = hooks;
 }

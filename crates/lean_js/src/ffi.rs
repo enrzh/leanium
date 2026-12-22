@@ -2,7 +2,8 @@
 
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use lean_dom::NodeId;
 
@@ -113,13 +114,20 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // SAFETY: `data` is the `Shared` passed in `watch_heap_limit`, which
     // outlives the isolate.
     let shared = unsafe { &*(data as *const Shared) };
+    let most = initial.saturating_mul(4).saturating_add(64 << 20);
+    // Not the heap but an array buffer hit its limit: script gets an
+    // exception for that, so go on. Should the heap be full as well, the next
+    // call says so.
+    if shared.buffer_refused.swap(false, Ordering::Relaxed) && current < most {
+        shared.limit_raised.set(Some(initial));
+        return (current + (1 << 20)).min(most);
+    }
     shared.out_of_memory.set(Some(initial));
     if let Some(handle) = shared.interrupt.get() {
         handle.terminate_execution();
     }
     // Room for the script to unwind. If it does not get there within several
     // times the limit, V8 ends the process rather than eating all memory.
-    let most = initial.saturating_mul(4).saturating_add(64 << 20);
     (current + current / 4 + (16 << 20)).min(most).max(current)
 }
 
@@ -159,6 +167,7 @@ pub(crate) unsafe extern "C" fn import_meta(
 struct BufferBudget {
     used: AtomicUsize,
     limit: usize,
+    refused: Arc<AtomicBool>,
 }
 
 impl BufferBudget {
@@ -174,6 +183,7 @@ impl BufferBudget {
             }
         }
         self.used.fetch_sub(len, Ordering::Relaxed);
+        self.refused.store(true, Ordering::Relaxed);
         std::ptr::null_mut()
     }
 }
@@ -199,8 +209,11 @@ unsafe extern "C" fn budget_drop(budget: *const BufferBudget) {
 }
 
 /// An allocator for array buffers that fails beyond `limit` bytes, which
-/// script sees as a `RangeError`.
-pub(crate) fn limited_allocator(limit: usize) -> v8::UniqueRef<v8::Allocator> {
+/// script sees as a `RangeError`. Each failure sets `refused`.
+pub(crate) fn limited_allocator(
+    limit: usize,
+    refused: Arc<AtomicBool>,
+) -> v8::UniqueRef<v8::Allocator> {
     static VTABLE: v8::RustAllocatorVtable<BufferBudget> = v8::RustAllocatorVtable {
         allocate: buffer_allocate,
         allocate_uninitialized: buffer_allocate,
@@ -211,6 +224,7 @@ pub(crate) fn limited_allocator(limit: usize) -> v8::UniqueRef<v8::Allocator> {
     let budget = Box::into_raw(Box::new(BufferBudget {
         used: AtomicUsize::new(0),
         limit,
+        refused,
     }));
     // SAFETY: the functions match the handle type, `BufferBudget` is `Sync`,
     // and `budget_drop` frees it.
