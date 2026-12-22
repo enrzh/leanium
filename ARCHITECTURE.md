@@ -41,7 +41,14 @@ idle, and per-append work that scanned all siblings. Leanium avoids each by desi
 5. Bounded growth. Large vectors grow in chunks, not by doubling, once they
    pass 1 MB. Caches have explicit byte budgets and an eviction policy.
 6. Give memory back. After load and when idle, release freed pages to the OS.
-7. One process per browser by default; process isolation is a later, opt-in
+7. Compaction and compression (`lean_mem`). Data that is not needed right now
+   is kept small: background tabs are frozen and their state stored compressed;
+   decoded images, raster tiles and shaped-text caches are discarded and
+   rebuilt on demand; large text and stylesheet sources are held compressed
+   once parsed; arenas are compacted after load so holes return to the OS. A
+   memory-pressure signal drives this in levels (trim caches, then compress,
+   then freeze), and the foreground tab is never slowed by it.
+8. One process per browser by default; process isolation is a later, opt-in
    mode, because it is the largest single memory cost in other browsers.
 
 ## Speed rules (equal in weight to the memory rules)
