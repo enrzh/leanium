@@ -20,7 +20,7 @@ use lean_sys::{OsPressure, OsPressureConfig, PressureLevel};
 use crate::clipboard;
 use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
-use crate::lifecycle::{Picture, Rest, Return, TabState, HELD, STEP, SWEEP, TEND};
+use crate::lifecycle::{Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND};
 use crate::page::{Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::scene::Scene;
@@ -457,8 +457,9 @@ pub struct Browser {
     tend_at: Instant,
     /// Caches were trimmed since memory became short.
     trimmed: bool,
-    /// Pages ended since freed memory was last given back.
-    swept: bool,
+    /// Pages have ended since freed memory was last given back; this is how
+    /// often that may still be put off, plus one.
+    sweeps: u32,
     /// Tiles stay packed; the GPU has the ones on screen.
     packs: bool,
     /// The last change of the window size.
@@ -547,7 +548,7 @@ impl Browser {
             pressure,
             tend_at: Instant::now() + TEND,
             trimmed: false,
-            swept: true,
+            sweeps: 0,
             packs: false,
             resized_at: None,
             settling: None,
@@ -953,7 +954,7 @@ impl Browser {
             self.focused = false;
         }
         self.tabs.remove(index);
-        self.swept = false;
+        self.sweeps = SWEEPS;
         self.tend_at = now + SWEEP;
         if self.tabs.is_empty() {
             self.active = 0;
@@ -1195,11 +1196,15 @@ impl Browser {
         } else if self.relieve(level, now) {
             self.tend_at = now + STEP;
         }
-        let swept = std::mem::replace(&mut self.swept, true);
-        if !swept && level == PressureLevel::None && !self.moving() {
+        let swept = self.sweeps == 0;
+        if !swept && level == PressureLevel::None {
             // Heaps of pages that are gone have left their mark on the ones
-            // that share memory with them.
-            if let Some(s) = self.shown().filter(|s| s.page.quiet()) {
+            // that share memory with them. A page that is busy is asked later.
+            let rests = !self.moving() && self.shown().is_none_or(|s| s.page.quiet());
+            self.sweeps = if rests { 0 } else { self.sweeps - 1 };
+            if self.sweeps > 0 {
+                self.tend_at = now + SWEEP;
+            } else if let Some(s) = self.shown() {
                 s.page.relieve(MemoryPressure::Critical);
             }
         }
@@ -1314,7 +1319,7 @@ impl Browser {
                     }
                     t.memory = PageMemory::default();
                     t.frozen = false;
-                    self.swept = false;
+                    self.sweeps = SWEEPS;
                 }
             }
             PageEvent::Memory(m) if !from_loading || t.shown.is_none() => t.memory = m,

@@ -33,6 +33,8 @@ use crate::tiles::{Frame, PxRect};
 pub(crate) const TEND: Duration = Duration::from_secs(10);
 /// Time from closing a tab to looking for what it has left.
 pub(crate) const SWEEP: Duration = Duration::from_secs(3);
+/// How often that is put off at most while the page on screen is busy.
+pub(crate) const SWEEPS: u32 = 5;
 /// Time for a step to have an effect before the next one is taken.
 pub(crate) const STEP: Duration = Duration::from_millis(250);
 /// A page that must stay as it is is asked again after this time.
