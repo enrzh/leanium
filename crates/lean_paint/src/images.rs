@@ -8,6 +8,7 @@
 //! the high frequencies of its blocks, and PNG is averaged row by row.
 
 use crate::glyphs::QuickState;
+use crate::progressive;
 use crate::svg::{self, InlineSvg, IntrinsicSize, Request};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
@@ -767,6 +768,10 @@ fn convert(image: DynamicImage, factor: u32) -> Pixels {
 /// Decodes a JPEG at an eighth, a quarter or half of its size by using only
 /// the low frequencies of each block.
 fn reduce_jpeg(data: &[u8], factor: u32) -> Option<Pixels> {
+    let scale = factor.min(8);
+    if let Some(p) = progressive::decode(data, scale as usize, MAX_DECODE_BYTES as usize) {
+        return Some(reduce(&p.data, p.channels, p.width, p.height, factor / scale));
+    }
     use jpeg_decoder::PixelFormat;
     let mut decoder = jpeg_decoder::Decoder::new(data);
     decoder.set_max_decoding_buffer_size(MAX_DECODE_BYTES as usize);
@@ -778,7 +783,7 @@ fn reduce_jpeg(data: &[u8], factor: u32) -> Option<Pixels> {
         // The usual decoder knows the inverted colours of CMYK files.
         PixelFormat::L16 | PixelFormat::CMYK32 => return None,
     };
-    let scale = factor.min(8) as u16;
+    let scale = scale as u16;
     let (w, h) = (info.width.div_ceil(scale), info.height.div_ceil(scale));
     if decoder.scale(w, h).ok()? != (w, h) {
         return None;
