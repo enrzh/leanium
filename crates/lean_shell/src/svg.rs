@@ -12,7 +12,6 @@
 //! SEAM: goes away once `lean_style` has `fill`. Until then `<style>` elements
 //! of the page are not seen, only linked sheets.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
