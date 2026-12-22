@@ -2,7 +2,7 @@
 //!
 //! Each navigation gets a thread that owns one [`PageSession`]: it loads the
 //! page, runs its scripts, hands input to it, keeps its layout up to date and
-//! paints its tiles. It sleeps on a condition variable when there is nothing
+//! records display lists for the raster threads. It sleeps on a condition variable when there is nothing
 //! to do and ends when its [`PageHandle`] is dropped, even in the middle of a
 //! script.
 //!
@@ -11,15 +11,18 @@
 //! screen when its visible tiles are painted, and the page makes no further
 //! layout before that. So a page that changes all the time costs as much as
 //! the window can show, and tiles that look the same as before are kept.
+//!
+//! Between other work the page records rows a few screens ahead of the view.
+//! So scrolling finds something to paint while a script runs.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use lean_layout::LayoutResult;
 use lean_net::Client;
-use lean_paint::{render_region, Color, DeviceRect, DisplayList, FontContext, Rect};
+use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, MouseKind, Navigation, Overlay, PageSession, SessionMemory, SessionOptions, Update,
 };
@@ -27,16 +30,24 @@ use lean_shell::Viewport;
 
 use crate::fixed;
 use crate::pages;
+use crate::raster::Raster;
+use crate::scene::{row_area, Band, Geometry, Scene};
 use crate::threads::{Fonts, Threads};
-use crate::tiles::{tile_size, to_argb, PxRect, Tile, TileKey, TILE};
+use crate::tiles::TILE;
 
 /// Shortest time between two frames of a page.
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A layout that the window has not shown after this time holds up the next
 /// one no longer.
 const UNSHOWN: Duration = Duration::from_millis(250);
-/// Time for finding out which tiles a new layout leaves as they are.
-const COMPARE: Duration = Duration::from_millis(6);
+/// Time for recording rows around the view before a new layout is sent. The
+/// visible ones are recorded in any case.
+const PREPARE: Duration = Duration::from_millis(4);
+/// Time for recording more rows before the page looks for other work.
+const SLICE: Duration = Duration::from_millis(2);
+/// Views that are recorded ahead of the current one, and half as many behind:
+/// at a fast 5000 px/s this lasts for half a second of script.
+const AHEAD: u32 = 4;
 /// A page whose next timer is at least this far away counts as quiet.
 const QUIET: Duration = Duration::from_millis(50);
 
@@ -57,29 +68,21 @@ pub struct Shared {
     pub client: Arc<Client>,
     /// The threads that run pages.
     pub threads: Threads,
+    /// The threads that paint tiles.
+    pub raster: Raster,
     /// How pages behave; the viewport is that of the window at the time.
     pub session: SessionOptions,
 }
 
-/// Called on a page thread after it has posted events or tiles.
+/// Called on another thread after it has posted events or tiles.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
-
-/// Part of the page that does not scroll (`position: fixed`), painted.
-#[derive(Clone)]
-pub struct FixedLayer {
-    /// Position in the page area, in device pixels.
-    pub rect: PxRect,
-    /// Premultiplied `0xAARRGGBB` rows.
-    pub pixels: Arc<[u32]>,
-}
 
 /// A finished layout.
 pub struct LayoutInfo {
-    /// Its id, used in [`TileKey::layout`].
+    /// Its id; unique in the process.
     pub layout: u64,
-    /// The layout it was compared with, and the tiles, as column and row, that
-    /// look the same in both.
-    pub same: (u64, HashSet<(u32, u32)>),
+    /// What it looks like. The page goes on recording into it.
+    pub scene: Arc<Scene>,
     /// The viewport it was made for.
     pub viewport: Viewport,
     /// Scrollable size in CSS px.
@@ -88,8 +91,6 @@ pub struct LayoutInfo {
     pub content_px: (u32, u32),
     /// Colour behind the page as `0xffRRGGBB`.
     pub background: u32,
-    /// The parts that do not scroll.
-    pub fixed: Vec<FixedLayer>,
     /// The URL after redirects. Scripts can have changed it since; see
     /// [`Update::SameDocument`].
     pub url: String,
@@ -143,9 +144,8 @@ struct State {
     quiet: bool,
     /// Something was sent that the page has not looked at.
     news: bool,
-    wanted: VecDeque<TileKey>,
-    busy: Option<TileKey>,
-    ready: Vec<(TileKey, Tile)>,
+    /// Rows that the window needs of a layout.
+    wanted: (u64, Vec<u32>),
 }
 
 #[derive(Default)]
@@ -243,11 +243,7 @@ impl PageHandle {
 
     /// Tells the page whether its tab is active.
     pub fn set_visible(&self, visible: bool) {
-        {
-            let mut s = self.mailbox.lock();
-            s.wanted.clear();
-            s.ready.clear();
-        }
+        self.mailbox.lock().wanted.1.clear();
         self.send(Command::Visible(visible));
     }
 
@@ -261,7 +257,7 @@ impl PageHandle {
     /// happen on it for a while.
     pub fn quiet(&self) -> bool {
         let s = self.mailbox.lock();
-        s.quiet && !s.news && s.requests.is_empty() && s.wanted.is_empty() && s.busy.is_none() && s.ready.is_empty()
+        s.quiet && !s.news && s.requests.is_empty() && s.wanted.1.is_empty()
     }
 
     /// Tells the page which layout is on screen.
@@ -275,24 +271,15 @@ impl PageHandle {
         }
     }
 
-    /// Takes the tiles painted so far.
-    pub fn take_tiles(&self) -> Vec<(TileKey, Tile)> {
-        std::mem::take(&mut self.mailbox.lock().ready)
-    }
-
-    /// Replaces the list of tiles to paint, most urgent first. Tiles that are
-    /// being painted or wait to be collected are not painted twice.
-    pub fn want_tiles(&self, keys: Vec<TileKey>) {
+    /// Replaces the list of rows of tiles to record next, most urgent first.
+    /// The page marks the scene when it has done them.
+    pub fn want_rows(&self, layout: u64, rows: Vec<u32>) {
         let mut s = self.mailbox.lock();
-        if keys.is_empty() && s.wanted.is_empty() {
+        if s.wanted.0 == layout && s.wanted.1 == rows {
             return;
         }
-        let new: VecDeque<TileKey> = keys
-            .into_iter()
-            .filter(|k| s.busy != Some(*k) && !s.ready.iter().any(|(r, _)| r == k))
-            .collect();
-        let work = !new.is_empty();
-        s.wanted = new;
+        let work = !rows.is_empty();
+        s.wanted = (layout, rows);
         drop(s);
         if work {
             self.mailbox.wake.notify_one();
@@ -367,8 +354,12 @@ fn run(
         post,
         mailbox,
         visible,
-        laid: Laid::new(0, viewport),
-        base: None,
+        laid: Laid {
+            id: 0,
+            viewport,
+            scene: Arc::new(Scene::new(Geometry { content: (1, 1), scale: viewport.device_pixel_ratio, shift: 0 })),
+            boxes: Vec::new(),
+        },
         session,
         generation: 0,
         overlay: Overlay::default(),
@@ -376,10 +367,10 @@ fn run(
         framed: false,
         published: now,
         command: 0,
-        row: None,
+        unfilled: false,
+        direction: 1,
         report: true,
         spent: now - started,
-        fixed: None,
     };
     w.start();
     w.serve();
@@ -390,17 +381,9 @@ fn run(
 struct Laid {
     id: u64,
     viewport: Viewport,
-    content_px: (u32, u32),
-    /// The page has boxes that do not scroll; see [`fixed`].
-    fixed: bool,
-    /// The tiles that the window has got.
-    painted: HashSet<(u32, u32)>,
-}
-
-impl Laid {
-    fn new(id: u64, viewport: Viewport) -> Laid {
-        Laid { id, viewport, content_px: (1, 1), fixed: false, painted: HashSet::new() }
-    }
+    scene: Arc<Scene>,
+    /// The boxes that do not scroll; see [`fixed`].
+    boxes: Vec<Rect>,
 }
 
 struct Worker<'a, 'p> {
@@ -412,8 +395,6 @@ struct Worker<'a, 'p> {
     mailbox: &'a Mailbox,
     visible: bool,
     laid: Laid,
-    /// The layout on screen, while a newer one waits to be shown.
-    base: Option<(Laid, LayoutResult)>,
     /// The layout of the session that was sent last.
     generation: u64,
     overlay: Overlay,
@@ -424,13 +405,14 @@ struct Worker<'a, 'p> {
     published: Instant,
     /// The command being handled.
     command: u64,
-    /// The display list of the row of tiles painted last.
-    row: Option<(u64, u32, DisplayList)>,
+    /// Rows near the view may have to be recorded.
+    unfilled: bool,
+    /// Where the page was scrolled last: 1 is down.
+    direction: i8,
     /// Memory figures changed since they were last sent.
     report: bool,
     /// Time the last update of the page took.
     spent: Duration,
-    fixed: Option<(fixed::Recorded, Vec<FixedLayer>)>,
 }
 
 impl Worker<'_, '_> {
@@ -451,22 +433,27 @@ impl Worker<'_, '_> {
 
     fn serve(&mut self) {
         loop {
-            let (request, tile, shown) = {
+            let (request, rows, shown) = {
                 let mut s = self.mailbox.lock();
                 if s.quit {
                     return;
                 }
                 s.news = false;
                 let request = s.requests.pop_front();
-                let tile = if request.is_none() { s.wanted.front().copied() } else { None };
-                (request, tile, s.shown)
+                let mut rows = Vec::new();
+                if request.is_none() {
+                    // Rows of an older layout are of no use to anybody.
+                    if s.wanted.0 == self.laid.id {
+                        rows.append(&mut s.wanted.1);
+                    } else {
+                        s.wanted.1.clear();
+                    }
+                }
+                (request, rows, s.shown)
             };
             if let Some((number, request)) = request {
                 self.answer(number, request);
                 continue;
-            }
-            if shown == self.laid.id && self.base.take().is_some() {
-                self.report = true;
             }
             let now = Instant::now();
             let blocked = shown != self.laid.id && now < self.published + UNSHOWN;
@@ -485,10 +472,13 @@ impl Worker<'_, '_> {
                 self.flush(false);
                 continue;
             }
-            if let Some(key) = tile {
-                self.tile(key);
+            if !rows.is_empty() {
+                self.record(rows);
+                self.laid.scene.announce();
+                (self.post.waker)();
                 continue;
             }
+            self.fill();
             if due {
                 self.framed = false;
                 let frozen = self.session.is_frozen();
@@ -504,6 +494,9 @@ impl Worker<'_, '_> {
                 self.frame_at.max(if blocked { self.published + UNSHOWN } else { self.frame_at })
             });
             let until = [wake, frame].into_iter().flatten().min();
+            if self.unfilled {
+                continue;
+            }
             let quiet = !dirty && !animates && !self.session.is_fetching() && wake.is_none_or(|t| t > now + QUIET);
             if quiet {
                 self.rest();
@@ -516,7 +509,7 @@ impl Worker<'_, '_> {
     fn sleep(&self, until: Option<Instant>, quiet: bool) {
         let mut s = self.mailbox.lock();
         s.quiet = quiet;
-        while !(s.quit || s.news || !s.requests.is_empty() || !s.wanted.is_empty()) {
+        while !(s.quit || s.news || !s.requests.is_empty() || !s.wanted.1.is_empty()) {
             s = match until {
                 None => self.mailbox.wake.wait(s).unwrap_or_else(|e| e.into_inner()),
                 Some(t) => {
@@ -533,7 +526,6 @@ impl Worker<'_, '_> {
 
     /// Before sleeping: sends memory figures.
     fn rest(&mut self) {
-        self.row = None;
         if std::mem::take(&mut self.report) {
             let memory = self.session.memory();
             self.post.send(PageEvent::Memory(memory));
@@ -554,6 +546,13 @@ impl Worker<'_, '_> {
                     // Nobody waits for the old size.
                     self.frame_at = now;
                 }
+                if let Command::Scroll(_, y) = &command {
+                    let before = self.session.scroll().1;
+                    if *y != before {
+                        self.direction = if *y > before { 1 } else { -1 };
+                        self.unfilled = true;
+                    }
+                }
                 let at_rest = matches!(command, Command::Resize(_)) && !self.visible;
                 self.session.command(command, now);
                 if at_rest {
@@ -561,7 +560,9 @@ impl Worker<'_, '_> {
                 }
                 if let Some(v) = sees {
                     self.visible = v;
-                    if !v {
+                    if v {
+                        self.unhide();
+                    } else {
                         self.hide();
                     }
                 }
@@ -579,15 +580,19 @@ impl Worker<'_, '_> {
 
     /// Drops everything that can be made again.
     fn hide(&mut self) {
-        // Painted while the tab was being left.
-        self.mailbox.lock().ready.clear();
-        self.row = None;
-        self.base = None;
-        self.fixed = None;
-        self.laid.painted.clear();
+        self.laid.scene.clear();
+        self.unfilled = false;
         self.session.drop_caches();
         lean_sys::release_free_memory();
         self.report = true;
+    }
+
+    /// Records again what [`hide`](Self::hide) has dropped.
+    fn unhide(&mut self) {
+        self.record_layers();
+        self.unfilled = true;
+        self.laid.scene.announce();
+        (self.post.waker)();
     }
 
     /// Sends what the page has done: a new layout first, as the rest may refer
@@ -608,62 +613,51 @@ impl Worker<'_, '_> {
 
     fn publish(&mut self, overlay: Overlay) {
         self.generation = self.session.generation();
-        self.row = None;
         self.report = true;
-        let shown = self.mailbox.lock().shown;
-        let old = self.session.take_old_layout();
+        // The scene holds what is needed to compare with it.
+        drop(self.session.take_old_layout());
         let viewport = self.laid.viewport;
-        let mut new = Laid::new(next_id(), viewport);
         let boxes = self.session.fixed_boxes();
-        new.fixed = !boxes.is_empty();
-        let previous = std::mem::replace(&mut self.laid, new);
-        // The layout on screen is the one to compare with.
-        if previous.id == shown {
-            self.base = old.map(|l| (previous, l)).filter(|_| self.visible);
-        }
-        let known = self.fixed.take();
-        let base = self.base.as_ref().filter(|b| b.0.id == shown);
-        let near = (self.session.scroll().1 * viewport.device_pixel_ratio) as u32 / TILE;
-        let info = self.session.paint(|result, fonts, images| {
+        let info = self.session.paint(|result, _, _| {
             let scale = viewport.device_pixel_ratio;
             let content = result.content_size();
             let px = |v: f32, view: f32| (v.max(view) * scale).round().clamp(1.0, 16_000_000.0) as u32;
-            let content_px = (px(content.width, viewport.width), px(content.height, viewport.height));
-            self.laid.content_px = content_px;
-            let same = base.map_or_else(HashSet::new, |(old, layout)| {
-                unchanged((old, layout), (&self.laid, result), fonts, near)
-            });
-            // Pictures that are on the way count as new.
-            let recorded = fixed::record(result, fonts, &boxes, viewport);
-            let layers = match (&recorded, known) {
-                (Some(new), Some((old, layers))) if new.same(&old) => layers,
-                (Some(new), _) => {
-                    let paint = new.paint(fonts, images).into_iter();
-                    paint.map(|(rect, p)| FixedLayer { rect, pixels: to_argb(&p).into() }).collect()
-                }
-                _ => Vec::new(),
+            let geometry = Geometry {
+                content: (px(content.width, viewport.width), px(content.height, viewport.height)),
+                scale,
+                shift: if boxes.is_empty() { 0 } else { (fixed::SHIFT * scale).round() as i32 },
             };
             let c = result.canvas_color();
-            let info = LayoutInfo {
-                layout: self.laid.id,
-                same: (base.map_or(0, |b| b.0.id), same),
+            LayoutInfo {
+                layout: next_id(),
+                scene: Arc::new(Scene::after(&self.laid.scene, geometry)),
                 viewport,
                 content: (content.width.max(viewport.width), content.height.max(viewport.height)),
-                content_px,
+                content_px: geometry.content,
                 background: u32::from_be_bytes([255, c.r, c.g, c.b]),
-                fixed: layers.clone(),
                 url: self.url.clone(),
                 title: String::new(),
                 anchor: None,
                 overlay: overlay.clone(),
                 failed: self.failed,
                 time: self.spent,
-            };
-            (info, recorded.map(|r| (r, layers)))
+            }
         });
-        let Some((mut info, layers)) = info else { return };
-        self.fixed = layers;
-        self.laid.painted = info.same.1.clone();
+        let Some(mut info) = info else { return };
+        self.laid = Laid { id: info.layout, viewport, scene: info.scene.clone(), boxes };
+        if self.visible {
+            self.record_layers();
+            let view = self.view();
+            self.record(view.clone().collect());
+            let end = Instant::now() + PREPARE;
+            for row in self.around(&view, 1) {
+                if Instant::now() > end {
+                    break;
+                }
+                self.record(vec![row]);
+            }
+            self.unfilled = true;
+        }
         self.overlay = overlay;
         self.session.title().clone_into(&mut info.title);
         info.anchor = self.session.anchor();
@@ -674,105 +668,89 @@ impl Worker<'_, '_> {
         }
     }
 
-    fn tile(&mut self, key: TileKey) {
-        {
-            let mut s = self.mailbox.lock();
-            // The list may have been replaced since.
-            if s.wanted.front() != Some(&key) {
+    /// The rows of tiles that are on screen.
+    fn view(&self) -> RangeInclusive<u32> {
+        let g = self.laid.scene.geometry();
+        let last = g.content.1.div_ceil(TILE).max(1) - 1;
+        let row = |y: f32| ((y.max(0.0) * g.scale) as u32 / TILE).min(last);
+        let y = self.session.scroll().1;
+        row(y)..=row(y + self.laid.viewport.height)
+    }
+
+    /// The rows up to some views away from the view, nearest first, and those
+    /// in the direction of scrolling twice as far.
+    fn around(&self, view: &RangeInclusive<u32>, views: u32) -> Vec<u32> {
+        let last = self.laid.scene.geometry().content.1.div_ceil(TILE).max(1) - 1;
+        let count = (view.end() - view.start() + 1) * views;
+        let mut rows = Vec::new();
+        for i in 1..=count {
+            let half = (i % 2 == 0).then_some(i / 2);
+            let (down, up) = if self.direction > 0 { (Some(i), half) } else { (half, Some(i)) };
+            rows.extend(down.map(|d| view.end() + d).filter(|r| *r <= last));
+            rows.extend(up.and_then(|u| view.start().checked_sub(u)));
+        }
+        rows
+    }
+
+    /// Records more rows around the view, for a short time.
+    fn fill(&mut self) {
+        if !std::mem::take(&mut self.unfilled) || !self.visible {
+            return;
+        }
+        let end = Instant::now() + SLICE;
+        let view = self.view();
+        let keep = self.around(&view, 1);
+        let nearest = keep.iter().copied().fold(view.clone(), |v, r| (*v.start()).min(r)..=(*v.end()).max(r));
+        let far = self.around(&view, AHEAD);
+        for row in view.clone().chain(far) {
+            if self.laid.scene.is_fresh(row) {
+                continue;
+            }
+            if !self.laid.scene.trim(nearest.clone()) && !nearest.contains(&row) {
                 return;
             }
-            s.wanted.pop_front();
-            s.busy = Some(key);
-        }
-        let tile = self.paint(key);
-        let mut s = self.mailbox.lock();
-        s.busy = None;
-        let first = s.ready.is_empty();
-        if let Some(t) = tile {
-            s.ready.push((key, t));
-            drop(s);
-            if first {
-                (self.post.waker)();
+            if Instant::now() > end {
+                self.unfilled = true;
+                return;
             }
-            self.laid.painted.insert((key.col, key.row));
+            self.record(vec![row]);
         }
-        self.report = true;
     }
 
-    fn paint(&mut self, key: TileKey) -> Option<Tile> {
-        let laid = Some(&self.laid).filter(|l| l.id == key.layout)?;
-        let row = &mut self.row;
-        self.session
-            .paint(|result, fonts, images| {
-                let (width, height) = tile_size(laid.content_px, key.col, key.row);
-                let scale = laid.viewport.device_pixel_ratio;
-                if row.as_ref().is_none_or(|(l, r, _)| (*l, *r) != (key.layout, key.row)) {
-                    // One list serves the whole row of tiles.
-                    let list = result.display_list(fonts, row_area(laid, key.row));
-                    *row = Some((key.layout, key.row, list));
-                }
-                let (_, _, list) = row.as_ref()?;
-                let shift = if laid.fixed { fixed::SHIFT } else { 0.0 };
-                let region = DeviceRect {
-                    x: (key.col * TILE) as i32 + (shift * scale).round() as i32,
-                    y: 0,
-                    width,
-                    height,
-                };
-                let pixmap = render_region(list, images, fonts, scale, Color::WHITE, region).ok()?;
-                Some(Tile::new(&pixmap))
-            })
-            .flatten()
+    /// Records some rows of tiles from the current layout.
+    fn record(&mut self, rows: Vec<u32>) {
+        let scene = &self.laid.scene;
+        let g = scene.geometry();
+        let count = g.content.1.div_ceil(TILE);
+        for row in rows {
+            if row >= count || scene.is_fresh(row) {
+                continue;
+            }
+            let band = self.session.paint(|result, fonts, images| {
+                let mut list = result.display_list(fonts, row_area(&g, row));
+                list.shrink_to_fit();
+                let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
+                Band { list, assets, scale: g.scale }
+            });
+            if let Some(band) = band {
+                scene.put(row, band);
+                self.report = true;
+            }
+        }
     }
-}
 
-/// The part of the page that a row of tiles shows.
-fn row_area(laid: &Laid, row: u32) -> Rect {
-    let scale = laid.viewport.device_pixel_ratio;
-    let shift = if laid.fixed { fixed::SHIFT } else { 0.0 };
-    let (_, height) = tile_size(laid.content_px, 0, row);
-    let y = (row * TILE) as f32 / scale;
-    Rect::new(-shift, y, laid.content_px.0 as f32 / scale + shift, height as f32 / scale)
-}
-
-/// The tiles painted from the old layout that would look the same painted from
-/// the new one. Looks at the rows next to `near` first and stops when it takes
-/// too long.
-fn unchanged(
-    (old, before): (&Laid, &LayoutResult),
-    (new, after): (&Laid, &LayoutResult),
-    fonts: &FontContext,
-    near: u32,
-) -> HashSet<(u32, u32)> {
-    let mut out = HashSet::new();
-    if old.viewport.device_pixel_ratio != new.viewport.device_pixel_ratio
-        || old.content_px.0 != new.content_px.0
-        || old.fixed != new.fixed
-    {
-        return out;
-    }
-    let end = Instant::now() + COMPARE;
-    let mut rows: Vec<u32> = old.painted.iter().map(|t| t.1).collect();
-    rows.sort_unstable_by_key(|r| (r.abs_diff(near), *r));
-    rows.dedup();
-    let scale = new.viewport.device_pixel_ratio;
-    for row in rows {
-        if tile_size(old.content_px, 0, row) != tile_size(new.content_px, 0, row) {
-            continue;
-        }
-        if Instant::now() > end {
-            break;
-        }
-        let area = row_area(new, row);
-        let same = |area: Rect| fixed::equal(&before.display_list(fonts, area), &after.display_list(fonts, area));
-        let tiles = old.painted.iter().filter(|t| t.1 == row);
-        if same(area) {
-            out.extend(tiles);
-        } else if !new.fixed {
-            // With a shift for fixed boxes, the area would start elsewhere.
-            let width = TILE as f32 / scale;
-            out.extend(tiles.filter(|t| same(Rect::new(t.0 as f32 * width, area.y, width, area.height))));
+    /// Records the parts that do not scroll.
+    fn record_layers(&mut self) {
+        let laid = &self.laid;
+        let scale = laid.viewport.device_pixel_ratio;
+        let recorded = self.session.paint(|result, fonts, images| {
+            let (parts, list) = fixed::record(result, fonts, &laid.boxes, laid.viewport)?;
+            let assets = RasterAssets::new(&list, fonts, images);
+            Some((parts, Band { list, assets, scale }))
+        });
+        match recorded.flatten() {
+            Some((parts, band)) => laid.scene.put_layers(&parts, Some(band)),
+            None => laid.scene.put_layers(&[], None),
         }
     }
-    out
 }

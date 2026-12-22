@@ -30,6 +30,7 @@ usage: leanium-window [OPTIONS] [URL]
   --no-images         do not load images
   --console           print what pages write to the console
   --freeze-after S    freeze pages in background tabs after S seconds (default 300)
+  --raster-threads N  paint tiles on up to N threads (default 1)
   --script FILE       run a script (see lean_window::script), then quit
   --offscreen         with --script: do not open a window
 
@@ -98,6 +99,11 @@ fn parse_args() -> Result<Args, String> {
                 a.options.freeze_after = seconds
                     .filter(|d| d.as_secs() < 1 << 30)
                     .ok_or(format!("not a time: {v}"))?;
+            }
+            "--raster-threads" => {
+                let v = value()?;
+                a.options.raster_threads =
+                    v.parse().ok().filter(|n| (1..=16).contains(n)).ok_or(format!("not a number of threads: {v}"))?;
             }
             "--console" => a.options.console = true,
             "--no-images" => a.options.load_images = false,

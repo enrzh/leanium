@@ -297,7 +297,7 @@ impl Toolbar {
 
         let height = (HEIGHT * scale).round() as u32;
         if let Ok(p) = render(&l, &self.images, &self.fonts, width, height, scale, SURFACE) {
-            self.pixels = to_argb(&p);
+            self.pixels = to_argb(p.data());
             self.size = (width, height);
         }
     }
@@ -344,7 +344,7 @@ impl Toolbar {
         l.pop_clip();
         let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
         match render(&l, &self.images, &self.fonts, w, h, scale, Color::TRANSPARENT) {
-            Ok(p) => (to_argb(&p), (w, h)),
+            Ok(p) => (to_argb(p.data()), (w, h)),
             Err(_) => (Box::default(), (0, 0)),
         }
     }
@@ -380,7 +380,7 @@ impl Toolbar {
             scale,
             Color::TRANSPARENT,
         ) {
-            Ok(p) => (to_argb(&p), size),
+            Ok(p) => (to_argb(p.data()), size),
             Err(_) => (Box::default(), (0, 0)),
         }
     }

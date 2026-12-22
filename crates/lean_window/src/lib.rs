@@ -1,15 +1,18 @@
 //! `lean_window`: the browser window of Leanium.
 //!
 //! ```text
-//! window or script -> Browser (UI thread) -> page threads (load, scripts, layout, paint tiles)
-//!                         ^                         |
-//!                         +--- events and tiles ----+
+//! window or script -> Browser (UI thread) -> page threads (load, scripts, layout)
+//!                      ^     |    ^                |
+//!                tiles |     |    +---- events, display lists
+//!                      |     v
+//!                     raster threads (paint tiles)
 //! ```
 //!
 //! * [`Browser`] has the tabs, handles input and composes frames from tiles.
 //!   It does not know the window system.
 //! * [`page`] runs each page, a [`lean_shell::session::PageSession`], on a
-//!   thread of its own. However busy its scripts are, scrolling goes on.
+//!   thread of its own and records display lists into a [`scene`]. However busy
+//!   its scripts are, scrolling goes on: [`raster`] threads paint the tiles.
 //! * [`tiles`], [`scroll`], [`history`], [`urlbar`] and [`ui`] are
 //!   the parts, testable without a window.
 //! * [`script`] drives a browser from a text file, with a window or without.
@@ -26,6 +29,8 @@ pub mod input;
 pub mod offscreen;
 pub mod page;
 pub mod pages;
+pub mod raster;
+pub mod scene;
 pub mod script;
 pub mod scroll;
 pub mod stats;

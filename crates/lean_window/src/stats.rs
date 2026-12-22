@@ -17,6 +17,8 @@ pub struct FrameSample {
     pub presented: Instant,
     /// Tiles that should have been visible but were not painted yet.
     pub missing_tiles: usize,
+    /// Visible tiles that showed an older state of the page.
+    pub stale_tiles: usize,
     /// The page was moving, so another frame was due one period later.
     pub moving: bool,
     /// When the oldest input shown by this frame arrived.
@@ -60,6 +62,8 @@ pub struct FrameStats {
     pub dropped: u64,
     /// Frames of a moving page with at least one unpainted tile.
     pub incomplete: u64,
+    /// Frames of a moving page with at least one outdated tile.
+    pub stale: u64,
     work: VecDeque<f32>,
     interval: VecDeque<f32>,
     latency: VecDeque<f32>,
@@ -93,6 +97,9 @@ impl FrameStats {
         }
         if s.moving && s.missing_tiles > 0 {
             self.incomplete += 1;
+        }
+        if s.moving && s.stale_tiles > 0 {
+            self.stale += 1;
         }
         self.last = Some((s.presented, s.moving));
         self.recent.push_back(s.presented);
@@ -159,6 +166,7 @@ mod tests {
                     started,
                     presented: started + ms(2),
                     missing_tiles: missing,
+                    stale_tiles: 0,
                     moving,
                     input: None,
                 },

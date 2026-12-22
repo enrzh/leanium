@@ -711,3 +711,87 @@ fn strict_cookies_stay_behind_on_links_from_other_sites() {
     t.settle();
     assert_eq!(last(), ("/link".into(), all));
 }
+
+/// A page of coloured rows of 100 px, so that every place has a known colour.
+fn striped(extra: &str) -> String {
+    let rows: String = (0..120)
+        .map(|i| format!("<div style='height:100px;background:#0000{:02x}'></div>", i + 100))
+        .collect();
+    format!("<!doctype html><body style='margin:0'>{rows}{extra}")
+}
+
+#[test]
+fn scrolled_rows_are_painted_after_many_small_updates() {
+    // Every update leaves the page tiles as they are, painted or not.
+    let page = striped(
+        "<div style='position:fixed;top:0;left:0;width:100px;height:30px;background:#ff0000'><p id=p>0</p></div>\
+         <script>window.f=()=>p.textContent++</script>",
+    );
+    let site = Site::new("updates", &[("one.html", &page)]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    for _ in 0..10 {
+        t.eval("f()");
+        t.settle();
+    }
+    for y in [1000.0, 5000.0, 9000.0] {
+        t.b.scroll_to(y, Instant::now());
+        t.settle();
+        assert_eq!(t.color(300.0, 150.0, 1.0), (y as u32 / 100 + 1 + 100), "at {y}");
+    }
+    // Fixed boxes are back after the tab was hidden.
+    t.b.open_tab(&site.url("one.html"), false, Instant::now());
+    t.settle();
+    t.b.select_tab(0);
+    t.settle();
+    assert_eq!(t.color(90.0, 10.0, 1.0), 0xff0000);
+    assert_eq!(t.color(300.0, 150.0, 1.0), 191);
+}
+
+#[test]
+fn no_blank_tiles_under_a_busy_script() {
+    let page = striped("<script>0</script>");
+    let site = Site::new("blank", &[("one.html", &page)]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    // Let the page record ahead, then block it.
+    std::thread::sleep(Duration::from_millis(100));
+    t.b.eval("const e=performance.now()+600;while(performance.now()<e);");
+    std::thread::sleep(Duration::from_millis(30));
+    let start = Instant::now();
+    let mut y = 0;
+    while start.elapsed() < Duration::from_millis(400) {
+        // 1500 px/s, half of what is recorded ahead.
+        y = (start.elapsed().as_millis() * 3 / 2) as u32;
+        t.b.scroll_to(y as f32, Instant::now());
+        t.frame();
+        let row = (y + 310) / 100;
+        assert_eq!(t.color(300.0, 310.0, 1.0), row + 100, "at {y}");
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    assert!(y > 400);
+    assert!(t.b.take_evaluated().is_none(), "the script has blocked the page all the time");
+    t.settle();
+}
+
+#[test]
+fn the_old_state_stays_until_the_new_one_is_painted() {
+    let site = Site::new("stale", &[("one.html", "<div id=d style='height:9000px;background:#00ff00'></div><script>0</script>")]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    t.b.eval("let n=0;setInterval(()=>d.style.background=++n%2?'#0000ff':'#00ff00',1)");
+    let mut seen = [0; 2];
+    for i in 0..200 {
+        t.b.scroll_to((i * 20) as f32, Instant::now());
+        t.frame();
+        for y in [5.0, 200.0, 310.0] {
+            match t.color(300.0, y, 1.0) {
+                0x00ff00 => seen[0] += 1,
+                0x0000ff => seen[1] += 1,
+                other => panic!("{other:06x} at frame {i}, y {y}"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+}

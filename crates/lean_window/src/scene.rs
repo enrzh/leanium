@@ -1,0 +1,402 @@
+//! What a layout looks like, as immutable display lists.
+//!
+//! The page thread records the page in [`Band`]s, one per row of tiles, and
+//! puts them into the [`Scene`] of the layout. The UI thread looks up there
+//! which tiles it needs and hands the bands to the raster threads. So scrolling
+//! needs no page thread as far as bands are recorded.
+//!
+//! Tiles are named by a stamp, and tiles with one stamp look the same. When a
+//! new band shows the same as the one before it, or only differs in some
+//! columns, the other tiles keep their stamps and need no painting. That works
+//! across layouts: a new scene starts with the bands of the one before, marked
+//! as stale. They are shown where the page has not recorded the new ones yet.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use lean_paint::{Color, DeviceRect, DisplayList, RasterAssets, Rect};
+
+use crate::raster::Job;
+use crate::tiles::{tile_size, PxRect, TileKey, TILE};
+
+/// Most that the display lists of a page may take. Beyond that, the rows
+/// farthest from the view go.
+const BUDGET: usize = 2 << 20;
+
+fn stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A recorded part of a page.
+pub struct Band {
+    /// The commands; the origin is the top left of the recorded area.
+    pub list: DisplayList,
+    /// Its fonts and images.
+    pub assets: RasterAssets,
+    /// Device pixels per CSS pixel.
+    pub scale: f32,
+}
+
+/// The size of everything in a scene. Tiles only carry over between scenes
+/// with the same width, scale and shift.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geometry {
+    /// Size of the page in device pixels.
+    pub content: (u32, u32),
+    /// Device pixels per CSS pixel.
+    pub scale: f32,
+    /// How far the recorded area starts to the left of the page, in device
+    /// pixels. Boxes that do not scroll end up there.
+    pub shift: i32,
+}
+
+struct Row {
+    band: Arc<Band>,
+    /// One per column.
+    stamps: Box<[u64]>,
+    /// Those of the band that this one has replaced, as something to show
+    /// until the new tiles are painted.
+    before: Box<[u64]>,
+    /// Recorded from an earlier layout.
+    stale: bool,
+}
+
+/// A part that does not scroll.
+#[derive(Clone)]
+struct Layer {
+    rect: PxRect,
+    key: TileKey,
+    band: Arc<Band>,
+}
+
+#[derive(Default)]
+struct Content {
+    rows: BTreeMap<u32, Row>,
+    /// `None` until they are recorded.
+    layers: Option<Vec<Layer>>,
+}
+
+/// A tile of the page and what there is to show for it.
+#[derive(Clone, Copy, Debug)]
+pub struct Spot {
+    /// Column.
+    pub col: u32,
+    /// Row.
+    pub row: u32,
+    /// The tile to show, if the row is recorded.
+    pub key: Option<TileKey>,
+    /// What to show until that one is painted.
+    pub before: Option<TileKey>,
+    /// The row was recorded from the current layout.
+    pub fresh: bool,
+}
+
+/// The display lists of one layout.
+pub struct Scene {
+    geometry: Geometry,
+    content: Mutex<Content>,
+    /// The page has recorded something that the UI thread has asked for.
+    news: AtomicBool,
+}
+
+impl Scene {
+    /// An empty scene.
+    pub fn new(geometry: Geometry) -> Scene {
+        Scene { geometry, content: Mutex::default(), news: AtomicBool::new(false) }
+    }
+
+    /// A scene that starts with the rows of another one, marked as stale.
+    pub fn after(previous: &Scene, geometry: Geometry) -> Scene {
+        let (old, new) = (previous.geometry, geometry);
+        let scene = Scene::new(geometry);
+        if old.content.0 != new.content.0 || old.scale != new.scale || old.shift != new.shift {
+            return scene;
+        }
+        {
+            let from = previous.lock();
+            let mut to = scene.lock();
+            to.layers.clone_from(&from.layers);
+            for (&row, r) in &from.rows {
+                // The last row can have another height now.
+                if tile_size(old.content, 0, row) == tile_size(new.content, 0, row) {
+                    let (stamps, before) = (r.stamps.clone(), r.before.clone());
+                    to.rows.insert(row, Row { band: r.band.clone(), stamps, before, stale: true });
+                }
+            }
+        }
+        scene
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Content> {
+        self.content.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Its size.
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
+    }
+
+    // ----- for the page thread -----
+
+    /// Whether a row is recorded from the current layout.
+    pub fn is_fresh(&self, row: u32) -> bool {
+        self.lock().rows.get(&row).is_some_and(|r| !r.stale)
+    }
+
+    /// The fonts and images of some band. New bands mostly use the same.
+    pub fn some_assets(&self, near: u32) -> RasterAssets {
+        let c = self.lock();
+        let before = c.rows.range(..=near).next_back();
+        before.or(c.rows.iter().next()).map(|(_, r)| r.band.assets.clone()).unwrap_or_default()
+    }
+
+    /// Puts in a newly recorded row.
+    pub fn put(&self, row: u32, band: Band) {
+        let geometry = self.geometry;
+        let columns = geometry.content.0.div_ceil(TILE) as usize;
+        let known = self.lock().rows.get(&row).map(|r| r.band.clone());
+        // Compared without the lock. Nobody else puts rows in.
+        let changed = known.map(|k| band.list.changed_area(&k.list));
+        let mut c = self.lock();
+        let old = c.rows.remove(&row);
+        let row_now = match (changed, old) {
+            (Some(None), Some(old)) => Row { stale: false, ..old },
+            (Some(Some(area)), Some(old)) => {
+                let mut stamps = old.stamps.clone();
+                // A pixel more on each side for smooth edges.
+                let edge = |v: f32| f64::from(v) * f64::from(geometry.scale) - f64::from(geometry.shift);
+                let (left, right) = (edge(area.x) - 1.0, edge(area.right()) + 1.0);
+                for (i, s) in stamps.iter_mut().enumerate() {
+                    let start = i as f64 * f64::from(TILE);
+                    if left < start + f64::from(TILE) && right > start {
+                        *s = stamp();
+                    }
+                }
+                Row { band: Arc::new(band), stamps, before: old.stamps, stale: false }
+            }
+            _ => Row {
+                band: Arc::new(band),
+                stamps: (0..columns).map(|_| stamp()).collect(),
+                before: Box::default(),
+                stale: false,
+            },
+        };
+        c.rows.insert(row, row_now);
+    }
+
+    /// Puts in the parts that do not scroll, given as rectangles of `band`.
+    pub fn put_layers(&self, parts: &[PxRect], band: Option<Band>) {
+        let mut c = self.lock();
+        let old = c.layers.take().unwrap_or_default();
+        let Some(band) = band else {
+            c.layers = Some(Vec::new());
+            return;
+        };
+        let changed = old.first().map(|l| band.list.changed_area(&l.band.list));
+        let band = Arc::new(band);
+        let same = |rect: &PxRect| {
+            let l = old.iter().find(|l| l.rect == *rect && l.band.scale == band.scale)?;
+            let touched = changed.as_ref()?.is_some_and(|a| {
+                let edge = |v: f32| f64::from(v) * f64::from(band.scale);
+                edge(a.x) - 1.0 < f64::from(rect.x + rect.w)
+                    && edge(a.right()) + 1.0 > f64::from(rect.x)
+                    && edge(a.y) - 1.0 < f64::from(rect.y + rect.h)
+                    && edge(a.bottom()) + 1.0 > f64::from(rect.y)
+            });
+            (!touched).then_some(l.key)
+        };
+        let layer = |rect: &PxRect| Layer {
+            rect: *rect,
+            key: same(rect).unwrap_or_else(|| TileKey::layer(stamp())),
+            band: band.clone(),
+        };
+        c.layers = Some(parts.iter().map(layer).collect());
+    }
+
+    /// Drops rows far from `near` when all of them take too much memory.
+    /// Returns whether there is room for more.
+    pub fn trim(&self, near: std::ops::RangeInclusive<u32>) -> bool {
+        let mut c = self.lock();
+        let mut bytes: usize = c.rows.values().map(|r| r.band.list.memory_usage()).sum();
+        let room = bytes < BUDGET;
+        while bytes > BUDGET {
+            let gap = |r: u32| near.start().saturating_sub(r).max(r.saturating_sub(*near.end()));
+            let ends = [c.rows.keys().next(), c.rows.keys().next_back()];
+            let far = ends.into_iter().flatten().copied().max_by_key(|r| gap(*r));
+            let Some(far) = far.filter(|r| gap(*r) > 0) else { break };
+            if let Some(r) = c.rows.remove(&far) {
+                bytes -= r.band.list.memory_usage();
+            }
+        }
+        room
+    }
+
+    /// Drops everything; the page is not visible.
+    pub fn clear(&self) {
+        let old = std::mem::take(&mut *self.lock());
+        drop(old);
+    }
+
+    /// Tells the UI thread to look again. The caller wakes it.
+    pub fn announce(&self) {
+        self.news.store(true, Ordering::Release);
+    }
+
+    // ----- for the UI thread -----
+
+    /// Whether something was announced since the last call.
+    pub fn take_news(&self) -> bool {
+        self.news.swap(false, Ordering::Acquire)
+    }
+
+    /// Whether something was announced that was not looked at.
+    pub fn has_news(&self) -> bool {
+        self.news.load(Ordering::Acquire)
+    }
+
+    /// What there is for tiles given as column and row.
+    pub fn spots(&self, tiles: &[(u32, u32)]) -> Vec<Spot> {
+        let c = self.lock();
+        let key = |stamps: &[u64], col: u32, row: u32| {
+            stamps.get(col as usize).map(|&stamp| TileKey { stamp, col, row })
+        };
+        let spot = |&(col, row): &(u32, u32)| {
+            let r = c.rows.get(&row);
+            Spot {
+                col,
+                row,
+                key: r.and_then(|r| key(&r.stamps, col, row)),
+                before: r.and_then(|r| key(&r.before, col, row)),
+                fresh: r.is_some_and(|r| !r.stale),
+            }
+        };
+        tiles.iter().map(spot).collect()
+    }
+
+    /// The parts that do not scroll, and where they are in the page area.
+    /// `None` if the page has not recorded them yet.
+    pub fn layers(&self) -> Option<Vec<(PxRect, TileKey)>> {
+        let c = self.lock();
+        Some(c.layers.as_ref()?.iter().map(|l| (l.rect, l.key)).collect())
+    }
+
+    /// The jobs that paint some layers.
+    pub fn layer_jobs(&self, keep: impl Fn(&TileKey) -> bool) -> Vec<Job> {
+        let c = self.lock();
+        let layers = c.layers.iter().flatten().filter(|l| keep(&l.key));
+        let job = |l: &Layer| Job {
+            key: l.key,
+            band: l.band.clone(),
+            region: DeviceRect { x: l.rect.x, y: l.rect.y, width: l.rect.w as u32, height: l.rect.h as u32 },
+            background: Color::TRANSPARENT,
+            pack: false,
+        };
+        layers.map(job).collect()
+    }
+
+    /// The job that paints a tile. `None` if the row was replaced just now.
+    pub fn job(&self, key: TileKey, pack: bool) -> Option<Job> {
+        let (width, height) = tile_size(self.geometry.content, key.col, key.row);
+        let c = self.lock();
+        let r = c.rows.get(&key.row)?;
+        if r.stamps.get(key.col as usize) != Some(&key.stamp) {
+            return None;
+        }
+        Some(Job {
+            key,
+            band: r.band.clone(),
+            region: DeviceRect { x: (key.col * TILE) as i32 + self.geometry.shift, y: 0, width, height },
+            background: Color::WHITE,
+            pack,
+        })
+    }
+}
+
+/// The part of the page in a row of tiles, in CSS px.
+pub fn row_area(g: &Geometry, row: u32) -> Rect {
+    let (_, height) = tile_size(g.content, 0, row);
+    let shift = g.shift as f32 / g.scale;
+    let y = (row * TILE) as f32 / g.scale;
+    Rect::new(-shift, y, g.content.0 as f32 / g.scale + shift, height as f32 / g.scale)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const G: Geometry = Geometry { content: (600, 1000), scale: 2.0, shift: 100 };
+
+    fn band(x: &[f32]) -> Band {
+        let mut list = DisplayList::new();
+        for x in x {
+            list.fill_rect(Rect::new(*x, 0.0, 10.0, 10.0), Color::BLACK);
+        }
+        Band { list, assets: RasterAssets::default(), scale: 2.0 }
+    }
+
+    fn stamps(s: &Scene, row: u32) -> Vec<Option<u64>> {
+        s.spots(&[(0, row), (1, row), (2, row)]).iter().map(|s| s.key.map(|k| k.stamp)).collect()
+    }
+
+    #[test]
+    fn unchanged_tiles_keep_their_stamps() {
+        let first = Scene::new(G);
+        assert!(stamps(&first, 0)[0].is_none());
+        // The page starts 50 CSS px into the recorded area.
+        first.put(0, band(&[60.0, 310.0]));
+        first.put(1, band(&[60.0]));
+        let next = Scene::after(&first, G);
+        assert!(!next.is_fresh(0) && !next.spots(&[(0, 0)])[0].fresh);
+        assert_eq!(stamps(&next, 0), stamps(&first, 0));
+        next.put(0, band(&[60.0, 330.0]));
+        next.put(1, band(&[60.0]));
+        let (a, b) = (stamps(&first, 0), stamps(&next, 0));
+        assert_eq!((a[0], a[1]), (b[0], b[1]));
+        assert_ne!(a[2], b[2]);
+        assert_eq!(next.spots(&[(2, 0)])[0].before.map(|k| k.stamp), a[2]);
+        assert_eq!(stamps(&next, 1), stamps(&first, 1));
+        assert!(next.is_fresh(0) && next.is_fresh(1));
+        // Jobs are only made for what is there now.
+        let key = |stamp: Option<u64>| TileKey { stamp: stamp.unwrap(), col: 2, row: 0 };
+        assert!(next.job(key(a[2]), false).is_none());
+        assert_eq!(next.job(key(b[2]), false).unwrap().region.width, 88);
+        // Another width: nothing carries over.
+        let wide = Scene::after(&next, Geometry { content: (700, 1000), ..G });
+        assert!(stamps(&wide, 0)[0].is_none());
+        // The last row has another height.
+        first.put(3, band(&[]));
+        let longer = Scene::after(&first, Geometry { content: (600, 1010), ..G });
+        assert!(stamps(&longer, 3)[0].is_none() && stamps(&longer, 0)[0].is_some());
+    }
+
+    #[test]
+    fn far_rows_go_first() {
+        let s = Scene::new(Geometry { content: (100, 1_000_000), ..G });
+        let long: Vec<f32> = (0..10_000).map(|i| i as f32).collect();
+        for row in 0..12 {
+            s.put(row, band(&long));
+        }
+        assert!(!s.trim(2..=3));
+        assert!(s.is_fresh(0) && s.is_fresh(3) && !s.is_fresh(11));
+        s.clear();
+        assert!(s.trim(0..=0) && !s.is_fresh(3));
+    }
+
+    #[test]
+    fn layers_are_kept_if_nothing_near_changed() {
+        let s = Scene::new(G);
+        assert!(s.layers().is_none());
+        let parts = [PxRect::new(0, 0, 100, 20), PxRect::new(400, 0, 100, 20)];
+        s.put_layers(&parts, Some(band(&[10.0, 210.0])));
+        let before = s.layers().unwrap();
+        s.put_layers(&parts, Some(band(&[10.0, 220.0])));
+        let after = s.layers().unwrap();
+        assert_eq!(before[0], after[0]);
+        assert_ne!(before[1].1, after[1].1);
+        assert_eq!(s.layer_jobs(|_| true).len(), 2);
+        s.put_layers(&[], None);
+        assert!(s.layers().unwrap().is_empty());
+    }
+}

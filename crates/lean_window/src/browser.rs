@@ -5,7 +5,7 @@
 //! the time from [`Browser::next_wakeup`] arrives, and [`Browser::draw`] when
 //! [`Browser::needs_frame`] says so. Between those calls it does nothing.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,11 +19,14 @@ use crate::clipboard;
 use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
 use crate::page::{Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
+use crate::raster::{self, Job, Raster};
+use crate::scene::Scene;
 use crate::scroll::Scroll;
 use crate::stats::{FrameSample, FrameStats};
 use crate::threads::Threads;
 use crate::tiles::{
-    ahead, budget_for, compose_page, tile_cost, visible, Frame, PxRect, TileCache, TileKey,
+    ahead, budget_for, compose_layer, compose_page, tile_cost, visible, Frame, Gaps, Pixels, PxRect, Tile, TileCache,
+    TileKey,
 };
 use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, LineEdit, Motion};
@@ -57,6 +60,8 @@ pub struct Options {
     pub console: bool,
     /// Pages in background tabs are frozen after this time.
     pub freeze_after: Duration,
+    /// Most threads that paint tiles.
+    pub raster_threads: usize,
 }
 
 impl Default for Options {
@@ -67,6 +72,7 @@ impl Default for Options {
             http_cache_bytes: 8 << 20,
             console: false,
             freeze_after: Duration::from_secs(300),
+            raster_threads: raster::DEFAULT_THREADS,
         }
     }
 }
@@ -209,17 +215,90 @@ fn moved_scroll(old: &LayoutInfo, new: &LayoutInfo, (x, y): (f32, f32)) -> (f32,
     Scroll::at(x, y, limits(new)).offset()
 }
 
-/// The tiles that a layout still needs, given what the one on screen shares
-/// with it.
-fn lacks(tiles: &TileCache, info: &LayoutInfo, keys: &[TileKey]) -> Vec<TileKey> {
-    let (from, same) = &info.same;
-    let there = |k: &TileKey| {
-        tiles.contains(k)
-            || (k.layout == info.layout
-                && same.contains(&(k.col, k.row))
-                && tiles.contains(&TileKey { layout: *from, ..*k }))
-    };
-    keys.iter().filter(|k| !there(k)).copied().collect()
+/// Where tiles are.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    Screen,
+    /// They come into view next. Unlike others outside they are not packed, so
+    /// that this thread need not unpack them.
+    Near,
+    Far,
+}
+
+/// Everything the window can do for one layout, collected over all of them.
+#[derive(Default)]
+struct Plan {
+    /// Tiles that are of use.
+    keep: HashSet<TileKey>,
+    /// Tiles that were looked at. Not the same as `keep`: what is only kept to
+    /// be shown until another tile is there may still have to be painted.
+    seen: HashSet<TileKey>,
+    /// Tiles to paint, most urgent first.
+    jobs: Vec<Job>,
+}
+
+impl Plan {
+    /// Adds tiles of a layout. Returns the rows that the page has to record.
+    fn add(&mut self, have: &Tiles, info: &LayoutInfo, tiles: &[(u32, u32)], place: Place) -> Vec<u32> {
+        let mut rows = Vec::new();
+        for spot in info.scene.spots(tiles) {
+            if !spot.fresh && rows.last() != Some(&spot.row) {
+                rows.push(spot.row);
+            }
+            let Some(key) = spot.key else { continue };
+            let there = have.cache.get(&key);
+            if there.is_none() {
+                self.keep.extend(spot.before);
+            }
+            // To change between packed and not, tiles are painted again. That
+            // costs less than doing it on this thread.
+            let useful = there.is_some_and(|t| match place {
+                Place::Screen => true,
+                Place::Near => !t.is_packed(),
+                Place::Far => t.dense || !matches!(t.pixels, Pixels::Bitmap(_)),
+            });
+            self.keep.insert(key);
+            if self.seen.insert(key) && !useful {
+                self.jobs.extend(info.scene.job(key, place == Place::Far));
+            }
+        }
+        rows
+    }
+
+    /// Adds the parts of a layout that do not scroll.
+    fn add_layers(&mut self, have: &Tiles, info: &LayoutInfo) {
+        self.jobs.extend(info.scene.layer_jobs(|k| !have.layers.contains_key(k)));
+        self.keep.extend(info.scene.layers().into_iter().flatten().map(|l| l.1));
+    }
+}
+
+/// The painted tiles of the active tab.
+struct Tiles {
+    cache: TileCache,
+    /// The parts that do not scroll. They are not many.
+    layers: HashMap<TileKey, Tile>,
+    /// What is of use now; everything else is dropped.
+    keep: HashSet<TileKey>,
+}
+
+impl Tiles {
+    fn bytes(&self) -> usize {
+        self.cache.bytes() + self.layers.values().map(Tile::bytes).sum::<usize>()
+    }
+
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.layers.clear();
+        self.keep.clear();
+    }
+
+    /// Whether everything a layout shows in a view is painted.
+    fn complete(&self, info: &LayoutInfo, view: PxRect) -> bool {
+        let ready = |k: &TileKey| self.cache.contains(k);
+        let spots = info.scene.spots(&visible(view, info.content_px));
+        spots.iter().all(|s| s.fresh && s.key.as_ref().is_some_and(ready))
+            && info.scene.layers().is_some_and(|l| l.iter().all(|l| self.layers.contains_key(&l.1)))
+    }
 }
 
 /// The debug panel as drawn last.
@@ -250,7 +329,7 @@ pub struct Browser {
     active: usize,
     size: (u32, u32),
     scale: f32,
-    tiles: TileCache,
+    tiles: Tiles,
     toolbar: Toolbar,
     toolbar_dirty: bool,
     dirty: bool,
@@ -279,7 +358,8 @@ pub struct Browser {
     found_link: Option<Option<Rect>>,
     evaluated: Option<Result<String, String>>,
     contains: Option<bool>,
-    missing: usize,
+    /// What the last frame could not show.
+    gaps: Gaps,
     /// Frame times.
     pub stats: FrameStats,
 }
@@ -298,7 +378,8 @@ impl Browser {
         let mut session = SessionOptions { freeze_after: options.freeze_after, ..SessionOptions::default() };
         session.load.load_images = options.load_images;
         session.load.scripts.console = options.console;
-        let shared = Shared { client: Arc::new(client), threads: Threads::default(), session };
+        let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
+        let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session };
         let mut b = Browser {
             options,
             shared: Arc::new(shared),
@@ -308,7 +389,7 @@ impl Browser {
             active: 0,
             size: (1, 1),
             scale: 1.0,
-            tiles: TileCache::new(0),
+            tiles: Tiles { cache: TileCache::new(0), layers: HashMap::new(), keep: HashSet::new() },
             toolbar: Toolbar::new(),
             toolbar_dirty: true,
             dirty: true,
@@ -332,7 +413,7 @@ impl Browser {
             found_link: None,
             evaluated: None,
             contains: None,
-            missing: 0,
+            gaps: Gaps::default(),
             stats: FrameStats::default(),
         };
         b.set_size(size, scale);
@@ -348,6 +429,7 @@ impl Browser {
         };
         let area = self.page_area();
         self.tiles
+            .cache
             .set_budget(budget_for(area.w as u32, area.h as u32));
         self.toolbar_dirty = true;
         self.dirty = true;
@@ -426,7 +508,7 @@ impl Browser {
         self.tab().is_some_and(|t| t.loading.is_none() && t.shown.is_some())
             && self.resize_at.is_none()
             && !self.moving()
-            && self.missing == 0
+            && self.gaps == Gaps::default()
     }
 
     /// Whether everything is loaded, laid out and painted, nothing moves and
@@ -444,12 +526,23 @@ impl Browser {
             && self.hover_at.is_none()
             && !self.needs_frame()
             && !self.moving()
-            && self.missing == 0
+            && self.gaps == Gaps::default()
+            && !self.scenes().any(|s| s.has_news())
+            && self.shared.raster.idle()
             && self
                 .inbox
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
+    }
+
+    /// The scenes that the active tab shows, or will show.
+    fn scenes(&self) -> impl Iterator<Item = &Scene> {
+        let t = self.tab();
+        let shown = t.and_then(|t| t.shown.as_ref());
+        let loading = t.and_then(|t| t.loading.as_ref()?.info.as_ref());
+        let infos = [shown.map(|s| &s.info), shown.and_then(|s| s.next.as_ref()), loading];
+        infos.into_iter().flatten().map(|i| &*i.scene)
     }
 
     fn tab(&self) -> Option<&Tab> {
@@ -502,7 +595,12 @@ impl Browser {
 
     /// Bytes in the tile cache, its budget, and the number of tiles.
     pub fn tile_usage(&self) -> (usize, usize, usize) {
-        (self.tiles.bytes(), self.tiles.budget(), self.tiles.len())
+        (self.tiles.bytes(), self.tiles.cache.budget(), self.tiles.cache.len() + self.tiles.layers.len())
+    }
+
+    /// Number of raster threads, and the bytes of decoded images they hold.
+    pub fn raster_usage(&self) -> (usize, usize) {
+        self.shared.raster.usage()
     }
 
     /// Memory of each tab.
@@ -588,6 +686,7 @@ impl Browser {
     fn leave_tab(&mut self) {
         // Nobody will paint its tiles now.
         self.adopt_layout(self.active);
+        self.shared.raster.want(Vec::new());
         self.tiles.clear();
         self.focused = false;
         self.pressed = None;
@@ -807,6 +906,11 @@ impl Browser {
         if self.loading_at.is_some_and(|t| now >= t) {
             self.loading_at = self.loading().then(|| now + LOADING_FRAME);
             self.dirty = true;
+        }
+        // All of them have to be asked, as asking resets them.
+        if self.scenes().filter(|s| s.take_news()).count() > 0 {
+            self.dirty |= self.gaps != Gaps::default();
+            self.refresh_tiles();
         }
         self.collect_tiles(now);
         if self.tidy_at.is_some_and(|t| now >= t) {
@@ -1116,7 +1220,6 @@ impl Browser {
         let Some(mut next) = s.next.take() else { return };
         let (x, y) = s.scroll_after(&next);
         s.next_scroll = None;
-        self.tiles.rename(next.same.0, next.layout, &next.same.1);
         s.scroll.set_limits(limits(&next));
         if (x, y) != s.scroll.offset() {
             s.scroll.jump(x, y);
@@ -1137,49 +1240,35 @@ impl Browser {
         let Some(t) = self.tabs.get(self.active) else {
             return;
         };
-        let mut views: Vec<(u64, PxRect)> = Vec::with_capacity(3);
-        let mut new = Vec::new();
-        let mut shown_layout = 0;
-        if let Some(s) = &t.shown {
-            shown_layout = s.info.layout;
-            views.push((s.info.layout, view_of(&s.info, s.scroll.offset(), area)));
-            if let Some(n) = &s.next {
-                views.push((n.layout, view_of(n, s.scroll_after(n), area)));
-            }
-            new.append(&mut s.page.take_tiles());
-        }
-        if let Some(l) = &t.loading {
-            if let Some(i) = &l.info {
-                views.push((i.layout, view_of(i, l.scroll, area)));
-            }
-            new.append(&mut l.page.take_tiles());
-        }
-        let waiting = |i: &Option<Box<LayoutInfo>>| i.is_some();
-        let candidate = t.shown.as_ref().is_some_and(|s| waiting(&s.next))
-            || t.loading.as_ref().is_some_and(|l| waiting(&l.info));
+        let new = self.shared.raster.take();
+        let candidate = t.shown.as_ref().is_some_and(|s| s.next.is_some())
+            || t.loading.as_ref().is_some_and(|l| l.info.is_some());
         if new.is_empty() && !candidate {
             return;
         }
-        for (key, tile) in new {
-            let Some((_, view)) = views.iter().find(|(l, _)| *l == key.layout) else {
-                continue;
-            };
-            let on_screen = key.layout == shown_layout && self.missing > 0;
-            self.dirty |= self.tiles.insert(key, tile, *view) && on_screen;
-        }
-        let complete = |info: &LayoutInfo, scroll| {
-            let keys = visible(view_of(info, scroll, area), info.content_px, info.layout);
-            lacks(&self.tiles, info, &keys).is_empty()
+        // Tiles far from this view go first if there are too many.
+        let view = match (&t.shown, &t.loading) {
+            (Some(s), _) => view_of(&s.info, s.scroll.offset(), area),
+            (None, Some(Loading { info: Some(i), scroll, .. })) => view_of(i, *scroll, area),
+            _ => PxRect::default(),
         };
-        let commit = t
-            .loading
-            .as_ref()
-            .and_then(|l| l.info.as_ref().map(|i| complete(i, l.scroll)))
-            == Some(true);
-        let adopt = t.shown.as_ref().and_then(|s| {
-            let n = s.next.as_ref()?;
-            Some(complete(n, s.scroll_after(n)))
-        }) == Some(true);
+        for (key, tile) in new {
+            // It may have been asked for so long ago that nobody needs it.
+            if !self.tiles.keep.contains(&key) {
+                continue;
+            }
+            self.dirty |= self.gaps != Gaps::default();
+            if key.is_layer() {
+                self.tiles.layers.insert(key, tile);
+            } else {
+                self.tiles.cache.insert(key, tile, view);
+            }
+        }
+        let complete = |info: &LayoutInfo, scroll| self.tiles.complete(info, view_of(info, scroll, area));
+        let loaded = t.loading.as_ref().and_then(|l| Some((l.info.as_ref()?, l.scroll)));
+        let commit = loaded.is_some_and(|(i, scroll)| complete(i, scroll));
+        let next = t.shown.as_ref().and_then(|s| Some((s.next.as_ref()?, s)));
+        let adopt = next.is_some_and(|(n, s)| complete(n, s.scroll_after(n)));
         if commit {
             self.commit(self.active, now);
         } else if adopt {
@@ -1190,45 +1279,51 @@ impl Browser {
         }
     }
 
-    /// Drops tiles that are no longer useful and asks for those that are missing.
+    /// Drops tiles that are no longer useful and asks for those that are
+    /// missing: first what is on screen, then what will replace it, then what
+    /// comes into view next.
     fn refresh_tiles(&mut self) {
         let area = self.page_area();
         let Some(t) = self.tabs.get(self.active) else {
             return;
         };
-        let mut keep: Vec<TileKey> = Vec::new();
+        let have = &self.tiles;
+        let mut plan = Plan::default();
+        if let Some(s) = &t.shown {
+            let view = view_of(&s.info, s.scroll.offset(), area);
+            plan.add_layers(have, &s.info);
+            let mut rows = plan.add(have, &s.info, &visible(view, s.info.content_px), Place::Screen);
+            let mut newest = &s.info;
+            let mut view = view;
+            if let Some(n) = &s.next {
+                // The page can only record its newest layout.
+                newest = n;
+                view = view_of(n, s.scroll_after(n), area);
+                plan.add_layers(have, n);
+                rows = plan.add(have, n, &visible(view, n.content_px), Place::Screen);
+            }
+            if self.prefetch {
+                let room = (have.cache.budget() / tile_cost()).saturating_sub(plan.keep.len());
+                let ahead = ahead(view, newest.content_px, s.scroll.direction(), room);
+                let next = ahead.first().filter(|_| s.scroll.direction() != 0).map(|t| t.1);
+                let (near, far) = ahead.split_at(ahead.iter().take_while(|t| Some(t.1) == next).count());
+                rows.extend(plan.add(have, newest, near, Place::Near));
+                rows.extend(plan.add(have, newest, far, Place::Far));
+            }
+            s.page.want_rows(newest.layout, rows);
+        }
         if let Some(l) = &t.loading {
             if let Some(i) = &l.info {
-                keep.extend(visible(view_of(i, l.scroll, area), i.content_px, i.layout));
-                l.page.want_tiles(lacks(&self.tiles, i, &keep));
+                plan.add_layers(have, i);
+                let rows = plan.add(have, i, &visible(view_of(i, l.scroll, area), i.content_px), Place::Screen);
+                l.page.want_rows(i.layout, rows);
             }
         }
-        if let Some(s) = &t.shown {
-            let from = keep.len();
-            if let Some(n) = &s.next {
-                // The page can only paint its newest layout.
-                keep.extend(visible(view_of(n, s.scroll_after(n), area), n.content_px, n.layout));
-                s.page.want_tiles(lacks(&self.tiles, n, &keep[from..]));
-                let old = |&(col, row): &(u32, u32)| TileKey { layout: n.same.0, col, row };
-                keep.extend(n.same.1.iter().map(old).filter(|k| self.tiles.contains(k)));
-                keep.extend(visible(
-                    view_of(&s.info, s.scroll.offset(), area),
-                    s.info.content_px,
-                    s.info.layout,
-                ));
-            } else {
-                let view = view_of(&s.info, s.scroll.offset(), area);
-                keep.extend(visible(view, s.info.content_px, s.info.layout));
-                if self.prefetch {
-                    let room = (self.tiles.budget() / tile_cost()).saturating_sub(keep.len());
-                    let dir = s.scroll.direction();
-                    keep.extend(ahead(view, s.info.content_px, s.info.layout, dir, room));
-                }
-                s.page.want_tiles(lacks(&self.tiles, &s.info, &keep[from..]));
-            }
-        }
-        let keep: std::collections::HashSet<TileKey> = keep.into_iter().collect();
-        self.tiles.retain(|k| keep.contains(k));
+        self.shared.raster.want(plan.jobs);
+        let keep = plan.keep;
+        self.tiles.cache.retain(|k| keep.contains(k));
+        self.tiles.layers.retain(|k, _| keep.contains(k));
+        self.tiles.keep = keep;
     }
 
     /// The page was scrolled.
@@ -1748,28 +1843,35 @@ impl Browser {
         };
         let bounds = f.bounds();
 
-        self.missing = 0;
+        self.gaps = Gaps::default();
         match self.tabs.get(self.active).and_then(|t| t.shown.as_ref()) {
             Some(s) => {
                 let view = view_of(&s.info, s.scroll.offset(), area);
                 let i = &s.info;
-                self.missing = compose_page(
+                let spots = i.scene.spots(&visible(view, i.content_px));
+                let Tiles { cache, layers, .. } = &mut self.tiles;
+                for key in spots.iter().flat_map(|s| [s.key, s.before]).flatten() {
+                    cache.unpack(&key);
+                }
+                self.gaps = compose_page(
                     &mut f,
                     area,
-                    &self.tiles,
-                    i.layout,
+                    cache,
+                    &spots,
                     i.content_px,
                     (view.x, view.y),
                     i.background,
                 );
-                for l in &i.fixed {
-                    f.blend(
-                        area.x + l.rect.x,
-                        area.y + l.rect.y,
-                        &l.pixels,
-                        l.rect.w as u32,
-                        area,
-                    );
+                match i.scene.layers() {
+                    Some(all) => {
+                        for (rect, key) in all {
+                            match layers.get(&key) {
+                                Some(tile) => compose_layer(&mut f, area, rect, tile),
+                                None => self.gaps.missing += 1,
+                            }
+                        }
+                    }
+                    None => self.gaps.missing += 1,
                 }
                 draw_overlay(&mut f, area, (view.x, view.y), &s.live.overlay, self.scale);
                 if let Some(bar) = scrollbar(area, view.y, i.content_px.1 as i32, self.scale) {
@@ -1834,7 +1936,8 @@ impl Browser {
         let sample = FrameSample {
             started,
             presented,
-            missing_tiles: self.missing,
+            missing_tiles: self.gaps.missing,
+            stale_tiles: self.gaps.stale,
             moving: self.moving(),
             input: self.input_at.take(),
         };
@@ -1863,9 +1966,10 @@ impl Browser {
             format!(
                 "tiles {:.1} of {:.1} MB ({})",
                 mb(self.tiles.bytes()),
-                mb(self.tiles.budget()),
-                self.tiles.len()
+                mb(self.tiles.cache.budget()),
+                self.tiles.cache.len()
             ),
+            format!("{} raster threads, {:.1} MB of images", self.raster_usage().0, mb(self.raster_usage().1)),
             format!("HTTP cache {:.1} MB", mb(self.shared.client.memory_usage())),
         ];
         for (i, t) in self.tab_memory().into_iter().enumerate() {

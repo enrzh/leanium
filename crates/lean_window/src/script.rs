@@ -511,6 +511,7 @@ impl Runner {
             .uint("frames", b.stats.frames)
             .uint("dropped_frames", b.stats.dropped)
             .uint("incomplete_frames", b.stats.incomplete)
+            .uint("stale_frames", b.stats.stale)
             .object("frame_work_ms", spread(b.stats.work()))
             .object("frame_interval_ms", spread(b.stats.intervals()))
             .object("input_latency_ms", spread(b.stats.latency()))
@@ -530,6 +531,8 @@ impl Runner {
             .uint("tile_bytes", tile_bytes as u64)
             .uint("tile_budget", tile_budget as u64)
             .uint("tiles", tiles as u64)
+            .uint("raster_threads", b.raster_usage().0 as u64)
+            .uint("raster_image_bytes", b.raster_usage().1 as u64)
             .object("marks", marks)
             .object("tabs", tabs);
         if let Some(i) = &self.idled {
