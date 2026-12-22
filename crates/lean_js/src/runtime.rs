@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{Document, NodeId};
 
 use crate::bindings::{wrap, Templates};
+use crate::codecache::{self, CodeCacheStats};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, Activity, IdleState, Pending, Queues};
 use crate::ffi::{self, Entered, Slot};
@@ -609,6 +610,25 @@ impl JsRuntime {
         })
     }
 
+    /// Makes the code caches that the host asked for, and hands them to
+    /// [`JsHost::store_code_cache`]. Returns whether some are left when
+    /// `budget` is over; one takes about a millisecond per 500 KB of source.
+    ///
+    /// Call it when the page has come to rest, some seconds after it was
+    /// loaded: a cache holds the functions that were compiled up to then.
+    pub fn store_code_caches(&mut self, budget: Duration) -> bool {
+        if self.shared.caches.borrow().is_empty() {
+            return false;
+        }
+        let start = Instant::now();
+        self.with_scope(|scope| codecache::store(scope, || start.elapsed() < budget))
+    }
+
+    /// How often a code cache has helped.
+    pub fn code_cache_stats(&self) -> CodeCacheStats {
+        self.shared.caches.borrow().stats
+    }
+
     // ----- document lifecycle -----
 
     /// Sets `readyState` to `interactive` and fires `DOMContentLoaded`. Call
@@ -718,6 +738,7 @@ impl JsRuntime {
             state.index.arrived.clear();
             state.index.reactions.clear();
             state.index.custom.clear();
+            shared.caches.borrow_mut().clear();
             *shared.modules.borrow_mut() = Default::default();
             shared.interfaces.borrow_mut().new_context();
             state.hooks = Default::default();
@@ -1013,6 +1034,7 @@ pub(crate) fn new_shared(
         templates: OnceCell::new(),
         interfaces: RefCell::default(),
         modules: RefCell::default(),
+        caches: RefCell::default(),
         interrupt: OnceCell::new(),
         out_of_memory: Cell::new(None),
         buffer_refused,
@@ -1190,13 +1212,14 @@ pub(crate) fn compile_with<'s>(
         scope.throw_exception(error);
         return None;
     }
-    let source = js_str(scope, source);
+    let text = source;
+    let source = js_str(scope, text);
     let name = js_str(scope, url).into();
     let options = (*meta != ScriptMeta::default()).then(|| meta.to_options(scope));
     let origin = v8::ScriptOrigin::new(
         scope, name, 0, 0, false, -1, None, muted, false, false, options,
     );
-    v8::Script::compile(scope, source, Some(&origin))
+    codecache::script(scope, text, source, &origin)
 }
 
 /// How much script may see of a response when the host does not say: what the

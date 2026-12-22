@@ -17,6 +17,10 @@ pub enum JsMode {
     Jitless,
 }
 
+/// To be counted up when the runtime comes to use V8 in a way that its own
+/// version does not tell, and code caches from before should not be used.
+pub(crate) const FORMAT: u64 = 1;
+
 /// The mode and the stack size in KB that V8 was started with.
 static ACTIVE: OnceLock<(JsMode, Option<usize>)> = OnceLock::new();
 

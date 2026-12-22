@@ -27,6 +27,7 @@
 #![warn(missing_docs)]
 
 mod bindings;
+mod codecache;
 mod collect;
 mod collections;
 mod error;
@@ -53,6 +54,7 @@ mod state;
 mod strings;
 mod web;
 
+pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};
 pub use host::{

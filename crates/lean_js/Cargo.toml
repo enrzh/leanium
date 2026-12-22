@@ -22,6 +22,9 @@ v8 = "=158.1.0"
 url = "2.5"
 encoding_rs = "0.8.44"
 getrandom = "0.4"
+# Names of code caches; MIT or Apache-2.0, pure Rust with the CPU's SHA
+# instructions where there are some.
+sha2 = { version = "0.11", default-features = false }
 
 [[test]]
 name = "jitless"

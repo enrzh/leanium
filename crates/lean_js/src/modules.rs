@@ -156,8 +156,7 @@ fn compile(scope: &mut v8::PinScope, key: &str, base: &str, source: &str) -> Res
     let name = js_str(tc, base).into();
     let origin =
         v8::ScriptOrigin::new(tc, name, 0, 0, false, -1, None, false, false, true, options);
-    let mut src = v8::script_compiler::Source::new(text, Some(&origin));
-    let Some(module) = v8::script_compiler::compile_module(tc, &mut src) else {
+    let Some(module) = crate::codecache::module(tc, source, text, &origin) else {
         return Err(event_loop::caught(tc).error.to_string());
     };
     let wanted = specifiers(tc, module);

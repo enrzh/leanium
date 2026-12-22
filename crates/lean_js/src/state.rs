@@ -9,6 +9,7 @@ use std::sync::Arc;
 use lean_dom::{Document, NodeId};
 
 use crate::bindings::Templates;
+use crate::codecache::CodeCaches;
 use crate::collections::Collections;
 use crate::event_loop::Queues;
 use crate::ffi::{self, Slot};
@@ -35,6 +36,7 @@ pub(crate) struct Shared {
     /// `HTMLDivElement` and its siblings, made on first use.
     pub interfaces: RefCell<Interfaces>,
     pub modules: RefCell<ModuleMap>,
+    pub caches: RefCell<CodeCaches>,
     pub interrupt: OnceCell<v8::IsolateHandle>,
     /// Set to the original heap limit when the limit was hit.
     pub out_of_memory: Cell<Option<usize>>,

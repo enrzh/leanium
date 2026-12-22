@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use lean_dom::{Document, NodeId};
 
+use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::error::JsError;
 use crate::mutation::{ChangeLog, DomChange};
 
@@ -328,6 +329,30 @@ pub trait JsHost {
     /// Tells the integrity metadata the import map has for a module.
     fn module_integrity(&mut self, url: &str, integrity: &str) {
         let _ = (url, integrity);
+    }
+
+    /// Whether the host keeps code caches at all. Without, nothing is hashed
+    /// and [`code_cache`](JsHost::code_cache) is not called.
+    fn keeps_code_cache(&mut self) -> bool {
+        false
+    }
+
+    /// Asks for the code cache of a script that is about to be compiled. The
+    /// host answers from memory or a quick read from disk: the page waits. It
+    /// is not asked for scripts under 2 KB. Return [`CodeCache::Wanted`] to
+    /// have one made, best when a script is seen for the second time, as most
+    /// are never seen again.
+    fn code_cache(&mut self, key: &CodeCacheKey) -> CodeCache {
+        let _ = key;
+        CodeCache::Skip
+    }
+
+    /// Takes a code cache to be kept under `key`, in place of an earlier one,
+    /// which was no good. Called from
+    /// [`JsRuntime::store_code_caches`](crate::JsRuntime::store_code_caches)
+    /// only. A cache is usually about as large as the source it is for.
+    fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
+        let _ = (key, bytes);
     }
 
     /// Receives `console` output.
