@@ -45,7 +45,7 @@ def resolve_leanium(arg):
     return path
 
 
-def ensure_snapshot(page, snapdir, live):
+def ensure_snapshot(page, snapdir, live, leanium):
     d = os.path.join(snapdir, page["name"])
     if page.get("generator"):
         if not os.path.exists(os.path.join(d, "manifest.json")):
@@ -55,8 +55,13 @@ def ensure_snapshot(page, snapdir, live):
     if live:
         return None
     if not os.path.exists(os.path.join(d, "manifest.json")):
-        log("snapshotting %s (needs network once)" % page["url"])
-        site.snapshot(page["url"], d, log)
+        base = os.path.join(snapdir, page["record"]) if page.get("record") else d
+        if not os.path.exists(os.path.join(base, "manifest.json")):
+            log("snapshotting %s (needs network once)" % page["url"])
+            site.snapshot(page["url"], base, log)
+        if page.get("record"):
+            log("recording what the scripts of %s load (needs network once)" % page["url"])
+            site.record(base, d, leanium, log)
     return d
 
 
@@ -117,8 +122,16 @@ def run(args):
     results["meta"]["leanium_js_mode"] = mode
     results["meta"]["chrome_js"] = args.chrome_js
     results["meta"]["wait_idle"] = args.wait_idle
-    lmodes = {"default": [("leanium", ())], "nojs": [("leanium", ("--no-js",))],
+    base_modes = {"default": [("leanium", ())], "nojs": [("leanium", ("--no-js",))],
               "both": [("leanium", ()), ("leanium_nojs", ("--no-js",))]}[mode]
+    # Pairing B: Chrome's screenshot is taken right after `load`, so Leanium's is too.
+    at_load = "--screenshot-at" in cap["flags"] and mode != "nojs"
+    results["meta"]["pairing_b_at_load"] = at_load
+    # Chrome runs with every other host blocked; without the same, scripts of a
+    # snapshot fetch from the internet and that is what gets measured.
+    local_only = "--local-only" in cap["flags"]
+    if not args.live and not local_only:
+        warn.append("this leanium has no --local-only: scripts in snapshots may have used the real network (Chrome's cannot)")
     cmodes = [("chrome", js)] + ([("chrome_nojs", False)] if args.chrome_js == "both" else [])
     # start-up floor for Leanium
     startup = []
@@ -127,10 +140,17 @@ def run(args):
         if r.get("ok"):
             startup.append(r["wall_ms"])
     results["leanium_startup"] = summ(startup[1:])
+    if args.live:
+        pages = [p for p in pages if not p.get("record")]  # live, that is the same page again
     for page in pages:
         name = page["name"]
         log("== %s" % name)
-        d = ensure_snapshot(page, snapdir, args.live)
+        lmodes = list(base_modes)
+        if at_load and page.get("kind") != "scaling":  # those have no scripts
+            lmodes.append(("leanium_load", ("--screenshot-at", "load")))
+        if local_only and not args.live:
+            lmodes = [(k, extra + ("--local-only",)) for k, extra in lmodes]
+        d = ensure_snapshot(page, snapdir, args.live, leanium)
         srv = site.ServerProcess(d) if d else None
         entry = {"kind": page.get("kind", "real"), "generator": page.get("generator"), "size": page.get("size")}
         for key, _ in lmodes:
@@ -153,7 +173,7 @@ def run(args):
                 warn.append("%s: --wait-idle %.2f timed out after %.0fs (load %.2f)" % (
                     name, args.wait_idle, entry["idle"]["waited_s"], entry["idle"]["load"]))
             for key, extra in lmodes:
-                entry[key]["warmup"] = leanium_run(leanium, url, lshot if key == "leanium" else lshot + ".nojs.png", extra)
+                entry[key]["warmup"] = leanium_run(leanium, url, lshot if key == "leanium" else "%s.%s.png" % (lshot, key[8:]), extra)
             if do_chrome:
                 for key, cjs in cmodes:
                     entry[key]["warmup"] = chrome_run(chrome, url, cshot if key == "chrome" else cshot + ".nojs.png",
@@ -165,7 +185,7 @@ def run(args):
                     entry["idle"]["waited_s"] += w["waited_s"]
                     entry["idle"]["timed_out"] = entry["idle"]["timed_out"] or w["timed_out"]
                 for key, extra in lmodes:
-                    entry[key]["runs"].append(leanium_run(leanium, url, lshot if key == "leanium" else lshot + ".nojs.png", extra))
+                    entry[key]["runs"].append(leanium_run(leanium, url, lshot if key == "leanium" else "%s.%s.png" % (lshot, key[8:]), extra))
                     if do_chrome and key == "leanium":
                         for ck, cjs in cmodes:
                             entry[ck]["runs"].append(chrome_run(chrome, url, cshot if ck == "chrome" else cshot + ".nojs.png",

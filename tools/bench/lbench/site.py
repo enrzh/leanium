@@ -6,6 +6,7 @@ import mimetypes
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,7 +14,7 @@ import time
 import zlib
 from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, urlsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -212,6 +213,64 @@ def snapshot(url, outdir, log=print):
     return manifest
 
 
+def record(srcdir, outdir, leanium, log=print):
+    """Copy a snapshot and add what its scripts load while they run.
+
+    References in scripts to the page's own origin are made local. Then Leanium
+    opens the copy, and what it asks for beyond the snapshot is fetched from the
+    origin once and stored under its path and query."""
+    with open(os.path.join(srcdir, "manifest.json")) as f:
+        man = json.load(f)
+    origin = "{0.scheme}://{0.netloc}".format(urlsplit(man["final_url"]))
+    host = re.escape(urlsplit(origin).netloc)
+    shutil.copytree(srcdir, outdir)
+    for info in man["resources"].values():
+        if "javascript" in info["type"]:
+            fn = os.path.join(outdir, info["file"])
+            with open(fn, "rb") as f:
+                old = f.read()
+            # quoted absolute URLs with a path
+            new = re.sub(rb"""(["'])(?:https?:)?//""" + host.encode() + rb"/", rb"\1/", old)
+            if new != old:
+                with open(fn, "wb") as f:
+                    f.write(new)
+    table, _ = load_table(outdir)
+    lock = threading.Lock()
+
+    class Recording(dict):
+        def get(self, path, default=None):
+            with lock:
+                if path in self or path == "/favicon.ico" or "?" not in path and path.startswith("/r/"):
+                    return dict.get(self, path, default)
+                try:
+                    body, ctype, _ = fetch(origin + path)
+                except Exception as e:
+                    log("not recorded: %s (%s)" % (path[:100], e))
+                    return default
+                name = "r/dyn%d" % len(self)
+                with open(os.path.join(outdir, name), "wb") as f:
+                    f.write(body)
+                man["resources"][path] = {"type": ctype, "file": name}
+                self[path] = (ctype, body)
+                return self[path]
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Recording(table), {"requests": 0, "notfound": []}))
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    before = len(man["resources"])
+    try:
+        for _ in range(3):  # what arrives late the first time may ask for more
+            subprocess.run([leanium, "--headless", "--local-only", "--js-budget-ms", "30000",
+                            "http://127.0.0.1:%d/" % srv.server_address[1]], capture_output=True, timeout=120)
+    finally:
+        srv.shutdown()
+    man["recorded"] = len(man["resources"]) - before
+    with open(os.path.join(outdir, "manifest.json"), "w") as f:
+        json.dump(man, f, indent=1)
+    log("recorded %d more resources from %s" % (man["recorded"], origin))
+    return man
+
+
 # ----------------------------------------------------------------- serving
 
 def make_handler(table, stats):
@@ -230,7 +289,8 @@ def make_handler(table, stats):
             stats["requests"] += 1
             if path == "/index.html":
                 path = "/"
-            item = table.get(path)
+            # what record() adds is stored with its query
+            item = table.get(self.path.split("#")[0]) or table.get(path)
             if item is None:
                 stats["notfound"].append(path)
                 self._send(404, "text/plain", b"not found")

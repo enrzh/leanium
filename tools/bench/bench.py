@@ -37,6 +37,11 @@ def main(argv=None):
     s.add_argument("url")
     s.add_argument("dir")
 
+    rc = sub.add_parser("record", help="copy a snapshot and add what its scripts load at run time (needs network)")
+    rc.add_argument("snapshot")
+    rc.add_argument("dir")
+    rc.add_argument("--leanium", help="leanium binary (or env LEANIUM_BENCH_LEANIUM)")
+
     v = sub.add_parser("serve", help="serve a snapshot directory on 127.0.0.1")
     v.add_argument("dir")
     v.add_argument("--port", type=int, default=0)
@@ -69,6 +74,9 @@ def main(argv=None):
         return 0
     if a.cmd == "snapshot":
         site.snapshot(a.url, a.dir, print)
+    elif a.cmd == "record":
+        from lbench import run
+        site.record(a.snapshot, a.dir, run.resolve_leanium(a.leanium), print)
     elif a.cmd == "serve":
         site.serve(a.dir, a.port)
     elif a.cmd == "gen":

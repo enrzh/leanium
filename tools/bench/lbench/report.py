@@ -37,7 +37,7 @@ def evaluate(results):
     out = {}
     pages = results["pages"]
     mem_limits = {"example": 40, "hackernews": 40, "wikipedia": 120}
-    ratios = {"example": 1.0, "hackernews": 1.0, "wikipedia": 1.5}
+    ratios = {"example": 1.0, "hackernews": 1.0, "wikipedia": 1.5, "wikipedia-js": 1.5}
     for name, lim in mem_limits.items():
         p = pages.get(name)
         v = _med(p, ("leanium", "summary", "footprint_mb")) if p else None
@@ -49,7 +49,9 @@ def evaluate(results):
             out["load_" + name] = {"verdict": "n/a"}
             continue
         l_wall = _med(p, ("leanium", "summary", "wall_ms"))
-        l_pix = _med(p, ("leanium", "summary", "pixels_ms"))
+        l_set = _med(p, ("leanium", "summary", "pixels_ms"))
+        # B compares pictures taken at the same point: right after `load`
+        l_pix = _med(p, ("leanium_load", "summary", "pixels_ms")) or l_set
         c_one = _med(p, ("chrome", "summary", "oneshot_wall_ms"))
         c_cdp = _med(p, ("chrome", "summary", "nav_to_pixels_ms"))
 
@@ -60,8 +62,9 @@ def evaluate(results):
             return r, ("PASS" if r <= ratio else "FAIL")
         ra, va = ver(l_wall, c_one)
         rb, vb = ver(l_pix, c_cdp)
+        rs, _ = ver(l_set, c_cdp)
         out["load_" + name] = {"allowed_ratio": ratio, "A_ratio": ra, "A_verdict": va,
-                               "B_ratio": rb, "B_verdict": vb, "verdict": va}
+                               "B_ratio": rb, "B_verdict": vb, "B_settled_ratio": rs, "verdict": va}
     for gen, g in results.get("scaling", {}).items():
         out["scaling_" + gen] = g
     return out
@@ -122,6 +125,8 @@ def _variants(results):
         yield name, p, "leanium", "chrome", ""
         if "chrome_nojs" in p:
             yield name, p, "leanium", "chrome_nojs", " (Chrome JS off)"
+        if "leanium_load" in p:
+            yield name, p, "leanium_load", "chrome", " (Leanium at load, B)"
         if "leanium_nojs" in p:
             yield name, p, "leanium_nojs", "chrome_nojs" if "chrome_nojs" in p else "chrome", " (Leanium --no-js)"
 
@@ -154,14 +159,16 @@ def write_md(results, path):
         if e:
             v = "n/a" if e["value"] is None else "%.1f MB" % e["value"]
             a("| Peak footprint, %s | %s | < %d MB | **%s** |" % (name, v, e["limit_mb"], e["verdict"]))
-    for name in ("example", "hackernews", "wikipedia"):
+    for name in ("example", "hackernews", "wikipedia", "wikipedia-js"):
         e = ev.get("load_" + name)
         if e and e.get("allowed_ratio"):
             fa = "n/a" if e["A_ratio"] is None else "%.2fx" % e["A_ratio"]
             fb = "n/a" if e["B_ratio"] is None else "%.2fx" % e["B_ratio"]
+            if e.get("B_settled_ratio") is not None and m.get("pairing_b_at_load"):
+                fb += " (settled: %.2fx)" % e["B_settled_ratio"]
             a("| Load-to-pixels, %s (A: Leanium wall / Chrome one-shot wall) | %s | <= %.1fx | **%s** |" % (
                 name, fa, e["allowed_ratio"], e["A_verdict"]))
-            a("| &nbsp;&nbsp;same, stricter pairing B (Leanium wall-minus-encode / Chrome CDP navigate-to-screenshot) | %s | <= %.1fx | %s (informational) |" % (
+            a("| &nbsp;&nbsp;same, stricter pairing B (Leanium wall-minus-encode, picture at load / Chrome CDP navigate-to-screenshot) | %s | <= %.1fx | %s (informational) |" % (
                 fb, e["allowed_ratio"], e["B_verdict"]))
     for gen, g in results["scaling"].items():
         w = "n/a" if g["worst_ratio"] is None else "%.2f" % g["worst_ratio"]

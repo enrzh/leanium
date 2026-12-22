@@ -22,6 +22,7 @@ own process group, and is killed and deleted in a `finally` block and at exit.
 
 ```sh
 python3 tools/bench/bench.py snapshot https://example.com/ tools/bench/snapshots/example
+python3 tools/bench/bench.py record   tools/bench/snapshots/wikipedia tools/bench/snapshots/wikipedia-js
 python3 tools/bench/bench.py serve    tools/bench/snapshots/example      # prints "PORT n"
 python3 tools/bench/bench.py gen paragraphs 100000 /tmp/p100k           # paragraphs | table | cards
 python3 tools/bench/bench.py run [--pages pages.json] [--runs 5] [--out DIR]
@@ -51,13 +52,11 @@ only step that needs the network); generated pages are created locally.
   reasonable start). The waited time is stored per page (`idle` in results.json).
 - `--chrome-js both` adds a JS-off Chrome row ("(Chrome JS off)") under every
   JS-on row in the memory and time tables; the verdicts keep using the JS-on
-  run. Leanium runs no scripts yet, so the JS-off row is the fairer comparison
-  for rendering time. Chrome's one-shot `--screenshot` writes no PNG when
+  run. Chrome's one-shot `--screenshot` writes no PNG when
   scripts are disabled, so the JS-off rows have no pairing-A time (n/a); use
   the CDP columns there.
 - `--leanium-js`: `auto` (default) runs Leanium a second time with `--no-js`
-  ("(Leanium --no-js)" rows) only if `leanium --help` lists that flag; until
-  then it is a no-op. `default` never passes it, `nojs` always does, `both`
+  ("(Leanium --no-js)" rows) only if `leanium --help` lists that flag. `default` never passes it, `nojs` always does, `both`
   needs the flag.
 - The results header states what the engine can do. It is derived from the
   binary at run time (`lbench/caps.py`: `--help` flags and the stage/counter
@@ -66,7 +65,8 @@ only step that needs the network); generated pages are created locally.
 ### Pages
 
 `pages.json` lists the default set: example.com, news.ycombinator.com,
-en.wikipedia.org/wiki/Web_browser and three generated families, each at four
+en.wikipedia.org/wiki/Web_browser, the same page with the modules its scripts
+load (`wikipedia-js`, see `record` below) and three generated families, each at four
 sizes that double (`paragraphs` 12.5k-100k `<p>`, `table` 1.25k-10k rows x 6
 cells, `cards` 1.25k-10k cards split between a flex-wrap wall and a 6-column
 grid). A page entry is `{"name","url"}` or `{"name","kind":"scaling",
@@ -84,9 +84,19 @@ are not saved. `serve` holds the whole snapshot in memory and answers from
 runs as a child process so its CPU use is not in the harness's process. It
 counts requests and 404s (reported as warnings).
 
-In snapshot mode Chrome runs with
-`--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1` so nothing can reach
-the real network. `--live` uses the real URLs and no host blocking.
+`record` copies a snapshot, makes the references of its scripts to their own
+origin local, opens it in Leanium and stores what the scripts load on the way
+(Wikipedia's module loader: about 1 MB of scripts). A page with `"record":
+"<name>"` in `pages.json` is made like that from the snapshot `<name>`. Without
+it such requests fail, for both browsers, and a page that looks heavy on
+scripts runs hardly any. What Chrome asks for but Leanium did not is a 404.
+
+In snapshot mode nothing can reach the real network: Chrome runs with
+`--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, Leanium with
+`--local-only` if `--help` lists it. Without that flag (binaries before
+2026-12-22) Leanium fetches what scripts name by absolute URL from the
+internet and its times contain that; a warning says so, and such results must
+not be compared. `--live` uses the real URLs and no host blocking.
 
 ## What every number means
 
@@ -99,6 +109,7 @@ device scale 1, light colour scheme (Chrome is told `prefers-color-scheme: light
 **Leanium** (`leanium --headless --screenshot out.png --width 1280 --height 720 --stats URL`):
 
 - `wall` : spawn to process exit with the PNG written (includes process start-up, fetch, all stages, PNG encode).
+- `at load` : the same with `--screenshot-at load`: the picture is taken once the `load` event has been handled, with the tasks due by then and one animation frame. Everything before `load` is the same work. The plain rows are `settled`: timers, frames and requests after `load` run first, within limits. Waits in which nothing is on its way are skipped by putting the page's clock forward, so `settled` contains work, not sleep.
 - `minus encode` : `wall` minus `time_ms.encode` from `--stats`: "pixels in memory".
 - `parse+style+layout` : sum of those three stage timings from `--stats`; used for the scaling test because fixed start-up cost hides non-linear behaviour in `wall`.
 - `start-up floor` : `wall` for a trivial `data:` page.
@@ -118,7 +129,7 @@ device scale 1, light colour scheme (Chrome is told `prefers-color-scheme: light
 ### M1 verdicts
 
 - Memory: median Leanium peak footprint < 40 / 40 / 120 MB.
-- Load-to-pixels, **verdict pairing A**: Leanium `wall` / Chrome one-shot wall, both fresh process to PNG on disk; allowed 1.0x (example, Hacker News) and 1.5x (Wikipedia). Pairing B (Leanium `minus encode` / Chrome `navigate->screenshot`) is shown for information: it is stricter for Leanium because Chrome's browser start-up is excluded while Leanium's process start-up is included.
+- Load-to-pixels, **verdict pairing A**: Leanium `wall` / Chrome one-shot wall, both fresh process to PNG on disk; allowed 1.0x (example, Hacker News) and 1.5x (Wikipedia). Pairing B (Leanium `at load`, `minus encode` / Chrome `navigate->screenshot`, whose screenshot is requested right after `load`) is shown for information, with the `settled` ratio in brackets: it is stricter for Leanium because Chrome's browser start-up is excluded while Leanium's process start-up is included.
 - Scaling: for each generator the ratio of the **minimum over `--runs` runs** of `parse+style+layout` between consecutive sizes (each size doubles; normalised to one doubling); pass if the worst ratio is < 2.3. The minimum is the standard estimator for timings under noise: interference (other load, frequency scaling, page cache) only ever adds time, so the fastest run is the closest to the true cost, while the median still carries the noise of a shared machine. Use at least 5 runs; the wall-clock columns elsewhere stay medians.
 - Rendering: never decided automatically. The table says **HUMAN REVIEW**; use `sheet.html`.
 
@@ -153,8 +164,8 @@ described above.
 
 ## Known sources of error
 
-- **Engine maturity.** Leanium does less than Chrome (no JavaScript, partial CSS, web fonts not loaded from pages); numbers describe the engine as it is, and a fast run of an engine that skips features is not evidence of M1. The results header lists the detected capabilities.
-- **Chrome runs JavaScript, Leanium does not.** Use `--chrome-js off` (or `both`) to compare without scripts; the CDP session then disables script execution.
+- **Engine maturity.** Leanium does less than Chrome (some JavaScript interfaces and CSS features are missing); numbers describe the engine as it is, and a fast run of an engine that skips features is not evidence of M1. The results header lists the detected capabilities.
+- **Scripts are not the same work.** A page can take another path in each browser. Use `--chrome-js both` and the `--no-js` rows to see rendering alone. Leanium fires `load` before it fetches images, Chrome after; both pictures contain them.
 - **Memory is not measured identically in time**: Leanium's is a lifetime peak; Chrome's is the max of three samples taken up to `--settle` seconds after load and can miss brief spikes or later growth. Chrome memory depends on spare renderers, headless mode and the machine's core count.
 - **Other load on the machine** (other builds, Spotlight, Chrome's own background tasks). The harness records the load average per page and warns when it exceeds half the CPU count; `--wait-idle` waits for quiet. Run on an idle machine for decisions; CPU frequency scaling still adds a few percent.
 - **Local snapshot is not the real web**: rewritten URLs, no video, scripts that build URLs dynamically get 404s (Wikipedia's module loader), `integrity` removed, no HTTP compression or TLS in the loop. Cross-browser comparison is fair, absolute load times are not representative of the real network.
