@@ -10,7 +10,8 @@
 //! - [`SnapshotWriter`], [`Snapshot`]: the container for frozen tabs, and
 //!   [`tree`], an encoder for trees with names, attributes and text.
 //! - [`compact_ids`], [`ChunkedVec`]: closing holes in arenas addressed by `u32`.
-//! - [`StrPool`]: storing repeated strings once.
+//! - [`StrPool`]: storing repeated strings once, with copy-on-write edits,
+//!   dead-byte accounting and compaction.
 //!
 //! Nothing here panics on damaged input; decoding returns [`MemError`].
 //!
@@ -60,7 +61,7 @@ pub use chunked::ChunkedVec;
 pub use codec::{decompress, Codec, Compressor};
 pub use compact::{compact_ids, IdRemap};
 pub use compressed::{BytesRef, CompressedBytes, CompressedStr, HotBlocks, StrRef, DEFAULT_CHUNK};
-pub use dedup::{DedupStats, StrPool, StrSpan};
+pub use dedup::{DedupStats, SpanRemap, StrPool, StrSpan};
 pub use error::MemError;
 pub use pressure::{
     FootprintSource, HandlerId, MemoryPressure, PressureConfig, PressureController, PressureSource,

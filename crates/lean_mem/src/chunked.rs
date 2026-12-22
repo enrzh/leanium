@@ -21,6 +21,37 @@ struct Chunk<T> {
 /// Reads cost one more load than with a `Vec`; for whole-array loops use
 /// [`iter`](Self::iter) or [`chunks`](Self::chunks), which do not.
 ///
+/// # When to use it
+///
+/// Measured with `cargo run --release -p lean_mem --example chunked_bench`
+/// (Mac mini, median of 15, ns per element; the machine was busy, so read
+/// the ratios, not the digits):
+///
+/// | elements | random read `Vec` / `ChunkedVec` | `v[i]` in order | push `Vec` / `ChunkedVec` |
+/// |---|---|---|---|
+/// | 4 B, 1M | 0.7 / 1.6 | 0.04 / 0.5 | 0.4 / 0.9 |
+/// | 32 B, 1M | 5.2 / 8.1 | 0.5 / 0.7 | 5.9 / 1.8 |
+/// | 32 B, 4M | 8.4 / 11.3 | 0.5 / 0.7 | 4.4 / 2.5 |
+/// | 256 B, 500k | 10.9 / 13.5 | 8.0 / 12.7 | 41.9 / 11.5 |
+///
+/// Random reads cost 25% to 110% more than a `Vec` once the array is out of
+/// cache (the loop over a `Vec` of small elements is also better pipelined),
+/// and a loop of `v[i]` over small elements loses the `Vec`'s vectorisation.
+/// Pushing is 2 to 4 times faster for 32 bytes and up, because nothing is
+/// copied on growth, and the peak is the final size instead of up to twice
+/// that. So use it for arenas that
+///
+/// - grow past about 1 MB and are built by appending (nodes, attribute and
+///   style records, display-list tables), where the growth spike and copy
+///   matter more than 2 ns per access;
+/// - are read mostly through [`iter`](Self::iter) or [`chunks`](Self::chunks),
+///   or by id with other work per access (hashing, style lookups);
+/// - need slots to be vacated to give memory back.
+///
+/// Keep a `Vec` for tables under 1 MB, for `u32`-sized elements read in
+/// tight loops, and for anything read at random as its only job after the
+/// build. An arena that stops growing can be copied into a `Vec` once.
+///
 /// The array does not record which slots are vacant: a vacated slot reads as
 /// `T::default()`, and owners keep their own free lists, as arenas do anyway.
 #[derive(Clone, Debug)]

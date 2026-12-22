@@ -10,12 +10,17 @@ crc32fast = "1.5"
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 miniz_oxide = { version = "0.9.1", features = ["simd"] }
+# OS memory-pressure signal (all the unsafe stays in lean_sys).
+lean_sys = { path = "../lean_sys", optional = true }
 
 # Only for the codec comparison in `examples/codecs.rs`.
 ruzstd = { version = "0.9.1", optional = true }
 zstd = { version = "0.14.5", default-features = false, optional = true }
 
 [features]
+# `impl PressureSource for lean_sys::OsPressure`. lean_sys has no dependency on
+# this crate, so there is no cycle.
+os-pressure = ["dep:lean_sys"]
 # Adds zstd (pure-Rust and C) to the codec comparison. Never needed by the engine.
 codec-bench = ["dep:ruzstd", "dep:zstd"]
 
@@ -23,4 +28,5 @@ codec-bench = ["dep:ruzstd", "dep:zstd"]
 cap = "0.1.2"
 lean_dom = { path = "../lean_dom" }
 lean_paint = { path = "../lean_paint" }
+lean_layout = { path = "../lean_layout" }
 lean_style = { path = "../lean_style" }

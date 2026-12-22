@@ -16,13 +16,26 @@ pub enum MemoryPressure {
 
 /// Tells how short memory is.
 ///
-/// An OS notification (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, PSI on Linux)
-/// needs `unsafe` calls and belongs in `lean_sys`: store the last level the OS
-/// reported and return it here.
+/// The OS signal (sysctl on macOS, PSI on Linux) comes from `lean_sys`: with
+/// the `os-pressure` feature, `lean_sys::OsPressure` implements this trait.
 pub trait PressureSource {
     /// The level now. Called once per [`PressureController::tick`], so it
     /// should take microseconds.
     fn poll(&mut self) -> MemoryPressure;
+}
+
+/// The operating system's signal and the process footprint, from
+/// [`lean_sys::OsPressure`]. Poll-based and cached, so it takes well under a
+/// microsecond between reads.
+#[cfg(feature = "os-pressure")]
+impl PressureSource for lean_sys::OsPressure {
+    fn poll(&mut self) -> MemoryPressure {
+        match lean_sys::OsPressure::poll(self) {
+            lean_sys::PressureLevel::None => MemoryPressure::None,
+            lean_sys::PressureLevel::Moderate => MemoryPressure::Moderate,
+            lean_sys::PressureLevel::Critical => MemoryPressure::Critical,
+        }
+    }
 }
 
 /// Derives pressure from the memory footprint of the process.
