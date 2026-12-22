@@ -147,6 +147,25 @@ fn cache_server() -> TestServer {
     })
 }
 
+/// Every file below `dir` is 0600 and every directory 0700 (at least `min_files` files exist).
+fn check_private(dir: &Path, min_files: usize) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let all = files(dir);
+        assert!(all.len() >= min_files, "{all:?}");
+        for f in &all {
+            assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600, "{f:?}");
+        }
+        let mut dirs = vec![dir.to_path_buf(), dir.join("cache")];
+        dirs.extend(fs::read_dir(dir.join("cache")).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()));
+        for d in dirs {
+            assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "{d:?}");
+        }
+    }
+    let _ = (dir, min_files);
+}
+
 // ------------------------------------------------------------------------ layout, permissions, ephemeral
 
 #[test]
@@ -159,22 +178,17 @@ fn creates_a_private_layout_and_ephemeral_touches_nothing() {
         let c = client_with(&srv, &p, 0);
         c.fetch(&Request::get(srv.url("/a"))).unwrap();
         p.cookie_jar().store(&Url::parse(&srv.url("/")).unwrap(), &["k=v; Max-Age=3600".into()]);
+        // While open and busy: the open marker and the entry files exist now, and must be private too.
+        let t0 = Instant::now();
+        while !t.path().join("p/cache/dirty").exists() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.path().join("p/cache/dirty").exists(), "marker present while entries are unindexed");
+        check_private(&t.path().join("p"), 3);
         p.flush();
+        assert!(!t.path().join("p/cache/dirty").exists(), "a clean flush removes the marker");
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut all = files(&t.path().join("p"));
-        assert!(all.len() >= 5, "{all:?}");
-        for f in all.drain(..) {
-            assert_eq!(fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600, "{f:?}");
-        }
-        let mut dirs = vec![t.path().join("p"), t.path().join("p/cache")];
-        dirs.extend(fs::read_dir(t.path().join("p/cache")).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()));
-        for d in dirs {
-            assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700, "{d:?}");
-        }
-    }
+    check_private(&t.path().join("p"), 5);
     // Ephemeral: no directory, nothing stored, but HSTS and cookies work in memory.
     let e = Profile::ephemeral();
     assert_eq!(e.mode(), ProfileMode::Ephemeral);

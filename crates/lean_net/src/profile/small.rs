@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::bin::{seal, unseal, Rd, Wr};
+use super::bin::{seal, unix_now, unseal, Rd, Wr};
 use crate::{CookieInfo, SameSite};
 
 const COOKIE_MAGIC: &[u8; 4] = b"LNCK";
@@ -64,7 +64,8 @@ pub(crate) fn decode_cookies(data: &[u8], max: usize) -> Vec<CookieInfo> {
             secure: flags & 2 != 0,
             http_only: flags & 4 != 0,
             same_site,
-            expires: Some(UNIX_EPOCH + Duration::from_secs(exp)),
+            // A valid checksum does not make the number sane: no cookie lives longer than 400 days.
+            expires: Some(UNIX_EPOCH.checked_add(Duration::from_secs(exp.min(unix_now().saturating_add(400 * 86_400)))).unwrap_or(UNIX_EPOCH)),
         });
     }
     out
@@ -120,7 +121,7 @@ impl ProtoStore {
         let Some(n) = r.varint() else { return s };
         for _ in 0..n.min(MAX_PROTOS as u64) {
             let (Some(k), Some(p), Some(exp)) = (r.str(512), r.u8(), r.u64()) else { break };
-            if exp > now {
+            if exp > now && exp <= now.saturating_add(super::H2_TTL_SECS) {
                 s.map.insert(k, (if p == 1 { ProtoKind::H2 } else { ProtoKind::H1 }, exp));
             }
         }
@@ -144,6 +145,31 @@ mod tests {
             same_site: SameSite::None,
             expires: exp.map(|e| UNIX_EPOCH + Duration::from_secs(e)),
         }
+    }
+
+    #[test]
+    fn hostile_expiry_in_a_valid_file_does_not_panic() {
+        for exp in [u64::MAX, u64::MAX - 1, i64::MAX as u64, 1 << 62, 1 << 40] {
+            let mut w = Wr::new();
+            w.varint(1);
+            for s in ["n", "v", "example.com", "/"] {
+                w.str(s);
+            }
+            w.u8(0);
+            w.u64(exp);
+            let data = seal(COOKIE_MAGIC, VERSION, &w.0);
+            let got = decode_cookies(&data, 10);
+            for c in got {
+                let e = c.expires.unwrap();
+                assert!(e.duration_since(UNIX_EPOCH).unwrap().as_secs() <= unix_now() + 401 * 86_400);
+            }
+        }
+        let mut w = Wr::new();
+        w.varint(1);
+        w.str("example.com:443");
+        w.u8(1);
+        w.u64(u64::MAX);
+        let _ = ProtoStore::decode(&seal(PROTO_MAGIC, VERSION, &w.0), 5);
     }
 
     #[test]

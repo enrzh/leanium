@@ -818,7 +818,9 @@ fn writer(st: Arc<State>, rx: Receiver<Job>) {
         }
         if let Some(d) = &st.disk {
             if flush_all || index_due.is_some_and(|t| t <= now) {
-                d.persist(stop);
+                // A flush or shutdown writes the index and removes the open marker: a process
+                // that exits right after `flush()` leaves a cache that needs no repair.
+                d.persist(flush_all);
                 index_due = None;
             }
         }

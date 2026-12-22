@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -46,7 +46,7 @@ use lean_mem::{decompress, Codec, Compressor};
 use url::Url;
 
 use super::bin::{hash64, seal, unseal, Rd, Wr};
-use super::fsutil::{atomic_write_mkdir, create_private_dir, read_capped, TMP_PREFIX};
+use super::fsutil::{atomic_write_mkdir, create_private_dir, open_private_rw, read_capped, TMP_PREFIX};
 use crate::{registrable_domain, AddressSpace, Response};
 
 const ENTRY_MAGIC: &[u8; 4] = b"LNE1";
@@ -62,6 +62,10 @@ const HARD_MAX_RAW: usize = 256 << 20;
 /// Disk block size used to account for space (small files occupy a whole block).
 const BLOCK: u64 = 4096;
 const INDEX_FILE_MAX: u64 = 256 << 20;
+/// Room for the head around a body when reading an entry file.
+const READ_SLACK: u64 = 4 << 20;
+/// Longest freshness taken from a file: one year (as `cache::MAX_FRESH`).
+const MAX_FRESH_SECS: u64 = 31_536_000;
 
 /// Size on disk of a file of `len` bytes.
 fn alloc(len: u64) -> u64 {
@@ -210,6 +214,9 @@ pub(crate) struct DiskTier {
     idx: Mutex<Index>,
     /// Serialises read-modify-write operations on entry files.
     wlock: Mutex<()>,
+    /// Whether `cache/dirty` exists: set before the first write after an index write, removed
+    /// together with each clean index write (`flush`, shutdown).
+    marker: AtomicBool,
     pub counters: DiskCounters,
 }
 
@@ -229,10 +236,12 @@ impl DiskTier {
             writable,
             idx: Mutex::new(Index::default()),
             wlock: Mutex::new(()),
+            marker: AtomicBool::new(false),
             counters: DiskCounters::default(),
         };
         let marker = t.root.join("dirty");
         let was_dirty = marker.exists();
+        let mut recovered = was_dirty;
         let loaded = read_capped(&t.root.join("index"), INDEX_FILE_MAX).and_then(|d| decode_index(&d, salt));
         let have_dir = t.root.is_dir();
         match loaded {
@@ -245,15 +254,21 @@ impl DiskTier {
             None if have_dir => {
                 *lock(&t.idx) = Index::default();
                 t.reconcile();
+                recovered = true;
             }
             None => {}
         }
         if writable {
             let _ = create_private_dir(&t.root);
-            let _ = fs::write(&marker, b"");
+            t.marker.store(was_dirty, Ordering::Relaxed);
             let evicted = lock(&t.idx).evict_to(budget);
+            let evicted_any = !evicted.is_empty();
             for h in evicted {
                 let _ = fs::remove_file(t.path(h));
+            }
+            // After a crash or a lost index: write the repaired index now, so that the next start is fast.
+            if recovered || evicted_any {
+                t.persist(true);
             }
         }
         t
@@ -343,7 +358,7 @@ impl DiskTier {
             return None;
         }
         let path = self.path(hash);
-        let data = match read_capped(&path, (HARD_MAX_RAW as u64) + (2 << 20)) {
+        let data = match read_capped(&path, self.max_entry as u64 + READ_SLACK) {
             Some(d) => d,
             None => {
                 if !path.exists() {
@@ -362,6 +377,12 @@ impl DiskTier {
             return None;
         };
         let head = &parsed.head;
+        if head.raw_len > self.max_entry as u64 {
+            // Larger than this profile allows (the cap was lowered, or the file lies): never decode it.
+            self.drop_corrupt(hash);
+            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         if head.url != url || head.partition.as_deref() != partition {
             // A hash collision (or a foreign file under this name): not ours, a miss.
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
@@ -377,7 +398,7 @@ impl DiskTier {
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        let fresh_for = if head.stored_at > now + 300 { 0 } else { head.expires.saturating_sub(now) };
+        let fresh_for = if head.stored_at > now.saturating_add(300) { 0 } else { head.expires.saturating_sub(now).min(MAX_FRESH_SECS) };
         let vary = head.vary.iter().map(|(n, _)| (n.clone(), cur(n))).collect();
         let response = Response {
             status: head.status,
@@ -416,6 +437,7 @@ impl DiskTier {
             return false;
         }
         let _w = lock(&self.wlock);
+        self.ensure_marker();
         if atomic_write_mkdir(&self.path(hash), &bytes, false).is_err() {
             self.counters.rejected.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -446,8 +468,11 @@ impl DiskTier {
         let hash = self.key_hash(partition, url);
         let _w = lock(&self.wlock);
         let path = self.path(hash);
-        let data = read_capped(&path, (HARD_MAX_RAW as u64) + (2 << 20))?;
+        let data = read_capped(&path, self.max_entry as u64 + READ_SLACK)?;
         let mut parsed = parse_entry(&data)?;
+        if parsed.head.raw_len > self.max_entry as u64 {
+            return None;
+        }
         if parsed.head.url != url || parsed.head.partition.as_deref() != partition {
             return None;
         }
@@ -475,6 +500,7 @@ impl DiskTier {
             None
         };
         let bytes = write_entry(&parsed.head, &data[parsed.body_at..]);
+        self.ensure_marker();
         if bytes.len() > u32::MAX as usize || atomic_write_mkdir(&path, &bytes, false).is_err() {
             return response;
         }
@@ -526,11 +552,22 @@ impl DiskTier {
         }
     }
 
-    /// Writes the index if it changed. `clean` also removes the open marker.
+    /// Creates `cache/dirty` before the first write that the index on disk does not know about.
+    /// Call with `wlock` held.
+    fn ensure_marker(&self) {
+        if !self.marker.swap(true, Ordering::Relaxed) {
+            let _ = open_private_rw(&self.root.join("dirty"));
+        }
+    }
+
+    /// Writes the index if it changed. `clean` writes it in any case and removes the open marker:
+    /// afterwards a process that exits without further ado leaves a cache that needs no repair.
+    /// Snapshot, write and marker removal happen under `wlock`, so no entry can be written in between.
     pub(crate) fn persist(&self, clean: bool) {
         if !self.writable {
             return;
         }
+        let _w = lock(&self.wlock);
         let bytes = {
             let mut idx = lock(&self.idx);
             if !idx.dirty && !clean {
@@ -539,10 +576,9 @@ impl DiskTier {
             idx.dirty = false;
             encode_index(&idx, self.salt)
         };
-        let _w = lock(&self.wlock);
-        let _ = atomic_write_mkdir(&self.root.join("index"), &bytes, false);
-        if clean {
+        if atomic_write_mkdir(&self.root.join("index"), &bytes, false).is_ok() && clean {
             let _ = fs::remove_file(self.root.join("dirty"));
+            self.marker.store(false, Ordering::Relaxed);
         }
     }
 
@@ -862,7 +898,11 @@ fn decode_index(data: &[u8], salt: u64) -> Option<Index> {
     if r.u64()? != salt {
         return None;
     }
-    let mut idx = Index { tick: r.u64()?, ..Index::default() };
+    let tick = r.u64()?;
+    if tick >= 1 << 62 {
+        return None; // would overflow the counter
+    }
+    let mut idx = Index { tick, ..Index::default() };
     let ns = usize::try_from(r.varint()?).ok()?;
     if ns > payload.len() {
         return None;
@@ -962,6 +1002,71 @@ mod tests {
         for cut in 0..bytes.len() {
             assert!(decode_index(&bytes[..cut], 77).is_none());
         }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("lean-net-dc-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    /// Files whose checksums are valid but whose numbers are hostile: nothing may panic, overflow
+    /// or allocate by their say-so (a release build aborts on panic, so one such file would crash
+    /// every start).
+    #[test]
+    fn hostile_numbers_behind_valid_checksums() {
+        let dir = scratch("hostile");
+        let t = DiskTier::open(dir.join("cache"), 9, 1 << 30, 1 << 20, true);
+        let mut c = Compressor::new();
+        let body = "abc def ".repeat(100);
+        let j = job(Some("https://p.example"), "https://a.example/x", body.as_bytes(), "text/css");
+        assert!(t.put(&j, &mut c, 1000));
+        let hash = t.key_hash(Some("https://p.example"), "https://a.example/x");
+        let path = t.path(hash);
+        let good = fs::read(&path).unwrap();
+        let none = |_: &str| None;
+
+        // Expiry at the end of time: freshness is clamped to a year and nothing overflows.
+        let mut p = parse_entry(&good).unwrap();
+        p.head.expires = u64::MAX;
+        p.head.stored_at = u64::MAX;
+        let bytes = write_entry(&p.head, &good[p.body_at..]);
+        fs::write(&path, &bytes).unwrap();
+        for now in [0, 1000, u64::MAX - 1, u64::MAX] {
+            if let Some(h) = t.get(Some("https://p.example"), "https://a.example/x", &none, now) {
+                assert!(h.fresh_for.as_secs() <= MAX_FRESH_SECS, "now={now}");
+            }
+        }
+        let mut p = parse_entry(&good).unwrap();
+        p.head.expires = u64::MAX;
+        p.head.stored_at = 0;
+        fs::write(&path, write_entry(&p.head, &good[p.body_at..])).unwrap();
+        let h = t.get(Some("https://p.example"), "https://a.example/x", &none, 1000);
+        assert!(h.is_none_or(|h| h.fresh_for.as_secs() <= MAX_FRESH_SECS));
+
+        // A tiny file that claims a gigantic decoded size is refused without allocating it.
+        let t = DiskTier::open(dir.join("cache"), 9, 1 << 30, 1 << 20, true);
+        assert!(t.put(&j, &mut c, 1000));
+        let good = fs::read(&path).unwrap();
+        let mut p = parse_entry(&good).unwrap();
+        p.head.raw_len = u64::MAX / 2;
+        fs::write(&path, write_entry(&p.head, &good[p.body_at..])).unwrap();
+        assert!(t.get(Some("https://p.example"), "https://a.example/x", &none, 1000).is_none());
+        let _ = t.refresh(Some("https://p.example"), "https://a.example/x", &[("etag".into(), "\"y\"".into())], 1000, true);
+
+        // An index whose counter is at the top is rejected, a later insert cannot overflow it.
+        let mut idx = Index::default();
+        let s = idx.intern("a.example");
+        idx.insert(1, Rec { tick: 0, len: 10, expires: u64::MAX, partition: s, site: s });
+        idx.tick = u64::MAX;
+        assert!(decode_index(&encode_index(&idx, 9), 9).is_none());
+        idx.tick = u64::MAX - 2;
+        assert!(decode_index(&encode_index(&idx, 9), 9).is_none());
+        let mut idx = Index::default();
+        idx.intern("a.example");
+        idx.insert(1, Rec { tick: u64::MAX, len: u32::MAX, expires: u64::MAX, partition: 999, site: 999 });
+        let _ = decode_index(&encode_index(&idx, 9), 9);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
