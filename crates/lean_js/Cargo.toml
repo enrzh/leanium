@@ -6,14 +6,22 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# V8 heap with 32-bit tagged fields (4 GB cage). Smaller heaps, separate
-# prebuilt V8 library.
+# On by default for the whole workspace, not only for the shell: the v8 crate
+# unpacks its library to one path per target directory, so builds with and
+# without the feature must not share a target directory.
+default = ["pointer-compression"]
+# 32-bit pointers in the V8 heap: about a fifth less memory at the same speed.
+# Limits the heap to 4 GB.
 pointer-compression = ["v8/v8_enable_pointer_compression"]
 
 [dependencies]
 lean_dom = { path = "../lean_dom" }
 # Pinned: the V8 embedder API changes between major versions.
 v8 = "=158.1.0"
+# The rest is already in the tree through other crates.
+url = "2.5"
+encoding_rs = "0.8.44"
+getrandom = "0.4"
 
 [[test]]
 name = "jitless"
