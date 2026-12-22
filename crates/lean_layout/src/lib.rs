@@ -238,6 +238,7 @@ pub struct LayoutResult {
     pub(crate) scrolled: HashMap<u32, Point>,
     /// Built by the first update.
     pub(crate) index: Option<Box<update::Index>>,
+    pub(crate) rebuilt: Option<&'static str>,
 }
 
 /// Builds the box tree and lays it out for a viewport.
@@ -294,6 +295,7 @@ pub fn layout_document(
         counted: built.counted,
         scrolled: HashMap::new(),
         index: None,
+        rebuilt: None,
     }
 }
 
@@ -432,6 +434,12 @@ impl LayoutResult {
         changes: &[Change],
     ) -> Updated {
         update::update(self, doc, styles, fonts, images, changes)
+    }
+
+    /// Why the last [`update`](Self::update) that laid out the whole page did
+    /// so, for logs. `None` if there was none.
+    pub fn rebuilt_because(&self) -> Option<&'static str> {
+        self.rebuilt
     }
 
     /// Counts of boxes, lines and text runs.

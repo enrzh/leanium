@@ -166,10 +166,13 @@ pub fn has_columns(st: &ComputedStyle) -> bool {
 /// Why a unit cannot be laid out alone.
 enum Stop {
     /// This box must be the unit, or contain it.
-    Climb(u32),
+    Climb(u32, Why),
     /// Lay out the page.
-    Page,
+    Page(Why),
 }
+
+/// A few words for whoever wonders why updates are slow.
+type Why = &'static str;
 
 /// In `Index::nodes`: no box, but there are boxes of nodes inside.
 const HOLLOW: u32 = NONE - 1;
@@ -200,12 +203,14 @@ pub fn update(
         done: HashSet::new(),
         finish: false,
     };
-    if u.run(changes).is_some() {
-        return u.out;
-    }
+    let why = match u.run(changes) {
+        Ok(()) => return u.out,
+        Err(why) => why,
+    };
     let scrolled = std::mem::take(&mut r.scrolled);
     *r = layout_document(doc, map, fonts, images, r.viewport);
     r.scrolled = scrolled;
+    r.rebuilt = Some(why);
     Updated::Rebuilt
 }
 
@@ -331,10 +336,10 @@ impl Update<'_> {
         NodeId::from_index(n as usize).filter(|_| n != 0)
     }
 
-    /// Returns `None` if the whole page must be laid out.
-    fn run(&mut self, changes: &[Change]) -> Option<()> {
+    /// Fails if the whole page must be laid out.
+    fn run(&mut self, changes: &[Change]) -> Result<(), Why> {
         if self.r.tree.boxes.len() < 2 {
-            return None;
+            return Err("empty page");
         }
         let first = self.r.index.is_none();
         if first {
@@ -347,7 +352,7 @@ impl Update<'_> {
             i.nodes.resize(nodes, NONE);
         }
         if boxes > i.first_boxes * 2 + 2000 || styles > i.first_styles * 2 + 500 {
-            return None;
+            return Err("many replaced boxes");
         }
 
         // Nodes that are gone, or were moved, lose their boxes first: their
@@ -359,7 +364,7 @@ impl Update<'_> {
                 if id == NONE {
                     let was = self.index().nodes.get(node.index());
                     if was == Some(&HOLLOW) || first && !self.doc.is_text(node) {
-                        return None;
+                        return Err("removed node without a box of its own");
                     }
                 } else {
                     let own = self.subtree(id);
@@ -383,7 +388,7 @@ impl Update<'_> {
             }
         }
         if work.len() > MANY {
-            return None;
+            return Err("many changes");
         }
         // What is further out covers what is inside.
         for w in &mut work {
@@ -409,7 +414,7 @@ impl Update<'_> {
             }
         }
         if self.out == Updated::Nothing {
-            return Some(());
+            return Ok(());
         }
         let r = &mut *self.r;
         if self.finish {
@@ -417,7 +422,7 @@ impl Update<'_> {
         }
         r.canvas = finish::canvas(&mut r.tree, &r.styles, r.root.0, r.root.1);
         r.texts.get_mut().trim();
-        Some(())
+        Ok(())
     }
 
     /// The node is in an element that was just built.
@@ -460,13 +465,13 @@ impl Update<'_> {
 
     // ----- changes -----
 
-    fn removed(&mut self, parent: NodeId, id: u32) -> Option<()> {
+    fn removed(&mut self, parent: NodeId, id: u32) -> Result<(), Why> {
         if self.covered(parent) || !self.rendered(parent) {
-            return Some(());
+            return Ok(());
         }
         if id == NONE && self.holds_blocks(self.box_of(parent)) {
             // White space between blocks, or something hidden.
-            return Some(());
+            return Ok(());
         }
         if id == NONE || self.b(id).extra & DEAD != 0 {
             return self.content(parent);
@@ -481,9 +486,9 @@ impl Update<'_> {
             let direct = self.box_of(parent) == p;
             if direct && !loose(prev) && !loose(next) {
                 match self.splice(p, prev, id, None) {
-                    Ok(()) => return Some(()),
-                    Err(Stop::Page) => return None,
-                    Err(Stop::Climb(_)) => {}
+                    Ok(()) => return Ok(()),
+                    Err(Stop::Page(why)) => return Err(why),
+                    Err(Stop::Climb(..)) => {}
                 }
             }
         }
@@ -491,12 +496,12 @@ impl Update<'_> {
     }
 
     /// A node was inserted or has a very different style.
-    fn element(&mut self, node: NodeId, new: bool) -> Option<()> {
+    fn element(&mut self, node: NodeId, new: bool) -> Result<(), Why> {
         let Some(parent) = self.doc.parent(node) else {
-            return Some(());
+            return Ok(());
         };
         if self.covered(node) || !self.rendered(parent) {
-            return Some(());
+            return Ok(());
         }
         let old = self.box_of(node);
         if !self.doc.is_element(node) {
@@ -508,7 +513,7 @@ impl Update<'_> {
                 Some(t) => space(t) && self.gap(node).is_some(),
                 None => true,
             };
-            return if idle { Some(()) } else { self.content(parent) };
+            return if idle { Ok(()) } else { self.content(parent) };
         }
         let st = self.map.get(node);
         let hidden = st.is_none_or(|s| s.layout.display == Display::None);
@@ -522,17 +527,17 @@ impl Update<'_> {
         // it may also have had only generated text, which nobody knows of.
         let lone = self.doc.descendants(node).any(|n| self.box_of(n) != NONE);
         if hidden && !lone && new {
-            return Some(());
+            return Ok(());
         }
         if !lone && st.is_some_and(|s| build::is_block(s)) {
             if let Some((p, prev)) = self.gap(node) {
                 match self.splice(p, prev, NONE, Some(node)) {
                     Ok(()) => {
                         self.done.insert(node);
-                        return Some(());
+                        return Ok(());
                     }
-                    Err(Stop::Page) => return None,
-                    Err(Stop::Climb(_)) => {}
+                    Err(Stop::Page(why)) => return Err(why),
+                    Err(Stop::Climb(..)) => {}
                 }
             }
         }
@@ -540,16 +545,17 @@ impl Update<'_> {
     }
 
     /// Something inside a node is different.
-    fn content(&mut self, node: NodeId) -> Option<()> {
+    fn content(&mut self, node: NodeId) -> Result<(), Why> {
         if self.covered(node) || !self.rendered(node) {
-            return Some(());
+            return Ok(());
         }
         self.unit(node)
     }
 
     /// Builds the smallest possible unit around a node again.
-    fn unit(&mut self, node: NodeId) -> Option<()> {
+    fn unit(&mut self, node: NodeId) -> Result<(), Why> {
         let mut n = node;
+        let mut why = "nothing around it can be exchanged";
         loop {
             let id = self.box_of(n);
             let block = self.map.get(n).is_some_and(|s| build::is_block(s));
@@ -559,10 +565,11 @@ impl Update<'_> {
                 match self.splice(p, prev, id, Some(n)) {
                     Ok(()) => {
                         self.done.insert(n);
-                        return Some(());
+                        return Ok(());
                     }
-                    Err(Stop::Page) => return None,
-                    Err(Stop::Climb(to)) => {
+                    Err(Stop::Page(why)) => return Err(why),
+                    Err(Stop::Climb(to, reason)) => {
+                        why = reason;
                         // Never down, or this would not end.
                         let to = self
                             .node_of(to)
@@ -574,7 +581,7 @@ impl Update<'_> {
                     }
                 }
             }
-            n = self.doc.parent(n)?;
+            n = self.doc.parent(n).ok_or(why)?;
         }
     }
 
@@ -726,7 +733,7 @@ impl Update<'_> {
         };
         let live = self.r.tree.boxes.len() - self.r.index.as_ref().map_or(0, |i| i.dead);
         if gone.len() > 500 && gone.len() > live / 3 {
-            return Err(Stop::Page);
+            return Err(Stop::Page("a third of the page"));
         }
         self.check_numbers(p, old, &gone, node)?;
 
@@ -743,7 +750,7 @@ impl Update<'_> {
             let styles = self.r.styles.len();
             let r = &mut *self.r;
             let Some(index) = r.index.as_mut() else {
-                return Err(Stop::Page);
+                return Err(Stop::Page("no index"));
             };
             let part = Part {
                 tree: &mut r.tree,
@@ -764,11 +771,11 @@ impl Update<'_> {
             (b.first, b.flags) = (first, flags);
             if !ok || new == NONE || r.tree.b(new).next != NONE {
                 self.go_back(&mark);
-                return Err(Stop::Page);
+                return Err(Stop::Page("not one box"));
             }
             if pct {
                 self.go_back(&mark);
-                return Err(Stop::Climb(p));
+                return Err(Stop::Climb(p, "height in percent"));
             }
         }
         // More or fewer items inside count for the numbers of others.
@@ -780,7 +787,7 @@ impl Update<'_> {
         let was = gone.iter().filter(|&&id| item(self.b(id))).count();
         if was != fresh.iter().filter(|b| item(b)).count() && self.numbers_near(p) {
             self.go_back(&mark);
-            return Err(Stop::Page);
+            return Err(Stop::Page("items for numbers around"));
         }
         let result = self.fit(&around, prev, old, new, &gone, &mark);
         if result.is_err() {
@@ -803,12 +810,12 @@ impl Update<'_> {
             id == NONE
         }) {
             // An element without a box, somewhere.
-            return Err(Stop::Page);
+            return Err(Stop::Page("a counted element without a box"));
         }
         for &id in gone {
             let st = self.st(id);
             if !st.rare.counter_reset.is_empty() || !st.rare.counter_increment.is_empty() {
-                return Err(Stop::Page);
+                return Err(Stop::Page("counters"));
             }
             let list = |n: NodeId| {
                 use lean_dom::atoms as a;
@@ -816,7 +823,7 @@ impl Update<'_> {
             };
             let inside = id != old && item(st) && build::numbered(&st.text);
             if inside && !node.is_some_and(list) {
-                return Err(Stop::Page);
+                return Err(Stop::Page("numbered items"));
             }
         }
         let was = old != NONE && item(self.st(old));
@@ -829,7 +836,7 @@ impl Update<'_> {
         // Items without a marker of their own still count.
         let silent = was && !self.b(old).has(MARKER);
         if (was != is || is && (value || silent)) && (shown || self.numbers_near(p)) {
-            return Err(Stop::Page);
+            return Err(Stop::Page("the number of an item"));
         }
         Ok(())
     }
@@ -868,7 +875,7 @@ impl Update<'_> {
             || has_percent_padding(st)
             || st.rare.aspect_ratio.ratio.is_some()
         {
-            return Err(Stop::Climb(p));
+            return Err(Stop::Climb(p, "a container that is special"));
         }
         let v = &st.visual;
         let pad = st.padding();
@@ -941,13 +948,13 @@ impl Update<'_> {
         mark: &Mark,
     ) -> Result<(), Stop> {
         let p = a.id;
-        let climb = Err(Stop::Climb(p));
+        let climb = |why| Err(Stop::Climb(p, why));
         // The nearest solid boxes on both sides separate the margins.
         let mut before = Vec::new();
         let mut at = prev;
         while at != NONE {
             if !self.b(at).in_flow() || self.b(at).extra & BESIDE != 0 || before.len() > 16 {
-                return climb;
+                return climb("before: float, positioned or beside floats");
             }
             before.insert(0, at);
             if self.solid(at) {
@@ -965,7 +972,7 @@ impl Update<'_> {
         let mut tail = true;
         while at != NONE {
             if !self.b(at).in_flow() || self.b(at).extra & BESIDE != 0 || after.len() > 16 {
-                return climb;
+                return climb("after: float, positioned or beside floats");
             }
             after.push(at);
             if self.solid(at) {
@@ -975,18 +982,18 @@ impl Update<'_> {
             at = self.b(at).next;
         }
         if old != NONE && self.b(old).extra & BESIDE != 0 {
-            return climb;
+            return climb("beside floats");
         }
         // Quirks mode drops margins at the edges of the body and of cells.
         if self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks
             && (head && (a.open_top || p == self.r.tree.body)
                 || tail && (a.open_bottom || self.b(p).kind == Kind::Cell))
         {
-            return climb;
+            return climb("quirky margins");
         }
         // Cells and buttons may have moved their content down.
         if head && (self.b(p).kind == Kind::Cell || self.b(p).has(BUTTON)) {
-            return climb;
+            return climb("top of a cell or button");
         }
         let percent = |id: u32| {
             let st = self.st(id);
@@ -998,7 +1005,7 @@ impl Update<'_> {
         };
         let all = before.iter().chain(&after).chain([&old, &new]);
         if all.copied().any(|id| id != NONE && percent(id)) {
-            return climb;
+            return climb("offset in percent");
         }
 
         let sides: Vec<u32> = before.iter().chain(&after).copied().collect();
@@ -1056,7 +1063,7 @@ impl Update<'_> {
         };
         if n.beside || !true_to_life(&is, &n) || o.as_ref().is_some_and(|o| !true_to_life(&was, o))
         {
-            return climb;
+            return climb("trial differs");
         }
 
         // From positions in the trial to positions in the container.
@@ -1067,15 +1074,15 @@ impl Update<'_> {
         let mut dy = 0.0;
         if let Some(o) = &o {
             if head && a.open_top && (o.lead.is_none() || o.lead != n.lead) {
-                return climb;
+                return climb("margin at the top");
             }
             if tail {
                 if o.lead.is_none() || n.lead.is_none() {
-                    return climb;
+                    return climb("nothing solid inside");
                 }
                 if a.open_bottom {
                     if o.trail != n.trail {
-                        return climb;
+                        return climb("margin at the bottom");
                     }
                     dy = n.y - o.y;
                 } else {
@@ -1233,18 +1240,18 @@ impl Update<'_> {
             let b = *self.b(x);
             let st = self.st(x);
             let l = &st.layout;
-            let climb = Err(Stop::Climb(x));
+            let climb = |why| Err(Stop::Climb(x, why));
             if keyword_width(st) && !same_widths || has_columns(st) {
-                return climb;
+                return climb("width by content or columns");
             }
             if self.closed(x) {
                 loose = false;
             } else if loose && self.next_rises(x) {
-                return climb;
+                return climb("floats before what rises");
             }
             if self.closed(x) {
                 if stuck && (floats || b.extra & FLOATED != 0) {
-                    return climb;
+                    return climb("floats out of a box");
                 }
                 stuck = false;
             } else if floats || d != 0.0 {
@@ -1266,14 +1273,14 @@ impl Update<'_> {
                     };
                     let view = self.r.viewport.height + below(t.root) + below(t.body);
                     if b.h <= view || b.h + d <= view {
-                        return climb;
+                        return climb("body fills the window");
                     }
                 }
                 if has_percent_padding(st) || st.rare.aspect_ratio.ratio.is_some() {
-                    return climb;
+                    return climb("padding or ratio");
                 }
                 match &l.height {
-                    Dim::Length(v) if v.has_percent() => return climb,
+                    Dim::Length(v) if v.has_percent() => return climb("height in percent around"),
                     Dim::Length(_) if b.kind != Kind::Cell => {
                         out.absorbed = Some(x);
                         d = 0.0;
@@ -1281,7 +1288,7 @@ impl Update<'_> {
                     _ => {
                         let percent = |s: &Dim| matches!(s, Dim::Length(v) if v.has_percent());
                         if percent(&l.min_height) || percent(&l.max_height) || b.has(PCT_H) {
-                            return climb;
+                            return climb("minimum in percent");
                         }
                         let own = |s: &Dim| match s {
                             Dim::Length(v) => v.to_px(),
@@ -1298,10 +1305,10 @@ impl Update<'_> {
                         let h = b.h + d;
                         let free = |h: f32| (min == 0.0 || h > min + 0.01) && h < max - 0.01;
                         if !free(b.h) || !free(h) || h <= edges || b.h <= edges {
-                            return climb;
+                            return climb("at a minimum or maximum");
                         }
                         if b.extra & FLOATED != 0 && self.closed(x) && !self.ends_in_content(x) {
-                            return climb;
+                            return climb("height by floats");
                         }
                         out.grown.push((x, d));
                     }
@@ -1324,17 +1331,17 @@ impl Update<'_> {
                     return Ok(out);
                 }
                 if d != 0.0 || !same_widths || !same_lines {
-                    return climb;
+                    return climb("an item, cell, float or inline block");
                 }
                 out.outside = true;
                 return Ok(out);
             }
             if b.has(BUTTON) && (d != 0.0 || !same_widths) || b.has(MARKER) && head {
-                return climb;
+                return climb("button or marker");
             }
             // Its width decides whether it fits next to floats.
             if b.has(BFC) && (d != 0.0 || !same_widths) && b.extra & BESIDE != 0 {
-                return climb;
+                return climb("beside floats around");
             }
             if head {
                 let prev = self.prev(b.parent, x, None);
@@ -1743,13 +1750,13 @@ impl Update<'_> {
 
     // ----- painting only -----
 
-    fn repaint(&mut self, node: NodeId, damage: Damage) -> Option<()> {
+    fn repaint(&mut self, node: NodeId, damage: Damage) -> Result<(), Why> {
         let id = self.box_of(node);
         if !self.rendered(node) {
-            return Some(());
+            return Ok(());
         }
         let Some(st) = self.map.get(node).cloned() else {
-            return Some(());
+            return Ok(());
         };
         if id == NONE {
             let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some();
@@ -1757,13 +1764,13 @@ impl Update<'_> {
             return if inside || pseudo {
                 self.content(node)
             } else {
-                Some(())
+                Ok(())
             };
         }
         let b = *self.b(id);
         let old = self.r.styles[b.style as usize].clone();
         let r = &mut *self.r;
-        let known = &mut r.index.as_mut()?.styles;
+        let known = &mut r.index.as_mut().ok_or("no index")?.styles;
         let known_before = r.styles.len();
         let new = *known
             .entry(Rc::as_ptr(&st) as usize)
@@ -1835,7 +1842,7 @@ impl Update<'_> {
         if damage > Damage::Invisible {
             self.out = self.out.max(Updated::Repainted);
         }
-        Some(())
+        Ok(())
     }
 
     /// Whether `::before` and `::after` still have the styles they were
