@@ -4,5 +4,28 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Leanium's browser window: tabs, toolbar, tiled scrolling, input, scripted test mode"
+
+[lib]
+name = "lean_window"
+path = "src/lib.rs"
+
+[[bin]]
+name = "leanium-window"
+path = "src/main.rs"
 
 [dependencies]
+lean_dom = { path = "../lean_dom" }
+lean_layout = { path = "../lean_layout" }
+lean_mem = { path = "../lean_mem" }
+lean_net = { path = "../lean_net" }
+lean_paint = { path = "../lean_paint" }
+lean_shell = { path = "../lean_shell" }
+lean_style = { path = "../lean_style" }
+lean_sys = { path = "../lean_sys" }
+# Window creation and input (Apache-2.0).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+# Presents CPU pixels in a window (MIT OR Apache-2.0).
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+# Safe wrapper around getrusage, for the CPU time in scripted measurements.
+nix = { version = "0.30", default-features = false, features = ["resource"] }

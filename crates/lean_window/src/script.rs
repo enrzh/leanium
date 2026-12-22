@@ -1,0 +1,556 @@
+//! Scripts that drive a browser, for tests and measurements.
+//!
+//! One command per line; empty lines and lines starting with `#` are skipped.
+//! Points are CSS px in the window, distances CSS px.
+//!
+//! | command | effect |
+//! |---|---|
+//! | `open URL` | loads a URL (or a search) in the active tab |
+//! | `new-tab URL` | opens a URL in a new, active tab |
+//! | `background-tab URL` | opens a URL in a background tab |
+//! | `tab N` | shows tab N, counted from 1 |
+//! | `close-tab` | closes the active tab |
+//! | `wait-loaded` | waits until the page is loaded and painted (60 s at most) |
+//! | `wait MS` | waits |
+//! | `scroll DY` | one trackpad event |
+//! | `scroll-to Y` | jumps |
+//! | `glide DY SPEED` | scrolls at SPEED px per second, one step per frame |
+//! | `click X Y` | moves the pointer there and clicks |
+//! | `move X Y` | moves the pointer |
+//! | `click-link TEXT` | scrolls to the first link whose text or address contains TEXT and clicks it |
+//! | `key NAME` | presses a key: `PageDown`, `cmd+l`, `shift+Space` |
+//! | `type TEXT` | types text |
+//! | `back`, `forward`, `reload` | navigates |
+//! | `resize W H` | changes the size of the window |
+//! | `screenshot FILE` | writes the composed frame as PNG |
+//! | `idle SECONDS` | does nothing and measures CPU time and frames |
+//! | `mark NAME` | notes the memory use for the statistics |
+//! | `reset-stats` | starts the frame statistics over |
+//! | `stats FILE` | writes statistics as JSON (`-` for the standard output) |
+//! | `expect-url TEXT`, `expect-title TEXT`, `expect-address TEXT` | fail unless it contains TEXT |
+//! | `expect-scroll MIN MAX`, `expect-pointer link\|plain`, `expect-tabs N` | fail unless true |
+//! | `quit` | ends the script |
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use lean_paint::{encode_png, Pixmap};
+use lean_shell::JsonObject;
+
+use crate::browser::Browser;
+use crate::input::{parse_key, Key, Mods};
+use crate::stats::Spread;
+use crate::ui;
+use crate::urlbar::interpret;
+
+/// Longest wait for a page.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// One line of a script.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(missing_docs)] // The table above describes them.
+pub enum Command {
+    Open(String),
+    NewTab(String),
+    BackgroundTab(String),
+    Tab(usize),
+    CloseTab,
+    WaitLoaded,
+    Wait(u64),
+    Scroll(f32),
+    ScrollTo(f32),
+    Glide(f32, f32),
+    Click(f32, f32),
+    Move(f32, f32),
+    ClickLink(String),
+    Key(Key, Mods),
+    Type(String),
+    Back,
+    Forward,
+    Reload,
+    Resize(u32, u32),
+    Screenshot(String),
+    Idle(f32),
+    Mark(String),
+    ResetStats,
+    Stats(String),
+    ExpectUrl(String),
+    ExpectTitle(String),
+    ExpectAddress(String),
+    ExpectScroll(f32, f32),
+    ExpectPointer(bool),
+    ExpectTabs(usize),
+    Quit,
+}
+
+/// Parses a script. The error names the line.
+pub fn parse(text: &str) -> Result<Vec<(usize, Command)>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match parse_line(line) {
+            Some(c) => out.push((i + 1, c)),
+            None => return Err(format!("line {}: cannot understand \"{line}\"", i + 1)),
+        }
+    }
+    Ok(out)
+}
+
+fn parse_line(line: &str) -> Option<Command> {
+    let (name, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let rest = rest.trim();
+    let text = || (!rest.is_empty()).then(|| rest.to_owned());
+    let number = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite());
+    let pair = || {
+        let (a, b) = rest.split_once(char::is_whitespace)?;
+        Some((number(a)?, number(b.trim())?))
+    };
+    Some(match name {
+        "open" => Command::Open(text()?),
+        "new-tab" => Command::NewTab(text()?),
+        "background-tab" => Command::BackgroundTab(text()?),
+        "tab" => Command::Tab(rest.parse().ok().filter(|n| *n > 0)?),
+        "close-tab" => Command::CloseTab,
+        "wait-loaded" => Command::WaitLoaded,
+        "wait" => Command::Wait(rest.parse().ok()?),
+        "scroll" => Command::Scroll(number(rest)?),
+        "scroll-to" => Command::ScrollTo(number(rest)?),
+        "glide" => pair()
+            .filter(|p| p.1 > 0.0)
+            .map(|(a, b)| Command::Glide(a, b))?,
+        "click" => pair().map(|(a, b)| Command::Click(a, b))?,
+        "move" => pair().map(|(a, b)| Command::Move(a, b))?,
+        "click-link" => Command::ClickLink(text()?),
+        "key" => parse_key(rest).map(|(k, m)| Command::Key(k, m))?,
+        "type" => Command::Type(text()?),
+        "back" => Command::Back,
+        "forward" => Command::Forward,
+        "reload" => Command::Reload,
+        "resize" => pair()
+            .filter(|p| p.0 >= 1.0 && p.1 >= 1.0)
+            .map(|(a, b)| Command::Resize(a as u32, b as u32))?,
+        "screenshot" => Command::Screenshot(text()?),
+        "idle" => Command::Idle(number(rest).filter(|s| *s > 0.0)?),
+        "mark" => Command::Mark(text()?),
+        "reset-stats" => Command::ResetStats,
+        "stats" => Command::Stats(text()?),
+        "expect-url" => Command::ExpectUrl(text()?),
+        "expect-title" => Command::ExpectTitle(text()?),
+        "expect-address" => Command::ExpectAddress(text()?),
+        "expect-scroll" => pair().map(|(a, b)| Command::ExpectScroll(a, b))?,
+        "expect-pointer" => Command::ExpectPointer(match rest {
+            "link" => true,
+            "plain" => false,
+            _ => return None,
+        }),
+        "expect-tabs" => Command::ExpectTabs(rest.parse().ok()?),
+        "quit" => Command::Quit,
+        _ => return None,
+    })
+}
+
+/// What the owner of the browser has to do next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Step {
+    /// Run the browser and call [`Runner::step`] again when it did something,
+    /// or at this time.
+    Wait(Instant),
+    /// Resize the window to this many CSS px, then go on.
+    Resize(u32, u32),
+    /// The script is over.
+    Done,
+}
+
+struct Idle {
+    since: Instant,
+    until: Instant,
+    cpu: Duration,
+    frames: u64,
+}
+
+/// Result of an `idle` command.
+struct IdleResult {
+    seconds: f64,
+    cpu_ms: f64,
+    frames: u64,
+}
+
+struct Mark {
+    name: String,
+    footprint: u64,
+    peak: u64,
+    resident: u64,
+    tiles: usize,
+    pages: usize,
+}
+
+/// Runs a script against a [`Browser`].
+pub struct Runner {
+    commands: std::vec::IntoIter<(usize, Command)>,
+    /// The command being waited for, since when, and its line.
+    current: Option<(usize, Command, Instant)>,
+    idle: Option<Idle>,
+    idled: Option<IdleResult>,
+    marks: Vec<Mark>,
+    loads_ms: Vec<f32>,
+}
+
+/// CPU time used by the process so far, all threads.
+fn cpu_time() -> Duration {
+    use nix::sys::resource::{getrusage, UsageWho};
+    let Ok(u) = getrusage(UsageWho::RUSAGE_SELF) else {
+        return Duration::ZERO;
+    };
+    let of = |t: nix::sys::time::TimeVal| {
+        Duration::from_micros((t.tv_sec() * 1_000_000 + i64::from(t.tv_usec())) as u64)
+    };
+    of(u.user_time()) + of(u.system_time())
+}
+
+impl Runner {
+    /// A runner for a parsed script.
+    pub fn new(commands: Vec<(usize, Command)>) -> Self {
+        Runner {
+            commands: commands.into_iter(),
+            current: None,
+            idle: None,
+            idled: None,
+            marks: Vec::new(),
+            loads_ms: Vec::new(),
+        }
+    }
+
+    /// Runs commands until one has to wait. Call it after
+    /// [`Browser::update`] and after each frame. `period` is the time between
+    /// two frames of the display.
+    pub fn step(
+        &mut self,
+        b: &mut Browser,
+        now: Instant,
+        period: Duration,
+    ) -> Result<Step, String> {
+        loop {
+            if self.current.is_none() {
+                let Some((line, command)) = self.commands.next() else {
+                    return Ok(Step::Done);
+                };
+                if let Command::Resize(w, h) = command {
+                    return Ok(Step::Resize(w, h));
+                }
+                if command == Command::Quit {
+                    return Ok(Step::Done);
+                }
+                self.start(b, &command, now)
+                    .map_err(|e| format!("line {line}: {e}"))?;
+                self.current = Some((line, command, now));
+            }
+            let Some((line, command, since)) = self.current.take() else {
+                continue;
+            };
+            match self.finished(b, &command, since, now, period) {
+                Ok(None) => {
+                    if command == Command::WaitLoaded {
+                        self.loads_ms.push((now - since).as_secs_f32() * 1000.0);
+                    }
+                }
+                Ok(Some(at)) => {
+                    self.current = Some((line, command, since));
+                    return Ok(Step::Wait(at));
+                }
+                Err(e) => return Err(format!("line {line}: {e}")),
+            }
+        }
+    }
+
+    fn start(&mut self, b: &mut Browser, command: &Command, now: Instant) -> Result<(), String> {
+        let url = |text: &str| interpret(text, "about:blank").unwrap_or_default();
+        let expect = |ok: bool, what: String| if ok { Ok(()) } else { Err(what) };
+        match command {
+            Command::Open(u) => b.navigate(&url(u), now),
+            Command::NewTab(u) => b.open_tab(&url(u), false, now),
+            Command::BackgroundTab(u) => b.open_tab(&url(u), true, now),
+            Command::Tab(n) => b.select_tab(n - 1),
+            Command::CloseTab => {
+                b.close_tab(b.tab_count().1, now);
+            }
+            Command::Scroll(dy) => b.scroll_pixels(0.0, *dy, now),
+            Command::ScrollTo(y) => b.scroll_to(*y, now),
+            Command::Glide(dy, speed) => b.glide(*dy, *speed, now),
+            Command::Click(x, y) => click(b, *x, *y, now),
+            Command::Move(x, y) => b.pointer_moved(*x, *y),
+            Command::ClickLink(text) => b.find_link(text),
+            Command::Key(k, m) => {
+                b.key(k, *m, now);
+            }
+            Command::Type(text) => {
+                for c in text.chars() {
+                    b.key(&Key::Text(c.into()), Mods::default(), now);
+                }
+            }
+            Command::Back => b.traverse(-1, now),
+            Command::Forward => b.traverse(1, now),
+            Command::Reload => b.reload(now),
+            Command::Idle(s) => {
+                self.idle = Some(Idle {
+                    since: now,
+                    until: now + Duration::from_secs_f32(*s),
+                    cpu: cpu_time(),
+                    frames: b.stats.frames,
+                });
+            }
+            Command::Mark(name) => {
+                lean_sys::release_free_memory();
+                let m = lean_sys::memory();
+                self.marks.push(Mark {
+                    name: name.clone(),
+                    footprint: m.footprint_bytes.unwrap_or(0),
+                    peak: lean_sys::peak_footprint_bytes().unwrap_or(m.peak_resident_bytes),
+                    resident: m.resident_bytes,
+                    tiles: b.tile_usage().0,
+                    pages: b.tab_memory().iter().map(|t| t.page.total()).sum(),
+                });
+            }
+            Command::ResetStats => b.stats.reset(),
+            Command::Stats(file) => {
+                let json = self.stats(b);
+                if file == "-" {
+                    println!("{json}");
+                } else {
+                    std::fs::write(file, json).map_err(|e| format!("cannot write {file}: {e}"))?;
+                }
+            }
+            Command::ExpectUrl(t) => {
+                expect(b.url().contains(t), format!("the URL is {:?}", b.url()))?
+            }
+            Command::ExpectTitle(t) => expect(
+                b.title().contains(t),
+                format!("the title is {:?}", b.title()),
+            )?,
+            Command::ExpectAddress(t) => expect(
+                b.address().contains(t),
+                format!("the address is {:?}", b.address()),
+            )?,
+            Command::ExpectScroll(min, max) => {
+                let y = b.scroll().0 .1;
+                expect(y >= *min && y <= *max, format!("the scroll offset is {y}"))?;
+            }
+            Command::ExpectPointer(link) => expect(
+                b.over_link() == *link,
+                format!("over a link: {}", b.over_link()),
+            )?,
+            Command::ExpectTabs(n) => {
+                expect(b.tab_count().0 == *n, format!("{} tabs", b.tab_count().0))?
+            }
+            Command::WaitLoaded
+            | Command::Wait(_)
+            | Command::Screenshot(_)
+            | Command::Resize(..)
+            | Command::Quit => {}
+        }
+        Ok(())
+    }
+
+    /// `None` if the command is done, else when to look again.
+    fn finished(
+        &mut self,
+        b: &mut Browser,
+        command: &Command,
+        since: Instant,
+        now: Instant,
+        period: Duration,
+    ) -> Result<Option<Instant>, String> {
+        let soon = now + period;
+        match command {
+            Command::WaitLoaded => {
+                if b.settled() {
+                    return Ok(None);
+                }
+                if now - since > PATIENCE {
+                    return Err("the page did not load in time".into());
+                }
+                Ok(Some(soon))
+            }
+            Command::Wait(ms) => {
+                let until = since + Duration::from_millis(*ms);
+                Ok((now < until).then_some(until))
+            }
+            Command::Glide(..) => Ok(b.moving().then_some(soon)),
+            Command::Screenshot(file) => {
+                // The frame on screen may lack tiles that are being painted.
+                if !b.settled() && now - since < Duration::from_secs(2) {
+                    return Ok(Some(soon));
+                }
+                screenshot(b, Path::new(file), now)?;
+                Ok(None)
+            }
+            Command::ClickLink(text) => match b.take_found_link() {
+                None if now - since > Duration::from_secs(10) => Err("no answer".into()),
+                None => Ok(Some(soon)),
+                Some(None) => Err(format!("no link contains {text:?}")),
+                Some(Some(r)) => {
+                    let height = b.page_area().h as f32;
+                    b.scroll_to(r.y - height / 3.0, now);
+                    let ((sx, sy), _) = b.scroll();
+                    // Near the start of the first line, which is part of a wrapped link too.
+                    let (dx, dy) = (r.width.min(12.0) / 2.0, r.height.min(16.0) / 2.0);
+                    click(b, r.x + dx - sx, r.y + dy - sy + ui::HEIGHT, now);
+                    Ok(None)
+                }
+            },
+            Command::Idle(_) => {
+                let Some(i) = &self.idle else { return Ok(None) };
+                if now < i.until {
+                    return Ok(Some(i.until));
+                }
+                self.idled = Some(IdleResult {
+                    seconds: (now - i.since).as_secs_f64(),
+                    cpu_ms: (cpu_time() - i.cpu).as_secs_f64() * 1000.0,
+                    frames: b.stats.frames - i.frames,
+                });
+                self.idle = None;
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn stats(&self, b: &Browser) -> String {
+        let spread = |s: Spread| {
+            JsonObject::new()
+                .uint("count", s.count as u64)
+                .float("median", s.median)
+                .float("p95", s.p95)
+                .float("max", s.max)
+        };
+        let mb = |v: u64| v as f64 / f64::from(1 << 20);
+        let ((_, y), (_, max)) = b.scroll();
+        let (tile_bytes, tile_budget, tiles) = b.tile_usage();
+        let m = lean_sys::memory();
+        let mut marks = JsonObject::new();
+        for k in &self.marks {
+            let o = JsonObject::new()
+                .float("footprint_mb", mb(k.footprint))
+                .float("peak_footprint_mb", mb(k.peak))
+                .float("resident_mb", mb(k.resident))
+                .float("tiles_mb", mb(k.tiles as u64))
+                .float("pages_mb", mb(k.pages as u64));
+            marks = marks.object(&k.name, o);
+        }
+        let mut tabs = JsonObject::new();
+        for (i, t) in b.tab_memory().into_iter().enumerate() {
+            let o = JsonObject::new()
+                .string("title", &t.title)
+                .uint("dom", t.page.dom as u64)
+                .uint("styles", t.page.styles as u64)
+                .uint("layout", t.page.layout as u64)
+                .uint("images_encoded", t.page.images_encoded as u64)
+                .uint("images_decoded", t.page.images_decoded as u64)
+                .uint("fonts", t.page.fonts as u64)
+                .uint("tiles", t.tiles as u64);
+            tabs = tabs.object(&(i + 1).to_string(), o);
+        }
+        let mut out = JsonObject::new()
+            .string("url", b.url())
+            .string("title", b.title())
+            .uint("frames", b.stats.frames)
+            .uint("dropped_frames", b.stats.dropped)
+            .uint("incomplete_frames", b.stats.incomplete)
+            .object("frame_work_ms", spread(b.stats.work()))
+            .object("frame_interval_ms", spread(b.stats.intervals()))
+            .object("input_latency_ms", spread(b.stats.latency()))
+            .object(
+                "wait_loaded_ms",
+                spread(Spread::of(self.loads_ms.iter().copied())),
+            )
+            .float("layout_ms", b.layout_time().as_secs_f64() * 1000.0)
+            .float("scroll_y", y.into())
+            .float("scroll_max", max.into())
+            .float("footprint_mb", mb(m.footprint_bytes.unwrap_or(0)))
+            .float(
+                "peak_footprint_mb",
+                mb(lean_sys::peak_footprint_bytes().unwrap_or(0)),
+            )
+            .uint("tile_bytes", tile_bytes as u64)
+            .uint("tile_budget", tile_budget as u64)
+            .uint("tiles", tiles as u64)
+            .object("marks", marks)
+            .object("tabs", tabs);
+        if let Some(i) = &self.idled {
+            let o = JsonObject::new()
+                .float("seconds", i.seconds)
+                .float("cpu_ms", i.cpu_ms)
+                .float("cpu_percent", i.cpu_ms / i.seconds / 10.0)
+                .uint("frames", i.frames);
+            out = out.object("idle", o);
+        }
+        out.finish()
+    }
+}
+
+fn click(b: &mut Browser, x: f32, y: f32, now: Instant) {
+    b.pointer_moved(x, y);
+    b.pointer_pressed(Mods::default(), now);
+    b.pointer_released(false, now);
+}
+
+/// Composes the window contents once more and writes them as PNG.
+fn screenshot(b: &mut Browser, file: &Path, now: Instant) -> Result<(), String> {
+    let area = b.page_area();
+    let (w, h) = (area.w as u32, (area.y + area.h) as u32);
+    let mut pixels = vec![0u32; w as usize * h as usize];
+    b.draw(&mut pixels, now);
+    let mut p = Pixmap::new(w, h).ok_or("the window is too large")?;
+    for (out, c) in p.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(&pixels) {
+        let [_, r, g, b] = c.to_be_bytes();
+        *out = [r, g, b, 255];
+    }
+    std::fs::write(file, encode_png(&p))
+        .map_err(|e| format!("cannot write {}: {e}", file.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsing() {
+        let s = parse(
+            "# comment\n\nopen https://a.test/\nwait-loaded\nscroll -20.5\nglide 100 500\n click 1 2 \nkey cmd+l\n\
+             type two words\nresize 800 600\nexpect-pointer link\nquit",
+        )
+        .unwrap();
+        assert_eq!(s[0], (3, Command::Open("https://a.test/".into())));
+        assert_eq!(s[2].1, Command::Scroll(-20.5));
+        assert_eq!(s[4], (7, Command::Click(1.0, 2.0)));
+        assert_eq!(s[6].1, Command::Type("two words".into()));
+        assert_eq!(s.last().unwrap().1, Command::Quit);
+        for bad in [
+            "open",
+            "scroll x",
+            "click 1",
+            "glide 5 0",
+            "tab 0",
+            "key nope",
+            "jump",
+            "scroll NaN",
+            "idle -1",
+        ] {
+            let e = parse(&format!("wait-loaded\n{bad}")).unwrap_err();
+            assert!(e.starts_with("line 2:"), "{e}");
+        }
+    }
+
+    #[test]
+    fn cpu_time_grows() {
+        let before = cpu_time();
+        let mut x = 1u64;
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(30) {
+            x = std::hint::black_box(x.wrapping_mul(3));
+        }
+        assert!(cpu_time() - before > Duration::from_millis(10));
+    }
+}

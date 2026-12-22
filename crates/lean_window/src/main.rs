@@ -1,0 +1,485 @@
+//! `leanium-window`: opens the browser window, or runs a script in it.
+#![forbid(unsafe_code)]
+
+use std::num::NonZeroU32;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_window::input::{Key, Mods};
+use lean_window::script::{self, Runner, Step};
+use lean_window::{offscreen, Browser, Options};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::event_loop::{
+    ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
+};
+use winit::keyboard::{Key as WinitKey, NamedKey};
+use winit::window::{CursorIcon, Window, WindowId};
+
+const USAGE: &str = "\
+usage: leanium-window [OPTIONS] [URL]
+
+  --size WxH          window size in CSS px (default 1280x800)
+  --scale N           device pixels per CSS px instead of the display's factor
+  --search-url URL    search engine; %s stands for the search term
+  --http-cache-mb N   size of the HTTP cache (default 8, 0 turns it off)
+  --no-images         do not load images
+  --script FILE       run a script (see lean_window::script), then quit
+  --offscreen         with --script: do not open a window
+
+Exit codes: 0 success, 1 the script failed, 2 wrong usage, 3 no window possible.";
+
+struct Args {
+    options: Options,
+    size: (u32, u32),
+    scale: Option<f32>,
+    url: Option<String>,
+    script: Option<Vec<(usize, script::Command)>>,
+    offscreen: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        options: Options::default(),
+        size: (1280, 800),
+        scale: None,
+        url: None,
+        script: None,
+        offscreen: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--size" => {
+                let v = value()?;
+                let size = v
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                a.size = size
+                    .filter(|s: &(u32, u32)| {
+                        (1..=16_384).contains(&s.0) && (1..=16_384).contains(&s.1)
+                    })
+                    .ok_or(format!("not a size: {v}"))?;
+            }
+            "--scale" => {
+                let v = value()?;
+                a.scale = Some(
+                    v.parse()
+                        .ok()
+                        .filter(|s| (0.25..=8.0).contains(s))
+                        .ok_or(format!("not a scale: {v}"))?,
+                );
+            }
+            "--search-url" => {
+                a.options.search_url = value()?;
+                if !a.options.search_url.contains("%s") {
+                    return Err("--search-url needs %s in it".into());
+                }
+            }
+            "--http-cache-mb" => {
+                let v = value()?;
+                let mb: usize = v
+                    .parse()
+                    .ok()
+                    .filter(|n| *n <= 4096)
+                    .ok_or(format!("not a size: {v}"))?;
+                a.options.http_cache_bytes = mb << 20;
+            }
+            "--no-images" => a.options.load_images = false,
+            "--script" => {
+                let file = value()?;
+                let text = std::fs::read_to_string(&file)
+                    .map_err(|e| format!("cannot read {file}: {e}"))?;
+                a.script = Some(script::parse(&text).map_err(|e| format!("{file}: {e}"))?);
+            }
+            "--offscreen" => a.offscreen = true,
+            "--help" | "-h" => return Err(String::new()),
+            _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
+            _ => a.url = Some(arg),
+        }
+    }
+    if a.offscreen && a.script.is_none() {
+        return Err("--offscreen needs --script".into());
+    }
+    Ok(a)
+}
+
+/// Sent to the event loop by page threads.
+struct Wake;
+
+type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>;
+
+struct Open {
+    window: Rc<Window>,
+    surface: Surface,
+    browser: Browser,
+    title: String,
+    cursor: CursorIcon,
+}
+
+struct App {
+    args: Args,
+    proxy: EventLoopProxy<Wake>,
+    open: Option<Open>,
+    runner: Option<Runner>,
+    mods: Mods,
+    /// Time between two refreshes of the display.
+    period: Duration,
+    /// The next frame may be drawn from this time on.
+    frame_due: Instant,
+    exit: u8,
+}
+
+/// Device pixels per CSS px: the option, or else the display's factor.
+fn scale_of(window: &Window, forced: Option<f32>) -> f32 {
+    forced.unwrap_or(window.scale_factor() as f32)
+}
+
+impl App {
+    fn create(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let (w, h) = self.args.size;
+        let scripted = self.runner.is_some();
+        let mut attributes = Window::default_attributes()
+            .with_title("Leanium")
+            // A scripted run should not take the keyboard from whoever is working.
+            .with_active(!scripted);
+        attributes = match self.args.scale {
+            Some(s) => attributes.with_inner_size(PhysicalSize::new(w as f32 * s, h as f32 * s)),
+            None => attributes.with_inner_size(LogicalSize::new(w, h)),
+        };
+        let window = Rc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
+        let context =
+            softbuffer::Context::new(el.owned_display_handle()).map_err(|e| e.to_string())?;
+        let surface = Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+        if let Some(mhz) = window
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+        {
+            self.period = Duration::from_secs_f64(1000.0 / f64::from(mhz.clamp(20_000, 500_000)));
+        }
+        let size = window.inner_size();
+        let proxy = self.proxy.clone();
+        let waker = Arc::new(move || {
+            // Fails only when the event loop has ended.
+            let _ = proxy.send_event(Wake);
+        });
+        let mut browser = Browser::new(
+            self.args.options.clone(),
+            (size.width, size.height),
+            scale_of(&window, self.args.scale),
+            waker,
+        );
+        let now = Instant::now();
+        match &self.args.url {
+            Some(input) => {
+                let search = &self.args.options.search_url;
+                // A relative path is a file if there is one.
+                let file = std::fs::canonicalize(input)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let url = file
+                    .as_deref()
+                    .and_then(|f| lean_window::urlbar::interpret(f, search));
+                let url = url.or_else(|| lean_window::urlbar::interpret(input, search));
+                browser.open_tab(url.as_deref().unwrap_or("about:newtab"), false, now);
+            }
+            None if !scripted => browser.open_tab("about:newtab", false, now),
+            None => {}
+        }
+        self.open = Some(Open {
+            window,
+            surface,
+            browser,
+            title: String::new(),
+            cursor: CursorIcon::Default,
+        });
+        Ok(())
+    }
+
+    fn draw(&mut self) -> Result<(), String> {
+        let Some(o) = &mut self.open else {
+            return Ok(());
+        };
+        let size = o.window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        o.browser.resize(
+            (size.width, size.height),
+            scale_of(&o.window, self.args.scale),
+            started,
+        );
+        o.surface.resize(w, h).map_err(|e| e.to_string())?;
+        let mut buffer = o.surface.buffer_mut().map_err(|e| e.to_string())?;
+        o.browser.draw(&mut buffer, started);
+        o.window.pre_present_notify();
+        buffer.present().map_err(|e| e.to_string())?;
+        o.browser.frame_done(started, Instant::now(), self.period);
+        // Keep the beat of the display unless this frame was late.
+        self.frame_due = (self.frame_due + self.period).max(started + self.period / 2);
+        Ok(())
+    }
+
+    /// Handles everything that is due, then decides how long to sleep.
+    fn tick(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
+        let Some(o) = &mut self.open else {
+            return Ok(());
+        };
+        let mut now = Instant::now();
+        // A moving page is advanced once per frame.
+        if !o.browser.moving() || now >= self.frame_due {
+            o.browser.update(now);
+        }
+        let mut wake = None;
+        if let Some(r) = &mut self.runner {
+            loop {
+                now = Instant::now();
+                match r.step(&mut o.browser, now, self.period)? {
+                    Step::Done => {
+                        el.exit();
+                        return Ok(());
+                    }
+                    Step::Resize(w, h) => {
+                        let s = self.args.scale.map_or(o.window.scale_factor(), f64::from);
+                        let size =
+                            PhysicalSize::new((f64::from(w) * s) as u32, (f64::from(h) * s) as u32);
+                        if let Some(size) = o.window.request_inner_size(size) {
+                            o.browser.resize(
+                                (size.width, size.height),
+                                scale_of(&o.window, self.args.scale),
+                                now,
+                            );
+                        }
+                    }
+                    Step::Wait(at) => {
+                        wake = Some(at);
+                        break;
+                    }
+                }
+            }
+        }
+        let title = o.browser.window_title();
+        if title != o.title {
+            o.window.set_title(&title);
+            o.title = title;
+        }
+        let cursor = if o.browser.over_link() {
+            CursorIcon::Pointer
+        } else if o.browser.over_text() {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        };
+        if cursor != o.cursor {
+            o.window.set_cursor(cursor);
+            o.cursor = cursor;
+        }
+        if o.browser.needs_frame() {
+            if now >= self.frame_due {
+                o.window.request_redraw();
+            } else {
+                wake = Some(wake.map_or(self.frame_due, |w| w.min(self.frame_due)));
+            }
+        }
+        if let Some(at) = o.browser.next_wakeup(now) {
+            let at = at.max(self.frame_due);
+            wake = Some(wake.map_or(at, |w| w.min(at)));
+        }
+        el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        Ok(())
+    }
+
+    fn fail(&mut self, el: &ActiveEventLoop, message: &str, code: u8) {
+        eprintln!("leanium-window: {message}");
+        self.exit = code;
+        el.exit();
+    }
+}
+
+fn key_of(key: &WinitKey) -> Option<Key> {
+    Some(match key {
+        WinitKey::Character(c) => Key::Text(c.to_string()),
+        WinitKey::Named(n) => match n {
+            NamedKey::Space => Key::Text(" ".into()),
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::ArrowLeft => Key::Left,
+            NamedKey::ArrowRight => Key::Right,
+            NamedKey::ArrowUp => Key::Up,
+            NamedKey::ArrowDown => Key::Down,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::F5 => Key::F(5),
+            NamedKey::F12 => Key::F(12),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+impl ApplicationHandler<Wake> for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.open.is_none() {
+            if let Err(e) = self.create(el) {
+                self.fail(el, &format!("cannot open a window: {e}"), 3);
+            }
+        }
+    }
+
+    fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {}
+
+    fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {}
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if let WindowEvent::RedrawRequested = event {
+            if let Err(e) = self.draw() {
+                self.fail(el, &format!("cannot draw: {e}"), 3);
+            }
+            return;
+        }
+        let forced = self.args.scale;
+        let Some(o) = &mut self.open else { return };
+        let b = &mut o.browser;
+        let now = Instant::now();
+        let scale = scale_of(&o.window, forced);
+        let mut keep = true;
+        match event {
+            WindowEvent::CloseRequested => keep = false,
+            WindowEvent::Resized(s) => b.resize((s.width, s.height), scale, now),
+            WindowEvent::ScaleFactorChanged { .. } => {
+                let s = o.window.inner_size();
+                b.resize((s.width, s.height), scale, now);
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                let s = m.state();
+                self.mods = Mods {
+                    shift: s.shift_key(),
+                    ctrl: s.control_key(),
+                    alt: s.alt_key(),
+                    meta: s.super_key(),
+                };
+            }
+            // While a script runs, only the script operates the browser.
+            _ if self.runner.is_some() => {}
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                // Shortcuts go by the key; text goes by what it produces.
+                let typed = event
+                    .text
+                    .as_ref()
+                    .filter(|t| !t.chars().any(char::is_control));
+                let key = match (&event.logical_key, typed) {
+                    (WinitKey::Character(_) | WinitKey::Dead(_), Some(t))
+                        if !self.mods.primary() =>
+                    {
+                        Some(Key::Text(t.to_string()))
+                    }
+                    (k, _) => key_of(k),
+                };
+                if let Some(k) = key {
+                    keep = b.key(&k, self.mods, now);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                b.pointer_moved(position.x as f32 / scale, position.y as f32 / scale);
+            }
+            WindowEvent::CursorLeft { .. } => b.pointer_left(),
+            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+                (MouseButton::Left, ElementState::Pressed) => {
+                    keep = b.pointer_pressed(self.mods, now)
+                }
+                (MouseButton::Left, ElementState::Released) => {
+                    b.pointer_released(self.mods.primary(), now)
+                }
+                (MouseButton::Middle, ElementState::Pressed) => b.middle_pressed(),
+                (MouseButton::Middle, ElementState::Released) => b.pointer_released(true, now),
+                (MouseButton::Back, ElementState::Pressed) => b.traverse(-1, now),
+                (MouseButton::Forward, ElementState::Pressed) => b.traverse(1, now),
+                _ => {}
+            },
+            WindowEvent::MouseWheel { delta, .. } => match delta {
+                // The system sends the momentum of a trackpad as more events.
+                MouseScrollDelta::PixelDelta(p) => {
+                    b.scroll_pixels(-p.x as f32 / scale, -p.y as f32 / scale, now)
+                }
+                MouseScrollDelta::LineDelta(x, y) => b.scroll_lines(-x, -y, now),
+            },
+            _ => {}
+        }
+        if !keep {
+            el.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if el.exiting() {
+            return;
+        }
+        if let Err(e) = self.tick(el) {
+            self.fail(el, &e, 1);
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) if e.is_empty() => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("leanium-window: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.offscreen {
+        let script = args.script.unwrap_or_default();
+        return match offscreen::run(args.options, args.size, args.scale.unwrap_or(1.0), script) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("leanium-window: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    let mut builder = EventLoop::<Wake>::with_user_event();
+    #[cfg(target_os = "macos")]
+    if args.script.is_some() {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        builder.with_activation_policy(ActivationPolicy::Accessory);
+        builder.with_activate_ignoring_other_apps(false);
+    }
+    let el = match builder.build() {
+        Ok(el) => el,
+        Err(e) => {
+            eprintln!("leanium-window: cannot open a window: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let mut args = args;
+    let mut app = App {
+        proxy: el.create_proxy(),
+        runner: args.script.take().map(Runner::new),
+        args,
+        open: None,
+        mods: Mods::default(),
+        period: Duration::from_micros(16_667),
+        frame_due: Instant::now(),
+        exit: 0,
+    };
+    if let Err(e) = el.run_app(&mut app) {
+        eprintln!("leanium-window: {e}");
+        return ExitCode::from(3);
+    }
+    ExitCode::from(app.exit)
+}

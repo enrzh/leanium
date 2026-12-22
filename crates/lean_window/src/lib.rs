@@ -1,1 +1,37 @@
-//! lean_window: see ARCHITECTURE.md.
+//! `lean_window`: the browser window of Leanium.
+//!
+//! ```text
+//! window or script -> Browser (UI thread) -> page threads (load, style, layout, paint tiles)
+//!                         ^                         |
+//!                         +--- events and tiles ----+
+//! ```
+//!
+//! * [`Browser`] has the tabs, handles input and composes frames from tiles.
+//!   It does not know the window system.
+//! * [`page`] runs each page on a thread of its own.
+//! * [`tiles`], [`scroll`], [`history`], [`urlbar`], [`links`] and [`ui`] are
+//!   the parts, testable without a window.
+//! * [`script`] drives a browser from a text file, with a window or without.
+//!
+//! The `leanium-window` binary adds the window (`winit`, `softbuffer`).
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod browser;
+mod clipboard;
+mod fixed;
+pub mod history;
+pub mod input;
+pub mod links;
+pub mod offscreen;
+pub mod page;
+pub mod pages;
+pub mod script;
+pub mod scroll;
+pub mod stats;
+pub mod threads;
+pub mod tiles;
+pub mod ui;
+pub mod urlbar;
+
+pub use browser::{Browser, Options};
