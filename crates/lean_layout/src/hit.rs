@@ -14,7 +14,7 @@ use crate::boxes::*;
 use crate::build::collapses;
 use crate::finish::scrolls;
 use crate::paint::{run, Painter};
-use crate::{LayoutResult, Size};
+use crate::{LayoutResult, Size, View};
 
 /// What [`LayoutResult::hit_test`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,7 +234,7 @@ impl LayoutResult {
         if !(point.x.is_finite() && point.y.is_finite()) {
             return None;
         }
-        let mut p = run(self, fonts, visible, Some(point));
+        let mut p = run(self, fonts, &View::of(visible), Some(point));
         let probe = p.probe.take()?;
         let (id, text) = probe.hit?;
         let t = &self.tree;
@@ -315,7 +315,7 @@ impl LayoutResult {
         to: TextPosition,
     ) -> Vec<Rect> {
         let t = &self.tree;
-        let mut p = run(self, fonts, Rect::new(0.0, 0.0, 0.0, 0.0), None);
+        let mut p = run(self, fonts, &View::of(Rect::new(0.0, 0.0, 0.0, 0.0)), None);
         // Text boxes in between, in document order.
         let mut out = Vec::new();
         let ends = [from.node.index() as u32, to.node.index() as u32];

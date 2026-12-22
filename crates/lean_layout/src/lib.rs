@@ -120,6 +120,44 @@ impl ImageResolver for NoImages {
     }
 }
 
+/// What to record of a page: a part of it, as seen in a window that is
+/// scrolled to some place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    /// The window in page coordinates: the scroll offset and the size.
+    /// `position: sticky` boxes stay inside of it and `position: fixed` ones
+    /// are placed in it.
+    pub viewport: Rect,
+    /// The part of the page to record. Its top left corner is the origin of
+    /// the list.
+    pub clip: Rect,
+    /// Whether to record the boxes that are fixed to the viewport.
+    pub fixed: bool,
+}
+
+/// A `position: sticky` box at some scroll position, in page coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickyBox {
+    /// Its border box.
+    pub rect: Rect,
+    /// All that is painted with it lies between this and `bottom`; infinite if
+    /// that is not known.
+    pub top: f32,
+    /// See `top`.
+    pub bottom: f32,
+}
+
+impl View {
+    /// All that a window shows.
+    pub fn of(viewport: Rect) -> View {
+        View {
+            viewport,
+            clip: viewport,
+            fixed: true,
+        }
+    }
+}
+
 /// Counts of what layout produced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LayoutStats {
@@ -221,9 +259,35 @@ impl LayoutResult {
     /// Elements are scrolled as set by [`scroll_to`](Self::scroll_to).
     ///
     /// For a picture of the whole page pass its [`content_size`](Self::content_size).
+    /// If `visible` is larger than the viewport of the layout, fixed and sticky
+    /// boxes are where they are in a window at its corner. To record a part of
+    /// what a window shows, use [`display_view`](Self::display_view).
     /// The list starts by filling the canvas if the page has a background.
     pub fn display_list(&self, fonts: &FontContext, visible: Rect) -> DisplayList {
         paint::paint(self, fonts, visible)
+    }
+
+    /// Records a part of the page for a window that is scrolled to some place.
+    /// Lists for neighbouring parts and one viewport fit together.
+    pub fn display_view(&self, fonts: &FontContext, view: &View) -> DisplayList {
+        paint::run(self, fonts, view, None).list
+    }
+
+    /// The boxes that stick to the viewport, where they are when that is
+    /// `viewport`, in page coordinates. While these are the same, scrolling
+    /// changes nothing about the page itself. The order only depends on the
+    /// layout. Costs next to nothing if there are none.
+    pub fn sticky_boxes(&self, fonts: &FontContext, viewport: Rect) -> Vec<StickyBox> {
+        let sticky = |s: &Rc<ComputedStyle>| s.layout.position == lean_style::Position::Sticky;
+        if self.tree.layers.is_empty() || !self.styles.iter().any(sticky) {
+            return Vec::new();
+        }
+        let view = View {
+            viewport,
+            clip: Rect::new(0.0, 0.0, 0.0, 0.0),
+            fixed: false,
+        };
+        paint::painter(self, fonts, &view, None).sticky_boxes()
     }
 
     /// The colour behind the page: the root or body background over white.

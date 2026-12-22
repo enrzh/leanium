@@ -19,7 +19,7 @@ use crate::finish::{is_item, stacks, transform};
 use crate::hit::Probe;
 use crate::paint_box::{color, inner_radii, intersect, radii, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
-use crate::LayoutResult;
+use crate::{LayoutResult, StickyBox, View};
 
 /// Lines are looked up by position; glyphs may stick out by this much.
 const LINE_SLACK: f32 = 64.0;
@@ -35,6 +35,8 @@ pub struct Painter<'a> {
     pub origin: Point,
     /// The viewport in the list's coordinates.
     port: Rect,
+    /// Paint boxes that are fixed to the viewport.
+    fixed: bool,
     /// Nesting of transforms.
     turned: u32,
     /// Instead of recording, look for what is at a point.
@@ -46,23 +48,53 @@ pub struct Painter<'a> {
 }
 
 pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayList {
-    run(r, fonts, visible, None).list
+    // A picture of more than the window shows boxes where they are in a
+    // window at its top.
+    let size = r.viewport;
+    let view = View {
+        viewport: Rect {
+            width: visible.width.min(size.width),
+            height: visible.height.min(size.height),
+            ..visible
+        },
+        clip: visible,
+        fixed: true,
+    };
+    run(r, fonts, &view, None).list
 }
 
-/// Paints, or looks for what is at a point of the visible part.
+/// Paints, or looks for what is at a point of the clip area.
 pub fn run<'a>(
     r: &'a LayoutResult,
     fonts: &'a FontContext,
-    visible: Rect,
+    view: &View,
     point: Option<Point>,
 ) -> Painter<'a> {
-    let visible = Rect::new(
-        finite(visible.x),
-        finite(visible.y),
-        finite(visible.width).max(0.0),
-        finite(visible.height).max(0.0),
-    );
-    let mut p = Painter {
+    let mut p = painter(r, fonts, view, point);
+    if p.probe.is_none() {
+        p.canvas(p.visible);
+    }
+    p.atomic(0, -p.origin.x, -p.origin.y);
+    p
+}
+
+/// A painter that has not done anything.
+pub fn painter<'a>(
+    r: &'a LayoutResult,
+    fonts: &'a FontContext,
+    view: &View,
+    point: Option<Point>,
+) -> Painter<'a> {
+    let clean = |r: Rect| {
+        Rect::new(
+            finite(r.x),
+            finite(r.y),
+            finite(r.width).max(0.0),
+            finite(r.height).max(0.0),
+        )
+    };
+    let (visible, port) = (clean(view.clip), clean(view.viewport));
+    Painter {
         r,
         t: &r.tree,
         list: DisplayList::new(),
@@ -71,18 +103,25 @@ pub fn run<'a>(
             None => Rect::new(0.0, 0.0, visible.width, visible.height),
         },
         origin: Point::new(visible.x, visible.y),
-        port: Rect::new(0.0, 0.0, visible.width, visible.height),
+        port: Rect::new(
+            port.x - visible.x,
+            port.y - visible.y,
+            port.width,
+            port.height,
+        ),
+        fixed: view.fixed,
         turned: 0,
         probe: point.map(Probe::new),
         fonts,
         texts: r.texts.borrow_mut(),
         glyphs: Vec::new(),
-    };
-    if p.probe.is_none() {
-        p.canvas(p.visible);
     }
-    p.atomic(0, -visible.x, -visible.y);
-    p
+}
+
+/// To a whole pixel, the same one in every part of a page: unlike `round`,
+/// halves always go down the page.
+fn snap(v: f32) -> f32 {
+    (v + 0.5).floor()
 }
 
 /// The part that matters when looking for a point.
@@ -243,20 +282,31 @@ impl<'a> Painter<'a> {
             false => self.moved(l),
         };
         let (x, y) = (x - moved.x, y - moved.y);
-        if y + l.top > self.visible.bottom() || y + l.bottom < self.visible.y {
+        let st = self.st(id);
+        let sticky = st.layout.position == Position::Sticky;
+        let seen =
+            |p: &Self, y: f32| y + l.top <= p.visible.bottom() && y + l.bottom >= p.visible.y;
+        if !sticky && !seen(self, y) {
             return;
         }
         let b = *self.t.b(id);
-        let st = self.st(id);
         let (x, y) = if self.pinned(id) {
-            self.t.offset_to(id, NONE)
+            if !self.fixed {
+                return;
+            }
+            let (x, y) = self.t.offset_to(id, NONE);
+            (x + self.port.x, y + self.port.y)
         } else {
             let (dx, dy) = self.t.offset_to(id, l.owner);
             (x + dx, y + dy)
         };
         let fixed = (x, y);
-        let (x, y) = if st.layout.position == Position::Sticky {
+        let (x, y) = if sticky {
             let d = self.stuck(id, x, y);
+            let (_, up) = self.t.offset_to(id, l.owner);
+            if !seen(self, y + d.y - up) {
+                return;
+            }
             (x + d.x, y + d.y)
         } else {
             (x, y)
@@ -457,6 +507,77 @@ impl<'a> Painter<'a> {
                 [inset.top, inset.bottom],
             ),
         )
+    }
+
+    /// Where the boxes that stick to the viewport are, with what they reach
+    /// up and down.
+    pub fn sticky_boxes(&self) -> Vec<StickyBox> {
+        // Outer ones come first.
+        let sticky = |l: &&Layer| self.st(l.id).layout.position == Position::Sticky;
+        let mut all: Vec<&Layer> = self.t.layers.iter().filter(sticky).collect();
+        all.sort_unstable_by_key(|l| l.id);
+        // How far those before have moved, for the ones inside of them.
+        let mut moved: Vec<(u32, Point)> = Vec::new();
+        let mut out = Vec::new();
+        'boxes: for l in all {
+            let id = l.id;
+            let inset = self.st(id).inset();
+            let all = [inset.left, inset.top, inset.right, inset.bottom];
+            if all.iter().all(|v| **v == LengthOrAuto::Auto) {
+                continue;
+            }
+            let mut by = None;
+            let mut p = self.t.b(id).parent;
+            while p != NONE {
+                let (b, st) = (self.t.b(p), self.st(p));
+                let scrolls = b.has(CLIP) && crate::finish::scrolls(st);
+                let apart = st.is_transformed() || self.pinned(p);
+                if scrolls || b.has(LAYER) && apart {
+                    continue 'boxes;
+                }
+                if by.is_none() {
+                    let i = moved.binary_search_by_key(&p, |m| m.0).ok();
+                    by = i.map(|i| moved[i].1);
+                }
+                p = b.parent;
+            }
+            let by = by.unwrap_or(Point::new(0.0, 0.0));
+            let (x, y) = self.t.offset_to(id, NONE);
+            let (x, y) = (x + by.x, y + by.y);
+            let d = self.stuck(id, x, y);
+            moved.push((id, Point::new(by.x + d.x, by.y + d.y)));
+            let b = self.t.b(id);
+            let (top, bottom) = self.reach_of(l, 0);
+            let (x, y) = (x + d.x, y + d.y);
+            out.push(StickyBox {
+                rect: Rect::new(x, y, b.w, b.h),
+                top: y + top,
+                bottom: y + bottom,
+            });
+        }
+        out
+    }
+
+    /// How far up and down a sticky box is painted, relative to its corner.
+    /// Boxes in it that stick to the viewport themselves do not count.
+    fn reach_of(&self, l: &Layer, depth: u32) -> (f32, f32) {
+        if l.top.is_finite() && l.bottom.is_finite() {
+            let (_, up) = self.t.offset_to(l.id, l.owner);
+            return (l.top - up, l.bottom - up);
+        }
+        let b = self.t.b(l.id);
+        if b.has(OVERFLOWS) {
+            return (f32::NEG_INFINITY, f32::INFINITY);
+        }
+        let mut out = (-LINE_SLACK, b.h + LINE_SLACK);
+        for k in self.layers(l.id) {
+            if depth < 8 && !self.pinned(k.id) {
+                let (_, y) = self.t.offset_to(k.id, l.id);
+                let (top, bottom) = self.reach_of(k, depth + 1);
+                out = (out.0.min(y + top), out.1.max(y + bottom));
+            }
+        }
+        out
     }
 
     /// Fixed to the viewport, not to a transformed ancestor.
@@ -767,7 +888,7 @@ impl<'a> Painter<'a> {
             let r = Rect::new(x, y - font.ascent, f.w, font.ascent + font.descent);
             return self.touch(f.id, r, Some((*f, x)));
         }
-        let y = y.round();
+        let y = snap(y);
         let fade = self.inline_opacity(f.id);
         let dim = |mut c: Color| {
             c.a = (f32::from(c.a) * fade).round() as u8;
@@ -968,7 +1089,7 @@ impl<'a> Painter<'a> {
         let mut x = at.x;
         for r in runs.iter() {
             self.list
-                .shaped_run(r, Point::new(x, at.y.round()), ink, None);
+                .shaped_run(r, Point::new(x, snap(at.y)), ink, None);
             x += r.advance;
         }
         x - at.x
@@ -988,7 +1109,7 @@ impl<'a> Painter<'a> {
         let m = t.markers[i];
         let b = *t.b(id);
         let rtl = st.text.direction == lean_style::Direction::Rtl;
-        let base = (y + m.baseline).round();
+        let base = snap(y + m.baseline);
         let style = if m.style == NONE { b.style } else { m.style };
         let font = self.font(style);
         let ink = color(lean_style::Color::Current, &self.r.styles[style as usize]);
@@ -998,8 +1119,8 @@ impl<'a> Painter<'a> {
         let gap = font.size * 0.31 + 3.2;
         let beside = |w: f32, gap: f32| if rtl { x + b.w + gap } else { x - gap - w };
         let shape = Rect::new(
-            beside(d, gap).round(),
-            (base - font.x_height / 2.0 - d / 2.0).round(),
+            snap(beside(d, gap)),
+            snap(base - font.x_height / 2.0 - d / 2.0),
             d,
             d,
         );

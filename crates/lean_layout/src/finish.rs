@@ -283,14 +283,17 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
             if st.is_transformed() {
                 all = turned(all, st, &b);
             }
-            if matches!(st.layout.position, Position::Fixed | Position::Sticky) {
-                // Moves with the viewport.
+            if st.layout.position == Position::Fixed {
                 all = Reach::ALL;
             }
             let owner = t.layers[done.layer as usize].owner;
             let (_, y) = t.offset_to(done.id, owner);
             let l = &mut t.layers[done.layer as usize];
             (l.top, l.bottom) = (all.0[1] + y - SLACK, all.0[3] + y + SLACK);
+            if st.layout.position == Position::Sticky {
+                // Moves with the viewport.
+                all = Reach::ALL;
+            }
             layers.merge(all, 0.0, 0.0);
         }
         if record && b.has(ATOMIC) && !b.has(LAYER) && t.b(done.id).has(OVERFLOWS | FLOATS_IN) {

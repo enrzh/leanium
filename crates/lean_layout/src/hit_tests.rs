@@ -5,7 +5,7 @@ use lean_paint::{Command, Point, Rect};
 use lean_style::Cursor;
 
 use crate::tests::{fonts, page, Page};
-use crate::{HitResult, TextPosition};
+use crate::{HitResult, TextPosition, View};
 
 const VIEW: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
 
@@ -160,6 +160,77 @@ fn fixed_and_sticky_follow_the_window() {
     assert_eq!(top(&p, 700.0, 3), Some(130.0));
     p.out.scroll_to(s, Point::new(0.0, 100.0));
     assert_eq!(top(&p, 700.0, 3), Some(100.0));
+}
+
+#[test]
+fn sticky_boxes_follow_a_scroll_position_of_their_own() {
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='height:300px'></div>
+         <div style='height:2000px'>
+           <h2 style='position:sticky;top:10px;margin:0;height:50px;background:#010000'>
+             <i style='position:absolute;top:90px;width:9px;height:9px;background:#030000'></i></h2>
+         </div>
+         <div style='position:fixed;top:5px;width:9px;height:9px;background:#020000'></div>
+         <div style='height:3000px'></div>",
+    );
+    let view = |scroll, top, height, fixed| View {
+        viewport: Rect::new(0.0, scroll, 800.0, 600.0),
+        clip: Rect::new(0.0, top, 800.0, height),
+        fixed,
+    };
+    let of = |v: View, red| {
+        let list = p.out.display_view(&fonts(), &v);
+        let all = list.commands().iter().filter_map(|c| match c {
+            Command::FillRect(r, c) if c.r == red => Some(r.y + v.clip.y),
+            _ => None,
+        });
+        let inside = |y: &f32| *y < v.clip.bottom() && *y + 50.0 >= v.clip.y;
+        all.filter(inside).collect::<Vec<f32>>()
+    };
+    // Every tile knows where the window is.
+    for y in [0.0, 256.0, 512.0, 768.0, 1024.0] {
+        let hit = |at: f32| (at < y + 256.0 && at + 50.0 >= y).then_some(at);
+        for (scroll, at) in [(0.0, 300.0), (400.0, 410.0), (1000.0, 1010.0)] {
+            let got = of(view(scroll, y, 256.0, false), 1);
+            assert_eq!(
+                got.first().copied(),
+                hit(at),
+                "row {y}, scrolled to {scroll}"
+            );
+            assert!(of(view(scroll, y, 256.0, false), 2).is_empty());
+        }
+    }
+    assert_eq!(of(view(1000.0, 768.0, 512.0, true), 2), [1005.0]);
+    let boxes = |scroll| {
+        p.out
+            .sticky_boxes(&fonts(), Rect::new(0.0, scroll, 800.0, 600.0))
+    };
+    let (a, b) = (boxes(0.0)[0], boxes(1000.0)[0]);
+    assert_eq!(boxes(0.0).len(), 1);
+    assert_eq!((a.rect.y, a.rect.height), (300.0, 50.0));
+    assert!(
+        a.top <= 300.0 && (399.0..460.0).contains(&a.bottom),
+        "{a:?}"
+    );
+    assert_eq!((b.rect.y, b.top - a.top), (1010.0, 710.0));
+    assert_eq!(boxes(200.0), boxes(0.0));
+}
+
+#[test]
+fn a_picture_of_the_page_shows_sticky_boxes_unscrolled() {
+    let p = page(
+        "<style>body{margin:0}</style>
+         <div style='height:2000px'><div style='height:1500px'></div>
+           <p style='position:sticky;bottom:20px;margin:0;height:50px;background:#010000'></p></div>
+         <p style='position:sticky;bottom:20px;margin:0;height:50px;background:#020000'></p>",
+    );
+    let size = p.out.content_size();
+    let all = Rect::new(0.0, 0.0, size.width, size.height);
+    // The first may only go up to the start of its container.
+    assert_eq!(fills(&p, all, 1)[0].y, 600.0 - 70.0);
+    assert_eq!(fills(&p, VIEW, 1), fills(&p, all, 1));
+    assert_eq!(fills(&p, VIEW, 2), fills(&p, all, 2));
 }
 
 #[test]

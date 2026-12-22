@@ -280,7 +280,8 @@ pub struct Layer {
     pub owner: u32,
     pub z: i32,
     pub id: u32,
-    /// Vertical reach of all that is painted with it, relative to the owner.
+    /// Vertical reach of all that is painted with it, relative to the owner;
+    /// for a sticky box before it moves.
     pub top: f32,
     pub bottom: f32,
 }

@@ -8,7 +8,7 @@ use lean_style::StyleChange;
 
 use crate::boxes::{Kind, DEAD, NONE};
 use crate::tests::{fonts, raw, survives, Pictures};
-use crate::{layout_document, Change, LayoutResult, Size, Updated};
+use crate::{layout_document, Change, LayoutResult, Size, StickyBox, Updated, View};
 
 pub struct Random(pub u64);
 
@@ -266,6 +266,98 @@ fn windows_show_what_the_page_shows() {
                 let end = "</div></p></span></td></table><p style='background:red'>word";
                 parts.push(end.into());
             }
+        }
+        if compare(&parts.concat()).is_some() {
+            let html = smallest(parts, |h| compare(h).is_some());
+            panic!("{}\nin {html}", compare(&html).unwrap_or_default());
+        }
+    }
+}
+
+/// Tiles of a scrolled window show the same as the window as a whole, and
+/// scrolling only changes them where boxes stick.
+#[test]
+fn tiles_show_what_the_window_shows() {
+    let rounds: u64 = std::env::var("ROUNDS").map_or(1500, |r| r.parse().unwrap());
+    let mut rng = Random(4242);
+    // Inline boxes that reach far out of their lines are cut off early.
+    let mut props: Vec<&str> = PROPS.to_vec();
+    props.retain(|p| !p.contains("padding"));
+    for _ in 0..8 {
+        props.extend([
+            "position:sticky;top:0",
+            "position:sticky;top:30px;bottom:9px;height:50px",
+            "position:sticky;bottom:0;background:yellow",
+            "height:900px",
+        ]);
+    }
+    let compare = |html: &str| {
+        let p = raw(&format!("<!DOCTYPE html>{html}"));
+        let (size, width) = (p.out.content_size(), p.out.viewport.width);
+        let mut before: Option<(Vec<StickyBox>, Vec<Vec<[f32; 5]>>)> = None;
+        let last = (size.height - 400.0).clamp(0.0, 3000.0).floor();
+        for scroll in [0.0, 130.0, 420.0, 1500.0].map(|y: f32| y.min(last)) {
+            let viewport = Rect::new(0.0, scroll, width, 400.0);
+            let sticky = p.out.sticky_boxes(&fonts(), viewport);
+            let mut view = View::of(viewport);
+            view.fixed = false;
+            let whole = p.out.display_view(&fonts(), &view);
+            let mut rows = Vec::new();
+            for row in 0..12 {
+                let y = row as f32 * 256.0;
+                view.clip = Rect::new(0.0, y, width, 256.0);
+                let list = p.out.display_view(&fonts(), &view);
+                // Away from the edges, where rounding decides.
+                let own = Rect::new(0.0, 1.0, width, 254.0);
+                rows.push(visible_parts(&list, own, 0.0));
+                let part = Rect::new(0.0, y + 1.0, width, 254.0);
+                let inner = Rect::new(0.0, scroll + 1.0, width, 398.0);
+                let Some(part) = crate::paint_box::intersect(part, inner) else {
+                    continue;
+                };
+                let parts = |list: &DisplayList, by: f32, zone: f32| {
+                    let own = Rect::new(part.x, part.y - by, part.width, part.height);
+                    let mut all = visible_parts(list, own, 0.0);
+                    all.iter_mut().for_each(|p| p[2] += by);
+                    // What is just inside for one may be outside for the other.
+                    let near =
+                        |p: &[f32; 5], edge: f32| (4.0 - zone..zone).contains(&(p[2] - edge));
+                    all.retain(|p| match p[4] {
+                        0.0 => !near(p, part.y) && !near(p, part.bottom()),
+                        h => h > zone - 3.0,
+                    });
+                    all
+                };
+                let same = |zone| alike(&parts(&list, y, zone), &parts(&whole, scroll, zone));
+                if !same(6.0) && !same(8.0) {
+                    let (got, want) = (parts(&list, y, 6.0), parts(&whole, scroll, 6.0));
+                    return Some(format!("{scroll}, row {row}: got {got:?}, want {want:?}"));
+                }
+            }
+            if let Some((old, was)) = &before {
+                let touched = |i: usize| {
+                    let y = i as f32 * 256.0;
+                    let pairs = old.iter().zip(&sticky).filter(|(a, b)| a != b);
+                    let mut all = pairs.flat_map(|(a, b)| [a, b]);
+                    all.any(|r| r.top < y + 256.0 && r.bottom > y)
+                };
+                for i in (0..rows.len()).filter(|i| !touched(*i)) {
+                    if !alike(&rows[i], &was[i]) {
+                        let (a, b) = (&rows[i], &was[i]);
+                        return Some(format!("{scroll}, row {i} changed: {a:?}, before {b:?}"));
+                    }
+                }
+            }
+            before = Some((sticky, rows));
+        }
+        None
+    };
+    for _ in 0..rounds {
+        let mut parts = Vec::new();
+        for _ in 0..1 + rng.below(12) {
+            let steps = 1 + rng.below(8);
+            let html = random_html(&mut rng, &props, steps);
+            parts.extend(html.split_inclusive('>').map(str::to_owned));
         }
         if compare(&parts.concat()).is_some() {
             let html = smallest(parts, |h| compare(h).is_some());
