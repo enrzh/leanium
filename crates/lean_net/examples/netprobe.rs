@@ -3,7 +3,7 @@
 //!   cargo run --release -p lean_net --example netprobe -- seq <url> <n>
 //!   cargo run --release -p lean_net --example netprobe -- hosts <url> <url> ...
 //!   cargo run --release -p lean_net --example netprobe -- hn
-//!   cargo run --release -p lean_net --example netprobe -- hnwave [none|doc|start]
+//!   cargo run --release -p lean_net --example netprobe -- hnwave [none|doc|doc1|start]
 //!   cargo run --release -p lean_net --example netprobe -- ureq   (stock agent counters, "before")
 //!
 //! `phases` times DNS, TCP connect, TLS handshake, time-to-first-byte and body by
@@ -163,6 +163,9 @@ fn hnwave(mode: &str) {
     let (d0, _) = one(&c, "https://news.ycombinator.com/");
     if mode == "doc" {
         c.preconnect_many("https://news.ycombinator.com/", 3);
+    }
+    if mode == "doc1" {
+        c.preconnect_many("https://news.ycombinator.com/", 1);
     }
     let (d1, _) = one(&c, "https://news.ycombinator.com/news.css");
     let t2 = Instant::now();

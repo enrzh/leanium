@@ -47,20 +47,28 @@
 //!   same-host requests (the shell's image wave: `y18.svg`, `s.gif`, ...) opened one cold
 //!   connection per extra request, about 500 ms each, in parallel. This is the "530 ms image".
 //!
-//! After: one lookup per host per 30 s, one TLS config (second and later handshakes resume),
-//! and `preconnect_many` turns the 490 ms image wave into about 165 ms (all numbers in
-//! `examples/baseline.txt` and the commit messages; reproduce with `examples/netprobe.rs` and
-//! `tests/live.rs`). A single sequential request cannot get below 1 RTT without HTTP/2 or QUIC.
+//! After: one lookup per host per 30 s (10 lookups for 10 requests became 1), one TLS config
+//! (later handshakes resume; read from the `ureq` source, and `NetStats::tls_resumed`
+//! now shows it happening). Sequential patterns did not get faster, because they were already at
+//! the round-trip floor: 10 sequential requests 1947 -> 1916 ms, document + style sheet + image
+//! 832 -> 810 ms. The gain is in the concurrent image wave and only when the caller warms
+//! connections: `preconnect_many(url, 3)` after the document arrived brings the wave from about
+//! 490 to about 330 ms; called before the document request (the shell knows the URL then) it
+//! brings it to about 165 ms. Raw numbers: `examples/baseline.txt` and `examples/after.txt`;
+//! reproduce with `examples/netprobe.rs` and `tests/live.rs`. `lean_shell` does not call
+//! `preconnect_many` yet; the place is the start of `PageLoader::load`. A single sequential
+//! request cannot get below 1 RTT without HTTP/2 or QUIC.
 //!
 //! # HTTP/2: not implemented, plan
 //!
 //! `ureq` speaks HTTP/1.1 only, and the TLS connector here advertises ALPN `http/1.1`. The
 //! win of HTTP/2 for Leanium is exactly the case above: many small same-host sub-resources
 //! on one connection instead of up to six extra connections (each 2 RTT to set up and each a
-//! separate slow-start). Measured on a spike (release, thin LTO, stripped): a client with
-//! `tokio` (current-thread runtime, `rt`/`net`/`time`), `h2`, `tokio-rustls` and ring is
-//! 2.16 MB with 12.4 MB peak RSS for one request; the current `lean_net` client is 2.48 MB
-//! and 14.4 MB. So size and memory are not the obstacle; the cost is engineering and tests:
+//! separate slow-start). Measured on a spike (release, thin LTO, stripped, one request): the `lean_net` client alone is
+//! 2.47 MB and 14.4 MB peak RSS; the same binary with an `h2` client linked in as well
+//! (`h2`, `tokio` current-thread with `rt`/`net`/`time`, `tokio-rustls`, one extra HTTPS
+//! request over h2) is 3.24 MB and 15.2 MB, so about +0.8 MB of code and +0.8 MB of memory.
+//! The cost is mostly engineering and tests:
 //!
 //! 1. A dedicated `lean-h2` thread running a `tokio` current-thread runtime and
 //!    `h2::client`, one `SendRequest` per origin, behind the same blocking `Client` API

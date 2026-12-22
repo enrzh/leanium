@@ -271,6 +271,9 @@ pub(crate) struct LeanTcpTransport {
     /// TLS runs on top of this socket. Bytes waiting on an idle TLS socket are then
     /// normal (TLS 1.3 session tickets, sent right after the handshake), not garbage.
     tls_inside: bool,
+    /// A request was written on this socket. From then on, waiting bytes mean the server
+    /// is closing (TLS `close_notify`) or misbehaving, so the connection is not reusable.
+    used: bool,
 }
 
 impl std::fmt::Debug for LeanTcpTransport {
@@ -316,6 +319,7 @@ impl Transport for LeanTcpTransport {
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UError> {
         let timeout = check_timeout(timeout.for_write())?;
         set_timeout(&self.stream, &mut self.timeout_write, timeout.not_zero().map(|d| *d), TcpStream::set_write_timeout)?;
+        self.used = true;
         let output = &self.buffers.output()[..amount];
         match (&self.stream).write_all(output) {
             Ok(()) => Ok(()),
@@ -350,7 +354,7 @@ impl Transport for LeanTcpTransport {
         let open = match self.stream.peek(&mut b) {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
             Ok(0) => false,
-            Ok(_) => self.tls_inside,
+            Ok(_) => self.tls_inside && !self.used,
         };
         open && self.stream.set_nonblocking(false).is_ok()
     }
@@ -381,7 +385,7 @@ impl<In: Transport> Connector<In> for HappyTcp {
         })?;
         add(&self.counters.tcp_micros, micros(t.elapsed()));
         let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-        Ok(Some(Either::B(LeanTcpTransport { stream, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls() })))
+        Ok(Some(Either::B(LeanTcpTransport { stream, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls(), used: false })))
     }
 }
 
@@ -509,6 +513,8 @@ struct Stash {
     ready: Vec<Parked>,
     /// Preconnections being opened, per key.
     pending: HashMap<String, usize>,
+    /// Requests currently waiting for one of those, per key.
+    waiting: HashMap<String, usize>,
 }
 
 /// Everything the connector, the resolver and `Client::preconnect` share.
@@ -586,10 +592,21 @@ impl Shared {
                     return Some(p.transport);
                 }
             }
-            if st.pending.get(key).copied().unwrap_or(0) == 0 || now >= give_up {
+            // Wait only while more connections are being opened than requests are waiting for
+            // them; the surplus requests connect themselves right away.
+            let pending = st.pending.get(key).copied().unwrap_or(0);
+            let waiting = st.waiting.get(key).copied().unwrap_or(0);
+            if pending <= waiting || now >= give_up {
                 return None;
             }
+            *st.waiting.entry(key.to_string()).or_insert(0) += 1;
             st = self.stash_changed.wait_timeout(st, give_up - now).unwrap_or_else(|e| e.into_inner()).0;
+            if let Some(w) = st.waiting.get_mut(key) {
+                *w -= 1;
+                if *w == 0 {
+                    st.waiting.remove(key);
+                }
+            }
         }
     }
 
@@ -772,6 +789,47 @@ mod tests {
         let s = connect_happy(&[a("192.0.2.1:9"), good], Some(Duration::from_secs(5)), Duration::from_millis(100), false).unwrap();
         assert_eq!(s.peer_addr().unwrap(), good);
         assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+    }
+
+    fn transport_pair(tls_inside: bool) -> (LeanTcpTransport, TcpStream) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (server, _) = l.accept().unwrap();
+        let t = LeanTcpTransport {
+            stream: client,
+            buffers: LazyBuffers::new(1024, 1024),
+            timeout_read: None,
+            timeout_write: None,
+            tls_inside,
+            used: false,
+        };
+        (t, server)
+    }
+
+    #[test]
+    fn is_open_tolerates_waiting_bytes_only_on_a_fresh_tls_socket() {
+        // Plain socket: waiting bytes are garbage.
+        let (mut t, mut peer) = transport_pair(false);
+        assert!(t.is_open());
+        peer.write_all(b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!t.is_open());
+        // TLS socket, never used: waiting bytes are session tickets, not consumed by the check.
+        let (mut t, mut peer) = transport_pair(true);
+        peer.write_all(b"ticket").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(t.is_open());
+        assert!(t.is_open(), "peek must not consume");
+        // After a request went out, waiting bytes (close_notify) mean: do not reuse.
+        t.used = true;
+        assert!(!t.is_open());
+        // A used TLS socket whose peer wrote and closed is dead; an idle one with nothing waiting is fine.
+        let (mut t, peer) = transport_pair(true);
+        t.used = true;
+        assert!(t.is_open());
+        drop(peer);
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!t.is_open());
     }
 
     #[test]

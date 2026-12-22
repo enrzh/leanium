@@ -86,3 +86,19 @@ fn live_tls_session_resumption() {
     assert!(s.tls_handshakes >= 2);
     assert!(s.tls_resumed >= 1, "{s:?}");
 }
+
+/// A pooled HTTPS connection that the server closed while idle must not be reused as if alive.
+#[test]
+#[ignore]
+fn live_https_request_after_idle_period() {
+    let c = client();
+    for host in ["https://example.com/", "https://news.ycombinator.com/news.css"] {
+        c.fetch(&Request::get(host)).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_secs(25));
+    for host in ["https://example.com/", "https://news.ycombinator.com/news.css"] {
+        let r = c.fetch(&Request::get(host)).unwrap();
+        assert_eq!(r.status, 200);
+    }
+    println!("{:?}", c.stats());
+}

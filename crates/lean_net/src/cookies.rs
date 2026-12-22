@@ -478,7 +478,8 @@ fn parse_set_cookie(header: &str, url: &Url, now: SystemTime) -> Option<Parsed> 
     };
     let has_domain_attr = domain_attr.is_some();
     let (domain, host_only) = match domain_attr {
-        Some(d) if d == host => (host.clone(), true),
+        // RFC 6265bis 5.7: a public suffix equal to the host is treated as no Domain attribute.
+        Some(d) if d == host && (is_ip || is_public_suffix(&d)) => (host.clone(), true),
         Some(d) => {
             if is_ip || is_public_suffix(&d) || !domain_match(&host, &d, false) {
                 return None;
@@ -643,6 +644,21 @@ mod tests {
         // A Domain equal to a bare-label host (localhost) is accepted as host-only.
         assert!(jar.store_at(&u("http://localhost/"), "y=1; Domain=localhost", false, t(NOW)));
         assert!(jar.snapshot().iter().find(|c| c.name == "y").unwrap().host_only);
+    }
+
+    #[test]
+    fn domain_equal_to_the_request_host_still_reaches_subdomains() {
+        let jar = MemoryCookieJar::new();
+        assert!(jar.store_at(&u("https://example.com/"), "d=1; Domain=example.com", false, t(NOW)));
+        assert!(jar.store_at(&u("https://example.com/"), "h=1", false, t(NOW)));
+        let c = jar.snapshot();
+        assert!(!c.iter().find(|c| c.name == "d").unwrap().host_only);
+        assert!(c.iter().find(|c| c.name == "h").unwrap().host_only);
+        assert_eq!(header(&jar, "https://www.example.com/").as_deref(), Some("d=1"));
+        assert_eq!(header(&jar, "https://example.com/").as_deref(), Some("d=1; h=1"));
+        // A leading dot is ignored.
+        assert!(jar.store_at(&u("https://example.com/"), "e=1; Domain=.example.com", false, t(NOW)));
+        assert_eq!(header(&jar, "https://a.b.example.com/").as_deref(), Some("d=1; e=1"));
     }
 
     #[test]
