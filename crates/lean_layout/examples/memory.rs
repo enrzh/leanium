@@ -196,8 +196,10 @@ fn churn(rounds: usize, fonts: &FontContext) {
     let mut page = layout_document(&doc, &styles, fonts, &NoImages, VIEW);
     let all: Vec<_> = doc.descendants(doc.root()).filter(|n| doc.is_element(*n)).collect();
     let base = footprint();
+    // The same few elements over and over, so that the page stays as it is.
+    let mut added = std::collections::VecDeque::new();
     for i in 0..=rounds {
-        let node = all[(i * 7919 + 20) % all.len()];
+        let node = all[(i % 299 * 7919 + 20) % all.len()];
         let mut changes = Vec::new();
         match (i % 3, doc.first_child(node).filter(|c| doc.is_text(*c))) {
             (0, Some(text)) => {
@@ -208,6 +210,12 @@ fn churn(rounds: usize, fonts: &FontContext) {
                 let new = doc.create_element("b");
                 doc.append_child(node, new).expect("append");
                 changes.push(StyleChange::inserted(new));
+                added.push_back(new);
+                if added.len() > 100 {
+                    let old = added.pop_front().expect("many");
+                    changes.extend(StyleChange::removed(&doc, old));
+                    doc.remove(old).expect("attached");
+                }
             }
             _ => {
                 changes.push(StyleChange::attribute(&doc, node, "style"));

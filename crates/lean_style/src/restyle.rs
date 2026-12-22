@@ -8,7 +8,7 @@ use lean_dom::{Document, NodeId, NodeKind};
 
 use crate::collect::SheetSet;
 use crate::containers::ContainerSize;
-use crate::engine::{compute_in, Basis, Engine, Styled, Styler};
+use crate::engine::{compute_in, Basis, Engine, Styled, Styler, IDLE_BUDGET};
 use crate::hints::HintContext;
 use crate::invalidate::{Invalidator, Marks};
 use crate::map::{Bits, PseudoStyles, StyleMap, NONE};
@@ -359,7 +359,7 @@ impl StyleMap {
         if engine.deep {
             return self.restyle_all(doc, cx, sheets);
         }
-        engine.styler.trim_caches();
+        engine.styler.trim_caches(IDLE_BUDGET);
         if engine.lists.bytes() > LISTS_BUDGET {
             engine.lists = Lists::default();
             engine.styler.forget_results();

@@ -33,6 +33,8 @@ use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Caches keyed by element data are dropped when they pass this many bytes.
 const CACHE_BUDGET: usize = 4 << 20;
+/// The same between restyles, when most of it will not be asked for again.
+pub(crate) const IDLE_BUDGET: usize = 512 << 10;
 
 // ----- entry points -----
 
@@ -570,7 +572,7 @@ impl Styler {
         let mut open: Vec<(NodeId, u32, usize)> = Vec::new();
         let mut cur = root;
         loop {
-            self.trim_caches();
+            self.trim_caches(CACHE_BUDGET);
             let found = source.find(cur);
             let parent = open.last().map(|o| o.1);
             let s = self.element(doc, cur, parent, &found, source.lists());
@@ -618,8 +620,8 @@ impl Styler {
         self.styles[style as usize].layout.display == Display::None
     }
 
-    pub fn trim_caches(&mut self) {
-        if self.cache_bytes > CACHE_BUDGET {
+    pub fn trim_caches(&mut self, budget: usize) {
+        if self.cache_bytes > budget {
             self.results = FastMap::default();
             self.inline = HashMap::new();
             self.hints = HashMap::new();
