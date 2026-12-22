@@ -378,3 +378,29 @@ fn deferred_scripts_run_after_the_first_frame() {
         p.until("the script", |p| p.eval("log+' '+p.textContent") == "inline defer ready second");
     });
 }
+
+/// Prints how long real pages take to their first frame and until everything
+/// is here. Run with `--release --ignored --nocapture`.
+#[test]
+#[ignore = "needs the public internet"]
+fn time_to_the_first_frame() {
+    for url in ["https://news.ycombinator.com/", "https://en.wikipedia.org/wiki/Web_browser", "https://github.com/rust-lang/rust"] {
+        let mut times: Vec<(u128, u128, u128)> = (0..5)
+            .map(|_| {
+                let client = Arc::new(Client::new(Default::default()));
+                let started = Instant::now();
+                let mut options = options();
+                options.load.viewport = Viewport { width: 1280.0, height: 800.0, device_pixel_ratio: 1.0 };
+                let mut arrived = Arrived::fetch(&client, &Navigation::to(url), options).unwrap();
+                let document = started.elapsed().as_millis();
+                let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+                let first = started.elapsed().as_millis();
+                let mut p = Live { s };
+                p.until("everything", |p| !p.s.is_fetching() && p.eval("document.readyState") == "complete");
+                (first, document, started.elapsed().as_millis())
+            })
+            .collect();
+        times.sort();
+        println!("{url} (first frame, document, everything) in ms: {times:?}");
+    }
+}
