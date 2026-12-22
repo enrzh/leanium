@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 
 use crate::atom::{atoms, Atom, Interner, MAX_ATOMS};
 use crate::iter::{Ancestors, Children, Descendants, SiblingIndexer};
+use crate::mutation::{Mutation, MutationKind};
 use crate::storage::{push, SlicePool, Span, StrArena};
 
 /// Index of a node in its [`Document`].
@@ -198,13 +199,16 @@ const TEMPLATE: u16 = 4;
 
 /// The fixed part of a node.
 ///
+/// Opaque: its only public use is [`Document::node_identity`], whose address
+/// identifies the node (exported as `NodeRecord`).
+///
 /// `a` and `b` depend on the kind:
 /// - element: `a` = index into `elements` (0 = no attributes), `b` = tag atom
 /// - text, comment: `a` = offset, `b` = length in the text arena
 /// - fragment: `a` = the owning `<template>` element, or 0
 /// - free slot (`kind` is `None`): `next` = next free slot
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Node {
+pub struct Node {
     parent: Option<NodeId>,
     first: Option<NodeId>,
     last: Option<NodeId>,
@@ -312,7 +316,14 @@ pub struct Document {
     quirks: QuirksMode,
     html: bool,
     scripting: bool,
+    tracking: bool,
+    mutations: Vec<Mutation>,
+    max_depth: usize,
 }
+
+/// Default for [`Document::max_depth`]: elements nested deeper than this are
+/// re-parented by the parser.
+pub const DEFAULT_MAX_DEPTH: usize = 512;
 
 impl Default for Document {
     fn default() -> Self {
@@ -343,6 +354,146 @@ impl Document {
             quirks: QuirksMode::NoQuirks,
             html: true,
             scripting: false,
+            tracking: false,
+            mutations: Vec::new(),
+            max_depth: DEFAULT_MAX_DEPTH,
+        }
+    }
+
+    // ----- mutation log -----
+
+    /// Turns the mutation log on or off. While on, every public mutation
+    /// (child inserted or removed, attribute set or removed, text changed)
+    /// appends a [`Mutation`] that [`Document::take_mutations`] drains. While
+    /// off the cost is one branch per mutation. Turning it off discards the
+    /// log. The parser and [`Document::parse_fragment`] never log.
+    pub fn set_mutation_tracking(&mut self, on: bool) {
+        self.tracking = on;
+        if !on {
+            self.mutations = Vec::new();
+        }
+    }
+
+    /// Whether the mutation log is on.
+    pub fn mutation_tracking(&self) -> bool {
+        self.tracking
+    }
+
+    /// Drains the mutation log, oldest first.
+    pub fn take_mutations(&mut self) -> Vec<Mutation> {
+        std::mem::take(&mut self.mutations)
+    }
+
+    pub(crate) fn suspend_tracking(&mut self) {
+        self.tracking = false;
+    }
+
+    pub(crate) fn resume_tracking(&mut self, on: bool) {
+        self.tracking = on;
+    }
+
+    #[inline]
+    fn log(&mut self, kind: MutationKind, target: NodeId, node: Option<NodeId>, attr: Atom) {
+        if self.tracking {
+            self.mutations.push(Mutation {
+                kind,
+                target,
+                node,
+                attr,
+            });
+        }
+    }
+
+    /// Records the removal of `child` from its parent, if it has one.
+    #[inline]
+    fn log_removal(&mut self, child: NodeId) {
+        if self.tracking {
+            if let Some(p) = self.parent(child) {
+                self.log(MutationKind::ChildRemoved, p, Some(child), Atom::EMPTY);
+            }
+        }
+    }
+
+    // ----- depth limit -----
+
+    /// The depth beyond which the parser re-parents elements; 0 means no
+    /// limit. See [`Document::limit_depth`].
+    pub fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    /// Sets the depth limit used by [`Document::parse_fragment`].
+    pub fn set_max_depth(&mut self, max_depth: usize) {
+        self.max_depth = max_depth;
+    }
+
+    /// Caps the nesting below `root` at `max_depth` levels (`root`'s children
+    /// are level 1; template contents count as children of their template).
+    /// Every node deeper than that is re-parented, in document order, to the
+    /// ancestor at the last allowed level, as HTML parsers in browsers do. No
+    /// node is dropped. Returns how many nodes were moved. O(subtree);
+    /// iterative, so hostile depth cannot overflow the stack. 0 means no limit.
+    pub fn limit_depth(&mut self, root: NodeId, max_depth: usize) -> usize {
+        if max_depth == 0 || !self.is_alive(root) {
+            return 0;
+        }
+        let mut at_limit = Vec::new();
+        let (mut cur, mut depth) = (root, 0usize);
+        'walk: loop {
+            if depth < max_depth {
+                if let Some(c) = self.first_inside(cur) {
+                    (cur, depth) = (c, depth + 1);
+                    continue;
+                }
+            } else if self.first_inside(cur).is_some() {
+                at_limit.push(cur);
+            }
+            loop {
+                if cur == root {
+                    break 'walk;
+                }
+                if let Some(n) = self.next_sibling(cur) {
+                    cur = n;
+                    break;
+                }
+                let parent = self.parent(cur).unwrap_or(root);
+                cur = self.template_host(parent).filter(|_| parent != root).unwrap_or(parent);
+                depth -= 1;
+            }
+        }
+        let mut moved = 0;
+        let mut stack = Vec::new();
+        let mut order = Vec::new();
+        for top in at_limit {
+            stack.extend(self.children_inside(top).rev());
+            while let Some(n) = stack.pop() {
+                order.push(n);
+                stack.extend(self.children_inside(n).rev());
+            }
+            for &n in &order {
+                self.log_removal(n);
+                self.unlink(n);
+                self.link(top, n, None);
+                self.log(MutationKind::ChildInserted, top, Some(n), Atom::EMPTY);
+            }
+            moved += order.len();
+            order.clear();
+        }
+        moved
+    }
+
+    /// The first child, or for a `<template>` the first child of its contents.
+    fn first_inside(&self, id: NodeId) -> Option<NodeId> {
+        match self.template_contents(id) {
+            Some(c) => self.first_child(c),
+            None => self.first_child(id),
+        }
+    }
+
+    fn children_inside(&self, id: NodeId) -> Children<'_> {
+        match self.template_contents(id) {
+            Some(c) => self.children(c),
+            None => self.children(id),
         }
     }
 
@@ -409,12 +560,33 @@ impl Document {
         self.interner.lookup(s)
     }
 
+    /// The atom with this raw index if this document has one: a pre-interned
+    /// name or an atom interned here. See [`Atom::index`].
+    pub fn atom_from_index(&self, index: u32) -> Option<Atom> {
+        ((index as usize) < self.interner.len()).then_some(Atom(index))
+    }
+
     /// The string of an atom.
     pub fn atom_str(&self, atom: Atom) -> &str {
         self.interner.resolve(atom)
     }
 
     // ----- node records -----
+
+    /// The node's record, for use as an opaque element identity: while the
+    /// document is borrowed it is never moved, so its address is stable and
+    /// unique per live node. Ids that are not alive share one address that no
+    /// live node has. Do not keep the address across a mutation: ids are
+    /// recycled and the arena may grow.
+    pub fn node_identity(&self, id: NodeId) -> &Node {
+        self.node(id)
+    }
+
+    /// The address of [`Document::node_identity`] as a number, for hashing and
+    /// comparing only.
+    pub fn node_address(&self, id: NodeId) -> usize {
+        std::ptr::from_ref(self.node(id)) as usize
+    }
 
     pub(crate) fn node(&self, id: NodeId) -> &Node {
         self.nodes.get(id.index()).unwrap_or(&DEAD)
@@ -513,6 +685,62 @@ impl Document {
             kind: Some(NodeKind::DocumentFragment),
             ..DEAD
         })
+    }
+
+    /// Copies a node into a new detached node of the same document: kind,
+    /// name, namespace, attributes, text or doctype data. With `deep` it also
+    /// copies the subtree (and the contents of `<template>` elements); without
+    /// it the copy has no children. Copying the document node or a fragment
+    /// yields a fragment, and an id that is not alive yields an empty
+    /// fragment. Iterative, so depth cannot overflow the stack. Not logged.
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let top = self.clone_one(id);
+        if deep {
+            let mut stack = Vec::new();
+            self.push_clone_work(id, top, &mut stack);
+            while let Some((src, dst_parent)) = stack.pop() {
+                let c = self.clone_one(src);
+                self.link(dst_parent, c, None);
+                self.push_clone_work(src, c, &mut stack);
+            }
+        }
+        top
+    }
+
+    /// Queues the children of `src` (and template contents) to be copied
+    /// below `dst`, last first so that they pop in order.
+    fn push_clone_work(&self, src: NodeId, dst: NodeId, stack: &mut Vec<(NodeId, NodeId)>) {
+        stack.extend(self.children(src).rev().map(|c| (c, dst)));
+        if let (Some(from), Some(to)) = (self.template_contents(src), self.template_contents(dst)) {
+            stack.extend(self.children(from).rev().map(|c| (c, to)));
+        }
+    }
+
+    fn clone_one(&mut self, src: NodeId) -> NodeId {
+        let n = *self.node(src);
+        match n.kind {
+            Some(NodeKind::Element) => {
+                let copy = self.create_element_ns(n.ns, Atom(n.b));
+                let attrs: Vec<(Namespace, Atom, String)> = self
+                    .attrs(src)
+                    .map(|a| (a.namespace, a.name, a.value.to_owned()))
+                    .collect();
+                for (ns, name, value) in attrs {
+                    // Cannot fail: `copy` is a live element.
+                    let _ = self.put_attr(copy, ns, name, &value);
+                }
+                copy
+            }
+            Some(kind @ (NodeKind::Text | NodeKind::Comment)) => {
+                let text = self.text.get(n.span()).to_owned();
+                self.create_chardata(kind, &text)
+            }
+            Some(NodeKind::Doctype) => {
+                let d = self.doctypes.get(&src).cloned().unwrap_or_default();
+                self.create_doctype(d)
+            }
+            Some(NodeKind::Document | NodeKind::DocumentFragment) | None => self.create_fragment(),
+        }
     }
 
     // ----- navigation -----
@@ -781,6 +1009,7 @@ impl Document {
         let n = self.node_mut(id);
         (n.a, n.b) = (span.off, span.len);
         self.compact_text_if_worthwhile();
+        self.log(MutationKind::TextChanged, id, None, Atom::EMPTY);
         Ok(())
     }
 
@@ -800,6 +1029,7 @@ impl Document {
             n.flags & !PADDED
         };
         self.compact_text_if_worthwhile();
+        self.log(MutationKind::TextChanged, id, None, Atom::EMPTY);
         Ok(())
     }
 
@@ -876,6 +1106,19 @@ impl Document {
 
     /// Sets an attribute by namespace and exact local name.
     pub fn set_attr_ns(
+        &mut self,
+        id: NodeId,
+        namespace: Namespace,
+        name: Atom,
+        value: &str,
+    ) -> Result<(), DomError> {
+        self.put_attr(id, namespace, name, value)?;
+        self.log(MutationKind::AttributeChanged, id, None, name);
+        Ok(())
+    }
+
+    /// `set_attr_ns` without logging.
+    fn put_attr(
         &mut self,
         id: NodeId,
         namespace: Namespace,
@@ -962,6 +1205,7 @@ impl Document {
         }
         self.release_value(old);
         self.compact_values_if_worthwhile();
+        self.log(MutationKind::AttributeChanged, id, None, name);
         Ok(true)
     }
 
@@ -1099,14 +1343,17 @@ impl Document {
             while let Some(c) = self.first_child(child) {
                 self.unlink(c);
                 self.link(parent, c, reference);
+                self.log(MutationKind::ChildInserted, parent, Some(c), Atom::EMPTY);
             }
             return Ok(());
         }
         if reference == Some(child) {
             return Ok(());
         }
+        self.log_removal(child);
         self.unlink(child);
         self.link(parent, child, reference);
+        self.log(MutationKind::ChildInserted, parent, Some(child), Atom::EMPTY);
         Ok(())
     }
 
@@ -1171,6 +1418,7 @@ impl Document {
     /// can be inserted again. O(1).
     pub fn detach(&mut self, id: NodeId) -> Result<(), DomError> {
         self.live_node(id)?;
+        self.log_removal(id);
         self.unlink(id);
         Ok(())
     }
@@ -1185,6 +1433,7 @@ impl Document {
         if id == self.root() || self.template_host(id).is_some() {
             return Err(DomError::Hierarchy);
         }
+        self.log_removal(id);
         self.unlink(id);
         let mut roots = vec![id];
         while let Some(root) = roots.pop() {

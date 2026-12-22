@@ -10,7 +10,7 @@ use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{Attribute, ExpandedName, LocalName, ParseOpts, QualName};
 
-use crate::document::{Doctype, Document, Namespace, NodeId, QuirksMode};
+use crate::document::{Doctype, Document, Namespace, NodeId, NodeKind, QuirksMode, DEFAULT_MAX_DEPTH};
 use crate::encoding;
 
 /// Bytes of decoded text handed to the parser at a time.
@@ -25,6 +25,24 @@ pub struct ParseOptions<'a> {
     /// With scripting on, `<noscript>` contents are kept as one text node;
     /// with it off (the default) they are parsed as markup.
     pub scripting: bool,
+}
+
+/// Limits that protect later stages from hostile input.
+#[derive(Clone, Copy, Debug)]
+pub struct ParseLimits {
+    /// Elements nested deeper than this are re-parented to the ancestor at
+    /// this depth (see [`Document::limit_depth`]); 0 means no limit. The
+    /// default is [`DEFAULT_MAX_DEPTH`] (512), which [`parse_html`] and
+    /// [`parse_html_with`] use.
+    pub max_depth: usize,
+}
+
+impl Default for ParseLimits {
+    fn default() -> Self {
+        ParseLimits {
+            max_depth: DEFAULT_MAX_DEPTH,
+        }
+    }
 }
 
 /// Parses an HTML document with scripting disabled. Never fails: any input
@@ -44,7 +62,18 @@ pub fn parse_html(bytes: &[u8], encoding_hint: Option<&str>) -> Document {
 
 /// Parses an HTML document with explicit options.
 pub fn parse_html_with(bytes: &[u8], options: &ParseOptions<'_>) -> Document {
+    parse_html_limited(bytes, options, &ParseLimits::default())
+}
+
+/// Parses an HTML document with explicit options and limits. Nodes below the
+/// depth limit are moved, not dropped, so the node count is unchanged.
+pub fn parse_html_limited(
+    bytes: &[u8],
+    options: &ParseOptions<'_>,
+    limits: &ParseLimits,
+) -> Document {
     let mut doc = Document::new();
+    doc.set_max_depth(limits.max_depth);
     doc.set_scripting_enabled(options.scripting);
     let opts = ParseOpts {
         // The byte order mark is skipped here, before decoding.
@@ -60,6 +89,7 @@ pub fn parse_html_with(bytes: &[u8], options: &ParseOptions<'_>) -> Document {
     let mut parser = html5ever::parse_document(
         Sink {
             doc: RefCell::new(doc),
+            root: NodeId::DOCUMENT,
         },
         opts,
     );
@@ -80,8 +110,86 @@ pub fn parse_html_with(bytes: &[u8], options: &ParseOptions<'_>) -> Document {
         }
     }
     let mut doc = parser.finish();
+    doc.limit_depth(NodeId::DOCUMENT, limits.max_depth);
     doc.shrink_to_fit();
     doc
+}
+
+impl Document {
+    /// Parses `html` with the HTML fragment parsing algorithm, as the
+    /// `innerHTML` setter does, in the context of the element `context`.
+    /// Returns the new nodes, detached and in order; insert them with
+    /// [`Document::append_child`] or [`Document::insert_before`]. The nodes
+    /// are created in this document, so its atoms are shared. A `context` that
+    /// is not a live element yields an empty list. Nesting is capped at
+    /// [`Document::max_depth`]. The mutation log is not written during the
+    /// parse.
+    pub fn parse_fragment(&mut self, context: NodeId, html: &str) -> Vec<NodeId> {
+        if self.kind(context) != Some(NodeKind::Element) {
+            return Vec::new();
+        }
+        let (Some(tag), Some(ns)) = (self.tag(context), self.namespace(context)) else {
+            return Vec::new();
+        };
+        let handle = Handle {
+            id: context,
+            ns: html5ever::Namespace::from(ns.url()),
+            local: LocalName::from(self.atom_str(tag)),
+        };
+        let tracking = self.mutation_tracking();
+        let scripting = self.scripting_enabled();
+        let max_depth = self.max_depth();
+        let quirks = match self.quirks_mode() {
+            QuirksMode::Quirks => ParserQuirks::Quirks,
+            QuirksMode::LimitedQuirks => ParserQuirks::LimitedQuirks,
+            QuirksMode::NoQuirks => ParserQuirks::NoQuirks,
+        };
+        // The tree builder appends its root `<html>` to the "document"; a
+        // scratch fragment takes that role so the real tree is untouched.
+        let scratch = self.create_fragment();
+        let mut doc = std::mem::take(self);
+        doc.suspend_tracking();
+        let opts = ParseOpts {
+            tokenizer: TokenizerOpts::default(),
+            tree_builder: TreeBuilderOpts {
+                scripting_enabled: scripting,
+                quirks_mode: quirks,
+                ..Default::default()
+            },
+        };
+        let sink = Sink {
+            doc: RefCell::new(doc),
+            root: scratch,
+        };
+        let mut parser = html5ever::driver::parse_fragment_for_element(
+            sink, opts, handle, scripting, None,
+        );
+        parser.process(StrTendril::from_slice(html));
+        let mut doc = parser.finish();
+        let root = doc.first_child(scratch);
+        let mut out: Vec<NodeId> = root.map(|r| doc.children(r).collect()).unwrap_or_default();
+        for &n in &out {
+            doc.unlink(n);
+        }
+        // Frees the scratch fragment and the empty root element.
+        let _ = doc.remove(scratch);
+        if max_depth != 0 {
+            // Counted from the fragment: the results are level 1.
+            let holder = doc.create_fragment();
+            for &n in &out {
+                doc.link(holder, n, None);
+            }
+            doc.limit_depth(holder, max_depth);
+            out = doc.children(holder).collect();
+            for &n in &out {
+                doc.unlink(n);
+            }
+            let _ = doc.remove(holder);
+        }
+        doc.resume_tracking(tracking);
+        *self = doc;
+        out
+    }
 }
 
 /// What the parser holds for each node it still refers to: the id, plus the
@@ -105,6 +213,9 @@ impl Handle {
 
 struct Sink {
     doc: RefCell<Document>,
+    /// The node the parser treats as the document: the document node, or a
+    /// scratch fragment when parsing a fragment.
+    root: NodeId,
 }
 
 fn namespace(ns: &html5ever::Namespace) -> Namespace {
@@ -154,7 +265,7 @@ impl TreeSink for Sink {
     fn parse_error(&self, _msg: Cow<'static, str>) {}
 
     fn get_document(&self) -> Handle {
-        Handle::unnamed(NodeId::DOCUMENT)
+        Handle::unnamed(self.root)
     }
 
     fn elem_name<'a>(&'a self, target: &'a Handle) -> ExpandedName<'a> {
@@ -223,6 +334,9 @@ impl TreeSink for Sink {
     }
 
     fn append_doctype_to_document(&self, name: StrTendril, public: StrTendril, system: StrTendril) {
+        if self.root != NodeId::DOCUMENT {
+            return;
+        }
         let doc = &mut *self.doc.borrow_mut();
         let id = doc.create_doctype(Doctype {
             name: name.into(),
@@ -246,6 +360,9 @@ impl TreeSink for Sink {
     }
 
     fn set_quirks_mode(&self, mode: ParserQuirks) {
+        if self.root != NodeId::DOCUMENT {
+            return;
+        }
         self.doc.borrow_mut().set_quirks_mode(match mode {
             ParserQuirks::Quirks => QuirksMode::Quirks,
             ParserQuirks::LimitedQuirks => QuirksMode::LimitedQuirks,

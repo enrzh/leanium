@@ -23,6 +23,14 @@ impl Atom {
     pub fn index(self) -> u32 {
         self.0
     }
+
+    /// The atom for a raw index, if it names one of the pre-interned [`atoms`]
+    /// (valid in every document). Indices of document-specific atoms cannot be
+    /// checked without the document: use
+    /// [`Document::atom_from_index`](crate::Document::atom_from_index).
+    pub fn from_index(index: u32) -> Option<Atom> {
+        ((index as usize) < STATIC.len()).then_some(Atom(index))
+    }
 }
 
 macro_rules! static_atoms {
@@ -580,6 +588,11 @@ impl Interner {
         Atom(index as u32)
     }
 
+    /// Number of valid atom indices: the static names plus the dynamic ones.
+    pub fn len(&self) -> usize {
+        STATIC.len() + self.ends.len()
+    }
+
     pub fn bytes(&self) -> usize {
         self.text.capacity() + self.ends.capacity() * 4 + self.table.slots.capacity() * 4
     }
@@ -604,6 +617,18 @@ mod tests {
             assert_eq!(i.lookup(s), Some(Atom(n as u32)), "{s}");
         }
         assert_eq!(i.bytes(), 0);
+    }
+
+    #[test]
+    fn from_index_checks_the_static_range() {
+        assert_eq!(Atom::from_index(atoms::DIV.index()), Some(atoms::DIV));
+        assert_eq!(Atom::from_index(0), Some(Atom::EMPTY));
+        assert_eq!(Atom::from_index(STATIC.len() as u32), None);
+        assert_eq!(Atom::from_index(u32::MAX), None);
+        let mut i = Interner::default();
+        let a = i.intern("custom-thing");
+        assert_eq!(i.len(), STATIC.len() + 1);
+        assert_eq!(a.index() as usize, STATIC.len());
     }
 
     #[test]

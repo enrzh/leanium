@@ -19,14 +19,17 @@ mod atom;
 mod document;
 mod encoding;
 mod iter;
+mod mutation;
 mod parse;
 mod serialize;
 mod storage;
 
 pub use atom::{atoms, Atom};
 pub use document::{
+    Node as NodeRecord, DEFAULT_MAX_DEPTH,
     AttrRef, Doctype, Document, DomError, MemoryReport, Namespace, NodeId, NodeKind, QuirksMode,
 };
 pub use iter::{Ancestors, Children, Descendants, SiblingIndexer};
-pub use parse::{parse_html, parse_html_with, ParseOptions};
+pub use mutation::{Mutation, MutationKind};
+pub use parse::{parse_html, parse_html_limited, parse_html_with, ParseLimits, ParseOptions};
 pub use serialize::serialize;
