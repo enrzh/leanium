@@ -111,6 +111,7 @@ def run(args):
                         "chrome_version": C.chrome_version(chrome) if chrome else None},
                "pages": {}, "warnings": []}
     warn = results["warnings"]
+    leaks = []
     js = args.chrome_js in ("on", "both")
     cap = caps.probe(leanium)
     results["meta"]["leanium_caps"] = cap
@@ -173,11 +174,11 @@ def run(args):
                 warn.append("%s: --wait-idle %.2f timed out after %.0fs (load %.2f)" % (
                     name, args.wait_idle, entry["idle"]["waited_s"], entry["idle"]["load"]))
             for key, extra in lmodes:
-                entry[key]["warmup"] = leanium_run(leanium, url, lshot if key == "leanium" else "%s.%s.png" % (lshot, key[8:]), extra)
+                entry[key]["warmup"] = leanium_run(leanium, url, lshot if key == "leanium" else "%s.%s.png" % (lshot, key[8:]), extra, srv)
             if do_chrome:
                 for key, cjs in cmodes:
                     entry[key]["warmup"] = chrome_run(chrome, url, cshot if key == "chrome" else cshot + ".nojs.png",
-                                                      cjs, hermetic, args.settle)
+                                                      cjs, hermetic, args.settle, watch=hermetic)
             for i in range(args.runs):
                 if args.wait_idle:
                     # --wait-idle-timeout is a budget per page, shared by all its runs
@@ -185,7 +186,7 @@ def run(args):
                     entry["idle"]["waited_s"] += w["waited_s"]
                     entry["idle"]["timed_out"] = entry["idle"]["timed_out"] or w["timed_out"]
                 for key, extra in lmodes:
-                    entry[key]["runs"].append(leanium_run(leanium, url, lshot if key == "leanium" else "%s.%s.png" % (lshot, key[8:]), extra))
+                    entry[key]["runs"].append(leanium_run(leanium, url, lshot if key == "leanium" else "%s.%s.png" % (lshot, key[8:]), extra, srv))
                     if do_chrome and key == "leanium":
                         for ck, cjs in cmodes:
                             entry[ck]["runs"].append(chrome_run(chrome, url, cshot if ck == "chrome" else cshot + ".nojs.png",
@@ -224,6 +225,14 @@ def run(args):
                 warn.append("%s: Chrome %s" % (name, r["viewport_warning"]))
             if r.get("oneshot_wall_ms") is None and cjs:  # JS-off one-shot is skipped by design
                 warn.append("%s: Chrome one-shot --screenshot produced no PNG" % name)
+        for key, _ in lmodes:
+            got = sum(r.get("elsewhere_bytes", 0) for r in [entry[key]["warmup"]] + entry[key]["runs"])
+            if got:
+                leaks.append("%s: Leanium (%s) received %d bytes from outside the local snapshot server" % (name, key, got))
+        for key, _ in cmodes:
+            urls = entry[key].get("warmup", {}).get("elsewhere")
+            if urls:
+                leaks.append("%s: Chrome (%s) reached the internet: %s" % (name, key, urls[:3]))
         # screenshot comparison (sizes must be exactly 1280x720)
         try:
             if os.path.exists(cshot) and os.path.exists(lshot):
@@ -242,6 +251,8 @@ def run(args):
             json.dump(results, f, indent=1, default=str)
     results["scaling"] = report.scaling_tables(results)
     results["m1"] = report.evaluate(results)
+    warn += leaks
+    results["leaks"] = leaks
     left = C.leftover_processes()
     if left:
         warn.append("leftover Chrome processes after run: %s" % [p for p, _ in left])

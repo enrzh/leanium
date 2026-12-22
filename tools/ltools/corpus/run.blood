@@ -127,6 +127,15 @@ priv fn engine_run(leanium: str, url: str, png: str, extra: Vec<str>, limit_s: f
     describe(r, std.sys.Fs.exists(png) ?? false)
 }
 
+/// [[engine_run]], and whether anything but the server on `port` answered it.
+priv fn checked_run(leanium: str, port: u16, png: str, extra: Vec<str>, limit_s: f64, full: bool, memory: bool) -> std.json.Value needs { ltools.proc.Machine } {
+    let before = ltools.site.sent(port)
+    let v = engine_run(leanium, "http://127.0.0.1:$port/", png, extra, limit_s, full, memory)
+    let bytes = ltools.site.elsewhere(port, before, copy_of(v, "stats"))
+    if bytes > 0 { ltools.js.set(mut v, "elsewhere_bytes", ltools.js.u(bytes)) }
+    v
+}
+
 priv fn reference_run(chrome: str, url: str, prefix: str, scripts: bool, o: Options) -> std.json.Value needs { ltools.proc.Machine } {
     let viewport = "$prefix.vp.png"
     let page = "$prefix.full.png"
@@ -142,7 +151,7 @@ priv fn reference_run(chrome: str, url: str, prefix: str, scripts: bool, o: Opti
     }
     match move shot {
         .Ok { value } => {
-            for key in ["nav_error", "load_timeout", "load_ms", "doc_height"] { ltools.js.set(mut v, key, copy_of(value, key)) }
+            for key in ["nav_error", "load_timeout", "load_ms", "doc_height", "elsewhere"] { ltools.js.set(mut v, key, copy_of(value, key)) }
             ltools.js.set(mut v, "footprint_mb", ltools.js.f((ltools.js.num(value, "memory.total") ?? 0.0) / ltools.engine.MB))
             ltools.js.set(mut v, "n_procs", copy_of(value, "memory.n_procs"))
             ltools.js.set(mut v, "memory_ok", copy_of(value, "memory.ok"))
@@ -188,13 +197,15 @@ struct Mode {
     extra: Vec<str>
 }
 
-priv fn render_engine(leanium: str, url: str, prefix: str, mode: Mode, o: Options) -> std.json.Value needs { ltools.proc.Machine } {
-    let viewport = engine_run(leanium, url, "$prefix.vp.png", mode.extra, o.timeout, false, true)
+/// Adds what answered from elsewhere to `leaks`.
+priv fn render_engine(leanium: str, port: u16, page: str, prefix: str, mode: Mode, o: Options, mut leaks: Vec<str>) -> std.json.Value needs { ltools.proc.Machine } {
+    let viewport = checked_run(leanium, port, "$prefix.vp.png", mode.extra, o.timeout, false, true)
     ltools.js.set(mut viewport, "png_path", ltools.js.s("$prefix.vp.png"))
     // timing is noisy on a shared machine: the minimum of several runs
     let walls: Vec<f64> = [ltools.js.num(viewport, "wall_ms") ?? 0.0]
     while walls.len() < o.ms_runs {
-        let again = engine_run(leanium, url, "$prefix.vp.png", mode.extra, o.timeout, false, false)
+        let again = checked_run(leanium, port, "$prefix.vp.png", mode.extra, o.timeout, false, false)
+        note_leak(again, page, mode.name, mut leaks)
         walls.push(ltools.js.num(again, "wall_ms") ?? 0.0)
     }
     let least = walls[0]
@@ -202,13 +213,19 @@ priv fn render_engine(leanium: str, url: str, prefix: str, mode: Mode, o: Option
     ltools.js.set(mut viewport, "wall_ms_min", ltools.js.f(least))
     ltools.js.set(mut viewport, "wall_ms_all", ltools.js.list([ltools.js.f(w) for w in walls]))
     ltools.js.set(mut viewport, "loadavg", ltools.js.f(ltools.proc.loads()[0]))
-    let full = engine_run(leanium, url, "$prefix.full.png", mode.extra, o.timeout, true, false)
+    let full = checked_run(leanium, port, "$prefix.full.png", mode.extra, o.timeout, true, false)
     ltools.js.set(mut full, "png_path", ltools.js.s("$prefix.full.png"))
+    note_leak(viewport, page, mode.name, mut leaks)
+    note_leak(full, page, mode.name, mut leaks)
     let v = ltools.js.obj()
     ltools.js.set(mut v, "viewport", move viewport)
     ltools.js.set(mut v, "full", move full)
     ltools.js.set(mut v, "extra", ltools.js.strings(mode.extra))
     v
+}
+
+priv fn note_leak(run: std.json.Value, page: str, mode: str, mut leaks: Vec<str>) {
+    if ltools.js.num(run, "elsewhere_bytes") is .Some(n) { leaks.push(ltools.site.leak_text(page, mode, n.to_u64())) }
 }
 
 priv fn render_page(page: std.json.Value, o: Options, leanium: str, chrome: Option<str>, modes: Vec<Mode>, references: Vec<str>, out: str, snapshots: str) -> std.json.Value needs { ltools.proc.Machine } {
@@ -232,23 +249,28 @@ priv fn render_page(page: std.json.Value, o: Options, leanium: str, chrome: Opti
     ltools.js.set(mut rec, "idle", ltools.engine.wait_idle(o.wait_idle, o.wait_idle_timeout, false).record())
     let rendered: Result<std.json.Value, ltools.Failure> = try ltools.site.while_served<std.json.Value>(dir, { port =>
         let url = "http://127.0.0.1:$port/"
+        let leaks: Vec<str> = []
         let ours = ltools.js.obj()
-        for m in modes { ltools.js.set(mut ours, m.name, render_engine(leanium, url, "$out/shots/$name.leanium-${m.name}", m, o)) }
+        for m in modes { ltools.js.set(mut ours, m.name, render_engine(leanium, port, name, "$out/shots/$name.leanium-${m.name}", m, o, mut leaks)) }
         let theirs = ltools.js.obj()
         if chrome is .Some(c) {
-            for key in references { ltools.js.set(mut theirs, key, reference_run(c, url, "$out/shots/$name.chrome-$key", key == "on", o)) }
+            for key in references {
+                let r = reference_run(c, url, "$out/shots/$name.chrome-$key", key == "on", o)
+                let far = ltools.js.texts(r, "elsewhere")
+                if far.len() > 0 { leaks.push("$name: Chrome ($key) reached the internet: ${far[0]} and ${far.len() - 1} more") }
+                ltools.js.set(mut theirs, key, move r)
+            }
         }
         let v = ltools.js.obj()
         ltools.js.set(mut v, "leanium", move ours)
         ltools.js.set(mut v, "chrome", move theirs)
-        ltools.js.set(mut v, "server", try { std.json.Value.parse_bytes(ltools.net.get(port, "/__stats", 5.0)?.view_of())? } catch {
-            ltools.Failure { .. } | std.json.Bad { .. } => ltools.js.nil()
-        })
+        ltools.js.set(mut v, "server", ltools.site.stats_of(port))
+        ltools.js.set(mut v, "leaks", ltools.js.strings(leaks))
         v
     })
     match move rendered {
         .Ok { value } => {
-            for key in ["leanium", "chrome", "server"] { ltools.js.set(mut rec, key, copy_of(value, key)) }
+            for key in ["leanium", "chrome", "server", "leaks"] { ltools.js.set(mut rec, key, copy_of(value, key)) }
         }
         .Err { error } => {
             let v = ltools.js.obj()
@@ -271,6 +293,12 @@ pub fn run_all(o: Options) needs { ltools.proc.Machine, std.tasks.Tasks } fails 
     let able = ltools.engine.probe(leanium)
     let modes: Vec<Mode> = [Mode { name: "nojs", extra: if able.no_js_flag { ["--no-js"] } else { [] } }]
     if able.no_js_flag && o.leanium_scripts { modes.push(Mode { name: "js", extra: [] }) }
+    // as Chrome's --host-resolver-rules: scripts in a snapshot must not reach the internet
+    if able.has("--local-only") {
+        for m in mut modes { m.extra.push("--local-only") }
+    } else {
+        log("WARNING: this leanium has no --local-only: scripts in snapshots may use the real network")
+    }
     let references: Vec<str> = if o.chrome_scripts { ["off", "on"] } else { ["off"] }
 
     let meta = ltools.js.obj()
@@ -287,15 +315,20 @@ pub fn run_all(o: Options) needs { ltools.proc.Machine, std.tasks.Tasks } fails 
     ltools.js.set(mut meta, "pages", ltools.js.u(pages.len()))
     log("engine: ${able.statement}")
     let names: Vec<str> = []
+    let leaks: Vec<str> = []
     for k in 0..pages.len() {
         let name = ltools.js.text(pages[k], "name") ?? ""
         log("== [${k + 1}/${pages.len()}] $name")
-        ltools.js.save("$out/raw/$name.json", render_page(pages[k], o, leanium, chrome, modes, references, out, snapshots))?
+        let rec = render_page(pages[k], o, leanium, chrome, modes, references, out, snapshots)
+        leaks.append_move(ltools.js.texts(rec, "leaks"))
+        ltools.js.save("$out/raw/$name.json", rec)?
         names.push(name)
     }
     let left = ltools.chrome.leftovers()
     if left.len() > 0 { log("WARNING: leftover Chrome processes: ${ltools.chrome.pids_text(left)}") }
     ltools.js.set(mut meta, "leftover_chrome", ltools.js.u(left.len()))
+    ltools.js.set(mut meta, "leaks", ltools.js.strings(leaks))
     ltools.js.save("$out/meta.json", meta)?
     build_reports(out, o.full_cap, o.workers, .Some(names))?
+    if leaks.len() > 0 { fail ltools.Failure { why: "LEAK: ${std.text.join(leaks, "\nLEAK: ")}" } }
 }

@@ -235,8 +235,20 @@ class ChromeSession:
                 "largest_renderer": largest,
                 "mismatch": {"tree_only": len(info["tree_only"]), "token_only": len(info["token_only"])}}
 
-    def navigate_and_shoot(self, url, shot_path, width=1280, height=720, settle=1.5):
+    def strangers(self):
+        """Answers that did not come from this machine (needs Network.enable)."""
+        out = []
+        for _, m in self.cdp.events:
+            if m.get("method") == "Network.responseReceived":
+                r = m["params"]["response"]
+                if r.get("remoteIPAddress", "") not in ("", "127.0.0.1", "[::1]", "::1"):
+                    out.append(r["url"][:200])
+        return out
+
+    def navigate_and_shoot(self, url, shot_path, width=1280, height=720, settle=1.5, watch=False):
         c = self.cdp
+        if watch:
+            c.call("Network.enable")
         c.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": height,
                                                        "deviceScaleFactor": 1, "mobile": False})
         # Pin light appearance: the machine may be in dark mode and pages may honour it.
@@ -267,6 +279,8 @@ class ChromeSession:
         time.sleep(settle / 2.0)
         mems.append(self.measure_memory())
         res["memory_samples"] = mems
+        if watch:
+            res["elsewhere"] = self.strangers()
         # A sample is only trusted if footprint reported every pid found; prefer those.
         good = [m for m in mems if m["ok"]] or mems
         res["memory"] = max(good, key=lambda m: m["total"])
@@ -280,6 +294,7 @@ class ChromeSession:
         A load timeout is recorded, not fatal: whatever is on screen is captured."""
         import base64
         c = self.cdp
+        c.call("Network.enable")
         c.call("Emulation.setDeviceMetricsOverride", {"width": width, "height": height,
                                                        "deviceScaleFactor": 1, "mobile": False})
         c.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]})
@@ -314,6 +329,7 @@ class ChromeSession:
             with open(full_path, "wb") as f:
                 f.write(base64.b64decode(shot["data"]))
         res["memory"] = self.measure_memory()
+        res["elsewhere"] = self.strangers()
         return res
 
 

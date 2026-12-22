@@ -13,6 +13,8 @@ pub struct Site {
     index: Map<str, u64>
     resources: Vec<Resource>
     requests: u64
+    /// Bytes answered, counted as `network.wire_bytes` of Leanium's `--stats` counts them.
+    bytes: u64
     not_found: Vec<str>
 }
 
@@ -41,7 +43,7 @@ pub fn load(dir: str) -> Site needs { std.sys.Fs } fails { ltools.Failure } {
         std.json.Bad { .. } => fail ltools.Failure { why: "$dir/manifest.json is not JSON" }
         std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
     }
-    let site = Site { index: Map.new(), resources: [], requests: 0, not_found: [] }
+    let site = Site { index: Map.new(), resources: [], requests: 0, bytes: 0, not_found: [] }
     if ltools.js.at(manifest, "resources") is .Some(list) {
         if list is .Object { keys, values } {
             for k in 0..keys.len() {
@@ -103,6 +105,7 @@ priv fn Site.answer(mut s: Site, mut c: Client) -> bool {
     let kind = "text/plain"
     let body = Body.Nothing
     let head_only = false
+    let counted = true
     if parse_request(head) is .Some(r) {
         c.close_after = !r.keep
         head_only = r.method == "HEAD"
@@ -114,6 +117,7 @@ priv fn Site.answer(mut s: Site, mut c: Client) -> bool {
             let path = before(whole, "?")
             if path == "/__stats" {
                 kind = "application/json"
+                counted = false
                 body = Body.Made { text: s.stats().encode() }
             } else {
                 s.requests += 1
@@ -139,15 +143,21 @@ priv fn Site.answer(mut s: Site, mut c: Client) -> bool {
     c.head.push_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: $size\r\nCache-Control: no-store\r\n")
     if c.close_after { c.head.push_str("Connection: close\r\n") }
     c.head.push_str("\r\n")
+    if counted { s.bytes += wire_size(c.head.len(), status, if head_only { 0 } else { size }) }
     c.body = if head_only { Body.Nothing } else { move body }
     c.sent = 0
     true
 }
 
-/// `{"requests": n, "notfound": [...]}`, which `/__stats` answers.
+/// What the engine counts for an answer: 17 for the status line, the header lines and the body. The
+/// status line of the head is `HTTP/1.1 `, the status and a line end; the head ends with an empty line.
+pub fn wire_size(head: u64, status: str, body: u64) -> u64 { 17 + head - (11 + status.len()) - 2 + body }
+
+/// `{"requests": n, "bytes": n, "notfound": [...]}`, which `/__stats` answers.
 pub fn Site.stats(s: Site) -> std.json.Value {
     let v = ltools.js.obj()
     ltools.js.set(mut v, "requests", ltools.js.u(s.requests))
+    ltools.js.set(mut v, "bytes", ltools.js.u(s.bytes))
     ltools.js.set(mut v, "notfound", ltools.js.strings(s.not_found))
     v
 }
@@ -253,6 +263,32 @@ priv fn tend(mut site: Site, mut clients: Map<i32, Client>, mut poller: std.sys.
 }
 
 // ------------------------------------------------------------- as a child process
+
+/// What the server on `port` has counted so far.
+pub fn stats_of(port: u16) -> std.json.Value needs { ltools.proc.Machine } {
+    try { std.json.Value.parse_bytes(ltools.net.get(port, "/__stats", 5.0)?.view_of())? } catch {
+        ltools.Failure { .. } | std.json.Bad { .. } => ltools.js.nil()
+    }
+}
+
+/// Bytes the server on `port` has sent so far.
+pub fn sent(port: u16) -> u64 needs { ltools.proc.Machine } { (ltools.js.num(stats_of(port), "bytes") ?? 0.0).to_u64() }
+
+/// Bytes a Leanium run received that the server on `port` did not send: they came from another host.
+/// `before` is what it had [[sent]] before the run, `stats` the `--stats` of the run.
+pub fn elsewhere(port: u16, before: u64, stats: std.json.Value) -> u64 needs { ltools.proc.Machine } {
+    surplus((ltools.js.num(stats, "network.wire_bytes") ?? 0.0).to_u64(), before, sent(port))
+}
+
+pub fn surplus(received: u64, before: u64, after: u64) -> u64 {
+    let served = if after > before { after - before } else { 0 }
+    if received > served { received - served } else { 0 }
+}
+
+/// The line about a leak; every tool prints it and fails.
+pub fn leak_text(page: str, mode: str, bytes: u64) -> str {
+    "$page: Leanium ($mode) received $bytes bytes from outside the local snapshot server"
+}
 
 /// Serves `dir` in a child process while `body` runs, so that its CPU time is not in this process,
 /// and passes the port.

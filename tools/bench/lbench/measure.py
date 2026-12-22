@@ -49,7 +49,8 @@ def leanium_timed(leanium, url, out_png, timeout=180, extra=()):
                stage_ms=t, counts=st.get("counts", {}), stats_rss_mb=st.get("memory_bytes", {}).get("rss", 0) / MB,
                stats_peak_rss_mb=st.get("memory_bytes", {}).get("peak_rss", 0) / MB,
                png_ok=os.path.exists(out_png), http_status=st.get("http_status"),
-               bytes_downloaded=st.get("bytes_downloaded"))
+               bytes_downloaded=st.get("bytes_downloaded"),
+               network=st.get("network"))
     return res
 
 
@@ -64,10 +65,13 @@ def leanium_memory(leanium, url, out_png, timeout=180, extra=()):
     return {"ok": True, "footprint_mb": int(fp.group(1)) / MB, "rss_time_mb": int(rss.group(1)) / MB}
 
 
-def leanium_run(leanium, url, out_png, extra=()):
+def leanium_run(leanium, url, out_png, extra=(), server=None):
+    before = server.stats() if server else None
     r = leanium_timed(leanium, url, out_png, extra=extra)
     if not r.get("ok"):
         return r
+    if server:
+        r["elsewhere_bytes"] = server.elsewhere(before, r)
     m = leanium_memory(leanium, url, os.path.join(os.path.dirname(out_png), ".mem.png"), extra=extra)
     r["memory_ok"] = m.get("ok", False)
     if m.get("ok"):
@@ -81,13 +85,13 @@ def leanium_run(leanium, url, out_png, extra=()):
     return r
 
 
-def chrome_run(chrome, url, shot_png, js=True, hermetic=True, settle=1.5, oneshot=True, oneshot_png=None):
+def chrome_run(chrome, url, shot_png, js=True, hermetic=True, settle=1.5, oneshot=True, oneshot_png=None, watch=False):
     """One CDP session (cold launch, navigate, shoot, measure memory) plus one
     separate `--screenshot` one-shot process."""
     out = {}
     try:
         with C.ChromeSession(chrome, hermetic=hermetic, js=js) as s:
-            r = s.navigate_and_shoot(url, shot_png, W, H, settle)
+            r = s.navigate_and_shoot(url, shot_png, W, H, settle, watch)
             out.update(r)
             out["ok"] = True
             nt = r.get("nav_timing") or {}

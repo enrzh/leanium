@@ -254,7 +254,7 @@ def record(srcdir, outdir, leanium, log=print):
                 self[path] = (ctype, body)
                 return self[path]
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Recording(table), {"requests": 0, "notfound": []}))
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Recording(table), {"requests": 0, "bytes": 0, "notfound": []}))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     before = len(man["resources"])
@@ -274,8 +274,14 @@ def record(srcdir, outdir, leanium, log=print):
 # ----------------------------------------------------------------- serving
 
 def make_handler(table, stats):
+    lock = threading.Lock()
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def send_header(self, name, value):
+            self.head_bytes += len(name) + len(value) + 4
+            super().send_header(name, value)
 
         def log_message(self, *a):
             pass
@@ -284,7 +290,7 @@ def make_handler(table, stats):
             path = self.path.split("?")[0].split("#")[0]
             if path == "/__stats":
                 body = json.dumps(stats).encode()
-                self._send(200, "application/json", body)
+                self._send(200, "application/json", body, counted=False)
                 return
             stats["requests"] += 1
             if path == "/index.html":
@@ -300,11 +306,15 @@ def make_handler(table, stats):
         def do_HEAD(self):
             self.do_GET()
 
-        def _send(self, code, ctype, body):
+        def _send(self, code, ctype, body, counted=True):
+            self.head_bytes = 17
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if counted:  # as `network.wire_bytes` of --stats counts; before the client has it
+                with lock:
+                    stats["bytes"] += self.head_bytes + (0 if self.command == "HEAD" else len(body))
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -323,7 +333,7 @@ def load_table(directory):
 
 def serve(directory, port=0, announce=True):
     table, _ = load_table(directory)
-    stats = {"requests": 0, "notfound": []}
+    stats = {"requests": 0, "bytes": 0, "notfound": []}
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(table, stats))
     srv.daemon_threads = True
     if announce:
@@ -359,6 +369,12 @@ class ServerProcess:
     def stats(self):
         with urlopen("http://127.0.0.1:%d/__stats" % self.port, timeout=5) as r:
             return json.load(r)
+
+    def elsewhere(self, before, stats):
+        """Bytes a Leanium run received that this server did not send: they came from
+        another host. `before` is `stats()` from before the run, `stats` its --stats."""
+        got = ((stats or {}).get("network") or {}).get("wire_bytes", 0)
+        return max(0, got - (self.stats()["bytes"] - before["bytes"]))
 
     def __exit__(self, *exc):
         if self.proc:

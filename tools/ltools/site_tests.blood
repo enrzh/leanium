@@ -13,3 +13,10 @@ test "any bytes are answered or refused, never a trap" {
         parse_request(t.utf8(60)).is_none() || parse_request(text).is_some()
     }
 }
+
+test "bytes are counted as the engine counts them" {
+    // 17, then "A: b" with its line end, then the body
+    assert wire_size("HTTP/1.1 404 Not Found\r\nA: b\r\n\r\n".len(), "404 Not Found", 9) == 17 + 6 + 9
+    assert surplus(100, 50, 150) == 0 && surplus(90, 50, 150) == 0 && surplus(101, 50, 150) == 1
+    assert surplus(7, 0, 0) == 7
+}

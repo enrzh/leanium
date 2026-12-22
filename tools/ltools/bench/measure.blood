@@ -67,6 +67,7 @@ pub fn leanium_timed(leanium: str, url: str, png: str, extra: [str]) -> std.json
     ltools.js.set(mut v, "png_ok", ltools.js.b(std.sys.Fs.exists(png) ?? false))
     ltools.js.set(mut v, "http_status", part(stats, "http_status"))
     ltools.js.set(mut v, "bytes_downloaded", part(stats, "bytes_downloaded"))
+    ltools.js.set(mut v, "network", part(stats, "network"))
     v
 }
 
@@ -74,10 +75,13 @@ priv fn part(v: std.json.Value, path: str) -> std.json.Value { if ltools.js.at(v
 priv fn part_or_empty(v: std.json.Value, path: str) -> std.json.Value { if ltools.js.at(v, path) is .Some(x) { x.to_owned() } else { ltools.js.obj() } }
 
 /// A timed run, then a second one under `/usr/bin/time -l` for the lifetime peaks of the physical
-/// footprint and the RSS; the RSS is checked against what `--stats` says.
-pub fn leanium_run(leanium: str, url: str, png: str, extra: [str]) -> std.json.Value needs { ltools.proc.Machine } {
+/// footprint and the RSS; the RSS is checked against what `--stats` says. With the `port` of the local
+/// server the timed run is checked for answers from elsewhere.
+pub fn leanium_run(leanium: str, url: str, png: str, extra: [str], port: Option<u16>) -> std.json.Value needs { ltools.proc.Machine } {
+    let before = if port is .Some(p) { ltools.site.sent(p) } else { 0 }
     let v = leanium_timed(leanium, url, png, extra)
     if !ltools.js.flag(v, "ok") { return v }
+    if port is .Some(p) { ltools.js.set(mut v, "elsewhere_bytes", ltools.js.u(ltools.site.elsewhere(p, before, v))) }
     let dir = png.rsplit_once("/") catch { NotFound {} => std.text.Pair { before: ".", after: "" } }
     let argv: Vec<str> = ["/usr/bin/time", "-l"]
     argv.append_move(ltools.engine.screenshot_command(leanium, url, "${dir.before}/.mem.png", extra))
@@ -100,9 +104,9 @@ pub fn leanium_run(leanium: str, url: str, png: str, extra: [str]) -> std.json.V
 
 /// One DevTools session (cold start, navigate, picture, memory) and one separate `--screenshot`
 /// process. Without scripts Chrome's `--screenshot` writes no PNG, so that part is left out.
-pub fn chrome_run(setup: ltools.chrome.Setup, url: str, shot: str, settle: f64) -> std.json.Value needs { ltools.proc.Machine } {
+pub fn chrome_run(setup: ltools.chrome.Setup, url: str, shot: str, settle: f64, watch: bool) -> std.json.Value needs { ltools.proc.Machine } {
     let session: Result<std.json.Value, ltools.Failure> = try {
-        let inner: Result<std.json.Value, ltools.Failure> = ltools.chrome.with_session<Result<std.json.Value, ltools.Failure>>(setup, { s => try s.navigate_and_shoot(url, shot, settle) })?
+        let inner: Result<std.json.Value, ltools.Failure> = ltools.chrome.with_session<Result<std.json.Value, ltools.Failure>>(setup, { s => try s.navigate_and_shoot(url, shot, settle, watch) })?
         match move inner {
             .Ok { value } => move value
             .Err { error } => fail error

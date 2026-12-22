@@ -69,9 +69,10 @@ def main(argv=None):
     if a.cmd == "run":
         from lbench import run
         res = run.run(a)
-        bad = [w for w in res["warnings"]]
         print(open(os.path.join(a.out, "results.md")).read())
-        return 0
+        for leak in res["leaks"]:
+            print("LEAK: " + leak, file=sys.stderr)
+        return 1 if res["leaks"] else 0
     if a.cmd == "snapshot":
         site.snapshot(a.url, a.dir, print)
     elif a.cmd == "record":

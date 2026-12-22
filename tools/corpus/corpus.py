@@ -324,25 +324,36 @@ def render_page(page, a, leanium, chrome, lmodes, chrome_keys, outdir, snapdir):
     rec["idle"] = idle.wait_idle(a.wait_idle, a.wait_idle_timeout, log=log)
     with site.ServerProcess(d) as srv:
         url = srv.base
+        leaks = rec["leaks"] = []
+
+        def checked(mode, *args, **kw):
+            before = srv.stats()
+            r = run_leanium(leanium, url, *args, **kw)
+            got = srv.elsewhere(before, r["stats"])
+            if got:
+                leaks.append("%s: Leanium (%s) received %d bytes from outside the local snapshot server" % (name, mode, got))
+            return r
         try:
             for mode, extra in lmodes:
                 lp = os.path.join(shots, "%s.leanium-%s" % (name, mode))
-                vp = run_leanium(leanium, url, lp + ".vp.png", extra, a.timeout, full=False, mem=True)
+                vp = checked(mode, lp + ".vp.png", extra, a.timeout, full=False, mem=True)
                 vp["png_path"] = lp + ".vp.png"
                 # timing is noisy on a shared machine: minimum of --ms-runs viewport runs
                 walls = [vp["wall_ms"]]
                 for _ in range(max(0, a.ms_runs - 1)):
-                    walls.append(run_leanium(leanium, url, lp + ".vp.png", extra, a.timeout)["wall_ms"])
+                    walls.append(checked(mode, lp + ".vp.png", extra, a.timeout)["wall_ms"])
                 vp["wall_ms_min"] = min(walls)
                 vp["wall_ms_all"] = walls
                 vp["loadavg"] = os.getloadavg()[0]
-                fp = run_leanium(leanium, url, lp + ".full.png", extra, a.timeout, full=True)
+                fp = checked(mode, lp + ".full.png", extra, a.timeout, full=True)
                 fp["png_path"] = lp + ".full.png"
                 rec["leanium"][mode] = {"viewport": vp, "full": fp, "extra": list(extra)}
             if chrome:
                 for key in chrome_keys:
                     rec["chrome"][key] = run_chrome(chrome, url, os.path.join(shots, "%s.chrome-%s" % (name, key)),
                                                     key == "on", a.settle, a.load_timeout)
+                    if rec["chrome"][key].get("elsewhere"):
+                        leaks.append("%s: Chrome (%s) reached the internet: %s" % (name, key, rec["chrome"][key]["elsewhere"][:3]))
             rec["server"] = srv.stats()
         finally:
             pass
@@ -364,24 +375,35 @@ def cmd_run(a):
         lmodes = [("nojs", ("--no-js",))] + ([("js", ())] if a.leanium_js in ("auto", "both") else [])
     else:
         lmodes = [("nojs", ())]   # no scripts run: this IS the no-JS mode
+    # as Chrome's --host-resolver-rules: scripts in a snapshot must not reach the internet
+    if "--local-only" in cap["flags"]:
+        lmodes = [(m, extra + ("--local-only",)) for m, extra in lmodes]
+    else:
+        log("WARNING: this leanium has no --local-only: scripts in snapshots may use the real network")
     chrome_keys = ["off"] + (["on"] if a.chrome_js in ("both", "on") else [])
     meta = {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "viewport": [W, H], "full_cap_rows": a.full_cap,
             "leanium_caps": cap, "leanium_modes": [m for m, _ in lmodes], "chrome_keys": chrome_keys,
             "chrome_version": C.chrome_version(chrome) if chrome else None, "timeout_s": a.timeout,
             "cpus": os.cpu_count(), "loadavg_start": os.getloadavg(), "pages": len(pages)}
     log("engine: %s" % cap["statement"])
+    leaks = []
     for i, page in enumerate(pages):
         log("== [%d/%d] %s" % (i + 1, len(pages), page["name"]))
         rec = render_page(page, a, leanium, chrome, lmodes, chrome_keys, out, snapdir)
         with open(os.path.join(out, "raw", page["name"] + ".json"), "w") as f:
             json.dump(rec, f, indent=1, default=str)
+        leaks += rec.get("leaks", [])
     left = C.leftover_processes()
     if left:
         log("WARNING: leftover Chrome processes: %s" % [p for p, _ in left])
     meta["leftover_chrome"] = len(left)
+    meta["leaks"] = leaks
     with open(os.path.join(out, "meta.json"), "w") as f:
         json.dump(meta, f, indent=1, default=str)
-    return build_reports(out, a.full_cap, a.workers, [p["name"] for p in pages])
+    build_reports(out, a.full_cap, a.workers, [p["name"] for p in pages])
+    for leak in leaks:
+        log("LEAK: " + leak)
+    return 1 if leaks else 0
 
 
 def build_reports(out, full_cap, workers, names=None):

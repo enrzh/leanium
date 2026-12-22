@@ -274,6 +274,9 @@ pub fn Cdp.call(mut c: Cdp, method: str, move params: std.json.Value) -> std.jso
     }
 }
 
+/// The events that arrived and were not waited for.
+pub fn Cdp.seen(c: Cdp) -> [Event] { c.events.view_of() }
+
 pub fn Cdp.forget_events(mut c: Cdp) { c.events.clear() }
 
 /// Waits for the first event `name`, also among those already here, and answers when it was read.

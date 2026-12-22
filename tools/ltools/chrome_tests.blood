@@ -7,3 +7,13 @@ test "a footprint report that misses a process is not trusted" {
     let some = read_footprint(r, [7, 8, 9])
     assert !some.ok && some.error == "missing pids [9]"
 }
+
+test "answers from other machines are found" {
+    let answer = "{\"method\":\"Network.responseReceived\",\"params\":{\"response\":{\"url\":\"http://ads/\",\"remoteIPAddress\":\"@\"}}}"
+    let events: Vec<ltools.net.Event> = []
+    for ip in ["127.0.0.1", "[::1]", "", "93.184.216.34"] {
+        events.push(ltools.net.Event { at: 0, message: std.json.Value.parse(answer.replace("@", ip)) catch { std.json.Bad { .. } => ltools.js.nil() } })
+    }
+    events.push(ltools.net.Event { at: 0, message: ltools.js.obj() })
+    assert strangers_in(events) == ["http://ads/"]
+}

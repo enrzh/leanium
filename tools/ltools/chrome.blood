@@ -289,10 +289,27 @@ priv fn go_to(url: str) -> std.json.Value {
 const PLAIN: str = "{\"format\":\"png\",\"fromSurface\":true}"
 const TIMING: str = "(()=>{const n=performance.getEntriesByType('navigation')[0]||{};const f=performance.getEntriesByName('first-contentful-paint')[0];return {responseEnd:n.responseEnd,dcl:n.domContentLoadedEventEnd,load:n.loadEventEnd,fcp:f?f.startTime:null,w:innerWidth,h:innerHeight,dpr:devicePixelRatio}})()"
 
+/// Answers that did not come from this machine, among the events since [[Session.prepare]] (needs
+/// `Network.enable`).
+priv fn Session.strangers(s: Session) -> Vec<str> { strangers_in(s.cdp.seen()) }
+
+pub fn strangers_in(events: [ltools.net.Event]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        if (ltools.js.text(e.message, "method") ?? "") != "Network.responseReceived" { continue }
+        let from = ltools.js.text(e.message, "params.response.remoteIPAddress") ?? ""
+        if from == "" || from == "127.0.0.1" || from == "[::1]" || from == "::1" { continue }
+        out.push(ltools.js.head(ltools.js.text(e.message, "params.response.url") ?? "", 200))
+    }
+    out
+}
+
 /// Benchmark run: navigate, take a picture right after `load`, then sample memory three times over
-/// `settle` seconds. The members are those of a `chrome` run in results.json.
-pub fn Session.navigate_and_shoot(mut s: Session, url: str, shot: str, settle: f64) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+/// `settle` seconds. The members are those of a `chrome` run in results.json. With `watch` the
+/// addresses that answered are looked at too, which costs time.
+pub fn Session.navigate_and_shoot(mut s: Session, url: str, shot: str, settle: f64, watch: bool) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
     s.prepare()?
+    if watch { let _ = s.cdp.call("Network.enable", ltools.js.obj())? }
     let start = std.sys.Clock.now()
     let _ = s.cdp.call("Page.navigate", go_to(url))?
     let loaded = s.cdp.wait_event("Page.loadEventFired", 120.0)?
@@ -325,6 +342,7 @@ pub fn Session.navigate_and_shoot(mut s: Session, url: str, shot: str, settle: f
         }
     }
     ltools.js.set(mut v, "memory_samples", ltools.js.list(samples.clone()))
+    if watch { ltools.js.set(mut v, "elsewhere", ltools.js.strings(s.strangers())) }
     ltools.js.set(mut v, "memory", samples[best].clone())
     ltools.js.set(mut v, "settled", samples[last].clone())
     v
@@ -335,6 +353,7 @@ pub fn Session.navigate_and_shoot(mut s: Session, url: str, shot: str, settle: f
 /// error: what is on the screen is taken.
 pub fn Session.corpus_shoot(mut s: Session, url: str, viewport: str, page: str, settle: f64, load_limit: f64) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
     s.prepare()?
+    let _ = s.cdp.call("Network.enable", ltools.js.obj())?
     let start = std.sys.Clock.now()
     let nav = s.cdp.call("Page.navigate", go_to(url))?
     let v = ltools.js.obj()
@@ -355,6 +374,7 @@ pub fn Session.corpus_shoot(mut s: Session, url: str, viewport: str, page: str, 
         save(page, small)?
     }
     ltools.js.set(mut v, "memory", s.memory())
+    ltools.js.set(mut v, "elsewhere", ltools.js.strings(s.strangers()))
     v
 }
 
