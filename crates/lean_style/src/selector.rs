@@ -153,12 +153,6 @@ impl ToCss for AttrValue {
 pub(crate) enum PseudoClass {
     /// `:link`, `:any-link`.
     Link,
-    /// No element or text before it in its parent; for the built-in sheet.
-    First,
-    /// The same after it.
-    Last,
-    /// Neither elements nor text in it.
-    Blank,
     /// `:defined`: always true, there are no custom elements.
     Defined,
     Lang(Arc<[Box<str>]>),
@@ -356,9 +350,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("disabled") => PseudoClass::Disabled(true),
             _ if is("enabled") => PseudoClass::Disabled(false),
             _ if is("defined") => PseudoClass::Defined,
-            _ if is("-lean-first") => PseudoClass::First,
-            _ if is("-lean-last") => PseudoClass::Last,
-            _ if is("-lean-blank") => PseudoClass::Blank,
             _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
             _ => return unsupported(name),
         })
@@ -470,7 +461,8 @@ pub(crate) struct Parent {
 
 /// Parses a selector list without namespaces or nesting.
 pub(crate) fn parse_selectors(input: &mut Parser) -> Res<SelectorList<Selectors>> {
-    parse_rule_selectors(input, &Namespaces::default(), None).map_err(|_| cssparser::ParseError::custom(()))
+    parse_rule_selectors(input, &Namespaces::default(), None)
+        .map_err(|_| cssparser::ParseError::custom(()))
 }
 
 /// An invalid selector list, with the name of the pseudo-class or
@@ -738,20 +730,6 @@ impl Element for ElementRef<'_> {
         match pc {
             PseudoClass::Link => self.is_link(),
             PseudoClass::Defined => true,
-            PseudoClass::First => {
-                let doc = self.tree.doc;
-                let mut before = std::iter::successors(doc.prev_sibling(self.id), |n| doc.prev_sibling(*n));
-                !before.any(|n| is_substantial(doc, n))
-            }
-            PseudoClass::Last => {
-                let doc = self.tree.doc;
-                let mut after = std::iter::successors(doc.next_sibling(self.id), |n| doc.next_sibling(*n));
-                !after.any(|n| is_substantial(doc, n))
-            }
-            PseudoClass::Blank => {
-                let doc = self.tree.doc;
-                !doc.children(self.id).any(|n| is_substantial(doc, n))
-            }
             PseudoClass::Never => false,
             PseudoClass::Is(s) => self
                 .tree
@@ -860,13 +838,4 @@ fn element_hashes(doc: &Document, id: NodeId, f: &mut dyn FnMut(u32)) {
         add(i)
     }
     doc.classes(id).iter().for_each(|c| add(*c));
-}
-
-/// An element, or text that is not only white space.
-fn is_substantial(doc: &Document, id: NodeId) -> bool {
-    doc.is_element(id)
-        || doc.kind(id) == Some(lean_dom::NodeKind::Text)
-            && doc
-                .text(id)
-                .is_some_and(|t| !t.bytes().all(|b| b.is_ascii_whitespace()))
 }

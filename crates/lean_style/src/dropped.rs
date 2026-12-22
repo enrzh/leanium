@@ -44,7 +44,10 @@ fn cut(text: &str) -> String {
         }
         out.extend(word.chars().take(MAX_TEXT + 1));
         if out.len() > MAX_TEXT {
-            let end = out.char_indices().map(|c| c.0).take_while(|i| *i <= MAX_TEXT);
+            let end = out
+                .char_indices()
+                .map(|c| c.0)
+                .take_while(|i| *i <= MAX_TEXT);
             out.truncate(end.last().unwrap_or(0));
             out.push_str("...");
             break;

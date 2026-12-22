@@ -149,11 +149,16 @@ fn declarations(r: &mut Rng) -> String {
 }
 
 fn stylesheet(r: &mut Rng) -> String {
-    let mut css = String::from("@property --reg { syntax: '*'; inherits: false; initial-value: 1px }\n");
+    let mut css =
+        String::from("@property --reg { syntax: '*'; inherits: false; initial-value: 1px }\n");
     for _ in 0..40 {
         let mut sel = list(r, 0);
         if r.chance(12) {
-            sel = format!("{}{}", complex(r, 0), r.pick(&["::before", "::after", "::marker"]));
+            sel = format!(
+                "{}{}",
+                complex(r, 0),
+                r.pick(&["::before", "::after", "::marker"])
+            );
         }
         let nested = if r.chance(15) {
             format!(

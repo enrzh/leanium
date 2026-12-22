@@ -237,6 +237,11 @@ longhands! {
         "vertical-align" vertical_align: VerticalAlign = VerticalAlign::Baseline, VerticalAlign, p::vertical_align;
         /// Table layout algorithm.
         "table-layout" table_layout: TableLayout = TableLayout::Auto, TableLayout, p::table_layout;
+        /// Quirks mode: which margins from the built-in sheet are left out
+        /// next to the edge of the body or a table cell. 1: the upper one at
+        /// the top, 2: the lower one at the bottom of a cell, 4: the lower
+        /// one at the top.
+        "-lean-quirky-margins" quirky_margins: u16 = 0, QuirkyMargins, p::ua_number;
         /// For `display: contents`: its children are flex or grid items.
         "-lean-holds-items" holds_items: bool = false, HoldsItems, internal;
     }

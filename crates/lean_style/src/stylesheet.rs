@@ -4,8 +4,8 @@ use std::fmt;
 use std::rc::Rc;
 
 use cssparser::{
-    AtRuleParser, CowRcStr, DeclarationParser, Parser, ParserState, QualifiedRuleParser,
-    ParseError, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token, UnicodeRange,
+    AtRuleParser, CowRcStr, DeclarationParser, ParseError, Parser, ParserState,
+    QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token, UnicodeRange,
 };
 use selectors::SelectorList;
 use url::Url;
@@ -440,7 +440,8 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
             AtRule::Supports(false) | AtRule::Import(..) | AtRule::Namespace(..) => return err(),
         }
         Ok(())
-    }}
+    }
+}
 
 impl SheetParser<'_> {
     /// Parses what comes before the block of an at-rule.

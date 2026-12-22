@@ -526,9 +526,9 @@ impl StyleMap {
                 let pairs = was.pseudo.into_iter().zip(now.pseudo);
                 let d = std::iter::once((was.element, now.element))
                     .chain(pairs)
-                .filter(|(a, b)| a != b)
-                .filter_map(|(a, b)| cache.between((styles, a), (styles, b)))
-                .max();
+                    .filter(|(a, b)| a != b)
+                    .filter_map(|(a, b)| cache.between((styles, a), (styles, b)))
+                    .max();
                 if let Some(d) = d {
                     result.changed.push((cur, d));
                 }
@@ -657,10 +657,7 @@ impl StyleMap {
         let mut place = vec![NONE; self.styles.len()];
         let mut kept: Vec<Rc<ComputedStyle>> = Vec::new();
         let mut explicit = Bits::default();
-        let pseudo = self
-            .pseudo
-            .iter_mut()
-            .flat_map(|p| p.styles.iter_mut());
+        let pseudo = self.pseudo.iter_mut().flat_map(|p| p.styles.iter_mut());
         for i in self.index.iter_mut().chain(pseudo).filter(|i| **i != NONE) {
             let old = *i as usize;
             if place[old] == NONE {

@@ -73,7 +73,7 @@ q::before { content: open-quote }
 q::after { content: close-quote }
 rt { font-size: 50%; text-align: start }
 
-hr { color: gray; border: 0 solid; border-top: 1px solid #c4c8ce; margin: .5em auto; overflow: hidden }
+hr { color: gray; border: 1px inset; margin: .5em auto; overflow: hidden }
 fieldset { margin-left: 2px; margin-right: 2px; border: 1px solid #c4c8ce; padding: .35em .75em .625em; min-width: min-content }
 legend { padding-left: 2px; padding-right: 2px }
 img, video, canvas, svg, iframe, embed, object { display: inline }

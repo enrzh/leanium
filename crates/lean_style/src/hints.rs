@@ -56,7 +56,15 @@ fn relevant(tag: Atom, attr: Atom) -> bool {
         a::CAPTION => attr == a::ALIGN,
         a::BODY => matches!(
             attr,
-            a::BGCOLOR | a::BACKGROUND | a::TEXT | a::MARGINWIDTH | a::MARGINHEIGHT
+            a::BGCOLOR
+                | a::BACKGROUND
+                | a::TEXT
+                | a::MARGINWIDTH
+                | a::MARGINHEIGHT
+                | a::TOPMARGIN
+                | a::BOTTOMMARGIN
+                | a::LEFTMARGIN
+                | a::RIGHTMARGIN
         ),
         a::FONT => matches!(attr, a::COLOR | a::FACE | a::SIZE),
         a::P | a::DIV | a::H1 | a::H2 | a::H3 | a::H4 | a::H5 | a::H6 => attr == a::ALIGN,
@@ -244,14 +252,16 @@ impl HintContext {
                 }
             }
             a::BODY => {
-                if let Some(v) = attr(a::MARGINWIDTH).and_then(integer) {
-                    b.push(Value::MarginLeft(px(v)));
-                    b.push(Value::MarginRight(px(v)));
-                }
-                if let Some(v) = attr(a::MARGINHEIGHT).and_then(integer) {
-                    b.push(Value::MarginTop(px(v)));
-                    b.push(Value::MarginBottom(px(v)));
-                }
+                let side = |both, one| attr(both).or(attr(one)).and_then(integer).map(px);
+                let margins = [
+                    side(a::MARGINWIDTH, a::LEFTMARGIN).map(Value::MarginLeft),
+                    side(a::MARGINWIDTH, a::LEFTMARGIN).map(Value::MarginRight),
+                    side(a::RIGHTMARGIN, a::RIGHTMARGIN).map(Value::MarginRight),
+                    side(a::MARGINHEIGHT, a::TOPMARGIN).map(Value::MarginTop),
+                    side(a::MARGINHEIGHT, a::TOPMARGIN).map(Value::MarginBottom),
+                    side(a::BOTTOMMARGIN, a::BOTTOMMARGIN).map(Value::MarginBottom),
+                ];
+                margins.into_iter().flatten().for_each(|v| b.push(v));
             }
             a::FONT => {
                 if let Some(face) = attr(a::FACE) {

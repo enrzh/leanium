@@ -125,6 +125,21 @@ impl Styler {
         }
         cascade.fix_line_widths(&mut style);
         adjust(&mut style, is_root, parent_style);
+        let quirky = style.layout.quirky_margins;
+        if quirky != 0 {
+            // Margins from anywhere else are ordinary ones.
+            let own = |id| {
+                let w = cascade.winners[id as usize];
+                w.is_some_and(|(m, _)| m.origin == Origin::UserAgent)
+            };
+            let top = if own(P::MarginTop) { 1 } else { 0 };
+            let bottom = if own(P::MarginBottom) {
+                quirky & 2 | 4
+            } else {
+                0
+            };
+            style.set(&Value::QuirkyMargins(top | bottom));
+        }
         (style, explicit.get())
     }
 }
@@ -489,10 +504,7 @@ fn adjust(s: &mut ComputedStyle, is_root: bool, parent: &ComputedStyle) {
         s.set(&Value::Float(Float::None));
     }
     let l = &*s.layout;
-    let blockify = is_root
-        || out_of_flow
-        || l.float != Float::None
-        || is_item;
+    let blockify = is_root || out_of_flow || l.float != Float::None || is_item;
     let display = match l.display {
         // The root cannot be removed from the box tree by `contents`.
         Display::Contents if is_root => Display::Block,

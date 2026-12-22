@@ -9,8 +9,7 @@ input, input[type=image i] { box-sizing: border-box }
 img[align=left i] { margin-right: 3px }
 img[align=right i] { margin-left: 3px }
 
-/* Margins of the first and last block in the body and in table cells. */
-:is(body, td, th) > :is(blockquote, dir, dl, h1, h2, h3, h4, h5, h6, listing, menu, ol, p, plaintext, pre, ul, xmp):-lean-first { margin-top: 0 }
-:is(body, td, th) > :is(blockquote, dir, dl, h1, h2, h3, h4, h5, h6, listing, menu, ol, p, plaintext, pre, ul, xmp):-lean-first:-lean-blank { margin-bottom: 0 }
-:is(td, th) > :is(blockquote, dir, dl, h1, h2, h3, h4, h5, h6, listing, menu, ol, p, plaintext, pre, ul, xmp):-lean-last:-lean-blank { margin-top: 0 }
-:is(td, th) > p:-lean-last { margin-bottom: 0 }
+/* These margins vanish at the top of the body and of table cells (1), the
+   second group's also at the bottom of table cells (2). */
+blockquote, dir, dl, h1, h2, h3, h4, h5, h6, menu, ol, ul { -lean-quirky-margins: 1 }
+listing, p, plaintext, pre, xmp { -lean-quirky-margins: 3 }

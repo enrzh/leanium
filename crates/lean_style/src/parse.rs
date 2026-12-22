@@ -2117,6 +2117,14 @@ pub(crate) fn transform(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
     Ok(ops.into())
 }
 
+/// A number that only the built-in sheet can set.
+pub(crate) fn ua_number(input: &mut Parser, cx: &Cx) -> Res<u16> {
+    if !cx.env.ua {
+        return err();
+    }
+    Ok(input.expect_integer()?.clamp(0, 1000) as u16)
+}
+
 /// `translate`: like the function, with an optional third axis.
 pub(crate) fn translate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
     if try_word(input, "none") {

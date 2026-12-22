@@ -267,7 +267,11 @@ fn importance_right_after_a_function() {
     assert_eq!((&s.layout.left, &s.layout.top), (&px(3.0), &px(2.0)));
     assert_eq!(s.text.color, Rgba::rgb(1, 2, 3));
     assert!(s.rare.clip.is_some());
-    for bad in ["left: var(--a)!nope", "left: 1px!important!important", "left: !important"] {
+    for bad in [
+        "left: var(--a)!nope",
+        "left: 1px!important!important",
+        "left: !important",
+    ] {
         assert_eq!(inline(bad).layout.left, LengthOrAuto::Auto, "{bad}");
     }
 }
@@ -416,7 +420,12 @@ fn valid_selectors_do_not_break_their_rule() {
         let p = sheet(&format!("{s} {{ top: 1px }}"));
         assert_eq!(p.style("y").layout.top, px(1.0), "{s}");
     }
-    for s in ["p, :nonsense", "p, ::nonsense", "p, ::-moz-x", "p, ::part()"] {
+    for s in [
+        "p, :nonsense",
+        "p, ::nonsense",
+        "p, ::-moz-x",
+        "p, ::part()",
+    ] {
         let p = sheet(&format!("{s} {{ top: 1px }}"));
         assert_eq!(p.style("y").layout.top, LengthOrAuto::Auto, "{s}");
         assert_eq!(p.map.dropped_css().rules, 1, "{s}");
@@ -1587,7 +1596,11 @@ fn floats_are_ignored_on_flex_and_grid_items() {
     );
     for id in ["a", "b", "g"] {
         let l = &p.style(id).layout;
-        assert_eq!((l.float, l.clear, l.display), (Float::None, Clear::None, Display::Block), "{id}");
+        assert_eq!(
+            (l.float, l.clear, l.display),
+            (Float::None, Clear::None, Display::Block),
+            "{id}"
+        );
     }
     assert_eq!(p.style("n").layout.float, Float::Left);
 }
@@ -1607,7 +1620,10 @@ fn single_transforms_and_breaks() {
     assert_eq!(ops[1], TransformOp::Rotate(45.0));
     assert_eq!(ops[2], TransformOp::Scale(2.0, 2.0));
     let b: Vec<_> = p.style("b").transforms().cloned().collect();
-    assert_eq!(b[1..], [TransformOp::Rotate(180.0), TransformOp::Scale(1.0, 2.0)]);
+    assert_eq!(
+        b[1..],
+        [TransformOp::Rotate(180.0), TransformOp::Scale(1.0, 2.0)]
+    );
     let c = p.style("c");
     assert!(!c.is_transformed());
     assert_eq!(c.rare.break_inside, BreakInside::Avoid);
@@ -1616,7 +1632,10 @@ fn single_transforms_and_breaks() {
     let d = p.style("d");
     assert_eq!(d.rare.break_after, BreakBetween::Avoid);
     assert_eq!(d.rare.break_before, BreakBetween::Column);
-    assert_eq!((d.rare.outline_width, d.rare.outline_style), (2.0, BorderStyle::Solid));
+    assert_eq!(
+        (d.rare.outline_width, d.rare.outline_style),
+        (2.0, BorderStyle::Solid)
+    );
 }
 
 #[test]
@@ -1689,36 +1708,36 @@ fn marker_styles() {
     let a = get("a").expect("a marker style");
     assert_eq!(a.text.color, Rgba::rgb(255, 0, 0));
     assert!(matches!(a.rare.content, Content::Items(_)));
-    assert_eq!(get("b").map(|s| s.rare.content.clone()), Some(Content::None));
+    assert_eq!(
+        get("b").map(|s| s.rare.content.clone()),
+        Some(Content::None)
+    );
     assert!(get("c").is_none());
     assert_eq!(p.style("a").text.color, Rgba::rgb(0, 0, 0));
 }
 
 #[test]
 fn quirky_margins() {
-    let p = quirky(
-        "<body> <!-- c --> <p id=first>x<p id=second>y
-         <table><tr><td id=t1><h1 id=h>x</h1><p id=last>y</p> <td>text<p id=after>z</p>w<td><ul id=blank></ul>
-         <td><div><p id=deep>x</p></div></table>",
-    );
-    let m = |id: &str| {
-        let l = &p.style(id).layout;
-        let v = |m: &LengthOrAuto| match m {
-            LengthOrAuto::Length(l) => l.to_px().unwrap_or(-1.0),
-            _ => -1.0,
-        };
-        (v(&l.margin_top), v(&l.margin_bottom))
-    };
-    assert_eq!(m("first"), (0.0, 16.0));
-    assert_eq!(m("second"), (16.0, 16.0));
-    assert_eq!(m("h").0, 0.0);
-    assert!(m("h").1 > 20.0);
-    assert_eq!(m("last"), (16.0, 0.0));
-    assert_eq!(m("after"), (16.0, 16.0));
-    assert_eq!(m("blank"), (0.0, 0.0));
-    assert_eq!(m("deep"), (16.0, 16.0));
-    let p = Page::new("<p id=first>x");
-    assert_eq!(p.style("first").layout.margin_top, px(16.0));
+    // Which margins layout may leave out: those of the built-in sheet.
+    let html = "<style>.t{margin-top:1em}.b{margin-bottom:3px}</style>
+        <p id=p><p id=t class=t><p id=b class=b><h1 id=h>x</h1><ul id=u></ul><div id=d>x</div>";
+    let p = quirky(html);
+    let q = |id: &str| p.style(id).layout.quirky_margins;
+    assert_ne!(q("p") & 1, 0);
+    assert_ne!(q("p") & 2, 0);
+    assert_eq!(q("t") & 1, 0);
+    assert_ne!(q("t") & 2, 0);
+    assert_ne!(q("b") & 1, 0);
+    assert_eq!(q("b") & 2, 0);
+    assert_ne!(q("h") & 1, 0);
+    assert_eq!(q("h") & 2, 0);
+    assert_ne!(q("u") & 1, 0);
+    assert_eq!(q("d"), 0);
+    let p = Page::new(html);
+    assert_eq!(p.style("p").layout.quirky_margins, 0);
+    // Pages cannot set the flags.
+    let p = quirky("<style>div{-lean-quirky-margins:3}</style><div id=d>x");
+    assert_eq!(p.style("d").layout.quirky_margins, 0);
 }
 
 #[test]
