@@ -6,7 +6,9 @@
 //! loops cost O(1) per access. Static lists (`querySelectorAll`) own their ids
 //! and create wrappers only for the entries script looks at.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use crate::fastmap::FastMap;
 
 use lean_dom::{Atom, Document, NodeId};
 
@@ -77,6 +79,15 @@ struct Snapshot {
     nodes: Vec<NodeId>,
 }
 
+/// A position in a child list: the node at `index`, valid for one tree version.
+#[derive(Clone, Copy)]
+struct Cursor {
+    key: Key,
+    tree_version: u64,
+    index: u32,
+    node: NodeId,
+}
+
 struct StaticList {
     object: v8::Weak<v8::Object>,
     nodes: Box<[NodeId]>,
@@ -89,7 +100,7 @@ const OBJECTS: usize = 32;
 pub(crate) struct Collections {
     snapshots: Vec<Snapshot>,
     next_snapshot: usize,
-    lists: HashMap<u32, StaticList>,
+    lists: FastMap<u32, StaticList>,
     next_list: u32,
     /// Number of lists at which dead ones are looked for.
     sweep_at: usize,
@@ -100,9 +111,14 @@ pub(crate) struct Collections {
     /// Recently made live collection objects, so that `el.childNodes` in a
     /// loop does not allocate.
     objects: Vec<Option<(Key, v8::Global<v8::Object>)>>,
+    /// Where the last walk over a child list ended, for `list[i]; list[i + 1]`
+    /// loops that change the tree in between.
+    cursor: Option<Cursor>,
+    /// The last counted length of a child list.
+    length: Option<(Key, u64, u32)>,
     /// Names used by tag and class collections; keys hold an index into this.
     args: Vec<Atom>,
-    arg_index: HashMap<Atom, u32>,
+    arg_index: FastMap<Atom, u32>,
 }
 
 impl Collections {
@@ -139,6 +155,8 @@ impl Collections {
     pub fn drop_caches(&mut self) {
         self.objects.clear();
         self.snapshots.clear();
+        self.cursor = None;
+        self.length = None;
     }
 
     fn object_slot(key: Key) -> usize {
@@ -196,7 +214,7 @@ impl Collections {
             alive
         });
         if self.lists.is_empty() {
-            self.lists = HashMap::new();
+            self.lists = FastMap::default();
         }
         (before - self.list_bytes) as i64
     }
@@ -261,16 +279,90 @@ pub(crate) fn with_nodes<R>(state: &mut State, key: Key, f: impl FnOnce(&[NodeId
     f(&c.snapshots[slot].nodes)
 }
 
-/// The node at `index`. Access to the first child skips the snapshot, so
-/// `while (list[0]) remove(list[0])` is linear.
+/// Walks this far before a snapshot of the whole list is made instead.
+const WALK: u32 = 256;
+
+/// The node at `index`.
+///
+/// Child lists are not snapshotted for each change of the tree: a loop that
+/// moves nodes and looks at `list[i]` in between would copy the list for every
+/// step. Instead a fresh snapshot is used if there is one, else the position is
+/// found by walking from the start or from the last position. Only repeated
+/// reads of a far index in an unchanged tree make a snapshot.
 pub(crate) fn item(state: &mut State, key: Key, index: u32) -> Option<NodeId> {
-    if index == 0 && key.kind == Kind::ChildNodes {
-        return state.doc.first_child(key.root);
+    let direct = matches!(key.kind, Kind::ChildNodes | Kind::Children);
+    if !direct {
+        return with_nodes(state, key, |n| n.get(index as usize).copied());
     }
-    if index == 0 && key.kind == Kind::Children {
-        return state.doc.first_element_child(key.root);
+    let elements = key.kind == Kind::Children;
+    let first = |doc: &Document| {
+        if elements {
+            doc.first_element_child(key.root)
+        } else {
+            doc.first_child(key.root)
+        }
+    };
+    if index == 0 {
+        return first(&state.doc);
     }
-    with_nodes(state, key, |n| n.get(index as usize).copied())
+    let version = state.index.tree_version;
+    let c = &state.collections;
+    if let Some(hit) = c.snapshots.iter().find(|s| s.key == key && s.tree_version == version) {
+        return hit.nodes.get(index as usize).copied();
+    }
+    let next = |doc: &Document, n: NodeId| {
+        if elements {
+            doc.next_element_sibling(n)
+        } else {
+            doc.next_sibling(n)
+        }
+    };
+    let cursor = c.cursor.filter(|cur| cur.key == key);
+    let (mut at, mut node) = match cursor {
+        Some(cur) if cur.tree_version == version && cur.index <= index => {
+            if index - cur.index > WALK {
+                return with_nodes(state, key, |n| n.get(index as usize).copied());
+            }
+            (cur.index, cur.node)
+        }
+        // The cursor is behind, or from before a change: start over.
+        Some(cur) if cur.tree_version == version => {
+            return with_nodes(state, key, |n| n.get(index as usize).copied());
+        }
+        _ => (0, first(&state.doc)?),
+    };
+    while at < index {
+        node = next(&state.doc, node)?;
+        at += 1;
+    }
+    state.collections.cursor = Some(Cursor {
+        key,
+        tree_version: version,
+        index,
+        node,
+    });
+    Some(node)
+}
+
+/// The number of entries.
+pub(crate) fn length(state: &mut State, key: Key) -> usize {
+    if !matches!(key.kind, Kind::ChildNodes | Kind::Children) {
+        return with_nodes(state, key, |n| n.len());
+    }
+    let version = state.index.tree_version;
+    if let Some((k, v, n)) = state.collections.length {
+        if k == key && v == version {
+            return n as usize;
+        }
+    }
+    let doc = &state.doc;
+    let n = if key.kind == Kind::Children {
+        doc.children(key.root).filter(|&c| doc.is_element(c)).count()
+    } else {
+        doc.children(key.root).count()
+    };
+    state.collections.length = Some((key, version, n as u32));
+    n
 }
 
 fn compute(doc: &Document, args: &[Atom], key: Key) -> Vec<NodeId> {

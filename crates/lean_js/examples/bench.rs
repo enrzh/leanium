@@ -80,6 +80,71 @@ const DOM: &[(&str, &str)] = &[
     ),
 ];
 
+
+/// Workloads that look like what UI frameworks do to a table of rows. They
+/// share their variables (`var`) and run in the order given.
+const FRAMEWORK: &[(&str, &str)] = &[
+    (
+        "rows: create 10k x 3 cells + attrs",
+        "var table = document.createElement('table'), tbody = document.createElement('tbody'); table.appendChild(tbody); document.body.appendChild(table); \
+         var makeRows = (n, from) => { const f = document.createDocumentFragment(); for (let i = 0; i < n; i++) { const tr = document.createElement('tr'); tr.setAttribute('data-id', String(from + i)); tr.className = i % 2 ? 'odd' : 'even'; for (let c = 0; c < 3; c++) { const td = document.createElement('td'); td.setAttribute('data-c', c); td.textContent = 'cell ' + (from + i) + ':' + c; tr.appendChild(td); } f.appendChild(tr); } return f; }; \
+         tbody.appendChild(makeRows(10000, 0)); tbody.childNodes.length",
+    ),
+    (
+        "rows: replace all 10k",
+        "const fresh = makeRows(10000, 10000); tbody.textContent = ''; tbody.appendChild(fresh); tbody.firstChild.getAttribute('data-id') + tbody.children.length",
+    ),
+    (
+        "rows: toggle class on every 10th x20",
+        "{ const rows = tbody.children; let on = 0; for (let r = 0; r < 20; r++) for (let i = 0; i < rows.length; i += 10) { rows[i].classList.toggle('sel'); on += rows[i].classList.contains('sel') ? 1 : 0; } on }",
+    ),
+    (
+        "rows: attribute + dataset reads 10k x 5",
+        "{ let n = 0; for (let r = 0; r < 5; r++) for (let e = tbody.firstChild; e; e = e.nextSibling) n += e.getAttribute('data-id').length + e.dataset.id.length + e.className.length + (e.hasAttribute('data-x') ? 1 : 0); n }",
+    ),
+    (
+        "keyed reorder of 1k rows x10",
+        "{ const ul = document.createElement('ul'); document.body.appendChild(ul); const byKey = new Map(); const keys = []; for (let i = 0; i < 1000; i++) { const li = document.createElement('li'); li.textContent = 'row ' + i; byKey.set(i, li); keys.push(i); ul.appendChild(li); } \
+         let seed = 7, moved = 0; for (let round = 0; round < 10; round++) { for (let i = keys.length - 1; i > 0; i--) { seed = seed * 16807 % 2147483647; const j = seed % (i + 1); [keys[i], keys[j]] = [keys[j], keys[i]]; } \
+         for (let i = 0; i < keys.length; i++) { const el = byKey.get(keys[i]); const at = ul.childNodes[i]; if (at !== el) { ul.insertBefore(el, at); moved++; } } } ul.remove(); moved > 0 && ul.childNodes.length }",
+    ),
+    (
+        "innerHTML of a 1k-row table x10",
+        "{ let html = ''; for (let i = 0; i < 1000; i++) html += '<tr class=\"r\"><td>' + i + '</td><td>name ' + i + '</td><td><a href=\"#' + i + '\">link</a></td></tr>'; const t = document.createElement('tbody'); for (let r = 0; r < 10; r++) t.innerHTML = html; t.rows ? 0 : t.children.length }",
+    ),
+    (
+        "dispatch through 20 ancestors x10k",
+        "{ let leaf = document.body; const chain = []; for (let i = 0; i < 20; i++) { const d = document.createElement('div'); leaf.appendChild(d); chain.push(d); leaf = d; } let n = 0; for (const d of chain) d.addEventListener('ping', () => n++); for (let i = 0; i < 1e4; i++) leaf.dispatchEvent(new Event('ping', { bubbles: true })); n }",
+    ),
+    (
+        "rows: remove all 10k one by one",
+        "{ let n = 0; while (tbody.firstChild) { tbody.removeChild(tbody.firstChild); n++; } n }",
+    ),
+];
+
+
+/// Cost of single native calls, 1M each, to see what a binding call costs.
+const NATIVES: &[(&str, &str)] = &[
+    (
+        "setup",
+        "var e = document.createElement('div'); e.setAttribute('data-k', 'value'); e.setAttribute('class', 'a b c'); e.id = 'x'; e.appendChild(document.createElement('span')); document.body.appendChild(e); var s = 0; 1",
+    ),
+    ("nodeType getter 1M", "for (let i = 0; i < 1e6; i++) s += e.nodeType; s"),
+    ("hasAttributes() 1M", "for (let i = 0; i < 1e6; i++) s += e.hasAttributes() ? 1 : 0; s"),
+    ("getAttribute hit 1M", "for (let i = 0; i < 1e6; i++) s += e.getAttribute('data-k').length; s"),
+    ("getAttribute miss 1M", "for (let i = 0; i < 1e6; i++) s += e.getAttribute('data-none') === null ? 1 : 0; s"),
+    ("getAttribute built name 1M", "for (let i = 0; i < 1e6; i++) s += e.getAttribute('data-' + 'k').length; s"),
+    ("id getter 1M", "for (let i = 0; i < 1e6; i++) s += e.id.length; s"),
+    ("className getter 1M", "for (let i = 0; i < 1e6; i++) s += e.className.length; s"),
+    ("firstChild 1M", "for (let i = 0; i < 1e6; i++) s += e.firstChild.nodeType; s"),
+    ("classList.contains 1M", "for (let i = 0; i < 1e6; i++) s += e.classList.contains('b') ? 1 : 0; s"),
+    ("dataset read 1M", "for (let i = 0; i < 1e6; i++) s += e.dataset.k.length; s"),
+    ("getElementById 1M", "for (let i = 0; i < 1e6; i++) s += document.getElementById('x').nodeType; s"),
+    ("querySelector('#x') 100k", "for (let i = 0; i < 1e5; i++) s += document.querySelector('#x').nodeType; s"),
+    ("setAttribute same value 1M", "for (let i = 0; i < 1e6; i++) e.setAttribute('data-k', 'value'); 1"),
+    ("textContent set 1M", "for (let i = 0; i < 1e6; i++) e.firstChild.textContent = 'text'; 1"),
+];
+
 /// Physical footprint of this process in MB, as Activity Monitor shows it.
 fn footprint() -> f64 {
     let out = Command::new("/usr/bin/footprint")
@@ -155,6 +220,15 @@ fn startup(config: JsConfig) {
 
 /// Runs each script `rounds` times in fresh runtimes and prints the best.
 fn suite(config: JsConfig, cases: &[(&str, &str)], rounds: usize) {
+    // `BENCH_ONLY=a,b` keeps the cases whose name contains one of the texts, for
+    // profiling one of them; cases that need earlier ones then fail.
+    let only = std::env::var("BENCH_ONLY").ok();
+    let cases: Vec<(&str, &str)> = cases
+        .iter()
+        .copied()
+        .filter(|(name, _)| only.as_deref().is_none_or(|o| o.split(',').any(|o| name.contains(o))))
+        .collect();
+    let cases = &cases[..];
     let mut best = vec![f64::INFINITY; cases.len()];
     let mut last = None;
     let mut values = Vec::new();
@@ -204,7 +278,7 @@ fn suite(config: JsConfig, cases: &[(&str, &str)], rounds: usize) {
 /// here, each round is a fresh global (an iframe) and the best one counts.
 fn html() {
     println!("<!DOCTYPE html><body><pre id=out></pre><script>const suites = {{");
-    for (name, cases) in [("micro", MICRO), ("dom", DOM)] {
+    for (name, cases) in [("micro", MICRO), ("dom", DOM), ("frameworks", FRAMEWORK), ("natives", NATIVES)] {
         println!("{name}: [");
         for (case, source) in cases {
             println!("[{case:?}, {:?}],", format!("{{{source}}}"));
@@ -249,12 +323,14 @@ fn main() {
         match what {
             "startup" => startup(config),
             "micro" => suite(config, MICRO, rounds),
+            "frameworks" => suite(config, FRAMEWORK, rounds),
+            "natives" => suite(config, NATIVES, rounds),
             _ => suite(config, DOM, rounds),
         }
         return;
     }
     let exe = std::env::current_exe().expect("own path");
-    for what in ["startup", "micro", "dom"] {
+    for what in ["startup", "micro", "dom", "frameworks", "natives"] {
         for mode in ["jit", "jitless"] {
             for heap in ["default", "small"] {
                 let status = Command::new(&exe).args(["one", mode, heap, what]).status();

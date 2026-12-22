@@ -1,7 +1,7 @@
 //! The state shared between the runtime and its V8 callbacks.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -79,8 +79,12 @@ pub(crate) struct State {
     pub collect_at: usize,
 }
 
-/// Detached wrappers tolerated before a collection pass is considered.
-pub(crate) const MIN_COLLECT: usize = 20_000;
+/// Detached wrappers tolerated before a collection pass is considered. A pass
+/// runs a full GC, so it must not interrupt a script that builds a table of
+/// 10,000 rows with 3 cells in a fragment (40,000 wrappers that are all still
+/// reachable); the price is up to this many wrappers, and about twice as many
+/// nodes, kept until the pass.
+pub(crate) const MIN_COLLECT: usize = 45_000;
 
 #[derive(Default)]
 pub(crate) struct Hooks {
@@ -268,7 +272,7 @@ impl WrapperTable {
 
 /// Parsed selectors by source text.
 #[derive(Default)]
-pub(crate) struct SelectorCache(HashMap<Box<str>, Rc<SelectorList>>);
+pub(crate) struct SelectorCache(crate::fastmap::FastMap<Box<str>, Rc<SelectorList>>);
 
 impl SelectorCache {
     pub fn get(&mut self, src: &str, doc: &mut Document) -> Result<Rc<SelectorList>, String> {
@@ -286,6 +290,6 @@ impl SelectorCache {
     }
 
     pub fn clear(&mut self) {
-        self.0 = HashMap::new();
+        self.0 = Default::default();
     }
 }
