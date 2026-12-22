@@ -24,5 +24,9 @@ lean_layout = { path = "../lean_layout" }
 lean_js = { path = "../lean_js" }
 # Character encoding of style sheets (already in the tree through lean_dom).
 encoding_rs = "0.8.44"
+# Hashes for subresource integrity and content security policies. Both are
+# already in the tree through lean_net (ring: Apache-2.0 AND ISC).
+ring = "0.17"
+base64 = "0.22"
 # Safe wrapper around getrusage for the peak-memory figure in `--stats`.
 nix = { version = "0.30", default-features = false, features = ["resource"] }

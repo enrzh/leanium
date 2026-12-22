@@ -11,6 +11,7 @@ use lean_style::{BackgroundImage, Display, MediaQueryList, StyleContext, StyleMa
 use crate::options::{Budget, LoadOptions};
 use crate::page::{LoadedImage, LoadedImages, ResourceError, ResourceKind};
 use crate::pool::{fetch_all, Job};
+use crate::security::{Destination, PageSecurity, SubresourceRequest};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
 
 /// Formats the image store can decode.
@@ -78,20 +79,20 @@ fn hidden(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
 
 /// Everything the page wants, in discovery order: `<img>` first, then CSS backgrounds.
 struct Wanted {
-    order: Vec<String>,
+    order: Vec<SubresourceRequest>,
     index: HashMap<String, usize>,
     nodes: Vec<(NodeId, usize)>,
 }
 
 impl Wanted {
-    fn add(&mut self, url: Url) -> usize {
-        let key = String::from(url);
-        if let Some(&i) = self.index.get(&key) {
+    /// An image used twice is fetched as its first user asks for it.
+    fn add(&mut self, request: SubresourceRequest) -> usize {
+        if let Some(&i) = self.index.get(request.url.as_str()) {
             return i;
         }
         let i = self.order.len();
-        self.index.insert(key.clone(), i);
-        self.order.push(key);
+        self.index.insert(request.url.to_string(), i);
+        self.order.push(request);
         i
     }
 }
@@ -100,10 +101,10 @@ impl Wanted {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_images(
     client: &Client,
+    page: &PageSecurity,
     doc: &Document,
     styles: &StyleMap,
     base: &Url,
-    page_url: &Url,
     cx: &StyleContext,
     opts: &LoadOptions,
     budget: &Budget,
@@ -135,7 +136,7 @@ pub(crate) fn load_images(
         let Some(href) = pick_image_source(doc, node, cx) else { continue };
         match resolve_url(Some(base), &href) {
             Some(url) => {
-                let i = wanted.add(url);
+                let i = wanted.add(SubresourceRequest::of_element(url, Destination::Image, doc, node));
                 wanted.nodes.push((node, i));
             }
             None => unresolved(&href, errors),
@@ -145,26 +146,25 @@ pub(crate) fn load_images(
         for layer in style.visual.background_image.iter() {
             if let BackgroundImage::Url(u) = layer {
                 if let Some(url) = resolve_url(Some(base), u) {
-                    wanted.add(url);
+                    wanted.add(SubresourceRequest::new(url, Destination::Image));
                 }
             }
         }
     }
 
-    let referrer = matches!(page_url.scheme(), "http" | "https").then(|| page_url.to_string());
     let jobs: Vec<Job> = wanted
         .order
-        .iter()
-        .map(|url| Job {
-            url: url.clone(),
-            accept: ACCEPT_IMAGE,
-            max_bytes: opts.max_image_bytes,
-            timeout: opts.request_timeout,
-            referrer: referrer.clone(),
-            custom: None,
+        .into_iter()
+        .map(|mut request| {
+            request.accept = ACCEPT_IMAGE;
+            Job {
+                request,
+                max_bytes: opts.max_image_bytes,
+                timeout: opts.request_timeout,
+            }
         })
         .collect();
-    let results = fetch_all(client, &jobs, opts.workers, budget);
+    let results = fetch_all(client, page, &jobs, opts.workers, budget);
     let mut fail = |url: &str, message: String| {
         errors.push(ResourceError {
             url: url.chars().take(160).collect(),
@@ -172,8 +172,9 @@ pub(crate) fn load_images(
             message,
         });
     };
-    for (url, res) in wanted.order.iter().zip(results) {
-        let resp = match res {
+    for (job, res) in jobs.iter().zip(results) {
+        let url = job.request.url.as_str();
+        let resp = match res.map(|r| r.into_internal()) {
             Ok(r) if (200..300).contains(&r.status) => r,
             Ok(r) => {
                 fail(url, format!("HTTP {}", r.status));
@@ -188,14 +189,14 @@ pub(crate) fn load_images(
         match images.store.add(Arc::<[u8]>::from(resp.body)) {
             Ok(id) => {
                 let (width, height) = images.store.size(id).unwrap_or((0, 0));
-                images.by_url.insert(url.clone(), LoadedImage { id, width, height, bytes });
+                images.by_url.insert(url.to_owned(), LoadedImage { id, width, height, bytes });
             }
             Err(ImageError::Unsupported(why)) => fail(url, format!("unsupported image: {why}")),
             Err(e) => fail(url, e.to_string()),
         }
     }
     for (node, i) in wanted.nodes {
-        images.by_node.insert(node, wanted.order[i].clone());
+        images.by_node.insert(node, jobs[i].request.url.to_string());
     }
     images
 }

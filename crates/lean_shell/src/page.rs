@@ -11,6 +11,7 @@ use lean_style::{SheetSet, StyleMap, Url};
 
 use crate::options::Viewport;
 use crate::scripts::ScriptReport;
+use crate::security::{Initiator, PageSecurity};
 
 /// What kind of resource an error is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,11 +189,22 @@ pub struct LoadedPage {
     pub errors: Vec<ResourceError>,
     /// What scripts did; `None` if none ran.
     pub scripts: Option<ScriptReport>,
+    /// Origin and policies. Its [`warnings`](PageSecurity::warnings) list what
+    /// was blocked, requests of scripts included.
+    pub security: PageSecurity,
     /// Styles computed during the load, kept for the first [`style`](crate::style) call.
     pub(crate) styles: RefCell<Option<(Viewport, StyleMap)>>,
 }
 
 impl LoadedPage {
+    /// For [`LoadOptions::initiator`](crate::LoadOptions::initiator) of a load that a link on this page starts.
+    pub fn as_initiator(&self) -> Initiator {
+        Initiator {
+            url: self.url.clone(),
+            referrer_policy: self.security.referrer_policy(),
+        }
+    }
+
     /// The text of the first `<title>`, whitespace collapsed.
     pub fn title(&self) -> Option<String> {
         let doc = &self.document;

@@ -1,0 +1,813 @@
+//! The gate every sub-resource and script request goes through, after "main
+//! fetch" and "HTTP fetch" of the Fetch standard.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use lean_dom::{atoms as a, Document, NodeId};
+use lean_net::{
+    AddressPolicy, Client, CookieContext, NetError, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS,
+};
+use lean_style::Url;
+
+use super::csp::{declared_type, CspSubject, CspUse};
+use super::integrity::{integrity_matches, parse_integrity};
+use super::navigate::redirect_target;
+use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
+use super::page::{element_nonce, short, PageSecurity};
+
+/// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
+/// longest one accepted.
+const PREFLIGHT_SECS: (u64, u64) = (5, 7200);
+const MAX_PREFLIGHTS: usize = 256;
+
+/// What a response is used for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destination {
+    /// A classic script.
+    Script,
+    /// A module script or one of its imports.
+    Module,
+    /// A style sheet.
+    Style,
+    /// An image.
+    Image,
+    /// `fetch` and `XMLHttpRequest`: the page's own code reads it.
+    Connect,
+}
+
+impl Destination {
+    fn csp(self) -> CspUse {
+        match self {
+            Destination::Script | Destination::Module => CspUse::Script,
+            Destination::Style => CspUse::Style,
+            Destination::Image => CspUse::Image,
+            Destination::Connect => CspUse::Connect,
+        }
+    }
+}
+
+/// Whether other origins may be asked, and whether they have to agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestMode {
+    /// Any origin; the page cannot read what comes from others.
+    NoCors,
+    /// Other origins have to allow it (CORS).
+    Cors,
+    /// Only the page's own origin.
+    SameOrigin,
+}
+
+/// When cookies are sent and stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Credentials {
+    /// Never.
+    Omit,
+    /// To the page's own origin only.
+    SameOrigin,
+    /// Always, as far as the `SameSite` rules allow.
+    Include,
+}
+
+/// A request made on behalf of a page.
+#[derive(Clone, Debug)]
+pub struct SubresourceRequest {
+    /// The absolute URL.
+    pub url: Url,
+    /// What it is for.
+    pub destination: Destination,
+    /// Its CORS mode.
+    pub mode: RequestMode,
+    /// Its credentials mode.
+    pub credentials: Credentials,
+    /// The method, `GET` by default.
+    pub method: String,
+    /// Headers chosen by script. Those it may not set are left out.
+    pub headers: Vec<(String, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+    /// `integrity` attributes, each of which has to match.
+    pub integrity: Vec<String>,
+    /// The `nonce` for content security policies.
+    pub nonce: String,
+    /// Whether the element was in the document, not inserted by script.
+    pub parser_inserted: bool,
+    /// The policy of the element, if it has one of its own.
+    pub referrer_policy: Option<ReferrerPolicy>,
+    /// The `Accept` header, unless script sets one.
+    pub accept: &'static str,
+}
+
+impl SubresourceRequest {
+    /// A `GET` with the mode and credentials that elements without a
+    /// `crossorigin` attribute, or `fetch()` without options, use.
+    pub fn new(url: Url, destination: Destination) -> SubresourceRequest {
+        let cors = matches!(destination, Destination::Module | Destination::Connect);
+        SubresourceRequest {
+            url,
+            destination,
+            mode: if cors { RequestMode::Cors } else { RequestMode::NoCors },
+            credentials: if cors { Credentials::SameOrigin } else { Credentials::Include },
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            integrity: Vec::new(),
+            nonce: String::new(),
+            parser_inserted: true,
+            referrer_policy: None,
+            accept: "*/*",
+        }
+    }
+
+    /// The request of an element: heeds `crossorigin`, `integrity`, `nonce`
+    /// and `referrerpolicy`.
+    pub(crate) fn of_element(url: Url, destination: Destination, doc: &Document, node: NodeId) -> SubresourceRequest {
+        let mut request = SubresourceRequest::new(url, destination);
+        if let Some(value) = doc.attr(node, a::CROSSORIGIN) {
+            request.mode = RequestMode::Cors;
+            request.credentials = if value.trim().eq_ignore_ascii_case("use-credentials") {
+                Credentials::Include
+            } else {
+                Credentials::SameOrigin
+            };
+        }
+        if destination != Destination::Image {
+            let integrity = doc.attr(node, a::INTEGRITY).unwrap_or("");
+            if !integrity.trim().is_empty() {
+                request.integrity.push(integrity.to_owned());
+            }
+            request.nonce = element_nonce(doc, node).to_owned();
+        }
+        request.referrer_policy = doc.attr(node, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse);
+        request
+    }
+}
+
+/// How much of a response the page may see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tainting {
+    /// Everything but `Set-Cookie`: it is from the page's own origin.
+    Basic,
+    /// Body, status and the headers that the server exposes.
+    Cors,
+    /// Nothing.
+    Opaque,
+}
+
+/// A response that passed all checks.
+#[derive(Clone, Debug)]
+pub struct SubresourceResponse {
+    response: Response,
+    /// What script may see of it.
+    pub tainting: Tainting,
+    /// Whether there was a redirect on the way.
+    pub redirected: bool,
+    exposed: Vec<String>,
+}
+
+impl SubresourceResponse {
+    /// Size of the body.
+    pub(crate) fn body_len(&self) -> usize {
+        self.response.body.len()
+    }
+
+    /// The whole response, for the engine's own use (drawing, running). Must
+    /// not be handed to script; that is what [`filtered`](Self::filtered) is for.
+    pub fn into_internal(self) -> Response {
+        self.response
+    }
+
+    /// The response as script may see it.
+    pub fn filtered(self) -> Response {
+        let mut r = self.response;
+        match self.tainting {
+            Tainting::Opaque => Response {
+                status: 0,
+                headers: Vec::new(),
+                body: Vec::new(),
+                final_url: String::new(),
+                mime: String::new(),
+                charset: None,
+            },
+            tainting => {
+                r.headers.retain(|(name, _)| {
+                    let name = name.to_ascii_lowercase();
+                    !matches!(name.as_str(), "set-cookie" | "set-cookie2")
+                        && (tainting == Tainting::Basic
+                            || is_safelisted_response_header(&name)
+                            || self.exposed.iter().any(|e| *e == name || e == "*"))
+                });
+                r
+            }
+        }
+    }
+}
+
+fn is_safelisted_response_header(name: &str) -> bool {
+    matches!(
+        name,
+        "cache-control" | "content-language" | "content-length" | "content-type" | "expires" | "last-modified" | "pragma"
+    )
+}
+
+enum Failure {
+    /// A rule forbids it.
+    Refused(String),
+    /// The network's fault.
+    Network(String),
+}
+
+impl From<NetError> for Failure {
+    fn from(e: NetError) -> Failure {
+        match e {
+            NetError::Blocked(_) => Failure::Refused(e.to_string()),
+            _ => Failure::Network(e.to_string()),
+        }
+    }
+}
+
+fn refuse<T>(why: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure::Refused(why.into()))
+}
+
+/// Fetches a resource for a page. The error says why it cannot be used; script
+/// must be told no more than that there was one.
+pub fn fetch_subresource(
+    client: &Client,
+    page: &PageSecurity,
+    request: &SubresourceRequest,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<SubresourceResponse, String> {
+    run(client, page, request, timeout, max_bytes).map_err(|failure| match failure {
+        Failure::Refused(why) => {
+            page.warn(format!("{}: {why}", short(request.url.as_str())));
+            why
+        }
+        Failure::Network(why) => why,
+    })
+}
+
+fn run(
+    client: &Client,
+    page: &PageSecurity,
+    request: &SubresourceRequest,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<SubresourceResponse, Failure> {
+    let deadline = Instant::now() + timeout;
+    let own = &page.origin;
+    let mut url = request.url.clone();
+    let mut method = request.method.clone();
+    if ["CONNECT", "TRACE", "TRACK"].iter().any(|m| method.eq_ignore_ascii_case(m)) {
+        return refuse("the method is not allowed");
+    }
+    let mut body = request.body.clone();
+    let mut headers: Vec<(String, String)> =
+        request.headers.iter().filter(|(k, v)| !is_forbidden(k, v)).cloned().collect();
+    let mut referrer_policy = request.referrer_policy.unwrap_or(page.referrer_policy);
+    let mut tainting = Tainting::Basic;
+    let mut tainted_origin = false;
+    let mut cross_site = false;
+    let mut redirects = 0;
+
+    let (response, exposed) = loop {
+        upgrade(page, &mut url, request.destination)?;
+        let subject = CspSubject {
+            nonce: &request.nonce,
+            integrity: request.integrity.first().map_or("", String::as_str),
+            parser_inserted: request.parser_inserted,
+            redirected: redirects > 0,
+        };
+        page.check_url(request.destination.csp(), &url, subject).map_err(Failure::Refused)?;
+
+        match url.scheme() {
+            "data" => {}
+            "file" => {
+                // A page in a file may show others next to it, but not read them.
+                if page.url.scheme() != "file" || request.mode != RequestMode::NoCors {
+                    return refuse("files cannot be read from here");
+                }
+            }
+            "http" | "https" => {
+                if page.url.scheme() == "file" && request.destination == Destination::Connect {
+                    return refuse("scripts of a local file may not use the network");
+                }
+                let same = own.is_origin_of(&url);
+                if !same && has_credentials(&url) {
+                    return refuse("the URL contains a user name or password");
+                }
+                if !(same && tainting == Tainting::Basic) {
+                    tainting = match request.mode {
+                        RequestMode::SameOrigin => return refuse("the resource is on another origin"),
+                        RequestMode::NoCors => Tainting::Opaque,
+                        RequestMode::Cors => Tainting::Cors,
+                    };
+                }
+            }
+            _ => return refuse("the URL is not allowed"),
+        }
+
+        let left = deadline.saturating_duration_since(Instant::now());
+        let mut req = Request::get(url.as_str());
+        req.timeout = Some(left);
+        req.max_response_bytes = Some(max_bytes);
+        if matches!(url.scheme(), "data" | "file") {
+            break (client.fetch(&req)?, Vec::new());
+        }
+
+        let origin = if tainted_origin { "null".to_owned() } else { own.to_string() };
+        let include = match request.credentials {
+            Credentials::Omit => false,
+            Credentials::SameOrigin => tainting == Tainting::Basic,
+            Credentials::Include => true,
+        };
+        cross_site |= !own.same_site(&Origin::of(&url));
+        let referer = referrer_policy.referer(&page.url, &url);
+        let cors = tainting == Tainting::Cors;
+        if cors {
+            let call = Preflight { url: &url, origin: &origin, method: &method, headers: &headers, include };
+            call.ensure(client, page, referer.as_deref(), left)?;
+        }
+
+        req.method.clone_from(&method);
+        req.headers.clone_from(&headers);
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) {
+            req.headers.push(("Accept".into(), request.accept.into()));
+        }
+        if cors || !matches!(method.as_str(), "GET" | "HEAD") {
+            req.headers.push(("Origin".into(), origin.clone()));
+        }
+        req.headers.extend(referer.map(|r| ("Referer".into(), r)));
+        req.body.clone_from(&body);
+        req.redirects = RedirectMode::Manual;
+        req.cookies = match (include, cross_site) {
+            (false, _) => RequestCookies::Omit,
+            (true, false) => RequestCookies::Send(CookieContext::SameSite),
+            (true, true) => RequestCookies::Send(CookieContext::CrossSiteSubresource),
+        };
+        req.addresses = AddressPolicy::AtLeast(page.space);
+        // A copy fetched for one site, origin or credentials mode is not for another.
+        let asker = if cors { origin.as_str() } else { "-" };
+        req.cache_partition = Some(format!("{}|{asker}|{include}", own.site()));
+        let response = client.fetch(&req)?;
+
+        if cors {
+            cors_check(&response, &origin, include).map_err(Failure::Refused)?;
+        } else if tainting == Tainting::Opaque {
+            resource_policy_check(&response, own, &url).map_err(Failure::Refused)?;
+        }
+
+        let Some(next) = redirect_target(response.status, response.header("location"), &url) else {
+            let mut exposed = Vec::new();
+            if cors {
+                exposed = tokens(&response, "access-control-expose-headers").unwrap_or_default();
+                exposed.iter_mut().for_each(|e| e.make_ascii_lowercase());
+                // With credentials the star is only a name.
+                exposed.retain(|e| e != "*" || request.credentials != Credentials::Include);
+            }
+            break (response, exposed);
+        };
+        let next = next.map_err(Failure::Network)?;
+        redirects += 1;
+        if redirects > MAX_REDIRECTS {
+            return Err(NetError::TooManyRedirects.into());
+        }
+        if !matches!(next.scheme(), "http" | "https") {
+            return refuse(format!("redirected to a {}: URL", next.scheme()));
+        }
+        if has_credentials(&next) && (cors || (request.mode == RequestMode::Cors && !own.is_origin_of(&next))) {
+            return refuse("redirected to a URL with a user name or password");
+        }
+        let status = response.status;
+        if (matches!(status, 301 | 302) && method == "POST")
+            || (status == 303 && !matches!(method.as_str(), "GET" | "HEAD"))
+        {
+            method = "GET".into();
+            body.clear();
+            headers.retain(|(k, _)| {
+                let k = k.to_ascii_lowercase();
+                !matches!(k.as_str(), "content-type" | "content-encoding" | "content-language" | "content-location")
+            });
+        }
+        let here = Origin::of(&url);
+        if !here.is_origin_of(&next) {
+            headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            tainted_origin |= here != *own;
+        }
+        if let Some(policy) = response.header("referrer-policy").and_then(ReferrerPolicy::parse) {
+            referrer_policy = policy;
+        }
+        url = next;
+    };
+
+    // Other statuses are errors for the caller anyway.
+    if (200..300).contains(&response.status) {
+        type_check(&response, request.destination).map_err(Failure::Refused)?;
+        for integrity in request.integrity.iter().filter(|i| !parse_integrity(i).is_empty()) {
+            if tainting == Tainting::Opaque {
+                return refuse("integrity can only be checked with CORS; the element needs a crossorigin attribute");
+            }
+            if !integrity_matches(integrity, &response.body) {
+                return refuse("the content does not match the integrity attribute");
+            }
+        }
+    }
+    Ok(SubresourceResponse { response, tainting, redirected: redirects > 0, exposed })
+}
+
+fn has_credentials(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// Mixed Content: on a secure page, images are fetched over https instead, and
+/// everything else that is not secure is refused. With
+/// `upgrade-insecure-requests` all of it is upgraded.
+fn upgrade(page: &PageSecurity, url: &mut Url, destination: Destination) -> Result<(), Failure> {
+    if url.scheme() != "http" {
+        return Ok(());
+    }
+    let mixed = page.is_secure() && !is_trustworthy(url);
+    let named = url.domain().is_some();
+    if page.upgrades_requests() && !is_trustworthy(url) || (mixed && named && destination == Destination::Image) {
+        if url.set_scheme("https").is_err() {
+            return refuse("mixed content: the page is secure, the resource is not");
+        }
+        page.warn(format!("{}: fetched over https instead of http", short(url.as_str())));
+    } else if mixed {
+        return refuse("mixed content: the page is secure, the resource is not");
+    }
+    Ok(())
+}
+
+/// All values of a header as one; `None` if it is missing.
+fn combined(response: &Response, name: &str) -> Option<String> {
+    let values: Vec<&str> =
+        response.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim()).collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// A comma-separated list of tokens. `None` if the header is malformed.
+fn tokens(response: &Response, name: &str) -> Option<Vec<String>> {
+    let Some(value) = combined(response, name) else { return Some(Vec::new()) };
+    let items = value.split(',').map(str::trim).filter(|t| !t.is_empty());
+    items.map(|t| t.bytes().all(is_token_byte).then(|| t.to_owned())).collect()
+}
+
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+/// The CORS check.
+fn cors_check(response: &Response, origin: &str, include: bool) -> Result<(), String> {
+    let Some(allowed) = combined(response, "access-control-allow-origin") else {
+        return Err("CORS: the server does not allow it (no Access-Control-Allow-Origin)".into());
+    };
+    if allowed == "*" && !include {
+        return Ok(());
+    }
+    if allowed != origin {
+        return Err(format!("CORS: the server allows '{}', not '{origin}'", short(&allowed)));
+    }
+    if include && combined(response, "access-control-allow-credentials").as_deref() != Some("true") {
+        return Err("CORS: the server does not allow credentials".into());
+    }
+    Ok(())
+}
+
+/// `Cross-Origin-Resource-Policy`, for responses the page did not have to be allowed to read.
+fn resource_policy_check(response: &Response, own: &Origin, url: &Url) -> Result<(), String> {
+    let ok = match combined(response, "cross-origin-resource-policy").as_deref() {
+        Some("same-origin") => own.is_origin_of(url),
+        Some("same-site") => {
+            let secure = matches!(own, Origin::Tuple { scheme, .. } if scheme == "https");
+            own.same_site_any_scheme(&Origin::of(url)) && (secure || url.scheme() != "https")
+        }
+        _ => true,
+    };
+    ok.then_some(()).ok_or_else(|| "refused by the server's Cross-Origin-Resource-Policy".into())
+}
+
+/// Refuses scripts and style sheets that say they are something else.
+fn type_check(response: &Response, destination: Destination) -> Result<(), String> {
+    let declared = declared_type(&response.headers);
+    let kind = declared.as_deref().unwrap_or("");
+    let nosniff = combined(response, "x-content-type-options")
+        .is_some_and(|v| v.split(',').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff")));
+    let bad = match destination {
+        // Files have the type their name suggests, or none.
+        Destination::Module => !is_javascript(kind),
+        Destination::Script => {
+            let never = ["image/", "audio/", "video/"].iter().any(|p| kind.starts_with(p)) || kind == "text/csv";
+            never || (nosniff && !is_javascript(kind))
+        }
+        Destination::Style => nosniff && kind != "text/css",
+        Destination::Image | Destination::Connect => false,
+    };
+    if !bad {
+        return Ok(());
+    }
+    let what = if destination == Destination::Style { "style sheet" } else { "script" };
+    let kind = if kind.is_empty() { "no type" } else { kind };
+    Err(format!("not a {what} ({kind}{})", if nosniff { ", nosniff" } else { "" }))
+}
+
+fn is_javascript(mime: &str) -> bool {
+    matches!(
+        mime,
+        "text/javascript"
+            | "application/javascript"
+            | "application/x-javascript"
+            | "text/ecmascript"
+            | "application/ecmascript"
+            | "application/x-ecmascript"
+            | "text/x-javascript"
+            | "text/x-ecmascript"
+            | "text/jscript"
+            | "text/livescript"
+            | "text/javascript1.0"
+            | "text/javascript1.1"
+            | "text/javascript1.2"
+            | "text/javascript1.3"
+            | "text/javascript1.4"
+            | "text/javascript1.5"
+    )
+}
+
+/// Headers script may not set ("forbidden request-header").
+fn is_forbidden(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let overrides = matches!(name.as_str(), "x-http-method" | "x-http-method-override" | "x-method-override");
+    matches!(
+        name.as_str(),
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "access-control-request-private-network"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "set-cookie"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "via"
+    ) || name.starts_with("proxy-")
+        || name.starts_with("sec-")
+        || (overrides
+            && value.split(',').any(|m| {
+                let m = m.trim();
+                ["connect", "trace", "track"].iter().any(|bad| m.eq_ignore_ascii_case(bad))
+            }))
+}
+
+/// Whether a header may go to another origin without asking first.
+fn is_safelisted_header(name: &str, value: &str) -> bool {
+    let unsafe_byte = |b: u8| (b < 0x20 && b != b'\t') || b"\"():<>?@[\\]{}\x7f".contains(&b);
+    if value.len() > 128 {
+        return false;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "accept" => !value.bytes().any(unsafe_byte),
+        "accept-language" | "content-language" => {
+            value.bytes().all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b))
+        }
+        "content-type" => {
+            let essence = value.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            !value.bytes().any(unsafe_byte)
+                && matches!(
+                    essence.as_str(),
+                    "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+                )
+        }
+        "range" => value.strip_prefix("bytes=").and_then(|r| r.split_once('-')).is_some_and(|(from, to)| {
+            let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+            !from.is_empty() && digits(from) && digits(to)
+        }),
+        _ => false,
+    }
+}
+
+/// Lower-case names of the headers that need a preflight, sorted.
+fn unsafe_headers(headers: &[(String, String)]) -> Vec<String> {
+    let (safe, other): (Vec<_>, Vec<_>) = headers.iter().partition(|(k, v)| is_safelisted_header(k, v));
+    let mut names: Vec<String> = other.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+    if safe.iter().map(|(_, v)| v.len()).sum::<usize>() > 1024 {
+        names.extend(safe.iter().map(|(k, _)| k.to_ascii_lowercase()));
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+/// What servers have said about requests with side effects, by origin, URL and
+/// credentials mode.
+pub(super) type Preflights = HashMap<(String, String, bool), Grant>;
+
+/// The answer to a preflight.
+#[derive(Clone, Debug)]
+pub(super) struct Grant {
+    until: Instant,
+    methods: Vec<String>,
+    headers: Vec<String>,
+}
+
+impl Grant {
+    fn covers(&self, method: &str, names: &[String], include: bool) -> Result<(), String> {
+        let star = |list: &[String]| !include && list.iter().any(|x| x == "*");
+        let method_ok = matches!(method, "GET" | "HEAD" | "POST")
+            || self.methods.iter().any(|m| m == method)
+            || star(&self.methods);
+        if !method_ok {
+            return Err(format!("CORS: the server does not allow the method {method}"));
+        }
+        for name in names {
+            let listed = self.headers.iter().any(|h| h.eq_ignore_ascii_case(name));
+            if !listed && (name == "authorization" || !star(&self.headers)) {
+                return Err(format!("CORS: the server does not allow the header '{name}'"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A cross-origin request that may need to be announced.
+struct Preflight<'a> {
+    url: &'a Url,
+    origin: &'a str,
+    method: &'a str,
+    headers: &'a [(String, String)],
+    include: bool,
+}
+
+impl Preflight<'_> {
+    fn ensure(
+        &self,
+        client: &Client,
+        page: &PageSecurity,
+        referer: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(), Failure> {
+        let names = unsafe_headers(self.headers);
+        if names.is_empty() && matches!(self.method, "GET" | "HEAD" | "POST") {
+            return Ok(());
+        }
+        let key = (self.origin.to_owned(), self.url.to_string(), self.include);
+        let known = page.preflights().get(&key).cloned();
+        if known.is_some_and(|g| g.until > Instant::now() && g.covers(self.method, &names, self.include).is_ok()) {
+            return Ok(());
+        }
+        let mut req = Request::get(self.url.as_str());
+        req.method = "OPTIONS".into();
+        req.timeout = Some(timeout);
+        req.max_response_bytes = Some(1 << 20);
+        req.redirects = RedirectMode::Manual;
+        req.cookies = RequestCookies::Omit;
+        req.addresses = AddressPolicy::AtLeast(page.space);
+        let mut header = |name: &str, value: &str| req.headers.push((name.into(), value.into()));
+        header("Accept", "*/*");
+        header("Origin", self.origin);
+        header("Access-Control-Request-Method", self.method);
+        if !names.is_empty() {
+            header("Access-Control-Request-Headers", &names.join(","));
+        }
+        if let Some(r) = referer {
+            header("Referer", r);
+        }
+        let response = client.fetch(&req)?;
+        cors_check(&response, self.origin, self.include).map_err(|e| Failure::Refused(format!("preflight: {e}")))?;
+        if !(200..300).contains(&response.status) {
+            return refuse(format!("preflight: CORS: HTTP {}", response.status));
+        }
+        let list = |name| tokens(&response, name).ok_or_else(|| Failure::Refused(format!("preflight: malformed {name}")));
+        let secs = combined(&response, "access-control-max-age").and_then(|v| v.parse::<u64>().ok());
+        let secs = secs.unwrap_or(PREFLIGHT_SECS.0).min(PREFLIGHT_SECS.1);
+        let grant = Grant {
+            until: Instant::now() + Duration::from_secs(secs),
+            methods: list("access-control-allow-methods")?,
+            headers: list("access-control-allow-headers")?,
+        };
+        grant.covers(self.method, &names, self.include).map_err(|e| Failure::Refused(format!("preflight: {e}")))?;
+        let mut cache = page.preflights();
+        if cache.len() >= MAX_PREFLIGHTS {
+            cache.clear();
+        }
+        cache.insert(key, grant);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_rules() {
+        let long = "x".repeat(129);
+        // name, value, forbidden, safelisted
+        let cases = [
+            ("Cookie", "a=1", true, false),
+            ("Sec-Fetch-Site", "none", true, false),
+            ("Proxy-X", "1", true, false),
+            ("X-HTTP-Method-Override", "GET, trace", true, false),
+            ("X-HTTP-Method-Override", "PUT", false, false),
+            ("Accept", "text/html", false, true),
+            ("Accept", "text/{html}", false, false),
+            ("Accept", long.as_str(), false, false),
+            ("Accept-Language", "de, en;q=0.5", false, true),
+            ("Accept-Language", "de/x", false, false),
+            ("Content-Type", "Text/Plain; charset=utf-8", false, true),
+            ("Content-Type", "application/json", false, false),
+            ("Range", "bytes=0-10", false, true),
+            ("Range", "bytes=-10", false, false),
+            ("Authorization", "x", false, false),
+            ("X-Own", "", false, false),
+        ];
+        for (name, value, forbidden, safe) in cases {
+            assert_eq!(is_forbidden(name, value), forbidden, "{name}: {value}");
+            assert_eq!(is_safelisted_header(name, value), safe, "{name}: {value}");
+        }
+        let many: Vec<_> = (0..9).map(|_| ("Accept".to_owned(), "x".repeat(120))).collect();
+        assert_eq!(unsafe_headers(&many), ["accept"]);
+    }
+
+    #[test]
+    fn grants() {
+        let grant = |methods: &str, headers: &str| Grant {
+            until: Instant::now(),
+            methods: methods.split(' ').map(str::to_owned).collect(),
+            headers: headers.split(' ').map(str::to_owned).collect(),
+        };
+        // methods, headers, method, unsafe headers, with credentials, allowed
+        let cases = [
+            ("PUT", "", "PUT", "", false, true),
+            ("PUT", "", "DELETE", "", false, false),
+            ("put", "", "PUT", "", false, false),
+            ("*", "", "DELETE", "", false, true),
+            ("*", "", "DELETE", "", true, false),
+            ("", "X-A", "POST", "x-a", false, true),
+            ("", "X-A", "POST", "x-a x-b", false, false),
+            ("", "*", "GET", "x-a", false, true),
+            ("", "*", "GET", "x-a", true, false),
+            ("", "*", "GET", "authorization", false, false),
+            ("", "* authorization", "GET", "authorization x-b", false, true),
+        ];
+        for (methods, headers, method, names, include, want) in cases {
+            let names: Vec<String> = names.split_whitespace().map(str::to_owned).collect();
+            let got = grant(methods, headers).covers(method, &names, include);
+            assert_eq!(got.is_ok(), want, "{methods}|{headers} for {method} {names:?} {include}");
+        }
+    }
+
+    #[test]
+    fn declared_types() {
+        // destination, type, nosniff, allowed
+        use Destination::*;
+        let cases = [
+            (Script, "text/javascript", true, true),
+            (Script, "TEXT/JavaScript; charset=x", true, true),
+            (Script, "text/plain", false, true),
+            (Script, "text/plain", true, false),
+            (Script, "", false, true),
+            (Script, "", true, false),
+            (Script, "image/png", false, false),
+            (Script, "audio/x", false, false),
+            (Script, "video/mp4", false, false),
+            (Script, "text/csv", false, false),
+            (Module, "text/plain", false, false),
+            (Module, "application/javascript", false, true),
+            (Style, "text/plain", true, false),
+            (Style, "text/css", true, true),
+            (Image, "text/plain", true, true),
+            (Connect, "image/png", true, true),
+        ];
+        for (destination, mime, nosniff, want) in cases {
+            let mut headers = Vec::new();
+            if !mime.is_empty() {
+                headers.push(("Content-Type".to_owned(), mime.to_owned()));
+            }
+            if nosniff {
+                headers.push(("X-Content-Type-Options".to_owned(), "NoSniff".to_owned()));
+            }
+            let r = Response {
+                status: 200,
+                headers,
+                body: vec![],
+                final_url: String::new(),
+                mime: String::new(),
+                charset: None,
+            };
+            assert_eq!(type_check(&r, destination).is_ok(), want, "{destination:?} {mime} {nosniff}");
+        }
+    }
+}

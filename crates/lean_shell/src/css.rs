@@ -13,6 +13,7 @@ use lean_style::{
 use crate::options::{Budget, LoadOptions};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{fetch_all, fetch_one, Job};
+use crate::security::{Destination, PageSecurity, SubresourceRequest, SubresourceResponse, Tainting};
 
 pub(crate) const ACCEPT_CSS: &str = "text/css,*/*;q=0.1";
 /// Longest chain of `@import`s that is prefetched wave by wave.
@@ -31,7 +32,7 @@ pub(crate) fn document_base(doc: &Document, url: &Url) -> Url {
 
 /// What `collect_sheets` will ask for first: `<link rel=stylesheet>` hrefs and
 /// the `@import`s of inline `<style>`, with the same filters it applies.
-fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Vec<String> {
+fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Vec<SubresourceRequest> {
     let media_ok = |n| {
         doc.attr(n, a::MEDIA)
             .is_none_or(|m| MediaQueryList::parse(m).matches(cx))
@@ -51,7 +52,7 @@ fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Ve
                 {
                     css.push_str(doc.text(c).unwrap_or(""));
                 }
-                urls.extend(imports_of(&css, Some(base), quirks, cx));
+                urls.extend(imports_of(&css, Some(base), quirks, cx).iter().filter_map(|u| import_request(u)));
             }
             Some(a::LINK) if doc.is_html_element(id) => {
                 let rel = doc.attr(id, a::REL).unwrap_or("");
@@ -74,7 +75,7 @@ fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Ve
                     .filter(|h| !h.is_empty())
                 {
                     if let Ok(u) = base.join(href) {
-                        urls.push(String::from(u));
+                        urls.push(SubresourceRequest::of_element(u, Destination::Style, doc, id));
                     }
                 }
             }
@@ -82,6 +83,11 @@ fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Ve
         }
     }
     urls
+}
+
+/// The request for an `@import`: it has no attributes of its own.
+fn import_request(url: &str) -> Option<SubresourceRequest> {
+    Url::parse(url).ok().map(|u| SubresourceRequest::new(u, Destination::Style))
 }
 
 /// Absolute URLs of the `@import`s that apply, parsing only if the text has one.
@@ -106,6 +112,21 @@ fn imports_of(css: &str, base: Option<&Url>, quirks: bool, cx: &StyleContext) ->
         .filter(|i| i.media.matches(cx))
         .map(|i| i.url.to_string())
         .collect()
+}
+
+/// Takes only responses that say they are style sheets, or say nothing. Pages
+/// in quirks mode may use their own files whatever their type.
+pub(crate) fn sheet_response(res: Result<SubresourceResponse, String>, quirks: bool) -> Result<Response, String> {
+    let res = res?;
+    let lenient = quirks && res.tainting == Tainting::Basic;
+    let resp = res.into_internal();
+    let declared = resp.header("content-type").and_then(|t| lean_net::parse_content_type(t).0);
+    match declared {
+        Some(t) if (200..300).contains(&resp.status) && t != "text/css" && !lenient => {
+            Err(format!("not a style sheet ({t})"))
+        }
+        _ => Ok(resp),
+    }
 }
 
 /// Decodes a fetched sheet, or says why it is unusable.
@@ -146,8 +167,8 @@ pub(crate) type CssCache = HashMap<String, Option<LoadedCss>>;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_sheets(
     client: &Client,
+    page: &PageSecurity,
     doc: &Document,
-    page_url: &Url,
     base: &Url,
     cx: &StyleContext,
     opts: &LoadOptions,
@@ -157,28 +178,35 @@ pub(crate) fn load_sheets(
     keep: bool,
 ) -> CssOutcome {
     let quirks = doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
-    let referrer = matches!(page_url.scheme(), "http" | "https").then(|| page_url.to_string());
-    let job = |url: String| Job {
-        url,
-        accept: ACCEPT_CSS,
-        max_bytes: opts.max_stylesheet_bytes,
-        timeout: opts.request_timeout,
-        referrer: referrer.clone(),
-        custom: None,
+    let job = |mut request: SubresourceRequest| {
+        request.accept = ACCEPT_CSS;
+        Job {
+            request,
+            max_bytes: opts.max_stylesheet_bytes,
+            timeout: opts.request_timeout,
+        }
     };
 
     let mut seen: HashSet<String> = HashSet::new();
-    let mut frontier = first_wave(doc, base, cx, quirks);
+    let mut frontier: Vec<SubresourceRequest> = Vec::new();
+    for request in first_wave(doc, base, cx, quirks) {
+        // The result is shared by all links to the URL, so it has to satisfy each.
+        match frontier.iter_mut().find(|f| f.url == request.url) {
+            Some(first) => first.integrity.extend(request.integrity),
+            None => frontier.push(request),
+        }
+    }
     for _ in 0..MAX_WAVES {
-        frontier.retain(|u| seen.insert(u.clone()));
+        frontier.retain(|r| seen.insert(r.url.to_string()));
         if frontier.is_empty() {
             break;
         }
         let mut next = Vec::new();
         let import_base =
             |url: &str, css: &LoadedCss| Url::parse(css.final_url.as_deref().unwrap_or(url)).ok();
-        frontier.retain(|url| match cache.get(url) {
+        frontier.retain(|r| match cache.get(r.url.as_str()) {
             Some(known) => {
+                let url = r.url.as_str();
                 if let Some(css) = known {
                     next.extend(imports_of(
                         &css.text,
@@ -191,18 +219,19 @@ pub(crate) fn load_sheets(
             }
             None => true,
         });
-        let jobs: Vec<Job> = frontier.iter().cloned().map(job).collect();
-        let results = fetch_all(client, &jobs, opts.workers, budget);
-        for (url, res) in frontier.iter().zip(results) {
-            match decode_css(url, res) {
+        let jobs: Vec<Job> = frontier.drain(..).map(job).collect();
+        let results = fetch_all(client, page, &jobs, opts.workers, budget);
+        for (job, res) in jobs.iter().zip(results) {
+            let url = job.request.url.to_string();
+            match decode_css(&url, sheet_response(res, quirks)) {
                 Ok(css) => {
                     next.extend(imports_of(
                         &css.text,
-                        import_base(url, &css).as_ref(),
+                        import_base(&url, &css).as_ref(),
                         quirks,
                         cx,
                     ));
-                    cache.insert(url.clone(), Some(css));
+                    cache.insert(url, Some(css));
                 }
                 Err(message) => {
                     errors.push(ResourceError {
@@ -210,11 +239,11 @@ pub(crate) fn load_sheets(
                         kind: ResourceKind::Stylesheet,
                         message,
                     });
-                    cache.insert(url.clone(), None);
+                    cache.insert(url, None);
                 }
             }
         }
-        frontier = next;
+        frontier = next.iter().filter_map(|u| import_request(u)).collect();
     }
 
     // `collect_sheets` asks for sheets one at a time; serve them from the
@@ -233,7 +262,10 @@ pub(crate) fn load_sheets(
             return found;
         }
         late.set(late.get() + 1);
-        match decode_css(url, fetch_one(client, &job(url.to_owned()), budget)) {
+        let fetched = import_request(url)
+            .ok_or_else(|| "invalid URL".to_owned())
+            .and_then(|request| fetch_one(client, page, &job(request), budget));
+        match decode_css(url, sheet_response(fetched, quirks)) {
             Ok(css) => Some(css),
             Err(message) => {
                 late_errors.borrow_mut().push(ResourceError {
@@ -311,7 +343,8 @@ mod tests {
           <style>@import "f.css"; p{}</style><style>p{}</style></head>"#;
         let doc = lean_dom::parse_html(html, None);
         let base = Url::parse("https://a.test/x/").unwrap();
-        let urls = first_wave(&doc, &base, &cx(), false);
+        let wave = first_wave(&doc, &base, &cx(), false);
+        let urls: Vec<_> = wave.iter().map(|r| r.url.as_str()).collect();
         assert_eq!(
             urls,
             vec!["https://a.test/x/a.css", "https://a.test/x/f.css"]

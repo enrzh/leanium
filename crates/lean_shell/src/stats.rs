@@ -71,7 +71,8 @@ pub fn stats_json(s: &StatsInput) -> String {
             p.counts.resources_requested as u64,
         )
         .uint("css_late_fetches", p.counts.css_late_fetches as u64)
-        .uint("resource_errors", p.errors.len() as u64);
+        .uint("resource_errors", p.errors.len() as u64)
+        .uint("security_warnings", p.security.warnings().len() as u64);
     let memory = JsonObject::new()
         .object(
             "dom",

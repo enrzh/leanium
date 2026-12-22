@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lean_dom::{parse_html_with, ParseOptions};
-use lean_net::{Client, ClientConfig, Request};
+use lean_net::{Client, ClientConfig, MemoryCookieJar};
 use lean_style::{compute_styles_with, StyleContext, StyleMap};
 
 use crate::css::{document_base, load_sheets, sheet_signature, CssCache};
@@ -15,6 +15,7 @@ use crate::page::{
     LoadCounts, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
 };
 use crate::scripts::{plan, run_scripts, start_fetches, ScriptInput, ScriptOutcome};
+use crate::security::{fetch_document, PageSecurity};
 use crate::urls::parse_input_url;
 
 /// Loads pages. Sub-resources are fetched on a bounded pool of threads.
@@ -31,10 +32,12 @@ impl Default for PageLoader {
 impl PageLoader {
     /// A loader with its own client. The client's response cache is off:
     /// the loader fetches each URL once per page, and cached copies would
-    /// only duplicate the bytes the image store holds.
+    /// only duplicate the bytes the image store holds. Cookies are kept in
+    /// memory for as long as the loader lives.
     pub fn new() -> Self {
         Self::with_config(ClientConfig {
             cache_budget_bytes: 0,
+            cookie_jar: Some(Arc::new(MemoryCookieJar::new())),
             ..ClientConfig::default()
         })
     }
@@ -70,13 +73,18 @@ impl PageLoader {
         let mut timings = Timings::default();
 
         // Document.
-        let mut req = Request::get(url.as_str());
-        req.timeout = Some(opts.overall_deadline);
-        req.max_response_bytes = Some(opts.max_document_bytes);
-        let resp = self.client.fetch(&req).map_err(|e| PageError::Fetch {
+        let fetched = fetch_document(
+            &self.client,
+            &url,
+            opts.initiator.as_ref(),
+            opts.overall_deadline,
+            opts.max_document_bytes,
+        )
+        .map_err(|message| PageError::Fetch {
             url: url.to_string(),
-            message: e.to_string(),
+            message,
         })?;
+        let resp = fetched.response;
         timings.fetch_document = started.elapsed();
         let network = matches!(url.scheme(), "http" | "https");
         budget.record_document(resp.body.len(), network);
@@ -89,6 +97,8 @@ impl PageLoader {
             });
         }
         let final_url = lean_style::Url::parse(&resp.final_url).unwrap_or_else(|_| url.clone());
+        let mut security = PageSecurity::new(&final_url, &resp.headers, fetched.address_space);
+        let scripting = opts.scripts.enabled && security.allows_scripts();
 
         // Parse.
         let t = Instant::now();
@@ -96,10 +106,13 @@ impl PageLoader {
             &resp.body,
             &ParseOptions {
                 encoding_hint: resp.charset.as_deref(),
-                scripting: opts.scripts.enabled,
+                scripting,
             },
         );
         drop(resp);
+        security.add_meta(&document);
+        security.sanitize(&mut document);
+        let mut security = Arc::new(security);
         timings.parse = t.elapsed();
         let mut base_url = document_base(&document, &final_url);
 
@@ -107,20 +120,18 @@ impl PageLoader {
         let vp = opts.viewport;
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(final_url.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
-        let plan = opts
-            .scripts
-            .enabled
-            .then(|| plan(&document, &base_url))
+        let plan = scripting
+            .then(|| plan(&document, &base_url, &security))
             .flatten();
         let fetcher = plan
             .as_ref()
-            .map(|p| start_fetches(p, &self.client, &budget, &final_url, opts));
+            .map(|p| start_fetches(p, &self.client, &security, &budget, opts));
         let t = Instant::now();
         let mut cache = CssCache::new();
         let mut css = load_sheets(
             &self.client,
+            &security,
             &document,
-            &final_url,
             &base_url,
             &cx,
             opts,
@@ -138,6 +149,7 @@ impl PageLoader {
             let input = ScriptInput {
                 plan,
                 page_url: &final_url,
+                security: &security,
                 cx: &cx,
                 opts,
                 fetcher,
@@ -156,13 +168,18 @@ impl PageLoader {
             });
             document = outcome.document;
             css.sheets = outcome.sheets;
+            // Scripts can add policies, but not take any away.
+            Arc::make_mut(&mut security).add_meta(&document);
             base_url = document_base(&document, &final_url);
+            if base_url != final_url && !security.allows_base(&base_url) {
+                base_url = final_url.clone();
+            }
             if outcome.signature != Some(sheet_signature(&document)) {
                 cache = outcome.css;
                 css = load_sheets(
                     &self.client,
+                    &security,
                     &document,
-                    &final_url,
                     &base_url,
                     &cx,
                     opts,
@@ -181,7 +198,7 @@ impl PageLoader {
             scripts = Some(outcome.report);
             timings.scripts = t.elapsed();
         }
-        if opts.scripts.enabled {
+        if scripting {
             clear_noscript(&mut document);
         }
 
@@ -194,10 +211,10 @@ impl PageLoader {
         let t = Instant::now();
         let images: LoadedImages = load_images(
             &self.client,
+            &security,
             &document,
             &styles,
             &base_url,
-            &final_url,
             &cx,
             opts,
             &budget,
@@ -224,6 +241,7 @@ impl PageLoader {
             counts,
             errors,
             scripts,
+            security: Arc::unwrap_or_clone(security),
             styles: RefCell::new(Some((vp, styles))),
         })
     }

@@ -1,0 +1,746 @@
+//! The security rules, against local servers. Names ending in `.test` lead to
+//! one of two servers on 127.0.0.1: an "inside" one, which counts as what it
+//! is, and an "outside" one, which plays the public internet.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use lean_dom::atoms;
+use lean_net::{AddressSpace, Client, ClientConfig, CookieContext, CookieJar, MemoryCookieJar};
+use lean_shell::security::{
+    fetch_subresource, Credentials, Destination, Initiator, PageSecurity, ReferrerPolicy, RequestMode,
+    SubresourceRequest, SubresourceResponse, Tainting,
+};
+use lean_shell::{LoadOptions, LoadedPage, PageLoader};
+use lean_style::Url;
+
+#[derive(Clone, Debug)]
+struct Seen {
+    method: String,
+    /// `http://host:port/path`.
+    url: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+}
+
+/// Status, header lines, body.
+type Reply = (u16, String, Vec<u8>);
+
+fn reply(headers: &str, body: &str) -> Reply {
+    (200, headers.to_owned(), body.as_bytes().to_vec())
+}
+
+struct Server {
+    addr: SocketAddr,
+    log: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Server {
+    fn start(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (handler, seen) = (Arc::new(handler), log.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (handler, seen) = (handler.clone(), seen.clone());
+                std::thread::spawn(move || answer(stream, &*handler, &seen));
+            }
+        });
+        Server { addr, log }
+    }
+
+    fn take(&self) -> Vec<Seen> {
+        std::mem::take(&mut self.log.lock().unwrap())
+    }
+
+    /// Method and URL of the requests so far.
+    fn urls(&self) -> Vec<String> {
+        self.take().iter().map(|r| format!("{} {}", r.method, r.url)).collect()
+    }
+}
+
+fn answer(mut stream: TcpStream, handler: &dyn Fn(&Seen) -> Reply, log: &Mutex<Vec<Seen>>) {
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 2048]);
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+        if buf[0] == 0x16 {
+            return; // TLS, which this server does not speak.
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let (method, path) = (first.next().unwrap_or("").to_owned(), first.next().unwrap_or("").to_owned());
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let mut seen = Seen { method, url: String::new(), headers, body: String::new() };
+    seen.url = format!("http://{}{path}", seen.header("host").unwrap_or(""));
+    let length: usize = seen.header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    while buf.len() < end + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    seen.body = String::from_utf8_lossy(&buf[end..]).into_owned();
+    log.lock().unwrap().push(seen.clone());
+    let (status, extra, body) = handler(&seen);
+    let extra = extra.trim().lines().map(|l| format!("{}\r\n", l.trim())).collect::<String>();
+    let head = format!("HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+}
+
+/// Two servers and the configuration that makes names lead there.
+struct World {
+    outside: Server,
+    inside: Server,
+    /// What names were looked up, with ports.
+    lookups: Arc<Mutex<Vec<(String, u16)>>>,
+}
+
+fn world(handler: impl Fn(&Seen) -> Reply + Clone + Send + Sync + 'static) -> World {
+    World {
+        outside: Server::start(handler.clone()),
+        inside: Server::start(handler),
+        lookups: Arc::default(),
+    }
+}
+
+impl World {
+    fn config(&self) -> ClientConfig {
+        let (outside, inside, lookups) = (self.outside.addr, self.inside.addr, self.lookups.clone());
+        ClientConfig {
+            cache_budget_bytes: 0,
+            test_address_spaces: vec![(outside, AddressSpace::Public)],
+            test_resolver: Some(Arc::new(move |host, port| {
+                lookups.lock().unwrap().push((host.to_owned(), port));
+                host.ends_with(".test").then(|| vec![if host.contains("inside") { inside } else { outside }])
+            })),
+            ..ClientConfig::default()
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::new(self.config())
+    }
+
+    fn load(&self, url: &str) -> LoadedPage {
+        PageLoader::with_config(self.config()).load(url, &LoadOptions::default()).unwrap()
+    }
+}
+
+fn u(s: &str) -> Url {
+    Url::parse(s).unwrap()
+}
+
+fn page(url: &str, headers: &[(&str, &str)]) -> PageSecurity {
+    let headers: Vec<_> = headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+    PageSecurity::new(&u(url), &headers, Some(AddressSpace::Public))
+}
+
+fn get(client: &Client, page: &PageSecurity, request: &SubresourceRequest) -> Result<SubresourceResponse, String> {
+    fetch_subresource(client, page, request, Duration::from_secs(5), 1 << 20)
+}
+
+fn title(p: &LoadedPage) -> String {
+    p.title().unwrap_or_default()
+}
+
+fn by_id(p: &LoadedPage, id: &str) -> String {
+    let doc = &p.document;
+    let node = doc.descendants(doc.root()).find(|&n| doc.attr(n, atoms::ID) == Some(id));
+    node.map(|n| doc.text_content(n)).unwrap_or_default()
+}
+
+#[test]
+fn cors_table() {
+    let w = world(|r| {
+        // The reply is spelled out in the query, with ';' between header lines.
+        let query = r.url.split_once('?').map_or("", |q| q.1).replace("%20", " ");
+        let (preflight, main) = query.split_once('!').unwrap_or((&query, &query));
+        reply(&if r.method == "OPTIONS" { preflight } else { main }.replace(';', "\n"), "secret")
+    });
+    let client = w.client();
+    const ME: &str = "access-control-allow-origin:http://a.test";
+    let me_creds = format!("{ME};access-control-allow-credentials:true");
+    let ok = |extra: &str| format!("{ME};{extra}!{ME}");
+    use Credentials::{Include, SameOrigin};
+    // server's headers (preflight!response), method, header, credentials, allowed, methods seen
+    let cases: Vec<(String, &str, &str, Credentials, bool, &str)> = vec![
+        (String::new(), "GET", "", SameOrigin, false, "GET"),
+        ("access-control-allow-origin:*".into(), "GET", "", SameOrigin, true, "GET"),
+        ("access-control-allow-origin:*".into(), "GET", "", Include, false, "GET"),
+        (ME.into(), "GET", "", SameOrigin, true, "GET"),
+        (ME.into(), "GET", "", Include, false, "GET"),
+        (me_creds.clone(), "GET", "", Include, true, "GET"),
+        (format!("{ME};access-control-allow-credentials:TRUE"), "GET", "", Include, false, "GET"),
+        ("access-control-allow-origin:http://b.test".into(), "GET", "", SameOrigin, false, "GET"),
+        ("access-control-allow-origin:null".into(), "GET", "", SameOrigin, false, "GET"),
+        (format!("{ME};{ME}"), "GET", "", SameOrigin, false, "GET"),
+        (String::new(), "POST", "content-type:text/plain", SameOrigin, false, "POST"),
+        // These have to be announced; without consent the request itself is never sent.
+        (String::new(), "POST", "content-type:application/json", SameOrigin, false, "OPTIONS"),
+        (String::new(), "DELETE", "", SameOrigin, false, "OPTIONS"),
+        (ME.into(), "DELETE", "", SameOrigin, false, "OPTIONS"),
+        (ME.into(), "GET", "x-own:1", SameOrigin, false, "OPTIONS"),
+        (ok("access-control-allow-methods:PUT,%20DELETE"), "DELETE", "", SameOrigin, true, "OPTIONS DELETE"),
+        (ok("access-control-allow-methods:PUT"), "DELETE", "", SameOrigin, false, "OPTIONS"),
+        (ok("access-control-allow-methods:*"), "DELETE", "", SameOrigin, true, "OPTIONS DELETE"),
+        (ok("access-control-allow-headers:X-Own"), "GET", "x-own:1", SameOrigin, true, "OPTIONS GET"),
+        (ok("access-control-allow-headers:*"), "GET", "x-own:1", SameOrigin, true, "OPTIONS GET"),
+        (ok("access-control-allow-headers:*"), "GET", "authorization:x", SameOrigin, false, "OPTIONS"),
+        (format!("{me_creds};access-control-allow-headers:*"), "GET", "x-own:1", Include, false, "OPTIONS"),
+        (format!("{me_creds};access-control-allow-headers:x-own"), "GET", "x-own:1", Include, true, "OPTIONS GET"),
+        // Allowed in advance, but the response itself says nothing.
+        (format!("{ME};access-control-allow-headers:x-own!"), "GET", "x-own:1", SameOrigin, false, "OPTIONS GET"),
+    ];
+    for (i, (server, method, header, credentials, allowed, methods)) in cases.into_iter().enumerate() {
+        let me = page("http://a.test/dir/page?q", &[]);
+        let mut r = SubresourceRequest::new(u(&format!("http://b.test/{i}?{server}")), Destination::Connect);
+        r.method = method.into();
+        r.credentials = credentials;
+        r.headers.extend(header.split_once(':').map(|(k, v)| (k.to_owned(), v.to_owned())));
+        let got = get(&client, &me, &r);
+        assert_eq!(got.is_ok(), allowed, "{i}: {server} {method} {header}: {got:?}");
+        assert_eq!(got.is_err(), !me.warnings().is_empty(), "{i}");
+        let seen = w.outside.take();
+        assert_eq!(seen.iter().map(|s| s.method.as_str()).collect::<Vec<_>>().join(" "), methods, "{i}: {server}");
+        for s in &seen {
+            assert_eq!(s.header("origin"), Some("http://a.test"), "{i}");
+            assert_eq!(s.header("referer"), Some("http://a.test/"), "{i}");
+        }
+        if methods.starts_with("OPTIONS") {
+            assert_eq!(seen[0].header("access-control-request-method"), Some(method));
+            assert_eq!(seen[0].header("access-control-request-headers"), header.split_once(':').map(|h| h.0));
+            assert_eq!(seen[0].header("x-own").or(seen[0].header("authorization")), None);
+        }
+    }
+    // Same origin: no consent needed, whatever the method.
+    let mut r = SubresourceRequest::new(u("http://a.test/x"), Destination::Connect);
+    r.method = "DELETE".into();
+    let got = get(&client, &page("http://a.test/", &[]), &r).unwrap();
+    assert_eq!((got.tainting, w.outside.urls()), (Tainting::Basic, vec!["DELETE http://a.test/x".to_owned()]));
+    r.url = u("http://b.test/x");
+    r.mode = RequestMode::SameOrigin;
+    assert!(get(&client, &page("http://a.test/", &[]), &r).is_err() && w.outside.take().is_empty());
+}
+
+#[test]
+fn preflights_are_remembered() {
+    let w = world(|r| {
+        let age = if r.url.ends_with("long") { "access-control-max-age: 60" } else { "access-control-max-age: 0" };
+        reply(&format!("access-control-allow-origin: *\naccess-control-allow-methods: PUT\n{age}"), "")
+    });
+    let (client, me) = (w.client(), page("http://a.test/", &[]));
+    let count = |path: &str, method: &str| {
+        let mut r = SubresourceRequest::new(u(&format!("http://b.test/{path}")), Destination::Connect);
+        r.method = method.into();
+        let _ = get(&client, &me, &r);
+        w.outside.take().iter().map(|s| s.method.clone()).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(count("long", "PUT"), "OPTIONS PUT");
+    assert_eq!(count("long", "PUT"), "PUT");
+    assert_eq!(count("long", "DELETE"), "OPTIONS", "the answer covers PUT only");
+    assert_eq!(count("none", "PUT"), "OPTIONS PUT");
+    assert_eq!(count("none", "PUT"), "OPTIONS PUT");
+}
+
+#[test]
+fn what_script_sees_of_a_response() {
+    let w = world(|r| {
+        let expose = if r.url.ends_with("star") { "*" } else { "X-Shown" };
+        reply(
+            &format!(
+                "access-control-allow-origin: http://a.test\naccess-control-allow-credentials: true\n\
+                 access-control-expose-headers: {expose}\ncontent-type: text/plain\nx-shown: 1\nx-hidden: 2\nset-cookie: s=1"
+            ),
+            "body",
+        )
+    });
+    let (client, me) = (w.client(), page("http://a.test/", &[]));
+    let see = |url: &str, mode, credentials| {
+        let mut r = SubresourceRequest::new(u(url), Destination::Connect);
+        (r.mode, r.credentials) = (mode, credentials);
+        let got = get(&client, &me, &r).unwrap();
+        let tainting = got.tainting;
+        let r = got.filtered();
+        let mut names: Vec<_> = r.headers.iter().map(|h| h.0.to_ascii_lowercase()).filter(|n| n.starts_with("x-") || n.contains("cookie") || n == "content-type").collect();
+        names.sort();
+        (tainting, r.status, r.body.len(), r.final_url.len(), names.join(" "))
+    };
+    use {Credentials::*, RequestMode::{Cors, NoCors}};
+    assert_eq!(see("http://a.test/", Cors, SameOrigin), (Tainting::Basic, 200, 4, 14, "content-type x-hidden x-shown".into()));
+    assert_eq!(see("http://b.test/", Cors, SameOrigin), (Tainting::Cors, 200, 4, 14, "content-type x-shown".into()));
+    assert_eq!(see("http://b.test/star", Cors, Omit), (Tainting::Cors, 200, 4, 18, "content-type x-hidden x-shown".into()));
+    assert_eq!(see("http://b.test/star", Cors, Include), (Tainting::Cors, 200, 4, 18, "content-type".into()));
+    assert_eq!(see("http://b.test/", NoCors, Include), (Tainting::Opaque, 0, 0, 0, String::new()));
+}
+
+#[test]
+fn redirects() {
+    // Hops are spelled out in the path: /b.test/c.test/end
+    let w = world(|r| {
+        let rest = r.url.splitn(4, '/').nth(3).unwrap_or("");
+        let cors = format!("access-control-allow-origin: {}", r.header("origin").unwrap_or("*"));
+        match rest.split_once('/') {
+            Some((to, rest)) => {
+                let to = if to == "file" { "file:///etc/hosts".into() } else { format!("http://{to}/{rest}") };
+                (302, format!("location: {to}\n{cors}"), vec![])
+            }
+            None if rest == "loop" => (302, format!("location: /loop\n{cors}"), vec![]),
+            None if rest == "mute" => reply("", "x"),
+            None => reply(&cors, "x"),
+        }
+    });
+    let client = w.client();
+    // Where the page asks, allowed, `Origin` sent on each hop
+    let cases = [
+        ("http://a.test/a.test/end", true, "- -"),
+        ("http://a.test/b.test/end", true, "- http://a.test"),
+        ("http://b.test/b.test/end", true, "http://a.test http://a.test"),
+        // The second origin did not choose the third: nobody is named.
+        ("http://b.test/c.test/end", true, "http://a.test null"),
+        ("http://b.test/a.test/end", true, "http://a.test null"),
+        ("http://a.test/b.test/mute", false, "- http://a.test"),
+        ("http://a.test/u:p@b.test/end", false, "-"),
+        ("http://a.test/file/x", false, "-"),
+    ];
+    for (url, allowed, origins) in cases {
+        let me = page("http://a.test/", &[]);
+        let mut r = SubresourceRequest::new(u(url), Destination::Connect);
+        r.headers.push(("Authorization".into(), "t".into()));
+        r.headers.retain(|_| url.starts_with("http://a.test"));
+        let got = get(&client, &me, &r);
+        assert_eq!(got.is_ok(), allowed, "{url}: {got:?}");
+        assert!(got.is_err() || got.unwrap().redirected);
+        let seen = w.outside.take();
+        let sent: Vec<_> = seen.iter().map(|s| s.header("origin").unwrap_or("-")).collect();
+        assert_eq!(sent.join(" "), origins, "{url}");
+        for s in &seen {
+            assert!(s.header("authorization").is_none() || s.url.starts_with("http://a.test/"), "{s:?}");
+        }
+    }
+    let r = SubresourceRequest::new(u("http://b.test/loop"), Destination::Connect);
+    assert!(get(&client, &page("http://a.test/", &[]), &r).is_err());
+    assert_eq!(w.outside.take().len(), 21);
+    // A form post turns into a GET on 302.
+    let mut r = SubresourceRequest::new(u("http://a.test/a.test/end"), Destination::Connect);
+    (r.method, r.body) = ("POST".into(), b"data".to_vec());
+    get(&client, &page("http://a.test/", &[]), &r).unwrap();
+    let seen = w.outside.take();
+    assert_eq!((seen[0].body.as_str(), seen[1].method.as_str(), seen[1].body.as_str()), ("data", "GET", ""));
+}
+
+#[test]
+fn the_private_network() {
+    let w = world(|r| {
+        if r.url.ends_with("/go") {
+            return (302, "location: http://inside.test/x\naccess-control-allow-origin: *".into(), vec![]);
+        }
+        reply("access-control-allow-origin: *\ncontent-type: text/javascript", "1")
+    });
+    let client = w.client();
+    let loopback = format!("http://127.0.0.1:{}/x", w.inside.addr.port());
+    let named = format!("http://localhost:{}/x", w.inside.addr.port());
+    let all = [Destination::Script, Destination::Module, Destination::Style, Destination::Image, Destination::Connect];
+    for url in ["http://inside.test/x", "http://a.test/go", &loopback, &named] {
+        for destination in all {
+            let me = page("http://a.test/", &[]);
+            let got = get(&client, &me, &SubresourceRequest::new(u(url), destination));
+            assert!(got.is_err() && me.warnings().len() == 1, "{url} {destination:?}: {got:?}");
+        }
+    }
+    assert!(w.inside.take().is_empty(), "nothing may arrive, not even a preflight");
+    // The same from a page that is itself inside.
+    let local = PageSecurity::new(&u("http://inside.test/"), &[], Some(AddressSpace::Loopback));
+    for url in ["http://inside.test/x", "http://a.test/go", &loopback] {
+        assert!(get(&client, &local, &SubresourceRequest::new(u(url), Destination::Connect)).is_ok(), "{url}");
+    }
+    // Unknown origin of the document (a proxy): the strict case.
+    let unknown = PageSecurity::new(&u("http://a.test/"), &[], None);
+    assert!(get(&client, &unknown, &SubresourceRequest::new(u(&loopback), Destination::Connect)).is_err());
+}
+
+#[test]
+fn dns_rebinding() {
+    let html = r#"<title>-</title><script src="/first.js"></script>
+        <script>setTimeout(() => fetch('/data').then(r => r.text()).then(t => { document.title = 'read ' + t },
+          e => { document.title = e.name + ': ' + e.message }), 50)</script>"#;
+    let handler = move |r: &Seen| match r.url.rsplit('/').next() {
+        Some("") => reply("content-type: text/html", html),
+        Some("first.js") => reply("content-type: text/javascript", ""),
+        _ => reply("content-type: text/plain", "secret"),
+    };
+    let w = world(handler);
+    // The page is from the outside server. Once it is there, its name points inside.
+    let (outside, inside) = (w.outside.addr, w.inside.addr);
+    let seen = w.outside.log.clone();
+    let config = ClientConfig {
+        test_resolver: Some(Arc::new(move |_, _| {
+            let loaded = seen.lock().unwrap().iter().any(|r| r.url.ends_with("first.js"));
+            Some(vec![if loaded { inside } else { outside }])
+        })),
+        ..w.config()
+    };
+    let p = PageLoader::with_config(config).load("http://rebind.test/", &LoadOptions::default()).unwrap();
+    assert_eq!(title(&p), "TypeError: Failed to fetch: network error");
+    assert!(w.inside.take().is_empty());
+    assert!(p.security.warnings().iter().any(|m| m.contains("private network")), "{:?}", p.security.warnings());
+}
+
+#[test]
+fn scripts_of_a_page() {
+    let html = r#"<title>-</title><p id=log></p><script>
+        const note = (name) => [r => { log.textContent += name + ' ok;' }, e => { log.textContent += name + ' ' + e.message + ';' }];
+        const all = [
+          fetch('/own').then(...note('own')),
+          fetch('http://b.test/closed').then(...note('closed')),
+          fetch('http://b.test/open').then(...note('open')),
+          fetch('http://b.test/closed', { method: 'PUT' }).then(...note('put')),
+          fetch('http://inside.test/open').then(...note('inside')),
+          import('http://b.test/closed').then(...note('import')),
+          import('http://b.test/open').then(...note('import-open')),
+          new Promise(done => { const x = new XMLHttpRequest(); x.onload = () => done(note('xhr')[0]()); x.onerror = () => { log.textContent += 'xhr error;'; done() };
+            x.open('GET', 'http://b.test/closed'); x.send(); }),
+        ];
+        Promise.all(all).then(() => { document.title = 'done' });</script>"#;
+    let w = world(move |r| {
+        if r.url == "http://a.test/" {
+            return reply("content-type: text/html", html);
+        }
+        let open = if r.url.ends_with("open") { "access-control-allow-origin: *" } else { "x: y" };
+        reply(&format!("content-type: text/javascript\n{open}"), "1")
+    });
+    let p = w.load("http://a.test/");
+    let log = by_id(&p, "log");
+    assert_eq!(title(&p), "done", "{log}");
+    for part in ["own ok", "open ok", "import-open ok", "xhr error", "closed Failed to fetch: network error", "put Failed to fetch: network error", "inside Failed to fetch: network error"] {
+        assert!(log.contains(&format!("{part};")), "{part}: {log}");
+    }
+    assert!(!log.contains(";import ok") && !log.starts_with("import ok"), "{log}");
+    let sent = w.outside.urls();
+    assert!(sent.contains(&"GET http://b.test/closed".into()) && sent.contains(&"OPTIONS http://b.test/closed".into()));
+    assert!(!sent.contains(&"PUT http://b.test/closed".into()));
+    assert!(w.inside.take().is_empty());
+    assert!(p.security.warnings().len() >= 3);
+}
+
+/// Notes in which context cookies were asked for and offered.
+#[derive(Default)]
+struct Contexts(Mutex<Vec<(String, &'static str, CookieContext)>>);
+
+impl CookieJar for Contexts {
+    fn cookies_for(&self, _: &Url) -> Option<String> {
+        None
+    }
+    fn store(&self, _: &Url, _: &[String]) {}
+    fn cookies_in(&self, url: &Url, ctx: CookieContext) -> Option<String> {
+        self.0.lock().unwrap().push((url.host_str().unwrap().into(), "send", ctx));
+        Some("k=v".into())
+    }
+    fn store_in(&self, url: &Url, _: &[String], ctx: CookieContext) {
+        self.0.lock().unwrap().push((url.host_str().unwrap().into(), "store", ctx));
+    }
+}
+
+#[test]
+fn cookie_contexts() {
+    use {CookieContext::*, Credentials::*, RequestMode::{Cors, NoCors}};
+    let w = world(|r| {
+        let cors = format!("access-control-allow-origin: {}\naccess-control-allow-credentials: true", r.header("origin").unwrap_or("*"));
+        reply(&format!("{cors}\nset-cookie: x=1"), "")
+    });
+    // target, mode, credentials, context
+    let cases = [
+        ("http://a.test/", NoCors, Include, Some(SameSite)),
+        ("http://img.a.test/", NoCors, Include, Some(SameSite)),
+        ("http://b.test/", NoCors, Include, Some(CrossSiteSubresource)),
+        ("http://a.test/", Cors, SameOrigin, Some(SameSite)),
+        ("http://img.a.test/", Cors, SameOrigin, None),
+        ("http://img.a.test/", Cors, Include, Some(SameSite)),
+        ("http://b.test/", Cors, SameOrigin, None),
+        ("http://b.test/", Cors, Include, Some(CrossSiteSubresource)),
+        ("http://a.test/", Cors, Omit, None),
+    ];
+    for (url, mode, credentials, want) in cases {
+        let jar = Arc::new(Contexts::default());
+        let client = Client::new(ClientConfig { cookie_jar: Some(jar.clone()), ..w.config() });
+        let mut r = SubresourceRequest::new(u(url), Destination::Image);
+        (r.mode, r.credentials) = (mode, credentials);
+        get(&client, &page("http://a.test/", &[]), &r).unwrap();
+        let host = u(url).host_str().unwrap().to_owned();
+        let calls = jar.0.lock().unwrap().clone();
+        let expected: Vec<_> = want.into_iter().flat_map(|c| [(host.clone(), "send", c), (host.clone(), "store", c)]).collect();
+        assert_eq!(calls, expected, "{url} {mode:?} {credentials:?}");
+        assert_eq!(w.outside.take()[0].header("cookie").is_some(), want.is_some());
+    }
+}
+
+#[test]
+fn cookies_of_documents_and_subresources() {
+    let html = r#"<title>-</title><link rel=stylesheet href="/s.css"><img src="http://b.test/i.png">
+        <script>document.title = 'cookies: ' + document.cookie; fetch('/api')</script>"#;
+    let w = world(move |r| {
+        if r.url.ends_with("/set") {
+            return reply("set-cookie: strict=1; SameSite=Strict\nset-cookie: plain=1\nset-cookie: h=1; HttpOnly\ncontent-type: text/html", "");
+        }
+        let mime = if r.url.ends_with(".css") { "text/css" } else { "text/html" };
+        reply(&format!("content-type: {mime}"), html)
+    });
+    let jar = Arc::new(MemoryCookieJar::new());
+    let loader = PageLoader::with_config(ClientConfig { cookie_jar: Some(jar.clone()), ..w.config() });
+    let mut opts = LoadOptions::default();
+    loader.load("http://a.test/set", &opts).unwrap();
+    loader.load("http://b.test/set", &opts).unwrap();
+    w.outside.take();
+    let cookies = |w: &World| -> Vec<(String, String)> {
+        let mut all: Vec<_> = w.outside.take().iter().map(|r| (r.url.clone(), r.header("cookie").unwrap_or("-").to_owned())).collect();
+        all.sort();
+        all
+    };
+    let everything = "strict=1; plain=1; h=1".to_owned();
+    let p = loader.load("http://a.test/", &opts).unwrap();
+    // Known gap: `document.cookie` does not see the jar (see scripts.rs), HttpOnly or not.
+    assert_eq!(title(&p), "cookies:");
+    assert_eq!(cookies(&w), [
+        ("http://a.test/".to_owned(), everything.clone()),
+        ("http://a.test/api".into(), everything.clone()),
+        ("http://a.test/s.css".into(), everything.clone()),
+        ("http://b.test/i.png".into(), "-".into()),
+    ]);
+    // Through a link: Strict cookies stay behind only if the link is on another site.
+    opts.scripts.enabled = false;
+    opts.load_images = false;
+    for (from, want, referer) in [("http://b.test/x?q", "plain=1; h=1", "http://b.test/"), ("http://www.a.test/x", &everything, "http://www.a.test/")] {
+        opts.initiator = Some(Initiator { url: u(from), referrer_policy: ReferrerPolicy::default() });
+        loader.load("http://a.test/", &opts).unwrap();
+        let first = w.outside.take().remove(0);
+        assert_eq!((first.header("cookie"), first.header("referer")), (Some(want), Some(referer)), "{from}");
+    }
+    // Nor may the web open files.
+    assert!(loader.load("file:///etc/hosts", &opts).is_err());
+    assert!(loader.load("data:text/html,x", &opts).is_err());
+}
+
+#[test]
+fn mixed_content() {
+    let w = world(|_| reply("content-type: text/css\naccess-control-allow-origin: *", ""));
+    let upgrade = [("Content-Security-Policy", "upgrade-insecure-requests")];
+    // page headers, destination, target, port looked up (None: refused before that)
+    use Destination::*;
+    let cases = [
+        (&[][..], Script, "http://b.test/", None),
+        (&[], Module, "http://b.test/", None),
+        (&[], Style, "http://b.test/", None),
+        (&[], Connect, "http://b.test/", None),
+        (&[], Image, "http://b.test/", Some(443)),
+        (&[], Image, "http://1.2.3.4/", None),
+        (&[], Script, "https://b.test/", Some(443)),
+        (&upgrade, Script, "http://b.test/", Some(443)),
+        (&upgrade, Connect, "http://b.test:8000/", Some(8000)),
+    ];
+    for (headers, destination, url, port) in cases {
+        let (me, client) = (page("https://a.test/", headers), w.client());
+        // The server speaks no TLS, so even upgraded requests fail; what counts is what was tried.
+        assert!(get(&client, &me, &SubresourceRequest::new(u(url), destination)).is_err());
+        let tried: Vec<u16> = w.lookups.lock().unwrap().drain(..).map(|l| l.1).collect();
+        assert_eq!(tried.first().copied(), port, "{destination:?} {url}");
+        assert_eq!(me.warnings().is_empty(), url.starts_with("https"), "{destination:?} {url}: {:?}", me.warnings());
+    }
+    assert!(w.outside.take().is_empty(), "nothing went out in the clear");
+    // Not mixed: the page itself is not secure.
+    assert!(get(&w.client(), &page("http://a.test/", &[]), &SubresourceRequest::new(u("http://b.test/"), Style)).is_ok());
+}
+
+#[test]
+fn integrity_types_and_resource_policy() {
+    const HASH: &str = "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="; // of "abc"
+    let w = world(|r| {
+        let query = r.url.split_once('?').map_or("", |q| q.1);
+        reply(&query.replace(';', "\n"), "abc")
+    });
+    let client = w.client();
+    use {Destination::*, RequestMode::{Cors, NoCors}};
+    let wrong = HASH.replace("ung", "xxx");
+    const OPEN: &str = "access-control-allow-origin:*";
+    const NOSNIFF: &str = "x-content-type-options:nosniff";
+    // host, headers of the server, destination, mode, integrity, allowed
+    let cases = [
+        ("a.test", "", Script, NoCors, HASH, true),
+        ("a.test", "", Script, NoCors, wrong.as_str(), false),
+        ("a.test", "", Style, NoCors, wrong.as_str(), false),
+        ("b.test", OPEN, Script, Cors, HASH, true),
+        ("b.test", OPEN, Script, Cors, wrong.as_str(), false),
+        // Without CORS a match would tell the page what the content is.
+        ("b.test", OPEN, Script, NoCors, HASH, false),
+        ("b.test", OPEN, Script, NoCors, "", true),
+        ("a.test", "content-type:text/plain", Script, NoCors, "", true),
+        ("a.test", &format!("content-type:text/plain;{NOSNIFF}"), Script, NoCors, "", false),
+        ("a.test", &format!("content-type:text/plain;{NOSNIFF}"), Style, NoCors, "", false),
+        ("a.test", "content-type:image/png", Script, NoCors, "", false),
+        ("b.test", "cross-origin-resource-policy:same-origin", Image, NoCors, "", false),
+        ("a.test", "cross-origin-resource-policy:same-origin", Image, NoCors, "", true),
+        ("img.a.test", "cross-origin-resource-policy:same-origin", Image, NoCors, "", false),
+        ("img.a.test", "cross-origin-resource-policy:same-site", Image, NoCors, "", true),
+        ("b.test", "cross-origin-resource-policy:same-site", Image, NoCors, "", false),
+        ("b.test", "cross-origin-resource-policy:cross-origin", Image, NoCors, "", true),
+        ("b.test", &format!("{OPEN};cross-origin-resource-policy:same-origin"), Image, Cors, "", true),
+    ];
+    for (host, headers, destination, mode, integrity, want) in cases {
+        let mut r = SubresourceRequest::new(u(&format!("http://{host}/?{headers}")), destination);
+        r.mode = mode;
+        if mode == Cors {
+            r.credentials = Credentials::SameOrigin; // as with crossorigin="anonymous"
+        }
+        r.integrity.push(integrity.to_owned());
+        let got = get(&client, &page("http://a.test/", &[]), &r);
+        assert_eq!(got.is_ok(), want, "{host} {headers} {destination:?} {mode:?} {integrity}: {got:?}");
+    }
+}
+
+#[test]
+fn pages_with_a_policy() {
+    // Policy, then what of the page works: scripts and handlers by letter, then the resources fetched.
+    let html = r#"<title></title><link rel=stylesheet href="http://b.test/s.css"><base href="http://c.test/">
+        <img src="http://b.test/i.png"><p id=p>.</p>
+        <script>p.textContent += 'i'</script><script nonce=n>p.textContent += 'n'</script>
+        <script src="http://b.test/x.js"></script>
+        <script nonce=n>
+          try { if (eval('1') + new Function('return 1')() + (async () => {}).constructor('')) p.textContent += 'e' } catch (e) { p.title = e.name }
+          fetch('http://b.test/f').then(() => { p.textContent += 'f' }, () => {});
+          const s = document.createElement('script'); s.src = 'http://b.test/late.js'; document.head.append(s);
+        </script>
+        <body onload="p.textContent += 'h'">"#;
+    let run = |policy: &'static str| {
+        let w = world(move |r| match r.url.rsplit('/').next() {
+            Some("") => reply(&format!("content-type: text/html\ncontent-security-policy: {policy}"), html),
+            Some("x.js") => reply("content-type: text/javascript", "p.textContent += 'x'"),
+            Some("late.js") => reply("content-type: text/javascript", "p.textContent += 'l'"),
+            Some("s.css") => reply("content-type: text/css", ""),
+            _ => reply("access-control-allow-origin: *", ""),
+        });
+        let p = w.load("http://a.test/");
+        let title = p.document.descendants(p.document.root()).find_map(|n| p.document.attr(n, atoms::TITLE)).map(str::to_owned);
+        let mut letters: Vec<char> = by_id(&p, "p").chars().skip(1).collect();
+        letters.sort_unstable();
+        let mut files: Vec<_> = w.outside.take().iter().skip(1).map(|r| r.url.rsplit('/').next().unwrap().to_owned()).collect();
+        files.sort();
+        let base = if p.base_url.host_str() == Some("c.test") { "+base" } else { "" };
+        (letters.into_iter().collect::<String>(), files.join(" ") + base, p.security.warnings().len(), title)
+    };
+    let all = "f i.png late.js s.css x.js+base";
+    // policy, what ran, what was fetched
+    let cases = [
+        ("frame-ancestors 'none'", "efhilnx", all),
+        ("script-src 'unsafe-inline' 'unsafe-eval' b.test", "efhilnx", all),
+        ("script-src 'unsafe-inline' b.test", "fhilnx", all),
+        ("script-src 'nonce-n'", "fn", "f i.png s.css+base"),
+        ("script-src 'nonce-n' 'strict-dynamic' b.test", "fln", "f i.png late.js s.css+base"),
+        ("script-src 'nonce-n' b.test/x.js", "fnx", "f i.png s.css x.js+base"),
+        ("script-src 'self'", "", "i.png s.css+base"),
+        ("connect-src 'none'", "ehilnx", "i.png late.js s.css x.js+base"),
+        ("img-src 'self'; style-src b.test", "efhilnx", "f late.js s.css x.js+base"),
+        ("style-src 'none'", "efhilnx", "f i.png late.js x.js+base"),
+        ("base-uri 'self'", "efhilnx", "f i.png late.js s.css x.js"),
+        ("default-src 'none'", "", "+base"),
+        ("sandbox", "", "i.png s.css+base"),
+    ];
+    for (policy, ran, fetched) in cases {
+        let (letters, files, warnings, title) = run(policy);
+        assert!(title.is_none_or(|t| t == "EvalError"), "{policy}");
+        assert_eq!((letters.as_str(), files.as_str()), (ran, fetched), "{policy}");
+        // A refused `eval` is an exception in the page, not a warning.
+        assert_eq!(warnings == 0, ran.len() >= 6 && fetched == all || policy == "sandbox", "{policy}");
+    }
+}
+
+#[test]
+fn the_compiler_is_out_of_reach() {
+    // Each entry is a way to turn a string into code.
+    let html = r#"<title></title><p id=p></p><script nonce=n>
+        const out = [], attempt = (name, f) => { try { f(); out.push(name) } catch (e) { out.push(e.name) } };
+        attempt('eval', () => eval('1')); attempt('indirect', () => (0, eval)('1'));
+        attempt('Function', () => Function('1')); attempt('new', () => new Function('1'));
+        attempt('constructor', () => (() => {}).constructor('1'));
+        attempt('async', () => (async () => {}).constructor('1'));
+        attempt('generator', () => (function* () {}).constructor('1'));
+        attempt('parent', () => Object.getPrototypeOf((async () => {}).constructor)('1'));
+        attempt('construct', () => Reflect.construct(Function, ['1']));
+        attempt('timer', () => setTimeout('1'));
+        out.push(eval(7), (() => {}) instanceof Function, typeof Function.prototype.call);
+        p.innerHTML = '<b onclick="hit = 1">x</b>'; window.hit = 0; p.firstChild.click(); out.push(hit);
+        setTimeout((x) => { out.push(x); document.title = out.join(' ') }, 1, 'arg');</script>"#;
+    let run = |policy: &'static str| {
+        let w = world(move |_| reply(&format!("content-type: text/html\ncontent-security-policy: {policy}"), html));
+        title(&w.load("http://a.test/"))
+    };
+    let free = "eval indirect Function new constructor async generator parent construct timer 7 true function";
+    let refused = "EvalError EvalError EvalError EvalError EvalError EvalError EvalError EvalError EvalError EvalError 7 true function";
+    assert_eq!(run("img-src *"), format!("{free} 1 arg"));
+    assert_eq!(run("script-src 'unsafe-inline'"), format!("{refused} 1 arg"));
+    assert_eq!(run("script-src 'nonce-n'"), format!("{refused} 0 arg"));
+    assert_eq!(run("script-src 'nonce-n' 'unsafe-eval'"), format!("{free} 0 arg"));
+}
+
+#[test]
+fn local_files() {
+    let w = world(|_| reply("access-control-allow-origin: *", ""));
+    let dir = std::env::temp_dir().join(format!("leanium-security-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let html = format!(
+        r#"<title></title><p id=p></p><script src="x.js"></script><script>
+        for (const url of ['other.txt', 'http://a.test/', 'http://127.0.0.1:{}/', 'data:,ok'])
+          fetch(url).then(() => {{ p.textContent += 'read ' + url + ';' }}, () => {{ p.textContent += 'no;' }})</script>"#,
+        w.inside.addr.port()
+    );
+    std::fs::write(dir.join("p.html"), html).unwrap();
+    std::fs::write(dir.join("x.js"), "document.title = 'ran'").unwrap();
+    std::fs::write(dir.join("other.txt"), "secret").unwrap();
+    let p = w.load(dir.join("p.html").to_str().unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(title(&p), "ran");
+    let text = by_id(&p, "p");
+    assert_eq!((text.matches("no;").count(), text.contains("read data:,ok;")), (3, true), "{text}");
+    assert!(w.outside.take().is_empty() && w.inside.take().is_empty());
+    // And a page from the web cannot use files at all.
+    let me = page("http://a.test/", &[]);
+    for destination in [Destination::Image, Destination::Script, Destination::Connect] {
+        assert!(get(&w.client(), &me, &SubresourceRequest::new(u("file:///etc/hosts"), destination)).is_err());
+    }
+}
+
+#[test]
+fn malformed_headers_do_no_harm() {
+    let w = world(|r| {
+        let junk = r.url.split_once('?').map_or("", |q| q.1);
+        let names = ["access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers", "access-control-max-age", "cross-origin-resource-policy", "content-type", "x-content-type-options", "referrer-policy", "content-security-policy", "set-cookie"];
+        reply(&names.map(|n| format!("{n}: {junk}")).join("\n"), "<title>t</title><p style=x onclick=y>")
+    });
+    let client = w.client();
+    for junk in ["", ",", ";;;", "\"", "'nonce-", "'sha256-'", "*:*://*/*", "99999999999999999999999", "-1", "=", "[::", "a,,b", "%F0%9F%92%A9"] {
+        let url = format!("http://b.test/?{junk}");
+        for destination in [Destination::Style, Destination::Module, Destination::Connect] {
+            let mut r = SubresourceRequest::new(u(&url), destination);
+            (r.method, r.integrity) = ("PUT".into(), vec![junk.to_owned()]);
+            let _ = get(&client, &page("http://a.test/", &[("content-security-policy", junk)]), &r);
+        }
+        w.load(&url);
+    }
+}

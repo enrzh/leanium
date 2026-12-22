@@ -1,0 +1,338 @@
+//! What a document is (origin, address space) and what it allows (policies).
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use lean_dom::{atoms as a, Document, Namespace, NodeId};
+use lean_net::AddressSpace;
+use lean_style::Url;
+
+use super::csp::{CspSubject, CspUse, Policy};
+use super::fetch::Preflights;
+use super::origin::{Origin, ReferrerPolicy};
+
+/// Warnings kept per page.
+const MAX_WARNINGS: usize = 200;
+
+/// The security properties of a loaded document. Everything it fetches is
+/// checked against them. Clones share the warnings and the preflight cache.
+#[derive(Clone, Debug)]
+pub struct PageSecurity {
+    pub(super) url: Url,
+    pub(super) origin: Origin,
+    pub(super) policies: Vec<Policy>,
+    pub(super) referrer_policy: ReferrerPolicy,
+    pub(super) space: AddressSpace,
+    /// `content` of the `<meta>` policies already in `policies`.
+    seen_meta: Vec<String>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    warnings: Mutex<Vec<String>>,
+    preflights: Mutex<Preflights>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl PageSecurity {
+    /// For a document with this final URL and these response headers that came
+    /// from `space`. `None` (unknown, as behind a proxy) counts as public,
+    /// which is the strictest.
+    pub fn new(url: &Url, headers: &[(String, String)], space: Option<AddressSpace>) -> PageSecurity {
+        let mut policies = Vec::new();
+        let mut referrer_policy = ReferrerPolicy::default();
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("content-security-policy") {
+                policies.extend(Policy::parse(value, false, false));
+            } else if name.eq_ignore_ascii_case("content-security-policy-report-only") {
+                policies.extend(Policy::parse(value, true, false));
+            } else if name.eq_ignore_ascii_case("referrer-policy") {
+                referrer_policy = ReferrerPolicy::parse(value).unwrap_or(referrer_policy);
+            }
+        }
+        let sandboxed = policies.iter().any(|p| p.sandboxes("allow-same-origin"));
+        let space = match url.scheme() {
+            "file" => AddressSpace::Loopback,
+            _ => space.unwrap_or(AddressSpace::Public),
+        };
+        PageSecurity {
+            url: url.clone(),
+            origin: if sandboxed { Origin::opaque() } else { Origin::of(url) },
+            policies,
+            referrer_policy,
+            space,
+            seen_meta: Vec::new(),
+            shared: Arc::default(),
+        }
+    }
+
+    /// The origin of the document.
+    pub fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// The content security policies, report-only ones included.
+    pub fn policies(&self) -> &[Policy] {
+        &self.policies
+    }
+
+    /// The referrer policy of the document.
+    pub fn referrer_policy(&self) -> ReferrerPolicy {
+        self.referrer_policy
+    }
+
+    /// Whether the document may run scripts (`sandbox` directive).
+    pub fn allows_scripts(&self) -> bool {
+        !self.policies.iter().any(|p| p.sandboxes("allow-scripts"))
+    }
+
+    /// Whether scripts may compile strings.
+    pub fn allows_eval(&self) -> bool {
+        self.enforced().all(Policy::allows_eval)
+    }
+
+    /// Whether any event handler attribute may be compiled.
+    pub(crate) fn allows_handlers(&self) -> bool {
+        self.enforced().all(|p| p.allows_inline(CspUse::ScriptAttribute, "", "").is_ok())
+    }
+
+    fn enforced(&self) -> impl Iterator<Item = &Policy> {
+        self.policies.iter().filter(|p| !p.report_only)
+    }
+
+    pub(super) fn upgrades_requests(&self) -> bool {
+        self.enforced().any(Policy::upgrades_requests)
+    }
+
+    pub(super) fn is_secure(&self) -> bool {
+        self.url.scheme() == "https"
+    }
+
+    /// Notes a decision for the developer.
+    pub(crate) fn warn(&self, message: String) {
+        let mut warnings = lock(&self.shared.warnings);
+        if warnings.len() < MAX_WARNINGS && !warnings.contains(&message) {
+            warnings.push(message);
+        }
+    }
+
+    /// What was blocked, changed or would have been reported so far, each once.
+    pub fn warnings(&self) -> Vec<String> {
+        lock(&self.shared.warnings).clone()
+    }
+
+    pub(super) fn preflights(&self) -> MutexGuard<'_, Preflights> {
+        lock(&self.shared.preflights)
+    }
+
+    /// Adds the policies that `<meta>` elements in the head set. They count
+    /// for the whole document, also for what stands before them.
+    pub(crate) fn add_meta(&mut self, doc: &Document) {
+        for node in doc.descendants(doc.root()) {
+            let in_head = || doc.parent(node).is_some_and(|p| doc.tag(p) == Some(a::HEAD));
+            if doc.tag(node) != Some(a::META) || !doc.is_html_element(node) || !in_head() {
+                continue;
+            }
+            let Some(content) = doc.attr(node, a::CONTENT) else { continue };
+            let is = |name, value: &str| doc.attr(node, name).is_some_and(|v| v.trim().eq_ignore_ascii_case(value));
+            if is(a::HTTP_EQUIV, "content-security-policy") {
+                if !self.seen_meta.iter().any(|s| s == content) {
+                    self.seen_meta.push(content.to_owned());
+                    self.policies.extend(Policy::parse(content, false, true));
+                }
+            } else if is(a::NAME, "referrer") {
+                self.referrer_policy = ReferrerPolicy::parse(content).unwrap_or(self.referrer_policy);
+            }
+        }
+    }
+
+    pub(super) fn check_url(&self, kind: CspUse, url: &Url, subject: CspSubject) -> Result<(), String> {
+        let mut blocked = Ok(());
+        for policy in &self.policies {
+            if let Err(directive) = policy.allows_url(kind, url, &self.origin, subject) {
+                if policy.report_only {
+                    self.warn(format!("{}: would be refused by the report-only policy ({directive})", short(url.as_str())));
+                } else if blocked.is_ok() {
+                    blocked = Err(format!("refused by the content security policy ({directive})"));
+                }
+            }
+        }
+        blocked
+    }
+
+    /// Whether inline code or style may be used. `what` names it in warnings.
+    pub(crate) fn allows_inline(&self, kind: CspUse, nonce: &str, text: &str, what: &str) -> bool {
+        let mut allowed = true;
+        for policy in &self.policies {
+            if let Err(directive) = policy.allows_inline(kind, nonce, text) {
+                let verb = if policy.report_only { "would be" } else { "was" };
+                self.warn(format!("{what} {verb} refused by the content security policy ({directive})"));
+                allowed &= policy.report_only;
+            }
+        }
+        allowed
+    }
+
+    /// Takes out of a parsed document what its policies forbid: event handler
+    /// and `style` attributes, `<style>` content, and `<base href>`.
+    /// (Scripts are dealt with where they are listed to run.)
+    pub(crate) fn sanitize(&self, doc: &mut Document) {
+        if self.policies.is_empty() {
+            return;
+        }
+        let mut strip: Vec<(NodeId, String)> = Vec::new();
+        let mut empty: Vec<NodeId> = Vec::new();
+        // Contents of templates are not among the descendants.
+        let mut roots = vec![doc.root()];
+        while let Some(root) = roots.pop() {
+            for node in doc.descendants(root) {
+                roots.extend(doc.template_contents(node));
+                for attr in doc.attrs(node).filter(|x| x.namespace == Namespace::None) {
+                    let name = doc.atom_str(attr.name);
+                    let kind = match name {
+                        "style" => CspUse::StyleAttribute,
+                        _ if name.starts_with("on") => CspUse::ScriptAttribute,
+                        _ => continue,
+                    };
+                    if !self.allows_inline(kind, "", attr.value, &format!("an inline '{name}' attribute")) {
+                        strip.push((node, name.to_owned()));
+                    }
+                }
+                match doc.tag(node) {
+                    Some(a::STYLE) => {
+                        let (nonce, text) = (element_nonce(doc, node), doc.text_content(node));
+                        if !self.allows_inline(CspUse::Style, nonce, &text, "an inline style sheet") {
+                            empty.push(node);
+                        }
+                    }
+                    Some(a::BASE) if doc.is_html_element(node) => {
+                        let target = doc.attr(node, a::HREF).and_then(|h| self.url.join(h.trim()).ok());
+                        if target.is_some_and(|t| !self.allows_base(&t)) {
+                            strip.push((node, "href".into()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // The nodes were just listed, so none of this fails.
+        for (node, name) in strip {
+            let _ = doc.remove_attr(node, &name);
+        }
+        for node in empty {
+            while let Some(child) = doc.first_child(node) {
+                if doc.remove(child).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Whether `<base href>` may lead to `url`.
+    pub(crate) fn allows_base(&self, url: &Url) -> bool {
+        let mut allowed = true;
+        for policy in self.policies.iter().filter(|p| !p.allows_base(url, &self.origin)) {
+            let verb = if policy.report_only { "would be" } else { "was" };
+            self.warn(format!("a <base href> {verb} refused by the content security policy (base-uri)"));
+            allowed &= policy.report_only;
+        }
+        allowed
+    }
+}
+
+/// The `nonce` of an element, unless injected markup may have swallowed it
+/// (CSP3, "is element nonceable").
+pub(crate) fn element_nonce(doc: &Document, node: NodeId) -> &str {
+    let Some(nonce) = doc.attr(node, a::NONCE) else { return "" };
+    let suspicious = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        s.contains("<script") || s.contains("<style")
+    };
+    if doc.attrs(node).any(|x| suspicious(doc.atom_str(x.name)) || suspicious(x.value)) {
+        return "";
+    }
+    nonce
+}
+
+/// A URL for messages.
+pub(super) fn short(url: &str) -> String {
+    let mut s: String = url.chars().take(160).collect();
+    if s.len() < url.len() {
+        s.push_str("...");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(csp: &str) -> PageSecurity {
+        let headers = [("Content-Security-Policy".to_owned(), csp.to_owned())];
+        PageSecurity::new(&Url::parse("https://a.test/dir/").unwrap(), &headers, None)
+    }
+
+    const HTML: &[u8] = br#"<head><base href="https://evil.test/"><style>p{}</style><style nonce=n>b{}</style>
+        <style nonce=n title="<script">i{}</style></head>
+        <body onload="x()"><p style="color:red" id=p onclick=y()>t</p><template><b onclick=z()></b></template>"#;
+
+    #[test]
+    fn inline_content_is_taken_out() {
+        let render = |csp: &str| {
+            let mut doc = lean_dom::parse_html(HTML, None);
+            let page = page(csp);
+            page.sanitize(&mut doc);
+            let mut found = Vec::new();
+            let mut roots = vec![doc.root()];
+            while let Some(root) = roots.pop() {
+                for n in doc.descendants(root) {
+                    roots.extend(doc.template_contents(n));
+                    found.extend(doc.attrs(n).map(|x| doc.atom_str(x.name).to_owned()));
+                    if doc.tag(n) == Some(a::STYLE) {
+                        found.push(doc.text_content(n));
+                    }
+                }
+            }
+            found.retain(|f| ["href", "style", "onload", "onclick"].contains(&f.as_str()) || f.ends_with("{}"));
+            found.sort();
+            (found.join(" "), page.warnings().len())
+        };
+        assert_eq!(render("img-src *").0, "b{} href i{} onclick onclick onload p{} style");
+        assert_eq!(render("script-src 'self'").0, "b{} href i{} p{} style");
+        assert_eq!(render("style-src 'nonce-n'").0, "b{} href onclick onclick onload");
+        let (left, warnings) = render("default-src 'self'; base-uri 'self'");
+        assert_eq!(left, "");
+        assert!(warnings >= 4);
+    }
+
+    #[test]
+    fn meta_and_headers() {
+        let html = br#"<head><meta http-equiv=content-security-policy content="script-src 'none'">
+            <meta name=referrer content=no-referrer></head><body>
+            <meta http-equiv=content-security-policy content="img-src 'none'">"#;
+        let doc = lean_dom::parse_html(html, None);
+        let mut p = page("font-src 'self'");
+        p.add_meta(&doc);
+        p.add_meta(&doc);
+        assert_eq!(p.policies().len(), 2);
+        assert_eq!(p.referrer_policy(), ReferrerPolicy::NoReferrer);
+        assert!(!p.allows_eval() && p.allows_scripts());
+        let boxed = page("sandbox");
+        assert!(boxed.origin().is_opaque() && !boxed.allows_scripts());
+        let own = page("sandbox allow-scripts allow-same-origin");
+        assert!(!own.origin().is_opaque() && own.allows_scripts());
+    }
+
+    #[test]
+    fn report_only_reports() {
+        let headers = [("content-security-policy-report-only".to_owned(), "default-src 'none'".to_owned())];
+        let url = Url::parse("https://a.test/").unwrap();
+        let p = PageSecurity::new(&url, &headers, None);
+        assert!(p.check_url(CspUse::Image, &url, CspSubject::default()).is_ok());
+        assert!(p.allows_inline(CspUse::Script, "", "x", "an inline script") && p.allows_eval());
+        assert_eq!(p.warnings().len(), 2);
+    }
+}

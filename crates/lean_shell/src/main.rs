@@ -17,7 +17,7 @@ const USAGE: &str =
   --no-js         do not run scripts
   --jitless       run scripts without generating machine code
   --js-budget-ms  time for scripts and what they wait for (default 3000)
-  --js-console    print the console and script errors to stderr";
+  --js-console    print the console, script errors and security decisions to stderr";
 
 struct Args {
     screenshot: Option<String>,
@@ -134,6 +134,12 @@ fn run(args: &Args) -> ExitCode {
             "leanium: warning: and {} more resource errors",
             page.errors.len() - 20
         );
+    }
+
+    if args.scripts.console {
+        for warning in page.security.warnings() {
+            eprintln!("leanium: security: {warning}");
+        }
     }
 
     let t = Instant::now();

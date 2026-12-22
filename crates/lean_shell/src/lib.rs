@@ -9,6 +9,8 @@
 //!   returns a [`LoadedPage`].
 //!   Scripts run in between, after the whole document is parsed and the style
 //!   sheets are there (`scripts.rs`).
+//! * [`security`] decides what may be loaded, read and run: origins, CORS,
+//!   cookies, private networks, mixed content, integrity and content policies.
 //! * [`style`] gives the [`StyleMap`](lean_style::StyleMap).
 //! * [`default_renderer`] is the seam where `lean_layout` plugs in; until then
 //!   a placeholder renderer draws the title and the body text.
@@ -31,6 +33,7 @@ mod pool;
 mod render;
 mod script_host;
 mod scripts;
+pub mod security;
 mod stats;
 pub mod sys;
 mod urls;

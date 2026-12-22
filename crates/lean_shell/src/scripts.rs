@@ -9,11 +9,10 @@
 //! what scripts inserted; `load`; then the event loop until the page is quiet
 //! or the time is up.
 //!
-//! Security, to be done before this meets untrusted pages in earnest:
-//! `fetch` and `XMLHttpRequest` do not enforce CORS, so a script can read any
-//! http(s) response this machine can get, also from the local network. No
-//! cookies or other credentials are ever sent. Subresource integrity and
-//! content security policies are not checked.
+//! What scripts may load, read and run is decided in [`crate::security`]. Not
+//! covered, because it happens inside `lean_js` and the shell is not asked:
+//! inline scripts and `style` attributes that a script inserts, the mode and
+//! credentials options of `fetch`, and `document.cookie`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -26,14 +25,17 @@ use lean_js::{
     script_kind, FetchResponse, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsMode, JsRuntime,
     ModuleScript, Mutations, ScriptKind,
 };
-use lean_net::{Client, Response};
+use lean_net::Client;
 use lean_style::{SheetSet, StyleContext, Url};
 
-use crate::css::{decode_css, CssCache, ACCEPT_CSS};
+use crate::css::{decode_css, sheet_response, CssCache, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions};
 use crate::page::{ResourceError, ResourceKind};
-use crate::pool::{Custom, Fetcher, Job};
+use crate::pool::{Fetcher, Job};
 use crate::script_host::{Services, ShellHost};
+use crate::security::{
+    element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse,
+};
 
 /// The page counts as finished when it has not changed for this long.
 const QUIET: Duration = Duration::from_millis(300);
@@ -112,8 +114,8 @@ enum Source {
 struct Script {
     node: NodeId,
     when: When,
-    /// Absolute URL of an external script.
-    url: Option<String>,
+    /// The request for an external script.
+    request: Option<SubresourceRequest>,
     module: bool,
     source: Source,
 }
@@ -122,16 +124,19 @@ struct Script {
 pub(crate) struct Plan {
     scripts: Vec<Script>,
     import_maps: Vec<String>,
-    preloads: Vec<String>,
+    preloads: Vec<SubresourceRequest>,
+    /// A nonce of the page's scripts. What they import inherits it.
+    nonce: String,
 }
 
 /// Lists what has to run. `None` if that is nothing, so that pages without
 /// scripts never pay for V8.
-pub(crate) fn plan(doc: &Document, base: &Url) -> Option<Plan> {
+pub(crate) fn plan(doc: &Document, base: &Url, security: &PageSecurity) -> Option<Plan> {
     let mut plan = Plan {
         scripts: Vec::new(),
         import_maps: Vec::new(),
         preloads: Vec::new(),
+        nonce: String::new(),
     };
     let mut handlers = false;
     let resolve = |href: &str| {
@@ -149,8 +154,9 @@ pub(crate) fn plan(doc: &Document, base: &Url) -> Option<Plan> {
             handlers |= doc.attr(node, a::ONLOAD).is_some();
         }
         if doc.tag(node) == Some(a::LINK) && doc.attr(node, a::REL) == Some("modulepreload") {
+            let url = doc.attr(node, a::HREF).and_then(resolve);
             plan.preloads
-                .extend(doc.attr(node, a::HREF).and_then(resolve).map(String::from));
+                .extend(url.map(|u| SubresourceRequest::of_element(u, Destination::Module, doc, node)));
         }
         if doc.tag(node) != Some(a::SCRIPT) {
             continue;
@@ -160,7 +166,10 @@ pub(crate) fn plan(doc: &Document, base: &Url) -> Option<Plan> {
         let module = match kind {
             ScriptKind::Data => continue,
             ScriptKind::ImportMap => {
-                plan.import_maps.push(doc.text_content(node));
+                let text = doc.text_content(node);
+                if security.allows_inline(CspUse::Script, element_nonce(doc, node), &text, "an import map") {
+                    plan.import_maps.push(text);
+                }
                 continue;
             }
             ScriptKind::Classic if has(a::NOMODULE) => continue,
@@ -168,19 +177,28 @@ pub(crate) fn plan(doc: &Document, base: &Url) -> Option<Plan> {
             ScriptKind::Module => true,
         };
         let src = doc.attr(node, a::SRC);
-        let url = src.and_then(resolve).map(String::from);
-        let source = match (src, &url) {
+        let destination = if module { Destination::Module } else { Destination::Script };
+        let request = src
+            .and_then(resolve)
+            .map(|u| SubresourceRequest::of_element(u, destination, doc, node));
+        let nonce = element_nonce(doc, node);
+        let source = match (src, &request) {
             (Some(src), None) => Source::Ready(Err(format!("cannot be loaded from '{src}'"))),
             (Some(_), Some(_)) => Source::Waiting,
             (None, _) => {
                 let text = doc.text_content(node);
-                if text.trim().is_empty() {
+                if text.trim().is_empty()
+                    || !security.allows_inline(CspUse::Script, nonce, &text, "an inline script")
+                {
                     continue;
                 }
                 Source::Ready(Ok((text, String::new())))
             }
         };
         let external = src.is_some();
+        if plan.nonce.is_empty() {
+            plan.nonce = nonce.to_owned();
+        }
         plan.scripts.push(Script {
             node,
             when: if has(a::ASYNC) && (external || module) {
@@ -190,7 +208,7 @@ pub(crate) fn plan(doc: &Document, base: &Url) -> Option<Plan> {
             } else {
                 When::InOrder
             },
-            url,
+            request,
             module,
             source,
         });
@@ -288,6 +306,7 @@ impl Drop for Watchdog {
 pub(crate) struct ScriptInput<'a> {
     pub plan: Plan,
     pub page_url: &'a Url,
+    pub security: &'a PageSecurity,
     pub cx: &'a StyleContext<'static>,
     pub opts: &'a LoadOptions,
     pub fetcher: Fetcher<Tag>,
@@ -325,45 +344,38 @@ impl ScriptOutcome {
 pub(crate) fn start_fetches(
     plan: &Plan,
     client: &Arc<Client>,
+    security: &Arc<PageSecurity>,
     budget: &Arc<Budget>,
-    page_url: &Url,
     opts: &LoadOptions,
 ) -> Fetcher<Tag> {
-    let fetcher = Fetcher::new(client, budget, opts.workers);
+    let fetcher = Fetcher::new(client, security, budget, opts.workers);
     for (i, script) in plan.scripts.iter().enumerate() {
-        if let Some(url) = &script.url {
+        if let Some(request) = &script.request {
             let tag = if script.module {
-                Tag::Module(url.clone())
+                Tag::Module(request.url.to_string())
             } else {
                 Tag::Script(i)
             };
-            fetcher.submit(tag, script_job(url.clone(), page_url, opts));
+            fetcher.submit(tag, script_job(request.clone(), opts));
         }
     }
-    for url in &plan.preloads {
-        fetcher.submit(Tag::Module(url.clone()), script_job(url.clone(), page_url, opts));
+    for request in &plan.preloads {
+        fetcher.submit(Tag::Module(request.url.to_string()), script_job(request.clone(), opts));
     }
     fetcher
 }
 
-fn referrer(page_url: &Url) -> Option<String> {
-    matches!(page_url.scheme(), "http" | "https").then(|| page_url.to_string())
-}
-
-fn script_job(url: String, page_url: &Url, opts: &LoadOptions) -> Job {
+fn script_job(request: SubresourceRequest, opts: &LoadOptions) -> Job {
     Job {
-        url,
-        accept: "*/*",
+        request,
         max_bytes: opts.scripts.max_script_bytes,
         timeout: opts.request_timeout,
-        referrer: referrer(page_url),
-        custom: None,
     }
 }
 
 /// The text of a script response and its final URL.
-fn decode_script(result: Result<Response, String>) -> Result<(String, String), String> {
-    let resp = result?;
+fn decode_script(result: Result<SubresourceResponse, String>) -> Result<(String, String), String> {
+    let resp = result?.into_internal();
     if !(200..300).contains(&resp.status) {
         return Err(format!("HTTP {}", resp.status));
     }
@@ -377,16 +389,12 @@ fn decode_script(result: Result<Response, String>) -> Result<(String, String), S
 }
 
 /// The final URL of a module and its source, in the order `lean_js` wants.
-///
-/// JSON modules and others are not supported; a page served instead of a
-/// script is a common failure worth a clear message.
-fn check_module(result: Result<Response, String>) -> Result<(String, String), String> {
-    let resp = result?;
-    if matches!(resp.mime.as_str(), "text/html" | "application/json" | "text/css") {
-        return Err(format!("not a JavaScript module ({})", resp.mime));
-    }
-    decode_script(Ok(resp)).map(|(text, url)| (url, text))
+fn module_source(result: Result<SubresourceResponse, String>) -> Result<(String, String), String> {
+    decode_script(result).map(|(text, url)| (url, text))
 }
+
+/// All that script learns about a request that failed.
+const NETWORK_ERROR: &str = "network error";
 
 /// Final URL and source of a module, or why there is none.
 type Sourced = Result<(String, String), String>;
@@ -406,6 +414,9 @@ struct Driver<'a> {
     watchdog: Watchdog,
     fetcher: Fetcher<Tag>,
     page_url: &'a Url,
+    security: &'a PageSecurity,
+    /// See [`Plan::nonce`].
+    nonce: String,
     opts: &'a LoadOptions,
     scripts: Vec<Script>,
     /// Modules sent for or received before the runtime asked for them.
@@ -413,6 +424,9 @@ struct Driver<'a> {
     early: HashMap<String, Option<Sourced>>,
     /// Early modules the runtime is waiting for.
     wanted: Vec<String>,
+    /// Requests of module scripts that scripts inserted, by URL, until the
+    /// runtime asks for the source.
+    module_requests: HashMap<String, SubresourceRequest>,
     /// Module scripts that scripts inserted, waiting for their graphs.
     inserted_modules: Vec<ModuleScript>,
     /// Not yet delivered.
@@ -438,6 +452,7 @@ pub(crate) fn run_scripts(
     let ScriptInput {
         plan,
         page_url,
+        security,
         cx,
         opts,
         fetcher,
@@ -476,21 +491,24 @@ pub(crate) fn run_scripts(
         .scripts
         .iter()
         .filter(|s| s.module)
-        .filter_map(|s| s.url.clone())
-        .chain(plan.preloads.iter().cloned())
-        .map(|url| (url, None))
+        .filter_map(|s| s.request.as_ref())
+        .chain(&plan.preloads)
+        .map(|request| (request.url.to_string(), None))
         .collect();
-    let in_flight = plan.scripts.iter().filter(|s| s.url.is_some()).count() + plan.preloads.len();
+    let in_flight = plan.scripts.iter().filter(|s| s.request.is_some()).count() + plan.preloads.len();
     let mut d = Driver {
         watchdog: Watchdog::new(js.interrupt_handle()),
         js,
         services,
         fetcher,
         page_url,
+        security,
+        nonce: plan.nonce,
         opts,
         scripts: plan.scripts,
         early,
         wanted: Vec::new(),
+        module_requests: HashMap::new(),
         inserted_modules: Vec::new(),
         answers: VecDeque::new(),
         blocking: 0,
@@ -500,12 +518,59 @@ pub(crate) fn run_scripts(
         mutations: Mutations::default(),
         errors,
     };
+    let (eval, handlers) = (security.allows_eval(), security.allows_handlers());
+    if !(eval && handlers) {
+        let source = format!("({NO_COMPILER})({eval}, {handlers})");
+        d.enter(|js| js.eval(&source, "leanium:policy").map(drop));
+    }
     for map in &plan.import_maps {
         d.enter(|js| js.set_import_map(map));
     }
     d.page();
     d.finish(max_depth)
 }
+
+/// Run before any script of a page whose policy forbids `eval` or event handler
+/// attributes. V8 has a switch for the former that `lean_js` does not expose;
+/// without it, every way to the compiler is replaced, and the originals are
+/// unreachable afterwards.
+///
+/// `lean_js` compiles handler attributes with `Function` and a recognisable
+/// text. That is how they are let through, or, if the policy forbids them,
+/// refused also when a script inserts them (`innerHTML`). A script that
+/// imitates the text gains nothing: where handlers are allowed, it can write
+/// one. Handlers allowed by hash (`'unsafe-hashes'`) are refused here.
+const NO_COMPILER: &str = r#"(evalAllowed, handlersAllowed) => {
+  const { apply, construct } = Reflect, RealFunction = Function;
+  const refuse = () => { throw new EvalError('refused by the content security policy (script-src)'); };
+  const define = (o, k, value) => Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable: false });
+  const isHandler = (args) => args.length === 3 && args[0] === 'scope1' && args[1] === 'scope2' &&
+    typeof args[2] === 'string' && args[2].startsWith('with (scope1) with (scope2) with (this) {\nreturn function on');
+  const constructorFor = (sample, name, compile) => {
+    const proto = Object.getPrototypeOf(sample);
+    const replacement = function (...args) { return compile(args); };
+    Object.defineProperty(replacement, 'name', { value: name, configurable: true });
+    Object.defineProperty(replacement, 'prototype', { value: proto, writable: false });
+    define(proto, 'constructor', replacement);
+    return replacement;
+  };
+  const NewFunction = constructorFor(function () {}, 'Function',
+    (args) => ((isHandler(args) ? handlersAllowed : evalAllowed) ? construct(RealFunction, args) : refuse()));
+  define(globalThis, 'Function', NewFunction);
+  if (evalAllowed) return;
+  define(globalThis, 'eval', { eval(code) { return typeof code === 'string' ? refuse() : code; } }.eval);
+  for (const [sample, name] of [[async function () {}, 'AsyncFunction'], [function* () {}, 'GeneratorFunction'],
+      [async function* () {}, 'AsyncGeneratorFunction']]) {
+    Object.setPrototypeOf(constructorFor(sample, name, refuse), NewFunction);
+  }
+  for (const name of ['setTimeout', 'setInterval']) {
+    const original = globalThis[name];
+    define(globalThis, name, { [name](f, ...rest) {
+      if (typeof f !== 'function') refuse();
+      return apply(original, globalThis, [f, ...rest]);
+    } }[name]);
+  }
+}"#;
 
 impl Driver<'_> {
     /// Runs script under the watchdog, then sends what it asked for.
@@ -554,25 +619,47 @@ impl Driver<'_> {
             if request.kind == lean_js::ResourceKind::Module {
                 let script = if request.url.is_empty() {
                     let text = self.js.script_text(request.node);
+                    let nonce = self
+                        .js
+                        .with_document(|doc| element_nonce(doc, request.node).to_owned());
+                    if !self.security.allows_inline(CspUse::Script, &nonce, &text, "an inline module") {
+                        self.answers.push_back(Answer::Resource(request.node, false));
+                        continue;
+                    }
                     let page = self.page_url.to_string();
                     self.js.add_module_script(request.node, &page, Some(&text))
                 } else {
+                    if let Some(url) = url {
+                        let node = request.node;
+                        let mut wanted = self
+                            .js
+                            .with_document(|doc| SubresourceRequest::of_element(url, Destination::Module, doc, node));
+                        wanted.parser_inserted = false;
+                        self.module_requests.insert(request.url.clone(), wanted);
+                    }
                     self.js.add_module_script(request.node, &request.url, None)
                 };
                 self.inserted_modules.push(script);
                 continue;
             }
-            if url.is_none() {
+            let Some(url) = url else {
                 self.answers.push_back(Answer::Resource(request.node, false));
                 continue;
-            }
-            let mut job = script_job(request.url.clone(), self.page_url, self.opts);
-            if request.kind == lean_js::ResourceKind::Stylesheet {
-                if self.services.borrow().css.contains_key(&request.url) {
-                    self.answers.push_back(Answer::Resource(request.node, true));
+            };
+            let sheet = request.kind == lean_js::ResourceKind::Stylesheet;
+            let destination = if sheet { Destination::Style } else { Destination::Script };
+            let mut wanted = self
+                .js
+                .with_document(|doc| SubresourceRequest::of_element(url, destination, doc, request.node));
+            wanted.parser_inserted = false;
+            let mut job = script_job(wanted, self.opts);
+            if sheet {
+                let known = self.services.borrow().css.get(&request.url).map(Option::is_some);
+                if let (Some(loaded), true) = (known, job.request.integrity.is_empty()) {
+                    self.answers.push_back(Answer::Resource(request.node, loaded));
                     continue;
                 }
-                job.accept = ACCEPT_CSS;
+                job.request.accept = ACCEPT_CSS;
                 job.max_bytes = self.opts.max_stylesheet_bytes;
             }
             self.blocking += 1;
@@ -586,12 +673,19 @@ impl Driver<'_> {
                     self.wanted.push(url);
                 }
                 None => {
-                    if Url::parse(&url).is_ok_and(|u| allowed(self.page_url, &u)) {
-                        let job = script_job(url.clone(), self.page_url, self.opts);
-                        self.submit(Tag::Module(url), job);
-                    } else {
-                        let error = Err("the URL is not allowed".into());
-                        self.answers.push_back(Answer::Module(url, error));
+                    match Url::parse(&url).ok().filter(|u| allowed(self.page_url, u)) {
+                        Some(target) => {
+                            let request = self.module_requests.remove(&url).unwrap_or_else(|| SubresourceRequest {
+                                nonce: self.nonce.clone(),
+                                parser_inserted: false,
+                                ..SubresourceRequest::new(target, Destination::Module)
+                            });
+                            self.submit(Tag::Module(url), script_job(request, self.opts));
+                        }
+                        None => {
+                            let error = Err("the URL is not allowed".into());
+                            self.answers.push_back(Answer::Module(url, error));
+                        }
                     }
                 }
             }
@@ -599,22 +693,18 @@ impl Driver<'_> {
         let requests = std::mem::take(&mut self.services.borrow_mut().requests);
         for request in requests {
             let id = request.id;
-            if !Url::parse(&request.url).is_ok_and(|u| allowed(self.page_url, &u)) {
-                self.answers
-                    .push_back(Answer::Fetch(id, Err("the URL is not allowed".into())));
+            let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u)) else {
+                self.answers.push_back(Answer::Fetch(id, Err(NETWORK_ERROR.into())));
                 continue;
-            }
+            };
             self.report.requests += 1;
-            let mut job = script_job(request.url, self.page_url, self.opts);
-            job.custom = Some(Custom {
-                method: request.method,
-                headers: request
-                    .headers
-                    .into_iter()
-                    .filter(|(name, _)| !is_forbidden(name))
-                    .collect(),
-                body: request.body.map(String::into_bytes).unwrap_or_default(),
-            });
+            // SEAM: `lean_js` does not pass on the `mode` and `credentials`
+            // options, so all requests have the defaults of `fetch`.
+            let mut wanted = SubresourceRequest::new(url, Destination::Connect);
+            wanted.method = request.method;
+            wanted.headers = request.headers;
+            wanted.body = request.body.map(String::into_bytes).unwrap_or_default();
+            let job = script_job(wanted, self.opts);
             self.submit(Tag::Fetch(id), job);
         }
         self.drain_mutations();
@@ -665,7 +755,8 @@ impl Driver<'_> {
             Tag::Script(i) => {
                 self.report.fetched += 1;
                 let result = decode_script(result);
-                self.note_failure(self.scripts[i].url.clone(), &result);
+                let url = self.scripts[i].request.as_ref().map(|r| r.url.to_string());
+                self.note_failure(url, &result);
                 self.scripts[i].source = Source::Ready(result);
                 if self.scripts[i].when == When::Async {
                     self.run(i);
@@ -673,7 +764,7 @@ impl Driver<'_> {
             }
             Tag::Module(url) => {
                 self.report.fetched += 1;
-                let result = check_module(result);
+                let result = module_source(result);
                 self.note_failure(Some(url.clone()), &result);
                 match self.early.remove(&url) {
                     Some(_) if !self.wanted.contains(&url) => {
@@ -688,11 +779,16 @@ impl Driver<'_> {
                 self.run_ready_modules();
             }
             Tag::Fetch(id) => {
-                let result = result.map(|r| FetchResponse {
-                    status: r.status,
-                    url: r.final_url,
-                    headers: r.headers,
-                    body: r.body,
+                // The reason is for the developer; to the script, a refusal
+                // must look like any other failure.
+                let result = result.map_err(|_| NETWORK_ERROR.to_owned()).map(|r| {
+                    let r = r.filtered();
+                    FetchResponse {
+                        status: r.status,
+                        url: r.final_url,
+                        headers: r.headers,
+                        body: r.body,
+                    }
                 });
                 self.answers.push_back(Answer::Fetch(id, result));
                 self.deliver();
@@ -701,7 +797,10 @@ impl Driver<'_> {
                 self.blocking -= 1;
                 let node = request.node;
                 let loaded = if request.kind == lean_js::ResourceKind::Stylesheet {
-                    let css = decode_css(&request.url, result);
+                    let quirks = self
+                        .js
+                        .with_document(|doc| doc.quirks_mode() == lean_dom::QuirksMode::Quirks);
+                    let css = decode_css(&request.url, sheet_response(result, quirks));
                     let loaded = css.is_ok();
                     if let Err(message) = &css {
                         self.resource_error(request.url.clone(), ResourceKind::Stylesheet, message.clone());
@@ -741,7 +840,7 @@ impl Driver<'_> {
     /// Runs a script of the page whose source is here.
     fn run(&mut self, i: usize) {
         let node = self.scripts[i].node;
-        let external = self.scripts[i].url.is_some();
+        let external = self.scripts[i].request.is_some();
         let (loaded, source) = match std::mem::replace(&mut self.scripts[i].source, Source::Done) {
             Source::Ready(Ok(source)) => (true, Some(source)),
             Source::Ready(Err(_)) => (false, None),
@@ -811,7 +910,7 @@ impl Driver<'_> {
                     Source::Ready(Err(_)) => continue,
                     _ => None,
                 };
-                let url = script.url.clone().unwrap_or_else(|| self.page_url.to_string());
+                let url = script.request.as_ref().map_or(self.page_url, |r| &r.url).to_string();
                 let module = self.js.add_module_script(script.node, &url, inline.as_deref());
                 script.source = Source::Module(module);
             }
@@ -921,10 +1020,12 @@ impl Driver<'_> {
                 false
             }
             IdleState::Idle | IdleState::WaitingForTimer { .. } => {
-                if self.in_flight > 0 {
+                let waiting = self.in_flight;
+                if waiting > 0 {
                     self.wait(Duration::from_millis(50));
                 }
-                true
+                // What came in may have queued tasks.
+                self.in_flight == waiting
             }
         }
     }
@@ -963,35 +1064,4 @@ impl Driver<'_> {
             mutations: self.mutations,
         })
     }
-}
-
-/// Headers script may not set, after the fetch standard. `Cookie` matters
-/// most: no credentials leave with these requests.
-fn is_forbidden(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    matches!(
-        name.as_str(),
-        "accept-charset"
-            | "accept-encoding"
-            | "access-control-request-headers"
-            | "access-control-request-method"
-            | "connection"
-            | "content-length"
-            | "cookie"
-            | "cookie2"
-            | "date"
-            | "dnt"
-            | "expect"
-            | "host"
-            | "keep-alive"
-            | "origin"
-            | "referer"
-            | "set-cookie"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "via"
-    ) || name.starts_with("proxy-")
-        || name.starts_with("sec-")
 }

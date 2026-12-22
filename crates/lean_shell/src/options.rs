@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::security::Initiator;
+
 /// The size of the window a page is laid out for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Viewport {
@@ -53,6 +55,10 @@ pub struct LoadOptions {
     pub image_decoded_budget: usize,
     /// Scripts.
     pub scripts: ScriptOptions,
+    /// The page that leads here, for a followed link; `None` if the user
+    /// typed the address. Decides about `SameSite` cookies, the referrer and
+    /// whether local files may be opened.
+    pub initiator: Option<Initiator>,
 }
 
 /// Whether and how scripts run.
@@ -101,6 +107,7 @@ impl Default for LoadOptions {
             workers: 8,
             image_decoded_budget: 32 << 20,
             scripts: ScriptOptions::default(),
+            initiator: None,
         }
     }
 }
