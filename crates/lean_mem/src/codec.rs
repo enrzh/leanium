@@ -156,6 +156,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compresses_into_given_memory() {
+        let data = "some words again and again ".repeat(4000).into_bytes();
+        let mut c = Compressor::new();
+        for codec in [Codec::Stored, Codec::Fast, Codec::Dense] {
+            let mut out = vec![0; data.len() + data.len() / 8];
+            let n = c.compress_into(codec, &data, &mut out).unwrap();
+            let mut back = vec![0; data.len()];
+            decompress(codec, &out[..n], &mut back).unwrap();
+            assert!(back == data, "{codec:?}");
+            assert_eq!(c.compress_into(codec, &data, &mut out[..50]), None);
+        }
+    }
+
+    #[test]
     fn round_trips() {
         let mut c = Compressor::new();
         let text = b"<div class=\"card\">hello</div>".repeat(500);

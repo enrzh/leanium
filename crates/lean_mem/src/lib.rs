@@ -37,8 +37,9 @@
 //!
 //! What is freed to macOS' malloc stays in the process: a document of 100k
 //! elements held 10 MB and left 12.7 MB behind when it was dropped. With its
-//! stores on [`PageVec`] it leaves under 0.5 MB, at the same speed. `lean_dom`
-//! uses it for all of its stores; layout and style can adopt it as follows.
+//! stores on [`PageVec`] it leaves under 0.5 MB, at the same speed. `lean_dom`,
+//! the tables of `lean_style`, the arenas and caches of `lean_layout` and the
+//! bodies in `lean_net` use it. How to adopt it elsewhere:
 //!
 //! - Records without heap data (`T: Copy`), appended while a page loads and
 //!   freed together with it: [`PageVec`]. It is a contiguous slice, so reads,
@@ -50,6 +51,12 @@
 //!   [`ChunkedVec`], but what the records own still goes through malloc. Move
 //!   it to a second `PageVec` and keep `(start, len)` in the record.
 //! - Slots that must be given back one by one while others stay: [`ChunkedVec`].
+//! - Tables that are filled while computing and dropped at the end leave as
+//!   much behind as those that stay. A `HashMap` from small numbers to plain
+//!   records can be two `PageVec`s (`BoxMap` in `lean_layout`).
+//! - Fresh pages cost about 1 µs each when they are first written, which
+//!   memory that malloc kept from before does not. Hence no `PageVec` for what
+//!   is made again and again.
 //! - Not for many small arrays that are alive together: up to 32 KB a
 //!   `PageVec` is a heap block, above it is rounded up to pages (16 KB on
 //!   macOS) and reserves address space.
