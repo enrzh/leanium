@@ -244,10 +244,12 @@ pub fn Session.memory(s: Session) -> std.json.Value needs { ltools.proc.Machine 
     v
 }
 
-/// Chrome processes any run of the tools left behind.
+/// Chrome processes this run left behind.
 pub fn leftovers() -> Vec<u64> needs { ltools.proc.Machine } {
     let rows = ltools.proc.table() catch { std.sys.IoError { .. } => return [] }
-    [r.pid for r in rows if r.command.contains(MARK)]
+    // other tools and other runs use the same prefix
+    let mine = "$MARK${owner()}-"
+    [r.pid for r in rows if r.command.contains(mine)]
 }
 
 // --------------------------------------------------------------------- pages
