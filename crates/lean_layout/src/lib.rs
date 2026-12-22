@@ -15,7 +15,7 @@
 //! let doc = lean_dom::parse_html(b"<body style='margin:0'><p>Hello</p>", None);
 //! let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
 //! let fonts = lean_paint::FontContext::new();
-//! let page = layout_document(&doc, &styles, &fonts, &NoImages, Size::new(800.0, 600.0));
+//! let page = layout_document(&doc, &styles, &fonts, &NoImages, lean_layout::Size::new(800.0, 600.0));
 //! let list = page.display_list(&fonts, Rect::new(0.0, 0.0, 800.0, 600.0));
 //! assert_eq!(page.content_size().width, 800.0);
 //! # let _ = list;
@@ -54,7 +54,7 @@ use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 use lean_paint::{Color, DisplayList, FontContext, ImageId, IntrinsicSize};
-use lean_style::{ComputedStyle, StyleMap};
+use lean_style::{ComputedStyle, ContainerSize, ContainerType, RestyleResult, StyleMap};
 
 pub use hit::{HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
@@ -156,6 +156,55 @@ impl View {
             fixed: true,
         }
     }
+}
+
+/// Lets container queries and layout settle: `@container` rules and units like
+/// `cqw` depend on sizes that only layout knows, and layout depends on the
+/// styles. Call this after every layout and update; it returns whether
+/// anything changed. Without an element that has a `container-type` it does
+/// nothing.
+///
+/// `restyle` has to call [`StyleMap::resize_containers`], and `relayout`
+/// [`LayoutResult::update`]. A container does not depend on what is in it, so
+/// one round is enough unless containers are nested; there are at most two.
+///
+/// ```
+/// use lean_layout::*;
+/// use lean_style::*;
+/// let doc = lean_dom::parse_html(
+///     b"<style>div { container-type: inline-size; width: 300px } p { height: 9px }
+///       @container (max-width: 400px) { p { height: 50px } }</style><div><p></p></div>", None);
+/// let cx = StyleContext::new(800.0, 600.0);
+/// let sheets = collect_sheets(&doc, &cx);
+/// let fonts = lean_paint::FontContext::new();
+/// let mut styles = compute_styles_with(&doc, &cx, &sheets);
+/// let mut page = layout_document(&doc, &styles, &fonts, &NoImages, lean_layout::Size::new(800.0, 600.0));
+/// settle_containers(&mut page, &mut styles, &fonts,
+///     |styles, sizes| styles.resize_containers(&doc, &cx, &sheets, sizes),
+///     |page, styles, changes| { page.update(&doc, styles, &fonts, &NoImages, changes); });
+/// let p = doc.descendants(doc.root()).find(|n| doc.tag_name(*n) == Some("p")).unwrap();
+/// assert_eq!(page.node_rect(p).unwrap().height, 50.0);
+/// ```
+pub fn settle_containers(
+    layout: &mut LayoutResult,
+    styles: &mut StyleMap,
+    fonts: &FontContext,
+    mut restyle: impl FnMut(&mut StyleMap, &[ContainerSize]) -> RestyleResult,
+    mut relayout: impl FnMut(&mut LayoutResult, &StyleMap, &[Change]),
+) -> bool {
+    let mut any = false;
+    for _ in 0..2 {
+        if !styles.has_containers() {
+            break;
+        }
+        let result = restyle(styles, &layout.container_sizes(fonts));
+        if result.changed.is_empty() {
+            break;
+        }
+        relayout(layout, styles, &Change::list(&[], &result));
+        any = true;
+    }
+    any
 }
 
 /// Counts of what layout produced.
@@ -316,6 +365,36 @@ impl LayoutResult {
                 }
             });
         }
+        out
+    }
+
+    /// The content boxes of the elements with a `container-type`.
+    pub fn container_sizes(&self, fonts: &FontContext) -> Vec<ContainerSize> {
+        use boxes::Kind;
+        let is = |s: &Rc<ComputedStyle>| s.rare.container_type != ContainerType::Normal;
+        let container: Vec<bool> = self.styles.iter().map(is).collect();
+        if !container.contains(&true) {
+            return Vec::new();
+        }
+        let view = View::of(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let painter = paint::painter(self, fonts, &view, None);
+        let mut out: Vec<ContainerSize> = Vec::new();
+        for (i, b) in self.tree.boxes.iter().enumerate() {
+            let fits = matches!(b.kind, Kind::Block | Kind::Flex | Kind::Grid);
+            if !fits || !container[b.style as usize] || b.extra & boxes::DEAD != 0 {
+                continue;
+            }
+            if let Some(node) = NodeId::from_index(b.node as usize).filter(|_| b.node != 0) {
+                let e = painter.edges(i as u32);
+                out.push(ContainerSize {
+                    node,
+                    width: (b.w - e.x()).max(0.0),
+                    height: (b.h - e.y()).max(0.0),
+                });
+            }
+        }
+        out.sort_unstable_by_key(|s| s.node.index());
+        out.dedup_by_key(|s| s.node);
         out
     }
 

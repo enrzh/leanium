@@ -1558,3 +1558,52 @@ fn tables_grow_beyond_their_height() {
     assert_eq!((rect("a"), rect("b")), ((0.0, 60.0), (60.0, 20.0)));
     assert_eq!((rect("c"), rect("d")), ((80.0, 220.0), (300.0, 20.0)));
 }
+
+#[test]
+fn containers_settle() {
+    let html = "<!doctype html><style>
+        body{margin:0} .o{container-type:inline-size;padding:0 50px;border:0 solid;border-width:0 10px}
+        .i{container:in / size;height:100px;width:50%} p{margin:0;height:10px} i{display:block;width:25cqw;height:50cqh}
+        @container (min-width:600px){.i{width:300px}}
+        @container in (width = 300px){p{height:30px}}
+        @container (min-width:1px) and (max-width:299px){p{height:90px}}
+        </style><div class=o><div class=i><p id=p></p><i id=i></i></div></div><i id=n></i>";
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let cx = |w: f32| lean_style::StyleContext::new(w, 600.0);
+    let sheets = lean_style::collect_sheets(&doc, &cx(800.0));
+    let fonts = FontContext::new();
+    let mut styles = lean_style::compute_styles_with(&doc, &cx(800.0), &sheets);
+    let mut heights = Vec::new();
+    for w in [800.0, 500.0] {
+        styles.restyle(&doc, &cx(w), &sheets, &[]);
+        let mut page = layout_document(&doc, &styles, &fonts, &NoImages, Size::new(w, 600.0));
+        let mut passes = 0;
+        let changed = settle_containers(
+            &mut page,
+            &mut styles,
+            &fonts,
+            |styles, sizes| styles.resize_containers(&doc, &cx(w), &sheets, sizes),
+            |page, styles, changes| {
+                page.update(&doc, styles, &fonts, &NoImages, changes);
+                passes += 1;
+            },
+        );
+        assert!(changed && passes <= 2);
+        let rect = |id: &str| {
+            let mut all = doc.descendants(doc.root());
+            let node = all
+                .find(|n| doc.attr_by_name(*n, "id") == Some(id))
+                .unwrap();
+            page.node_rect(node).unwrap()
+        };
+        let (p, i, n) = (rect("p"), rect("i"), rect("n"));
+        heights.push((p.height, i.width, i.height, n.width));
+        // And it stays like this.
+        let again = styles.resize_containers(&doc, &cx(w), &sheets, &page.container_sizes(&fonts));
+        assert_eq!(again.restyled, 0);
+    }
+    assert_eq!(
+        heights,
+        [(30.0, 75.0, 50.0, 200.0), (90.0, 47.5, 50.0, 125.0)]
+    );
+}
