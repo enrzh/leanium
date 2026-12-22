@@ -68,6 +68,13 @@ macro_rules! longhands {
         }
 
         impl ComputedStyle {
+            /// Calls `f` for each longhand with another value.
+            pub(crate) fn for_each_difference(&self, other: &Self, mut f: impl FnMut(PropertyId)) {
+                $(if !Rc::ptr_eq(&self.$group, &other.$group) {
+                    $(if self.$group.$field != other.$group.$field { f(PropertyId::$Id) })*
+                })*
+            }
+
             /// Sets a longhand; leaves a group shared if nothing changes.
             pub(crate) fn set(&mut self, value: &Value) {
                 match value { $($(Value::$Id(v) => {
@@ -415,6 +422,15 @@ impl ComputedStyle {
     /// The value of a custom property (`--name`, with the dashes).
     pub fn custom_property(&self, name: &str) -> Option<&str> {
         self.custom.as_ref()?.get(name).map(|v| &**v)
+    }
+
+    /// Whether all custom properties have equal values.
+    pub(crate) fn same_custom_properties(&self, other: &Self) -> bool {
+        match (&self.custom, &other.custom) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a.values() == b.values(),
+            (None, None) => true,
+            (Some(a), None) | (None, Some(a)) => a.values().is_empty(),
+        }
     }
 
     /// Style for an anonymous box inside this one: inherited values from

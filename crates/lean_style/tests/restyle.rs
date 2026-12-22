@@ -1,0 +1,518 @@
+//! Incremental styling gives the same result as styling from scratch.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use lean_dom::{parse_html, Document, NodeId};
+use lean_style::*;
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+    fn pick<'a>(&mut self, all: &[&'a str]) -> &'a str {
+        all[self.below(all.len())]
+    }
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+}
+
+const TAGS: &[&str] = &[
+    "div", "p", "span", "ul", "li", "a", "b", "input", "fieldset", "legend", "table", "td",
+    "option",
+];
+const CLASSES: &[&str] = &["c0", "c1", "c2", "c3", "c4", "C5", "c6", "late"];
+const VARS: &[&str] = &["--a", "--b"];
+
+fn compound(r: &mut Rng, depth: usize) -> String {
+    let mut s = String::new();
+    if r.chance(35) {
+        s.push_str(r.pick(TAGS));
+    }
+    if r.chance(45) {
+        s.push_str(&format!(".{}", r.pick(CLASSES)));
+    }
+    if r.chance(6) {
+        s.push_str(&format!("#i{}", r.below(4)));
+    }
+    if r.chance(35) || s.is_empty() {
+        s.push_str(&match r.below(if depth > 2 { 17 } else { 24 }) {
+            0 => ":first-child".into(),
+            1 => ":last-child".into(),
+            2 => ":only-child".into(),
+            3 => ":nth-child(2n+1)".into(),
+            4 => ":nth-last-child(2)".into(),
+            5 => r
+                .pick(&[
+                    ":first-of-type",
+                    ":last-of-type",
+                    ":only-of-type",
+                    ":nth-of-type(2n)",
+                ])
+                .into(),
+            6 => ":empty".into(),
+            7 => "[data-x]".into(),
+            8 => "[data-x~='1' i]".into(),
+            9 => r
+                .pick(&[
+                    ":hover",
+                    ":active",
+                    ":focus",
+                    ":focus-within",
+                    ":focus-visible",
+                    ":target",
+                ])
+                .into(),
+            10 => ":checked".into(),
+            11 => ":disabled".into(),
+            12 => ":enabled".into(),
+            13 => ":link".into(),
+            14 => r.pick(&[":dir(rtl)", ":lang(de)"]).into(),
+            15 => r
+                .pick(&[":root", ":visited", "[class~=c1]", "[style]"])
+                .into(),
+            16 => format!(".{}", r.pick(CLASSES)),
+            17 | 18 => format!(":not({})", list(r, depth + 1)),
+            19 | 20 => format!(":is({})", list(r, depth + 1)),
+            21 => format!(":nth-child(2n of {})", list(r, depth + 1)),
+            _ if depth == 0 => {
+                let lead = r.pick(&["", "> ", "+ ", "~ "]);
+                format!(":has({lead}{})", complex(r, depth + 2))
+            }
+            _ => ":where(p, .c2)".into(),
+        });
+    }
+    s
+}
+
+fn complex(r: &mut Rng, depth: usize) -> String {
+    let mut s = compound(r, depth);
+    let n = [0, 0, 1, 1, 2][r.below(5)];
+    for _ in 0..n {
+        s.push_str(r.pick(&[" ", " ", " > ", " + ", " ~ "]));
+        s.push_str(&compound(r, depth));
+    }
+    s
+}
+
+fn list(r: &mut Rng, depth: usize) -> String {
+    let n = 1 + r.below(2);
+    (0..n)
+        .map(|_| complex(r, depth))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn declarations(r: &mut Rng) -> String {
+    let n = 1 + r.below(3);
+    (0..n)
+        .map(|_| {
+            let k = r.below(9);
+            match r.below(20) {
+                0 => format!("color: rgb({k},0,0)"),
+                1 => format!("font-size: {}%", 95 + k),
+                2 => format!("width: {k}em"),
+                3 => format!("height: {k}rem"),
+                4 => format!("{}: {k}px", r.pick(VARS)),
+                5 => format!("margin-left: var({}, 3px)", r.pick(VARS)),
+                6 => "vertical-align: inherit".into(),
+                7 => format!(
+                    "padding: {}",
+                    r.pick(&["inherit", "1px", "var(--a, inherit)"])
+                ),
+                8 => format!("display: {}", r.pick(&["none", "flex", "block", "inline"])),
+                9 => format!("margin-inline-start: {k}px"),
+                10 => format!("direction: {}", r.pick(&["rtl", "ltr"])),
+                11 => format!("top: {k}px !important"),
+                12 => format!("background-color: rgb(0,{k},0)"),
+                13 => format!("opacity: 0.{k}"),
+                14 => format!("border-top: {k}px solid"),
+                15 => "position: absolute".into(),
+                16 => format!("vertical-align: {k}px"),
+                17 => format!("cursor: {}", r.pick(&["pointer", "text"])),
+                18 => format!("content: '{k}'"),
+                _ => format!("z-index: {k}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn stylesheet(r: &mut Rng) -> String {
+    let mut css = String::new();
+    for _ in 0..40 {
+        let mut sel = list(r, 0);
+        if r.chance(12) {
+            sel = format!("{}{}", complex(r, 0), r.pick(&["::before", "::after"]));
+        }
+        let nested = if r.chance(15) {
+            format!(
+                "; {}&{} {{ {} }}",
+                r.pick(&["", ".c1 ", "> "]),
+                r.pick(&["", ":hover", " .c2"]),
+                declarations(r)
+            )
+        } else {
+            String::new()
+        };
+        let rule = format!("{sel} {{ {}{nested} }}\n", declarations(r));
+        // `rem` changes restyle everything; keep them out of most rules.
+        css.push_str(&rule);
+    }
+    css
+}
+
+fn subtree(r: &mut Rng, depth: usize) -> String {
+    let tag = r.pick(TAGS);
+    let mut s = format!("<{tag}");
+    if r.chance(60) {
+        s.push_str(&format!(" class='{} {}'", r.pick(CLASSES), r.pick(CLASSES)));
+    }
+    if r.chance(10) {
+        s.push_str(&format!(" id=i{}", r.below(4)));
+    }
+    if r.chance(10) {
+        s.push_str(" href=x data-x='1 2'");
+    }
+    s.push('>');
+    if depth < 5 {
+        for _ in 0..r.below(4) {
+            s.push_str(&subtree(r, depth + 1));
+        }
+    }
+    if r.chance(20) {
+        s.push('t');
+    }
+    s + &format!("</{tag}>")
+}
+
+struct Page {
+    doc: Document,
+    states: ElementStates,
+}
+
+impl Page {
+    fn elements(&self) -> Vec<NodeId> {
+        let root = self.doc.root();
+        self.doc
+            .descendants(root)
+            .filter(|&n| self.doc.is_element(n))
+            .collect()
+    }
+
+    fn body(&self) -> NodeId {
+        let all = self.elements();
+        *all.iter()
+            .find(|&&n| self.doc.tag_name(n) == Some("body"))
+            .unwrap()
+    }
+
+    /// An element at or below the body.
+    fn some(&self, r: &mut Rng) -> NodeId {
+        let body = self.body();
+        let mut all: Vec<_> = self
+            .doc
+            .descendants(body)
+            .filter(|&n| self.doc.is_element(n))
+            .collect();
+        all.push(body);
+        all[r.below(all.len())]
+    }
+
+    fn build(&mut self, r: &mut Rng, depth: usize) -> NodeId {
+        let n = self.doc.create_element(r.pick(TAGS));
+        if r.chance(60) {
+            let c = format!("{} {}", r.pick(CLASSES), r.pick(CLASSES));
+            self.doc.set_attr(n, "class", &c).unwrap();
+        }
+        if depth < 3 {
+            for _ in 0..r.below(3) {
+                let c = self.build(r, depth + 1);
+                self.doc.append_child(n, c).unwrap();
+            }
+        }
+        n
+    }
+
+    fn remove(&mut self, n: NodeId) -> StyleChange {
+        for d in self.doc.descendants(n).collect::<Vec<_>>() {
+            self.states.remove(d);
+        }
+        self.states.remove(n);
+        StyleChange::removed(&self.doc, n).unwrap()
+    }
+
+    /// Changes something and returns what to report.
+    fn mutate(&mut self, r: &mut Rng) -> Vec<StyleChange> {
+        let n = self.some(r);
+        let body = self.body();
+        match r.below(17) {
+            0..=4 => {
+                let c = StyleChange::attribute(&self.doc, n, "class");
+                let classes = (0..r.below(4))
+                    .map(|_| r.pick(CLASSES))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.doc.set_attr(n, "class", &classes).unwrap();
+                vec![c]
+            }
+            5 | 6 => {
+                let name = r.pick(&[
+                    "id", "data-x", "dir", "lang", "href", "disabled", "checked", "hidden",
+                    "style", "border", "open", "class",
+                ]);
+                let c = StyleChange::attribute(&self.doc, n, name);
+                if r.chance(30) {
+                    self.doc.remove_attr(n, name).unwrap();
+                } else {
+                    let v = match name {
+                        "id" => format!("i{}", r.below(4)),
+                        "dir" => r.pick(&["rtl", "ltr"]).into(),
+                        "lang" => r.pick(&["de", "en"]).into(),
+                        "style" => declarations(r),
+                        _ => r.below(3).to_string(),
+                    };
+                    self.doc.set_attr(n, name, &v).unwrap();
+                }
+                vec![c]
+            }
+            7 | 8 => {
+                let new = self.build(r, 0);
+                let kids: Vec<_> = self.doc.children(n).collect();
+                let before = (!kids.is_empty() && r.chance(70)).then(|| kids[r.below(kids.len())]);
+                self.doc.insert_before(n, new, before).unwrap();
+                vec![StyleChange::inserted(new)]
+            }
+            9 if n != body => {
+                let c = self.remove(n);
+                self.doc.remove(n).unwrap();
+                vec![c]
+            }
+            10 if n != body => {
+                let to = self.some(r);
+                if to == n || self.doc.ancestors(to).any(|a| a == n) {
+                    return vec![];
+                }
+                let c = StyleChange::removed(&self.doc, n).unwrap();
+                let first = self.doc.first_child(to).filter(|f| *f != n && r.chance(50));
+                self.doc.insert_before(to, n, first).unwrap();
+                vec![c, StyleChange::inserted(n)]
+            }
+            11 => {
+                let t = self.doc.create_text(r.pick(&["", "x"]));
+                self.doc.append_child(n, t).unwrap();
+                vec![StyleChange::inserted(t)]
+            }
+            12 => {
+                let texts: Vec<_> = self
+                    .doc
+                    .children(n)
+                    .filter(|&c| self.doc.is_text(c))
+                    .collect();
+                let Some(&t) = texts.first() else {
+                    return vec![];
+                };
+                if r.chance(50) {
+                    self.doc.set_text(t, r.pick(&["", "y"])).unwrap();
+                    return vec![StyleChange::text(t)];
+                }
+                let c = StyleChange::removed(&self.doc, t).unwrap();
+                self.doc.remove(t).unwrap();
+                vec![c]
+            }
+            13 => self.states.set_hovered(&self.doc, Some(n)),
+            14 => self.states.set_focused(&self.doc, Some(n), r.chance(50)),
+            15 => match r.below(3) {
+                0 => self.states.set_target(Some(n)),
+                1 => self.states.set_active(&self.doc, Some(n)),
+                _ => self
+                    .states
+                    .set_checked(n, [None, Some(true), Some(false)][r.below(3)])
+                    .into_iter()
+                    .collect(),
+            },
+            _ => {
+                let c = StyleChange::attribute(&self.doc, body, "link");
+                if r.chance(20) {
+                    self.doc
+                        .set_attr(body, "link", r.pick(&["red", "blue"]))
+                        .unwrap();
+                }
+                vec![c]
+            }
+        }
+    }
+}
+
+fn same(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.text == b.text
+                && a.layout == b.layout
+                && a.visual == b.visual
+                && a.rare == b.rare
+                && VARS
+                    .iter()
+                    .all(|v| a.custom_property(v) == b.custom_property(v))
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The lines of the debug output that differ.
+fn difference(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> String {
+    let (a, b) = (format!("{a:#?}"), format!("{b:#?}"));
+    let pairs = a.lines().zip(b.lines()).filter(|(a, b)| a != b).take(6);
+    pairs
+        .map(|(a, b)| format!("{} / {}; ", a.trim(), b.trim()))
+        .collect()
+}
+
+type Snapshot = HashMap<NodeId, [Option<Rc<ComputedStyle>>; 3]>;
+
+fn snapshot(page: &Page, map: &StyleMap) -> Snapshot {
+    let all = page.elements();
+    all.into_iter()
+        .map(|n| {
+            (
+                n,
+                [
+                    map.get(n).cloned(),
+                    map.before(n).cloned(),
+                    map.after(n).cloned(),
+                ],
+            )
+        })
+        .collect()
+}
+
+fn check(page: &Page, map: &StyleMap, fresh: &StyleMap, what: &str) {
+    for n in page.elements() {
+        for (k, a, b) in [
+            ("style", map.get(n), fresh.get(n)),
+            ("before", map.before(n), fresh.before(n)),
+            ("after", map.after(n), fresh.after(n)),
+        ] {
+            assert!(
+                same(a, b),
+                "{k} of {n:?} <{:?} {:?}>: {}\n{what}",
+                page.doc.tag_name(n),
+                page.doc.attr_by_name(n, "class"),
+                difference(a, b),
+            );
+        }
+    }
+    assert_eq!(map.element_count(), fresh.element_count(), "{what}");
+}
+
+fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usize) {
+    let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let css = stylesheet(&mut r);
+    let mut html = String::from(if quirks { "" } else { "<!doctype html>" });
+    html.push_str(&format!("<style>{css}</style><body>"));
+    for _ in 0..12 {
+        html.push_str(&subtree(&mut r, 0));
+    }
+    let mut page = Page {
+        doc: parse_html(html.as_bytes(), Some("utf-8")),
+        states: ElementStates::new(),
+    };
+    let base = StyleContext {
+        skip_hidden,
+        threads: 1,
+        ..StyleContext::new(800.0, 600.0)
+    };
+    let sheets = collect_sheets(&page.doc, &base);
+    let mut map = compute_styles_with(&page.doc, &base.clone().with_states(&page.states), &sheets);
+    let (mut matched, mut full) = (0, 0);
+    for step in 0..steps {
+        let old = snapshot(&page, &map);
+        let count = if r.chance(5) { 30 } else { 1 + r.below(3) };
+        let changes: Vec<_> = (0..count).flat_map(|_| page.mutate(&mut r)).collect();
+        let cx = base.clone().with_states(&page.states);
+        let result = map.restyle(&page.doc, &cx, &sheets, &changes);
+        let parallel = StyleContext {
+            threads: 3,
+            ..cx.clone()
+        };
+        let fresh = compute_styles_with(
+            &page.doc,
+            if step % 4 == 0 { &parallel } else { &cx },
+            &sheets,
+        );
+        let what = format!("seed {seed} step {step} {changes:?}\n{css}");
+        check(&page, &map, &fresh, &what);
+        if result.full {
+            full += 1;
+        } else {
+            matched += result.restyled * 100 / fresh.element_count();
+        }
+
+        // The result lists exactly what differs from before.
+        let mut listed: HashMap<NodeId, Damage> = HashMap::new();
+        for (n, d) in &result.changed {
+            assert!(
+                listed.insert(*n, *d).is_none(),
+                "{n:?} listed twice, {what}"
+            );
+        }
+        for (n, now) in snapshot(&page, &map) {
+            let moved = changes.iter().any(|c| match c {
+                StyleChange::Inserted { node } => {
+                    *node == n || page.doc.ancestors(n).any(|a| a == *node)
+                }
+                _ => false,
+            });
+            if moved {
+                continue;
+            }
+            let was = old.get(&n);
+            let differs = was.is_none_or(|w| (0..3).any(|i| !same(w[i].as_ref(), now[i].as_ref())));
+            let visible = now[0].is_some();
+            if visible {
+                assert_eq!(differs, listed.contains_key(&n), "{n:?} {what}");
+            }
+            if let (Some(Some(a)), Some(b), Some(d)) = (was.map(|w| &w[0]), &now[0], listed.get(&n))
+            {
+                if a.layout.display != b.layout.display || a.text.font_size != b.text.font_size {
+                    assert_eq!(*d, Damage::Relayout);
+                }
+            }
+        }
+    }
+    (matched / (steps - full).max(1), full)
+}
+
+fn seeds() -> u64 {
+    if cfg!(debug_assertions) {
+        60
+    } else {
+        600
+    }
+}
+
+#[test]
+fn random_changes_match_a_full_run() {
+    let mut share = 0;
+    for seed in 1..=seeds() {
+        share += run(seed, 25, seed % 5 == 0, false).0;
+    }
+    println!(
+        "{} % of the elements matched again on average",
+        share / seeds() as usize
+    );
+}
+
+#[test]
+fn random_changes_with_hidden_elements_skipped() {
+    for seed in 1..=seeds() / 2 {
+        run(seed + 10_000, 25, seed % 5 == 0, true);
+    }
+}

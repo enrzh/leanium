@@ -49,6 +49,12 @@ shorthands! {
     BorderWidth "border-width" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth];
     BorderStyle "border-style" => [BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle];
     BorderColor "border-color" => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    MarginInlineRtl "-lean-rtl-margin-inline" => [MarginRight, MarginLeft];
+    PaddingInlineRtl "-lean-rtl-padding-inline" => [PaddingRight, PaddingLeft];
+    InsetInlineRtl "-lean-rtl-inset-inline" => [Right, Left];
+    BorderInlineWidthRtl "-lean-rtl-border-inline-width" => [BorderRightWidth, BorderLeftWidth];
+    BorderInlineStyleRtl "-lean-rtl-border-inline-style" => [BorderRightStyle, BorderLeftStyle];
+    BorderInlineColorRtl "-lean-rtl-border-inline-color" => [BorderRightColor, BorderLeftColor];
     BorderInlineWidth "border-inline-width" => [BorderLeftWidth, BorderRightWidth];
     BorderInlineStyle "border-inline-style" => [BorderLeftStyle, BorderRightStyle];
     BorderInlineColor "border-inline-color" => [BorderLeftColor, BorderRightColor];
@@ -101,7 +107,7 @@ shorthands! {
 }
 
 /// Other names for longhands. Logical properties map to their physical
-/// counterparts in horizontal left-to-right text.
+/// counterparts in horizontal left-to-right text; see also [`RTL_TWINS`].
 const ALIASES: &[(&str, PropertyId)] = &[
     ("word-wrap", P::OverflowWrap),
     ("grid-row-gap", P::RowGap),
@@ -145,6 +151,39 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("-moz-tab-size", P::TabSize),
     ("-moz-appearance", P::Appearance),
 ];
+
+/// Logical properties that set other sides in right-to-left text, and the
+/// property they correspond to there.
+const RTL_TWINS: &[(&str, Property)] = {
+    use Property::{Long, Short};
+    use Shorthand as S;
+    &[
+        ("margin-inline", Short(S::MarginInlineRtl)),
+        ("margin-inline-start", Long(P::MarginRight)),
+        ("margin-inline-end", Long(P::MarginLeft)),
+        ("padding-inline", Short(S::PaddingInlineRtl)),
+        ("padding-inline-start", Long(P::PaddingRight)),
+        ("padding-inline-end", Long(P::PaddingLeft)),
+        ("inset-inline", Short(S::InsetInlineRtl)),
+        ("inset-inline-start", Long(P::Right)),
+        ("inset-inline-end", Long(P::Left)),
+        ("border-inline-width", Short(S::BorderInlineWidthRtl)),
+        ("border-inline-style", Short(S::BorderInlineStyleRtl)),
+        ("border-inline-color", Short(S::BorderInlineColorRtl)),
+        ("border-inline-start", Short(S::BorderRight)),
+        ("border-inline-end", Short(S::BorderLeft)),
+        ("border-inline-start-width", Long(P::BorderRightWidth)),
+        ("border-inline-end-width", Long(P::BorderLeftWidth)),
+        ("border-inline-start-style", Long(P::BorderRightStyle)),
+        ("border-inline-end-style", Long(P::BorderLeftStyle)),
+        ("border-inline-start-color", Long(P::BorderRightColor)),
+        ("border-inline-end-color", Long(P::BorderLeftColor)),
+        ("border-start-start-radius", Long(P::BorderTopRightRadius)),
+        ("border-start-end-radius", Long(P::BorderTopLeftRadius)),
+        ("border-end-end-radius", Long(P::BorderBottomLeftRadius)),
+        ("border-end-start-radius", Long(P::BorderBottomRightRadius)),
+    ]
+};
 
 /// Longhands that also exist with a `-webkit-` prefix.
 const PREFIXED: &[PropertyId] = &[
@@ -199,6 +238,7 @@ impl Property {
             t.extend(
                 Shorthand::NAMES
                     .iter()
+                    .filter(|(n, _)| !n.starts_with("-lean-"))
                     .map(|&(n, s)| (n.to_owned(), Property::Short(s))),
             );
             t
@@ -210,6 +250,17 @@ impl Property {
             }
             None => None,
         }
+    }
+
+    /// What a logical property means in right-to-left text, if that differs.
+    pub fn rtl_twin(name: &str) -> Option<Property> {
+        if !name.contains(['-']) {
+            return None;
+        }
+        RTL_TWINS
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|t| t.1)
     }
 
     /// The longhands this property sets.
@@ -333,6 +384,12 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         }
         // One or two values.
         S::MarginInline
+        | S::MarginInlineRtl
+        | S::PaddingInlineRtl
+        | S::InsetInlineRtl
+        | S::BorderInlineWidthRtl
+        | S::BorderInlineStyleRtl
+        | S::BorderInlineColorRtl
         | S::MarginBlock
         | S::PaddingInline
         | S::PaddingBlock

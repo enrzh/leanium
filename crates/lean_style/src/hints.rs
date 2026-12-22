@@ -13,7 +13,7 @@ use crate::values::*;
 pub(crate) struct HintContext {
     env: Rc<Env>,
     /// `<body link>`.
-    link: Option<Rgba>,
+    pub link: Option<Rgba>,
 }
 
 impl HintContext {
@@ -79,6 +79,11 @@ fn relevant(tag: Atom, attr: Atom) -> bool {
     }
 }
 
+/// Attributes of a table that also style its cells.
+pub(crate) fn styles_cells(attr: Atom) -> bool {
+    matches!(attr, a::CELLPADDING | a::BORDER | a::BORDERCOLOR)
+}
+
 /// The table a cell belongs to. Looks at most at the row and row group.
 fn table_of(doc: &Document, cell: NodeId) -> Option<NodeId> {
     doc.ancestors(cell)
@@ -86,54 +91,54 @@ fn table_of(doc: &Document, cell: NodeId) -> Option<NodeId> {
         .find(|&n| doc.tag(n) == Some(a::TABLE))
 }
 
-impl HintContext {
-    /// Writes a key that determines the element's hints. Returns false if it
-    /// has none.
-    pub fn key(&self, doc: &Document, id: NodeId, key: &mut String) -> bool {
-        key.clear();
-        let Some(tag) = doc.tag(id) else { return false };
-        let mut add = |name: &str, value: &str| {
-            key.push_str(name);
-            key.push('=');
-            key.push_str(value);
-            key.push('\0');
-        };
-        for attr in doc.attrs(id) {
-            if attr.namespace == Namespace::None && relevant(tag, attr.name) {
-                add(doc.atom_str(attr.name), attr.value);
-            }
+/// Writes a key that determines the element's hints. Returns false if it has
+/// none. `link` is whether the body gives links a colour.
+pub(crate) fn hint_key(link: bool, doc: &Document, id: NodeId, key: &mut String) -> bool {
+    key.clear();
+    let Some(tag) = doc.tag(id) else { return false };
+    let mut add = |name: &str, value: &str| {
+        key.push_str(name);
+        key.push('=');
+        key.push_str(value);
+        key.push('\0');
+    };
+    for attr in doc.attrs(id) {
+        if attr.namespace == Namespace::None && relevant(tag, attr.name) {
+            add(doc.atom_str(attr.name), attr.value);
         }
-        match tag {
-            a::TD | a::TH => {
-                if let Some(t) = table_of(doc, id) {
-                    for (name, short) in [
-                        (a::CELLPADDING, "t-pad"),
-                        (a::BORDER, "t-border"),
-                        (a::BORDERCOLOR, "t-color"),
-                    ] {
-                        if let Some(v) = doc.attr(t, name) {
-                            add(short, v);
-                        }
+    }
+    match tag {
+        a::TD | a::TH => {
+            if let Some(t) = table_of(doc, id) {
+                for (name, short) in [
+                    (a::CELLPADDING, "t-pad"),
+                    (a::BORDER, "t-border"),
+                    (a::BORDERCOLOR, "t-color"),
+                ] {
+                    if let Some(v) = doc.attr(t, name) {
+                        add(short, v);
                     }
                 }
             }
-            a::A if self.link.is_some() && doc.attr(id, a::HREF).is_some() => add("link", ""),
-            a::INPUT
-                if !doc
-                    .attr(id, a::TYPE)
-                    .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
-            {
-                key.clear()
-            }
-            _ => {}
         }
-        if key.is_empty() {
-            return false;
+        a::A if link && doc.attr(id, a::HREF).is_some() => add("link", ""),
+        a::INPUT
+            if !doc
+                .attr(id, a::TYPE)
+                .is_some_and(|t| t.eq_ignore_ascii_case("image")) =>
+        {
+            key.clear()
         }
-        key.push_str(doc.atom_str(tag));
-        true
+        _ => {}
     }
+    if key.is_empty() {
+        return false;
+    }
+    key.push_str(doc.atom_str(tag));
+    true
+}
 
+impl HintContext {
     /// The declarations for an element that has a key.
     pub fn build(&self, doc: &Document, id: NodeId) -> Block {
         let mut b = BlockBuilder::new(self.env.clone());

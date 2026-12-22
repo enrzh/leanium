@@ -1,0 +1,876 @@
+//! What has to be styled again when something changes.
+//!
+//! Every name, state and structural condition in a selector becomes a
+//! [`Dep`]: where, seen from an element that gains or loses it, are the
+//! elements whose match can change, and which id, class or tag do they have.
+//! A change then marks those elements only.
+
+use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
+
+use lean_dom::{atoms as a, Document, NodeId};
+use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selector};
+
+use crate::map::Bits;
+use crate::rules::{compound_keys, AtomCache, RuleSet};
+use crate::selector::{PseudoClass, Selectors};
+use crate::state::ElementState;
+
+/// A region around an element, as a set of these bits. "Below" excludes the
+/// element itself.
+type Region = u16;
+const SELF: Region = 1;
+const NEXT: Region = 1 << 1;
+/// All later siblings, the next one included.
+const LATER: Region = 1 << 2;
+const EARLIER: Region = 1 << 3;
+/// Shift from a region to what is below it.
+const BELOW: u32 = 4;
+const LEVEL: Region = 0xf;
+/// Anywhere in the document.
+const ANYWHERE: Region = 1 << 8;
+
+/// Where the elements in `b` around the elements in `a` can be.
+fn compose(a: Region, b: Region) -> Region {
+    if (a | b) & ANYWHERE != 0 {
+        return ANYWHERE;
+    }
+    // Siblings of what is below a region are below it as well.
+    let level = |b: Region| {
+        let mut r = a & !LEVEL;
+        if b & SELF != 0 {
+            r |= a;
+        }
+        if b & NEXT != 0 {
+            r |= if a & SELF != 0 { NEXT } else { 0 };
+            r |= if a & (NEXT | LATER) != 0 { LATER } else { 0 };
+            r |= if a & EARLIER != 0 { EARLIER | SELF } else { 0 };
+        }
+        if b & LATER != 0 {
+            r |= if a & (SELF | NEXT | LATER) != 0 {
+                LATER
+            } else {
+                0
+            };
+            r |= if a & EARLIER != 0 {
+                EARLIER | SELF | LATER
+            } else {
+                0
+            };
+        }
+        if b & EARLIER != 0 {
+            r |= if a & LEVEL != 0 { EARLIER } else { 0 };
+            r |= if a & (NEXT | LATER) != 0 {
+                SELF | LATER
+            } else {
+                0
+            };
+        }
+        r
+    };
+    let mut r = 0;
+    if b & LEVEL != 0 {
+        r |= level(b & LEVEL);
+    }
+    if b >> BELOW & LEVEL != 0 {
+        let l = level(b >> BELOW & LEVEL);
+        r |= (l & !LEVEL) | (l & LEVEL) << BELOW;
+    }
+    r
+}
+
+/// From an element inside `:has()` to the one that has it.
+type Up = u8;
+const ANCESTORS: Up = 1;
+/// Earlier siblings; with `ANCESTORS`, also those of the ancestors.
+const BEFORE: Up = 2;
+
+/// One consequence of a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Dep {
+    /// Bucket of the elements that may match differently; 0 for all.
+    subject: u32,
+    /// With `up`: bucket of the elements that have the `:has()`.
+    anchor: u32,
+    region: Region,
+    up: Up,
+}
+
+/// The way from a compound selector to the subject of the rule.
+#[derive(Clone)]
+struct Path {
+    region: Region,
+    up: Up,
+    anchors: Vec<u32>,
+}
+
+impl Path {
+    /// The path of an element that sees the start of this one in `region`.
+    fn from(&self, region: Region) -> Path {
+        if self.up != 0 && region != SELF {
+            return Path {
+                region: ANYWHERE,
+                up: 0,
+                anchors: vec![],
+            };
+        }
+        Path {
+            region: compose(region, self.region),
+            ..self.clone()
+        }
+    }
+}
+
+/// All dependencies of a set of rules.
+#[derive(Default)]
+pub(crate) struct Deps {
+    classes: HashMap<Box<str>, Vec<Dep>>,
+    ids: HashMap<Box<str>, Vec<Dep>>,
+    /// By lower-case name.
+    attrs: HashMap<Box<str>, Vec<Dep>>,
+    states: [Vec<Dep>; ElementState::COUNT],
+    empty: Vec<Dep>,
+    /// First and last children.
+    edge: Vec<Dep>,
+    /// Positions counted from the start or the end.
+    forward: Vec<Dep>,
+    backward: Vec<Dep>,
+    /// `+` and `~`, seen from the element on the right.
+    adjacent: Vec<Dep>,
+    later: Vec<Dep>,
+    /// One for each `:has()`, for changes in the structure.
+    has: Vec<Dep>,
+}
+
+/// Nested selector lists looked into; the parser's limit is lower.
+const MAX_DEPTH: usize = 200;
+
+struct Builder<'a> {
+    rules: &'a mut RuleSet,
+    deps: Deps,
+    /// Buckets of the current rule's subject.
+    subjects: Vec<u32>,
+}
+
+impl Deps {
+    /// Adds buckets to the rules for names that only occur in `:has()`.
+    pub fn new(rules: &mut RuleSet) -> Deps {
+        let mut b = Builder {
+            rules,
+            deps: Deps::default(),
+            subjects: vec![],
+        };
+        for i in 0..b.rules.buckets.len() {
+            for j in 0..b.rules.buckets[i].len() {
+                b.subjects = vec![i as u32];
+                let selector = b.rules.buckets[i][j].selector.clone();
+                let path = Path {
+                    region: SELF,
+                    up: 0,
+                    anchors: vec![],
+                };
+                b.selector(&selector, &path, 0);
+            }
+        }
+        let mut deps = b.deps;
+        deps.lists_mut().for_each(|l| {
+            l.sort_unstable();
+            l.dedup();
+            l.shrink_to_fit();
+        });
+        deps
+    }
+
+    fn lists_mut(&mut self) -> impl Iterator<Item = &mut Vec<Dep>> {
+        self.classes
+            .values_mut()
+            .chain(self.ids.values_mut())
+            .chain(self.attrs.values_mut())
+            .chain(self.states.iter_mut())
+            .chain([
+                &mut self.empty,
+                &mut self.edge,
+                &mut self.forward,
+                &mut self.backward,
+                &mut self.adjacent,
+                &mut self.later,
+                &mut self.has,
+            ])
+    }
+
+    pub fn bytes(&self) -> usize {
+        let map = |m: &HashMap<Box<str>, Vec<Dep>>| {
+            m.capacity() * 41
+                + m.iter()
+                    .map(|(k, v)| k.len() + v.capacity() * size_of::<Dep>())
+                    .sum::<usize>()
+        };
+        let list = |l: &Vec<Dep>| l.capacity() * size_of::<Dep>();
+        map(&self.classes)
+            + map(&self.ids)
+            + map(&self.attrs)
+            + self.states.iter().map(list).sum::<usize>()
+            + [
+                &self.empty,
+                &self.edge,
+                &self.forward,
+                &self.backward,
+                &self.adjacent,
+                &self.later,
+                &self.has,
+            ]
+            .map(list)
+            .iter()
+            .sum::<usize>()
+    }
+}
+
+/// Where the right side of a combinator is, seen from the left.
+fn region_of(c: Combinator) -> Region {
+    match c {
+        Combinator::Child | Combinator::Descendant => SELF << BELOW,
+        Combinator::NextSibling => NEXT,
+        Combinator::LaterSibling => LATER,
+        Combinator::PseudoElement => SELF,
+        // For shadow trees, which there are none of.
+        _ => ANYWHERE,
+    }
+}
+
+impl Builder<'_> {
+    fn deps(&self, path: &Path) -> Vec<Dep> {
+        let anchors = match path.anchors.as_slice() {
+            [] => &[0],
+            some => some,
+        };
+        let mut out = Vec::new();
+        for &subject in &self.subjects {
+            for &anchor in anchors {
+                out.push(Dep {
+                    subject,
+                    anchor,
+                    region: path.region,
+                    up: path.up,
+                });
+            }
+        }
+        out
+    }
+
+    fn attr(&mut self, name: &str, path: &Path) {
+        // The element itself is always styled again after such a change.
+        if path.up == 0 && path.region == SELF {
+            return;
+        }
+        let deps = self.deps(path);
+        let name = name.to_ascii_lowercase().into();
+        self.deps.attrs.entry(name).or_default().extend(deps);
+    }
+
+    fn state(&mut self, state: ElementState, path: &Path) {
+        let deps = self.deps(path);
+        for i in state.bits() {
+            self.deps.states[i].extend(&deps);
+        }
+    }
+
+    /// Records a selector whose subject reaches the rule's by `path`.
+    fn selector(&mut self, s: &Selector<Selectors>, path: &Path, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let mut path = path.clone();
+        let mut compound: Vec<&Component<Selectors>> = Vec::new();
+        for c in s.iter_raw_match_order() {
+            let Component::Combinator(c) = c else {
+                compound.push(c);
+                continue;
+            };
+            self.compound(&compound, &path, depth);
+            compound.clear();
+            match c {
+                Combinator::NextSibling => {
+                    let d = self.deps(&path);
+                    self.deps.adjacent.extend(d);
+                }
+                Combinator::LaterSibling => {
+                    let d = self.deps(&path);
+                    self.deps.later.extend(d);
+                }
+                _ => {}
+            }
+            path = path.from(region_of(*c));
+        }
+        self.compound(&compound, &path, depth);
+    }
+
+    fn compound(&mut self, parts: &[&Component<Selectors>], path: &Path, depth: usize) {
+        for c in parts {
+            match c {
+                Component::Class(n) => self.name(n.as_str(), path, true),
+                Component::ID(n) => self.name(n.as_str(), path, false),
+                Component::AttributeInNoNamespaceExists { local_name, .. }
+                | Component::AttributeInNoNamespace { local_name, .. } => {
+                    self.attr(local_name.as_str(), path)
+                }
+                Component::AttributeOther(o) => self.attr(o.local_name.as_str(), path),
+                Component::Negation(l) | Component::Is(l) | Component::Where(l) => {
+                    for s in l.slice() {
+                        self.selector(s, path, depth + 1);
+                    }
+                }
+                Component::Nth(n) => self.position(n, path),
+                Component::NthOf(n) => {
+                    self.position(n.nth_data(), path);
+                    let from = path.from(SELF | LATER | EARLIER);
+                    for s in n.selectors() {
+                        self.selector(s, &from, depth + 1);
+                    }
+                }
+                Component::Empty => {
+                    let d = self.deps(path);
+                    self.deps.empty.extend(d);
+                }
+                Component::NonTSPseudoClass(p) => self.pseudo_class(p, path),
+                Component::Has(list) => {
+                    let mut keys = Vec::new();
+                    for c in parts {
+                        compound_keys(c, 0, &mut keys);
+                    }
+                    let anchors: Vec<u32> = keys.iter().map(|k| self.rules.bucket(k)).collect();
+                    for r in list.iter() {
+                        self.relative(&r.selector, path, &anchors, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn name(&mut self, name: &str, path: &Path, class: bool) {
+        if path.up == 0 && path.region == SELF {
+            return;
+        }
+        let deps = self.deps(path);
+        let name = self.rules.fold(name);
+        let map = if class {
+            &mut self.deps.classes
+        } else {
+            &mut self.deps.ids
+        };
+        map.entry(name).or_default().extend(deps);
+    }
+
+    fn position(&mut self, n: &NthSelectorData, path: &Path) {
+        let deps = self.deps(path);
+        let ends = n.an_plus_b.0 == 0 && n.an_plus_b.1 == 1;
+        let d = &mut self.deps;
+        match n.ty {
+            NthType::Child | NthType::LastChild | NthType::OnlyChild if ends => d.edge.extend(deps),
+            NthType::Child | NthType::OfType => d.forward.extend(deps),
+            NthType::LastChild | NthType::LastOfType => d.backward.extend(deps),
+            NthType::OnlyChild | NthType::OnlyOfType => {
+                d.forward.extend(&deps);
+                d.backward.extend(deps);
+            }
+        }
+    }
+
+    fn pseudo_class(&mut self, p: &PseudoClass, path: &Path) {
+        let inherited = path.from(SELF | SELF << BELOW);
+        match p {
+            PseudoClass::Is(s) => self.state(*s, path),
+            PseudoClass::Checked => {
+                self.state(ElementState::CHECKED | ElementState::UNCHECKED, path);
+                for name in ["checked", "selected", "type"] {
+                    self.attr(name, path);
+                }
+            }
+            PseudoClass::Disabled(_) => self.attr("disabled", &inherited),
+            PseudoClass::Lang(_) => self.attr("lang", &inherited),
+            PseudoClass::Dir(_) => self.attr("dir", &inherited),
+            PseudoClass::Link => self.attr("href", path),
+            PseudoClass::Defined | PseudoClass::Never => {}
+        }
+    }
+
+    /// Records a selector inside the `:has()` of a compound with this path.
+    fn relative(&mut self, s: &Selector<Selectors>, path: &Path, anchors: &[u32], depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        // From right to left the way to the anchor gets shorter.
+        let combinators = |parts: &[Component<Selectors>]| {
+            parts.iter().fold(0, |up, c| match c {
+                Component::Combinator(Combinator::Child | Combinator::Descendant) => up | ANCESTORS,
+                Component::Combinator(Combinator::NextSibling | Combinator::LaterSibling) => {
+                    up | BEFORE
+                }
+                _ => up,
+            })
+        };
+        let parts = s.iter_raw_match_order().as_slice();
+        let anchored = |up: Up| match path.up {
+            0 => Path {
+                region: path.region,
+                up,
+                anchors: anchors.to_vec(),
+            },
+            // Nested `:has()` is invalid, but `&` may bring one in.
+            _ => Path {
+                region: ANYWHERE,
+                up: 0,
+                anchors: vec![],
+            },
+        };
+        let d = self.deps(&anchored(combinators(parts)));
+        self.deps.has.extend(d);
+        for (i, compound) in parts
+            .split(|c| matches!(c, Component::Combinator(_)))
+            .enumerate()
+        {
+            // The parts from the i-th combinator on lie between here and the anchor.
+            let start = parts
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matches!(c, Component::Combinator(_)))
+                .nth(i);
+            let Some((start, _)) = start else { return };
+            let compound: Vec<&Component<Selectors>> = compound.iter().collect();
+            self.compound(&compound, &anchored(combinators(&parts[start..])), depth);
+        }
+    }
+}
+
+// ----- applying changes -----
+
+/// Bits per node for the elements a restyle has to visit.
+#[derive(Default)]
+pub(crate) struct Marks {
+    /// To be styled again.
+    pub dirty: Bits,
+    /// To be styled with everything below, as if new.
+    pub fresh: Bits,
+    /// On the way from the root to a marked element.
+    pub path: Bits,
+    /// Parent and child for each element in `path`.
+    pub links: Vec<(u32, u32)>,
+}
+
+impl Marks {
+    pub fn new(capacity: usize) -> Self {
+        Marks {
+            dirty: Bits::with_capacity(capacity),
+            fresh: Bits::default(),
+            path: Bits::with_capacity(capacity),
+            links: Vec::new(),
+        }
+    }
+
+    pub fn mark(&mut self, doc: &Document, id: NodeId) {
+        if !self.dirty.set(id.index()) {
+            return;
+        }
+        let mut cur = id;
+        while self.path.set(cur.index()) {
+            let Some(p) = doc.parent_element(cur) else {
+                break;
+            };
+            self.links.push((p.index() as u32, cur.index() as u32));
+            cur = p;
+        }
+    }
+}
+
+/// A set of buckets; 0 stands for every element.
+#[derive(Default)]
+struct Buckets(Option<Bits>);
+
+impl Buckets {
+    fn add(&mut self, b: u32) {
+        self.0.get_or_insert_default().set(b as usize);
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+/// Subjects by region.
+#[derive(Default)]
+struct Wanted {
+    own: Buckets,
+    next: Buckets,
+    later: Buckets,
+    earlier: Buckets,
+    below: Buckets,
+    below_next: Buckets,
+    below_later: Buckets,
+    below_earlier: Buckets,
+    any: bool,
+}
+
+impl Wanted {
+    fn add(&mut self, region: Region, subject: u32) {
+        self.any = true;
+        let below = region >> BELOW;
+        for (r, bit, set) in [
+            (region, SELF, &mut self.own),
+            (region, NEXT, &mut self.next),
+            (region, LATER, &mut self.later),
+            (region, EARLIER, &mut self.earlier),
+            (below, SELF, &mut self.below),
+            (below, NEXT, &mut self.below_next),
+            (below, LATER, &mut self.below_later),
+            (below, EARLIER, &mut self.below_earlier),
+        ] {
+            if r & bit != 0 {
+                set.add(subject);
+            }
+        }
+    }
+}
+
+/// Turns changes into marks.
+pub(crate) struct Invalidator<'a> {
+    pub doc: &'a Document,
+    pub rules: &'a RuleSet,
+    pub deps: &'a Deps,
+    pub atoms: &'a mut AtomCache,
+    pub marks: &'a mut Marks,
+    pub root: NodeId,
+    anywhere: Buckets,
+    /// Parents for which `:has()` was already considered.
+    has_done: HashSet<NodeId>,
+}
+
+/// Elements that changed in the same way.
+#[derive(Clone, Copy)]
+enum Changed {
+    One(NodeId),
+    /// The children from the first on and before the second.
+    Children(NodeId, Option<NodeId>, Option<NodeId>),
+}
+
+impl<'a> Invalidator<'a> {
+    pub fn new(
+        doc: &'a Document,
+        rules: &'a RuleSet,
+        deps: &'a Deps,
+        atoms: &'a mut AtomCache,
+        marks: &'a mut Marks,
+        root: NodeId,
+    ) -> Self {
+        Invalidator {
+            doc,
+            rules,
+            deps,
+            atoms,
+            marks,
+            root,
+            anywhere: Buckets::default(),
+            has_done: HashSet::new(),
+        }
+    }
+
+    fn has(&mut self, id: NodeId, set: &Buckets) -> bool {
+        let Some(bits) = &set.0 else { return false };
+        let mut found = bits.get(0);
+        if !found {
+            self.atoms
+                .buckets(self.rules, self.doc, id, |b| found |= bits.get(b as usize));
+        }
+        found
+    }
+
+    fn mark_if(&mut self, id: NodeId, set: &Buckets) {
+        if self.has(id, set) {
+            self.marks.mark(self.doc, id);
+        }
+    }
+
+    fn mark_below(&mut self, id: NodeId, set: &Buckets) {
+        if set.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        for n in doc.descendants(id) {
+            if doc.is_element(n) {
+                self.mark_if(n, set);
+            }
+        }
+    }
+
+    fn apply(&mut self, at: Changed, deps: &[Dep]) {
+        let mut wanted = Wanted::default();
+        for d in deps {
+            if d.region & ANYWHERE != 0 {
+                self.anywhere.add(d.subject);
+            } else if d.up == 0 {
+                wanted.add(d.region, d.subject);
+            } else if let Changed::One(node) = at {
+                self.apply_up(node, d);
+            }
+            // Positions inside `:has()` only change with the structure, and
+            // then `structure` looks at every `:has()`.
+        }
+        self.apply_wanted(at, &wanted);
+    }
+
+    fn apply_wanted(&mut self, at: Changed, w: &Wanted) {
+        if !w.any {
+            return;
+        }
+        let doc = self.doc;
+        let after = |n| std::iter::successors(n, |&n| doc.next_element_sibling(n));
+        match at {
+            Changed::One(node) => {
+                self.mark_if(node, &w.own);
+                self.mark_below(node, &w.below);
+                if let Some(next) = doc.next_element_sibling(node) {
+                    self.mark_if(next, &w.next);
+                    self.mark_below(next, &w.below_next);
+                }
+                if !(w.later.is_empty() && w.below_later.is_empty()) {
+                    for n in after(doc.next_element_sibling(node)) {
+                        self.mark_if(n, &w.later);
+                        self.mark_below(n, &w.below_later);
+                    }
+                }
+                if !(w.earlier.is_empty() && w.below_earlier.is_empty()) {
+                    let first = doc.parent(node).and_then(|p| doc.first_element_child(p));
+                    for n in after(first).take_while(|&n| n != node) {
+                        self.mark_if(n, &w.earlier);
+                        self.mark_below(n, &w.below_earlier);
+                    }
+                }
+            }
+            Changed::Children(parent, from, until) => {
+                for n in after(from).take_while(|&n| Some(n) != until) {
+                    self.mark_if(n, &w.own);
+                    self.mark_below(n, &w.below);
+                }
+                // Siblings of many siblings: all of them.
+                let siblings = [&w.next, &w.later, &w.earlier];
+                if siblings.iter().any(|s| !s.is_empty()) {
+                    for n in after(doc.first_element_child(parent)) {
+                        siblings.iter().for_each(|s| self.mark_if(n, s));
+                    }
+                }
+                for s in [&w.below_next, &w.below_later, &w.below_earlier] {
+                    self.mark_below(parent, s);
+                }
+            }
+        }
+    }
+
+    /// Follows a dependency out of `:has()`, then on to the subject.
+    fn apply_up(&mut self, node: NodeId, d: &Dep) {
+        let doc = self.doc;
+        let mut anchor = Buckets::default();
+        anchor.add(d.anchor);
+        let mut wanted = Wanted::default();
+        wanted.add(d.region, d.subject);
+        let only_below = d.region == SELF << BELOW;
+        let mut path: Vec<NodeId> = doc.ancestors(node).filter(|&n| doc.is_element(n)).collect();
+        if d.up & BEFORE != 0 {
+            let levels: &[NodeId] = if d.up & ANCESTORS != 0 { &path } else { &[] };
+            for &n in [node].iter().chain(levels) {
+                if let Some(parent) = doc.parent(n) {
+                    self.apply_before(parent, Some(n), &anchor, &wanted);
+                }
+            }
+        }
+        if d.up & ANCESTORS != 0 {
+            path.reverse();
+            for n in path {
+                if self.has(n, &anchor) {
+                    self.apply_wanted(Changed::One(n), &wanted);
+                    if only_below {
+                        // Everything further in was below this one.
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same for anchors among the children before `until`.
+    fn apply_before(
+        &mut self,
+        parent: NodeId,
+        until: Option<NodeId>,
+        anchor: &Buckets,
+        wanted: &Wanted,
+    ) {
+        let doc = self.doc;
+        let mut cur = doc.first_element_child(parent);
+        let mut hits = 0;
+        while let Some(n) = cur.filter(|n| Some(*n) != until) {
+            if self.has(n, anchor) {
+                self.apply_wanted(Changed::One(n), wanted);
+                hits += 1;
+                if hits > 16 {
+                    let rest = doc.next_element_sibling(n);
+                    return self.apply_wanted(Changed::Children(parent, rest, until), wanted);
+                }
+            }
+            cur = doc.next_element_sibling(n);
+        }
+    }
+
+    // ----- the kinds of change -----
+
+    /// An attribute got another value.
+    pub fn attribute(&mut self, node: NodeId, name: &str, old: Option<&str>) {
+        let (doc, deps) = (self.doc, self.deps);
+        self.marks.mark(doc, node);
+        let at = Changed::One(node);
+        if let Some(d) = deps.attrs.get(name) {
+            self.apply(at, d);
+        } else if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            if let Some(d) = deps.attrs.get(&*name.to_ascii_lowercase()) {
+                self.apply(at, d);
+            }
+        }
+        let new = doc.attr_by_name(node, name);
+        let map = match name {
+            "class" => &deps.classes,
+            "id" => &deps.ids,
+            _ => return self.table_attribute(node, name),
+        };
+        if map.is_empty() {
+            return;
+        }
+        let split = |v: Option<&str>| -> Vec<Box<str>> {
+            let v = v.unwrap_or("");
+            if name == "id" {
+                return vec![self.rules.fold(v)];
+            }
+            v.split_ascii_whitespace()
+                .map(|c| self.rules.fold(c))
+                .collect()
+        };
+        let (old, new) = (split(old), split(new));
+        let gone = old.iter().filter(|c| !new.contains(c));
+        for c in gone.chain(new.iter().filter(|c| !old.contains(c))) {
+            if let Some(d) = map.get(c) {
+                self.apply(at, d);
+            }
+        }
+    }
+
+    /// Some attributes of a table are hints for its cells.
+    fn table_attribute(&mut self, node: NodeId, name: &str) {
+        let doc = self.doc;
+        let is_table = doc.tag(node) == Some(a::TABLE);
+        if !is_table || !doc.atom(name).is_some_and(crate::hints::styles_cells) {
+            return;
+        }
+        for n in doc.descendants(node) {
+            if matches!(doc.tag(n), Some(a::TD | a::TH)) {
+                self.marks.mark(doc, n);
+            }
+        }
+    }
+
+    pub fn state(&mut self, node: NodeId, changed: ElementState) {
+        let deps = self.deps;
+        for i in changed.bits() {
+            self.apply(Changed::One(node), &deps.states[i]);
+        }
+    }
+
+    /// The text or the number of children of an element changed.
+    pub fn content(&mut self, parent: NodeId) {
+        let deps = self.deps;
+        self.apply(Changed::One(parent), &deps.empty);
+    }
+
+    /// An element was inserted at `node`, or removed before `next`. With
+    /// neither, all children may have moved.
+    pub fn children(&mut self, parent: NodeId, node: Option<NodeId>, next: Option<Option<NodeId>>) {
+        let (doc, deps) = (self.doc, self.deps);
+        self.content(parent);
+        let first = doc.first_element_child(parent);
+        let range = |from, until| Changed::Children(parent, from, until);
+        let (before, after) = match (node, next) {
+            (Some(n), _) => {
+                let next = doc.next_element_sibling(n);
+                for e in [next, doc.prev_element_sibling(n)].into_iter().flatten() {
+                    self.apply(Changed::One(e), &deps.edge);
+                }
+                if let Some(e) = next {
+                    self.apply(Changed::One(e), &deps.adjacent);
+                }
+                (range(first, Some(n)), range(next, None))
+            }
+            (None, Some(next)) => {
+                let next = next.and_then(|n| match doc.is_element(n) {
+                    true => Some(n),
+                    false => doc.next_element_sibling(n),
+                });
+                for e in [first, doc.last_element_child(parent)]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.apply(Changed::One(e), &deps.edge);
+                }
+                if let Some(e) = next {
+                    self.apply(Changed::One(e), &deps.adjacent);
+                }
+                (range(first, next), range(next, None))
+            }
+            (None, None) => {
+                let all = range(first, None);
+                self.apply(all, &deps.edge);
+                self.apply(all, &deps.adjacent);
+                (all, all)
+            }
+        };
+        self.apply(before, &deps.backward);
+        self.apply(after, &deps.forward);
+        self.apply(after, &deps.later);
+        // A first legend may have come or gone.
+        if doc.tag(parent) == Some(a::FIELDSET) {
+            if let Some(d) = deps.attrs.get("disabled") {
+                self.apply(Changed::One(parent), d);
+            }
+        }
+        if !deps.has.is_empty() && self.has_done.insert(parent) {
+            self.structure(parent);
+        }
+    }
+
+    /// The children of an element changed; looks at every `:has()`.
+    fn structure(&mut self, parent: NodeId) {
+        let deps = self.deps;
+        for d in &deps.has {
+            if d.region & ANYWHERE != 0 {
+                self.anywhere.add(d.subject);
+                continue;
+            }
+            let mut anchor = Buckets::default();
+            anchor.add(d.anchor);
+            let mut wanted = Wanted::default();
+            wanted.add(d.region, d.subject);
+            if d.up & BEFORE != 0 {
+                self.apply_before(parent, None, &anchor, &wanted);
+            }
+            if d.up & ANCESTORS != 0 {
+                if self.has(parent, &anchor) {
+                    self.apply_wanted(Changed::One(parent), &wanted);
+                }
+                self.apply_up(parent, d);
+            }
+        }
+    }
+
+    /// Marks what could be anywhere in the document.
+    pub fn finish(mut self) {
+        let set = std::mem::take(&mut self.anywhere);
+        if !set.is_empty() {
+            self.mark_if(self.root, &set);
+            self.mark_below(self.root, &set);
+        }
+    }
+}

@@ -5,6 +5,9 @@
 //! `::before` and `::after`. Equal styles are the same allocation, and each
 //! style consists of four groups that are shared on their own.
 //!
+//! After a change to the document, [`StyleMap::restyle`] updates the map
+//! without styling everything again.
+//!
 //! Networking is up to the caller, through [`StylesheetLoader`].
 //!
 //! ```
@@ -22,20 +25,30 @@
 mod cascade;
 mod collect;
 mod declarations;
+mod engine;
 mod hints;
+mod invalidate;
+mod map;
+mod matching;
 mod media;
 mod parse;
 mod properties;
+mod restyle;
+mod rules;
 mod selector;
 mod shorthands;
+mod state;
 mod stylesheet;
 mod values;
 mod vars;
 
-pub use cascade::{compute_styles, compute_styles_with, StyleMap, StyleMemory};
 pub use collect::{collect_sheets, SheetSet};
+pub use engine::{compute_styles, compute_styles_with};
+pub use map::{StyleMap, StyleMemory};
 pub use media::MediaQueryList;
 pub use properties::{BoxStyle, ComputedStyle, PropertyId, RareStyle, TextStyle, VisualStyle};
+pub use restyle::{Damage, RestyleResult, StyleChange};
+pub use state::{ElementState, ElementStates};
 pub use stylesheet::{
     FontFace, FontSource, ImportRule, Keyframe, Keyframes, SheetOptions, Stylesheet,
 };
@@ -99,6 +112,17 @@ pub struct StyleContext<'a> {
     pub media: MediaType,
     /// The `medium` font size in px.
     pub default_font_size: f32,
+    /// States such as `:hover` and `:checked`. Without a table no state
+    /// pseudo-class matches.
+    pub states: Option<&'a ElementStates>,
+    /// Leaves the contents of `display: none` elements without a style, which
+    /// saves time and memory; [`StyleMap::reveal`] styles them on request.
+    /// Off by default.
+    pub skip_hidden: bool,
+    /// Threads used to style a whole document. 0 (the default) uses several
+    /// for large documents only, 1 stays on the calling thread, and other
+    /// numbers are used as given, up to 8.
+    pub threads: usize,
 }
 
 impl<'a> StyleContext<'a> {
@@ -112,7 +136,16 @@ impl<'a> StyleContext<'a> {
             color_scheme: ColorScheme::Light,
             media: MediaType::Screen,
             default_font_size: 16.0,
+            states: None,
+            skip_hidden: false,
+            threads: 0,
         }
+    }
+
+    /// Sets the table of element states.
+    pub fn with_states(mut self, states: &'a ElementStates) -> Self {
+        self.states = Some(states);
+        self
     }
 
     /// Sets the document URL. An invalid one is ignored.

@@ -61,6 +61,20 @@ impl CustomProperties {
         }
     }
 
+    /// All names that have a value, own and inherited.
+    pub fn values(&self) -> BTreeMap<&str, &str> {
+        let mut all = BTreeMap::new();
+        let mut set = Some(self);
+        while let Some(s) = set {
+            for (k, v) in s.own.iter() {
+                all.entry(&**k).or_insert(v.as_deref());
+            }
+            set = s.parent.as_deref();
+        }
+        let given = all.into_iter().filter_map(|(k, v)| Some((k, v?)));
+        given.collect()
+    }
+
     pub fn parent(&self) -> Option<&Rc<CustomProperties>> {
         self.parent.as_ref()
     }

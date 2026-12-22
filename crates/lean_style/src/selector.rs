@@ -1,10 +1,10 @@
 //! Glue between the `selectors` crate and `lean_dom`.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use cssparser::{Parser, ToCss};
 use lean_dom::{atoms, Atom, Document, Namespace, NodeId, QuirksMode};
@@ -16,19 +16,22 @@ use selectors::parser::{Component, ParseRelative, Selector, SelectorList, Select
 use selectors::{Element, OpaqueElement, SelectorImpl};
 
 use crate::parse::Res;
+use crate::state::{is_disabled, ElementState, ElementStates};
 
 // ----- names -----
 
 /// An identifier in a selector. Independent of any document; the matching
-/// atom of the document being styled is looked up once and remembered.
+/// atom of the document being styled is looked up once and remembered. Shared
+/// between threads while a large document is matched.
 #[derive(Clone)]
-pub(crate) struct Name(Rc<NameData>);
+pub(crate) struct Name(Arc<NameData>);
 
 struct NameData {
     text: Box<str>,
     hash: u32,
-    /// Binding session and the atom found in it.
-    bound: Cell<(u32, Option<Atom>)>,
+    /// The binding session (high half), and the index of the atom found in it
+    /// or `u32::MAX`. One word, so threads never see a mix of two sessions.
+    bound: AtomicU64,
 }
 
 thread_local! {
@@ -56,10 +59,10 @@ impl From<&str> for Name {
             if let Some(n) = pool.get(s) {
                 return n.clone();
             }
-            let n = Name(Rc::new(NameData {
+            let n = Name(Arc::new(NameData {
                 text: s.into(),
                 hash: hash_str(s),
-                bound: Cell::new((0, None)),
+                bound: AtomicU64::new(0),
             }));
             pool.insert(s.into(), n.clone());
             n
@@ -72,13 +75,21 @@ impl Name {
         &self.0.text
     }
 
-    fn atom(&self, tree: &Tree) -> Option<Atom> {
-        let (session, atom) = self.0.bound.get();
-        if session == tree.session {
-            return atom;
+    /// Whether this is the name of the atom in the tree's document.
+    #[inline]
+    fn is(&self, tree: &Tree, atom: Atom) -> bool {
+        self.bind(tree) == atom.index()
+    }
+
+    #[inline]
+    fn bind(&self, tree: &Tree) -> u32 {
+        let bound = self.0.bound.load(Ordering::Relaxed);
+        if (bound >> 32) as u32 == tree.session {
+            return bound as u32;
         }
-        let atom = tree.doc.atom(&self.0.text);
-        self.0.bound.set((tree.session, atom));
+        let atom = tree.doc.atom(&self.0.text).map_or(u32::MAX, Atom::index);
+        let bound = (tree.session as u64) << 32 | atom as u64;
+        self.0.bound.store(bound, Ordering::Relaxed);
         atom
     }
 }
@@ -90,7 +101,7 @@ impl Default for Name {
 }
 impl PartialEq for Name {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0)
             || (self.0.hash == other.0.hash && self.0.text == other.0.text)
     }
 }
@@ -144,14 +155,17 @@ pub(crate) enum PseudoClass {
     Link,
     /// `:defined`: always true, there are no custom elements.
     Defined,
-    Lang(Rc<[Box<str>]>),
+    Lang(Arc<[Box<str>]>),
     /// `:dir()`; true for rtl.
     Dir(bool),
-    Hover,
-    Active,
-    /// A user or form state (`:focus`, `:checked`, ...) that is not tracked
-    /// yet and therefore never matches.
-    State,
+    /// A user action state; looked up in the table of the style context.
+    Is(ElementState),
+    /// `:checked`.
+    Checked,
+    /// `:disabled`, or `:enabled` if false.
+    Disabled(bool),
+    /// A state that is not tracked, or `:visited`: never matches.
+    Never,
 }
 
 impl ToCss for PseudoClass {
@@ -162,13 +176,13 @@ impl ToCss for PseudoClass {
 
 impl selectors::parser::NonTSPseudoClass for PseudoClass {
     fn is_active_or_hover(&self) -> bool {
-        matches!(self, PseudoClass::Hover | PseudoClass::Active)
-    }
-    fn is_user_action_state(&self) -> bool {
         matches!(
             self,
-            PseudoClass::Hover | PseudoClass::Active | PseudoClass::State
+            PseudoClass::Is(ElementState::HOVER | ElementState::ACTIVE)
         )
+    }
+    fn is_user_action_state(&self) -> bool {
+        matches!(self, PseudoClass::Is(_) | PseudoClass::Never)
     }
 }
 
@@ -213,7 +227,18 @@ impl SelectorImpl for Selectors {
 
 // ----- parsing -----
 
-struct SelectorParser;
+/// The `@namespace` rules of a sheet.
+#[derive(Debug, Default)]
+pub(crate) struct Namespaces {
+    pub default: Option<Name>,
+    pub prefixes: Vec<(Name, Name)>,
+}
+
+struct SelectorParser<'a> {
+    namespaces: &'a Namespaces,
+    /// Inside a style rule, where `&` is allowed.
+    nested: bool,
+}
 
 pub(crate) struct SelectorError;
 impl From<SelectorParseErrorKind> for SelectorError {
@@ -227,7 +252,7 @@ fn unsupported<T>() -> SelRes<T> {
     Err(cssparser::ParseError::custom(SelectorError))
 }
 
-impl<'i> selectors::Parser<'i> for SelectorParser {
+impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
     type Impl = Selectors;
     type Error = SelectorError;
 
@@ -240,20 +265,23 @@ impl<'i> selectors::Parser<'i> for SelectorParser {
     fn parse_has(&self) -> bool {
         true
     }
+    fn parse_parent_selector(&self) -> bool {
+        self.nested
+    }
+    fn default_namespace(&self) -> Option<Name> {
+        self.namespaces.default.clone()
+    }
+    fn namespace_for_prefix(&self, prefix: &Name) -> Option<Name> {
+        let mut all = self.namespaces.prefixes.iter().rev();
+        all.find(|(p, _)| p == prefix).map(|(_, url)| url.clone())
+    }
     fn is_is_alias(&self, name: &str) -> bool {
         name.eq_ignore_ascii_case("-webkit-any") || name.eq_ignore_ascii_case("matches")
     }
 
     fn parse_non_ts_pseudo_class(&self, name: &str) -> SelRes<PseudoClass> {
-        const STATES: &[&str] = &[
-            "focus",
-            "focus-visible",
-            "focus-within",
-            "checked",
-            "disabled",
-            "enabled",
+        const UNTRACKED: &[&str] = &[
             "visited",
-            "target",
             "target-within",
             "indeterminate",
             "default",
@@ -284,10 +312,17 @@ impl<'i> selectors::Parser<'i> for SelectorParser {
         let is = |s: &str| name.eq_ignore_ascii_case(s);
         Ok(match () {
             _ if is("link") || is("any-link") || is("-webkit-any-link") => PseudoClass::Link,
-            _ if is("hover") => PseudoClass::Hover,
-            _ if is("active") => PseudoClass::Active,
+            _ if is("hover") => PseudoClass::Is(ElementState::HOVER),
+            _ if is("active") => PseudoClass::Is(ElementState::ACTIVE),
+            _ if is("focus") => PseudoClass::Is(ElementState::FOCUS),
+            _ if is("focus-visible") => PseudoClass::Is(ElementState::FOCUS_VISIBLE),
+            _ if is("focus-within") => PseudoClass::Is(ElementState::FOCUS_WITHIN),
+            _ if is("target") => PseudoClass::Is(ElementState::TARGET),
+            _ if is("checked") => PseudoClass::Checked,
+            _ if is("disabled") => PseudoClass::Disabled(true),
+            _ if is("enabled") => PseudoClass::Disabled(false),
             _ if is("defined") => PseudoClass::Defined,
-            _ if STATES.iter().any(|s| is(s)) => PseudoClass::State,
+            _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
             _ => return unsupported(),
         })
     }
@@ -347,13 +382,99 @@ impl<'i> selectors::Parser<'i> for SelectorParser {
 /// The crate matches one combinator per stack frame, so length is bounded.
 const MAX_COMPONENTS: usize = 512;
 
+/// Bound on the simple selectors a nested rule stands for when every `&` is
+/// written out; each level can multiply it.
+const MAX_WEIGHT: usize = 4096;
+
+/// The selectors of an enclosing style rule.
+#[derive(Clone)]
+pub(crate) struct Parent {
+    /// What `&` stands for; empty if it can match nothing.
+    list: SelectorList<Selectors>,
+    weight: usize,
+}
+
+/// Parses a selector list without namespaces or nesting.
 pub(crate) fn parse_selectors(input: &mut Parser) -> Res<SelectorList<Selectors>> {
-    let list = SelectorList::parse(&SelectorParser, input, ParseRelative::No)
+    parse_rule_selectors(input, &Namespaces::default(), None)
+}
+
+/// Parses the selectors of a style rule. In a nested rule `&` is replaced by
+/// the parent's selectors.
+pub(crate) fn parse_rule_selectors(
+    input: &mut Parser,
+    namespaces: &Namespaces,
+    parent: Option<&Parent>,
+) -> Res<SelectorList<Selectors>> {
+    let parser = SelectorParser {
+        namespaces,
+        nested: parent.is_some(),
+    };
+    let relative = match parent {
+        Some(_) => ParseRelative::ForNesting,
+        None => ParseRelative::No,
+    };
+    let list = SelectorList::parse(&parser, input, relative)
         .map_err(|_| cssparser::ParseError::custom(()))?;
     if list.slice().iter().any(|s| s.len() > MAX_COMPONENTS) {
         return crate::parse::err();
     }
-    Ok(list)
+    let Some(parent) = parent else {
+        return Ok(list);
+    };
+    if weight(&list, parent.weight) > MAX_WEIGHT || parent.list.slice().is_empty() {
+        return crate::parse::err();
+    }
+    Ok(list.replace_parent_selector(&parent.list))
+}
+
+impl Parent {
+    /// `written` is the rule's own selector list after replacing `&`.
+    pub fn new(written: &SelectorList<Selectors>) -> Self {
+        // `&` cannot stand for a pseudo-element.
+        let elements = |s: &&Selector<Selectors>| s.pseudo_element().is_none();
+        let list = if written.slice().iter().all(|s| elements(&s)) {
+            written.clone()
+        } else {
+            let some: Vec<_> = written.slice().iter().filter(elements).cloned().collect();
+            SelectorList::from_iter(some.into_iter())
+        };
+        Parent {
+            weight: weight(&list, 0),
+            list,
+        }
+    }
+}
+
+/// The number of simple selectors in a list, `parent` for each `&`. Stops
+/// counting some way past the limit.
+fn weight(list: &SelectorList<Selectors>, parent: usize) -> usize {
+    fn add(list: &[Selector<Selectors>], parent: usize, sum: &mut usize) {
+        for s in list {
+            for c in s.iter_raw_match_order() {
+                if *sum > MAX_WEIGHT {
+                    return;
+                }
+                *sum += 1;
+                match c {
+                    Component::ParentSelector => *sum += parent,
+                    Component::Is(l) | Component::Where(l) | Component::Negation(l) => {
+                        add(l.slice(), parent, sum)
+                    }
+                    Component::NthOf(n) => add(n.selectors(), parent, sum),
+                    Component::Has(l) => {
+                        for r in l.iter() {
+                            add(std::slice::from_ref(&r.selector), parent, sum);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut sum = 0;
+    add(list.slice(), parent, &mut sum);
+    sum
 }
 
 /// Whether `:has()` occurs anywhere in the selector.
@@ -375,12 +496,13 @@ pub(crate) struct Tree<'a> {
     pub doc: &'a Document,
     session: u32,
     root: Option<NodeId>,
+    states: Option<&'a ElementStates>,
     /// One byte per node: its address identifies the node to `selectors`.
     identities: Vec<u8>,
 }
 
 impl<'a> Tree<'a> {
-    pub fn new(doc: &'a Document) -> Self {
+    pub fn new(doc: &'a Document, states: Option<&'a ElementStates>) -> Self {
         static SESSION: AtomicU32 = AtomicU32::new(1);
         let mut session = SESSION.fetch_add(1, Ordering::Relaxed);
         if session == 0 {
@@ -390,6 +512,7 @@ impl<'a> Tree<'a> {
             doc,
             session,
             root: doc.document_element(),
+            states,
             identities: vec![0; doc.node_capacity() + 1],
         }
     }
@@ -404,7 +527,7 @@ impl<'a> Tree<'a> {
 
     /// Whether any element could carry this name.
     pub fn knows(&self, name: &Name) -> bool {
-        name.atom(self).is_some()
+        name.bind(self) != u32::MAX
     }
 }
 
@@ -474,8 +597,10 @@ impl Element for ElementRef<'_> {
         self.tree.doc.is_html_element(self.id)
     }
     fn has_local_name(&self, name: &Name) -> bool {
-        name.atom(self.tree)
-            .is_some_and(|a| self.tree.doc.tag(self.id) == Some(a))
+        self.tree
+            .doc
+            .tag(self.id)
+            .is_some_and(|t| name.is(self.tree, t))
     }
     fn has_namespace(&self, ns: &Name) -> bool {
         self.tree
@@ -494,17 +619,18 @@ impl Element for ElementRef<'_> {
         local_name: &Name,
         operation: &AttrSelectorOperation<&AttrValue>,
     ) -> bool {
-        let Some(name) = local_name.atom(self.tree) else {
-            return false;
-        };
         let doc = self.tree.doc;
+        let is_name = |a: Atom| local_name.is(self.tree, a);
         match ns {
             NamespaceConstraint::Any => doc
                 .attrs(self.id)
-                .any(|a| a.name == name && operation.eval_str(a.value)),
-            NamespaceConstraint::Specific(url) => Namespace::from_url(url.as_str())
-                .and_then(|n| doc.attr_ns(self.id, n, name))
-                .is_some_and(|v| operation.eval_str(v)),
+                .any(|a| is_name(a.name) && operation.eval_str(a.value)),
+            NamespaceConstraint::Specific(url) => {
+                Namespace::from_url(url.as_str()).is_some_and(|n| {
+                    doc.attrs(self.id)
+                        .any(|a| is_name(a.name) && a.namespace == n && operation.eval_str(a.value))
+                })
+            }
         }
     }
 
@@ -516,7 +642,18 @@ impl Element for ElementRef<'_> {
         match pc {
             PseudoClass::Link => self.is_link(),
             PseudoClass::Defined => true,
-            PseudoClass::Hover | PseudoClass::Active | PseudoClass::State => false,
+            PseudoClass::Never => false,
+            PseudoClass::Is(s) => self
+                .tree
+                .states
+                .is_some_and(|t| t.get(self.id).contains(*s)),
+            PseudoClass::Checked => self
+                .tree
+                .states
+                .is_some_and(|t| t.is_checked(self.tree.doc, self.id)),
+            PseudoClass::Disabled(on) => {
+                self.tree.states.is_some() && is_disabled(self.tree.doc, self.id) == Some(*on)
+            }
             PseudoClass::Dir(rtl) => {
                 self.inherited_attr(atoms::DIR)
                     .is_some_and(|d| d.eq_ignore_ascii_case("rtl"))
@@ -561,7 +698,7 @@ impl Element for ElementRef<'_> {
             return false;
         };
         match case {
-            CaseSensitivity::CaseSensitive => id.atom(self.tree) == Some(own),
+            CaseSensitivity::CaseSensitive => id.is(self.tree, own),
             CaseSensitivity::AsciiCaseInsensitive => self
                 .tree
                 .doc
@@ -571,9 +708,10 @@ impl Element for ElementRef<'_> {
     }
     fn has_class(&self, name: &Name, case: CaseSensitivity) -> bool {
         match case {
-            CaseSensitivity::CaseSensitive => name
-                .atom(self.tree)
-                .is_some_and(|a| self.tree.doc.has_class(self.id, a)),
+            CaseSensitivity::CaseSensitive => {
+                let own = self.tree.doc.classes(self.id);
+                own.iter().any(|&c| name.is(self.tree, c))
+            }
             CaseSensitivity::AsciiCaseInsensitive => {
                 self.tree.doc.has_class_ignore_case(self.id, name.as_str())
             }

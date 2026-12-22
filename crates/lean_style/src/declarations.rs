@@ -51,6 +51,9 @@ pub(crate) enum Decl {
     Wide(PropertyId, Wide),
     Late(PropertyId, Rc<Late>),
     Custom(Rc<(Box<str>, CustomValue)>),
+    /// A logical property: what it means in left-to-right and in
+    /// right-to-left text.
+    Flow(Rc<(Decl, Decl)>),
 }
 
 /// The declarations of one rule or `style` attribute.
@@ -97,6 +100,10 @@ impl BlockBuilder {
         self.normal.push(Decl::Value(value));
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.normal.is_empty() && self.important.is_empty()
+    }
+
     /// Takes the declarations collected so far; the builder can be reused.
     pub fn finish(&mut self) -> Block {
         let normal = self.normal.len();
@@ -115,9 +122,66 @@ impl BlockBuilder {
         };
         let custom = name.starts_with("--");
         let property = Property::from_name(name);
+        if let Some(rtl) = property.and_then(|_| Property::rtl_twin(name)) {
+            return self.add_flow(property, rtl, text, important);
+        }
         if property.is_none() && !custom {
             return false;
         }
+        self.add_property(property, name, text, important)
+    }
+
+    /// Adds a property whose sides depend on the direction.
+    fn add_flow(
+        &mut self,
+        ltr: Option<Property>,
+        rtl: Property,
+        text: &str,
+        important: bool,
+    ) -> bool {
+        let list = |b: &mut Self| match important {
+            true => b.important.len(),
+            false => b.normal.len(),
+        };
+        let start = list(self);
+        if !self.add_property(ltr, "", text, important) {
+            return false;
+        }
+        let middle = list(self);
+        if !self.add_property(Some(rtl), "", text, important) {
+            return false;
+        }
+        let out = match important {
+            true => &mut self.important,
+            false => &mut self.normal,
+        };
+        let second = out.split_off(middle);
+        let first = out.split_off(start);
+        // `margin-inline: 0` and the like mean the same either way.
+        let value = |d: &Decl| match d {
+            Decl::Value(v) => Some(v.clone()),
+            _ => None,
+        };
+        let same = |d: &Decl| match value(d) {
+            Some(v) => second.iter().any(|o| value(o).as_ref() == Some(&v)),
+            None => false,
+        };
+        if first.iter().all(same) {
+            out.extend(first);
+        } else {
+            let pairs = first.into_iter().zip(second);
+            out.extend(pairs.map(|p| Decl::Flow(Rc::new(p))));
+        }
+        true
+    }
+
+    fn add_property(
+        &mut self,
+        property: Option<Property>,
+        name: &str,
+        text: &str,
+        important: bool,
+    ) -> bool {
         let out = if important {
             &mut self.important
         } else {
@@ -207,13 +271,22 @@ impl<'i> DeclarationParser<'i> for BodyParser<'_> {
         input: &mut Parser<'i>,
         _: &ParserState,
     ) -> Res<()> {
-        let start = input.position();
-        while input.next_including_whitespace_and_comments().is_ok() {}
-        if self.0.add(&name, input.slice_from(start)) {
-            Ok(())
-        } else {
-            err()
-        }
+        parse_declaration(&name, input, self.0)
+    }
+}
+
+/// Adds a declaration whose value is the rest of the input.
+pub(crate) fn parse_declaration(
+    name: &str,
+    input: &mut Parser,
+    builder: &mut BlockBuilder,
+) -> Res<()> {
+    let start = input.position();
+    while input.next_including_whitespace_and_comments().is_ok() {}
+    if builder.add(name, input.slice_from(start)) {
+        Ok(())
+    } else {
+        err()
     }
 }
 
@@ -223,7 +296,7 @@ impl<'i> AtRuleParser<'i> for BodyParser<'_> {
     type Error = ();
 }
 
-/// Nested style rules are recognised and skipped.
+/// Style attributes and keyframes: nested rules are recognised and skipped.
 impl<'i> QualifiedRuleParser<'i> for BodyParser<'_> {
     type Prelude = ();
     type QualifiedRule = ();

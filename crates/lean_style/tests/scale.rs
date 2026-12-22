@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use lean_dom::{parse_html, Document};
-use lean_style::{compute_styles, StyleContext};
+use lean_style::*;
 
 fn cx() -> StyleContext<'static> {
     StyleContext::new(1280.0, 720.0)
@@ -159,4 +159,115 @@ fn all_different_inline_styles() {
     println!("{n} unique inline styles: {ms:.1} ms, {} bytes", m.total());
     // Only the box group differs.
     assert!(m.distinct_groups < n + 20);
+}
+
+fn best(mut f: impl FnMut()) -> f64 {
+    let run = |_| {
+        let start = Instant::now();
+        f();
+        start.elapsed().as_secs_f64() * 1000.0
+    };
+    let runs = if cfg!(debug_assertions) { 1 } else { 9 };
+    (0..runs).map(run).fold(f64::INFINITY, f64::min)
+}
+
+#[test]
+fn threads_give_the_same_map() {
+    let doc = generated(100_000);
+    let base = cx();
+    let sheets = collect_sheets(&doc, &base);
+    let with = |threads| StyleContext { threads, ..cx() };
+    let one = compute_styles_with(&doc, &with(1), &sheets);
+    for threads in [1, 2, 4, 8, 0] {
+        let cx = with(threads);
+        let ms = best(|| drop(compute_styles_with(&doc, &cx, &sheets)));
+        let map = compute_styles_with(&doc, &cx, &sheets);
+        let m = map.memory_usage();
+        println!("threads {threads}: {ms:.2} ms, {} bytes kept", m.total());
+        assert_eq!(m.distinct_styles, one.memory_usage().distinct_styles);
+        for n in doc.descendants(doc.root()) {
+            assert_eq!(map.get(n), one.get(n));
+        }
+    }
+}
+
+#[test]
+fn toggling_a_class_is_cheap() {
+    let mut doc = generated(100_000);
+    let cx = cx();
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    println!("before: {} bytes", map.memory_usage().total());
+    let start = Instant::now();
+    map.restyle(&doc, &cx, &sheets, &[]);
+    println!(
+        "first call: {:.3} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    let nodes: Vec<_> = doc.descendants(doc.root()).collect();
+    let middle = &nodes[nodes.len() / 2..];
+    let find = |tag| {
+        let mut all = middle.iter().copied();
+        all.find(|&n| doc.tag_name(n) == Some(tag)).unwrap()
+    };
+    let targets = [
+        ("p", find("p")),
+        ("li", find("li")),
+        ("div", find("div")),
+        ("body", {
+            nodes
+                .iter()
+                .copied()
+                .find(|&n| doc.tag_name(n) == Some("body"))
+                .unwrap()
+        }),
+    ];
+    for (tag, node) in targets {
+        let old = doc.attr_by_name(node, "class").unwrap_or("").to_owned();
+        let mut times = Vec::new();
+        let mut last = RestyleResult::default();
+        for i in 0..if cfg!(debug_assertions) { 4 } else { 200 } {
+            let change = StyleChange::attribute(&doc, node, "class");
+            let class = if i % 2 == 0 { "c7 k3" } else { &old };
+            doc.set_attr(node, "class", class).unwrap();
+            let start = Instant::now();
+            last = map.restyle(&doc, &cx, &sheets, &[change]);
+            times.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "class on <{tag}>: median {:.1} us, max {:.1} us, {} matched, {} changed",
+            times[times.len() / 2],
+            times[times.len() - 1],
+            last.restyled,
+            last.changed.len()
+        );
+        assert_eq!(last.full, tag == "body");
+        if !cfg!(debug_assertions) && tag != "body" {
+            assert!(
+                times[times.len() / 2] < 1000.0,
+                "{tag}: {} us",
+                times[times.len() / 2]
+            );
+        }
+    }
+    let m = map.memory_usage();
+    println!("after: {m:?} total {}", m.total());
+    let fresh = compute_styles_with(&doc, &cx, &sheets);
+    for &n in &nodes {
+        assert_eq!(map.get(n), fresh.get(n));
+    }
+    map.release_caches();
+    println!("caches released: {} bytes", map.memory_usage().total());
+    assert_eq!(map.memory_usage().cache_bytes, 0);
+}
+
+/// Run alone with `STYLE_THREADS` set to compare the peak memory of a process.
+#[test]
+#[ignore]
+fn one_run_for_peak_memory() {
+    let threads = std::env::var("STYLE_THREADS").map_or(0, |v| v.parse().unwrap());
+    let doc = generated(100_000);
+    let map = compute_styles(&doc, &StyleContext { threads, ..cx() });
+    assert!(map.element_count() >= 100_000);
 }

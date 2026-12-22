@@ -1,0 +1,220 @@
+//! The result of styling: a style per element.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::mem::size_of;
+use std::rc::Rc;
+
+use lean_dom::NodeId;
+
+use crate::engine::{Basis, Engine};
+use crate::properties::ComputedStyle;
+use crate::stylesheet::FontFace;
+use crate::values::{Field, Rgba};
+
+pub(crate) const NONE: u32 = u32::MAX;
+
+/// Computed styles for a document's elements.
+#[derive(Default)]
+pub struct StyleMap {
+    /// Per node index: an index into `styles`, or `NONE`.
+    pub(crate) index: Vec<u32>,
+    pub(crate) styles: Vec<Rc<ComputedStyle>>,
+    /// By style index: whether a declaration inherited something that does
+    /// not inherit by itself.
+    pub(crate) explicit: Bits,
+    /// Sorted by node index.
+    pub(crate) pseudo: Vec<PseudoStyles>,
+    pub(crate) font_faces: Vec<FontFace>,
+    pub(crate) elements: usize,
+    pub(crate) root: Option<NodeId>,
+    /// What the styles were computed from.
+    pub(crate) basis: Basis,
+    /// The link colour from `<body link>`.
+    pub(crate) link: Option<Rgba>,
+    /// Rules and caches for restyling; made by the first restyle.
+    pub(crate) engine: Option<Box<Engine>>,
+    /// Hidden elements styled on request, by node index.
+    pub(crate) revealed: Vec<u32>,
+}
+
+impl fmt::Debug for StyleMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StyleMap")
+            .field("elements", &self.elements)
+            .field("styles", &self.styles)
+            .field("font_faces", &self.font_faces)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PseudoStyles {
+    pub node: u32,
+    pub before: u32,
+    pub after: u32,
+}
+
+/// A growing set of small numbers.
+#[derive(Clone, Default)]
+pub(crate) struct Bits(Vec<u64>);
+
+impl Bits {
+    #[inline]
+    pub fn get(&self, i: usize) -> bool {
+        self.0.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0)
+    }
+    /// Adds a number; returns whether it is new.
+    #[inline]
+    pub fn set(&mut self, i: usize) -> bool {
+        if i / 64 >= self.0.len() {
+            self.0.resize(i / 64 + 1, 0);
+        }
+        let word = &mut self.0[i / 64];
+        let new = *word >> (i % 64) & 1 == 0;
+        *word |= 1 << (i % 64);
+        new
+    }
+    pub fn with_capacity(n: usize) -> Self {
+        Bits(vec![0; n.div_ceil(64)])
+    }
+    pub fn bytes(&self) -> usize {
+        self.0.capacity() * 8
+    }
+}
+
+/// Bytes held by a [`StyleMap`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StyleMemory {
+    /// Elements with a style.
+    pub elements: usize,
+    /// Different styles among them (including pseudo-elements).
+    pub distinct_styles: usize,
+    /// Different groups those styles are made of.
+    pub distinct_groups: usize,
+    /// The per-node table.
+    pub index_bytes: usize,
+    /// Style records and their table.
+    pub style_bytes: usize,
+    /// Groups and what they point to.
+    pub group_bytes: usize,
+    /// Custom properties.
+    pub custom_bytes: usize,
+    /// The pseudo-element table and the font faces.
+    pub other_bytes: usize,
+    /// Rule index and caches kept for [`StyleMap::restyle`]; an estimate. 0
+    /// before the first restyle and after [`StyleMap::release_caches`].
+    pub cache_bytes: usize,
+}
+
+impl StyleMemory {
+    /// Sum of all bytes.
+    pub fn total(&self) -> usize {
+        self.index_bytes
+            + self.style_bytes
+            + self.group_bytes
+            + self.custom_bytes
+            + self.other_bytes
+            + self.cache_bytes
+    }
+}
+
+impl StyleMap {
+    fn at(&self, index: u32) -> Option<&Rc<ComputedStyle>> {
+        self.styles.get(index as usize)
+    }
+
+    /// The style of an element. `None` for other nodes, and for elements that
+    /// were not in the document tree or were skipped as hidden (see
+    /// [`StyleContext::skip_hidden`](crate::StyleContext::skip_hidden)).
+    pub fn get(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        self.at(self.style_index(id)?)
+    }
+
+    /// The position of the element's style in [`styles`](Self::styles). Equal
+    /// indices mean equal styles. Valid until the map is changed.
+    pub fn style_index(&self, id: NodeId) -> Option<u32> {
+        self.index.get(id.index()).copied().filter(|&i| i != NONE)
+    }
+
+    pub(crate) fn pseudo(&self, id: NodeId) -> Option<&PseudoStyles> {
+        let i = self
+            .pseudo
+            .binary_search_by_key(&(id.index() as u32), |p| p.node)
+            .ok()?;
+        self.pseudo.get(i)
+    }
+
+    /// The style of `::before`, if it generates content.
+    pub fn before(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        self.at(self.pseudo(id)?.before)
+    }
+
+    /// The style of `::after`, if it generates content.
+    pub fn after(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        self.at(self.pseudo(id)?.after)
+    }
+
+    /// Every distinct style. After a [`restyle`](Self::restyle) this may
+    /// include some that no element uses any more.
+    pub fn styles(&self) -> &[Rc<ComputedStyle>] {
+        &self.styles
+    }
+
+    /// The `@font-face` rules in effect.
+    pub fn font_faces(&self) -> &[FontFace] {
+        &self.font_faces
+    }
+
+    /// Number of elements with a style.
+    pub fn element_count(&self) -> usize {
+        self.elements
+    }
+
+    /// Drops what is kept for restyling. The next restyle builds it again,
+    /// which takes time in proportion to the number of rules.
+    pub fn release_caches(&mut self) {
+        self.engine = None;
+    }
+
+    /// Measures the memory held. Shared groups count once.
+    pub fn memory_usage(&self) -> StyleMemory {
+        fn group<T: Field>(seen: &mut HashSet<usize>, rc: &Rc<T>) -> usize {
+            if seen.insert(Rc::as_ptr(rc) as usize) {
+                16 + size_of::<T>() + rc.heap()
+            } else {
+                0
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut m = StyleMemory {
+            elements: self.elements,
+            distinct_styles: self.styles.len(),
+            index_bytes: self.index.capacity() * 4,
+            style_bytes: self.styles.capacity() * 8
+                + self.styles.len() * (16 + size_of::<ComputedStyle>())
+                + self.explicit.bytes(),
+            other_bytes: self.pseudo.capacity() * size_of::<PseudoStyles>()
+                + self.font_faces.capacity() * size_of::<FontFace>()
+                + self.revealed.capacity() * 4
+                + self.basis.bytes(),
+            cache_bytes: self.engine.as_ref().map_or(0, |e| e.bytes()),
+            ..Default::default()
+        };
+        for s in &self.styles {
+            m.group_bytes += group(&mut seen, &s.text)
+                + group(&mut seen, &s.layout)
+                + group(&mut seen, &s.visual)
+                + group(&mut seen, &s.rare);
+        }
+        m.distinct_groups = seen.len();
+        for s in &self.styles {
+            let mut set = s.custom.as_ref();
+            while let Some(c) = set {
+                m.custom_bytes += group(&mut seen, c);
+                set = c.parent();
+            }
+        }
+        m
+    }
+}

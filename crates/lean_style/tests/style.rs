@@ -521,6 +521,260 @@ fn colors() {
 }
 
 #[test]
+fn color_mix_spaces() {
+    // Reference values: CSS Color 5 examples and hand calculation.
+    for (css, want) in [
+        ("color-mix(in srgb, white, black)", (128, 128, 128)),
+        ("color-mix(in srgb-linear, white, black)", (188, 188, 188)),
+        ("color-mix(in xyz, white, black)", (188, 188, 188)),
+        ("color-mix(in oklab, white, black)", (99, 99, 99)),
+        ("color-mix(in lab, white, black)", (119, 119, 119)),
+        ("color-mix(in hsl, red, lime)", (255, 255, 0)),
+        ("color-mix(in hsl longer hue, red, lime)", (0, 0, 255)),
+        ("color-mix(in hsl shorter hue, red, blue)", (255, 0, 255)),
+        ("color-mix(in hsl increasing hue, red, blue)", (0, 255, 0)),
+        ("color-mix(in hwb, white, blue)", (128, 128, 255)),
+        ("color-mix(in oklch, blue 100%, white 0%)", (0, 0, 255)),
+        ("color-mix(in lch, green, green)", (0, 128, 0)),
+        ("color(xyz 0.9505 1 1.089)", (255, 255, 255)),
+        ("color(xyz-d50 0.4361 0.2225 0.0139)", (255, 0, 0)),
+    ] {
+        let c = color(css);
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
+        assert!(
+            near(c.r, want.0) && near(c.g, want.1) && near(c.b, want.2),
+            "{css}: {c:?}"
+        );
+    }
+    for bad in [
+        "color-mix(in foo, red, blue)",
+        "color-mix(in srgb longer hue, red, blue)",
+    ] {
+        assert_eq!(color(bad), Rgba::rgb(1, 2, 3), "{bad}");
+    }
+}
+
+#[test]
+fn nesting() {
+    let p = sheet(
+        "#x { color: red; p { color: green } & > #y { top: 1px } &.a { left: 2px } .none & { left: 9px }\
+              > p { right: 3px } @media screen { bottom: 4px; p { bottom: 5px } } @media print { left: 8px } }",
+    );
+    let (x, y) = (p.style("x"), p.style("y"));
+    assert_eq!((x.text.color, y.text.color), (RED, GREEN));
+    assert_eq!((&y.layout.top, &y.layout.right), (&px(1.0), &px(3.0)));
+    assert_eq!((&x.layout.left, &x.layout.bottom), (&px(2.0), &px(4.0)));
+    assert_eq!(y.layout.bottom, px(5.0));
+    // Declarations after a nested rule stay after it.
+    let p = sheet("#x { color: red; & { color: green } color: blue; color: nonsense }");
+    assert_eq!(p.style("x").text.color, BLUE);
+    // `&` has the specificity of the strongest selector of the parent.
+    let p = sheet("#nope, .a { & p { color: red } } .a.b p { color: blue }");
+    assert_eq!(p.style("y").text.color, RED);
+    // Lists, several levels, layers, and a pseudo-element.
+    let p = sheet(
+        ".q, .a { p, i { &:is(#y) { &::before { content: 'x'; color: blue } } }\
+         @layer low { p { width: 1px } } @layer high { p { width: 2px } } }",
+    );
+    assert_eq!(p.map.before(p.node("y")).unwrap().text.color, BLUE);
+    assert_eq!(p.style("y").layout.width, Size::Length(PX(2.0)));
+    // A pseudo-element cannot be a parent.
+    let p = sheet("p::before { content: 'x'; & b, &.y, & { color: red } } p { color: blue }");
+    assert_eq!(p.style("y").text.color, BLUE);
+    // Style attributes have no nested rules.
+    assert_eq!(
+        inline("color: red; & { color: blue } top: 1px").text.color,
+        RED
+    );
+}
+
+#[test]
+fn nesting_bombs_are_bounded() {
+    let open = "& &, & & { color: red; ".repeat(200);
+    sheet(&format!("div, p {{ {open}")).style("x");
+    sheet(&format!("div {{ {}", ".a { width: 1px; ".repeat(100_000))).style("x");
+    sheet(&format!(
+        "div {{ {}",
+        "@media screen { p { ".repeat(100_000)
+    ))
+    .style("x");
+}
+
+#[test]
+fn container_rules_do_not_apply() {
+    let p = sheet(
+        "p { color: red } @container (min-width: 1px) { p { color: blue } }\
+         @container side (width > 1px) { p { color: blue } } #x { @container (width) { color: blue } left: 1px } p { top: 2px }",
+    );
+    let y = p.style("y");
+    assert_eq!((y.text.color, &y.layout.top), (RED, &px(2.0)));
+    assert_eq!(p.style("x").layout.left, px(1.0));
+}
+
+#[test]
+fn namespaces() {
+    let body = "<svg id=s><a id=sa></a></svg><a id=ha></a>";
+    let page = |css: &str| Page::new(&format!("<style>{css}</style>{body}"));
+    let ns = "@namespace svg url(http://www.w3.org/2000/svg);";
+    let p = page(&format!("{ns} svg|a {{ color: red }}"));
+    assert_eq!(
+        (p.style("sa").text.color, p.style("ha").text.color),
+        (RED, Rgba::BLACK)
+    );
+    let p = page("@namespace 'http://www.w3.org/2000/svg'; a { color: red } *|a { top: 1px }");
+    assert_eq!(
+        (p.style("sa").text.color, p.style("ha").text.color),
+        (RED, Rgba::BLACK)
+    );
+    assert_eq!(p.style("ha").layout.top, px(1.0));
+    // Unknown prefixes and late rules are invalid.
+    let p = page(&format!("b {{ top: 0 }} {ns} svg|a, a {{ color: red }}"));
+    assert_eq!(p.style("sa").text.color, Rgba::BLACK);
+}
+
+#[test]
+fn logical_properties_follow_the_direction() {
+    let decls = "margin-inline-start: 1px; padding-inline: 2px 3px; inset-inline-end: 4px;\
+                 border-inline-start: 5px solid; border-start-end-radius: 6px; margin-block: 7px";
+    let l = inline(decls);
+    assert_eq!(
+        (&l.layout.margin_left, &l.layout.right),
+        (&px(1.0), &px(4.0))
+    );
+    assert_eq!(
+        (&l.layout.padding_left, &l.layout.padding_right),
+        (&PX(2.0), &PX(3.0))
+    );
+    assert_eq!(
+        (l.visual.border_left_width, l.visual.border_right_width),
+        (5.0, 0.0)
+    );
+    for r in [
+        inline(&format!("direction: rtl; {decls}")),
+        inline(&format!("{decls}; --d: rtl; direction: var(--d)")),
+    ] {
+        assert_eq!(
+            (&r.layout.margin_right, &r.layout.left),
+            (&px(1.0), &px(4.0))
+        );
+        assert_eq!(r.layout.margin_left, px(0.0));
+        assert_eq!(
+            (&r.layout.padding_left, &r.layout.padding_right),
+            (&PX(3.0), &PX(2.0))
+        );
+        assert_eq!(
+            (r.visual.border_left_width, r.visual.border_right_width),
+            (0.0, 5.0)
+        );
+        assert_eq!(r.visual.border_top_left_radius.x, PX(6.0));
+        assert_eq!(
+            (&r.layout.margin_top, &r.layout.margin_bottom),
+            (&px(7.0), &px(7.0))
+        );
+    }
+    // Order against physical properties counts, whichever side is meant.
+    let r = inline("direction: rtl; margin-inline-start: 1px; margin-right: 2px; margin-left: 3px; margin-inline-end: 4px");
+    assert_eq!(
+        (&r.layout.margin_right, &r.layout.margin_left),
+        (&px(2.0), &px(4.0))
+    );
+    // The direction is the element's own, also when inherited, and the
+    // values may be relative.
+    let p = Page::new("<div dir=rtl><p id=y style='margin-inline: 1em 2em'></p><p id=z dir=ltr style='margin-inline-start: 1em'>");
+    assert_eq!(p.style("y").layout.margin_right, px(16.0));
+    assert_eq!(p.style("y").layout.margin_left, px(32.0));
+    assert_eq!(p.style("z").layout.margin_left, px(16.0));
+}
+
+#[test]
+fn element_states() {
+    let html = "<!doctype html><style>\
+        #a:hover, #a:focus, i:active { color: red } div:focus-within { top: 1px } a:focus-visible { left: 1px }\
+        :target { right: 1px } :visited { color: blue } :checked { width: 5px } :disabled { height: 6px } :enabled { height: 7px }</style>\
+        <div id=d><a id=a href=x>l<i id=i></i></a></div><input id=c1 type=checkbox checked><input id=c2 type=radio>\
+        <input id=t checked><fieldset disabled id=f><legend id=l1><input id=in1></legend><legend><input id=in2></legend><button id=bt></button></fieldset>\
+        <select><optgroup disabled><option id=o1><option id=o2 selected></select><p id=p disabled>";
+    let doc = parse_html(html.as_bytes(), None);
+    let mut states = ElementStates::new();
+    let node = |id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|&n| doc.attr_by_name(n, "id") == Some(id))
+            .unwrap()
+    };
+    let style = |states: &ElementStates, id: &str| {
+        let cx = StyleContext::new(800.0, 600.0).with_states(states);
+        compute_styles(&doc, &cx).get(node(id)).unwrap().clone()
+    };
+    let len = |v: f32| Size::Length(PX(v));
+    let link = Rgba::rgb(0, 0, 0xee);
+    assert_eq!(style(&states, "a").text.color, link);
+    states.set_hovered(&doc, Some(node("i")));
+    assert_eq!(style(&states, "a").text.color, RED);
+    states.set_hovered(&doc, None);
+    assert_eq!(states, ElementStates::new());
+    states.set_focused(&doc, Some(node("a")), false);
+    assert_eq!(style(&states, "a").text.color, RED);
+    assert_eq!(style(&states, "a").layout.left, LengthOrAuto::Auto);
+    assert_eq!(style(&states, "d").layout.top, px(1.0));
+    states.set_focused(&doc, Some(node("a")), true);
+    assert_eq!(style(&states, "a").layout.left, px(1.0));
+    states.set_target(Some(node("p")));
+    assert_eq!(style(&states, "p").layout.right, px(1.0));
+
+    assert_eq!(style(&states, "c1").layout.width, len(5.0));
+    assert_eq!(style(&states, "c2").layout.width, len(13.0));
+    assert_eq!(style(&states, "o2").layout.width, len(5.0));
+    assert_eq!(style(&states, "t").layout.width, Size::Auto);
+    states.set_checked(node("c1"), Some(false));
+    states.set_checked(node("c2"), Some(true));
+    assert_eq!(style(&states, "c1").layout.width, len(13.0));
+    assert_eq!(style(&states, "c2").layout.width, len(5.0));
+
+    for (id, height) in [
+        ("in1", 7.0),
+        ("in2", 6.0),
+        ("bt", 6.0),
+        ("f", 6.0),
+        ("o1", 6.0),
+        ("t", 7.0),
+    ] {
+        assert_eq!(style(&states, id).layout.height, len(height), "{id}");
+    }
+    assert_eq!(style(&states, "p").layout.height, Size::Auto);
+}
+
+#[test]
+fn hidden_contents_are_left_out_on_request() {
+    let doc = parse_html(
+        b"<!doctype html><title id=t>t</title><div id=h style='display:none;color:red'><p id=p><b id=b>x</b></p></div><p id=v>",
+        None,
+    );
+    let node = |id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|&n| doc.attr_by_name(n, "id") == Some(id))
+            .unwrap()
+    };
+    let cx = StyleContext {
+        skip_hidden: true,
+        ..StyleContext::new(800.0, 600.0)
+    };
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let full = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+    // html, head, body, div and the visible paragraph.
+    assert_eq!((map.element_count(), full.element_count()), (5, 8));
+    assert!(map.get(node("h")).is_some() && map.get(node("p")).is_none());
+    map.reveal(&doc, &cx, &sheets, node("b"));
+    assert_eq!(map.get(node("b")), full.get(node("b")));
+    assert_eq!(map.get(node("b")).unwrap().text.color, RED);
+    assert!(map.get(node("t")).is_none());
+    map.reveal(&doc, &cx, &sheets, doc.document_element().unwrap());
+    assert_eq!(map.element_count(), 8);
+    map.restyle(&doc, &cx, &sheets, &[]);
+    assert_eq!(map.element_count(), 5);
+}
+
+#[test]
 fn shorthands() {
     let s = inline("margin: 1px 2px 3px; padding: 4px; inset: 0 auto");
     assert_eq!(

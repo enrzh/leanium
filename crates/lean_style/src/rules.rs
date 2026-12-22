@@ -1,0 +1,325 @@
+//! The rules that apply to a document, indexed for matching. Nothing here
+//! refers to declarations other than by number, so that threads can share it.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::mem::size_of;
+
+use lean_dom::{Atom, Document, NodeId};
+use selectors::bloom::BLOOM_HASH_MASK;
+use selectors::context::QuirksMode;
+use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
+
+use crate::selector::{hash_str, uses_has, PseudoElement, Selectors, Tree};
+
+/// Where a declaration comes from, weakest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Origin {
+    UserAgent,
+    Hint,
+    Author,
+    Inline,
+}
+
+/// Orders matched blocks; the last one wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Rank {
+    pub origin: Origin,
+    pub layer: u32,
+    pub specificity: u32,
+    pub order: u32,
+    pub block: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct Rule {
+    pub selector: Selector<Selectors>,
+    pub hashes: AncestorHashes,
+    pub pseudo: Option<PseudoElement>,
+    pub rank: Rank,
+}
+
+/// Rules by the rightmost id, class or tag of their selector.
+pub(crate) struct RuleSet {
+    /// Bucket 0 holds the rules without any of those.
+    pub buckets: Vec<Vec<Rule>>,
+    ids: HashMap<Box<str>, u32>,
+    classes: HashMap<Box<str>, u32>,
+    tags: HashMap<Box<str>, u32>,
+    /// Ids and classes ignore case in quirks mode.
+    pub mode: QuirksMode,
+    pub has_has: bool,
+}
+
+/// What the rules know about a name of the document.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AtomInfo {
+    known: bool,
+    pub hash: u32,
+    id: u32,
+    class: u32,
+    tag: u32,
+}
+
+/// Per atom index: its hash and buckets, filled on first use.
+#[derive(Default)]
+pub(crate) struct AtomCache(Vec<AtomInfo>);
+
+pub(crate) enum Key<'s> {
+    Id(&'s str),
+    Class(&'s str),
+    Tag(&'s str),
+}
+
+/// Nested `:is()` looked into for a key.
+const MAX_KEY_DEPTH: usize = 8;
+/// Buckets one selector may be put in.
+const MAX_KEYS: usize = 8;
+
+/// The most selective names of the compound that describes the element itself:
+/// an element that matches has at least one of them. Empty if there is none.
+pub(crate) fn subject_keys(s: &Selector<Selectors>) -> Vec<Key<'_>> {
+    keys_from(s, 0)
+}
+
+fn keys_from(s: &Selector<Selectors>, depth: usize) -> Vec<Key<'_>> {
+    let mut iter = s.iter();
+    let mut keys = Vec::new();
+    loop {
+        for c in iter.by_ref() {
+            compound_keys(c, depth, &mut keys);
+        }
+        // For `x::before` the element's compound follows the pseudo-element.
+        match iter.next_sequence() {
+            Some(Combinator::PseudoElement) => {}
+            _ => return keys,
+        }
+    }
+}
+
+/// Improves the keys of a compound with one more of its parts.
+pub(crate) fn compound_keys<'s>(
+    c: &'s Component<Selectors>,
+    depth: usize,
+    keys: &mut Vec<Key<'s>>,
+) {
+    let score = |k: &[Key]| match k {
+        [] => 0,
+        [Key::Id(_)] => 5,
+        [Key::Class(_)] => 4,
+        k if k.iter().any(|k| matches!(k, Key::Tag(_))) => 1 + (k.len() == 1) as u32,
+        _ => 3,
+    };
+    let found = match c {
+        Component::ID(n) => vec![Key::Id(n.as_str())],
+        Component::Class(n) => vec![Key::Class(n.as_str())],
+        Component::LocalName(n) => vec![Key::Tag(n.lower_name.as_str())],
+        Component::Is(l) | Component::Where(l) if depth < MAX_KEY_DEPTH => {
+            let mut all = Vec::new();
+            for s in l.slice() {
+                let some = keys_from(s, depth + 1);
+                if some.is_empty() || all.len() + some.len() > MAX_KEYS {
+                    return;
+                }
+                all.extend(some);
+            }
+            all
+        }
+        _ => return,
+    };
+    if score(&found) > score(keys) {
+        *keys = found;
+    }
+}
+
+/// Whether the document lacks a name that the selector needs somewhere.
+fn cannot_match(s: &Selector<Selectors>, tree: &Tree) -> bool {
+    let quirks = tree.quirks();
+    s.iter_raw_match_order().any(|c| match c {
+        Component::ID(n) | Component::Class(n) => !quirks && !tree.knows(n),
+        Component::LocalName(n) => !tree.knows(&n.name) && !tree.knows(&n.lower_name),
+        _ => false,
+    })
+}
+
+impl RuleSet {
+    pub fn new(tree: &Tree) -> Self {
+        RuleSet {
+            buckets: vec![Vec::new()],
+            ids: HashMap::new(),
+            classes: HashMap::new(),
+            tags: HashMap::new(),
+            mode: match tree.doc.quirks_mode() {
+                lean_dom::QuirksMode::Quirks => QuirksMode::Quirks,
+                lean_dom::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
+                lean_dom::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
+            },
+            has_has: false,
+        }
+    }
+
+    fn quirks(&self) -> bool {
+        self.mode == QuirksMode::Quirks
+    }
+
+    /// The form in which ids and classes are compared.
+    pub fn fold(&self, s: &str) -> Box<str> {
+        if self.quirks() {
+            s.to_ascii_lowercase().into()
+        } else {
+            s.into()
+        }
+    }
+
+    /// The bucket for a name, made if needed.
+    pub fn bucket(&mut self, key: &Key) -> u32 {
+        let next = self.buckets.len() as u32;
+        let (map, name) = match key {
+            Key::Id(n) => (&mut self.ids, *n),
+            Key::Class(n) => (&mut self.classes, *n),
+            Key::Tag(n) => (&mut self.tags, *n),
+        };
+        let fold = self.mode == QuirksMode::Quirks && !matches!(key, Key::Tag(_));
+        let name: Box<str> = if fold {
+            name.to_ascii_lowercase().into()
+        } else {
+            name.into()
+        };
+        let bucket = *map.entry(name).or_insert(next);
+        if bucket == next {
+            self.buckets.push(Vec::new());
+        }
+        bucket
+    }
+
+    /// Adds a rule. With a tree, drops it if that document cannot match it.
+    /// Returns whether it was added.
+    pub fn insert(&mut self, rule: Rule, only: Option<&Tree>) -> bool {
+        if only.is_some_and(|t| cannot_match(&rule.selector, t)) {
+            return false;
+        }
+        self.has_has |= uses_has(&rule.selector);
+        let mut buckets: Vec<u32> = Vec::new();
+        for k in subject_keys(&rule.selector) {
+            let b = self.bucket(&k);
+            if !buckets.contains(&b) {
+                buckets.push(b);
+            }
+        }
+        match buckets.split_last() {
+            None => self.buckets[0].push(rule),
+            Some((&last, rest)) => {
+                for &b in rest {
+                    self.buckets[b as usize].push(rule.clone());
+                }
+                self.buckets[last as usize].push(rule);
+            }
+        }
+        true
+    }
+
+    /// Drops the rules that use `:has()`.
+    pub fn drop_has(&mut self) {
+        for b in &mut self.buckets {
+            b.retain(|r| !uses_has(&r.selector));
+        }
+        self.has_has = false;
+    }
+
+    /// Approximate bytes held, without the selectors shared with the sheets.
+    pub fn bytes(&self) -> usize {
+        let names = |m: &HashMap<Box<str>, u32>| {
+            m.capacity() * 25 + m.keys().map(|k| k.len()).sum::<usize>()
+        };
+        self.buckets.capacity() * size_of::<Vec<Rule>>()
+            + self.buckets.iter().map(Vec::capacity).sum::<usize>() * size_of::<Rule>()
+            + names(&self.ids)
+            + names(&self.classes)
+            + names(&self.tags)
+    }
+}
+
+impl AtomCache {
+    #[inline]
+    pub fn get(&mut self, rules: &RuleSet, doc: &Document, atom: Atom) -> AtomInfo {
+        match self.0.get(atom.index() as usize) {
+            Some(i) if i.known => *i,
+            _ => self.fill(rules, doc, atom),
+        }
+    }
+
+    #[cold]
+    fn fill(&mut self, rules: &RuleSet, doc: &Document, atom: Atom) -> AtomInfo {
+        let i = atom.index() as usize;
+        if i >= self.0.len() {
+            self.0.resize(i + 1, AtomInfo::default());
+        }
+        let s = doc.atom_str(atom);
+        let lower = s.to_ascii_lowercase();
+        let name = if rules.quirks() { &*lower } else { s };
+        let find = |m: &HashMap<Box<str>, u32>, k: &str| m.get(k).copied().unwrap_or(0);
+        self.0[i] = AtomInfo {
+            known: true,
+            hash: hash_str(s) & BLOOM_HASH_MASK,
+            id: find(&rules.ids, name),
+            class: find(&rules.classes, name),
+            tag: find(&rules.tags, &lower),
+        };
+        self.0[i]
+    }
+
+    /// Calls `f` with every bucket an element belongs to, except 0.
+    #[inline]
+    pub fn buckets(&mut self, rules: &RuleSet, doc: &Document, id: NodeId, mut f: impl FnMut(u32)) {
+        let mut add = |b: u32| {
+            if b != 0 {
+                f(b)
+            }
+        };
+        if let Some(t) = doc.tag(id) {
+            add(self.get(rules, doc, t).tag);
+        }
+        if let Some(i) = doc.id(id) {
+            add(self.get(rules, doc, i).id);
+        }
+        for &c in doc.classes(id) {
+            add(self.get(rules, doc, c).class);
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.0.capacity() * size_of::<AtomInfo>()
+    }
+}
+
+/// A fast hash for small keys made of our own numbers.
+#[derive(Default)]
+pub(crate) struct Mix(u64);
+
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        // The table uses the top and the bottom bits.
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(v as u64)
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64)
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64)
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;

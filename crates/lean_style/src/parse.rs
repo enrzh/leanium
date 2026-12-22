@@ -1207,6 +1207,23 @@ fn color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         return Ok(rgba(rgb, alpha(i, cx)?));
     }
     if is("color") {
+        let matrix = i.try_parse(|i| {
+            ident(i, |s| match () {
+                _ if s.eq_ignore_ascii_case("xyz") || s.eq_ignore_ascii_case("xyz-d65") => {
+                    Some(XYZ_D65_TO_RGB)
+                }
+                _ if s.eq_ignore_ascii_case("xyz-d50") => Some(XYZ_D50_TO_RGB),
+                _ => None,
+            })
+        });
+        if let Ok(m) = matrix {
+            let c = [
+                channel(i, cx, 1.0)?,
+                channel(i, cx, 1.0)?,
+                channel(i, cx, 1.0)?,
+            ];
+            return Ok(rgba(mul(m, c).map(gamma), alpha(i, cx)?));
+        }
         let linear = {
             let space = i.expect_ident_cloned()?;
             match () {
@@ -1240,10 +1257,24 @@ fn color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
     err()
 }
 
-/// `color-mix()`, always interpolated in sRGB.
+/// `color-mix()`.
 fn color_mix(i: &mut Parser, cx: &Cx) -> Res<Color> {
     i.expect_ident_matching("in")?;
-    while try_ident(i, |_| Some(())).is_some() {}
+    let space = ident(i, MixSpace::from_name)?;
+    let mut way = String::new();
+    if space.hue().is_some() {
+        way = try_ident(i, |s| {
+            let known = ["shorter", "longer", "increasing", "decreasing"];
+            known
+                .iter()
+                .any(|k| s.eq_ignore_ascii_case(k))
+                .then(|| s.to_owned())
+        })
+        .unwrap_or_default();
+        if !way.is_empty() {
+            i.expect_ident_matching("hue")?;
+        }
+    }
     i.expect_comma()?;
     let part = |i: &mut Parser| -> Res<(Color, Option<f32>)> {
         let before = i.try_parse(|i| i.expect_percentage()).ok();
@@ -1282,11 +1313,26 @@ fn color_mix(i: &mut Parser, cx: &Cx) -> Res<Color> {
     if alpha <= 0.0 {
         return Ok(Color::TRANSPARENT);
     }
-    let mix = |x: u8, y: u8| (x as f32 * aa + y as f32 * ab) / alpha / 255.0;
-    Ok(rgba(
-        [mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b)],
-        alpha * sum.min(1.0),
-    ))
+    let unit = |c: Rgba| [c.r, c.g, c.b].map(|v| v as f32 / 255.0);
+    let (mut x, x_hue) = space.components(unit(a));
+    let (mut y, y_hue) = space.components(unit(b));
+    if let Some(h) = space.hue() {
+        // Greys have no hue of their own.
+        match (x_hue, y_hue) {
+            (false, true) => x[h] = y[h],
+            (true, false) => y[h] = x[h],
+            _ => y[h] = fix_hue(x[h], y[h], &way),
+        }
+    }
+    // Colours are weighted by their alpha, hues are not.
+    let mixed = [0, 1, 2].map(|i| {
+        if space.hue() == Some(i) {
+            x[i] * wa + y[i] * wb
+        } else {
+            (x[i] * aa + y[i] * ab) / alpha
+        }
+    });
+    Ok(rgba(space.to_rgb(mixed), alpha * sum.min(1.0)))
 }
 
 fn hsl(h: f32, s: f32, l: f32) -> [f32; 3] {
@@ -1319,24 +1365,50 @@ fn mul(m: [[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
 }
 
+type Matrix = [[f32; 3]; 3];
+
+const OKLAB_TO_LMS: Matrix = [
+    [1.0, 0.396_337_78, 0.215_803_76],
+    [1.0, -0.105_561_346, -0.063_854_17],
+    [1.0, -0.089_484_18, -1.291_485_5],
+];
+const LMS_TO_RGB: Matrix = [
+    [4.076_741_7, -3.307_711_6, 0.230_969_94],
+    [-1.268_438, 2.609_757_4, -0.341_319_38],
+    [-0.004_196_086_3, -0.703_418_6, 1.707_614_7],
+];
+const XYZ_D50_TO_RGB: Matrix = [
+    [3.134_136, -1.617_386_4, -0.490_661_9],
+    [-0.978_795_5, 1.916_254_4, 0.033_442_7],
+    [0.071_955_4, -0.228_976_8, 1.405_386],
+];
+const XYZ_D65_TO_RGB: Matrix = [
+    [3.240_97, -1.537_383_2, -0.498_610_8],
+    [-0.969_243_64, 1.875_967_5, 0.041_555_06],
+    [0.055_630_08, -0.203_976_96, 1.056_971_5],
+];
+const WHITE_D50: [f32; 3] = [0.964_295_7, 1.0, 0.825_104_6];
+
+/// Solves `m * x = v` by Cramer's rule; the matrices above are regular.
+fn unmul(m: Matrix, v: [f32; 3]) -> [f32; 3] {
+    let det = |m: Matrix| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(m);
+    [0, 1, 2].map(|column| {
+        let mut n = m;
+        for row in 0..3 {
+            n[row][column] = v[row];
+        }
+        det(n) / d
+    })
+}
+
 fn oklab(l: f32, a: f32, b: f32) -> [f32; 3] {
-    let lms = mul(
-        [
-            [1.0, 0.396_337_78, 0.215_803_76],
-            [1.0, -0.105_561_346, -0.063_854_17],
-            [1.0, -0.089_484_18, -1.291_485_5],
-        ],
-        [l, a, b],
-    );
-    mul(
-        [
-            [4.076_741_7, -3.307_711_6, 0.230_969_94],
-            [-1.268_438, 2.609_757_4, -0.341_319_38],
-            [-0.004_196_086_3, -0.703_418_6, 1.707_614_7],
-        ],
-        lms.map(|v| v * v * v),
-    )
-    .map(gamma)
+    let lms = mul(OKLAB_TO_LMS, [l, a, b]);
+    mul(LMS_TO_RGB, lms.map(|v| v * v * v)).map(gamma)
 }
 
 fn lab(l: f32, a: f32, b: f32) -> [f32; 3] {
@@ -1348,21 +1420,150 @@ fn lab(l: f32, a: f32, b: f32) -> [f32; 3] {
             (116.0 * t - 16.0) * 27.0 / 24389.0
         }
     };
-    // D50 white point, then XYZ (D50) to linear sRGB.
     let xyz = [
-        inv(fy + a / 500.0) * 0.964_295_7,
+        inv(fy + a / 500.0) * WHITE_D50[0],
         inv(fy),
-        inv(fy - b / 200.0) * 0.825_104_6,
+        inv(fy - b / 200.0) * WHITE_D50[2],
     ];
-    mul(
-        [
-            [3.134_136, -1.617_386_4, -0.490_661_9],
-            [-0.978_795_5, 1.916_254_4, 0.033_442_7],
-            [0.071_955_4, -0.228_976_8, 1.405_386],
-        ],
-        xyz,
-    )
-    .map(gamma)
+    mul(XYZ_D50_TO_RGB, xyz).map(gamma)
+}
+
+/// sRGB to linear light.
+fn ungamma(v: f32) -> f32 {
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// The spaces `color-mix()` interpolates in. The wide-gamut RGB spaces are
+/// close to sRGB for the sRGB colours that are mixed here.
+#[derive(Clone, Copy, PartialEq)]
+enum MixSpace {
+    Srgb,
+    Linear,
+    Lab,
+    Oklab,
+    /// The rest have a hue.
+    Lch,
+    Oklch,
+    Hsl,
+    Hwb,
+}
+
+impl MixSpace {
+    fn from_name(s: &str) -> Option<Self> {
+        const NAMES: [(&str, MixSpace); 14] = [
+            ("srgb", MixSpace::Srgb),
+            ("display-p3", MixSpace::Srgb),
+            ("a98-rgb", MixSpace::Srgb),
+            ("prophoto-rgb", MixSpace::Srgb),
+            ("rec2020", MixSpace::Srgb),
+            ("srgb-linear", MixSpace::Linear),
+            ("xyz", MixSpace::Linear),
+            ("xyz-d50", MixSpace::Linear),
+            ("xyz-d65", MixSpace::Linear),
+            ("lab", MixSpace::Lab),
+            ("oklab", MixSpace::Oklab),
+            ("lch", MixSpace::Lch),
+            ("oklch", MixSpace::Oklch),
+            ("hsl", MixSpace::Hsl),
+        ];
+        if s.eq_ignore_ascii_case("hwb") {
+            return Some(MixSpace::Hwb);
+        }
+        let mut all = NAMES.iter();
+        all.find(|(n, _)| n.eq_ignore_ascii_case(s)).map(|n| n.1)
+    }
+
+    /// Position of the hue among the components.
+    fn hue(self) -> Option<usize> {
+        match self {
+            MixSpace::Hsl | MixSpace::Hwb => Some(0),
+            MixSpace::Lch | MixSpace::Oklch => Some(2),
+            _ => None,
+        }
+    }
+
+    /// Converts from sRGB. Also says whether the hue means anything.
+    fn components(self, c: [f32; 3]) -> ([f32; 3], bool) {
+        let polar = |[l, a, b]: [f32; 3], grey: f32| {
+            let chroma = a.hypot(b);
+            ([l, chroma, b.atan2(a).to_degrees()], chroma > grey)
+        };
+        let as_oklab = || {
+            let lms = unmul(LMS_TO_RGB, c.map(ungamma)).map(f32::cbrt);
+            unmul(OKLAB_TO_LMS, lms)
+        };
+        let as_lab = || {
+            let [x, y, z] = unmul(XYZ_D50_TO_RGB, c.map(ungamma));
+            let f = |t: f32| {
+                if t > 216.0 / 24389.0 {
+                    t.cbrt()
+                } else {
+                    (t * 24389.0 / 27.0 + 16.0) / 116.0
+                }
+            };
+            let (x, y, z) = (f(x / WHITE_D50[0]), f(y), f(z / WHITE_D50[2]));
+            [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+        };
+        let (max, min) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+        let range = max - min;
+        let hue = match () {
+            _ if range <= 0.0 => 0.0,
+            _ if max == c[0] => 60.0 * (c[1] - c[2]) / range,
+            _ if max == c[1] => 60.0 * (c[2] - c[0]) / range + 120.0,
+            _ => 60.0 * (c[0] - c[1]) / range + 240.0,
+        };
+        match self {
+            MixSpace::Srgb => (c, true),
+            MixSpace::Linear => (c.map(ungamma), true),
+            MixSpace::Lab => (as_lab(), true),
+            MixSpace::Oklab => (as_oklab(), true),
+            MixSpace::Lch => polar(as_lab(), 0.15),
+            MixSpace::Oklch => polar(as_oklab(), 0.0004),
+            MixSpace::Hsl => {
+                let l = (max + min) / 2.0;
+                let room = l.min(1.0 - l);
+                let s = if room > 0.0 { (max - l) / room } else { 0.0 };
+                ([hue, s, l], range > 0.0)
+            }
+            MixSpace::Hwb => ([hue, min, 1.0 - max], range > 0.0),
+        }
+    }
+
+    fn to_rgb(self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        let polar = |f: fn(f32, f32, f32) -> [f32; 3]| {
+            let (sin, cos) = z.to_radians().sin_cos();
+            f(x, y * cos, y * sin)
+        };
+        match self {
+            MixSpace::Srgb => [x, y, z],
+            MixSpace::Linear => [x, y, z].map(gamma),
+            MixSpace::Lab => lab(x, y, z),
+            MixSpace::Oklab => oklab(x, y, z),
+            MixSpace::Lch => polar(lab),
+            MixSpace::Oklch => polar(oklab),
+            MixSpace::Hsl => hsl(x, y, z),
+            MixSpace::Hwb => hwb(x, y, z),
+        }
+    }
+}
+
+/// Moves the second hue so that going from `a` to it takes the right way
+/// around the circle.
+fn fix_hue(a: f32, b: f32, way: &str) -> f32 {
+    let up = (b - a).rem_euclid(360.0);
+    let is = |s: &str| way.eq_ignore_ascii_case(s);
+    a + match () {
+        _ if is("increasing") => up,
+        _ if is("decreasing") && up > 0.0 => up - 360.0,
+        _ if is("longer") && up > 0.0 && up < 180.0 => up - 360.0,
+        _ if is("longer") => up,
+        _ if up > 180.0 => up - 360.0,
+        _ => up,
+    }
 }
 
 // ----- images, positions, shadows, transforms -----
