@@ -235,6 +235,8 @@ struct Saved {
     boxes: Vec<(u32, BoxRec)>,
     markers: Vec<(usize, Marker)>,
     tables: Vec<(usize, TableArea)>,
+    /// Columns place their lines even on trial.
+    ifcs: Vec<(usize, Ifc)>,
 }
 
 impl Saved {
@@ -247,6 +249,9 @@ impl Saved {
         }
         for (i, a) in self.tables {
             t.tables[i] = a;
+        }
+        for (i, a) in self.ifcs {
+            t.ifcs[i] = a;
         }
     }
 }
@@ -863,6 +868,10 @@ impl Update<'_> {
                 if let Ok(i) = t.markers.binary_search_by_key(&id, |m| m.id) {
                     out.markers.push((i, t.markers[i]));
                 }
+            }
+            if b.has(INLINE_KIDS) {
+                let ifc = t.ifcs.get(b.aux as usize);
+                out.ifcs.extend(ifc.map(|i| (b.aux as usize, *i)));
             }
             if b.kind == Kind::Table {
                 let area = t.tables.get(b.aux as usize);
