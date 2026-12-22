@@ -1124,3 +1124,37 @@ fn clearing_hsts_cookies_and_everything() {
     assert_eq!(p.cookie_jar().len(), 0);
     assert!(!p.is_hsts_host("other.org"));
 }
+
+#[test]
+fn set_cookie_responses_are_cached_only_on_request_and_never_with_the_header() {
+    let t = Tmp::new("setcookie");
+    let srv = serve(|_| http(200, &[("content-type", "text/css"), ("cache-control", "max-age=3600"), ("set-cookie", "track=UNIQUETRACKER; Max-Age=3600")], &text_body(400)));
+    for (allow, expect_hit) in [(false, false), (true, true)] {
+        let dir = t.path().join(format!("p{allow}"));
+        let url = srv.url(&format!("/{allow}"));
+        {
+            let p = reopen(&dir, fast()).unwrap();
+            let c = Client::new(ClientConfig {
+                profile: Some(p.clone()),
+                cookie_jar: Some(p.cookie_jar()),
+                cache_budget_bytes: 1 << 20,
+                cache_set_cookie_responses: allow,
+                test_address_spaces: vec![(srv.addr, AddressSpace::Public)],
+                ..ClientConfig::default()
+            });
+            let r = c.fetch(&Request::get(&url)).unwrap();
+            assert!(r.header("set-cookie").is_some(), "the caller still sees it on the live response");
+            let again = c.fetch_detailed(&Request::get(&url)).unwrap();
+            assert_eq!(again.cache == CacheOutcome::Hit, expect_hit);
+            assert!(again.response.header("set-cookie").is_none() || !expect_hit, "never replayed from a cache");
+            assert_eq!(p.cookie_jar().len(), 1, "the cookie reached the jar");
+            p.flush();
+        }
+        let p = reopen(&dir, fast()).unwrap();
+        assert_eq!(p.disk_entries(), usize::from(expect_hit));
+        for f in files(&dir).into_iter().filter(|f| !f.ends_with("cookies")) {
+            let data = fs::read(&f).unwrap();
+            assert!(!data.windows(13).any(|w| w == b"UNIQUETRACKER"), "{f:?}");
+        }
+    }
+}

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 use crate::address::{AddressPolicy, AddressSpace, PolicyGuard, Spaces};
-use crate::cache::{policy, vary_names, Cache, Lookup, Policy, Validators};
+use crate::cache::{policy_with, vary_names, Cache, Lookup, Policy, Validators};
 use crate::profile::{ClearWhat, Profile, ProfileError};
 use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
 use crate::cookies::CookieContext;
@@ -97,6 +97,11 @@ pub struct ClientConfig {
     /// Optional cookie jar hook (none by default). With a persistent profile use
     /// `Some(profile.cookie_jar())`.
     pub cookie_jar: Option<Arc<dyn CookieJar>>,
+    /// Store responses that carry `Set-Cookie` (the header itself is never stored or replayed; the
+    /// cookies went to the jar when the response arrived). Default `false`: such responses are
+    /// not cached at all, which is safe but loses most static files of sites that set a tracking
+    /// cookie on every response (Wikipedia does). Applies to the memory and the disk tier.
+    pub cache_set_cookie_responses: bool,
     /// Persistent state: disk tier of the cache, HSTS, remembered protocols. `None` (default)
     /// gives the client a private in-memory profile, so HSTS still works within its lifetime
     /// and nothing touches the disk.
@@ -140,6 +145,7 @@ impl Default for ClientConfig {
             max_idle_connections: 16,
             cookie_jar: None,
             profile: None,
+            cache_set_cookie_responses: false,
             connect_timeout: Some(Duration::from_secs(10)),
             read_timeout: Some(Duration::from_secs(20)),
             dns_ttl: Duration::from_secs(30),
@@ -854,7 +860,15 @@ impl Client {
             }
             // Final response.
             if cacheable_req && status == 200 {
-                if let Some(p) = policy(&resp.headers, SystemTime::now()) {
+                let allow_sc = self.config.cache_set_cookie_responses;
+                if let Some(p) = policy_with(&resp.headers, SystemTime::now(), allow_sc) {
+                    // What is stored never carries `Set-Cookie`.
+                    let stripped = (allow_sc && resp.headers.iter().any(|(k, _)| k == "set-cookie")).then(|| {
+                        let mut r = resp.clone();
+                        r.headers.retain(|(k, _)| k != "set-cookie");
+                        r
+                    });
+                    let stored = stripped.as_ref().unwrap_or(&resp);
                     let vary: Vec<(String, Option<String>)> = vary_names(&resp.headers)
                         .unwrap_or_default()
                         .into_iter()
@@ -863,9 +877,9 @@ impl Client {
                             (n, v)
                         })
                         .collect();
-                    self.profile.disk_store(req.cache_partition.as_deref(), &plain_url, &resp, p.fresh_for, &vary, hop.space);
+                    self.profile.disk_store(req.cache_partition.as_deref(), &plain_url, stored, p.fresh_for, &vary, hop.space);
                     let mut cache = self.cache();
-                    cache.insert(&cache_key, resp.clone(), p, vary, Instant::now());
+                    cache.insert(&cache_key, stored.clone(), p, vary, Instant::now());
                     cache.set_space(&cache_key, hop.space);
                 }
             }

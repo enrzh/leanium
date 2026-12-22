@@ -234,7 +234,7 @@ impl Cache {
 /// and framing stay as stored.
 pub(crate) fn merge_not_modified(stored: &mut Vec<(String, String)>, not_modified: &[(String, String)]) {
     for (k, v) in not_modified {
-        if matches!(k.as_str(), "content-length" | "content-encoding" | "content-type" | "content-range" | "transfer-encoding") {
+        if matches!(k.as_str(), "content-length" | "content-encoding" | "content-type" | "content-range" | "transfer-encoding" | "set-cookie") {
             continue;
         }
         match stored.iter_mut().find(|(sk, _)| sk == k) {
@@ -278,9 +278,14 @@ pub(crate) fn vary_names(headers: &[(String, String)]) -> Option<Vec<String>> {
 
 /// Decide whether and for how long a response may be stored. `None` means do not store.
 pub(crate) fn policy(headers: &[(String, String)], now: SystemTime) -> Option<Policy> {
+    policy_with(headers, now, false)
+}
+
+/// [`policy`], optionally ignoring `Set-Cookie` (the caller strips it from what it stores).
+pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_set_cookie: bool) -> Option<Policy> {
     let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
     vary_names(headers)?;
-    if get("set-cookie").is_some() {
+    if !allow_set_cookie && get("set-cookie").is_some() {
         return None;
     }
     let validators = Validators::from_headers(headers);
