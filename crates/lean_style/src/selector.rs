@@ -96,7 +96,9 @@ impl Name {
 
 impl Default for Name {
     fn default() -> Self {
-        Name::from("")
+        // Asked for each time an attribute selector is matched.
+        thread_local!(static EMPTY: Name = Name::from(""));
+        EMPTY.with(Name::clone)
     }
 }
 impl PartialEq for Name {
@@ -714,10 +716,9 @@ impl Element for ElementRef<'_> {
                 .attrs(self.id)
                 .any(|a| is_name(a.name) && operation.eval_str(a.value)),
             NamespaceConstraint::Specific(url) => {
-                Namespace::from_url(url.as_str()).is_some_and(|n| {
-                    doc.attrs(self.id)
-                        .any(|a| is_name(a.name) && a.namespace == n && operation.eval_str(a.value))
-                })
+                let here = |n| Namespace::from_url(url.as_str()) == Some(n);
+                doc.attrs(self.id)
+                    .any(|a| is_name(a.name) && here(a.namespace) && operation.eval_str(a.value))
             }
         }
     }
