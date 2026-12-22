@@ -126,7 +126,23 @@
 //! because UDP is blocked on some networks. Worth doing after the shell's own startup costs
 //! dominate; it would be another transport behind the same `one_hop` seam as `h2conn.rs`.
 //!
+//! # Persistent profile ([`Profile`])
+//!
+//! [`Profile::open`] (or [`Profile::ephemeral`]) gives a client state that survives restarts:
+//! a second, disk tier of the HTTP cache under the memory tier, the cookie jar (cookies with an
+//! expiry only), HSTS, and the protocol (h2 or HTTP/1.1) each origin was seen to speak. Pass it as
+//! [`ClientConfig::profile`] and plug [`Profile::cookie_jar`] into [`ClientConfig::cookie_jar`];
+//! call [`Profile::flush`] before the process exits. Without a profile a client has a private
+//! in-memory one (HSTS works within its lifetime, nothing is written). The disk tier is keyed by
+//! [`Request::cache_partition`] (the top-level site: a double-keyed cache), stores bodies
+//! compressed when they are text, never stores `no-store` responses, responses with `Set-Cookie`
+//! (unless [`ClientConfig::cache_set_cookie_responses`], and then without the header) or
+//! responses from private-network addresses. HSTS (RFC 6797) upgrades `http` to `https` before
+//! any connection, also on redirects. Layout, locking, crash behaviour and limits are described
+//! in the `profile` module (`src/profile/mod.rs`, `src/profile/diskcache.rs`).
+//!
 //! # Limits
+//!
 //!
 //! Proxies other than environment CONNECT proxies, WebSocket, HTTP/3 (see the note above) and
 //! cookie partitioning are out of scope here. Behind a proxy an [`AddressPolicy`] can only look

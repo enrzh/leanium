@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn reader_never_panics_on_garbage() {
-        let mut data = vec![0xffu8; 40];
+        let mut data = [0xffu8; 40];
         for i in 0..data.len() {
             data[i] = (i * 37) as u8;
             let mut r = Rd::new(&data[i..]);

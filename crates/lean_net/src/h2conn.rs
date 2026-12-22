@@ -260,11 +260,14 @@ impl Read for H2Body {
 
 // ---------------------------------------------------------------- protocol table
 
+/// Called with an origin and what it was found to speak.
+pub(crate) type VerdictHook = Box<dyn Fn(&str, Proto) + Send + Sync>;
+
 #[derive(Default)]
 struct Protos {
     map: Mutex<HashMap<String, (Proto, Instant)>>,
     /// Told about every verdict (the profile remembers them across restarts).
-    hook: OnceLock<Box<dyn Fn(&str, Proto) + Send + Sync>>,
+    hook: OnceLock<VerdictHook>,
 }
 
 impl Protos {
@@ -323,7 +326,7 @@ impl H2Manager {
     }
 
     /// Calls `f` with every protocol verdict from now on. Set once; later calls are ignored.
-    pub(crate) fn on_verdict(&self, f: Box<dyn Fn(&str, Proto) + Send + Sync>) {
+    pub(crate) fn on_verdict(&self, f: VerdictHook) {
         let _ = self.protos.hook.set(f);
     }
 

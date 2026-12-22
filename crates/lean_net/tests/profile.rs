@@ -483,7 +483,7 @@ fn private_network_responses_stay_off_the_disk_unless_asked() {
             let mut r = Request::get(srv.url("/b"));
             r.addresses = AddressPolicy::Any;
             assert_eq!(c.fetch_detailed(&r).unwrap().address_space, Some(AddressSpace::Local));
-            assert_eq!(srv.hits(), hits + 0, "second fetch is a disk hit");
+            assert_eq!(srv.hits(), hits, "second fetch is a disk hit");
             drop(c);
             drop(p);
             let p = reopen(&dir, ProfileOptions { cache_private_networks: allow, ..fast() }).unwrap();
