@@ -13,16 +13,16 @@ thread_local! {
     static FONTS: OnceCell<Rc<FontContext>> = const { OnceCell::new() };
 }
 
-fn fonts() -> Rc<FontContext> {
+pub fn fonts() -> Rc<FontContext> {
     FONTS.with(|f| f.get_or_init(|| Rc::new(FontContext::new())).clone())
 }
 
-struct Page {
-    doc: Document,
-    out: LayoutResult,
+pub struct Page {
+    pub doc: Document,
+    pub out: LayoutResult,
 }
 
-struct Pictures;
+pub struct Pictures;
 
 impl ImageResolver for Pictures {
     fn element_image(&self, doc: &Document, node: NodeId) -> Option<ResolvedImage> {
@@ -53,7 +53,7 @@ fn page(html: &str) -> Page {
     ))
 }
 
-fn raw(html: &str) -> Page {
+pub fn raw(html: &str) -> Page {
     let doc = lean_dom::parse_html(html.as_bytes(), None);
     let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
     let size = Size::new(800.0, 600.0);
@@ -94,7 +94,7 @@ impl Page {
         };
         t.lines.iter().map(text).collect()
     }
-    fn paint(&self) -> DisplayList {
+    pub fn paint(&self) -> DisplayList {
         let s = self.out.content_size();
         self.out
             .display_list(&fonts(), Rect::new(0.0, 0.0, s.width, s.height))
@@ -882,7 +882,7 @@ fn fixed_boxes_stay_in_view() {
 
 // ----- robustness -----
 
-fn survives(html: &str) -> Page {
+pub fn survives(html: &str) -> Page {
     let p = raw(html);
     p.paint();
     p
@@ -963,117 +963,4 @@ fn many_grid_items_and_floats() {
         "<!DOCTYPE html>{}",
         "<i style='float:left;width:9px;height:9px'></i>".repeat(20_000)
     ));
-}
-
-/// Random combinations of tags and styles must neither panic nor lose
-/// finite geometry.
-#[test]
-fn random_documents() {
-    let tags = [
-        "div", "span", "p", "table", "tr", "td", "ul", "li", "a", "img", "button", "input", "b",
-        "center", "br", "tbody", "caption", "select", "h1", "pre",
-    ];
-    let props = [
-        "display:flex",
-        "display:grid",
-        "display:inline-block",
-        "display:table",
-        "display:inline",
-        "display:block",
-        "display:contents",
-        "display:table-cell",
-        "display:table-row",
-        "display:inline-flex",
-        "float:left",
-        "float:right",
-        "clear:both",
-        "position:absolute",
-        "position:relative",
-        "position:fixed",
-        "overflow:hidden",
-        "width:50%",
-        "width:120px",
-        "width:min-content",
-        "height:50%",
-        "height:30px",
-        "margin:-20px",
-        "margin:auto",
-        "padding:7%",
-        "border:3px solid red",
-        "border-collapse:collapse",
-        "white-space:pre",
-        "white-space:nowrap",
-        "word-break:break-all",
-        "text-align:justify",
-        "text-align:center",
-        "vertical-align:top",
-        "vertical-align:middle",
-        "direction:rtl",
-        "z-index:-1",
-        "z-index:3",
-        "opacity:.5",
-        "transform:rotate(9deg)",
-        "flex:1",
-        "flex-direction:column",
-        "flex-wrap:wrap",
-        "grid-template-columns:1fr 2fr",
-        "grid-column:2/span 3",
-        "min-width:300px",
-        "max-width:40px",
-        "max-height:10px",
-        "aspect-ratio:2",
-        "text-overflow:ellipsis",
-        "-webkit-line-clamp:1",
-        "background:linear-gradient(red,blue)",
-        "border-radius:50%",
-        "outline:2px solid",
-        "position:sticky",
-        "text-indent:40px",
-        "clip:rect(0,5px,5px,0)",
-    ];
-    let words = [
-        "x ",
-        "hello world ",
-        "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ",
-        "\n",
-        "supercalifragilistic",
-        "\u{65e5}\u{672c}\u{8a9e} ",
-        " ",
-    ];
-    let mut seed = 0x1234_5678_9abc_def1u64;
-    let mut next = |n: usize| {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        (seed >> 20) as usize % n
-    };
-    for round in 0..3000 {
-        let mut html = String::from(if round % 2 == 0 {
-            "<!DOCTYPE html>"
-        } else {
-            ""
-        });
-        let mut open = Vec::new();
-        for _ in 0..40 {
-            match next(10) {
-                0..=4 => {
-                    let tag = tags[next(tags.len())];
-                    let style: Vec<_> = (0..next(4)).map(|_| props[next(props.len())]).collect();
-                    html.push_str(&format!("<{tag} style='{}'>", style.join(";")));
-                    open.push(tag);
-                }
-                5..=7 => html.push_str(words[next(words.len())]),
-                _ => {
-                    if let Some(tag) = open.pop() {
-                        html.push_str(&format!("</{tag}>"));
-                    }
-                }
-            }
-        }
-        let p = std::panic::catch_unwind(|| survives(&html)).unwrap_or_else(|_| panic!("{html}"));
-        for b in &p.out.tree.boxes {
-            let ok = [b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite());
-            assert!(ok && b.w >= 0.0 && b.h >= 0.0, "{b:?} in {html}");
-        }
-    }
 }

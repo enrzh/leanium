@@ -26,6 +26,7 @@
 mod abs;
 mod background;
 mod boxes;
+mod breaks;
 mod build;
 mod engine;
 mod finish;
@@ -34,10 +35,13 @@ mod flow;
 mod inline;
 mod paint;
 mod paint_box;
+#[cfg(test)]
+mod random;
 mod table;
 #[cfg(test)]
 mod tests;
 mod text;
+mod words;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

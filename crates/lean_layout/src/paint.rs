@@ -5,7 +5,7 @@ use std::cell::RefMut;
 
 use lean_paint::{
     Color, Decoration, DecorationLines, DisplayList, FontContext, LineStyle, Point,
-    PositionedGlyph, Rect, Sampling, ShapedRun,
+    PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
     BackgroundBox, ComputedStyle, LengthPercentage, Position, TextDecorationStyle, Visibility,
@@ -33,6 +33,8 @@ pub struct Painter<'a> {
     pub origin: Point,
     fonts: &'a FontContext,
     texts: RefMut<'a, TextCache>,
+    /// Reused by `line_of_words`.
+    glyphs: Vec<PositionedGlyph>,
 }
 
 pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayList {
@@ -50,6 +52,7 @@ pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayLis
         origin: Point::new(visible.x, visible.y),
         fonts,
         texts: r.texts.borrow_mut(),
+        glyphs: Vec::new(),
     };
     p.canvas(p.visible);
     p.atomic(0, -visible.x, -visible.y);
@@ -115,6 +118,12 @@ impl<'a> Painter<'a> {
         Rect::new(x, y, b.w, b.h)
     }
 
+    /// The children of a box at height `y` that may be visible.
+    fn kids(&self, id: u32, y: f32) -> Between<'a> {
+        let v = self.visible;
+        self.t.children_between(id, v.y - y, v.bottom() - y)
+    }
+
     /// Nothing of the box or its content (layers aside) can be seen.
     fn hidden(&self, id: u32, r: Rect) -> bool {
         let v = self.visible;
@@ -149,6 +158,9 @@ impl<'a> Painter<'a> {
     /// Paints a positioned box or stacking context; `x`, `y` is the corner of
     /// its owner.
     fn layer(&mut self, l: &Layer, x: f32, y: f32) {
+        if y + l.top > self.visible.bottom() || y + l.bottom < self.visible.y {
+            return;
+        }
         let id = l.id;
         let b = *self.t.b(id);
         let st = self.st(id);
@@ -313,11 +325,8 @@ impl<'a> Painter<'a> {
         if b.has(INLINE_KIDS) || self.flexish(id) || b.kind == Kind::Control {
             return;
         }
-        let mut c = b.first;
-        while c != NONE {
-            let k = *self.t.b(c);
-            let at = c;
-            c = k.next;
+        for at in self.kids(id, y) {
+            let k = *self.t.b(at);
             if k.has(FLOAT | LAYER | ABS) || matches!(k.kind, Kind::Column | Kind::ColumnGroup) {
                 continue;
             }
@@ -337,11 +346,8 @@ impl<'a> Painter<'a> {
         if !self.t.b(id).has(FLOATS_IN) || self.flexish(id) {
             return;
         }
-        let mut c = self.t.b(id).first;
-        while c != NONE {
-            let k = *self.t.b(c);
-            let at = c;
-            c = k.next;
+        for at in self.kids(id, y) {
+            let k = *self.t.b(at);
             if k.has(LAYER | ABS) {
                 continue;
             }
@@ -390,11 +396,8 @@ impl<'a> Painter<'a> {
             _ => {}
         }
         let items = self.flexish(id);
-        let mut c = b.first;
-        while c != NONE {
-            let k = *self.t.b(c);
-            let at = c;
-            c = k.next;
+        for at in self.kids(id, y) {
+            let k = *self.t.b(at);
             if k.has(FLOAT | LAYER | ABS) || matches!(k.kind, Kind::Column | Kind::ColumnGroup) {
                 continue;
             }
@@ -430,8 +433,11 @@ impl<'a> Painter<'a> {
             return;
         };
         let lines = &t.lines[ifc.line_start as usize..ifc.line_end as usize];
-        let top = self.visible.y - y - LINE_SLACK;
-        let bottom = self.visible.bottom() - y + LINE_SLACK;
+        let mut top = self.visible.y - y - LINE_SLACK;
+        let mut bottom = self.visible.bottom() - y + LINE_SLACK;
+        if t.b(id).extra & TALL_LINES != 0 {
+            (top, bottom) = (f32::NEG_INFINITY, f32::INFINITY);
+        }
         let from = lines.partition_point(|l| l.y + l.h < top);
         for l in &lines[from..] {
             if l.y > bottom {
@@ -484,7 +490,11 @@ impl<'a> Painter<'a> {
         }
         let size = st.text.font_size;
         let v = self.visible;
-        if x > v.right() + size || x + f.w < v.x - size {
+        if x > v.right() + size
+            || x + f.w < v.x - size
+            || y > v.bottom() + LINE_SLACK + size
+            || y < v.y - LINE_SLACK - size
+        {
             return;
         }
         let t = self.t;
@@ -492,7 +502,6 @@ impl<'a> Painter<'a> {
             return;
         };
         let info = self.texts.index(b.style, &self.r.styles, self.fonts);
-        let runs = self.texts.shape(info, f.rtl, text, self.fonts);
         let y = y.round();
         let fade = self.inline_opacity(f.id);
         let dim = |mut c: Color| {
@@ -520,25 +529,29 @@ impl<'a> Painter<'a> {
             }
             let (x, y) = (x + s.x, y + s.y);
             if s.blur <= 1.0 {
-                self.runs(&runs, text, f, x, y, c, None);
+                self.runs(info, text, f, x, y, c, None);
                 continue;
             }
             // No blurred text to paint with: a few faint copies side by side.
             let d = (s.blur * 0.4).min(size * 0.5);
             let c = Color::rgba(c.r, c.g, c.b, (u16::from(c.a) / 4) as u8);
             for (dx, dy) in [(0.0, 0.0), (d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d)] {
-                self.runs(&runs, text, f, x + dx, y + dy, c, None);
+                self.runs(info, text, f, x + dx, y + dy, c, None);
             }
         }
         // Under- and overlines go below the text, line-through on top.
         for d in lines.iter().skip(1).rev() {
-            let Some(run) = runs.first() else { break };
+            let first = text.chars().next().unwrap_or(' ');
+            let first = self
+                .texts
+                .shape(info, f.rtl, first.encode_utf8(&mut [0; 4]), self.fonts);
+            let Some(run) = first.first() else { break };
             let at = Point::new(x, y);
             let none = std::iter::empty::<PositionedGlyph>();
             self.list
                 .text_run(run.font_id, run.size_px, ink, at, f.w, none, Some(*d));
         }
-        let end = self.runs(&runs, text, f, x, y, ink, lines.first().copied());
+        let end = self.runs(info, text, f, x, y, ink, lines.first().copied());
         if f.ellipsis {
             let dots = self.texts.shape(info, false, "\u{2026}", self.fonts);
             let mut x = end;
@@ -570,7 +583,7 @@ impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     fn runs(
         &mut self,
-        runs: &[ShapedRun],
+        info: u32,
         text: &str,
         f: &Frag,
         x: f32,
@@ -578,10 +591,14 @@ impl<'a> Painter<'a> {
         c: Color,
         d: Option<Decoration>,
     ) -> f32 {
+        if !f.rtl {
+            return self.line_of_words(info, text, f.h, Point::new(x, y), c, d);
+        }
+        let runs = self.texts.shape(info, true, text, self.fonts);
         let mut x = x;
         let n = runs.len();
         for i in 0..n {
-            let r = &runs[if f.rtl { n - 1 - i } else { i }];
+            let r = &runs[n - 1 - i];
             if f.h == 0.0 {
                 self.list.shaped_run(r, Point::new(x, y), c, d);
                 x += r.advance;
@@ -607,6 +624,71 @@ impl<'a> Painter<'a> {
             x += width;
         }
         x
+    }
+
+    /// Draws left-to-right text from the same pieces it was measured in (see
+    /// `words.rs`), with `extra` room at every space.
+    fn line_of_words(
+        &mut self,
+        info: u32,
+        text: &str,
+        extra: f32,
+        at: Point,
+        c: Color,
+        d: Option<Decoration>,
+    ) -> f32 {
+        let mut glyphs = std::mem::take(&mut self.glyphs);
+        glyphs.clear();
+        // Start of the run that is being collected, and the end of the text.
+        let (mut from, mut pen) = (0.0f32, 0.0f32);
+        let mut font: Option<(lean_paint::FontId, f32)> = None;
+        let mut before = None;
+        let mut rest = text;
+        while !rest.is_empty() {
+            let word = match rest.find(' ') {
+                Some(0) => {
+                    rest = &rest[1..];
+                    pen += self
+                        .texts
+                        .gap(info, before, rest.chars().next(), self.fonts)
+                        + extra;
+                    before = Some(' ');
+                    if font.is_none() && d.is_some() {
+                        let r = self.texts.shape(info, false, " ", self.fonts);
+                        font = r.first().map(|r| (r.font_id, r.size_px));
+                    }
+                    continue;
+                }
+                n => &rest[..n.unwrap_or(rest.len())],
+            };
+            rest = &rest[word.len()..];
+            before = word.chars().next_back();
+            for r in self.texts.shape(info, false, word, self.fonts).iter() {
+                let new = (r.font_id, r.size_px);
+                if let Some((id, size)) = font.filter(|f| *f != new) {
+                    let origin = Point::new(at.x + from, at.y);
+                    self.list
+                        .text_run(id, size, c, origin, pen - from, glyphs.drain(..), d);
+                    from = pen;
+                }
+                font = Some(new);
+                for g in &r.glyphs {
+                    glyphs.push(PositionedGlyph {
+                        x: pen - from + g.x_offset,
+                        y: g.y_offset,
+                        id: g.id,
+                    });
+                    pen += g.x_advance;
+                }
+            }
+        }
+        if let Some((id, size)) = font {
+            let origin = Point::new(at.x + from, at.y);
+            self.list
+                .text_run(id, size, c, origin, pen - from, glyphs.drain(..), d);
+        }
+        self.glyphs = glyphs;
+        at.x + pen
     }
 
     /// One line of text in a style's color.

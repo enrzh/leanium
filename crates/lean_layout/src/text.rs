@@ -10,6 +10,7 @@ use lean_paint::{
 use lean_style::{ComputedStyle, FontStyle, LineHeight, TextStyle};
 
 use crate::boxes::NONE;
+use crate::words::{Joins, Words};
 
 /// Bytes of shaped text kept while laying out and painting.
 const SHAPE_BUDGET: usize = 2 << 20;
@@ -35,6 +36,23 @@ pub struct FontInfo {
 impl FontInfo {
     pub fn line_height(&self) -> f32 {
         self.above + self.below
+    }
+
+    fn bits(&self) -> [u32; 10] {
+        let i = self;
+        let f = f32::to_bits;
+        [
+            i.request,
+            f(i.size),
+            f(i.ascent),
+            f(i.descent),
+            f(i.above),
+            f(i.below),
+            f(i.x_height),
+            f(i.space),
+            f(i.letter_spacing),
+            f(i.word_spacing),
+        ]
     }
 }
 
@@ -71,6 +89,7 @@ pub struct TextCache {
     /// Font info per style index.
     by_style: Vec<u32>,
     by_text: HashMap<usize, u32>,
+    by_info: HashMap<[u32; 10], u32>,
     infos: Vec<FontInfo>,
     requests: Vec<FontRequest>,
     /// Two generations: when `young` is full it replaces `old`.
@@ -78,9 +97,12 @@ pub struct TextCache {
     old: Shelf,
     young_bytes: usize,
     old_bytes: usize,
+    pub words: Words,
+    /// By font info.
+    pub joins: Vec<Option<Box<Joins>>>,
 }
 
-fn hash(info: u32, rtl: bool, text: &str) -> u64 {
+pub fn hash(info: u32, rtl: bool, text: &str) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut h = (u64::from(info) << 1 | u64::from(rtl)).wrapping_mul(K) ^ text.len() as u64;
     let (chunks, rest) = text.as_bytes().as_chunks::<8>();
@@ -99,12 +121,15 @@ impl TextCache {
         TextCache {
             by_style: vec![NONE; styles],
             by_text: HashMap::new(),
+            by_info: HashMap::new(),
             infos: Vec::new(),
             requests: Vec::new(),
             young: Shelf::default(),
             old: Shelf::default(),
             young_bytes: 0,
             old_bytes: 0,
+            words: Words::default(),
+            joins: Vec::new(),
         }
     }
 
@@ -120,9 +145,13 @@ impl TextCache {
         let i = match self.by_text.get(&key) {
             Some(&i) => i,
             None => {
+                // Styles that only differ in color and such share their words.
                 let info = self.measure(text, fonts);
-                self.infos.push(info);
-                let i = self.infos.len() as u32 - 1;
+                let n = self.infos.len() as u32;
+                let i = *self.by_info.entry(info.bits()).or_insert(n);
+                if i == n {
+                    self.infos.push(info);
+                }
                 self.by_text.insert(key, i);
                 i
             }
@@ -198,6 +227,28 @@ impl TextCache {
         }
     }
 
+    /// Shapes text without looking into the cache.
+    pub fn shape_now(
+        &self,
+        info: u32,
+        rtl: bool,
+        text: &str,
+        fonts: &FontContext,
+    ) -> Vec<ShapedRun> {
+        let i = &self.infos[info as usize];
+        let options = ShapeOptions {
+            direction: if rtl {
+                BaseDirection::Rtl
+            } else {
+                BaseDirection::Ltr
+            },
+            letter_spacing: i.letter_spacing,
+            word_spacing: i.word_spacing,
+            ..Default::default()
+        };
+        fonts.shape_with(text, &self.requests[i.request as usize], i.size, &options)
+    }
+
     /// Shapes text of one style and direction.
     pub fn shape(&mut self, info: u32, rtl: bool, text: &str, fonts: &FontContext) -> Shaped {
         let key = hash(info, rtl, text);
@@ -212,25 +263,11 @@ impl TextCache {
             }
             None => None,
         };
-        let entry = entry.unwrap_or_else(|| {
-            let i = self.infos[info as usize];
-            let options = ShapeOptions {
-                direction: if rtl {
-                    BaseDirection::Rtl
-                } else {
-                    BaseDirection::Ltr
-                },
-                letter_spacing: i.letter_spacing,
-                word_spacing: i.word_spacing,
-                ..Default::default()
-            };
-            let request = &self.requests[i.request as usize];
-            Entry {
-                info,
-                rtl,
-                text: text.into(),
-                runs: fonts.shape_with(text, request, i.size, &options).into(),
-            }
+        let entry = entry.unwrap_or_else(|| Entry {
+            info,
+            rtl,
+            text: text.into(),
+            runs: self.shape_now(info, rtl, text, fonts).into(),
         });
         let runs = entry.runs.clone();
         let size = bytes(&entry);
@@ -251,10 +288,12 @@ impl TextCache {
         self.young = Shelf::default();
         self.old = Shelf::default();
         (self.young_bytes, self.old_bytes) = (0, 0);
+        self.words = Words::default();
     }
 
-    /// Drops the older half after layout.
+    /// Drops what is not needed for painting.
     pub fn trim(&mut self) {
+        self.words = Words::default();
         if self.old_bytes > 0 {
             self.old = Shelf::default();
             self.old_bytes = 0;
@@ -264,11 +303,14 @@ impl TextCache {
     pub fn memory(&self) -> usize {
         self.by_style.capacity() * 4
             + self.by_text.capacity() * 16
+            + self.by_info.capacity() * 48
             + self.infos.capacity() * size_of::<FontInfo>()
             + self.requests.capacity() * size_of::<FontRequest>()
             + (self.young.capacity() + self.old.capacity()) * 8
             + self.young_bytes
             + self.old_bytes
+            + self.words.memory()
+            + self.joins.iter().flatten().count() * size_of::<Joins>()
     }
 }
 

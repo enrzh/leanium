@@ -67,6 +67,11 @@ pub const COLLAPSED: u16 = 1 << 14;
 /// Table caption.
 pub const CAPTION: u16 = 1 << 15;
 
+/// In `BoxRec::extra`: the children are in `Tree::chunks`.
+pub const INDEXED: u8 = 1;
+/// In `BoxRec::extra`: something on a line is painted outside of the line.
+pub const TALL_LINES: u8 = 1 << 1;
+
 /// A box. `x`/`y` give the border box relative to the border box of the nearest
 /// ancestor that is not [`Kind::Inline`].
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +91,8 @@ pub struct BoxRec {
     pub w: f32,
     pub h: f32,
     pub kind: Kind,
+    /// More flags.
+    pub extra: u8,
     pub flags: u16,
 }
 
@@ -104,6 +111,7 @@ impl BoxRec {
             w: 0.0,
             h: 0.0,
             kind,
+            extra: 0,
             flags: 0,
         }
     }
@@ -254,6 +262,18 @@ pub struct Layer {
     pub owner: u32,
     pub z: i32,
     pub id: u32,
+    /// Vertical reach of all that is painted with it, relative to the owner.
+    pub top: f32,
+    pub bottom: f32,
+}
+
+/// A row of neighbouring children of a box and how far up and down their
+/// painting reaches, relative to the box. Long pages are searched by these.
+#[derive(Clone, Copy, Debug)]
+pub struct Chunk {
+    pub first: u32,
+    pub top: f32,
+    pub bottom: f32,
 }
 
 /// Everything layout produces, in flat vectors.
@@ -274,6 +294,9 @@ pub struct Tree {
     pub layers: Vec<Layer>,
     /// Absolutely positioned boxes, ancestors first.
     pub abs: Vec<u32>,
+    pub chunks: Vec<Chunk>,
+    /// Boxes with [`INDEXED`] and the range of their chunks, sorted by id.
+    pub indexes: Vec<(u32, u32, u32)>,
 }
 
 /// Appends; beyond 1 MB the vector grows by 1 MB (or an eighth) at a time.
@@ -331,6 +354,37 @@ impl Tree {
         (x, y)
     }
 
+    /// The chunks of a box's children; empty if it has only a few.
+    pub fn chunks_of(&self, id: u32) -> &[Chunk] {
+        if self.b(id).extra & INDEXED == 0 {
+            return &[];
+        }
+        match self.indexes.binary_search_by_key(&id, |i| i.0) {
+            Ok(i) => {
+                let (_, a, z) = self.indexes[i];
+                self.chunks.get(a as usize..z as usize).unwrap_or(&[])
+            }
+            Err(_) => &[],
+        }
+    }
+
+    /// Children that may paint between `top` and `bottom`, relative to `id`.
+    pub fn children_between(&self, id: u32, top: f32, bottom: f32) -> Between<'_> {
+        let chunks = self.chunks_of(id);
+        Between {
+            tree: self,
+            at: if chunks.is_empty() {
+                self.b(id).first
+            } else {
+                NONE
+            },
+            stop: NONE,
+            chunks,
+            top,
+            bottom,
+        }
+    }
+
     pub fn collapsed_border(&self, id: u32) -> Option<&CollapsedBorder> {
         let i = self.collapsed.binary_search_by_key(&id, |c| c.id).ok()?;
         self.collapsed.get(i)
@@ -353,6 +407,8 @@ impl Tree {
             + bytes(&self.collapsed)
             + bytes(&self.layers)
             + bytes(&self.abs)
+            + bytes(&self.chunks)
+            + bytes(&self.indexes)
     }
 
     pub fn shrink(&mut self) {
@@ -364,6 +420,8 @@ impl Tree {
         self.tables.shrink_to_fit();
         self.markers.shrink_to_fit();
         self.layers.shrink_to_fit();
+        self.chunks.shrink_to_fit();
+        self.indexes.shrink_to_fit();
     }
 }
 
@@ -377,6 +435,34 @@ impl Iterator for Kids<'_> {
     fn next(&mut self) -> Option<u32> {
         if self.at == NONE {
             return None;
+        }
+        let id = self.at;
+        self.at = self.tree.b(id).next;
+        Some(id)
+    }
+}
+
+/// See [`Tree::children_between`].
+pub struct Between<'a> {
+    tree: &'a Tree,
+    at: u32,
+    stop: u32,
+    chunks: &'a [Chunk],
+    top: f32,
+    bottom: f32,
+}
+
+impl Iterator for Between<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        while self.at == self.stop || self.at == NONE {
+            let i = self
+                .chunks
+                .iter()
+                .position(|c| c.top <= self.bottom && c.bottom >= self.top)?;
+            self.at = self.chunks[i].first;
+            self.stop = self.chunks.get(i + 1).map_or(NONE, |c| c.first);
+            self.chunks = &self.chunks[i + 1..];
         }
         let id = self.at;
         self.at = self.tree.b(id).next;

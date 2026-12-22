@@ -10,7 +10,6 @@ use lean_style::{
     BorderStyle, Clear, Color, Direction, OverflowWrap, TextAlign, TextOverflow, VerticalAlign,
     WhiteSpace, WordBreak,
 };
-use unicode_linebreak::BreakOpportunity;
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Engine};
@@ -134,6 +133,8 @@ pub struct Scratch {
     extras: Vec<Extra>,
     /// Offset and whether the break is forced.
     breaks: Vec<(u32, bool)>,
+    /// See `breaks.rs`.
+    simple: Vec<u32>,
     /// `sums[i]` is the width of the text before byte `i`.
     sums: Vec<f64>,
     entries: Vec<Entry>,
@@ -424,17 +425,13 @@ impl Engine<'_> {
         let content = |i: &Item| matches!(i.is, Is::Text | Is::Break | Is::Atom);
         let size = |i: &Item| if i.is == Is::Atom { 3 } else { i.len };
         let mut items = s.items.iter().filter(|i| content(i)).peekable();
-        for (i, kind) in unicode_linebreak::linebreaks(text) {
-            let i = i as u32;
-            if i >= len {
-                break;
-            }
+        let breaks = &mut s.breaks;
+        let mut add = |i: u32, forced: bool| {
             // The item with the character before the break.
             while items.peek().is_some_and(|k| k.off + size(k) < i) {
                 items.next();
             }
-            let Some(k) = items.peek() else { break };
-            let forced = kind == BreakOpportunity::Mandatory;
+            let Some(k) = items.peek() else { return };
             let blocked = if k.off + size(k) > i {
                 k.nowrap
             } else {
@@ -442,9 +439,10 @@ impl Engine<'_> {
                 items.peek().is_some_and(|k| k.nowrap_before)
             };
             if forced || !blocked {
-                s.breaks.push((i, forced));
+                breaks.push((i, forced));
             }
-        }
+        };
+        crate::breaks::find(text, &mut add, &mut s.simple);
         if any_break {
             for k in s.items.iter().filter(|k| k.break_any == Some(true)) {
                 for i in k.off + 1..k.off + k.len {
@@ -487,7 +485,13 @@ impl Engine<'_> {
         let info = self.texts.index(style, self.styles, self.fonts);
         let (off, end) = (off as usize, end as usize);
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
-        let runs = self.texts.shape(info, level % 2 == 1, text, self.fonts);
+        if level % 2 == 0 {
+            if self.texts.widths(info, text, sums, self.fonts) {
+                self.widen_tabs(style, off, end, base, sums, line_at);
+            }
+            return;
+        }
+        let runs = self.texts.shape(info, true, text, self.fonts);
         let mut x = sums.last().copied().unwrap_or(0.0);
         // Bytes inside a cluster repeat its start, which marks them as
         // places where the text cannot be cut.
@@ -533,7 +537,20 @@ impl Engine<'_> {
             }
             last = *v;
         }
+        self.widen_tabs(style, off, end, base, sums, line_at);
+    }
 
+    /// Moves what follows a tab to the next tab stop.
+    fn widen_tabs(
+        &mut self,
+        style: u32,
+        off: usize,
+        end: usize,
+        base: usize,
+        sums: &mut [f64],
+        line_at: &mut f64,
+    ) {
+        let text = self.t.text.get(base + off..base + end).unwrap_or("");
         if text.bytes().any(|b| b == b'\t' || b == b'\n') {
             let font = self.texts.info(style, self.styles, self.fonts);
             let stop = f64::from(font.space * self.styles[style as usize].text.tab_size);

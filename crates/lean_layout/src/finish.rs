@@ -74,6 +74,12 @@ impl Reach {
         f32::NEG_INFINITY,
         f32::NEG_INFINITY,
     ]);
+    const ALL: Reach = Reach([
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::INFINITY,
+    ]);
     fn add(&mut self, l: f32, t: f32, r: f32, b: f32) {
         let v = &mut self.0;
         *v = [v[0].min(l), v[1].min(t), v[2].max(r), v[3].max(b)];
@@ -95,7 +101,51 @@ struct Open {
     ink: Reach,
     /// What can be scrolled to.
     scroll: Reach,
+    /// The part of `scroll` from absolutely positioned boxes whose
+    /// containing block is further out.
+    escaped: Reach,
+    /// Layers inside that belong to a stacking context further out.
+    layers: Reach,
+    /// Index of the box in `Tree::layers`.
+    layer: u32,
     floats: bool,
+    /// Children seen, and the first and the reach of the current chunk.
+    kids: u32,
+    first: u32,
+    chunk: (f32, f32),
+    /// Where the finished chunks start.
+    chunks: usize,
+}
+
+/// Children in a chunk.
+const CHUNK: u32 = 64;
+/// Chunks and layers reach a bit further than the numbers say: glyphs may
+/// stick out of their boxes.
+const SLACK: f32 = 32.0;
+
+impl Open {
+    fn count(&mut self, id: u32, reach: Option<Reach>, done: &mut Vec<Chunk>) {
+        if self.kids % CHUNK == 0 {
+            if self.kids > 0 {
+                done.push(self.current());
+            }
+            self.first = id;
+            self.chunk = (f32::INFINITY, f32::NEG_INFINITY);
+        }
+        self.kids += 1;
+        if let Some(Reach(r)) = reach {
+            let c = &mut self.chunk;
+            *c = (c.0.min(r[1] - SLACK), c.1.max(r[3] + SLACK));
+        }
+    }
+
+    fn current(&self) -> Chunk {
+        Chunk {
+            first: self.first,
+            top: self.chunk.0,
+            bottom: self.chunk.1,
+        }
+    }
 }
 
 /// Fills `Tree::layers`, sets the flags for painting and returns the size of
@@ -108,6 +158,7 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
         t.m(root).flags &= !CLIP;
     }
     let mut stack = vec![open(t, styles, 0, 0)];
+    let mut chunks = Vec::new();
     let mut size = viewport;
     while let Some(top) = stack.last_mut() {
         if top.child != NONE {
@@ -116,34 +167,55 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
             let b = *t.b(id);
             top.child = b.next;
             if b.kind == Kind::Text {
+                top.count(id, None, &mut chunks);
                 continue;
             }
             let st = &styles[b.style as usize];
             let mut inner = context;
+            let mut layer = NONE;
             if b.has(LAYER) {
                 let z = match st.layout.z_index {
                     ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,
                     _ => 0,
                 };
-                push(
+                layer = push(
                     &mut t.layers,
                     Layer {
                         owner: context,
                         z,
                         id,
+                        top: f32::NEG_INFINITY,
+                        bottom: f32::INFINITY,
                     },
                 );
                 if stacks(st, is_item(t, id)) {
                     inner = id;
                 }
             }
-            stack.push(open(t, styles, id, inner));
+            let mut next = open(t, styles, id, inner);
+            (next.layer, next.chunks) = (layer, chunks.len());
+            stack.push(next);
             continue;
         }
         let Some(done) = stack.pop() else { break };
+        if done.kids > CHUNK && !t.b(done.id).has(INLINE_KIDS) {
+            let start = t.chunks.len() as u32;
+            for c in chunks.drain(done.chunks..) {
+                push(&mut t.chunks, c);
+            }
+            push(&mut t.chunks, done.current());
+            let end = t.chunks.len() as u32;
+            t.indexes.push((done.id, start, end));
+            t.m(done.id).extra |= INDEXED;
+        }
+        chunks.truncate(done.chunks);
         let b = *t.b(done.id);
         let st = &styles[b.style as usize];
-        let (mut ink, mut scroll) = (done.ink, done.scroll);
+        let (mut ink, mut scroll, mut escaped) = (done.ink, done.scroll, done.escaped);
+        let holds = st.layout.position != Position::Static || !st.rare.transform.is_empty();
+        if holds || stack.is_empty() {
+            scroll.merge(std::mem::replace(&mut escaped, Reach::NONE), 0.0, 0.0);
+        }
         if b.has(CLIP) {
             ink = own_reach(&b, st, true);
             scroll = own_reach(&b, st, false);
@@ -154,6 +226,35 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
         }
         if done.floats {
             t.m(done.id).flags |= FLOATS_IN;
+        }
+        let mut layers = done.layers;
+        if b.has(LAYER) {
+            let context = done.context == done.id;
+            let mut all = ink;
+            if context {
+                if !b.has(CLIP) {
+                    all.merge(layers, 0.0, 0.0);
+                }
+                layers = Reach::NONE;
+            }
+            if !st.rare.transform.is_empty() {
+                all = turned(all, st, &b);
+            }
+            if matches!(st.layout.position, Position::Fixed | Position::Sticky) {
+                // Moves with the viewport.
+                all = Reach::ALL;
+            }
+            let owner = t.layers[done.layer as usize].owner;
+            let (_, y) = t.offset_to(done.id, owner);
+            let l = &mut t.layers[done.layer as usize];
+            (l.top, l.bottom) = (all.0[1] + y - SLACK, all.0[3] + y + SLACK);
+            layers.merge(all, 0.0, 0.0);
+        }
+        if b.has(ATOMIC) && !b.has(LAYER) && t.b(done.id).has(OVERFLOWS | FLOATS_IN) {
+            let block = t.frame_of(done.id);
+            if block != NONE {
+                t.m(block).extra |= TALL_LINES;
+            }
         }
         let Some(parent) = stack.last_mut() else {
             size.width = size.width.max(scroll.0[2]);
@@ -167,24 +268,25 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
         } else {
             (b.x, b.y)
         };
+        parent.layers.merge(layers, x, y);
+        let mut own = Reach::NONE;
         if !b.has(LAYER) {
-            parent.ink.merge(ink, x, y);
+            own.merge(ink, x, y);
+            parent.ink.merge(own, 0.0, 0.0);
         }
+        parent.count(done.id, Some(own), &mut chunks);
         if !st.rare.transform.is_empty() && scroll.0[0] <= scroll.0[2] {
-            let v = scroll.0;
-            let m = transform(st, Rect::new(0.0, 0.0, b.w, b.h));
-            let mut out = Reach::NONE;
-            for (px, py) in [(v[0], v[1]), (v[2], v[1]), (v[0], v[3]), (v[2], v[3])] {
-                let p = m.apply(Point::new(px, py));
-                out.add(p.x, p.y, p.x, p.y);
-            }
-            scroll = out;
+            scroll = turned(scroll, st, &b);
         }
-        if st.layout.position != Position::Fixed {
-            parent.scroll.merge(scroll, x, y);
+        match st.layout.position {
+            Position::Fixed => {}
+            Position::Absolute => parent.escaped.merge(scroll, x, y),
+            _ => parent.scroll.merge(scroll, x, y),
         }
+        parent.escaped.merge(escaped, x, y);
     }
     t.layers.sort_by_key(|l| (l.owner, l.z));
+    t.indexes.sort_unstable_by_key(|i| i.0);
     let clean = |v: f32| {
         if v.is_finite() {
             v.clamp(0.0, 1e7)
@@ -193,6 +295,21 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
         }
     };
     Size::new(clean(size.width), clean(size.height))
+}
+
+/// The reach of a box after its transform.
+fn turned(r: Reach, st: &ComputedStyle, b: &BoxRec) -> Reach {
+    let v = r.0;
+    if !v.iter().all(|v| v.is_finite()) {
+        return if v[0] <= v[2] { Reach::ALL } else { r };
+    }
+    let m = transform(st, Rect::new(0.0, 0.0, b.w, b.h));
+    let mut out = Reach::NONE;
+    for (px, py) in [(v[0], v[1]), (v[2], v[1]), (v[0], v[3]), (v[2], v[3])] {
+        let p = m.apply(Point::new(px, py));
+        out.add(p.x, p.y, p.x, p.y);
+    }
+    out
 }
 
 /// Drops the lines of earlier attempts: flex and grid items and some table
@@ -275,7 +392,14 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
         context,
         ink,
         scroll,
+        escaped: Reach::NONE,
+        layers: Reach::NONE,
+        layer: NONE,
         floats: false,
+        kids: 0,
+        first: NONE,
+        chunk: (f32::INFINITY, f32::NEG_INFINITY),
+        chunks: 0,
     }
 }
 
