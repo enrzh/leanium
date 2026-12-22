@@ -1,0 +1,716 @@
+//! Shared state of layout, box sizing and independent formatting contexts.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use lean_paint::FontContext;
+use lean_style::{BoxSizing, ComputedStyle, LengthPercentage, Size as Dim};
+
+use crate::boxes::*;
+use crate::flow::Flow;
+use crate::text::{FontInfo, TextCache};
+use crate::Size;
+
+/// Border and padding widths: top, right, bottom, left.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Edges {
+    pub border: [f32; 4],
+    pub padding: [f32; 4],
+}
+
+impl Edges {
+    pub fn top(&self) -> f32 {
+        self.border[0] + self.padding[0]
+    }
+    pub fn right(&self) -> f32 {
+        self.border[1] + self.padding[1]
+    }
+    pub fn bottom(&self) -> f32 {
+        self.border[2] + self.padding[2]
+    }
+    pub fn left(&self) -> f32 {
+        self.border[3] + self.padding[3]
+    }
+    pub fn x(&self) -> f32 {
+        self.left() + self.right()
+    }
+    pub fn y(&self) -> f32 {
+        self.top() + self.bottom()
+    }
+}
+
+/// Containing block: width and, if definite, height.
+#[derive(Clone, Copy, Debug)]
+pub struct Cb {
+    pub w: f32,
+    pub h: Option<f32>,
+}
+
+/// Result of laying out the inside of a box; offsets are from its border box top.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Laid {
+    /// Border box height.
+    pub h: f32,
+    pub first: Option<f32>,
+    pub last: Option<f32>,
+}
+
+/// What the inside of a box depends on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Key {
+    w: f32,
+    h: Option<f32>,
+    min_h: f32,
+    max_h: f32,
+    /// Basis of percentage padding, if there is any.
+    basis: f32,
+}
+
+#[derive(Default)]
+struct Memo {
+    sizes: Vec<(Key, Laid)>,
+    /// The key that the positions inside the box were computed for.
+    placed: Option<Key>,
+    turn: usize,
+}
+
+pub struct Engine<'a> {
+    pub t: &'a mut Tree,
+    pub styles: &'a [Rc<ComputedStyle>],
+    pub texts: &'a mut TextCache,
+    pub fonts: &'a FontContext,
+    pub viewport: Size,
+    pub quirks: bool,
+    /// Nesting of flex and grid containers, whose items are measured repeatedly.
+    pub probing: u32,
+    /// The next `layout_root` ignores the height properties.
+    pub natural: bool,
+    content: HashMap<u32, (f32, f32)>,
+    memo: HashMap<u32, Memo>,
+    pub scratch: Vec<crate::inline::Scratch>,
+    pub grids: HashMap<u32, Rc<crate::table::Grid>>,
+}
+
+/// Runs `f` with enough stack. Nesting is capped at build time, so this only
+/// moves the last part of very deep trees to another stack segment.
+pub fn deep<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(256 << 10, 4 << 20, f)
+}
+
+pub fn finite(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-1e7, 1e7)
+    } else {
+        0.0
+    }
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(
+        t: &'a mut Tree,
+        styles: &'a [Rc<ComputedStyle>],
+        texts: &'a mut TextCache,
+        fonts: &'a FontContext,
+        viewport: Size,
+        quirks: bool,
+    ) -> Self {
+        Engine {
+            t,
+            styles,
+            texts,
+            fonts,
+            viewport,
+            quirks,
+            probing: 0,
+            natural: false,
+            content: HashMap::new(),
+            memo: HashMap::new(),
+            scratch: Vec::new(),
+            grids: HashMap::new(),
+        }
+    }
+
+    pub fn run(&mut self) {
+        self.collapse_borders();
+        let v = self.viewport;
+        let cb = Cb {
+            w: v.width,
+            h: Some(v.height),
+        };
+        self.layout_root(0, v.width, Some(v.height), cb, true);
+        self.layout_absolute();
+    }
+
+    pub fn st(&self, id: u32) -> &'a ComputedStyle {
+        &self.styles[self.t.b(id).style as usize]
+    }
+
+    pub fn font(&mut self, style: u32) -> FontInfo {
+        self.texts.info(style, self.styles, self.fonts)
+    }
+
+    // ----- edges and sizes -----
+
+    pub fn edges(&self, id: u32, basis: f32) -> Edges {
+        let st = self.st(id);
+        let p = st.padding();
+        let r = |l: &LengthPercentage| finite(l.resolve(basis)).max(0.0);
+        let mut e = Edges {
+            padding: [r(p.top), r(p.right), r(p.bottom), r(p.left)],
+            border: [
+                st.visual.border_top_width,
+                st.visual.border_right_width,
+                st.visual.border_bottom_width,
+                st.visual.border_left_width,
+            ],
+        };
+        let b = self.t.b(id);
+        if b.has(COLLAPSED) {
+            if let Some(c) = self.t.collapsed_border(id) {
+                e.border = c.width;
+            }
+            if b.kind == Kind::Table {
+                e.padding = [0.0; 4];
+            }
+        }
+        if matches!(b.kind, Kind::Row | Kind::RowGroup) {
+            e = Edges::default();
+        }
+        e
+    }
+
+    /// Margins with `auto` as zero: top, right, bottom, left.
+    pub fn margins(&self, id: u32, basis: f32) -> [f32; 4] {
+        let m = self.st(id).margin();
+        [m.top, m.right, m.bottom, m.left].map(|v| finite(v.resolve(basis).unwrap_or(0.0)))
+    }
+
+    /// A length, or `None` for keywords and percentages without a basis.
+    pub fn length(&self, s: &Dim, basis: Option<f32>) -> Option<f32> {
+        let Dim::Length(l) = s else { return None };
+        let v = match (l.to_px(), basis) {
+            (Some(px), _) => px,
+            (None, Some(b)) => l.resolve(b),
+            (None, None) => return None,
+        };
+        Some(finite(v).max(0.0))
+    }
+
+    /// Converts a `width` or `height` value to the border box.
+    fn border_box(st: &ComputedStyle, v: f32, edges: f32) -> f32 {
+        match st.layout.box_sizing {
+            BoxSizing::ContentBox => v + edges,
+            BoxSizing::BorderBox => v.max(edges),
+        }
+    }
+
+    /// Border box width for a `width`-like value; `None` for `auto` and `none`.
+    pub fn width_value(
+        &mut self,
+        id: u32,
+        s: &Dim,
+        basis: Option<f32>,
+        avail: f32,
+        e: &Edges,
+    ) -> Option<f32> {
+        match s {
+            Dim::Auto | Dim::None => None,
+            Dim::Length(_) => self
+                .length(s, basis)
+                .map(|v| Self::border_box(self.st(id), v, e.x())),
+            Dim::MinContent => Some(self.content_sizes(id).0),
+            Dim::MaxContent => Some(self.content_sizes(id).1),
+            Dim::FitContent => {
+                let (min, max) = self.content_sizes(id);
+                Some(max.min(avail.max(min)))
+            }
+            Dim::Stretch => Some(avail.max(e.x())),
+        }
+    }
+
+    pub fn clamp_width(&mut self, id: u32, w: f32, basis: Option<f32>, avail: f32, e: &Edges) -> f32 {
+        let l = &self.st(id).layout;
+        let max = self
+            .width_value(id, &l.max_width, basis, avail, e)
+            .unwrap_or(f32::INFINITY);
+        let min = self
+            .width_value(id, &l.min_width, basis, avail, e)
+            .unwrap_or(0.0);
+        w.min(max).max(min).max(e.x())
+    }
+
+    /// Boxes whose `auto` width comes from their content even in block layout.
+    pub fn shrinks(&self, id: u32) -> bool {
+        let b = self.t.b(id);
+        matches!(b.kind, Kind::Table | Kind::Replaced | Kind::Control)
+            || b.has(BUTTON | FLOAT | ABS | ATOMIC)
+    }
+
+    /// Used border box width; `avail` is the containing block's width without
+    /// the margins.
+    pub fn used_width(&mut self, id: u32, basis: f32, avail: f32, e: &Edges) -> f32 {
+        let l = &self.st(id).layout;
+        let w = match self.width_value(id, &l.width, Some(basis), avail, e) {
+            Some(w) => w,
+            None if self.t.b(id).kind == Kind::Table => {
+                return self.table_width(id, basis, avail, e);
+            }
+            None if self.shrinks(id) => {
+                let (min, max) = self.content_sizes(id);
+                max.min(avail.max(min))
+            }
+            None => avail,
+        };
+        let w = self.clamp_width(id, w, Some(basis), avail, e);
+        if self.t.b(id).kind == Kind::Table {
+            // Tables do not get narrower than their content.
+            return w.max(self.content_sizes(id).0);
+        }
+        w
+    }
+
+    /// Height limits of the border box, and the height if it is definite.
+    pub fn heights(&self, id: u32, basis: Option<f32>, e: &Edges) -> (Option<f32>, f32, f32) {
+        let st = self.st(id);
+        let l = &st.layout;
+        let v = |s| {
+            self.length(s, basis)
+                .map(|v| Self::border_box(st, v, e.y()))
+        };
+        let max = v(&l.max_height).unwrap_or(f32::INFINITY);
+        let min = v(&l.min_height).unwrap_or(0.0).max(e.y());
+        let h = v(&l.height).map(|h| h.min(max).max(min));
+        (h, min, max.max(min))
+    }
+
+    // ----- replaced content and controls -----
+
+    /// Border box of replaced content (CSS 2.2 sections 10.3.2, 10.4, 10.6.2).
+    pub fn replaced_size(
+        &mut self,
+        id: u32,
+        basis: Option<f32>,
+        basis_h: Option<f32>,
+        avail: f32,
+    ) -> (f32, f32) {
+        let st = self.st(id);
+        let e = self.edges(id, basis.unwrap_or(0.0));
+        let Some(r) = self.t.replaced.get(self.t.b(id).aux as usize).copied() else {
+            return (e.x(), e.y());
+        };
+        let own = st.rare.aspect_ratio;
+        let ratio = match own.auto {
+            true => r.ratio.or(own.ratio),
+            false => own.ratio,
+        }
+        .filter(|v| v.is_finite() && *v > 0.0);
+        let l = &st.layout;
+        let inner = |v: f32, e: f32| match l.box_sizing {
+            BoxSizing::ContentBox => v,
+            BoxSizing::BorderBox => (v - e).max(0.0),
+        };
+        let dim = |s: &Dim, b, e| self.length(s, b).map(|v| inner(v, e));
+        let room = (avail - e.x()).max(0.0);
+        let mut w = dim(&l.width, basis, e.x());
+        if w.is_none() && matches!(l.width, Dim::Stretch) {
+            w = Some(room);
+        }
+        let h = dim(&l.height, basis_h, e.y());
+        let (max_w, min_w) = (
+            dim(&l.max_width, basis, e.x()).unwrap_or(f32::INFINITY),
+            dim(&l.min_width, basis, e.x()).unwrap_or(0.0),
+        );
+        let (max_h, min_h) = (
+            dim(&l.max_height, basis_h, e.y()).unwrap_or(f32::INFINITY),
+            dim(&l.min_height, basis_h, e.y()).unwrap_or(0.0),
+        );
+        let cw = |v: f32| v.min(max_w).max(min_w);
+        let ch = |v: f32| v.min(max_h).max(min_h);
+        let (w, h) = match (w, h) {
+            (Some(w), Some(h)) => (cw(w), ch(h)),
+            (Some(w), None) => {
+                let w = cw(w);
+                (w, ch(ratio.map(|q| w / q).or(r.h).unwrap_or(150.0)))
+            }
+            (None, Some(h)) => {
+                let h = ch(h);
+                (cw(ratio.map(|q| h * q).or(r.w).unwrap_or(300.0)), h)
+            }
+            (None, None) => {
+                let w = match (r.w, r.h, ratio) {
+                    (Some(w), ..) => w,
+                    (None, Some(h), Some(q)) => h * q,
+                    (None, None, Some(_)) if room > 0.0 && room < 1e6 => room,
+                    _ => 300.0,
+                };
+                match ratio {
+                    Some(q) => {
+                        // Limits keep the ratio as long as they agree.
+                        let w = cw(w);
+                        let h = ch(w / q);
+                        (cw(h * q), h)
+                    }
+                    None => (cw(w), ch(r.h.unwrap_or(150.0))),
+                }
+            }
+        };
+        (finite(w) + e.x(), finite(h) + e.y())
+    }
+
+    /// Natural content size of a form control.
+    fn control_size(&mut self, id: u32) -> (f32, f32) {
+        let b = *self.t.b(id);
+        let Some(c) = self.t.controls.get(b.aux as usize).copied() else {
+            return (0.0, 0.0);
+        };
+        let info = self.texts.index(b.style, self.styles, self.fonts);
+        let font = self.font(b.style);
+        let mut width = |text: &str| -> f32 {
+            let runs = self.texts.shape(info, false, text, self.fonts);
+            runs.iter().map(|r| r.advance).sum()
+        };
+        let (mut w, mut h) = (0.0, c.rows * font.line_height());
+        if c.cols > 0.0 {
+            w = (width("0") * c.cols).ceil();
+        } else if c.measure.1 > 0 {
+            let (a, n) = (c.measure.0 as usize, c.measure.1 as usize);
+            w = width(self.t.text.get(a..a + n).unwrap_or("")).ceil();
+        } else if b.first != NONE {
+            w = self.content_sizes(b.first).1.ceil();
+        }
+        if c.kind == ControlKind::Select {
+            w += 24.0;
+            h += 2.0;
+        }
+        (w, h)
+    }
+
+    // ----- intrinsic widths -----
+
+    /// Min-content and max-content width of the border box, as if `width`,
+    /// `min-width` and `max-width` were not set. Cached.
+    pub fn content_sizes(&mut self, id: u32) -> (f32, f32) {
+        if let Some(v) = self.content.get(&id) {
+            return *v;
+        }
+        let v = deep(|| self.compute_content_sizes(id));
+        let v = (finite(v.0), finite(v.1.max(v.0)));
+        self.content.insert(id, v);
+        v
+    }
+
+    fn compute_content_sizes(&mut self, id: u32) -> (f32, f32) {
+        let b = *self.t.b(id);
+        let e = self.edges(id, 0.0).x();
+        let (min, max) = match b.kind {
+            Kind::Replaced => {
+                let w = self.replaced_size(id, None, None, 0.0).0;
+                return (w, w);
+            }
+            Kind::Control => {
+                let w = self.control_size(id).0;
+                (w, w)
+            }
+            Kind::Table => return self.table_content_sizes(id),
+            Kind::Flex | Kind::Grid => return self.flex_content_sizes(id),
+            _ if b.has(INLINE_KIDS) => self.measure_inline(id),
+            _ => {
+                let (mut min, mut max) = (0.0f32, 0.0f32);
+                // Neighbouring floats may share a line.
+                let mut floats = 0.0;
+                let mut c = b.first;
+                while c != NONE {
+                    let k = *self.t.b(c);
+                    if !k.has(ABS) {
+                        let (a, z) = self.contribution(c);
+                        min = min.max(a);
+                        if k.has(FLOAT) {
+                            floats += z;
+                            max = max.max(floats);
+                        } else {
+                            floats = if k.has(BFC) { floats } else { 0.0 };
+                            max = max.max(z + floats);
+                        }
+                    }
+                    c = k.next;
+                }
+                (min, max)
+            }
+        };
+        (min + e, max + e)
+    }
+
+    /// What a box adds to its container's min-content and max-content width,
+    /// margins included.
+    pub fn contribution(&mut self, id: u32) -> (f32, f32) {
+        let m = self.margins(id, 0.0);
+        let (min, max) = self.outer_sizes(id);
+        ((min + m[1] + m[3]).max(0.0), (max + m[1] + m[3]).max(0.0))
+    }
+
+    /// Min-content and max-content width of the border box with the width
+    /// properties applied.
+    pub fn outer_sizes(&mut self, id: u32) -> (f32, f32) {
+        let e = self.edges(id, 0.0);
+        let l = &self.st(id).layout;
+        let (mut min, mut max) = match &l.width {
+            s @ (Dim::Length(_) | Dim::MinContent | Dim::MaxContent) => {
+                match self.width_value(id, s, None, 0.0, &e) {
+                    Some(w) => (w, w),
+                    None => {
+                        // Percentages: replaced content can shrink to nothing.
+                        let c = self.content_sizes(id);
+                        match self.t.b(id).kind {
+                            Kind::Replaced | Kind::Control => (e.x(), c.1),
+                            _ => c,
+                        }
+                    }
+                }
+            }
+            _ => self.content_sizes(id),
+        };
+        if self.t.b(id).kind == Kind::Table {
+            // Columns do not get narrower than their content.
+            let c = self.content_sizes(id);
+            (min, max) = (min.max(c.0), max.max(c.0));
+        }
+        if self.t.b(id).kind == Kind::Replaced
+            && matches!(&l.max_width, Dim::Length(v) if v.has_percent())
+        {
+            min = e.x();
+        }
+        (
+            self.clamp_width(id, min, None, 0.0, &e),
+            self.clamp_width(id, max, None, f32::MAX, &e),
+        )
+    }
+
+    /// Fit-content width for boxes sized by their content, margins excluded.
+    pub fn fit_width(&mut self, id: u32, basis: f32, avail: f32, e: &Edges) -> f32 {
+        if self.t.b(id).kind == Kind::Replaced {
+            return self.replaced_size(id, Some(basis), None, avail).0;
+        }
+        self.used_width(id, basis, avail, e)
+    }
+
+    // ----- independent formatting contexts -----
+
+    /// Lays out the inside of a box with a given border box width and sets
+    /// its size. `fixed` overrides the height from its style. With `full`
+    /// false only the result counts and positions inside are not final.
+    pub fn layout_root(&mut self, id: u32, w: f32, fixed: Option<f32>, cb: Cb, full: bool) -> Laid {
+        let b = *self.t.b(id);
+        let w = finite(w).max(0.0);
+        let e = self.edges(id, cb.w);
+        if b.kind == Kind::Replaced {
+            self.natural = false;
+            let h = fixed.unwrap_or_else(|| self.replaced_height(id, w, cb, &e));
+            self.set_size(id, w, h);
+            return Laid {
+                h,
+                ..Default::default()
+            };
+        }
+        let (mut own, mut min, mut max) = self.heights(id, cb.h, &e);
+        if std::mem::take(&mut self.natural) {
+            (own, min, max) = (None, e.y(), f32::INFINITY);
+        }
+        if own.is_none() && fixed.is_none() && !matches!(b.kind, Kind::Cell | Kind::Table) {
+            if let Some(h) = Self::ratio_height(self.st(id), w, &e) {
+                let h = h.min(max).max(min);
+                if b.has(CLIP | PCT_H) {
+                    own = Some(h);
+                } else {
+                    min = h;
+                }
+            }
+        }
+        if b.kind == Kind::Cell {
+            // Cells grow with their content.
+            min = own.take().unwrap_or(0.0).max(min);
+        }
+        let def = fixed.or(own).map(|h| h.max(e.y()));
+        // Only some boxes look different inside when their height changes.
+        let sensitive = matches!(b.kind, Kind::Flex | Kind::Grid | Kind::Table | Kind::Control)
+            || b.has(PCT_H | BUTTON);
+        let p = self.st(id).padding();
+        let relative = [p.top, p.right, p.bottom, p.left]
+            .iter()
+            .any(|v| v.has_percent());
+        let key = Key {
+            w,
+            h: def.filter(|_| sensitive),
+            min_h: if sensitive && def.is_none() { min } else { 0.0 },
+            max_h: if sensitive && def.is_none() { max } else { f32::INFINITY },
+            basis: if relative { cb.w } else { 0.0 },
+        };
+        let keep = self.probing > 0 || b.has(PCT_H);
+        let known = self
+            .memo
+            .get(&id)
+            .filter(|m| !full || m.placed == Some(key))
+            .and_then(|m| m.sizes.iter().find(|(k, _)| *k == key))
+            .map(|(_, laid)| *laid);
+        let laid = match known {
+            Some(laid) => laid,
+            None => {
+                let laid = deep(|| self.layout_inside(id, key, &e, full));
+                if keep {
+                    let m = self.memo.entry(id).or_default();
+                    m.placed = full.then_some(key);
+                    match m.sizes.iter().position(|(k, _)| *k == key) {
+                        Some(i) => m.sizes[i].1 = laid,
+                        None if m.sizes.len() < 6 => m.sizes.push((key, laid)),
+                        None => {
+                            m.sizes[m.turn % 6] = (key, laid);
+                            m.turn += 1;
+                        }
+                    }
+                }
+                laid
+            }
+        };
+        let h = def.unwrap_or(laid.h.min(max).max(min));
+        self.set_size(id, w, h);
+        Laid { h, ..laid }
+    }
+
+    /// Positions inside the box were changed from outside.
+    pub fn forget(&mut self, id: u32) {
+        if let Some(m) = self.memo.get_mut(&id) {
+            m.placed = None;
+        }
+    }
+
+    pub fn set_size(&mut self, id: u32, w: f32, h: f32) {
+        let b = self.t.m(id);
+        b.w = w;
+        b.h = finite(h).max(0.0);
+    }
+
+    fn replaced_height(&mut self, id: u32, w: f32, cb: Cb, e: &Edges) -> f32 {
+        let (rw, rh) = self.replaced_size(id, Some(cb.w), cb.h, w);
+        if (rw - w).abs() < 0.01 {
+            return rh;
+        }
+        // The width was changed by the container (flex, insets).
+        let l = &self.st(id).layout;
+        let ratio = (rw - e.x()) / (rh - e.y());
+        if self.length(&l.height, cb.h).is_some() || !(ratio.is_finite() && ratio > 0.0) {
+            return rh;
+        }
+        (w - e.x()).max(0.0) / ratio + e.y()
+    }
+
+    fn layout_inside(&mut self, id: u32, key: Key, e: &Edges, full: bool) -> Laid {
+        let b = *self.t.b(id);
+        match b.kind {
+            Kind::Flex | Kind::Grid => {
+                return self.layout_flex(id, key.w, key.h, (key.min_h, key.max_h), key.basis, full);
+            }
+            Kind::Table => return self.layout_table(id, key.w, key.h, e, full),
+            Kind::Control => return self.layout_control(id, key.w, key.h, e, full),
+            _ => {}
+        }
+        let mut fl = Flow::new(e.top());
+        let inner = key.h.map(|h| (h - e.y()).max(0.0));
+        let cw = (key.w - e.x()).max(0.0);
+        self.flow_inside(id, &mut fl, 0.0, e.left(), cw, inner, full);
+        fl.settle();
+        let mut h = fl.y.max(fl.floats.bottom());
+        if b.has(MARKER) && fl.first.is_none() {
+            h = h.max(e.top() + self.font(b.style).line_height());
+        }
+        let h = h + e.bottom();
+        let mut out = Laid {
+            h,
+            first: fl.first,
+            last: fl.last,
+        };
+        if b.has(BUTTON) {
+            let spare = (key.h.unwrap_or(key.min_h) - h) / 2.0;
+            if spare > 0.0 {
+                if full {
+                    self.shift_inside(id, spare);
+                }
+                out.first = out.first.map(|v| v + spare);
+                out.last = out.last.map(|v| v + spare);
+            }
+        }
+        out
+    }
+
+    /// Value text of a control, centred in one-line controls.
+    fn layout_control(&mut self, id: u32, w: f32, h: Option<f32>, e: &Edges, full: bool) -> Laid {
+        let b = *self.t.b(id);
+        let natural = self.control_size(id).1;
+        let kind = self.t.controls.get(b.aux as usize).map(|c| c.kind);
+        let inner = h.map_or(natural, |h| (h - e.y()).max(0.0));
+        let font = self.font(b.style);
+        let area = kind == Some(ControlKind::TextArea);
+        let space = if area { 0.0 } else { (inner - font.line_height()) / 2.0 };
+        if b.first != NONE {
+            let cw = (w - e.x()).max(0.0);
+            let cb = Cb { w: cw, h: None };
+            let c = self.layout_root(b.first, cw, None, cb, full);
+            let y = if area { 0.0 } else { (inner - c.h) / 2.0 };
+            let c = self.t.m(b.first);
+            (c.x, c.y) = (e.left(), e.top() + y);
+        }
+        let base = match kind {
+            Some(
+                ControlKind::Text | ControlKind::Select | ControlKind::Push | ControlKind::TextArea,
+            ) => Some(e.top() + space + font.above),
+            _ => None,
+        };
+        Laid {
+            h: natural + e.y(),
+            first: base,
+            last: base.filter(|_| !area),
+        }
+    }
+
+    /// Moves everything inside a block container down.
+    pub fn shift_inside(&mut self, id: u32, dy: f32) {
+        if dy == 0.0 {
+            return;
+        }
+        let b = *self.t.b(id);
+        if b.has(INLINE_KIDS) {
+            if let Some(ifc) = self.t.ifcs.get(b.aux as usize).copied() {
+                let lines = ifc.line_start as usize..ifc.line_end as usize;
+                for l in &mut self.t.lines[lines] {
+                    l.y += dy;
+                    for f in &mut self.t.frags[l.frag_start as usize..l.frag_end as usize] {
+                        f.y += dy;
+                    }
+                }
+            }
+        }
+        // Every box whose frame is `id`: children, also through inline boxes.
+        let mut c = b.first;
+        while c != NONE {
+            let k = *self.t.b(c);
+            if k.kind != Kind::Text {
+                self.t.m(c).y += dy;
+            }
+            if k.kind == Kind::Inline && k.first != NONE {
+                c = k.first;
+                continue;
+            }
+            let mut at = c;
+            c = k.next;
+            while c == NONE {
+                at = self.t.b(at).parent;
+                if at == id || at == NONE {
+                    break;
+                }
+                c = self.t.b(at).next;
+            }
+        }
+        if let Ok(i) = self.t.markers.binary_search_by_key(&id, |m| m.id) {
+            self.t.markers[i].baseline += dy;
+        }
+        self.forget(id);
+    }
+}

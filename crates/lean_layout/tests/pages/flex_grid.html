@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Dashboard</title><style>
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.45 system-ui, sans-serif; background: #f4f5f7; color: #1c2430; }
+nav { display: flex; align-items: center; gap: 20px; padding: 0 24px; height: 56px; background: linear-gradient(90deg, #1f3b64, #35689b); color: #fff; }
+nav .brand { font-weight: 700; font-size: 18px; }
+nav ul { display: flex; list-style: none; gap: 16px; margin: 0; padding: 0; }
+nav a { color: #dce8f5; text-decoration: none; }
+nav .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+input, button { font: inherit; }
+nav input { border: 0; border-radius: 4px; padding: 5px 10px; width: 180px; }
+.btn { background: #ffb84d; border: 0; border-radius: 4px; padding: 6px 14px; font-weight: 600; }
+main { max-width: 1000px; margin: 24px auto; padding: 0 24px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 18px; }
+.card { background: #fff; border-radius: 10px; box-shadow: 0 2px 8px rgba(0,0,0,.12); overflow: hidden; display: flex; flex-direction: column; }
+.card img { width: 100%; height: 110px; object-fit: cover; display: block; }
+.card .body { padding: 14px; flex: 1; display: flex; flex-direction: column; }
+.card h3 { margin: 0 0 6px; font-size: 16px; }
+.card p { margin: 0 0 12px; color: #5a6675; }
+.card footer { margin-top: auto; display: flex; justify-content: space-between; font-size: 13px; color: #8a94a3; }
+.areas { display: grid; grid-template-areas: "side head" "side main"; grid-template-columns: 160px 1fr; grid-template-rows: auto 1fr; gap: 12px; margin-top: 24px; }
+.areas > div { background: #e3eaf3; border: 1px solid #b9c7d9; padding: 12px; border-radius: 6px; }
+.tag { display: inline-block; padding: 1px 8px; border-radius: 10px; background: #dff3e4; color: #1d6b35; font-size: 12px; }
+form { display: grid; grid-template-columns: 120px 1fr; gap: 10px; align-items: center; margin-top: 24px; background: #fff; padding: 16px; border-radius: 10px; }
+.one { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+</style></head><body>
+<nav><span class="brand">Harbour</span><ul><li><a href="#">Overview</a></li><li><a href="#">Boats</a></li><li><a href="#">Berths</a></li></ul>
+<div class="right"><input placeholder="Search boats"><button class="btn">New</button></div></nav>
+<main><h1>Boats in port</h1><div class="grid">
+<article class="card"><img src="a.jpg" alt=""><div class="body"><h3>Seagull</h3><p>Twelve metres, wooden hull, two masts.</p><footer><span class="tag">In port</span><span>Berth 4</span></footer></div></article>
+<article class="card"><img src="b.jpg" alt=""><div class="body"><h3>Northern Light</h3><p>A trawler from the fifties that was rebuilt last winter and now carries passengers around the bay.</p><footer><span class="tag">In port</span><span>Berth 11</span></footer></div></article>
+<article class="card"><img src="c.jpg" alt=""><div class="body"><h3 class="one">Queen of the Outer Hebrides and Skye</h3><p>Ferry.</p><footer><span>At sea</span><span>Berth 1</span></footer></div></article>
+<article class="card"><img src="d.jpg" alt=""><div class="body"><h3>Pip</h3><p>Dinghy.</p><footer><span class="tag">In port</span><span>Berth 23</span></footer></div></article>
+<article class="card"><div class="body"><h3>No picture</h3><p>This card has no image but keeps the height of its row.</p><footer><span>At sea</span><span>&ndash;</span></footer></div></article>
+</div>
+<div class="areas"><div style="grid-area:side">Side<br>bar</div><div style="grid-area:head">Head</div><div style="grid-area:main">Main area with a little more text in it, so that it is taller than the header.<div style="display:flex;gap:4px;height:40px;align-items:flex-end;margin-top:8px"><i style="flex:1;height:30%;background:#6a8"></i><i style="flex:2;height:100%;background:#4a8"></i><i style="flex:1;height:60%;background:#8a8"></i></div></div></div>
+<form><label>Name</label><input value="Seagull II"><label>Type</label><select><option>Sailing boat</option><option>Ferry</option></select><label>Options</label><div><input type="checkbox" checked> Fuel <input type="checkbox"> Water <input type="radio" checked> Day <input type="radio"> Week</div><label>Notes</label><textarea rows="3">Arrives late.</textarea><label>Load</label><div><progress value="0.6"></progress> <input type="range"></div><span></span><div><button>Save</button> <input type="submit" value="Cancel"></div></form>
+</main></body></html>

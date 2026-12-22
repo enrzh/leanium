@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Floats</title><style>
+body { font: 15px/1.5 "Helvetica Neue", Arial, sans-serif; margin: 20px; width: 860px; position: relative; }
+.l { float: left; width: 160px; height: 110px; margin: 4px 16px 8px 0; background: #cfe3f7; border: 1px solid #7aa5cf; }
+.r { float: right; width: 200px; margin: 0 0 8px 16px; padding: 10px; background: #fdf1d0; border: 1px solid #d8b65a; }
+.clear { clear: both; border-top: 2px solid #999; padding-top: 8px; }
+.badge { position: absolute; top: 0; right: 0; background: #c0392b; color: #fff; padding: 4px 10px; border-radius: 0 0 0 8px; }
+.stage { position: relative; height: 180px; background: #eef; margin: 20px 0; overflow: hidden; }
+.stage div { position: absolute; width: 120px; height: 80px; color: #fff; padding: 6px; }
+.nav { overflow: hidden; background: #333; padding: 0; margin: 0; list-style: none; }
+.nav li { float: left; } .nav a { display: block; color: #fff; padding: 8px 14px; text-decoration: none; }
+.nav li.last { float: right; background: #666; }
+</style></head><body>
+<ul class="nav"><li><a href="#">Home</a></li><li><a href="#">Products</a></li><li><a href="#">About</a></li><li class="last"><a href="#">Log in</a></li></ul>
+<div class="badge">absolute</div>
+<h1>Text around floats</h1>
+<div class="l">left</div><div class="r"><b>Right box</b><br>Shrinks the lines next to it, then ends.</div>
+<p>The lines of this paragraph start to the right of the blue box and stop before the yellow one. As soon as a line lies below both, it takes the full width again. That needs a paragraph with enough words, so this one goes on for a little while and says nothing new at all, except that a float hangs from the place where it is written and never moves up from there. By now the text should have reached the end of both boxes and run from edge to edge, which shows that the exclusion ends where the margin of the float ends.</p>
+<div class="l" style="height:60px">short</div><div class="l" style="height:60px;background:#d7f5d7">second</div>
+<div style="overflow:hidden;background:#f3e6f7;padding:8px">A box with overflow hidden stands beside the floats as a block of its own.</div>
+<p class="clear">Cleared below everything.</p>
+<div class="stage">
+<div style="left:20px;top:20px;background:#2c7;z-index:2">z 2</div>
+<div style="left:80px;top:50px;background:#27c;z-index:1">z 1</div>
+<div style="right:-40px;bottom:10px;background:#c72">cut off</div>
+<div style="left:50%;top:50%;transform:translate(-50%,-50%) rotate(-8deg);background:rgba(120,40,160,.8);border-radius:12px">centred, turned</div>
+<div style="left:260px;top:10px;width:auto;height:auto;opacity:.5;background:#000">half</div>
+</div>
+<p>Text with a <span style="position:relative;top:-6px;color:#c0392b">raised</span> word, a <span style="border:2px solid #27c;padding:2px 6px;background:#e8f0fc">framed piece that is long enough to break across two lines of this paragraph because it does not want to end before the line does</span> and an <span style="display:inline-block;width:90px;padding:4px;background:#dfd;text-align:center">inline<br>block</span> in the line.</p>
+<div style="width:300px;margin:0 auto;background:#ddd;text-align:center">centred by auto margins</div>
+</body></html>

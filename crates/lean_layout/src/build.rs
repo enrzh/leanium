@@ -1,0 +1,1545 @@
+//! Box tree construction.
+//!
+//! The DOM is walked with an explicit stack. A second stack of [`Ctx`] holds
+//! the boxes that are open for children. Anonymous boxes are contexts too:
+//! they are opened when a child does not fit its parent and closed when the
+//! next one does not fit them.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use lean_dom::{atoms as a, Document, NodeId, NodeKind};
+use lean_style::{
+    BackgroundImage, ComputedStyle, Content, ContentItem, Display, Float, LengthOrAuto,
+    LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Rgba, Size, StyleMap,
+    TextTransform, WhiteSpace, ZIndex,
+};
+
+use crate::boxes::*;
+use crate::{ImageResolver, ResolvedImage};
+
+/// Deepest box nesting. Elements further down are laid out as if they were
+/// children of the box at the limit, which is also what HTML parsers in
+/// browsers do.
+const MAX_DEPTH: usize = 512;
+/// Stands for an atomic inline in the text.
+const OBJECT: &str = "\u{FFFC}";
+
+pub struct Built {
+    pub tree: Tree,
+    pub styles: Vec<Rc<ComputedStyle>>,
+    pub images: HashMap<Rc<str>, ResolvedImage>,
+    pub root: u32,
+    pub body: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    Inline,
+    /// Floats and absolutely positioned boxes.
+    Oof,
+    Block,
+    Part(Kind),
+    Caption,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    Empty,
+    Inline,
+    Block,
+}
+
+/// Text of an inline formatting context while it is open.
+struct Buf {
+    text: String,
+    /// The text ends in a place where a collapsible space would vanish.
+    space: bool,
+}
+
+/// An open box.
+struct Ctx {
+    /// `NONE` for an inline box that waits for content to get its next piece.
+    id: u32,
+    last: u32,
+    style: u32,
+    kind: Kind,
+    /// Opened by the builder, not by an element.
+    anon: bool,
+    mode: Mode,
+    /// Inline content other than floats and positioned boxes was added.
+    has_inline: bool,
+    /// Inline: an earlier piece existed or was skipped.
+    split: bool,
+    node: Option<NodeId>,
+    buf: Option<Buf>,
+}
+
+struct Frame {
+    node: NodeId,
+    child: Option<NodeId>,
+    style: u32,
+    deco: u32,
+    /// Has a context to close.
+    ctx: bool,
+    /// Next ordinal and step, for lists.
+    list: Option<(i32, i32)>,
+}
+
+struct Counter {
+    name: Rc<str>,
+    value: i32,
+    /// Lives until the frame stack is shorter than this.
+    depth: usize,
+}
+
+struct Builder<'a> {
+    doc: &'a Document,
+    map: &'a StyleMap,
+    images: &'a dyn ImageResolver,
+    tree: Tree,
+    styles: Vec<Rc<ComputedStyle>>,
+    /// Anonymous styles by parent style and variant.
+    derived: HashMap<(u32, u8), u32>,
+    pseudo: HashMap<usize, u32>,
+    ctx: Vec<Ctx>,
+    frames: Vec<Frame>,
+    counters: Vec<Counter>,
+    quotes: usize,
+    spare: Vec<String>,
+    root: u32,
+    body: u32,
+}
+
+pub fn build(doc: &Document, map: &StyleMap, images: &dyn ImageResolver) -> Built {
+    let mut b = Builder {
+        doc,
+        map,
+        images,
+        tree: Tree::default(),
+        styles: map.styles().to_vec(),
+        derived: HashMap::new(),
+        pseudo: HashMap::new(),
+        ctx: Vec::new(),
+        frames: Vec::new(),
+        counters: Vec::new(),
+        quotes: 0,
+        spare: Vec::new(),
+        root: NONE,
+        body: NONE,
+    };
+    // Box 0 is the initial containing block.
+    let mut initial = ComputedStyle::default();
+    Rc::make_mut(&mut initial.layout).display = Display::Block;
+    b.styles.push(Rc::new(initial));
+    let style = b.styles.len() as u32 - 1;
+    let mut rec = BoxRec::new(Kind::Block, style, None);
+    rec.flags |= BFC;
+    b.tree.boxes.push(rec);
+    b.ctx.push(Ctx::new(0, style, Kind::Block));
+    if let Some(root) = doc.document_element() {
+        b.element(root, NONE);
+        b.run();
+    }
+    b.close_ctx();
+    let images = b.style_images();
+    Built {
+        tree: b.tree,
+        styles: b.styles,
+        images,
+        root: b.root,
+        body: b.body,
+    }
+}
+
+impl Ctx {
+    fn new(id: u32, style: u32, kind: Kind) -> Self {
+        Ctx {
+            id,
+            last: NONE,
+            style,
+            kind,
+            anon: false,
+            mode: Mode::Empty,
+            has_inline: false,
+            split: false,
+            node: None,
+            buf: None,
+        }
+    }
+    fn tableish(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Table | Kind::RowGroup | Kind::Row | Kind::ColumnGroup
+        )
+    }
+    fn flexish(&self) -> bool {
+        matches!(self.kind, Kind::Flex | Kind::Grid)
+    }
+}
+
+fn accepts(parent: Kind, child: Class) -> bool {
+    matches!(
+        (parent, child),
+        (
+            Kind::Table,
+            Class::Caption
+                | Class::Part(Kind::RowGroup | Kind::Row | Kind::Column | Kind::ColumnGroup)
+        ) | (Kind::RowGroup, Class::Part(Kind::Row))
+            | (Kind::Row, Class::Part(Kind::Cell))
+            | (Kind::ColumnGroup, Class::Part(Kind::Column))
+    )
+}
+
+pub fn clips(st: &ComputedStyle) -> bool {
+    st.layout.overflow_x != Overflow::Visible || st.layout.overflow_y != Overflow::Visible
+}
+
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')
+}
+
+pub fn collapses(ws: WhiteSpace) -> bool {
+    matches!(
+        ws,
+        WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine
+    )
+}
+
+fn percent_height(st: &ComputedStyle) -> bool {
+    let p = |s: &Size| matches!(s, Size::Length(l) if l.has_percent());
+    p(&st.layout.height) || p(&st.layout.min_height) || p(&st.layout.max_height)
+}
+
+fn has_side_edges(st: &ComputedStyle) -> bool {
+    let zero = LengthOrAuto::Length(LengthPercentage::ZERO);
+    let (l, v) = (&*st.layout, &*st.visual);
+    v.border_left_width > 0.0
+        || v.border_right_width > 0.0
+        || l.padding_left != LengthPercentage::ZERO
+        || l.padding_right != LengthPercentage::ZERO
+        || l.margin_left != zero
+        || l.margin_right != zero
+}
+
+impl<'a> Builder<'a> {
+    fn st(&self, i: u32) -> Rc<ComputedStyle> {
+        self.styles[i as usize].clone()
+    }
+
+    fn run(&mut self) {
+        while let Some(f) = self.frames.last_mut() {
+            let Some(c) = f.child else {
+                self.close_element();
+                continue;
+            };
+            f.child = self.doc.next_sibling(c);
+            let (style, deco, parent) = (f.style, f.deco, f.node);
+            match self.doc.kind(c) {
+                Some(NodeKind::Text) => {
+                    // Text of a closed <details> is hidden like its elements.
+                    if self.doc.tag(parent) == Some(a::DETAILS)
+                        && self.doc.attr(parent, a::OPEN).is_none()
+                    {
+                        continue;
+                    }
+                    if let Some(t) = self.doc.text(c) {
+                        self.text(t, style, deco, Some(c));
+                    }
+                }
+                Some(NodeKind::Element) => self.element(c, deco),
+                _ => {}
+            }
+        }
+    }
+
+    // ----- elements -----
+
+    fn element(&mut self, node: NodeId, deco: u32) {
+        let Some(style) = self.map.style_index(node) else {
+            return;
+        };
+        let st = self.st(style);
+        let display = st.layout.display;
+        if display == Display::None {
+            return;
+        }
+        let tag = self.doc.tag(node).unwrap_or(a::DIV);
+        let html = self.doc.is_html_element(node);
+        self.count(&st);
+        let list = if html && matches!(tag, a::OL | a::UL | a::MENU | a::DIR) {
+            Some(self.list_start(node, tag == a::OL))
+        } else {
+            None
+        };
+
+        let is_root = self.root == NONE;
+        let d = &st.rare.text_decoration_line;
+        let own = d.underline || d.overline || d.line_through;
+        let apart = st.layout.float != Float::None
+            || matches!(st.layout.position, Position::Absolute | Position::Fixed)
+            || (display.is_inline_level() && display != Display::Inline);
+        let mut deco = if apart { NONE } else { deco };
+        if own {
+            deco = push(&mut self.tree.decos, Deco { parent: deco, style });
+        }
+        if display == Display::Contents {
+            if self.leaf_tag(tag, html) {
+                return;
+            }
+            self.enter(node, style, deco, false, list);
+            return;
+        }
+        if html {
+            match tag {
+                a::BR => return self.line_break(node, style),
+                a::WBR => return self.text("\u{200B}", style, deco, Some(node)),
+                _ => {}
+            }
+        }
+        if self.special(node, tag, html, style, &st, deco) {
+            return;
+        }
+        // Table columns only carry sizes.
+        if self.ctx.len() >= MAX_DEPTH {
+            self.enter(node, style, deco, false, list);
+            return;
+        }
+        let kind = box_kind(display);
+        let mut flags = 0;
+        if html && tag == a::BUTTON {
+            flags |= BUTTON | BFC;
+        }
+        if is_root {
+            flags |= BFC;
+        }
+        self.open(kind, class_of(&st), style, Some(node), flags);
+        if matches!(kind, Kind::Cell | Kind::Column | Kind::ColumnGroup) && html {
+            let span = |name, max: u32| {
+                let v = self.doc.attr(node, name).and_then(|v| v.trim().parse().ok());
+                v.unwrap_or(1u32).min(max)
+            };
+            let spans = match kind {
+                Kind::Cell => span(a::COLSPAN, 1000).max(1) << 16 | span(a::ROWSPAN, 65534),
+                _ => span(a::SPAN, 1000).max(1),
+            };
+            let id = self.top().id;
+            self.tree.m(id).deco = spans;
+        }
+        if is_root {
+            self.root = self.top().id;
+        } else if tag == a::BODY && html && self.body == NONE && self.frames.len() == 1 {
+            self.body = self.top().id;
+            // The viewport takes the body's overflow if the root has none.
+            let root_clips = self.root != NONE && {
+                let s = self.tree.b(self.root).style;
+                clips(&self.styles[s as usize])
+            };
+            if !root_clips && self.body != NONE {
+                let keep = self.tree.b(self.body).flags & !(CLIP | BFC);
+                self.tree.m(self.body).flags = keep;
+            }
+        }
+        if display == Display::ListItem {
+            self.marker(node, style, deco);
+        }
+        self.enter(node, style, deco, true, list);
+    }
+
+    fn enter(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        deco: u32,
+        ctx: bool,
+        list: Option<(i32, i32)>,
+    ) {
+        self.frames.push(Frame {
+            node,
+            child: self.doc.first_child(node),
+            style,
+            deco,
+            ctx,
+            list,
+        });
+        let map = self.map;
+        if let Some(st) = map.before(node) {
+            self.generated(node, st, deco);
+        }
+    }
+
+    fn close_element(&mut self) {
+        let Some(f) = self.frames.last() else { return };
+        let (node, deco) = (f.node, f.deco);
+        let map = self.map;
+        if let Some(st) = map.after(node) {
+            self.generated(node, st, deco);
+        }
+        if let Some(f) = self.frames.pop() {
+            if f.ctx {
+                self.close_ctx();
+            }
+        }
+        let depth = self.frames.len();
+        while self.counters.last().is_some_and(|c| c.depth > depth) {
+            self.counters.pop();
+        }
+    }
+
+    /// Elements without a box for their children.
+    fn leaf_tag(&self, tag: lean_dom::Atom, html: bool) -> bool {
+        !html && tag == a::SVG
+            || html
+                && matches!(
+                    tag,
+                    a::IMG
+                        | a::BR
+                        | a::WBR
+                        | a::INPUT
+                        | a::SELECT
+                        | a::TEXTAREA
+                        | a::CANVAS
+                        | a::VIDEO
+                        | a::AUDIO
+                        | a::IFRAME
+                        | a::EMBED
+                        | a::PROGRESS
+                        | a::METER
+                )
+    }
+
+    /// Replaced elements and form controls. Returns true if handled.
+    fn special(
+        &mut self,
+        node: NodeId,
+        tag: lean_dom::Atom,
+        html: bool,
+        style: u32,
+        st: &ComputedStyle,
+        deco: u32,
+    ) -> bool {
+        let class = class_of(st);
+        if !html {
+            if tag != a::SVG {
+                return false;
+            }
+            let mut r = self.natural(node, None, None);
+            if let Some(v) = self.doc.attr(node, a::VIEW_BOX) {
+                let mut n = v
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.parse::<f32>().unwrap_or(0.0));
+                let (w, h) = (n.nth(2).unwrap_or(0.0), n.next().unwrap_or(0.0));
+                if w > 0.0 && h > 0.0 && (w / h).is_finite() {
+                    r.ratio = Some(w / h);
+                }
+            }
+            if r.ratio.is_none() {
+                (r.w, r.h) = (Some(300.0), Some(150.0));
+            }
+            self.replaced(node, style, class, r);
+            return true;
+        }
+        let attr = |n| self.doc.attr(node, n);
+        let number = |n| attr(n).and_then(|v| v.trim().parse::<f32>().ok());
+        match tag {
+            a::IMG => {
+                let mut r = self.natural(node, None, None);
+                if r.image.is_none() {
+                    let sized = !matches!(st.layout.width, Size::Auto)
+                        || !matches!(st.layout.height, Size::Auto);
+                    let alt = attr(a::ALT).unwrap_or("").trim();
+                    if !sized && !alt.is_empty() && class == Class::Inline {
+                        // Unavailable image: its text takes its place.
+                        self.text(alt, style, deco, Some(node));
+                        return true;
+                    }
+                    r.broken = sized && attr(a::SRC).is_some();
+                    r.w = Some(0.0);
+                    r.h = Some(0.0);
+                    r.alt = self.keep_text(alt);
+                }
+                self.replaced(node, style, class, r);
+            }
+            a::CANVAS => {
+                let (w, h) = (number(a::WIDTH), number(a::HEIGHT));
+                let r = self.natural(node, w.or(Some(300.0)), h.or(Some(150.0)));
+                self.replaced(node, style, class, r);
+            }
+            a::VIDEO | a::IFRAME | a::EMBED => {
+                let r = self.natural(node, Some(300.0), Some(150.0));
+                self.replaced(node, style, class, r);
+            }
+            a::AUDIO => {
+                let r = self.natural(node, Some(300.0), Some(54.0));
+                self.replaced(node, style, class, r);
+            }
+            a::OBJECT => {
+                let r = self.natural(node, None, None);
+                if r.image.is_none() {
+                    return false;
+                }
+                self.replaced(node, style, class, r);
+            }
+            a::INPUT => self.input(node, style, class, deco),
+            a::TEXTAREA => {
+                let text = self.doc.text_content(node);
+                let (text, gray) = match text.is_empty() {
+                    true => (attr(a::PLACEHOLDER).unwrap_or("").to_owned(), true),
+                    false => (text, false),
+                };
+                let c = Control {
+                    kind: ControlKind::TextArea,
+                    cols: number(a::COLS).unwrap_or(20.0).clamp(1.0, 1000.0),
+                    rows: number(a::ROWS).unwrap_or(2.0).clamp(1.0, 1000.0),
+                    measure: (0, 0),
+                    value: 0.0,
+                };
+                self.control(node, style, class, c, &text, gray);
+            }
+            a::SELECT => self.select(node, style, class),
+            a::PROGRESS | a::METER => {
+                let max = number(a::MAX).filter(|m| *m > 0.0).unwrap_or(1.0);
+                let min = number(a::MIN).filter(|_| tag == a::METER).unwrap_or(0.0);
+                let value = match number(a::VALUE) {
+                    Some(v) if max > min => ((v - min) / (max - min)).clamp(0.0, 1.0),
+                    Some(_) => 0.0,
+                    None => -1.0,
+                };
+                let c = Control {
+                    kind: match tag {
+                        a::METER => ControlKind::Meter,
+                        _ => ControlKind::Progress,
+                    },
+                    cols: 0.0,
+                    rows: 0.0,
+                    measure: (0, 0),
+                    value,
+                };
+                self.control(node, style, class, c, "", false);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn natural(&self, node: NodeId, w: Option<f32>, h: Option<f32>) -> Replaced {
+        let image = self.images.element_image(self.doc, node);
+        let (w, h) = match image {
+            Some(i) => (Some(i.size.width.max(0.0)), Some(i.size.height.max(0.0))),
+            None => (w, h),
+        };
+        Replaced {
+            image: image.map(|i| i.id),
+            w,
+            h,
+            ratio: match (w, h) {
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+                _ => None,
+            },
+            broken: false,
+            alt: (0, 0),
+        }
+    }
+
+    fn replaced(&mut self, node: NodeId, style: u32, class: Class, r: Replaced) {
+        let i = push(&mut self.tree.replaced, r);
+        self.leaf(Kind::Replaced, i, node, style, class);
+    }
+
+    /// Adds a box without children.
+    fn leaf(&mut self, kind: Kind, aux: u32, node: NodeId, style: u32, class: Class) -> u32 {
+        let class = if matches!(class, Class::Part(_) | Class::Caption) {
+            Class::Block
+        } else {
+            class
+        };
+        let mut rec = self.record(kind, style, Some(node));
+        rec.aux = aux;
+        rec.flags |= BFC;
+        self.add(rec, class)
+    }
+
+    fn input(&mut self, node: NodeId, style: u32, class: Class, _deco: u32) {
+        let doc = self.doc;
+        let attr = |n| doc.attr(node, n);
+        let kind = attr(a::TYPE).unwrap_or("text").trim().to_ascii_lowercase();
+        let value = attr(a::VALUE);
+        let mut c = Control {
+            kind: ControlKind::Text,
+            cols: 0.0,
+            rows: 1.0,
+            measure: (0, 0),
+            value: 0.0,
+        };
+        let checked = f32::from(u8::from(attr(a::CHECKED).is_some()));
+        match kind.as_str() {
+            "hidden" => {}
+            "image" => {
+                let mut r = self.natural(node, None, None);
+                r.broken = r.image.is_none();
+                self.replaced(node, style, class, r);
+            }
+            "submit" | "reset" | "button" | "file" => {
+                c.kind = ControlKind::Push;
+                let fallback = match kind.as_str() {
+                    "submit" => "Submit",
+                    "reset" => "Reset",
+                    "file" => "Choose File  No file chosen",
+                    _ => "",
+                };
+                self.control(node, style, class, c, value.unwrap_or(fallback), false);
+            }
+            "checkbox" | "radio" => {
+                c.kind = match kind.as_str() {
+                    "radio" => ControlKind::Radio,
+                    _ => ControlKind::Check,
+                };
+                c.value = checked;
+                self.control(node, style, class, c, "", false);
+            }
+            "range" => {
+                let num = |n, d: f32| {
+                    attr(n)
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .unwrap_or(d)
+                };
+                let (min, max) = (num(a::MIN, 0.0), num(a::MAX, 100.0));
+                let v = num(a::VALUE, (min + max) / 2.0);
+                c.kind = ControlKind::Range;
+                c.value = if max > min {
+                    ((v - min) / (max - min)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.control(node, style, class, c, "", false);
+            }
+            "color" => {
+                c.kind = ControlKind::Color;
+                self.control(node, style, class, c, "", false);
+            }
+            _ => {
+                c.cols = attr(a::SIZE)
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|v| *v >= 1.0)
+                    .unwrap_or(20.0)
+                    .min(1000.0);
+                match value.filter(|v| !v.is_empty()) {
+                    Some(v) if kind == "password" => {
+                        let dots = "\u{2022}".repeat(v.chars().count().min(200));
+                        self.control(node, style, class, c, &dots, false);
+                    }
+                    Some(v) => self.control(node, style, class, c, v, false),
+                    None => {
+                        let p = attr(a::PLACEHOLDER).unwrap_or("");
+                        self.control(node, style, class, c, p, true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn select(&mut self, node: NodeId, style: u32, class: Class) {
+        let doc = self.doc;
+        let (mut first, mut chosen, mut longest) = (None, None, (0, None));
+        for o in doc
+            .descendants(node)
+            .filter(|&n| doc.tag(n) == Some(a::OPTION))
+            .take(5000)
+        {
+            first = first.or(Some(o));
+            if doc.attr(o, a::SELECTED).is_some() {
+                chosen = Some(o);
+            }
+            let len: usize = doc
+                .children(o)
+                .filter_map(|t| doc.text(t))
+                .map(str::len)
+                .sum();
+            if longest.1.is_none() || len > longest.0 {
+                longest = (len, Some(o));
+            }
+        }
+        let label = |o: Option<NodeId>| {
+            let t = o.map(|o| doc.text_content(o)).unwrap_or_default();
+            t.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let measure = self.keep_text(&label(longest.1));
+        let c = Control {
+            kind: ControlKind::Select,
+            cols: 0.0,
+            rows: 1.0,
+            measure,
+            value: 0.0,
+        };
+        self.control(node, style, class, c, &label(chosen.or(first)), false);
+    }
+
+    fn control(&mut self, node: NodeId, style: u32, class: Class, c: Control, text: &str, gray: bool) {
+        let i = push(&mut self.tree.controls, c);
+        let id = self.leaf(Kind::Control, i, node, style, class);
+        if id == NONE || text.is_empty() {
+            return;
+        }
+        let inner = self.derive(style, if gray { GRAY } else { BLOCK });
+        let mut rec = BoxRec::new(Kind::Block, inner, None);
+        rec.parent = id;
+        rec.flags |= BFC;
+        let child = push(&mut self.tree.boxes, rec);
+        self.tree.m(id).first = child;
+        // A context of its own, so that it does not disturb the open ones.
+        let outer = std::mem::take(&mut self.ctx);
+        self.ctx.push(Ctx::new(child, inner, Kind::Block));
+        self.text(text, inner, NONE, None);
+        self.close_ctx();
+        self.ctx = outer;
+    }
+
+    fn line_break(&mut self, node: NodeId, style: u32) {
+        self.place(Class::Inline);
+        let rec = self.record(Kind::Break, style, Some(node));
+        self.link_top(rec);
+        if let Some(b) = self.buf() {
+            b.text.push('\n');
+            b.space = true;
+        }
+    }
+
+    // ----- text -----
+
+    fn buf(&mut self) -> Option<&mut Buf> {
+        let i = self.base();
+        self.ctx.get_mut(i)?.buf.as_mut()
+    }
+
+    fn text(&mut self, text: &str, style: u32, deco: u32, node: Option<NodeId>) {
+        if text.is_empty() {
+            return;
+        }
+        let st = self.styles[style as usize].text.clone();
+        let ws = st.white_space;
+        if text.bytes().all(is_space) {
+            let c = &self.ctx[self.base()];
+            if c.tableish() || c.flexish() {
+                return;
+            }
+            let kept = !collapses(ws) || (ws == WhiteSpace::PreLine && text.contains('\n'));
+            let at_start = c.mode != Mode::Inline || c.buf.as_ref().is_none_or(|b| b.space);
+            if at_start && !kept {
+                return;
+            }
+        }
+        self.place(Class::Inline);
+        let Some(buf) = self.buf() else { return };
+        let start = buf.text.len();
+        let changed;
+        let text = match st.text_transform {
+            TextTransform::None => text,
+            t => {
+                changed = transform(text, t, buf.text.chars().next_back());
+                &changed
+            }
+        };
+        append(buf, text, ws);
+        let len = buf.text.len() - start;
+        if len == 0 || start + len > u32::MAX as usize / 2 {
+            return;
+        }
+        let mut rec = BoxRec::new(Kind::Text, style, node);
+        rec.first = start as u32;
+        rec.aux = len as u32;
+        rec.deco = deco;
+        self.link_top(rec);
+    }
+
+    /// Stores text that is not part of a line.
+    fn keep_text(&mut self, text: &str) -> (u32, u32) {
+        let start = self.tree.text.len() as u32;
+        push_text(&mut self.tree.text, text);
+        (start, text.len() as u32)
+    }
+
+    // ----- contexts -----
+
+    fn top(&self) -> &Ctx {
+        // The initial containing block stays open until the end.
+        &self.ctx[self.ctx.len() - 1]
+    }
+
+    /// Index of the innermost open box that is not inline.
+    fn base(&self) -> usize {
+        self.ctx
+            .iter()
+            .rposition(|c| c.kind != Kind::Inline)
+            .unwrap_or(0)
+    }
+
+    fn record(&self, kind: Kind, style: u32, node: Option<NodeId>) -> BoxRec {
+        let mut rec = BoxRec::new(kind, style, node);
+        let st = &self.styles[style as usize];
+        let l = &*st.layout;
+        if kind == Kind::Inline || kind == Kind::Text || kind == Kind::Break {
+            return rec;
+        }
+        match l.position {
+            Position::Absolute | Position::Fixed => rec.flags |= ABS | BFC,
+            _ if l.float != Float::None => rec.flags |= FLOAT | BFC,
+            _ => {}
+        }
+        let clip = clips(st)
+            && !matches!(
+                kind,
+                Kind::RowGroup | Kind::Row | Kind::Column | Kind::ColumnGroup
+            );
+        if clip {
+            rec.flags |= CLIP;
+            let scrolls = |o| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+            if scrolls(l.overflow_x) || scrolls(l.overflow_y) {
+                rec.flags |= BFC;
+            }
+        }
+        if !matches!(kind, Kind::Block | Kind::RowGroup | Kind::Row)
+            || matches!(l.display, Display::FlowRoot | Display::TableCaption)
+            || (l.display.is_inline_level() && l.display != Display::Inline)
+            || st.rare.column_count.is_some()
+            || st.rare.column_width.is_some()
+        {
+            rec.flags |= BFC;
+        }
+        if l.position != Position::Static
+            || st.rare.opacity < 1.0
+            || !st.rare.transform.is_empty()
+        {
+            rec.flags |= LAYER;
+        }
+        rec
+    }
+
+    /// Links a box as the last child of context `i`.
+    fn link(&mut self, i: usize, mut rec: BoxRec) -> u32 {
+        let c = &self.ctx[i];
+        let (parent, last, flex) = (c.id, c.last, c.flexish());
+        rec.parent = parent;
+        let st = &self.styles[rec.style as usize];
+        if flex {
+            rec.flags |= BFC;
+            if st.layout.z_index != ZIndex::Auto {
+                rec.flags |= LAYER;
+            }
+        }
+        let pct = rec.kind != Kind::Text && percent_height(st);
+        let out = rec.flags & ABS != 0;
+        let id = push(&mut self.tree.boxes, rec);
+        if out {
+            self.tree.abs.push(id);
+        }
+        if pct && !out {
+            let at = if self.tree.b(parent).kind == Kind::Inline {
+                self.ctx[self.base()].id
+            } else {
+                parent
+            };
+            self.tree.m(at).flags |= PCT_H;
+        }
+        if last == NONE {
+            self.tree.m(parent).first = id;
+        } else {
+            self.tree.m(last).next = id;
+        }
+        self.ctx[i].last = id;
+        id
+    }
+
+    fn link_top(&mut self, rec: BoxRec) -> u32 {
+        self.link(self.ctx.len() - 1, rec)
+    }
+
+    /// Finds the place for a new box of a class and links it there.
+    fn add(&mut self, mut rec: BoxRec, class: Class) -> u32 {
+        let i = self.place(class);
+        let atomic = class == Class::Inline && rec.kind != Kind::Inline;
+        if atomic {
+            rec.flags |= ATOMIC | BFC;
+        }
+        let id = self.link(i, rec);
+        if atomic {
+            if let Some(b) = self.buf() {
+                b.text.push_str(OBJECT);
+                b.space = false;
+            }
+        }
+        id
+    }
+
+    /// Opens a box for an element.
+    fn open(&mut self, kind: Kind, class: Class, style: u32, node: Option<NodeId>, flags: u16) {
+        let mut ctx = Ctx::new(NONE, style, kind);
+        ctx.node = node;
+        if kind == Kind::Inline {
+            // Gets a box when there is something to put into it.
+            self.ctx.push(ctx);
+            return;
+        }
+        let mut rec = self.record(kind, style, node);
+        rec.flags |= flags;
+        if class == Class::Caption {
+            rec.flags |= CAPTION;
+        }
+        ctx.id = self.add(rec, class);
+        self.ctx.push(ctx);
+    }
+
+    fn push_anon(&mut self, i: usize, kind: Kind) {
+        let variant = match kind {
+            Kind::Table => TABLE,
+            Kind::Row => ROW,
+            Kind::Cell => CELL,
+            _ => BLOCK,
+        };
+        let style = self.derive(self.ctx[i].style, variant);
+        let mut rec = BoxRec::new(kind, style, None);
+        if matches!(kind, Kind::Table | Kind::Cell) {
+            rec.flags |= BFC;
+        }
+        let id = self.link(i, rec);
+        let mut c = Ctx::new(id, style, kind);
+        c.anon = true;
+        self.ctx.push(c);
+    }
+
+    /// Prepares the open boxes for a child of the class and returns the index
+    /// of the one that takes it.
+    fn place(&mut self, class: Class) -> usize {
+        // Each round opens or closes an anonymous box; the longest chain is
+        // table, row, cell.
+        for _ in 0..16 {
+            let b = self.base();
+            let (kind, anon, mode) = (self.ctx[b].kind, self.ctx[b].anon, self.ctx[b].mode);
+            let (tableish, flexish) = (self.ctx[b].tableish(), self.ctx[b].flexish());
+            if matches!(class, Class::Part(_) | Class::Caption) {
+                if accepts(kind, class) {
+                    return b;
+                }
+                if tableish && !anon {
+                    let wrap = match (kind, class) {
+                        (Kind::Table | Kind::RowGroup, Class::Part(Kind::Cell)) => Kind::Row,
+                        (Kind::ColumnGroup, _) => return b,
+                        _ if kind == Kind::Row => Kind::Cell,
+                        _ => Kind::Row,
+                    };
+                    self.push_anon(b, wrap);
+                    continue;
+                }
+            }
+            if tableish {
+                if class == Class::Oof {
+                    return b;
+                }
+                if anon && b > 0 {
+                    self.close_at(b);
+                } else {
+                    self.push_anon(b, if kind == Kind::Row { Kind::Cell } else { Kind::Row });
+                }
+                continue;
+            }
+            if flexish {
+                match class {
+                    Class::Inline => self.push_anon(b, Kind::Block),
+                    Class::Oof | Class::Block => return b,
+                    _ => {
+                        self.push_anon(b, Kind::Table);
+                    }
+                }
+                continue;
+            }
+            // A block container.
+            if class == Class::Inline || class == Class::Oof {
+                if b + 1 < self.ctx.len() {
+                    self.materialize(b);
+                    let b = self.base();
+                    self.ctx[b].has_inline = true;
+                    return self.ctx.len() - 1;
+                }
+                if class == Class::Oof {
+                    return b;
+                }
+                if mode == Mode::Block {
+                    self.push_anon(b, Kind::Block);
+                    continue;
+                }
+                self.start_inline(b);
+                return b;
+            }
+            self.suspend(b);
+            if anon && b > 0 {
+                let next = self.ctx.len();
+                self.close_at(b);
+                debug_assert!(self.ctx.len() < next);
+                continue;
+            }
+            if mode == Mode::Inline {
+                self.wrap(b);
+            }
+            self.ctx[b].mode = Mode::Block;
+            if class == Class::Block {
+                return b;
+            }
+            self.push_anon(b, Kind::Table);
+        }
+        self.base()
+    }
+
+    fn start_inline(&mut self, b: usize) {
+        if self.ctx[b].buf.is_none() {
+            let text = self.spare.pop().unwrap_or_default();
+            self.ctx[b].buf = Some(Buf { text, space: true });
+        }
+        self.ctx[b].mode = Mode::Inline;
+        self.ctx[b].has_inline = true;
+    }
+
+    /// Gives every open inline box above `b` a box to put content into.
+    fn materialize(&mut self, b: usize) {
+        let mut b = b;
+        if self.ctx[b].mode == Mode::Block {
+            let above = self.ctx.split_off(b + 1);
+            self.push_anon(b, Kind::Block);
+            self.ctx.extend(above);
+            b += 1;
+        }
+        self.start_inline(b);
+        for i in b + 1..self.ctx.len() {
+            if self.ctx[i].id != NONE {
+                continue;
+            }
+            let c = &self.ctx[i];
+            let mut rec = self.record(Kind::Inline, c.style, c.node);
+            if c.split {
+                rec.flags |= NO_START;
+            }
+            let id = self.link(i - 1, rec);
+            self.ctx[i].id = id;
+            self.ctx[i].last = NONE;
+        }
+    }
+
+    /// Ends the current pieces of the inline boxes above `b`: a block follows.
+    fn suspend(&mut self, b: usize) {
+        for i in b + 1..self.ctx.len() {
+            let c = &mut self.ctx[i];
+            c.split = true;
+            if c.id != NONE {
+                self.tree.boxes[c.id as usize].flags |= NO_END;
+                c.id = NONE;
+                c.last = NONE;
+            }
+        }
+    }
+
+    /// Moves the inline content of a block container into an anonymous block.
+    fn wrap(&mut self, b: usize) {
+        if !self.ctx[b].has_inline {
+            self.finish_inline(b, NONE);
+            return;
+        }
+        let (id, style) = (self.ctx[b].id, self.ctx[b].style);
+        let style = self.derive(style, BLOCK);
+        let mut rec = BoxRec::new(Kind::Block, style, None);
+        rec.parent = id;
+        rec.first = self.tree.b(id).first;
+        rec.flags |= self.tree.b(id).flags & PCT_H;
+        let anon = push(&mut self.tree.boxes, rec);
+        let mut c = rec.first;
+        while c != NONE {
+            self.tree.m(c).parent = anon;
+            c = self.tree.b(c).next;
+        }
+        self.tree.m(id).first = anon;
+        self.ctx[b].last = anon;
+        self.finish_inline(b, anon);
+        self.ctx[b].has_inline = false;
+    }
+
+    /// Stores the text of an inline formatting context that belongs to `owner`.
+    fn finish_inline(&mut self, b: usize, owner: u32) {
+        let Some(mut buf) = self.ctx[b].buf.take() else {
+            return;
+        };
+        if owner != NONE {
+            let text = self.tree.text.len() as u32;
+            push_text(&mut self.tree.text, &buf.text);
+            let ifc = push(
+                &mut self.tree.ifcs,
+                Ifc {
+                    text,
+                    text_len: buf.text.len() as u32,
+                    ..Default::default()
+                },
+            );
+            let o = self.tree.m(owner);
+            o.aux = ifc;
+            o.flags |= INLINE_KIDS;
+        }
+        if buf.text.capacity() <= 1 << 16 && self.spare.len() < 8 {
+            buf.text.clear();
+            self.spare.push(buf.text);
+        }
+    }
+
+    /// Closes the context at `i`, leaving suspended inline boxes above it.
+    fn close_at(&mut self, i: usize) {
+        if self.ctx[i].mode == Mode::Inline {
+            let id = self.ctx[i].id;
+            self.finish_inline(i, id);
+        }
+        self.ctx.remove(i);
+    }
+
+    /// Closes the innermost element's box and anonymous boxes inside it.
+    fn close_ctx(&mut self) {
+        while self.ctx.len() > 1 && self.top().anon {
+            self.close_at(self.ctx.len() - 1);
+        }
+        let i = self.ctx.len() - 1;
+        let c = &self.ctx[i];
+        if c.kind == Kind::Inline && c.id == NONE && !c.split {
+            // Nothing inside, but its edges may take space.
+            let st = self.st(c.style);
+            if has_side_edges(&st) || c.node.is_some_and(|n| self.doc.id(n).is_some()) {
+                self.place(Class::Inline);
+                // `place` may have opened an anonymous block below.
+            }
+        }
+        self.close_at(self.ctx.len() - 1);
+    }
+
+    // ----- styles -----
+
+    fn derive(&mut self, style: u32, variant: u8) -> u32 {
+        if let Some(&i) = self.derived.get(&(style, variant)) {
+            return i;
+        }
+        let parent = &self.styles[style as usize];
+        let mut st = parent.anonymous_child(match variant {
+            TABLE => Display::Table,
+            ROW => Display::TableRow,
+            CELL => Display::TableCell,
+            INLINE => Display::Inline,
+            _ => Display::Block,
+        });
+        if variant == GRAY {
+            Rc::make_mut(&mut st.text).color = Rgba::rgb(117, 117, 117);
+        }
+        let i = push(&mut self.styles, Rc::new(st));
+        self.derived.insert((style, variant), i);
+        i
+    }
+
+    // ----- generated content -----
+
+    /// `::before` or `::after`.
+    fn generated(&mut self, node: NodeId, st: &Rc<ComputedStyle>, deco: u32) {
+        let Content::Items(items) = &st.rare.content else {
+            return;
+        };
+        if st.layout.display == Display::None {
+            return;
+        }
+        let key = Rc::as_ptr(st) as usize;
+        let style = match self.pseudo.get(&key) {
+            Some(&i) => i,
+            None => {
+                let i = push(&mut self.styles, st.clone());
+                self.pseudo.insert(key, i);
+                i
+            }
+        };
+        self.count(st);
+        let boxed = st.layout.display != Display::Contents && self.ctx.len() < MAX_DEPTH;
+        if boxed {
+            self.open(box_kind(st.layout.display), class_of(st), style, None, 0);
+            if st.layout.display == Display::ListItem {
+                self.marker(node, style, deco);
+            }
+        }
+        let items = items.clone();
+        for item in items.iter() {
+            match item {
+                ContentItem::String(s) => self.text(s, style, deco, None),
+                ContentItem::Attr(name) => {
+                    if let Some(v) = self.doc.attr_by_name(node, name) {
+                        self.text(v, style, deco, None);
+                    }
+                }
+                ContentItem::Url(url) => {
+                    if let Some(i) = self.images.url_image(url) {
+                        let r = Replaced {
+                            image: Some(i.id),
+                            w: Some(i.size.width),
+                            h: Some(i.size.height),
+                            ratio: (i.size.height > 0.0).then(|| i.size.width / i.size.height),
+                            broken: false,
+                            alt: (0, 0),
+                        };
+                        let aux = push(&mut self.tree.replaced, r);
+                        let inline = self.derive(style, INLINE);
+                        let mut rec = BoxRec::new(Kind::Replaced, inline, None);
+                        rec.aux = aux;
+                        self.add(rec, Class::Inline);
+                    }
+                }
+                ContentItem::Counter(name, kind) => {
+                    let v = self.counter(name).unwrap_or(0);
+                    let t = ordinal(v, kind);
+                    self.text(&t, style, deco, None);
+                }
+                ContentItem::Counters(name, sep, kind) => {
+                    let t: Vec<String> = self
+                        .counters
+                        .iter()
+                        .filter(|c| c.name == *name)
+                        .map(|c| ordinal(c.value, kind))
+                        .collect();
+                    let t = if t.is_empty() {
+                        ordinal(0, kind)
+                    } else {
+                        t.join(sep)
+                    };
+                    self.text(&t, style, deco, None);
+                }
+                ContentItem::OpenQuote => {
+                    let q = if self.quotes == 0 { "\u{201C}" } else { "\u{2018}" };
+                    self.quotes += 1;
+                    self.text(q, style, deco, None);
+                }
+                ContentItem::CloseQuote => {
+                    self.quotes = self.quotes.saturating_sub(1);
+                    let q = if self.quotes == 0 { "\u{201D}" } else { "\u{2019}" };
+                    self.text(q, style, deco, None);
+                }
+                ContentItem::NoOpenQuote => self.quotes += 1,
+                ContentItem::NoCloseQuote => self.quotes = self.quotes.saturating_sub(1),
+            }
+        }
+        if boxed {
+            self.close_ctx();
+        }
+    }
+
+    /// Applies `counter-reset` and `counter-increment`.
+    fn count(&mut self, st: &ComputedStyle) {
+        let depth = self.frames.len();
+        for c in st.rare.counter_reset.iter() {
+            match self
+                .counters
+                .iter_mut()
+                .rev()
+                .take_while(|x| x.depth == depth)
+                .find(|x| x.name == c.name)
+            {
+                Some(x) => x.value = c.value,
+                None => self.counters.push(Counter {
+                    name: c.name.clone(),
+                    value: c.value,
+                    depth,
+                }),
+            }
+        }
+        for c in st.rare.counter_increment.iter() {
+            match self.counters.iter_mut().rev().find(|x| x.name == c.name) {
+                Some(x) => x.value = x.value.saturating_add(c.value),
+                None => self.counters.push(Counter {
+                    name: c.name.clone(),
+                    value: c.value,
+                    depth,
+                }),
+            }
+        }
+    }
+
+    fn counter(&self, name: &str) -> Option<i32> {
+        self.counters
+            .iter()
+            .rev()
+            .find(|c| &*c.name == name)
+            .map(|c| c.value)
+    }
+
+    fn list_start(&self, node: NodeId, ordered: bool) -> (i32, i32) {
+        let doc = self.doc;
+        let start = doc
+            .attr(node, a::START)
+            .and_then(|v| v.trim().parse::<i32>().ok());
+        if ordered && doc.attr(node, a::REVERSED).is_some() {
+            let n = || {
+                let li = |&c: &NodeId| doc.tag(c) == Some(a::LI);
+                doc.children(node).filter(li).count() as i32
+            };
+            return (start.unwrap_or_else(n), -1);
+        }
+        (start.unwrap_or(1), 1)
+    }
+
+    fn marker(&mut self, node: NodeId, style: u32, deco: u32) {
+        let n = self.frames.len();
+        let owner = (n.saturating_sub(8)..n)
+            .rev()
+            .find(|&i| self.frames[i].list.is_some())
+            .or(n.checked_sub(1));
+        let mut value = 1;
+        if let Some(i) = owner {
+            let (next, step) = self.frames[i].list.unwrap_or((1, 1));
+            value = self
+                .doc
+                .attr(node, a::VALUE)
+                .filter(|_| self.doc.tag(node) == Some(a::LI))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(next);
+            self.frames[i].list = Some((value.saturating_add(step), step));
+        }
+        let t = self.styles[style as usize].text.clone();
+        let inside = t.list_style_position == ListStylePosition::Inside;
+        let id = self.top().id;
+        let image = t
+            .list_style_image
+            .as_ref()
+            .and_then(|u| self.images.url_image(u));
+        let kind = if let (Some(i), false) = (image, inside) {
+            MarkerKind::Image(i.id, i.size.width, i.size.height)
+        } else {
+            match &t.list_style_type {
+                ListStyleType::None => return,
+                ListStyleType::Disc if !inside => MarkerKind::Disc,
+                ListStyleType::Circle if !inside => MarkerKind::Circle,
+                ListStyleType::Square if !inside => MarkerKind::Square,
+                kind => {
+                    let mut s = ordinal(value, kind);
+                    match kind {
+                        ListStyleType::Disc
+                        | ListStyleType::Circle
+                        | ListStyleType::Square
+                        | ListStyleType::DisclosureOpen
+                        | ListStyleType::DisclosureClosed => s.push(' '),
+                        ListStyleType::String(_) => {}
+                        _ => s.push_str(". "),
+                    }
+                    if inside {
+                        let before = self.top().kind;
+                        self.text(&s, style, deco, None);
+                        debug_assert_eq!(before, self.ctx[self.base()].kind);
+                        return;
+                    }
+                    let (start, len) = self.keep_text(&s);
+                    MarkerKind::Text(start, len)
+                }
+            }
+        };
+        self.tree.m(id).flags |= MARKER;
+        self.tree.markers.push(Marker {
+            id,
+            kind,
+            baseline: 0.0,
+        });
+    }
+
+    // ----- images in styles -----
+
+    fn style_images(&self) -> HashMap<Rc<str>, ResolvedImage> {
+        let mut out = HashMap::new();
+        for st in &self.styles {
+            for layer in st.visual.background_image.iter() {
+                if let BackgroundImage::Url(u) = layer {
+                    if !out.contains_key(u) {
+                        if let Some(i) = self.images.url_image(u) {
+                            out.insert(u.clone(), i);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+const BLOCK: u8 = 0;
+const TABLE: u8 = 1;
+const ROW: u8 = 2;
+const CELL: u8 = 3;
+const INLINE: u8 = 4;
+/// Placeholder text.
+const GRAY: u8 = 5;
+
+fn box_kind(d: Display) -> Kind {
+    match d {
+        Display::Inline => Kind::Inline,
+        Display::Flex | Display::InlineFlex => Kind::Flex,
+        Display::Grid | Display::InlineGrid => Kind::Grid,
+        Display::Table | Display::InlineTable => Kind::Table,
+        Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
+            Kind::RowGroup
+        }
+        Display::TableRow => Kind::Row,
+        Display::TableCell => Kind::Cell,
+        Display::TableColumn => Kind::Column,
+        Display::TableColumnGroup => Kind::ColumnGroup,
+        _ => Kind::Block,
+    }
+}
+
+fn class_of(st: &ComputedStyle) -> Class {
+    let l = &*st.layout;
+    if l.float != Float::None || matches!(l.position, Position::Absolute | Position::Fixed) {
+        return Class::Oof;
+    }
+    if l.display.is_inline_level() {
+        return Class::Inline;
+    }
+    match l.display {
+        Display::TableCaption => Class::Caption,
+        d => match box_kind(d) {
+            k @ (Kind::RowGroup | Kind::Row | Kind::Cell | Kind::Column | Kind::ColumnGroup) => {
+                Class::Part(k)
+            }
+            _ => Class::Block,
+        },
+    }
+}
+
+/// Appends text with its white space processed.
+fn append(buf: &mut Buf, text: &str, ws: WhiteSpace) {
+    let out = &mut buf.text;
+    if !collapses(ws) {
+        if text.contains('\r') {
+            out.push_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        } else {
+            out.push_str(text);
+        }
+        if !text.is_empty() {
+            buf.space = text.ends_with('\n');
+        }
+        return;
+    }
+    let own = out.len();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_space(bytes[i]) {
+            let mut lines = 0;
+            while i < bytes.len() && is_space(bytes[i]) {
+                lines += usize::from(bytes[i] == b'\n');
+                i += 1;
+            }
+            if ws == WhiteSpace::PreLine && lines > 0 {
+                if out.len() > own && out.ends_with(' ') {
+                    out.pop();
+                }
+                out.extend(std::iter::repeat_n('\n', lines));
+                buf.space = true;
+            } else if !buf.space {
+                out.push(' ');
+                buf.space = true;
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !is_space(bytes[i]) {
+            i += 1;
+        }
+        // Splits next to ASCII, so on character boundaries.
+        out.push_str(text.get(start..i).unwrap_or(""));
+        buf.space = false;
+    }
+}
+
+fn transform(text: &str, t: TextTransform, before: Option<char>) -> String {
+    match t {
+        TextTransform::Uppercase => text.to_uppercase(),
+        TextTransform::Lowercase => text.to_lowercase(),
+        TextTransform::Capitalize => {
+            let mut inside = before.is_some_and(|c| c.is_alphanumeric());
+            let mut out = String::with_capacity(text.len());
+            for c in text.chars() {
+                let word = c.is_alphanumeric() || (inside && (c == '\'' || c == '\u{2019}'));
+                if word && !inside {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.push(c);
+                }
+                inside = word;
+            }
+            out
+        }
+        TextTransform::None => text.to_owned(),
+    }
+}
+
+/// A counter value in a counter style, without its suffix.
+pub fn ordinal(value: i32, kind: &ListStyleType) -> String {
+    fn alphabetic(value: i32, first: u32, count: u32) -> Option<String> {
+        let mut n = u32::try_from(value).ok().filter(|n| *n > 0)?;
+        let mut out = Vec::new();
+        while n > 0 {
+            n -= 1;
+            out.push(char::from_u32(first + n % count)?);
+            n /= count;
+        }
+        Some(out.iter().rev().collect())
+    }
+    fn roman(value: i32) -> Option<String> {
+        const DIGITS: [(i32, &str); 13] = [
+            (1000, "m"),
+            (900, "cm"),
+            (500, "d"),
+            (400, "cd"),
+            (100, "c"),
+            (90, "xc"),
+            (50, "l"),
+            (40, "xl"),
+            (10, "x"),
+            (9, "ix"),
+            (5, "v"),
+            (4, "iv"),
+            (1, "i"),
+        ];
+        let mut n = Some(value).filter(|v| (1..4000).contains(v))?;
+        let mut out = String::new();
+        for (v, s) in DIGITS {
+            while n >= v {
+                out.push_str(s);
+                n -= v;
+            }
+        }
+        Some(out)
+    }
+    let special = match kind {
+        ListStyleType::None => Some(String::new()),
+        ListStyleType::Disc => Some("\u{2022}".into()),
+        ListStyleType::Circle => Some("\u{25E6}".into()),
+        ListStyleType::Square => Some("\u{25AA}".into()),
+        ListStyleType::DisclosureOpen => Some("\u{25BE}".into()),
+        ListStyleType::DisclosureClosed => Some("\u{25B8}".into()),
+        ListStyleType::String(s) => Some(s.to_string()),
+        ListStyleType::DecimalLeadingZero => Some(match value {
+            0..=9 => format!("0{value}"),
+            -9..=-1 => format!("-0{}", -value),
+            _ => value.to_string(),
+        }),
+        ListStyleType::LowerAlpha => alphabetic(value, 'a' as u32, 26),
+        ListStyleType::UpperAlpha => alphabetic(value, 'A' as u32, 26),
+        ListStyleType::LowerGreek => {
+            // Skips the final sigma.
+            alphabetic(value, 0x3B1, 24).map(|s| {
+                s.chars()
+                    .map(|c| match c {
+                        '\u{3C2}'..='\u{3C8}' => char::from_u32(c as u32 + 1).unwrap_or(c),
+                        c => c,
+                    })
+                    .collect()
+            })
+        }
+        ListStyleType::LowerRoman => roman(value),
+        ListStyleType::UpperRoman => roman(value).map(|s| s.to_uppercase()),
+        ListStyleType::Decimal | ListStyleType::Named(_) => None,
+    };
+    special.unwrap_or_else(|| value.to_string())
+}

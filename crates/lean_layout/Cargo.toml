@@ -4,5 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Box tree, layout and display list construction for Leanium"
 
 [dependencies]
+lean_dom = { path = "../lean_dom" }
+lean_style = { path = "../lean_style" }
+lean_paint = { path = "../lean_paint" }
+# Flexbox and grid algorithms, driven through their low-level tree traits.
+taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "grid"] }
+# Break opportunities (UAX #14).
+unicode-linebreak = "0.1.5"
+# Bidi levels across inline boxes (UAX #9); lean_paint already uses it.
+unicode-bidi = "0.3"
+# Moves deep recursion to a fresh stack segment.
+stacker = "0.1"

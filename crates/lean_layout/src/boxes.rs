@@ -1,0 +1,396 @@
+//! The box tree: one arena of small records addressed by `u32`.
+
+use lean_dom::NodeId;
+use lean_paint::ImageId;
+
+/// "No box" / "no index".
+pub const NONE: u32 = u32::MAX;
+
+/// What a box is. The outer role (float, atomic inline, ...) is in the flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    /// Block container: holds block-level boxes, or inline content if
+    /// [`INLINE_KIDS`] is set (`aux` is then an index into `Tree::ifcs`).
+    Block,
+    /// Inline box (`<span>`), possibly one of several pieces.
+    Inline,
+    /// Text: `first` is the offset in the formatting context's text, `aux` the length.
+    Text,
+    /// `<br>`; one byte of text.
+    Break,
+    /// Replaced content; `aux` indexes `Tree::replaced`.
+    Replaced,
+    /// Form control with natural size; `aux` indexes `Tree::controls`. Its
+    /// only child, if any, is a block with the value text.
+    Control,
+    Flex,
+    Grid,
+    /// `aux` indexes `Tree::tables` once laid out.
+    Table,
+    RowGroup,
+    Row,
+    Cell,
+    Column,
+    ColumnGroup,
+}
+
+pub const FLOAT: u16 = 1;
+/// `position: absolute | fixed`.
+pub const ABS: u16 = 1 << 1;
+/// Inline-level box that is laid out on its own (inline-block, image, ...).
+pub const ATOMIC: u16 = 1 << 2;
+/// The children are inline-level.
+pub const INLINE_KIDS: u16 = 1 << 3;
+/// Establishes an independent formatting context.
+pub const BFC: u16 = 1 << 4;
+/// A child has a percentage height.
+pub const PCT_H: u16 = 1 << 5;
+/// Painted by the stacking context instead of its parent.
+pub const LAYER: u16 = 1 << 6;
+/// Piece of a split inline box without its left edge.
+pub const NO_START: u16 = 1 << 7;
+/// Piece of a split inline box without its right edge.
+pub const NO_END: u16 = 1 << 8;
+/// Has an outside list marker.
+pub const MARKER: u16 = 1 << 9;
+/// Something in the subtree reaches outside the border box.
+pub const OVERFLOWS: u16 = 1 << 10;
+/// Clips its content to the padding box.
+pub const CLIP: u16 = 1 << 11;
+/// `<button>`: content is centred vertically.
+pub const BUTTON: u16 = 1 << 12;
+/// A float is painted somewhere in the subtree (outside of layers).
+pub const FLOATS_IN: u16 = 1 << 13;
+/// Borders come from `Tree::collapsed`.
+pub const COLLAPSED: u16 = 1 << 14;
+/// Table caption.
+pub const CAPTION: u16 = 1 << 15;
+
+/// A box. `x`/`y` give the border box relative to the border box of the nearest
+/// ancestor that is not [`Kind::Inline`].
+#[derive(Clone, Copy, Debug)]
+pub struct BoxRec {
+    pub next: u32,
+    pub parent: u32,
+    pub first: u32,
+    pub aux: u32,
+    /// Arena index of the DOM node; 0 for anonymous boxes.
+    pub node: u32,
+    pub style: u32,
+    /// Text: decoration chain, see `Tree::decos`. Table cells: `colspan`
+    /// in the upper and `rowspan` in the lower half. Columns: `span`.
+    pub deco: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub kind: Kind,
+    pub flags: u16,
+}
+
+impl BoxRec {
+    pub fn new(kind: Kind, style: u32, node: Option<NodeId>) -> Self {
+        BoxRec {
+            next: NONE,
+            parent: NONE,
+            first: NONE,
+            aux: NONE,
+            node: node.map_or(0, |n| n.index() as u32),
+            style,
+            deco: NONE,
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+            kind,
+            flags: 0,
+        }
+    }
+
+    pub fn has(&self, flag: u16) -> bool {
+        self.flags & flag != 0
+    }
+
+    pub fn in_flow(&self) -> bool {
+        self.flags & (FLOAT | ABS) == 0
+    }
+}
+
+/// Inline formatting context: its text and its lines.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ifc {
+    pub text: u32,
+    pub text_len: u32,
+    pub line_start: u32,
+    pub line_end: u32,
+}
+
+/// A line box. `y` is relative to the block container.
+#[derive(Clone, Copy, Debug)]
+pub struct Line {
+    pub frag_start: u32,
+    pub frag_end: u32,
+    pub y: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FragKind {
+    /// `a..a+b` in `Tree::text`, baseline at (`x`, `y`).
+    Text,
+    /// Background and border of an inline box: `h` is its height, `b` the edge flags.
+    Box,
+    /// An atomic inline; its position is in the box record.
+    Atom,
+}
+
+/// A piece of a line.
+#[derive(Clone, Copy, Debug)]
+pub struct Frag {
+    pub id: u32,
+    pub a: u32,
+    pub b: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    /// Text: extra space per space character. Box: height.
+    pub h: f32,
+    pub kind: FragKind,
+    pub rtl: bool,
+    /// The text continues with an ellipsis.
+    pub ellipsis: bool,
+}
+
+/// Natural size of replaced content and its picture.
+#[derive(Clone, Copy, Debug)]
+pub struct Replaced {
+    pub image: Option<ImageId>,
+    pub w: Option<f32>,
+    pub h: Option<f32>,
+    pub ratio: Option<f32>,
+    /// Draw a frame because the image is missing.
+    pub broken: bool,
+    /// Alternative text in `Tree::text`.
+    pub alt: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlKind {
+    Text,
+    TextArea,
+    Select,
+    Check,
+    Radio,
+    Range,
+    Color,
+    Progress,
+    Meter,
+    /// Button-like `<input>`.
+    Push,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Control {
+    pub kind: ControlKind,
+    /// Natural width in average characters; 0: as wide as `measure` or the value.
+    pub cols: f32,
+    /// Natural height in lines.
+    pub rows: f32,
+    /// The text that sets the width, in `Tree::text`.
+    pub measure: (u32, u32),
+    /// Checked state, or a fraction for bars and sliders; negative is "unknown".
+    pub value: f32,
+}
+
+/// The part of a table box without captions, relative to the box.
+#[derive(Clone, Copy, Debug)]
+pub struct TableArea {
+    pub y: f32,
+    pub h: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MarkerKind {
+    Disc,
+    Circle,
+    Square,
+    /// Range in `Tree::text`.
+    Text(u32, u32),
+    Image(ImageId, f32, f32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Marker {
+    pub id: u32,
+    pub kind: MarkerKind,
+    /// Relative to the list item.
+    pub baseline: f32,
+}
+
+/// An element whose text decoration applies to the text below it.
+#[derive(Clone, Copy, Debug)]
+pub struct Deco {
+    pub parent: u32,
+    pub style: u32,
+}
+
+/// Used borders of a box in the collapsing model: top, right, bottom, left.
+#[derive(Clone, Copy, Debug)]
+pub struct CollapsedBorder {
+    pub id: u32,
+    pub width: [f32; 4],
+    /// The box whose border won, and which of its sides.
+    pub from: [(u32, u8); 4],
+}
+
+/// A box painted by a stacking context.
+#[derive(Clone, Copy, Debug)]
+pub struct Layer {
+    /// The stacking context's box.
+    pub owner: u32,
+    pub z: i32,
+    pub id: u32,
+}
+
+/// Everything layout produces, in flat vectors.
+#[derive(Default)]
+pub struct Tree {
+    pub boxes: Vec<BoxRec>,
+    /// White-space processed text of all inline formatting contexts, markers, ...
+    pub text: String,
+    pub ifcs: Vec<Ifc>,
+    pub lines: Vec<Line>,
+    pub frags: Vec<Frag>,
+    pub replaced: Vec<Replaced>,
+    pub controls: Vec<Control>,
+    pub tables: Vec<TableArea>,
+    pub markers: Vec<Marker>,
+    pub decos: Vec<Deco>,
+    pub collapsed: Vec<CollapsedBorder>,
+    pub layers: Vec<Layer>,
+    /// Absolutely positioned boxes, ancestors first.
+    pub abs: Vec<u32>,
+}
+
+/// Appends; beyond 1 MB the vector grows by 1 MB (or an eighth) at a time.
+pub fn push<T>(v: &mut Vec<T>, item: T) -> u32 {
+    let size = size_of::<T>().max(1);
+    if v.len() == v.capacity() && v.len() * size >= 1 << 20 {
+        v.reserve_exact(((1 << 20) / size).max(v.len() / 8));
+    }
+    v.push(item);
+    (v.len() - 1) as u32
+}
+
+/// `push_str` with the same growth rule.
+pub fn push_text(s: &mut String, t: &str) {
+    if s.len() + t.len() > s.capacity() && s.len() >= 1 << 20 {
+        s.reserve_exact((1 << 20).max(t.len()).max(s.len() / 8));
+    }
+    s.push_str(t);
+}
+
+impl Tree {
+    pub fn b(&self, id: u32) -> &BoxRec {
+        &self.boxes[id as usize]
+    }
+
+    pub fn m(&mut self, id: u32) -> &mut BoxRec {
+        &mut self.boxes[id as usize]
+    }
+
+    pub fn children(&self, id: u32) -> Kids<'_> {
+        Kids {
+            tree: self,
+            at: self.b(id).first,
+        }
+    }
+
+    /// The nearest ancestor that `x`/`y` are relative to.
+    pub fn frame_of(&self, id: u32) -> u32 {
+        let mut p = self.b(id).parent;
+        while p != NONE && self.b(p).kind == Kind::Inline {
+            p = self.b(p).parent;
+        }
+        p
+    }
+
+    /// Sum of offsets from `id` up to, not including, `top`'s own offset.
+    pub fn offset_to(&self, id: u32, top: u32) -> (f32, f32) {
+        let (mut x, mut y, mut at) = (0.0, 0.0, id);
+        while at != top && at != NONE {
+            let b = self.b(at);
+            x += b.x;
+            y += b.y;
+            at = self.frame_of(at);
+        }
+        (x, y)
+    }
+
+    pub fn collapsed_border(&self, id: u32) -> Option<&CollapsedBorder> {
+        let i = self.collapsed.binary_search_by_key(&id, |c| c.id).ok()?;
+        self.collapsed.get(i)
+    }
+
+    pub fn memory(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        bytes(&self.boxes)
+            + self.text.capacity()
+            + bytes(&self.ifcs)
+            + bytes(&self.lines)
+            + bytes(&self.frags)
+            + bytes(&self.replaced)
+            + bytes(&self.controls)
+            + bytes(&self.tables)
+            + bytes(&self.markers)
+            + bytes(&self.decos)
+            + bytes(&self.collapsed)
+            + bytes(&self.layers)
+            + bytes(&self.abs)
+    }
+
+    pub fn shrink(&mut self) {
+        self.boxes.shrink_to_fit();
+        self.text.shrink_to_fit();
+        self.ifcs.shrink_to_fit();
+        self.lines.shrink_to_fit();
+        self.frags.shrink_to_fit();
+        self.tables.shrink_to_fit();
+        self.markers.shrink_to_fit();
+        self.layers.shrink_to_fit();
+    }
+}
+
+pub struct Kids<'a> {
+    tree: &'a Tree,
+    at: u32,
+}
+
+impl Iterator for Kids<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.at == NONE {
+            return None;
+        }
+        let id = self.at;
+        self.at = self.tree.b(id).next;
+        Some(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_sizes_are_pinned() {
+        assert_eq!(size_of::<BoxRec>(), 48);
+        assert_eq!(size_of::<Line>(), 16);
+        assert_eq!(size_of::<Frag>(), 32);
+        assert_eq!(size_of::<Ifc>(), 16);
+    }
+}

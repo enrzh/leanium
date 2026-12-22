@@ -1,0 +1,290 @@
+//! Font data per text style and the cache of shaped text.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
+
+use lean_paint::{
+    BaseDirection, FontContext, FontFamily, FontRequest, GenericFamily, ShapeOptions, ShapedRun,
+};
+use lean_style::{ComputedStyle, FontStyle, LineHeight, TextStyle};
+
+use crate::boxes::NONE;
+
+/// Bytes of shaped text kept while laying out and painting.
+const SHAPE_BUDGET: usize = 2 << 20;
+
+/// What layout needs to know about a text style.
+#[derive(Clone, Copy, Debug)]
+pub struct FontInfo {
+    pub request: u32,
+    pub size: f32,
+    /// Content area above and below the baseline.
+    pub ascent: f32,
+    pub descent: f32,
+    /// Extent of an inline box above and below the baseline: the content
+    /// area plus half the leading on each side.
+    pub above: f32,
+    pub below: f32,
+    pub x_height: f32,
+    pub space: f32,
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+}
+
+impl FontInfo {
+    pub fn line_height(&self) -> f32 {
+        self.above + self.below
+    }
+}
+
+type Shaped = Rc<[ShapedRun]>;
+
+struct Entry {
+    info: u32,
+    rtl: bool,
+    text: Box<str>,
+    runs: Shaped,
+}
+
+/// Keys are hashes already.
+#[derive(Default)]
+struct Identity(u64);
+
+impl Hasher for Identity {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = v;
+    }
+}
+
+type Shelf = HashMap<u64, Entry, BuildHasherDefault<Identity>>;
+
+pub struct TextCache {
+    /// Font info per style index.
+    by_style: Vec<u32>,
+    by_text: HashMap<usize, u32>,
+    infos: Vec<FontInfo>,
+    requests: Vec<FontRequest>,
+    /// Two generations: when `young` is full it replaces `old`.
+    young: Shelf,
+    old: Shelf,
+    young_bytes: usize,
+    old_bytes: usize,
+}
+
+fn hash(info: u32, rtl: bool, text: &str) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = (u64::from(info) << 1 | u64::from(rtl)).wrapping_mul(K) ^ text.len() as u64;
+    let mut chunks = text.as_bytes().chunks_exact(8);
+    for c in &mut chunks {
+        let v = u64::from_le_bytes(c.try_into().unwrap_or([0; 8]));
+        h = (h.rotate_left(23) ^ v).wrapping_mul(K);
+    }
+    for b in chunks.remainder() {
+        h = (h.rotate_left(9) ^ u64::from(*b)).wrapping_mul(K);
+    }
+    h ^ (h >> 29)
+}
+
+impl TextCache {
+    pub fn new(styles: usize) -> Self {
+        TextCache {
+            by_style: vec![NONE; styles],
+            by_text: HashMap::new(),
+            infos: Vec::new(),
+            requests: Vec::new(),
+            young: Shelf::default(),
+            old: Shelf::default(),
+            young_bytes: 0,
+            old_bytes: 0,
+        }
+    }
+
+    /// Index of the font info for a style.
+    pub fn index(&mut self, style: u32, styles: &[Rc<ComputedStyle>], fonts: &FontContext) -> u32 {
+        let known = self.by_style[style as usize];
+        if known != NONE {
+            return known;
+        }
+        let text = &styles[style as usize].text;
+        // The styles outlive this cache, so addresses are not reused.
+        let key = Rc::as_ptr(text) as usize;
+        let i = match self.by_text.get(&key) {
+            Some(&i) => i,
+            None => {
+                let info = self.measure(text, fonts);
+                self.infos.push(info);
+                let i = self.infos.len() as u32 - 1;
+                self.by_text.insert(key, i);
+                i
+            }
+        };
+        self.by_style[style as usize] = i;
+        i
+    }
+
+    pub fn info(&mut self, style: u32, styles: &[Rc<ComputedStyle>], fonts: &FontContext) -> FontInfo {
+        let i = self.index(style, styles, fonts);
+        self.infos[i as usize]
+    }
+
+    fn measure(&mut self, t: &TextStyle, fonts: &FontContext) -> FontInfo {
+        let request = request(t);
+        let size = if t.font_size.is_finite() {
+            t.font_size.clamp(0.0, 10_000.0)
+        } else {
+            16.0
+        };
+        let id = fonts.primary_font(&request, size);
+        let m = id.map(|id| fonts.metrics(id, size)).unwrap_or_default();
+        let (mut ascent, descent, gap) = (m.ascent.round(), m.descent.round(), m.line_gap.round());
+        if cfg!(target_os = "macos") {
+            // Browsers on macOS give these three old families more room, and
+            // pages are designed around the resulting line heights.
+            let name = id.and_then(|id| fonts.family_name(id)).unwrap_or_default();
+            if matches!(&*name, "Times" | "Helvetica" | "Courier") {
+                ascent += ((ascent + descent) * 0.15 + 0.5).floor();
+            }
+        }
+        let content = ascent + descent;
+        let line = match t.line_height {
+            LineHeight::Normal => content + gap,
+            LineHeight::Number(n) => n * size,
+            LineHeight::Px(v) => v,
+        };
+        let line = if line.is_finite() { line.clamp(0.0, 1e6) } else { content };
+        let above = ascent + ((line - content) / 2.0).floor();
+        let space = fonts
+            .shape(" ", &request, size)
+            .first()
+            .map_or(size / 4.0, |r| r.advance);
+        let known = self.requests.iter().position(|r| *r == request);
+        let request = known.unwrap_or_else(|| {
+            self.requests.push(request);
+            self.requests.len() - 1
+        }) as u32;
+        FontInfo {
+            request,
+            size,
+            ascent,
+            descent,
+            above,
+            below: line - above,
+            x_height: if m.x_height > 0.0 { m.x_height } else { size / 2.0 },
+            space: space + t.word_spacing,
+            letter_spacing: t.letter_spacing,
+            word_spacing: t.word_spacing,
+        }
+    }
+
+    /// Shapes text of one style and direction.
+    pub fn shape(&mut self, info: u32, rtl: bool, text: &str, fonts: &FontContext) -> Shaped {
+        let key = hash(info, rtl, text);
+        let fits = |e: &Entry| e.info == info && e.rtl == rtl && *e.text == *text;
+        if let Some(e) = self.young.get(&key).filter(|e| fits(e)) {
+            return e.runs.clone();
+        }
+        let entry = match self.old.remove(&key) {
+            Some(e) => {
+                self.old_bytes = self.old_bytes.saturating_sub(bytes(&e));
+                Some(e).filter(fits)
+            }
+            None => None,
+        };
+        let entry = entry.unwrap_or_else(|| {
+            let i = self.infos[info as usize];
+            let options = ShapeOptions {
+                direction: if rtl { BaseDirection::Rtl } else { BaseDirection::Ltr },
+                letter_spacing: i.letter_spacing,
+                word_spacing: i.word_spacing,
+                ..Default::default()
+            };
+            let request = &self.requests[i.request as usize];
+            Entry {
+                info,
+                rtl,
+                text: text.into(),
+                runs: fonts.shape_with(text, request, i.size, &options).into(),
+            }
+        });
+        let runs = entry.runs.clone();
+        let size = bytes(&entry);
+        if self.young_bytes + size > SHAPE_BUDGET / 2 {
+            self.old = std::mem::take(&mut self.young);
+            self.old_bytes = std::mem::take(&mut self.young_bytes);
+        }
+        if size <= SHAPE_BUDGET / 2 {
+            self.young_bytes += size;
+            if let Some(e) = self.young.insert(key, entry) {
+                self.young_bytes = self.young_bytes.saturating_sub(bytes(&e));
+            }
+        }
+        runs
+    }
+
+    pub fn purge(&mut self) {
+        self.young = Shelf::default();
+        self.old = Shelf::default();
+        (self.young_bytes, self.old_bytes) = (0, 0);
+    }
+
+    /// Drops the older half after layout.
+    pub fn trim(&mut self) {
+        if self.old_bytes > 0 {
+            self.old = Shelf::default();
+            self.old_bytes = 0;
+        }
+    }
+
+    pub fn memory(&self) -> usize {
+        self.by_style.capacity() * 4
+            + self.by_text.capacity() * 16
+            + self.infos.capacity() * size_of::<FontInfo>()
+            + self.requests.capacity() * size_of::<FontRequest>()
+            + (self.young.capacity() + self.old.capacity()) * 8
+            + self.young_bytes
+            + self.old_bytes
+    }
+}
+
+fn bytes(e: &Entry) -> usize {
+    size_of::<Entry>()
+        + e.text.len()
+        + e.runs
+            .iter()
+            .map(|r| size_of::<ShapedRun>() + r.glyphs.capacity() * size_of::<lean_paint::Glyph>())
+            .sum::<usize>()
+}
+
+fn request(t: &TextStyle) -> FontRequest {
+    use lean_style::FontFamily as F;
+    let mut families: Vec<FontFamily> = t
+        .font_family
+        .iter()
+        .map(|f| match f {
+            F::Named(n) => FontFamily::Named(n.to_string()),
+            F::Serif => FontFamily::Generic(GenericFamily::Serif),
+            F::SansSerif => FontFamily::Generic(GenericFamily::SansSerif),
+            F::Monospace => FontFamily::Generic(GenericFamily::Monospace),
+            F::Cursive => FontFamily::Generic(GenericFamily::Cursive),
+            F::Fantasy => FontFamily::Generic(GenericFamily::Fantasy),
+            F::SystemUi => FontFamily::Generic(GenericFamily::SystemUi),
+            F::Emoji => FontFamily::Generic(GenericFamily::Emoji),
+            F::Math => FontFamily::Generic(GenericFamily::Math),
+        })
+        .collect();
+    if families.is_empty() {
+        families.push(FontFamily::Generic(GenericFamily::Serif));
+    }
+    FontRequest::new(families)
+        .with_weight(t.font_weight)
+        .with_italic(t.font_style != FontStyle::Normal)
+}

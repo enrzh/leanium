@@ -1,0 +1,770 @@
+//! Tables: CSS 2.2 chapter 17 with the column width algorithm of CSS Tables 3.
+
+use std::rc::Rc;
+
+use lean_style::{
+    BorderCollapse, BorderStyle, CaptionSide, Direction, Display, Size as Dim, TableLayout,
+    VerticalAlign,
+};
+
+use crate::boxes::*;
+use crate::engine::{finite, Cb, Edges, Engine, Laid};
+
+/// Columns made by `colspan` alone.
+const MAX_COLUMNS: u32 = 1000;
+
+#[derive(Clone, Copy, Debug)]
+struct Cell {
+    id: u32,
+    row: u32,
+    col: u32,
+    rows: u32,
+    cols: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    id: u32,
+    /// Its row group, or `NONE`.
+    group: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Column {
+    min: f32,
+    max: f32,
+    /// A width in px was given.
+    fixed: bool,
+    percent: f32,
+}
+
+/// The slots of a table. Computed once per table.
+#[derive(Debug, Default)]
+pub struct Grid {
+    rows: Vec<Row>,
+    /// In row order.
+    cells: Vec<Cell>,
+    columns: Vec<Column>,
+    captions: Vec<u32>,
+    /// Boxes of `<col>`, with their first column and span.
+    cols: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Clone, Copy)]
+struct Side {
+    width: f32,
+    style: BorderStyle,
+    from: (u32, u8),
+}
+
+impl Engine<'_> {
+    fn collapses(&self, id: u32) -> bool {
+        self.st(id).text.border_collapse == BorderCollapse::Collapse
+    }
+
+    fn spacing(&self, id: u32) -> (f32, f32) {
+        if self.collapses(id) {
+            return (0.0, 0.0);
+        }
+        let s = self.st(id).text.border_spacing;
+        (finite(s.x).max(0.0), finite(s.y).max(0.0))
+    }
+
+    fn slots(&self, id: u32) -> Grid {
+        let mut g = Grid::default();
+        // Header rows come first and footer rows last, wherever they are.
+        let mut groups: [Vec<u32>; 3] = Default::default();
+        let mut column = 0;
+        for c in self.t.children(id) {
+            let b = self.t.b(c);
+            if b.has(CAPTION) {
+                g.captions.push(c);
+                continue;
+            }
+            match b.kind {
+                Kind::RowGroup => {
+                    let i = match self.st(c).layout.display {
+                        Display::TableHeaderGroup => 0,
+                        Display::TableFooterGroup => 2,
+                        _ => 1,
+                    };
+                    groups[i].push(c);
+                }
+                Kind::Row => groups[1].push(c),
+                Kind::Column => add_column(&mut g, c, b.deco, &mut column),
+                Kind::ColumnGroup => {
+                    if b.first == NONE {
+                        add_column(&mut g, c, b.deco, &mut column);
+                    }
+                    for k in self.t.children(c) {
+                        add_column(&mut g, k, self.t.b(k).deco, &mut column);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut count = 0u32;
+        // Per column, the first row that is free again.
+        let mut busy: Vec<u32> = Vec::new();
+        let mut spans: Vec<usize> = Vec::new();
+        for c in groups.iter().flatten().copied() {
+            let grouped = self.t.b(c).kind == Kind::RowGroup;
+            let mut row = if grouped { self.t.b(c).first } else { c };
+            while row != NONE {
+                let b = *self.t.b(row);
+                if b.kind == Kind::Row {
+                    let r = g.rows.len() as u32;
+                    g.rows.push(Row {
+                        id: row,
+                        group: if grouped { c } else { NONE },
+                    });
+                    let mut col = 0u32;
+                    for k in self.t.children(row) {
+                        let cell = self.t.b(k);
+                        if cell.kind != Kind::Cell || !cell.in_flow() {
+                            continue;
+                        }
+                        while busy.get(col as usize).is_some_and(|v| *v > r) {
+                            col += 1;
+                        }
+                        let (cols, rows) = match cell.deco {
+                            NONE => (1, 1),
+                            v => (v >> 16, v & 0xFFFF),
+                        };
+                        let cols = cols.min(MAX_COLUMNS.saturating_sub(col)).max(1);
+                        let rows = if rows == 0 { 65534 } else { rows };
+                        if busy.len() < (col + cols) as usize {
+                            busy.resize((col + cols) as usize, 0);
+                        }
+                        busy[col as usize..(col + cols) as usize].fill(r + rows);
+                        if rows > 1 {
+                            spans.push(g.cells.len());
+                        }
+                        g.cells.push(Cell {
+                            id: k,
+                            row: r,
+                            col,
+                            rows,
+                            cols,
+                        });
+                        col += cols;
+                        count = count.max(col);
+                    }
+                }
+                row = if grouped { b.next } else { NONE };
+            }
+            // Rows outside of a group behave like one group with their
+            // neighbours; only real groups end a rowspan.
+            if grouped {
+                let end = g.rows.len() as u32;
+                for i in spans.drain(..) {
+                    let c = &mut g.cells[i];
+                    c.rows = c.rows.min(end - c.row).max(1);
+                }
+                busy.iter_mut().for_each(|v| *v = (*v).min(end));
+            }
+        }
+        let end = g.rows.len() as u32;
+        for i in spans {
+            let c = &mut g.cells[i];
+            c.rows = c.rows.min(end - c.row).max(1);
+        }
+        let count = count.max(column.min(MAX_COLUMNS));
+        g.columns = vec![Column::default(); count as usize];
+        g
+    }
+
+    /// The slots with the width constraints of each column.
+    fn grid(&mut self, id: u32) -> Rc<Grid> {
+        if let Some(g) = self.grids.get(&id) {
+            return g.clone();
+        }
+        let mut g = self.slots(id);
+        let (gap, _) = self.spacing(id);
+        let fixed = self.is_fixed(id);
+        for &(c, at, span) in &g.cols {
+            let w = &self.st(c).layout.width;
+            let end = ((at + span) as usize).min(g.columns.len());
+            for k in g.columns.get_mut(at as usize..end).unwrap_or_default() {
+                apply_width(k, w, 0.0);
+            }
+        }
+        let mut wide = Vec::new();
+        for (i, c) in g.cells.iter().enumerate() {
+            if fixed && c.row > 0 {
+                break;
+            }
+            if c.cols > 1 {
+                wide.push(i);
+                continue;
+            }
+            let k = &mut g.columns[c.col as usize];
+            let s = self.cell_sizes(c.id, fixed);
+            k.min = k.min.max(s.min);
+            k.max = k.max.max(s.max);
+            k.fixed |= s.fixed;
+            k.percent = k.percent.max(s.percent);
+        }
+        wide.sort_by_key(|&i| g.cells[i].cols);
+        for i in wide {
+            let c = g.cells[i];
+            let s = self.cell_sizes(c.id, fixed);
+            let cols = &mut g.columns[c.col as usize..(c.col + c.cols) as usize];
+            span_over(cols, s, gap * (c.cols - 1) as f32);
+        }
+        for k in &mut g.columns {
+            k.max = k.max.max(k.min);
+        }
+        let g = Rc::new(g);
+        self.grids.insert(id, g.clone());
+        g
+    }
+
+    fn is_fixed(&self, id: u32) -> bool {
+        let l = &self.st(id).layout;
+        l.table_layout == TableLayout::Fixed && l.width != Dim::Auto
+    }
+
+    fn cell_sizes(&mut self, id: u32, fixed: bool) -> Column {
+        let e = self.edges(id, 0.0);
+        let l = &self.st(id).layout;
+        let (min, max) = if fixed { (0.0, 0.0) } else { self.content_sizes(id) };
+        let min = self.clamp_width(id, min, None, 0.0, &e);
+        let mut k = Column {
+            min,
+            max: max.max(min),
+            ..Default::default()
+        };
+        match &l.width {
+            Dim::Length(v) if v.has_percent() => {
+                k.percent = finite(v.resolve(1.0)).clamp(0.0, 1.0);
+            }
+            s => {
+                if let Some(w) = self.width_value(id, s, None, 0.0, &e) {
+                    k.fixed = true;
+                    k.max = w.max(min);
+                }
+            }
+        }
+        k
+    }
+
+    fn frame(&self, id: u32) -> (Edges, f32, f32) {
+        let e = self.edges(id, 0.0);
+        let (x, y) = self.spacing(id);
+        (e, x, y)
+    }
+
+    pub fn table_content_sizes(&mut self, id: u32) -> (f32, f32) {
+        let g = self.grid(id);
+        let (e, gap, _) = self.frame(id);
+        let rest = e.x() + gap * (g.columns.len() + 1) as f32;
+        let min: f32 = g.columns.iter().map(|k| k.min).sum();
+        let (mut others, mut percent, mut max) = (0.0f32, 0.0f32, 0.0f32);
+        for k in &g.columns {
+            if k.percent > 0.0 {
+                percent += k.percent;
+                max = max.max(k.max / k.percent);
+            } else {
+                others += k.max;
+            }
+        }
+        let plain: f32 = g.columns.iter().map(|k| k.max).sum();
+        if percent >= 1.0 && others > 0.0 {
+            max = 1e6;
+        } else if percent > 0.0 && percent < 1.0 {
+            max = max.max(others / (1.0 - percent));
+        }
+        let mut caption = 0.0f32;
+        for &c in &g.captions {
+            caption = caption.max(self.contribution(c).0);
+        }
+        let min = (min + rest).max(caption);
+        (min, (max.max(plain) + rest).max(min))
+    }
+
+    /// Used width of a table with `width: auto`.
+    pub fn table_width(&mut self, id: u32, basis: f32, avail: f32, e: &Edges) -> f32 {
+        let (min, max) = self.content_sizes(id);
+        let w = max.min(avail.max(min));
+        self.clamp_width(id, w, Some(basis), avail, e).max(min)
+    }
+
+    pub fn layout_table(&mut self, id: u32, w: f32, h: Option<f32>, e: &Edges, full: bool) -> Laid {
+        let g = self.grid(id);
+        let (gx, gy) = self.spacing(id);
+        let n = g.columns.len();
+        let gaps = if n == 0 { 0.0 } else { gx * (n + 1) as f32 };
+        let inner = (w - e.x() - gaps).max(0.0);
+        let widths = distribute(&g.columns, inner, self.is_fixed(id));
+        // Left edge of every column, and one more.
+        let mut xs = Vec::with_capacity(n + 1);
+        let mut x = e.left() + gx;
+        for v in &widths {
+            xs.push(x);
+            x += v + gx;
+        }
+        xs.push(x);
+        let rtl = self.st(id).text.direction == Direction::Rtl;
+        let span_x = |c: &Cell| {
+            let (a, z) = (xs[c.col as usize], xs[(c.col + c.cols) as usize] - gx);
+            if rtl {
+                (w - z, z - a)
+            } else {
+                (a, z - a)
+            }
+        };
+
+        let mut y = 0.0;
+        let caption = |side: CaptionSide, y: &mut f32, this: &mut Self| {
+            for &c in &g.captions {
+                if this.st(c).text.caption_side != side {
+                    continue;
+                }
+                let m = this.margins(c, w);
+                let ce = this.edges(c, w);
+                let cw = this.used_width(c, w, w - m[1] - m[3], &ce);
+                let ch = this.layout_root(c, cw, None, Cb { w, h: None }, full).h;
+                let b = this.t.m(c);
+                (b.x, b.y) = (m[3], *y + m[0]);
+                *y += ch + m[0] + m[2];
+            }
+        };
+        caption(CaptionSide::Top, &mut y, self);
+        let area_y = y;
+
+        // Row heights.
+        let mut heights: Vec<f32> = Vec::with_capacity(g.rows.len());
+        // Baseline of each row below its top.
+        let mut bases = vec![0.0f32; g.rows.len()];
+        let mut below = vec![0.0f32; g.rows.len()];
+        for r in &g.rows {
+            let (own, min, _) = self.heights(r.id, None, &Edges::default());
+            heights.push(own.unwrap_or(0.0).max(min));
+        }
+        let mut laid = Vec::with_capacity(g.cells.len());
+        for c in &g.cells {
+            let cw = span_x(c).1;
+            let l = self.layout_root(c.id, cw, None, Cb { w: cw, h: None }, full);
+            let r = c.row as usize;
+            if aligns_baseline(&self.st(c.id).layout.vertical_align) {
+                let base = l.first.unwrap_or(l.h);
+                bases[r] = bases[r].max(base);
+                if c.rows == 1 {
+                    below[r] = below[r].max(l.h - base);
+                }
+            }
+            if c.rows == 1 {
+                heights[r] = heights[r].max(l.h);
+            }
+            laid.push(l);
+        }
+        for r in 0..heights.len() {
+            heights[r] = heights[r].max(bases[r] + below[r]);
+        }
+        for (c, l) in g.cells.iter().zip(&laid).filter(|(c, _)| c.rows > 1) {
+            let rows = &mut heights[c.row as usize..(c.row + c.rows) as usize];
+            let have = rows.iter().sum::<f32>() + gy * (c.rows - 1) as f32;
+            grow(rows, l.h - have);
+        }
+        if let Some(h) = h {
+            let gaps = if heights.is_empty() { 0.0 } else { gy * (heights.len() + 1) as f32 };
+            let have = heights.iter().sum::<f32>() + gaps + e.y();
+            grow(&mut heights, h - have);
+        }
+
+        // Positions.
+        let mut ys = Vec::with_capacity(heights.len() + 1);
+        y += e.top() + if heights.is_empty() { 0.0 } else { gy };
+        for v in &heights {
+            ys.push(y);
+            y += v + gy;
+        }
+        ys.push(y);
+        let row_x = e.left() + gx;
+        let row_w = (w - e.x() - 2.0 * gx).max(0.0);
+        let mut i = 0;
+        while i < g.rows.len() {
+            let group = g.rows[i].group;
+            let mut end = i + 1;
+            if group != NONE {
+                while end < g.rows.len() && g.rows[end].group == group {
+                    end += 1;
+                }
+                let top = ys[i];
+                self.set_size(group, row_w, ys[end] - gy - top);
+                let b = self.t.m(group);
+                (b.x, b.y) = (row_x, top);
+            }
+            for r in i..end {
+                let id = g.rows[r].id;
+                self.set_size(id, row_w, heights[r]);
+                let b = self.t.m(id);
+                (b.x, b.y) = match group {
+                    NONE => (row_x, ys[r]),
+                    _ => (0.0, ys[r] - ys[i]),
+                };
+            }
+            i = end;
+        }
+        for (c, l) in g.cells.iter().zip(&laid) {
+            let (x, cw) = span_x(c);
+            let r = c.row as usize;
+            let ch = ys[r + c.rows as usize] - gy - ys[r];
+            let dy = match self.st(c.id).layout.vertical_align {
+                VerticalAlign::Top => 0.0,
+                VerticalAlign::Middle => (ch - l.h) / 2.0,
+                VerticalAlign::Bottom => ch - l.h,
+                _ => bases[r] - l.first.unwrap_or(l.h),
+            };
+            if self.t.b(c.id).has(PCT_H) && ch > l.h {
+                self.layout_root(c.id, cw, Some(ch), Cb { w: cw, h: Some(ch) }, full);
+            } else if full && dy > 0.0 {
+                self.shift_inside(c.id, dy);
+            }
+            self.set_size(c.id, cw, ch);
+            let b = self.t.m(c.id);
+            (b.x, b.y) = (x - row_x, 0.0);
+            self.offset_relative(c.id, Cb { w, h: None });
+        }
+        for r in &g.rows {
+            self.offset_relative(r.id, Cb { w, h: None });
+        }
+
+        let mut bottom = y + e.bottom();
+        if let Some(h) = h {
+            bottom = bottom.max(area_y + h);
+        }
+        let area = TableArea {
+            y: area_y,
+            h: bottom - area_y,
+        };
+        let aux = self.t.b(id).aux;
+        match self.t.tables.get_mut(aux as usize) {
+            Some(t) => *t = area,
+            None => {
+                let i = push(&mut self.t.tables, area);
+                self.t.m(id).aux = i;
+            }
+        }
+        let first = match (ys.first(), bases.first()) {
+            (Some(y), Some(b)) if *b > 0.0 => Some(y + b),
+            (Some(y), Some(_)) => {
+                // No cell aligns to the baseline: use the first cell's line.
+                let c = g.cells.iter().zip(&laid).find(|(c, _)| c.row == 0);
+                c.and_then(|(_, l)| l.first).map(|v| y + v)
+            }
+            _ => None,
+        };
+        let mut y = bottom;
+        caption(CaptionSide::Bottom, &mut y, self);
+        Laid {
+            h: y,
+            first,
+            last: first,
+        }
+    }
+
+    // ----- collapsing borders -----
+
+    /// Resolves the borders of all tables in the collapsing model. Each
+    /// shared border goes to the cell on its left or above it, so tables
+    /// have the right size and every line is drawn once.
+    pub fn collapse_borders(&mut self) {
+        let tables: Vec<u32> = (0..self.t.boxes.len() as u32)
+            .filter(|&i| self.t.b(i).kind == Kind::Table && self.collapses(i))
+            .collect();
+        for id in tables {
+            let g = self.slots(id);
+            let (rows, cols) = (g.rows.len(), g.columns.len());
+            if rows.saturating_mul(cols) > 4_000_000 {
+                continue;
+            }
+            let mut at = vec![NONE; rows * cols];
+            for (i, c) in g.cells.iter().enumerate() {
+                for r in c.row..c.row + c.rows {
+                    let start = r as usize * cols + c.col as usize;
+                    at[start..start + c.cols as usize].fill(i as u32);
+                }
+            }
+            let cell = |r: u32, c: u32| {
+                if r as usize >= rows || c as usize >= cols {
+                    return None;
+                }
+                g.cells.get(at[r as usize * cols + c as usize] as usize)
+            };
+            for c in &g.cells {
+                let (right, bottom) = (c.col + c.cols, c.row + c.rows);
+                let row = g.rows[c.row as usize];
+                let end = g.rows[bottom as usize - 1];
+                let mut sides = [
+                    self.side(c.id, 0),
+                    self.side(c.id, 1),
+                    self.side(c.id, 2),
+                    self.side(c.id, 3),
+                ];
+                let mut meet = |i: usize, id: u32, side: u8| {
+                    if id != NONE {
+                        sides[i] = stronger(sides[i], self.side(id, side));
+                    }
+                };
+                if let Some(n) = cell(c.row, right) {
+                    meet(1, n.id, 3);
+                }
+                if right as usize >= cols {
+                    meet(1, row.id, 1);
+                    meet(1, row.group, 1);
+                    meet(1, id, 1);
+                }
+                if let Some(n) = cell(bottom, c.col) {
+                    meet(2, n.id, 0);
+                }
+                meet(2, end.id, 2);
+                match g.rows.get(bottom as usize) {
+                    Some(n) => {
+                        meet(2, n.id, 0);
+                        if n.group != end.group {
+                            meet(2, end.group, 2);
+                            meet(2, n.group, 0);
+                        }
+                    }
+                    None => {
+                        meet(2, end.group, 2);
+                        meet(2, id, 2);
+                    }
+                }
+                if c.row == 0 {
+                    meet(0, row.id, 0);
+                    meet(0, row.group, 0);
+                    meet(0, id, 0);
+                }
+                if c.col == 0 {
+                    meet(3, row.id, 3);
+                    meet(3, row.group, 3);
+                    meet(3, id, 3);
+                }
+                if c.row > 0 {
+                    sides[0].width = 0.0;
+                }
+                if c.col > 0 {
+                    sides[3].width = 0.0;
+                }
+                self.t.collapsed.push(CollapsedBorder {
+                    id: c.id,
+                    width: sides.map(|s| s.width),
+                    from: sides.map(|s| s.from),
+                });
+            }
+            let ids: Vec<u32> = g.cells.iter().map(|c| c.id).collect();
+            for c in ids {
+                self.t.m(c).flags |= COLLAPSED;
+            }
+            if !g.cells.is_empty() {
+                self.t.collapsed.push(CollapsedBorder {
+                    id,
+                    width: [0.0; 4],
+                    from: [(id, 0); 4],
+                });
+                self.t.m(id).flags |= COLLAPSED;
+            }
+        }
+        self.t.collapsed.sort_unstable_by_key(|c| c.id);
+    }
+
+    fn side(&self, id: u32, side: u8) -> Side {
+        let v = &self.st(id).visual;
+        let (width, style) = match side {
+            0 => (v.border_top_width, v.border_top_style),
+            1 => (v.border_right_width, v.border_right_style),
+            2 => (v.border_bottom_width, v.border_bottom_style),
+            _ => (v.border_left_width, v.border_left_style),
+        };
+        Side {
+            width,
+            style,
+            from: (id, side),
+        }
+    }
+}
+
+fn add_column(g: &mut Grid, id: u32, span: u32, column: &mut u32) {
+    let span = if span == NONE { 1 } else { span.min(MAX_COLUMNS) };
+    if *column < MAX_COLUMNS {
+        g.cols.push((id, *column, span));
+    }
+    *column = column.saturating_add(span);
+}
+
+/// Conflict resolution of CSS 2.2 section 17.6.2.1.
+fn stronger(a: Side, b: Side) -> Side {
+    if a.style == BorderStyle::Hidden {
+        return a;
+    }
+    if b.style == BorderStyle::Hidden {
+        return b;
+    }
+    let rank = |s: BorderStyle| match s {
+        BorderStyle::Double => 7,
+        BorderStyle::Solid => 6,
+        BorderStyle::Dashed => 5,
+        BorderStyle::Dotted => 4,
+        BorderStyle::Ridge => 3,
+        BorderStyle::Outset => 2,
+        BorderStyle::Groove => 1,
+        _ => 0,
+    };
+    if b.width > a.width || (b.width == a.width && rank(b.style) > rank(a.style)) {
+        b
+    } else {
+        a
+    }
+}
+
+fn aligns_baseline(v: &VerticalAlign) -> bool {
+    !matches!(
+        v,
+        VerticalAlign::Top | VerticalAlign::Middle | VerticalAlign::Bottom
+    )
+}
+
+fn apply_width(k: &mut Column, w: &Dim, edges: f32) {
+    if let Dim::Length(v) = w {
+        match v.to_px() {
+            Some(px) => {
+                k.fixed = true;
+                k.max = k.max.max(finite(px).max(0.0) + edges);
+            }
+            None => k.percent = k.percent.max(finite(v.resolve(1.0)).clamp(0.0, 1.0)),
+        }
+    }
+}
+
+/// Distributes `more` over rows in proportion to their height.
+fn grow(rows: &mut [f32], more: f32) {
+    if more <= 0.0 || rows.is_empty() {
+        return;
+    }
+    let sum: f32 = rows.iter().sum();
+    let n = rows.len() as f32;
+    for r in rows {
+        *r += if sum > 0.0 { more * *r / sum } else { more / n };
+    }
+}
+
+/// Raises the columns below a spanning cell to its needs.
+fn span_over(cols: &mut [Column], s: Column, gaps: f32) {
+    if s.percent > 0.0 {
+        let have: f32 = cols.iter().map(|k| k.percent).sum();
+        let free: Vec<usize> = (0..cols.len()).filter(|&i| cols[i].percent == 0.0).collect();
+        let weight: f32 = free.iter().map(|&i| cols[i].max).sum();
+        let more = s.percent - have;
+        if more > 0.0 {
+            for &i in &free {
+                cols[i].percent = if weight > 0.0 {
+                    more * cols[i].max / weight
+                } else {
+                    more / free.len() as f32
+                };
+            }
+        }
+    }
+    let raise = |cols: &mut [Column], need: f32, get: fn(&mut Column) -> &mut f32| {
+        let have: f32 = cols.iter_mut().map(|k| *get(k)).sum::<f32>() + gaps;
+        let more = need - have;
+        if more <= 0.0 {
+            return;
+        }
+        let flexible = cols.iter().any(|k| !k.fixed);
+        let takes = |k: &Column| !flexible || !k.fixed;
+        let weight: f32 = cols.iter().filter(|k| takes(k)).map(|k| k.max).sum();
+        let n = cols.iter().filter(|k| takes(k)).count() as f32;
+        for k in cols.iter_mut().filter(|k| takes(k)) {
+            let share = if weight > 0.0 { k.max / weight } else { 1.0 / n };
+            *get(k) += more * share;
+        }
+    };
+    raise(cols, s.min, |k| &mut k.min);
+    for k in cols.iter_mut() {
+        k.max = k.max.max(k.min);
+    }
+    raise(cols, s.max, |k| &mut k.max);
+}
+
+/// Column widths for the space `w` (CSS Tables 3 section 3.9.3): between
+/// several guesses that fit less and less of the content's wishes, the two
+/// around `w` are mixed; beyond the largest guess the rest is handed out.
+fn distribute(cols: &[Column], w: f32, fixed: bool) -> Vec<f32> {
+    let n = cols.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if fixed {
+        let given = |k: &Column| k.fixed || k.percent > 0.0;
+        let mut out: Vec<f32> = cols
+            .iter()
+            .map(|k| if k.percent > 0.0 { k.percent * w } else { k.max })
+            .collect();
+        let sum: f32 = out.iter().zip(cols).filter(|(_, k)| given(k)).map(|(v, _)| v).sum();
+        let auto = cols.iter().filter(|k| !given(k)).count();
+        for (v, k) in out.iter_mut().zip(cols) {
+            if auto > 0 && !given(k) {
+                *v = ((w - sum) / auto as f32).max(0.0);
+            } else if auto == 0 && sum > 0.0 {
+                *v *= (w / sum).max(1.0);
+            }
+        }
+        return out;
+    }
+    let min = |k: &Column| k.min;
+    let percent = |k: &Column| match k.percent > 0.0 {
+        true => (k.percent * w).max(k.min),
+        false => k.min,
+    };
+    let specified = |k: &Column| match (k.percent > 0.0, k.fixed) {
+        (false, true) => k.max,
+        _ => percent(k),
+    };
+    let max = |k: &Column| match k.percent > 0.0 {
+        true => percent(k),
+        false => k.max,
+    };
+    let guesses: [&dyn Fn(&Column) -> f32; 4] = [&min, &percent, &specified, &max];
+    let mut below: Vec<f32> = cols.iter().map(min).collect();
+    let mut low: f32 = below.iter().sum();
+    if w <= low {
+        return below;
+    }
+    for g in &guesses[1..] {
+        let next: Vec<f32> = cols.iter().map(g).collect();
+        let high: f32 = next.iter().sum();
+        if w < high {
+            let t = (w - low) / (high - low);
+            return below.iter().zip(&next).map(|(a, b)| a + (b - a) * t).collect();
+        }
+        (below, low) = (next, high);
+    }
+    let more = w - low;
+    let auto = |k: &Column| k.percent == 0.0 && !k.fixed;
+    let set = |k: &Column| k.percent == 0.0 && k.fixed;
+    let by = |takes: &dyn Fn(&Column) -> bool, weight: &dyn Fn(&Column) -> f32| {
+        let count = cols.iter().filter(|k| takes(k)).count();
+        if count == 0 {
+            return None;
+        }
+        let sum: f32 = cols.iter().filter(|k| takes(k)).map(weight).sum();
+        let share = |k: &Column| match (takes(k), sum > 0.0) {
+            (false, _) => 0.0,
+            (true, true) => weight(k) / sum,
+            (true, false) => 1.0 / count as f32,
+        };
+        Some(cols.iter().map(share).collect::<Vec<f32>>())
+    };
+    let shares = by(&auto, &|k| k.max)
+        .or_else(|| by(&set, &|k| k.max))
+        .or_else(|| by(&|_| true, &|k| k.percent))
+        .unwrap_or_default();
+    for (v, s) in below.iter_mut().zip(shares) {
+        *v += more * s;
+    }
+    below
+}

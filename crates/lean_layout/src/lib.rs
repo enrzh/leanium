@@ -1,1 +1,238 @@
-//! lean_layout: see ARCHITECTURE.md.
+//! `lean_layout`: from styled DOM to positioned boxes and a display list.
+//!
+//! [`layout_document`] builds the box tree of a
+//! [`Document`](lean_dom::Document), lays it out for a viewport and returns a
+//! [`LayoutResult`]. That owns everything needed to paint:
+//! [`LayoutResult::display_list`] records any visible part of the page without
+//! another layout.
+//!
+//! Glyphs are not kept. Lines store text ranges, and the visible ones are
+//! shaped again when they are painted (through a small cache), so a long page
+//! costs a few dozen bytes per line.
+//!
+//! ```
+//! use lean_layout::{layout_document, NoImages, Rect, Size};
+//! let doc = lean_dom::parse_html(b"<body style='margin:0'><p>Hello</p>", None);
+//! let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+//! let fonts = lean_paint::FontContext::new();
+//! let page = layout_document(&doc, &styles, &fonts, &NoImages, Size::new(800.0, 600.0));
+//! let list = page.display_list(&fonts, Rect::new(0.0, 0.0, 800.0, 600.0));
+//! assert_eq!(page.content_size().width, 800.0);
+//! # let _ = list;
+//! ```
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod abs;
+mod boxes;
+mod build;
+mod engine;
+mod finish;
+mod flex;
+mod flow;
+mod inline;
+mod paint;
+mod paint_box;
+mod table;
+mod text;
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use lean_dom::{Document, NodeId};
+use lean_paint::{Color, DisplayList, FontContext, ImageId};
+use lean_style::{ComputedStyle, StyleMap};
+
+pub use lean_paint::Rect;
+
+/// A width and height in CSS px.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Size {
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+}
+
+impl Size {
+    /// Creates a size.
+    pub const fn new(width: f32, height: f32) -> Self {
+        Size { width, height }
+    }
+}
+
+/// An image that is registered with the caller's
+/// [`ImageStore`](lean_paint::ImageStore).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedImage {
+    /// Its id.
+    pub id: ImageId,
+    /// Natural size in CSS px.
+    pub size: Size,
+}
+
+/// Maps images of the document to loaded pictures. `None` means "not
+/// available (yet)"; layout then uses the size from attributes and CSS.
+pub trait ImageResolver {
+    /// The picture of an `<img>`, `<input type=image>`, `<svg>`, `<canvas>`,
+    /// `<video>` (poster), `<object>` or `<embed>` element. The caller picks
+    /// the source (`src`, `srcset`, `<picture>`).
+    fn element_image(&self, doc: &Document, element: NodeId) -> Option<ResolvedImage>;
+
+    /// The picture for a URL in a style (`background-image`,
+    /// `list-style-image`, `content`), already absolute.
+    fn url_image(&self, url: &str) -> Option<ResolvedImage>;
+}
+
+/// An [`ImageResolver`] without any images.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoImages;
+
+impl ImageResolver for NoImages {
+    fn element_image(&self, _: &Document, _: NodeId) -> Option<ResolvedImage> {
+        None
+    }
+    fn url_image(&self, _: &str) -> Option<ResolvedImage> {
+        None
+    }
+}
+
+/// Counts of what layout produced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutStats {
+    /// Boxes, anonymous ones included.
+    pub boxes: usize,
+    /// Line boxes.
+    pub lines: usize,
+    /// Pieces of text on lines.
+    pub text_runs: usize,
+}
+
+/// A laid out page. Independent of the document and style map it came from.
+pub struct LayoutResult {
+    pub(crate) tree: boxes::Tree,
+    pub(crate) styles: Vec<Rc<ComputedStyle>>,
+    pub(crate) images: HashMap<Rc<str>, ResolvedImage>,
+    pub(crate) texts: RefCell<text::TextCache>,
+    pub(crate) viewport: Size,
+    pub(crate) content: Size,
+    pub(crate) canvas: finish::Canvas,
+}
+
+/// Builds the box tree and lays it out for a viewport.
+///
+/// Use the same `fonts` for painting. Never fails: a document without a root
+/// element gives an empty page.
+pub fn layout_document(
+    doc: &Document,
+    styles: &StyleMap,
+    fonts: &FontContext,
+    images: &dyn ImageResolver,
+    viewport: Size,
+) -> LayoutResult {
+    let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 1e6) } else { 0.0 };
+    let viewport = Size::new(clean(viewport.width), clean(viewport.height));
+    let built = build::build(doc, styles, images);
+    let mut tree = built.tree;
+    let styles = built.styles;
+    let mut texts = text::TextCache::new(styles.len());
+    let content = {
+        let mut engine = engine::Engine::new(
+            &mut tree,
+            &styles,
+            &mut texts,
+            fonts,
+            viewport,
+            doc.quirks_mode() != lean_dom::QuirksMode::NoQuirks,
+        );
+        engine.run();
+        finish::finish(&mut tree, &styles, viewport)
+    };
+    let canvas = finish::canvas(&mut tree, &styles, built.root, built.body);
+    tree.shrink();
+    texts.trim();
+    LayoutResult {
+        images: built.images,
+        tree,
+        styles,
+        texts: RefCell::new(texts),
+        viewport,
+        content,
+        canvas,
+    }
+}
+
+impl LayoutResult {
+    /// The scrollable size of the page, at least the viewport's.
+    pub fn content_size(&self) -> Size {
+        self.content
+    }
+
+    /// Records the part of the page inside `visible`, given in page
+    /// coordinates (the scroll offset and the viewport size). The list's
+    /// origin is the top left corner of `visible`; `position: fixed` boxes
+    /// move along with it.
+    ///
+    /// For a picture of the whole page pass its [`content_size`](Self::content_size).
+    /// The list starts by filling the canvas if the page has a background.
+    pub fn display_list(&self, fonts: &FontContext, visible: Rect) -> DisplayList {
+        paint::paint(self, fonts, visible)
+    }
+
+    /// The colour behind the page: the root or body background over white.
+    pub fn canvas_color(&self) -> Color {
+        self.canvas.color
+    }
+
+    /// The border box of an element in page coordinates; for an element split
+    /// over several boxes or lines, the box around them. `None` if it has no
+    /// box. Looks at every box.
+    pub fn node_rect(&self, node: NodeId) -> Option<Rect> {
+        let mut out: Option<Rect> = None;
+        for (i, b) in self.tree.boxes.iter().enumerate() {
+            if b.node as usize != node.index() || b.kind == boxes::Kind::Text {
+                continue;
+            }
+            let (x, y) = self.tree.offset_to(i as u32, boxes::NONE);
+            let r = Rect::new(x, y, b.w, b.h);
+            out = Some(match out {
+                None => r,
+                Some(o) => {
+                    let (l, t) = (o.x.min(r.x), o.y.min(r.y));
+                    let (right, bottom) = (o.right().max(r.right()), o.bottom().max(r.bottom()));
+                    Rect::new(l, t, right - l, bottom - t)
+                }
+            });
+        }
+        out
+    }
+
+    /// Heap bytes held, without the styles shared with the [`StyleMap`].
+    pub fn memory_usage(&self) -> usize {
+        self.tree.memory()
+            + self.styles.capacity() * size_of::<Rc<ComputedStyle>>()
+            + self.texts.borrow().memory()
+    }
+
+    /// Drops the cache of shaped text, for pages in the background.
+    pub fn purge_caches(&self) {
+        self.texts.borrow_mut().purge();
+    }
+
+    /// Counts of boxes, lines and text runs.
+    pub fn stats(&self) -> LayoutStats {
+        LayoutStats {
+            boxes: self.tree.boxes.len(),
+            lines: self.tree.lines.len(),
+            text_runs: self
+                .tree
+                .frags
+                .iter()
+                .filter(|f| f.kind == boxes::FragKind::Text)
+                .count(),
+        }
+    }
+}
