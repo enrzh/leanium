@@ -309,7 +309,7 @@
 
   const dispatch = (target, event, trusted) => {
     const type = event.type;
-    const nodes = target instanceof Node ? native.eventPath(target, 'on' + type) : undefined;
+    const nodes = native.eventPath(target, 'on' + type);
     const path = nodes ?? [target];
     // The window sees every event of the document except `load`.
     if (nodes !== undefined && type !== 'load' && nodes[nodes.length - 1] === document) {
