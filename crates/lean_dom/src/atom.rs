@@ -485,14 +485,52 @@ impl Table {
 /// The process-wide table of static names, with the (randomly keyed) hasher
 /// that every interner uses so one hash serves both lookups.
 struct Shared {
-    hasher: RandomState,
+    hasher: NameHasher,
     table: Table,
+}
+
+/// A fast string hash with a per-process random seed: eight bytes per
+/// multiply instead of SipHash's rounds. Names are short and looked up on
+/// every attribute access, so this matters; the seed keeps hash flooding by
+/// page authors impractical.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NameHasher {
+    seed: u64,
+}
+
+impl NameHasher {
+    fn new() -> Self {
+        NameHasher {
+            seed: RandomState::new().hash_one(0x6c65_616e_u32),
+        }
+    }
+
+    #[inline]
+    pub fn hash_one(&self, s: &str) -> u64 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let bytes = s.as_bytes();
+        let mut h = self.seed ^ (bytes.len() as u64).wrapping_mul(K);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+            h = (h ^ word).wrapping_mul(K).rotate_left(29);
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            h = (h ^ u64::from_le_bytes(word)).wrapping_mul(K).rotate_left(29);
+        }
+        // Fold the high bits down: tables index by the low ones.
+        h ^= h >> 32;
+        h.wrapping_mul(K) ^ (h >> 29)
+    }
 }
 
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
     SHARED.get_or_init(|| {
-        let hasher = RandomState::new();
+        let hasher = NameHasher::new();
         let mut table = Table::default();
         for (i, s) in STATIC.iter().enumerate().skip(1) {
             if table.needs_growth() {
