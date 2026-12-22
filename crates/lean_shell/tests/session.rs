@@ -726,3 +726,21 @@ fn text_is_selected_and_copied() {
         assert!(p.updates.contains(&Update::Clipboard("first".into())), "{:?}", p.updates);
     });
 }
+
+/// Pages go on as before when memory was taken from them.
+#[test]
+fn memory_pressure_is_not_seen() {
+    use lean_mem::MemoryPressure as P;
+    let html = "<style>.a{width:50px}.b{width:70px}</style><p id=p class=a>some text</p><script>let n=0;let held={big:'x'}</script>";
+    with(html, |p| {
+        let nothing = lean_shell::relieve(P::None, None, Some(&mut p.s));
+        assert!(nothing.steps.is_empty());
+        for (level, class, width) in [(P::Moderate, "b", "70"), (P::Critical, "a", "50"), (P::Critical, "b", "70")] {
+            let relief = lean_shell::relieve(level, None, Some(&mut p.s));
+            assert_eq!(relief.steps.len(), 5, "{relief:?}");
+            assert_eq!(p.eval(&format!("p.className='{class}';p.offsetWidth")), width);
+            assert_eq!(p.eval("held.big + document.querySelectorAll('p').length"), "x1");
+            assert!(p.shows("some text"));
+        }
+    });
+}

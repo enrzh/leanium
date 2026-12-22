@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, parse_html_with, Document, NodeId, ParseOptions};
 use lean_js::{InterruptHandle, MutationRecord, Mutations};
 use lean_layout::{Change, LayoutResult};
+use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, ClearWhat, Client, MemoryCookieJar, Response};
 use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
@@ -54,6 +55,7 @@ use crate::loader::clear_noscript;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
 use crate::pool::Fetcher;
+use crate::relief::Reliever;
 use crate::script_host::{too_deep, Services, ShellHost};
 use crate::scripts::live::{no_scripts, Live};
 use crate::scripts::{plan, start_fetches, DriverInput, Step};
@@ -1997,6 +1999,53 @@ impl<'a> PageSession<'a> {
         v.look.forget();
         if let Some(s) = &mut v.styles {
             s.release_caches();
+        }
+    }
+
+    /// One step of [`relieve`](crate::relieve). Returns the bytes freed.
+    ///
+    /// A page that is shown keeps what it needs for its next frame unless
+    /// memory is critical.
+    pub(crate) fn trim(&mut self, pressure: MemoryPressure, step: Reliever) -> usize {
+        let critical = pressure == MemoryPressure::Critical;
+        let all = critical || !self.visible;
+        let v = &mut *self.view.borrow_mut();
+        match step {
+            Reliever::Fonts => v.fonts.as_ref().map_or(0, |f| {
+                if critical { f.purge() } else { f.trim_glyphs(f.memory_usage().glyph_cache_bytes / 2) }
+            }),
+            Reliever::Images => {
+                let store = &v.images.store;
+                store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
+            }
+            Reliever::Layout => {
+                let held = |v: &View| {
+                    let layouts = [&v.layout, &v.old].into_iter().flatten().map(|l| l.memory_usage()).sum::<usize>();
+                    let styles = v.styles.as_ref().map_or(0, |s| s.memory_usage().total());
+                    layouts + styles + v.look.memory_usage()
+                };
+                let before = held(v);
+                if v.old.take().is_some() {
+                    // What was painted last can no longer be compared.
+                    v.edited = true;
+                }
+                v.look.forget();
+                if let Some(l) = &v.layout {
+                    l.purge_caches();
+                }
+                if let Some(s) = v.styles.as_mut().filter(|_| all) {
+                    s.release_caches();
+                }
+                before.saturating_sub(held(v))
+            }
+            Reliever::Scripts => {
+                let Engine::Live(l) = &mut self.engine else { return 0 };
+                let held = |m: lean_js::JsMemory| m.heap_total + m.external + m.wrapper_table;
+                let before = held(l.memory());
+                l.js_mut().low_memory(if critical { lean_js::MemoryPressure::Critical } else { lean_js::MemoryPressure::Moderate });
+                before.saturating_sub(held(l.memory()))
+            }
+            Reliever::Network | Reliever::Allocator => 0,
         }
     }
 

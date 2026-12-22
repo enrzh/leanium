@@ -34,15 +34,8 @@ pub fn current_rss_bytes() -> Option<u64> {
 }
 
 /// Asks the allocator to hand freed pages back to the OS.
-///
-/// TODO(coordinator): this is a no-op. The calls that do it
-/// (`malloc_zone_pressure_relief(NULL, 0)` on macOS, `malloc_trim(0)` on
-/// glibc) are `unsafe` FFI, and ARCHITECTURE.md allows `unsafe` only in
-/// `lean_js` and documented arena internals. Add a tiny audited `lean_sys`
-/// crate (or extend an allowed one) and call it here; the `--stats` report
-/// has a `released_to_os` flag that follows the return value.
 pub fn release_free_memory() -> bool {
-    false
+    lean_sys::release_free_memory()
 }
 
 #[cfg(test)]

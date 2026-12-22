@@ -22,6 +22,8 @@ lean_paint = { path = "../lean_paint" }
 lean_layout = { path = "../lean_layout" }
 # V8 heap with compressed pointers (a default feature of the crate).
 lean_js = { path = "../lean_js" }
+lean_mem = { path = "../lean_mem" }
+lean_sys = { path = "../lean_sys" }
 # Character encoding of style sheets (already in the tree through lean_dom).
 encoding_rs = "0.8.44"
 # Hashes for subresource integrity and content security policies. Both are

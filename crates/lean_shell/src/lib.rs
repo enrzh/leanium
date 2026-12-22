@@ -33,6 +33,7 @@ mod options;
 mod page;
 mod pipeline;
 mod pool;
+mod relief;
 mod render;
 mod script_host;
 mod scripts;
@@ -53,6 +54,7 @@ pub use page::{
     Timings,
 };
 pub use pipeline::{capture, Capture, CaptureError, CaptureOptions, CaptureTimings, MemoryUsage};
+pub use relief::{relieve, relieve_with, Relief, Reliever};
 pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer};
 pub use scripts::ScriptReport;
 pub use stats::{stats_json, ProcessMemory, StatsInput};
