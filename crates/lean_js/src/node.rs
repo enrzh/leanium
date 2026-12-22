@@ -267,7 +267,6 @@ impl State {
         for &node in nodes {
             self.mutations.push(MutationRecord::Freed { node });
         }
-        self.strings.forget_values();
         // Cannot fail: `root` is a live, detached node.
         let _ = self.doc.remove(root);
     }
@@ -335,7 +334,6 @@ impl State {
     }
 
     fn attribute_changed(&mut self, el: NodeId, name: Atom, old_id: Option<Atom>) {
-        self.strings.forget_attr(el, name);
         if name == atoms::CLASS {
             self.index.class_version += 1;
         } else if name == atoms::ID && self.index.bit(el) {

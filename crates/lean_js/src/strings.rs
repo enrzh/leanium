@@ -53,10 +53,27 @@ const MAX_CACHED_VALUE: usize = 128;
 /// Bound for the tag name table; pages use a few dozen names.
 const MAX_TAGS: usize = 1024;
 
+/// An attribute value script has read: its hash and, from the second time on,
+/// its V8 string. Values that are read once cost no handle.
+#[derive(Default)]
 struct ValueEntry {
-    node: NodeId,
-    name: Atom,
-    value: v8::Global<v8::String>,
+    hash: u64,
+    value: Option<(Box<str>, v8::Global<v8::String>)>,
+}
+
+/// Hash of a short string, eight bytes at a time.
+#[inline]
+fn hash(s: &str) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = s.len() as u64;
+    for chunk in s.as_bytes().chunks(8) {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        h = (h ^ u64::from_le_bytes(word))
+            .wrapping_mul(K)
+            .rotate_left(29);
+    }
+    h.wrapping_mul(K)
 }
 
 /// Caches that let repeated DOM calls skip hashing, copying and allocation.
@@ -64,8 +81,8 @@ struct ValueEntry {
 pub(crate) struct StringCaches {
     /// Name string -> atom, indexed by V8's string hash.
     names: Vec<Option<(v8::Global<v8::String>, Atom)>>,
-    /// (node, attribute) -> value string.
-    values: Vec<Option<ValueEntry>>,
+    /// Attribute values by content, so that no DOM change invalidates them.
+    values: Vec<ValueEntry>,
     /// Atom -> `tagName` spelling.
     tags: std::collections::HashMap<Atom, v8::Global<v8::String>>,
 }
@@ -74,7 +91,9 @@ impl StringCaches {
     pub fn new() -> Self {
         StringCaches {
             names: std::iter::repeat_with(|| None).take(NAME_SLOTS).collect(),
-            values: std::iter::repeat_with(|| None).take(VALUE_SLOTS).collect(),
+            values: std::iter::repeat_with(ValueEntry::default)
+                .take(VALUE_SLOTS)
+                .collect(),
             tags: Default::default(),
         }
     }
@@ -126,10 +145,6 @@ impl StringCaches {
         Some(atom)
     }
 
-    fn value_slot(node: NodeId, name: Atom) -> usize {
-        (node.index().wrapping_mul(31) ^ name.index() as usize) % VALUE_SLOTS
-    }
-
     /// The value of an attribute as a V8 string.
     #[inline]
     pub fn attr_value<'s>(
@@ -139,38 +154,24 @@ impl StringCaches {
         node: NodeId,
         name: Atom,
     ) -> Option<v8::Local<'s, v8::String>> {
-        let slot = &mut self.values[Self::value_slot(node, name)];
-        if let Some(e) = slot {
-            if e.node == node && e.name == name {
-                return Some(v8::Local::new(scope, &e.value));
+        let text = doc.attr(node, name)?;
+        if text.len() > MAX_CACHED_VALUE {
+            return Some(js_str(scope, text));
+        }
+        let hash = hash(text);
+        let entry = &mut self.values[(hash >> 32) as usize % VALUE_SLOTS];
+        if entry.hash != hash {
+            *entry = ValueEntry { hash, value: None };
+            return Some(js_str(scope, text));
+        }
+        match &entry.value {
+            Some((known, value)) if **known == *text => Some(v8::Local::new(scope, value)),
+            _ => {
+                let made = js_str(scope, text);
+                entry.value = Some((text.into(), v8::Global::new(scope, made)));
+                Some(made)
             }
         }
-        let value = doc.attr(node, name)?;
-        let made = js_str(scope, value);
-        if value.len() <= MAX_CACHED_VALUE {
-            *slot = Some(ValueEntry {
-                node,
-                name,
-                value: v8::Global::new(scope, made),
-            });
-        }
-        Some(made)
-    }
-
-    /// Must be called when an attribute changes.
-    pub fn forget_attr(&mut self, node: NodeId, name: Atom) {
-        let slot = &mut self.values[Self::value_slot(node, name)];
-        if slot
-            .as_ref()
-            .is_some_and(|e| e.node == node && e.name == name)
-        {
-            *slot = None;
-        }
-    }
-
-    /// Must be called when nodes are freed or changed behind our back.
-    pub fn forget_values(&mut self) {
-        self.values.iter_mut().for_each(|v| *v = None);
     }
 
     /// `tagName`: uppercase for HTML elements.

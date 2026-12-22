@@ -447,7 +447,6 @@ impl JsRuntime {
         let state = &mut *self.shared.state.borrow_mut();
         let result = f(&mut state.doc);
         state.index.invalidate();
-        state.strings.forget_values();
         result
     }
 
