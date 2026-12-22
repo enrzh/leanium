@@ -95,6 +95,21 @@ impl Surface {
         Some(out)
     }
 
+    /// Only the pixels in `rect`, which must be inside, without a copy.
+    pub fn cut(self, rect: &IRect) -> Option<Pixmap> {
+        let size = tiny_skia::IntSize::from_wh(rect.width(), rect.height())?;
+        let (from, to) = (self.rect.width() as usize * 4, rect.width() as usize * 4);
+        let first = (rect.t - self.rect.t) as usize * from + (rect.l - self.rect.l) as usize * 4;
+        let mut data = self.pixmap.take();
+        for y in 0..rect.height() as usize {
+            let start = first + y * from;
+            data.copy_within(start..start + to, y * to);
+        }
+        data.truncate(rect.height() as usize * to);
+        data.shrink_to_fit();
+        Pixmap::from_vec(data, size)
+    }
+
     /// The same with its edge pixels repeated `by` pixels outwards.
     pub fn framed(&self, by: i32) -> Option<Surface> {
         let mut out = Surface::new(self.rect.inflate(by))?;

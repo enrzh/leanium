@@ -269,6 +269,7 @@ impl<'a> Engine<'a> {
         let b = self.t.b(id);
         matches!(b.kind, Kind::Table | Kind::Replaced | Kind::Control)
             || b.has(BUTTON | FLOAT | ABS | ATOMIC)
+            || crate::build::turned_content(b, self.styles)
     }
 
     /// Used border box width; `avail` is the containing block's width without

@@ -470,6 +470,7 @@ impl Tree {
             + bytes(&self.chunks)
             + bytes(&self.scrollers)
             + bytes(&self.indexes)
+            + bytes(&self.loose)
     }
 
     pub fn shrink(&mut self) {
@@ -483,6 +484,7 @@ impl Tree {
         self.layers.shrink_to_fit();
         self.chunks.shrink_to_fit();
         self.indexes.shrink_to_fit();
+        self.loose.shrink_to_fit();
     }
 }
 

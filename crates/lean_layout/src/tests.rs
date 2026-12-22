@@ -1381,10 +1381,12 @@ fn details_and_summary() {
     let p = page("<details id=d><summary id=s>more</summary>text<p id=p>x</details>");
     assert_eq!(p.rect("d").height, 20.0);
     assert!(p.out.node_rect(p.node("p")).is_none());
-    assert!(p.lines()[0].starts_with('\u{25B8}'), "{:?}", p.lines());
+    // The triangle is a box in front of the text.
+    let front = |p: &Page| p.paint().text_runs()[0].origin.x;
+    assert!((front(&p) - 0.84 * 16.0).abs() < 0.1, "{}", front(&p));
     let p = page("<details open id=d><summary id=s>more</summary>text<p id=p>x</details>");
     assert_eq!(p.rect("p").y, 56.0);
-    assert!(p.lines()[0].starts_with('\u{25BE}'), "{:?}", p.lines());
+    assert!((front(&p) - 0.84 * 16.0).abs() < 0.1, "{}", front(&p));
 }
 
 #[test]
@@ -1429,6 +1431,46 @@ fn balanced_lines() {
     let p =
         page("<div id=a style='text-wrap:balance;width:200px'>aaaa aaaa aaaa aaaa aaaa aaaa</div>");
     assert_eq!(p.rect("a").width, 200.0);
+}
+
+#[test]
+fn vertical_lines_stand_on_their_side() {
+    let p = page(
+        "<style>*{margin:0;font:10px/20px sans-serif}</style>\
+         <div id=a style='writing-mode:vertical-rl;padding:1px 2px 3px 4px'>\
+         <span id=s>word</span><br><i id=t>two</i></div>\
+         <div id=b style='writing-mode:vertical-lr;height:100px'><p id=c>one</p></div>\
+         <span id=d style='writing-mode:sideways-lr;display:inline-block'>word</span>",
+    );
+    // As wide as its lines are high, and as high as the longest is long.
+    let (a, s) = (p.rect("a"), p.rect("s"));
+    assert_eq!(a.width, 2.0 * 20.0 + 6.0);
+    assert!((a.height - s.width - 4.0).abs() < 0.1, "{a:?} {s:?}");
+    // The first line is on the right.
+    let at = |x: f32, y: f32| {
+        let view = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let hit = p.out.hit_test(&p.doc, &fonts(), view, Point::new(x, y));
+        hit.map(|h| h.node)
+    };
+    assert_eq!(at(4.0 + 30.0, 10.0), Some(p.node("s")));
+    assert_eq!(at(4.0 + 10.0, 10.0), Some(p.node("t")));
+    let b = p.rect("b");
+    assert_eq!((b.width, b.height), (20.0, 100.0));
+    assert_eq!(at(10.0, b.y + 95.0), Some(p.node("c")));
+    let d = p.rect("d");
+    assert!(d.width == 20.0 && d.height > 20.0, "{d:?}");
+}
+
+#[test]
+fn summaries_have_triangles_that_do_not_move_the_line() {
+    let high = |css: &str| {
+        page(&format!(
+            "<details><summary id=s style='font:32px/20px sans-serif;{css}'>x</summary>y</details>"
+        ))
+        .rect("s")
+        .height
+    };
+    assert_eq!(high(""), high("list-style:none"));
 }
 
 #[test]

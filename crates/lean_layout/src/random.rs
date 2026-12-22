@@ -385,6 +385,8 @@ const EFFECTS: &[&str] = &[
     "mask:linear-gradient(red,transparent)",
     "mask:none",
     "filter:grayscale(1);position:relative",
+    "writing-mode:vertical-rl",
+    "writing-mode:horizontal-tb",
 ];
 
 const PAINT_PROPS: &[&str] = &[
@@ -587,8 +589,9 @@ fn mutate(doc: &mut Document, rng: &mut Random, effects: bool) -> Vec<StyleChang
 
 /// Found earlier: line breaks moved twice, floats in what is not a box any
 /// more, removed inline boxes that had been split, widths of columns, a page
-/// that got lower, empty boxes that moved.
-const FOUND: [u64; 12] = [
+/// that got lower, empty boxes that moved, pictures on lines that are cut off.
+const FOUND: [u64; 13] = [
+    1_300_046_883,
     100_113_798,
     300_026_166,
     300_051_633,

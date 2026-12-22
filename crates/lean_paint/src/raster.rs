@@ -51,6 +51,8 @@ impl std::error::Error for RenderError {}
 
 /// Deeper opacity groups are painted without an own surface.
 const MAX_LAYERS: usize = 32;
+/// Rows painted at once if there are groups.
+const STRIP: i32 = 256;
 /// Largest blur, as the standard deviation in device pixels.
 const MAX_SIGMA: f32 = 250.0;
 
@@ -107,15 +109,7 @@ pub(crate) fn paint(
         r: region.x.saturating_add_unsigned(region.width),
         b: region.y.saturating_add_unsigned(region.height),
     };
-    // A blurred backdrop depends on what is around the region.
-    let blurs = |b: &Backdrop| list.filters(b.filters).iter().any(|f| f.reach() > 0.0);
-    let whole = match list.backdrops().iter().any(blurs) {
-        true => {
-            let reach = (list.filter_reach() * scale).min(MAX_SIGMA * 3.0);
-            rect.inflate(reach.ceil() as i32)
-        }
-        false => rect,
-    };
+    let whole = with_backdrops(list, scale, rect);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
         surface.pixmap.fill(background.to_skia());
@@ -135,15 +129,36 @@ pub(crate) fn paint(
         needs: image_needs(list, images, scale),
         blurred: None,
     };
-    painter.run();
+    // Groups are as large as what is visible of them, so a tall picture is
+    // painted in strips. Backdrops may need what is in other strips.
+    let groups = list.commands().iter().any(|c| match c {
+        Command::PushOpacity(o) => *o < 1.0,
+        Command::PushMask(_) | Command::PushFilter(_) | Command::PushBlend(_) => true,
+        _ => false,
+    });
+    let strip = match groups && list.backdrops().is_empty() && whole.height() > 2 * STRIP as u32 {
+        true => STRIP,
+        false => i32::MAX,
+    };
+    let mut top = whole.t;
+    while top < whole.b {
+        let bottom = top.saturating_add(strip).min(whole.b);
+        let rows = IRect {
+            t: top,
+            b: bottom,
+            ..whole
+        };
+        painter.clip = Clip::new(rows);
+        painter.clips.clear();
+        painter.transforms.clear();
+        painter.ts = Affine::scale(scale, scale);
+        painter.run();
+        top = bottom;
+    }
     if whole == rect {
         return Ok(painter.surface.pixmap);
     }
-    Ok(painter
-        .surface
-        .part(&rect)
-        .ok_or(RenderError::BadSize)?
-        .pixmap)
+    painter.surface.cut(&rect).ok_or(RenderError::BadSize)
 }
 
 /// Encodes a pixmap as PNG. Fully opaque images are written without alpha.
@@ -214,6 +229,43 @@ struct Painter<'a> {
     needs: HashMap<ImageId, (f32, f32), QuickState>,
     /// The last shadow mask; lists of cards use the same one over and over.
     blurred: Option<(BlurKey, Rc<Blurred>)>,
+}
+
+/// The region with what gets into it through blurred backdrops: boxes that
+/// go on outside of it need the pixels there.
+fn with_backdrops(list: &DisplayList, scale: f32, region: IRect) -> IRect {
+    let mut out = region;
+    if list.backdrops().is_empty() {
+        return out;
+    }
+    let mut ts = Affine::scale(scale, scale);
+    let mut stack = Vec::new();
+    for command in list.commands() {
+        match *command {
+            Command::PushTransform(n) => {
+                stack.push(ts);
+                if let Some(t) = list.transforms().get(n as usize) {
+                    ts = ts.concat(t);
+                }
+            }
+            Command::PopTransform => ts = stack.pop().unwrap_or(ts),
+            Command::Backdrop(n) => {
+                let Some(b) = list.backdrops().get(n as usize) else {
+                    continue;
+                };
+                let reach: f32 = list.filters(b.filters).iter().map(Filter::reach).sum();
+                let reach = (reach * ts.mean_scale()).min(MAX_SIGMA * 3.0).ceil();
+                if reach > 0.0 && ts.is_finite() {
+                    let r = ts.map_rect(&b.shape.rect).round_out();
+                    if !r.intersect(&region).is_empty() {
+                        out = out.union(&r.intersect(&region.inflate(reach as i32)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Finds the decoding size for each image. Going by the whole list, and not

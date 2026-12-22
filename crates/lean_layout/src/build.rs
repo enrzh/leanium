@@ -13,7 +13,7 @@ use lean_style::{
     Align, BackgroundImage, BorderStyle, ComputedStyle, Contain, ContainerType, Content,
     ContentItem, Direction, Display, Float, LengthOrAuto, LengthPercentage, ListStylePosition,
     ListStyleType, Overflow, Position, Quotes, Rgba, Size, StyleMap, TextStyle, TextTransform,
-    WhiteSpace, ZIndex,
+    TransformOp, VerticalAlign, WhiteSpace, WritingMode, ZIndex,
 };
 
 use lean_paint::IntrinsicSize;
@@ -107,6 +107,8 @@ struct Frame {
     deco: u32,
     /// Has a context to close.
     ctx: bool,
+    /// The content is in a box of its own that is turned.
+    turned: bool,
     /// Next ordinal and step, for lists.
     list: Option<(i32, i32)>,
 }
@@ -138,6 +140,8 @@ struct Builder<'a> {
     /// Something depends on what comes before the element, or the other way
     /// around, so it cannot be built alone.
     entangled: bool,
+    /// How many of the open elements turn their content.
+    turned: usize,
     depth: usize,
     ctx: Vec<Ctx>,
     frames: Vec<Frame>,
@@ -163,6 +167,7 @@ impl<'a> Builder<'a> {
             part: false,
             number: None,
             entangled: false,
+            turned: 0,
             depth: 0,
             ctx: Vec::new(),
             frames: Vec::new(),
@@ -215,6 +220,7 @@ pub fn build_part(
         style: rec.style,
         deco,
         ctx: false,
+        turned: false,
         list: None,
     });
     b.element(node, deco);
@@ -550,7 +556,42 @@ impl<'a> Builder<'a> {
             let map = self.map;
             self.marker(node, map.marker(node), style, deco);
         }
+        let turned = kind == Kind::Block && self.turns(&st, tag, html, is_root);
+        if turned {
+            let id = self.top().id;
+            let b = self.tree.m(id);
+            b.kind = Kind::Flex;
+            b.flags |= BFC;
+            if let Some(c) = self.ctx.last_mut() {
+                let mut own = Ctx::new(id, style, Kind::Flex);
+                own.node = c.node;
+                *c = own;
+            }
+            let inner = match st.text.writing_mode {
+                WritingMode::SidewaysLr => TURNED_LEFT,
+                _ => TURNED,
+            };
+            let inner = self.derive(style, inner);
+            self.open(Kind::Block, Class::Block, inner, None, BFC);
+        }
+        // Set before the generated content, which may need it.
+        self.turned += usize::from(turned);
         self.enter(node, style, deco, true, list);
+        if let Some(f) = self.frames.last_mut() {
+            f.turned = turned;
+        }
+    }
+
+    /// Whether the lines of a box are turned against those around it. The
+    /// content is laid out as if they were horizontal and turned as a whole.
+    fn turns(&mut self, st: &ComputedStyle, tag: lean_dom::Atom, html: bool, root: bool) -> bool {
+        if st.text.writing_mode == WritingMode::HorizontalTb {
+            return false;
+        }
+        // The outermost one counts, which a part of the page may not have.
+        self.entangled |= self.part;
+        let odd = html && matches!(tag, a::BODY | a::BUTTON | a::FIELDSET | a::LEGEND);
+        self.turned == 0 && !root && !odd && st.layout.display != Display::ListItem
     }
 
     fn enter(&mut self, node: NodeId, style: u32, deco: u32, ctx: bool, list: Option<(i32, i32)>) {
@@ -560,6 +601,7 @@ impl<'a> Builder<'a> {
             style,
             deco,
             ctx,
+            turned: false,
             list,
         });
         let map = self.map;
@@ -576,6 +618,10 @@ impl<'a> Builder<'a> {
             self.generated(node, st, deco);
         }
         if let Some(f) = self.frames.pop() {
+            if f.turned {
+                self.turned -= 1;
+                self.close_ctx();
+            }
             if f.ctx {
                 self.close_ctx();
             }
@@ -1730,6 +1776,18 @@ const GRAY: u8 = 5;
 /// The triangle of a closed and of an open `<summary>`.
 const CLOSED: u8 = 6;
 const OPENED: u8 = 7;
+/// Content with vertical lines, turned to the right or to the left.
+const TURNED: u8 = 8;
+const TURNED_LEFT: u8 = 9;
+
+/// The box with the content of one whose lines are turned; see `turns`.
+pub fn turned_content(b: &BoxRec, styles: &[Rc<ComputedStyle>]) -> bool {
+    b.kind == Kind::Flex && {
+        let st = &styles[b.style as usize];
+        st.text.writing_mode != WritingMode::HorizontalTb
+            && !matches!(st.layout.display, Display::Flex | Display::InlineFlex)
+    }
+}
 
 fn box_kind(d: Display) -> Kind {
     match d {
@@ -1924,6 +1982,14 @@ fn triangle(st: &mut ComputedStyle, down: bool) {
         true => l.margin_left = room,
         false => l.margin_right = room,
     }
+    // The line is not higher for it.
+    let high = if down { long } else { half * 2.0 };
+    let px = |v| LengthPercentage::Px(v);
+    l.margin_top = LengthOrAuto::Length(px(1.0 - high));
+    // On the baseline it would be below the text if that is higher than the
+    // line.
+    l.margin_bottom = LengthOrAuto::Length(px(-1.0));
+    l.vertical_align = VerticalAlign::Length(px(1.0));
     let ink = lean_style::Color::Current;
     let sides = match (down, rtl) {
         (true, _) => [(long, ink), (half, clear), (0.0, clear), (half, clear)],
@@ -1961,6 +2027,10 @@ pub fn derive(
     });
     if variant == GRAY {
         Rc::make_mut(&mut st.text).color = Rgba::rgb(117, 117, 117);
+    }
+    if matches!(variant, TURNED | TURNED_LEFT) {
+        let angle = if variant == TURNED { 90.0 } else { -90.0 };
+        Rc::make_mut(&mut st.rare).rotate = vec![TransformOp::Rotate(angle)].into();
     }
     if matches!(variant, CLOSED | OPENED) {
         triangle(&mut st, variant == OPENED);

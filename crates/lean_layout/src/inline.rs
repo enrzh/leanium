@@ -1069,6 +1069,13 @@ impl Engine<'_> {
                 (start, used, trail, indent) = (q, 0.0, 0.0, 0.0);
             }
         }
+        if lines == clamp {
+            // What is cut off has no place, whatever it had before.
+            for k in s.items[s.next..].iter().filter(|k| k.is == Is::Atom) {
+                let b = self.t.m(k.id);
+                (b.x, b.y) = (0.0, 0.0);
+            }
+        }
         if s.next < s.items.len() && lines < clamp {
             self.finish_line(&cx_lines, s, fl, start, len, End::Last, l + indent, r);
             self.clear_after_break(s, fl);
