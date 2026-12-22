@@ -353,3 +353,287 @@ fn nothing_happens_at_rest() {
         "no page wakes the window"
     );
 }
+
+// ----- pages with scripts, from a local server -----
+
+/// Serves the pages, whatever the query. `/echo` shows the request.
+fn serve(pages: &'static [(&'static str, &'static str)]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut buf = vec![0; 65536];
+                let mut n = 0;
+                let text = loop {
+                    let got = s.read(&mut buf[n..]).unwrap_or(0);
+                    n += got;
+                    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let length = text.to_lowercase().split_once("content-length: ").and_then(|(_, r)| {
+                        r.split("\r\n").next()?.parse::<usize>().ok()
+                    });
+                    let body = text.split_once("\r\n\r\n").map(|(_, b)| b.len());
+                    if got == 0 || body.is_some_and(|b| b >= length.unwrap_or(0)) {
+                        break text;
+                    }
+                };
+                let path = text.split_whitespace().nth(1).unwrap_or("/");
+                let page = pages.iter().find(|p| p.0 == path.split('?').next().unwrap_or(path));
+                let body = match page {
+                    Some((_, body)) => format!("<!doctype html><title>{path}</title><body style='margin:0;font:20px sans-serif'>{body}"),
+                    None => {
+                        let last = text.lines().last().unwrap_or("");
+                        format!("<!doctype html><title>echo</title><p id=p>path={path} body={last}")
+                    }
+                };
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    origin
+}
+
+impl Bench {
+    /// The value of a script.
+    fn eval(&mut self, js: &str) -> String {
+        self.b.eval(js);
+        let start = Instant::now();
+        loop {
+            if let Some(v) = self.b.take_evaluated() {
+                return v.unwrap();
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for {js}");
+            let _ = self.wake.recv_timeout(Duration::from_millis(5));
+            self.frame();
+        }
+    }
+
+    /// Waits until the page shows a text.
+    fn shows(&mut self, text: &str) {
+        let start = Instant::now();
+        loop {
+            self.b.ask_contains(text);
+            let asked = Instant::now();
+            while asked.elapsed() < Duration::from_millis(100) {
+                let _ = self.wake.recv_timeout(Duration::from_millis(5));
+                self.frame();
+                match self.b.take_contains() {
+                    Some(true) => return,
+                    Some(false) => break,
+                    None => {}
+                }
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                let url = self.b.url().to_owned();
+                panic!("waiting for the text {text}: {url} shows {}", self.eval("document.body.textContent"));
+            }
+        }
+    }
+
+    fn click_on(&mut self, selector: &str) {
+        let at = self.eval(&format!(
+            "(r => r.x + r.width / 2 + ' ' + (r.y + r.height / 2))(document.querySelector('{selector}').getBoundingClientRect())"
+        ));
+        let (x, y) = at.split_once(' ').unwrap();
+        self.click(x.parse().unwrap(), y.parse::<f32>().unwrap() + HEIGHT);
+    }
+
+    fn write(&mut self, text: &str) {
+        for c in text.chars() {
+            let key = lean_window::input::Key::Text(c.into());
+            self.b.key(&key, Mods::default(), Instant::now());
+            self.b.key_up(&key, Mods::default());
+        }
+    }
+}
+
+#[test]
+fn a_page_lives() {
+    let origin = serve(&[
+        ("/", "<style>#h{height:40px;background:#0000ff} #h:hover{background:#ff0000}</style><div id=h></div>\
+            <button id=b>+</button> <span id=n>none</span><p><input id=i> <span id=m></span></p><p id=t>tick 0</p>\
+            <form action=/echo><input name=q id=q value='a b'><input type=checkbox name=c checked></form><a id=l href=/two>two</a>\
+            <script>let n=0,k=0;b.onclick=()=>document.getElementById('n').textContent='count '+(++n);\
+            i.oninput=()=>m.textContent='mirror '+i.value;setInterval(()=>t.textContent='tick '+(++k),60)</script>"),
+        ("/two", "<p>second</p><script>history.pushState(1,'','/two?x');onpopstate=e=>document.body.append('state '+e.state)</script>"),
+    ]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", Browser::complete);
+    t.shows("tick 3");
+    assert_eq!(t.color(300.0, 20.0, 1.0), 0x0000ff);
+    t.b.pointer_moved(300.0, HEIGHT + 20.0);
+    let start = Instant::now();
+    while t.color(300.0, 20.0, 1.0) != 0xff0000 {
+        assert!(start.elapsed() < Duration::from_secs(20), "hover style");
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+    }
+    t.click_on("#b");
+    t.click_on("#b");
+    t.shows("count 2");
+    t.click_on("#i");
+    t.write("hey");
+    t.key("Backspace");
+    t.shows("mirror he");
+
+    t.click_on("#l");
+    t.until("second page", |b| b.url().ends_with("/two?x"));
+    t.shows("second");
+    t.b.traverse(-1, Instant::now());
+    t.shows("state null");
+    assert!(t.b.url().ends_with("/two"));
+    t.b.traverse(-1, Instant::now());
+    t.shows("tick 1");
+
+    t.click_on("#q");
+    t.key("End");
+    t.write("&c");
+    t.key("Enter");
+    t.shows("path=/echo?q=a+b%26c&c=on");
+}
+
+#[test]
+fn unchanged_tiles_are_kept() {
+    let origin = serve(&[(
+        "/",
+        "<div style='height:300px;background:linear-gradient(red,blue)'></div><div style='height:300px'><p id=p>0</p></div>\
+         <script>window.f=()=>p.textContent++</script>",
+    )]);
+    let mut t = Bench::new(1.0);
+    t.open(&origin);
+    let (before, sum) = (t.b.tile_usage().2, t.pixels.iter().map(|p| u64::from(*p)).sum::<u64>());
+    t.eval("f()");
+    t.settle();
+    assert_eq!(t.b.tile_usage().2, before);
+    assert_ne!(sum, t.pixels.iter().map(|p| u64::from(*p)).sum::<u64>(), "the number has changed");
+    assert_eq!(t.color(10.0, 1.0, 1.0) >> 16, 0xfe);
+}
+
+/// Scrolling goes on while a script keeps the page busy.
+#[test]
+fn a_busy_page_scrolls() {
+    let origin = serve(&[(
+        "/",
+        "<div style='height:9000px;background:#00ff00'>x</div><script>onwheel=()=>{};\
+         setInterval(()=>{const e=performance.now()+200;while(performance.now()<e);},10)</script>",
+    )]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    t.until("loaded", Browser::complete);
+    let mut slowest = Duration::ZERO;
+    for i in 1..60 {
+        let start = Instant::now();
+        t.b.scroll_pixels(0.0, 10.0, start);
+        t.frame();
+        slowest = slowest.max(start.elapsed());
+        assert_eq!(t.y(), i as f32 * 10.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(slowest < Duration::from_millis(60), "{slowest:?}");
+    // Leaving does not wait for the script either.
+    let start = Instant::now();
+    t.open("about:blank");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn the_wheel_can_be_taken() {
+    let origin = serve(&[(
+        "/",
+        "<div style='height:9000px'>x</div><script>let on=true;window.n=0;\
+         addEventListener('wheel',e=>{n+=e.deltaY;if(on)e.preventDefault()},{passive:false});window.off=()=>on=false</script>",
+    )]);
+    let mut t = Bench::new(1.0);
+    t.open(&origin);
+    t.b.pointer_moved(100.0, HEIGHT + 100.0);
+    t.b.scroll_pixels(0.0, 50.0, Instant::now());
+    t.settle();
+    assert_eq!((t.y(), t.eval("n").as_str()), (0.0, "50"));
+    t.eval("off()");
+    t.b.scroll_pixels(0.0, 50.0, Instant::now());
+    t.settle();
+    assert_eq!(t.y(), 50.0);
+}
+
+#[test]
+fn hidden_pages_freeze() {
+    let origin = serve(&[("/", "<p id=p>0</p><script>let n=0;setInterval(()=>p.textContent=++n,20)</script>"), ("/x", "x")]);
+    let (tx, wake) = channel();
+    let options = Options { freeze_after: Duration::from_millis(300), ..Options::default() };
+    let waker = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let b = Browser::new(options, SIZE, 1.0, waker);
+    let mut t = Bench { b, pixels: vec![0; (SIZE.0 * SIZE.1) as usize], size: SIZE, wake };
+    t.b.navigate(&origin, Instant::now());
+    t.shows("5");
+    t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
+    t.settle();
+    std::thread::sleep(Duration::from_millis(1500));
+    t.b.select_tab(0);
+    let n: f32 = t.eval("n").parse().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let later: f32 = t.eval("n").parse().unwrap();
+    assert!(n < 60.0 && later > n + 5.0, "{n} {later}");
+}
+
+/// Any sequence of input is survived, and the page still answers.
+#[test]
+fn random_input() {
+    let origin = serve(&[(
+        "/",
+        "<input id=i value=abc><select id=s><option>1<option>2<option disabled>3</select><textarea>x\ny</textarea>\
+         <a href='#e'>e</a> <a href='/?2'>next</a><button onclick='document.body.append(\"more \")'>b</button>\
+         <label><input type=checkbox>l</label><form action=/><input name=q><button>go</button></form><p style='height:900px'>p<p id=e>e\
+         <script>addEventListener('keydown',e=>{if(e.key=='x')e.preventDefault()});setInterval(()=>document.title=Date.now(),30);\
+         addEventListener('wheel',e=>{if(e.deltaX>5)e.preventDefault()},{passive:false})</script>",
+    )]);
+    let mut t = Bench::new(1.0);
+    t.b.navigate(&origin, Instant::now());
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let keys = [
+        "Enter", "Tab", "shift+Tab", "a", "x", "Left", "Down", "Up", "Space", "PageDown", "Home", "Backspace", "Escape", "alt+Left",
+        "alt+Right", "F5", "cmd+a", "cmd+l", "End", "F12",
+    ];
+    for _ in 0..1200 {
+        let now = Instant::now();
+        let mods = Mods { shift: next(4) == 0, ..Mods::default() };
+        match next(12) {
+            0..=2 => t.b.pointer_moved(next(620) as f32 - 10.0, next(420) as f32 - 10.0),
+            // Below the toolbar, so that no tab is closed.
+            3 | 4 => {
+                t.b.pointer_moved(next(600) as f32, HEIGHT + next(300) as f32);
+                t.b.pointer_pressed(mods, now);
+            }
+            5 | 6 => t.b.pointer_released(next(9) == 0, now),
+            7 => t.b.secondary(next(2) == 0, mods, now),
+            8 => t.b.scroll_pixels(next(12) as f32, next(300) as f32 - 100.0, now),
+            9 => match next(6) {
+                0 => {
+                    t.size = (300 + next(400) as u32, 200 + next(300) as u32);
+                    t.pixels = vec![0; (t.size.0 * t.size.1) as usize];
+                    t.b.resize(t.size, 1.0, now);
+                }
+                1 => t.b.select_tab(next(3) as usize),
+                2 => t.b.pointer_left(),
+                3 => t.b.middle_pressed(now),
+                _ => t.b.scroll_lines(0.0, next(5) as f32 - 2.0, now),
+            },
+            _ => t.key(keys[next(keys.len() as u64) as usize]),
+        }
+        if next(4) == 0 {
+            let _ = t.wake.recv_timeout(Duration::from_millis(2));
+            t.frame();
+        }
+    }
+    t.b.open_tab(&origin, false, Instant::now());
+    t.until("a page", Browser::complete);
+    assert_eq!(t.eval("1+1"), "2");
+}

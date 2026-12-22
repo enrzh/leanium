@@ -90,10 +90,9 @@ pub struct LayoutInfo {
     pub background: u32,
     /// The parts that do not scroll.
     pub fixed: Vec<FixedLayer>,
-    /// The URL after redirects.
+    /// The URL after redirects. Scripts can have changed it since; see
+    /// [`Update::SameDocument`].
     pub url: String,
-    /// The number of the history entry; see [`Command::Travel`].
-    pub state: u32,
     /// The title, or an empty string.
     pub title: String,
     /// Where the fragment of the URL leads.
@@ -352,13 +351,18 @@ fn run(
     // The fragment is not sent to the server and may be missing after a redirect.
     let fragment = to.url.split_once('#').map(|(_, f)| f);
     let fragment = fragment.filter(|_| !builtin && !arrived.url().contains('#'));
+    let first = match (&fragment, builtin) {
+        (_, true) => to.url.clone(),
+        (Some(f), _) => format!("{}#{f}", arrived.url()),
+        (None, _) => arrived.url().to_owned(),
+    };
     let started = Instant::now();
     let Some(session) = PageSession::open(&mut arrived, fragment, fonts.take(), visible, cancel) else {
         return;
     };
     let now = Instant::now();
     let mut w = Worker {
-        name: builtin.then(|| to.url.clone()),
+        url: first,
         failed,
         post,
         mailbox,
@@ -401,8 +405,8 @@ impl Laid {
 
 struct Worker<'a, 'p> {
     session: PageSession<'p>,
-    /// The address to show for pages that the browser makes itself.
-    name: Option<String>,
+    /// The address of the first history entry.
+    url: String,
     failed: bool,
     post: Post,
     mailbox: &'a Mailbox,
@@ -575,6 +579,8 @@ impl Worker<'_, '_> {
 
     /// Drops everything that can be made again.
     fn hide(&mut self) {
+        // Painted while the tab was being left.
+        self.mailbox.lock().ready.clear();
         self.row = None;
         self.base = None;
         self.fixed = None;
@@ -596,10 +602,7 @@ impl Worker<'_, '_> {
         }
         for update in self.session.take_updates() {
             self.report = true;
-            // The first layout tells the address.
-            if !(first && matches!(update, Update::SameDocument { .. })) {
-                self.post.send(PageEvent::Update(self.command, update));
-            }
+            self.post.send(PageEvent::Update(self.command, update));
         }
     }
 
@@ -649,8 +652,7 @@ impl Worker<'_, '_> {
                 content_px,
                 background: u32::from_be_bytes([255, c.r, c.g, c.b]),
                 fixed: layers.clone(),
-                url: String::new(),
-                state: 0,
+                url: self.url.clone(),
                 title: String::new(),
                 anchor: None,
                 overlay: overlay.clone(),
@@ -663,8 +665,6 @@ impl Worker<'_, '_> {
         self.fixed = layers;
         self.laid.painted = info.same.1.clone();
         self.overlay = overlay;
-        info.url = self.name.clone().unwrap_or_else(|| self.session.url().to_owned());
-        info.state = self.session.entry();
         self.session.title().clone_into(&mut info.title);
         info.anchor = self.session.anchor();
         self.published = Instant::now();

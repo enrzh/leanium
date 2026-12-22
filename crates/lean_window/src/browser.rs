@@ -103,6 +103,9 @@ struct Loading {
     info: Option<Box<LayoutInfo>>,
     scroll: (f32, f32),
     live: Live,
+    /// History entries that scripts have made already: URL, number, and
+    /// whether it is a new one.
+    moves: Vec<(String, u32, bool)>,
 }
 
 /// The page on screen.
@@ -122,6 +125,10 @@ struct Shown {
     wheel: VecDeque<(u64, Instant, (f32, f32), bool)>,
     /// The last click or key press.
     touched: Option<Instant>,
+    /// Its command, and the last command whose effects are known here. In
+    /// between, a click may have moved the focus.
+    acting: u64,
+    heard: u64,
 }
 
 impl Shown {
@@ -576,6 +583,8 @@ impl Browser {
     }
 
     fn leave_tab(&mut self) {
+        // Nobody will paint its tiles now.
+        self.adopt_layout(self.active);
         self.tiles.clear();
         self.focused = false;
         self.pressed = None;
@@ -673,6 +682,7 @@ impl Browser {
             info: None,
             scroll,
             live: Live::default(),
+            moves: Vec::new(),
         });
         if visible {
             self.loading_at = Some(now + LOADING_FRAME);
@@ -753,7 +763,7 @@ impl Browser {
     /// Handles what pages reported and every timer that is due.
     pub fn update(&mut self, now: Instant) {
         // Before the inbox, so that all events of these commands are in it.
-        let done = self.shown().filter(|s| !s.wheel.is_empty()).map(|s| (s.page.id, s.page.done()));
+        let done = self.shown().map(|s| (s.page.id, s.page.done()));
         let events: VecDeque<_> =
             std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()));
         for (id, event) in events {
@@ -898,8 +908,8 @@ impl Browser {
             Update::Travel(delta) if active && !from_loading => self.traverse(delta as isize, now),
             Update::SameDocument { url, state, push } => match (&mut t.loading, &mut t.shown) {
                 (Some(l), _) if from_loading => {
-                    if let Some(i) = &mut l.info {
-                        (i.url, i.state) = (url, state);
+                    if l.moves.len() < 100 {
+                        l.moves.push((url, state, push));
                     }
                 }
                 (_, Some(s)) => {
@@ -985,6 +995,7 @@ impl Browser {
         let Some(s) = self.shown_mut() else { return };
         if let Some((_, done)) = done.filter(|d| d.0 == s.page.id) {
             s.wheel.retain(|w| w.0 > done);
+            s.heard = done;
         }
         while let Some((_, _, delta, notched)) = self.shown_mut().and_then(|s| {
             let late = s.wheel.front().is_some_and(|w| now >= w.1);
@@ -1016,6 +1027,7 @@ impl Browser {
             info: Some(mut info),
             scroll,
             mut live,
+            moves,
             ..
         }) = t.loading.take()
         else {
@@ -1027,7 +1039,7 @@ impl Browser {
             title: info.title.clone(),
             scroll,
             document: page.id,
-            state: info.state,
+            state: 0,
         };
         // Opening the current address again does not add an entry.
         let same = t.history.current().is_some_and(|e| e.url == entry.url);
@@ -1042,6 +1054,16 @@ impl Browser {
                 if let Some(e) = t.history.current_mut() {
                     *e = entry;
                 }
+            }
+        }
+        for (url, state, push) in moves {
+            info.url.clone_from(&url);
+            let Some(now) = t.history.current().cloned() else { break };
+            let entry = Entry { url, state, ..now };
+            if push && matches!(kind, Kind::New | Kind::Replace) {
+                t.history.push(entry);
+            } else if let Some(e) = t.history.current_mut() {
+                *e = entry;
             }
         }
         t.memory = PageMemory::default();
@@ -1061,6 +1083,8 @@ impl Browser {
             live,
             wheel: VecDeque::new(),
             touched: None,
+            acting: 0,
+            heard: 0,
         });
         if active {
             if s.asked != viewport && self.resize_at.is_none() {
@@ -1272,8 +1296,11 @@ impl Browser {
     /// Tells the page what the pointer does.
     fn send_pointer(&mut self, kind: MouseKind, mods: Mods) {
         let point = (self.pointer.0, self.pointer.1 - ui::HEIGHT);
-        if let Some(s) = self.shown() {
-            s.page.send(Command::Mouse { kind, point, mods });
+        if let Some(s) = self.shown_mut() {
+            let number = s.page.send(Command::Mouse { kind, point, mods });
+            if kind != MouseKind::Move {
+                s.acting = number;
+            }
         }
     }
 
@@ -1488,7 +1515,7 @@ impl Browser {
 
     /// A key was released.
     pub fn key_up(&mut self, key: &Key, mods: Mods) {
-        if let Some(s) = self.shown().filter(|s| !self.focused && s.live.listens.keys) {
+        if let Some(s) = self.shown().filter(|s| !self.focused && (s.live.listens.keys || s.heard < s.acting)) {
             s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
         }
     }
@@ -1602,12 +1629,12 @@ impl Browser {
             return;
         }
         // Scrolling does not wait for a page that has no use for keys.
-        if !s.live.listens.keys && *key != Key::Tab {
+        if !s.live.listens.keys && s.heard >= s.acting && *key != Key::Tab {
             return self.scroll_key(key, mods, now);
         }
-        let pastes = s.live.listens.editing && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
+        let pastes = mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
         let paste = pastes.then(clipboard::read);
-        s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
+        s.acting = s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
         self.touch(now);
     }
 

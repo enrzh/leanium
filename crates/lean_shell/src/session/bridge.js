@@ -62,7 +62,7 @@
       if (d?.set) {
         getter(target, 'on' + type, d.get, function set(v) {
           note(type);
-          if (type === 'wheel' && v && !wheel) { wheel = true; post('wheel'); }
+          if (type === 'wheel' && v && !wheel && !root(this)) { wheel = true; post('wheel'); }
           apply(d.set, this, [v]);
         });
       }

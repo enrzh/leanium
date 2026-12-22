@@ -809,11 +809,6 @@ impl<'a> PageSession<'a> {
         self.url.as_str()
     }
 
-    /// The number of the current history entry; see [`Command::Travel`].
-    pub fn entry(&self) -> u32 {
-        self.entry
-    }
-
     /// The box of the first link whose text or address contains `text`, in
     /// page coordinates.
     pub fn find_link(&self, text: &str) -> Option<Rect> {
