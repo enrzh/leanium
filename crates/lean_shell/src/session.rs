@@ -57,6 +57,7 @@ use crate::scripts::live::{no_scripts, Live};
 use crate::scripts::{plan, start_fetches, DriverInput, Step};
 use crate::security::{fetch_document, Initiator, PageSecurity, Policy, ReferrerPolicy, SubresourceRequest};
 use crate::urls::parse_input_url;
+use crate::warm::{self, EarlyFonts, Known};
 use view::{refresh_sheets, Images, LiveHost, View};
 
 /// The script that connects a page to its session.
@@ -592,6 +593,8 @@ struct Assets {
     fonts_since: Option<Instant>,
     /// Pictures that are fetched when their element comes close.
     lazy: Vec<(NodeId, SubresourceRequest)>,
+    /// Fonts that were sent for before a rule asked for them.
+    early: EarlyFonts,
     /// The first frame is on screen.
     shown: bool,
 }
@@ -697,6 +700,7 @@ impl<'a> PageSession<'a> {
             .then(|| plan(&document, &base, &security).or_else(|| has_handlers(&document).then(no_scripts)))
             .flatten();
         let fetcher = plan.as_ref().map(|p| start_fetches(p, client, &security, &live_budget, opts));
+        let early = warm::start(client, &security, &document, (page_url, &base), &cx, opts, &live_budget);
         let mut cache = CssCache::new();
         let css = load_sheets(
             client, &security, &document, &base, &cx, opts, &budget, errors, &mut cache, plan.is_some(),
@@ -712,6 +716,17 @@ impl<'a> PageSession<'a> {
             refresh_sheets(&mut services, &cx, &document);
         }
         let services = Rc::new(RefCell::new(services));
+        let mut assets = Assets::default();
+        let mut by_url = HashMap::new();
+        if let Some(early) = early {
+            by_url.extend(early.images.into_iter().map(|u| (u, None)));
+            assets = Assets {
+                fetcher: Some(early.fetcher),
+                in_flight: early.in_flight,
+                early: early.fonts,
+                ..assets
+            };
+        }
         let bridge = Bridge { name: random_name(), probe: random_name() };
         let view = Rc::new(RefCell::new(View {
             cx: cx.clone(),
@@ -728,7 +743,7 @@ impl<'a> PageSession<'a> {
             fonts,
             images: Images {
                 store: ImageStore::new(opts.image_decoded_budget),
-                by_url: HashMap::new(),
+                by_url,
                 by_node: HashMap::new(),
                 drawings: RefCell::default(),
             },
@@ -828,7 +843,7 @@ impl<'a> PageSession<'a> {
             pending: Pending { all: true, title: true, ..Pending::default() },
             seen: 0,
             rects: RefCell::default(),
-            assets: Assets::default(),
+            assets,
             poll_at: now,
             poll: Duration::from_millis(2),
             visible,
@@ -1702,7 +1717,18 @@ impl<'a> PageSession<'a> {
             });
         }
         for (asset, job) in jobs {
-            self.fetch(asset, job);
+            let known = match &asset {
+                Asset::Font { rule, source, url } => self.assets.early.want(url, *rule, *source),
+                _ => Known::No,
+            };
+            match (known, asset) {
+                (Known::No, asset) => self.fetch(asset, job),
+                (Known::Here(result), Asset::Font { rule, source, url }) => {
+                    self.assets.fonts_in_flight += 1;
+                    self.font_arrived(rule, source, url, result);
+                }
+                _ => self.assets.fonts_in_flight += 1,
+            }
         }
     }
 
@@ -1755,37 +1781,23 @@ impl<'a> PageSession<'a> {
                         continue;
                     };
                     let shows = v.images.by_node.iter().filter(|(_, u)| u.0 == url).map(|(n, _)| *n);
-                    let before = self.pending.arrived.len();
                     self.pending.arrived.extend(shows);
                     // Styles look their pictures up when the page is laid out.
                     let styles = v.styles.as_ref();
                     let named = |s: &lean_style::ComputedStyle| {
                         images::style_urls(s).any(|u| u.split('#').next() == Some(url.as_str()))
                     };
-                    if before == self.pending.arrived.len() || styles.is_some_and(|s| s.styles().iter().any(|s| named(s))) {
+                    if styles.is_some_and(|s| s.styles().iter().any(|s| named(s))) {
                         self.pending.layout = true;
                     }
                     v.images.by_url.insert(url, Some(image));
                     // A layout made for a script lacks the picture.
                     v.layout_version = None;
                 }
-                Asset::Font { rule, source, url } => {
-                    self.assets.fonts_in_flight = self.assets.fonts_in_flight.saturating_sub(1);
-                    match result {
-                        Ok(data) => {
-                            let face = self.assets.faces[rule].clone();
-                            // `optional` means: now or not on this visit.
-                            if !(self.assets.shown && &*face.display == "optional") {
-                                self.assets.fonts.push(PendingFont { rule, face, url, data });
-                                self.assets.fonts_since.get_or_insert_with(Instant::now);
-                            }
-                        }
-                        Err(_) => {
-                            let next = font_job(&self.assets.faces, rule, source + 1, &self.options.load);
-                            if let Some((asset, job)) = next {
-                                self.fetch(asset, job);
-                            }
-                        }
+                Asset::Font { rule, source, url } => self.font_arrived(rule, source, url, result),
+                Asset::EarlyFont(url) => {
+                    if let Some((rule, source, result)) = self.assets.early.arrived(&url, result) {
+                        self.font_arrived(rule, source, url, result);
                     }
                 }
             }
@@ -1794,6 +1806,26 @@ impl<'a> PageSession<'a> {
             self.assets.fetcher = None;
         }
         any
+    }
+
+    fn font_arrived(&mut self, rule: usize, source: usize, url: String, result: Result<Vec<u8>, String>) {
+        self.assets.fonts_in_flight = self.assets.fonts_in_flight.saturating_sub(1);
+        match result {
+            Ok(data) => {
+                let face = self.assets.faces[rule].clone();
+                // `optional` means: now or not on this visit.
+                if !(self.assets.shown && &*face.display == "optional") {
+                    self.assets.fonts.push(PendingFont { rule, face, url, data });
+                    self.assets.fonts_since.get_or_insert_with(Instant::now);
+                }
+            }
+            Err(_) => {
+                let next = font_job(&self.assets.faces, rule, source + 1, &self.options.load);
+                if let Some((asset, job)) = next {
+                    self.fetch(asset, job);
+                }
+            }
+        }
     }
 
     /// Registers the fonts that are here once all are, or some have waited a

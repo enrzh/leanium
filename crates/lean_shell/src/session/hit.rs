@@ -151,10 +151,35 @@ impl PageSession<'_> {
 
     /// The place in the text at a point of the viewport, or close to it on the
     /// same line.
-    fn text_at(&self, point: (f32, f32)) -> Option<TextPosition> {
-        [0.0, -12.0, 12.0, -48.0, 48.0, -160.0, 160.0]
-            .into_iter()
-            .find_map(|dx| self.hit((point.0 + dx, point.1))?.text_offset)
+    pub(super) fn text_at(&self, point: (f32, f32)) -> Option<TextPosition> {
+        let at = |dx: f32| self.hit((point.0 + dx, point.1))?.text_offset;
+        if let Some(here) = at(0.0) {
+            return Some(here);
+        }
+        let mut miss = [0.0, 0.0];
+        let width = self.view.borrow().viewport().width;
+        for reach in [12.0f32].into_iter().chain((1..32).map(|i| i as f32 * 48.0)) {
+            for (side, sign) in [-1.0, 1.0].into_iter().enumerate() {
+                if !(0.0..width).contains(&(point.0 + sign * reach)) {
+                    continue;
+                }
+                let Some(mut best) = at(sign * reach) else {
+                    miss[side] = reach;
+                    continue;
+                };
+                // Text is that far away: go back to where it ends.
+                let (mut near, mut far) = (miss[side], reach);
+                while far - near > 1.0 {
+                    let mid = (near + far) / 2.0;
+                    match at(sign * mid) {
+                        Some(closer) => (best, far) = (closer, mid),
+                        None => near = mid,
+                    }
+                }
+                return Some(best);
+            }
+        }
+        None
     }
 
     /// Starts to select text with the pointer. Returns whether there is any.

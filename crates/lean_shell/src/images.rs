@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_layout::{layout_document, LayoutResult, NoImages, Size};
@@ -21,6 +21,7 @@ use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, Resourc
 use crate::pool::{Fetcher, Job};
 use crate::security::{Destination, PageSecurity, SubresourceRequest};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
+use crate::warm::Known;
 
 /// Formats the image store can decode.
 pub(crate) const ACCEPT_IMAGE: &str = "image/webp,image/svg+xml,image/png,image/jpeg,image/gif,image/*;q=0.5,*/*;q=0.1";
@@ -105,6 +106,8 @@ pub(crate) enum Asset {
         source: usize,
         url: String,
     },
+    /// A font from a `<link rel=preload>`, by URL.
+    EarlyFont(String),
 }
 
 /// Fetches images and fonts and hands over their contents, fonts unpacked.
@@ -211,7 +214,7 @@ pub(crate) fn style_urls(style: &ComputedStyle) -> impl Iterator<Item = &str> {
 pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleContext, roots: &[NodeId]) -> Found {
     let mut found = Found::default();
     let mut left: HashSet<*const ComputedStyle> =
-        styles.styles().iter().filter(|s| style_urls(s).next().is_some()).map(|s| Rc::as_ptr(s)).collect();
+        styles.styles().iter().filter(|s| style_urls(s).next().is_some()).map(Rc::as_ptr).collect();
     let mut look = |node: NodeId, style: Option<&Rc<ComputedStyle>>| {
         if doc.is_html_element(node) {
             if let Some((href, density, destination)) = reference(doc, node, cx) {
@@ -302,14 +305,41 @@ pub(crate) fn load_images(
             jobs.push(image_job(request, opts));
         }
     }
+    let mut fonts = Vec::new();
+    let mut early_fonts = Default::default();
+    let mut early_images = HashSet::new();
+    let mut early = budget.take_early();
+    if let Some(e) = &mut early {
+        early_images.extend(std::mem::take(&mut e.images));
+        early_fonts = std::mem::take(&mut e.fonts);
+    }
     if jobs.is_empty() && later.is_empty() {
         return images;
     }
 
     let fetcher = asset_fetcher(client, page, budget, opts.workers.min(jobs.len() + later.len()));
-    let mut in_flight = jobs.len();
+    // Images whose results count: others were sent for ahead of time in vain.
+    let mut wanted: HashSet<String> = HashSet::new();
+    let mut in_flight = 0;
+    let mut early_in_flight = 0;
+    let mut submit = |fetcher: &AssetFetcher, asset: Asset, job: Job, in_flight: &mut usize, early_in_flight: &mut usize| {
+        let known = match &asset {
+            Asset::Image(url) => {
+                wanted.insert(url.clone());
+                early_images.contains(url)
+            }
+            Asset::Font { rule, source, url } => matches!(early_fonts.want(url, *rule, *source), Known::Flying),
+            Asset::EarlyFont(_) => false,
+        };
+        *in_flight += 1;
+        if known {
+            *early_in_flight += 1;
+        } else {
+            fetcher.submit(asset, job);
+        }
+    };
     for (asset, job) in jobs {
-        fetcher.submit(asset, job);
+        submit(&fetcher, asset, job, &mut in_flight, &mut early_in_flight);
     }
     if !later.is_empty() {
         // The other images have no size yet, so this page is rather too short
@@ -319,21 +349,44 @@ pub(crate) fn load_images(
         let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
         for (node, request) in later {
             if is_above(doc, &layout, node, bottom) && seen.insert(request.url.to_string()) {
-                in_flight += 1;
                 let (asset, job) = image_job(request, opts);
-                fetcher.submit(asset, job);
+                submit(&fetcher, asset, job, &mut in_flight, &mut early_in_flight);
             }
         }
     }
     let mut fail = |url: &str, kind: ResourceKind, message: String| {
         errors.push(ResourceError { url: url.chars().take(160).collect(), kind, message });
     };
-    let mut fonts = Vec::new();
     while in_flight > 0 {
-        // Every request has a limit of its own; this is for a lost thread.
-        let Some((asset, result)) = fetcher.next(opts.overall_deadline) else { break };
+        // Two sources of results: look at one while waiting for the other.
+        let ahead = early.as_ref().filter(|_| early_in_flight > 0);
+        let both = early_in_flight < in_flight;
+        let next = match ahead {
+            Some(e) => e.fetcher.next(if both { Duration::ZERO } else { opts.overall_deadline }).map(|r| (r, true)),
+            None => None,
+        };
+        let next = next.or_else(|| {
+            // Every request has a limit of its own; this is for a lost thread.
+            let wait = if ahead.is_some() { Duration::from_millis(2) } else { opts.overall_deadline };
+            fetcher.next(wait).map(|r| (r, false))
+        });
+        let ((asset, result), was_early) = match next {
+            Some(next) => next,
+            None if ahead.is_some() && both && started.elapsed() < opts.overall_deadline => continue,
+            None => break,
+        };
+        let (asset, result) = match asset {
+            Asset::EarlyFont(url) => match early_fonts.arrived(&url, result) {
+                Some((rule, source, result)) => (Asset::Font { rule, source, url }, result),
+                None => continue,
+            },
+            Asset::Image(url) if was_early && !wanted.contains(&url) => continue,
+            other => (other, result),
+        };
         in_flight -= 1;
+        early_in_flight -= usize::from(was_early);
         match asset {
+            Asset::EarlyFont(_) => {}
             Asset::Image(url) => match result.map(|body| add(&images.store, body)) {
                 Ok(Ok(image)) => {
                     images.by_url.insert(url, image);

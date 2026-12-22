@@ -1,9 +1,11 @@
 //! Load options and the shared limit accounting.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::security::Initiator;
+use crate::warm::Early;
 
 /// The size of the window a page is laid out for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,6 +137,8 @@ pub(crate) struct Budget {
     requested: AtomicUsize,
     /// Bytes received over http(s), decoded.
     downloaded: AtomicU64,
+    /// What was sent for ahead of time, until someone can use it.
+    early: Mutex<Option<Early>>,
 }
 
 /// Why a request was not made.
@@ -170,7 +174,18 @@ impl Budget {
             max_resources: opts.max_resources,
             requested: AtomicUsize::new(0),
             downloaded: AtomicU64::new(0),
+            early: Mutex::new(None),
         }
+    }
+
+    /// Keeps requests that were sent ahead of time for the stage that needs
+    /// them.
+    pub fn keep_early(&self, early: Option<Early>) {
+        *self.early.lock().unwrap_or_else(|e| e.into_inner()) = early;
+    }
+
+    pub fn take_early(&self) -> Option<Early> {
+        self.early.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// For what the document itself contains: takes no request slot.

@@ -404,9 +404,10 @@ impl PageSession<'_> {
             }
             if self.input.edit.as_ref().map(|e| e.node) != to || to.is_none() {
                 // Links and controls are pressed, not selected.
-                let at = hit.text_offset.filter(|_| {
-                    hit.link_href_node.is_none() && self.engine.doc(|d| action_of(d, target)).is_none()
-                });
+                let pressed = hit.link_href_node.is_some() || self.engine.doc(|d| action_of(d, target)).is_some();
+                let at = hit.text_offset.filter(|_| !pressed);
+                // Beside a line, a movement starts to select at its end.
+                let at = if at.is_none() && !pressed && to.is_none() && self.input.clicks == 1 { self.text_at(point) } else { at };
                 self.select_from(at, mods.shift);
                 if let Some(at) = at.filter(|_| self.input.clicks > 1) {
                     self.select_around(at, self.input.clicks > 2);

@@ -127,6 +127,7 @@ impl PageLoader {
         let fetcher = plan
             .as_ref()
             .map(|p| start_fetches(p, &self.client, &security, &budget, opts));
+        budget.keep_early(crate::warm::start(&self.client, &security, &document, (&final_url, &base_url), &cx, opts, &budget));
         let t = Instant::now();
         let mut cache = CssCache::new();
         let mut css = load_sheets(

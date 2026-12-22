@@ -40,6 +40,7 @@ mod stats;
 mod svg;
 pub mod sys;
 mod urls;
+mod warm;
 
 pub use images::pick_image_source;
 pub use json::JsonObject;

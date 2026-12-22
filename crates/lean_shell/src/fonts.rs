@@ -19,6 +19,7 @@ use lean_style::{
 
 use crate::security::{Destination, SubresourceRequest};
 
+pub(crate) const ACCEPT_FONT: &str = "font/woff2,font/woff;q=0.9,*/*;q=0.8";
 /// Unpacked fonts that stay registered from one page of a site to the next.
 const KEEP: usize = 12 << 20;
 
@@ -292,7 +293,7 @@ pub(crate) fn source(face: &FontFace, from: usize) -> Option<(usize, Subresource
         // Old pages list files that no engine reads any more.
         let old = [".eot", ".svg", ".svgz"].iter().any(|e| url.path().to_ascii_lowercase().ends_with(e));
         let mut request = SubresourceRequest::new(url, Destination::Font);
-        request.accept = "font/woff2,font/woff;q=0.9,*/*;q=0.8";
+        request.accept = ACCEPT_FONT;
         (!old).then_some((i, request))
     })
 }

@@ -412,8 +412,6 @@ pub(crate) struct Drawings {
     ids: Option<Ids>,
     bytes: usize,
     pass: u64,
-    /// Whether an element was drawn since the ids were dropped.
-    pub drawn: Cell<bool>,
 }
 
 impl Drawings {
@@ -426,7 +424,6 @@ impl Drawings {
         svg: NodeId,
     ) -> Option<ResolvedImage> {
         let (text, (width, height)) = serialize(doc, styles, svg, &mut self.ids)?;
-        self.drawn.set(true);
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let (pass, total) = (self.pass, &mut self.bytes);
