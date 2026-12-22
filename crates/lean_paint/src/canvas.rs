@@ -360,6 +360,11 @@ fn blend_row(dst: &mut [Pixel], src: &[Pixel], cover: u8) {
 /// Composites one colour through a row of coverages.
 #[inline]
 fn blend_coverage(dst: &mut [Pixel], cover: &[u8], color: Pixel, scale: u8) {
+    // Sixteen channels at once. Everything is 16 bits wide and done lane by
+    // lane, so that it becomes vector code whatever is around it.
+    let by_255 = |v: u16| (v + 128 + ((v + 128) >> 8)) >> 8;
+    let colors: [u16; 16] = std::array::from_fn(|i| u16::from(color[i % 4]));
+    let (alpha, factor) = (u16::from(color[3]), u16::from(scale));
     let (blocks, rest) = dst.as_chunks_mut::<4>();
     let (covers, rest_covers) = cover.as_chunks::<4>();
     for (d, c) in blocks.iter_mut().zip(covers) {
@@ -367,18 +372,19 @@ fn blend_coverage(dst: &mut [Pixel], cover: &[u8], color: Pixel, scale: u8) {
         if *c == [0; 4] {
             continue;
         }
-        // Sixteen channels at once, written so that it becomes vector code.
-        let c = c.map(|c| mul(c, scale));
-        let keep = c.map(|c| 255 - div255(u32::from(color[3]) * u32::from(c)));
+        let mut c = c.map(u16::from);
+        if scale != 255 {
+            c = c.map(|c| by_255(c * factor));
+        }
+        let keep = c.map(|c| 255 - by_255(alpha * c));
+        let below = d.as_flattened_mut();
         let mut sums = [0u16; 16];
         for (i, s) in sums.iter_mut().enumerate() {
             // At most 255 * 255 + 127, see `over`.
-            *s = u16::from(color[i % 4]) * u16::from(c[i / 4])
-                + u16::from(d[i / 4][i % 4]) * u16::from(keep[i / 4])
-                + 128;
+            *s = colors[i] * c[i / 4] + u16::from(below[i]) * keep[i / 4];
         }
-        for (i, s) in sums.iter().enumerate() {
-            d[i / 4][i % 4] = ((s + (s >> 8)) >> 8) as u8;
+        for (d, s) in below.iter_mut().zip(sums) {
+            *d = by_255(s) as u8;
         }
     }
     for (d, c) in rest.iter_mut().zip(rest_covers) {
