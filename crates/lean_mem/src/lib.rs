@@ -1,1 +1,69 @@
-//! lean_mem: see ARCHITECTURE.md.
+//! Compaction and compression: how Leanium keeps data that is not needed right
+//! now small (ARCHITECTURE.md, memory rule 7).
+//!
+//! The crate knows nothing about documents, styles or pixels. It provides:
+//!
+//! - [`CompressedBytes`], [`CompressedStr`]: text held compressed in chunks,
+//!   read through a shared, budgeted [`HotBlocks`] cache.
+//! - [`BudgetedCache`]: the cache all subsystems use; byte costs, eviction, pinning.
+//! - [`PressureController`]: turns memory pressure into short reclaim steps.
+//! - [`SnapshotWriter`], [`Snapshot`]: the container for frozen tabs, and
+//!   [`tree`], an encoder for trees with names, attributes and text.
+//! - [`compact_ids`], [`ChunkedVec`]: closing holes in arenas addressed by `u32`.
+//! - [`StrPool`]: storing repeated strings once.
+//!
+//! Nothing here panics on damaged input; decoding returns [`MemError`].
+//!
+//! # What a crate must expose to be frozen and thawed
+//!
+//! [`tree`] freezes a document through `lean_dom`'s public API today, but thawing
+//! replays every mutation and renumbers nodes. For a thaw that is fast and keeps
+//! `NodeId`s valid (JS wrappers, style and layout tables, focus and selection
+//! refer to them), `lean_dom` has to write and read its stores directly:
+//!
+//! | store in `Document` | record | as columns |
+//! |---|---|---|
+//! | `nodes` | 32 bytes | `parent`, `first`, `last`, `prev`, `next` as [`Column::DeltaPrev`]; `kind`, `ns`, `flags`, `b` as [`Column::Varint`]; `a` as `DeltaPrev` |
+//! | `free`, `live` | two `u32` | plain values (or rebuild the free list, as `shrink_to_fit` does) |
+//! | `elements`, `free_elements` | 16 and 4 bytes | one column per field |
+//! | `attrs`, `classes` (`data` of each `SlicePool`) | 12 and 4 bytes | one column per field |
+//! | `attrs.free`, `classes.free` | `u32` lists | one column per capacity class |
+//! | `values`, `text` (`buf` and `dead` of each `StrArena`) | bytes | [`SectionWriter::bytes`] and one value |
+//! | `interner.text`, `interner.ends` | bytes, `u32` | bytes and `DeltaPrev`; the hash table is rebuilt, because its hasher is keyed per process |
+//! | `doctypes`, `templates` | rare maps | key column and values, sorted by key |
+//! | `quirks`, `html`, `scripting` | flags | one byte each |
+//!
+//! Static atoms are indices into a table compiled into `lean_dom`. The section
+//! version must change whenever that table does, or a snapshot written by
+//! another build would resolve to wrong names. Because a snapshot may be
+//! damaged, the reader has to check every index against the length of the store
+//! it points into, and spans against UTF-8 boundaries, before building a `Document`.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+#[cfg(feature = "codec-bench")]
+use {ruzstd as _, zstd as _}; // used by an example
+
+mod cache;
+mod chunked;
+mod codec;
+mod compact;
+mod compressed;
+mod dedup;
+mod error;
+mod pressure;
+mod snapshot;
+pub mod tree;
+
+pub use cache::{BudgetedCache, CacheStats};
+pub use chunked::ChunkedVec;
+pub use codec::{decompress, Codec, Compressor};
+pub use compact::{compact_ids, IdRemap};
+pub use compressed::{BytesRef, CompressedBytes, CompressedStr, HotBlocks, StrRef, DEFAULT_CHUNK};
+pub use dedup::{DedupStats, StrPool, StrSpan};
+pub use error::MemError;
+pub use pressure::{
+    FootprintSource, HandlerId, MemoryPressure, PressureConfig, PressureController, PressureSource,
+    ReclaimAction, ReclaimReport, ReclaimStage, Reclaimable, Reclaimed, StepBudget, Visibility,
+};
+pub use snapshot::{Column, SectionReader, SectionWriter, Snapshot, SnapshotWriter, Tag};
