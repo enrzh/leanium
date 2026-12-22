@@ -2,8 +2,8 @@
 //! in step with it (connectedness, id index, caches, the mutation record).
 //! Nothing here touches V8 beyond dropping cached handles.
 
-use std::collections::hash_map::Entry;
 use crate::fastmap::{FastMap, FastSet};
+use std::collections::hash_map::Entry;
 
 use lean_dom::{atoms, Atom, Document, DomError, Namespace, NodeId, NodeKind};
 
@@ -269,7 +269,8 @@ impl State {
         self.doc.insert_before(parent, child, reference)?;
         if !fragment {
             let before = self.index.tree_version;
-            self.collections.child_moved(&self.doc, before, child, old_parent, Some(parent));
+            self.collections
+                .child_moved(&self.doc, before, child, old_parent, Some(parent));
         }
         self.index.tree_version += 1;
         if self.observers.active() {
@@ -347,7 +348,8 @@ impl State {
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
         let before = self.index.tree_version;
-        self.collections.child_moved(&self.doc, before, child, Some(parent), None);
+        self.collections
+            .child_moved(&self.doc, before, child, Some(parent), None);
         self.index.tree_version += 1;
         self.record(MutationRecord::ChildRemoved { parent, child });
         if self.index.bit(child) {
@@ -369,7 +371,8 @@ impl State {
         subtree(&self.doc, root, &mut nodes);
         let special = !self.pinned.is_empty() || !self.running.is_empty();
         let held = |n: &NodeId| {
-            self.wrappers.get(*n).is_some() || (special && (self.pinned.contains(n) || self.running.contains(n)))
+            self.wrappers.get(*n).is_some()
+                || (special && (self.pinned.contains(n) || self.running.contains(n)))
         };
         if !nodes.iter().any(held) {
             self.free(root, &nodes);
@@ -389,7 +392,10 @@ impl State {
             }
             self.policy.forget(node);
         }
-        if self.observers.active() || !self.index.reactions.is_empty() || !self.index.arrived.is_empty() {
+        if self.observers.active()
+            || !self.index.reactions.is_empty()
+            || !self.index.arrived.is_empty()
+        {
             self.forget_freed(nodes);
         }
         // Cannot fail: `root` is a live, detached node.
@@ -618,7 +624,8 @@ impl State {
     /// `cloneNode`. Iterative, so depth is not limited by the stack.
     pub fn clone_node(&mut self, node: NodeId, deep: bool) -> Result<NodeId, CloneError> {
         let root = self.clone_one(node)?;
-        self.clone_children(node, root, deep).inspect_err(|_| self.free_tree(root))?;
+        self.clone_children(node, root, deep)
+            .inspect_err(|_| self.free_tree(root))?;
         Ok(root)
     }
 

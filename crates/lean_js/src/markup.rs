@@ -132,7 +132,9 @@ impl Stack {
         }
         let mut above = 0;
         loop {
-            let Some(o) = self.elements.iter().rev().nth(above) else { return above };
+            let Some(o) = self.elements.iter().rev().nth(above) else {
+                return above;
+            };
             if o.name == name {
                 break;
             }
@@ -204,8 +206,10 @@ fn is_space(b: u8) -> bool {
 /// Whether a tag of this name starts here, `open` being `<` or `</`.
 fn is_tag(text: &[u8], open: &[u8], name: &[u8]) -> bool {
     text.strip_prefix(open).is_some_and(|t| {
-        t.get(..name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name))
-            && t.get(name.len()).is_some_and(|&b| is_space(b) || b == b'/' || b == b'>')
+        t.get(..name.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            && t.get(name.len())
+                .is_some_and(|&b| is_space(b) || b == b'/' || b == b'>')
     })
 }
 
@@ -213,7 +217,8 @@ fn is_tag(text: &[u8], open: &[u8], name: &[u8]) -> bool {
 /// text. `None` if that takes more than `budget` bytes, which are taken off.
 fn end_of_tag(text: &[u8], from: usize, budget: &mut usize) -> Option<usize> {
     let rest = &text[from..text.len().min(from.saturating_add(*budget))];
-    let skip = |at: usize, on: &dyn Fn(u8) -> bool| at + rest[at..].iter().take_while(|&&b| on(b)).count();
+    let skip =
+        |at: usize, on: &dyn Fn(u8) -> bool| at + rest[at..].iter().take_while(|&&b| on(b)).count();
     let mut at = skip(0, &|b| !is_space(b) && !matches!(b, b'/' | b'>'));
     let end = loop {
         at = skip(at, &|b| is_space(b) || b == b'/');
@@ -221,7 +226,9 @@ fn end_of_tag(text: &[u8], from: usize, budget: &mut usize) -> Option<usize> {
             break at;
         }
         // A name may start with a `=`.
-        at = skip(at + 1, &|b| !is_space(b) && !matches!(b, b'/' | b'>' | b'='));
+        at = skip(at + 1, &|b| {
+            !is_space(b) && !matches!(b, b'/' | b'>' | b'=')
+        });
         let value = skip(at, &is_space);
         if rest.get(value) != Some(&b'=') {
             continue;
@@ -242,8 +249,13 @@ fn end_of_tag(text: &[u8], from: usize, budget: &mut usize) -> Option<usize> {
 fn end_of_script(text: &[u8], from: usize, budget: &mut usize) -> usize {
     let (mut escaped, mut nested) = (false, false);
     let mut at = from;
-    while let Some(i) = text.get(at..).and_then(|t| t.iter().position(|b| matches!(b, b'<' | b'-'))) {
-        let Some(left) = budget.checked_sub(i + 1) else { return text.len() };
+    while let Some(i) = text
+        .get(at..)
+        .and_then(|t| t.iter().position(|b| matches!(b, b'<' | b'-')))
+    {
+        let Some(left) = budget.checked_sub(i + 1) else {
+            return text.len();
+        };
         *budget = left;
         at += i;
         let here = &text[at..];
@@ -268,7 +280,11 @@ fn end_of_script(text: &[u8], from: usize, budget: &mut usize) -> usize {
 /// Written so that the compiler makes vector code of it.
 fn count(text: &[u8], is: impl Fn(u8, u8, u8) -> bool) -> usize {
     let n = text.len().saturating_sub(2);
-    let (a, b, c) = (&text[..n], &text[text.len().min(1)..], &text[text.len().min(2)..]);
+    let (a, b, c) = (
+        &text[..n],
+        &text[text.len().min(1)..],
+        &text[text.len().min(2)..],
+    );
     let chunks = a.chunks(240).zip(b.chunks(240)).zip(c.chunks(240));
     chunks
         .map(|((a, b), c)| {
@@ -283,7 +299,9 @@ fn count(text: &[u8], is: impl Fn(u8, u8, u8) -> bool) -> usize {
 
 /// Whether there may be a script element in the markup.
 pub(crate) fn may_have_script(html: &str) -> bool {
-    count(html.as_bytes(), |a, b, c| (a == b'<') & (b | 32 == b's') & (c | 32 == b'c')) > 0
+    count(html.as_bytes(), |a, b, c| {
+        (a == b'<') & (b | 32 == b's') & (c | 32 == b'c')
+    }) > 0
 }
 
 /// What a `<` can cost at most: whether that bounds `text` well enough, no
@@ -372,7 +390,12 @@ pub fn estimate(html: &str, most: usize) -> Option<usize> {
         let start = at + 1 + usize::from(closing);
         let length = text[start..]
             .iter()
-            .position(|b| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/' | b'>' | b'<'))
+            .position(|b| {
+                matches!(
+                    b,
+                    b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/' | b'>' | b'<'
+                )
+            })
             .unwrap_or(text.len() - start);
         let written = &text[start..start + length];
         if !written.first().is_some_and(u8::is_ascii_alphabetic) {
@@ -411,7 +434,9 @@ pub fn estimate(html: &str, most: usize) -> Option<usize> {
             if written.eq_ignore_ascii_case(b"script") {
                 *until = end_of_script(text, end, &mut budget);
             } else if *until < end {
-                *until = (end..text.len()).find(|&i| is_tag(&text[i..], b"</", written)).unwrap_or(text.len());
+                *until = (end..text.len())
+                    .find(|&i| is_tag(&text[i..], b"</", written))
+                    .unwrap_or(text.len());
             }
             doubtful = doubtful.max(*until);
             if certain && !foreign && written.eq_ignore_ascii_case(b"script") {
@@ -432,7 +457,11 @@ pub fn estimate(html: &str, most: usize) -> Option<usize> {
                 // A new link ends the one before, whatever it looks like.
                 _ => name as u64,
             };
-            open.push(Open { name, class, formatting });
+            open.push(Open {
+                name,
+                class,
+                formatting,
+            });
         }
     }
     Some(nodes)
@@ -468,44 +497,103 @@ mod tests {
     fn markup_is_counted() {
         for n in [0, 1, 2, 3, 239, 240, 241, 1000] {
             let text = "<b>".repeat(n);
-            assert_eq!(super::count(text.as_bytes(), |a, b, c| (a, b, c) == (b'<', b'b', b'>')), n);
+            assert_eq!(
+                super::count(text.as_bytes(), |a, b, c| (a, b, c) == (b'<', b'b', b'>')),
+                n
+            );
         }
-        assert!(super::may_have_script("x<ScRipt") && !super::may_have_script("<b>script</section>"));
+        assert!(
+            super::may_have_script("x<ScRipt") && !super::may_have_script("<b>script</section>")
+        );
         // All that the estimate knows as formatting counts here too.
-        for tag in ["b", "i", "em", "strong", "small", "code", "u", "s", "font", "big", "strike", "tt"] {
-            assert_eq!(super::class_of(super::short_name(tag.as_bytes())), super::FORMATTING, "{tag}");
+        for tag in [
+            "b", "i", "em", "strong", "small", "code", "u", "s", "font", "big", "strike", "tt",
+        ] {
+            assert_eq!(
+                super::class_of(super::short_name(tag.as_bytes())),
+                super::FORMATTING,
+                "{tag}"
+            );
             let text = format!("<{tag}>").repeat(1000) + "      ";
-            assert!(super::harmless(text.as_bytes(), 1002 * 1007).is_none(), "{tag}");
-            assert!(super::harmless(text.to_uppercase().as_bytes(), 1002 * 1007).is_none(), "{tag}");
-            assert!(super::harmless(text.as_bytes(), 1010 * 1010).is_some(), "{tag}");
+            assert!(
+                super::harmless(text.as_bytes(), 1002 * 1007).is_none(),
+                "{tag}"
+            );
+            assert!(
+                super::harmless(text.to_uppercase().as_bytes(), 1002 * 1007).is_none(),
+                "{tag}"
+            );
+            assert!(
+                super::harmless(text.as_bytes(), 1010 * 1010).is_some(),
+                "{tag}"
+            );
         }
     }
 
     #[test]
     fn tags_end_where_they_do() {
         for (tag, rest) in [
-            ("a", ""), ("a a", ""), ("a/", ""), ("a a=1", " b"), ("a a='>'", ""), ("a a = \">'\" b", ""), ("a a='1'b=\">\"", ""),
-            ("a a=it's", "'"), ("a 'a", "'"), ("a =a", "'"), ("a ='", "'"), ("a a=", "'"), ("a a/='", "'"), ("a a=/", ""), ("a\n<b", "'"),
-            ("a<b='", "'"), ("a='", "'"),
+            ("a", ""),
+            ("a a", ""),
+            ("a/", ""),
+            ("a a=1", " b"),
+            ("a a='>'", ""),
+            ("a a = \">'\" b", ""),
+            ("a a='1'b=\">\"", ""),
+            ("a a=it's", "'"),
+            ("a 'a", "'"),
+            ("a =a", "'"),
+            ("a ='", "'"),
+            ("a a=", "'"),
+            ("a a/='", "'"),
+            ("a a=/", ""),
+            ("a\n<b", "'"),
+            ("a<b='", "'"),
+            ("a='", "'"),
         ] {
             let text = format!("{tag}>{rest}>");
-            assert_eq!(end_of_tag(text.as_bytes(), 0, &mut 100), Some(tag.len()), "{text}");
+            assert_eq!(
+                end_of_tag(text.as_bytes(), 0, &mut 100),
+                Some(tag.len()),
+                "{text}"
+            );
         }
         assert_eq!(end_of_tag(b"a a='>", 0, &mut 100), Some(6));
         assert_eq!(end_of_tag(b"a a='>", 0, &mut 5), None);
         let mut budget = 9;
-        assert_eq!((end_of_tag(b"<b a=1>x", 1, &mut budget), budget), (Some(6), 4));
+        assert_eq!(
+            (end_of_tag(b"<b a=1>x", 1, &mut budget), budget),
+            (Some(6), 4)
+        );
     }
 
     #[test]
     fn scripts_end_where_they_do() {
         for script in [
-            "", "<script>", "</scriptx>", "<!--", "<!-- -->", "<!--><script>", "<!-- --><script>", "<!--<scripts>",
-            "<!--<script></SCRIPT >", "<!--<script></script><script/></script>", "<!--<script>-->", "<!-- <!-- <script> --> ",
+            "",
+            "<script>",
+            "</scriptx>",
+            "<!--",
+            "<!-- -->",
+            "<!--><script>",
+            "<!-- --><script>",
+            "<!--<scripts>",
+            "<!--<script></SCRIPT >",
+            "<!--<script></script><script/></script>",
+            "<!--<script>-->",
+            "<!-- <!-- <script> --> ",
         ] {
             let text = format!("{script}</script>");
-            assert_eq!(end_of_script(text.as_bytes(), 0, &mut 1000), script.len(), "{text}");
-            assert_eq!(end_of_script(text.as_bytes(), 0, &mut 0), text.len(), "{text}");
+            assert_eq!(
+                end_of_script(text.as_bytes(), 0, &mut 1000),
+                script.len(),
+                "{text}"
+            );
+            assert_eq!(
+                end_of_script(text.as_bytes(), 0, &mut 0),
+                text.len(),
+                "{text}"
+            );
         }
     }
 
@@ -515,13 +603,35 @@ mod tests {
         let open: String = (0..5000).map(|i| format!("<b id={i}>")).collect();
         let bomb = format!("<p>{open}</p>{}", "<p>x</p>".repeat(20_000));
         for before in [
-            "</x a=\"<i c='\">", "<x a=\"<i c='\">", "<!x <i c='>", "<?x <i c='>", "</ <i c='>", "<!--<i c='-->",
-            "<!doctype html \"<i c='>", "<svg><![CDATA[><i c=']]></svg>", "<title><i c='</title>", "<title></titlex><i c='</title>",
-            "<title a='</title>'><i c='</title>", "<textarea><i c='</textarea>", "<style><i c='</style>", "<script><i c='</script>",
-            "<script><!--<script></script><i c='</script>", "<noscript><script><!--<script></script></noscript><i c='</script>",
-            "<svg><title><i c='</title>'></title></svg><!--<i c='-->", "<x<y='>", "<x y=z'>", "<x 'y>", "<x ='>", "<1 '", "< i c='",
+            "</x a=\"<i c='\">",
+            "<x a=\"<i c='\">",
+            "<!x <i c='>",
+            "<?x <i c='>",
+            "</ <i c='>",
+            "<!--<i c='-->",
+            "<!doctype html \"<i c='>",
+            "<svg><![CDATA[><i c=']]></svg>",
+            "<title><i c='</title>",
+            "<title></titlex><i c='</title>",
+            "<title a='</title>'><i c='</title>",
+            "<textarea><i c='</textarea>",
+            "<style><i c='</style>",
+            "<script><i c='</script>",
+            "<script><!--<script></script><i c='</script>",
+            "<noscript><script><!--<script></script></noscript><i c='</script>",
+            "<svg><title><i c='</title>'></title></svg><!--<i c='-->",
+            "<x<y='>",
+            "<x y=z'>",
+            "<x 'y>",
+            "<x ='>",
+            "<1 '",
+            "< i c='",
         ] {
-            assert_eq!(estimate(&format!("{before}{bomb}'>"), MOST), None, "{before}");
+            assert_eq!(
+                estimate(&format!("{before}{bomb}'>"), MOST),
+                None,
+                "{before}"
+            );
         }
     }
 
@@ -543,20 +653,40 @@ mod tests {
             format!("<p>{open}{}", "<p>x".repeat(20_000)),
             format!("<p>{open}{}", "<div>x</div>".repeat(20_000)),
             format!("<a>{open}{}", "<a>x".repeat(20_000)),
-            (0..5000).map(|i| format!("<div><b id={i}></div>")).collect::<String>() + &blocks,
+            (0..5000)
+                .map(|i| format!("<div><b id={i}></div>"))
+                .collect::<String>()
+                + &blocks,
             "<div>".repeat(200_000),
             format!("{}{}", "<div>".repeat(100_000), "</span>".repeat(100_000)),
         ] {
             assert_eq!(estimate(&html, MOST), None, "{}", &html[..60]);
         }
         // Nor does looking at it take long.
-        for odd in ["<!--", "<a", "<script>", "<a '", "<a \"<", "</b", "<", "<li>", "<a x='", "<a x=\"<a x='", "<a =", "<a x= "] {
+        for odd in [
+            "<!--",
+            "<a",
+            "<script>",
+            "<a '",
+            "<a \"<",
+            "</b",
+            "<",
+            "<li>",
+            "<a x='",
+            "<a x=\"<a x='",
+            "<a =",
+            "<a x= ",
+        ] {
             estimate(&odd.repeat(1_000_000), MOST);
         }
-        let links: String = (0..20_000).map(|i| format!("<div><a href={i}>x</div>")).collect();
+        let links: String = (0..20_000)
+            .map(|i| format!("<div><a href={i}>x</div>"))
+            .collect();
         assert!(estimate(&links, MOST).is_some());
         // Properly closed, it is fine, whatever is in it.
-        let each: String = (0..20_000).map(|i| format!("<b id={i}><div>x</div></b><!--</b>-->")).collect();
+        let each: String = (0..20_000)
+            .map(|i| format!("<b id={i}><div>x</div></b><!--</b>-->"))
+            .collect();
         assert!(estimate(&each, MOST).is_some());
         let script = "<script>x = '<title><b></i>' + \"<!--\"</script>";
         assert!(estimate(&format!("{script}{each}"), MOST).is_some());

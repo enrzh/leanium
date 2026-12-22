@@ -30,13 +30,17 @@ fn storm(policy: bool, before: &str, seeds: std::ops::Range<u32>, steps: u32) {
         nodes: 200_000,
         ..JsLimits::default()
     };
-    let config = JsConfig { limits, ..JsConfig::default() };
+    let config = JsConfig {
+        limits,
+        ..JsConfig::default()
+    };
     let (mut js, host) = page_with(config, PAGE);
     host.0.borrow_mut().online = true;
     if policy {
         host.0.borrow_mut().policy = true;
         let doc = lean_dom::parse_html(PAGE.as_bytes(), None);
-        js.replace_document(doc, "https://example.com:8080/a").unwrap();
+        js.replace_document(doc, "https://example.com:8080/a")
+            .unwrap();
     }
     js.eval(before, "before.js").unwrap();
     js.eval(include_str!("fuzz.js"), "fuzz.js").unwrap();
@@ -130,8 +134,18 @@ fn interfaces_are_made_with_nothing_borrowed() {
         "a",
     )
     .unwrap();
-    assert!(host.0.borrow().errors.is_empty(), "{:?}", host.0.borrow().errors);
-    assert_eq!(run(&mut js, "document.getElementById('v') instanceof HTMLVideoElement"), "true");
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
+    assert_eq!(
+        run(
+            &mut js,
+            "document.getElementById('v') instanceof HTMLVideoElement"
+        ),
+        "true"
+    );
 }
 
 #[test]
@@ -151,8 +165,18 @@ fn removed_and_freed_nodes_are_harmless() {
     )
     .unwrap();
     js.collect_garbage();
-    js.eval("for (let i = 0; i < 1000; i++) document.body.append(document.createElement('u'))", "a").unwrap();
-    assert_eq!(run(&mut js, "[child.data, list.length, all.length, after].join()"), "x,0,0,SCRIPT");
+    js.eval(
+        "for (let i = 0; i < 1000; i++) document.body.append(document.createElement('u'))",
+        "a",
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            &mut js,
+            "[child.data, list.length, all.length, after].join()"
+        ),
+        "x,0,0,SCRIPT"
+    );
     // The embedder may remove what script holds.
     let node = js.with_document(|d| d.descendants(d.root()).nth(4).unwrap());
     js.eval("var held = document.body.lastChild", "a").unwrap();

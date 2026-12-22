@@ -138,11 +138,18 @@ fn compile(scope: &mut v8::PinScope, key: &str, base: &str, source: &str) -> Res
     v8::scope!(let scope, scope);
     v8::tc_scope!(let tc, scope);
     let shared = ffi::shared(tc);
-    let meta = shared.modules.borrow().meta.get(key).cloned().unwrap_or_default();
+    let meta = shared
+        .modules
+        .borrow()
+        .meta
+        .get(key)
+        .cloned()
+        .unwrap_or_default();
     let options = shared.policed.get().then(|| meta.to_options(tc));
     let text = js_str(tc, source);
     let name = js_str(tc, base).into();
-    let origin = v8::ScriptOrigin::new(tc, name, 0, 0, false, -1, None, false, false, true, options);
+    let origin =
+        v8::ScriptOrigin::new(tc, name, 0, 0, false, -1, None, false, false, true, options);
     let mut src = v8::script_compiler::Source::new(text, Some(&origin));
     let Some(module) = v8::script_compiler::compile_module(tc, &mut src) else {
         return Err(event_loop::caught(tc).error.to_string());
@@ -174,7 +181,10 @@ pub(crate) fn add_script(
     let shared = ffi::shared(scope);
     let (meta, scripted) = {
         let state = shared.state.borrow();
-        (policy::script_meta(&state, node), policy::is_scripted(&state, node))
+        (
+            policy::script_meta(&state, node),
+            policy::is_scripted(&state, node),
+        )
     };
     let key = match inline {
         None => {
@@ -518,7 +528,11 @@ pub(crate) fn set_import_map(
 }
 
 /// The strings in the object `map[key]`, by name.
-fn string_entries(scope: &mut v8::PinScope, map: v8::Local<v8::Object>, key: &str) -> Vec<(String, String)> {
+fn string_entries(
+    scope: &mut v8::PinScope,
+    map: v8::Local<v8::Object>,
+    key: &str,
+) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let key = js_name(scope, key);
     let object = map
@@ -529,11 +543,16 @@ fn string_entries(scope: &mut v8::PinScope, map: v8::Local<v8::Object>, key: &st
         return found;
     };
     for i in 0..names.length() {
-        let Some(name) = names.get_index(scope, i) else { continue };
+        let Some(name) = names.get_index(scope, i) else {
+            continue;
+        };
         let Some(value) = object.get(scope, name).filter(|v| v.is_string()) else {
             continue;
         };
-        found.push((name.to_rust_string_lossy(scope), value.to_rust_string_lossy(scope)));
+        found.push((
+            name.to_rust_string_lossy(scope),
+            value.to_rust_string_lossy(scope),
+        ));
     }
     found
 }

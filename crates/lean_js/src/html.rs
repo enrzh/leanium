@@ -254,7 +254,11 @@ fn complete_now(scope: &mut v8::PinScope) {
 
 fn decorate_hook<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
     let state = ffi::shared(scope).state.borrow();
-    state.hooks.decorate.as_ref().map(|f| v8::Local::new(scope, f))
+    state
+        .hooks
+        .decorate
+        .as_ref()
+        .map(|f| v8::Local::new(scope, f))
 }
 
 /// Notes the callbacks that [`install`] hands to V8, for snapshots.

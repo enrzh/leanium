@@ -11,7 +11,8 @@ use crate::collections::{self, Collections, Key, Kind};
 use crate::event_loop::{now, Call};
 use crate::ffi::{self, Quick, Slot};
 use crate::host::{
-    ContentKind, FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, LogLevel,
+    ContentKind, FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect,
+    FetchRequest, LogLevel,
 };
 use crate::limits::{may_compile, reserve_nodes, throw_too_many_nodes, TOO_MUCH_SOURCE};
 use crate::node::CloneError;
@@ -67,18 +68,25 @@ const INTERFACE_NAMES: [&str; 13] = [
 
 /// The function V8 calls for a native one: afterwards, with nothing borrowed
 /// any more, it completes the interfaces of the wrappers that were made.
-pub(crate) fn guarded<F>(callback: F) -> impl for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy
+pub(crate) fn guarded<F>(
+    callback: F,
+) -> impl for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy
 where
     F: for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy,
 {
-    move |scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue<v8::Value>| {
+    move |scope: &mut v8::PinScope,
+          args: v8::FunctionCallbackArguments,
+          rv: v8::ReturnValue<v8::Value>| {
         callback(scope, args, rv);
         crate::html::complete(scope);
     }
 }
 
 /// What a native function looks like, for the functions that register them.
-pub(crate) trait Native: for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy {}
+pub(crate) trait Native:
+    for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy
+{
+}
 impl<F: for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy> Native for F {}
 
 /// Adds members to the prototype of one interface.
@@ -100,7 +108,8 @@ impl<'s, Q: Fn(Quick) -> Option<()> + Copy> Quicker<'_, 's, Q> {
     ) -> v8::Local<'s, v8::FunctionTemplate> {
         let callback = ffi::quick(self.1, guarded(slow));
         snapshot::record_raw(callback);
-        self.0.build(scope, v8::FunctionTemplate::builder_raw(callback), length)
+        self.0
+            .build(scope, v8::FunctionTemplate::builder_raw(callback), length)
     }
 
     fn getter(&self, scope: &v8::PinScope<'s, '_, ()>, name: &str, get: impl Native) {
@@ -109,15 +118,29 @@ impl<'s, Q: Fn(Quick) -> Option<()> + Copy> Quicker<'_, 's, Q> {
     }
 
     /// Of an accessor, only the getter is quick.
-    fn accessor(&self, scope: &v8::PinScope<'s, '_, ()>, name: &str, get: impl Native, set: impl Native) {
+    fn accessor(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        get: impl Native,
+        set: impl Native,
+    ) {
         let get = self.function(scope, get, 0);
         let set = self.0.function(scope, set, 1);
         self.0.define(scope, name, get, Some(set));
     }
 
-    fn method(&self, scope: &v8::PinScope<'s, '_, ()>, name: &str, length: i32, callback: impl Native) {
+    fn method(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        length: i32,
+        callback: impl Native,
+    ) {
         let function = self.function(scope, callback, length);
-        self.0.proto.set(js_name(scope, name).into(), function.into());
+        self.0
+            .proto
+            .set(js_name(scope, name).into(), function.into());
     }
 }
 
@@ -130,9 +153,17 @@ impl<'s> Pure<'_, 's> {
         self.0.define(scope, name, get, None);
     }
 
-    fn method(&self, scope: &v8::PinScope<'s, '_, ()>, name: &str, length: i32, callback: impl Native) {
+    fn method(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        length: i32,
+        callback: impl Native,
+    ) {
         let function = self.0.unguarded(scope, callback, length);
-        self.0.proto.set(js_name(scope, name).into(), function.into());
+        self.0
+            .proto
+            .set(js_name(scope, name).into(), function.into());
     }
 }
 
@@ -221,12 +252,7 @@ impl<'s> Interface<'s> {
         self.proto.set(js_name(scope, name).into(), f.into());
     }
 
-    fn getter(
-        &self,
-        scope: &v8::PinScope<'s, '_, ()>,
-        name: &str,
-        get: impl Native,
-    ) {
+    fn getter(&self, scope: &v8::PinScope<'s, '_, ()>, name: &str, get: impl Native) {
         let get = self.function(scope, get, 0);
         self.define(scope, name, get, None);
     }
@@ -264,8 +290,10 @@ impl<'s> Interface<'s> {
 fn parent_node<'s>(scope: &v8::PinScope<'s, '_, ()>, i: &Interface<'s>) {
     i.quick(quick::children).getter(scope, "children", children);
     i.getter(scope, "childElementCount", child_element_count);
-    i.quick(quick::first_element_child).getter(scope, "firstElementChild", first_element_child);
-    i.quick(quick::last_element_child).getter(scope, "lastElementChild", last_element_child);
+    i.quick(quick::first_element_child)
+        .getter(scope, "firstElementChild", first_element_child);
+    i.quick(quick::last_element_child)
+        .getter(scope, "lastElementChild", last_element_child);
     i.method(scope, "querySelector", 1, query_selector);
     i.method(scope, "querySelectorAll", 1, query_selector_all);
 }
@@ -276,31 +304,47 @@ impl Templates {
         let event_target = Interface::new(s, "EventTarget", None, 1);
 
         let node = Interface::new(s, "Node", Some(&event_target), 1);
-        node.quick(quick::node_type).getter(s, "nodeType", node_type);
-        node.quick(quick::node_name).getter(s, "nodeName", node_name);
-        node.quick(quick::data).accessor(s, "nodeValue", data, set_data);
-        node.quick(quick::text_content).accessor(s, "textContent", text_content, set_text_content);
-        node.quick(quick::parent).getter(s, "parentNode", parent_node_getter);
-        node.quick(quick::parent_element).getter(s, "parentElement", parent_element);
-        node.quick(quick::child_nodes).getter(s, "childNodes", child_nodes);
-        node.quick(quick::first_child).getter(s, "firstChild", first_child);
-        node.quick(quick::last_child).getter(s, "lastChild", last_child);
-        node.quick(quick::previous_sibling).getter(s, "previousSibling", previous_sibling);
-        node.quick(quick::next_sibling).getter(s, "nextSibling", next_sibling);
-        node.quick(quick::owner_document).getter(s, "ownerDocument", owner_document);
-        node.quick(quick::is_connected).getter(s, "isConnected", is_connected);
+        node.quick(quick::node_type)
+            .getter(s, "nodeType", node_type);
+        node.quick(quick::node_name)
+            .getter(s, "nodeName", node_name);
+        node.quick(quick::data)
+            .accessor(s, "nodeValue", data, set_data);
+        node.quick(quick::text_content)
+            .accessor(s, "textContent", text_content, set_text_content);
+        node.quick(quick::parent)
+            .getter(s, "parentNode", parent_node_getter);
+        node.quick(quick::parent_element)
+            .getter(s, "parentElement", parent_element);
+        node.quick(quick::child_nodes)
+            .getter(s, "childNodes", child_nodes);
+        node.quick(quick::first_child)
+            .getter(s, "firstChild", first_child);
+        node.quick(quick::last_child)
+            .getter(s, "lastChild", last_child);
+        node.quick(quick::previous_sibling)
+            .getter(s, "previousSibling", previous_sibling);
+        node.quick(quick::next_sibling)
+            .getter(s, "nextSibling", next_sibling);
+        node.quick(quick::owner_document)
+            .getter(s, "ownerDocument", owner_document);
+        node.quick(quick::is_connected)
+            .getter(s, "isConnected", is_connected);
         node.method(s, "appendChild", 1, append_child);
         node.method(s, "insertBefore", 2, insert_before);
         node.method(s, "removeChild", 1, remove_child);
         node.method(s, "replaceChild", 2, replace_child);
         node.pure().method(s, "contains", 1, contains);
-        node.quick(quick::has_child_nodes).method(s, "hasChildNodes", 0, has_child_nodes);
+        node.quick(quick::has_child_nodes)
+            .method(s, "hasChildNodes", 0, has_child_nodes);
         node.method(s, "getRootNode", 0, get_root_node);
         node.method(s, "cloneNode", 0, clone_node);
 
         let document = Interface::new(s, "Document", Some(&node), 1);
         parent_node(s, &document);
-        document.quick(quick::document_element).getter(s, "documentElement", document_element);
+        document
+            .quick(quick::document_element)
+            .getter(s, "documentElement", document_element);
         document.getter(s, "head", head);
         document.quick(quick::body).getter(s, "body", body);
         document.accessor(s, "title", title, set_title);
@@ -314,7 +358,9 @@ impl Templates {
         document.method(s, "createTextNode", 1, create_text_node);
         document.method(s, "createComment", 1, create_comment);
         document.method(s, "createDocumentFragment", 0, create_document_fragment);
-        document.quick(quick::get_element_by_id).method(s, "getElementById", 1, get_element_by_id);
+        document
+            .quick(quick::get_element_by_id)
+            .method(s, "getElementById", 1, get_element_by_id);
         document.method(s, "getElementsByTagName", 1, get_elements_by_tag_name);
         document.method(s, "getElementsByClassName", 1, get_elements_by_class_name);
 
@@ -327,29 +373,59 @@ impl Templates {
         doctype.method(s, "remove", 0, remove);
 
         let chardata = Interface::new(s, "CharacterData", Some(&node), 1);
-        chardata.quick(quick::data).accessor(s, "data", data, set_data);
+        chardata
+            .quick(quick::data)
+            .accessor(s, "data", data, set_data);
         chardata.pure().getter(s, "length", data_length);
-        chardata.quick(quick::next_element_sibling).getter(s, "nextElementSibling", next_element_sibling);
-        chardata.quick(quick::previous_element_sibling).getter(s, "previousElementSibling", previous_element_sibling);
+        chardata.quick(quick::next_element_sibling).getter(
+            s,
+            "nextElementSibling",
+            next_element_sibling,
+        );
+        chardata.quick(quick::previous_element_sibling).getter(
+            s,
+            "previousElementSibling",
+            previous_element_sibling,
+        );
         chardata.method(s, "remove", 0, remove);
         let text = Interface::new(s, "Text", Some(&chardata), 1);
         let comment = Interface::new(s, "Comment", Some(&chardata), 1);
 
         let element = Interface::new(s, "Element", Some(&node), 1);
         parent_node(s, &element);
-        element.quick(quick::node_name).getter(s, "tagName", node_name);
-        element.quick(quick::local_name).getter(s, "localName", local_name);
+        element
+            .quick(quick::node_name)
+            .getter(s, "tagName", node_name);
+        element
+            .quick(quick::local_name)
+            .getter(s, "localName", local_name);
         element.pure().getter(s, "namespaceURI", namespace_uri);
         element.quick(quick::id).accessor(s, "id", id, set_id);
-        element.quick(quick::class_name).accessor(s, "className", class_name, set_class_name);
-        element.quick(quick::get_attribute).method(s, "getAttribute", 1, get_attribute);
+        element
+            .quick(quick::class_name)
+            .accessor(s, "className", class_name, set_class_name);
+        element
+            .quick(quick::get_attribute)
+            .method(s, "getAttribute", 1, get_attribute);
         element.method(s, "setAttribute", 2, set_attribute);
         element.method(s, "removeAttribute", 1, remove_attribute);
-        element.quick(quick::has_attribute).method(s, "hasAttribute", 1, has_attribute);
-        element.quick(quick::has_attributes).method(s, "hasAttributes", 0, has_attributes);
+        element
+            .quick(quick::has_attribute)
+            .method(s, "hasAttribute", 1, has_attribute);
+        element
+            .quick(quick::has_attributes)
+            .method(s, "hasAttributes", 0, has_attributes);
         element.method(s, "getAttributeNames", 0, get_attribute_names);
-        element.quick(quick::next_element_sibling).getter(s, "nextElementSibling", next_element_sibling);
-        element.quick(quick::previous_element_sibling).getter(s, "previousElementSibling", previous_element_sibling);
+        element.quick(quick::next_element_sibling).getter(
+            s,
+            "nextElementSibling",
+            next_element_sibling,
+        );
+        element.quick(quick::previous_element_sibling).getter(
+            s,
+            "previousElementSibling",
+            previous_element_sibling,
+        );
         element.accessor(s, "innerHTML", inner_html, web::set_inner_html);
         element.accessor(s, "outerHTML", outer_html, web::set_outer_html);
         element.method(s, "matches", 1, matches);
@@ -442,7 +518,9 @@ impl Templates {
         let next = std::cell::Cell::new(0usize);
         macro_rules! get {
             ($t:ty) => {{
-                let local = scope.get_isolate_data_from_snapshot_once::<$t>(next.replace(next.get() + 1)).ok()?;
+                let local = scope
+                    .get_isolate_data_from_snapshot_once::<$t>(next.replace(next.get() + 1))
+                    .ok()?;
                 v8::Global::new(scope, local)
             }};
         }
@@ -522,7 +600,8 @@ impl Templates {
 
 fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s> {
     let i = Interface::new(scope, name, None, collections::FIELDS);
-    i.quick(quick::length).getter(scope, "length", collection_length);
+    i.quick(quick::length)
+        .getter(scope, "length", collection_length);
     i.method(scope, "item", 1, collection_item);
     snapshot::record_indexed(indexed_getter, indexed_query, indexed_enumerator);
     let handler = v8::IndexedPropertyHandlerConfiguration::new()
@@ -898,7 +977,9 @@ fn text_content(scope: Scope, args: Args, mut rv: Ret) {
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
     let text = match doc.kind(node) {
         Some(NodeKind::Document | NodeKind::Doctype) | None => return rv.set_null(),
-        Some(NodeKind::Text | NodeKind::Comment) => strings.value(scope, doc.text(node).unwrap_or("")),
+        Some(NodeKind::Text | NodeKind::Comment) => {
+            strings.value(scope, doc.text(node).unwrap_or(""))
+        }
         _ => match doc.first_child(node) {
             None => v8::String::empty(scope),
             // The usual case, without building the string twice.
@@ -1069,7 +1150,9 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
     };
     match copy {
         Ok(_) => {}
-        Err(CloneError::Document) => throw_dom(scope, "NotSupportedError", "documents cannot be cloned"),
+        Err(CloneError::Document) => {
+            throw_dom(scope, "NotSupportedError", "documents cannot be cloned")
+        }
         Err(CloneError::TooManyNodes) => throw_too_many_nodes(scope),
     }
 }
@@ -1269,7 +1352,11 @@ fn get_element_by_id(scope: Scope, args: Args, mut rv: Ret) {
 fn local_name(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
-    rv.set(strings.value(scope, doc.tag_name(node).unwrap_or("")).into());
+    rv.set(
+        strings
+            .value(scope, doc.tag_name(node).unwrap_or(""))
+            .into(),
+    );
 }
 
 fn namespace_uri(scope: Scope, args: Args, mut rv: Ret) {
@@ -1403,7 +1490,10 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
             let shared = ffi::shared(scope);
             // Cannot fail: the receiver is a live element.
             let _ = with_str(scope, value, |value| {
-                if name == atoms::STYLE && state.policy.on && !policy::admit_style_attribute(shared, value) {
+                if name == atoms::STYLE
+                    && state.policy.on
+                    && !policy::admit_style_attribute(shared, value)
+                {
                     // The attribute is what style is computed from, so a
                     // refused one cannot be kept.
                     state.remove_attribute(node, name)
@@ -1640,7 +1730,11 @@ fn return_collection(scope: Scope, args: &Args, mut rv: Ret, key: Key) {
     }
     if let Some(object) = new_collection(scope, key, args.this()) {
         let slot = Slot::new(scope, object);
-        let old = ffi::shared(scope).state.borrow_mut().collections.cache_object(key, slot);
+        let old = ffi::shared(scope)
+            .state
+            .borrow_mut()
+            .collections
+            .cache_object(key, slot);
         if let Some(old) = old {
             old.release(scope);
         }
@@ -1850,7 +1944,10 @@ fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
     if shared.queues.borrow().timer_count() >= shared.limits.timers {
         return throw_dom(scope, "QuotaExceededError", "too many timers");
     }
-    let id = shared.queues.borrow_mut().set_timer(call, delay, repeat, now);
+    let id = shared
+        .queues
+        .borrow_mut()
+        .set_timer(call, delay, repeat, now);
     rv.set_uint32(id);
 }
 
@@ -1862,7 +1959,10 @@ fn throw_eval_error(scope: &mut v8::PinScope) {
         let key = js_name(scope, "EvalError");
         let class = global.get(scope, key.into())?;
         let class = v8::Local::<v8::Function>::try_from(class).ok()?;
-        let message = js_str(scope, "refused to compile a string: the content security policy forbids it");
+        let message = js_str(
+            scope,
+            "refused to compile a string: the content security policy forbids it",
+        );
         let error = class.new_instance(scope, &[message.into()])?;
         scope.throw_exception(error.into());
         Some(())
@@ -1895,7 +1995,11 @@ fn request_animation_frame(scope: Scope, args: Args, mut rv: Ret) {
         let function = v8::Global::new(scope, function);
         let shared = ffi::shared(scope);
         if shared.queues.borrow().frames.len() >= shared.limits.timers {
-            return throw_dom(scope, "QuotaExceededError", "too many animation frame callbacks");
+            return throw_dom(
+                scope,
+                "QuotaExceededError",
+                "too many animation frame callbacks",
+            );
         }
         let id = ffi::shared(scope)
             .queues
@@ -1959,7 +2063,9 @@ fn log(scope: Scope, args: Args, _rv: Ret) {
         Some(4) => LogLevel::Error,
         _ => LogLevel::Log,
     };
-    let Some(message) = to_text(scope, args.get(1)) else { return };
+    let Some(message) = to_text(scope, args.get(1)) else {
+        return;
+    };
     ffi::shared(scope).host.borrow_mut().log(level, &message);
 }
 
@@ -1976,14 +2082,20 @@ fn report_error(scope: Scope, args: Args, _rv: Ret) {
 /// (undefined for the page), referrer policy, and keepalive.
 fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
-    let Some(href) = to_text(scope, args.get(0)) else { return };
+    let Some(href) = to_text(scope, args.get(0)) else {
+        return;
+    };
     let Some(url) = shared.state.borrow_mut().resolve(&href).map(String::from) else {
         return rv.set(js_name(scope, "invalid URL").into());
     };
-    let Some(method) = to_text(scope, args.get(1)) else { return };
+    let Some(method) = to_text(scope, args.get(1)) else {
+        return;
+    };
     let list = |value| v8::Local::<v8::Array>::try_from(value).ok();
     let text = |scope: &mut v8::PinScope, list: Option<v8::Local<v8::Array>>, i| {
-        let value = list.and_then(|l| l.get_index(scope, i)).filter(|v| v.is_string())?;
+        let value = list
+            .and_then(|l| l.get_index(scope, i))
+            .filter(|v| v.is_string())?;
         to_text(scope, value)
     };
     let mut headers = Vec::new();
@@ -1996,15 +2108,17 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     }
     // Most bodies are text, which goes into the request itself.
     let mut bytes = None;
-    let body = v8::Local::<v8::ArrayBufferView>::try_from(args.get(3)).ok().map(|view| {
-        let mut data = vec![0; view.byte_length()];
-        view.copy_contents(&mut data);
-        String::from_utf8(data).unwrap_or_else(|e| {
-            let lossy = String::from_utf8_lossy(e.as_bytes()).into_owned();
-            bytes = Some(e.into_bytes());
-            lossy
-        })
-    });
+    let body = v8::Local::<v8::ArrayBufferView>::try_from(args.get(3))
+        .ok()
+        .map(|view| {
+            let mut data = vec![0; view.byte_length()];
+            view.copy_contents(&mut data);
+            String::from_utf8(data).unwrap_or_else(|e| {
+                let lossy = String::from_utf8_lossy(e.as_bytes()).into_owned();
+                bytes = Some(e.into_bytes());
+                lossy
+            })
+        });
     let given = list(args.get(4));
     let number = |scope: &mut v8::PinScope, i| {
         given
@@ -2072,7 +2186,8 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
 /// throws what the compiler throws.
 fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_null();
-    let (Some(name), Some(source)) = (to_text(scope, args.get(1)), to_text(scope, args.get(2))) else {
+    let (Some(name), Some(source)) = (to_text(scope, args.get(1)), to_text(scope, args.get(2)))
+    else {
         return;
     };
     let shared = ffi::shared(scope);
@@ -2085,14 +2200,17 @@ fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
     let (document, url) = {
         let state = &mut *shared.state.borrow_mut();
         let root = state.doc.root();
-        let Some(document) = wrap(scope, state, root) else { return };
+        let Some(document) = wrap(scope, state, root) else {
+            return;
+        };
         (document, js_str(scope, &state.url))
     };
     // The last one is the innermost scope. A handler on the window sees only
     // the document.
     let mut chain = vec![document];
     let form = v8::Local::<v8::Object>::try_from(args.get(3)).ok();
-    let target = node_arg(scope, args.get(0)).and(v8::Local::<v8::Object>::try_from(args.get(0)).ok());
+    let target =
+        node_arg(scope, args.get(0)).and(v8::Local::<v8::Object>::try_from(args.get(0)).ok());
     if let Some(target) = target {
         chain.extend(form);
         chain.push(target);
@@ -2103,7 +2221,19 @@ fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
         &["event"]
     };
     let names: Vec<v8::Local<v8::String>> = names.iter().map(|n| js_name(scope, n)).collect();
-    let origin = v8::ScriptOrigin::new(scope, url.into(), 0, 0, false, -1, None, false, false, false, None);
+    let origin = v8::ScriptOrigin::new(
+        scope,
+        url.into(),
+        0,
+        0,
+        false,
+        -1,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
     let text = js_str(scope, &source);
     let mut source = v8::script_compiler::Source::new(text, Some(&origin));
     let function = v8::script_compiler::compile_function(
@@ -2130,10 +2260,14 @@ fn run_javascript_url(scope: Scope, args: Args, _rv: Ret) {
 /// `nonce(element, value)`: the `nonce` property, which stays readable when
 /// the attribute is hidden. Sets it if there is a value.
 fn element_nonce(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(0)) else { return };
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
     let shared = ffi::shared(scope);
     if args.length() > 1 {
-        let Some(value) = to_text(scope, args.get(1)) else { return };
+        let Some(value) = to_text(scope, args.get(1)) else {
+            return;
+        };
         policy::set_nonce(shared, &mut shared.state.borrow_mut(), node, &value);
         return settle(scope);
     }
@@ -2144,12 +2278,18 @@ fn element_nonce(scope: Scope, args: Args, mut rv: Ret) {
 /// `setStyle(element, text)`: the `style` attribute as the CSS object model
 /// writes it, which no policy restricts.
 fn set_style(scope: Scope, args: Args, _rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(0)) else { return };
-    let Some(text) = to_js_string(scope, args.get(1)) else { return };
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let Some(text) = to_js_string(scope, args.get(1)) else {
+        return;
+    };
     {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         if state.doc.is_element(node) {
-            let _ = with_str(scope, text, |text| state.set_attribute(node, atoms::STYLE, text));
+            let _ = with_str(scope, text, |text| {
+                state.set_attribute(node, atoms::STYLE, text)
+            });
         }
     }
     settle(scope);
@@ -2158,8 +2298,12 @@ fn set_style(scope: Scope, args: Args, _rv: Ret) {
 /// `sheetText(style, text, append)`: the text of a `<style>` element after a
 /// change through the CSS object model.
 fn set_sheet_text(scope: Scope, args: Args, _rv: Ret) {
-    let Some(node) = node_arg(scope, args.get(0)) else { return };
-    let Some(text) = to_js_string(scope, args.get(1)) else { return };
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let Some(text) = to_js_string(scope, args.get(1)) else {
+        return;
+    };
     let append = args.get(2).is_true();
     if !reserve_nodes(scope, 1) {
         return;
@@ -2194,7 +2338,9 @@ fn cookie(scope: Scope, args: Args, mut rv: Ret) {
     if args.length() == 0 {
         return rv.set(js_str(scope, &known).into());
     }
-    let Some(text) = to_text(scope, args.get(0)) else { return };
+    let Some(text) = to_text(scope, args.get(0)) else {
+        return;
+    };
     shared.host.borrow_mut().set_document_cookie(&url, &text);
     rv.set_bool(true);
 }

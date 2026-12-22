@@ -80,7 +80,6 @@ const DOM: &[(&str, &str)] = &[
     ),
 ];
 
-
 /// Workloads that look like what UI frameworks do to a table of rows. They
 /// share their variables (`var`) and run in the order given.
 const FRAMEWORK: &[(&str, &str)] = &[
@@ -121,7 +120,6 @@ const FRAMEWORK: &[(&str, &str)] = &[
         "{ let n = 0; while (tbody.firstChild) { tbody.removeChild(tbody.firstChild); n++; } n }",
     ),
 ];
-
 
 /// Cost of single native calls, 1M each, to see what a binding call costs.
 const NATIVES: &[(&str, &str)] = &[
@@ -218,7 +216,6 @@ fn startup(config: JsConfig) {
     );
 }
 
-
 /// Memory held by nodes and their wrappers: 100k elements made, touched and
 /// dropped in three ways, with the wrapper count and heap after each step.
 fn memory(config: JsConfig) {
@@ -265,7 +262,10 @@ fn suite(config: JsConfig, cases: &[(&str, &str)], rounds: usize) {
     let cases: Vec<(&str, &str)> = cases
         .iter()
         .copied()
-        .filter(|(name, _)| only.as_deref().is_none_or(|o| o.split(',').any(|o| name.contains(o))))
+        .filter(|(name, _)| {
+            only.as_deref()
+                .is_none_or(|o| o.split(',').any(|o| name.contains(o)))
+        })
         .collect();
     let cases = &cases[..];
     let mut best = vec![f64::INFINITY; cases.len()];
@@ -317,7 +317,12 @@ fn suite(config: JsConfig, cases: &[(&str, &str)], rounds: usize) {
 /// here, each round is a fresh global (an iframe) and the best one counts.
 fn html() {
     println!("<!DOCTYPE html><body><pre id=out></pre><script>const suites = {{");
-    for (name, cases) in [("micro", MICRO), ("dom", DOM), ("frameworks", FRAMEWORK), ("natives", NATIVES)] {
+    for (name, cases) in [
+        ("micro", MICRO),
+        ("dom", DOM),
+        ("frameworks", FRAMEWORK),
+        ("natives", NATIVES),
+    ] {
         println!("{name}: [");
         for (case, source) in cases {
             println!("[{case:?}, {:?}],", format!("{{{source}}}"));

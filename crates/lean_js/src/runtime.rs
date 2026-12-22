@@ -345,7 +345,8 @@ impl JsRuntime {
             let args: Vec<v8::Local<v8::Value>> = match result {
                 Err(reason) => vec![id, js_str(scope, &reason).into()],
                 Ok(r) => {
-                    let info = info.unwrap_or_else(|| guess_info(&shared.state.borrow().url, &url, &r.url));
+                    let info = info
+                        .unwrap_or_else(|| guess_info(&shared.state.borrow().url, &url, &r.url));
                     let kind = match info.kind {
                         ResponseKind::Basic => "basic",
                         ResponseKind::Cors => "cors",
@@ -355,7 +356,9 @@ impl JsRuntime {
                     // Whatever the host says of an opaque response stays here.
                     let r = match info.kind {
                         ResponseKind::Basic | ResponseKind::Cors => r,
-                        ResponseKind::Opaque | ResponseKind::OpaqueRedirect => FetchResponse::default(),
+                        ResponseKind::Opaque | ResponseKind::OpaqueRedirect => {
+                            FetchResponse::default()
+                        }
                     };
                     let flat: Vec<v8::Local<v8::Value>> = r
                         .headers
@@ -776,8 +779,8 @@ fn context_from_snapshot(
 ) -> Result<v8::Global<v8::Context>, JsError> {
     let failed = || JsError::new(JsErrorKind::Config, "could not set up the context");
     let shared = ffi::shared(scope);
-    let context = v8::Context::from_snapshot(scope, 0, v8::ContextOptions::default())
-        .ok_or_else(failed)?;
+    let context =
+        v8::Context::from_snapshot(scope, 0, v8::ContextOptions::default()).ok_or_else(failed)?;
     let scope = &mut v8::ContextScope::new(scope, context);
     if shared.templates.get().is_none() {
         let templates = Templates::load(scope).ok_or_else(failed)?;
@@ -790,7 +793,8 @@ fn context_from_snapshot(
         .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
         .ok_or_else(failed)?;
     let hooks = Hooks::from_values(scope, |i| {
-        list.get_index(scope, i).unwrap_or_else(|| v8::undefined(scope).into())
+        list.get_index(scope, i)
+            .unwrap_or_else(|| v8::undefined(scope).into())
     });
     let document = {
         let key = js_str(scope, "document");
@@ -829,7 +833,9 @@ fn make_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::C
 
 /// Creates a context for the document in the shared state and runs the
 /// prelude in it.
-pub(crate) fn new_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::Context>, JsError> {
+pub(crate) fn new_context(
+    scope: &mut v8::PinScope<'_, '_, ()>,
+) -> Result<v8::Global<v8::Context>, JsError> {
     let failed = || JsError::new(JsErrorKind::Config, "could not set up the context");
     let shared = ffi::shared(scope);
     let templates = shared.templates.get().ok_or_else(failed)?;
@@ -934,7 +940,11 @@ fn guess_info(page: &str, asked: &str, got: &str) -> ResponseInfo {
     let origin = |u: &str| url::Url::parse(u).map(|u| u.origin()).ok();
     let same = origin(page).is_some_and(|o| Some(o) == origin(got));
     ResponseInfo {
-        kind: if same { ResponseKind::Basic } else { ResponseKind::Cors },
+        kind: if same {
+            ResponseKind::Basic
+        } else {
+            ResponseKind::Cors
+        },
         redirected: asked.split('#').next() != got.split('#').next(),
     }
 }

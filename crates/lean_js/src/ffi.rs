@@ -33,9 +33,17 @@ pub(crate) fn shared<'a>(isolate: &v8::Isolate) -> &'a Shared {
 /// Stores a number below 2^30 in an internal field, as a small integer: V8
 /// keeps those in the field itself, so neither storing nor reading allocates.
 #[inline]
-pub(crate) fn set_field(scope: &v8::PinScope<'_, '_, ()>, object: v8::Local<v8::Object>, field: i32, value: u32) {
+pub(crate) fn set_field(
+    scope: &v8::PinScope<'_, '_, ()>,
+    object: v8::Local<v8::Object>,
+    field: i32,
+    value: u32,
+) {
     debug_assert!(value < 1 << 30);
-    object.set_internal_field(field as usize, v8::Integer::new_from_unsigned(scope, value).into());
+    object.set_internal_field(
+        field as usize,
+        v8::Integer::new_from_unsigned(scope, value).into(),
+    );
 }
 
 /// Reads a field written by [`set_field`].
@@ -133,7 +141,9 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     // after it, so this is no licence to use that much for long; one that does
     // not get there within it takes the process with it.
     const LARGEST: usize = (1 << 30) + (64 << 20);
-    (current + current / 4 + LARGEST).min(most + LARGEST).max(current)
+    (current + current / 4 + LARGEST)
+        .min(most + LARGEST)
+        .max(current)
 }
 
 pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
@@ -168,7 +178,10 @@ pub(crate) unsafe extern "C" fn import_meta(
 }
 
 /// V8 asks whether a page may compile WebAssembly.
-pub(crate) unsafe extern "C" fn allow_wasm(context: v8::Local<v8::Context>, _source: v8::Local<v8::String>) -> bool {
+pub(crate) unsafe extern "C" fn allow_wasm(
+    context: v8::Local<v8::Context>,
+    _source: v8::Local<v8::String>,
+) -> bool {
     // SAFETY: V8 passes the current context, valid for the whole callback.
     v8::callback_scope!(unsafe scope, context);
     crate::policy::allows(shared(scope), crate::ContentKind::Wasm, "")
@@ -178,7 +191,10 @@ pub(crate) unsafe extern "C" fn allow_wasm(context: v8::Local<v8::Context>, _sou
 /// were compiled without it (timers, handlers, `eval`) have an empty list.
 ///
 /// [`ScriptMeta::to_options`]: crate::policy::ScriptMeta::to_options
-pub(crate) fn script_meta(scope: &mut v8::PinScope, options: v8::Local<v8::Data>) -> crate::policy::ScriptMeta {
+pub(crate) fn script_meta(
+    scope: &mut v8::PinScope,
+    options: v8::Local<v8::Data>,
+) -> crate::policy::ScriptMeta {
     // SAFETY: V8 hands the import callback the host-defined options of the
     // referring script, which are always a `PrimitiveArray`: ours or its own
     // empty one.
@@ -296,12 +312,21 @@ impl References {
 /// pinned; the test `layout_is_v8s` compares each value with what the API says.
 mod layout {
     /// `kApiTaggedSize`
-    const TAGGED: usize = if cfg!(feature = "pointer-compression") { 4 } else { 8 };
+    const TAGGED: usize = if cfg!(feature = "pointer-compression") {
+        4
+    } else {
+        8
+    };
     /// `kIsolateEmbedderDataOffset`, after the slot the `v8` crate keeps for
     /// itself.
     pub const ISOLATE_DATA: usize = 688 + 8;
     /// `kJSAPIObjectWithEmbedderSlotsHeaderSize`
-    const FIELDS: usize = 3 * TAGGED + if cfg!(feature = "pointer-compression") { 4 } else { TAGGED };
+    const FIELDS: usize = 3 * TAGGED
+        + if cfg!(feature = "pointer-compression") {
+            4
+        } else {
+            TAGGED
+        };
     /// `kEmbedderDataSlotSize`
     const FIELD: usize = 2 * TAGGED;
     /// Indices into `FunctionCallbackInfo::values_`.
@@ -369,10 +394,18 @@ mod layout {
         unsafe {
             if cfg!(feature = "pointer-compression") {
                 let raw = *(at as *const u32);
-                if raw & 1 == 0 { raw >> 1 } else { 0 }
+                if raw & 1 == 0 {
+                    raw >> 1
+                } else {
+                    0
+                }
             } else {
                 let raw = *(at as *const usize);
-                if raw & 1 == 0 { (raw >> 32) as u32 } else { 0 }
+                if raw & 1 == 0 {
+                    (raw >> 32) as u32
+                } else {
+                    0
+                }
             }
         }
     }
@@ -519,7 +552,11 @@ impl<'q> Quick<'q> {
     #[inline(always)]
     pub fn set_bool(&self, value: bool) {
         let roots = &self.shared.roots;
-        self.put(if value { roots.get().yes } else { roots.get().no });
+        self.put(if value {
+            roots.get().yes
+        } else {
+            roots.get().no
+        });
     }
 
     #[inline(always)]
@@ -630,10 +667,17 @@ mod tests {
             assert_eq!(q.shared().time_origin.get(), 4321.0);
             let text = q.arg(0)?;
             let same = q.arg(1)? == text && q.arg(3).is_none();
-            (same && q.arg(2)?.small_integer() == Some(-7) && q.field(0) == 5 && q.field(1) == 0x3FFF_FFFF)
+            (same
+                && q.arg(2)?.small_integer() == Some(-7)
+                && q.field(0) == 5
+                && q.field(1) == 0x3FFF_FFFF)
                 .then(|| q.set_int(1234))
         }
-        fn slow(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+        fn slow(
+            scope: &mut v8::PinScope,
+            args: v8::FunctionCallbackArguments,
+            mut rv: v8::ReturnValue<v8::Value>,
+        ) {
             assert_eq!(shared(scope).time_origin.get(), 4321.0);
             rv.set(args.this().into());
         }
@@ -641,7 +685,13 @@ mod tests {
         crate::platform::ensure_initialized(config.mode, None).unwrap();
         let mut isolate = v8::Isolate::new(v8::CreateParams::default());
         let document = lean_dom::Document::new();
-        let state = crate::runtime::new_shared(&config, Box::new(crate::ConsoleHost), document, "about:blank", Arc::default());
+        let state = crate::runtime::new_shared(
+            &config,
+            Box::new(crate::ConsoleHost),
+            document,
+            "about:blank",
+            Arc::default(),
+        );
         state.time_origin.set(4321.0);
         set_shared(&mut isolate, &state);
         {
@@ -666,9 +716,13 @@ mod tests {
 
             let text: v8::Local<v8::Value> = v8::String::new(scope, "text").unwrap().into();
             let number = v8::Integer::new(scope, -7).into();
-            let result = function.call(scope, object.into(), &[text, text, number]).unwrap();
+            let result = function
+                .call(scope, object.into(), &[text, text, number])
+                .unwrap();
             assert_eq!(result.int32_value(scope), Some(1234));
-            let result = function.call(scope, object.into(), &[text, number, number]).unwrap();
+            let result = function
+                .call(scope, object.into(), &[text, number, number])
+                .unwrap();
             assert!(result == object, "the full callback ran");
 
             // Roots, and a handle's own word.

@@ -41,16 +41,28 @@ fn runtimes_from_one_snapshot_are_independent() {
     check(
         &mut a,
         &[
-            ("navigator.userAgent + innerWidth + devicePixelRatio", "A/18002"),
-            ("globalThis.leak = 1; document.getElementById('x').textContent", "a"),
-            ("location.origin + origin + screen.width + visualViewport.width", "https://example.com:8080https://example.com:8080800800"),
+            (
+                "navigator.userAgent + innerWidth + devicePixelRatio",
+                "A/18002",
+            ),
+            (
+                "globalThis.leak = 1; document.getElementById('x').textContent",
+                "a",
+            ),
+            (
+                "location.origin + origin + screen.width + visualViewport.width",
+                "https://example.com:8080https://example.com:8080800800",
+            ),
             ("localStorage.setItem('k', 'v'); localStorage.length", "1"),
         ],
     );
     check(
         &mut b,
         &[
-            ("navigator.userAgent + innerWidth + document.documentElement.clientWidth", "B/210001000"),
+            (
+                "navigator.userAgent + innerWidth + document.documentElement.clientWidth",
+                "B/210001000",
+            ),
             ("typeof leak + localStorage.length", "undefined0"),
             ("document.getElementById('x').textContent", "b"),
         ],
@@ -66,15 +78,24 @@ fn runtimes_from_one_snapshot_are_independent() {
 #[test]
 fn replacing_the_document_keeps_working() {
     let (mut js, _) = page("<p id=x>1</p>");
-    check(&mut js, &[("document.getElementById('x').textContent", "1")]);
+    check(
+        &mut js,
+        &[("document.getElementById('x').textContent", "1")],
+    );
     let doc = lean_dom::parse_html(b"<p id=y>2</p>", None);
     js.replace_document(doc, "https://example.org/z").unwrap();
     check(
         &mut js,
         &[
             ("document.getElementById('x')", "null"),
-            ("document.getElementById('y').textContent + location.host", "2example.org"),
-            ("document.createElement('div') instanceof HTMLElement", "true"),
+            (
+                "document.getElementById('y').textContent + location.host",
+                "2example.org",
+            ),
+            (
+                "document.createElement('div') instanceof HTMLElement",
+                "true",
+            ),
         ],
     );
 }
@@ -87,7 +108,10 @@ fn collections_and_interfaces_come_from_the_snapshot() {
         &[
             ("l.children.length + l.childNodes[1].tagName", "3LI"),
             ("l.children[0] instanceof HTMLLIElement", "true"),
-            ("Object.getPrototypeOf(HTMLLIElement.prototype) === HTMLElement.prototype", "true"),
+            (
+                "Object.getPrototypeOf(HTMLLIElement.prototype) === HTMLElement.prototype",
+                "true",
+            ),
             ("document.body.firstElementChild === l", "true"),
             ("typeof WebAssembly", "object"),
         ],

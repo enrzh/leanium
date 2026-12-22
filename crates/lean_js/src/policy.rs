@@ -56,7 +56,11 @@ impl ScriptMeta {
         let options = v8::PrimitiveArray::new(scope, 2);
         let nonce = crate::strings::js_str(scope, &self.nonce);
         options.set(scope, 0, nonce.into());
-        options.set(scope, 1, v8::Boolean::new(scope, self.parser_inserted).into());
+        options.set(
+            scope,
+            1,
+            v8::Boolean::new(scope, self.parser_inserted).into(),
+        );
         options.into()
     }
 }
@@ -67,7 +71,10 @@ pub(crate) fn start(scope: &v8::PinScope<'_, '_, ()>, context: v8::Local<v8::Con
     let on = shared.host.borrow_mut().has_content_policy();
     shared.policed.set(on);
     let state = &mut *shared.state.borrow_mut();
-    state.policy = Policy { on, ..Policy::default() };
+    state.policy = Policy {
+        on,
+        ..Policy::default()
+    };
     if on {
         // From now on V8 asks `may_generate` for every string.
         context.set_allow_generation_from_strings(false);
@@ -87,14 +94,19 @@ pub(crate) fn may_be_set_by(doc: &Document, node: NodeId) -> bool {
     doc.is_alive(node)
         && doc.tag(node) == Some(atoms::META)
         && (doc.attr(node, atoms::HTTP_EQUIV).is_some()
-            || doc.attr(node, atoms::NAME).is_some_and(|n| n.trim().eq_ignore_ascii_case("referrer")))
+            || doc
+                .attr(node, atoms::NAME)
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("referrer")))
 }
 
 /// Has the host read the policies of `<meta>` elements again. With the first
 /// one, the questions begin.
 pub(crate) fn meta_changed(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
-    shared.host.borrow_mut().meta_changed(&shared.state.borrow().doc);
+    shared
+        .host
+        .borrow_mut()
+        .meta_changed(&shared.state.borrow().doc);
     if !shared.policed.get() {
         let context = scope.get_current_context();
         start(scope, context);
@@ -156,8 +168,13 @@ fn hide_nonce(shared: &Shared, state: &mut State, node: NodeId) {
     shared.host.borrow_mut().element_nonce(node, &nonce);
     state.policy.nonces.insert(node, nonce);
     // Cannot fail: the element is alive.
-    let _ = state.doc.set_attr_ns(node, lean_dom::Namespace::None, atoms::NONCE, "");
-    state.record(MutationRecord::Attribute { element: node, name: atoms::NONCE });
+    let _ = state
+        .doc
+        .set_attr_ns(node, lean_dom::Namespace::None, atoms::NONCE, "");
+    state.record(MutationRecord::Attribute {
+        element: node,
+        name: atoms::NONCE,
+    });
 }
 
 /// The nonce of an element, hidden or not.
@@ -176,7 +193,10 @@ fn usable_nonce(state: &State, node: NodeId) -> String {
         let s = s.to_ascii_lowercase();
         s.contains("<script") || s.contains("<style")
     };
-    if doc.attrs(node).any(|a| suspicious(doc.atom_str(a.name)) || suspicious(a.value)) {
+    if doc
+        .attrs(node)
+        .any(|a| suspicious(doc.atom_str(a.name)) || suspicious(a.value))
+    {
         return String::new();
     }
     nonce(state, node).to_owned()
@@ -316,7 +336,9 @@ pub(crate) fn check_style(shared: &Shared, state: &mut State, node: NodeId) {
 
 /// Checks the `href` of a `<base>` and takes it away if it is refused.
 pub(crate) fn check_base(shared: &Shared, state: &mut State, node: NodeId) {
-    let Some(href) = state.doc.attr(node, atoms::HREF) else { return };
+    let Some(href) = state.doc.attr(node, atoms::HREF) else {
+        return;
+    };
     let own = url::Url::parse(&state.url);
     let Some(target) = own.ok().and_then(|u| u.join(href.trim()).ok()) else {
         return;
@@ -353,12 +375,18 @@ pub(crate) fn parse_markup(
             crate::node::subtree(&state.doc, n, &mut all);
         }
         for n in all {
-            if state.doc.attr(n, atoms::STYLE).is_some_and(|text| !admit_style_attribute(shared, text)) {
+            if state
+                .doc
+                .attr(n, atoms::STYLE)
+                .is_some_and(|text| !admit_style_attribute(shared, text))
+            {
                 styled.push(n);
             }
         }
         for n in styled {
-            let _ = state.doc.remove_attr_ns(n, lean_dom::Namespace::None, atoms::STYLE);
+            let _ = state
+                .doc
+                .remove_attr_ns(n, lean_dom::Namespace::None, atoms::STYLE);
         }
     }
     nodes

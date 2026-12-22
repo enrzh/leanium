@@ -8,8 +8,8 @@ use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
 use crate::ffi;
 use crate::host::ContentKind;
-use crate::policy;
 use crate::node::Reaction;
+use crate::policy;
 use crate::state::State;
 use crate::strings::js_str;
 
@@ -119,7 +119,10 @@ fn settle_now(scope: &mut v8::PinScope) {
         }
         // Before anything that came with it. Once for all, as reading the
         // policies takes a walk through the document.
-        if arrived.iter().any(|&n| policy::may_be_set_by(&shared.state.borrow().doc, n)) {
+        if arrived
+            .iter()
+            .any(|&n| policy::may_be_set_by(&shared.state.borrow().doc, n))
+        {
             policy::meta_changed(scope);
         }
         for node in arrived {
@@ -180,7 +183,10 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         }
         state.started_scripts.insert(node);
         if matches!(kind, ScriptKind::Classic | ScriptKind::Module) {
-            let url = src.as_deref().and_then(|s| state.resolve(s)).map(String::from);
+            let url = src
+                .as_deref()
+                .and_then(|s| state.resolve(s))
+                .map(String::from);
             let inline = src.is_none().then_some(text.as_str());
             let module = kind == ScriptKind::Module;
             if !policy::admit_script(shared, state, node, module, inline, url.as_deref()) {
@@ -219,11 +225,18 @@ fn run_inline(scope: &mut v8::PinScope, node: NodeId, source: &str) {
 /// Queues a task that fires an event at an element.
 fn queue_event(scope: &mut v8::PinScope, state: &mut State, node: NodeId, name: &str) {
     v8::scope!(let scope, scope);
-    let Some(function) = state.hooks.fire.clone() else { return };
-    let Some(element) = crate::bindings::wrap(scope, state, node) else { return };
+    let Some(function) = state.hooks.fire.clone() else {
+        return;
+    };
+    let Some(element) = crate::bindings::wrap(scope, state, node) else {
+        return;
+    };
     let no: v8::Local<v8::Value> = v8::Boolean::new(scope, false).into();
     let args = [element.into(), js_str(scope, name).into(), no, no];
-    let args = args.into_iter().map(|a| v8::Global::new(scope, a)).collect();
+    let args = args
+        .into_iter()
+        .map(|a| v8::Global::new(scope, a))
+        .collect();
     let call = event_loop::Call { function, args };
     ffi::shared(scope).queues.borrow_mut().tasks.push_back(call);
 }
@@ -232,7 +245,9 @@ fn queue_event(scope: &mut v8::PinScope, state: &mut State, node: NodeId, name: 
 /// does. Its result, which would replace the document, is dropped. Returns
 /// whether the content security policy allows it.
 pub(crate) fn queue_javascript_url(scope: &mut v8::PinScope, url: &str) -> bool {
-    let Some(source) = javascript_source(url) else { return false };
+    let Some(source) = javascript_source(url) else {
+        return false;
+    };
     let shared = ffi::shared(scope);
     if !policy::allows(shared, ContentKind::JavascriptUrl, url) {
         return false;
@@ -246,7 +261,10 @@ pub(crate) fn queue_javascript_url(scope: &mut v8::PinScope, url: &str) -> bool 
     if let Some(function) = run.build(tc) {
         let call = event_loop::Call {
             function: v8::Global::new(tc, function),
-            args: vec![v8::Global::new(tc, v8::Local::<v8::Value>::from(js_str(tc, &page)))],
+            args: vec![v8::Global::new(
+                tc,
+                v8::Local::<v8::Value>::from(js_str(tc, &page)),
+            )],
         };
         shared.queues.borrow_mut().tasks.push_back(call);
         return true;
@@ -269,7 +287,9 @@ fn run_javascript_source(
 
 /// The source text in a `javascript:` URL, with escapes decoded.
 fn javascript_source(url: &str) -> Option<String> {
-    let url = url::Url::parse(url).ok().filter(|u| u.scheme() == "javascript")?;
+    let url = url::Url::parse(url)
+        .ok()
+        .filter(|u| u.scheme() == "javascript")?;
     let encoded = url.as_str().get("javascript:".len()..)?.as_bytes();
     let hex = |b: Option<&u8>| b.and_then(|&b| char::from(b).to_digit(16));
     let mut out = Vec::with_capacity(encoded.len());
@@ -304,7 +324,10 @@ pub(crate) fn run(
         // The script may take its element out and drop it; the id must not
         // name something else meanwhile.
         state.running.push(node);
-        (state.current_script.replace(node), policy::script_meta(state, node))
+        (
+            state.current_script.replace(node),
+            policy::script_meta(state, node),
+        )
     };
     let result = {
         v8::scope!(let scope, scope);

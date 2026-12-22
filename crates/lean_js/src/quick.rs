@@ -112,7 +112,9 @@ pub(crate) fn text_content(q: Quick) -> Answer {
         NodeKind::Text | NodeKind::Comment => doc.text(node)?,
         NodeKind::Element | NodeKind::DocumentFragment => match doc.first_child(node) {
             None => "",
-            Some(only) if doc.is_text(only) && doc.next_sibling(only).is_none() => doc.text(only)?,
+            Some(only) if doc.is_text(only) && doc.next_sibling(only).is_none() => {
+                doc.text(only)?
+            }
             Some(_) => return None,
         },
         NodeKind::Document | NodeKind::Doctype => return None,
@@ -195,7 +197,11 @@ pub(crate) fn get_element_by_id(q: Quick) -> Answer {
 
 #[inline(always)]
 fn collection(q: Quick, kind: Kind) -> Answer {
-    let key = Key { root: q.node()?, kind, arg: 0 };
+    let key = Key {
+        root: q.node()?,
+        kind,
+        arg: 0,
+    };
     let state = q.shared().state.try_borrow().ok()?;
     q.set(state.collections.cached_object(key)?);
     Some(())
@@ -212,7 +218,11 @@ pub(crate) fn children(q: Quick) -> Answer {
 pub(crate) fn length(q: Quick) -> Answer {
     let key = Key::from_fields(|i| q.field(i))?;
     let state = q.shared().state.try_borrow().ok()?;
-    q.set_int(i32::try_from(collections::known_length(&state, key)?).ok().filter(|&n| n < 1 << 30)?);
+    q.set_int(
+        i32::try_from(collections::known_length(&state, key)?)
+            .ok()
+            .filter(|&n| n < 1 << 30)?,
+    );
     Some(())
 }
 

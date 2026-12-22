@@ -392,7 +392,10 @@ fn ask<'s>(
 /// Fires `error` at the window. Returns whether a listener dealt with it, so
 /// that it need not be reported.
 pub(crate) fn fire_error(scope: &mut v8::PinScope, thrown: &Thrown) -> bool {
-    if !matches!(thrown.error.kind, JsErrorKind::Exception | JsErrorKind::Compile) {
+    if !matches!(
+        thrown.error.kind,
+        JsErrorKind::Exception | JsErrorKind::Compile
+    ) {
         return false;
     }
     let hook = ffi::shared(scope).state.borrow().hooks.error.clone();
@@ -402,7 +405,13 @@ pub(crate) fn fire_error(scope: &mut v8::PinScope, thrown: &Thrown) -> bool {
     let args = if thrown.muted {
         let zero = v8::Integer::new(scope, 0).into();
         let empty = v8::String::empty(scope).into();
-        [js_str(scope, "Script error.").into(), empty, zero, zero, null]
+        [
+            js_str(scope, "Script error.").into(),
+            empty,
+            zero,
+            zero,
+            null,
+        ]
     } else {
         let e = &thrown.error;
         [
@@ -410,7 +419,10 @@ pub(crate) fn fire_error(scope: &mut v8::PinScope, thrown: &Thrown) -> bool {
             js_str(scope, &e.url).into(),
             v8::Integer::new_from_unsigned(scope, e.line).into(),
             v8::Integer::new_from_unsigned(scope, e.column).into(),
-            thrown.value.as_ref().map_or(null, |v| v8::Local::new(scope, v)),
+            thrown
+                .value
+                .as_ref()
+                .map_or(null, |v| v8::Local::new(scope, v)),
         ]
     };
     ask(scope, &hook, &args)
@@ -497,12 +509,20 @@ pub(crate) fn on_promise_rejected(scope: &mut v8::PinScope, message: &v8::Promis
                 muted,
             );
             let queues = &mut *shared.queues.borrow_mut();
-            queues.rejected.entry(hash).or_default().push(queues.rejections.len());
+            queues
+                .rejected
+                .entry(hash)
+                .or_default()
+                .push(queues.rejections.len());
             queues.rejections.push(Some(entry));
         }
         v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
             let queues = &mut *shared.queues.borrow_mut();
-            let Queues { rejections, rejected, .. } = queues;
+            let Queues {
+                rejections,
+                rejected,
+                ..
+            } = queues;
             for &at in rejected.get(&hash).into_iter().flatten() {
                 if let Some(entry) = rejections.get_mut(at) {
                     if entry.as_ref().is_some_and(|(p, ..)| promise == *p) {

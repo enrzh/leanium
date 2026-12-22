@@ -55,8 +55,9 @@ mod web;
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::IdleState;
 pub use host::{
-    ConsoleHost, ContentCheck, ContentKind, DomView, FetchCache, FetchCredentials, FetchMode, FetchOptions,
-    FetchRedirect, FetchRequest, FetchResponse, JsHost, LogLevel, ResponseInfo, ResponseKind,
+    ConsoleHost, ContentCheck, ContentKind, DomView, FetchCache, FetchCredentials, FetchMode,
+    FetchOptions, FetchRedirect, FetchRequest, FetchResponse, JsHost, LogLevel, ResponseInfo,
+    ResponseKind,
 };
 pub use limits::JsLimits;
 pub use markup::estimate as estimate_markup;
@@ -64,6 +65,8 @@ pub use modules::ModuleScript;
 pub use mutation::{MutationRecord, Mutations};
 pub use platform::JsMode;
 pub use runtime::{InterruptHandle, JsConfig, JsMemory, JsRuntime, JsValue};
-#[doc(hidden)]
-pub use snapshot::{build as build_snapshot, staleness as snapshot_staleness, Staleness as SnapshotStaleness};
 pub use scripts::{script_kind, ResourceKind, ResourceRequest, ScriptKind};
+#[doc(hidden)]
+pub use snapshot::{
+    build as build_snapshot, staleness as snapshot_staleness, Staleness as SnapshotStaleness,
+};

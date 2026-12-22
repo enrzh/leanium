@@ -8,8 +8,9 @@ use std::time::Duration;
 use common::{check, page, run};
 use lean_dom::NodeId;
 use lean_js::{
-    ContentCheck, ContentKind, FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest,
-    FetchResponse, JsConfig, JsError, JsHost, JsRuntime, LogLevel, ResourceKind, ResponseInfo, ResponseKind,
+    ContentCheck, ContentKind, FetchCache, FetchCredentials, FetchMode, FetchOptions,
+    FetchRedirect, FetchRequest, FetchResponse, JsConfig, JsError, JsHost, JsRuntime, LogLevel,
+    ResourceKind, ResponseInfo, ResponseKind,
 };
 
 const LONG: Duration = Duration::from_secs(5);
@@ -60,7 +61,13 @@ impl JsHost for Host {
     }
     fn allows(&mut self, c: &ContentCheck) -> bool {
         let w = &mut *self.0.borrow_mut();
-        let seen = (c.kind, c.text.into(), c.nonce.into(), c.integrity.into(), c.parser_inserted);
+        let seen = (
+            c.kind,
+            c.text.into(),
+            c.nonce.into(),
+            c.integrity.into(),
+            c.parser_inserted,
+        );
         w.seen.push(seen);
         !w.refuse.iter().any(|r| *r == "*" || c.text.contains(r))
     }
@@ -80,7 +87,10 @@ impl JsHost for Host {
         !muted.is_empty() && url.starts_with(muted)
     }
     fn module_integrity(&mut self, url: &str, integrity: &str) {
-        self.0.borrow_mut().integrity.push((url.into(), integrity.into()));
+        self.0
+            .borrow_mut()
+            .integrity
+            .push((url.into(), integrity.into()));
     }
 }
 
@@ -93,7 +103,14 @@ fn world(html: &str, world: World) -> (JsRuntime, Host) {
 
 fn policed(html: &str, refuse: &[&'static str]) -> (JsRuntime, Host) {
     let refuse = refuse.to_vec();
-    world(html, World { policy: true, refuse, ..World::default() })
+    world(
+        html,
+        World {
+            policy: true,
+            refuse,
+            ..World::default()
+        },
+    )
 }
 
 fn find(js: &JsRuntime, id: &str) -> NodeId {
@@ -117,11 +134,26 @@ fn strings_are_compiled_only_with_permission() {
             ("eval('1 + 2')", "3"),
             ("Function('return 4')()", "4"),
             ("try { eval('\"bad\"') } catch (e) { e.name }", "EvalError"),
-            ("try { Function('return \"bad\"') } catch (e) { e.name }", "EvalError"),
-            ("try { (async () => {}).constructor('\"bad\"') } catch (e) { e.name }", "EvalError"),
-            ("try { (function* () {}).constructor('\"bad\"') } catch (e) { e.name }", "EvalError"),
-            ("try { setTimeout('\"bad\"') } catch (e) { e.name }", "EvalError"),
-            ("try { setInterval('\"bad\"') } catch (e) { e.name }", "EvalError"),
+            (
+                "try { Function('return \"bad\"') } catch (e) { e.name }",
+                "EvalError",
+            ),
+            (
+                "try { (async () => {}).constructor('\"bad\"') } catch (e) { e.name }",
+                "EvalError",
+            ),
+            (
+                "try { (function* () {}).constructor('\"bad\"') } catch (e) { e.name }",
+                "EvalError",
+            ),
+            (
+                "try { setTimeout('\"bad\"') } catch (e) { e.name }",
+                "EvalError",
+            ),
+            (
+                "try { setInterval('\"bad\"') } catch (e) { e.name }",
+                "EvalError",
+            ),
             // Neither an eval of something else nor functions as timers ask.
             ("eval(5)", "5"),
             ("setTimeout(() => { window.timer = 'ran' }); 0", "0"),
@@ -129,7 +161,13 @@ fn strings_are_compiled_only_with_permission() {
     );
     js.run_until_idle(LONG);
     check(&mut js, &[("timer", "ran")]);
-    let asked = host.0.borrow().seen.iter().filter(|s| s.0 == ContentKind::Eval).count();
+    let asked = host
+        .0
+        .borrow()
+        .seen
+        .iter()
+        .filter(|s| s.0 == ContentKind::Eval)
+        .count();
     assert_eq!(asked, 8);
     // Without a policy nobody is asked.
     let (mut js, host) = policed_off("");
@@ -138,26 +176,41 @@ fn strings_are_compiled_only_with_permission() {
 }
 
 fn policed_off(html: &str) -> (JsRuntime, Host) {
-    world(html, World { refuse: vec!["*"], ..World::default() })
+    world(
+        html,
+        World {
+            refuse: vec!["*"],
+            ..World::default()
+        },
+    )
 }
 
 #[test]
 fn a_new_document_has_its_own_policy() {
     let (mut js, host) = policed("", &["*"]);
-    check(&mut js, &[("try { eval('1') } catch (e) { e.name }", "EvalError")]);
+    check(
+        &mut js,
+        &[("try { eval('1') } catch (e) { e.name }", "EvalError")],
+    );
     host.0.borrow_mut().policy = false;
-    js.replace_document(lean_dom::parse_html(b"", None), PAGE).unwrap();
+    js.replace_document(lean_dom::parse_html(b"", None), PAGE)
+        .unwrap();
     check(&mut js, &[("eval('1')", "1")]);
     host.0.borrow_mut().policy = true;
-    js.replace_document(lean_dom::parse_html(b"", None), PAGE).unwrap();
-    check(&mut js, &[("try { eval('1') } catch (e) { e.name }", "EvalError")]);
+    js.replace_document(lean_dom::parse_html(b"", None), PAGE)
+        .unwrap();
+    check(
+        &mut js,
+        &[("try { eval('1') } catch (e) { e.name }", "EvalError")],
+    );
 }
 
 const EMPTY_WASM: &str = "new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])";
 
 #[test]
 fn webassembly_needs_permission() {
-    let compile = format!("try {{ new WebAssembly.Module({EMPTY_WASM}); 'ok' }} catch (e) {{ e.name }}");
+    let compile =
+        format!("try {{ new WebAssembly.Module({EMPTY_WASM}); 'ok' }} catch (e) {{ e.name }}");
     // Without a JIT there may be no WebAssembly at all.
     let (mut js, _) = policed_off("");
     if run(&mut js, "typeof WebAssembly") == "undefined" {
@@ -224,7 +277,13 @@ fn inserted_scripts_ask() {
     let first = host.0.borrow().seen[0].clone();
     assert_eq!(
         first,
-        (ContentKind::Script, "ran.push(1)".into(), "n1".into(), String::new(), false)
+        (
+            ContentKind::Script,
+            "ran.push(1)".into(),
+            "n1".into(),
+            String::new(),
+            false
+        )
     );
     // External ones are the embedder's to check, with the nonce it was told.
     js.eval(
@@ -234,8 +293,14 @@ fn inserted_scripts_ask() {
     )
     .unwrap();
     let requests = js.take_resource_requests();
-    assert_eq!((requests.len(), requests[0].kind), (1, ResourceKind::Script));
-    assert_eq!(host.0.borrow().nonces.last(), Some(&(requests[0].node, "n4".into())));
+    assert_eq!(
+        (requests.len(), requests[0].kind),
+        (1, ResourceKind::Script)
+    );
+    assert_eq!(
+        host.0.borrow().nonces.last(),
+        Some(&(requests[0].node, "n4".into()))
+    );
 }
 
 #[test]
@@ -251,7 +316,10 @@ fn written_scripts_count_as_the_parsers() {
     assert_eq!(requests.len(), 1, "the refused one is not even asked for");
     assert!(requests[0].url.ends_with("/ok.js"));
     let seen = host.0.borrow().seen.clone();
-    let urls: Vec<_> = seen.iter().filter(|s| s.0 == ContentKind::ScriptUrl).collect();
+    let urls: Vec<_> = seen
+        .iter()
+        .filter(|s| s.0 == ContentKind::ScriptUrl)
+        .collect();
     assert_eq!((urls.len(), urls[0].2.as_str(), urls[0].4), (2, "n", true));
     assert!(seen.iter().any(|s| s.0 == ContentKind::Script && s.4));
     js.run_until_idle(LONG);
@@ -261,7 +329,11 @@ fn written_scripts_count_as_the_parsers() {
 #[test]
 fn dangling_markup_does_not_steal_a_nonce() {
     let (mut js, host) = policed("<body>", &[]);
-    js.eval("document.write('<script x=\"<script\" nonce=n>1</script>')", "a").unwrap();
+    js.eval(
+        "document.write('<script x=\"<script\" nonce=n>1</script>')",
+        "a",
+    )
+    .unwrap();
     assert_eq!(host.0.borrow().seen[0].2, "");
 }
 
@@ -274,7 +346,10 @@ fn nonces_of_the_document_are_hidden() {
     check(
         &mut js,
         &[
-            ("var s = document.getElementById('s'); s.getAttribute('nonce')", ""),
+            (
+                "var s = document.getElementById('s'); s.getAttribute('nonce')",
+                "",
+            ),
             ("s.nonce", "secret"),
             ("s.outerHTML.includes('secret')", "false"),
             ("document.querySelector('[nonce*=ecre]')", "null"),
@@ -289,7 +364,10 @@ fn nonces_of_the_document_are_hidden() {
     );
     assert_eq!(host.0.borrow().nonces.len(), 3);
     let (mut js, _) = policed_off("<script id=s nonce=open></script>");
-    check(&mut js, &[("document.getElementById('s').getAttribute('nonce')", "open")]);
+    check(
+        &mut js,
+        &[("document.getElementById('s').getAttribute('nonce')", "open")],
+    );
 }
 
 #[test]
@@ -326,8 +404,12 @@ fn style_text_and_attributes_ask() {
         ],
     );
     let seen = &host.0.borrow().seen;
-    assert!(seen.iter().any(|s| s.0 == ContentKind::Style && s.1 == "bad { }"));
-    assert!(seen.iter().any(|s| s.0 == ContentKind::StyleAttribute && s.1 == "--x: bad"));
+    assert!(seen
+        .iter()
+        .any(|s| s.0 == ContentKind::Style && s.1 == "bad { }"));
+    assert!(seen
+        .iter()
+        .any(|s| s.0 == ContentKind::StyleAttribute && s.1 == "--x: bad"));
 }
 
 #[test]
@@ -351,7 +433,8 @@ fn an_inserted_base_asks() {
 #[test]
 fn modules_inherit_the_nonce_and_ask() {
     let (mut js, host) = policed("<script id=s type=module nonce=mod></script>", &["bad"]);
-    js.set_import_map(r#"{ "integrity": { "/dep.js": "sha256-abc" } }"#).unwrap();
+    js.set_import_map(r#"{ "integrity": { "/dep.js": "sha256-abc" } }"#)
+        .unwrap();
     let node = find(&js, "s");
     let script = js.add_module_script(node, "https://example.com:8080/m.js", None);
     assert_eq!(js.take_module_requests(), ["https://example.com:8080/m.js"]);
@@ -364,7 +447,10 @@ fn modules_inherit_the_nonce_and_ask() {
             "import '/dep.js'; import('/bad.js').catch((e) => { window.why = String(e) });".into(),
         )),
     );
-    assert_eq!(js.take_module_requests(), ["https://example.com:8080/dep.js"]);
+    assert_eq!(
+        js.take_module_requests(),
+        ["https://example.com:8080/dep.js"]
+    );
     let seen = host.0.borrow().seen.last().cloned().unwrap();
     assert_eq!(
         (seen.0, seen.2.as_str(), seen.3.as_str(), seen.4),
@@ -381,7 +467,10 @@ fn modules_inherit_the_nonce_and_ask() {
     assert!(js.take_module_requests().is_empty());
     // `import()` passes on what the importing module had.
     let seen = host.0.borrow().seen.last().cloned().unwrap();
-    assert_eq!((seen.1.as_str(), seen.2.as_str()), ("https://example.com:8080/bad.js", "mod"));
+    assert_eq!(
+        (seen.1.as_str(), seen.2.as_str()),
+        ("https://example.com:8080/bad.js", "mod")
+    );
     let why = run(&mut js, "why");
     assert!(why.contains("content security policy"), "{why}");
     // From a string timer or a handler there is no nonce to inherit.
@@ -390,7 +479,11 @@ fn modules_inherit_the_nonce_and_ask() {
     let seen = host.0.borrow().seen.last().cloned().unwrap();
     assert_eq!((seen.0, seen.2.as_str()), (ContentKind::ModuleUrl, ""));
     // One that is there already does not wait for the network.
-    js.eval("window.again = 0; import('/dep.js').then(() => { again = 1 })", "a").unwrap();
+    js.eval(
+        "window.again = 0; import('/dep.js').then(() => { again = 1 })",
+        "a",
+    )
+    .unwrap();
     js.run_until_idle(LONG);
     check(&mut js, &[("again", "1")]);
 }
@@ -412,7 +505,10 @@ fn javascript_urls_run_as_checked_tasks() {
     js.run_until_idle(LONG);
     check(
         &mut js,
-        &[("early + a + typeof b + c", "undefinedranundefined1"), ("location.pathname", "/a/b")],
+        &[
+            ("early + a + typeof b + c", "undefinedranundefined1"),
+            ("location.pathname", "/a/b"),
+        ],
     );
     assert_eq!(host.0.borrow().seen[0].0, ContentKind::JavascriptUrl);
 }
@@ -436,13 +532,28 @@ fn navigation_and_windows_leak_nothing() {
             ("history.pushState(0, '', '/new'); location.pathname", "/new"),
         ],
     );
-    assert!(host.0.borrow().log.iter().any(|l| l.contains("local resource")));
+    assert!(host
+        .0
+        .borrow()
+        .log
+        .iter()
+        .any(|l| l.contains("local resource")));
     // A file cannot pretend to be another one, nor anything opaque.
-    for (from, to) in [("file:///a/b.html", "/a/c.html"), ("data:text/html,x", "data:text/html,y")] {
+    for (from, to) in [
+        ("file:///a/b.html", "/a/c.html"),
+        ("data:text/html,x", "data:text/html,y"),
+    ] {
         let doc = lean_dom::parse_html(b"", None);
         js.replace_document(doc, from).unwrap();
-        let change = format!("try {{ history.pushState(0, '', '{to}'); 'changed' }} catch (e) {{ e.name }}");
-        check(&mut js, &[(&change, "SecurityError"), ("history.pushState(0, '', '#x'); location.hash", "#x")]);
+        let change =
+            format!("try {{ history.pushState(0, '', '{to}'); 'changed' }} catch (e) {{ e.name }}");
+        check(
+            &mut js,
+            &[
+                (&change, "SecurityError"),
+                ("history.pushState(0, '', '#x'); location.hash", "#x"),
+            ],
+        );
     }
 }
 
@@ -463,7 +574,10 @@ fn messages_reach_only_their_target() {
         &mut js,
         &[
             ("got.join()", &format!("a{o},b{o},c{o},f{o}")),
-            ("try { postMessage(1, 'nonsense') } catch (e) { e.name }", "SyntaxError"),
+            (
+                "try { postMessage(1, 'nonsense') } catch (e) { e.name }",
+                "SyntaxError",
+            ),
         ],
     );
 }
@@ -473,7 +587,13 @@ fn messages_reach_only_their_target() {
 #[test]
 fn errors_reach_the_window_and_foreign_ones_are_muted() {
     let muted = "https://cdn.example/";
-    let (mut js, host) = world("<script id=s></script>", World { muted, ..World::default() });
+    let (mut js, host) = world(
+        "<script id=s></script>",
+        World {
+            muted,
+            ..World::default()
+        },
+    );
     let node = find(&js, "s");
     js.eval(
         "var got = [];
@@ -484,18 +604,47 @@ fn errors_reach_the_window_and_foreign_ones_are_muted() {
     .unwrap();
     let source = "\nfunction later() { throw new Error('later secret') }\nPromise.reject('secret');
         setTimeout(later); throw new Error('secret')";
-    assert!(js.run_script(node, source, "https://cdn.example/lib.js").is_err());
+    assert!(js
+        .run_script(node, source, "https://cdn.example/lib.js")
+        .is_err());
     js.run_until_idle(LONG);
-    check(&mut js, &[("got.join(' ')", "Script error.||0|0|null Script error.||0|0|null")]);
-    // The embedder, who shows it to the developer, is told everything.
-    let errors = host.0.borrow().errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>();
-    assert_eq!(errors, ["Uncaught (in promise) secret", "Uncaught Error: later secret"]);
-    // The page's own errors are not a secret.
-    js.eval("got = []", "a").unwrap();
-    assert!(js.run_script(node, "\n throw new Error('mine')", "https://example.com:8080/own.js").is_err());
     check(
         &mut js,
-        &[("got[0]", "Uncaught Error: mine|https://example.com:8080/own.js|2|2|Error: mine")],
+        &[(
+            "got.join(' ')",
+            "Script error.||0|0|null Script error.||0|0|null",
+        )],
+    );
+    // The embedder, who shows it to the developer, is told everything.
+    let errors = host
+        .0
+        .borrow()
+        .errors
+        .iter()
+        .map(|e| e.message.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        errors,
+        [
+            "Uncaught (in promise) secret",
+            "Uncaught Error: later secret"
+        ]
+    );
+    // The page's own errors are not a secret.
+    js.eval("got = []", "a").unwrap();
+    assert!(js
+        .run_script(
+            node,
+            "\n throw new Error('mine')",
+            "https://example.com:8080/own.js"
+        )
+        .is_err());
+    check(
+        &mut js,
+        &[(
+            "got[0]",
+            "Uncaught Error: mine|https://example.com:8080/own.js|2|2|Error: mine",
+        )],
     );
     // Dealt with, so not reported.
     host.0.borrow_mut().errors.clear();
@@ -508,11 +657,19 @@ fn errors_reach_the_window_and_foreign_ones_are_muted() {
     js.run_until_idle(LONG);
     assert!(host.0.borrow().errors.is_empty());
     // A listener that fails does not call itself.
-    js.eval("onerror = () => { got.push('x'); throw 1 }; got = []; setTimeout(() => { throw 1 })", "a").unwrap();
+    js.eval(
+        "onerror = () => { got.push('x'); throw 1 }; got = []; setTimeout(() => { throw 1 })",
+        "a",
+    )
+    .unwrap();
     js.run_until_idle(LONG);
     check(&mut js, &[("got.join()", "x")]);
     // Nor does a rejection that causes another one forever.
-    js.eval("addEventListener('unhandledrejection', () => { Promise.reject(3) }); Promise.reject(3)", "a").unwrap();
+    js.eval(
+        "addEventListener('unhandledrejection', () => { Promise.reject(3) }); Promise.reject(3)",
+        "a",
+    )
+    .unwrap();
     js.run_until_idle(LONG);
     check(&mut js, &[("'alive'", "alive")]);
 }
@@ -544,7 +701,10 @@ fn request_options_reach_the_host() {
     .unwrap();
     js.run_until_idle(LONG);
     let (request, options) = host.0.borrow_mut().requests.pop().unwrap();
-    assert_eq!((request.method.as_str(), request.headers), ("POST", vec![("x-a".into(), "b".into())]));
+    assert_eq!(
+        (request.method.as_str(), request.headers),
+        ("POST", vec![("x-a".into(), "b".into())])
+    );
     assert_eq!(
         options,
         FetchOptions {
@@ -578,39 +738,68 @@ fn request_options_reach_the_host() {
         ("{ headers: { 'a b': 'c' } }", "TypeError"),
         ("{ headers: { a: 'b\\r\\nc: d' } }", "TypeError"),
     ] {
-        js.eval(&format!("var e = ''; fetch('/x', {init}).catch((x) => {{ e = x.name }})"), "a").unwrap();
+        js.eval(
+            &format!("var e = ''; fetch('/x', {init}).catch((x) => {{ e = x.name }})"),
+            "a",
+        )
+        .unwrap();
         js.run_until_idle(LONG);
         check(&mut js, &[("e", name)]);
     }
-    js.eval("e = ''; fetch('https://u:p@example.com/').catch((x) => { e = x.name })", "a").unwrap();
+    js.eval(
+        "e = ''; fetch('https://u:p@example.com/').catch((x) => { e = x.name })",
+        "a",
+    )
+    .unwrap();
     js.run_until_idle(LONG);
     check(&mut js, &[("e", "TypeError")]);
     assert!(host.0.borrow().requests.is_empty());
     // A request without CORS can only have simple headers.
-    js.eval("fetch('https://o.example/', { mode: 'no-cors', headers: { 'X-A': 'b', Accept: 'c' } })", "a").unwrap();
+    js.eval(
+        "fetch('https://o.example/', { mode: 'no-cors', headers: { 'X-A': 'b', Accept: 'c' } })",
+        "a",
+    )
+    .unwrap();
     js.run_until_idle(LONG);
-    assert_eq!(host.0.borrow().requests[0].0.headers, [("accept".into(), "c".into())]);
+    assert_eq!(
+        host.0.borrow().requests[0].0.headers,
+        [("accept".into(), "c".into())]
+    );
 }
 
 #[test]
 fn responses_say_what_they_are_and_hide_the_rest() {
     let (mut js, host) = policed_off("");
-    let show = "async function show(r) { window.shown = [r.type, r.status, r.ok, r.url, r.redirected,
+    let show =
+        "async function show(r) { window.shown = [r.type, r.status, r.ok, r.url, r.redirected,
         [...r.headers].join(), r.body === null, await r.text(), r.bodyUsed].join('|') }";
     js.eval(show, "a").unwrap();
     let cases = [
-        (Some((ResponseKind::Basic, false)), "basic|200|true|https://o.example/f|false|x-secret,1|false|secret|true"),
-        (Some((ResponseKind::Cors, true)), "cors|200|true|https://o.example/f|true|x-secret,1|false|secret|true"),
-        (Some((ResponseKind::Opaque, true)), "opaque|0|false||false||true||false"),
+        (
+            Some((ResponseKind::Basic, false)),
+            "basic|200|true|https://o.example/f|false|x-secret,1|false|secret|true",
+        ),
+        (
+            Some((ResponseKind::Cors, true)),
+            "cors|200|true|https://o.example/f|true|x-secret,1|false|secret|true",
+        ),
+        (
+            Some((ResponseKind::Opaque, true)),
+            "opaque|0|false||false||true||false",
+        ),
         (
             Some((ResponseKind::OpaqueRedirect, false)),
             "opaqueredirect|0|false|https://o.example/|false||true||false",
         ),
         // The host does not say: the URLs do.
-        (None, "cors|200|true|https://o.example/f|true|x-secret,1|false|secret|true"),
+        (
+            None,
+            "cors|200|true|https://o.example/f|true|x-secret,1|false|secret|true",
+        ),
     ];
     for (info, want) in cases {
-        js.eval("fetch('https://o.example/').then(show)", "a").unwrap();
+        js.eval("fetch('https://o.example/').then(show)", "a")
+            .unwrap();
         js.run_until_idle(LONG);
         let info = info.map(|(kind, redirected)| ResponseInfo { kind, redirected });
         answer(&mut js, &host, info, "https://o.example/f#frag");
@@ -633,7 +822,10 @@ fn responses_say_what_they_are_and_hide_the_rest() {
     answer(&mut js, &host, None, "https://example.com:8080/x");
     check(
         &mut js,
-        &[("out.join()", "secret,secret,basic,TypeError,TypeError,TypeError,error,0,true")],
+        &[(
+            "out.join()",
+            "secret,secret,basic,TypeError,TypeError,TypeError,error,0,true",
+        )],
     );
     // An answer nobody asked for, and a second one.
     js.complete_fetch(9999, Ok(FetchResponse::default()));
@@ -645,8 +837,20 @@ fn responses_say_what_they_are_and_hide_the_rest() {
 #[test]
 fn cookies_come_from_the_host() {
     let cookies = Some(vec!["a=1".to_owned()]);
-    let (mut js, host) = world("", World { cookies, ..World::default() });
-    check(&mut js, &[("document.cookie = 'b=2; Path=/'; document.cookie", "a=1; b=2; Path=/")]);
+    let (mut js, host) = world(
+        "",
+        World {
+            cookies,
+            ..World::default()
+        },
+    );
+    check(
+        &mut js,
+        &[(
+            "document.cookie = 'b=2; Path=/'; document.cookie",
+            "a=1; b=2; Path=/",
+        )],
+    );
     assert_eq!(host.0.borrow().cookies.as_ref().unwrap()[1], "b=2; Path=/");
 }
 
@@ -670,10 +874,22 @@ fn the_surface_for_timing_and_identity_is_small() {
             ("Array.isArray(performance.getEntries()) && performance.getEntries().length", "0"),
         ],
     );
-    js.replace_document(lean_dom::parse_html(b"", None), PAGE).unwrap();
+    js.replace_document(lean_dom::parse_html(b"", None), PAGE)
+        .unwrap();
     check(&mut js, &[("typeof SharedArrayBuffer", "undefined")]);
-    for name in ["userAgent", "platform", "language", "hardwareConcurrency", "deviceMemory", "plugins", "webdriver"] {
-        println!("{name}: {}", run(&mut js, &format!("JSON.stringify(navigator.{name})")));
+    for name in [
+        "userAgent",
+        "platform",
+        "language",
+        "hardwareConcurrency",
+        "deviceMemory",
+        "plugins",
+        "webdriver",
+    ] {
+        println!(
+            "{name}: {}",
+            run(&mut js, &format!("JSON.stringify(navigator.{name})"))
+        );
     }
 }
 

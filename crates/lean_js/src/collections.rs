@@ -99,7 +99,13 @@ const MAX_FOLLOWED: usize = 4096;
 
 impl Snapshot {
     /// Applies the move of one node, if that is cheap.
-    fn follow(&mut self, doc: &Document, child: NodeId, from: Option<NodeId>, to: Option<NodeId>) -> bool {
+    fn follow(
+        &mut self,
+        doc: &Document,
+        child: NodeId,
+        from: Option<NodeId>,
+        to: Option<NodeId>,
+    ) -> bool {
         let elements = match self.key.kind {
             Kind::ChildNodes => false,
             Kind::Children => true,
@@ -117,15 +123,23 @@ impl Snapshot {
             _ => None,
         };
         if from == root {
-            let Some(at) = place(nodes, child) else { return false };
+            let Some(at) = place(nodes, child) else {
+                return false;
+            };
             nodes.remove(at);
         }
         if to == root {
-            let next = if elements { doc.next_element_sibling(child) } else { doc.next_sibling(child) };
+            let next = if elements {
+                doc.next_element_sibling(child)
+            } else {
+                doc.next_sibling(child)
+            };
             match next {
                 None => nodes.push(child),
                 Some(next) => {
-                    let Some(at) = place(nodes, next) else { return false };
+                    let Some(at) = place(nodes, next) else {
+                        return false;
+                    };
                     nodes.insert(at, child);
                 }
             }
@@ -225,7 +239,14 @@ impl Collections {
     /// took the tree from version `before` to the next: loops that sort or
     /// append rows look at the list after every step.
     #[inline]
-    pub fn child_moved(&mut self, doc: &Document, before: u64, child: NodeId, from: Option<NodeId>, to: Option<NodeId>) {
+    pub fn child_moved(
+        &mut self,
+        doc: &Document,
+        before: u64,
+        child: NodeId,
+        from: Option<NodeId>,
+        to: Option<NodeId>,
+    ) {
         let after = before + 1;
         for s in &mut self.snapshots {
             if s.tree_version == before && s.follow(doc, child, from, to) {
@@ -264,7 +285,9 @@ impl Collections {
         if self.objects.is_empty() {
             self.objects.resize_with(OBJECTS, || None);
         }
-        self.objects[Self::object_slot(key)].replace((key, object)).map(|(_, old)| old)
+        self.objects[Self::object_slot(key)]
+            .replace((key, object))
+            .map(|(_, old)| old)
     }
 
     /// Registers the ids of a static list and returns its number. The caller
@@ -395,7 +418,11 @@ pub(crate) fn item(state: &mut State, key: Key, index: u32) -> Option<NodeId> {
     }
     let version = state.index.tree_version;
     let c = &state.collections;
-    if let Some(hit) = c.snapshots.iter().find(|s| s.key == key && s.tree_version == version) {
+    if let Some(hit) = c
+        .snapshots
+        .iter()
+        .find(|s| s.key == key && s.tree_version == version)
+    {
         return hit.nodes.get(index as usize).copied();
     }
     let next = |doc: &Document, n: NodeId| {
@@ -422,7 +449,8 @@ pub(crate) fn item(state: &mut State, key: Key, index: u32) -> Option<NodeId> {
             if outdated.is_some() && index > 8 {
                 c.walked += index as usize;
                 if c.walked > c.walk_budget {
-                    let (found, len) = with_nodes(state, key, |n| (n.get(index as usize).copied(), n.len()));
+                    let (found, len) =
+                        with_nodes(state, key, |n| (n.get(index as usize).copied(), n.len()));
                     (state.collections.walked, state.collections.walk_budget) = (0, len);
                     return found;
                 }
@@ -456,7 +484,9 @@ pub(crate) fn length(state: &mut State, key: Key) -> usize {
     }
     let doc = &state.doc;
     let n = if key.kind == Kind::Children {
-        doc.children(key.root).filter(|&c| doc.is_element(c)).count()
+        doc.children(key.root)
+            .filter(|&c| doc.is_element(c))
+            .count()
     } else {
         doc.children(key.root).count()
     };
@@ -474,7 +504,11 @@ pub(crate) fn known_length(state: &State, key: Key) -> Option<usize> {
             let (known, version, n) = c.length?;
             (known == key && version == state.index.tree_version).then_some(n as usize)
         }
-        Kind::Tag | Kind::Class => c.snapshots.iter().find(|s| s.is_fresh(key, &state.index)).map(|s| s.nodes.len()),
+        Kind::Tag | Kind::Class => c
+            .snapshots
+            .iter()
+            .find(|s| s.is_fresh(key, &state.index))
+            .map(|s| s.nodes.len()),
     }
 }
 

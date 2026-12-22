@@ -9,7 +9,13 @@ use lean_js::{JsConfig, JsErrorKind, JsLimits, JsRuntime};
 const LONG: Duration = Duration::from_secs(5);
 
 fn limited(limits: JsLimits, html: &str) -> (JsRuntime, TestHost) {
-    page_with(JsConfig { limits, ..JsConfig::default() }, html)
+    page_with(
+        JsConfig {
+            limits,
+            ..JsConfig::default()
+        },
+        html,
+    )
 }
 
 /// Stops the runtime from another thread after a moment.
@@ -72,7 +78,13 @@ fn memory_bombs_hit_the_limit() {
         "JSON.parse('[' + '[],'.repeat(1 << 22) + '[]]')",
     ];
     for source in sources {
-        let (mut js, _) = page_with(JsConfig { max_old_space: Some(64 << 20), ..JsConfig::default() }, "");
+        let (mut js, _) = page_with(
+            JsConfig {
+                max_old_space: Some(64 << 20),
+                ..JsConfig::default()
+            },
+            "",
+        );
         assert!(js.uses_snapshot());
         // The last resort, should one of these end in an exception the source
         // does not stop at.
@@ -85,7 +97,13 @@ fn memory_bombs_hit_the_limit() {
 
 #[test]
 fn every_task_may_run_into_the_limit() {
-    let (mut js, host) = page_with(JsConfig { max_old_space: Some(32 << 20), ..JsConfig::default() }, "");
+    let (mut js, host) = page_with(
+        JsConfig {
+            max_old_space: Some(32 << 20),
+            ..JsConfig::default()
+        },
+        "",
+    );
     js.eval(
         "for (let i = 0; i < 12; i++) setTimeout(() => { const m = new Map(); for (let i = 0; ; i++) m.set(i, i) })",
         "a",
@@ -148,19 +166,31 @@ fn deep_trees_do_not_use_the_stack() {
 
 #[test]
 fn timers_and_requests_are_counted() {
-    let limits = JsLimits { timers: 10, fetches: 3, ..JsLimits::default() };
+    let limits = JsLimits {
+        timers: 10,
+        fetches: 3,
+        ..JsLimits::default()
+    };
     let (mut js, host) = limited(limits, "");
     host.0.borrow_mut().online = true;
-    let flood = |f: &str| format!("{{ let n = 0; try {{ for (; n < 100; n++) {f} }} catch (e) {{ n += e.name }} n }}");
+    let flood = |f: &str| {
+        format!("{{ let n = 0; try {{ for (; n < 100; n++) {f} }} catch (e) {{ n += e.name }} n }}")
+    };
     check(
         &mut js,
         &[
             (&flood("setTimeout(() => {}, 1000)"), "10QuotaExceededError"),
-            (&flood("requestAnimationFrame(() => {})"), "10QuotaExceededError"),
+            (
+                &flood("requestAnimationFrame(() => {})"),
+                "10QuotaExceededError",
+            ),
             // Those that are gone do not count.
             ("for (let i = 0; i < 1000; i++) clearTimeout(i); 0", "0"),
             (&flood("clearTimeout(setTimeout(() => {}, 1000))"), "100"),
-            (&flood("setInterval(() => {}, 1000)"), "10QuotaExceededError"),
+            (
+                &flood("setInterval(() => {}, 1000)"),
+                "10QuotaExceededError",
+            ),
         ],
     );
     js.eval(
@@ -169,7 +199,13 @@ fn timers_and_requests_are_counted() {
     )
     .unwrap();
     js.run_until_idle(LONG);
-    check(&mut js, &[("why.length + why[0]", "2Failed to fetch: too many requests at a time")]);
+    check(
+        &mut js,
+        &[(
+            "why.length + why[0]",
+            "2Failed to fetch: too many requests at a time",
+        )],
+    );
     let id = host.0.borrow().fetches[0].id;
     js.complete_fetch(id, Err("gone".into()));
     js.eval("fetch('/again')", "a").unwrap();
@@ -181,20 +217,35 @@ fn timers_and_requests_are_counted() {
 fn a_timer_flood_is_over_soon() {
     let (mut js, _) = page("");
     let start = Instant::now();
-    let source = "var n = 0; try { for (;;) { setTimeout(() => {}); n++ } } catch (e) { e.name + n }";
+    let source =
+        "var n = 0; try { for (;;) { setTimeout(() => {}); n++ } } catch (e) { e.name + n }";
     check(&mut js, &[(source, "QuotaExceededError50000")]);
     js.run_until_idle(LONG);
     assert!(!js.has_pending_timers());
     // A promise that nobody handles costs the same, however many there are.
-    js.eval("for (let i = 0; i < 100000; i++) { const p = Promise.reject(i); p.catch(() => {}) }", "a").unwrap();
-    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    js.eval(
+        "for (let i = 0; i < 100000; i++) { const p = Promise.reject(i); p.catch(() => {}) }",
+        "a",
+    )
+    .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]
 fn nodes_are_counted() {
-    let limits = JsLimits { nodes_per_task: 1000, nodes: 3000, ..JsLimits::default() };
+    let limits = JsLimits {
+        nodes_per_task: 1000,
+        nodes: 3000,
+        ..JsLimits::default()
+    };
     let (mut js, _) = limited(limits, "<body><div id=d></div>");
-    let flood = |f: &str| format!("{{ let n = 0; try {{ for (; n < 5000; n++) {f} }} catch (e) {{ n = e.name }} n }}");
+    let flood = |f: &str| {
+        format!("{{ let n = 0; try {{ for (; n < 5000; n++) {f} }} catch (e) {{ n = e.name }} n }}")
+    };
     for f in [
         "document.createElement('p')",
         "document.createElementNS('a', 'p')",
@@ -215,10 +266,14 @@ fn nodes_are_counted() {
         js.run_until_idle(LONG);
     }
     // One long piece of markup is refused before it is parsed.
-    js.eval("document.body.innerHTML = '<div id=d></div>'", "a").unwrap();
+    js.eval("document.body.innerHTML = '<div id=d></div>'", "a")
+        .unwrap();
     check(
         &mut js,
-        &[("try { d.innerHTML = '<p>x'.repeat(2000) } catch (e) { e.name + d.childNodes.length }", "QuotaExceededError0")],
+        &[(
+            "try { d.innerHTML = '<p>x'.repeat(2000) } catch (e) { e.name + d.childNodes.length }",
+            "QuotaExceededError0",
+        )],
     );
     // Small tasks add up to the other limit.
     let mut last = String::new();
@@ -262,7 +317,11 @@ fn misnested_formatting_does_not_explode() {
 
 #[test]
 fn strings_and_source_text_are_counted() {
-    let limits = JsLimits { string: 2000, script_source: 10_000, ..JsLimits::default() };
+    let limits = JsLimits {
+        string: 2000,
+        script_source: 10_000,
+        ..JsLimits::default()
+    };
     let (mut js, _) = limited(limits, "<body>");
     check(
         &mut js,

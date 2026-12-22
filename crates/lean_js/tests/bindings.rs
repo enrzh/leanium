@@ -38,9 +38,18 @@ fn class_list_toggle_and_friends() {
             ("p.classList.toggle('z', true)", "true"),
             ("p.classList.toggle('c', false)", "false"),
             ("p.className", "b z"),
-            ("p.classList.contains('z') + ',' + p.classList.contains('q')", "true,false"),
-            ("p.classList.toggle('')", "!Uncaught SyntaxError: the token must not be empty"),
-            ("p.classList.toggle('a b')", "!Uncaught InvalidCharacterError: the token must not contain whitespace"),
+            (
+                "p.classList.contains('z') + ',' + p.classList.contains('q')",
+                "true,false",
+            ),
+            (
+                "p.classList.toggle('')",
+                "!Uncaught SyntaxError: the token must not be empty",
+            ),
+            (
+                "p.classList.toggle('a b')",
+                "!Uncaught InvalidCharacterError: the token must not contain whitespace",
+            ),
         ],
     );
 }
@@ -53,12 +62,18 @@ fn dataset_reads_and_writes() {
         &[
             ("p.dataset.id + p.dataset.fooBar", "7x"),
             ("p.dataset.missing", "undefined"),
-            ("p.dataset.someKey = 'v'; p.getAttribute('data-some-key')", "v"),
+            (
+                "p.dataset.someKey = 'v'; p.getAttribute('data-some-key')",
+                "v",
+            ),
             ("'someKey' in p.dataset && !('nope' in p.dataset)", "true"),
             ("Object.keys(p.dataset).join()", "id,fooBar,someKey"),
             ("delete p.dataset.id; p.hasAttribute('data-id')", "false"),
             ("p.dataset === p.dataset", "true"),
-            ("p.dataset.a = 1; p.dataset.a + typeof p.dataset.a", "1string"),
+            (
+                "p.dataset.a = 1; p.dataset.a + typeof p.dataset.a",
+                "1string",
+            ),
         ],
     );
 }

@@ -102,7 +102,10 @@ impl Digest {
             }
             (u64::from_le_bytes(*a), u64::from_le_bytes(*b))
         } else if let (Some(a), Some(b)) = (s.first_chunk::<4>(), s.last_chunk::<4>()) {
-            (u64::from(u32::from_le_bytes(*a)), u64::from(u32::from_le_bytes(*b)))
+            (
+                u64::from(u32::from_le_bytes(*a)),
+                u64::from(u32::from_le_bytes(*b)),
+            )
         } else if let [first, .., last] = *s {
             (u64::from(first) | u64::from(s[1]) << 8, u64::from(last))
         } else {
@@ -121,7 +124,11 @@ impl Digest {
         }
         let last = s.last_chunk().map_or(0, |w| u64::from_le_bytes(*w));
         a = (a ^ last).wrapping_mul(MIX);
-        Digest { len: s.len() as u32, a, b: b ^ last }
+        Digest {
+            len: s.len() as u32,
+            a,
+            b: b ^ last,
+        }
     }
 
     #[inline(always)]
@@ -262,7 +269,11 @@ impl StringCaches {
             } else {
                 s
             };
-            let mut atom = if create { Some(doc.intern(s)) } else { doc.atom(s) };
+            let mut atom = if create {
+                Some(doc.intern(s))
+            } else {
+                doc.atom(s)
+            };
             if atom.is_none() && *absent < MAX_ABSENT && s.len() <= MAX_ABSENT_LEN {
                 *absent += 1;
                 atom = Some(doc.intern(s));
@@ -296,7 +307,11 @@ impl StringCaches {
 
     /// A text as a V8 string: one that exists already if it is short and was
     /// asked for before.
-    pub fn value<'s>(&mut self, scope: &mut v8::PinScope<'s, '_>, text: &str) -> v8::Local<'s, v8::String> {
+    pub fn value<'s>(
+        &mut self,
+        scope: &mut v8::PinScope<'s, '_>,
+        text: &str,
+    ) -> v8::Local<'s, v8::String> {
         if text.len() > MAX_CACHED_VALUE {
             return js_str(scope, text);
         }
@@ -348,7 +363,20 @@ mod tests {
 
     #[test]
     fn digests_of_short_strings_are_exact() {
-        let all = ["", "a", "b", "aa", "ab", "ba", "aba", "abba", "abca", "abcdabcd", "abcdxabcd", "0123456789abcdef"];
+        let all = [
+            "",
+            "a",
+            "b",
+            "aa",
+            "ab",
+            "ba",
+            "aba",
+            "abba",
+            "abca",
+            "abcdabcd",
+            "abcdxabcd",
+            "0123456789abcdef",
+        ];
         for (i, a) in all.iter().enumerate() {
             for (j, b) in all.iter().enumerate() {
                 assert_eq!(Digest::new(a) == Digest::new(b), i == j, "{a:?} {b:?}");

@@ -4,7 +4,9 @@
 use lean_dom::{Atom, DomError, NodeId, NodeKind};
 use url::Url;
 
-use crate::bindings::{check, guarded, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope};
+use crate::bindings::{
+    check, guarded, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope,
+};
 use crate::ffi;
 use crate::host::DomView;
 use crate::limits::throw_too_many_nodes;
@@ -74,13 +76,20 @@ fn finish(scope: &mut v8::PinScope, outcome: Outcome) {
 
 /// Parses markup by the rules for the content of `node`; for the document and
 /// for fragments, those of a `body`.
-fn parse(shared: &Shared, state: &mut State, node: NodeId, html: &str, scripts: bool) -> Option<Vec<NodeId>> {
+fn parse(
+    shared: &Shared,
+    state: &mut State,
+    node: NodeId,
+    html: &str,
+    scripts: bool,
+) -> Option<Vec<NodeId>> {
     let counted = state.may_parse(html)?;
     let doc = &state.doc;
     let known = if doc.is_element(node) {
         Some(node)
     } else {
-        doc.document_element().and_then(|e| doc.last_element_child(e))
+        doc.document_element()
+            .and_then(|e| doc.last_element_child(e))
     };
     let context = known.unwrap_or_else(|| state.doc.create_element("body"));
     let nodes = policy::parse_markup(shared, state, context, html, scripts, counted);
@@ -126,7 +135,9 @@ pub(crate) fn set_inner_html(scope: Scope, args: Args, _rv: Ret) {
     let outcome = {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
-        with_str(scope, html, |html| replace_children(shared, state, node, html))
+        with_str(scope, html, |html| {
+            replace_children(shared, state, node, html)
+        })
     };
     finish(scope, outcome);
 }
@@ -142,7 +153,9 @@ fn set_markup(scope: Scope, args: Args, _rv: Ret) {
     let outcome = {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
-        with_str(scope, html, |html| replace_children(shared, state, node, html))
+        with_str(scope, html, |html| {
+            replace_children(shared, state, node, html)
+        })
     };
     finish(scope, outcome);
 }
@@ -374,12 +387,16 @@ fn url_parts<'s>(scope: &v8::PinScope<'s, '_>, url: &Url) -> v8::Local<'s, v8::V
 /// `url(href, base)`: the parts of a URL, or `null` if it is invalid. The
 /// order is that of `URL_PARTS` in the prelude.
 fn parse_url(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(href) = to_text(scope, args.get(0)) else { return };
+    let Some(href) = to_text(scope, args.get(0)) else {
+        return;
+    };
     let base = args.get(1);
     let url = if base.is_undefined() {
         Url::parse(&href)
     } else {
-        let Some(base) = to_text(scope, base) else { return };
+        let Some(base) = to_text(scope, base) else {
+            return;
+        };
         Url::parse(&base).and_then(|b| b.join(&href))
     };
     match url {
@@ -390,9 +407,15 @@ fn parse_url(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `urlSet(href, part, value)`: the parts after a setter ran.
 fn set_url_part(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(href) = to_text(scope, args.get(0)) else { return };
-    let Some(part) = to_text(scope, args.get(1)) else { return };
-    let Some(value) = to_text(scope, args.get(2)) else { return };
+    let Some(href) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let Some(part) = to_text(scope, args.get(1)) else {
+        return;
+    };
+    let Some(value) = to_text(scope, args.get(2)) else {
+        return;
+    };
     let Ok(mut url) = Url::parse(&href) else {
         return;
     };
@@ -439,7 +462,9 @@ fn set_url_part(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `resolve(href)`: absolute against the document base, or `null`.
 fn resolve_url(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(href) = to_text(scope, args.get(0)) else { return };
+    let Some(href) = to_text(scope, args.get(0)) else {
+        return;
+    };
     match ffi::shared(scope).state.borrow_mut().resolve(&href) {
         Some(url) => rv.set(js_str(scope, url.as_str()).into()),
         None => rv.set_null(),
@@ -449,7 +474,9 @@ fn resolve_url(scope: Scope, args: Args, mut rv: Ret) {
 /// `setUrl(href)`: `history.pushState` and changes of the fragment. Returns
 /// whether the document may have this URL.
 fn set_document_url(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(href) = to_text(scope, args.get(0)) else { return };
+    let Some(href) = to_text(scope, args.get(0)) else {
+        return;
+    };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let allowed = match (Url::parse(&state.url), Url::parse(&href)) {
         (Ok(from), Ok(to)) => can_rewrite(&from, &to),
@@ -468,7 +495,13 @@ fn set_document_url(scope: Scope, args: Args, mut rv: Ret) {
 fn can_rewrite(from: &Url, to: &Url) -> bool {
     let authority = |u: &Url| {
         let port = u.port_or_known_default();
-        (u.scheme().to_owned(), u.username().to_owned(), u.password().map(str::to_owned), u.host_str().map(str::to_owned), port)
+        (
+            u.scheme().to_owned(),
+            u.username().to_owned(),
+            u.password().map(str::to_owned),
+            u.host_str().map(str::to_owned),
+            port,
+        )
     };
     if authority(from) != authority(to) {
         return false;
@@ -488,11 +521,17 @@ const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz
 /// there is an exception.
 fn latin1(scope: Scope, value: v8::Local<v8::Value>) -> Option<Result<Vec<u8>, ()>> {
     let text = to_text(scope, value)?;
-    Some(text.chars().map(|c| u8::try_from(c as u32).map_err(drop)).collect())
+    Some(
+        text.chars()
+            .map(|c| u8::try_from(c as u32).map_err(drop))
+            .collect(),
+    )
 }
 
 fn btoa(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(bytes) = latin1(scope, args.get(0)) else { return };
+    let Some(bytes) = latin1(scope, args.get(0)) else {
+        return;
+    };
     let Ok(bytes) = bytes else {
         return throw_dom(
             scope,
@@ -553,7 +592,9 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn atob(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(text) = latin1(scope, args.get(0)) else { return };
+    let Some(text) = latin1(scope, args.get(0)) else {
+        return;
+    };
     let Some(bytes) = text.ok().and_then(|bytes| decode_base64(&bytes)) else {
         return throw_dom(
             scope,
@@ -579,7 +620,9 @@ pub(crate) fn byte_array<'s>(
 }
 
 fn encode_utf8(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(text) = to_text(scope, args.get(0)) else { return };
+    let Some(text) = to_text(scope, args.get(0)) else {
+        return;
+    };
     if let Some(array) = byte_array(scope, text.into_bytes()) {
         rv.set(array.into());
     }
@@ -645,7 +688,9 @@ fn computed_style(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let Some(property) = to_text(scope, args.get(1)) else { return };
+    let Some(property) = to_text(scope, args.get(1)) else {
+        return;
+    };
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();
     if !state.is_connected(node) {
@@ -665,7 +710,9 @@ fn computed_style(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 fn match_media(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(query) = to_text(scope, args.get(0)) else { return };
+    let Some(query) = to_text(scope, args.get(0)) else {
+        return;
+    };
     rv.set_bool(ffi::shared(scope).host.borrow_mut().match_media(&query));
 }
 
@@ -775,7 +822,9 @@ fn records(scope: Scope, args: Args, mut rv: Ret) {
 /// `defineElement(name)`: from now on, changes to elements with this name
 /// reach the `reactions` hook.
 fn define_element(scope: Scope, args: Args, _rv: Ret) {
-    let Some(name) = to_text(scope, args.get(0)) else { return };
+    let Some(name) = to_text(scope, args.get(0)) else {
+        return;
+    };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let name = state.doc.intern(&name);
     // Connectedness must be known before changes are judged by it.
