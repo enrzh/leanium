@@ -1,5 +1,6 @@
 //! The blocking [`Client`].
 
+use lean_mem::MemoryPressure;
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -114,9 +115,19 @@ pub struct ClientConfig {
     pub dns_ttl: Duration,
     /// Delay before the next address is tried in parallel (happy eyeballs). Default 250 ms.
     pub happy_eyeballs_delay: Duration,
-    /// Requests in flight to one HTTP/1.1 origin at the same time. Default 6. Does not apply
-    /// to HTTP/2 origins, which use one connection and the peer's stream limit.
+    /// Requests in flight to one HTTP/1.1 origin at the same time, and the most connections
+    /// (in use, idle and being opened, preconnections included) the client holds to one origin.
+    /// A hard invariant: [`NetStats::peak_host_connections`] never exceeds it. Default 6. An
+    /// HTTP/2 origin has one connection and uses the peer's stream limit.
     pub max_connections_per_host: usize,
+    /// The most connections the client holds in total, HTTP/1.1 and HTTP/2, idle ones included.
+    /// A request that needs one more waits (after closing the longest idle connection, if there
+    /// is one). A hard invariant: [`NetStats::peak_total_connections`] never exceeds it.
+    /// Default 64.
+    pub max_connections_total: usize,
+    /// An idle HTTP/1.1 connection is closed (its socket and buffers freed) after this long.
+    /// Enforced by a timer, not only when the next request comes. Default 30 s.
+    pub idle_connection_timeout: Duration,
     /// Offer HTTP/2 (ALPN `h2`) on https connections. Default `true`. With `false` the client
     /// speaks HTTP/1.1 only, exactly as before HTTP/2 existed.
     pub http2: bool,
@@ -151,6 +162,8 @@ impl Default for ClientConfig {
             dns_ttl: Duration::from_secs(30),
             happy_eyeballs_delay: Duration::from_millis(250),
             max_connections_per_host: 6,
+            max_connections_total: 64,
+            idle_connection_timeout: Duration::from_secs(30),
             http2: true,
             h2_idle_timeout: Duration::from_secs(60),
             test_root_certs: Vec::new(),
@@ -279,6 +292,45 @@ pub struct Fetched {
     pub address_space: Option<AddressSpace>,
 }
 
+/// Closes idle connections on a timer, so a quiet client holds no sockets (and no buffers)
+/// longer than [`ClientConfig::idle_connection_timeout`]. One thread per client, started
+/// with it, asleep almost always; it ends when the client is dropped.
+struct Reaper {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Reaper {
+    fn start(net: &Arc<Shared>, idle_timeout: Duration) -> Reaper {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let (weak, s2) = (Arc::downgrade(net), stop.clone());
+        let every = (idle_timeout / 4).clamp(Duration::from_millis(20), Duration::from_secs(5));
+        let _ = std::thread::Builder::new().name("lean-net-reaper".into()).stack_size(128 * 1024).spawn(move || loop {
+            {
+                let (m, cv) = &*s2;
+                let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                let (g, _) = cv.wait_timeout_while(g, every, |stopped| !*stopped).unwrap_or_else(|e| e.into_inner());
+                if *g {
+                    return;
+                }
+            }
+            match weak.upgrade() {
+                Some(net) => {
+                    net.sweep();
+                }
+                None => return,
+            }
+        });
+        Reaper { stop }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        *self.stop.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.stop.1.notify_all();
+    }
+}
+
 /// Limits requests in flight per origin (scheme, host, port).
 struct HostGate {
     limit: usize,
@@ -365,6 +417,7 @@ enum WireBody {
 /// One client owns one connection pool, one DNS cache, one TLS session store and one
 /// response cache, all shared by every thread that calls it.
 pub struct Client {
+    _reaper: Reaper,
     agent: ureq::Agent,
     config: ClientConfig,
     cache: Mutex<Cache>,
@@ -384,9 +437,11 @@ impl Client {
             .max_redirects_will_error(false)
             .timeout_connect(config.connect_timeout)
             .timeout_per_read(config.read_timeout)
-            .max_idle_connections(config.max_idle_connections)
-            .max_idle_connections_per_host(config.max_idle_connections.min(config.max_connections_per_host.max(1)))
-            .max_idle_age(Duration::from_secs(30))
+            // `ureq` keeps no idle connections: it drops every connection it is done with, and
+            // `conn::Tracked` hands the reusable ones to the client's own idle pool (counted
+            // against the connection limits, swept on a timer, trimmed under memory pressure).
+            .max_idle_connections(0)
+            .max_idle_connections_per_host(0)
             .build();
         let spaces = Spaces(config.test_address_spaces.clone());
         let net = Shared::new(
@@ -401,6 +456,10 @@ impl Client {
                 extra_roots: config.test_root_certs.clone(),
                 spaces: spaces.clone(),
                 test_resolver: config.test_resolver.clone(),
+                max_per_host: config.max_connections_per_host.max(1),
+                max_total: config.max_connections_total.max(1),
+                max_idle: config.max_idle_connections,
+                idle_timeout: config.idle_connection_timeout,
             },
         );
         let agent = ureq::Agent::with_parts(ucfg, LeanConnector(net.clone()), crate::conn::SharedResolver(net.resolver.clone()));
@@ -420,7 +479,8 @@ impl Client {
                 }
             }));
         }
-        Client { agent, config, cache, profile, net, gate, spaces }
+        let reaper = Reaper::start(&net, config.idle_connection_timeout);
+        Client { _reaper: reaper, agent, config, cache, profile, net, gate, spaces }
     }
 
     /// The profile this client uses (a private in-memory one unless
@@ -491,6 +551,32 @@ impl Client {
         origin.set_fragment(None);
         let Ok(uri) = origin.as_str().parse::<ureq::http::Uri>() else { return };
         self.net.preconnect(uri, connections.clamp(1, self.config.max_connections_per_host.max(1)), addresses);
+    }
+
+    /// Closes idle connections to give memory back. Call it from the memory pressure handler
+    /// (`lean_mem::PressureController`): at [`MemoryPressure::Moderate`] connections that have been
+    /// idle for 2 s or more go (HTTP/1.1 sockets with their buffers, HTTP/2 connections without
+    /// streams), at [`MemoryPressure::Critical`] all idle ones, and the DNS cache is emptied.
+    /// Connections that carry a request are never touched. Returns how many were closed.
+    pub fn trim_idle(&self, pressure: MemoryPressure) -> usize {
+        match pressure {
+            MemoryPressure::None => 0,
+            MemoryPressure::Moderate => self.net.trim_idle(Duration::from_secs(2)),
+            MemoryPressure::Critical => {
+                self.net.resolver.clear();
+                self.net.trim_idle(Duration::ZERO)
+            }
+        }
+    }
+
+    /// Idle connections held right now (diagnostics).
+    pub fn idle_connections(&self) -> usize {
+        self.net.idle_connections()
+    }
+
+    /// Connections open right now: in use, idle and being opened, HTTP/1.1 and HTTP/2.
+    pub fn live_connections(&self) -> usize {
+        self.net.limits.live()
     }
 
     /// Number of preconnected connections currently parked (diagnostics).
@@ -943,6 +1029,10 @@ impl Client {
         // peer's stream limit applies. `Fallback` means the server chose HTTP/1.1.
         let mut wire: Option<WireHead> = None;
         let mut space = None;
+        // The per-origin slot is held until the response body has been read to its end (and the
+        // connection is back in the idle pool) or dropped: declared before everything that owns
+        // the connection, so it is released after all of them on every path, errors included.
+        let mut slot: Option<GateGuard<'_>> = None;
         if let Some(target) = uri.as_ref().and_then(|u| self.net.h2_target(u)) {
             let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
             let req = H2Request {
@@ -967,7 +1057,7 @@ impl Client {
             Some(w) => w,
             None => {
                 // At most `max_connections_per_host` requests per origin at a time.
-                let _slot = self.gate.acquire(&origin, deadline, &self.net.counters)?;
+                slot = Some(self.gate.acquire(&origin, deadline, &self.net.counters)?);
                 let timeout = match deadline {
                     Some(d) => Some(d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))),
                     None => timeout,
@@ -1039,12 +1129,20 @@ impl Client {
             let read = read_limited(&mut r, limit);
             wire_bytes += counted.load(Ordering::Relaxed);
             data = read?;
+        } else if is_redirect && method != "HEAD" {
+            // A small redirect body is read (and thrown away) so the connection can be reused for
+            // the next hop; a large one is not worth it, the connection is closed with it.
+            if let WireBody::Ureq(b) = wire_body {
+                let mut r = b.into_with_config().limit(16 * 1024).reader();
+                let _ = std::io::copy(&mut r, &mut std::io::sink());
+            }
         }
         let content_type = get("content-type");
         headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
         let (mime, charset) = resolve_mime(content_type.as_deref(), &data, url.path());
         add(&self.net.counters.wire_bytes, wire_bytes);
         add(&self.net.counters.decoded_bytes, data.len() as u64);
+        drop(slot);
         Ok(Hop {
             response: Response { status, headers, body: data, final_url: url.to_string(), mime, charset },
             set_cookies,

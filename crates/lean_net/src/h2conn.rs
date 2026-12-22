@@ -25,10 +25,11 @@
 //!   connection broke and the method is idempotent.
 //! * Dropping the reader of a response cancels its stream (`RST_STREAM(CANCEL)`).
 //!
-//! Flow control is left to `h2`: received data is handed to the caller at once and the window is
-//! released immediately (a caller reads whole bodies anyway, bounded by the size limit, and an
-//! over-limit body is cancelled), with 2 MiB per stream and 8 MiB per connection windows so
-//! that a high bandwidth-delay path is not window-limited.
+//! Flow control: windows are 2 MiB per stream and 8 MiB per connection, so that a high
+//! bandwidth-delay path is not window-limited, and capacity is given back to the peer when the
+//! reader (`H2Body`) takes a chunk off the channel, not when it arrives. A slow reader therefore
+//! slows the sender down, and the data queued for one response never exceeds its stream window
+//! (an over-limit body is cancelled by dropping the reader).
 
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
@@ -51,7 +52,7 @@ use ureq::http::Uri;
 use ureq::unversioned::resolver::Resolver;
 
 use crate::address::{AddressPolicy, AddressSpace, Spaces};
-use crate::conn::{add, background_timeout, connect_happy, lock, micros, CachingResolver, Counters, LeanTls};
+use crate::conn::{add, background_timeout, connect_happy, lock, micros, CachingResolver, ConnPermit, Counters, LeanTls, Limits};
 use crate::NetError;
 
 /// How long an `http/1.1` verdict about an origin is trusted before probing for h2 again.
@@ -63,9 +64,11 @@ const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
 const CONN_WINDOW: u32 = 8 * 1024 * 1024;
 const MAX_FRAME: u32 = 64 * 1024;
 const MAX_HEADER_LIST: u32 = 256 * 1024;
+/// Requests that may wait for one origin's connection to open.
+const MAX_QUEUED: usize = 1024;
 
 /// Called with a finished TLS connection that negotiated `http/1.1`: park it for the `ureq` path.
-pub(crate) type ParkFn = Box<dyn Fn(String, StdTcp, ClientConnection) + Send + Sync>;
+pub(crate) type ParkFn = Box<dyn Fn(String, StdTcp, ClientConnection, ConnPermit) + Send + Sync>;
 
 /// What an origin speaks, as far as we know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +99,8 @@ pub(crate) struct Env {
     pub idle_timeout: Duration,
     pub spaces: Spaces,
     pub park: ParkFn,
+    /// Connection permits: a connection attempt holds one from before the socket is opened.
+    pub limits: Arc<Limits>,
 }
 
 /// A request to send over HTTP/2. Header names are lower-cased here; connection-specific headers
@@ -131,7 +136,7 @@ pub(crate) enum H2Outcome {
 // ---------------------------------------------------------------- messages and cancellation
 
 enum Msg {
-    Head { status: u16, peer: SocketAddr, headers: Vec<(String, String)> },
+    Head { status: u16, peer: SocketAddr, headers: Vec<(String, String)>, flow: h2::FlowControl },
     Data(Bytes),
     Done,
     Fail(NetError),
@@ -202,6 +207,9 @@ pub(crate) struct H2Body {
     done: bool,
     deadline: Option<Instant>,
     read_timeout: Option<Duration>,
+    /// Window is given back to the peer as the reader takes chunks, so a slow reader slows the
+    /// sender down (bounded memory: at most one stream window is ever queued).
+    flow: h2::FlowControl,
     _cancel: CancelOnDrop,
 }
 
@@ -231,7 +239,10 @@ impl Read for H2Body {
             }
             let limit = earliest(self.deadline, self.read_timeout.map(|d| Instant::now() + d));
             match wait_for(&self.rx, limit) {
-                Ok(Msg::Data(b)) => self.cur = b,
+                Ok(Msg::Data(b)) => {
+                    let _ = self.flow.release_capacity(b.len());
+                    self.cur = b;
+                }
                 Ok(Msg::Done) => {
                     self.done = true;
                     return Ok(0);
@@ -374,17 +385,25 @@ impl H2Manager {
         let cmd = ReqCmd { req, target: target.clone(), tx, cancel, tries: 0 };
         inner.submit(cmd);
         match wait_for(&rx, head_limit) {
-            Ok(Msg::Head { status, peer, headers }) => Ok(H2Outcome::Response(H2Response {
+            Ok(Msg::Head { status, peer, headers, flow }) => Ok(H2Outcome::Response(H2Response {
                 status,
                 peer: (peer, self.env.spaces.of(peer)),
                 headers,
-                body: H2Body { rx, cur: Bytes::new(), done: false, deadline, read_timeout, _cancel: guard },
+                body: H2Body { rx, cur: Bytes::new(), done: false, deadline, read_timeout, flow, _cancel: guard },
             })),
             Ok(Msg::Fallback) => Ok(H2Outcome::Fallback),
             Ok(Msg::Fail(e)) => Err(e),
             Ok(Msg::Data(_) | Msg::Done) => Err(NetError::Protocol("h2 body before head".into())),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(NetError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(NetError::Connect("HTTP/2 transport stopped".into())),
+        }
+    }
+
+    /// Close HTTP/2 connections that have been without a stream for at least `min_idle`.
+    pub(crate) fn close_idle(&self, min_idle: Duration) -> usize {
+        match self.inner.get() {
+            Some(Some(inner)) => inner.close_idle(min_idle),
+            _ => 0,
         }
     }
 
@@ -463,6 +482,14 @@ struct Fail {
     /// The connection is unusable; drop it from the table.
     kill: bool,
     goaway: bool,
+}
+
+/// Forget an origin that has nothing in it (no session, no attempt, nobody waiting), so the table
+/// does not grow with every origin ever visited.
+fn prune(st: &mut State, key: &str) {
+    if st.origins.get(key).is_some_and(|o| o.session.is_none() && !o.connecting && o.queue.is_empty()) {
+        st.origins.remove(key);
+    }
 }
 
 fn blocked() -> NetError {
@@ -569,6 +596,10 @@ impl Inner {
             self.spawn_stream(id, send, peer, cmd);
             return;
         }
+        if o.queue.len() >= MAX_QUEUED {
+            let _ = cmd.tx.send(Msg::Fail(NetError::Connect("too many requests waiting for the HTTP/2 connection".into())));
+            return;
+        }
         let (target, policy) = (cmd.target.clone(), cmd.req.policy);
         o.queue.push(cmd);
         drop(st);
@@ -603,8 +634,13 @@ impl Inner {
     }
 
     /// DNS (shared cache) and TCP (happy eyeballs) on the connecting thread.
-    fn dial(&self, t: &Target, policy: AddressPolicy) -> Result<StdTcp, NetError> {
+    fn dial(&self, t: &Target, policy: AddressPolicy) -> Result<(StdTcp, ConnPermit), NetError> {
         let env = &self.env;
+        // The permit comes before the socket and lives as long as the connection.
+        let permit = env
+            .limits
+            .reserve_wait(&t.key, env.connect_timeout.unwrap_or(Duration::from_secs(30)))
+            .ok_or(NetError::Timeout)?;
         let addrs = env
             .resolver
             .resolve(&t.uri, &env.ucfg, background_timeout(env.connect_timeout))
@@ -622,7 +658,7 @@ impl Inner {
             }
         })?;
         add(&env.counters.tcp_micros, micros(started.elapsed()));
-        Ok(s)
+        Ok((s, permit))
     }
 
     fn connection_failed(self: &Arc<Self>, key: &str, err: NetError) {
@@ -646,23 +682,23 @@ impl Inner {
         }
     }
 
-    async fn on_connected(self: Arc<Self>, t: Target, dialed: Result<StdTcp, NetError>) {
+    async fn on_connected(self: Arc<Self>, t: Target, dialed: Result<(StdTcp, ConnPermit), NetError>) {
         let result = match dialed {
-            Ok(std) => match std.peer_addr() {
-                Ok(peer) => self.handshake(&t, std).await.map(|c| (c, peer)),
+            Ok((std, permit)) => match std.peer_addr() {
+                Ok(peer) => self.handshake(&t, std).await.map(|c| (c, peer, permit)),
                 Err(e) => Err(NetError::Connect(e.to_string())),
             },
             Err(e) => Err(e),
         };
         match result {
             Err(e) => self.connection_failed(&t.key, e),
-            Ok((Connected::H1(tls), _)) => {
+            Ok((Connected::H1(tls), _, permit)) => {
                 self.protos.set(&t.key, Proto::H1);
                 add(&self.env.counters.alpn_http1, 1);
                 let (tcp, conn) = tls.into_inner();
                 if let Ok(std) = tcp.into_std() {
                     if std.set_nonblocking(false).is_ok() {
-                        (self.env.park)(t.key.clone(), std, conn);
+                        (self.env.park)(t.key.clone(), std, conn, permit);
                     }
                 }
                 let queue = {
@@ -679,7 +715,7 @@ impl Inner {
                     let _ = c.tx.send(Msg::Fallback);
                 }
             }
-            Ok((Connected::H2(send, conn), peer)) => {
+            Ok((Connected::H2(send, conn), peer, permit)) => {
                 self.protos.set(&t.key, Proto::H2);
                 add(&self.env.counters.h2_connections, 1);
                 let (id, queue) = {
@@ -694,6 +730,8 @@ impl Inner {
                 let (me, key) = (self.clone(), t.key.clone());
                 tokio::spawn(async move {
                     let _ = conn.await;
+                    // The socket is closed now; the permit goes with it.
+                    drop(permit);
                     me.kill_session(&key, id, false);
                 });
                 let (me, key) = (self.clone(), t.key.clone());
@@ -765,6 +803,7 @@ impl Inner {
                 Some(s) if s.id == id => {
                     if s.active == 0 && s.idle_since.is_some_and(|t| t.elapsed() >= idle) {
                         o.session = None;
+                        prune(&mut st, &key);
                         return;
                     }
                 }
@@ -782,8 +821,27 @@ impl Inner {
                 if goaway {
                     add(&self.env.counters.h2_goaways, 1);
                 }
+                prune(&mut st, key);
             }
         }
+    }
+
+    /// Close sessions that have had no stream for `min_idle`. Returns how many.
+    fn close_idle(&self, min_idle: Duration) -> usize {
+        let mut st = lock(&self.state);
+        let keys: Vec<String> = st
+            .origins
+            .iter()
+            .filter(|(_, o)| o.session.as_ref().is_some_and(|s| s.active == 0 && s.idle_since.is_some_and(|t| t.elapsed() >= min_idle)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &keys {
+            if let Some(o) = st.origins.get_mut(k) {
+                o.session = None;
+            }
+            prune(&mut st, k);
+        }
+        keys.len()
     }
 
     fn stream_done(&self, key: &str, id: u64) {
@@ -835,16 +893,15 @@ impl Inner {
         for (k, v) in &parts.headers {
             headers.push((k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()));
         }
-        if cmd.tx.send(Msg::Head { status: parts.status.as_u16(), peer, headers }).is_err() {
+        let flow = recv.flow_control().clone();
+        if cmd.tx.send(Msg::Head { status: parts.status.as_u16(), peer, headers, flow }).is_err() {
             return Ok(());
         }
-        let mut flow = recv.flow_control().clone();
         loop {
             match poll_fn(|cx| recv.poll_data(cx)).await {
                 None => break,
                 Some(Ok(chunk)) => {
-                    // The caller reads whole bodies into memory anyway; give the window back at once.
-                    let _ = flow.release_capacity(chunk.len());
+                    // The window is given back by the reader (`H2Body`) when it takes the chunk.
                     if cmd.tx.send(Msg::Data(chunk)).is_err() {
                         return Ok(());
                     }

@@ -6,6 +6,7 @@ use common::*;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use lean_net::{CacheOutcome, Client, ClientConfig, NetError, Request};
+use lean_mem as _;
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -303,4 +304,240 @@ fn concurrent_burst_counts_connections_accepted() {
     c.fetch_many(&reqs, 6);
     assert_eq!(srv.conns(), first, "second burst must reuse the idle connections");
     assert_eq!(gate.load(Ordering::SeqCst), 12);
+}
+
+// ------------------------------------------------------------------------------------------
+// Connection limits as invariants. A server whose response body is held back makes "a request
+// is in flight" observable without sleeping for a lucky interleaving.
+
+mod held {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Answers every request with a head and the first 2 bytes of a 4 byte body; the last 2
+    /// bytes follow when `release` is called.
+    pub struct Held {
+        pub addr: SocketAddr,
+        pub conns: Arc<AtomicUsize>,
+        pub heads_sent: Arc<AtomicUsize>,
+        pub closed: Arc<AtomicUsize>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Held {
+        pub fn url(&self, path: &str) -> String {
+            format!("http://{}{path}", self.addr)
+        }
+        pub fn release(&self) {
+            *self.gate.0.lock().unwrap() = true;
+            self.gate.1.notify_all();
+        }
+        pub fn wait_heads(&self, n: usize) {
+            let t = Instant::now();
+            while self.heads_sent.load(Ordering::SeqCst) < n {
+                assert!(t.elapsed() < Duration::from_secs(5), "server saw {} heads, wanted {n}", self.heads_sent.load(Ordering::SeqCst));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    pub fn serve_held(start_open: bool) -> Held {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (conns, heads, closed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let gate = Arc::new((Mutex::new(start_open), Condvar::new()));
+        let (c2, h2, cl2, g2) = (conns.clone(), heads.clone(), closed.clone(), gate.clone());
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                c2.fetch_add(1, Ordering::SeqCst);
+                let (h, cl, g) = (h2.clone(), cl2.clone(), g2.clone());
+                std::thread::spawn(move || {
+                    conn(s, &h, &g);
+                    cl.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Held { addr, conns, heads_sent: heads, closed, gate }
+    }
+
+    fn conn(mut s: TcpStream, heads: &AtomicUsize, gate: &(Mutex<bool>, Condvar)) {
+        let mut buf = Vec::new();
+        loop {
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let mut tmp = [0u8; 2048];
+                match s.read(&mut tmp) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            buf.drain(..end);
+            if s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab").is_err() {
+                return;
+            }
+            heads.fetch_add(1, Ordering::SeqCst);
+            let mut open = gate.0.lock().unwrap();
+            while !*open {
+                open = gate.1.wait(open).unwrap();
+            }
+            drop(open);
+            if s.write_all(b"cd").is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn spawn_fetch(c: &Arc<Client>, url: String) -> std::thread::JoinHandle<Result<Vec<u8>, NetError>> {
+    let c = c.clone();
+    std::thread::spawn(move || c.fetch(&Request::get(url)).map(|r| r.body))
+}
+
+/// The race behind the old flaky `per_host_limit_caps_requests_in_flight`: the per-origin slot
+/// used to be released when the response head arrived, while the body (and with it the
+/// connection) was still in use, so the next request found no idle connection and opened a
+/// fourth. Deterministic: the bodies are held until we say so.
+#[test]
+fn the_host_slot_is_held_until_the_body_is_read() {
+    let srv = held::serve_held(false);
+    let c = Arc::new(Client::new(ClientConfig { max_connections_per_host: 2, ..no_cache() }));
+    let first: Vec<_> = (0..2).map(|i| spawn_fetch(&c, srv.url(&format!("/{i}")))).collect();
+    srv.wait_heads(2);
+    // Both heads are out and both bodies unfinished. A third request must wait, not connect.
+    let third = spawn_fetch(&c, srv.url("/2"));
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 2, "a third connection was opened while two bodies were in flight");
+    assert_eq!(srv.heads_sent.load(Ordering::SeqCst), 2);
+    srv.release();
+    for h in first {
+        assert_eq!(h.join().unwrap().unwrap(), b"abcd");
+    }
+    assert_eq!(third.join().unwrap().unwrap(), b"abcd");
+    // The third request reused a connection that the first two had finished with.
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 2);
+    let s = c.stats();
+    assert!(s.peak_host_connections <= 2 && s.peak_host_concurrency <= 2, "{s:?}");
+    assert_eq!(s.connections_opened, 2);
+}
+
+/// Preconnections count against the per-origin limit: with every slot busy, a preconnect opens
+/// nothing.
+#[test]
+fn preconnect_cannot_exceed_the_host_limit() {
+    let srv = held::serve_held(false);
+    let c = Arc::new(Client::new(ClientConfig { max_connections_per_host: 3, ..no_cache() }));
+    let busy: Vec<_> = (0..3).map(|i| spawn_fetch(&c, srv.url(&format!("/{i}")))).collect();
+    srv.wait_heads(3);
+    c.preconnect_many(&srv.url("/"), 3);
+    c.preconnect(&srv.url("/"));
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 3, "preconnect opened connections beyond the limit");
+    assert_eq!(c.stats().preconnects_started, 0);
+    srv.release();
+    for h in busy {
+        h.join().unwrap().unwrap();
+    }
+    // With the connections idle (and counted), a preconnect still opens nothing new.
+    c.preconnect_many(&srv.url("/"), 3);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(srv.conns.load(Ordering::SeqCst), 3);
+    assert!(c.stats().peak_host_connections <= 3, "{:?}", c.stats());
+    assert_eq!(c.live_connections(), 3);
+}
+
+/// Preconnecting up to the limit and then requesting does not open more than the limit either
+/// (the parked connections are the ones the requests take).
+#[test]
+fn preconnected_plus_requested_stays_within_the_limit() {
+    let srv = held::serve_held(true);
+    let c = Arc::new(Client::new(ClientConfig { max_connections_per_host: 3, ..no_cache() }));
+    c.preconnect_many(&srv.url("/"), 3);
+    let hs: Vec<_> = (0..9).map(|i| spawn_fetch(&c, srv.url(&format!("/{i}")))).collect();
+    for h in hs {
+        h.join().unwrap().unwrap();
+    }
+    assert!(srv.conns.load(Ordering::SeqCst) <= 3, "{}", srv.conns.load(Ordering::SeqCst));
+    assert!(c.stats().peak_host_connections <= 3, "{:?}", c.stats());
+}
+
+/// The global limit: idle connections of other origins are closed to make room, and requests
+/// that cannot be served within the limit wait instead of connecting.
+#[test]
+fn the_global_limit_closes_idle_connections_of_other_origins() {
+    let (a, b) = (held::serve_held(true), held::serve_held(false));
+    let c = Arc::new(Client::new(ClientConfig { max_connections_per_host: 2, max_connections_total: 3, ..no_cache() }));
+    // Two parallel requests to A leave two idle connections behind.
+    let hs: Vec<_> = (0..2).map(|i| spawn_fetch(&c, a.url(&format!("/{i}")))).collect();
+    for h in hs {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(c.idle_connections(), 2);
+    // Three held requests to B (limit per host 2, total 3): needs room, so A's idle ones go.
+    let busy: Vec<_> = (0..3).map(|i| spawn_fetch(&c, b.url(&format!("/{i}")))).collect();
+    b.wait_heads(2);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(b.conns.load(Ordering::SeqCst), 2, "per-host limit");
+    assert!(c.live_connections() <= 3);
+    b.release();
+    for h in busy {
+        h.join().unwrap().unwrap();
+    }
+    let s = c.stats();
+    assert!(s.peak_total_connections <= 3, "{s:?}");
+    assert!(s.connections_evicted >= 1, "{s:?}");
+    // The evicted connections really closed on the server side.
+    let t = Instant::now();
+    while a.closed.load(Ordering::SeqCst) < 1 {
+        assert!(t.elapsed() < Duration::from_secs(3), "A never saw a close");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn idle_connections_are_closed_by_a_timer_and_by_memory_pressure() {
+    let srv = held::serve_held(true);
+    let c = Client::new(ClientConfig { idle_connection_timeout: Duration::from_millis(200), ..no_cache() });
+    let reqs: Vec<Request> = (0..3).map(|i| Request::get(srv.url(&format!("/{i}")))).collect();
+    c.fetch_many(&reqs, 3);
+    assert!(c.idle_connections() >= 1);
+    let opened = srv.conns.load(Ordering::SeqCst);
+    // No further request: only the timer can close them.
+    let t = Instant::now();
+    while c.idle_connections() > 0 || c.live_connections() > 0 {
+        assert!(t.elapsed() < Duration::from_secs(3), "idle connections were never closed: {}", c.idle_connections());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let t = Instant::now();
+    while srv.closed.load(Ordering::SeqCst) < opened {
+        assert!(t.elapsed() < Duration::from_secs(3), "server saw {} of {opened} closes", srv.closed.load(Ordering::SeqCst));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Pressure: a long timeout, closed anyway.
+    let c = Client::new(ClientConfig { idle_connection_timeout: Duration::from_secs(60), ..no_cache() });
+    c.fetch_many(&reqs, 3);
+    let idle = c.idle_connections();
+    assert!(idle >= 1);
+    assert_eq!(c.trim_idle(lean_mem::MemoryPressure::None), 0);
+    assert_eq!(c.idle_connections(), idle);
+    assert_eq!(c.trim_idle(lean_mem::MemoryPressure::Moderate), 0, "connections idle for less than 2 s survive Moderate");
+    assert_eq!(c.trim_idle(lean_mem::MemoryPressure::Critical), idle);
+    assert_eq!((c.idle_connections(), c.live_connections()), (0, 0));
+    // A request after trimming simply connects again.
+    assert_eq!(c.fetch(&Request::get(srv.url("/again"))).unwrap().body, b"abcd");
+}
+
+#[test]
+fn a_redirect_to_the_same_host_reuses_the_connection() {
+    let srv = serve(|r| match r.path.as_str() {
+        "/a" => http(302, &[("Location", "/b")], b"moved"),
+        "/b" => http(302, &[("Location", "/c")], b"moved again"),
+        _ => http(200, &[], b"end"),
+    });
+    let c = Client::new(ClientConfig { max_connections_per_host: 1, ..no_cache() });
+    assert_eq!(c.fetch(&Request::get(srv.url("/a"))).unwrap().body, b"end");
+    assert_eq!(srv.conns(), 1, "three hops, one connection");
+    assert!(c.stats().peak_host_connections <= 1);
 }

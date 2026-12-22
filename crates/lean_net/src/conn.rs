@@ -58,6 +58,16 @@ pub struct NetStats {
     pub preconnect_hits: u64,
     /// Highest number of requests in flight to one host at the same time.
     pub peak_host_concurrency: u64,
+    /// Highest number of open connections (in use, idle or being opened) to one origin at
+    /// the same time. Never above `max_connections_per_host`.
+    pub peak_host_connections: u64,
+    /// Highest number of open HTTP/1.1 and HTTP/2 connections in total at the same time.
+    /// Never above `max_connections_total`.
+    pub peak_total_connections: u64,
+    /// Connections open right now (in use, idle or being opened).
+    pub live_connections: u64,
+    /// Idle connections closed by the idle timeout, by memory trimming or to make room.
+    pub connections_evicted: u64,
     /// Response bytes on the wire: head (approximate) plus encoded body, before decoding.
     pub wire_bytes: u64,
     /// Response body bytes after content decoding.
@@ -97,6 +107,10 @@ pub(crate) struct Counters {
     pub preconnects_ready: AtomicU64,
     pub preconnect_hits: AtomicU64,
     pub peak_host_concurrency: AtomicU64,
+    pub peak_host_connections: AtomicU64,
+    pub peak_total_connections: AtomicU64,
+    pub live_connections: AtomicU64,
+    pub connections_evicted: AtomicU64,
     pub wire_bytes: AtomicU64,
     pub decoded_bytes: AtomicU64,
     pub cache_hits: AtomicU64,
@@ -134,6 +148,10 @@ impl Counters {
             preconnects_ready: g(&self.preconnects_ready),
             preconnect_hits: g(&self.preconnect_hits),
             peak_host_concurrency: g(&self.peak_host_concurrency),
+            peak_host_connections: g(&self.peak_host_connections),
+            peak_total_connections: g(&self.peak_total_connections),
+            live_connections: g(&self.live_connections),
+            connections_evicted: g(&self.connections_evicted),
             wire_bytes: g(&self.wire_bytes),
             decoded_bytes: g(&self.decoded_bytes),
             cache_hits: g(&self.cache_hits),
@@ -176,6 +194,17 @@ impl std::fmt::Debug for CachingResolver {
 }
 
 impl CachingResolver {
+    /// Forget every cached answer.
+    pub(crate) fn clear(&self) {
+        lock(&self.map).clear();
+    }
+
+    /// Entries held (tests and diagnostics).
+    #[allow(dead_code)]
+    pub(crate) fn len(&self) -> usize {
+        lock(&self.map).len()
+    }
+
     pub(crate) fn new(ttl: Duration, counters: Arc<Counters>, test: Option<TestResolver>) -> Self {
         CachingResolver { inner: DefaultResolver::default(), test, ttl, map: Mutex::new(HashMap::new()), counters }
     }
@@ -206,11 +235,16 @@ impl Resolver for CachingResolver {
         add(&self.counters.dns_micros, micros(now.elapsed()));
         if let (Ok(addrs), false) = (&r, self.ttl.is_zero()) {
             let mut map = lock(&self.map);
-            if map.len() >= DNS_CACHE_MAX {
+            if map.len() >= DNS_CACHE_MAX && !map.contains_key(&key) {
+                // Full: first drop what expired, then the oldest quarter. Never everything at once,
+                // so a page with many hosts does not lose the entries of the hosts it still uses.
                 let ttl = self.ttl;
                 map.retain(|_, (at, _)| now.duration_since(*at) < ttl);
                 if map.len() >= DNS_CACHE_MAX {
-                    map.clear();
+                    let mut ages: Vec<Instant> = map.values().map(|(at, _)| *at).collect();
+                    ages.sort_unstable();
+                    let cut = ages[DNS_CACHE_MAX / 4];
+                    map.retain(|_, (at, _)| *at > cut);
                 }
             }
             map.insert(key, (now, addrs.clone()));
@@ -581,41 +615,321 @@ impl<In: Transport> Connector<In> for LeanTls {
     }
 }
 
-// ---------------------------------------------------------------- stash and connector
+// ---------------------------------------------------------------- limits, idle pool and connector
+//
+// Every HTTP/1.1 connection (TCP, and TLS for https) is owned by exactly one of three places:
+// a request in flight (a `Tracked` transport inside `ureq`), the idle pool (`Stash::ready`),
+// or an attempt to open one (a preconnection, or the connector). All three hold a `ConnPermit`
+// from `Limits` for as long as the connection or the attempt lives, so
+//
+//   live connections per origin <= max_connections_per_host   (hard invariant)
+//   live connections in total   <= max_connections_total      (hard invariant)
+//
+// whatever the interleaving: a permit is taken before a socket is opened and released only when
+// the socket is closed (`Drop`). Idle connections are not kept in `ureq`'s pool (it is
+// configured to keep none, and returns every connection by dropping it): `Tracked::drop` hands a
+// finished, reusable connection to our own idle pool, which can be swept on a timer and trimmed
+// under memory pressure, which `ureq`'s lazily purged pool cannot.
 
-/// Parked connections older than this are dropped (servers close idle sockets).
-const STASH_MAX_AGE: Duration = Duration::from_secs(8);
+/// Preconnected connections that nobody took are dropped after this long.
+const FRESH_MAX_AGE: Duration = Duration::from_secs(8);
 const STASH_MAX_TOTAL: usize = 16;
 const STASH_PER_HOST: usize = 6;
 
 type Boxed = Box<dyn Transport>;
 
-struct Parked {
+#[derive(Default)]
+struct LimState {
+    per_host: HashMap<String, usize>,
+    total: usize,
+}
+
+/// Why no permit was available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Full {
+    Host,
+    Total,
+}
+
+/// Counts live connections per origin and in total.
+pub(crate) struct Limits {
+    per_host: usize,
+    total: usize,
+    m: Mutex<LimState>,
+    freed: Condvar,
+    counters: Arc<Counters>,
+    /// Closes the longest idle connection to make room when the global limit is full; says
+    /// whether it closed one. Set once by `Shared::new`.
+    evict: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+/// The right to have one connection (or connection attempt) to an origin. Released on drop.
+pub(crate) struct ConnPermit {
+    limits: Arc<Limits>,
     key: String,
+}
+
+impl std::fmt::Debug for ConnPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnPermit").field("key", &self.key).finish()
+    }
+}
+
+impl Limits {
+    pub(crate) fn new(per_host: usize, total: usize, counters: Arc<Counters>) -> Arc<Limits> {
+        Arc::new(Limits { per_host: per_host.max(1), total: total.max(1), m: Mutex::new(LimState::default()), freed: Condvar::new(), counters, evict: std::sync::OnceLock::new() })
+    }
+
+    pub(crate) fn try_reserve(self: &Arc<Self>, key: &str) -> Result<ConnPermit, Full> {
+        let mut st = lock(&self.m);
+        if st.total >= self.total {
+            return Err(Full::Total);
+        }
+        let n = st.per_host.get(key).copied().unwrap_or(0);
+        if n >= self.per_host {
+            return Err(Full::Host);
+        }
+        st.per_host.insert(key.to_string(), n + 1);
+        st.total += 1;
+        self.counters.peak_host_connections.fetch_max(n as u64 + 1, Ordering::Relaxed);
+        self.counters.peak_total_connections.fetch_max(st.total as u64, Ordering::Relaxed);
+        self.counters.live_connections.store(st.total as u64, Ordering::Relaxed);
+        drop(st);
+        Ok(ConnPermit { limits: self.clone(), key: key.to_string() })
+    }
+
+    /// Waits up to `patience` for a permit (another connection closing).
+    pub(crate) fn reserve_wait(self: &Arc<Self>, key: &str, patience: Duration) -> Option<ConnPermit> {
+        let give_up = Instant::now() + patience;
+        loop {
+            match self.try_reserve(key) {
+                Ok(p) => return Some(p),
+                Err(Full::Total) if self.evict.get().is_some_and(|f| f()) => continue,
+                Err(_) => {}
+            }
+            let now = Instant::now();
+            if now >= give_up {
+                return None;
+            }
+            self.wait((give_up - now).min(Duration::from_millis(10)));
+        }
+    }
+
+    fn wait(&self, d: Duration) {
+        let g = lock(&self.m);
+        let _ = self.freed.wait_timeout(g, d).unwrap_or_else(|e| e.into_inner());
+    }
+
+    pub(crate) fn live(&self) -> usize {
+        lock(&self.m).total
+    }
+
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut st = lock(&self.limits.m);
+        if let Some(n) = st.per_host.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                st.per_host.remove(&self.key);
+            }
+        }
+        st.total = st.total.saturating_sub(1);
+        self.limits.counters.live_connections.store(st.total as u64, Ordering::Relaxed);
+        drop(st);
+        self.limits.freed.notify_all();
+    }
+}
+
+/// An idle connection waiting for its next request.
+struct Idle {
+    key: String,
+    /// When it was parked (or last used).
     at: Instant,
+    /// Opened by a preconnection and never used.
+    fresh: bool,
     transport: Boxed,
+    permit: ConnPermit,
 }
 
 #[derive(Default)]
 struct Stash {
-    ready: Vec<Parked>,
+    ready: Vec<Idle>,
     /// Preconnections being opened, per key.
     pending: HashMap<String, usize>,
     /// Requests currently waiting for one of those, per key.
     waiting: HashMap<String, usize>,
 }
 
-/// The stash and the condition variable that announces changes to it.
+/// The idle pool and the condition variable that announces changes to it.
 pub(crate) struct StashCell {
     m: Mutex<Stash>,
     /// Signalled when a preconnection finishes (parked or failed).
     changed: Condvar,
+    /// Used idle connections kept at most (total).
+    max_idle: usize,
+    /// Used idle connections kept at most per origin.
+    max_idle_per_host: usize,
+    /// Used idle connections are dropped after this long.
+    idle_timeout: Duration,
+    counters: Arc<Counters>,
+}
+
+impl StashCell {
+    /// Park a finished connection. Returns what had to make room (drop it outside any lock).
+    fn park(&self, idle: Idle) -> Vec<Idle> {
+        let mut st = lock(&self.m);
+        let key = idle.key.clone();
+        let fresh = idle.fresh;
+        st.ready.push(idle);
+        let mut out = Vec::new();
+        let mut take_oldest = |st: &mut Stash, pred: &dyn Fn(&Idle) -> bool| -> bool {
+            match st.ready.iter().position(pred) {
+                Some(i) => {
+                    out.push(st.ready.remove(i));
+                    true
+                }
+                None => false,
+            }
+        };
+        if !fresh {
+            while st.ready.iter().filter(|p| p.key == key && !p.fresh).count() > self.max_idle_per_host {
+                if !take_oldest(&mut st, &|p| p.key == key && !p.fresh) {
+                    break;
+                }
+            }
+            while st.ready.iter().filter(|p| !p.fresh).count() > self.max_idle {
+                if !take_oldest(&mut st, &|p| !p.fresh) {
+                    break;
+                }
+            }
+        }
+        drop(st);
+        add(&self.counters.connections_evicted, out.len() as u64);
+        self.changed.notify_all();
+        out
+    }
+
+    /// Remove connections older than their maximum age, and (with `min_idle`) every idle
+    /// connection that has been idle at least that long. Returns them for dropping.
+    fn drain_older_than(&self, now: Instant, min_idle: Option<Duration>) -> Vec<Idle> {
+        let mut st = lock(&self.m);
+        let (keep, gone): (Vec<Idle>, Vec<Idle>) = std::mem::take(&mut st.ready).into_iter().partition(|p| {
+            let age = now.saturating_duration_since(p.at);
+            let max = if p.fresh { FRESH_MAX_AGE.min(self.idle_timeout) } else { self.idle_timeout };
+            age < max && min_idle.is_none_or(|m| age < m)
+        });
+        st.ready = keep;
+        drop(st);
+        add(&self.counters.connections_evicted, gone.len() as u64);
+        gone
+    }
+
+    /// Remove the longest idle connection, whatever origin. For when the global limit is full.
+    fn evict_oldest(&self) -> Option<Idle> {
+        let mut st = lock(&self.m);
+        let i = st.ready.iter().enumerate().min_by_key(|(_, p)| p.at).map(|(i, _)| i)?;
+        let p = st.ready.remove(i);
+        drop(st);
+        add(&self.counters.connections_evicted, 1);
+        Some(p)
+    }
+
+    fn idle_count(&self) -> usize {
+        lock(&self.m).ready.len()
+    }
+}
+
+/// Stand-in for the real transport after it was handed to the idle pool.
+struct Dead(LazyBuffers);
+
+impl std::fmt::Debug for Dead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Dead")
+    }
+}
+
+impl Transport for Dead {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.0
+    }
+    fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), UError> {
+        Err(UError::Io(io::Error::from(io::ErrorKind::BrokenPipe)))
+    }
+    fn await_input(&mut self, _: NextTimeout) -> Result<bool, UError> {
+        Ok(false)
+    }
+    fn is_open(&mut self) -> bool {
+        false
+    }
+}
+
+/// A connection in use by `ureq`. `ureq` calls `is_open` exactly once when it is done with a
+/// connection that it might reuse; when it then drops the connection (our `ureq` pool holds
+/// none), a still open one goes to the idle pool, together with its permit.
+pub(crate) struct Tracked {
+    inner: Boxed,
+    permit: Option<ConnPermit>,
+    returning: bool,
+    stash: Arc<StashCell>,
+}
+
+impl std::fmt::Debug for Tracked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tracked").finish()
+    }
+}
+
+impl Transport for Tracked {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UError> {
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, UError> {
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        let open = self.inner.is_open();
+        self.returning = open;
+        open
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if !self.returning {
+            return; // closed: the socket and the permit go now
+        }
+        let Some(permit) = self.permit.take() else { return };
+        let transport = std::mem::replace(&mut self.inner, Box::new(Dead(LazyBuffers::new(1, 1))));
+        let evicted = self.stash.park(Idle { key: permit.key.clone(), at: Instant::now(), fresh: false, transport, permit });
+        drop(evicted);
+    }
+}
+
+/// What the connector got for a request.
+enum Acquired {
+    /// An idle connection (and whether a preconnection made it).
+    Idle(Boxed, ConnPermit, bool),
+    /// Permission to open one.
+    Open(ConnPermit),
 }
 
 /// Everything the connector, the resolver and `Client::preconnect` share.
 pub(crate) struct Shared {
     inner: Box<dyn Connector<(), Out = Boxed>>,
     stash: Arc<StashCell>,
+    pub(crate) limits: Arc<Limits>,
     pub(crate) counters: Arc<Counters>,
     pub(crate) resolver: Arc<CachingResolver>,
     config: Config,
@@ -663,6 +977,10 @@ pub(crate) struct SharedOpts {
     pub extra_roots: Vec<Vec<u8>>,
     pub spaces: Spaces,
     pub test_resolver: Option<TestResolver>,
+    pub max_per_host: usize,
+    pub max_total: usize,
+    pub max_idle: usize,
+    pub idle_timeout: Duration,
 }
 
 /// The error for an address the request may not contact. Callers recognise it by
@@ -694,13 +1012,23 @@ impl Shared {
         let tls = LeanTls::with_roots(counters.clone(), o.extra_roots);
         let chain = ().chain(ConnectProxyConnector::default()).chain(tcp).chain(tls.clone());
         let resolver = Arc::new(CachingResolver::new(o.dns_ttl, counters.clone(), o.test_resolver));
-        let stash = Arc::new(StashCell { m: Mutex::new(Stash::default()), changed: Condvar::new() });
+        let limits = Limits::new(o.max_per_host, o.max_total, counters.clone());
+        let stash = Arc::new(StashCell {
+            m: Mutex::new(Stash::default()),
+            changed: Condvar::new(),
+            max_idle: o.max_idle,
+            max_idle_per_host: o.max_idle.min(o.max_per_host.max(1)),
+            idle_timeout: o.idle_timeout,
+            counters: counters.clone(),
+        });
+        let weak = Arc::downgrade(&stash);
+        let _ = limits.evict.set(Box::new(move || weak.upgrade().and_then(|s| s.evict_oldest()).is_some()));
         let h2 = if o.http2 && config.proxy().is_none() {
             let (park_stash, park_config) = (stash.clone(), config.clone());
-            let park: crate::h2conn::ParkFn = Box::new(move |key, stream, conn| {
+            let park: crate::h2conn::ParkFn = Box::new(move |key, stream, conn, permit| {
                 let transport = tls_h1_transport(stream, conn, &park_config);
-                lock(&park_stash.m).ready.push(Parked { key, at: Instant::now(), transport });
-                park_stash.changed.notify_all();
+                let evicted = park_stash.park(Idle { key, at: Instant::now(), fresh: true, transport, permit });
+                drop(evicted);
             });
             Some(crate::h2conn::H2Manager::new(crate::h2conn::Env {
                 resolver: resolver.clone(),
@@ -712,6 +1040,7 @@ impl Shared {
                 idle_timeout: o.h2_idle_timeout,
                 spaces: o.spaces.clone(),
                 park,
+                limits: limits.clone(),
             }))
         } else {
             None
@@ -719,6 +1048,7 @@ impl Shared {
         Arc::new(Shared {
             inner: Box::new(Boxing(chain)),
             stash,
+            limits,
             resolver,
             counters,
             config,
@@ -756,8 +1086,8 @@ impl Shared {
         self.h2.as_ref().is_some_and(|h| h.proto(key) == Some(crate::h2conn::Proto::H2))
     }
 
-    /// Connect, timing the whole setup; counts the connection.
-    fn open(&self, details: &ConnectionDetails) -> Result<Boxed, UError> {
+    /// Connect, timing the whole setup; counts the connection. The caller holds the permit.
+    fn open_raw(&self, details: &ConnectionDetails) -> Result<Boxed, UError> {
         let out = self.inner.connect(details, None)?.ok_or(UError::ConnectionFailed);
         if out.is_ok() {
             add(&self.counters.connections_opened, 1);
@@ -765,41 +1095,83 @@ impl Shared {
         out
     }
 
-    /// A parked connection for `key`. If one is still being opened, wait for it (it
-    /// started earlier than a connection opened now would) for up to `patience`.
-    fn take_parked(&self, key: &str, patience: Duration) -> Option<Boxed> {
+    /// An idle connection for `key`, or a permit to open one. If a preconnection is still being
+    /// opened, wait for it (it started earlier than a connection opened now would) for up to
+    /// `patience`. When the limits are full, waits for a connection to close (and closes the
+    /// longest idle one of any origin if the global limit is what is full).
+    fn acquire(&self, key: &str, patience: Duration) -> Result<Acquired, UError> {
         let give_up = Instant::now() + patience;
-        let mut st = lock(&self.stash.m);
         loop {
+            let mut trash: Vec<Idle> = Vec::new();
+            let mut found = None;
             let now = Instant::now();
-            st.ready.retain(|p| now.duration_since(p.at) < STASH_MAX_AGE);
-            while let Some(i) = st.ready.iter().position(|p| p.key == key) {
-                let mut p = st.ready.remove(i);
-                // is_open does a non-blocking peek; a server that already closed is skipped.
-                if p.transport.is_open() {
-                    return Some(p.transport);
+            {
+                let mut st = lock(&self.stash.m);
+                // Age out first.
+                let (keep, gone): (Vec<Idle>, Vec<Idle>) = std::mem::take(&mut st.ready).into_iter().partition(|p| {
+                    let max = if p.fresh { FRESH_MAX_AGE.min(self.stash.idle_timeout) } else { self.stash.idle_timeout };
+                    now.saturating_duration_since(p.at) < max
+                });
+                st.ready = keep;
+                trash.extend(gone);
+                while let Some(i) = st.ready.iter().rposition(|p| p.key == key) {
+                    let mut p = st.ready.remove(i);
+                    // is_open does a non-blocking peek; a server that already closed is skipped.
+                    if p.transport.is_open() {
+                        found = Some(p);
+                        break;
+                    }
+                    trash.push(p);
+                }
+                if found.is_none() {
+                    // Wait only while more connections are being opened than requests are waiting
+                    // for them; the surplus requests connect themselves right away.
+                    let pending = st.pending.get(key).copied().unwrap_or(0);
+                    let waiting = st.waiting.get(key).copied().unwrap_or(0);
+                    if pending > waiting && now < give_up {
+                        *st.waiting.entry(key.to_string()).or_insert(0) += 1;
+                        st = self.stash.changed.wait_timeout(st, give_up - now).unwrap_or_else(|e| e.into_inner()).0;
+                        if let Some(w) = st.waiting.get_mut(key) {
+                            *w -= 1;
+                            if *w == 0 {
+                                st.waiting.remove(key);
+                            }
+                        }
+                        drop(st);
+                        drop(trash);
+                        continue;
+                    }
                 }
             }
-            // Wait only while more connections are being opened than requests are waiting for
-            // them; the surplus requests connect themselves right away.
-            let pending = st.pending.get(key).copied().unwrap_or(0);
-            let waiting = st.waiting.get(key).copied().unwrap_or(0);
-            if pending <= waiting || now >= give_up {
-                return None;
+            drop(trash);
+            if let Some(p) = found {
+                return Ok(Acquired::Idle(p.transport, p.permit, p.fresh));
             }
-            *st.waiting.entry(key.to_string()).or_insert(0) += 1;
-            st = self.stash.changed.wait_timeout(st, give_up - now).unwrap_or_else(|e| e.into_inner()).0;
-            if let Some(w) = st.waiting.get_mut(key) {
-                *w -= 1;
-                if *w == 0 {
-                    st.waiting.remove(key);
+            match self.limits.try_reserve(key) {
+                Ok(permit) => return Ok(Acquired::Open(permit)),
+                Err(full) => {
+                    if full == Full::Total {
+                        if let Some(victim) = self.stash.evict_oldest() {
+                            drop(victim);
+                            continue;
+                        }
+                    }
+                    let now = Instant::now();
+                    if now >= give_up {
+                        return Err(UError::Timeout(ureq::Timeout::Connect));
+                    }
+                    self.limits.wait((give_up - now).min(Duration::from_millis(10)));
                 }
             }
         }
     }
 
+    fn track(&self, inner: Boxed, permit: ConnPermit) -> Boxed {
+        Box::new(Tracked { inner, permit: Some(permit), returning: false, stash: self.stash.clone() })
+    }
+
     /// Open up to `count` connections to `uri` in the background, to addresses `policy`
-    /// allows, and park them.
+    /// allows, and park them. Connections that the limits do not allow are not opened.
     pub(crate) fn preconnect(self: &Arc<Self>, uri: Uri, count: usize, policy: AddressPolicy) {
         if self.config.proxy().is_some() {
             return;
@@ -814,15 +1186,25 @@ impl Shared {
         }
         let key = origin_key(&uri);
         let want = count.min(STASH_PER_HOST);
-        let mut st = lock(&self.stash.m);
-        let have = st.ready.iter().filter(|p| p.key == key).count() + st.pending.get(&key).copied().unwrap_or(0);
-        let total = st.ready.len() + st.pending.values().sum::<usize>();
-        let n = want.saturating_sub(have).min(STASH_MAX_TOTAL.saturating_sub(total));
+        let n = {
+            let st = lock(&self.stash.m);
+            let have = st.ready.iter().filter(|p| p.key == key).count() + st.pending.get(&key).copied().unwrap_or(0);
+            let total = st.ready.len() + st.pending.values().sum::<usize>();
+            want.saturating_sub(have).min(STASH_MAX_TOTAL.saturating_sub(total))
+        };
+        // The permits are the invariant; they are taken before anything is opened.
+        let mut permits = Vec::new();
+        for _ in 0..n {
+            match self.limits.try_reserve(&key) {
+                Ok(p) => permits.push(p),
+                Err(_) => break,
+            }
+        }
+        let n = permits.len();
         if n == 0 {
             return;
         }
-        *st.pending.entry(key.clone()).or_insert(0) += n;
-        drop(st);
+        *lock(&self.stash.m).pending.entry(key.clone()).or_insert(0) += n;
         for _ in 0..n {
             add(&self.counters.preconnects_started, 1);
         }
@@ -831,14 +1213,19 @@ impl Shared {
         let spawned = thread::Builder::new().name("lean-preconnect".into()).spawn(move || {
             // One lookup for all connections; the others then hit the DNS cache.
             let _ = me.resolve_for(&uri);
-            let first = me.clone();
             let mut handles = Vec::new();
-            for i in 0..n {
+            let mut last = None;
+            for (i, permit) in permits.into_iter().enumerate() {
                 let (me, uri, key) = (me.clone(), uri.clone(), key.clone());
                 let job = move || {
                     let guard = PolicyGuard::new(policy, &me.spaces);
                     let r = me.connect_in_background(&uri);
                     drop(guard);
+                    let mut parked = None;
+                    match r {
+                        Ok(transport) => parked = Some(Idle { key: key.clone(), at: Instant::now(), fresh: true, transport, permit }),
+                        Err(_) => drop(permit),
+                    }
                     let mut st = lock(&me.stash.m);
                     if let Some(p) = st.pending.get_mut(&key) {
                         *p = p.saturating_sub(1);
@@ -846,20 +1233,22 @@ impl Shared {
                             st.pending.remove(&key);
                         }
                     }
-                    if let Ok(transport) = r {
-                        st.ready.push(Parked { key, at: Instant::now(), transport });
+                    if let Some(p) = parked {
+                        st.ready.push(p);
                         add(&me.counters.preconnects_ready, 1);
                     }
                     drop(st);
                     me.stash.changed.notify_all();
                 };
                 if i + 1 == n {
-                    job();
+                    last = Some(job);
                 } else if let Ok(h) = thread::Builder::new().name("lean-preconnect".into()).spawn(job) {
                     handles.push(h);
                 }
             }
-            drop(first);
+            if let Some(job) = last {
+                job();
+            }
             for h in handles {
                 let _ = h.join();
             }
@@ -901,12 +1290,36 @@ impl Shared {
             run_connector: Arc::new(|_d: &ConnectionDetails| Err(UError::ConnectionFailed)),
             register_shutdown: Arc::new(|_h| Ok(())),
         };
-        self.open(&details)
+        self.open_raw(&details)
     }
 
-    /// Number of parked connections (for tests and diagnostics).
+    /// Number of preconnected connections currently parked and not yet used (diagnostics).
     pub(crate) fn parked(&self) -> usize {
-        lock(&self.stash.m).ready.len()
+        lock(&self.stash.m).ready.iter().filter(|p| p.fresh).count()
+    }
+
+    /// Number of idle connections (used or preconnected) in the pool.
+    pub(crate) fn idle_connections(&self) -> usize {
+        self.stash.idle_count()
+    }
+
+    /// Closes idle connections that outlived their time (the timer calls this).
+    pub(crate) fn sweep(&self) -> usize {
+        let gone = self.stash.drain_older_than(Instant::now(), None);
+        gone.len()
+    }
+
+    /// Closes every idle connection that has been idle at least `min_idle`, and idle HTTP/2
+    /// connections that have been unused that long. Returns the number closed. Connections
+    /// in use are never touched.
+    pub(crate) fn trim_idle(&self, min_idle: Duration) -> usize {
+        let gone = self.stash.drain_older_than(Instant::now(), Some(min_idle));
+        let mut n = gone.len();
+        drop(gone);
+        if let Some(h2) = &self.h2 {
+            n += h2.close_idle(min_idle);
+        }
+        n
     }
 }
 
@@ -932,7 +1345,7 @@ impl Resolver for SharedResolver {
     }
 }
 
-/// The connector handed to `ureq`: parked connection first, else open a new one.
+/// The connector handed to `ureq`: an idle connection first, else open a new one.
 #[derive(Debug)]
 pub(crate) struct LeanConnector(pub(crate) Arc<Shared>);
 
@@ -942,11 +1355,18 @@ impl Connector<()> for LeanConnector {
     fn connect(&self, details: &ConnectionDetails, _chained: Option<()>) -> Result<Option<Boxed>, UError> {
         let key = origin_key(details.uri);
         let patience = details.timeout.not_zero().map(|d| *d).unwrap_or(Duration::from_secs(30));
-        if let Some(t) = self.0.take_parked(&key, patience) {
-            add(&self.0.counters.preconnect_hits, 1);
-            return Ok(Some(t));
+        match self.0.acquire(&key, patience)? {
+            Acquired::Idle(t, permit, fresh) => {
+                if fresh {
+                    add(&self.0.counters.preconnect_hits, 1);
+                }
+                Ok(Some(self.0.track(t, permit)))
+            }
+            Acquired::Open(permit) => {
+                let raw = self.0.open_raw(details)?;
+                Ok(Some(self.0.track(raw, permit)))
+            }
         }
-        self.0.open(details).map(Some)
     }
 }
 
