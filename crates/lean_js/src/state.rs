@@ -11,6 +11,7 @@ use lean_dom::{Document, NodeId};
 use crate::bindings::Templates;
 use crate::collections::Collections;
 use crate::event_loop::Queues;
+use crate::ffi::{self, Slot};
 use crate::host::JsHost;
 use crate::html::Interfaces;
 use crate::limits::JsLimits;
@@ -50,6 +51,8 @@ pub(crate) struct Shared {
     pub undecorated: Cell<bool>,
     /// Whether the document has a content security policy.
     pub policed: Cell<bool>,
+    /// `null`, `true` and the like, for callbacks on the quick path.
+    pub roots: Cell<ffi::Roots>,
     /// Set while an `error` event is dispatched: what fails in its listeners
     /// must not cause another one.
     pub reporting: Cell<bool>,
@@ -230,7 +233,7 @@ impl State {
 }
 
 const PAGE: usize = 256;
-type Page = [Option<v8::Global<v8::Object>>; PAGE];
+type Page = [Option<Slot<v8::Object>>; PAGE];
 
 /// Node -> wrapper object. Pages are allocated when first used, so a large
 /// document of which script touches little costs little.
@@ -244,12 +247,12 @@ pub(crate) struct WrapperTable {
 
 impl WrapperTable {
     #[inline]
-    pub fn get(&self, node: NodeId) -> Option<&v8::Global<v8::Object>> {
+    pub fn get(&self, node: NodeId) -> Option<&Slot<v8::Object>> {
         let i = node.index();
         self.pages.get(i / PAGE)?.as_ref()?[i % PAGE].as_ref()
     }
 
-    pub fn insert(&mut self, node: NodeId, wrapper: v8::Global<v8::Object>) {
+    pub fn insert(&mut self, node: NodeId, wrapper: Slot<v8::Object>) {
         let i = node.index();
         if self.pages.len() <= i / PAGE {
             self.pages.resize_with(i / PAGE + 1, || None);
@@ -258,7 +261,7 @@ impl WrapperTable {
         self.len += page[i % PAGE].replace(wrapper).is_none() as usize;
     }
 
-    pub fn take(&mut self, node: NodeId) -> Option<v8::Global<v8::Object>> {
+    pub fn take(&mut self, node: NodeId) -> Option<Slot<v8::Object>> {
         let i = node.index();
         let taken = self.pages.get_mut(i / PAGE)?.as_mut()?[i % PAGE].take();
         self.len = self.len.saturating_sub(taken.is_some() as usize);
@@ -270,7 +273,7 @@ impl WrapperTable {
     }
 
     /// Empties the table and returns what it held.
-    pub fn drain(&mut self) -> Vec<v8::Global<v8::Object>> {
+    pub fn drain(&mut self) -> Vec<Slot<v8::Object>> {
         let pages = std::mem::take(&mut self.pages);
         (self.len, self.detached) = (0, 0);
         pages

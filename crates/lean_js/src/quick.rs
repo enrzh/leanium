@@ -1,0 +1,229 @@
+//! The quick path of hot getters and methods.
+//!
+//! A call from JavaScript into an ordinary V8 callback opens a scope, looks up
+//! the isolate's data through the API and makes a handle for each value it
+//! touches; the work itself, a few loads, is the smaller part. The functions
+//! here answer straight from the call frame when everything they need exists
+//! already: the result has a wrapper, the name and the value are in the string
+//! caches. Otherwise they return `None` and [`ffi::quick`](crate::ffi::quick)
+//! calls the full callback in `bindings`, which also fills the caches.
+//!
+//! They cannot reach the isolate, so they can neither allocate nor run
+//! script, and there are no interfaces to complete afterwards.
+
+use lean_dom::{atoms, Atom, NodeId, NodeKind};
+
+use crate::collections::{self, Key, Kind};
+use crate::ffi::Quick;
+use crate::state::State;
+
+type Answer = Option<()>;
+
+/// Returns a node that has a wrapper, or `null`.
+#[inline(always)]
+fn node_answer(q: Quick, state: &State, node: Option<NodeId>) -> Answer {
+    match node {
+        Some(node) => q.set(state.wrappers.get(node)?),
+        None => q.set_null(),
+    }
+    Some(())
+}
+
+macro_rules! nodes {
+    ($($name:ident = |$doc:ident, $node:ident| $body:expr;)*) => {$(
+        #[inline]
+        pub(crate) fn $name(q: Quick) -> Answer {
+            let $node = q.node()?;
+            let state = &*q.shared().state.try_borrow().ok()?;
+            let $doc = &state.doc;
+            node_answer(q, state, $body)
+        }
+    )*};
+}
+
+nodes! {
+    parent = |doc, n| doc.parent(n);
+    parent_element = |doc, n| doc.parent_element(n);
+    first_child = |doc, n| doc.first_child(n);
+    last_child = |doc, n| doc.last_child(n);
+    previous_sibling = |doc, n| doc.prev_sibling(n);
+    next_sibling = |doc, n| doc.next_sibling(n);
+    first_element_child = |doc, n| doc.first_element_child(n);
+    last_element_child = |doc, n| doc.last_element_child(n);
+    next_element_sibling = |doc, n| doc.next_element_sibling(n);
+    previous_element_sibling = |doc, n| doc.prev_element_sibling(n);
+    owner_document = |doc, n| Some(doc.root()).filter(|&d| d != n);
+    document_element = |doc, _n| doc.document_element();
+    body = |doc, _n| crate::bindings::section(doc, &[atoms::BODY, atoms::FRAMESET]);
+}
+
+pub(crate) fn node_type(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = q.shared().state.try_borrow().ok()?;
+    q.set_int(crate::bindings::type_number(state.doc.kind(node)));
+    Some(())
+}
+
+pub(crate) fn node_name(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = q.shared().state.try_borrow().ok()?;
+    if !state.doc.is_html_element(node) {
+        return None;
+    }
+    q.set(state.strings.known_tag(state.doc.tag(node)?)?);
+    Some(())
+}
+
+pub(crate) fn local_name(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = q.shared().state.try_borrow().ok()?;
+    q.set(state.strings.known_value(state.doc.tag_name(node)?)?);
+    Some(())
+}
+
+/// Returns a text whose V8 string is cached.
+#[inline(always)]
+fn text_answer(q: Quick, state: &State, text: &str) -> Answer {
+    if text.is_empty() {
+        q.set_empty_string();
+    } else {
+        q.set(state.strings.known_value(text)?);
+    }
+    Some(())
+}
+
+pub(crate) fn data(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = &*q.shared().state.try_borrow().ok()?;
+    match state.doc.text(node) {
+        Some(text) => text_answer(q, state, text),
+        None => {
+            q.set_null();
+            Some(())
+        }
+    }
+}
+
+pub(crate) fn text_content(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = &*q.shared().state.try_borrow().ok()?;
+    let doc = &state.doc;
+    let text = match doc.kind(node)? {
+        NodeKind::Text | NodeKind::Comment => doc.text(node)?,
+        NodeKind::Element | NodeKind::DocumentFragment => match doc.first_child(node) {
+            None => "",
+            Some(only) if doc.is_text(only) && doc.next_sibling(only).is_none() => doc.text(only)?,
+            Some(_) => return None,
+        },
+        NodeKind::Document | NodeKind::Doctype => return None,
+    };
+    text_answer(q, state, text)
+}
+
+pub(crate) fn is_connected(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = q.shared().state.try_borrow().ok()?;
+    q.set_bool(state.index.known_connected(node)?);
+    Some(())
+}
+
+pub(crate) fn has_child_nodes(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = q.shared().state.try_borrow().ok()?;
+    q.set_bool(state.doc.first_child(node).is_some());
+    Some(())
+}
+
+pub(crate) fn has_attributes(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = q.shared().state.try_borrow().ok()?;
+    q.set_bool(state.doc.attrs(node).len() > 0);
+    Some(())
+}
+
+#[inline(always)]
+fn reflect(q: Quick, name: Atom) -> Answer {
+    let node = q.node()?;
+    let state = &*q.shared().state.try_borrow().ok()?;
+    text_answer(q, state, state.doc.attr(node, name).unwrap_or(""))
+}
+
+pub(crate) fn id(q: Quick) -> Answer {
+    reflect(q, atoms::ID)
+}
+
+pub(crate) fn class_name(q: Quick) -> Answer {
+    reflect(q, atoms::CLASS)
+}
+
+/// The attribute the first argument names, or `Some(None)` if there is none.
+#[inline(always)]
+fn attribute<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
+    let node = q.node()?;
+    let name = state.strings.known_atom(&q, q.arg(0)?)?;
+    let value = state.doc.attr(node, name);
+    // Outside HTML it may be one with a prefix.
+    (value.is_some() || state.doc.is_html_element(node)).then_some(value)
+}
+
+pub(crate) fn get_attribute(q: Quick) -> Answer {
+    let state = &*q.shared().state.try_borrow().ok()?;
+    match attribute(q, state)? {
+        Some(value) => text_answer(q, state, value),
+        None => {
+            q.set_null();
+            Some(())
+        }
+    }
+}
+
+pub(crate) fn has_attribute(q: Quick) -> Answer {
+    let state = q.shared().state.try_borrow().ok()?;
+    q.set_bool(attribute(q, &state)?.is_some());
+    Some(())
+}
+
+pub(crate) fn get_element_by_id(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = &*q.shared().state.try_borrow().ok()?;
+    let id = state.strings.known_atom(&q, q.arg(0)?)?;
+    if node != state.doc.root() || id == Atom::EMPTY {
+        return None;
+    }
+    node_answer(q, state, state.index.known_id(id)?)
+}
+
+#[inline(always)]
+fn collection(q: Quick, kind: Kind) -> Answer {
+    let key = Key { root: q.node()?, kind, arg: 0 };
+    let state = q.shared().state.try_borrow().ok()?;
+    q.set(state.collections.cached_object(key)?);
+    Some(())
+}
+
+pub(crate) fn child_nodes(q: Quick) -> Answer {
+    collection(q, Kind::ChildNodes)
+}
+
+pub(crate) fn children(q: Quick) -> Answer {
+    collection(q, Kind::Children)
+}
+
+pub(crate) fn length(q: Quick) -> Answer {
+    let key = Key::from_fields(|i| q.field(i))?;
+    let state = q.shared().state.try_borrow().ok()?;
+    q.set_int(i32::try_from(collections::known_length(&state, key)?).ok().filter(|&n| n < 1 << 30)?);
+    Some(())
+}
+
+/// `classToken(element, token, 0)`: whether the element has the class.
+pub(crate) fn class_token(q: Quick) -> Answer {
+    if q.arg(2)?.small_integer() != Some(0) {
+        return None;
+    }
+    let state = q.shared().state.try_borrow().ok()?;
+    let node = q.node_arg(&state, 0)?;
+    let class = state.strings.known_atom(&q, q.arg(1)?)?;
+    q.set_bool(state.doc.has_class(node, class));
+    Some(())
+}

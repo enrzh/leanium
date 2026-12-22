@@ -43,6 +43,7 @@ mod node;
 mod observer;
 mod platform;
 mod policy;
+mod quick;
 mod runtime;
 mod scripts;
 mod selector;

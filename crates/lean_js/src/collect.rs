@@ -8,7 +8,7 @@
 
 use lean_dom::{NodeId, NodeKind};
 
-use crate::ffi;
+use crate::ffi::{self, Slot};
 use crate::node::subtree;
 use crate::state::{State, MIN_COLLECT};
 
@@ -52,7 +52,7 @@ pub(crate) fn collect(scope: &mut v8::PinScope) {
             if let Some(object) = weak.to_local(scope) {
                 alive = true;
                 object.delete_private(scope, link);
-                state.wrappers.insert(*node, v8::Global::new(scope, object));
+                state.wrappers.insert(*node, Slot::new(scope, object));
                 state.wrappers.detached += 1;
             }
         }
@@ -72,7 +72,7 @@ fn link_key<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v8::Private> 
 /// Frees unwrapped detached trees and turns the others into candidates.
 fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
     let mut candidates = Vec::new();
-    state.collections.drop_caches();
+    state.collections.drop_caches(scope);
     let freed = state.collections.sweep();
     scope.adjust_amount_of_external_allocated_memory(-freed);
     // Computes connectedness if that has not happened yet.
@@ -102,7 +102,7 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
         }
         let handles: Vec<_> = nodes
             .iter()
-            .filter_map(|&n| Some((n, state.wrappers.take(n)?)))
+            .filter_map(|&n| Some((n, state.wrappers.take(n)?.into_global(scope))))
             .collect();
         if handles.is_empty() {
             state.free(root, &nodes);

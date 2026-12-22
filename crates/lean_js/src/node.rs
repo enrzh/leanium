@@ -92,6 +92,23 @@ impl TreeIndex {
             .is_some_and(|w| w >> (i % 64) & 1 != 0)
     }
 
+    /// Whether a node is in the document, unless that takes a walk first.
+    #[inline(always)]
+    pub fn known_connected(&self, node: NodeId) -> Option<bool> {
+        self.valid.then(|| self.bit(node))
+    }
+
+    /// The element with an id (`Some(None)`: there is none), unless that takes
+    /// a walk.
+    #[inline(always)]
+    pub fn known_id(&self, id: Atom) -> Option<Option<NodeId>> {
+        let ids = self.ids.as_ref().filter(|_| self.valid)?;
+        match ids.get(&id) {
+            None => Some(None),
+            Some(entry) => (entry.count == 1 && entry.node.is_some()).then_some(entry.node),
+        }
+    }
+
     fn set_bit(&mut self, node: NodeId, on: bool) {
         let i = node.index();
         if i / 64 >= self.connected.len() {

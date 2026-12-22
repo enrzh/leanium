@@ -12,7 +12,7 @@ use lean_dom::{Document, NodeId};
 use crate::bindings::{wrap, Templates};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, IdleState, Queues};
-use crate::ffi::{self, Entered};
+use crate::ffi::{self, Entered, Slot};
 use crate::host::{FetchResponse, JsHost, ResponseInfo, ResponseKind};
 use crate::limits::{self, JsLimits};
 use crate::modules::{self, ModuleScript};
@@ -577,11 +577,12 @@ impl JsRuntime {
             let state = &mut *shared.state.borrow_mut();
             for wrapper in state.wrappers.drain() {
                 // Field 0 becomes "no node", which every callback checks.
-                ffi::set_field(v8::Local::new(scope, wrapper), 0, 0);
+                ffi::set_field(scope, wrapper.local(scope), 0, 0);
+                wrapper.release(scope);
             }
-            state.collections.clear();
+            state.collections.clear(scope);
             state.selectors.clear();
-            state.strings.clear();
+            state.strings.clear(scope);
             state.index.invalidate();
             state.mutations = Mutations::default();
             state.version += 1;
@@ -763,6 +764,7 @@ pub(crate) fn new_shared(
         from_snapshot: Cell::new(false),
         undecorated: Cell::new(false),
         policed: Cell::new(false),
+        roots: Cell::default(),
         reporting: Cell::new(false),
         limits: config.limits,
     })
@@ -798,8 +800,8 @@ fn context_from_snapshot(
             .ok_or_else(failed)?;
         let state = &mut *shared.state.borrow_mut();
         let root = state.doc.root();
-        ffi::set_field(object, 0, root.index() as u32);
-        state.wrappers.insert(root, v8::Global::new(scope, object));
+        ffi::set_field(scope, object, 0, root.index() as u32);
+        state.wrappers.insert(root, Slot::new(scope, object));
         object
     };
     let _ = document;
@@ -817,6 +819,7 @@ fn context_from_snapshot(
 /// Creates a context for the document: from the snapshot if the isolate has
 /// one, else from the templates by running the prelude.
 fn make_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Global<v8::Context>, JsError> {
+    ffi::shared(scope).roots.set(ffi::Roots::new(scope));
     if ffi::shared(scope).from_snapshot.get() {
         context_from_snapshot(scope)
     } else {

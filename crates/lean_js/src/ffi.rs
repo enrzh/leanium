@@ -1,18 +1,18 @@
 //! Every `unsafe` operation of this crate, in small functions.
 
 use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use lean_dom::NodeId;
 
-use crate::state::Shared;
+use crate::state::{Shared, State};
 
 /// Isolate data slot holding `*const Shared`.
 const SHARED_SLOT: u32 = 0;
-/// Type tag for the pointers stored in wrapper objects.
-const FIELD_TAG: u16 = 1;
 
 /// Makes `shared` reachable from callbacks. The caller must keep an `Rc` to it
 /// for as long as the isolate can run code; `JsRuntime` owns both and disposes
@@ -30,15 +30,12 @@ pub(crate) fn shared<'a>(isolate: &v8::Isolate) -> &'a Shared {
     unsafe { &*(isolate.get_data(SHARED_SLOT) as *const Shared) }
 }
 
-/// Stores a number in an internal field, encoded as a fake aligned pointer.
-/// This avoids a V8 handle per read.
+/// Stores a number below 2^30 in an internal field, as a small integer: V8
+/// keeps those in the field itself, so neither storing nor reading allocates.
 #[inline]
-pub(crate) fn set_field(object: v8::Local<v8::Object>, field: i32, value: u32) {
-    object.set_aligned_pointer_in_internal_field(
-        field,
-        std::ptr::without_provenance((value as usize) << 1),
-        FIELD_TAG,
-    );
+pub(crate) fn set_field(scope: &v8::PinScope<'_, '_, ()>, object: v8::Local<v8::Object>, field: i32, value: u32) {
+    debug_assert!(value < 1 << 30);
+    object.set_internal_field(field as usize, v8::Integer::new_from_unsigned(scope, value).into());
 }
 
 /// Reads a field written by [`set_field`].
@@ -47,16 +44,20 @@ pub(crate) fn set_field(object: v8::Local<v8::Object>, field: i32, value: u32) {
 /// V8 signature has checked the receiver, or [`is_wrapper`] did.
 #[inline(always)]
 pub(crate) fn field(object: v8::Local<v8::Object>, field: i32) -> u32 {
-    // SAFETY: per the contract above the field exists and was written with
-    // `set_field`. The result is never dereferenced.
-    let raw = unsafe { object.get_aligned_pointer_from_internal_field(field, FIELD_TAG) };
-    (raw.addr() >> 1) as u32
+    let object: *const v8::Object = &*object;
+    // SAFETY: a `Local` points to a slot that holds the object's tagged
+    // address; per the contract above it has the field.
+    unsafe { layout::field(*object.cast::<usize>(), field) }
 }
 
-/// Whether the object has the internal layout of a node wrapper.
+/// Whether the object is made from a template. All those are this crate's and
+/// have at least one internal field.
 #[inline]
 pub(crate) fn is_wrapper(object: v8::Local<v8::Object>) -> bool {
-    object.internal_field_count() == 1 && object.is_api_wrapper()
+    let object: *const v8::Object = &*object;
+    // SAFETY: a `Local` points to a slot that holds the object's tagged
+    // address.
+    unsafe { layout::is_api_object(*object.cast::<usize>()) }
 }
 
 /// The node a wrapper stands for; `None` once it was invalidated.
@@ -284,5 +285,399 @@ impl References {
 
     pub fn list(&self) -> &[v8::ExternalReference] {
         &self.0
+    }
+}
+
+// ----- the quick path -----
+
+/// Where V8 keeps what [`Quick`] reads. All of it is what the inline functions
+/// of V8's public headers compile to (`v8-internal.h`,
+/// `v8-function-callback.h`), which Rust cannot inline. The V8 version is
+/// pinned; the test `layout_is_v8s` compares each value with what the API says.
+mod layout {
+    /// `kApiTaggedSize`
+    const TAGGED: usize = if cfg!(feature = "pointer-compression") { 4 } else { 8 };
+    /// `kIsolateEmbedderDataOffset`, after the slot the `v8` crate keeps for
+    /// itself.
+    pub const ISOLATE_DATA: usize = 688 + 8;
+    /// `kJSAPIObjectWithEmbedderSlotsHeaderSize`
+    const FIELDS: usize = 3 * TAGGED + if cfg!(feature = "pointer-compression") { 4 } else { TAGGED };
+    /// `kEmbedderDataSlotSize`
+    const FIELD: usize = 2 * TAGGED;
+    /// Indices into `FunctionCallbackInfo::values_`.
+    pub const ARGC: usize = 0;
+    pub const ISOLATE: usize = 5;
+    pub const RESULT: usize = 6;
+    pub const RECEIVER: usize = 9;
+    pub const FIRST_ARG: usize = 10;
+
+    /// A small integer as a tagged value.
+    #[inline(always)]
+    pub fn smi(value: i32) -> usize {
+        if cfg!(feature = "pointer-compression") {
+            ((value as isize) << 1) as usize
+        } else {
+            ((value as isize) << 32) as usize
+        }
+    }
+
+    /// The value if it is a small integer.
+    #[inline(always)]
+    pub fn to_int(word: usize) -> Option<i32> {
+        let value = if cfg!(feature = "pointer-compression") {
+            word as u32 as i32 >> 1
+        } else {
+            (word as isize >> 32) as i32
+        };
+        (word & 1 == 0).then_some(value)
+    }
+
+    /// Whether a value is an object made from a template: its map has one of
+    /// the types from `kFirstJSApiObjectType` to `kLastJSApiObjectType`.
+    ///
+    /// # Safety
+    /// `word` is a live tagged value.
+    #[inline(always)]
+    pub unsafe fn is_api_object(word: usize) -> bool {
+        // Not a small integer, nor a weak reference.
+        if word & 3 != 1 {
+            return false;
+        }
+        // SAFETY: every heap object starts with its map, which holds its type
+        // at `kMapInstanceTypeOffset`.
+        let kind = unsafe {
+            let map = if cfg!(feature = "pointer-compression") {
+                (word & !0xFFFF_FFFF) | *((word - 1) as *const u32) as usize
+            } else {
+                *((word - 1) as *const usize)
+            };
+            *((map - 1 + TAGGED + 4) as *const u16)
+        };
+        (0x422..=0x80A).contains(&kind)
+    }
+
+    /// Internal field `index` of an object, if it is a small integer of at
+    /// least 0, else 0.
+    ///
+    /// # Safety
+    /// `object` is the tagged address of a live object with that field.
+    #[inline(always)]
+    pub unsafe fn field(object: usize, index: i32) -> u32 {
+        let at = object - 1 + FIELDS + index as usize * FIELD;
+        // SAFETY: inside the object, per the contract. The fields are aligned
+        // to `TAGGED` and only this thread changes them.
+        unsafe {
+            if cfg!(feature = "pointer-compression") {
+                let raw = *(at as *const u32);
+                if raw & 1 == 0 { raw >> 1 } else { 0 }
+            } else {
+                let raw = *(at as *const usize);
+                if raw & 1 == 0 { (raw >> 32) as u32 } else { 0 }
+            }
+        }
+    }
+}
+
+/// A tagged JavaScript value, read out of its handle. The garbage collector
+/// does not know of it, so it is only good while nothing can allocate on the
+/// V8 heap: in a [`Quick`] callback, whose lifetime it has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Word<'q>(usize, PhantomData<&'q ()>);
+
+impl Word<'_> {
+    /// A number for hash tables. Changes when the object moves.
+    #[inline(always)]
+    pub fn address(self) -> usize {
+        self.0
+    }
+
+    #[inline(always)]
+    pub fn small_integer(self) -> Option<i32> {
+        layout::to_int(self.0)
+    }
+}
+
+/// The address of a string object, for hash tables. See [`Word::address`].
+#[inline(always)]
+pub(crate) fn address(string: v8::Local<v8::String>) -> usize {
+    let slot: *const v8::String = &*string;
+    // SAFETY: a `Local` points to a slot with a tagged value.
+    unsafe { *slot.cast::<usize>() }
+}
+
+/// The values every isolate has at a fixed place in read-only space.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Roots {
+    null: usize,
+    yes: usize,
+    no: usize,
+    empty: usize,
+}
+
+impl Roots {
+    pub fn new(scope: &v8::PinScope<'_, '_, ()>) -> Roots {
+        let word = |value: v8::Local<v8::Value>| {
+            let slot: *const v8::Value = &*value;
+            // SAFETY: a `Local` points to a slot with a tagged value.
+            unsafe { *slot.cast::<usize>() }
+        };
+        Roots {
+            null: word(v8::null(scope).into()),
+            yes: word(v8::Boolean::new(scope, true).into()),
+            no: word(v8::Boolean::new(scope, false).into()),
+            empty: word(v8::String::empty(scope).into()),
+        }
+    }
+}
+
+/// The arguments of a call from JavaScript for a function that finds its
+/// result without the V8 API: no scope is opened and no handle is made, which
+/// is most of what a call into this crate costs. There is no way to reach the
+/// isolate from here, so nothing can allocate or run script.
+#[derive(Clone, Copy)]
+pub(crate) struct Quick<'q> {
+    values: *const usize,
+    shared: &'q Shared,
+}
+
+impl<'q> Quick<'q> {
+    #[inline(always)]
+    pub fn shared(&self) -> &'q Shared {
+        self.shared
+    }
+
+    /// Reads an entry of the call's frame.
+    #[inline(always)]
+    fn value(&self, index: usize) -> usize {
+        // SAFETY: `index` is one of the constants in `layout` or an argument
+        // below the count; V8 keeps the frame until the callback returns.
+        unsafe { *self.values.add(index) }
+    }
+
+    /// A field of the receiver, which the signature has checked.
+    #[inline(always)]
+    pub fn field(&self, index: i32) -> u32 {
+        // SAFETY: only functions with a signature read fields of the receiver
+        // (`Interface::quick`), so it is made from one of our templates.
+        unsafe { layout::field(self.value(layout::RECEIVER), index) }
+    }
+
+    /// The receiver's node, see `bindings::this`.
+    #[inline(always)]
+    pub fn node(&self) -> Option<NodeId> {
+        NodeId::from_index(self.field(0) as usize)
+    }
+
+    #[inline(always)]
+    pub fn arg(&self, index: usize) -> Option<Word<'q>> {
+        // The count is an `int` in a word of its own.
+        (index < self.value(layout::ARGC) as u32 as usize)
+            .then(|| Word(self.value(layout::FIRST_ARG + index), PhantomData))
+    }
+
+    /// The node an argument wraps, see `bindings::node_arg`.
+    #[inline(always)]
+    pub fn node_arg(&self, state: &State, index: usize) -> Option<NodeId> {
+        let word = self.arg(index)?;
+        // SAFETY: arguments are live values, and an object from a template has
+        // at least one field.
+        let node = unsafe {
+            if !layout::is_api_object(word.0) {
+                return None;
+            }
+            NodeId::from_index(layout::field(word.0, 0) as usize)?
+        };
+        (state.wrappers.get(node)?.word(self) == word).then_some(node)
+    }
+
+    #[inline(always)]
+    fn put(&self, word: usize) {
+        // SAFETY: the frame has a slot for the result, which is ours to write;
+        // `word` is a small integer, a root or the value of a live handle.
+        // Compressed pointers leave the upper half as it is, like V8 does.
+        unsafe {
+            let slot = self.values.add(layout::RESULT).cast_mut();
+            if cfg!(feature = "pointer-compression") {
+                *slot.cast::<u32>() = word as u32;
+            } else {
+                *slot = word;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn set<T>(&self, slot: &Slot<T>) {
+        self.put(slot.word(self).0);
+    }
+
+    #[inline(always)]
+    pub fn set_int(&self, value: i32) {
+        debug_assert!((0..1 << 30).contains(&value));
+        self.put(layout::smi(value));
+    }
+
+    #[inline(always)]
+    pub fn set_bool(&self, value: bool) {
+        let roots = &self.shared.roots;
+        self.put(if value { roots.get().yes } else { roots.get().no });
+    }
+
+    #[inline(always)]
+    pub fn set_null(&self) {
+        self.put(self.shared.roots.get().null);
+    }
+
+    #[inline(always)]
+    pub fn set_empty_string(&self) {
+        self.put(self.shared.roots.get().empty);
+    }
+}
+
+/// A V8 callback that asks `quick` first, and calls `slow` if that returns
+/// `None`, which it must do before it has changed anything.
+pub(crate) fn quick<Q, F>(_: Q, _: F) -> v8::FunctionCallback
+where
+    Q: Fn(Quick) -> Option<()> + Copy,
+    F: v8::MapFnTo<v8::FunctionCallback> + Copy,
+{
+    /// The value of a function item or a closure without captures.
+    #[inline(always)]
+    fn only<T: Copy>() -> T {
+        const { assert!(size_of::<T>() == 0) };
+        // SAFETY: the type has no bytes, and `quick` was given a value of it.
+        unsafe { std::ptr::NonNull::<T>::dangling().read() }
+    }
+    unsafe extern "C" fn call<Q, F>(info: *const v8::FunctionCallbackInfo)
+    where
+        Q: Fn(Quick) -> Option<()> + Copy,
+        F: v8::MapFnTo<v8::FunctionCallback> + Copy,
+    {
+        let values = info.cast::<usize>();
+        // SAFETY: V8 passes its frame, laid out as `layout` says; it holds the
+        // isolate, whose data slot was filled by `set_shared`.
+        let shared = unsafe {
+            let isolate = *values.add(layout::ISOLATE);
+            &**((isolate + layout::ISOLATE_DATA) as *const *const Shared)
+        };
+        if only::<Q>()(Quick { values, shared }).is_none() {
+            // SAFETY: the same call, passed on.
+            unsafe { only::<F>().map_fn_to()(info) }
+        }
+    }
+    call::<Q, F>
+}
+
+/// A handle that keeps an object alive, in half the space of a `v8::Global`:
+/// that one also knows its isolate, here the caller does. Dropping it without
+/// [`Slot::release`] keeps the object until the isolate goes.
+pub(crate) struct Slot<T>(NonNull<T>);
+
+impl<T> Slot<T> {
+    pub fn new(isolate: &v8::Isolate, object: v8::Local<T>) -> Slot<T> {
+        Slot(v8::Global::new(isolate, object).into_raw())
+    }
+
+    #[inline(always)]
+    pub fn local<'s>(&self, scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, T> {
+        v8::Local::new(scope, self.borrowed(scope))
+    }
+
+    /// The handle itself as a `Local`, which costs nothing.
+    #[inline(always)]
+    pub fn borrowed(&self, _: &v8::Isolate) -> v8::Local<'_, T> {
+        // SAFETY: both are a pointer to a slot with a tagged value, and this
+        // one lives at least as long as the borrow of `self`.
+        unsafe { std::mem::transmute::<NonNull<T>, v8::Local<'_, T>>(self.0) }
+    }
+
+    #[inline(always)]
+    pub fn word<'q>(&self, _: &Quick<'q>) -> Word<'q> {
+        // SAFETY: the isolate is alive, as it is making a call, and so is the
+        // slot until `release`.
+        Word(unsafe { *self.0.as_ptr().cast::<usize>() }, PhantomData)
+    }
+
+    /// Whether both are handles of the same object. Strings with the same
+    /// contents can be different objects.
+    #[inline(always)]
+    pub fn is(&self, other: v8::Local<T>) -> bool {
+        let other: *const T = &*other;
+        // SAFETY: as in `word`; the caller has a `Local`, so the isolate is
+        // alive.
+        unsafe { *self.0.as_ptr().cast::<usize>() == *other.cast::<usize>() }
+    }
+
+    pub fn into_global(self, isolate: &mut v8::Isolate) -> v8::Global<T> {
+        // SAFETY: comes from `into_raw` in `new`, and `self` is gone. A
+        // runtime's slots are only used with its own isolate.
+        unsafe { v8::Global::from_raw(isolate, self.0) }
+    }
+
+    pub fn release(self, isolate: &mut v8::Isolate) {
+        drop(self.into_global(isolate));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the quick path reads by itself is what V8's API returns.
+    #[test]
+    fn layout_is_v8s() {
+        fn check(q: Quick) -> Option<()> {
+            // Leaves the answer to `slow` unless all of it is as expected.
+            assert_eq!(q.shared().time_origin.get(), 4321.0);
+            let text = q.arg(0)?;
+            let same = q.arg(1)? == text && q.arg(3).is_none();
+            (same && q.arg(2)?.small_integer() == Some(-7) && q.field(0) == 5 && q.field(1) == 0x3FFF_FFFF)
+                .then(|| q.set_int(1234))
+        }
+        fn slow(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue<v8::Value>) {
+            assert_eq!(shared(scope).time_origin.get(), 4321.0);
+            rv.set(args.this().into());
+        }
+        let config = crate::JsConfig::default();
+        crate::platform::ensure_initialized(config.mode, None).unwrap();
+        let mut isolate = v8::Isolate::new(v8::CreateParams::default());
+        let document = lean_dom::Document::new();
+        let state = crate::runtime::new_shared(&config, Box::new(crate::ConsoleHost), document, "about:blank", Arc::default());
+        state.time_origin.set(4321.0);
+        set_shared(&mut isolate, &state);
+        {
+            v8::scope!(let scope, &mut isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            let template = v8::FunctionTemplate::new_raw(scope, quick(check, slow));
+            let objects = v8::ObjectTemplate::new(scope);
+            objects.set_internal_field_count(2);
+            let object = objects.new_instance(scope).unwrap();
+            set_field(scope, object, 0, 5);
+            set_field(scope, object, 1, 0x3FFF_FFFF);
+            assert_eq!((field(object, 0), field(object, 1)), (5, 0x3FFF_FFFF));
+            assert!(is_wrapper(object));
+            let plain: v8::Local<v8::Object> = v8::Object::new(scope);
+            assert!(!is_wrapper(plain) && !is_wrapper(context.global(scope)));
+            let array: v8::Local<v8::Object> = v8::Array::new(scope, 3).into();
+            assert!(!is_wrapper(array));
+            let function = template.get_function(scope).unwrap();
+            let function_object: v8::Local<v8::Object> = function.into();
+            assert!(!is_wrapper(function_object));
+
+            let text: v8::Local<v8::Value> = v8::String::new(scope, "text").unwrap().into();
+            let number = v8::Integer::new(scope, -7).into();
+            let result = function.call(scope, object.into(), &[text, text, number]).unwrap();
+            assert_eq!(result.int32_value(scope), Some(1234));
+            let result = function.call(scope, object.into(), &[text, number, number]).unwrap();
+            assert!(result == object, "the full callback ran");
+
+            // Roots, and a handle's own word.
+            let roots = Roots::new(scope);
+            assert_ne!(roots.null, 0);
+            let slot = Slot::new(scope, object);
+            assert!(slot.is(object) && !slot.is(plain) && slot.local(scope) == object);
+            slot.release(scope);
+        }
+        drop(isolate);
     }
 }

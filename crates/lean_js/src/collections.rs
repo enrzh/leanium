@@ -12,7 +12,8 @@ use crate::fastmap::FastMap;
 
 use lean_dom::{Atom, Document, NodeId};
 
-use crate::ffi;
+use crate::ffi::{self, Slot};
+use crate::node::TreeIndex;
 use crate::state::State;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,19 +56,24 @@ pub(crate) struct Key {
 pub(crate) const FIELDS: usize = 4;
 
 impl Key {
-    pub fn store(self, object: v8::Local<v8::Object>) {
-        ffi::set_field(object, 0, self.root.index() as u32);
-        ffi::set_field(object, 1, self.kind as u32);
-        ffi::set_field(object, 2, self.arg);
+    pub fn store(self, scope: &v8::PinScope, object: v8::Local<v8::Object>) {
+        ffi::set_field(scope, object, 0, self.root.index() as u32);
+        ffi::set_field(scope, object, 1, self.kind as u32);
+        ffi::set_field(scope, object, 2, self.arg);
     }
 
     /// Reads the key of an object made from a collection template.
     #[inline]
     pub fn load(object: v8::Local<v8::Object>) -> Option<Key> {
+        Key::from_fields(|i| ffi::field(object, i))
+    }
+
+    #[inline(always)]
+    pub fn from_fields(field: impl Fn(i32) -> u32) -> Option<Key> {
         Some(Key {
-            root: NodeId::from_index(ffi::field(object, 0) as usize)?,
-            kind: Kind::from_u32(ffi::field(object, 1)),
-            arg: ffi::field(object, 2),
+            root: NodeId::from_index(field(0) as usize)?,
+            kind: Kind::from_u32(field(1)),
+            arg: field(2),
         })
     }
 }
@@ -77,6 +83,15 @@ struct Snapshot {
     tree_version: u64,
     class_version: u64,
     nodes: Vec<NodeId>,
+}
+
+impl Snapshot {
+    #[inline]
+    fn is_fresh(&self, key: Key, index: &TreeIndex) -> bool {
+        self.key == key
+            && self.tree_version == index.tree_version
+            && (key.kind != Kind::Class || self.class_version == index.class_version)
+    }
 }
 
 /// A position in a child list: the node at `index`, valid for one tree version.
@@ -110,7 +125,7 @@ pub(crate) struct Collections {
     sweep_bytes: usize,
     /// Recently made live collection objects, so that `el.childNodes` in a
     /// loop does not allocate.
-    objects: Vec<Option<(Key, v8::Global<v8::Object>)>>,
+    objects: Vec<Option<(Key, Slot<v8::Object>)>>,
     /// Where the last walk over a child list ended, for `list[i]; list[i + 1]`
     /// loops that change the tree in between.
     cursor: Option<Cursor>,
@@ -127,7 +142,8 @@ impl Collections {
     }
 
     /// Forgets everything that depends on the current document.
-    pub fn clear(&mut self) {
+    pub fn clear(&mut self, isolate: &mut v8::Isolate) {
+        self.drop_caches(isolate);
         *self = Collections {
             next_list: self.next_list,
             ..Default::default()
@@ -152,8 +168,10 @@ impl Collections {
     }
 
     /// Drops the cached objects and snapshots, which would keep nodes alive.
-    pub fn drop_caches(&mut self) {
-        self.objects.clear();
+    pub fn drop_caches(&mut self, isolate: &mut v8::Isolate) {
+        for (_, object) in self.objects.drain(..).flatten() {
+            object.release(isolate);
+        }
         self.snapshots.clear();
         self.cursor = None;
         self.length = None;
@@ -163,16 +181,18 @@ impl Collections {
         (key.root.index().wrapping_mul(5) + key.kind as usize + (key.arg as usize) * 7) % OBJECTS
     }
 
-    pub fn cached_object(&self, key: Key) -> Option<&v8::Global<v8::Object>> {
+    pub fn cached_object(&self, key: Key) -> Option<&Slot<v8::Object>> {
         let (cached, object) = self.objects.get(Self::object_slot(key))?.as_ref()?;
         (*cached == key).then_some(object)
     }
 
-    pub fn cache_object(&mut self, key: Key, object: v8::Global<v8::Object>) {
+    /// Returns the object that had to make room.
+    #[must_use]
+    pub fn cache_object(&mut self, key: Key, object: Slot<v8::Object>) -> Option<Slot<v8::Object>> {
         if self.objects.is_empty() {
             self.objects.resize_with(OBJECTS, || None);
         }
-        self.objects[Self::object_slot(key)] = Some((key, object));
+        self.objects[Self::object_slot(key)].replace((key, object)).map(|(_, old)| old)
     }
 
     /// Registers the ids of a static list and returns its number. The caller
@@ -249,12 +269,7 @@ pub(crate) fn with_nodes<R>(state: &mut State, key: Key, f: impl FnOnce(&[NodeId
     if key.kind == Kind::Static {
         return f(c.lists.get(&key.arg).map_or(&[], |l| &l.nodes));
     }
-    let fresh = |s: &Snapshot| {
-        s.key == key
-            && s.tree_version == index.tree_version
-            && (key.kind != Kind::Class || s.class_version == index.class_version)
-    };
-    if let Some(hit) = c.snapshots.iter().find(|s| fresh(s)) {
+    if let Some(hit) = c.snapshots.iter().find(|s| s.is_fresh(key, index)) {
         return f(&hit.nodes);
     }
     // Reuse the slot of an outdated snapshot of the same collection.
@@ -363,6 +378,20 @@ pub(crate) fn length(state: &mut State, key: Key) -> usize {
     };
     state.collections.length = Some((key, version, n as u32));
     n
+}
+
+/// The number of entries, if it needs no counting.
+#[inline(always)]
+pub(crate) fn known_length(state: &State, key: Key) -> Option<usize> {
+    let c = &state.collections;
+    match key.kind {
+        Kind::Static => Some(c.lists.get(&key.arg)?.nodes.len()),
+        Kind::ChildNodes | Kind::Children => {
+            let (known, version, n) = c.length?;
+            (known == key && version == state.index.tree_version).then_some(n as usize)
+        }
+        Kind::Tag | Kind::Class => c.snapshots.iter().find(|s| s.is_fresh(key, &state.index)).map(|s| s.nodes.len()),
+    }
 }
 
 fn compute(doc: &Document, args: &[Atom], key: Key) -> Vec<NodeId> {

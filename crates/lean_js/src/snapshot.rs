@@ -39,9 +39,12 @@ fn record(reference: v8::ExternalReference) {
 /// external references is being collected.
 #[inline]
 pub(crate) fn record_function(callback: impl v8::MapFnTo<v8::FunctionCallback>) {
-    record(v8::ExternalReference {
-        function: callback.map_fn_to(),
-    });
+    record_raw(callback.map_fn_to());
+}
+
+/// [`record_function`] for one from [`ffi::quick`].
+pub(crate) fn record_raw(function: v8::FunctionCallback) {
+    record(v8::ExternalReference { function });
 }
 
 /// Notes the callbacks of an indexed property handler.
@@ -217,6 +220,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
     ffi::set_shared(&mut isolate, &shared);
     {
         v8::scope!(let scope, &mut isolate);
+        shared.roots.set(ffi::Roots::new(scope));
         let templates = Templates::new(scope);
         templates.store(scope);
         let _ = shared.templates.set(templates);
@@ -231,9 +235,10 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
             let document = state
                 .wrappers
                 .take(root)
+                .map(|w| w.into_global(scope))
                 .map(|w| v8::Local::new(scope, w))
                 .ok_or_else(|| failed("no document wrapper"))?;
-            ffi::set_field(document, 0, 0);
+            ffi::set_field(scope, document, 0, 0);
             if state.wrappers.len() != 0 || !shared.interfaces.borrow().is_empty() {
                 return Err(failed("the prelude made nodes or HTML interfaces"));
             }

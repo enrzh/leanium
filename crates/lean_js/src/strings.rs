@@ -2,6 +2,8 @@
 
 use lean_dom::{Atom, Document, NodeId};
 
+use crate::ffi::{self, Quick, Slot, Word};
+
 /// Creates a V8 string. ASCII becomes a one-byte string.
 pub(crate) fn js_str<'s>(scope: &v8::PinScope<'s, '_, ()>, s: &str) -> v8::Local<'s, v8::String> {
     let made = if s.is_ascii() {
@@ -70,54 +72,154 @@ const VALUE_SLOTS: usize = 512;
 const MAX_CACHED_VALUE: usize = 128;
 /// Bound for the tag name table; pages use a few dozen names.
 const MAX_TAGS: usize = 1024;
+/// Names that script asks for and the document does not know are interned up to
+/// this number, so that asking again is a cache hit.
+const MAX_ABSENT: u16 = 1024;
+const MAX_ABSENT_LEN: usize = 64;
 
-/// An attribute value script has read: its hash and, from the second time on,
+/// The bytes of a string for comparing and hashing: up to 16 bytes this is the
+/// whole contents, beyond that a hash.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Digest {
+    len: u32,
+    a: u64,
+    b: u64,
+}
+
+const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+impl Digest {
+    const EXACT: usize = 16;
+
+    #[inline(always)]
+    fn new(s: &str) -> Digest {
+        let s = s.as_bytes();
+        let len = s.len() as u32;
+        // Overlapping reads instead of a loop over single bytes.
+        let (a, b) = if let (Some(a), Some(b)) = (s.first_chunk::<8>(), s.last_chunk::<8>()) {
+            if s.len() > Digest::EXACT {
+                return Digest::long(s);
+            }
+            (u64::from_le_bytes(*a), u64::from_le_bytes(*b))
+        } else if let (Some(a), Some(b)) = (s.first_chunk::<4>(), s.last_chunk::<4>()) {
+            (u64::from(u32::from_le_bytes(*a)), u64::from(u32::from_le_bytes(*b)))
+        } else if let [first, .., last] = *s {
+            (u64::from(first) | u64::from(s[1]) << 8, u64::from(last))
+        } else {
+            (s.first().map_or(0, |&b| u64::from(b)), 0)
+        };
+        Digest { len, a, b }
+    }
+
+    fn long(s: &[u8]) -> Digest {
+        let (mut a, mut b) = (s.len() as u64, 0u64);
+        let mut words = s.chunks_exact(8);
+        for w in &mut words {
+            let w = w.first_chunk().map_or(0, |w| u64::from_le_bytes(*w));
+            a = (a ^ w).wrapping_mul(MIX).rotate_left(29);
+            b = b.rotate_left(5) ^ w;
+        }
+        let last = s.last_chunk().map_or(0, |w| u64::from_le_bytes(*w));
+        a = (a ^ last).wrapping_mul(MIX);
+        Digest { len: s.len() as u32, a, b: b ^ last }
+    }
+
+    #[inline(always)]
+    fn slot(self) -> usize {
+        let h = (self.a ^ self.b.rotate_left(32) ^ u64::from(self.len)).wrapping_mul(MIX);
+        (h >> 32) as usize % VALUE_SLOTS
+    }
+}
+
+/// An attribute value or text script has read, and, from the second time on,
 /// its V8 string. Values that are read once cost no handle.
 #[derive(Default)]
 struct ValueEntry {
-    hash: u64,
-    value: Option<(Box<str>, v8::Global<v8::String>)>,
+    digest: Digest,
+    value: Option<Slot<v8::String>>,
+    /// The contents, if the digest does not hold them.
+    text: Option<Box<str>>,
 }
 
-/// Hash of a short string, eight bytes at a time.
-#[inline]
-fn hash(s: &str) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h = s.len() as u64;
-    for chunk in s.as_bytes().chunks(8) {
-        let mut word = [0; 8];
-        word[..chunk.len()].copy_from_slice(chunk);
-        h = (h ^ u64::from_le_bytes(word))
-            .wrapping_mul(K)
-            .rotate_left(29);
+impl ValueEntry {
+    /// The string for a text with the digest of this entry.
+    #[inline(always)]
+    fn get(&self, text: &str) -> Option<&Slot<v8::String>> {
+        let value = self.value.as_ref()?;
+        (text.len() <= Digest::EXACT || self.text.as_deref() == Some(text)).then_some(value)
     }
-    h.wrapping_mul(K)
 }
 
 /// Caches that let repeated DOM calls skip hashing, copying and allocation.
 /// All are bounded and only hold strings.
 pub(crate) struct StringCaches {
     /// Name string -> atom, indexed by V8's string hash.
-    names: Vec<Option<(v8::Global<v8::String>, Atom)>>,
+    names: Vec<Option<(Slot<v8::String>, Atom)>>,
+    /// The address of a name string -> its slot in `names`. Only a hint: the
+    /// garbage collector moves strings, so the slot has to be compared.
+    known: Vec<u16>,
     /// Attribute values by content, so that no DOM change invalidates them.
     values: Vec<ValueEntry>,
     /// Atom -> `tagName` spelling.
-    tags: crate::fastmap::FastMap<Atom, v8::Global<v8::String>>,
+    tags: crate::fastmap::FastMap<Atom, Slot<v8::String>>,
+    /// Number of names interned because of [`MAX_ABSENT`].
+    absent: u16,
+}
+
+#[inline(always)]
+fn known_slot(address: usize) -> usize {
+    (address >> 3 ^ address >> 11) % 256
 }
 
 impl StringCaches {
     pub fn new() -> Self {
         StringCaches {
             names: std::iter::repeat_with(|| None).take(NAME_SLOTS).collect(),
+            known: vec![0; 256],
             values: std::iter::repeat_with(ValueEntry::default)
                 .take(VALUE_SLOTS)
                 .collect(),
             tags: Default::default(),
+            absent: 0,
         }
     }
 
-    pub fn clear(&mut self) {
-        *self = Self::new();
+    pub fn clear(&mut self, isolate: &mut v8::Isolate) {
+        let old = std::mem::replace(self, Self::new());
+        let names = old.names.into_iter().flatten().map(|(name, _)| name);
+        let values = old.values.into_iter().filter_map(|v| v.value);
+        for slot in names.chain(values).chain(old.tags.into_values()) {
+            slot.release(isolate);
+        }
+    }
+
+    /// The atom of a string object that [`StringCaches::atom`] has seen. It
+    /// has no capitals.
+    #[inline(always)]
+    pub fn known_atom<'q>(&self, q: &Quick<'q>, name: Word<'q>) -> Option<Atom> {
+        let at = self.known[known_slot(name.address())] as usize;
+        let (cached, atom) = self.names[at % NAME_SLOTS].as_ref()?;
+        (cached.word(q) == name).then_some(*atom)
+    }
+
+    /// The V8 string for a text, if there is one.
+    #[inline(always)]
+    pub fn known_value(&self, text: &str) -> Option<&Slot<v8::String>> {
+        if text.len() > MAX_CACHED_VALUE {
+            return None;
+        }
+        let digest = Digest::new(text);
+        let entry = &self.values[digest.slot()];
+        if entry.digest != digest {
+            return None;
+        }
+        entry.get(text)
+    }
+
+    /// [`StringCaches::tag_name`], if it has been asked for before.
+    #[inline(always)]
+    pub fn known_tag(&self, tag: Atom) -> Option<&Slot<v8::String>> {
+        self.tags.get(&tag)
     }
 
     /// The atom for a name given by script, ASCII-lowercased if `lower`.
@@ -134,11 +236,13 @@ impl StringCaches {
         let key: v8::Local<v8::Name> = name.into();
         let slot = key.get_identity_hash().get() as u32 as usize % NAME_SLOTS;
         if let Some((cached, atom)) = &self.names[slot] {
-            if name == *cached {
+            if cached.is(name) {
+                self.known[known_slot(ffi::address(name))] = slot as u16;
                 return Some(*atom);
             }
         }
         let cached_atom = self.names[slot].as_ref().map(|(_, atom)| *atom);
+        let absent = &mut self.absent;
         let (atom, cacheable) = with_str(scope, name, |s| {
             // The same name as a different string object, such as one made
             // by concatenation: the slot's atom answers without hashing.
@@ -155,18 +259,22 @@ impl StringCaches {
             } else {
                 s
             };
-            let atom = if create {
-                Some(doc.intern(s))
-            } else {
-                doc.atom(s)
-            };
+            let mut atom = if create { Some(doc.intern(s)) } else { doc.atom(s) };
+            if atom.is_none() && *absent < MAX_ABSENT && s.len() <= MAX_ABSENT_LEN {
+                *absent += 1;
+                atom = Some(doc.intern(s));
+            }
             // Names with capitals mean different atoms with and without
             // `lower`, so they stay out of the cache.
             (atom, !upper && s.len() <= MAX_CACHED_VALUE)
         });
         let atom = atom?;
         if cacheable {
-            self.names[slot] = Some((v8::Global::new(scope, name), atom));
+            self.known[known_slot(ffi::address(name))] = slot as u16;
+            let old = self.names[slot].replace((Slot::new(scope, name), atom));
+            if let Some((old, _)) = old {
+                old.release(scope);
+            }
         }
         Some(atom)
     }
@@ -175,29 +283,38 @@ impl StringCaches {
     #[inline]
     pub fn attr_value<'s>(
         &mut self,
-        scope: &v8::PinScope<'s, '_, ()>,
+        scope: &mut v8::PinScope<'s, '_>,
         doc: &Document,
         node: NodeId,
         name: Atom,
     ) -> Option<v8::Local<'s, v8::String>> {
-        let text = doc.attr(node, name)?;
+        doc.attr(node, name).map(|text| self.value(scope, text))
+    }
+
+    /// A text as a V8 string: one that exists already if it is short and was
+    /// asked for before.
+    pub fn value<'s>(&mut self, scope: &mut v8::PinScope<'s, '_>, text: &str) -> v8::Local<'s, v8::String> {
         if text.len() > MAX_CACHED_VALUE {
-            return Some(js_str(scope, text));
+            return js_str(scope, text);
         }
-        let hash = hash(text);
-        let entry = &mut self.values[(hash >> 32) as usize % VALUE_SLOTS];
-        if entry.hash != hash {
-            *entry = ValueEntry { hash, value: None };
-            return Some(js_str(scope, text));
-        }
-        match &entry.value {
-            Some((known, value)) if **known == *text => Some(v8::Local::new(scope, value)),
-            _ => {
-                let made = js_str(scope, text);
-                entry.value = Some((text.into(), v8::Global::new(scope, made)));
-                Some(made)
+        let digest = Digest::new(text);
+        let entry = &mut self.values[digest.slot()];
+        let again = entry.digest == digest;
+        if again {
+            if let Some(value) = entry.get(text) {
+                return value.local(scope);
             }
         }
+        let made = js_str(scope, text);
+        let new = ValueEntry {
+            digest,
+            value: again.then(|| Slot::new(scope, made)),
+            text: (again && text.len() > Digest::EXACT).then(|| text.into()),
+        };
+        if let Some(old) = std::mem::replace(entry, new).value {
+            old.release(scope);
+        }
+        made
     }
 
     /// `tagName`: uppercase for HTML elements.
@@ -212,12 +329,30 @@ impl StringCaches {
             return Some(js_str(scope, doc.atom_str(tag)));
         }
         if let Some(cached) = self.tags.get(&tag) {
-            return Some(v8::Local::new(scope, cached));
+            return Some(cached.local(scope));
         }
         let made = js_name(scope, &doc.atom_str(tag).to_ascii_uppercase());
         if self.tags.len() < MAX_TAGS {
-            self.tags.insert(tag, v8::Global::new(scope, made));
+            self.tags.insert(tag, Slot::new(scope, made));
         }
         Some(made)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digests_of_short_strings_are_exact() {
+        let all = ["", "a", "b", "aa", "ab", "ba", "aba", "abba", "abca", "abcdabcd", "abcdxabcd", "0123456789abcdef"];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(Digest::new(a) == Digest::new(b), i == j, "{a:?} {b:?}");
+            }
+        }
+        // Three bytes: first, second, last.
+        assert!(Digest::new("abc") != Digest::new("acc"));
+        assert!(Digest::new("a\0") != Digest::new("a"));
     }
 }
