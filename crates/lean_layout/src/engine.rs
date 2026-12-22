@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use lean_dom::QuirksMode;
 use lean_paint::FontContext;
-use lean_style::{BoxSizing, ComputedStyle, Contain, LengthPercentage, Size as Dim};
+use lean_style::{Appearance, BoxSizing, ComputedStyle, Contain, LengthPercentage, Size as Dim};
 
 use crate::boxes::*;
 use crate::flow::Flow;
@@ -446,18 +446,28 @@ impl<'a> Engine<'a> {
         };
         let (mut w, mut h) = (0.0, c.rows * font.line_height());
         if c.cols > 0.0 {
-            w = (width("0") * c.cols).ceil();
+            // About what other browsers make of `size` and `cols`.
+            let x = width("x");
+            w = match c.kind {
+                ControlKind::TextArea => (x * c.cols + 16.0).ceil(),
+                _ => x.round() * c.cols + (font.ascent.round() - x.round()).max(0.0),
+            };
         } else if c.measure.1 > 0 {
             let (a, n) = (c.measure.0 as usize, c.measure.1 as usize);
             w = width(self.t.text.get(a..a + n).unwrap_or("")).ceil();
         } else if b.first != NONE {
-            w = self.content_sizes(b.first).1.ceil();
+            w = self.content_sizes(b.first).1;
         }
-        if c.kind == ControlKind::Select {
-            w += 24.0;
+        if c.kind == ControlKind::Select && self.arrow(id) {
+            w += 16.0;
             h += 2.0;
         }
         (w, h)
+    }
+
+    /// Whether a drop-down list looks like one.
+    fn arrow(&self, id: u32) -> bool {
+        self.st(id).rare.appearance != Appearance::None
     }
 
     // ----- intrinsic widths -----
@@ -662,6 +672,7 @@ impl<'a> Engine<'a> {
             b.kind,
             Kind::Flex | Kind::Grid | Kind::Table | Kind::Control
         ) || b.has(PCT_H | BUTTON)
+            || crate::build::content_shift(self.st(id)).is_some()
             || crate::update::has_columns(self.st(id));
         let p = self.st(id).padding();
         let relative = [p.top, p.right, p.bottom, p.left]
@@ -815,8 +826,13 @@ impl<'a> Engine<'a> {
             last: fl.last,
             ..Default::default()
         };
-        if b.has(BUTTON) {
-            let spare = (key.h.unwrap_or(key.min_h) - h) / 2.0;
+        let shift = match b.has(BUTTON) {
+            true => Some(0.5),
+            false if b.kind == Kind::Block => crate::build::content_shift(self.st(id)),
+            false => None,
+        };
+        if let Some(part) = shift.filter(|v| *v > 0.0) {
+            let spare = (key.h.unwrap_or(key.min_h) - h) * part;
             if spare > 0.0 {
                 if full {
                     self.shift_inside(id, spare);
@@ -846,13 +862,17 @@ impl<'a> Engine<'a> {
             let cb = Cb { w: cw, h: None };
             let c = self.layout_root(b.first, cw, None, cb, full);
             let y = if area { 0.0 } else { (inner - c.h) / 2.0 };
+            let inset = match kind {
+                Some(ControlKind::Select) if self.arrow(id) => 4.0,
+                _ => 0.0,
+            };
             let c = self.t.m(b.first);
-            (c.x, c.y) = (e.left(), e.top() + y);
+            (c.x, c.y) = (e.left() + inset, e.top() + y);
         }
         let base = match kind {
-            Some(
-                ControlKind::Text | ControlKind::Select | ControlKind::Push | ControlKind::TextArea,
-            ) => Some(e.top() + space + font.above),
+            Some(ControlKind::Text | ControlKind::Select | ControlKind::Push) => {
+                Some(e.top() + space + font.above)
+            }
             // These stand on the baseline without their margin.
             Some(ControlKind::Check | ControlKind::Radio) => Some(h.unwrap_or(natural + e.y())),
             _ => None,
@@ -860,7 +880,7 @@ impl<'a> Engine<'a> {
         Laid {
             h: natural + e.y(),
             first: base,
-            last: base.filter(|_| !area),
+            last: base,
             ..Default::default()
         }
     }

@@ -954,8 +954,15 @@ impl Engine<'_> {
                 if k.is != Is::Float {
                     continue;
                 }
-                let fits =
-                    start == p || used - trail + indent + self.float_width(k.id, cw) <= r - l + EPS;
+                // The part of the word before the float needs room, too.
+                let end = k.off.clamp(p, q);
+                let before = s.width(p, self.trimmed(base, p, end, s));
+                let taken = match before > 0.0 {
+                    true => used + before,
+                    false => used - trail,
+                };
+                let fits = start == p && before <= 0.0
+                    || taken + indent + self.float_width(k.id, cw) <= r - l + EPS;
                 if fits && late.is_empty() {
                     self.place_float(k.id, fl, px, cx, cw, ch, Some(fl.y), full);
                     (l, r) = space(fl);

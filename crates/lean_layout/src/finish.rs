@@ -24,8 +24,7 @@ pub fn stacks(st: &ComputedStyle, item: bool) -> bool {
     let positioned = st.layout.position != Position::Static;
     matches!(st.layout.position, Position::Fixed | Position::Sticky)
         || st.layout.z_index != ZIndex::Auto && (positioned || item)
-        || st.rare.opacity < 1.0
-        || st.holds_fixed()
+        || st.is_isolated()
 }
 
 pub fn is_item(t: &Tree, id: u32) -> bool {
@@ -421,7 +420,8 @@ fn own_reach(b: &BoxRec, st: &ComputedStyle, ink: bool) -> Reach {
         }
         if b.has(MARKER) {
             let size = st.text.font_size;
-            r.add(-4.0 * size, 0.0, b.w, b.h.max(size * 1.5));
+            // The first line may be flat, with the marker above the item.
+            r.add(-4.0 * size, -size, b.w + 4.0 * size, b.h.max(size * 1.5));
         }
     }
     r

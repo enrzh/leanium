@@ -802,6 +802,18 @@ pub enum TransformOp {
     Skew(f32, f32),
 }
 
+/// What a property does to the layers of a page, whether or not it is painted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Effect {
+    /// Nothing.
+    #[default]
+    None,
+    /// The box is a stacking context.
+    Stacks,
+    /// The box is also the containing block of fixed boxes.
+    Contains,
+}
+
 /// `contain`, as a set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Contain(pub(crate) u8);
@@ -819,6 +831,12 @@ impl Contain {
     /// Whether all kinds of containment of `other` are there.
     pub fn has(self, other: Contain) -> bool {
         self.0 & other.0 == other.0
+    }
+}
+
+impl Field for Effect {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.hash(h)
     }
 }
 

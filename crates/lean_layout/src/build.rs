@@ -10,9 +10,9 @@ use std::rc::Rc;
 
 use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_style::{
-    BackgroundImage, ComputedStyle, Contain, ContainerType, Content, ContentItem, Display, Float,
-    LengthOrAuto, LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Quotes,
-    Rgba, Size, StyleMap, TextStyle, TextTransform, WhiteSpace, ZIndex,
+    Align, BackgroundImage, ComputedStyle, Contain, ContainerType, Content, ContentItem, Display,
+    Float, LengthOrAuto, LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position,
+    Quotes, Rgba, Size, StyleMap, TextStyle, TextTransform, WhiteSpace, ZIndex,
 };
 
 use lean_paint::IntrinsicSize;
@@ -295,6 +295,17 @@ fn accepts(parent: Kind, child: Class) -> bool {
             | (Kind::Row, Class::Part(Kind::Cell))
             | (Kind::ColumnGroup, Class::Part(Kind::Column))
     )
+}
+
+/// `align-content` of a block container: the part of the free space above its
+/// content.
+pub fn content_shift(st: &ComputedStyle) -> Option<f32> {
+    match st.rare.align_content {
+        Align::Center | Align::SpaceAround | Align::SpaceEvenly => Some(0.5),
+        Align::End | Align::FlexEnd | Align::LastBaseline => Some(1.0),
+        Align::Normal | Align::Auto => None,
+        _ => Some(0.0),
+    }
 }
 
 pub fn clips(st: &ComputedStyle) -> bool {
@@ -999,12 +1010,13 @@ impl<'a> Builder<'a> {
             || st.rare.column_count.is_some()
             || st.rare.column_width.is_some()
             || st.rare.contain.has(Contain::LAYOUT)
+            || (kind == Kind::Block && content_shift(st).is_some())
             || st.rare.contain.has(Contain::PAINT)
             || st.rare.container_type != ContainerType::Normal
         {
             rec.flags |= BFC;
         }
-        if l.position != Position::Static || st.rare.opacity < 1.0 || st.holds_fixed() {
+        if l.position != Position::Static || st.is_isolated() {
             rec.flags |= LAYER;
         }
         rec

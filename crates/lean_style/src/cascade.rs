@@ -55,6 +55,16 @@ impl Styler {
         if inline != NONE {
             matched.push(get(&inline));
         }
+        // Rules in container queries ask the parent; it is not only its
+        // inherited properties that count then.
+        let explicit = Cell::new(false);
+        matched.retain(|m| match &m.block.query {
+            None => true,
+            Some(q) => {
+                explicit.set(true);
+                !is_root && q.matches(parent_style)
+            }
+        });
 
         // The direction decides which sides logical properties set. It nearly
         // always is the parent's, so try that first.
@@ -72,7 +82,6 @@ impl Styler {
                 cascade = Cascade::new(self, &matched, own);
             }
         }
-        let explicit = Cell::new(false);
         let mut style = ComputedStyle {
             text: parent_style.text.clone(),
             custom: cascade.variables(parent_style),

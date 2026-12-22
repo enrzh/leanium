@@ -385,6 +385,18 @@ longhands! {
         /// How far the inside of the box is independent of the rest. See
         /// also [`ComputedStyle::contains`].
         "contain" contain: Contain = Contain::NONE, Contain, p::contain;
+        /// Whether the box is a stacking context.
+        "isolation" isolation: Effect = Effect::None, Isolation, p::isolation;
+        /// Only that there is one: blending is not painted.
+        "mix-blend-mode" mix_blend_mode: Effect = Effect::None, MixBlendMode, p::mix_blend_mode;
+        /// Only that there is one: filters are not painted.
+        "filter" filter: Effect = Effect::None, Filter, p::filter;
+        /// Only that there is one: filters are not painted.
+        "backdrop-filter" backdrop_filter: Effect = Effect::None, BackdropFilter, p::filter;
+        /// Only that there is one: the box is not clipped.
+        "clip-path" clip_path: Effect = Effect::None, ClipPath, p::clip_path;
+        /// What the properties that will change do to layers.
+        "will-change" will_change: Effect = Effect::None, WillChange, p::will_change;
         /// Whether container queries can ask for the size of the box.
         "container-type" container_type: ContainerType = ContainerType::Normal, ContainerType, p::container_type;
         /// Column break before the box.
@@ -548,7 +560,21 @@ impl ComputedStyle {
     /// Whether a box with this style is the containing block of fixed boxes
     /// and a stacking context, whatever its position.
     pub fn holds_fixed(&self) -> bool {
-        self.is_transformed() || self.rare.contain.0 & 3 != 0
+        let r = &*self.rare;
+        self.is_transformed()
+            || r.contain.0 & 3 != 0
+            || [r.filter, r.backdrop_filter, r.will_change].contains(&Effect::Contains)
+    }
+
+    /// Whether a box with this style is a stacking context whatever its
+    /// position.
+    pub fn is_isolated(&self) -> bool {
+        let r = &*self.rare;
+        let effects = [r.isolation, r.mix_blend_mode, r.clip_path, r.will_change];
+        r.opacity < 1.0
+            || self.holds_fixed()
+            || effects != [Effect::None; 4]
+            || !r.mask_image.is_empty()
     }
 
     /// The four margins.

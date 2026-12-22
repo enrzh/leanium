@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::declarations::{parse_body, parse_declaration, Block, BlockBuilder};
 use crate::dropped::{Counter, DroppedCss};
-use crate::media::{parse_list, supports_condition, MediaQueryList};
+use crate::media::{parse_list, supports_condition, MediaQueryList, StyleQuery};
 use crate::parse::{self as p, err, Env, Res};
 use crate::selector::{clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Selectors};
 use crate::values::FontStyle;
@@ -160,6 +160,7 @@ impl Stylesheet {
             sheet: &mut sheet,
             builder: BlockBuilder::new(Rc::new(env)),
             condition: 0,
+            query: None,
             layer: 0,
             nested: false,
             namespaces: Namespaces::default(),
@@ -216,6 +217,7 @@ struct SheetParser<'s> {
     sheet: &'s mut Stylesheet,
     builder: BlockBuilder,
     condition: u32,
+    query: Option<Rc<StyleQuery>>,
     layer: u32,
     nested: bool,
     namespaces: Namespaces,
@@ -233,9 +235,8 @@ enum AtRule {
     FontFace,
     Keyframes(Rc<str>),
     Property(Rc<str>),
-    /// The query is only checked for being there: container sizes are not
-    /// known while styling, so the rules inside never apply.
-    Container,
+    /// `None` if the rules inside never apply.
+    Container(Option<StyleQuery>),
     Namespace(Option<Name>, Name),
 }
 
@@ -273,9 +274,11 @@ impl SheetParser<'_> {
             return;
         };
         if !self.builder.is_empty() {
+            let mut block = self.builder.finish();
+            block.query = self.query.clone();
             self.sheet.rules.push(StyleRule {
                 selectors: selectors.clone(),
-                block: Rc::new(self.builder.finish()),
+                block: Rc::new(block),
                 condition: self.condition,
                 layer: self.layer,
             });
@@ -370,7 +373,12 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
     fn parse_block(&mut self, prelude: AtRule, _: &ParserState, input: &mut Parser<'i>) -> Res<()> {
         self.flush();
         match prelude {
-            AtRule::Container => while input.next().is_ok() {},
+            AtRule::Container(None) => while input.next().is_ok() {},
+            AtRule::Container(Some(query)) => {
+                let outer = self.query.replace(Rc::new(query));
+                self.rules(input, self.condition, self.layer);
+                self.query = outer;
+            }
             AtRule::Media(query) => {
                 self.sheet.conditions.push(MediaCondition {
                     parent: self.condition,
@@ -452,9 +460,11 @@ impl SheetParser<'_> {
             return err();
         }
         if is("container") {
-            input.next()?;
-            while input.next().is_ok() {}
-            return Ok(AtRule::Container);
+            if input.is_exhausted() {
+                return err();
+            }
+            let query = StyleQuery::parse(input, self.query.as_ref());
+            return Ok(AtRule::Container(query));
         }
         if is("media") {
             return Ok(AtRule::Media(parse_list(input)));

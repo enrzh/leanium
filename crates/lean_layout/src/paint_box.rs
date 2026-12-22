@@ -96,8 +96,9 @@ pub fn radii(st: &ComputedStyle, r: Rect) -> CornerRadii {
 fn untouched(st: &ComputedStyle) -> bool {
     let v = &st.visual;
     let edge = lean_style::Color::Rgba(CONTROL_EDGE);
-    v.border_top_width == 1.0
-        && v.border_bottom_width == 1.0
+    let w = v.border_top_width;
+    (w == 1.0 || w == 2.0)
+        && v.border_bottom_width == w
         && [
             v.border_top_color,
             v.border_right_color,
@@ -355,6 +356,8 @@ impl Painter<'_> {
             true => self.t.collapsed_border(id).copied(),
             false => None,
         };
+        let st = self.st(id);
+        let thin = st.rare.appearance != Appearance::None && untouched(st);
         let sides = [0u8, 1, 2, 3].map(|i| {
             let (from, side) = collapsed.map_or((id, i), |c| c.from[i as usize]);
             let st = self.st(from);
@@ -365,7 +368,9 @@ impl Painter<'_> {
                 2 => (v.border_bottom_style, v.border_bottom_color),
                 _ => (v.border_left_style, v.border_left_color),
             };
-            border_side(e.border[i as usize], style, color(c, st), i)
+            let w = e.border[i as usize];
+            let w = if thin { w.min(1.0) } else { w };
+            border_side(w, style, color(c, st), i)
         });
         if sides.iter().any(|s| s.width > 0.0 && s.color.a > 0) {
             self.list.border(Border {

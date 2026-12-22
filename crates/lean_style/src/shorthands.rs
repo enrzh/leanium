@@ -237,6 +237,9 @@ const PREFIXED: &[PropertyId] = &[
     P::ColumnRuleColor,
     P::ColumnSpan,
     P::UserSelect,
+    P::Filter,
+    P::BackdropFilter,
+    P::ClipPath,
 ];
 
 impl Property {

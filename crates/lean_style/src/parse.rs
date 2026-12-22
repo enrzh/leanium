@@ -47,6 +47,8 @@ pub(crate) struct Cx<'a> {
     /// The font size derives from a keyword / from the parent's size.
     pub size_keyword: Cell<bool>,
     pub size_relative: Cell<bool>,
+    /// What the names in a relative colour stand for.
+    pub channels: Cell<Option<Channels>>,
     /// Quirk: unitless numbers are px for the property being parsed.
     pub unitless: Cell<bool>,
 }
@@ -63,7 +65,25 @@ pub(crate) fn finite(v: f32) -> f32 {
     }
 }
 
+/// The origin colour of a relative one: its channels by name, then its alpha.
+#[derive(Clone, Copy)]
+pub(crate) struct Channels {
+    names: [&'static str; 3],
+    values: [f32; 3],
+    alpha: f32,
+}
+
 impl<'a> Cx<'a> {
+    /// The number a channel name stands for.
+    fn channel(&self, name: &str) -> Option<f32> {
+        let c = self.channels.get()?;
+        if name.eq_ignore_ascii_case("alpha") {
+            return Some(c.alpha);
+        }
+        let i = c.names.iter().position(|n| name.eq_ignore_ascii_case(n))?;
+        Some(finite(c.values[i]))
+    }
+
     /// A context for validating declarations before any element is known.
     pub fn probe(env: &'a Env, parent: &'a TextStyle) -> Self {
         Cx {
@@ -79,6 +99,7 @@ impl<'a> Cx<'a> {
             dependent: Cell::new(false),
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
+            channels: Cell::new(None),
             unitless: Cell::new(false),
         }
     }
@@ -381,7 +402,10 @@ fn calc_value(input: &mut Parser, cx: &Cx) -> Res<Calc> {
             _ if name.eq_ignore_ascii_case("e") => Ok(Calc::Num(std::f32::consts::E)),
             _ if name.eq_ignore_ascii_case("infinity") => Ok(Calc::Num(MAX_LENGTH)),
             _ if name.eq_ignore_ascii_case("-infinity") => Ok(Calc::Num(-MAX_LENGTH)),
-            _ => err(),
+            _ => cx
+                .channel(&name)
+                .map(Calc::Num)
+                .ok_or_else(|| ParseError::custom(())),
         },
         _ => err(),
     }
@@ -394,7 +418,7 @@ fn calc_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
         return input.parse_nested_block(|i| calc_sum(i, cx));
     }
     if !(is("min") || is("max") || is("clamp")) {
-        return err();
+        return input.parse_nested_block(|i| math_function(name, i, cx));
     }
     let mut args = input.parse_nested_block(|i| i.parse_comma_separated(|i| calc_sum(i, cx)))?;
     if args.len() > MAX_CALC_TERMS {
@@ -412,6 +436,67 @@ fn calc_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
         return extreme(args, false);
     }
     extreme(args, is("min"))
+}
+
+/// The math functions that need the values of their arguments right away. With
+/// percentages, which are only known in layout, they are not supported.
+fn math_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
+    let is = |s: &str| name.eq_ignore_ascii_case(s);
+    let mut strategy = "nearest";
+    if is("round") {
+        for s in ["nearest", "up", "down", "to-zero"] {
+            if try_word(input, s) {
+                strategy = s;
+                input.expect_comma()?;
+                break;
+            }
+        }
+    }
+    let args = input.parse_comma_separated(|i| calc_sum(i, cx))?;
+    let lengths = matches!(args.first(), Some(Calc::Len(_)));
+    let mut v = Vec::with_capacity(args.len().min(8));
+    for a in args {
+        v.push(match a {
+            Calc::Num(n) if !lengths => n,
+            Calc::Len(CalcNode::Linear { px, percent: 0.0 }) if lengths => px,
+            _ => return err(),
+        });
+    }
+    let same = |n: f32| match lengths {
+        true => Calc::Len(linear(finite(n), 0.0)),
+        false => Calc::Num(finite(n)),
+    };
+    let number = |n: f32| match lengths {
+        true => err(),
+        false => Ok(Calc::Num(finite(n))),
+    };
+    match v[..] {
+        [a] if is("abs") => Ok(same(a.abs())),
+        [a] if is("sign") => Ok(Calc::Num(if a == 0.0 { 0.0 } else { a.signum() })),
+        [a] if is("sqrt") => number(a.sqrt()),
+        [a] if is("exp") => number(a.exp()),
+        [a] if is("log") => number(a.ln()),
+        [a, b] if is("log") => number(a.ln() / b.ln()),
+        [a, b] if is("pow") => number(a.powf(b)),
+        [a, b] if is("rem") => Ok(same(a % b)),
+        [a, b] if is("mod") => Ok(same(a - b * (a / b).floor())),
+        [a] if is("round") && !lengths => Ok(same(round_to(a, 1.0, strategy))),
+        [a, b] if is("round") => Ok(same(round_to(a, b, strategy))),
+        [_, ..] if is("hypot") => Ok(same(v.iter().map(|a| a * a).sum::<f32>().sqrt())),
+        _ => err(),
+    }
+}
+
+fn round_to(a: f32, step: f32, strategy: &str) -> f32 {
+    let step = step.abs();
+    let n = a / step;
+    step * match strategy {
+        "up" => n.ceil(),
+        "down" => n.floor(),
+        "to-zero" => n.trunc(),
+        // Halves go up, also below zero.
+        _ => (n + 0.5).floor(),
+    }
 }
 
 fn extreme(args: Vec<Calc>, min: bool) -> Res<Calc> {
@@ -504,6 +589,7 @@ pub(crate) fn length(input: &mut Parser, cx: &Cx) -> Res<f32> {
 
 pub(crate) fn number(input: &mut Parser, cx: &Cx) -> Res<f32> {
     match input.next()?.clone() {
+        Token::Ident(name) => cx.channel(&name).ok_or_else(|| ParseError::custom(())),
         Token::Number { value, .. } => Ok(finite(value)),
         Token::Function(name) => match calc_function(&name, input, cx)? {
             Calc::Num(n) => Ok(n),
@@ -1205,7 +1291,7 @@ fn hue(input: &mut Parser, cx: &Cx) -> Res<f32> {
 
 fn alpha(input: &mut Parser, cx: &Cx) -> Res<f32> {
     if input.is_exhausted() {
-        return Ok(1.0);
+        return Ok(cx.channels.get().map_or(1.0, |c| c.alpha));
     }
     match input.next()? {
         Token::Comma | Token::Delim('/') => {}
@@ -1214,7 +1300,71 @@ fn alpha(input: &mut Parser, cx: &Cx) -> Res<f32> {
     channel(input, cx, 1.0).map(|a| a.clamp(0.0, 1.0))
 }
 
+/// The channels of a colour in the units that the function `name` takes; `i`
+/// is after the colour.
+fn channels(name: &str, c: Rgba, i: &mut Parser) -> Res<Channels> {
+    let is = |k: &str| name.eq_ignore_ascii_case(k);
+    let unit = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0);
+    let of = |space: MixSpace| space.components(unit).0;
+    let (names, values) = match () {
+        _ if is("rgb") || is("rgba") => (["r", "g", "b"], unit.map(|v| v * 255.0)),
+        _ if is("hsl") || is("hsla") => {
+            let [h, s, l] = of(MixSpace::Hsl);
+            (["h", "s", "l"], [h, s * 100.0, l * 100.0])
+        }
+        _ if is("hwb") => {
+            let [h, w, b] = of(MixSpace::Hwb);
+            (["h", "w", "b"], [h, w * 100.0, b * 100.0])
+        }
+        _ if is("lab") => (["l", "a", "b"], of(MixSpace::Lab)),
+        _ if is("oklab") => (["l", "a", "b"], of(MixSpace::Oklab)),
+        _ if is("lch") => (["l", "c", "h"], of(MixSpace::Lch)),
+        _ if is("oklch") => (["l", "c", "h"], of(MixSpace::Oklch)),
+        _ if is("color") => {
+            let start = i.state();
+            let space = i.expect_ident_cloned()?;
+            i.reset(&start);
+            let is = |k: &str| space.eq_ignore_ascii_case(k);
+            let light = unit.map(ungamma);
+            match () {
+                _ if is("srgb-linear") => (["r", "g", "b"], light),
+                _ if is("xyz") || is("xyz-d65") => (["x", "y", "z"], unmul(XYZ_D65_TO_RGB, light)),
+                _ if is("xyz-d50") => (["x", "y", "z"], unmul(XYZ_D50_TO_RGB, light)),
+                _ => (["r", "g", "b"], unit),
+            }
+        }
+        _ => return err(),
+    };
+    let alpha = f32::from(c.a) / 255.0;
+    Ok(Channels {
+        names,
+        values,
+        alpha,
+    })
+}
+
 fn color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
+    if !try_word(i, "from") {
+        // Names of an outer colour mean nothing in here.
+        let outer = cx.channels.take();
+        let c = plain_color_function(name, i, cx);
+        cx.channels.set(outer);
+        return c;
+    }
+    let origin = match color(i, cx)? {
+        Color::Rgba(c) => c,
+        Color::Current => {
+            cx.dependent.set(true);
+            cx.parent.color
+        }
+    };
+    let outer = cx.channels.replace(Some(channels(name, origin, i)?));
+    let c = plain_color_function(name, i, cx);
+    cx.channels.set(outer);
+    c
+}
+
+fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
     let is = |k: &str| name.eq_ignore_ascii_case(k);
     let comma = |i: &mut Parser| {
         let _ = i.try_parse(|i| i.expect_comma());
@@ -2215,7 +2365,108 @@ pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
     Ok(vec![TransformOp::Rotate(degrees)].into())
 }
 
-/// `break-before` and `break-after`; what only concerns pages is `auto`.
+pub(crate) fn isolation(input: &mut Parser, _: &Cx) -> Res<Effect> {
+    ident(input, |s| match () {
+        _ if s.eq_ignore_ascii_case("auto") => Some(Effect::None),
+        _ if s.eq_ignore_ascii_case("isolate") => Some(Effect::Stacks),
+        _ => None,
+    })
+}
+
+pub(crate) fn mix_blend_mode(input: &mut Parser, _: &Cx) -> Res<Effect> {
+    const MODES: [&str; 17] = [
+        "multiply",
+        "screen",
+        "overlay",
+        "darken",
+        "lighten",
+        "color-dodge",
+        "color-burn",
+        "hard-light",
+        "soft-light",
+        "difference",
+        "exclusion",
+        "hue",
+        "saturation",
+        "color",
+        "luminosity",
+        "plus-darker",
+        "plus-lighter",
+    ];
+    ident(input, |s| match () {
+        _ if s.eq_ignore_ascii_case("normal") => Some(Effect::None),
+        _ if MODES.iter().any(|m| s.eq_ignore_ascii_case(m)) => Some(Effect::Stacks),
+        _ => None,
+    })
+}
+
+/// `none` or anything made of functions, images and words.
+fn effect(input: &mut Parser, words: bool, effect: Effect) -> Res<Effect> {
+    if try_word(input, "none") {
+        return Ok(Effect::None);
+    }
+    loop {
+        match input.next()?.clone() {
+            Token::Function(_) => input.parse_nested_block(|i| -> Res<()> {
+                while i.next().is_ok() {}
+                Ok(())
+            })?,
+            Token::UnquotedUrl(_) => {}
+            Token::Ident(_) if words => {}
+            _ => return err(),
+        }
+        if input.is_exhausted() {
+            return Ok(effect);
+        }
+    }
+}
+
+pub(crate) fn filter(input: &mut Parser, _: &Cx) -> Res<Effect> {
+    effect(input, false, Effect::Contains)
+}
+
+pub(crate) fn clip_path(input: &mut Parser, _: &Cx) -> Res<Effect> {
+    effect(input, true, Effect::Stacks)
+}
+
+pub(crate) fn will_change(input: &mut Parser, _: &Cx) -> Res<Effect> {
+    const STACKS: [&str; 9] = [
+        "opacity",
+        "position",
+        "z-index",
+        "isolation",
+        "mix-blend-mode",
+        "clip-path",
+        "mask",
+        "mask-image",
+        "view-transition-name",
+    ];
+    const CONTAINS: [&str; 9] = [
+        "transform",
+        "translate",
+        "rotate",
+        "scale",
+        "perspective",
+        "transform-style",
+        "filter",
+        "backdrop-filter",
+        "contain",
+    ];
+    let all = input.parse_comma_separated(|i| {
+        let name = i.expect_ident()?;
+        let is = |list: &[&str]| list.iter().any(|n| name.eq_ignore_ascii_case(n));
+        Ok(match () {
+            _ if is(&CONTAINS) => Effect::Contains,
+            _ if is(&STACKS) => Effect::Stacks,
+            _ => Effect::None,
+        })
+    })?;
+    let most = |e| all.contains(&e).then_some(e);
+    Ok(most(Effect::Contains)
+        .or(most(Effect::Stacks))
+        .unwrap_or_default())
+}
+
 pub(crate) fn contain(input: &mut Parser, _: &Cx) -> Res<Contain> {
     let one = |s: &str| {
         let is = |k: &str| s.eq_ignore_ascii_case(k);

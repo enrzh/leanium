@@ -98,7 +98,7 @@ fn style_record_is_small() {
         std::mem::size_of::<VisualStyle>()
     );
     assert!(
-        std::mem::size_of::<RareStyle>() <= 696,
+        std::mem::size_of::<RareStyle>() <= 704,
         "{}",
         std::mem::size_of::<RareStyle>()
     );
@@ -698,6 +698,32 @@ fn nesting_bombs_are_bounded() {
         "@media screen { p { ".repeat(100_000)
     ))
     .style("x");
+}
+
+#[test]
+fn relative_colors() {
+    let c = |r, g, b, a| Rgba { r, g, b, a };
+    for (css, want) in [
+        ("rgb(from #0a141e80 r g b)", c(10, 20, 30, 128)),
+        ("rgb(from rgb(10 20 30) r g b / .5)", c(10, 20, 30, 128)),
+        (
+            "rgb(from rgb(10 20 30) b calc(g * 2) 0 / alpha)",
+            c(30, 40, 0, 255),
+        ),
+        ("hsl(from red calc(h + 120) s l)", c(0, 255, 0, 255)),
+        ("hwb(from lime h w b)", c(0, 255, 0, 255)),
+        ("oklch(from #336699 l c h)", c(0x33, 0x66, 0x99, 255)),
+        ("lab(from #336699 l a b)", c(0x33, 0x66, 0x99, 255)),
+        ("oklch(from #336699 1 0 h)", c(255, 255, 255, 255)),
+        ("color(from #336699 srgb r g b / 0)", c(0x33, 0x66, 0x99, 0)),
+        ("color(from #336699 xyz x y z)", c(0x33, 0x66, 0x99, 255)),
+        ("rgb(from hsl(from red h s l) r g b)", c(255, 0, 0, 255)),
+        // Not valid: a name from another space, or without an origin.
+        ("rgb(from red h g b)", c(1, 2, 3, 255)),
+        ("rgb(r g b)", c(1, 2, 3, 255)),
+    ] {
+        assert_eq!(color(css), want, "{css}");
+    }
 }
 
 #[test]
@@ -1783,4 +1809,87 @@ fn quirky_tables_take_the_color_of_the_body() {
     assert_eq!(p.style("c").text.font_size, 16.0);
     let p = Page::new(html);
     assert_eq!(p.style("c").text.color, Rgba::rgb(255, 0, 0));
+}
+
+#[test]
+fn style_queries_ask_the_parent() {
+    let p = sheet(
+        "body { --caps: true; --two: a  b } #y { --caps: no }\
+         p { @container style(--caps: true) { text-transform: uppercase; b { left: 9px } } }\
+         @container style(--two: a b) and (not style(--none)) { #x { top: 1px } }\
+         @container style((--none) or (--caps)) { #x { right: 2px } }\
+         @container style(--none) { #x { top: 3px } }\
+         @container style(--caps: true) and (width > 1px) { #x { top: 4px } }\
+         @container style(--caps: true) { @container style(--none) { #x { top: 5px } } }\
+         @container named style(--caps: true) { #x { top: 6px } }\
+         html { @container (not style(--none)) { top: 7px } }",
+    );
+    let x = p.style("x");
+    assert_eq!((&x.layout.top, &x.layout.right), (&px(1.0), &px(2.0)));
+    // Its own value is only for its children.
+    assert_eq!(p.style("y").text.text_transform, TextTransform::Uppercase);
+}
+
+#[test]
+fn effects_make_stacking_contexts() {
+    let p = |css: &str| sheet(&format!("#x {{ {css} }}")).style("x").clone();
+    for css in [
+        "isolation: isolate",
+        "mix-blend-mode: multiply",
+        "clip-path: polygon(0 0, 1px 1px) border-box",
+        "will-change: color, opacity",
+        "opacity: .5",
+        "mask-image: url(x)",
+    ] {
+        assert!(p(css).is_isolated() && !p(css).holds_fixed(), "{css}");
+    }
+    for css in [
+        "filter: blur(1px) url(x)",
+        "-webkit-backdrop-filter: blur(1px)",
+        "will-change: transform",
+    ] {
+        assert!(p(css).is_isolated() && p(css).holds_fixed(), "{css}");
+    }
+    for css in [
+        "filter: none; clip-path: none; mix-blend-mode: normal; will-change: auto, color",
+        "filter: blur; isolation: no; mix-blend-mode: x",
+        "isolation: isolate; @supports (filter: blur(1px)) { filter: blur(1px) } isolation: auto",
+    ] {
+        assert!(!p(css).is_isolated(), "{css}");
+    }
+}
+
+#[test]
+fn math_functions() {
+    let p = |v: &str| {
+        sheet(&format!("#x {{ left: {v} }}"))
+            .style("x")
+            .layout
+            .left
+            .clone()
+    };
+    for (v, want) in [
+        ("mod(18px, 5px)", 3.0),
+        ("mod(-18px, 5px)", 2.0),
+        ("rem(-18px, 5px)", -3.0),
+        ("round(up, 101px, 10px)", 110.0),
+        ("round(17px, 5px)", 15.0),
+        ("round(to-zero, -17px, 5px)", -15.0),
+        ("calc(round(2.6) * 1px)", 3.0),
+        ("abs(-2em)", 32.0),
+        ("calc(1px * sign(-3px))", -1.0),
+        ("hypot(3px, 4px)", 5.0),
+        ("calc(1px * pow(2, 3) + 1px * sqrt(9))", 11.0),
+    ] {
+        assert_eq!(p(v), px(want), "{v}");
+    }
+    for v in [
+        "mod(1px, 1)",
+        "abs(5%)",
+        "sqrt(4px)",
+        "mod(1px)",
+        "calc(1px * mod(1, 0) / 0)",
+    ] {
+        let _ = p(v);
+    }
 }

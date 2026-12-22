@@ -1463,3 +1463,53 @@ fn containment_and_sizes() {
     assert_eq!((d.y, d.width), (a.height, 0.0));
     assert!(d.height > 40.0);
 }
+
+#[test]
+fn control_sizes() {
+    let p = page(
+        "<style>input,textarea{font-size:10px}</style><input id=a size=10><input id=b size=20>
+         <button id=c style='padding:3px;border:0'>Go</button><button id=d>Go</button>
+         <select id=e><option>One</select><select id=f style='appearance:none'><option>One</select>",
+    );
+    let w = |id| p.rect(id).width;
+    // Every letter counts the same, plus something once.
+    let x = (w("b") - w("a")) / 10.0;
+    assert!(x == x.round() && x > 3.0);
+    assert!(w("a") >= 10.0 * x + 6.0 && w("a") < 11.0 * x + 14.0);
+    assert!((w("d") - w("c") - 10.0).abs() < 0.01);
+    assert!((w("e") - w("f") - 16.0).abs() < 0.01);
+}
+
+#[test]
+fn align_content_of_blocks() {
+    let p = page(
+        "<div style='height:60px;align-content:center'><div id=a style='height:20px'></div></div>
+         <div style='height:60px;align-content:end'><p id=b>x</p></div>
+         <div style='height:10px;align-content:end'><div id=c style='height:20px'></div></div>",
+    );
+    assert_eq!((p.rect("a").y, p.rect("b").y), (20.0, 84.0));
+    assert_eq!(p.rect("c").y, 120.0);
+}
+
+#[test]
+fn floats_after_a_word_that_leaves_no_room() {
+    let p = page(
+        "<div style='width:300px'><div id=a>aaaa bbbb cccc dddd eeee <b id=t style='display:inline-block;width:40px'></b
+         ><i id=f style='float:right;width:80px'>q</i></div></div>",
+    );
+    let text = page(
+        "<div style='width:300px'><div id=a>aaaa bbbb cccc dddd eeee <b id=t>fffff</b><i id=f
+         style='float:right;width:80px'>q</i></div></div>",
+    );
+    for p in [p, text] {
+        assert_eq!((p.rect("a").height, p.rect("f").y), (20.0, 20.0));
+    }
+}
+
+#[test]
+fn isolated_boxes_are_below_their_negative_layers() {
+    let p = page(&format!(
+        "<div style='isolation:isolate;{BOX}red'><div style='position:relative;z-index:-1;{BOX}blue'></div></div>"
+    ));
+    assert_eq!(p.fills(), [RED, BLUE]);
+}

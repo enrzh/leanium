@@ -89,14 +89,15 @@ input, select, textarea, button {
   text-indent: 0; text-shadow: none; text-align: start; font: 13.3333px Arial, sans-serif; color: FieldText; cursor: text
 }
 input, textarea, select { background-color: Field }
-/* Layout rounds the corners of controls that keep these borders and colours. */
-input { padding: 2px 3px; border: 1px solid #8c9097; white-space: pre; overflow: clip }
-textarea { padding: 2px 3px; border: 1px solid #8c9097; font-family: monospace; white-space: pre-wrap; overflow: auto; overflow-wrap: break-word }
-select { padding: 0 3px; border: 1px solid #8c9097; box-sizing: border-box; white-space: pre; cursor: default }
+/* Layout rounds the corners of controls that keep these borders and colours,
+   and draws the wide ones as thin lines. */
+input { padding: 1px 2px; border: 2px solid #8c9097; white-space: pre; overflow: clip }
+textarea { vertical-align: text-bottom; padding: 2px; border: 1px solid #8c9097; font-family: monospace; white-space: pre-wrap; overflow: auto; overflow-wrap: break-word }
+select { padding: 0; border: 1px solid #8c9097; box-sizing: border-box; white-space: pre; cursor: default }
 option { display: block; white-space: nowrap }
 select option, select optgroup, datalist option { display: none }
 button, input[type=button i], input[type=submit i], input[type=reset i] {
-  box-sizing: border-box; padding: 2px 8px; border: 1px solid #8c9097;
+  box-sizing: border-box; padding: 1px 6px; border: 2px solid #8c9097;
   background-color: #f1f3f5; color: ButtonText; text-align: center; cursor: default; white-space: pre
 }
 button { white-space: normal }
@@ -106,7 +107,7 @@ input[type=checkbox i], input[type=radio i] {
 }
 input[type=radio i] { margin: 3px 3px 0 5px; border-radius: 50% }
 input[type=image i] { padding: 0; border: 0; background: none; cursor: pointer }
-input[type=file i] { border: 0; background: none; padding: 0 }
+input[type=file i] { border: 0; background: none; padding: 3px 0; width: 19em }
 input[type=range i] { width: 129px; height: 16px; margin: 2px; padding: 0; border: 0; background: none }
 input[type=color i] { width: 50px; height: 27px; box-sizing: border-box }
 input[type=search i] { box-sizing: border-box }

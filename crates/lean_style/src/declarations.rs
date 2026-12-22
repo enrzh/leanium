@@ -7,6 +7,7 @@ use cssparser::{
     RuleBodyItemParser, RuleBodyParser, Token,
 };
 
+use crate::media::StyleQuery;
 use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
 use crate::shorthands::{parse_property, Property};
@@ -62,6 +63,8 @@ pub(crate) struct Block {
     decls: Box<[Decl]>,
     /// `decls[..normal]` are normal, the rest is `!important`.
     normal: usize,
+    /// What the parent has to be like.
+    pub query: Option<Rc<StyleQuery>>,
 }
 
 impl Block {
@@ -118,6 +121,7 @@ impl BlockBuilder {
         Block {
             decls: self.normal.drain(..).collect(),
             normal,
+            query: None,
         }
     }
 
@@ -283,6 +287,18 @@ impl<'i> DeclarationParser<'i> for BodyParser<'_> {
     }
 }
 
+/// Effects that are not painted; they only change the order of layers and
+/// where fixed boxes belong.
+fn only_stacks(name: &str) -> bool {
+    let name = match name.get(..8) {
+        Some(p) if p.eq_ignore_ascii_case("-webkit-") => &name[8..],
+        _ => name,
+    };
+    ["filter", "backdrop-filter", "mix-blend-mode", "clip-path"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
+}
+
 /// Adds a declaration whose value is the rest of the input.
 pub(crate) fn parse_declaration(
     name: &str,
@@ -293,6 +309,10 @@ pub(crate) fn parse_declaration(
     while input.next_including_whitespace_and_comments().is_ok() {}
     let text = input.slice_from(start);
     if builder.add(name, text) {
+        if builder.collect_dropped && only_stacks(name) && !text.trim().starts_with("none") {
+            let dropped = (true, name.into(), text.trim().into());
+            builder.dropped.push(dropped);
+        }
         return Ok(());
     }
     // With a block this is a nested rule such as `a:hover { }`.
@@ -349,5 +369,6 @@ pub(crate) fn parse_style_attribute(text: &str, env: &Rc<Env>) -> Block {
 
 /// Whether `name: value` is supported, for `@supports`.
 pub(crate) fn supports(name: &str, value: &str) -> bool {
-    BlockBuilder::new(Rc::default()).add(name, value)
+    // Pages have to know that these are not painted.
+    !only_stacks(name) && BlockBuilder::new(Rc::default()).add(name, value)
 }

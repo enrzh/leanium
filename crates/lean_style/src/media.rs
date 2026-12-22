@@ -1,9 +1,11 @@
 //! Media queries and `@supports` conditions.
 
+use std::rc::Rc;
+
 use cssparser::{Parser, Token};
 
 use crate::parse::{self as p, err, Cx, Env, Res};
-use crate::properties::TextStyle;
+use crate::properties::{ComputedStyle, TextStyle};
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Deepest nesting of parentheses in a condition.
@@ -42,6 +44,8 @@ enum Condition {
     Dark(bool),
     /// `(orientation: landscape)` when true.
     Landscape(bool),
+    /// `style(--name: value)` or `style(--name)` in a container query.
+    Custom(Rc<str>, Option<Rc<str>>),
     /// Not understood: false, and its negation is false too.
     Unknown,
 }
@@ -96,11 +100,15 @@ impl Query {
 impl Condition {
     /// Three-valued: `None` is unknown.
     fn eval(&self, cx: &StyleContext) -> Option<bool> {
-        let (w, h) = cx.viewport;
+        self.walk(&|c| c.test(cx))
+    }
+
+    /// Combines what `leaf` says about the parts.
+    fn walk(&self, leaf: &dyn Fn(&Condition) -> Option<bool>) -> Option<bool> {
         match self {
-            Condition::Not(c) => c.eval(cx).map(|b| !b),
+            Condition::Not(c) => c.walk(leaf).map(|b| !b),
             Condition::And(v) => {
-                let r: Vec<_> = v.iter().map(|c| c.eval(cx)).collect();
+                let r: Vec<_> = v.iter().map(|c| c.walk(leaf)).collect();
                 if r.contains(&Some(false)) {
                     Some(false)
                 } else if r.contains(&None) {
@@ -110,7 +118,7 @@ impl Condition {
                 }
             }
             Condition::Or(v) => {
-                let r: Vec<_> = v.iter().map(|c| c.eval(cx)).collect();
+                let r: Vec<_> = v.iter().map(|c| c.walk(leaf)).collect();
                 if r.contains(&Some(true)) {
                     Some(true)
                 } else if r.contains(&None) {
@@ -119,6 +127,13 @@ impl Condition {
                     Some(false)
                 }
             }
+            c => leaf(c),
+        }
+    }
+
+    fn test(&self, cx: &StyleContext) -> Option<bool> {
+        let (w, h) = cx.viewport;
+        match self {
             Condition::Range(f, op, v) => {
                 let actual = match f {
                     Feature::Width => w,
@@ -137,9 +152,96 @@ impl Condition {
             Condition::Fixed(b) => Some(*b),
             Condition::Dark(d) => Some((cx.color_scheme == ColorScheme::Dark) == *d),
             Condition::Landscape(l) => Some((w > h) == *l),
-            Condition::Unknown => None,
+            _ => None,
         }
     }
+
+    fn any(&self, test: &dyn Fn(&Condition) -> bool) -> bool {
+        match self {
+            Condition::Not(c) => c.any(test),
+            Condition::And(v) | Condition::Or(v) => v.iter().any(|c| c.any(test)),
+            c => test(c),
+        }
+    }
+}
+
+/// An `@container` rule that asks for custom properties, and the ones it is
+/// in. Every element is a container for these, so the parent answers.
+#[derive(Debug)]
+pub(crate) struct StyleQuery {
+    pub outer: Option<Rc<StyleQuery>>,
+    condition: Condition,
+}
+
+impl StyleQuery {
+    /// Reads all of the prelude. `None` if the rule can never apply: sizes
+    /// are not known while styling, and names are not kept.
+    pub fn parse(input: &mut Parser, outer: Option<&Rc<StyleQuery>>) -> Option<StyleQuery> {
+        let condition = input
+            .try_parse(|i| -> Res<Condition> {
+                let c = condition(i, 0, &container_feature)?;
+                i.expect_exhausted()?;
+                Ok(c)
+            })
+            .ok();
+        while input.next().is_ok() {}
+        let condition = condition.filter(|c| c.any(&|c| matches!(c, Condition::Custom(..))))?;
+        Some(StyleQuery {
+            outer: outer.cloned(),
+            condition,
+        })
+    }
+
+    pub fn matches(&self, container: &ComputedStyle) -> bool {
+        let leaf = |c: &Condition| {
+            let Condition::Custom(name, want) = c else {
+                return None;
+            };
+            let has = container.custom.as_ref().and_then(|c| c.get(name));
+            Some(match want {
+                None => has.is_some(),
+                Some(v) if v.eq_ignore_ascii_case("initial") => has.is_none(),
+                Some(v) => has.is_some_and(|h| h.split_whitespace().eq(v.split_whitespace())),
+            })
+        };
+        self.condition.walk(&leaf) == Some(true)
+            && self.outer.as_ref().is_none_or(|o| o.matches(container))
+    }
+}
+
+/// What is in one pair of parentheses of a container query.
+fn container_feature(input: &mut Parser, function: Option<&str>) -> Condition {
+    if !function.is_some_and(|f| f.eq_ignore_ascii_case("style")) {
+        return consume_unknown(input);
+    }
+    match input.try_parse(custom_feature) {
+        Ok(c) => c,
+        Err(_) => condition(input, 1, &|i, function| match function {
+            None => i.try_parse(custom_feature).unwrap_or(Condition::Unknown),
+            Some(_) => Condition::Unknown,
+        })
+        .unwrap_or(Condition::Unknown),
+    }
+}
+
+fn custom_feature(input: &mut Parser) -> Res<Condition> {
+    let name = input.expect_ident_cloned()?;
+    if !name.starts_with("--") {
+        return err();
+    }
+    let name = (&*name).into();
+    if input.is_exhausted() {
+        return Ok(Condition::Custom(name, None));
+    }
+    input.expect_colon()?;
+    let start = input.position();
+    while input.next().is_ok() {}
+    let value = input.slice_from(start).trim();
+    // References would have to be resolved on the container.
+    if crate::vars::has_substitution(value) {
+        return Ok(Condition::Unknown);
+    }
+    Ok(Condition::Custom(name, Some(value.into())))
 }
 
 pub(crate) fn parse_list(input: &mut Parser) -> MediaQueryList {
