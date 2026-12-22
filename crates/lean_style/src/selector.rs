@@ -1,19 +1,21 @@
 //! Glue between the `selectors` crate and `lean_dom`.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cssparser::{Parser, ToCss};
-use lean_dom::{atoms, Atom, Document, Namespace, NodeId, QuirksMode};
+use lean_dom::{atoms, Atom, Document, FlatChildren, Namespace, NodeId, QuirksMode};
 use lean_sys::PageVec;
 use precomputed_hash::PrecomputedHash;
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use selectors::bloom::BloomFilter;
-use selectors::matching::{ElementSelectorFlags, MatchingContext};
-use selectors::parser::{Component, ParseRelative, Selector, SelectorList, SelectorParseErrorKind};
+use selectors::matching::{matches_selector, ElementSelectorFlags, MatchingContext};
+use selectors::parser::{
+    Component, ParseRelative, RelativeSelector, Selector, SelectorList, SelectorParseErrorKind,
+};
 use selectors::{Element, OpaqueElement, SelectorImpl};
 
 use crate::parse::Res;
@@ -60,11 +62,7 @@ impl From<&str> for Name {
             if let Some(n) = pool.get(s) {
                 return n.clone();
             }
-            let n = Name(Arc::new(NameData {
-                text: s.into(),
-                hash: hash_str(s),
-                bound: AtomicU64::new(0),
-            }));
+            let n = Name::unpooled(s);
             pool.insert(s.into(), n.clone());
             n
         })
@@ -72,6 +70,14 @@ impl From<&str> for Name {
 }
 
 impl Name {
+    fn unpooled(s: &str) -> Name {
+        Name(Arc::new(NameData {
+            text: s.into(),
+            hash: hash_str(s),
+            bound: AtomicU64::new(0),
+        }))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0.text
     }
@@ -156,8 +162,10 @@ impl ToCss for AttrValue {
 pub(crate) enum PseudoClass {
     /// `:link`, `:any-link`.
     Link,
-    /// `:defined`: always true, there are no custom elements.
+    /// `:defined`: false for the custom elements that are not known yet.
     Defined,
+    /// `:host-context()`; only made inside of `:host()`.
+    HostContext(SelectorList<Selectors>),
     Lang(Arc<[Box<str>]>),
     /// `:dir()`; true for rtl.
     Dir(bool),
@@ -173,7 +181,11 @@ pub(crate) enum PseudoClass {
 
 impl ToCss for PseudoClass {
     fn to_css<W: fmt::Write>(&self, dest: &mut W) -> fmt::Result {
-        write!(dest, ":{self:?}")
+        match self {
+            // Its names are what matters, see `Debug` of a selector.
+            PseudoClass::HostContext(_) => dest.write_str(":host-context"),
+            _ => write!(dest, ":{self:?}"),
+        }
     }
 }
 
@@ -220,7 +232,7 @@ impl selectors::parser::PseudoElement for PseudoElement {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selectors;
 
 impl SelectorImpl for Selectors {
@@ -249,6 +261,8 @@ struct SelectorParser<'a> {
     namespaces: &'a Namespaces,
     /// Inside a style rule, where `&` is allowed.
     nested: bool,
+    /// There is a `:host-context()`.
+    host_context: Cell<bool>,
 }
 
 /// The pseudo-class or pseudo-element that is not known, if that is the
@@ -279,7 +293,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
     fn parse_has(&self) -> bool {
         true
     }
-    // There are no shadow trees, so these are valid and match nothing.
     fn parse_host(&self) -> bool {
         true
     }
@@ -374,7 +387,20 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             let dir = input.expect_ident_cloned()?;
             return Ok(PseudoClass::Dir(dir.eq_ignore_ascii_case("rtl")));
         }
-        const UNTRACKED: &[&str] = &["host-context", "state", "active-view-transition-type"];
+        if name.eq_ignore_ascii_case("host-context") {
+            self.host_context.set(true);
+            let list = SelectorList::parse(self, input, ParseRelative::No)?;
+            // One compound selector.
+            let is_plain = |s: &Selector<Selectors>| {
+                !s.iter_raw_match_order()
+                    .any(|c| c.is_combinator() || c.is_host())
+            };
+            return match list.slice() {
+                [one] if is_plain(one) => Ok(PseudoClass::HostContext(list)),
+                _ => Err(cssparser::ParseError::custom(SelectorError(None))),
+            };
+        }
+        const UNTRACKED: &[&str] = &["state", "active-view-transition-type"];
         if UNTRACKED.iter().any(|s| name.eq_ignore_ascii_case(s)) {
             input.next()?;
             while input.next().is_ok() {}
@@ -482,15 +508,24 @@ pub(crate) fn parse_rule_selectors(
     let parser = SelectorParser {
         namespaces,
         nested: parent.is_some(),
+        host_context: Cell::new(false),
     };
     let relative = match parent {
         Some(_) => ParseRelative::ForNesting,
         None => ParseRelative::No,
     };
-    let list = SelectorList::parse(&parser, input, relative).map_err(|e| match e.kind {
+    let rejected = |e: cssparser::ParseError<SelectorError>| match e.kind {
         cssparser::ParseErrorKind::Custom(SelectorError(name)) => Rejected(name),
         _ => Rejected(None),
-    })?;
+    };
+    let start = input.position();
+    let mut list = SelectorList::parse(&parser, input, relative).map_err(rejected)?;
+    if parser.host_context.get() {
+        // The host has no features, so only `:host()` can look at it.
+        let text = wrap_host_context(input.slice_from(start));
+        let mut wrapped = Parser::new(&text);
+        list = SelectorList::parse(&parser, &mut wrapped, relative).map_err(rejected)?;
+    }
     if list.slice().iter().any(|s| s.len() > MAX_COMPONENTS) {
         return Err(Rejected(None));
     }
@@ -501,6 +536,68 @@ pub(crate) fn parse_rule_selectors(
         return Err(Rejected(None));
     }
     Ok(list.replace_parent_selector(&parent.list))
+}
+
+/// Turns `:host-context(x)` into `:host(:host-context(x))`.
+fn wrap_host_context(text: &str) -> String {
+    const NAME: &str = ":host-context(";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    // Where the parentheses around end; `true` for the ones to close twice.
+    let mut open: Vec<bool> = Vec::new();
+    let (mut at, mut copied) = (0, 0);
+    while let Some(&b) = bytes.get(at) {
+        match b {
+            b'\\' => at += 1,
+            b'"' | b'\'' => {
+                at += 1;
+                while let Some(&c) = bytes.get(at).filter(|c| **c != b) {
+                    at += 1 + (c == b'\\') as usize;
+                }
+            }
+            b':' => {
+                let end = at + NAME.len();
+                let here = bytes.get(at..end);
+                if here.is_some_and(|h| h.eq_ignore_ascii_case(NAME.as_bytes())) {
+                    out.push_str(&text[copied..at]);
+                    out.push_str(":host(");
+                    (copied, at) = (at, end - 1);
+                    open.push(true);
+                }
+            }
+            b'(' => open.push(false),
+            b')' => {
+                if open.pop() == Some(true) {
+                    out.push_str(&text[copied..at]);
+                    out.push(')');
+                    copied = at;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// What `:host-context(x)` as written counts more or less than it does here:
+/// it is one pseudo-class and its argument.
+pub(crate) fn host_context_specificity(s: &Selector<Selectors>) -> u32 {
+    let class = 1 << 10;
+    let mut specificity = s.specificity();
+    for c in s.iter_raw_match_order() {
+        let Component::Host(Some(inner)) = c else {
+            continue;
+        };
+        for c in inner.iter_raw_match_order() {
+            if let Component::NonTSPseudoClass(PseudoClass::HostContext(l)) = c {
+                let own = l.slice().iter().map(Selector::specificity).max();
+                specificity = specificity.saturating_sub(class) + own.unwrap_or(0);
+            }
+        }
+    }
+    specificity
 }
 
 impl Parent {
@@ -552,32 +649,54 @@ fn weight(list: &SelectorList<Selectors>, parent: usize) -> usize {
     sum
 }
 
-/// Whether the selector can only match in a shadow tree or a state that is
-/// not tracked, that is, never.
-pub(crate) fn never_matches(s: &Selector<Selectors>) -> bool {
+/// Whether the selector can only match in a state that is not tracked or, for
+/// a rule of the document, in a shadow tree; that is, never.
+pub(crate) fn never_matches(s: &Selector<Selectors>, shadow: bool) -> bool {
     // `::before::marker` belongs to a box without an element.
     let pseudo = |c: &&Component<Selectors>| matches!(c, Component::PseudoElement(_));
     if s.iter_raw_match_order().filter(pseudo).count() > 1 {
         return true;
     }
     s.iter_raw_match_order().any(|c| match c {
-        Component::Host(_) | Component::Slotted(_) | Component::Part(_) => true,
+        Component::Host(None) | Component::Part(_) => !shadow,
+        Component::Host(Some(s)) | Component::Slotted(s) => !shadow || never_matches(s, true),
         Component::NonTSPseudoClass(p) => *p == PseudoClass::Never,
-        Component::Is(l) | Component::Where(l) => l.slice().iter().all(never_matches),
+        Component::Is(l) | Component::Where(l) => {
+            l.slice().iter().all(|s| never_matches(s, shadow))
+        }
         _ => false,
     })
 }
 
 /// Whether `:has()` occurs anywhere in the selector.
 pub(crate) fn uses_has(s: &Selector<Selectors>) -> bool {
-    s.iter_raw_match_order().any(|c| match c {
-        Component::Has(_) => true,
-        Component::Is(l) | Component::Where(l) | Component::Negation(l) => {
-            l.slice().iter().any(uses_has)
-        }
-        Component::NthOf(n) => n.selectors().iter().any(uses_has),
-        _ => false,
-    })
+    uses(s).0
+}
+
+/// Whether `:has()` and `:defined` occur anywhere in the selector.
+pub(crate) fn uses(s: &Selector<Selectors>) -> (bool, bool) {
+    let any = |l: &[Selector<Selectors>]| {
+        l.iter()
+            .map(uses)
+            .fold((false, false), |a, b| (a.0 | b.0, a.1 | b.1))
+    };
+    let mut all = (false, false);
+    for c in s.iter_raw_match_order() {
+        let one = match c {
+            Component::Has(l) => {
+                let inside = |r: &RelativeSelector<Selectors>| uses(&r.selector).1;
+                (true, l.iter().any(inside))
+            }
+            Component::Is(l) | Component::Where(l) | Component::Negation(l) => any(l.slice()),
+            Component::NthOf(n) => any(n.selectors()),
+            Component::Host(Some(s)) | Component::Slotted(s) => uses(s),
+            Component::NonTSPseudoClass(PseudoClass::HostContext(l)) => any(l.slice()),
+            Component::NonTSPseudoClass(PseudoClass::Defined) => (false, true),
+            _ => continue,
+        };
+        all = (all.0 | one.0, all.1 | one.1);
+    }
+    all
 }
 
 // ----- matching -----
@@ -587,9 +706,13 @@ pub(crate) struct Tree<'a> {
     pub doc: &'a Document,
     session: u32,
     root: Option<NodeId>,
+    /// Shadow trees are styled as well, and what is styled is the flat tree.
+    pub flat: bool,
     states: Option<&'a ElementStates>,
     /// One byte per node: its address identifies the node to `selectors`.
     identities: PageVec<u8>,
+    /// The custom elements that are not defined.
+    pub undefined: Option<&'a HashSet<NodeId>>,
 }
 
 impl<'a> Tree<'a> {
@@ -604,11 +727,30 @@ impl<'a> Tree<'a> {
             session,
             root: doc.document_element(),
             states,
+            undefined: None,
+            flat: false,
             identities: PageVec::<u8>::zeroed(doc.node_capacity() + 1),
         }
     }
 
-    pub fn element(&self, id: NodeId) -> ElementRef<'_> {
+    /// The parent that styles are inherited from.
+    #[inline]
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        parent_element(self.doc, self.flat, id)
+    }
+
+    /// The child elements that inherit from an element.
+    #[inline]
+    pub fn kids(&self, id: NodeId) -> Kids<'a> {
+        match self.flat {
+            false => Kids::Light(self.doc.first_element_child(id)),
+            true => Kids::Flat(self.doc.flat_children(id)),
+        }
+    }
+
+    /// `FLAT` can only be false if [`Tree::flat`] is.
+    pub fn element<const FLAT: bool>(&self, id: NodeId) -> ElementRef<'_, FLAT> {
+        debug_assert!(FLAT || !self.flat);
         ElementRef { tree: self, id }
     }
 
@@ -622,21 +764,68 @@ impl<'a> Tree<'a> {
     }
 }
 
-/// An element during matching.
+/// The parent element in the flat tree, or in the document's own tree.
+#[inline]
+pub(crate) fn parent_element(doc: &Document, flat: bool, id: NodeId) -> Option<NodeId> {
+    match flat {
+        false => doc.parent_element(id),
+        true => doc.flat_parent_element(id),
+    }
+}
+
+/// Everything below a node in the flat tree, or in the document's own tree.
+pub(crate) fn for_each_below(doc: &Document, flat: bool, id: NodeId, f: &mut dyn FnMut(NodeId)) {
+    match flat {
+        false => doc.descendants(id).for_each(f),
+        true => doc.flat_descendants(id).for_each(f),
+    }
+}
+
+/// Child elements that are still to come; see [`Tree::kids`].
+#[derive(Clone)]
+pub(crate) enum Kids<'a> {
+    Light(Option<NodeId>),
+    Flat(FlatChildren<'a>),
+    /// Given away by another thread.
+    Some(std::vec::IntoIter<NodeId>),
+}
+
+impl Kids<'_> {
+    #[inline]
+    pub fn next(&mut self, doc: &Document) -> Option<NodeId> {
+        match self {
+            Kids::Light(next) => {
+                let n = (*next)?;
+                *next = doc.next_element_sibling(n);
+                Some(n)
+            }
+            Kids::Flat(all) => all.find(|n| doc.is_element(*n)),
+            Kids::Some(all) => all.next(),
+        }
+    }
+}
+
+/// An element during matching. Not `FLAT` is for documents without shadow
+/// trees: matching does not have to ask then.
 #[derive(Clone, Copy)]
-pub(crate) struct ElementRef<'a> {
+pub(crate) struct ElementRef<'a, const FLAT: bool> {
     tree: &'a Tree<'a>,
     pub id: NodeId,
 }
 
-impl fmt::Debug for ElementRef<'_> {
+impl<const FLAT: bool> fmt::Debug for ElementRef<'_, FLAT> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?} {:?}", self.tree.doc.tag_name(self.id), self.id)
     }
 }
 
-impl<'a> ElementRef<'a> {
-    fn at(&self, id: Option<NodeId>) -> Option<ElementRef<'a>> {
+impl<'a, const FLAT: bool> ElementRef<'a, FLAT> {
+    #[inline]
+    fn is_flat(&self) -> bool {
+        FLAT && self.tree.flat
+    }
+
+    fn at(&self, id: Option<NodeId>) -> Option<Self> {
         id.map(|id| ElementRef {
             tree: self.tree,
             id,
@@ -646,12 +835,47 @@ impl<'a> ElementRef<'a> {
     /// The nearest `name` attribute on this element or an ancestor.
     fn inherited_attr(&self, name: Atom) -> Option<&'a str> {
         let doc = self.tree.doc;
-        doc.attr(self.id, name)
-            .or_else(|| doc.ancestors(self.id).find_map(|n| doc.attr(n, name)))
+        let from = |n: NodeId| {
+            doc.attr(n, name)
+                .or_else(|| doc.ancestors(n).find_map(|n| doc.attr(n, name)))
+        };
+        if !self.is_flat() {
+            return from(self.id);
+        }
+        let mut at = Some(self.id);
+        while let Some(n) = at {
+            if let Some(v) = from(n) {
+                return Some(v);
+            }
+            at = doc.shadow_host(doc.root_node(n));
+        }
+        None
+    }
+
+    /// Whether one of the selectors matches the element or anything around
+    /// it, out of all shadow trees.
+    fn is_around(
+        &self,
+        list: &SelectorList<Selectors>,
+        cx: &mut MatchingContext<Selectors>,
+    ) -> bool {
+        let doc = self.tree.doc;
+        let mut at = Some(self.id);
+        while let Some(n) = at {
+            if doc.is_element(n) {
+                let e = self.tree.element::<FLAT>(n);
+                let matches = |s| matches_selector(s, 0, None, e, cx);
+                if list.slice().iter().any(matches) {
+                    return true;
+                }
+            }
+            at = doc.parent(n).or_else(|| doc.shadow_host(n));
+        }
+        false
     }
 }
 
-impl Element for ElementRef<'_> {
+impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
     type Impl = Selectors;
 
     fn opaque(&self) -> OpaqueElement {
@@ -667,10 +891,15 @@ impl Element for ElementRef<'_> {
         self.at(self.tree.doc.parent_element(self.id))
     }
     fn parent_node_is_shadow_root(&self) -> bool {
-        false
+        let doc = self.tree.doc;
+        self.is_flat() && doc.parent(self.id).is_some_and(|p| doc.is_shadow_root(p))
     }
     fn containing_shadow_host(&self) -> Option<Self> {
-        None
+        if !self.is_flat() {
+            return None;
+        }
+        let doc = self.tree.doc;
+        self.at(doc.shadow_host(doc.root_node(self.id)))
     }
     fn is_pseudo_element(&self) -> bool {
         false
@@ -727,11 +956,15 @@ impl Element for ElementRef<'_> {
     fn match_non_ts_pseudo_class(
         &self,
         pc: &PseudoClass,
-        _: &mut MatchingContext<Selectors>,
+        cx: &mut MatchingContext<Selectors>,
     ) -> bool {
         match pc {
             PseudoClass::Link => self.is_link(),
-            PseudoClass::Defined => true,
+            PseudoClass::Defined => !self
+                .tree
+                .undefined
+                .is_some_and(|all| all.contains(&self.id)),
+            PseudoClass::HostContext(list) => self.is_around(list, cx),
             PseudoClass::Never => false,
             PseudoClass::Is(s) => self
                 .tree
@@ -779,8 +1012,14 @@ impl Element for ElementRef<'_> {
             _ => false,
         }
     }
+    /// Only of those that are slots; others can be in one.
     fn is_html_slot_element(&self) -> bool {
-        false
+        self.is_flat()
+            && self.tree.doc.is_slot(self.id)
+            && self.tree.doc.containing_shadow_root(self.id).is_some()
+    }
+    fn assigned_slot(&self) -> Option<Self> {
+        self.at(self.tree.doc.assigned_slot(self.id))
     }
 
     fn has_id(&self, id: &Name, case: CaseSensitivity) -> bool {
@@ -811,11 +1050,23 @@ impl Element for ElementRef<'_> {
     fn has_custom_state(&self, _: &Name) -> bool {
         false
     }
-    fn imported_part(&self, _: &Name) -> Option<Name> {
-        None
+    /// The names inside that are exported as one of these. Several parts may
+    /// get the same name, so names here are lists separated by spaces.
+    fn imported_part(&self, names: &Name) -> Option<Name> {
+        let mut out = String::new();
+        for (inner, outer) in self.tree.doc.exported_parts(self.id) {
+            if names.as_str().split(' ').any(|n| n == outer) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(inner);
+            }
+        }
+        (!out.is_empty()).then(|| Name::unpooled(&out))
     }
-    fn is_part(&self, _: &Name) -> bool {
-        false
+    fn is_part(&self, names: &Name) -> bool {
+        let mut own = self.tree.doc.part_names(self.id);
+        own.any(|p| names.as_str().split(' ').any(|n| n == p))
     }
     fn is_empty(&self) -> bool {
         self.tree.doc.is_empty(self.id)

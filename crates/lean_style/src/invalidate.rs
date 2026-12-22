@@ -14,8 +14,9 @@ use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selecto
 use lean_sys::PageVec;
 
 use crate::map::Bits;
-use crate::rules::{compound_keys, AtomCache, RuleSet};
-use crate::selector::{PseudoClass, Selectors};
+use crate::rules::{compound_keys, AtomCache, Rule, RuleSet};
+use crate::scope::{ScopeRules, DEFINED};
+use crate::selector::{parent_element, PseudoClass, Selectors};
 use crate::state::ElementState;
 
 /// A region around an element, as a set of these bits. "Below" excludes the
@@ -82,6 +83,11 @@ fn compose(a: Region, b: Region) -> Region {
     }
     r
 }
+
+/// Subjects that are in another tree than what the rule depends on: elements
+/// in slots, and those with a `part`.
+const SLOTTED: u32 = u32::MAX;
+const PARTS: u32 = u32::MAX - 1;
 
 /// From an element inside `:has()` to the one that has it.
 type Up = u8;
@@ -179,16 +185,37 @@ const MAX_DEPTH: usize = 200;
 struct Builder<'a> {
     rules: &'a mut RuleSet,
     deps: Deps,
+    /// What depends on the host of the tree that the rules are for.
+    host: Deps,
     /// Buckets of the current rule's subject.
     subjects: Vec<u32>,
 }
 
 impl Deps {
     /// Adds buckets to the rules for names that only occur in `:has()`.
-    pub fn new(rules: &mut RuleSet) -> Deps {
+    pub fn new(rules: &mut RuleSet, parts: &[Rule]) -> Deps {
+        Self::build(rules, &[(parts, PARTS)]).0
+    }
+
+    /// Those of the rules of a scope: what depends on the elements of a tree,
+    /// and what depends on its host.
+    pub fn of_scope(s: &mut ScopeRules) -> (Deps, Deps) {
+        Self::build(
+            &mut s.rules,
+            &[
+                (&s.host, 0),
+                (&s.slotted, SLOTTED),
+                (&s.parts, PARTS),
+                (&s.own_parts, PARTS),
+            ],
+        )
+    }
+
+    fn build(rules: &mut RuleSet, apart: &[(&[Rule], u32)]) -> (Deps, Deps) {
         let mut b = Builder {
             rules,
             deps: Deps::default(),
+            host: Deps::default(),
             subjects: vec![],
         };
         for i in 0..b.rules.buckets.len() {
@@ -198,13 +225,35 @@ impl Deps {
                 b.selector(&selector, &Path::new(SELF), 0);
             }
         }
-        let mut deps = b.deps;
-        deps.lists_mut().for_each(|l| {
+        for &(rules, subject) in apart {
+            b.subjects = vec![subject];
+            for r in rules {
+                b.selector(&r.selector, &Path::new(SELF), 0);
+            }
+        }
+        let mut both = (b.deps, b.host);
+        both.0.lists_mut().chain(both.1.lists_mut()).for_each(|l| {
             l.sort_unstable();
             l.dedup();
             l.shrink_to_fit();
         });
-        deps
+        both
+    }
+
+    pub fn is_empty(&self) -> bool {
+        let lists = [
+            &self.empty,
+            &self.edge,
+            &self.forward,
+            &self.backward,
+            &self.adjacent,
+            &self.later,
+            &self.has,
+        ];
+        self.classes.is_empty()
+            && self.ids.is_empty()
+            && self.attrs.is_empty()
+            && self.states.iter().chain(lists).all(Vec::is_empty)
     }
 
     fn lists_mut(&mut self) -> impl Iterator<Item = &mut Vec<Dep>> {
@@ -258,7 +307,7 @@ fn region_of(c: Combinator) -> Region {
         Combinator::NextSibling => NEXT,
         Combinator::LaterSibling => LATER,
         Combinator::PseudoElement => SELF,
-        // For shadow trees, which there are none of.
+        // Into other trees; the subject says what to do.
         _ => ANYWHERE,
     }
 }
@@ -271,6 +320,10 @@ impl Builder<'_> {
         };
         let mut out = Vec::new();
         for &subject in &self.subjects {
+            if subject >= PARTS && path.region == SELF {
+                // Conditions on the slotted element or the part itself.
+                continue;
+            }
             for &anchor in anchors {
                 out.push(Dep {
                     own: path.own,
@@ -426,6 +479,11 @@ impl Builder<'_> {
                     self.deps.empty.extend(d);
                 }
                 Component::NonTSPseudoClass(p) => self.pseudo_class(p, path),
+                Component::Host(Some(s)) => {
+                    std::mem::swap(&mut self.deps, &mut self.host);
+                    self.selector(s, path, depth + 1);
+                    std::mem::swap(&mut self.deps, &mut self.host);
+                }
                 Component::Has(list) => {
                     let mut keys = Vec::new();
                     for c in parts {
@@ -493,7 +551,9 @@ impl Builder<'_> {
             PseudoClass::Lang(_) => self.attr("lang", &inherited),
             PseudoClass::Dir(_) => self.attr("dir", &inherited),
             PseudoClass::Link => self.attr("href", path),
-            PseudoClass::Defined | PseudoClass::Never => {}
+            PseudoClass::Defined => self.attr(DEFINED, path),
+            // For the first, see `Loose`.
+            PseudoClass::HostContext(_) | PseudoClass::Never => {}
         }
     }
 
@@ -563,11 +623,14 @@ pub(crate) struct Marks {
     pub path: Bits,
     /// Parent and child for each element in `path`.
     pub links: PageVec<(u32, u32)>,
+    /// Paths go up the flat tree.
+    pub flat: bool,
 }
 
 impl Marks {
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, flat: bool) -> Self {
         Marks {
+            flat,
             dirty: Bits::with_capacity(capacity),
             fresh: Bits::default(),
             path: Bits::with_capacity(capacity),
@@ -581,7 +644,7 @@ impl Marks {
         }
         let mut cur = id;
         while self.path.set(cur.index()) {
-            let Some(p) = doc.parent_element(cur) else {
+            let Some(p) = parent_element(doc, self.flat, cur) else {
                 break;
             };
             self.links.push((p.index() as u32, cur.index() as u32));
@@ -660,6 +723,19 @@ pub(crate) struct Invalidator<'a> {
     around: (Option<NodeId>, Vec<u32>),
     /// Kept for its memory.
     own: Vec<u32>,
+    /// A host and its shadow root: the dependencies are those on the host of
+    /// a tree, and what is below it is in that tree.
+    pub host: Option<(NodeId, NodeId)>,
+    pub other: OtherTrees,
+}
+
+/// What may match differently in other trees than that of the change.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct OtherTrees {
+    /// All that slots of the tree show.
+    pub slotted: bool,
+    /// All parts in shadow trees of the tree.
+    pub parts: bool,
 }
 
 /// Elements that changed in the same way.
@@ -690,7 +766,24 @@ impl<'a> Invalidator<'a> {
             has_done: HashSet::new(),
             around: (None, Vec::new()),
             own: Vec::new(),
+            host: None,
+            other: OtherTrees::default(),
         }
+    }
+
+    /// Where to find what is below an element.
+    fn below(&self, id: NodeId) -> NodeId {
+        match self.host {
+            Some((host, root)) if host == id => root,
+            _ => id,
+        }
+    }
+
+    /// Notes a subject that is in another tree.
+    fn is_elsewhere(&mut self, d: &Dep) -> bool {
+        self.other.slotted |= d.subject == SLOTTED;
+        self.other.parts |= d.subject == PARTS;
+        d.subject >= PARTS
     }
 
     fn has(&mut self, id: NodeId, set: &Buckets) -> bool {
@@ -704,7 +797,8 @@ impl<'a> Invalidator<'a> {
     }
 
     fn mark_if(&mut self, id: NodeId, set: &Buckets) {
-        if self.has(id, set) {
+        // The top of a shadow tree is no element.
+        if self.has(id, set) && self.doc.is_element(id) {
             self.marks.mark(self.doc, id);
         }
     }
@@ -714,7 +808,7 @@ impl<'a> Invalidator<'a> {
             return;
         }
         let doc = self.doc;
-        for n in doc.descendants(id) {
+        for n in doc.descendants(self.below(id)) {
             if doc.is_element(n) {
                 self.mark_if(n, set);
             }
@@ -727,6 +821,7 @@ impl<'a> Invalidator<'a> {
             return;
         }
         let doc = self.doc;
+        let id = self.below(id);
         let after = |mut n: NodeId| loop {
             if n == id {
                 return None;
@@ -787,6 +882,9 @@ impl<'a> Invalidator<'a> {
                     if d.own != 0 && !own.contains(&d.own) || !self.is_inside(parent, d.outer) {
                         continue;
                     }
+                    if self.is_elsewhere(d) {
+                        continue;
+                    }
                     if d.region & ANYWHERE != 0 {
                         self.anywhere.add(d.subject);
                     } else if d.up == 0 {
@@ -809,6 +907,9 @@ impl<'a> Invalidator<'a> {
                         _ => d.region & !own,
                     };
                     if !self.is_inside(Some(parent), d.outer) {
+                        continue;
+                    }
+                    if self.is_elsewhere(d) {
                         continue;
                     }
                     if d.region & ANYWHERE != 0 {
@@ -949,12 +1050,26 @@ impl<'a> Invalidator<'a> {
 
     /// An attribute got another value.
     pub fn attribute(&mut self, node: NodeId, name: &str, old: Option<&str>) {
-        let (doc, deps) = (self.doc, self.deps);
+        let doc = self.doc;
         let new = doc.attr_by_name(node, name);
         if old.is_some() && old == new {
             return;
         }
         self.marks.mark(doc, node);
+        self.renamed(node, name, old, new);
+    }
+
+    /// It is known by now, and `:defined`.
+    pub fn defined(&mut self, node: NodeId) {
+        let deps = self.deps;
+        self.marks.mark(self.doc, node);
+        if let Some(d) = deps.attrs.get(DEFINED) {
+            self.apply(Changed::One(node), d);
+        }
+    }
+
+    fn renamed(&mut self, node: NodeId, name: &str, old: Option<&str>, new: Option<&str>) {
+        let deps = self.deps;
         let at = Changed::One(node);
         if let Some(d) = deps.attrs.get(name) {
             self.apply(at, d);
@@ -1078,6 +1193,9 @@ impl<'a> Invalidator<'a> {
             if !self.is_inside(Some(parent), d.outer) {
                 continue;
             }
+            if self.is_elsewhere(d) {
+                continue;
+            }
             if d.region & ANYWHERE != 0 {
                 self.anywhere.add(d.subject);
                 continue;
@@ -1098,12 +1216,13 @@ impl<'a> Invalidator<'a> {
         }
     }
 
-    /// Marks what could be anywhere in the document.
-    pub fn finish(mut self) {
+    /// Marks what could be anywhere in the tree.
+    pub fn finish(mut self) -> OtherTrees {
         let set = take(&mut self.anywhere);
         if !set.is_empty() {
             self.mark_if(self.root, &set);
             self.mark_below(self.root, &set);
         }
+        self.other
     }
 }

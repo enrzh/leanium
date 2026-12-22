@@ -56,6 +56,10 @@ impl ElementState {
         Self(self.0 ^ other.0)
     }
 
+    pub(crate) fn meets(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
     /// Positions of the states that are set.
     pub(crate) fn bits(self) -> impl Iterator<Item = usize> {
         (0..Self::COUNT).filter(move |i| self.0 & (1 << i) != 0)
@@ -214,9 +218,9 @@ fn html_tag(doc: &Document, node: NodeId) -> Option<Atom> {
     doc.tag(node).filter(|_| doc.is_html_element(node))
 }
 
-/// The element and its ancestor elements.
+/// The element and its ancestor elements in the flat tree.
 fn chain(doc: &Document, node: Option<NodeId>) -> Vec<NodeId> {
-    std::iter::successors(node, |&n| doc.parent_element(n)).collect()
+    std::iter::successors(node, |&n| doc.flat_parent_element(n)).collect()
 }
 
 /// Whether a form element is disabled; `None` for other elements.

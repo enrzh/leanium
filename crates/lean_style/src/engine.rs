@@ -6,12 +6,12 @@
 //! computed. Results are then reduced to shared groups and shared styles.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::mem::{size_of, take};
 use std::rc::{Rc, Weak};
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{Document, Namespace, NodeId};
 use selectors::parser::AncestorHashes;
 use url::Url;
 
@@ -21,11 +21,15 @@ use crate::declarations::{parse_style_attribute, Block, Decl};
 use crate::hints::{hint_key, HintContext};
 use crate::invalidate::Deps;
 use crate::map::{Bits, PseudoStyles, StyleMap, NONE};
-use crate::matching::{match_all, Found, Lists, Matched, Matcher, Plan, MAX_HAS_DEPTH};
+use crate::matching::{
+    match_all, Found, Lists, Matched, Matcher, Plan, MAX_HAS_DEPTH, SAFE_HAS_DEPTH,
+};
 use crate::parse::Env;
 use crate::properties::*;
-use crate::rules::{AtomCache, FastMap, Mix, Origin, Rank, Rule, RuleSet};
-use crate::selector::{PseudoElement, Tree};
+use crate::rules::{cannot_match, AtomCache, FastMap, Mix, Origin, Rank, Rule, RuleSet};
+use crate::scope::{ScopeRules, Shadows};
+use crate::scoped::{Scope, ScopedSheets};
+use crate::selector::{host_context_specificity, never_matches, PseudoElement, Tree};
 use crate::slots::Slots;
 use crate::stylesheet::Stylesheet;
 use crate::values::*;
@@ -42,8 +46,41 @@ pub(crate) const IDLE_BUDGET: usize = 512 << 10;
 /// Collects the document's style sheets and computes the style of every
 /// element. Use [`collect_sheets`] and [`compute_styles_with`] to keep the
 /// sheets for another run.
+///
+/// If the document has shadow roots, they are styled with the sheets in them,
+/// unless [`StyleContext::shadow`] has others.
 pub fn compute_styles(doc: &Document, cx: &StyleContext) -> StyleMap {
-    compute_styles_with(doc, cx, &collect_sheets(doc, cx))
+    let sheets = collect_sheets(doc, cx);
+    if cx.shadow.is_some() || !doc.has_shadow_roots() {
+        return compute_styles_with(doc, cx, &sheets);
+    }
+    let mut scoped = ScopedSheets::new();
+    scoped.collect(doc, cx, None);
+    compute_styles_with(doc, &cx.clone().with_shadow(&scoped), &sheets)
+}
+
+/// The custom elements at or below a node that are not defined.
+pub(crate) fn find_undefined(
+    doc: &Document,
+    cx: &StyleContext,
+    node: NodeId,
+    out: &mut HashSet<NodeId>,
+) {
+    let Some(is_defined) = cx.is_defined else {
+        return;
+    };
+    let mut todo = vec![node];
+    while let Some(top) = todo.pop() {
+        for n in std::iter::once(top).chain(doc.descendants(top)) {
+            let is_custom = doc.namespace(n) == Some(Namespace::Html)
+                && (doc.tag_name(n).is_some_and(|t| t.contains('-'))
+                    || doc.attr_by_name(n, "is").is_some());
+            if is_custom && !is_defined(n) {
+                out.insert(n);
+            }
+            todo.extend(doc.shadow_root(n));
+        }
+    }
 }
 
 thread_local! {
@@ -94,12 +131,26 @@ pub(crate) fn compute_in(
     for e in &sheets.entries {
         map.dropped.merge(&e.sheet.dropped);
     }
+    let shadow = cx.shadow.filter(|_| doc.has_shadow_roots());
+    if let Some(s) = shadow {
+        map.font_faces.extend(s.font_faces(cx));
+        for e in s.scopes().flat_map(|(_, s)| &s.set.entries) {
+            map.dropped.merge(&e.sheet.dropped);
+        }
+        map.roots = Some(s.roots.clone());
+    }
     let Some(root) = doc.document_element() else {
         map.containers = containers;
         return (map, Questions::default());
     };
-    let tree = Tree::new(doc, cx.states);
+    let mut tree = Tree::new(doc, cx.states);
+    tree.flat = shadow.is_some();
     let mut engine = Engine::new(&tree, cx, sheets, false);
+    let mut undefined = HashSet::new();
+    if engine.has_defined() {
+        find_undefined(doc, cx, doc.root(), &mut undefined);
+        tree.undefined = Some(&undefined);
+    }
     engine.styler.containers = containers;
     map.index.resize(doc.node_capacity() + 1, NONE);
     map.root = Some(root);
@@ -113,6 +164,9 @@ pub(crate) fn compute_in(
     map.containers = take(&mut engine.styler.containers);
     map.pseudo.sort_unstable_by_key(|p| p.node);
     map.pseudo.shrink_to_fit();
+    if !undefined.is_empty() {
+        map.undefined = Some(Box::new(undefined));
+    }
     (map, engine.styler.questions)
 }
 
@@ -160,6 +214,7 @@ impl Basis {
         (cx.media == MediaType::Print).hash(&mut h);
         cx.skip_hidden.hash(&mut h);
         cx.states.is_some().hash(&mut h);
+        (cx.shadow.is_some(), cx.is_defined.is_some()).hash(&mut h);
         doc.quirks_mode().hash(&mut h);
         Basis {
             sheets: sheets
@@ -192,6 +247,10 @@ pub(crate) struct Engine {
     /// For restyling only.
     pub deps: Deps,
     pub styler: Styler,
+    /// The rules of shadow trees, if the document has any.
+    pub shadows: Option<Box<Shadows>>,
+    /// Blocks of rules that are gone.
+    dead_blocks: usize,
     /// The tree is so deep that `:has()` needs a larger stack.
     pub deep: bool,
 }
@@ -206,6 +265,8 @@ impl Engine {
             lists: Lists::default(),
             deps: Deps::default(),
             styler: Styler::new(tree, cx, sheets),
+            shadows: tree.flat.then(|| Box::new(Shadows::new(tree))),
+            dead_blocks: 0,
             deep: false,
         };
         let ua = ua_sheets();
@@ -213,30 +274,179 @@ impl Engine {
         let top = ranks[0];
         let only = (!keep).then_some(tree);
         let mut order = 0;
-        engine.add_sheet(&ua[0], cx, only, Origin::UserAgent, &|_| top, &mut order);
-        if tree.quirks() {
-            engine.add_sheet(&ua[1], cx, only, Origin::UserAgent, &|_| top, &mut order);
+        {
+            let Engine {
+                rules,
+                styler,
+                shadows,
+                ..
+            } = &mut engine;
+            let mut add = |rule: Rule| {
+                if let Some(s) = shadows {
+                    s.ua.insert(rule.clone(), only);
+                }
+                rules.insert(rule, only)
+            };
+            let origin = Origin::UserAgent;
+            styler.add_sheet(&ua[0], cx, origin, &|_| top, &mut order, &mut add);
+            if tree.quirks() {
+                styler.add_sheet(&ua[1], cx, origin, &|_| top, &mut order, &mut add);
+            }
+            let mut add = |rule: Rule| match shadows {
+                // Only shadow trees have parts.
+                Some(s) if rule.selector.is_part() => {
+                    let fits = !never_matches(&rule.selector, true)
+                        && !only.is_some_and(|t| cannot_match(&rule.selector, t));
+                    if fits {
+                        rules.note(&rule.selector);
+                        s.parts.push(rule);
+                    }
+                    fits
+                }
+                _ => rules.insert(rule, only),
+            };
+            for e in &sheets.entries {
+                let layer = |l: u32| ranks[e.layers[l as usize] as usize];
+                let origin = Origin::Author;
+                styler.add_sheet(&e.sheet, cx, origin, &layer, &mut order, &mut add);
+            }
         }
-        for e in &sheets.entries {
-            let layer = |l: u32| ranks[e.layers[l as usize] as usize];
-            engine.add_sheet(&e.sheet, cx, only, Origin::Author, &layer, &mut order);
+        if let (true, Some(scoped)) = (tree.flat, cx.shadow) {
+            for (slot, scope) in scoped.scopes() {
+                engine.add_scope(tree, cx, slot, scope, only);
+            }
+            if let Some(s) = &mut engine.shadows {
+                s.roots = scoped.roots.clone();
+            }
         }
         engine.styler.register_initial();
         engine.styler.rule_blocks = engine.styler.blocks.len();
-        if engine.rules.has_has && tree_depth(tree.doc) > MAX_HAS_DEPTH {
-            engine.rules.drop_has();
+        if engine.has_has() && tree_depth(tree, cx) > MAX_HAS_DEPTH {
+            engine.drop_has();
             engine.deep = true;
         }
         if keep {
-            engine.deps = Deps::new(&mut engine.rules);
+            let parts = engine.shadows.as_ref().map_or(&[][..], |s| &s.parts);
+            engine.deps = Deps::new(&mut engine.rules, parts);
+            if let Some(s) = &mut engine.shadows {
+                s.ua_deps = Deps::new(&mut s.ua, &[]);
+                s.scopes
+                    .iter_mut()
+                    .flatten()
+                    .for_each(ScopeRules::find_deps);
+            }
         }
         engine
+    }
+
+    /// Adds the rules of a scope of [`ScopedSheets`].
+    fn add_scope(
+        &mut self,
+        tree: &Tree,
+        cx: &StyleContext,
+        slot: usize,
+        scope: &Scope,
+        only: Option<&Tree>,
+    ) {
+        let Some(shadows) = &mut self.shadows else {
+            return;
+        };
+        let mut rules = ScopeRules::new(tree, scope.serial);
+        let ranks = scope.set.layers.ranks();
+        let before = self.styler.blocks.len();
+        let mut order = 0;
+        for e in &scope.set.entries {
+            let layer = |l: u32| ranks[e.layers[l as usize] as usize];
+            let mut add = |rule: Rule| rules.insert(rule, only);
+            let origin = Origin::Author;
+            self.styler
+                .add_sheet(&e.sheet, cx, origin, &layer, &mut order, &mut add);
+        }
+        rules.blocks = self.styler.blocks.len() - before;
+        if shadows.scopes.len() <= slot {
+            shadows.scopes.resize_with(slot + 1, || None);
+        }
+        shadows.scopes[slot] = Some(rules);
+    }
+
+    /// Takes over the scopes of [`StyleContext::shadow`] after a change to
+    /// them. False if everything has to be styled again.
+    pub fn update_scopes(&mut self, tree: &Tree, cx: &StyleContext) -> bool {
+        let (Some(scoped), Some(shadows)) = (cx.shadow, &mut self.shadows) else {
+            return true;
+        };
+        if std::sync::Arc::ptr_eq(&shadows.roots, &scoped.roots) {
+            return true;
+        }
+        shadows.roots = scoped.roots.clone();
+        for (slot, s) in shadows.scopes.iter_mut().enumerate() {
+            if s.as_ref()
+                .is_some_and(|s| scoped.serial(slot) != Some(s.serial))
+            {
+                self.dead_blocks += s.take().map_or(0, |s| s.blocks);
+            }
+        }
+        let has = |s: &Self, slot: usize| {
+            let scopes = s.shadows.as_ref().map(|s| &s.scopes);
+            scopes.is_some_and(|s| s.get(slot).is_some_and(Option::is_some))
+        };
+        let new: Vec<_> = scoped.scopes().filter(|(i, _)| !has(self, *i)).collect();
+        if new.is_empty() {
+            return true;
+        }
+        // Properties are registered for the whole document, and containers
+        // have their answers to the queries known so far.
+        let registers = |s: &Scope| s.set.entries.iter().any(|e| !e.sheet.properties.is_empty());
+        if new.iter().any(|(_, s)| registers(s)) {
+            return false;
+        }
+        let asked = self.styler.questions.count();
+        self.styler.forget_attr_blocks();
+        for (slot, scope) in new {
+            self.add_scope(tree, cx, slot, scope, None);
+            if let Some(s) = &mut self.shadows {
+                if let Some(rules) = &mut s.scopes[slot] {
+                    rules.find_deps();
+                }
+                s.caches(&mut self.atoms)[slot + 1] = AtomCache::sparse();
+            }
+        }
+        self.styler.rule_blocks = self.styler.blocks.len();
+        self.deep |= self.has_has() && tree_depth(tree, cx) > SAFE_HAS_DEPTH;
+        self.styler.containers.is_empty() || self.styler.questions.count() == asked
+    }
+
+    /// Whether the scope at this position has `::part()` rules.
+    pub fn has_parts(&self, slot: u32) -> bool {
+        let scopes = self.shadows.as_ref().map(|s| &s.scopes);
+        let scope = scopes.and_then(|s| s.get(slot as usize)?.as_ref());
+        scope.is_some_and(|s| !s.parts.is_empty() || !s.own_parts.is_empty())
+    }
+
+    /// Whether so many rules are left over that a new engine is better.
+    pub fn is_worn(&self) -> bool {
+        self.dead_blocks > 1024 + self.styler.rule_blocks / 2
+    }
+
+    fn has_has(&self) -> bool {
+        self.rules.has_has || self.shadows.as_ref().is_some_and(|s| s.has_has())
+    }
+
+    pub fn has_defined(&self) -> bool {
+        self.rules.has_defined || self.shadows.as_ref().is_some_and(|s| s.has_defined())
+    }
+
+    fn drop_has(&mut self) {
+        self.rules.drop_has();
+        if let Some(s) = &mut self.shadows {
+            s.drop_has();
+        }
     }
 
     /// An engine that goes on from the styles of a map.
     pub fn resume(tree: &Tree, cx: &StyleContext, sheets: &SheetSet, map: &mut StyleMap) -> Self {
         let mut engine = Engine::new(tree, cx, sheets, true);
-        engine.deep |= !Plan::new(0, 1, engine.rules.has_has, || tree_depth(tree.doc)).is_direct();
+        engine.deep |= !Plan::new(0, 1, engine.has_has(), || tree_depth(tree, cx)).is_direct();
         engine.styler.adopt(&mut map.styles);
         engine.styler.live_styles = map.styles.len();
         if let Some(root) = map.root.and_then(|r| map.style_index(r)) {
@@ -253,70 +463,27 @@ impl Engine {
         engine
     }
 
-    fn add_sheet(
-        &mut self,
-        sheet: &Stylesheet,
-        cx: &StyleContext,
-        only: Option<&Tree>,
-        origin: Origin,
-        layer: &dyn Fn(u32) -> u32,
-        order: &mut u32,
-    ) {
-        let active = sheet.active_conditions(cx);
-        for (condition, p) in &sheet.properties {
-            if active[*condition as usize] {
-                self.styler.registry.insert(p.name.clone(), p.clone());
-            }
-        }
-        // Also those that are not active, so that the numbers stay the same.
-        for q in sheet.rules.iter().filter_map(|r| r.block.query.as_ref()) {
-            self.styler.questions.add(q);
-        }
-        for rule in &sheet.rules {
-            if !active[rule.condition as usize] {
-                continue;
-            }
-            *order += 1;
-            let layer = layer(rule.layer);
-            let block = self.styler.blocks.len() as u32;
-            let mut used = false;
-            for selector in rule.selectors.slice() {
-                let pseudo = match selector.pseudo_element() {
-                    Some(PseudoElement::Other) => continue,
-                    p => p.copied(),
-                };
-                let rule = Rule {
-                    selector: selector.clone(),
-                    hashes: AncestorHashes::new(selector, self.rules.mode),
-                    pseudo,
-                    rank: Rank {
-                        origin,
-                        layer,
-                        specificity: selector.specificity(),
-                        order: *order,
-                        block,
-                    },
-                };
-                used |= self.rules.insert(rule, only);
-            }
-            if used {
-                self.styler.blocks.push((origin, layer, rule.block.clone()));
-            }
-        }
-    }
-
     /// Styles the whole document.
     fn run(&mut self, tree: &Tree, cx: &StyleContext, root: NodeId, map: &mut StyleMap) {
         let doc = tree.doc;
         let link = self.styler.hint_cx.link.is_some();
-        let plan = Plan::new(doc.node_count(), cx.threads, self.rules.has_has, || {
-            tree_depth(doc)
+        let plan = Plan::new(doc.node_count(), cx.threads, self.has_has(), || {
+            tree_depth(tree, cx)
         });
         let mut done = None;
         if !plan.is_direct() {
-            done = match_all(tree, &self.rules, link, root, plan, &mut self.lists);
+            let shadows = self.shadows.as_deref();
+            done = match_all(
+                tree,
+                &self.rules,
+                shadows,
+                link,
+                root,
+                plan,
+                &mut self.lists,
+            );
             if done.is_none() {
-                self.rules.drop_has();
+                self.drop_has();
             }
         }
         let Engine {
@@ -324,12 +491,15 @@ impl Engine {
             atoms,
             lists,
             styler,
+            shadows,
             ..
         } = self;
         match done {
             Some(done) => styler.visit_all(tree, root, cx.skip_hidden, &mut (&done, &*lists), map),
             None => {
-                let mut m = Matcher::new(tree, rules, link, take(atoms), take(lists));
+                let shadows = shadows.as_deref();
+                let (atoms, lists) = (take(atoms), take(lists));
+                let mut m = Matcher::new(tree, rules, shadows, link, atoms, lists);
                 styler.visit_all(tree, root, cx.skip_hidden, &mut m, map);
             }
         }
@@ -340,6 +510,7 @@ impl Engine {
             + self.atoms.bytes()
             + self.lists.bytes()
             + self.deps.bytes()
+            + self.shadows.as_ref().map_or(0, |s| s.bytes())
             + self.styler.bytes()
     }
 }
@@ -596,6 +767,73 @@ impl Styler {
         }
     }
 
+    /// Adds what is in a sheet. `add` takes the rules and tells which can
+    /// match.
+    fn add_sheet(
+        &mut self,
+        sheet: &Stylesheet,
+        cx: &StyleContext,
+        origin: Origin,
+        layer: &dyn Fn(u32) -> u32,
+        order: &mut u32,
+        add: &mut dyn FnMut(Rule) -> bool,
+    ) {
+        let active = sheet.active_conditions(cx);
+        for (condition, p) in &sheet.properties {
+            if active[*condition as usize] {
+                self.registry.insert(p.name.clone(), p.clone());
+            }
+        }
+        // Also those that are not active, so that the numbers stay the same.
+        for q in sheet.rules.iter().filter_map(|r| r.block.query.as_ref()) {
+            self.questions.add(q);
+        }
+        let mode = match self.quirks {
+            true => selectors::context::QuirksMode::Quirks,
+            false => selectors::context::QuirksMode::NoQuirks,
+        };
+        for rule in &sheet.rules {
+            if !active[rule.condition as usize] {
+                continue;
+            }
+            *order += 1;
+            let layer = layer(rule.layer);
+            let block = self.blocks.len() as u32;
+            let mut used = false;
+            for selector in rule.selectors.slice() {
+                let pseudo = match selector.pseudo_element() {
+                    Some(PseudoElement::Other) => continue,
+                    p => p.copied(),
+                };
+                used |= add(Rule {
+                    selector: selector.clone(),
+                    hashes: AncestorHashes::new(selector, mode),
+                    pseudo,
+                    rank: Rank::new(
+                        origin,
+                        layer,
+                        host_context_specificity(selector),
+                        *order,
+                        block,
+                    ),
+                });
+            }
+            if used {
+                self.blocks.push((origin, layer, rule.block.clone()));
+            }
+        }
+    }
+
+    /// Drops the blocks of attributes, so that rules can be added.
+    fn forget_attr_blocks(&mut self) {
+        self.results = FastMap::default();
+        self.variables = RefCell::default();
+        self.inline = HashMap::new();
+        self.hints = HashMap::new();
+        self.blocks.truncate(self.rule_blocks);
+        self.cache_bytes = 0;
+    }
+
     /// Gives the initial style the initial values of registered properties.
     fn register_initial(&mut self) {
         if let Some(custom) = CustomProperties::initial(&self.registry) {
@@ -626,7 +864,6 @@ impl Styler {
         self.initial = self.pools.intern(self.initial.clone()).0;
     }
 
-    /// Visits the tree in document order with an explicit stack.
     fn visit_all(
         &mut self,
         tree: &Tree,
@@ -636,8 +873,30 @@ impl Styler {
         map: &mut StyleMap,
     ) {
         let doc = tree.doc;
-        // Open elements, their styles, and marks in the source.
-        let mut open: Vec<(NodeId, u32, usize)> = Vec::new();
+        if tree.flat {
+            let kids = |n| doc.flat_children(n).filter(|n| doc.is_element(*n));
+            self.visit(tree, root, skip_hidden, source, map, kids);
+        } else {
+            let next = |n: &NodeId| doc.next_element_sibling(*n);
+            let kids = |n| std::iter::successors(doc.first_element_child(n), next);
+            self.visit(tree, root, skip_hidden, source, map, kids);
+        }
+    }
+
+    /// Visits the tree in document order with an explicit stack.
+    fn visit<K: Iterator<Item = NodeId>>(
+        &mut self,
+        tree: &Tree,
+        root: NodeId,
+        skip_hidden: bool,
+        source: &mut impl Source,
+        map: &mut StyleMap,
+        kids: impl Fn(NodeId) -> K,
+    ) {
+        let doc = tree.doc;
+        // What is left of the children of open elements, the styles of those
+        // and marks in the source.
+        let mut open: Vec<(K, u32, usize)> = Vec::new();
         let mut cur = root;
         loop {
             self.trim_caches(CACHE_BUDGET);
@@ -653,25 +912,24 @@ impl Styler {
                 });
             }
 
-            let skip = skip_hidden && self.is_hidden(s.element);
-            if let Some(child) = doc.first_element_child(cur).filter(|_| !skip) {
-                open.push((cur, s.element, source.open(cur)));
-                cur = child;
-                continue;
+            if !(skip_hidden && self.is_hidden(s.element)) {
+                let mut kids = kids(cur);
+                if let Some(child) = kids.next() {
+                    open.push((kids, s.element, source.open(cur)));
+                    cur = child;
+                    continue;
+                }
             }
             loop {
-                if open.is_empty() {
+                let Some((kids, _, mark)) = open.last_mut() else {
                     return;
-                }
-                if let Some(next) = doc.next_element_sibling(cur) {
+                };
+                if let Some(next) = kids.next() {
                     cur = next;
                     break;
                 }
-                let Some((node, _, mark)) = open.pop() else {
-                    return;
-                };
-                source.close(mark);
-                cur = node;
+                source.close(*mark);
+                open.pop();
             }
         }
     }
@@ -687,12 +945,7 @@ impl Styler {
 
     pub fn trim_caches(&mut self, budget: usize) {
         if self.cache_bytes > budget {
-            self.results = FastMap::default();
-            self.variables = RefCell::default();
-            self.inline = HashMap::new();
-            self.hints = HashMap::new();
-            self.blocks.truncate(self.rule_blocks);
-            self.cache_bytes = 0;
+            self.forget_attr_blocks();
         }
     }
 
@@ -915,10 +1168,21 @@ impl Styler {
     }
 }
 
-pub(crate) fn tree_depth(doc: &Document) -> usize {
-    let mut max = 0;
-    let mut depth = 0;
-    let mut cur = doc.root();
+/// How deep the elements are in the tree they are in, at most.
+pub(crate) fn tree_depth(tree: &Tree, cx: &StyleContext) -> usize {
+    let doc = tree.doc;
+    let roots = cx.shadow.filter(|_| tree.flat).map(|s| &s.roots);
+    let roots = roots.into_iter().flat_map(|r| r.iter());
+    let inner = roots
+        .filter_map(|r| NodeId::from_index(r.root as usize))
+        .filter(|r| doc.is_alive(*r))
+        .map(|r| depth_below(doc, r));
+    inner.max().unwrap_or(0).max(depth_below(doc, doc.root()))
+}
+
+/// The same below a node, without shadow trees in there.
+pub(crate) fn depth_below(doc: &Document, node: NodeId) -> usize {
+    let (mut max, mut depth, mut cur) = (0, 0, node);
     loop {
         if let Some(c) = doc.first_element_child(cur) {
             depth += 1;
@@ -927,7 +1191,7 @@ pub(crate) fn tree_depth(doc: &Document) -> usize {
             continue;
         }
         loop {
-            if cur == doc.root() {
+            if cur == node {
                 return max;
             }
             if let Some(n) = doc.next_element_sibling(cur) {

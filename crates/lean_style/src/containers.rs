@@ -82,6 +82,11 @@ impl Questions {
         self.all.get((number as usize).checked_sub(1)?)
     }
 
+    /// How many there are.
+    pub fn count(&self) -> usize {
+        self.all.len()
+    }
+
     pub fn bytes(&self) -> usize {
         self.all.capacity() * 16 + self.numbers.capacity() * 17 + self.none.capacity()
     }
@@ -118,6 +123,11 @@ pub(crate) struct Containers {
 impl Containers {
     pub fn is_empty(&self) -> bool {
         self.sizes.is_empty()
+    }
+
+    /// Elements may be in other containers now.
+    pub fn moved(&mut self) {
+        self.moved = true;
     }
 
     /// Whether many scopes are left over from earlier sizes.
@@ -232,6 +242,7 @@ impl Containers {
     pub fn introduce<'s>(
         &mut self,
         doc: &Document,
+        flat: bool,
         questions: &Questions,
         style: impl Fn(NodeId) -> Option<&'s ComputedStyle>,
     ) -> Vec<NodeId> {
@@ -249,14 +260,18 @@ impl Containers {
             let (Some(node), Some(&[own, inside])) = (node, self.users.get(&i)) else {
                 continue;
             };
-            for (set, start) in [(own, doc.parent(node)), (inside, Some(node))] {
+            let up = |n: NodeId| match flat {
+                true => doc.flat_parent(n),
+                false => doc.parent(n),
+            };
+            for (set, start) in [(own, up(node)), (inside, Some(node))] {
                 if set == 0 {
                     continue;
                 }
                 open.clear();
                 open.extend_from_slice(&self.sets[set as usize]);
                 let mut width = false;
-                for n in std::iter::successors(start, |&n| doc.parent(n)) {
+                for n in std::iter::successors(start, |&n| up(n)) {
                     let i = n.index() as u32;
                     let Some(s) = Some(n)
                         .filter(|_| self.sizes.contains_key(&i))

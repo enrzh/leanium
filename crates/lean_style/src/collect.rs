@@ -1,6 +1,8 @@
 //! Finding a document's style sheets.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::rc::Rc;
 
 use lean_dom::{atoms as a, Document, NodeId, NodeKind, QuirksMode};
@@ -95,65 +97,10 @@ impl LayerTree {
 
 /// Collects `<style>` and `<link rel=stylesheet>` sheets and their imports.
 pub fn collect_sheets(doc: &Document, cx: &StyleContext) -> SheetSet {
-    let base = document_base(doc, cx.base_url.as_ref());
-    let mut c = Collector {
-        cx,
-        quirks: doc.quirks_mode() == QuirksMode::Quirks,
-        set: SheetSet {
-            base: base.clone(),
-            ..Default::default()
-        },
-        cache: HashMap::new(),
-        loads: 0,
-        imports: Vec::new(),
-    };
+    let mut c = Collector::new(doc, cx, None);
     for id in doc.descendants(doc.root()) {
-        match doc.tag(id) {
-            Some(a::STYLE) => {
-                let kind = doc.attr(id, a::TYPE).unwrap_or("").trim();
-                if !(kind.is_empty() || kind.eq_ignore_ascii_case("text/css"))
-                    || !media_matches(doc, id, cx)
-                {
-                    continue;
-                }
-                let css = style_text(doc, id);
-                let env = Env {
-                    base: base.clone(),
-                    quirks: c.quirks,
-                    ua: false,
-                };
-                let sheet = Rc::new(Stylesheet::parse_env(&css, env));
-                c.add(sheet, 0);
-            }
-            Some(a::LINK) if doc.is_html_element(id) => {
-                let rel = doc.attr(id, a::REL).unwrap_or("");
-                let has = |k: &str| {
-                    rel.split_ascii_whitespace()
-                        .any(|r| r.eq_ignore_ascii_case(k))
-                };
-                let kind = doc.attr(id, a::TYPE).unwrap_or("").trim();
-                if !has("stylesheet")
-                    || has("alternate")
-                    || doc.attr(id, a::DISABLED).is_some()
-                    || !(kind.is_empty() || kind.to_ascii_lowercase().starts_with("text/css"))
-                    || !media_matches(doc, id, cx)
-                {
-                    continue;
-                }
-                let Some(href) = doc
-                    .attr(id, a::HREF)
-                    .map(str::trim)
-                    .filter(|h| !h.is_empty())
-                else {
-                    continue;
-                };
-                if let Some(url) = absolute(base.as_deref(), href) {
-                    if let Some(sheet) = c.load(&url) {
-                        c.add(sheet, 0);
-                    }
-                }
-            }
-            _ => {}
+        if let Some(sheet) = c.sheet_of(doc, id) {
+            c.add(sheet, 0);
         }
     }
     c.set
@@ -200,10 +147,37 @@ fn style_text(doc: &Document, id: NodeId) -> String {
     css
 }
 
-struct Collector<'a> {
+/// Sheets by their text and base, for trees that have the same ones.
+#[derive(Default)]
+pub(crate) struct Parsed {
+    keys: [RandomState; 2],
+    sheets: HashMap<[u64; 2], Rc<Stylesheet>>,
+}
+
+impl Parsed {
+    pub fn parse(&mut self, css: &str, env: Env) -> Rc<Stylesheet> {
+        let what = (css, env.base.as_ref().map(|b| b.as_str()), env.quirks);
+        // As good as the text itself, and a lot smaller.
+        let key = [0, 1].map(|i| self.keys[i].hash_one(what));
+        let new = || Rc::new(Stylesheet::parse_env(css, env));
+        self.sheets.entry(key).or_insert_with(new).clone()
+    }
+
+    /// Forgets the sheets that nothing uses.
+    pub fn sweep(&mut self) {
+        self.sheets.retain(|_, s| Rc::strong_count(s) > 1);
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.sheets.capacity() * 25
+    }
+}
+
+pub(crate) struct Collector<'a> {
     cx: &'a StyleContext<'a>,
     quirks: bool,
-    set: SheetSet,
+    pub set: SheetSet,
+    pub parsed: Option<&'a mut Parsed>,
     /// Sheets by requested URL; pages often import the same one twice.
     cache: HashMap<String, Option<Rc<Stylesheet>>>,
     loads: usize,
@@ -211,7 +185,87 @@ struct Collector<'a> {
     imports: Vec<Rc<str>>,
 }
 
-impl Collector<'_> {
+impl<'a> Collector<'a> {
+    pub fn new(doc: &Document, cx: &'a StyleContext<'a>, parsed: Option<&'a mut Parsed>) -> Self {
+        Collector {
+            cx,
+            quirks: doc.quirks_mode() == QuirksMode::Quirks,
+            set: SheetSet {
+                base: document_base(doc, cx.base_url.as_ref()),
+                ..Default::default()
+            },
+            parsed,
+            cache: HashMap::new(),
+            loads: 0,
+            imports: Vec::new(),
+        }
+    }
+
+    /// Parses a sheet with the document's base.
+    pub fn parse(&mut self, css: &str) -> Rc<Stylesheet> {
+        self.parse_at(css, self.set.base.clone())
+    }
+
+    fn parse_at(&mut self, css: &str, base: Option<Rc<Url>>) -> Rc<Stylesheet> {
+        let env = Env {
+            base,
+            quirks: self.quirks,
+            ua: false,
+        };
+        match &mut self.parsed {
+            Some(p) => p.parse(css, env),
+            None => Rc::new(Stylesheet::parse_env(css, env)),
+        }
+    }
+
+    /// The sheet of a `<style>` or `<link>`, if it applies.
+    pub fn sheet_of(&mut self, doc: &Document, id: NodeId) -> Option<Rc<Stylesheet>> {
+        match doc.tag(id) {
+            Some(a::STYLE) => {
+                let kind = doc.attr(id, a::TYPE).unwrap_or("").trim();
+                if !(kind.is_empty() || kind.eq_ignore_ascii_case("text/css"))
+                    || !media_matches(doc, id, self.cx)
+                {
+                    return None;
+                }
+                Some(self.parse(&style_text(doc, id)))
+            }
+            Some(a::LINK) if doc.is_html_element(id) => {
+                let rel = doc.attr(id, a::REL).unwrap_or("");
+                let has = |k: &str| {
+                    rel.split_ascii_whitespace()
+                        .any(|r| r.eq_ignore_ascii_case(k))
+                };
+                let kind = doc.attr(id, a::TYPE).unwrap_or("").trim();
+                if !has("stylesheet")
+                    || has("alternate")
+                    || doc.attr(id, a::DISABLED).is_some()
+                    || !(kind.is_empty() || kind.to_ascii_lowercase().starts_with("text/css"))
+                    || !media_matches(doc, id, self.cx)
+                {
+                    return None;
+                }
+                let href = doc.attr(id, a::HREF).map(str::trim);
+                let href = href.filter(|h| !h.is_empty())?;
+                let url = absolute(self.set.base.as_deref(), href)?;
+                self.load(&url)
+            }
+            _ => None,
+        }
+    }
+
+    /// Goes on with the sheets of another tree.
+    pub fn take_set(&mut self) -> SheetSet {
+        let base = self.set.base.clone();
+        std::mem::replace(
+            &mut self.set,
+            SheetSet {
+                base,
+                ..Default::default()
+            },
+        )
+    }
+
     fn load(&mut self, url: &str) -> Option<Rc<Stylesheet>> {
         if let Some(s) = self.cache.get(url) {
             return s.clone();
@@ -225,21 +279,14 @@ impl Collector<'_> {
                 .ok()
                 .map(Rc::new);
             let text = css.text.strip_prefix('\u{feff}').unwrap_or(&css.text);
-            Rc::new(Stylesheet::parse_env(
-                text,
-                Env {
-                    base,
-                    quirks: self.quirks,
-                    ua: false,
-                },
-            ))
+            self.parse_at(text, base)
         });
         self.cache.insert(url.to_owned(), loaded.clone());
         loaded
     }
 
     /// Adds a sheet's imports, then the sheet, under a layer.
-    fn add(&mut self, sheet: Rc<Stylesheet>, layer: u32) {
+    pub fn add(&mut self, sheet: Rc<Stylesheet>, layer: u32) {
         if self.set.entries.len() >= MAX_SHEETS {
             return;
         }
@@ -294,6 +341,17 @@ impl Collector<'_> {
 }
 
 impl SheetSet {
+    /// Whether the other one has the same sheets in the same layers.
+    pub(crate) fn is_same(&self, other: &SheetSet) -> bool {
+        let same = |(a, b): (&SheetEntry, &SheetEntry)| {
+            Rc::ptr_eq(&a.sheet, &b.sheet) && a.layers == b.layers
+        };
+        self.entries.len() == other.entries.len()
+            && self.entries.iter().zip(&other.entries).all(same)
+            && self.layers.ranks() == other.layers.ranks()
+            && self.base == other.base
+    }
+
     /// The sheets in cascade order (imports before the importing sheet).
     pub fn sheets(&self) -> impl Iterator<Item = &Stylesheet> {
         self.entries.iter().map(|e| &*e.sheet)

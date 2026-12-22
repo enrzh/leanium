@@ -12,6 +12,7 @@ use crate::containers::Containers;
 use crate::dropped::{Counter, DroppedCss};
 use crate::engine::{Basis, Engine};
 use crate::properties::ComputedStyle;
+use crate::scope::Roots;
 use crate::stylesheet::FontFace;
 use crate::values::{Field, Rgba};
 use crate::vars::NamesUsed;
@@ -42,6 +43,10 @@ pub struct StyleMap {
     /// Hidden elements styled on request, by node index.
     pub(crate) revealed: Vec<u32>,
     pub(crate) dropped: Counter,
+    /// The shadow roots and their scopes, if the flat tree was styled.
+    pub(crate) roots: Option<Roots>,
+    /// The custom elements that are not defined, if a rule asks.
+    pub(crate) undefined: Option<Box<HashSet<NodeId>>>,
     /// In the engine while styles are computed.
     pub(crate) containers: Containers,
 }
@@ -182,6 +187,12 @@ impl StyleMap {
         &self.font_faces
     }
 
+    /// Whether shadow trees were styled as well: then styles are inherited
+    /// along the flat tree, and only elements in that have one.
+    pub fn is_flat(&self) -> bool {
+        self.roots.is_some()
+    }
+
     /// Number of elements with a style.
     pub fn element_count(&self) -> usize {
         self.elements
@@ -223,7 +234,9 @@ impl StyleMap {
                 + self.revealed.capacity() * 4
                 + self.basis.bytes()
                 + self.containers.bytes()
-                + self.dropped.bytes(),
+                + self.dropped.bytes()
+                + self.roots.as_ref().map_or(0, |r| 40 + r.capacity() * 12)
+                + self.undefined.as_ref().map_or(0, |u| 48 + u.capacity() * 5),
             cache_bytes: self.engine.as_ref().map_or(0, |e| e.bytes()),
             ..Default::default()
         };

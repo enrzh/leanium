@@ -15,12 +15,16 @@ use selectors::context::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
 };
 use selectors::matching::matches_selector;
+use selectors::{Element, OpaqueElement};
 
 use crate::hints::hint_key;
-use crate::rules::{AtomCache, FastMap, Rank, RuleSet};
-use crate::selector::{PseudoElement, Tree};
+use crate::rules::{AtomCache, FastMap, Rank, Rule, RuleSet};
+use crate::scope::{Shadows, CONTEXT, MAX_CONTEXTS, OWN, OWN_CONTEXT};
+use crate::selector::{ElementRef, Kids, PseudoElement, Tree};
 
 /// Numbered lists of blocks in cascade order. Number 0 is the empty list.
+/// If rules of several trees apply, [`CONTEXT`] or [`OWN_CONTEXT`] stands
+/// before those of each.
 pub(crate) struct Lists {
     numbers: FastMap<Arc<[u32]>, u32>,
     pub lists: Vec<Arc<[u32]>>,
@@ -82,6 +86,10 @@ pub(crate) struct Found {
 pub(crate) struct Matcher<'a> {
     tree: &'a Tree<'a>,
     rules: &'a RuleSet,
+    /// Only for a flat tree.
+    shadows: Option<&'a Shadows>,
+    /// Open elements of a flat tree, with their marks and shadow roots.
+    open: Vec<(NodeId, usize, Option<NodeId>)>,
     /// Whether links have a hint, from `<body link>`.
     link: bool,
     pub atoms: AtomCache,
@@ -101,13 +109,20 @@ impl<'a> Matcher<'a> {
     pub fn new(
         tree: &'a Tree<'a>,
         rules: &'a RuleSet,
+        shadows: Option<&'a Shadows>,
         link: bool,
-        atoms: AtomCache,
+        mut atoms: AtomCache,
         lists: Lists,
     ) -> Self {
+        let shadows = shadows.filter(|_| tree.flat);
+        if let Some(s) = shadows {
+            s.caches(&mut atoms);
+        }
         Matcher {
             tree,
             rules,
+            shadows,
+            open: Vec::new(),
             link,
             atoms,
             lists,
@@ -136,7 +151,31 @@ impl<'a> Matcher<'a> {
             self.bloom.insert_hash(h);
             self.hashes.push(h);
         }
+        if self.tree.flat {
+            self.open_in_flat_tree(id, mark);
+        }
         mark
+    }
+
+    #[cold]
+    fn open_in_flat_tree(&mut self, id: NodeId, mark: usize) {
+        let root = self.root_of(id);
+        self.open.push((id, mark, root));
+    }
+
+    /// The shadow root whose tree an element is in, if its ancestors in the
+    /// flat tree are open.
+    fn root_of(&self, id: NodeId) -> Option<NodeId> {
+        let doc = self.tree.doc;
+        let parent = doc.parent(id)?;
+        if doc.is_shadow_root(parent) {
+            return Some(parent);
+        }
+        match self.open.last() {
+            Some(&(last, _, root)) if last == parent => root,
+            // In a slot.
+            _ => doc.containing_shadow_root(parent),
+        }
     }
 
     #[inline]
@@ -144,14 +183,19 @@ impl<'a> Matcher<'a> {
         for h in self.hashes.drain(mark..) {
             self.bloom.remove_hash(h);
         }
+        if self.tree.flat {
+            while self.open.last().is_some_and(|o| o.1 >= mark) {
+                self.open.pop();
+            }
+        }
     }
 
     /// Enters all ancestors of an element.
     fn open_ancestors(&mut self, id: NodeId) {
-        let mut next = self.tree.doc.parent_element(id);
-        while let Some(p) = next {
-            self.open(p);
-            next = self.tree.doc.parent_element(p);
+        let up = std::iter::successors(self.tree.parent(id), |&p| self.tree.parent(p));
+        let path: Vec<NodeId> = up.collect();
+        for p in path.iter().rev() {
+            self.open(*p);
         }
     }
 
@@ -159,58 +203,134 @@ impl<'a> Matcher<'a> {
     pub fn find(&mut self, id: NodeId) -> Found {
         let doc = self.tree.doc;
         self.ranks.iter_mut().for_each(Vec::clear);
-        self.buckets.clear();
-        self.buckets.push(0);
-        let buckets = &mut self.buckets;
-        self.atoms.buckets(self.rules, doc, id, |b| buckets.push(b));
-        // Classes that differ only in case share a bucket in quirks mode.
-        if self.tree.quirks() {
-            self.buckets.sort_unstable();
-            self.buckets.dedup();
-        }
-
-        let element = self.tree.element(id);
-        for pseudo in [false, true] {
-            let mode = if pseudo {
-                MatchingMode::ForStatelessPseudoElement
-            } else {
-                MatchingMode::Normal
-            };
-            let mut cx = MatchingContext::new(
-                mode,
-                Some(&*self.bloom),
-                &mut self.caches,
-                self.rules.mode,
-                NeedsSelectorFlags::No,
-                MatchingForInvalidation::No,
-            );
-            let mut any_pseudo = false;
-            for &b in &self.buckets {
-                for rule in &self.rules.buckets[b as usize] {
-                    if rule.pseudo.is_some() != pseudo {
-                        any_pseudo = true;
-                        continue;
-                    }
-                    if matches_selector(&rule.selector, 0, Some(&rule.hashes), element, &mut cx) {
-                        let list = match rule.pseudo {
-                            None => 0,
-                            Some(PseudoElement::Before) => 1,
-                            Some(PseudoElement::After) => 2,
-                            Some(_) => 3,
-                        };
-                        self.ranks[list].push(rule.rank);
-                    }
-                }
-            }
-            if !any_pseudo {
-                break;
-            }
+        match self.shadows {
+            None => self.find_indexed::<false>(id, self.rules, None, None),
+            Some(s) => self.find_in_flat_tree(id, s),
         }
         Found {
             element: self.number(0),
             pseudo: [self.number(1), self.number(2), self.number(3)],
             attrs: doc.attr(id, lean_dom::atoms::STYLE).is_some()
                 || hint_key(self.link, doc, id, &mut self.key),
+        }
+    }
+
+    /// Matches an element with the rules for the tree it is in. `inner` is
+    /// the number of the cache of names for the rules of shadow trees.
+    #[inline(always)]
+    fn find_indexed<const FLAT: bool>(
+        &mut self,
+        id: NodeId,
+        rules: &RuleSet,
+        inner: Option<usize>,
+        host: Option<NodeId>,
+    ) {
+        self.buckets.clear();
+        self.buckets.push(0);
+        let buckets = &mut self.buckets;
+        let atoms = match inner {
+            None => &mut self.atoms,
+            Some(i) => &mut self.atoms.inner[i],
+        };
+        atoms.buckets(rules, self.tree.doc, id, |b| buckets.push(b));
+        // Classes that differ only in case share a bucket in quirks mode.
+        if self.tree.quirks() {
+            self.buckets.sort_unstable();
+            self.buckets.dedup();
+        }
+        let mut search = Search::<FLAT> {
+            element: self.tree.element(id),
+            bloom: &self.bloom,
+            caches: &mut self.caches,
+            mode: rules.mode,
+            host: host.map(|h| self.tree.element::<true>(h).opaque()),
+            is_host: false,
+            context: if self.shadows.is_some() { OWN } else { 0 },
+            ranks: &mut self.ranks,
+        };
+        search.run(&self.buckets, &rules.buckets);
+    }
+
+    /// Matches an element with rules of another tree, or as a part.
+    fn find_apart(&mut self, id: NodeId, rules: &Vec<Rule>, host: Option<NodeId>, context: u16) {
+        if rules.is_empty() {
+            return;
+        }
+        let mut search = Search::<true> {
+            element: self.tree.element(id),
+            bloom: &self.bloom,
+            caches: &mut self.caches,
+            mode: self.rules.mode,
+            host: host.map(|h| self.tree.element::<true>(h).opaque()),
+            is_host: host == Some(id),
+            context,
+            ranks: &mut self.ranks,
+        };
+        search.run(&[0], std::slice::from_ref(rules));
+    }
+
+    #[inline(never)]
+    fn find_in_flat_tree(&mut self, id: NodeId, shadows: &Shadows) {
+        let doc = self.tree.doc;
+        // The tree it is in.
+        let root = self.root_of(id);
+        let host = root.and_then(|r| doc.shadow_host(r));
+        match root {
+            None => self.find_indexed::<true>(id, self.rules, None, None),
+            Some(root) => {
+                self.find_indexed::<true>(id, &shadows.ua, Some(0), None);
+                if let Some((slot, scope)) = shadows.scope(root) {
+                    self.find_indexed::<true>(id, &scope.rules, Some(slot + 1), host);
+                }
+            }
+        }
+        // Its own shadow tree.
+        let scope_of = |host: NodeId| shadows.scope(doc.shadow_root(host)?);
+        if let Some((_, scope)) = scope_of(id) {
+            self.find_apart(id, &scope.host, Some(id), 0);
+        }
+        // Those with the slots that show it.
+        let mut shown = id;
+        for i in 1..MAX_CONTEXTS {
+            let Some(slot) = doc.assigned_slot(shown) else {
+                break;
+            };
+            let Some(host) = doc.parent(shown) else { break };
+            if let Some((_, scope)) = scope_of(host) {
+                self.find_apart(id, &scope.slotted, Some(host), OWN - i);
+            }
+            shown = slot;
+        }
+        // Those that can see it as a part.
+        let (Some(root), Some(mut at)) = (root, host) else {
+            return;
+        };
+        if doc.part_names(id).next().is_none() {
+            return;
+        }
+        if let Some((_, scope)) = shadows.scope(root) {
+            self.find_apart(id, &scope.own_parts, host, OWN);
+        }
+        for i in 1..MAX_CONTEXTS {
+            // `at` is a host in the tree whose turn it is.
+            match doc.containing_shadow_root(at) {
+                None => {
+                    self.find_apart(id, &shadows.parts, None, OWN + i);
+                    break;
+                }
+                Some(root) => {
+                    let Some(host) = doc.shadow_host(root) else {
+                        break;
+                    };
+                    if let Some((_, scope)) = shadows.scope(root) {
+                        self.find_apart(id, &scope.parts, Some(host), OWN + i);
+                    }
+                    if doc.exported_parts(at).next().is_none() {
+                        break;
+                    }
+                    at = host;
+                }
+            }
         }
     }
 
@@ -221,11 +341,96 @@ impl<'a> Matcher<'a> {
         }
         ranks.sort_unstable();
         self.blocks.clear();
-        self.blocks.extend(ranks.iter().map(|r| r.block));
+        let is_foreign = |r: &Rank| r.context().is_some_and(|c| c != OWN);
+        if self.shadows.is_some() && ranks.iter().any(is_foreign) {
+            let mut last = None;
+            let mut own = false;
+            for r in ranks.iter() {
+                if let Some(context) = r.context().filter(|c| last != Some(*c)) {
+                    if context >= OWN && !own {
+                        self.blocks.push(OWN_CONTEXT);
+                        own = true;
+                    }
+                    if context != OWN {
+                        self.blocks.push(CONTEXT);
+                    }
+                    last = Some(context);
+                }
+                self.blocks.push(r.block());
+            }
+            if !own {
+                self.blocks.push(OWN_CONTEXT);
+            }
+        } else {
+            self.blocks.extend(ranks.iter().map(|r| r.block()));
+        }
         // Several selectors of one rule may match; the strongest counts.
         // They are usually adjacent; a leftover duplicate is harmless.
         self.blocks.dedup();
         self.lists.number(&self.blocks)
+    }
+}
+
+/// One element, and rules of one tree to match it with.
+struct Search<'m, 'a, const FLAT: bool> {
+    element: ElementRef<'a, FLAT>,
+    bloom: &'m BloomFilter,
+    caches: &'m mut SelectorCaches,
+    mode: selectors::context::QuirksMode,
+    /// The host of the tree the rules are from.
+    host: Option<OpaqueElement>,
+    /// The element is that host.
+    is_host: bool,
+    context: u16,
+    ranks: &'m mut [Vec<Rank>; 4],
+}
+
+impl<const FLAT: bool> Search<'_, '_, FLAT> {
+    /// Adds the ranks of those rules in some buckets that match. There is one
+    /// copy of this, so that what it calls can be inlined.
+    fn run(&mut self, buckets: &[u32], all: &[Vec<Rule>]) {
+        for pseudo in [false, true] {
+            let mode = if pseudo {
+                MatchingMode::ForStatelessPseudoElement
+            } else {
+                MatchingMode::Normal
+            };
+            let mut cx = MatchingContext::new(
+                mode,
+                Some(self.bloom),
+                self.caches,
+                self.mode,
+                NeedsSelectorFlags::No,
+                MatchingForInvalidation::No,
+            );
+            cx.current_host = self.host;
+            cx.featureless = self.is_host;
+            let mut any_pseudo = false;
+            for &b in buckets {
+                for rule in &all[b as usize] {
+                    if rule.pseudo.is_some() != pseudo {
+                        any_pseudo = true;
+                        continue;
+                    }
+                    let hashes = Some(&rule.hashes);
+                    if matches_selector(&rule.selector, 0, hashes, self.element, &mut cx) {
+                        let list = match rule.pseudo {
+                            None => 0,
+                            Some(PseudoElement::Before) => 1,
+                            Some(PseudoElement::After) => 2,
+                            Some(_) => 3,
+                        };
+                        self.ranks[list].push(match FLAT {
+                            true => rule.rank.within(self.context),
+                            false => rule.rank,
+                        });
+                    }
+                }
+            }
+            if !any_pseudo {
+                break;
+            }
+        }
     }
 }
 
@@ -313,9 +518,11 @@ impl Matched {
 }
 
 /// A run of siblings with everything below them.
-struct Task {
-    first: NodeId,
-    end: Option<NodeId>,
+enum Task {
+    /// From the first on and before the second.
+    Light(NodeId, Option<NodeId>),
+    /// In a flat tree.
+    Some(Vec<NodeId>),
 }
 
 #[derive(Default)]
@@ -409,13 +616,65 @@ impl Worker<'_> {
     }
 
     fn run(&mut self, task: Task) {
+        match task {
+            Task::Light(first, end) => self.run_light(first, end),
+            Task::Some(all) => self.run_flat(all),
+        }
+    }
+
+    fn run_flat(&mut self, all: Vec<NodeId>) {
+        let tree = self.matcher.tree;
+        self.matcher.close(0);
+        if let Some(&n) = all.first() {
+            self.matcher.open_ancestors(n);
+        }
+        // What is left on each level, and the mark of the element it is in.
+        let mut open = vec![(Kids::Some(all.into_iter()), 0)];
+        while let Some((kids, mark)) = open.last_mut() {
+            let Some(n) = kids.next(tree.doc) else {
+                let mark = *mark;
+                open.pop();
+                if !open.is_empty() {
+                    self.matcher.close(mark);
+                }
+                continue;
+            };
+            self.visit(n);
+            self.since += 1;
+            if self.since >= DONATE_EVERY && self.shared.wanted.load(Ordering::Relaxed) > 0 {
+                self.since = 0;
+                self.donate_flat(tree.doc, &mut open);
+            }
+            let mark = self.matcher.open(n);
+            open.push((tree.kids(n), mark));
+        }
+    }
+
+    /// Like [`donate`](Self::donate).
+    fn donate_flat(&mut self, doc: &Document, open: &mut [(Kids, usize)]) {
+        for (kids, _) in open {
+            let mut rest = kids.clone();
+            let some: Vec<NodeId> = std::iter::from_fn(|| rest.next(doc))
+                .take(2 * KEEP)
+                .collect();
+            if some.is_empty() {
+                continue;
+            }
+            // What comes after those looked at goes as well.
+            let mut give = some[some.len() / 2..].to_vec();
+            give.extend(std::iter::from_fn(|| rest.next(doc)));
+            *kids = Kids::Some(some[..some.len() / 2].to_vec().into_iter());
+            return self.shared.give(Task::Some(give));
+        }
+    }
+
+    fn run_light(&mut self, first: NodeId, mut end: Option<NodeId>) {
         let doc = self.matcher.tree.doc;
         self.matcher.close(0);
-        self.matcher.open_ancestors(task.first);
+        self.matcher.open_ancestors(first);
         // Open elements with their marks and where their siblings end.
         let mut open: Vec<(NodeId, usize, Option<NodeId>)> = Vec::new();
-        let mut cur = task.first;
-        let mut end = task.end;
+        let mut cur = first;
         loop {
             self.visit(cur);
             self.since += 1;
@@ -464,7 +723,7 @@ impl Worker<'_> {
             let count = rest().take(2 * KEEP).count();
             if let Some(first) = rest().nth(count / 2) {
                 *end = Some(first);
-                return self.shared.give(Task { first, end: stop });
+                return self.shared.give(Task::Light(first, stop));
             }
         }
     }
@@ -475,6 +734,7 @@ impl Worker<'_> {
 pub(crate) fn match_all(
     tree: &Tree,
     rules: &RuleSet,
+    shadows: Option<&Shadows>,
     link: bool,
     root: NodeId,
     plan: Plan,
@@ -484,9 +744,9 @@ pub(crate) fn match_all(
     let mut codes = PageVec::<u32>::zeroed(tree.doc.node_capacity() + 1);
     let shared = Shared {
         queue: Mutex::new(Queue {
-            tasks: vec![Task {
-                first: root,
-                end: None,
+            tasks: vec![match tree.flat {
+                false => Task::Light(root, None),
+                true => Task::Some(vec![root]),
             }],
             busy: 0,
         }),
@@ -495,7 +755,14 @@ pub(crate) fn match_all(
     };
     let shared_codes = codes.as_atomic();
     let worker = |number: usize| Worker {
-        matcher: Matcher::new(tree, rules, link, AtomCache::default(), Lists::default()),
+        matcher: Matcher::new(
+            tree,
+            rules,
+            shadows,
+            link,
+            AtomCache::default(),
+            Lists::default(),
+        ),
         shared: &shared,
         codes: shared_codes,
         number: number as u32,

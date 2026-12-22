@@ -37,6 +37,8 @@ mod parse;
 mod properties;
 mod restyle;
 mod rules;
+mod scope;
+mod scoped;
 mod selector;
 mod shorthands;
 mod slots;
@@ -53,6 +55,7 @@ pub use map::{StyleMap, StyleMemory};
 pub use media::MediaQueryList;
 pub use properties::{BoxStyle, ComputedStyle, PropertyId, RareStyle, TextStyle, VisualStyle};
 pub use restyle::{Damage, RestyleResult, StyleChange};
+pub use scoped::{Adopted, ScopedSheets};
 pub use state::{ElementState, ElementStates};
 pub use stylesheet::{
     FontFace, FontSource, ImportRule, Keyframe, Keyframes, SheetOptions, Stylesheet,
@@ -124,6 +127,15 @@ pub struct StyleContext<'a> {
     /// saves time and memory; [`StyleMap::reveal`] styles them on request.
     /// Off by default.
     pub skip_hidden: bool,
+    /// The sheets of shadow trees. With them, elements in shadow trees are
+    /// styled as well, and styles are inherited along the flat tree; without
+    /// them (the default) there is only the tree of the document. Rules in
+    /// shadow trees see `:host` and what is slotted, those outside see parts.
+    pub shadow: Option<&'a ScopedSheets>,
+    /// Whether a custom element is defined, for `:defined`. It is asked about
+    /// elements with a `-` in their name or an `is` attribute only. Without
+    /// it, all are. Report changes with [`StyleChange::Defined`].
+    pub is_defined: Option<&'a dyn Fn(lean_dom::NodeId) -> bool>,
     /// Threads used to style a whole document. 0 (the default) uses several
     /// for large documents only, 1 stays on the calling thread, and other
     /// numbers are used as given, up to 8.
@@ -143,6 +155,8 @@ impl<'a> StyleContext<'a> {
             default_font_size: 16.0,
             states: None,
             skip_hidden: false,
+            shadow: None,
+            is_defined: None,
             threads: 0,
         }
     }
@@ -150,6 +164,18 @@ impl<'a> StyleContext<'a> {
     /// Sets the table of element states.
     pub fn with_states(mut self, states: &'a ElementStates) -> Self {
         self.states = Some(states);
+        self
+    }
+
+    /// Styles shadow trees with these sheets.
+    pub fn with_shadow(mut self, sheets: &'a ScopedSheets) -> Self {
+        self.shadow = Some(sheets);
+        self
+    }
+
+    /// Sets the test for `:defined`.
+    pub fn with_defined(mut self, is_defined: &'a dyn Fn(lean_dom::NodeId) -> bool) -> Self {
+        self.is_defined = Some(is_defined);
         self
     }
 

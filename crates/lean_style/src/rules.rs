@@ -11,7 +11,7 @@ use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::context::QuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
-use crate::selector::{hash_str, never_matches, uses_has, PseudoElement, Selectors, Tree};
+use crate::selector::{hash_str, never_matches, uses, uses_has, PseudoElement, Selectors, Tree};
 
 /// Where a declaration comes from, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,14 +22,48 @@ pub(crate) enum Origin {
     Inline,
 }
 
-/// Orders matched blocks; the last one wins.
+/// Orders matched blocks; the last one wins. From the top: the [`Origin`], the
+/// tree the rule is from (see [`crate::scope`]; 0 in a [`Rule`]), the layer,
+/// the specificity, the order and the block; packed, since they are compared
+/// for every element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Rank {
-    pub origin: Origin,
-    pub layer: u32,
-    pub specificity: u32,
-    pub order: u32,
-    pub block: u32,
+    place: u64,
+    strength: u64,
+    block: u32,
+}
+
+/// A place at or above this is of an author.
+const AUTHOR: u64 = (Origin::Author as u64) << 48;
+
+impl Rank {
+    pub fn new(origin: Origin, layer: u32, specificity: u32, order: u32, block: u32) -> Self {
+        Rank {
+            place: (origin as u64) << 48 | layer as u64,
+            strength: (specificity as u64) << 32 | order as u64,
+            block,
+        }
+    }
+
+    /// The same in another context, if it is of an author.
+    #[inline]
+    pub fn within(self, context: u16) -> Self {
+        let context = if self.place >= AUTHOR { context } else { 0 };
+        Rank {
+            place: self.place | (context as u64) << 32,
+            ..self
+        }
+    }
+
+    /// The context of a rule of an author, `None` for built-in ones.
+    pub fn context(&self) -> Option<u16> {
+        (self.place >= AUTHOR).then_some((self.place >> 32) as u16)
+    }
+
+    #[inline]
+    pub fn block(&self) -> u32 {
+        self.block
+    }
 }
 
 #[derive(Clone)]
@@ -50,6 +84,8 @@ pub(crate) struct RuleSet {
     /// Ids and classes ignore case in quirks mode.
     pub mode: QuirksMode,
     pub has_has: bool,
+    /// `:defined` occurs.
+    pub has_defined: bool,
 }
 
 /// What the rules know about a name of the document.
@@ -64,6 +100,10 @@ pub(crate) struct AtomInfo {
 /// Per atom index: its hash and buckets, filled on first use.
 #[derive(Default)]
 pub(crate) struct AtomCache {
+    /// For a few names of a document only: takes the place of `atoms`.
+    sparse: Option<FastMap<u32, AtomInfo>>,
+    /// Those for the rules of shadow trees, by [`crate::scope::Shadows`].
+    pub inner: Vec<AtomCache>,
     /// 0 is unknown. Most names of a large document are ids no rule asks for;
     /// their hash is stored right here, with [`PLAIN`] set. The rest are
     /// indices into `named`, from 1.
@@ -142,7 +182,7 @@ pub(crate) fn compound_keys<'s>(
 }
 
 /// Whether the document lacks a name that the selector needs somewhere.
-fn cannot_match(s: &Selector<Selectors>, tree: &Tree) -> bool {
+pub(crate) fn cannot_match(s: &Selector<Selectors>, tree: &Tree) -> bool {
     let quirks = tree.quirks();
     s.iter_raw_match_order().any(|c| match c {
         Component::ID(n) | Component::Class(n) => !quirks && !tree.knows(n),
@@ -164,6 +204,7 @@ impl RuleSet {
                 lean_dom::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
             },
             has_has: false,
+            has_defined: false,
         }
     }
 
@@ -204,10 +245,25 @@ impl RuleSet {
     /// Adds a rule. With a tree, drops it if that document cannot match it.
     /// Returns whether it was added.
     pub fn insert(&mut self, rule: Rule, only: Option<&Tree>) -> bool {
-        if never_matches(&rule.selector) || only.is_some_and(|t| cannot_match(&rule.selector, t)) {
+        if never_matches(&rule.selector, false)
+            || only.is_some_and(|t| cannot_match(&rule.selector, t))
+        {
             return false;
         }
-        self.has_has |= uses_has(&rule.selector);
+        self.add(rule);
+        true
+    }
+
+    /// Notes what a rule needs that is kept elsewhere or added next.
+    pub fn note(&mut self, s: &Selector<Selectors>) {
+        let (has, defined) = uses(s);
+        self.has_has |= has;
+        self.has_defined |= defined;
+    }
+
+    /// Adds a rule that may match.
+    pub fn add(&mut self, rule: Rule) {
+        self.note(&rule.selector);
         let mut buckets: Vec<u32> = Vec::new();
         for k in subject_keys(&rule.selector) {
             let b = self.bucket(&k);
@@ -224,7 +280,6 @@ impl RuleSet {
                 self.buckets[last as usize].push(rule);
             }
         }
-        true
     }
 
     /// Drops the rules that use `:has()`.
@@ -249,6 +304,14 @@ impl RuleSet {
 }
 
 impl AtomCache {
+    /// For rules that few elements are matched with.
+    pub fn sparse() -> Self {
+        AtomCache {
+            sparse: Some(FastMap::default()),
+            ..Default::default()
+        }
+    }
+
     #[inline]
     pub fn get(&mut self, rules: &RuleSet, doc: &Document, atom: Atom) -> AtomInfo {
         let known = self.atoms.get(atom.index() as usize).copied().unwrap_or(0);
@@ -267,8 +330,8 @@ impl AtomCache {
     #[cold]
     fn fill(&mut self, rules: &RuleSet, doc: &Document, atom: Atom) -> AtomInfo {
         let i = atom.index() as usize;
-        if i >= self.atoms.len() {
-            self.atoms.resize(i + 1, 0);
+        if let Some(info) = self.sparse.as_ref().and_then(|m| m.get(&(i as u32))) {
+            return *info;
         }
         let s = doc.atom_str(atom);
         let lower = s.to_ascii_lowercase();
@@ -280,6 +343,13 @@ impl AtomCache {
             class: find(&rules.classes, name),
             tag: find(&rules.tags, &lower),
         };
+        if let Some(m) = &mut self.sparse {
+            m.insert(i as u32, info);
+            return info;
+        }
+        if i >= self.atoms.len() {
+            self.atoms.resize(i + 1, 0);
+        }
         self.atoms[i] = if (info.id, info.class, info.tag) == (0, 0, 0) {
             info.hash | PLAIN
         } else {
@@ -309,7 +379,11 @@ impl AtomCache {
     }
 
     pub fn bytes(&self) -> usize {
-        self.atoms.bytes() + self.named.capacity() * size_of::<AtomInfo>()
+        self.atoms.bytes()
+            + self.named.capacity() * size_of::<AtomInfo>()
+            + self.sparse.as_ref().map_or(0, |m| m.capacity() * 21)
+            + self.inner.iter().map(Self::bytes).sum::<usize>()
+            + self.inner.capacity() * size_of::<AtomCache>()
     }
 }
 

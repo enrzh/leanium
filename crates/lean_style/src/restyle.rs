@@ -1,21 +1,25 @@
 //! Styling again after changes, limited to the elements they can affect.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::take;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use lean_dom::{Document, NodeId, NodeKind};
 
 use crate::collect::SheetSet;
 use crate::containers::{ContainerSize, Questions};
-use crate::engine::{compute_in, Basis, Engine, Styled, Styler, IDLE_BUDGET};
+use crate::engine::{
+    compute_in, depth_below, find_undefined, Basis, Engine, Styled, Styler, IDLE_BUDGET,
+};
 use crate::hints::HintContext;
-use crate::invalidate::{Invalidator, Marks};
+use crate::invalidate::{Invalidator, Marks, OtherTrees};
 use crate::map::{Bits, PseudoStyles, StyleMap, NONE};
 use crate::matching::{Lists, Matcher, MIN_NODES, SAFE_HAS_DEPTH};
 use crate::properties::{ComputedStyle, PropertyId as P};
 use crate::rules::FastMap;
-use crate::selector::Tree;
+use crate::scope::{Loose, Roots, Shadows, MAX_CONTEXTS, NO_SCOPE};
+use crate::selector::{for_each_below, Kids, Tree};
 use crate::state::ElementState;
 use crate::values::*;
 use crate::vars::Differences;
@@ -70,6 +74,23 @@ pub enum StyleChange {
         /// The states that differ.
         changed: ElementState,
     },
+    /// An element got a shadow root. Not needed for one in a subtree that was
+    /// inserted.
+    ShadowAttached {
+        /// The host.
+        host: NodeId,
+    },
+    /// A slot shows other nodes than before, for whatever reason. Report that
+    /// in addition to the change that led to it.
+    SlotChanged {
+        /// The slot.
+        slot: NodeId,
+    },
+    /// A custom element is defined now, so that `:defined` matches.
+    Defined {
+        /// The element.
+        node: NodeId,
+    },
 }
 
 impl StyleChange {
@@ -93,7 +114,7 @@ impl StyleChange {
         Some(StyleChange::Removed {
             parent: doc.parent(node)?,
             next: doc.next_sibling(node),
-            nodes: std::iter::once(node).chain(doc.descendants(node)).collect(),
+            nodes: with_shadow_trees(doc, node),
         })
     }
 
@@ -101,6 +122,23 @@ impl StyleChange {
     pub fn text(node: NodeId) -> Self {
         StyleChange::Text { node }
     }
+}
+
+/// A node and everything below it, also in shadow trees.
+fn with_shadow_trees(doc: &Document, node: NodeId) -> Box<[NodeId]> {
+    let mut out: Vec<NodeId> = std::iter::once(node).chain(doc.descendants(node)).collect();
+    if doc.has_shadow_roots() {
+        let mut next = 0;
+        while let Some(&n) = out.get(next) {
+            out.extend(
+                doc.shadow_root(n)
+                    .into_iter()
+                    .flat_map(|r| doc.descendants(r)),
+            );
+            next += 1;
+        }
+    }
+    out.into()
 }
 
 /// What a different style means for the page, mildest first.
@@ -285,19 +323,19 @@ enum Children {
 }
 
 /// Which children of an open element come next.
-enum Kids {
+enum Next<'a> {
     /// Positions in the sorted links.
     Links(usize, usize),
-    All(Option<NodeId>),
+    All(Kids<'a>),
 }
 
-struct Frame {
+struct Frame<'a> {
     style: u32,
     /// The style before.
     was: u32,
     mark: usize,
     why: Children,
-    kids: Kids,
+    kids: Next<'a>,
 }
 
 impl StyleMap {
@@ -357,7 +395,7 @@ impl StyleMap {
     fn introduce(&mut self, doc: &Document, questions: &Questions) -> Vec<NodeId> {
         let mut containers = take(&mut self.containers);
         let style = |n| self.get(n).map(|s| &**s);
-        let out = containers.introduce(doc, questions, style);
+        let out = containers.introduce(doc, self.is_flat(), questions, style);
         self.containers = containers;
         out
     }
@@ -383,23 +421,80 @@ impl StyleMap {
         if HintContext::new(doc, Rc::default()).link != self.link {
             return self.restyle_all(doc, cx, sheets);
         }
-        let tree = Tree::new(doc, cx.states);
-        let mut engine = match self.engine.take() {
+        let scoped = cx.shadow.filter(|_| doc.has_shadow_roots());
+        let mut tree = Tree::new(doc, cx.states);
+        tree.flat = scoped.is_some();
+        if !self.is_flat() && tree.flat {
+            // The first shadow root. Nothing else was different without it.
+            self.engine = None;
+            self.roots = Some(Roots::default());
+        }
+        let kept = self.engine.take().filter(|e| !e.is_worn());
+        let is_new = kept.is_none();
+        let mut engine = match kept {
             Some(e) => e,
             None => Box::new(Engine::resume(&tree, cx, sheets, self)),
         };
         if engine.deep {
             return self.restyle_all(doc, cx, sheets);
         }
+        // Shadow roots with other sheets than before, with their old scopes.
+        let mut moved = Vec::new();
+        if let (Some(scoped), Some(old)) = (scoped, &self.roots) {
+            if !Arc::ptr_eq(old, &scoped.roots) {
+                moved = different_scopes(old, &scoped.roots);
+            }
+        }
+        // Those of scopes that go now still match what they did before. A new
+        // engine does not know them.
+        let had_parts = moved.iter().map(|m| is_new || engine.has_parts(m.1));
+        let had_parts: Vec<bool> = had_parts.collect();
+        if !engine.update_scopes(&tree, cx) {
+            return self.restyle_all(doc, cx, sheets);
+        }
+        if let (Some(scoped), false) = (scoped, moved.is_empty()) {
+            self.font_faces = sheets.font_faces(cx);
+            self.font_faces.extend(scoped.font_faces(cx));
+        }
+        if let Some(scoped) = scoped {
+            self.roots = Some(scoped.roots.clone());
+        }
+        // Not kept while nothing asks: it would miss changes.
+        let mut undefined = take(&mut self.undefined).filter(|_| engine.has_defined());
+        if engine.has_defined() {
+            let all = match undefined.take() {
+                Some(mut all) => {
+                    update_undefined(doc, cx, changes, &mut all);
+                    all
+                }
+                None => {
+                    let mut all = Box::default();
+                    find_undefined(doc, cx, doc.root(), &mut all);
+                    all
+                }
+            };
+            undefined = Some(all);
+        }
+        tree.undefined = undefined.as_deref();
         engine.styler.trim_caches(IDLE_BUDGET);
         if engine.lists.bytes() > LISTS_BUDGET {
             engine.lists = Lists::default();
             engine.styler.forget_results();
         }
 
-        let mut marks = Marks::new(doc.node_capacity() + 1);
-        if !mark_changes(doc, &mut engine, &mut marks, root, changes) {
+        let mut marks = Marks::new(doc.node_capacity() + 1, tree.flat);
+        let marked = match &engine.shadows {
+            None => mark_changes(doc, &mut engine, &mut marks, root, changes),
+            Some(_) => mark_in_all_trees(doc, &mut engine, &mut marks, root, changes),
+        };
+        if !marked {
             return self.restyle_all(doc, cx, sheets);
+        }
+        if let Some(shadows) = &engine.shadows {
+            for (m, had_parts) in moved.iter().zip(had_parts) {
+                mark_instance(doc, shadows, &mut marks, m.0, had_parts);
+            }
+            self.forget_unslotted(doc, changes);
         }
         let asked = self.introduce(doc, &engine.styler.questions);
         let also = also.iter().filter(|n| self.containers.is_asked(**n));
@@ -441,6 +536,7 @@ impl StyleMap {
         self.drop_unused_styles(&mut engine.styler);
         let asked = self.introduce(doc, &engine.styler.questions);
         self.engine = Some(engine);
+        self.undefined = undefined;
         if asked.is_empty() {
             return result;
         }
@@ -522,6 +618,17 @@ impl StyleMap {
                 for n in nodes.iter() {
                     self.clear(n.index(), &mut pseudo);
                     self.containers.forget(*n);
+                    if !self.is_flat() || !doc.is_alive(*n) {
+                        continue;
+                    }
+                    // The caller may not have thought of shadow trees.
+                    if let Some(root) = doc.shadow_root(*n) {
+                        let all: Vec<NodeId> = doc.descendants(root).collect();
+                        for n in all.iter().flat_map(|n| with_shadow_trees(doc, *n)) {
+                            self.clear(n.index(), &mut pseudo);
+                            self.containers.forget(n);
+                        }
+                    }
                 }
             }
         }
@@ -582,10 +689,12 @@ impl StyleMap {
             atoms,
             lists,
             styler,
+            shadows,
             ..
         } = engine;
         let link = styler.hint_cx.link.is_some();
-        let mut matcher = Matcher::new(tree, rules, link, take(atoms), take(lists));
+        let shadows = shadows.as_deref();
+        let mut matcher = Matcher::new(tree, rules, shadows, link, take(atoms), take(lists));
         // With many marks, looking at all children is cheaper than sorting.
         let dense = marks.links.len() > 64 && marks.links.len() > doc.node_count() / 16;
         if !dense {
@@ -669,9 +778,9 @@ impl StyleMap {
                     let shown = old != NONE && !styler.is_hidden(old);
                     if hidden && shown {
                         // What is in it had styles until now.
-                        for n in doc.descendants(cur) {
-                            self.clear(n.index(), &mut pseudo);
-                        }
+                        for_each_below(doc, tree.flat, cur, &mut |n| {
+                            self.clear(n.index(), &mut pseudo)
+                        });
                     } else if !hidden && !shown {
                         inner = Children::New;
                     }
@@ -682,12 +791,12 @@ impl StyleMap {
             let skip = cx.skip_hidden && styler.is_hidden(style);
             if !skip && (inner != Children::Marked || marks.path.get(i)) {
                 let kids = if inner != Children::Marked || dense {
-                    Kids::All(doc.first_element_child(cur))
+                    Next::All(tree.kids(cur))
                 } else {
                     let i = i as u32;
                     let start = marks.links.partition_point(|l| l.0 < i);
                     let end = start + marks.links[start..].partition_point(|l| l.0 == i);
-                    Kids::Links(start, end)
+                    Next::Links(start, end)
                 };
                 open.push(Frame {
                     style,
@@ -702,26 +811,19 @@ impl StyleMap {
                     break None;
                 };
                 let next = match &mut f.kids {
-                    Kids::Links(start, end) => {
+                    Next::Links(start, end) => {
                         let link = marks.links[..*end].get(*start);
                         *start += 1;
                         link.and_then(|l| NodeId::from_index(l.1 as usize))
                     }
-                    Kids::All(next) => {
-                        let wanted = |n: &NodeId| {
-                            f.why == Children::New
-                                || f.why == Children::Inherit
-                                || f.why == Children::Shift
-                                || marks.path.get(n.index())
-                                || f.why == Children::Explicit
-                        };
-                        let mut n = *next;
-                        while let Some(x) = n.filter(|n| !wanted(n)) {
-                            n = doc.next_element_sibling(x);
+                    Next::All(kids) => loop {
+                        let next = kids.next(doc);
+                        let wanted =
+                            |n: NodeId| f.why != Children::Marked || marks.path.get(n.index());
+                        if next.is_none_or(wanted) {
+                            break next;
                         }
-                        *next = n.and_then(|n| doc.next_element_sibling(n));
-                        n
-                    }
+                    },
                 };
                 if next.is_some() {
                     break next;
@@ -820,15 +922,23 @@ impl StyleMap {
         if self.basis != Basis::new(doc, cx, sheets) {
             return;
         }
-        let tree = Tree::new(doc, cx.states);
+        let undefined = take(&mut self.undefined);
+        let mut tree = Tree::new(doc, cx.states);
+        tree.flat = self.is_flat();
+        tree.undefined = undefined.as_deref();
         let mut engine = match self.engine.take() {
             Some(e) => e,
             None => Box::new(Engine::resume(&tree, cx, sheets, self)),
         };
         // The nearest ancestor with a style is where to go on.
-        let mut path: Vec<NodeId> = std::iter::once(node).chain(doc.ancestors(node)).collect();
+        let up = |&n: &NodeId| match tree.flat {
+            true => doc.flat_parent(n),
+            false => doc.parent(n),
+        };
+        let mut path: Vec<NodeId> = std::iter::successors(Some(node), up).collect();
         if path.iter().all(|n| *n != root) || engine.deep {
             self.engine = Some(engine);
+            self.undefined = undefined;
             return;
         }
         path.retain(|n| doc.is_element(*n));
@@ -844,10 +954,12 @@ impl StyleMap {
             atoms,
             lists,
             styler,
+            shadows,
             ..
         } = &mut *engine;
         let link = styler.hint_cx.link.is_some();
-        let mut matcher = Matcher::new(&tree, rules, link, take(atoms), take(lists));
+        let shadows = shadows.as_deref();
+        let mut matcher = Matcher::new(&tree, rules, shadows, link, take(atoms), take(lists));
         let mut pseudo = Vec::new();
         let mut parent = None;
         let mut add = |map: &mut Self, m: &mut Matcher, n: NodeId, parent: Option<u32>| {
@@ -866,28 +978,17 @@ impl StyleMap {
             matcher.open(n);
         }
         // Then everything below the node itself.
-        let mut open = vec![(node, parent, usize::MAX)];
-        let mut cur = doc.first_element_child(node);
-        while let Some(n) = cur {
-            let style = add(self, &mut matcher, n, open.last().and_then(|o| o.1));
-            if let Some(c) = doc.first_element_child(n) {
-                open.push((n, Some(style), matcher.open(n)));
-                cur = Some(c);
+        let mut open = vec![(tree.kids(node), parent, usize::MAX)];
+        while let Some((kids, style, mark)) = open.last_mut() {
+            let Some(n) = kids.next(doc) else {
+                if *mark != usize::MAX {
+                    matcher.close(*mark);
+                }
+                open.pop();
                 continue;
-            }
-            let mut at = n;
-            cur = loop {
-                if let Some(next) = doc.next_element_sibling(at) {
-                    break Some(next);
-                }
-                match open.pop() {
-                    Some((up, _, mark)) if mark != usize::MAX => {
-                        matcher.close(mark);
-                        at = up;
-                    }
-                    _ => break None,
-                }
             };
+            let style = add(self, &mut matcher, n, *style);
+            open.push((tree.kids(n), Some(style), matcher.open(n)));
         }
         *atoms = take(&mut matcher.atoms);
         *lists = take(&mut matcher.lists);
@@ -897,6 +998,7 @@ impl StyleMap {
         std::mem::swap(&mut self.containers, &mut engine.styler.containers);
         self.update_pseudo(pseudo);
         self.engine = Some(engine);
+        self.undefined = undefined;
     }
 
     /// Undoes [`reveal`](Self::reveal).
@@ -952,9 +1054,33 @@ fn mark_changes(
         let top = std::iter::successors(Some(n), |&n| doc.parent(n)).last();
         doc.is_alive(n) && top == Some(doc.root())
     };
+    let changes: Vec<&StyleChange> = changes.iter().collect();
+    let mut inv = Invalidator::new(
+        doc,
+        &engine.rules,
+        &engine.deps,
+        &mut engine.atoms,
+        marks,
+        root,
+    );
+    let ok = mark_in_tree(&mut inv, &changes, is_live);
+    inv.finish();
+    ok
+}
+
+/// Marks what the changes can affect in the tree they happened in.
+fn mark_in_tree(
+    inv: &mut Invalidator,
+    changes: &[&StyleChange],
+    is_live: impl Fn(NodeId) -> bool,
+) -> bool {
+    let doc = inv.doc;
+    // Elements at the top of a shadow tree are siblings as well.
+    let holds = |p: &NodeId| doc.is_element(*p) || doc.is_shadow_root(*p);
+    let parent = |n: NodeId| doc.parent(n).filter(holds);
     // Long lists of children should not be walked once per insertion.
-    let parent_of = |c: &StyleChange| match c {
-        StyleChange::Inserted { node } => doc.parent_element(*node),
+    let parent_of = |c: &&StyleChange| match c {
+        StyleChange::Inserted { node } => parent(*node),
         StyleChange::Removed { parent, .. } => Some(*parent),
         _ => None,
     };
@@ -966,14 +1092,6 @@ fn mark_changes(
         counts.retain(|_, n| *n > MANY);
     }
 
-    let mut inv = Invalidator::new(
-        doc,
-        &engine.rules,
-        &engine.deps,
-        &mut engine.atoms,
-        marks,
-        root,
-    );
     for c in changes {
         match c {
             StyleChange::Attribute { node, name, old } => {
@@ -986,8 +1104,13 @@ fn mark_changes(
                     inv.state(*node, *changed);
                 }
             }
+            StyleChange::Defined { node } => {
+                if doc.is_element(*node) && is_live(*node) {
+                    inv.defined(*node);
+                }
+            }
             StyleChange::Text { node } => {
-                if let Some(p) = doc.parent_element(*node).filter(|p| is_live(*p)) {
+                if let Some(p) = parent(*node).filter(|p| is_live(*p)) {
                     inv.content(p);
                 }
             }
@@ -998,11 +1121,11 @@ fn mark_changes(
                 if doc.is_element(*node) {
                     inv.marks.mark(doc, *node);
                     inv.marks.fresh.set(node.index());
-                    if engine.rules.has_has && depth_with(doc, *node) > SAFE_HAS_DEPTH {
+                    if inv.rules.has_has && depth_with(doc, *node) > SAFE_HAS_DEPTH {
                         return false;
                     }
                 }
-                let Some(parent) = doc.parent_element(*node) else {
+                let Some(parent) = parent(*node) else {
                     continue;
                 };
                 if counts.contains_key(&parent) {
@@ -1015,7 +1138,7 @@ fn mark_changes(
                 }
             }
             StyleChange::Removed { parent, next, .. } => {
-                if counts.contains_key(parent) || !doc.is_element(*parent) || !is_live(*parent) {
+                if counts.contains_key(parent) || !holds(parent) || !is_live(*parent) {
                     continue;
                 }
                 match next {
@@ -1026,14 +1149,15 @@ fn mark_changes(
                     n => inv.children(*parent, None, Some(*n)),
                 }
             }
+            // About the flat tree only.
+            StyleChange::ShadowAttached { .. } | StyleChange::SlotChanged { .. } => {}
         }
     }
     for &p in counts.keys() {
-        if doc.is_element(p) && is_live(p) {
+        if holds(&p) && is_live(p) {
             inv.children(p, None, None);
         }
     }
-    inv.finish();
     true
 }
 
@@ -1047,26 +1171,396 @@ fn depth_with(doc: &Document, node: NodeId) -> usize {
     }
 }
 
-fn depth_below(doc: &Document, node: NodeId) -> usize {
-    let (mut max, mut depth, mut cur) = (0, 0, node);
-    loop {
-        if let Some(c) = doc.first_element_child(cur) {
-            depth += 1;
-            max = max.max(depth);
-            cur = c;
+// ----- shadow trees -----
+
+/// The node that says which tree a change happened in.
+fn place_of(change: &StyleChange) -> NodeId {
+    match change {
+        StyleChange::Attribute { node, .. }
+        | StyleChange::Inserted { node }
+        | StyleChange::Text { node }
+        | StyleChange::State { node, .. }
+        | StyleChange::Defined { node } => *node,
+        StyleChange::Removed { parent, .. } => *parent,
+        StyleChange::ShadowAttached { host } => *host,
+        StyleChange::SlotChanged { slot } => *slot,
+    }
+}
+
+/// Like [`mark_changes`] for a document with shadow trees: the changes in
+/// each tree are looked at with the rules of that tree, then come those that
+/// matter in others.
+fn mark_in_all_trees(
+    doc: &Document,
+    engine: &mut Engine,
+    marks: &mut Marks,
+    root: NodeId,
+    changes: &[StyleChange],
+) -> bool {
+    let Engine {
+        rules,
+        deps,
+        atoms,
+        shadows: Some(shadows),
+        ..
+    } = engine
+    else {
+        return true;
+    };
+    shadows.caches(atoms);
+    // By the top of the tree.
+    let mut trees: Vec<(NodeId, Vec<&StyleChange>)> = Vec::new();
+    let mut at: HashMap<NodeId, Option<usize>> = HashMap::new();
+    for c in changes {
+        let place = place_of(c);
+        if !doc.is_alive(place) {
             continue;
         }
-        loop {
-            if cur == node {
-                return max;
-            }
-            if let Some(n) = doc.next_element_sibling(cur) {
-                cur = n;
-                break;
-            }
-            let Some(p) = doc.parent(cur) else { return max };
-            cur = p;
-            depth -= 1;
+        let top = doc.root_node(place);
+        let i = *at.entry(top).or_insert_with(|| {
+            doc.is_connected(top).then(|| {
+                trees.push((top, Vec::new()));
+                trees.len() - 1
+            })
+        });
+        if let Some(i) = i {
+            trees[i].1.push(c);
         }
+    }
+
+    for (top, changes) in &trees {
+        let top = *top;
+        let mut other = OtherTrees::default();
+        if top == doc.root() {
+            let mut inv = Invalidator::new(doc, rules, deps, atoms, marks, root);
+            if !mark_in_tree(&mut inv, changes, |_| true) {
+                return false;
+            }
+            other = inv.finish();
+        } else {
+            let (ua, ua_deps) = (&shadows.ua, &shadows.ua_deps);
+            let mut inv = Invalidator::new(doc, ua, ua_deps, &mut atoms.inner[0], marks, top);
+            mark_in_tree(&mut inv, changes, |_| true);
+            inv.finish();
+            if let Some((i, s)) = shadows.scope(top) {
+                let atoms = &mut atoms.inner[i + 1];
+                let mut inv = Invalidator::new(doc, &s.rules, &s.deps, atoms, marks, top);
+                if !mark_in_tree(&mut inv, changes, |_| true) {
+                    return false;
+                }
+                other = inv.finish();
+            }
+        }
+        mark_elsewhere(doc, shadows, marks, top, other);
+
+        for c in changes {
+            let node = place_of(c);
+            match c {
+                StyleChange::ShadowAttached { .. } => {
+                    marks.mark(doc, node);
+                    marks.fresh.set(node.index());
+                }
+                StyleChange::SlotChanged { .. } => {
+                    // Also what is shown further in, which more slots can
+                    // style now.
+                    let mut slots = vec![node];
+                    while let Some(slot) = slots.pop() {
+                        for n in doc.flat_children(slot).filter(|n| doc.is_element(*n)) {
+                            marks.mark(doc, n);
+                            if doc.is_slot(n) {
+                                slots.push(n);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !doc.is_element(node) {
+                continue;
+            }
+            if let StyleChange::State { changed, .. } = c {
+                if top != doc.root() && doc.part_names(node).next().is_some() {
+                    marks.mark(doc, node);
+                }
+                let mut shown = node;
+                for _ in 0..MAX_CONTEXTS {
+                    let Some(slot) = doc.assigned_slot(shown) else {
+                        break;
+                    };
+                    let root = doc.parent(shown).and_then(|h| doc.shadow_root(h));
+                    let scope = root.and_then(|r| shadows.scope(r));
+                    if scope.is_some_and(|(_, s)| s.slotted_states.meets(*changed)) {
+                        marks.mark(doc, node);
+                    }
+                    shown = slot;
+                }
+            }
+            // The host of a shadow tree.
+            let Some(own) = doc.shadow_root(node) else {
+                continue;
+            };
+            if matches!(c, StyleChange::Attribute { name, .. } if &**name == "exportparts") {
+                mark_parts_in(doc, marks, own);
+            }
+            let Some((i, s)) = shadows.scope(own) else {
+                continue;
+            };
+            if s.host_deps.is_empty() {
+                continue;
+            }
+            let atoms = &mut atoms.inner[i + 1];
+            let mut inv = Invalidator::new(doc, &s.rules, &s.host_deps, atoms, marks, own);
+            inv.host = Some((node, own));
+            match c {
+                StyleChange::Attribute { name, old, .. } => {
+                    inv.attribute(node, name, old.as_deref())
+                }
+                StyleChange::State { changed, .. } => inv.state(node, *changed),
+                StyleChange::Defined { .. } => inv.defined(node),
+                _ => {}
+            }
+            let other = inv.finish();
+            mark_elsewhere(doc, shadows, marks, own, other);
+        }
+    }
+
+    // What depends on more than the host itself.
+    for (slot, s) in shadows.scopes.iter().enumerate() {
+        let Some(s) = s.as_ref() else { continue };
+        if s.loose.is_empty() && s.slotted_loose.is_empty() {
+            continue;
+        }
+        for (top, changes) in &trees {
+            let hits = |loose: &Loose| -> Vec<NodeId> {
+                let hits = changes.iter().filter(|c| loose.is_hit(doc, &s.rules, c));
+                hits.map(|c| place_of(c)).collect()
+            };
+            let (around, slotted) = (hits(&s.loose), hits(&s.slotted_loose));
+            if around.is_empty() && slotted.is_empty() {
+                continue;
+            }
+            let up = |n: &NodeId| doc.parent(*n).or_else(|| doc.shadow_host(*n));
+            let above = slotted
+                .iter()
+                .flat_map(|n| std::iter::successors(Some(*n), up));
+            let above: HashSet<NodeId> = above.collect();
+            let beside = !around.is_empty() && s.loose.structure;
+            let of_scope = shadows.roots.iter().filter(|r| r.slot as usize == slot);
+            for root in of_scope.filter_map(|r| NodeId::from_index(r.root as usize)) {
+                let host = doc.is_alive(root).then(|| doc.shadow_host(root)).flatten();
+                let Some(host) = host else { continue };
+                if above.contains(&host)
+                    || std::iter::successors(Some(host), up)
+                        .any(|n| around.contains(&n) || slotted.contains(&n) || beside && n == *top)
+                {
+                    mark_instance(doc, shadows, marks, root, false);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Marks what a rule of the tree below `top` can match in other trees.
+fn mark_elsewhere(
+    doc: &Document,
+    shadows: &Shadows,
+    marks: &mut Marks,
+    top: NodeId,
+    other: OtherTrees,
+) {
+    if other.slotted {
+        let mut hosts: Vec<NodeId> = doc.shadow_host(top).into_iter().collect();
+        while let Some(n) = hosts.pop() {
+            // The nodes in its slots, and what is in those that are slots.
+            let nodes: Vec<NodeId> = match doc.shadow_root(n) == Some(top) {
+                true => doc
+                    .children(n)
+                    .filter(|c| doc.assigned_slot(*c).is_some())
+                    .collect(),
+                false => doc.assigned_nodes(n).to_vec(),
+            };
+            for n in nodes.into_iter().filter(|n| doc.is_element(*n)) {
+                marks.mark(doc, n);
+                if doc.is_slot(n) {
+                    hosts.push(n);
+                }
+            }
+        }
+    }
+    if other.parts {
+        if shadows
+            .scope(top)
+            .is_some_and(|(_, s)| !s.own_parts.is_empty())
+        {
+            mark_parts_in(doc, marks, top);
+        }
+        for r in shadows.roots.iter() {
+            let root = NodeId::from_index(r.root as usize).filter(|r| doc.is_alive(*r));
+            let host = root.and_then(|r| doc.shadow_host(r));
+            if let (Some(root), Some(host)) = (root, host) {
+                if doc.root_node(host) == top {
+                    mark_parts_in(doc, marks, root);
+                }
+            }
+        }
+    }
+}
+
+/// Marks the parts in a shadow tree and those that hosts in it export.
+fn mark_parts_in(doc: &Document, marks: &mut Marks, root: NodeId) {
+    let mut todo = vec![root];
+    while let Some(root) = todo.pop() {
+        for n in doc.descendants(root).filter(|n| doc.is_element(*n)) {
+            if doc.part_names(n).next().is_some() {
+                marks.mark(doc, n);
+            }
+            if let Some(inner) = doc.shadow_root(n) {
+                if doc.exported_parts(n).next().is_some() {
+                    todo.push(inner);
+                }
+            }
+        }
+    }
+}
+
+/// Marks everything that the rules of a shadow tree can match.
+fn mark_instance(
+    doc: &Document,
+    shadows: &Shadows,
+    marks: &mut Marks,
+    root: NodeId,
+    had_parts: bool,
+) {
+    if !doc.is_alive(root) || !doc.is_connected(root) {
+        return;
+    }
+    let Some(host) = doc.shadow_host(root) else {
+        return;
+    };
+    marks.mark(doc, host);
+    for n in doc.descendants(root).filter(|n| doc.is_element(*n)) {
+        marks.mark(doc, n);
+    }
+    let has_parts = shadows
+        .scope(root)
+        .is_some_and(|(_, s)| !s.parts.is_empty() || !s.own_parts.is_empty());
+    let other = OtherTrees {
+        slotted: true,
+        parts: had_parts || has_parts,
+    };
+    mark_elsewhere(doc, shadows, marks, root, other);
+}
+
+/// The shadow roots that have another scope than before, with the position of
+/// that.
+fn different_scopes(old: &Roots, new: &Roots) -> Vec<(NodeId, u32)> {
+    let mut old = old.iter().peekable();
+    let mut out = Vec::new();
+    for n in new.iter() {
+        while old.next_if(|o| o.root < n.root).is_some() {}
+        let was = old.next_if(|o| o.root == n.root);
+        if was.is_none_or(|w| w.serial != n.serial) {
+            let slot = was.map_or(NO_SCOPE, |w| w.slot);
+            out.extend(NodeId::from_index(n.root as usize).map(|r| (r, slot)));
+        }
+    }
+    out
+}
+
+/// Brings the set of custom elements that are not defined up to date.
+fn update_undefined(
+    doc: &Document,
+    cx: &StyleContext,
+    changes: &[StyleChange],
+    all: &mut HashSet<NodeId>,
+) {
+    for c in changes {
+        match c {
+            StyleChange::Removed { nodes, .. } => all.retain(|n| !nodes.contains(n)),
+            StyleChange::Defined { node } => {
+                all.remove(node);
+            }
+            _ => {}
+        }
+    }
+    for c in changes {
+        match c {
+            StyleChange::Inserted { node }
+            | StyleChange::Defined { node }
+            | StyleChange::ShadowAttached { host: node }
+                if doc.is_alive(*node) =>
+            {
+                find_undefined(doc, cx, *node, all)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether a node is in the flat tree of the document. A slot that shows it
+/// need not be, as it can be in another that shows something else. What is
+/// found out about the nodes above is kept.
+fn is_shown(doc: &Document, node: NodeId, known: &mut HashMap<NodeId, bool>) -> bool {
+    let mut path = Vec::new();
+    let mut at = node;
+    let shown = loop {
+        if at == doc.root() {
+            break true;
+        }
+        if let Some(&s) = known.get(&at) {
+            break s;
+        }
+        path.push(at);
+        match doc.flat_parent(at) {
+            Some(p) => at = p,
+            None => break false,
+        }
+    };
+    known.extend(path.into_iter().map(|n| (n, shown)));
+    shown
+}
+
+impl StyleMap {
+    /// Forgets the styles of elements that are not in the flat tree any more
+    /// because of slots: children of a host without one, and those of a slot
+    /// that shows others.
+    fn forget_unslotted(&mut self, doc: &Document, changes: &[StyleChange]) {
+        let mut parents: HashSet<NodeId> = HashSet::new();
+        for c in changes {
+            let node = place_of(c);
+            if !doc.is_alive(node) {
+                continue;
+            }
+            let host = || doc.shadow_host(doc.containing_shadow_root(node)?);
+            match c {
+                StyleChange::ShadowAttached { .. } => {
+                    parents.insert(node);
+                }
+                StyleChange::SlotChanged { .. } => {
+                    parents.insert(node);
+                    parents.extend(host());
+                }
+                // It may have had a slot in it.
+                StyleChange::Removed { .. } => parents.extend(host()),
+                _ => {}
+            }
+        }
+        if parents.is_empty() {
+            return;
+        }
+        self.containers.moved();
+        let mut shown = HashMap::new();
+        let mut pseudo = Vec::new();
+        for c in parents.into_iter().flat_map(|p| doc.children(p)) {
+            if self.style_index(c).is_none() || is_shown(doc, c, &mut shown) {
+                continue;
+            }
+            for n in std::iter::once(c).chain(doc.flat_descendants(c)) {
+                self.clear(n.index(), &mut pseudo);
+                self.containers.forget(n);
+            }
+        }
+        self.update_pseudo(pseudo);
     }
 }

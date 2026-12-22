@@ -11,6 +11,7 @@ use crate::map::NONE;
 use crate::parse::{is_monospace, zero_advance, Cx};
 use crate::properties::*;
 use crate::rules::Origin;
+use crate::scope::OWN_CONTEXT;
 use crate::shorthands::{parse_property, Property, Shorthand};
 use crate::values::*;
 use crate::vars::{self, CustomProperties, Names};
@@ -20,8 +21,23 @@ use PropertyId as P;
 #[derive(Clone, Copy)]
 struct Matched<'s> {
     origin: Origin,
+    /// Which tree it is from, see [`crate::scope`]; larger is further out.
+    context: u32,
     layer: u32,
     block: &'s Block,
+}
+
+impl Matched<'_> {
+    /// Orders cascade layers, for normal declarations.
+    fn layer_order(&self) -> (bool, bool, u32, bool, u32) {
+        (
+            self.origin != Origin::UserAgent,
+            self.origin != Origin::Hint,
+            self.context,
+            self.origin == Origin::Inline,
+            self.layer,
+        )
+    }
 }
 
 /// What the cascade makes of matched blocks.
@@ -44,21 +60,37 @@ impl Styler {
             true => &self.initial,
             false => &*self.styles[parent as usize],
         };
-        let get = |&i: &u32| {
+        let get = |i: u32, context: u32| {
             let (origin, layer, block) = &self.blocks[i as usize];
             Matched {
                 origin: *origin,
+                context,
                 layer: *layer,
                 block,
             }
         };
-        let mut matched: Vec<Matched> = list.iter().map(get).collect();
-        if hint != NONE {
-            let at = matched.partition_point(|m| m.origin < Origin::Hint);
-            matched.insert(at, get(&hint));
+        let mut matched: Vec<Matched> = Vec::with_capacity(list.len() + 2);
+        // The last context so far, and that of the element's own tree.
+        let (mut context, mut own) = (0, None);
+        for &i in list {
+            if i >= OWN_CONTEXT {
+                if own == Some(context) && inline != NONE {
+                    matched.push(get(inline, context));
+                }
+                context += 1;
+                if i == OWN_CONTEXT {
+                    own = Some(context);
+                }
+            } else {
+                matched.push(get(i, context));
+            }
         }
-        if inline != NONE {
-            matched.push(get(&inline));
+        if inline != NONE && own.is_none_or(|own| own == context) {
+            matched.push(get(inline, context));
+        }
+        if hint != NONE {
+            let at = matched.partition_point(|m| m.origin == Origin::UserAgent);
+            matched.insert(at, get(hint, 0));
         }
         let explicit = Cell::new(false);
         let mut asks = Vec::new();
@@ -228,14 +260,14 @@ impl<'s> Cascade<'s> {
             .filter(|m| !m.block.important().is_empty())
             .copied()
             .collect();
-        // Importance reverses the order of origins and layers.
+        // Importance reverses the order of origins, contexts and layers.
         important.sort_by_key(|m| {
-            let origin = match m.origin {
-                Origin::Hint | Origin::Author => 0,
-                Origin::Inline => 1,
-                Origin::UserAgent => 2,
-            };
-            (origin, u32::MAX - m.layer)
+            (
+                m.origin == Origin::UserAgent,
+                u32::MAX - m.context,
+                m.origin == Origin::Inline,
+                u32::MAX - m.layer,
+            )
         });
         for m in &important {
             c.take(m, m.block.important());
@@ -479,7 +511,7 @@ impl<'c, 's> Resolver<'c, 's> {
                 Wide::Revert => self.cascade.rollback(id, |o| o.origin == Origin::UserAgent),
                 Wide::RevertLayer => self
                     .cascade
-                    .rollback(id, |o| (o.origin, o.layer) < (m.origin, m.layer)),
+                    .rollback(id, |o| o.layer_order() < m.layer_order()),
             };
             match next {
                 Some(w) => winner = w,
