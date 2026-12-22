@@ -1,0 +1,49 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>leanium-js-micro: not run</title></head>
+<body><h1>Pure JS micro-suite</h1>
+<p id="status">JavaScript did not run.</p><pre id="out"></pre>
+<script>
+(function () {
+  var tests = {};
+  function time(name, fn) {
+    var t0 = performance.now(); var r = fn(); var t1 = performance.now();
+    tests[name] = { ms: t1 - t0, check: r };
+  }
+  function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+  time("fib30", function () { return fib(30); });
+  time("loop_sum_2e7", function () { var s = 0; for (var i = 0; i < 20000000; i++) { s = (s + i * 3) | 0; } return s; });
+  time("string_concat_300k", function () { var s = ""; for (var i = 0; i < 300000; i++) { s += "ab" + (i % 10); } return s.length; });
+  time("array_push_sort_300k", function () {
+    var a = [], x = 12345;
+    for (var i = 0; i < 300000; i++) { x = (x * 1103515245 + 12345) & 0x7fffffff; a.push(x); }
+    a.sort(function (p, q) { return p - q; }); return a[1000];
+  });
+  time("map_set_get_300k", function () {
+    var m = new Map(); for (var i = 0; i < 300000; i++) { m.set("k" + i, i); }
+    var s = 0; for (var j = 0; j < 300000; j++) { s += m.get("k" + j); } return s;
+  });
+  time("object_props_1e6", function () {
+    var o = { a: 1, b: 2, c: 3 }; var s = 0;
+    for (var i = 0; i < 1000000; i++) { o.a = i; s += o.a + o.b + o.c; } return s;
+  });
+  time("json_roundtrip", function () {
+    var arr = []; for (var i = 0; i < 50000; i++) { arr.push({ id: i, name: "n" + i, tags: ["a", "b"], v: i / 3 }); }
+    return JSON.parse(JSON.stringify(arr)).length;
+  });
+  time("regexp_200k", function () {
+    var re = /(\d+)-(\w+)/, c = 0; for (var i = 0; i < 200000; i++) { if (re.test(i + "-abc")) c++; } return c;
+  });
+  time("typedarray_5e6", function () {
+    var a = new Float64Array(5000000); for (var i = 0; i < a.length; i++) { a[i] = i * 0.5; }
+    var s = 0; for (var j = 0; j < a.length; j++) { s += a[j]; } return s;
+  });
+  time("closures_2e6", function () {
+    function mk(n) { return function (x) { return x + n; }; }
+    var f = mk(3), s = 0; for (var i = 0; i < 2000000; i++) { s = f(s) & 0xffff; } return s;
+  });
+  window.__benchResult = { suite: "micro", tests: tests };
+  document.title = "leanium-js-micro: done";
+  document.getElementById("status").textContent = "done";
+  document.getElementById("out").textContent = JSON.stringify(window.__benchResult, null, 1);
+})();
+</script></body></html>

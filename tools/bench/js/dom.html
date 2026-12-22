@@ -1,0 +1,43 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>leanium-js-dom: not run</title></head>
+<body><h1>DOM suite</h1>
+<p id="status">JavaScript did not run.</p><div id="root"></div><pre id="out"></pre>
+<script>
+(function () {
+  var tests = {};
+  var N = 100000;
+  function time(name, fn) {
+    var t0 = performance.now(); var r = fn(); var t1 = performance.now();
+    tests[name] = { ms: t1 - t0, check: r };
+  }
+  var root = document.getElementById("root");
+  time("create_append_100k", function () {
+    for (var i = 0; i < N; i++) {
+      var d = document.createElement("div"); d.className = i % 2 ? "odd item" : "even item";
+      d.textContent = "node " + i; root.appendChild(d);
+    }
+    return root.childNodes.length;
+  });
+  time("querySelectorAll_class", function () { return document.querySelectorAll(".odd").length; });
+  time("querySelectorAll_compound", function () { return root.querySelectorAll("div.item:nth-child(3n)").length; });
+  time("getElementsByTagName", function () { return document.getElementsByTagName("div").length; });
+  time("setAttribute_100k", function () {
+    var kids = root.children; for (var i = 0; i < kids.length; i++) { kids[i].setAttribute("data-i", i); } return kids.length;
+  });
+  time("read_textContent_100k", function () {
+    var kids = root.children, n = 0; for (var i = 0; i < kids.length; i++) { n += kids[i].textContent.length; } return n;
+  });
+  time("classList_toggle_100k", function () {
+    var kids = root.children; for (var i = 0; i < kids.length; i++) { kids[i].classList.toggle("hot"); } return kids.length;
+  });
+  time("innerHTML_20k", function () {
+    var parts = []; for (var i = 0; i < 20000; i++) { parts.push("<span class='s'>" + i + "</span>"); }
+    var host = document.createElement("div"); host.innerHTML = parts.join(""); return host.children.length;
+  });
+  time("remove_100k", function () { while (root.firstChild) { root.removeChild(root.firstChild); } return root.childNodes.length; });
+  window.__benchResult = { suite: "dom", tests: tests };
+  document.title = "leanium-js-dom: done";
+  document.getElementById("status").textContent = "done";
+  document.getElementById("out").textContent = JSON.stringify(window.__benchResult, null, 1);
+})();
+</script></body></html>

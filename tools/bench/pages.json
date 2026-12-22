@@ -1,0 +1,10 @@
+{
+  "pages": [
+    {"name": "example", "url": "https://example.com/", "kind": "real"},
+    {"name": "hackernews", "url": "https://news.ycombinator.com/", "kind": "real"},
+    {"name": "wikipedia", "url": "https://en.wikipedia.org/wiki/Web_browser", "kind": "real"},
+    {"name": "paragraphs", "kind": "scaling", "generator": "paragraphs", "sizes": [12500, 25000, 50000, 100000]},
+    {"name": "table", "kind": "scaling", "generator": "table", "sizes": [1250, 2500, 5000, 10000]},
+    {"name": "cards", "kind": "scaling", "generator": "cards", "sizes": [1250, 2500, 5000, 10000]}
+  ]
+}
