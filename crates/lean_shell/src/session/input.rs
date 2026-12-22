@@ -641,7 +641,7 @@ impl PageSession<'_> {
     }
 
     /// Notes the state of a control before it is changed for the first time.
-    fn remember(&mut self, node: NodeId) {
+    pub(super) fn remember(&mut self, node: NodeId) {
         if !self.defaults.iter().any(|d| d.0 == node) {
             let state = self.engine.doc(|d| {
                 let area = forms::text_kind(d, node) == Some(TextKind::Area);
@@ -991,7 +991,7 @@ impl PageSession<'_> {
         }
     }
 
-    fn write_area(&mut self, node: NodeId, value: &str) {
+    pub(super) fn write_area(&mut self, node: NodeId, value: &str) {
         let old = self.engine.doc(|d| d.text_content(node));
         if old == value {
             return;

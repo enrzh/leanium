@@ -25,6 +25,7 @@
 
 mod edit;
 mod forms;
+mod freeze;
 mod hit;
 mod input;
 mod keys;
@@ -46,6 +47,7 @@ use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
 pub use edit::{Motion, TextEdit};
+pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use lean_style::Cursor;
@@ -719,6 +721,8 @@ pub struct PageSession<'a> {
     hidden_since: Instant,
     hidden_turn: Instant,
     frozen: bool,
+    /// What it has put aside then.
+    frost: freeze::Frost,
     settled_pool: bool,
     updates: Vec<Update>,
     input: input::Input,
@@ -838,6 +842,7 @@ impl<'a> PageSession<'a> {
             hidden_since: now,
             hidden_turn: now,
             frozen: false,
+            frost: freeze::Frost::default(),
             settled_pool: false,
             updates: Vec::new(),
             input: input::Input::default(),
@@ -1334,6 +1339,9 @@ impl<'a> PageSession<'a> {
     /// Tells the page something.
     pub fn command(&mut self, command: Command, now: Instant) {
         self.pace.urgent |= !matches!(command, Command::Eval(_));
+        if !matches!(command, Command::Freeze | Command::Visible(false)) {
+            self.thaw();
+        }
         match command {
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
@@ -1709,7 +1717,7 @@ impl<'a> PageSession<'a> {
     }
 
     fn refresh_now(&mut self) -> bool {
-        if !self.is_outdated() {
+        if self.frost.bare || !self.is_outdated() {
             return false;
         }
         let started = Instant::now();
