@@ -352,7 +352,8 @@ impl TokenSink for Guard {
         let before = sink.work.get();
         let result = self.builder.process_token(token, line);
         let steps = sink.work.get() - before;
-        if steps > LONG_WALK {
+        // Not if this token was one node too many: that is a bit of the sum.
+        if steps > LONG_WALK && steps < TOO_MANY_NODES {
             // Measured: in foreign content a step costs twice as much as in a
             // document.
             self.charge(steps);
