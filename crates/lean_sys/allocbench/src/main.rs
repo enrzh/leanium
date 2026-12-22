@@ -42,13 +42,13 @@ fn main() {
     let load = t.elapsed();
 
     let t = Instant::now();
-    let styles = style(&page, viewport);
+    let mut styles = style(&page, viewport);
     let styled = t.elapsed();
 
     let mut fonts = FontContext::new();
     let cap = capture(
         &page,
-        &styles,
+        &mut styles,
         default_renderer(),
         &mut fonts,
         &CaptureOptions { viewport, full_page: false, background: Color::WHITE },
