@@ -170,6 +170,10 @@ longhands! {
         "pointer-events" pointer_events: PointerEvents = PointerEvents::Auto, PointerEvents, p::pointer_events;
         /// Whether its text can be selected.
         "user-select" user_select: UserSelect = UserSelect::Auto, UserSelect, p::user_select;
+        /// Direction of lines and blocks.
+        "writing-mode" writing_mode: WritingMode = WritingMode::HorizontalTb, WritingMode, p::writing_mode;
+        /// Whether lines wrap; `white_space` has this worked in.
+        "text-wrap-mode" text_wrap_mode: TextWrapMode = TextWrapMode::Wrap, TextWrapMode, p::text_wrap_mode;
         /// The font size came from a keyword (possibly scaled by `em`), so it
         /// follows the smaller default of monospace fonts.
         "-lean-size-from-keyword" size_from_keyword: bool = true, SizeFromKeyword, internal;
@@ -233,6 +237,8 @@ longhands! {
         "vertical-align" vertical_align: VerticalAlign = VerticalAlign::Baseline, VerticalAlign, p::vertical_align;
         /// Table layout algorithm.
         "table-layout" table_layout: TableLayout = TableLayout::Auto, TableLayout, p::table_layout;
+        /// For `display: contents`: its children are flex or grid items.
+        "-lean-holds-items" holds_items: bool = false, HoldsItems, internal;
     }
 
     /// Borders and backgrounds.
@@ -332,6 +338,9 @@ longhands! {
         "row-gap" row_gap: LengthPercentage = LengthPercentage::ZERO, RowGap, p::gap;
         /// Gap between columns.
         "column-gap" column_gap: LengthPercentage = LengthPercentage::ZERO, ColumnGap, p::gap;
+        /// `column-gap` is `normal`, which is 0 except between the columns of
+        /// multi-column containers.
+        "-lean-column-gap-normal" column_gap_normal: bool = true, ColumnGapNormal, internal;
         /// Column tracks; empty is `none`.
         "grid-template-columns" grid_template_columns: List<GridTrack> = List::EMPTY, GridTemplateColumns, p::grid_template;
         /// Row tracks; empty is `none`.
@@ -364,6 +373,14 @@ longhands! {
         "column-rule-color" column_rule_color: Color = Color::Current, ColumnRuleColor, p::color;
         /// Whether the box interrupts the columns.
         "column-span" column_span: ColumnSpan = ColumnSpan::None, ColumnSpan, p::column_span;
+        /// Whether columns get about the same height.
+        "column-fill" column_fill: ColumnFill = ColumnFill::Balance, ColumnFill, p::column_fill;
+        /// Column break before the box.
+        "break-before" break_before: BreakBetween = BreakBetween::Auto, BreakBefore, p::break_between;
+        /// Column break after the box.
+        "break-after" break_after: BreakBetween = BreakBetween::Auto, BreakAfter, p::break_between;
+        /// Column breaks inside of the box.
+        "break-inside" break_inside: BreakInside = BreakInside::Auto, BreakInside, p::break_inside;
         /// Bidirectional embedding.
         "unicode-bidi" unicode_bidi: UnicodeBidi = UnicodeBidi::Normal, UnicodeBidi, p::unicode_bidi;
         /// Mask layers. Empty means `none`; the other mask lists work like
@@ -379,7 +396,14 @@ longhands! {
         "mask-origin" mask_origin: List<BackgroundBox> = List::EMPTY, MaskOrigin, |i: &mut Parser, c: &Cx| p::layers(i, c, p::mask_box);
         /// Initially `border-box`.
         "mask-clip" mask_clip: List<BackgroundBox> = List::EMPTY, MaskClip, |i: &mut Parser, c: &Cx| p::layers(i, c, p::mask_box);
-        /// Applied left to right; empty is `none`.
+        /// Applied before `rotate`, `scale` and `transform`; at most one step.
+        "translate" translate: List<TransformOp> = List::EMPTY, Translate, p::translate;
+        /// At most one step.
+        "rotate" rotate: List<TransformOp> = List::EMPTY, Rotate, p::rotate;
+        /// At most one step.
+        "scale" scale: List<TransformOp> = List::EMPTY, Scale, p::scale_factors;
+        /// Applied left to right; empty is `none`. See also
+        /// [`ComputedStyle::transforms`].
         "transform" transform: List<TransformOp> = List::EMPTY, Transform, p::transform;
         /// Relative to the border box.
         "transform-origin" transform_origin: Position2D = CENTER, TransformOrigin, p::transform_origin;
@@ -388,7 +412,7 @@ longhands! {
         /// Used width in px: 0 when the style is `none`.
         "outline-width" outline_width: f32 = 0.0, OutlineWidth, p::line_width;
         /// Outline line.
-        "outline-style" outline_style: BorderStyle = BorderStyle::None, OutlineStyle, p::border_style;
+        "outline-style" outline_style: BorderStyle = BorderStyle::None, OutlineStyle, p::outline_style;
         /// Outline colour.
         "outline-color" outline_color: Color = Color::Current, OutlineColor, p::color;
         /// Gap between border and outline.
@@ -478,6 +502,24 @@ impl ComputedStyle {
             custom: self.custom.clone(),
             ..Default::default()
         }
+    }
+
+    /// All steps of `translate`, `rotate`, `scale` and `transform`, in this
+    /// order.
+    pub fn transforms(&self) -> impl Iterator<Item = &TransformOp> {
+        let r = &*self.rare;
+        let own = r.translate.iter().chain(r.rotate.iter());
+        own.chain(r.scale.iter()).chain(r.transform.iter())
+    }
+
+    /// Whether any of the transform properties is set, even if it does not
+    /// move anything.
+    pub fn is_transformed(&self) -> bool {
+        let r = &*self.rare;
+        !(r.transform.is_empty()
+            && r.translate.is_empty()
+            && r.rotate.is_empty()
+            && r.scale.is_empty())
     }
 
     /// The four margins.

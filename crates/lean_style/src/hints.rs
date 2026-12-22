@@ -223,6 +223,7 @@ impl HintContext {
             a::TD | a::TH => {
                 if attr(a::NOWRAP).is_some() {
                     b.push(Value::WhiteSpace(WhiteSpace::Nowrap));
+                    b.push(Value::TextWrapMode(TextWrapMode::Nowrap));
                 }
                 if let Some(t) = table_of(doc, id) {
                     if let Some(p) = doc.attr(t, a::CELLPADDING).and_then(integer) {

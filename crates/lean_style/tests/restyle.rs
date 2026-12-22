@@ -28,7 +28,7 @@ const TAGS: &[&str] = &[
     "option",
 ];
 const CLASSES: &[&str] = &["c0", "c1", "c2", "c3", "c4", "C5", "c6", "late"];
-const VARS: &[&str] = &["--a", "--b"];
+const VARS: &[&str] = &["--a", "--b", "--reg"];
 
 fn compound(r: &mut Rng, depth: usize) -> String {
     let mut s = String::new();
@@ -114,7 +114,11 @@ fn declarations(r: &mut Rng) -> String {
     (0..n)
         .map(|_| {
             let k = r.below(9);
-            match r.below(20) {
+            match r.below(24) {
+                19 => format!("--reg: {k}px"),
+                20 => "margin-right: var(--reg)".into(),
+                21 => format!("display: {}", r.pick(&["contents", "list-item", "grid"])),
+                22 => format!("float: {}; clear: both", r.pick(&["left", "none"])),
                 0 => format!("color: rgb({k},0,0)"),
                 1 => format!("font-size: {}%", 95 + k),
                 2 => format!("width: {k}em"),
@@ -145,11 +149,11 @@ fn declarations(r: &mut Rng) -> String {
 }
 
 fn stylesheet(r: &mut Rng) -> String {
-    let mut css = String::new();
+    let mut css = String::from("@property --reg { syntax: '*'; inherits: false; initial-value: 1px }\n");
     for _ in 0..40 {
         let mut sel = list(r, 0);
         if r.chance(12) {
-            sel = format!("{}{}", complex(r, 0), r.pick(&["::before", "::after"]));
+            sel = format!("{}{}", complex(r, 0), r.pick(&["::before", "::after", "::marker"]));
         }
         let nested = if r.chance(15) {
             format!(
@@ -375,7 +379,7 @@ fn difference(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> S
         .collect()
 }
 
-type Snapshot = HashMap<NodeId, [Option<Rc<ComputedStyle>>; 3]>;
+type Snapshot = HashMap<NodeId, [Option<Rc<ComputedStyle>>; 4]>;
 
 fn snapshot(page: &Page, map: &StyleMap) -> Snapshot {
     let all = page.elements();
@@ -387,6 +391,7 @@ fn snapshot(page: &Page, map: &StyleMap) -> Snapshot {
                     map.get(n).cloned(),
                     map.before(n).cloned(),
                     map.after(n).cloned(),
+                    map.marker(n).cloned(),
                 ],
             )
         })
@@ -399,6 +404,7 @@ fn check(page: &Page, map: &StyleMap, fresh: &StyleMap, what: &str) {
             ("style", map.get(n), fresh.get(n)),
             ("before", map.before(n), fresh.before(n)),
             ("after", map.after(n), fresh.after(n)),
+            ("marker", map.marker(n), fresh.marker(n)),
         ] {
             assert!(
                 same(a, b),
@@ -474,7 +480,7 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
                 continue;
             }
             let was = old.get(&n);
-            let differs = was.is_none_or(|w| (0..3).any(|i| !same(w[i].as_ref(), now[i].as_ref())));
+            let differs = was.is_none_or(|w| (0..4).any(|i| !same(w[i].as_ref(), now[i].as_ref())));
             let visible = now[0].is_some();
             if visible {
                 assert_eq!(differs, listed.contains_key(&n), "{n:?} {what}");

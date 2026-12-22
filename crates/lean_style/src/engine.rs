@@ -27,7 +27,7 @@ use crate::rules::{AtomCache, FastMap, Origin, Rank, Rule, RuleSet};
 use crate::selector::{PseudoElement, Tree};
 use crate::stylesheet::Stylesheet;
 use crate::values::*;
-use crate::vars::CustomProperties;
+use crate::vars::{CustomProperties, Registry};
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Caches keyed by element data are dropped when they pass this many bytes.
@@ -196,6 +196,7 @@ impl Engine {
             let layer = |l: u32| ranks[e.layers[l as usize] as usize];
             engine.add_sheet(&e.sheet, cx, only, Origin::Author, &layer, &mut order);
         }
+        engine.styler.register_initial();
         engine.styler.rule_blocks = engine.styler.blocks.len();
         if engine.rules.has_has && tree_depth(tree.doc) > MAX_HAS_DEPTH {
             engine.rules.drop_has();
@@ -216,6 +217,14 @@ impl Engine {
         if let Some(root) = map.root.and_then(|r| map.style_index(r)) {
             engine.styler.root_font_size = map.styles[root as usize].text.font_size;
         }
+        if let Some(root) = map.root.filter(|_| tree.quirks()) {
+            let bodies = tree.doc.children(root);
+            let last = bodies
+                .filter(|n| tree.doc.tag(*n) == Some(lean_dom::atoms::BODY))
+                .last();
+            let style = last.and_then(|b| map.get(b));
+            engine.styler.body_color = style.map(|s| s.text.color);
+        }
         engine
     }
 
@@ -229,6 +238,11 @@ impl Engine {
         order: &mut u32,
     ) {
         let active = sheet.active_conditions(cx);
+        for (condition, p) in &sheet.properties {
+            if active[*condition as usize] {
+                self.styler.registry.insert(p.name.clone(), p.clone());
+            }
+        }
         for rule in &sheet.rules {
             if !active[rule.condition as usize] {
                 continue;
@@ -409,8 +423,8 @@ fn groups(s: &ComputedStyle) -> [usize; 5] {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Styled {
     pub element: u32,
-    pub before: u32,
-    pub after: u32,
+    /// As in [`PseudoStyles`].
+    pub pseudo: [u32; 3],
 }
 
 /// Parent style, list, hint block and inline block.
@@ -432,10 +446,15 @@ pub(crate) struct Styler {
     cache_bytes: usize,
     pub initial: ComputedStyle,
     pub root_font_size: f32,
+    quirks: bool,
+    /// In quirks mode the color of `body`, which tables start with.
+    pub body_color: Option<Rgba>,
     pub viewport: (f32, f32),
     pub dark: bool,
     pub styles: Vec<Rc<ComputedStyle>>,
     pub explicit: Bits,
+    /// The `@property` rules by name.
+    pub registry: Registry,
     pools: Pools,
     key: String,
     /// How many styles were in use when that was last counted.
@@ -465,13 +484,25 @@ impl Styler {
             cache_bytes: 0,
             initial,
             root_font_size: size,
+            quirks: tree.quirks(),
+            body_color: None,
             viewport: cx.viewport,
             dark: cx.color_scheme == ColorScheme::Dark,
             styles: Vec::new(),
             explicit: Bits::default(),
+            registry: Registry::new(),
             pools,
             key: String::new(),
             live_styles: 0,
+        }
+    }
+
+    /// Gives the initial style the initial values of registered properties.
+    fn register_initial(&mut self) {
+        if let Some(custom) = CustomProperties::initial(&self.registry) {
+            let mut initial = self.initial.clone();
+            initial.custom = Some(custom);
+            self.initial = self.pools.intern(initial).0;
         }
     }
 
@@ -513,11 +544,10 @@ impl Styler {
             }
             map.index[cur.index()] = s.element;
             map.elements += 1;
-            if s.before != NONE || s.after != NONE {
+            if s.pseudo != [NONE; 3] {
                 map.pseudo.push(PseudoStyles {
                     node: cur.index() as u32,
-                    before: s.before,
-                    after: s.after,
+                    styles: s.pseudo,
                 });
             }
 
@@ -579,20 +609,31 @@ impl Styler {
         }
         let parent = parent.unwrap_or(NONE);
         let element = self.style([parent, found.element, hint, inline], lists);
-        let mut pseudo = |list: u32| {
+        if self.quirks && doc.tag(id) == Some(lean_dom::atoms::BODY) {
+            let root = doc.document_element();
+            if root.is_some() && doc.parent(id) == root {
+                self.body_color = Some(self.styles[element as usize].text.color);
+            }
+        }
+        let mut pseudo = |which: usize| {
+            let list = found.pseudo[which];
             if list == 0 {
+                return NONE;
+            }
+            let is_marker = which == 2;
+            if is_marker && self.styles[element as usize].layout.display != Display::ListItem {
                 return NONE;
             }
             let i = self.style([element, list | PSEUDO, NONE, NONE], lists);
             match self.styles[i as usize].rare.content {
                 Content::Items(_) => i,
+                _ if is_marker => i,
                 _ => NONE,
             }
         };
         Styled {
             element,
-            before: pseudo(found.before),
-            after: pseudo(found.after),
+            pseudo: [pseudo(0), pseudo(1), pseudo(2)],
         }
     }
 

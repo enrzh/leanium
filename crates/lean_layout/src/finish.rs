@@ -25,7 +25,7 @@ pub fn stacks(st: &ComputedStyle, item: bool) -> bool {
     matches!(st.layout.position, Position::Fixed | Position::Sticky)
         || st.layout.z_index != ZIndex::Auto && (positioned || item)
         || st.rare.opacity < 1.0
-        || !st.rare.transform.is_empty()
+        || st.is_transformed()
 }
 
 pub fn is_item(t: &Tree, id: u32) -> bool {
@@ -41,7 +41,7 @@ pub fn transform(st: &ComputedStyle, r: Rect) -> Affine {
         r.y + origin.y.resolve(r.height),
     );
     let mut m = Affine::translate(ox, oy);
-    for op in st.rare.transform.iter() {
+    for op in st.transforms() {
         let next = match op {
             TransformOp::Matrix(v) => Affine::new(v[0], v[1], v[2], v[3], v[4], v[5]),
             TransformOp::Translate(x, y) => {
@@ -246,7 +246,7 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
         let b = *t.b(done.id);
         let st = &styles[b.style as usize];
         let (mut ink, mut scroll, mut escaped) = (done.ink, done.scroll, done.escaped);
-        let holds = st.layout.position != Position::Static || !st.rare.transform.is_empty();
+        let holds = st.layout.position != Position::Static || st.is_transformed();
         if holds || stack.is_empty() {
             scroll.merge(std::mem::replace(&mut escaped, Reach::NONE), 0.0, 0.0);
         }
@@ -281,7 +281,7 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
                 }
                 layers = Reach::NONE;
             }
-            if !st.rare.transform.is_empty() {
+            if st.is_transformed() {
                 all = turned(all, st, &b);
             }
             if matches!(st.layout.position, Position::Fixed | Position::Sticky) {
@@ -317,7 +317,7 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
             parent.ink.merge(own, 0.0, 0.0);
         }
         parent.count(done.id, Some(own), &mut chunks);
-        if !st.rare.transform.is_empty() && scroll.0[0] <= scroll.0[2] {
+        if st.is_transformed() && scroll.0[0] <= scroll.0[2] {
             scroll = turned(scroll, st, &b);
         }
         match st.layout.position {

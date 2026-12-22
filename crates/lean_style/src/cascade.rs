@@ -220,9 +220,9 @@ impl<'s> Cascade<'s> {
     /// The element's custom properties.
     fn variables(&self, parent: &ComputedStyle) -> Option<Rc<CustomProperties>> {
         if self.custom.is_empty() {
-            parent.custom.clone()
+            CustomProperties::inherited(parent.custom.as_ref()).cloned()
         } else {
-            vars::resolve(parent.custom.as_ref(), &self.custom)
+            vars::resolve(parent.custom.as_ref(), &self.custom, &self.styler.registry)
         }
     }
 
@@ -340,6 +340,7 @@ impl<'c, 's> Resolver<'c, 's> {
             viewport: styler.viewport,
             medium,
             dark: styler.dark,
+            body_color: styler.body_color,
             ..Cx::probe(&styler.attr_env, &parent.text)
         };
         Resolver {
@@ -459,6 +460,29 @@ impl<'c, 's> Resolver<'c, 's> {
 
 /// Fixes combinations that CSS computes to something else.
 fn adjust(s: &mut ComputedStyle, is_root: bool, parent: &ComputedStyle) {
+    // `white-space` stands for how spaces collapse and whether lines wrap.
+    let ws = match (s.text.white_space, s.text.text_wrap_mode) {
+        (WhiteSpace::Normal, TextWrapMode::Nowrap) => WhiteSpace::Nowrap,
+        (WhiteSpace::PreWrap, TextWrapMode::Nowrap) => WhiteSpace::Pre,
+        (WhiteSpace::Nowrap, TextWrapMode::Wrap) => WhiteSpace::Normal,
+        (WhiteSpace::Pre, TextWrapMode::Wrap) => WhiteSpace::PreWrap,
+        (ws, _) => ws,
+    };
+    if ws != s.text.white_space {
+        s.set(&Value::WhiteSpace(ws));
+    }
+    // Children of an element with `display: contents` count as its parent's.
+    let p = &*parent.layout;
+    let is_item = !is_root && (p.display.blockifies_children() || p.holds_items);
+    if s.layout.display == Display::Contents && is_item {
+        s.set(&Value::HoldsItems(true));
+    }
+    if is_item {
+        // These have no effect on flex and grid items.
+        s.set(&Value::Float(Float::None));
+        s.set(&Value::Clear(Clear::None));
+        s.set(&Value::VerticalAlign(VerticalAlign::Baseline));
+    }
     let l = &*s.layout;
     let out_of_flow = matches!(l.position, Position::Absolute | Position::Fixed);
     if out_of_flow && l.float != Float::None {
@@ -468,7 +492,7 @@ fn adjust(s: &mut ComputedStyle, is_root: bool, parent: &ComputedStyle) {
     let blockify = is_root
         || out_of_flow
         || l.float != Float::None
-        || parent.layout.display.blockifies_children();
+        || is_item;
     let display = match l.display {
         // The root cannot be removed from the box tree by `contents`.
         Display::Contents if is_root => Display::Block,

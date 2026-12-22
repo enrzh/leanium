@@ -1597,7 +1597,7 @@ impl Update<'_> {
         let layer = |s: &ComputedStyle| {
             s.layout.position != Position::Static
                 || s.rare.opacity < 1.0
-                || !s.rare.transform.is_empty()
+                || s.is_transformed()
                 || s.layout.z_index != ZIndex::Auto && finish::is_item(&self.r.tree, id)
         };
         let is = b.kind != Kind::Inline && layer(&st);
@@ -1606,6 +1606,9 @@ impl Update<'_> {
             || stacks(&old) != stacks(&st)
             || old.layout.z_index != st.layout.z_index
             || x.transform != y.transform
+            || x.translate != y.translate
+            || x.rotate != y.rotate
+            || x.scale != y.scale
             || x.transform_origin != y.transform_origin
             || x.box_shadow != y.box_shadow
             || x.outline_width != y.outline_width

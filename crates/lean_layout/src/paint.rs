@@ -240,7 +240,7 @@ impl<'a> Painter<'a> {
         let r = self.rect(id, x, y);
         let context = stacks(st, is_item(self.t, id));
         if self.hidden(id, r)
-            && st.rare.transform.is_empty()
+            && !st.is_transformed()
             && (b.first == NONE || b.has(CLIP) || !context || self.layers(id).is_empty())
         {
             return;
@@ -269,7 +269,7 @@ impl<'a> Painter<'a> {
             if opacity < 1.0 {
                 self.list.push_opacity(opacity);
             }
-            if st.rare.transform.is_empty() {
+            if !st.is_transformed() {
                 self.atomic(id, x, y);
             } else {
                 self.list.push_transform(transform(st, r));
@@ -300,7 +300,7 @@ impl<'a> Painter<'a> {
         let Some(point) = self.probe.as_ref().map(|p| p.point) else {
             return;
         };
-        if st.rare.transform.is_empty() {
+        if !st.is_transformed() {
             return self.atomic(id, x, y);
         }
         let Some(inner) = crate::hit::undo(&transform(st, r), point) else {
@@ -343,7 +343,7 @@ impl<'a> Painter<'a> {
         let mut p = self.t.b(id).parent;
         while p != NONE && p != owner {
             let st = self.st(p);
-            let turns = !st.rare.transform.is_empty();
+            let turns = st.is_transformed();
             let holds = match position {
                 Position::Absolute => st.layout.position != Position::Static || turns,
                 Position::Fixed => turns,
@@ -442,7 +442,7 @@ impl<'a> Painter<'a> {
         }
         let mut p = self.t.b(id).parent;
         while p != NONE {
-            if !self.st(p).rare.transform.is_empty() && self.t.b(p).kind != Kind::Inline {
+            if self.st(p).is_transformed() && self.t.b(p).kind != Kind::Inline {
                 return false;
             }
             p = self.t.b(p).parent;
@@ -469,9 +469,9 @@ impl<'a> Painter<'a> {
                 let st = self.st(p);
                 let holds = match position {
                     Position::Absolute => {
-                        st.layout.position != Position::Static || !st.rare.transform.is_empty()
+                        st.layout.position != Position::Static || st.is_transformed()
                     }
-                    Position::Fixed => !st.rare.transform.is_empty(),
+                    Position::Fixed => st.is_transformed(),
                     _ => true,
                 };
                 if p == frame {

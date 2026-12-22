@@ -984,7 +984,7 @@ impl<'a> Builder<'a> {
         {
             rec.flags |= BFC;
         }
-        if l.position != Position::Static || st.rare.opacity < 1.0 || !st.rare.transform.is_empty()
+        if l.position != Position::Static || st.rare.opacity < 1.0 || st.is_transformed()
         {
             rec.flags |= LAYER;
         }

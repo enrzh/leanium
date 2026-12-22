@@ -72,8 +72,8 @@ impl Lists {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Found {
     pub element: u32,
-    pub before: u32,
-    pub after: u32,
+    /// For `::before`, `::after` and `::marker`.
+    pub pseudo: [u32; 3],
     /// The element has a `style` attribute or presentational hints.
     pub attrs: bool,
 }
@@ -91,7 +91,7 @@ pub(crate) struct Matcher<'a> {
     bloom: Box<BloomFilter>,
     hashes: Vec<u32>,
     // Scratch space.
-    ranks: [Vec<Rank>; 3],
+    ranks: [Vec<Rank>; 4],
     buckets: Vec<u32>,
     blocks: Vec<u32>,
     key: String,
@@ -195,7 +195,8 @@ impl<'a> Matcher<'a> {
                         let list = match rule.pseudo {
                             None => 0,
                             Some(PseudoElement::Before) => 1,
-                            Some(_) => 2,
+                            Some(PseudoElement::After) => 2,
+                            Some(_) => 3,
                         };
                         self.ranks[list].push(rule.rank);
                     }
@@ -207,8 +208,7 @@ impl<'a> Matcher<'a> {
         }
         Found {
             element: self.number(0),
-            before: self.number(1),
-            after: self.number(2),
+            pseudo: [self.number(1), self.number(2), self.number(3)],
             attrs: doc.attr(id, lean_dom::atoms::STYLE).is_some()
                 || hint_key(self.link, doc, id, &mut self.key),
         }
@@ -289,25 +289,24 @@ pub(crate) struct Matched {
     codes: Vec<u32>,
     lists: Vec<Vec<u32>>,
     /// Sorted by node index.
-    pseudo: Vec<(u32, u32, u32)>,
+    pseudo: Vec<(u32, [u32; 3])>,
 }
 
 impl Matched {
     pub fn get(&self, id: NodeId) -> Found {
         let code = self.codes[id.index()];
         let list = &self.lists[((code & !(PSEUDO | ATTRS)) >> WORKER_SHIFT) as usize];
-        let (before, after) = if code & PSEUDO != 0 {
+        let pseudo = if code & PSEUDO != 0 {
             let i = self
                 .pseudo
                 .binary_search_by_key(&(id.index() as u32), |p| p.0);
-            i.map_or((0, 0), |i| (self.pseudo[i].1, self.pseudo[i].2))
+            i.map_or([0; 3], |i| self.pseudo[i].1)
         } else {
-            (0, 0)
+            [0; 3]
         };
         Found {
             element: list[(code & LIST) as usize],
-            before,
-            after,
+            pseudo,
             attrs: code & ATTRS != 0,
         }
     }
@@ -382,12 +381,12 @@ struct Worker<'a> {
     matcher: Matcher<'a>,
     shared: &'a Shared,
     number: u32,
-    pseudo: Vec<(u32, u32, u32)>,
+    pseudo: Vec<(u32, [u32; 3])>,
     since: u32,
 }
 
 impl Worker<'_> {
-    fn work(mut self) -> (Lists, Vec<(u32, u32, u32)>) {
+    fn work(mut self) -> (Lists, Vec<(u32, [u32; 3])>) {
         while let Some(task) = self.shared.take() {
             let _finish = Finish(self.shared);
             self.run(task);
@@ -401,9 +400,9 @@ impl Worker<'_> {
         if f.attrs {
             code |= ATTRS;
         }
-        if f.before != 0 || f.after != 0 {
+        if f.pseudo != [0; 3] {
             code |= PSEUDO;
-            self.pseudo.push((id.index() as u32, f.before, f.after));
+            self.pseudo.push((id.index() as u32, f.pseudo));
         }
         self.shared.codes[id.index()].store(code, Ordering::Relaxed);
     }
@@ -547,7 +546,7 @@ pub(crate) fn match_all(
         out.pseudo.extend(
             pseudo
                 .iter()
-                .map(|&(n, b, a)| (n, numbers[b as usize], numbers[a as usize])),
+                .map(|&(n, p)| (n, p.map(|l| numbers[l as usize]))),
         );
         out.lists[i] = numbers;
     }
@@ -560,7 +559,7 @@ impl Matched {
     #[allow(dead_code)] // for measurements
     pub fn bytes(&self) -> usize {
         self.codes.capacity() * 4
-            + self.pseudo.capacity() * size_of::<(u32, u32, u32)>()
+            + self.pseudo.capacity() * size_of::<(u32, [u32; 3])>()
             + self.lists.iter().map(|l| l.capacity() * 4).sum::<usize>()
     }
 }

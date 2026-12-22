@@ -53,8 +53,8 @@ impl fmt::Debug for StyleMap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PseudoStyles {
     pub node: u32,
-    pub before: u32,
-    pub after: u32,
+    /// `::before`, `::after` and `::marker`; each may be `NONE`.
+    pub styles: [u32; 3],
 }
 
 /// A growing set of small numbers.
@@ -149,12 +149,18 @@ impl StyleMap {
 
     /// The style of `::before`, if it generates content.
     pub fn before(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
-        self.at(self.pseudo(id)?.before)
+        self.at(self.pseudo(id)?.styles[0])
     }
 
     /// The style of `::after`, if it generates content.
     pub fn after(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
-        self.at(self.pseudo(id)?.after)
+        self.at(self.pseudo(id)?.styles[1])
+    }
+
+    /// The style of `::marker` of a list item, if a rule applies to it.
+    /// Otherwise markers inherit from the element.
+    pub fn marker(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        self.at(self.pseudo(id)?.styles[2])
     }
 
     /// Every distinct style. After a [`restyle`](Self::restyle) this may

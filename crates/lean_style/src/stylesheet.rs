@@ -16,6 +16,7 @@ use crate::media::{parse_list, supports_condition, MediaQueryList};
 use crate::parse::{self as p, err, Env, Res};
 use crate::selector::{clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Selectors};
 use crate::values::FontStyle;
+use crate::vars::Registered;
 
 /// Where and how a sheet was written.
 #[derive(Clone, Debug, Default)]
@@ -37,6 +38,8 @@ pub struct Stylesheet {
     pub(crate) imports: Vec<ImportRule>,
     pub(crate) font_faces: Vec<(u32, FontFace)>,
     pub(crate) keyframes: Vec<(u32, Keyframes)>,
+    /// `@property` rules.
+    pub(crate) properties: Vec<(u32, Registered)>,
     pub(crate) dropped: Counter,
 }
 
@@ -229,6 +232,7 @@ enum AtRule {
     Import(ImportRule, bool),
     FontFace,
     Keyframes(Rc<str>),
+    Property(Rc<str>),
     /// The query is only checked for being there: container sizes are not
     /// known while styling, so the rules inside never apply.
     Container,
@@ -415,6 +419,24 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                     .keyframes
                     .push((self.condition, Keyframes { name, frames }));
             }
+            AtRule::Property(name) => {
+                let mut rule = PropertyParser::default();
+                for _ in RuleBodyParser::new(input, &mut rule) {}
+                let (Some(syntax), Some(inherits)) = (rule.syntax, rule.inherits) else {
+                    return err();
+                };
+                if rule.initial.is_none() && &*syntax != "*" {
+                    return err();
+                }
+                self.sheet.properties.push((
+                    self.condition,
+                    Registered {
+                        name,
+                        inherits,
+                        initial: rule.initial,
+                    },
+                ));
+            }
             AtRule::Supports(false) | AtRule::Import(..) | AtRule::Namespace(..) => return err(),
         }
         Ok(())
@@ -447,6 +469,13 @@ impl SheetParser<'_> {
         }
         if is("font-face") {
             return Ok(AtRule::FontFace);
+        }
+        if is("property") {
+            let name = input.expect_ident_cloned()?;
+            if !name.starts_with("--") {
+                return err();
+            }
+            return Ok(AtRule::Property((&*name).into()));
         }
         if is("keyframes") || is("-webkit-keyframes") {
             if let Ok(s) = input.try_parse(|i| i.expect_string_cloned()) {
@@ -648,6 +677,65 @@ impl<'i> DeclarationParser<'i> for FontFaceParser<'_> {
             return err();
         }
         Ok(())
+    }
+}
+
+/// The descriptors of an `@property` rule.
+#[derive(Default)]
+struct PropertyParser {
+    syntax: Option<Rc<str>>,
+    inherits: Option<bool>,
+    initial: Option<Rc<str>>,
+}
+
+impl<'i> DeclarationParser<'i> for PropertyParser {
+    type Declaration = ();
+    type Error = ();
+
+    fn parse_value(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i>,
+        _: &ParserState,
+    ) -> Res<()> {
+        let is = |s: &str| name.eq_ignore_ascii_case(s);
+        if is("syntax") {
+            self.syntax = Some(input.expect_string()?.trim().into());
+        } else if is("inherits") {
+            self.inherits = Some(match p::try_word(input, "true") {
+                true => true,
+                false => {
+                    input.expect_ident_matching("false")?;
+                    false
+                }
+            });
+        } else if is("initial-value") {
+            let start = input.position();
+            while input.next().is_ok() {}
+            self.initial = Some(input.slice_from(start).trim().into());
+        } else {
+            return err();
+        }
+        Ok(())
+    }
+}
+
+impl<'i> AtRuleParser<'i> for PropertyParser {
+    type Prelude = ();
+    type AtRule = ();
+    type Error = ();
+}
+impl<'i> QualifiedRuleParser<'i> for PropertyParser {
+    type Prelude = ();
+    type QualifiedRule = ();
+    type Error = ();
+}
+impl RuleBodyItemParser<'_, (), ()> for PropertyParser {
+    fn parse_declarations(&self) -> bool {
+        true
+    }
+    fn parse_qualified(&self) -> bool {
+        false
     }
 }
 

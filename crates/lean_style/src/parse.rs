@@ -39,6 +39,8 @@ pub(crate) struct Cx<'a> {
     pub medium: f32,
     pub parent: &'a TextStyle,
     pub dark: bool,
+    /// See `Styler::body_color`.
+    pub body_color: Option<Rgba>,
     pub dependent: Cell<bool>,
     /// The font size derives from a keyword / from the parent's size.
     pub size_keyword: Cell<bool>,
@@ -70,6 +72,7 @@ impl<'a> Cx<'a> {
             medium: 16.0,
             parent,
             dark: false,
+            body_color: None,
             dependent: Cell::new(false),
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
@@ -85,6 +88,7 @@ impl<'a> Cx<'a> {
             viewport: self.viewport,
             medium: self.medium,
             dark: self.dark,
+            body_color: self.body_color,
             ..Cx::probe(self.env, self.parent)
         }
     }
@@ -211,7 +215,8 @@ keyword_parsers! {
     text_transform: TextTransform, white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
-    unicode_bidi: UnicodeBidi, column_span: ColumnSpan,
+    unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill,
+    break_inside: BreakInside, writing_mode: WritingMode, text_wrap_mode: TextWrapMode,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
     text_overflow: TextOverflow, flex_direction: FlexDirection, flex_wrap: FlexWrap,
@@ -710,6 +715,10 @@ pub(crate) fn aspect_ratio(input: &mut Parser, cx: &Cx) -> Res<AspectRatio> {
 // ----- text -----
 
 pub(crate) fn text_color(input: &mut Parser, cx: &Cx) -> Res<Rgba> {
+    if cx.env.ua && try_word(input, "-lean-body-color") {
+        cx.dependent.set(true);
+        return Ok(cx.body_color.unwrap_or(cx.parent.color));
+    }
     match color(input, cx)? {
         Color::Rgba(c) => Ok(c),
         Color::Current => {
@@ -1096,7 +1105,8 @@ fn named_color(name: &str) -> Option<Color> {
     if let Ok((r, g, b)) = parse_named_color(name) {
         return Some(Color::Rgba(Rgba::rgb(r, g, b)));
     }
-    const SYSTEM: [(&str, u32); 17] = [
+    const SYSTEM: [(&str, u32); 18] = [
+        ("-webkit-focus-ring-color", 0x005fcc),
         ("canvas", 0xffffff),
         ("canvastext", 0x000000),
         ("linktext", 0x0000ee),
@@ -2105,6 +2115,86 @@ pub(crate) fn transform(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
         ops.push(TransformOp::Scale(1.0, 1.0));
     }
     Ok(ops.into())
+}
+
+/// `translate`: like the function, with an optional third axis.
+pub(crate) fn translate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+    if try_word(input, "none") {
+        return Ok(List::EMPTY);
+    }
+    let x = length_percentage(input, cx)?;
+    let y = input.try_parse(|i| length_percentage(i, cx));
+    if y.is_ok() {
+        let _ = input.try_parse(|i| length(i, cx));
+    }
+    let y = y.unwrap_or(LengthPercentage::ZERO);
+    Ok(vec![TransformOp::Translate(x, y)].into())
+}
+
+/// `scale`: one to three factors.
+pub(crate) fn scale_factors(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+    if try_word(input, "none") {
+        return Ok(List::EMPTY);
+    }
+    let x = fraction(input, cx)?;
+    let y = input.try_parse(|i| fraction(i, cx));
+    if y.is_ok() {
+        let _ = input.try_parse(|i| fraction(i, cx));
+    }
+    Ok(vec![TransformOp::Scale(x, y.unwrap_or(x))].into())
+}
+
+/// `rotate`: an angle, with an axis before or after it.
+pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
+    if try_word(input, "none") {
+        return Ok(List::EMPTY);
+    }
+    let axis = |i: &mut Parser| -> Res<[f32; 3]> {
+        match () {
+            _ if try_word(i, "x") => Ok([1.0, 0.0, 0.0]),
+            _ if try_word(i, "y") => Ok([0.0, 1.0, 0.0]),
+            _ if try_word(i, "z") => Ok([0.0, 0.0, 1.0]),
+            _ => Ok([number(i, cx)?, number(i, cx)?, number(i, cx)?]),
+        }
+    };
+    let before = input.try_parse(axis).ok();
+    let degrees = angle(input)?;
+    let axis = before.or_else(|| input.try_parse(axis).ok());
+    let [x, y, z] = axis.unwrap_or([0.0, 0.0, 1.0]);
+    let degrees = match x == 0.0 && y == 0.0 {
+        true if z < 0.0 => -degrees,
+        true => degrees,
+        // Turned out of the plane, which is not shown.
+        false => 0.0,
+    };
+    Ok(vec![TransformOp::Rotate(degrees)].into())
+}
+
+/// `break-before` and `break-after`; what only concerns pages is `auto`.
+pub(crate) fn break_between(input: &mut Parser, _: &Cx) -> Res<BreakBetween> {
+    const PAGES: [&str; 9] = [
+        "avoid-page",
+        "avoid-region",
+        "page",
+        "left",
+        "right",
+        "recto",
+        "verso",
+        "region",
+        "always",
+    ];
+    ident(input, |s| {
+        let page = PAGES.iter().any(|p| s.eq_ignore_ascii_case(p));
+        BreakBetween::from_keyword(s).or(page.then_some(BreakBetween::Auto))
+    })
+}
+
+/// `outline-style`, where `auto` is up to us.
+pub(crate) fn outline_style(input: &mut Parser, cx: &Cx) -> Res<BorderStyle> {
+    match try_word(input, "auto") {
+        true => Ok(BorderStyle::Solid),
+        false => border_style(input, cx),
+    }
 }
 
 fn transform_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Option<TransformOp>> {

@@ -212,7 +212,9 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
                 Damage::Repaint
             }
             // Any transform makes a containing block for fixed boxes.
-            P::Transform if old.rare.transform.is_empty() == new.rare.transform.is_empty() => {
+            P::Transform | P::Translate | P::Rotate | P::Scale
+                if old.is_transformed() == new.is_transformed() =>
+            {
                 Damage::Repaint
             }
             _ => Damage::Relayout,
@@ -335,10 +337,20 @@ impl StyleMap {
             std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
             result
         } else {
-            Some(RestyleResult::default())
+            Ok(RestyleResult::default())
         };
-        let Some(result) = result else {
-            return self.restyle_all(doc, cx, sheets);
+        let result = match result {
+            Ok(r) => r,
+            Err(before) => {
+                let mut all = self.restyle_all(doc, cx, sheets);
+                for (n, d) in before {
+                    match all.changed.iter_mut().find(|c| c.0 == n) {
+                        Some(c) => c.1 = c.1.max(d),
+                        None => all.changed.push((n, d)),
+                    }
+                }
+                return all;
+            }
         };
         self.drop_unused_styles(&mut engine.styler);
         self.engine = Some(engine);
@@ -361,8 +373,7 @@ impl StyleMap {
         };
         let none = PseudoStyles {
             node: 0,
-            before: NONE,
-            after: NONE,
+            styles: [NONE; 3],
         };
         for (i, &new) in self.index.iter().enumerate() {
             let Some(id) = NodeId::from_index(i).filter(|_| new != NONE) else {
@@ -375,7 +386,7 @@ impl StyleMap {
                     old.pseudo(id).unwrap_or(&none),
                     self.pseudo(id).unwrap_or(&none),
                 );
-                for (a, b) in [(a.before, b.before), (a.after, b.after)] {
+                for (a, b) in a.styles.into_iter().zip(b.styles) {
                     d = d.max(cache.between((&old.styles, a), (&self.styles, b)));
                 }
             }
@@ -393,8 +404,7 @@ impl StyleMap {
             if !self.pseudo.is_empty() {
                 pseudo.push(PseudoStyles {
                     node: i as u32,
-                    before: NONE,
-                    after: NONE,
+                    styles: [NONE; 3],
                 });
             }
         }
@@ -416,7 +426,7 @@ impl StyleMap {
     /// Replaces entries of the pseudo-element table; both styles `NONE`
     /// removes one. The last update of a node counts.
     fn update_pseudo(&mut self, mut updates: Vec<PseudoStyles>) {
-        let gone = |p: &PseudoStyles| p.before == NONE && p.after == NONE;
+        let gone = |p: &PseudoStyles| p.styles == [NONE; 3];
         if updates.len() <= 16 {
             for u in updates {
                 match self.pseudo.binary_search_by_key(&u.node, |p| p.node) {
@@ -448,8 +458,9 @@ impl StyleMap {
         self.pseudo.extend(old);
     }
 
-    /// Visits the marked elements, parents first. `None` if the font size of
-    /// the root changed, which `rem` lengths anywhere may refer to. The
+    /// Visits the marked elements, parents first. Fails if the font size of
+    /// the root changed, which `rem` lengths anywhere may refer to, or the
+    /// color tables have in quirks mode; then with what changed so far. The
     /// styles are in the engine during this.
     fn restyle_marked(
         &mut self,
@@ -458,7 +469,7 @@ impl StyleMap {
         engine: &mut Engine,
         root: NodeId,
         mut marks: Marks,
-    ) -> Option<RestyleResult> {
+    ) -> Result<RestyleResult, Vec<(NodeId, Damage)>> {
         let doc = tree.doc;
         let Engine {
             rules,
@@ -497,8 +508,13 @@ impl StyleMap {
                 || (why == Children::Explicit && self.is_explicit(styler, cur));
             if visit || old == NONE {
                 let found = matcher.find(cur);
+                let body = styler.body_color;
                 let now = styler.element(doc, cur, parent, &found, &matcher.lists);
                 result.restyled += 1;
+                if body != styler.body_color {
+                    complete = false;
+                    break;
+                }
                 if parent.is_none()
                     && styler.styles[now.element as usize].text.font_size != styler.root_font_size
                 {
@@ -507,12 +523,9 @@ impl StyleMap {
                 }
                 let was = self.replace(cur, now, old == NONE, &mut pseudo);
                 let styles = &styler.styles[..];
-                let d = [
-                    (was.element, now.element),
-                    (was.before, now.before),
-                    (was.after, now.after),
-                ]
-                .into_iter()
+                let pairs = was.pseudo.into_iter().zip(now.pseudo);
+                let d = std::iter::once((was.element, now.element))
+                    .chain(pairs)
                 .filter(|(a, b)| a != b)
                 .filter_map(|(a, b)| cache.between((styles, a), (styles, b)))
                 .max();
@@ -592,7 +605,10 @@ impl StyleMap {
         *atoms = take(&mut matcher.atoms);
         *lists = take(&mut matcher.lists);
         self.update_pseudo(pseudo);
-        complete.then_some(result)
+        match complete {
+            true => Ok(result),
+            false => Err(result.changed),
+        }
     }
 
     /// Whether the element's current styles inherit something unusual.
@@ -614,25 +630,22 @@ impl StyleMap {
             self.elements += 1;
         }
         let p = self.pseudo(id).copied();
-        let (before, after) = p.map_or((NONE, NONE), |p| (p.before, p.after));
-        if (before, after) != (now.before, now.after) {
+        let was = p.map_or([NONE; 3], |p| p.styles);
+        if was != now.pseudo {
             pseudo.push(PseudoStyles {
                 node: id.index() as u32,
-                before: now.before,
-                after: now.after,
+                styles: now.pseudo,
             });
         }
         if new {
             return Styled {
                 element: NONE,
-                before: NONE,
-                after: NONE,
+                pseudo: [NONE; 3],
             };
         }
         Styled {
             element: old,
-            before,
-            after,
+            pseudo: was,
         }
     }
 
@@ -647,7 +660,7 @@ impl StyleMap {
         let pseudo = self
             .pseudo
             .iter_mut()
-            .flat_map(|p| [&mut p.before, &mut p.after]);
+            .flat_map(|p| p.styles.iter_mut());
         for i in self.index.iter_mut().chain(pseudo).filter(|i| **i != NONE) {
             let old = *i as usize;
             if place[old] == NONE {
@@ -776,7 +789,10 @@ fn children_of(styles: &[Rc<ComputedStyle>], old: u32, new: u32) -> Children {
         (None, None) => true,
         _ => false,
     };
-    let blockifies = |s: &ComputedStyle| s.layout.display.blockifies_children();
+    let blockifies = |s: &ComputedStyle| {
+        let l = &*s.layout;
+        (l.display.blockifies_children(), l.holds_items)
+    };
     if Rc::ptr_eq(&a.text, &b.text) && same_custom && blockifies(a) == blockifies(b) {
         Children::Explicit
     } else {

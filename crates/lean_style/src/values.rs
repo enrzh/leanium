@@ -273,6 +273,20 @@ keywords! {
     }
     /// `column-span`.
     ColumnSpan { None = "none", All = "all", }
+    /// `column-fill`.
+    ColumnFill { Balance = "balance" | "balance-all", Auto = "auto", }
+    /// `break-before` and `break-after`, as far as they concern columns.
+    BreakBetween { Auto = "auto", Avoid = "avoid" | "avoid-column", Column = "column" | "all", }
+    /// `break-inside`, as far as it concerns columns.
+    BreakInside { Auto = "auto" | "avoid-page" | "avoid-region", Avoid = "avoid" | "avoid-column", }
+    /// `writing-mode`.
+    WritingMode {
+        HorizontalTb = "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb",
+        VerticalRl = "vertical-rl" | "tb" | "tb-rl", VerticalLr = "vertical-lr" | "tb-lr",
+        SidewaysRl = "sideways-rl", SidewaysLr = "sideways-lr",
+    }
+    /// `text-wrap-mode`. The computed `white-space` already includes it.
+    TextWrapMode { Wrap = "wrap" | "balance" | "pretty" | "stable" | "auto", Nowrap = "nowrap", }
 }
 
 impl Display {

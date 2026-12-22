@@ -27,12 +27,15 @@ pub(crate) struct CustomProperties {
     /// Sorted by name.
     own: Box<[Entry]>,
     depth: u32,
+    /// The own ones are registered as not inheriting: children get the
+    /// parent set instead of this one.
+    local: bool,
 }
 
 impl PartialEq for CustomProperties {
     fn eq(&self, other: &Self) -> bool {
         let link = |c: &Self| c.parent.as_ref().map(Rc::as_ptr);
-        link(self) == link(other) && self.own == other.own
+        link(self) == link(other) && self.own == other.own && self.local == other.local
     }
 }
 
@@ -50,7 +53,37 @@ impl Field for CustomProperties {
     }
 }
 
+/// An `@property` rule.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Registered {
+    pub name: Rc<str>,
+    pub inherits: bool,
+    pub initial: Option<Rc<str>>,
+}
+
+pub(crate) type Registry = HashMap<Rc<str>, Registered>;
+
 impl CustomProperties {
+    /// The initial values of registered properties, which everything starts
+    /// from.
+    pub fn initial(registry: &Registry) -> Option<Rc<Self>> {
+        let mut own: Vec<Entry> = registry
+            .values()
+            .filter(|r| r.initial.is_some())
+            .map(|r| (r.name.clone(), r.initial.clone()))
+            .collect();
+        own.sort();
+        (!own.is_empty()).then(|| Self::extend(None, own))
+    }
+
+    /// What children get of an element's set.
+    pub fn inherited(this: Option<&Rc<Self>>) -> Option<&Rc<Self>> {
+        this.and_then(|c| match c.local {
+            true => c.parent.as_ref(),
+            false => Some(c),
+        })
+    }
+
     pub fn get(&self, name: &str) -> Option<&Rc<str>> {
         let mut set = self;
         loop {
@@ -86,6 +119,7 @@ impl CustomProperties {
                 parent: parent.cloned(),
                 own: own.into(),
                 depth,
+                local: false,
             });
         }
         let mut all: BTreeMap<Rc<str>, Option<Rc<str>>> = own.into_iter().collect();
@@ -100,6 +134,7 @@ impl CustomProperties {
             parent: None,
             own: all.into_iter().collect(),
             depth: 0,
+            local: false,
         })
     }
 }
@@ -118,32 +153,48 @@ pub(crate) enum CustomValue {
 pub(crate) fn resolve(
     inherited: Option<&Rc<CustomProperties>>,
     declared: &HashMap<&str, &CustomValue>,
+    registry: &Registry,
 ) -> Option<Rc<CustomProperties>> {
+    let base = CustomProperties::inherited(inherited);
     let mut r = Resolver {
+        registry,
         inherited,
         declared,
         done: HashMap::new(),
         stack: Vec::new(),
         cyclic: HashSet::new(),
     };
-    let mut own = Vec::new();
-    for (&name, value) in declared {
-        if matches!(value, CustomValue::Inherit) {
-            continue;
-        }
+    let (mut own, mut local) = (Vec::new(), Vec::new());
+    for &name in declared.keys() {
         let v = r.lookup(name);
-        if v.as_ref() != inherited.and_then(|c| c.get(name)) {
-            own.push((Rc::from(name), v));
+        if v.as_ref() != base.and_then(|c| c.get(name)) {
+            match registry.get(name) {
+                Some(r) if !r.inherits => local.push((r.name.clone(), v)),
+                _ => own.push((Rc::from(name), v)),
+            }
         }
     }
-    if own.is_empty() {
-        return inherited.cloned();
+    let mut set = base.cloned();
+    if !own.is_empty() {
+        own.sort();
+        set = Some(CustomProperties::extend(base, own));
     }
-    own.sort();
-    Some(CustomProperties::extend(inherited, own))
+    if !local.is_empty() {
+        local.sort();
+        let depth = set.as_ref().map_or(0, |s| s.depth + 1);
+        set = Some(Rc::new(CustomProperties {
+            // Without one, children would get nothing instead of this.
+            parent: set.or_else(|| Some(CustomProperties::extend(None, Vec::new()))),
+            own: local.into(),
+            depth,
+            local: true,
+        }));
+    }
+    set
 }
 
 struct Resolver<'a> {
+    registry: &'a Registry,
     inherited: Option<&'a Rc<CustomProperties>>,
     declared: &'a HashMap<&'a str, &'a CustomValue>,
     done: HashMap<&'a str, Option<Rc<str>>>,
@@ -153,14 +204,15 @@ struct Resolver<'a> {
 
 impl<'a> Resolver<'a> {
     fn lookup(&mut self, name: &str) -> Option<Rc<str>> {
-        let from_parent = |s: &Self| s.inherited.and_then(|c| c.get(name)).cloned();
         let declared = self.declared;
         let Some((&name, value)) = declared.get_key_value(name) else {
-            return from_parent(self);
+            let base = CustomProperties::inherited(self.inherited);
+            return base.and_then(|c| c.get(name)).cloned();
         };
+        let initial = |s: &Self| s.registry.get(name).and_then(|r| r.initial.clone());
         let text = match value {
-            CustomValue::Inherit => return from_parent(self),
-            CustomValue::Initial => return None,
+            CustomValue::Inherit => return self.inherited.and_then(|c| c.get(name)).cloned(),
+            CustomValue::Initial => return initial(self),
             CustomValue::Text(t) => t,
         };
         if let Some(v) = self.done.get(name) {
@@ -182,6 +234,7 @@ impl<'a> Resolver<'a> {
         };
         self.stack.pop();
         let result = result.filter(|_| !self.cyclic.contains(name));
+        let result = result.or_else(|| initial(self));
         self.done.insert(name, result.clone());
         result
     }

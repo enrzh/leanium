@@ -390,6 +390,15 @@ impl Builder<'_> {
             PseudoClass::Lang(_) => self.attr("lang", &inherited),
             PseudoClass::Dir(_) => self.attr("dir", &inherited),
             PseudoClass::Link => self.attr("href", path),
+            PseudoClass::First | PseudoClass::Last => {
+                // The content of the parent decides.
+                let d = self.deps(&path.from(SELF << BELOW));
+                self.deps.empty.extend(d);
+            }
+            PseudoClass::Blank => {
+                let d = self.deps(path);
+                self.deps.empty.extend(d);
+            }
             PseudoClass::Defined | PseudoClass::Never => {}
         }
     }

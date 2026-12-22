@@ -92,7 +92,9 @@ shorthands! {
     ];
     Flex "flex" | "-webkit-flex" => [FlexGrow, FlexShrink, FlexBasis];
     FlexFlow "flex-flow" | "-webkit-flex-flow" => [FlexDirection, FlexWrap];
-    Gap "gap" | "grid-gap" => [RowGap, ColumnGap];
+    Gap "gap" | "grid-gap" => [RowGap, ColumnGap, ColumnGapNormal];
+    ColumnGap "column-gap" | "grid-column-gap" | "-webkit-column-gap" => [ColumnGap, ColumnGapNormal];
+    WhiteSpace "white-space" => [WhiteSpace, TextWrapMode];
     PlaceContent "place-content" => [AlignContent, JustifyContent];
     PlaceItems "place-items" => [AlignItems, JustifyItems];
     PlaceSelf "place-self" => [AlignSelf, JustifySelf];
@@ -113,7 +115,13 @@ shorthands! {
 const ALIASES: &[(&str, PropertyId)] = &[
     ("word-wrap", P::OverflowWrap),
     ("grid-row-gap", P::RowGap),
-    ("grid-column-gap", P::ColumnGap),
+    ("text-wrap", P::TextWrapMode),
+    ("page-break-before", P::BreakBefore),
+    ("page-break-after", P::BreakAfter),
+    ("page-break-inside", P::BreakInside),
+    ("-webkit-column-break-before", P::BreakBefore),
+    ("-webkit-column-break-after", P::BreakAfter),
+    ("-webkit-column-break-inside", P::BreakInside),
     ("line-clamp", P::LineClamp),
     ("inline-size", P::Width),
     ("block-size", P::Height),
@@ -210,7 +218,8 @@ const PREFIXED: &[PropertyId] = &[
     P::BackgroundOrigin,
     P::ColumnCount,
     P::ColumnWidth,
-    P::ColumnGap,
+    P::ColumnFill,
+    P::WritingMode,
     P::Opacity,
     P::BorderTopLeftRadius,
     P::BorderTopRightRadius,
@@ -415,7 +424,6 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         | S::BorderBlockStyle
         | S::BorderBlockColor
         | S::Overflow
-        | S::Gap
         | S::PlaceContent
         | S::PlaceItems
         | S::PlaceSelf => {
@@ -425,6 +433,31 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 i.reset(&state);
             }
             out.push(parse_longhand(ids[1], i, cx)?);
+            Ok(())
+        }
+        S::Gap | S::ColumnGap => {
+            let state = i.state();
+            if s == S::Gap {
+                out.push(Value::RowGap(p::gap(i, cx)?));
+                if i.is_exhausted() {
+                    i.reset(&state);
+                }
+            }
+            let normal = i.try_parse(|i| i.expect_ident_matching("normal")).is_ok();
+            let gap = match normal {
+                true => LengthPercentage::ZERO,
+                false => p::gap(i, cx)?,
+            };
+            out.extend([Value::ColumnGap(gap), Value::ColumnGapNormal(normal)]);
+            Ok(())
+        }
+        S::WhiteSpace => {
+            let v = p::white_space(i, cx)?;
+            let mode = match v {
+                WhiteSpace::Nowrap | WhiteSpace::Pre => TextWrapMode::Nowrap,
+                _ => TextWrapMode::Wrap,
+            };
+            out.extend([Value::WhiteSpace(v), Value::TextWrapMode(mode)]);
             Ok(())
         }
         S::Border
@@ -582,7 +615,7 @@ fn line(i: &mut Parser, cx: &Cx) -> Res<(f32, BorderStyle, Color)> {
     let mut any = false;
     while !i.is_exhausted() {
         if set(&mut width, i, |i| p::line_width(i, cx))
-            || set(&mut style, i, |i| p::border_style(i, cx))
+            || set(&mut style, i, |i| p::outline_style(i, cx))
             || set(&mut color, i, |i| p::color(i, cx))
         {
             any = true;

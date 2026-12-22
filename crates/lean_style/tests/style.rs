@@ -98,7 +98,7 @@ fn style_record_is_small() {
         std::mem::size_of::<VisualStyle>()
     );
     assert!(
-        std::mem::size_of::<RareStyle>() <= 640,
+        std::mem::size_of::<RareStyle>() <= 696,
         "{}",
         std::mem::size_of::<RareStyle>()
     );
@@ -1568,4 +1568,166 @@ fn mutated_css_does_not_panic() {
         let sheet = Stylesheet::parse(&String::from_utf8_lossy(&css), &SheetOptions::default());
         assert!(sheet.rule_count() < 1000);
     }
+}
+
+// ----- fixed-up values, registered properties, markers, quirks -----
+
+fn quirky(html: &str) -> Page {
+    let p = Page::with(html, &StyleContext::new(1000.0, 500.0));
+    assert_eq!(p.doc.quirks_mode(), lean_dom::QuirksMode::Quirks);
+    p
+}
+
+#[test]
+fn floats_are_ignored_on_flex_and_grid_items() {
+    let p = Page::new(
+        "<style>i { float: left; clear: both; vertical-align: top } #c { display: contents }</style>
+         <div style='display:flex'><i id=a>x</i><span id=c><i id=b>y</i></span></div>
+         <div style='display:grid'><i id=g>x</i></div><p><i id=n>z</i>",
+    );
+    for id in ["a", "b", "g"] {
+        let l = &p.style(id).layout;
+        assert_eq!((l.float, l.clear, l.display), (Float::None, Clear::None, Display::Block), "{id}");
+    }
+    assert_eq!(p.style("n").layout.float, Float::Left);
+}
+
+#[test]
+fn single_transforms_and_breaks() {
+    let p = Page::new(
+        "<style>#a { translate: 10px 50%; rotate: 45deg; scale: 2; transform: scale(3) }
+         #b { rotate: z 0.5turn; scale: 1 2 3; translate: 5px }
+         #c { translate: none; break-inside: avoid-column; page-break-before: always; column-fill: auto }
+         #d { -webkit-column-break-after: avoid; break-before: column; outline: auto 2px }
+         </style><p id=a><p id=b><p id=c><p id=d>",
+    );
+    let a = p.style("a");
+    let ops: Vec<_> = a.transforms().cloned().collect();
+    assert_eq!(ops.len(), 4);
+    assert_eq!(ops[1], TransformOp::Rotate(45.0));
+    assert_eq!(ops[2], TransformOp::Scale(2.0, 2.0));
+    let b: Vec<_> = p.style("b").transforms().cloned().collect();
+    assert_eq!(b[1..], [TransformOp::Rotate(180.0), TransformOp::Scale(1.0, 2.0)]);
+    let c = p.style("c");
+    assert!(!c.is_transformed());
+    assert_eq!(c.rare.break_inside, BreakInside::Avoid);
+    assert_eq!(c.rare.break_before, BreakBetween::Auto);
+    assert_eq!(c.rare.column_fill, ColumnFill::Auto);
+    let d = p.style("d");
+    assert_eq!(d.rare.break_after, BreakBetween::Avoid);
+    assert_eq!(d.rare.break_before, BreakBetween::Column);
+    assert_eq!((d.rare.outline_width, d.rare.outline_style), (2.0, BorderStyle::Solid));
+}
+
+#[test]
+fn column_gap_tells_normal_from_zero() {
+    let p = Page::new(
+        "<style>#a { column-gap: 0 } #b { gap: 0 } #c { gap: 3px normal } #d { gap: 4px } #e { grid-column-gap: 5px }</style>
+         <p id=a><p id=b><p id=c><p id=d><p id=e><p id=f>",
+    );
+    let gap = |id: &str| {
+        let r = &p.style(id).rare;
+        (r.column_gap.to_px().unwrap(), r.column_gap_normal)
+    };
+    assert_eq!(gap("a"), (0.0, false));
+    assert_eq!(gap("b"), (0.0, false));
+    assert_eq!(gap("c"), (0.0, true));
+    assert_eq!(gap("d"), (4.0, false));
+    assert_eq!(gap("e"), (5.0, false));
+    assert_eq!(gap("f"), (0.0, true));
+}
+
+#[test]
+fn text_wrap_mode_is_part_of_white_space() {
+    let p = Page::new(
+        "<style>#a { text-wrap: nowrap } #b { white-space: pre; text-wrap: wrap } #c { white-space: normal; text-wrap: balance }
+         #d { white-space: nowrap }</style>
+         <div id=a><b id=a2>x</b></div><p id=b><p id=c><div id=d><b id=d2>",
+    );
+    let ws = |id: &str| p.style(id).text.white_space;
+    assert_eq!(ws("a"), WhiteSpace::Nowrap);
+    assert_eq!(ws("a2"), WhiteSpace::Nowrap);
+    assert_eq!(ws("b"), WhiteSpace::PreWrap);
+    assert_eq!(ws("c"), WhiteSpace::Normal);
+    assert_eq!(ws("d2"), WhiteSpace::Nowrap);
+}
+
+#[test]
+fn registered_custom_properties() {
+    let p = Page::new(
+        "<style>
+         @property --w { syntax: '<length>'; inherits: false; initial-value: 7px }
+         @property --i { syntax: '*'; inherits: true; initial-value: 3px }
+         @property --bad { syntax: '<length>'; inherits: false }
+         p, div, i { width: var(--w); height: var(--i) }
+         #a { --w: 20px; --i: 5px; --n: 1px } #x { --w: initial } #y { --w: inherit; } #z { --w: var(--none) }
+         #m { margin-left: var(--bad, 9px) }
+         </style><p id=none><div id=a><i id=in>x</i><i id=x></i><i id=y></i><i id=z></i><i id=m><i id=deep></div>",
+    );
+    let wh = |id: &str| {
+        let l = &p.style(id).layout;
+        (l.width.clone(), l.height.clone())
+    };
+    let size = |v: f32| Size::Length(PX(v));
+    assert_eq!(wh("none"), (size(7.0), size(3.0)));
+    assert_eq!(wh("a"), (size(20.0), size(5.0)));
+    assert_eq!(wh("in"), (size(7.0), size(5.0)));
+    assert_eq!(wh("x").0, size(7.0));
+    assert_eq!(wh("y").0, size(20.0));
+    assert_eq!(wh("z").0, size(7.0));
+    assert_eq!(wh("deep"), (size(7.0), size(5.0)));
+    assert_eq!(p.style("m").layout.margin_left, px(9.0));
+}
+
+#[test]
+fn marker_styles() {
+    let p = Page::new(
+        "<style>li::marker { color: red; content: '> ' } p::marker { color: red } li.n::marker { content: none }
+         li::before::marker { color: blue }</style><ul><li id=a>x<li id=b class=n>y</ul><p id=c>z",
+    );
+    let get = |id: &str| p.map.marker(p.node(id));
+    let a = get("a").expect("a marker style");
+    assert_eq!(a.text.color, Rgba::rgb(255, 0, 0));
+    assert!(matches!(a.rare.content, Content::Items(_)));
+    assert_eq!(get("b").map(|s| s.rare.content.clone()), Some(Content::None));
+    assert!(get("c").is_none());
+    assert_eq!(p.style("a").text.color, Rgba::rgb(0, 0, 0));
+}
+
+#[test]
+fn quirky_margins() {
+    let p = quirky(
+        "<body> <!-- c --> <p id=first>x<p id=second>y
+         <table><tr><td id=t1><h1 id=h>x</h1><p id=last>y</p> <td>text<p id=after>z</p>w<td><ul id=blank></ul>
+         <td><div><p id=deep>x</p></div></table>",
+    );
+    let m = |id: &str| {
+        let l = &p.style(id).layout;
+        let v = |m: &LengthOrAuto| match m {
+            LengthOrAuto::Length(l) => l.to_px().unwrap_or(-1.0),
+            _ => -1.0,
+        };
+        (v(&l.margin_top), v(&l.margin_bottom))
+    };
+    assert_eq!(m("first"), (0.0, 16.0));
+    assert_eq!(m("second"), (16.0, 16.0));
+    assert_eq!(m("h").0, 0.0);
+    assert!(m("h").1 > 20.0);
+    assert_eq!(m("last"), (16.0, 0.0));
+    assert_eq!(m("after"), (16.0, 16.0));
+    assert_eq!(m("blank"), (0.0, 0.0));
+    assert_eq!(m("deep"), (16.0, 16.0));
+    let p = Page::new("<p id=first>x");
+    assert_eq!(p.style("first").layout.margin_top, px(16.0));
+}
+
+#[test]
+fn quirky_tables_take_the_color_of_the_body() {
+    let html = "<body text=green><font color=red size=6><table id=t><tr><td id=c>x</table></font>";
+    let p = quirky(html);
+    assert_eq!(p.style("t").text.color, Rgba::rgb(0, 128, 0));
+    assert_eq!(p.style("c").text.color, Rgba::rgb(0, 128, 0));
+    assert_eq!(p.style("c").text.font_size, 16.0);
+    let p = Page::new(html);
+    assert_eq!(p.style("c").text.color, Rgba::rgb(255, 0, 0));
 }

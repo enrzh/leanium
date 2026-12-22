@@ -153,6 +153,12 @@ impl ToCss for AttrValue {
 pub(crate) enum PseudoClass {
     /// `:link`, `:any-link`.
     Link,
+    /// No element or text before it in its parent; for the built-in sheet.
+    First,
+    /// The same after it.
+    Last,
+    /// Neither elements nor text in it.
+    Blank,
     /// `:defined`: always true, there are no custom elements.
     Defined,
     Lang(Arc<[Box<str>]>),
@@ -190,6 +196,7 @@ impl selectors::parser::NonTSPseudoClass for PseudoClass {
 pub(crate) enum PseudoElement {
     Before,
     After,
+    Marker,
     /// Parsed, not computed.
     Other,
 }
@@ -205,14 +212,14 @@ impl selectors::parser::PseudoElement for PseudoElement {
         true
     }
     fn is_before_or_after(&self) -> bool {
-        *self != PseudoElement::Other
+        matches!(self, PseudoElement::Before | PseudoElement::After)
     }
     fn valid_after_slotted(&self) -> bool {
         true
     }
     /// `::before::marker` and the like.
     fn valid_after_before_or_after(&self) -> bool {
-        *self == PseudoElement::Other
+        !self.is_before_or_after()
     }
 }
 
@@ -349,6 +356,9 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("disabled") => PseudoClass::Disabled(true),
             _ if is("enabled") => PseudoClass::Disabled(false),
             _ if is("defined") => PseudoClass::Defined,
+            _ if is("-lean-first") => PseudoClass::First,
+            _ if is("-lean-last") => PseudoClass::Last,
+            _ if is("-lean-blank") => PseudoClass::Blank,
             _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
             _ => return unsupported(name),
         })
@@ -383,7 +393,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         const KNOWN: &[&str] = &[
             "first-line",
             "first-letter",
-            "marker",
             "placeholder",
             "selection",
             "backdrop",
@@ -405,6 +414,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         Ok(match () {
             _ if is("before") => PseudoElement::Before,
             _ if is("after") => PseudoElement::After,
+            _ if is("marker") => PseudoElement::Marker,
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
             _ if name
@@ -550,6 +560,11 @@ fn weight(list: &SelectorList<Selectors>, parent: usize) -> usize {
 /// Whether the selector can only match in a shadow tree or a state that is
 /// not tracked, that is, never.
 pub(crate) fn never_matches(s: &Selector<Selectors>) -> bool {
+    // `::before::marker` belongs to a box without an element.
+    let pseudo = |c: &&Component<Selectors>| matches!(c, Component::PseudoElement(_));
+    if s.iter_raw_match_order().filter(pseudo).count() > 1 {
+        return true;
+    }
     s.iter_raw_match_order().any(|c| match c {
         Component::Host(_) | Component::Slotted(_) | Component::Part(_) => true,
         Component::NonTSPseudoClass(p) => *p == PseudoClass::Never,
@@ -723,6 +738,20 @@ impl Element for ElementRef<'_> {
         match pc {
             PseudoClass::Link => self.is_link(),
             PseudoClass::Defined => true,
+            PseudoClass::First => {
+                let doc = self.tree.doc;
+                let mut before = std::iter::successors(doc.prev_sibling(self.id), |n| doc.prev_sibling(*n));
+                !before.any(|n| is_substantial(doc, n))
+            }
+            PseudoClass::Last => {
+                let doc = self.tree.doc;
+                let mut after = std::iter::successors(doc.next_sibling(self.id), |n| doc.next_sibling(*n));
+                !after.any(|n| is_substantial(doc, n))
+            }
+            PseudoClass::Blank => {
+                let doc = self.tree.doc;
+                !doc.children(self.id).any(|n| is_substantial(doc, n))
+            }
             PseudoClass::Never => false,
             PseudoClass::Is(s) => self
                 .tree
@@ -831,4 +860,13 @@ fn element_hashes(doc: &Document, id: NodeId, f: &mut dyn FnMut(u32)) {
         add(i)
     }
     doc.classes(id).iter().for_each(|c| add(*c));
+}
+
+/// An element, or text that is not only white space.
+fn is_substantial(doc: &Document, id: NodeId) -> bool {
+    doc.is_element(id)
+        || doc.kind(id) == Some(lean_dom::NodeKind::Text)
+            && doc
+                .text(id)
+                .is_some_and(|t| !t.bytes().all(|b| b.is_ascii_whitespace()))
 }
