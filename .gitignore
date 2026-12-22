@@ -1,4 +1,2 @@
-target/
-*.png
-!tests/**/*.png
 .DS_Store
+target/
