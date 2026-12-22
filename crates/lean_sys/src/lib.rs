@@ -1,1 +1,196 @@
-//! lean_sys: see ARCHITECTURE.md.
+//! `lean_sys`: the small OS-level calls Leanium needs, and the only crate in
+//! the workspace that contains `unsafe` for them.
+//!
+//! - [`release_free_memory`] gives freed heap pages back to the OS.
+//! - [`memory`] reports resident and footprint bytes without spawning `ps`.
+//! - [`available_parallelism`] is a thread-count helper.
+//!
+//! Every `unsafe` block carries a `SAFETY` comment and is exercised by the
+//! tests in `tests/`. Platforms other than macOS and Linux get no-op results
+//! (`false`, zeros, `None`).
+#![warn(missing_docs)]
+
+#[cfg(feature = "mimalloc")]
+pub use mimalloc::MiMalloc;
+
+/// Process memory figures, in bytes. Fields a platform cannot report are 0
+/// (or `None` for the footprint).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessMemory {
+    /// Resident set size now.
+    pub resident_bytes: u64,
+    /// Highest resident set size so far (`ru_maxrss`).
+    pub peak_resident_bytes: u64,
+    /// The physical footprint that Activity Monitor and `footprint` report:
+    /// dirty plus compressed pages owned by the process. `None` where the OS
+    /// has no such number (Linux).
+    pub footprint_bytes: Option<u64>,
+}
+
+/// How many threads to use for parallel work: the available parallelism, at
+/// least 1.
+pub fn available_parallelism() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Asks the allocator to return free memory to the OS. Returns whether a
+/// request was made (not whether anything was released): `true` on macOS and
+/// on Linux with glibc, `false` elsewhere.
+///
+/// macOS: `malloc_zone_pressure_relief(NULL, 0)` over all zones. Linux:
+/// `malloc_trim(0)`. With the `mimalloc` feature, mimalloc's own free pages
+/// are collected as well.
+pub fn release_free_memory() -> bool {
+    #[cfg(feature = "mimalloc")]
+    {
+        // SAFETY: `mi_collect` may be called at any time from any thread; it
+        // only frees memory mimalloc already considers unused. With
+        // `force = true` it also returns pages to the OS.
+        unsafe { libmimalloc_sys::mi_collect(true) };
+    }
+    release_platform()
+}
+
+#[cfg(target_os = "macos")]
+fn release_platform() -> bool {
+    extern "C" {
+        // <malloc/malloc.h>: returns the number of bytes released.
+        fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t)
+            -> libc::size_t;
+    }
+    // SAFETY: a null zone means "all zones" and a goal of 0 means "release as
+    // much as possible"; the call takes no pointers it would dereference and
+    // is thread-safe (it takes the zones' locks itself).
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+    true
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn release_platform() -> bool {
+    // SAFETY: `malloc_trim` is thread-safe; 0 keeps no padding at the top of
+    // the heap. It only returns free memory to the OS.
+    unsafe { libc::malloc_trim(0) };
+    true
+}
+
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
+fn release_platform() -> bool {
+    false
+}
+
+/// The memory figures of this process.
+///
+/// macOS: `proc_pid_rusage` (`RUSAGE_INFO_V4`: `ri_resident_size`,
+/// `ri_phys_footprint`) and `getrusage`. Linux: `/proc/self/statm` and
+/// `getrusage`. Costs one or two system calls; no process is spawned.
+pub fn memory() -> ProcessMemory {
+    let peak_resident_bytes = peak_resident();
+    #[cfg(target_os = "macos")]
+    if let Some(u) = rusage_v4() {
+        return ProcessMemory {
+            resident_bytes: u.ri_resident_size,
+            peak_resident_bytes,
+            footprint_bytes: Some(u.ri_phys_footprint),
+        };
+    }
+    ProcessMemory {
+        resident_bytes: current_resident().unwrap_or(0),
+        peak_resident_bytes,
+        footprint_bytes: None,
+    }
+}
+
+/// The highest physical footprint so far (`ri_lifetime_max_phys_footprint`);
+/// `None` off macOS.
+pub fn peak_footprint_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        rusage_v4().map(|u| u.ri_lifetime_max_phys_footprint)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rusage_v4() -> Option<libc::rusage_info_v4> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: `info` is a writable buffer of exactly the size of the
+    // `rusage_info_v4` struct that flavor `RUSAGE_INFO_V4` fills in (the
+    // struct is all `u64`/`u8`, so zeroed is a valid value). `getpid` has no
+    // preconditions. On a non-zero return the buffer is ignored.
+    unsafe {
+        let rc = libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast(),
+        );
+        (rc == 0).then(|| info.assume_init())
+    }
+}
+
+fn peak_resident() -> u64 {
+    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `ru` is a writable `rusage` (plain integers, so zeroed is a
+    // valid value) and RUSAGE_SELF is a valid `who`. The value is only read
+    // when the call succeeds.
+    let ru = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) != 0 {
+            return 0;
+        }
+        ru.assume_init()
+    };
+    let max = ru.ru_maxrss.max(0) as u64;
+    // `ru_maxrss` is in bytes on macOS and in kilobytes elsewhere.
+    if cfg!(target_os = "macos") {
+        max
+    } else {
+        max * 1024
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_resident() -> Option<u64> {
+    // Fields of statm, in pages: size resident shared text lib data dt.
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: `sysconf` with a valid name has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * u64::try_from(page).ok().filter(|&p| p > 0).unwrap_or(4096))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_resident() -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallelism_is_positive() {
+        assert!(available_parallelism() >= 1);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn memory_is_plausible() {
+        let m = memory();
+        assert!(m.resident_bytes > 100_000, "{m:?}");
+        assert!(m.peak_resident_bytes >= m.resident_bytes / 2, "{m:?}");
+        #[cfg(target_os = "macos")]
+        assert!(m.footprint_bytes.is_some_and(|f| f > 100_000), "{m:?}");
+    }
+
+    #[test]
+    fn release_is_callable_repeatedly() {
+        let expected = cfg!(any(
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        ));
+        assert_eq!(release_free_memory(), expected);
+        assert_eq!(release_free_memory(), expected);
+    }
+}

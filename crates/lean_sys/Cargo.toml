@@ -6,3 +6,15 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+libc = "0.2"
+# Optional allocator (MIT). Off by default; see the `mimalloc` feature.
+mimalloc = { version = "0.1", optional = true, default-features = false }
+libmimalloc-sys = { version = "0.1", optional = true, default-features = false, features = ["extended"] }
+
+[features]
+default = []
+# Provides `lean_sys::MiMalloc` for use as `#[global_allocator]` and makes
+# `release_free_memory` also collect mimalloc's free pages. Nothing in the
+# workspace enables it; a binary opts in with
+# `#[global_allocator] static A: lean_sys::MiMalloc = lean_sys::MiMalloc;`.
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
