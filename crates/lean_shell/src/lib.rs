@@ -24,6 +24,7 @@
 
 mod arrive;
 mod clock;
+mod codestore;
 mod computed;
 mod css;
 mod feed;
@@ -49,6 +50,7 @@ pub mod sys;
 mod urls;
 mod warm;
 
+pub use codestore::clear_data;
 pub use images::pick_image_source;
 pub use json::JsonObject;
 pub use loader::{style, PageLoader};

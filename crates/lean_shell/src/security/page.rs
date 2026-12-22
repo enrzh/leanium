@@ -72,6 +72,18 @@ impl PageSecurity {
         }
     }
 
+    /// For what a worker of this page imports, given where its script came from
+    /// and with which headers. The policies of the page go on to hold, which is
+    /// stricter than the standard.
+    pub(crate) fn for_worker(&self, url: &Url, headers: &[(String, String)]) -> PageSecurity {
+        let own = PageSecurity::new(url, headers, Some(self.space));
+        let mut new = self.clone();
+        new.url = own.url;
+        new.referrer_policy = own.referrer_policy;
+        new.policies.extend(own.policies);
+        new
+    }
+
     /// The origin of the document.
     pub fn origin(&self) -> &Origin {
         &self.origin

@@ -7,7 +7,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, WriteOutcome};
+use lean_js::{
+    BroadcastGroup, CodeCache, CodeCacheKey, ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel,
+    ResponseInfo, Waker, WorkerRequest, WriteOutcome,
+};
 use lean_layout::{layout_document, Change, LayoutResult, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point};
 use lean_style::{
@@ -346,6 +349,30 @@ impl JsHost for LiveHost {
     // page that stays open is checked exactly like one rendered once.
     fn fetch_with(&mut self, request: FetchRequest, options: FetchOptions) -> Result<(), String> {
         self.shell.fetch_with(request, options)
+    }
+
+    fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
+        self.shell.worker_script(request)
+    }
+
+    fn waker(&mut self) -> Option<Waker> {
+        self.shell.waker()
+    }
+
+    fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
+        self.shell.broadcast_group()
+    }
+
+    fn keeps_code_cache(&mut self) -> bool {
+        self.shell.keeps_code_cache()
+    }
+
+    fn code_cache(&mut self, key: &CodeCacheKey) -> CodeCache {
+        self.shell.code_cache(key)
+    }
+
+    fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
+        self.shell.store_code_cache(key, bytes)
     }
 
     fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {

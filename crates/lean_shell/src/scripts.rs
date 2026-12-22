@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
-    script_kind, FetchResponse, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsMode,
-    JsRuntime, ModuleScript, Mutations, ScriptKind,
+    script_kind, FetchResponse, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
+    JsRuntime, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
 use lean_net::Client;
 use lean_paint::FontContext;
@@ -45,6 +45,12 @@ pub(crate) mod loading;
 
 use loading::{Loading, Orders};
 
+/// Looks after the workers of a page.
+#[path = "minder.rs"]
+mod minder;
+
+use minder::Minder;
+
 /// The same driver for pages that stay alive.
 #[path = "live.rs"]
 pub(crate) mod live;
@@ -59,10 +65,10 @@ const FRAME: Duration = Duration::from_millis(16);
 /// One round of the event loop ends after the task that reaches this.
 const SLICE: Duration = Duration::from_millis(100);
 
-/// A page is not finished while it waits for the answer to a request, but no
-/// longer than this for one made by `fetch` or `XMLHttpRequest`: some are
-/// answered when something happens. See [`Patience`].
-const FETCH_PATIENCE: Duration = Duration::from_millis(1500);
+/// Time for making code caches after a page was captured.
+const CODE_TIME: Duration = Duration::from_millis(100);
+/// Most bytes for the heap of one worker; no more than half of the page's.
+const WORKER_HEAP: usize = 256 << 20;
 /// Requests listed in a [`SettleReport`].
 const MAX_LISTED: usize = 100;
 
@@ -148,6 +154,15 @@ pub struct ScriptReport {
     pub timed_out: bool,
     /// Whether a script used up the heap limit.
     pub out_of_memory: bool,
+    /// Workers that were started, and those that were ended because they took
+    /// too much time or memory.
+    pub workers: usize,
+    /// See `workers`.
+    pub workers_stopped: usize,
+    /// Scripts that were compiled from a code cache, and caches stored.
+    pub code_cache_hits: usize,
+    /// See `code_cache_hits`.
+    pub code_cache_stored: usize,
 }
 
 impl SettleReport {
@@ -173,10 +188,12 @@ impl SettleReport {
 /// Scripts, modules, style sheets and the scripts of workers are part of the
 /// page, so it waits for them until they are answered or have failed. The
 /// answer to a `fetch` or `XMLHttpRequest` may change the page as well, but
-/// some only come when there is news, so there is a limit. Not waited for at
-/// all are requests whose answers nobody can read (`no-cors`), those that may
-/// outlive the page (`keepalive`): they report something; those that call
-/// themselves a prefetch; and scripts that were sent for on a guess. The budget of the scripts limits all of it.
+/// some only come when there is news, so there is a limit of 1.5 s; 0.25 s if
+/// script cannot read the answer (`no-cors`). Not waited for at all are requests
+/// that may outlive the page (`keepalive`), as they report something; those that
+/// call themselves a prefetch; and scripts that were sent for on a guess. The
+/// budget of the scripts limits all of it, and workers are waited for that long
+/// while they compute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Patience {
     /// Not at all.
@@ -197,6 +214,8 @@ pub(crate) enum Tag {
     Inserted(lean_js::ResourceRequest),
     /// `fetch` or `XMLHttpRequest`.
     Fetch(u32),
+    /// A script of a worker, by number of request and worker; whether it is the first.
+    Worker(u32, u32, bool),
     /// A script or module that the parser has not reached, by URL.
     Ahead(String, bool),
 }
@@ -373,6 +392,7 @@ enum Answer {
     /// Requested URL; final URL and source.
     Module(String, Sourced),
     Fetch(u32, Result<FetchResponse, String>),
+    Worker(u32, Result<WorkerSource, String>),
 }
 
 /// What the driver waits for, for the report.
@@ -414,6 +434,7 @@ struct Driver<'a> {
     blocking: usize,
     /// How many were answered.
     received: usize,
+    minder: Minder,
     /// What is left of the time budget.
     left: Duration,
     report: ScriptReport,
@@ -485,6 +506,7 @@ impl<'a> Driver<'a> {
             // growing to more than twice its live size (bbc.com: 160 to 100 MB).
             semi_space: Some(2 << 20),
             max_array_buffers: opts.scripts.max_heap,
+            limits: JsLimits { worker_heap: WORKER_HEAP.min(opts.scripts.max_heap / 2), ..JsLimits::default() },
             viewport: (vp.width as u32, vp.height as u32),
             device_pixel_ratio: f64::from(vp.device_pixel_ratio),
             ..JsConfig::default()
@@ -496,6 +518,7 @@ impl<'a> Driver<'a> {
                 return Err(Box::new(Failed { message: error.to_string(), document, loading: Some(loading) }));
             }
         };
+        services.borrow_mut().bell.wake = loading.wake.clone();
         if let Some(feed) = &mut services.borrow_mut().feed {
             feed.scripted = true;
             js.begin_parsing();
@@ -526,6 +549,7 @@ impl<'a> Driver<'a> {
             answers: VecDeque::new(),
             blocking: 0,
             received: 0,
+            minder: Minder::default(),
             left: opts.scripts.budget,
             report: ScriptReport::default(),
             mutations: Mutations::default(),
@@ -654,8 +678,9 @@ impl<'a> Driver<'a> {
                 }
             }
         }
+        self.send_for_workers();
         let requests = std::mem::take(&mut self.services.borrow_mut().requests);
-        for (request, seen) in requests {
+        for (request, patience) in requests {
             let id = request.id;
             let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u)) else {
                 self.answers.push_back(Answer::Fetch(id, Err(NETWORK_ERROR.into())));
@@ -668,7 +693,6 @@ impl<'a> Driver<'a> {
             wanted.headers = request.headers;
             wanted.body = request.body.map(String::into_bytes).unwrap_or_default();
             let job = script_job(wanted, self.opts);
-            let patience = if seen { Patience::Until(FETCH_PATIENCE) } else { Patience::None };
             self.orders.send_with(Tag::Fetch(id), job, &self.security, patience);
         }
         self.drain_mutations();
@@ -694,6 +718,7 @@ impl<'a> Driver<'a> {
                     Answer::Resource(node, loaded) => js.resource_done(node, loaded),
                     Answer::Module(url, result) => js.complete_module(&url, result),
                     Answer::Fetch(id, result) => js.complete_fetch(id, result),
+                    Answer::Worker(id, result) => js.complete_worker_script(id, result),
                 }
                 Ok(())
             });
@@ -718,6 +743,10 @@ impl<'a> Driver<'a> {
     /// Returns whether there was.
     fn receive(&mut self, wait: Duration) -> bool {
         if self.orders.in_flight == 0 {
+            if !wait.is_zero() {
+                // For a message of a worker.
+                self.orders.wake.wait(wait);
+            }
             return false;
         }
         let Some((tag, result)) = self.orders.next(wait) else {
@@ -753,6 +782,11 @@ impl<'a> Driver<'a> {
             }
             // Only leaves `Orders::next` as what it stands for.
             Tag::Ahead(..) => {}
+            Tag::Worker(id, worker, first) => {
+                let source = self.worker_source(worker, first, result);
+                self.answers.push_back(Answer::Worker(id, source));
+                self.deliver();
+            }
             Tag::Fetch(id) => {
                 // The reason is for the developer; to the script, a refusal
                 // must look like any other failure.
@@ -963,7 +997,7 @@ impl<'a> Driver<'a> {
                 last_change = self.now();
             } else if self.received != before.1 {
                 // Script has not had its turn with the answer yet.
-            } else if self.orders.awaited() == 0 && (idle || self.now() - last_change >= QUIET) {
+            } else if !self.awaits() && (idle || self.now() - last_change >= QUIET) {
                 break;
             }
         }
@@ -1005,8 +1039,9 @@ impl<'a> Driver<'a> {
     fn wait(&mut self, time: Duration, why: For) {
         let time = time.min(self.left);
         let from = (Instant::now(), self.report.script_time);
-        let waited = if self.orders.awaited() > 0 {
-            self.receive(time);
+        let waited = if self.awaits() {
+            // Workers are looked after in between.
+            self.receive(time.min(Duration::from_millis(50)));
             // Script time inside is already charged.
             self.waited_since(from)
         } else {
@@ -1037,6 +1072,7 @@ impl<'a> Driver<'a> {
     fn turn(&mut self, frame: Option<Duration>) -> bool {
         self.deliver();
         while self.receive(Duration::ZERO) {}
+        self.mind_workers(Some(self.opts.scripts.budget / 2));
         let mut state = IdleState::Idle;
         // The slice ends between tasks; a single task may take longer.
         self.enter(|js| {
@@ -1058,11 +1094,12 @@ impl<'a> Driver<'a> {
             (_, Some(frame)) => self.wait(frame, For::Frame),
             (None, None) => {
                 let waiting = self.orders.in_flight;
-                if self.orders.awaited() > 0 {
+                let working = self.workers_work();
+                if working || self.orders.awaited() > 0 {
                     self.wait(Duration::from_millis(50), For::Network);
                 }
                 // What came in may have queued tasks.
-                return self.orders.in_flight == waiting;
+                return self.orders.in_flight == waiting && !working;
             }
         }
         false
@@ -1073,8 +1110,17 @@ impl<'a> Driver<'a> {
         self.js.hide_unslotted();
         self.watchdog.disarm();
         self.drain_mutations();
+        // V8 can only do it while the scripts are there.
+        if self.services.borrow().code.is_some() {
+            self.js.store_code_caches(CODE_TIME);
+            if let Some(code) = &mut self.services.borrow_mut().code {
+                code.save();
+            }
+        }
         let memory = self.js.memory_usage();
         let mut report = self.report;
+        let code = self.js.code_cache_stats();
+        (report.code_cache_hits, report.code_cache_stored) = (code.hits, code.stored);
         report.heap_used = memory.heap_used;
         report.heap_total = memory.heap_total;
         drop(self.watchdog);
@@ -1090,6 +1136,7 @@ impl<'a> Driver<'a> {
         report.layouts = services.layouts;
         report.layout_time = services.layout_time;
         report.layout_cost = services.cost;
+        report.workers = services.workers;
         report.errors = std::mem::take(&mut services.messages).into_iter().collect();
         report.errors.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
         let fresh = services.is_fresh(&document);

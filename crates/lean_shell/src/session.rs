@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{InterruptHandle, MutationRecord, Mutations};
+use lean_js::{Activity, BroadcastGroup, InterruptHandle, MutationRecord, Mutations, Waker};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, ClearWhat, Client, MemoryCookieJar};
@@ -59,6 +59,7 @@ use crate::feed::Edits;
 use crate::fonts;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
+use crate::codestore::{clear_data, SiteCode};
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
 use crate::pool::Wake;
@@ -104,9 +105,11 @@ pub struct SessionOptions {
     /// Limits and viewport of the load. `scripts.budget` limits a single task:
     /// one that takes longer than half of it is stopped.
     pub load: LoadOptions,
-    /// Time between two rounds of timers while the page is hidden.
+    /// Least time between two rounds of timers while the page is hidden.
     pub hidden_interval: Duration,
-    /// A page hidden for this long is frozen: no timers, no network.
+    /// A page hidden for this long is frozen: no timers, no network. If it is
+    /// in the middle of something ([`PageSession::can_freeze`]), after twice the
+    /// time.
     pub freeze_after: Duration,
     /// The first frame waits this long for images and fonts.
     pub image_patience: Duration,
@@ -114,6 +117,9 @@ pub struct SessionOptions {
     /// the client was configured with. See
     /// [`PageLoader::with_script_cookies`](crate::PageLoader::with_script_cookies).
     pub script_cookies: Option<Arc<MemoryCookieJar>>,
+    /// Pages that hear each other on `BroadcastChannel`s if they have the same
+    /// origin. Options that are cloned for every page of a profile share it.
+    pub group: BroadcastGroup,
 }
 
 impl Default for SessionOptions {
@@ -126,6 +132,7 @@ impl Default for SessionOptions {
             freeze_after: Duration::from_secs(300),
             image_patience: Duration::from_millis(100),
             script_cookies: None,
+            group: BroadcastGroup::default(),
         }
     }
 }
@@ -351,7 +358,7 @@ impl Arrived {
         options.load.initiator.clone_from(&to.initiator);
         if to.fresh && matches!(url.scheme(), "http" | "https") {
             // Fails if another process has the profile. Its copies are used then.
-            let _ = client.clear_data(ClearWhat::Cache, Some(url.as_str()));
+            let _ = clear_data(client, ClearWhat::Cache, Some(url.as_str()));
         }
         let load = &options.load;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };
@@ -727,7 +734,6 @@ pub struct PageSession<'a> {
     poll: Duration,
     visible: bool,
     hidden_since: Instant,
-    hidden_turn: Instant,
     frozen: bool,
     /// What it has put aside then.
     frost: freeze::Frost,
@@ -775,7 +781,10 @@ impl<'a> PageSession<'a> {
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(page_url.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
         let page = ScriptContext { security: security.clone(), cookies: options.script_cookies.clone() };
-        let services = Rc::new(RefCell::new(Services::new(page)));
+        let mut services = Services::new(page);
+        services.group = options.group.clone();
+        services.code = SiteCode::open(client.profile(), security.origin());
+        let services = Rc::new(RefCell::new(services));
         let start = Start { client, budget: &live_budget, opts, page_url, cx: &cx, services: &services };
         let (loading, document) = Loading::new(start, incoming, charset, true);
         let view = Rc::new(RefCell::new(View {
@@ -845,7 +854,6 @@ impl<'a> PageSession<'a> {
             poll: Duration::from_millis(2),
             visible,
             hidden_since: now,
-            hidden_turn: now,
             frozen: false,
             frost: freeze::Frost::default(),
             settled_pool: false,
@@ -943,7 +951,7 @@ impl<'a> PageSession<'a> {
             if live.only_deferred() {
                 live.run(|js| js.hide_unslotted());
             }
-            live.turn(SLICE, true, Instant::now());
+            live.turn(SLICE, Instant::now());
         }
         self.follow_security();
         self.send_assets();
@@ -1003,6 +1011,9 @@ impl<'a> PageSession<'a> {
             }
         };
         self.cancel.arm(live.js().interrupt_handle());
+        if !self.visible {
+            live.set_activity(self.hidden_activity());
+        }
         let bridge = Bridge { name: random_name(), probe: random_name() };
         let source = format!("{BRIDGE}(\"{}\", \"{}\", \"{}\")", bridge.name, self.view.borrow().secret, bridge.probe);
         self.bridge = live.eval(&source).is_ok().then_some(bridge);
@@ -1273,9 +1284,8 @@ impl<'a> PageSession<'a> {
             }
         };
         if let Engine::Live(l) = &self.engine {
-            let due = l.due(now);
-            add(if self.visible { due } else { due.map(|d| d.max(self.hidden_turn)) });
-            if l.in_flight() > 0 {
+            add(l.due(now));
+            if l.in_flight() > 0 || l.is_deaf() {
                 add(Some(self.poll_at));
             }
         }
@@ -1289,9 +1299,74 @@ impl<'a> PageSession<'a> {
             add(Some(self.pace.next));
         }
         if !self.visible {
-            add(Some(self.hidden_since + self.options.freeze_after));
+            add(Some(self.freeze_at(now)));
         }
         at
+    }
+
+    /// When a hidden page is frozen, or it is worth asking again.
+    fn freeze_at(&self, now: Instant) -> Instant {
+        let after = self.options.freeze_after;
+        let (first, last) = (self.hidden_since + after, self.hidden_since + after * 2);
+        match () {
+            _ if now < first => first,
+            _ if now >= last || self.can_freeze() => now,
+            _ => last.min(now + Duration::from_secs(1)),
+        }
+    }
+
+    /// What the scripts of the page wait for. `within` says which timers count,
+    /// see [`lean_js::JsRuntime::pending`].
+    pub fn pending(&self, within: Duration) -> lean_js::Pending {
+        match &self.engine {
+            Engine::Live(l) => l.pending(within),
+            Engine::Still(_) => lean_js::Pending::default(),
+        }
+    }
+
+    /// Whether [`Command::Freeze`] would cut nothing short: no request is under
+    /// way, no worker computes, and no task waits. Timers do not count.
+    pub fn can_freeze(&self) -> bool {
+        !self.is_fetching() && self.pending(Duration::ZERO).can_freeze()
+    }
+
+    /// Has `waker` called, on any thread, when a message has arrived for the page
+    /// from a worker or another page: [`run`](Self::run) has work then. Without
+    /// one, [`wake_at`](Self::wake_at) has the page look for messages as long as
+    /// there are workers.
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.services.borrow().bell.set_outer(waker);
+    }
+
+    /// Slows down or stops what the page and its workers do by themselves, or
+    /// lets them go on. [`Command::Visible`] does this too; this is for windows
+    /// that are shown, but not looked at.
+    pub fn set_activity(&mut self, activity: Activity) {
+        if activity == Activity::Frozen {
+            return self.freeze();
+        }
+        self.frozen = false;
+        if let Engine::Live(l) = &mut self.engine {
+            l.set_activity(activity);
+        }
+    }
+
+    fn hidden_activity(&self) -> Activity {
+        Activity::Background { min_interval: self.options.hidden_interval.as_secs_f64() * 1000.0 }
+    }
+
+    /// Has the scripts and their workers give memory back. A part of
+    /// [`relieve`](crate::relieve). If memory is critical, workers of a hidden
+    /// page that compute are ended.
+    pub fn low_memory(&mut self, pressure: MemoryPressure) {
+        let pressure = match pressure {
+            MemoryPressure::None => return,
+            MemoryPressure::Critical => lean_js::MemoryPressure::Critical,
+            _ => lean_js::MemoryPressure::Moderate,
+        };
+        if let Engine::Live(l) = &mut self.engine {
+            l.low_memory(pressure);
+        }
     }
 
     /// Takes what the page wants from the browser.
@@ -1304,7 +1379,7 @@ impl<'a> PageSession<'a> {
         let script = match &mut self.engine {
             Engine::Live(l) => {
                 let m = l.memory();
-                m.heap_total + m.external
+                m.heap_total + m.external + m.worker_heaps
             }
             Engine::Still(_) => 0,
         };
@@ -1389,12 +1464,8 @@ impl<'a> PageSession<'a> {
         if self.frozen {
             return;
         }
-        if !self.visible && now >= self.hidden_since + self.options.freeze_after {
+        if !self.visible && now >= self.freeze_at(now) {
             return self.freeze();
-        }
-        let timers = self.visible || now >= self.hidden_turn;
-        if timers && !self.visible {
-            self.hidden_turn = now + self.options.hidden_interval;
         }
         let mut arrived = false;
         let was_parsing = self.is_parsing();
@@ -1411,7 +1482,7 @@ impl<'a> PageSession<'a> {
         }
         if let Engine::Live(l) = &mut self.engine {
             let before = l.in_flight();
-            l.turn(SLICE, timers, now);
+            l.turn(SLICE, now);
             arrived |= l.in_flight() != before;
             if l.loaded() && l.in_flight() == 0 && !self.settled_pool {
                 self.settled_pool = true;
@@ -2213,9 +2284,12 @@ impl<'a> PageSession<'a> {
         self.visible = on;
         self.frozen = false;
         self.hidden_since = now;
-        self.hidden_turn = now;
+        self.set_activity(if on { Activity::Active } else { self.hidden_activity() });
         if !on {
             self.drop_caches();
+            if let Engine::Live(l) = &mut self.engine {
+                l.keep_code(SLICE);
+            }
         }
         self.call(&format!("seen({on})"));
         let root = self.engine.doc(|d| d.root());
@@ -2247,6 +2321,18 @@ impl<'a> PageSession<'a> {
     /// A page that is shown keeps what it needs for its next frame unless
     /// memory is critical.
     pub(crate) fn trim(&mut self, pressure: MemoryPressure, step: Reliever) -> usize {
+        if step == Reliever::Scripts {
+            let held = |s: &mut Self| match &mut s.engine {
+                Engine::Live(l) => {
+                    let m = l.memory();
+                    m.heap_total + m.external + m.wrapper_table + m.worker_heaps
+                }
+                Engine::Still(_) => 0,
+            };
+            let before = held(self);
+            self.low_memory(pressure);
+            return before.saturating_sub(held(self));
+        }
         let critical = pressure == MemoryPressure::Critical;
         let all = critical || !self.visible;
         let v = &mut *self.view.borrow_mut();
@@ -2278,14 +2364,7 @@ impl<'a> PageSession<'a> {
                 }
                 before.saturating_sub(held(v))
             }
-            Reliever::Scripts => {
-                let Engine::Live(l) = &mut self.engine else { return 0 };
-                let held = |m: lean_js::JsMemory| m.heap_total + m.external + m.wrapper_table;
-                let before = held(l.memory());
-                l.js_mut().low_memory(if critical { lean_js::MemoryPressure::Critical } else { lean_js::MemoryPressure::Moderate });
-                before.saturating_sub(held(l.memory()))
-            }
-            Reliever::Network | Reliever::Allocator => 0,
+            Reliever::Scripts | Reliever::Network | Reliever::Allocator => 0,
         }
     }
 

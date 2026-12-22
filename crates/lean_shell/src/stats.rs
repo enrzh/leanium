@@ -120,6 +120,7 @@ pub fn stats_json(s: &StatsInput) -> String {
         .boolean("released_to_os", s.process.released_to_os);
     // Counted since the client was made, which for the command line is one page.
     let (net, disk) = (s.client.stats(), s.client.profile().stats());
+    let (code_bytes, code_files) = crate::codestore::usage(s.client.profile());
     let network = JsonObject::new()
         .uint("requests", net.requests)
         .uint("cache_hits", net.cache_hits)
@@ -134,7 +135,9 @@ pub fn stats_json(s: &StatsInput) -> String {
             },
         )
         .uint("disk_hits", disk.disk_hits)
-        .uint("disk_stores", disk.disk_stores);
+        .uint("disk_stores", disk.disk_stores)
+        .uint("code_cache_files", code_files as u64)
+        .uint("code_cache_bytes", code_bytes);
     let report = p.document.parse_report();
     let stopped = report.stopped.map(|limit| format!("{limit:?}"));
     let parse = JsonObject::new()
@@ -206,6 +209,10 @@ pub fn stats_json(s: &StatsInput) -> String {
                 .uint("restyles", js.restyles as u64)
                 .boolean("timed_out", js.timed_out)
                 .boolean("out_of_memory", js.out_of_memory)
+                .uint("workers", js.workers as u64)
+                .uint("workers_stopped", js.workers_stopped as u64)
+                .uint("code_cache_hits", js.code_cache_hits as u64)
+                .uint("code_cache_stored", js.code_cache_stored as u64)
                 .object("errors", errors),
         );
     }

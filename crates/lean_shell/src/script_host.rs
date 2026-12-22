@@ -4,26 +4,37 @@
 use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    ContentCheck, DomView, FetchMode, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, WriteOutcome,
+    BroadcastGroup, CodeCache, CodeCacheKey, ContentCheck, DomView, FetchMode, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, Waker, WorkerRequest,
+    WorkerScriptKind, WriteOutcome,
 };
 use lean_layout::{LayoutResult, Size};
 use lean_paint::FontContext;
 use lean_style::{MediaQueryList, SheetSet, StyleContext, StyleMap};
 
 use crate::clock::Clock;
+use crate::codestore::SiteCode;
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache};
 use crate::feed::Feed;
 use crate::incremental::Look;
 use crate::options::Viewport;
 use crate::page::ResourceError;
+use crate::pool::Wake;
+use crate::scripts::Patience;
 use crate::security::{PageSecurity, ScriptContext};
 
+/// A page is not finished while it waits for the answer to a request, but no
+/// longer than this for one made by `fetch` or `XMLHttpRequest`: some are
+/// answered when something happens. See [`Patience`].
+const FETCH_PATIENCE: Patience = Patience::Until(Duration::from_millis(1500));
+/// The same if script cannot read the answer (`no-cors`).
+const BLIND_PATIENCE: Patience = Patience::Until(Duration::from_millis(250));
 /// Different messages kept for the report.
 const MAX_MESSAGES: usize = 200;
 
@@ -36,6 +47,48 @@ pub struct LayoutCost {
     pub layout: Duration,
     /// Styling and laying out again what is in size containers.
     pub containers: Duration,
+}
+
+/// Rings on any thread when a worker or another page has a message for the page.
+#[derive(Clone, Default)]
+pub(crate) struct Bell {
+    /// For the driver, if it waits for something. The same that ends its waits
+    /// for the network.
+    pub wake: Wake,
+    rung: Arc<AtomicBool>,
+    outer: Arc<Mutex<Option<Waker>>>,
+}
+
+impl Bell {
+    fn ring(&self) {
+        self.rung.store(true, Ordering::Release);
+        self.wake.wake();
+        let outer = self.outer.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(outer) = outer {
+            outer();
+        }
+    }
+
+    /// Whether it has rung since the last [`hush`](Self::hush).
+    pub fn has_rung(&self) -> bool {
+        self.rung.load(Ordering::Acquire)
+    }
+
+    /// Forgets that it has rung, and says whether it had. To be called before
+    /// looking for messages.
+    pub fn hush(&self) -> bool {
+        self.rung.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether anyone hears it who does not look by himself.
+    pub fn has_outer(&self) -> bool {
+        self.outer.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    /// Has the owner of the page called too.
+    pub fn set_outer(&self, waker: Waker) {
+        *self.outer.lock().unwrap_or_else(PoisonError::into_inner) = Some(waker);
+    }
 }
 
 /// Lives in both the host and the script driver.
@@ -58,8 +111,17 @@ pub(crate) struct Services {
     /// For the console.
     pub notes: Vec<String>,
     /// Requests of `fetch` and `XMLHttpRequest`, to be sent by the driver, and
-    /// whether the page may look different after the answer.
-    pub requests: Vec<(FetchRequest, bool)>,
+    /// how long the page is not finished without the answer.
+    pub requests: Vec<(FetchRequest, Patience)>,
+    /// Scripts that workers need.
+    pub worker_scripts: Vec<WorkerRequest>,
+    pub bell: Bell,
+    /// Workers made so far.
+    pub workers: usize,
+    /// The pages that hear each other.
+    pub group: BroadcastGroup,
+    /// Compiled scripts of earlier visits.
+    pub code: Option<SiteCode>,
     pub exceptions: usize,
     /// Uncaught errors by message, with counts.
     pub messages: HashMap<String, usize>,
@@ -85,6 +147,11 @@ impl Services {
             failure: None,
             notes: Vec::new(),
             requests: Vec::new(),
+            worker_scripts: Vec::new(),
+            bell: Bell::default(),
+            workers: 0,
+            group: BroadcastGroup::default(),
+            code: None,
             exceptions: 0,
             messages: HashMap::new(),
             layouts: 0,
@@ -304,17 +371,56 @@ fn is_prefetch(request: &FetchRequest) -> bool {
 
 impl JsHost for ShellHost {
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
-        self.services.borrow_mut().requests.push((request, true));
+        self.services.borrow_mut().requests.push((request, FETCH_PATIENCE));
         Ok(())
     }
 
     fn fetch_with(&mut self, mut request: FetchRequest, options: FetchOptions) -> Result<(), String> {
-        // Those report something, and nobody reads the answer; or they are for a
-        // page that may come next.
-        let seen = !options.keepalive && options.mode != FetchMode::NoCors && !is_prefetch(&request);
+        let patience = match options.mode {
+            _ if options.keepalive || is_prefetch(&request) => Patience::None,
+            FetchMode::NoCors => BLIND_PATIENCE,
+            _ => FETCH_PATIENCE,
+        };
         self.security().note_options(&mut request, options)?;
-        self.services.borrow_mut().requests.push((request, seen));
+        self.services.borrow_mut().requests.push((request, patience));
         Ok(())
+    }
+
+    fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
+        if matches!(request.kind, WorkerScriptKind::Classic | WorkerScriptKind::Module) {
+            self.services.borrow_mut().workers += 1;
+        }
+        if request.known {
+            return self.security().allows_worker(&request.url);
+        }
+        // The answer of the policies comes with that of the network.
+        self.services.borrow_mut().worker_scripts.push(request.clone());
+        Ok(())
+    }
+
+    fn waker(&mut self) -> Option<Waker> {
+        let bell = self.services.borrow().bell.clone();
+        Some(Arc::new(move || bell.ring()))
+    }
+
+    fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
+        // A sandboxed document only has the address of its origin.
+        let alone = self.security().origin().is_opaque();
+        (!alone).then(|| self.services.borrow().group.clone())
+    }
+
+    fn keeps_code_cache(&mut self) -> bool {
+        self.services.borrow().code.is_some()
+    }
+
+    fn code_cache(&mut self, key: &CodeCacheKey) -> CodeCache {
+        self.services.borrow_mut().code.as_mut().map_or(CodeCache::Skip, |c| c.get(key))
+    }
+
+    fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
+        if let Some(code) = &mut self.services.borrow_mut().code {
+            code.put(key, &bytes);
+        }
     }
 
     fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {

@@ -7,8 +7,17 @@
 
 use super::*;
 use crate::images::Asset;
-use lean_js::{JsMemory, JsValue};
+use lean_js::{Activity, JsMemory, JsValue, MemoryPressure, Pending};
 use loading::{Course, Phase};
+
+/// Once a page has been loaded for so long, code caches are made of its scripts,
+/// with the functions that were compiled by then; a little at a time.
+const CODE_AFTER: Duration = Duration::from_secs(3);
+const CODE_SLICE: Duration = Duration::from_millis(5);
+/// If a hidden page still has work after a slice, it rests for this many.
+const HIDDEN_REST: u32 = 20;
+/// Workers that compute are looked after this often.
+const MIND: Duration = Duration::from_secs(1);
 
 /// The parser gives way to other work after this time.
 const PARSE_SLICE: Duration = Duration::from_millis(8);
@@ -26,12 +35,28 @@ pub(crate) struct Live<'a> {
     stirred: bool,
     /// When the next timer is due.
     timer: Option<Instant>,
+    /// What the page may do by itself.
+    activity: Activity,
+    /// A hidden page does nothing until then.
+    rest: Option<Instant>,
+    /// When code caches are made next.
+    code: Option<Instant>,
 }
 
 impl<'a> Live<'a> {
     /// Starts the engine. A failure gives the document back.
     pub fn new(input: DriverInput<'a>) -> Result<Live<'a>, Box<Failed<'a>>> {
-        Ok(Live { d: Driver::start(input)?, course: None, waiting: false, loaded: false, stirred: true, timer: None })
+        Ok(Live {
+            d: Driver::start(input)?,
+            course: None,
+            waiting: false,
+            loaded: false,
+            stirred: true,
+            timer: None,
+            activity: Activity::Active,
+            rest: None,
+            code: None,
+        })
     }
 
     pub fn js(&self) -> &JsRuntime {
@@ -115,8 +140,8 @@ impl<'a> Live<'a> {
     }
 
     /// Handles what has arrived and what is due, for about `slice` at most.
-    /// With `timers` off, only the network is served.
-    pub fn turn(&mut self, slice: Duration, timers: bool, now: Instant) {
+    pub fn turn(&mut self, slice: Duration, now: Instant) {
+        self.d.mind_workers((self.activity != Activity::Active).then_some(minder::HIDDEN_BUSY));
         if self.d.orders.in_flight > 0 || !self.d.answers.is_empty() {
             self.renew();
             self.d.deliver();
@@ -139,8 +164,17 @@ impl<'a> Live<'a> {
         if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
             self.loaded = true;
             self.run(|js| js.fire_load());
+            self.code = self.d.services.borrow().code.is_some().then(|| Instant::now() + CODE_AFTER);
         }
-        if !timers || !(self.stirred || self.timer.is_some_and(|t| t <= now)) {
+        if self.code.is_some_and(|at| at <= now) {
+            self.keep_code(CODE_SLICE);
+        }
+        if self.rest.is_some_and(|at| at > now) {
+            return;
+        }
+        self.rest = None;
+        self.stirred |= self.d.services.borrow().bell.hush();
+        if !(self.stirred || self.timer.is_some_and(|t| t <= now)) {
             return;
         }
         self.renew();
@@ -153,6 +187,10 @@ impl<'a> Live<'a> {
         self.stirred = !self.d.answers.is_empty();
         self.timer = match state {
             IdleState::Idle => None,
+            IdleState::DeadlineReached if self.activity != Activity::Active => {
+                self.rest = Some(Instant::now() + slice * HIDDEN_REST);
+                self.rest
+            }
             IdleState::DeadlineReached => Some(now),
             IdleState::WaitingForTimer { due_in_ms } => {
                 // Far timers are looked at again once a day.
@@ -168,10 +206,66 @@ impl<'a> Live<'a> {
             Some(_) => !self.waiting,
             None => !self.loaded && !self.d.pending_before_load(),
         };
-        if self.stirred || ready {
-            return Some(now);
+        let mut at = if self.stirred || ready || self.d.services.borrow().bell.has_rung() {
+            Some(self.rest.unwrap_or(now))
+        } else {
+            self.timer
+        };
+        let working = self.d.js.workers().iter().any(|w| w.busy_for().is_some());
+        for other in [self.code, working.then(|| now + MIND)].into_iter().flatten() {
+            at = Some(at.map_or(other, |at| at.min(other)));
         }
-        self.timer
+        at
+    }
+
+    /// Whether messages may arrive that nobody tells the owner of the page about.
+    pub fn is_deaf(&self) -> bool {
+        !self.d.services.borrow().bell.has_outer() && !self.d.js.workers().is_empty()
+    }
+
+    /// Stores code caches for about `most`, or plans to go on.
+    pub fn keep_code(&mut self, most: Duration) {
+        self.code = None;
+        if self.d.services.borrow().code.is_none() {
+            return;
+        }
+        if self.d.js.store_code_caches(most) {
+            self.code = Some(Instant::now() + MIND / 10);
+        } else if let Some(code) = &mut self.d.services.borrow_mut().code {
+            code.save();
+        }
+    }
+
+    /// Says what the page and its workers may do by themselves.
+    pub fn set_activity(&mut self, activity: Activity) {
+        self.activity = activity;
+        self.d.js.set_activity(activity);
+        (self.rest, self.stirred) = (None, true);
+        if activity == Activity::Frozen {
+            // It would go on, and nobody would look after it.
+            self.stop_busy(Duration::ZERO, "the page was frozen");
+        }
+    }
+
+    /// Ends the workers that compute for longer than `most`.
+    fn stop_busy(&mut self, most: Duration, why: &str) {
+        for w in self.d.js.workers() {
+            if w.busy_for().is_some_and(|busy| busy > most) {
+                self.d.stop_worker(&w, why);
+            }
+        }
+    }
+
+    pub fn low_memory(&mut self, pressure: MemoryPressure) {
+        if pressure == MemoryPressure::Critical && self.activity != Activity::Active {
+            self.stop_busy(MIND, "memory is short");
+        }
+        self.d.js.low_memory(pressure);
+    }
+
+    /// See [`JsRuntime::pending`].
+    pub fn pending(&self, within: Duration) -> Pending {
+        self.d.js.pending(within)
     }
 
     /// Requests under way.

@@ -39,17 +39,22 @@ pub enum Destination {
     Object,
     /// `fetch` and `XMLHttpRequest`: the page's own code reads it.
     Connect,
+    /// The script or module a worker consists of.
+    Worker,
+    /// What a worker imports.
+    WorkerImport,
 }
 
 impl Destination {
     fn csp(self) -> CspUse {
         match self {
-            Destination::Script | Destination::Module => CspUse::Script,
+            Destination::Script | Destination::Module | Destination::WorkerImport => CspUse::Script,
             Destination::Style => CspUse::Style,
             Destination::Image => CspUse::Image,
             Destination::Font => CspUse::Font,
             Destination::Object => CspUse::Object,
             Destination::Connect => CspUse::Connect,
+            Destination::Worker => CspUse::Worker,
         }
     }
 }
@@ -573,7 +578,8 @@ fn type_check(response: &Response, destination: Destination) -> Result<(), Strin
         .is_some_and(|v| v.split(',').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff")));
     let bad = match destination {
         // Files have the type their name suggests, or none.
-        Destination::Module => !is_javascript(kind),
+        Destination::Module | Destination::WorkerImport => !is_javascript(kind),
+        Destination::Worker => !is_javascript(kind) && response.final_url.starts_with("http"),
         Destination::Script => {
             let never = ["image/", "audio/", "video/"].iter().any(|p| kind.starts_with(p)) || kind == "text/csv";
             never || (nosniff && !is_javascript(kind))

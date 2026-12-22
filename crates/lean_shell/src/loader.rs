@@ -9,6 +9,7 @@ use lean_net::{Client, ClientConfig, MemoryCookieJar};
 use lean_style::{compute_styles_with, StyleContext, StyleMap, Url};
 
 use crate::arrive::{Ask, Incoming};
+use crate::codestore::SiteCode;
 use crate::css::{document_base, load_sheets};
 use crate::images::load_images;
 use crate::options::{Budget, LoadOptions, Viewport};
@@ -112,7 +113,9 @@ impl PageLoader {
         let page = ScriptContext { security: Arc::new(security), cookies: self.cookies.clone() };
         let vp = opts.viewport;
         let cx = context(&final_url, vp);
-        let services = Rc::new(RefCell::new(Services::new(page)));
+        let mut services = Services::new(page);
+        services.code = SiteCode::open(self.client.profile(), services.page.security.origin());
+        let services = Rc::new(RefCell::new(services));
         let start = Start {
             client: &self.client,
             budget: &budget,

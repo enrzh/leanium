@@ -132,6 +132,7 @@ impl Orders {
             Tag::Inserted(_) => "resource",
             Tag::Fetch(_) => "fetch",
             Tag::Ahead(..) => "guess",
+            Tag::Worker(..) => "worker",
         };
         let flight = Flight { url: job.request.url.clone(), what, sent: Instant::now(), patience };
         self.flights.insert(self.last, flight);

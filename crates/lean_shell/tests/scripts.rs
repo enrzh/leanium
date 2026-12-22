@@ -526,9 +526,10 @@ fn what_holds_up_the_end() {
         // Nobody can tell a request that is answered when there is news from a
         // slow one.
         (format!("fetch('/never'){shown}"), "-", (1300, 2500)),
+        // Script cannot read the answer, so it seldom matters.
+        (format!("fetch('/late', {{mode: 'no-cors'}}){shown}"), "-", (200, 600)),
         // These say that they do not matter.
         (format!("fetch('/late', {{keepalive: true}}){shown}"), "-", (0, 400)),
-        (format!("fetch('/late', {{mode: 'no-cors'}}){shown}"), "-", (0, 400)),
         (format!("fetch('/late', {{headers: {{Purpose: 'prefetch'}}}}){shown}"), "-", (0, 400)),
         (format!("fetch('/late', {{headers: {{'Next-Router-Prefetch': '1'}}}}){shown}"), "-", (0, 400)),
     ];
@@ -539,7 +540,7 @@ fn what_holds_up_the_end() {
         let took = r.settle_time.as_millis();
         assert!((least..most).contains(&took), "{js}: {took} ms");
         let [request] = &r.settle.requests[..] else { panic!("{:?}", r.settle.requests) };
-        assert!(request.awaited == (most > 400) && request.answered.is_some() == (text_of_a != "-"), "{request:?}");
+        assert!(request.awaited == (least > 0) && request.answered.is_some() == (text_of_a != "-"), "{request:?}");
         assert!(!r.timed_out);
     }
 }

@@ -29,6 +29,8 @@ pub enum CspUse {
     Object,
     /// Nested documents.
     Frame,
+    /// The script a worker consists of.
+    Worker,
 }
 
 impl CspUse {
@@ -44,6 +46,7 @@ impl CspUse {
             CspUse::Font => &["font-src", "default-src"],
             CspUse::Object => &["object-src", "default-src"],
             CspUse::Frame => &["frame-src", "child-src", "default-src"],
+            CspUse::Worker => &["worker-src", "child-src", "script-src", "default-src"],
         }
     }
 }
@@ -156,6 +159,8 @@ impl Policy {
                     || if sources.contains(&Source::StrictDynamic) { !subject.parser_inserted } else { by_url() }
             }
             CspUse::Style => has_nonce(sources, subject.nonce) || by_url(),
+            // Only then do the rules for scripts hold.
+            CspUse::Worker if name == "script-src" && sources.contains(&Source::StrictDynamic) => !subject.parser_inserted,
             _ => by_url(),
         };
         ok.then_some(()).ok_or_else(|| name.to_owned())
@@ -453,7 +458,7 @@ mod tests {
         let page = Origin::of(&u("https://a.test/"));
         let all = [
             CspUse::Script, CspUse::ScriptAttribute, CspUse::Style, CspUse::StyleAttribute, CspUse::Image,
-            CspUse::Connect, CspUse::Font, CspUse::Object, CspUse::Frame,
+            CspUse::Connect, CspUse::Font, CspUse::Object, CspUse::Frame, CspUse::Worker,
         ];
         for kind in all {
             for (i, name) in kind.directives().iter().enumerate() {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
+    WorkerRequest, WorkerScriptKind,
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest, ResponseInfo, ResponseKind,
 };
 use lean_net::MemoryCookieJar;
@@ -89,6 +90,31 @@ impl SubresourceRequest {
 }
 
 impl PageSecurity {
+    /// Whether a worker may be made from a blob of the page, which is not
+    /// requested.
+    pub(crate) fn allows_worker(&self, url: &str) -> Result<(), String> {
+        let subject = CspSubject::default();
+        let result = Url::parse(url).map_err(|e| e.to_string()).and_then(|u| self.check_url(CspUse::Worker, &u, subject));
+        result.inspect_err(|why| self.warn(format!("{}: {why}", super::page::short(url))))
+    }
+
+    /// The request for a script that a worker needs. Its first one has to be
+    /// from the page's origin, also after redirects.
+    pub(crate) fn worker_request(request: &WorkerRequest, url: Url) -> SubresourceRequest {
+        let credentials = match request.credentials {
+            FetchCredentials::SameOrigin => Credentials::SameOrigin,
+            FetchCredentials::Omit => Credentials::Omit,
+            FetchCredentials::Include => Credentials::Include,
+        };
+        let (destination, mode, credentials) = match request.kind {
+            WorkerScriptKind::Classic => (Destination::Worker, RequestMode::SameOrigin, Credentials::SameOrigin),
+            WorkerScriptKind::Module => (Destination::Worker, RequestMode::SameOrigin, credentials),
+            WorkerScriptKind::Import => (Destination::WorkerImport, RequestMode::NoCors, Credentials::SameOrigin),
+            WorkerScriptKind::ModuleImport => (Destination::WorkerImport, RequestMode::Cors, credentials),
+        };
+        SubresourceRequest { mode, credentials, parser_inserted: false, ..SubresourceRequest::new(url, destination) }
+    }
+
     /// Whether scripts have to ask about anything.
     pub(crate) fn has_policies(&self) -> bool {
         !self.policies.is_empty()

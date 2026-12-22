@@ -6,8 +6,12 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use lean_net::{AddressSpace, ClientConfig, CookieContext, CookieJar, MemoryCookieJar, Profile};
-use lean_shell::{LoadOptions, PageLoader};
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
+
+use lean_net::{AddressSpace, ClearWhat, Client, ClientConfig, CookieContext, CookieJar, MemoryCookieJar, Profile};
+use lean_shell::session::{Arrived, Cancel, Navigation, PageSession, SessionOptions};
+use lean_shell::{clear_data, LoadOptions, PageLoader, ScriptReport};
 
 /// Host and path of each request, with its cookies.
 type Log = Arc<Mutex<Vec<(String, String)>>>;
@@ -15,6 +19,30 @@ type Log = Arc<Mutex<Vec<(String, String)>>>;
 const PAGE: &str = "<!doctype html><title>-</title><link rel=stylesheet href=http://cdn.test/s.css><img src=http://cdn.test/i.png>
     <script src=http://cdn.test/s.js></script>
     <script>document.cookie = 'script=1; max-age=1000'; fetch('/data').then(r => r.text()).then(t => { document.title = t })</script>";
+
+/// Large enough to be worth a code cache.
+const BIG: &str = const {
+    const LINE: &[u8] = b"window.f = function (a, b) { return a + b * 2 };\n";
+    const TEXT: [u8; LINE.len() * 80 + 30] = {
+        let mut text = [b' '; LINE.len() * 80 + 30];
+        let mut i = 0;
+        while i < LINE.len() * 80 {
+            text[i] = LINE[i % LINE.len()];
+            i += 1;
+        }
+        let end = b"document.title = f(1, 2)";
+        let mut j = 0;
+        while j < end.len() {
+            text[i + j] = end[j];
+            j += 1;
+        }
+        text
+    };
+    match std::str::from_utf8(&TEXT) {
+        Ok(text) => text,
+        Err(_) => "",
+    }
+};
 
 /// Everything may be kept for an hour and sets a cookie.
 fn serve() -> (SocketAddr, Log) {
@@ -36,6 +64,8 @@ fn serve() -> (SocketAddr, Log) {
             let (mime, body) = match path.rsplit('/').next().unwrap() {
                 "s.css" => ("text/css", "body { color: red }"),
                 "s.js" => ("text/javascript", ""),
+                "big.js" => ("text/javascript", BIG),
+                "big" => ("text/html", "<!doctype html><title>-</title><script src=/big.js></script>"),
                 "i.png" => ("image/png", ""),
                 "data" => ("text/plain", "data"),
                 _ => ("text/html", PAGE),
@@ -168,4 +198,109 @@ fn the_command_line_keeps_only_what_it_is_told_to() {
     let file = home.0.join("file");
     std::fs::write(&file, "x").unwrap();
     assert_eq!(leanium(&["--profile", file.to_str().unwrap()]).0, Some(2));
+}
+
+fn config(server: SocketAddr, profile: Profile) -> ClientConfig {
+    ClientConfig {
+        cache_budget_bytes: 0,
+        cache_set_cookie_responses: true,
+        test_address_spaces: vec![(server, AddressSpace::Public)],
+        test_resolver: Some(Arc::new(move |_, _| Some(vec![server]))),
+        profile: Some(profile),
+        ..ClientConfig::default()
+    }
+}
+
+/// Hits and new code caches of a visit.
+fn visit(server: SocketAddr, profile: Profile, url: &str) -> (usize, usize) {
+    let loader = PageLoader::with_config(config(server, profile));
+    let page = loader.load(url, &LoadOptions::default()).unwrap();
+    assert_eq!(page.title().as_deref(), Some("5"), "{url}");
+    loader.client().profile().flush();
+    let ScriptReport { code_cache_hits, code_cache_stored, .. } = page.scripts.unwrap();
+    (code_cache_hits, code_cache_stored)
+}
+
+/// The code caches in a profile, without the lists of what was seen.
+fn caches(dir: &Dir) -> Vec<PathBuf> {
+    let sites = std::fs::read_dir(dir.0.join("code")).into_iter().flatten().flatten();
+    let files = sites.flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten().map(|f| f.path()));
+    files.filter(|f| f.file_name().unwrap() != "seen").collect()
+}
+
+#[test]
+fn scripts_are_compiled_once() {
+    let (server, _) = serve();
+    let dir = Dir::new("code");
+    let open = || Profile::open(&dir.0).unwrap();
+    let go = |url| visit(server, open(), url);
+    assert_eq!(go("http://a.test/big"), (0, 0), "most scripts are never seen again");
+    assert_eq!(go("http://a.test/big"), (0, 1));
+    assert_eq!(go("http://a.test/big"), (1, 0));
+    assert_eq!(go("http://www.a.test/big"), (1, 0), "the same site");
+    assert_eq!(go("http://b.test/big"), (0, 0), "another site must not find out");
+    assert_eq!(go("http://b.test/big"), (0, 1));
+
+    let files = caches(&dir);
+    assert_eq!(files.len(), 2);
+    for path in files.iter().chain([&dir.0.join("code")]) {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, if path.is_file() { 0o600 } else { 0o700 }, "{path:?}");
+        assert!(!path.to_string_lossy().contains(".test"), "no names of sites: {path:?}");
+    }
+
+    // Damage costs only the time to compile, and is repaired.
+    for damage in [&b""[..], b"LJC1", &[7; 5000]] {
+        caches(&dir).iter().for_each(|f| std::fs::write(f, damage).unwrap());
+        assert_eq!(go("http://a.test/big").0, 0);
+        assert_eq!(go("http://a.test/big"), (1, 0));
+    }
+
+    let visited = |site| (go(site), go(site));
+    let client = Client::new(config(server, open()));
+    clear_data(&client, ClearWhat::Cookies, None).unwrap();
+    assert_eq!(caches(&dir).len(), 2);
+    clear_data(&client, ClearWhat::Cache, Some("a.test")).unwrap();
+    drop(client);
+    assert_eq!(caches(&dir).len(), 1);
+    assert_eq!(visited("http://a.test/big"), ((0, 0), (0, 1)));
+    let client = Client::new(config(server, open()));
+    clear_data(&client, ClearWhat::All, None).unwrap();
+    drop(client);
+    assert!(!dir.0.join("code").exists());
+
+    // Without a profile, or without the right to write to it, nothing is kept.
+    visit(server, Profile::ephemeral(), "http://a.test/big");
+    let first = open();
+    assert_eq!((visit(server, open(), "http://a.test/big"), visit(server, open(), "http://a.test/big")), ((0, 0), (0, 0)));
+    drop(first);
+    assert!(!dir.0.join("code").exists());
+}
+
+#[test]
+fn live_pages_keep_compiled_scripts_when_they_rest() {
+    let (server, _) = serve();
+    let dir = Dir::new("code-live");
+    let visit = |time: Duration| {
+        let client = Arc::new(Client::new(config(server, Profile::open(&dir.0).unwrap())));
+        let mut arrived = Arrived::fetch(&client, &Navigation::to("http://a.test/big"), SessionOptions::default()).unwrap();
+        let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+        let end = Instant::now() + time;
+        while Instant::now() < end {
+            let now = Instant::now();
+            match s.wake_at(now) {
+                Some(at) if at <= now => s.run(now),
+                at => std::thread::sleep(at.unwrap_or(end).min(end).saturating_duration_since(now)),
+            }
+            s.refresh();
+        }
+        assert_eq!(s.title(), "5");
+        drop(s);
+    };
+    visit(Duration::from_millis(3300));
+    assert_eq!(caches(&dir).len(), 0);
+    visit(Duration::from_millis(300));
+    assert_eq!(caches(&dir).len(), 0, "too early");
+    visit(Duration::from_millis(3300));
+    assert_eq!(caches(&dir).len(), 1);
 }

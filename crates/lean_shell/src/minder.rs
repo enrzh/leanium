@@ -1,0 +1,141 @@
+//! The workers of a page.
+//!
+//! They run on threads of their own, so the watchdog of the page does not reach
+//! them. The standard lets them compute for as long as they like; the limits
+//! are ours. A captured page waits for its workers, and one that runs for half
+//! of the budget without a break is ended. On a page that stays open only
+//! workers of a hidden page have a limit, see [`HIDDEN_BUSY`]. Together with the
+//! page all of them may use as much heap as the page alone; beyond that the
+//! largest one is ended. The page hears of an `error` event in each case.
+
+use std::collections::{HashMap, HashSet};
+
+use super::*;
+
+/// A worker of a hidden page may compute for this long without a break.
+pub(super) const HIDDEN_BUSY: Duration = Duration::from_secs(30);
+/// Heaps are looked at this often.
+const EVERY: Duration = Duration::from_millis(100);
+/// A worker is at rest once it was seen so for this long: between the moment it
+/// takes a message and the one it says that it is at work, it looks idle.
+const CALM: Duration = Duration::from_millis(5);
+
+#[derive(Default)]
+pub(super) struct Minder {
+    /// What the policies of a worker's own script allow it to import.
+    rules: HashMap<u32, Arc<PageSecurity>>,
+    /// Were told to end.
+    stopped: HashSet<u32>,
+    looked: Option<Instant>,
+    calm: Option<Instant>,
+}
+
+impl Driver<'_> {
+    /// Sends for the scripts that workers have asked for.
+    pub(super) fn send_for_workers(&mut self) {
+        let requests = std::mem::take(&mut self.services.borrow_mut().worker_scripts);
+        for request in requests {
+            let first = matches!(request.kind, WorkerScriptKind::Classic | WorkerScriptKind::Module);
+            let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u)) else {
+                self.answers.push_back(Answer::Worker(request.id, Err("the URL is not allowed".into())));
+                continue;
+            };
+            let job = script_job(PageSecurity::worker_request(&request, url), self.opts);
+            let rules = self.minder.rules.get(&request.worker).unwrap_or(&self.security).clone();
+            self.orders.send(Tag::Worker(request.id, request.worker, first), job, &rules);
+        }
+    }
+
+    /// The text of a script for a worker.
+    pub(super) fn worker_source(
+        &mut self,
+        worker: u32,
+        first: bool,
+        result: Result<SubresourceResponse, String>,
+    ) -> Result<WorkerSource, String> {
+        self.report.fetched += 1;
+        let response = result?.into_internal();
+        if !(200..300).contains(&response.status) {
+            return Err(format!("HTTP {}", response.status));
+        }
+        let mut allow_eval = self.security.allows_eval() && self.security.allows_wasm();
+        if first {
+            let running: HashSet<u32> = self.js.workers().iter().map(|w| w.id()).collect();
+            self.minder.rules.retain(|id, _| running.contains(id));
+            self.minder.stopped.retain(|id| running.contains(id));
+            let url = Url::parse(&response.final_url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
+            if let Some(url) = url {
+                let own = PageSecurity::new(&url, &response.headers, None);
+                allow_eval = own.allows_eval() && own.allows_wasm();
+                self.minder.rules.insert(worker, Arc::new(self.security.for_worker(&url, &response.headers)));
+            }
+        }
+        // Scripts of workers are always UTF-8.
+        let (source, _) = encoding_rs::UTF_8.decode_with_bom_removal(&response.body);
+        Ok(WorkerSource { url: response.final_url, source: source.into_owned(), allow_eval })
+    }
+
+    /// Whether the page is not finished because of a request or a worker.
+    pub(super) fn awaits(&mut self) -> bool {
+        self.orders.awaited() > 0 || self.workers_work()
+    }
+
+    /// Whether a worker starts, computes, or has a message to deal with, or the
+    /// page has one from a worker. (Those that wait for timers of their own do
+    /// not tell.)
+    pub(super) fn workers_work(&mut self) -> bool {
+        if self.js.workers().is_empty() {
+            return false;
+        }
+        let pending = self.js.pending(Duration::ZERO);
+        if pending.workers + pending.tasks > 0 {
+            self.minder.calm = None;
+            return true;
+        }
+        self.minder.calm.get_or_insert_with(Instant::now).elapsed() < CALM
+    }
+
+    /// Ends workers that compute for longer than `most` without a break, and the
+    /// largest one if all together need too much memory.
+    pub(super) fn mind_workers(&mut self, most: Option<Duration>) {
+        let workers = self.js.workers();
+        if workers.is_empty() || self.minder.looked.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        self.minder.looked = Some(Instant::now());
+        for w in &workers {
+            if most.zip(w.busy_for()).is_some_and(|(most, busy)| busy > most) {
+                self.stop_worker(w, "it ran for too long without a break");
+            }
+        }
+        let live = || workers.iter().filter(|w| !self.minder.stopped.contains(&w.id()));
+        let theirs: usize = live().map(|w| w.heap()).sum();
+        if theirs == 0 {
+            return;
+        }
+        let own = self.js.memory_usage();
+        if own.heap_total + own.external + theirs > self.opts.scripts.max_heap {
+            let live = workers.iter().filter(|w| !self.minder.stopped.contains(&w.id()));
+            if let Some(largest) = live.max_by_key(|w| w.heap()) {
+                self.stop_worker(largest, "the page and its workers use too much memory");
+            }
+        }
+    }
+
+    pub(super) fn stop_worker(&mut self, worker: &lean_js::WorkerHandle, why: &str) {
+        if !self.minder.stopped.insert(worker.id()) {
+            return;
+        }
+        worker.terminate();
+        self.report.workers_stopped += 1;
+        let url: String = worker.url().chars().take(160).collect();
+        let note = format!("a worker was ended, as {why}: {url}");
+        if self.opts.scripts.console {
+            eprintln!("leanium: {note}");
+        }
+        let notes = &mut self.services.borrow_mut().notes;
+        if notes.len() < 1000 {
+            notes.push(note);
+        }
+    }
+}
