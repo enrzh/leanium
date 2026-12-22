@@ -4,7 +4,6 @@
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +40,7 @@ usage: leanium-window [OPTIONS] [URL]
   --incognito         keep nothing; the default with --script
   --clear-data        delete cookies, caches and all else in the profile, then quit
   --script FILE       run a script (see lean_window::script), then quit
+  --compositor NAME   who puts tiles together: cpu, or gpu if it was built in
   --offscreen         with --script: do not open a window
 
 Exit codes: 0 success, 1 the script failed, 2 wrong usage, 3 no window possible.";
@@ -55,6 +55,7 @@ struct Args {
     profile: Option<PathBuf>,
     incognito: bool,
     clear_data: bool,
+    gpu: bool,
 }
 
 fn seconds(text: &str) -> Result<Duration, String> {
@@ -73,6 +74,7 @@ fn parse_args() -> Result<Args, String> {
         profile: None,
         incognito: false,
         clear_data: false,
+        gpu: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -136,6 +138,14 @@ fn parse_args() -> Result<Args, String> {
             "--offscreen" => a.offscreen = true,
             "--profile" => a.profile = Some(value()?.into()),
             "--incognito" => a.incognito = true,
+            "--compositor" => {
+                a.gpu = match value()?.as_str() {
+                    "cpu" => false,
+                    "gpu" if cfg!(feature = "gpu") => true,
+                    "gpu" => return Err("this build has no GPU compositor (cargo feature `gpu`)".into()),
+                    v => return Err(format!("not a compositor: {v}")),
+                };
+            }
             "--clear-data" => a.clear_data = true,
             "--help" | "-h" => return Err(String::new()),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
@@ -144,6 +154,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.offscreen && a.script.is_none() {
         return Err("--offscreen needs --script".into());
+    }
+    if a.offscreen && a.gpu {
+        return Err("the GPU compositor needs a window".into());
     }
     if a.incognito && a.profile.is_some() {
         return Err("--incognito keeps nothing, so it takes no --profile".into());
@@ -196,11 +209,14 @@ fn open_profile(a: &Args) -> Result<Option<Profile>, String> {
 /// Sent to the event loop by page threads.
 struct Wake;
 
-type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<Window>>;
+type Surface = softbuffer::Surface<OwnedDisplayHandle, Arc<Window>>;
 
 struct Open {
-    window: Rc<Window>,
-    surface: Surface,
+    window: Arc<Window>,
+    /// Without the GPU.
+    surface: Option<Surface>,
+    #[cfg(feature = "gpu")]
+    gpu: Option<lean_window::gpu::Gpu>,
     browser: Browser,
     title: String,
     cursor: CursorIcon,
@@ -236,10 +252,17 @@ impl App {
             Some(s) => attributes.with_inner_size(PhysicalSize::new(w as f32 * s, h as f32 * s)),
             None => attributes.with_inner_size(LogicalSize::new(w, h)),
         };
-        let window = Rc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
-        let context =
-            softbuffer::Context::new(el.owned_display_handle()).map_err(|e| e.to_string())?;
-        let surface = Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
+        let window = Arc::new(el.create_window(attributes).map_err(|e| e.to_string())?);
+        let mut surface = None;
+        if !self.args.gpu {
+            let context = softbuffer::Context::new(el.owned_display_handle()).map_err(|e| e.to_string())?;
+            surface = Some(Surface::new(&context, window.clone()).map_err(|e| e.to_string())?);
+        }
+        #[cfg(feature = "gpu")]
+        let gpu = match self.args.gpu {
+            true => Some(lean_window::gpu::Gpu::new(window.clone())?),
+            false => None,
+        };
         if let Some(mhz) = window
             .current_monitor()
             .and_then(|m| m.refresh_rate_millihertz())
@@ -278,6 +301,8 @@ impl App {
         self.open = Some(Open {
             window,
             surface,
+            #[cfg(feature = "gpu")]
+            gpu,
             browser,
             title: String::new(),
             cursor: CursorIcon::Default,
@@ -299,11 +324,17 @@ impl App {
             scale_of(&o.window, self.args.scale),
             started,
         );
-        o.surface.resize(w, h).map_err(|e| e.to_string())?;
-        let mut buffer = o.surface.buffer_mut().map_err(|e| e.to_string())?;
-        o.browser.draw(&mut buffer, started);
-        o.window.pre_present_notify();
-        buffer.present().map_err(|e| e.to_string())?;
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = &mut o.gpu {
+            o.browser.draw_gpu(gpu, started)?;
+        }
+        if let Some(surface) = &mut o.surface {
+            surface.resize(w, h).map_err(|e| e.to_string())?;
+            let mut buffer = surface.buffer_mut().map_err(|e| e.to_string())?;
+            o.browser.draw(&mut buffer, started);
+            o.window.pre_present_notify();
+            buffer.present().map_err(|e| e.to_string())?;
+        }
         o.browser.frame_done(started, Instant::now(), self.period);
         // Keep the beat of the display unless this frame was late.
         self.frame_due = (self.frame_due + self.period).max(started + self.period / 2);

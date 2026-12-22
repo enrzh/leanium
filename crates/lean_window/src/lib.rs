@@ -25,6 +25,8 @@
 pub mod browser;
 mod clipboard;
 mod fixed;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod history;
 pub mod input;
 mod lifecycle;

@@ -236,6 +236,8 @@ pub struct Runner {
     loads_ms: Vec<f32>,
     /// When the next step of `drag-size` is due.
     size_at: Option<Instant>,
+    /// Since when, and the CPU time by then, for the statistics.
+    reset: (Instant, Duration),
 }
 
 /// CPU time used by the process so far, all threads.
@@ -261,6 +263,7 @@ impl Runner {
             marks: Vec::new(),
             loads_ms: Vec::new(),
             size_at: None,
+            reset: (Instant::now(), cpu_time()),
         }
     }
 
@@ -382,7 +385,10 @@ impl Runner {
                     pages: b.tab_memory().iter().map(|t| total(&t.page)).sum(),
                 });
             }
-            Command::ResetStats => b.stats.reset(),
+            Command::ResetStats => {
+                b.stats.reset();
+                self.reset = (now, cpu_time());
+            }
             Command::Stats(file) => {
                 let json = self.stats(b);
                 if file == "-" {
@@ -597,6 +603,8 @@ impl Runner {
                 "wait_loaded_ms",
                 spread(Spread::of(self.loads_ms.iter().copied())),
             )
+            .float("seconds", self.reset.0.elapsed().as_secs_f64())
+            .float("cpu_ms", (cpu_time() - self.reset.1).as_secs_f64() * 1000.0)
             .float("layout_ms", b.layout_time().as_secs_f64() * 1000.0)
             .float("scroll_y", y.into())
             .float("scroll_max", max.into())

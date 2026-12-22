@@ -31,6 +31,8 @@ use crate::tiles::{
     ahead, budget_for, compose_layer, compose_page, tile_cost, visible, Frame, Gaps, Pixels, PxRect, Tile, TileCache,
     TileKey,
 };
+#[cfg(feature = "gpu")]
+use crate::tiles::TILE;
 use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, LineEdit, Motion};
 
@@ -285,6 +287,8 @@ struct Plan {
     seen: HashSet<TileKey>,
     /// Tiles to paint, most urgent first.
     jobs: Vec<Job>,
+    /// Every tile may be packed, as none is drawn from memory.
+    packs: bool,
 }
 
 impl Plan {
@@ -304,12 +308,12 @@ impl Plan {
             // costs less than doing it on this thread.
             let useful = there.is_some_and(|t| match place {
                 Place::Screen => true,
-                Place::Near => !t.is_packed(),
+                Place::Near => self.packs || !t.is_packed(),
                 Place::Far => t.dense || !matches!(t.pixels, Pixels::Bitmap(_)),
             });
             self.keep.insert(key);
             if self.seen.insert(key) && !useful {
-                self.jobs.extend(info.scene.job(key, place == Place::Far));
+                self.jobs.extend(info.scene.job(key, self.packs || place == Place::Far));
             }
         }
         rows
@@ -455,6 +459,8 @@ pub struct Browser {
     trimmed: bool,
     /// Pages ended since freed memory was last given back.
     swept: bool,
+    /// Tiles stay packed; the GPU has the ones on screen.
+    packs: bool,
     /// The last change of the window size.
     resized_at: Option<Instant>,
     /// The same, until a layout for that size is shown.
@@ -542,6 +548,7 @@ impl Browser {
             tend_at: Instant::now() + TEND,
             trimmed: false,
             swept: true,
+            packs: false,
             resized_at: None,
             settling: None,
             settles: Vec::new(),
@@ -1649,7 +1656,7 @@ impl Browser {
             return;
         };
         let have = &self.tiles;
-        let mut plan = Plan::default();
+        let mut plan = Plan { packs: self.packs, ..Plan::default() };
         if let Some(s) = &t.shown {
             let view = view_of(&s.info, s.scroll.offset(), area);
             plan.add_layers(have, &s.info);
@@ -2290,6 +2297,68 @@ impl Browser {
         }
     }
 
+    /// Like [`draw`](Self::draw), on the GPU. What is on screen for a moment
+    /// only, such as an open list, is composed as before and uploaded.
+    #[cfg(feature = "gpu")]
+    pub fn draw_gpu(&mut self, gpu: &mut crate::gpu::Gpu, now: Instant) -> Result<(), String> {
+        self.packs = true;
+        let area = self.page_area();
+        let (w, h) = self.size;
+        gpu.resize(w, h);
+        let plain = !self.panel_on
+            && self.popup_rect().is_none()
+            && !self.toolbar_dirty
+            && gpu.has_toolbar()
+            && !self.loading()
+            && self.tab().is_some_and(|t| {
+                let whole = |s: &Shown| self.tiles.complete(&s.info, view_of(&s.info, s.scroll.offset(), area));
+                t.shown.is_some() && (t.picture.is_none() || t.shown.as_ref().is_some_and(whole))
+            });
+        if !plain {
+            let mut pixels = vec![0; w as usize * h as usize];
+            self.draw(&mut pixels, now);
+            gpu.window(&pixels, (w, h));
+            let (toolbar, size) = self.toolbar.pixels();
+            gpu.toolbar(Some(toolbar), size);
+            return gpu.present();
+        }
+        self.dirty = false;
+        self.gaps = Gaps::default();
+        self.showing = Showing::Page;
+        let bar = self.toolbar.pixels().1;
+        let scale = self.scale;
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.picture = None;
+        }
+        let Some(s) = self.shown() else { return Ok(()) };
+        let view = view_of(&s.info, s.scroll.offset(), area);
+        let mut gaps = Gaps::default();
+        gpu.rect(area, s.info.background);
+        for spot in s.info.scene.spots(&visible(view, s.info.content_px)) {
+            let (x, y) = (area.x + (spot.col * TILE) as i32 - view.x, area.y + (spot.row * TILE) as i32 - view.y);
+            let get = |k: Option<TileKey>| k.and_then(|k| Some((k, self.tiles.cache.get(&k)?)));
+            let now = get(spot.key);
+            gaps.stale += usize::from(now.is_none() || !spot.fresh);
+            match now.or_else(|| get(spot.before)) {
+                Some((key, tile)) => gpu.tile(key, tile, x, y),
+                None => gaps.missing += 1,
+            }
+        }
+        for (rect, key) in s.info.scene.layers().unwrap_or_default() {
+            match self.tiles.layers.get(&key) {
+                Some(tile) => gpu.tile(key, tile, area.x + rect.x, area.y + rect.y),
+                None => gaps.missing += 1,
+            }
+        }
+        overlay_rects(area, (view.x, view.y), &s.live.overlay, scale, |r, color| gpu.rect(r, color));
+        if let Some(bar) = scrollbar(area, view.y, s.info.content_px.1 as i32, scale) {
+            gpu.rect(bar, 0x7030_3030);
+        }
+        gpu.toolbar(None, bar);
+        self.gaps = gaps;
+        gpu.present()
+    }
+
     /// Records the times of the frame that [`draw`](Self::draw) composed.
     pub fn frame_done(&mut self, started: Instant, presented: Instant, period: Duration) {
         if self.shown().is_some_and(|s| s.asked == s.info.viewport) {
@@ -2412,6 +2481,11 @@ fn discard(t: &mut Tab, now: Instant) {
 /// Draws selection, caret and focus ring of a page scrolled by `scroll`
 /// device pixels.
 fn draw_overlay(f: &mut Frame, area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32) {
+    overlay_rects(area, scroll, o, scale, |r, color| f.blend_rect(r, area, color));
+}
+
+/// The rectangles of an overlay in premultiplied colours.
+fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, mut rect: impl FnMut(PxRect, u32)) {
     let (dx, dy) = if o.fixed { (0, 0) } else { scroll };
     let px = |r: &Rect| {
         let edge = |v: f32| (v * scale).clamp(-1e8, 1e8).round() as i32;
@@ -2419,13 +2493,13 @@ fn draw_overlay(f: &mut Frame, area: PxRect, scroll: (i32, i32), o: &Overlay, sc
         PxRect::new(area.x + x - dx, area.y + y - dy, edge(r.right()) - x, edge(r.bottom()) - y)
     };
     for r in &o.selection {
-        f.blend_rect(px(r), area, 0x5a09_2951);
+        rect(px(r), 0x5a09_2951);
     }
     if let Some(c) = &o.caret {
         let mut r = px(c);
         r.w = (scale.round() as i32).max(1);
         let [red, green, blue] = o.ink;
-        f.blend_rect(r, area, u32::from_be_bytes([255, red, green, blue]));
+        rect(r, u32::from_be_bytes([255, red, green, blue]));
     }
     if let Some(r) = &o.ring {
         let (r, t) = (px(r), (2.0 * scale).round() as i32);
@@ -2436,7 +2510,7 @@ fn draw_overlay(f: &mut Frame, area: PxRect, scroll: (i32, i32), o: &Overlay, sc
             PxRect::new(r.x - t, r.y, t, h - 2 * t),
             PxRect::new(r.x + r.w, r.y, t, h - 2 * t),
         ] {
-            f.blend_rect(side, area, 0xff1a_73e8);
+            rect(side, 0xff1a_73e8);
         }
     }
 }

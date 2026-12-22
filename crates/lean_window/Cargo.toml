@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "leanium-window"
 path = "src/main.rs"
 
+[features]
+# `--compositor gpu`: an experiment that puts tiles together on the GPU.
+gpu = ["dep:wgpu", "dep:pollster"]
+
 [dependencies]
 lean_dom = { path = "../lean_dom" }
 lean_layout = { path = "../lean_layout" }
@@ -29,3 +33,6 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 # Safe wrapper around getrusage, for the CPU time in scripted measurements.
 nix = { version = "0.30", default-features = false, features = ["resource"] }
+# Only for the experiment behind the feature `gpu` (MIT OR Apache-2.0; both).
+wgpu = { version = "31", default-features = false, features = ["std", "metal", "vulkan", "dx12", "wgsl"], optional = true }
+pollster = { version = "1", optional = true }
