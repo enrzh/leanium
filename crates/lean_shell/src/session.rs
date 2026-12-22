@@ -2267,19 +2267,6 @@ impl<'a> PageSession<'a> {
         }
     }
 
-    /// Stops timers and the network until the page is shown again, and gives
-    /// back the memory that is not needed for that.
-    fn freeze(&mut self) {
-        if self.frozen {
-            return;
-        }
-        self.drop_caches();
-        if let Engine::Live(l) = &mut self.engine {
-            l.js_mut().collect_garbage();
-        }
-        self.frozen = true;
-    }
-
     // ----- navigation -----
 
     /// Leaves the page. `referrer` is the policy of the element that leads

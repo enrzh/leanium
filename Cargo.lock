@@ -1826,6 +1826,7 @@ dependencies = [
  "image",
  "jpeg-decoder",
  "lean_mem",
+ "lean_sys",
  "peak_alloc",
  "png",
  "resvg",
