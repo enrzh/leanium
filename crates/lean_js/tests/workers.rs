@@ -677,12 +677,14 @@ fn hostile_calls_in_a_worker() {
         r#"
         let state = 7, n = 0, threw = 0;
         const random = (k) => { state = (Math.imul(state, 1103515245) + 12345) >>> 0; return (state >>> 8) % k; };
+        const language = new Set('Object Function Array Number parseFloat parseInt Infinity NaN undefined Boolean String Symbol Date Promise RegExp Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError JSON Math Intl ArrayBuffer Atomics Uint8Array Int8Array Uint16Array Int16Array Uint32Array Int32Array Float16Array Float32Array Float64Array Uint8ClampedArray BigUint64Array BigInt64Array DataView Map BigInt Set Iterator WeakMap WeakSet WeakRef Proxy Reflect FinalizationRegistry SuppressedError DisposableStack AsyncDisposableStack decodeURI decodeURIComponent encodeURI encodeURIComponent escape unescape eval isFinite isNaN WebAssembly Temporal'.split(' '));
         const found = [], seen = new Set(), made = [];
         const collect = (o, depth) => {
           if ((typeof o !== 'object' && typeof o !== 'function') || o === null || seen.has(o)) return;
           seen.add(o);
           for (const k of Reflect.ownKeys(o)) {
-            if (/^(close|importScripts|eval|Atomics|console|WebAssembly)$/.test(String(k))) continue;
+            // Those of the language may take for ever, e.g. with a length of 1e10.
+            if (/^(close|importScripts|console|constructor)$/.test(String(k)) || (depth === 0 && language.has(k))) continue;
             const d = Reflect.getOwnPropertyDescriptor(o, k);
             for (const f of [d.get, d.set, d.value]) if (typeof f === 'function') found.push([f, o]);
             if (depth < 3) collect(d.value, depth + 1);
@@ -694,7 +696,8 @@ fn hostile_calls_in_a_worker() {
         const evil = { toString() { throw 1 }, get length() { return random(3) }, get transfer() { return [new ArrayBuffer(1)] }, *[Symbol.iterator]() { yield evil } };
         const values = [undefined, null, 0, -1, 1e10, NaN, '', 'x', '\ud800', 'blob:x', 'http://[', {}, [], evil, new Proxy({}, {}), () => evil, Symbol(), 5n, self, new Uint8Array(3), new ArrayBuffer(2)];
         const pick = (l) => l[random(l.length)];
-        const post = postMessage;
+        // Kept, as the calls may take the prototype from `self`.
+        const { log } = console;
         for (; n < 60000; n++) {
           const [f, home] = n < found.length * 2 ? found[n % found.length] : pick(found);
           try {
@@ -703,12 +706,15 @@ fn hostile_calls_in_a_worker() {
             if (typeof r === 'object' && r) { made[random(200)] = r; r.catch?.(() => {}); }
           } catch { threw++ }
         }
-        Reflect.apply(post, self, [['done', found.length > 300, threw > 0]]);
+        log(['done', found.length > 200, threw > 0].join());
         "#,
     )]);
-    page.run("var done = 0; const w = new Worker('w.js'); w.onerror = (e) => e.preventDefault(); w.onmessage = (e) => { if (Array.isArray(e.data) && e.data[0] === 'done') done = e.data.join() }");
-    page.until("done !== 0");
-    assert_eq!(page.run("done"), "done,true,true");
+    page.run("const w = new Worker('w.js'); w.onerror = (e) => e.preventDefault(); 0");
+    let start = Instant::now();
+    while page.host.0.borrow().log.last().map(|l| l.1.as_str()) != Some("done,true,true") {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        page.turn();
+    }
 }
 
 #[test]

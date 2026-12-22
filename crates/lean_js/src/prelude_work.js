@@ -465,7 +465,7 @@
       + 'TextEncoderStream TextDecoderStream CompressionStream DecompressionStream ReadableStream WritableStream '
       + 'TransformStream ByteLengthQueuingStrategy CountQueuingStrategy Headers Request Response fetch Blob File '
       + 'FileReader FormData Crypto crypto structuredClone atob btoa setTimeout clearTimeout setInterval '
-      + 'clearInterval queueMicrotask Performance PerformanceEntry PerformanceMark PerformanceMeasure '
+      + 'clearInterval queueMicrotask SubtleCrypto CryptoKey Performance PerformanceEntry PerformanceMark PerformanceMeasure '
       + 'PerformanceObserver performance console MessageChannel MessagePort BroadcastChannel XMLHttpRequest '
       + 'XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource ImageData DOMRect DOMRectReadOnly '
       + 'DOMPoint DOMPointReadOnly DOMMatrix DOMMatrixReadOnly DOMQuad reportError origin isSecureContext '

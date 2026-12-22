@@ -126,6 +126,10 @@ pub(crate) fn text_content(q: Quick) -> Answer {
 pub(crate) fn set_text_content(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
+    // Not worth a look if the last text was a new one.
+    if !state.strings.same_text {
+        return None;
+    }
     let old = state.doc.text(state.reusable_text(node)?)?;
     let same = state.strings.known_value(old)?;
     (same.word(&q) == q.arg(0)?).then_some(())

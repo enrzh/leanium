@@ -30,6 +30,7 @@ mod bindings;
 mod codecache;
 mod collect;
 mod collections;
+mod crypto;
 mod error;
 mod event_loop;
 mod fastmap;

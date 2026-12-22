@@ -377,3 +377,184 @@
   for (const cls of [Node, Document, HTMLDocument, DocumentFragment, DocumentType, CharacterData, Text,
     Comment, Element, HTMLElement, SVGElement]) inheritStatics(cls.prototype);
   lazy('XMLDocument', () => illegal('XMLDocument', Document));
+
+  // ----- crypto.subtle -----
+
+  // Digests, HMAC, AES-GCM and the check of ECDSA signatures. Everything is
+  // computed at once; the promises are for the look of it.
+  const makeCrypto = () => {
+    const HASHES = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
+    const CURVES = ['P-256', 'P-384'];
+    const USAGES = { HMAC: ['sign', 'verify'], 'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], ECDSA: ['verify'] };
+    // What comes before the point in a SubjectPublicKeyInfo, by curve.
+    const SPKI = ['3059301306072a8648ce3d020106082a8648ce3d030107034200', '3076301006072a8648ce3d020106052b81040022036200'];
+    const fail = (name, message) => { throw new DOMException(message, name); };
+    const input = (data) => {
+      const kind = native.kind(data);
+      if (kind !== 6 && kind !== 7) throw new TypeError('the data is neither an ArrayBuffer nor a view of one');
+      return bytesOf(data).slice();
+    };
+    const nameOf = (list, algorithm, what) => {
+      const wanted = `${typeof algorithm === 'object' && algorithm !== null ? algorithm.name : algorithm}`.toUpperCase();
+      return list.find((name) => name === wanted) ?? fail('NotSupportedError', `the ${what} '${wanted}' is not supported`);
+    };
+    const hashOf = (algorithm) => HASHES.indexOf(nameOf(HASHES, algorithm, 'hash'));
+    const curveOf = (algorithm) => {
+      const i = CURVES.indexOf(algorithm.namedCurve);
+      return i < 0 ? fail('NotSupportedError', `the curve '${algorithm.namedCurve}' is not supported`) : i;
+    };
+    const fromBase64Url = (text) => {
+      try {
+        return Uint8Array.from(native.atob(`${text}`.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+      } catch {
+        return fail('DataError', 'the key is not in base64url');
+      }
+    };
+    const toBase64Url = (bytes) => native.btoa(String.fromCharCode(...bytes))
+      .replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+    const hexOf = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+
+    class CryptoKey {
+      #type; #extractable; #algorithm; #usages; #bytes;
+      constructor(key, type, extractable, algorithm, usages, bytes) {
+        guard(key);
+        this.#type = type;
+        this.#extractable = !!extractable;
+        this.#algorithm = Object.freeze(algorithm);
+        this.#usages = Object.freeze(usages);
+        this.#bytes = bytes;
+      }
+      static {
+        internals.keyFor = (key, name, usage) => {
+          if (typeof key !== 'object' || key === null || !(#bytes in key)) throw new TypeError('the key is not a CryptoKey');
+          if (name !== null && key.#algorithm.name !== name) fail('InvalidAccessError', `the key is not for ${name}`);
+          if (usage !== null && !key.#usages.includes(usage)) fail('InvalidAccessError', `the key is not for '${usage}'`);
+          return key.#bytes;
+        };
+      }
+      get type() { return this.#type; }
+      get extractable() { return this.#extractable; }
+      get algorithm() { return this.#algorithm; }
+      get usages() { return this.#usages; }
+    }
+    tag(CryptoKey);
+
+    const usagesOf = (name, usages) => {
+      const all = [...new Set([...usages].map(String))];
+      if (all.some((u) => !USAGES[name].includes(u))) fail('SyntaxError', `a key for ${name} cannot have these usages`);
+      return all;
+    };
+    const makeSecret = (name, algorithm, bytes, extractable, usages) => {
+      if (usages.length === 0) fail('SyntaxError', 'the key has no usages');
+      const length = bytes.length * 8;
+      if (name === 'HMAC') {
+        if (length === 0) fail('DataError', 'the key is empty');
+        const full = { name, hash: Object.freeze({ name: HASHES[hashOf(algorithm.hash)] }), length };
+        return new CryptoKey(only, 'secret', extractable, full, usages, bytes);
+      }
+      if (![128, 192, 256].includes(length)) fail('DataError', 'an AES key has 128, 192 or 256 bits');
+      return new CryptoKey(only, 'secret', extractable, { name, length }, usages, bytes);
+    };
+    // The parameters of AES-GCM, as native.aesGcm() takes them.
+    const gcm = (encrypt, algorithm, key, data) => {
+      if ((algorithm.tagLength ?? 128) !== 128) fail('NotSupportedError', 'only tags of 128 bits are supported');
+      const iv = input(algorithm.iv);
+      if (iv.length !== 12 && iv.length !== 16) fail('NotSupportedError', 'only vectors of 12 or 16 bytes are supported');
+      const more = algorithm.additionalData === undefined ? new Uint8Array() : input(algorithm.additionalData);
+      const bytes = internals.keyFor(key, 'AES-GCM', encrypt ? 'encrypt' : 'decrypt');
+      return (native.aesGcm(encrypt, bytes, iv, input(data), more) ?? fail('OperationError', 'the message is not authentic')).buffer;
+    };
+
+    class SubtleCrypto {
+      constructor(key) { guard(key); }
+      async digest(algorithm, data) { return native.digest(hashOf(algorithm), input(data)).buffer; }
+      async importKey(format, data, algorithm, extractable, usages) {
+        const name = nameOf(Object.keys(USAGES), algorithm, 'algorithm');
+        const all = usagesOf(name, usages);
+        if (!['raw', 'jwk', 'spki'].includes(format) || (format === 'spki' && name !== 'ECDSA')) {
+          fail('NotSupportedError', `the format '${format}' is not supported`);
+        }
+        const bytes = format === 'jwk' ? null : input(data);
+        if (format === 'jwk' && data.kty !== (name === 'ECDSA' ? 'EC' : 'oct')) fail('DataError', 'the type of the key does not fit');
+        if (format === 'jwk' && extractable && data.ext === false) fail('DataError', 'the key may not be extractable');
+        if (name !== 'ECDSA') return makeSecret(name, algorithm, bytes ?? fromBase64Url(data.k), extractable, all);
+        const curve = curveOf(algorithm);
+        const size = [32, 48][curve];
+        let point = bytes;
+        if (format === 'jwk') {
+          if (data.d !== undefined) fail('NotSupportedError', 'private keys are not supported');
+          if (data.crv !== CURVES[curve]) fail('DataError', 'the key is for another curve');
+          const [x, y] = [fromBase64Url(data.x), fromBase64Url(data.y)];
+          if (x.length !== size || y.length !== size) fail('DataError', 'the key has the wrong length');
+          point = joinBytes([Uint8Array.of(4), x, y]);
+        } else if (format === 'spki') {
+          const start = SPKI[curve].length / 2;
+          if (hexOf(bytes.subarray(0, start)) !== SPKI[curve]) fail('DataError', 'the key is not one for this curve');
+          point = bytes.slice(start);
+        }
+        const fits = point.length === 2 * size + 1 && point[0] === 4;
+        // `null` for a point that is not on the curve.
+        if (!fits || native.ecdsaVerify(curve, 1, point, point, point) === null) fail('DataError', 'the key is not a point of the curve');
+        return new CryptoKey(only, 'public', extractable, { name, namedCurve: CURVES[curve] }, all, point);
+      }
+      async exportKey(format, key) {
+        const bytes = internals.keyFor(key, null, null);
+        if (!key.extractable) fail('InvalidAccessError', 'the key is not extractable');
+        const { name, namedCurve, hash, length } = key.algorithm;
+        if (format === 'raw') return bytes.slice().buffer;
+        const common = { key_ops: [...key.usages], ext: true };
+        if (format === 'jwk' && name === 'ECDSA') {
+          const middle = (bytes.length + 1) / 2;
+          return { kty: 'EC', crv: namedCurve, x: toBase64Url(bytes.subarray(1, middle)), y: toBase64Url(bytes.subarray(middle)), ...common };
+        }
+        if (format === 'jwk') {
+          return { kty: 'oct', k: toBase64Url(bytes), alg: name === 'HMAC' ? `HS${hash.name.slice(4)}` : `A${length}GCM`, ...common };
+        }
+        if (format === 'spki' && name === 'ECDSA') {
+          const head = SPKI[CURVES.indexOf(namedCurve)].match(/../g);
+          return joinBytes([Uint8Array.from(head, (h) => parseInt(h, 16)), bytes]).buffer;
+        }
+        return fail('NotSupportedError', `the format '${format}' is not supported`);
+      }
+      async generateKey(algorithm, extractable, usages) {
+        const name = nameOf(['HMAC', 'AES-GCM'], algorithm, 'algorithm');
+        const all = usagesOf(name, usages);
+        const bits = algorithm.length ?? (name === 'HMAC' ? [512, 512, 1024, 1024][hashOf(algorithm.hash)] : 0);
+        if (!Number.isInteger(bits / 8) || bits <= 0 || bits > 65536) fail('OperationError', 'a key cannot have this length');
+        return makeSecret(name, algorithm, native.random(bits / 8), extractable, all);
+      }
+      async sign(algorithm, key, data) {
+        nameOf(['HMAC'], algorithm, 'algorithm');
+        const bytes = internals.keyFor(key, 'HMAC', 'sign');
+        return native.hmac(hashOf(key.algorithm.hash), bytes, input(data)).buffer;
+      }
+      async verify(algorithm, key, signature, data) {
+        const name = nameOf(['HMAC', 'ECDSA'], algorithm, 'algorithm');
+        const bytes = internals.keyFor(key, name, 'verify');
+        const given = input(signature);
+        if (name === 'ECDSA') {
+          return native.ecdsaVerify(CURVES.indexOf(key.algorithm.namedCurve), hashOf(algorithm.hash), bytes, given, input(data));
+        }
+        const right = native.hmac(hashOf(key.algorithm.hash), bytes, input(data));
+        // Takes the same time wherever they differ.
+        let different = right.length ^ given.length;
+        for (let i = 0; i < right.length; i++) different |= right[i] ^ given[i];
+        return different === 0;
+      }
+      async encrypt(algorithm, key, data) {
+        nameOf(['AES-GCM'], algorithm, 'algorithm');
+        return gcm(true, algorithm, key, data);
+      }
+      async decrypt(algorithm, key, data) {
+        nameOf(['AES-GCM'], algorithm, 'algorithm');
+        return gcm(false, algorithm, key, data);
+      }
+    }
+    const missing = (name) => ({ async [name]() { fail('NotSupportedError', `${name}() is not supported`); } });
+    for (const name of ['deriveBits', 'deriveKey', 'wrapKey', 'unwrapKey']) define(SubtleCrypto.prototype, missing(name));
+    tag(SubtleCrypto);
+    return { CryptoKey, SubtleCrypto, subtle: new SubtleCrypto(only) };
+  };
+  let cryptoParts;
+  const cryptography = () => cryptoParts ??= makeCrypto();
+  for (const name of ['CryptoKey', 'SubtleCrypto']) lazy(name, () => cryptography()[name]);

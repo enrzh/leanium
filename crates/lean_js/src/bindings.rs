@@ -470,6 +470,7 @@ impl Templates {
         let global = v8::ObjectTemplate::new(s);
         natives_into(s, natives);
         web::natives_into(s, natives);
+        crate::crypto::natives_into(s, natives);
         window_functions(s, global);
 
         let interfaces = [
@@ -1059,11 +1060,21 @@ fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
     }
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        let old = state.reusable_text(node).and_then(|n| state.doc.text(n));
-        if old.is_some_and(|old| state.strings.keep_same(scope, old, text)) {
+        let reused = state.reusable_text(node);
+        let result = with_str(scope, text, |text| {
+            // A lone surrogate reads as U+FFFD, but is not the same.
+            let same = reused.is_some_and(|n| state.doc.text(n) == Some(text))
+                && !text.contains('\u{FFFD}');
+            state.strings.same_text = same;
+            (!same).then(|| state.set_text_content(node, text))
+        });
+        let Some(result) = result else {
+            if let Some(old) = reused.and_then(|n| state.doc.text(n)) {
+                state.strings.keep(scope, old, text);
+            }
             return;
-        }
-        with_str(scope, text, |text| state.set_text_content(node, text))
+        };
+        result
     };
     check(scope, result);
     settle(scope);

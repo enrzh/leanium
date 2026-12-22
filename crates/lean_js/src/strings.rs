@@ -172,6 +172,8 @@ pub(crate) struct StringCaches {
     tags: crate::fastmap::FastMap<Atom, Slot<v8::String>>,
     /// Number of names interned because of [`MAX_ABSENT`].
     absent: u16,
+    /// Whether the last `textContent` that script set was there already.
+    pub same_text: bool,
 }
 
 #[inline(always)]
@@ -189,6 +191,7 @@ impl StringCaches {
                 .collect(),
             tags: Default::default(),
             absent: 0,
+            same_text: false,
         }
     }
 
@@ -327,29 +330,17 @@ impl StringCaches {
         made
     }
 
-    /// Whether script sets the text that is there already. The string is then
-    /// cached, so that the quick path sees it the next time.
-    pub fn keep_same(
-        &mut self,
-        scope: &mut v8::Isolate,
-        old: &str,
-        new: v8::Local<v8::String>,
-    ) -> bool {
-        // A lone surrogate reads as U+FFFD, but is not the same.
-        if new.length() > MAX_CACHED_VALUE
-            || !with_str(scope, new, |new| new == old)
-            || old.contains('\u{FFFD}')
-        {
-            return false;
+    /// Remembers the string that script gave for a text, so that the quick path
+    /// knows it the next time.
+    pub fn keep(&mut self, scope: &mut v8::Isolate, text: &str, given: v8::Local<v8::String>) {
+        if text.len() > MAX_CACHED_VALUE {
+            return;
         }
-        if old.len() <= MAX_CACHED_VALUE {
-            let digest = Digest::new(old);
-            let entry = &mut self.values[digest.slot()];
-            if !(entry.digest == digest && entry.get(old).is_some_and(|v| v.is(new))) {
-                self.replace(scope, digest, old, new);
-            }
+        let digest = Digest::new(text);
+        let entry = &self.values[digest.slot()];
+        if !(entry.digest == digest && entry.get(text).is_some_and(|v| v.is(given))) {
+            self.replace(scope, digest, text, given);
         }
-        true
     }
 
     /// Keeps the string of a text that was asked for before.
