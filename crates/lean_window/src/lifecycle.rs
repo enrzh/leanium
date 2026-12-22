@@ -1,0 +1,196 @@
+//! What tabs hold when nobody looks at them.
+//!
+//! | state | gone | on return |
+//! |---|---|---|
+//! | active | | |
+//! | hidden | tiles, display lists, decoded images; timers run once a second, animations not at all | the picture of the tab at once, painted again meanwhile |
+//! | frozen | also styles, layout, parsed style sheets and unused script memory; no script runs | the same, after a layout |
+//! | discarded | the page; its address, history, scroll position and form values are kept | the picture, until the page is loaded again |
+//!
+//! A tab is hidden as soon as another one is shown, frozen when it was hidden
+//! for [`Options::freeze_after`](crate::Options::freeze_after), and discarded
+//! after [`Options::discard_after`](crate::Options::discard_after). When memory
+//! is short, or the process holds more than
+//! [`Options::memory_budget`](crate::Options::memory_budget), the next step is
+//! taken earlier: caches go first, then the tabs that were not used for the
+//! longest time are frozen one by one, then discarded, until it is enough.
+//!
+//! A page that is loading or waits for the network, plays something, is about
+//! to be left, or has text in a field that the user has typed is neither
+//! frozen nor discarded; see [`lean_shell::session::Hold`]. A page that is the
+//! answer to a form that was posted is never discarded, as it cannot be loaded
+//! again.
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use lean_mem::{decompress, Codec, Compressor};
+use lean_shell::session::FormValue;
+
+use crate::tiles::{Frame, PxRect};
+
+/// Time between two looks at the memory while there is enough.
+pub(crate) const TEND: Duration = Duration::from_secs(10);
+/// Time for a step to have an effect before the next one is taken.
+pub(crate) const STEP: Duration = Duration::from_millis(250);
+/// A page that must stay as it is is asked again after this time.
+pub(crate) const HELD: Duration = Duration::from_secs(60);
+/// A picture that needs more bytes than this is not kept.
+const MAX_PICTURE: usize = 2 << 20;
+/// Rows of a picture that are compressed together.
+const STRIP: usize = 64;
+
+/// What a tab holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TabState {
+    /// On screen.
+    Active,
+    /// In the background, ready to be shown.
+    Hidden,
+    /// Its scripts are paused, and it has no layout.
+    Frozen,
+    /// It is loaded again when it is shown.
+    Discarded,
+}
+
+impl TabState {
+    /// Its name in statistics and scripts.
+    pub fn name(self) -> &'static str {
+        match self {
+            TabState::Active => "active",
+            TabState::Hidden => "hidden",
+            TabState::Frozen => "frozen",
+            TabState::Discarded => "discarded",
+        }
+    }
+}
+
+/// How long it took to show a tab again.
+#[derive(Clone, Copy, Debug)]
+pub struct Return {
+    /// What state it was in.
+    pub from: TabState,
+    /// Until the first frame that shows its contents, perhaps as a picture.
+    pub first: Duration,
+    /// Until the page itself was painted completely.
+    pub live: Duration,
+}
+
+/// What is kept of a discarded page. Its history has the scroll position.
+pub(crate) struct Rest {
+    pub url: String,
+    pub title: String,
+    pub forms: Vec<FormValue>,
+}
+
+/// What a tab looked like when it was left.
+pub(crate) struct Picture {
+    size: (i32, i32),
+    /// The scroll position in device pixels.
+    pub scroll: (i32, i32),
+    /// Compressed strips; empty until that is done, and if it does not help.
+    strips: Arc<OnceLock<Vec<(Codec, Box<[u8]>)>>>,
+}
+
+impl Picture {
+    /// Keeps `pixels`, rows of `size.0`. Another thread compresses them.
+    pub fn new(pixels: Vec<u32>, size: (i32, i32), scroll: (i32, i32)) -> Picture {
+        let strips = Arc::new(OnceLock::new());
+        let done = strips.clone();
+        let width = size.0.max(1) as usize;
+        // Without a thread there is no picture.
+        let _ = std::thread::Builder::new().name("picture".into()).spawn(move || {
+            let _ = done.set(pack(&pixels, width).unwrap_or_default());
+        });
+        Picture { size, scroll, strips }
+    }
+
+    /// Heap bytes.
+    pub fn bytes(&self) -> usize {
+        self.strips.get().map_or(0, |s| s.iter().map(|(_, p)| p.len()).sum())
+    }
+
+    /// Draws it into a part of a frame that has the same size.
+    pub fn draw(&self, f: &mut Frame, area: PxRect) -> bool {
+        let Some(strips) = self.strips.get().filter(|s| !s.is_empty() && self.size == (area.w, area.h)) else {
+            return false;
+        };
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        let mut bytes = Vec::new();
+        let mut row = vec![0u32; width];
+        for (i, (codec, data)) in strips.iter().enumerate() {
+            let rows = STRIP.min(height.saturating_sub(i * STRIP));
+            bytes.resize(rows * width * 4, 0);
+            // The data never left the process, so this cannot fail.
+            if decompress(*codec, data, &mut bytes).is_err() {
+                return false;
+            }
+            for (y, line) in bytes.chunks_exact(width * 4).enumerate() {
+                for (out, b) in row.iter_mut().zip(line.as_chunks::<4>().0) {
+                    *out = u32::from_le_bytes(*b);
+                }
+                f.copy(area.x, area.y + (i * STRIP + y) as i32, &row, width as u32, area);
+            }
+        }
+        true
+    }
+}
+
+fn pack(pixels: &[u32], width: usize) -> Option<Vec<(Codec, Box<[u8]>)>> {
+    let mut packer = Compressor::new();
+    let (mut bytes, mut out, mut total) = (Vec::new(), Vec::new(), 0);
+    let mut strips = Vec::new();
+    for strip in pixels.chunks(width * STRIP) {
+        bytes.clear();
+        bytes.extend(strip.iter().flat_map(|p| p.to_le_bytes()));
+        out.clear();
+        let codec = packer.compress(Codec::Fast, &bytes, &mut out);
+        total += out.len();
+        if total > MAX_PICTURE {
+            return None;
+        }
+        strips.push((codec, out.as_slice().into()));
+    }
+    Some(strips)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drawn(p: &Picture, w: i32, h: i32) -> Option<Vec<u32>> {
+        while p.strips.get().is_none() {
+            std::thread::yield_now();
+        }
+        let mut pixels = vec![7; (w * (h + 10)) as usize];
+        let mut f = Frame { pixels: &mut pixels, width: w, height: h + 10 };
+        p.draw(&mut f, PxRect::new(0, 10, w, h)).then_some(pixels)
+    }
+
+    #[test]
+    fn pictures_come_back() {
+        let (w, h) = (300, 150);
+        let pixels: Vec<u32> = (0..w * h).map(|i| (i / 40 * 0x01_0203) as u32).collect();
+        let p = Picture::new(pixels.clone(), (w, h), (0, 5));
+        let out = drawn(&p, w, h).unwrap();
+        assert!(out[..(w * 10) as usize].iter().all(|v| *v == 7));
+        assert_eq!(out[(w * 10) as usize..], pixels);
+        assert!(p.bytes() > 0 && p.bytes() < pixels.len());
+        // A window of another size has no use for it.
+        assert!(drawn(&p, w, h - 1).is_none());
+    }
+
+    #[test]
+    fn pictures_that_cannot_be_compressed_are_not_kept() {
+        let mut x = 1u32;
+        let noise = std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        });
+        let p = Picture::new(noise.take(1000 * 1000).collect(), (1000, 1000), (0, 0));
+        assert!(drawn(&p, 1000, 1000).is_none());
+        assert_eq!(p.bytes(), 0);
+    }
+}

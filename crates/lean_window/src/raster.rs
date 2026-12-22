@@ -177,6 +177,13 @@ impl Raster {
         std::mem::take(&mut self.pool.lock().ready)
     }
 
+    /// Drops decoded images that no tile is being painted from.
+    pub fn trim(&self) {
+        if self.idle() {
+            self.pool.images.trim(0);
+        }
+    }
+
     /// Whether all work is done and collected.
     pub fn idle(&self) -> bool {
         let s = self.pool.lock();

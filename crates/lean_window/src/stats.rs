@@ -25,7 +25,7 @@ pub struct FrameSample {
     pub input: Option<Instant>,
 }
 
-/// Median, 95th percentile and maximum in milliseconds.
+/// Median, percentiles and maximum in milliseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Spread {
     /// Number of samples.
@@ -34,6 +34,8 @@ pub struct Spread {
     pub median: f64,
     /// 95th percentile.
     pub p95: f64,
+    /// 99th percentile.
+    pub p99: f64,
     /// Maximum.
     pub max: f64,
 }
@@ -48,6 +50,7 @@ impl Spread {
             count: v.len(),
             median: at(50),
             p95: at(95),
+            p99: at(99),
             max: v.last().copied().unwrap_or(0.0).into(),
         }
     }
@@ -150,7 +153,7 @@ mod tests {
     #[test]
     fn percentiles() {
         let s = Spread::of((1..=100).map(|v| v as f32));
-        assert_eq!((s.count, s.median, s.p95, s.max), (100, 51.0, 96.0, 100.0));
+        assert_eq!((s.count, s.median, s.p95, s.p99, s.max), (100, 51.0, 96.0, 100.0, 100.0));
         assert_eq!(Spread::of([]), Spread::default());
     }
 

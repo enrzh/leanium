@@ -31,7 +31,10 @@ usage: leanium-window [OPTIONS] [URL]
   --http-cache-mb N   size of the HTTP cache (default 8, 0 turns it off)
   --no-images         do not load images
   --console           print what pages write to the console
-  --freeze-after S    freeze pages in background tabs after S seconds (default 300)
+  --freeze-after S    freeze pages in background tabs after S seconds (default 30)
+  --discard-after S   drop pages of tabs not used for S seconds and load them
+                      again when they are shown (default 3600)
+  --memory-budget MB  freeze and drop background tabs to stay below that
   --raster-threads N  paint tiles on up to N threads (default 1)
   --profile DIR       keep cookies and the HTTP cache there instead of in the
                       user's data directory
@@ -50,6 +53,11 @@ struct Args {
     offscreen: bool,
     profile: Option<PathBuf>,
     incognito: bool,
+}
+
+fn seconds(text: &str) -> Result<Duration, String> {
+    let time = text.parse().ok().and_then(|s| Duration::try_from_secs_f64(s).ok());
+    time.filter(|d| d.as_secs() < 1 << 30).ok_or(format!("not a time: {text}"))
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -102,12 +110,12 @@ fn parse_args() -> Result<Args, String> {
                     .ok_or(format!("not a size: {v}"))?;
                 a.options.http_cache_bytes = mb << 20;
             }
-            "--freeze-after" => {
+            "--freeze-after" => a.options.freeze_after = seconds(&value()?)?,
+            "--discard-after" => a.options.discard_after = seconds(&value()?)?,
+            "--memory-budget" => {
                 let v = value()?;
-                let seconds = v.parse().ok().and_then(|s| Duration::try_from_secs_f64(s).ok());
-                a.options.freeze_after = seconds
-                    .filter(|d| d.as_secs() < 1 << 30)
-                    .ok_or(format!("not a time: {v}"))?;
+                let mb = v.parse::<u64>().ok().filter(|n| (1..1 << 30).contains(n));
+                a.options.memory_budget = Some(mb.ok_or(format!("not a size: {v}"))? << 20);
             }
             "--raster-threads" => {
                 let v = value()?;

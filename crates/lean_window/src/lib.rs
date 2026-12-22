@@ -15,6 +15,7 @@
 //!   its scripts are, scrolling goes on: [`raster`] threads paint the tiles.
 //! * [`tiles`], [`scroll`], [`history`], [`urlbar`] and [`ui`] are
 //!   the parts, testable without a window.
+//! * Tabs in the background give up what they hold in steps; see [`TabState`].
 //! * [`script`] drives a browser from a text file, with a window or without.
 //!
 //! The `leanium-window` binary adds the window (`winit`, `softbuffer`).
@@ -26,6 +27,7 @@ mod clipboard;
 mod fixed;
 pub mod history;
 pub mod input;
+mod lifecycle;
 pub mod offscreen;
 pub mod page;
 pub mod pages;
@@ -40,3 +42,4 @@ pub mod ui;
 pub mod urlbar;
 
 pub use browser::{Browser, Options};
+pub use lifecycle::{Return, TabState};

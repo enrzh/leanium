@@ -10,6 +10,8 @@
 //! | `background-tab URL` | opens a URL in a background tab |
 //! | `tab N` | shows tab N, counted from 1 |
 //! | `close-tab` | closes the active tab |
+//! | `freeze-tabs`, `discard-tabs` | does that with all background tabs that allow it (within 2 s) |
+//! | `expect-tab N STATE` | fails unless tab N is `active`, `hidden`, `frozen` or `discarded` |
 //! | `wait-loaded` | waits until the page is loaded and painted (60 s at most) |
 //! | `wait-idle` | like `wait-loaded`, and no script may be due either (10 s at most) |
 //! | `wait-for TEXT` | waits until the visible text of the page contains TEXT (10 s at most) |
@@ -19,6 +21,7 @@
 //! | `scroll-to Y` | jumps |
 //! | `glide DY SPEED` | scrolls at SPEED px per second, one step per frame |
 //! | `click X Y` | moves the pointer there and clicks |
+//! | `drag X Y X2 Y2` | drags the pointer from one point to the other within half a second |
 //! | `mouse-move X Y`, `move X Y` | moves the pointer |
 //! | `click-link TEXT` | scrolls to the first link whose text or address contains TEXT and clicks it |
 //! | `key NAME` | presses a key: `PageDown`, `cmd+l`, `shift+Space` |
@@ -42,6 +45,7 @@ use lean_shell::JsonObject;
 
 use crate::browser::Browser;
 use crate::input::{parse_key, Key, Mods};
+use crate::lifecycle::{Return, TabState};
 use crate::stats::Spread;
 use crate::ui;
 use crate::urlbar::interpret;
@@ -63,6 +67,8 @@ pub enum Command {
     BackgroundTab(String),
     Tab(usize),
     CloseTab,
+    Retire(TabState),
+    ExpectTab(usize, String),
     WaitLoaded,
     WaitIdle,
     WaitFor(String),
@@ -72,6 +78,7 @@ pub enum Command {
     ScrollTo(f32),
     Glide(f32, f32),
     Click(f32, f32),
+    Drag([f32; 4]),
     Move(f32, f32),
     ClickLink(String),
     Key(Key, Mods),
@@ -125,6 +132,16 @@ fn parse_line(line: &str) -> Option<Command> {
         "background-tab" => Command::BackgroundTab(text()?),
         "tab" => Command::Tab(rest.parse().ok().filter(|n| *n > 0)?),
         "close-tab" => Command::CloseTab,
+        "freeze-tabs" => Command::Retire(TabState::Frozen),
+        "discard-tabs" => Command::Retire(TabState::Discarded),
+        "expect-tab" => {
+            let (n, state) = rest.split_once(char::is_whitespace)?;
+            Command::ExpectTab(n.parse().ok().filter(|n| *n > 0)?, state.trim().to_owned())
+        }
+        "drag" => {
+            let points: Vec<f32> = rest.split_whitespace().map(number).collect::<Option<_>>()?;
+            Command::Drag(points.try_into().ok()?)
+        }
         "wait-loaded" => Command::WaitLoaded,
         "wait-idle" => Command::WaitIdle,
         "wait-for" => Command::WaitFor(text()?),
@@ -286,7 +303,17 @@ impl Runner {
             Command::Open(u) => b.navigate(&url(u), now),
             Command::NewTab(u) => b.open_tab(&url(u), false, now),
             Command::BackgroundTab(u) => b.open_tab(&url(u), true, now),
-            Command::Tab(n) => b.select_tab(n - 1),
+            Command::Tab(n) => b.select_tab(n - 1, now),
+            Command::Retire(to) => b.retire(*to),
+            Command::ExpectTab(n, state) => {
+                let tabs = b.tab_memory();
+                let is = tabs.get(n - 1).map_or("missing", |t| t.state.name());
+                expect(is == state, format!("tab {n} is {is}"))?;
+            }
+            Command::Drag([x, y, ..]) => {
+                b.pointer_moved(*x, *y);
+                b.pointer_pressed(Mods::default(), now);
+            }
             Command::CloseTab => {
                 b.close_tab(b.tab_count().1, now);
             }
@@ -429,6 +456,19 @@ impl Runner {
                 let until = since + Duration::from_millis(*ms);
                 Ok((now < until).then_some(until))
             }
+            Command::Retire(to) => {
+                let done = b.tab_memory().iter().all(|t| t.state == TabState::Active || t.state >= *to);
+                Ok((!done && now - since < Duration::from_secs(2)).then_some(soon))
+            }
+            Command::Drag([x, y, x2, y2]) => {
+                let part = ((now - since).as_secs_f32() / 0.5).min(1.0);
+                b.pointer_moved(x + (x2 - x) * part, y + (y2 - y) * part);
+                if part < 1.0 {
+                    return Ok(Some(soon));
+                }
+                b.pointer_released(false, now);
+                Ok(None)
+            }
             Command::Glide(..) => Ok(b.moving().then_some(soon)),
             Command::Screenshot(file) => {
                 // The frame on screen may lack tiles that are being painted.
@@ -475,6 +515,7 @@ impl Runner {
                 .uint("count", s.count as u64)
                 .float("median", s.median)
                 .float("p95", s.p95)
+                .float("p99", s.p99)
                 .float("max", s.max)
         };
         let mb = |v: u64| v as f64 / f64::from(1 << 20);
@@ -495,6 +536,7 @@ impl Runner {
         for (i, t) in b.tab_memory().into_iter().enumerate() {
             let o = JsonObject::new()
                 .string("title", &t.title)
+                .string("state", t.state.name())
                 .uint("dom", t.page.dom as u64)
                 .uint("styles", t.page.styles as u64)
                 .uint("layout", t.page.layout as u64)
@@ -504,6 +546,15 @@ impl Runner {
                 .uint("script", t.page.script as u64)
                 .uint("tiles", t.tiles as u64);
             tabs = tabs.object(&(i + 1).to_string(), o);
+        }
+        let mut returns = JsonObject::new();
+        for from in [TabState::Hidden, TabState::Frozen, TabState::Discarded] {
+            let ms = |f: fn(&Return) -> Duration| {
+                let of = b.returns().iter().filter(|r| r.from == from);
+                spread(Spread::of(of.map(|r| f(r).as_secs_f32() * 1000.0)))
+            };
+            let o = JsonObject::new().object("first_ms", ms(|r| r.first)).object("live_ms", ms(|r| r.live));
+            returns = returns.object(from.name(), o);
         }
         let mut out = JsonObject::new()
             .string("url", b.url())
@@ -533,6 +584,7 @@ impl Runner {
             .uint("tiles", tiles as u64)
             .uint("raster_threads", b.raster_usage().0 as u64)
             .uint("raster_image_bytes", b.raster_usage().1 as u64)
+            .object("returns", returns)
             .object("marks", marks)
             .object("tabs", tabs);
         if let Some(i) = &self.idled {

@@ -30,7 +30,7 @@ use lean_net::Client;
 use lean_layout::{StickyBox, View};
 use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
-    Arrived, Cancel, Command, MouseKind, Navigation, Overlay, PageSession, SessionMemory, SessionOptions, Update,
+    Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, SessionMemory, SessionOptions, Update,
 };
 use lean_shell::Viewport;
 
@@ -131,6 +131,11 @@ pub enum PageEvent {
     LinkRect(Option<Rect>),
     /// New memory figures.
     Memory(PageMemory),
+    /// The page was frozen, or there was a reason not to when it was asked to.
+    Frozen(bool),
+    /// Answer to [`PageHandle::part`]: what keeps the page from being dropped,
+    /// and what the user has entered.
+    Parting(Option<Hold>, Vec<FormValue>),
 }
 
 /// Receives events of all pages.
@@ -139,6 +144,7 @@ pub type Inbox = Arc<Mutex<VecDeque<(PageId, PageEvent)>>>;
 enum Request {
     Session(Command),
     FindLink(String),
+    Part,
 }
 
 #[derive(Default)]
@@ -190,12 +196,14 @@ impl Drop for PageHandle {
 
 impl PageHandle {
     /// Starts loading a page. `visible` is false for a background tab, which
-    /// gives up its caches right after layout.
+    /// gives up its caches right after layout. `forms` is filled in.
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         shared: &Arc<Shared>,
         to: Navigation,
         viewport: Viewport,
         visible: bool,
+        forms: Vec<FormValue>,
         inbox: &Inbox,
         waker: &Waker,
     ) -> PageHandle {
@@ -206,7 +214,7 @@ impl PageHandle {
         let (sh, mb, stop) = (shared.clone(), mailbox.clone(), cancel.clone());
         let failed = post.clone();
         let thread = shared.threads.run(move |fonts| {
-            run(&sh, &to, viewport, visible, &mb, &stop, post, fonts);
+            run(&sh, &to, viewport, visible, forms, &mb, &stop, post, fonts);
             // The engine and the document are gone now.
             lean_sys::release_free_memory();
         });
@@ -249,6 +257,11 @@ impl PageHandle {
     /// Asks where the first link is whose text or `href` contains `text`.
     pub fn find_link(&self, text: &str) {
         self.request(Request::FindLink(text.to_owned()));
+    }
+
+    /// Asks what would be lost if the page were dropped.
+    pub fn part(&self) {
+        self.request(Request::Part);
     }
 
     /// Tells the page whether its tab is active.
@@ -334,6 +347,7 @@ fn run(
     to: &Navigation,
     viewport: Viewport,
     visible: bool,
+    forms: Vec<FormValue>,
     mailbox: &Mailbox,
     cancel: &Cancel,
     post: Post,
@@ -383,6 +397,7 @@ fn run(
         unfilled: false,
         direction: 1,
         report: true,
+        forms,
         spent: now - started,
     };
     w.start();
@@ -453,6 +468,8 @@ struct Worker<'a, 'p> {
     direction: i8,
     /// Memory figures changed since they were last sent.
     report: bool,
+    /// What is still to be filled in.
+    forms: Vec<FormValue>,
     /// Time the last update of the page took.
     spent: Duration,
 }
@@ -469,6 +486,7 @@ impl Worker<'_, '_> {
         for (n, r) in waiting {
             self.answer(n, r);
         }
+        self.forms = self.session.restore_form(std::mem::take(&mut self.forms));
         self.session.refresh();
         self.flush(true);
     }
@@ -532,7 +550,7 @@ impl Worker<'_, '_> {
                 self.session.run(now);
                 self.flush(false);
                 if !frozen && self.session.is_frozen() {
-                    lean_sys::release_free_memory();
+                    self.froze();
                 }
                 continue;
             }
@@ -547,6 +565,12 @@ impl Worker<'_, '_> {
             }
             let quiet = !dirty && !animates && moved.is_none() && !self.session.is_fetching() && wake.is_none_or(|t| t > now + QUIET);
             if quiet {
+                if !self.forms.is_empty() {
+                    // What scripts have not made by now will not come.
+                    let forms = std::mem::take(&mut self.forms);
+                    self.session.restore_form(forms);
+                    continue;
+                }
                 self.rest();
             }
             self.sleep(until, quiet);
@@ -580,6 +604,16 @@ impl Worker<'_, '_> {
         }
     }
 
+    /// After an attempt to freeze the page.
+    fn froze(&mut self) {
+        let frozen = self.session.is_frozen();
+        if frozen {
+            lean_sys::release_free_memory();
+            self.report = true;
+        }
+        self.post.send(PageEvent::Frozen(frozen));
+    }
+
     fn answer(&mut self, number: u64, request: Request) {
         self.command = number;
         let now = Instant::now();
@@ -601,6 +635,8 @@ impl Worker<'_, '_> {
                         self.unfilled = true;
                     }
                 }
+                let freeze = matches!(command, Command::Freeze);
+                let frozen = self.session.is_frozen();
                 let at_rest = matches!(command, Command::Resize(_)) && !self.visible;
                 self.session.command(command, now);
                 if at_rest {
@@ -608,12 +644,22 @@ impl Worker<'_, '_> {
                 }
                 if let Some(v) = sees {
                     self.visible = v;
-                    if v {
+                    if v && frozen && self.session.refresh() {
+                        // There is a new layout, which is sent below.
+                    } else if v {
                         self.unhide();
                     } else {
                         self.hide();
                     }
                 }
+                if freeze {
+                    self.froze();
+                }
+            }
+            Request::Part => {
+                let hold = self.session.hold();
+                let forms = self.session.form_values();
+                self.post.send(PageEvent::Parting(hold, forms));
             }
             Request::FindLink(text) => {
                 self.session.refresh();

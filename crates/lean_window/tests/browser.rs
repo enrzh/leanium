@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Mods};
 use lean_window::ui::HEIGHT;
-use lean_window::{Browser, Options};
+use lean_window::{Browser, Options, TabState};
 
 const SIZE: (u32, u32) = (600, 400);
 
@@ -215,7 +215,7 @@ fn background_tabs_drop_tiles_and_come_back() {
     t.settle();
     assert_eq!(t.b.tab_count(), (2, 0));
     assert_eq!(t.b.title(), "one.html");
-    t.b.select_tab(1);
+    t.b.select_tab(1, Instant::now());
     t.settle();
     t.until("memory figures", |b| {
         b.tab_memory().iter().all(|m| m.page.dom > 0)
@@ -223,10 +223,11 @@ fn background_tabs_drop_tiles_and_come_back() {
     let m = t.b.tab_memory();
     assert_eq!(
         (m[0].tiles, m[0].page.images_decoded, m[0].page.fonts),
-        (0, 0, 0)
+        (m[0].tiles, 0, 0)
     );
+    assert!(m[0].tiles < 50_000, "only a compressed picture is kept");
     assert!(m[1].tiles > 0);
-    t.b.select_tab(0);
+    t.b.select_tab(0, Instant::now());
     t.settle();
     assert_eq!(t.y(), 3000.0);
     assert_eq!(t.color(500.0, 300.0, 1.0), 0x00ff00);
@@ -402,7 +403,7 @@ fn nothing_happens_at_rest() {
     t.open(&site.url("one.html"));
     let before = t.b.tile_usage().2;
     t.until("the cache is tidied", |b| {
-        b.next_wakeup(Instant::now()).is_none()
+        b.next_wakeup(Instant::now()).is_none_or(|t| t > Instant::now() + Duration::from_secs(5))
     });
     assert!(!t.b.needs_frame());
     assert!(
@@ -635,7 +636,7 @@ fn hidden_pages_freeze() {
     t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
     t.settle();
     std::thread::sleep(Duration::from_millis(1500));
-    t.b.select_tab(0);
+    t.b.select_tab(0, Instant::now());
     let n: f32 = t.eval("n").parse().unwrap();
     assert!(n < 60.0, "{n}");
     t.shows(&(n + 7.0).to_string());
@@ -684,7 +685,7 @@ fn random_input() {
                     t.pixels = vec![0; (t.size.0 * t.size.1) as usize];
                     t.b.resize(t.size, 1.0, now);
                 }
-                1 => t.b.select_tab(next(3) as usize),
+                1 => t.b.select_tab(next(3) as usize, now),
                 2 => t.b.pointer_left(),
                 3 => t.b.middle_pressed(now),
                 _ => t.b.scroll_lines(0.0, next(5) as f32 - 2.0, now),
@@ -751,7 +752,7 @@ fn strict_cookies_stay_behind_on_links_from_other_sites() {
         t.click(20.0, HEIGHT + y);
         if path == "/tab" {
             t.until("the tab", |b| b.tab_count().0 == 2);
-            t.b.select_tab(1);
+            t.b.select_tab(1, Instant::now());
         }
         t.until(path, |b| b.title() == path);
         t.settle();
@@ -811,7 +812,7 @@ fn scrolled_rows_are_painted_after_many_small_updates() {
     // Fixed boxes are back after the tab was hidden.
     t.b.open_tab(&site.url("one.html"), false, Instant::now());
     t.settle();
-    t.b.select_tab(0);
+    t.b.select_tab(0, Instant::now());
     t.settle();
     assert_eq!(t.color(90.0, 10.0, 1.0), 0xff0000);
     assert_eq!(t.color(300.0, 150.0, 1.0), 191);
@@ -954,4 +955,122 @@ fn a_page_does_not_lead_to_this_machine() {
     assert!(log.lock().unwrap().is_empty());
     t.open(&url);
     assert_eq!(t.b.title(), "kept", "the user may type it");
+}
+
+const TALL: &str = "<div style='height:700px;background:#2040c0'></div><input type=checkbox id=c><select id=s><option>1<option>2</select>\
+                    <div style='height:2000px;background:#c04020'></div><script>let n=1</script>";
+
+fn states(b: &Browser) -> Vec<&'static str> {
+    b.tab_memory().iter().map(|t| t.state.name()).collect()
+}
+
+#[test]
+fn tabs_come_back_from_every_state() {
+    let origin = serve(&[("/", TALL), ("/x", "x"), ("/before", "before")]);
+    let mut t = Bench::new(1.0);
+    t.open(&format!("{origin}/before"));
+    t.open(&origin);
+    t.eval("n=7");
+    t.b.scroll_to(600.0, Instant::now());
+    t.settle();
+    assert_eq!((t.color(10.0, 10.0, 1.0), t.color(10.0, 300.0, 1.0)), (0x2040c0, 0xc04020));
+    let looks = t.pixels.clone();
+    t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
+    t.settle();
+    assert_eq!(states(&t.b), ["hidden", "active"]);
+    t.until("the picture", |b| b.tab_memory()[0].tiles > 0);
+
+    for (state, n) in [(TabState::Hidden, "7"), (TabState::Frozen, "7"), (TabState::Discarded, "1")] {
+        t.b.retire(state);
+        t.until(state.name(), |b| states(b)[0] == state.name());
+        t.b.select_tab(0, Instant::now());
+        // The first frame shows it already, though no page has answered yet.
+        t.pixels.fill(0);
+        t.b.draw(&mut t.pixels, Instant::now());
+        t.b.frame_done(Instant::now(), Instant::now(), Duration::from_millis(16));
+        let from = (HEIGHT as u32 * t.size.0) as usize;
+        assert!(t.pixels[from..] == looks[from..], "{state:?}");
+        t.settle();
+        assert!(t.pixels[from..] == looks[from..], "{state:?} afterwards");
+        assert_eq!((states(&t.b)[0], t.y()), ("active", 600.0));
+        assert_eq!(t.eval("n"), n);
+        t.b.select_tab(1, Instant::now());
+        t.settle();
+    }
+    t.b.select_tab(0, Instant::now());
+    t.settle();
+    t.b.traverse(-1, Instant::now());
+    t.settle();
+    assert!(t.b.url().ends_with("/before"));
+}
+
+#[test]
+fn what_the_user_chose_survives_a_discarded_tab() {
+    let origin = serve(&[("/", TALL), ("/x", "x")]);
+    let mut t = Bench::new(1.0);
+    t.open(&origin);
+    t.b.scroll_to(500.0, Instant::now());
+    t.settle();
+    t.click(10.0, HEIGHT + 210.0);
+    t.settle();
+    assert_eq!(t.eval("c.checked"), "true");
+    t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
+    t.settle();
+    t.b.retire(TabState::Discarded);
+    t.until("discarded", |b| states(b)[0] == "discarded");
+    t.b.select_tab(0, Instant::now());
+    t.settle();
+    assert_eq!((t.eval("c.checked").as_str(), t.eval("s.value").as_str()), ("true", "1"));
+    assert_eq!(t.y(), 500.0);
+}
+
+#[test]
+fn typed_text_and_posted_forms_keep_their_tabs() {
+    let origin = serve(&[
+        ("/", "<input id=i style='position:absolute;left:0;top:0;width:200px;height:30px'>"),
+        ("/form", "<form method=post action=/answer><button style='position:absolute;left:0;top:0;width:200px;height:30px'>go</button></form>"),
+        ("/answer", "answer"),
+        ("/x", "x"),
+    ]);
+    let mut t = Bench::new(1.0);
+    t.open(&origin);
+    t.click(20.0, HEIGHT + 10.0);
+    t.settle();
+    t.key("a");
+    t.settle();
+    t.b.open_tab(&format!("{origin}/form"), false, Instant::now());
+    t.settle();
+    t.click(20.0, HEIGHT + 10.0);
+    t.until("the answer", |b| b.url().ends_with("/answer"));
+    t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
+    t.settle();
+    t.b.retire(TabState::Discarded);
+    t.b.retire(TabState::Frozen);
+    t.until("the answer is frozen", |b| states(b)[1] == "frozen");
+    t.b.retire(TabState::Discarded);
+    t.settle();
+    std::thread::sleep(Duration::from_millis(50));
+    t.settle();
+    assert_eq!(states(&t.b), ["hidden", "frozen", "active"]);
+}
+
+#[test]
+fn a_budget_takes_the_oldest_tabs_first() {
+    let origin = serve(&[("/", TALL), ("/x", "x")]);
+    // Less than any process needs, so every step is taken.
+    let options = Options { memory_budget: Some(1 << 20), system_pressure: false, ..Options::default() };
+    let mut t = Bench::with(options, 1.0);
+    t.open(&origin);
+    for _ in 0..2 {
+        t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
+        t.settle();
+    }
+    t.b.select_tab(0, Instant::now());
+    t.b.select_tab(1, Instant::now());
+    // Tab 3 was left first, then tab 1.
+    t.until("frozen", |b| states(b) == ["hidden", "active", "frozen"]);
+    t.until("both frozen", |b| states(b) == ["frozen", "active", "frozen"]);
+    t.until("discarded", |b| states(b) == ["frozen", "active", "discarded"]);
+    t.until("both discarded", |b| states(b) == ["discarded", "active", "discarded"]);
+    t.shows("x");
 }

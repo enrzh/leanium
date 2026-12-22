@@ -9,15 +9,18 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::Rect;
 use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, Viewport};
+use lean_sys::{OsPressure, OsPressureConfig, PressureLevel};
 
 use crate::clipboard;
 use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
+use crate::lifecycle::{Picture, Rest, Return, TabState, HELD, STEP, TEND};
 use crate::page::{Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::scene::Scene;
@@ -31,8 +34,9 @@ use crate::tiles::{
 use crate::ui::{self, Toolbar, Zone};
 use crate::urlbar::{interpret, LineEdit, Motion};
 
-/// Window size changes are followed by a layout once they pause this long.
-const RESIZE_DELAY: Duration = Duration::from_millis(80);
+/// While the window is being resized, the page is laid out again this often at
+/// most, and not before it has shown the last layout.
+const RESIZE_BEAT: Duration = Duration::from_millis(33);
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
 /// Time between frames of the loading indicator.
@@ -60,6 +64,13 @@ pub struct Options {
     pub console: bool,
     /// Pages in background tabs are frozen after this time.
     pub freeze_after: Duration,
+    /// Frozen tabs are discarded when they were not used for this time.
+    pub discard_after: Duration,
+    /// Bytes that the process should stay below. Background tabs give up what
+    /// they hold for that.
+    pub memory_budget: Option<u64>,
+    /// Do the same when the system says that memory is short.
+    pub system_pressure: bool,
     /// Most threads that paint tiles.
     pub raster_threads: usize,
     /// Where cookies and the HTTP cache are kept. Without one they are gone
@@ -74,7 +85,10 @@ impl Default for Options {
             load_images: true,
             http_cache_bytes: 8 << 20,
             console: false,
-            freeze_after: Duration::from_secs(300),
+            freeze_after: Duration::from_secs(30),
+            discard_after: Duration::from_secs(3600),
+            memory_budget: None,
+            system_pressure: true,
             raster_threads: raster::DEFAULT_THREADS,
             profile: None,
         }
@@ -115,6 +129,10 @@ struct Loading {
     loaded: bool,
     info: Option<Box<LayoutInfo>>,
     scroll: (f32, f32),
+    /// Where it should be scrolled to. The page may be too short for that yet.
+    target: (f32, f32),
+    /// It is the answer to a form that was posted.
+    posted: bool,
     live: Live,
     /// History entries that scripts have made already: URL, number, and
     /// whether it is a new one.
@@ -129,6 +147,10 @@ struct Shown {
     next: Option<Box<LayoutInfo>>,
     /// Where the page wants to be scrolled to with `next`.
     next_scroll: Option<(f32, f32)>,
+    /// Where to scroll once the page is long enough, unless the user does
+    /// something before.
+    target: Option<(f32, f32)>,
+    posted: bool,
     /// The viewport last asked for.
     asked: Viewport,
     scroll: Scroll,
@@ -160,6 +182,15 @@ struct Tab {
     shown: Option<Shown>,
     loading: Option<Loading>,
     memory: PageMemory,
+    /// What is left of a page that was discarded.
+    rest: Option<Rest>,
+    /// What it looked like when it was left.
+    picture: Option<Picture>,
+    frozen: bool,
+    /// When it was last shown.
+    used: Option<Instant>,
+    /// It was asked for memory and has not given any; until then it is left alone.
+    held: Option<Instant>,
 }
 
 impl Tab {
@@ -168,7 +199,7 @@ impl Tab {
         match (&self.loading, &self.shown) {
             (Some(l), _) => &l.url,
             (None, Some(s)) => &s.info.url,
-            _ => "",
+            _ => self.rest.as_ref().map_or("", |r| &r.url),
         }
     }
 
@@ -176,10 +207,24 @@ impl Tab {
         let title = match (&self.shown, &self.loading) {
             (Some(s), _) if !s.info.title.is_empty() => &s.info.title,
             (Some(s), _) => &s.info.url,
-            (None, Some(l)) => &l.url,
-            _ => "",
+            (None, Some(l)) => self.rest.as_ref().map_or(&l.url, |r| &r.title),
+            _ => self.rest.as_ref().map_or("", |r| &r.title),
         };
         title.chars().take(100).collect()
+    }
+
+    /// What it holds while it is not shown.
+    fn state(&self) -> TabState {
+        match (&self.shown, &self.loading, &self.rest) {
+            (None, None, Some(_)) => TabState::Discarded,
+            _ if self.frozen => TabState::Frozen,
+            _ => TabState::Hidden,
+        }
+    }
+
+    /// Whether it may be asked to give up memory.
+    fn is_spare(&self, now: Instant) -> bool {
+        self.shown.is_some() && self.loading.is_none() && self.held.is_none_or(|t| now >= t)
     }
 
     /// Notes the scroll offset in the history before leaving the page.
@@ -319,8 +364,10 @@ pub struct TabMemory {
     pub title: String,
     /// What the page holds.
     pub page: PageMemory,
-    /// Bytes of its tiles; 0 for background tabs.
+    /// Bytes of its tiles, or of its picture in the background.
     pub tiles: usize,
+    /// What state it is in.
+    pub state: TabState,
 }
 
 /// Loads an address again, past the cache. A page cannot lead to a more private
@@ -330,6 +377,23 @@ fn again(url: String, space: Option<AddressSpace>) -> Navigation {
     let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
     let initiator = target.zip(space).map(|(u, s)| Initiator::again(u, s));
     Navigation { url, initiator, fresh: true, post: None }
+}
+
+/// What a frame shows of the page.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Showing {
+    #[default]
+    Nothing,
+    /// What the tab looked like when it was left.
+    Picture,
+    Page,
+}
+
+/// A tab was shown again.
+struct Entered {
+    from: TabState,
+    at: Instant,
+    first: Option<Duration>,
 }
 
 /// The browser.
@@ -373,6 +437,16 @@ pub struct Browser {
     contains: Option<bool>,
     /// What the last frame could not show.
     gaps: Gaps,
+    showing: Showing,
+    entered: Option<Entered>,
+    returns: Vec<Return>,
+    pressure: OsPressure,
+    /// When to look at the memory again.
+    tend_at: Instant,
+    /// Caches were trimmed since memory became short.
+    trimmed: bool,
+    /// Pages ended since freed memory was last given back.
+    swept: bool,
     /// Frame times.
     pub stats: FrameStats,
 }
@@ -403,6 +477,12 @@ impl Browser {
         let mut session = SessionOptions { freeze_after: options.freeze_after, script_cookies: Some(cookies), ..SessionOptions::default() };
         session.load.load_images = options.load_images;
         session.load.scripts.console = options.console;
+        let pressure = OsPressure::new(OsPressureConfig {
+            moderate_footprint: options.memory_budget.map(|b| b / 100 * 85),
+            critical_footprint: options.memory_budget,
+            use_system_signal: options.system_pressure,
+            ..OsPressureConfig::default()
+        });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
         let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session };
         let mut b = Browser {
@@ -439,6 +519,13 @@ impl Browser {
             evaluated: None,
             contains: None,
             gaps: Gaps::default(),
+            showing: Showing::default(),
+            entered: None,
+            returns: Vec::new(),
+            pressure,
+            tend_at: Instant::now() + TEND,
+            trimmed: false,
+            swept: true,
             stats: FrameStats::default(),
         };
         b.set_size(size, scale);
@@ -467,7 +554,7 @@ impl Browser {
             return;
         }
         self.set_size(size, scale);
-        self.resize_at = Some(now + RESIZE_DELAY);
+        self.resize_at.get_or_insert(now);
         self.refresh_tiles();
     }
 
@@ -516,6 +603,7 @@ impl Browser {
             self.loading_at,
             self.hover_at,
             self.shown().and_then(|s| s.wheel.front()).map(|w| w.1),
+            Some(self.tend_at),
         ]
         .into_iter()
         .flatten()
@@ -636,13 +724,31 @@ impl Browser {
             .map(|(i, t)| TabMemory {
                 title: t.title(),
                 page: t.memory,
-                tiles: if i == self.active {
-                    self.tiles.bytes()
-                } else {
-                    0
+                tiles: match &t.picture {
+                    _ if i == self.active => self.tiles.bytes(),
+                    picture => picture.as_ref().map_or(0, Picture::bytes),
                 },
+                state: if i == self.active { TabState::Active } else { t.state() },
             })
             .collect()
+    }
+
+    /// How long it took to show tabs again.
+    pub fn returns(&self) -> &[Return] {
+        &self.returns
+    }
+
+    /// Takes all tabs in the background to a state now, except those that must
+    /// stay as they are.
+    pub fn retire(&mut self, to: TabState) {
+        for (_, t) in self.tabs.iter_mut().enumerate().filter(|(i, _)| *i != self.active) {
+            let Some(s) = t.shown.as_ref().filter(|_| t.loading.is_none()) else { continue };
+            match to {
+                TabState::Frozen if !t.frozen => drop(s.page.send(Command::Freeze)),
+                TabState::Discarded if !s.posted => s.page.part(),
+                _ => {}
+            }
+        }
     }
 
     /// The window title.
@@ -689,9 +795,12 @@ impl Browser {
         };
         self.tabs.insert(at, Tab::default());
         if !background || self.tabs.len() == 1 {
-            self.leave_tab();
+            // The new one is in front of it now.
+            let left = if self.active >= at { self.active + 1 } else { self.active };
+            self.active = left;
+            self.leave_tab(now);
             self.active = at;
-            self.enter_tab();
+            self.enter_tab(now);
             // A new empty tab is for typing an address.
             self.focused = url == "about:newtab";
         }
@@ -700,23 +809,47 @@ impl Browser {
 
     /// Shows another tab. The one left keeps its document and drops its tiles
     /// and decoded images.
-    pub fn select_tab(&mut self, index: usize) {
+    pub fn select_tab(&mut self, index: usize, now: Instant) {
         if index < self.tabs.len() && index != self.active {
-            self.leave_tab();
+            self.leave_tab(now);
             self.active = index;
-            self.enter_tab();
+            self.enter_tab(now);
         }
     }
 
-    fn leave_tab(&mut self) {
-        // Nobody will paint its tiles now.
+    /// Keeps what the active tab looks like.
+    fn take_picture(&mut self) {
+        let area = self.page_area();
+        let Some(t) = self.tabs.get_mut(self.active) else { return };
+        let Some(s) = &t.shown else { return };
+        let view = view_of(&s.info, s.scroll.offset(), area);
+        if !self.tiles.complete(&s.info, view) {
+            // The one it was left with before may still be right.
+            return;
+        }
+        let area = PxRect::new(0, 0, area.w, area.h);
+        let mut pixels = vec![0; area.w as usize * area.h as usize];
+        let mut f = Frame { pixels: &mut pixels, width: area.w, height: area.h };
+        compose(&mut f, area, &mut self.tiles, &s.info, view);
+        if let Some(bar) = scrollbar(area, view.y, s.info.content_px.1 as i32, self.scale) {
+            f.blend_rect(bar, area, 0x7030_3030);
+        }
+        t.picture = Some(Picture::new(pixels, (area.w, area.h), (view.x, view.y)));
+    }
+
+    fn leave_tab(&mut self, now: Instant) {
         self.adopt_layout(self.active);
+        self.take_picture();
+        self.entered = None;
+        // Nobody will paint its tiles now.
         self.shared.raster.want(Vec::new(), &HashSet::new());
         self.tiles.clear();
         self.focused = false;
         self.pressed = None;
         self.acted_at = None;
         if let Some(t) = self.tabs.get_mut(self.active) {
+            t.used = Some(now);
+            t.held = None;
             if let Some(s) = &mut t.shown {
                 let (x, y) = s.scroll.offset();
                 s.scroll.jump(x, y);
@@ -732,9 +865,11 @@ impl Browser {
         }
     }
 
-    fn enter_tab(&mut self) {
+    fn enter_tab(&mut self, now: Instant) {
         let viewport = self.viewport();
         if let Some(t) = self.tabs.get_mut(self.active) {
+            self.entered = t.used.map(|_| Entered { from: t.state(), at: now, first: None });
+            t.frozen = false;
             if let Some(s) = &mut t.shown {
                 s.page.set_visible(true);
                 if s.asked != viewport {
@@ -744,6 +879,11 @@ impl Browser {
             }
             if let Some(l) = &t.loading {
                 l.page.set_visible(true);
+            }
+            if let (None, None, Some(r)) = (&t.shown, &t.loading, &t.rest) {
+                let initiator = t.history.current().and_then(|e| e.initiator.clone());
+                let to = Navigation { url: r.url.clone(), initiator, ..Navigation::default() };
+                self.load(self.active, to, Kind::Reload, now);
             }
         }
         self.prefetch = true;
@@ -762,6 +902,8 @@ impl Browser {
             self.focused = false;
         }
         self.tabs.remove(index);
+        self.swept = false;
+        self.tend_at = now + TEND;
         if self.tabs.is_empty() {
             self.active = 0;
             self.toolbar_dirty = true;
@@ -771,7 +913,7 @@ impl Browser {
             self.active -= 1;
         } else if index == self.active {
             self.active = self.active.min(self.tabs.len() - 1);
-            self.enter_tab();
+            self.enter_tab(now);
         }
         self.toolbar_dirty = true;
         self.tidy_at = Some(now + TIDY_DELAY);
@@ -799,11 +941,15 @@ impl Browser {
             (Kind::Reload, None) => t.history.current().map_or((0.0, 0.0), |e| e.scroll),
             (Kind::Traverse(i), _) => t.history.get(i).map_or((0.0, 0.0), |e| e.scroll),
         };
+        // A page that was discarded gets back what the user has entered.
+        let forms = t.rest.as_ref().filter(|r| kind == Kind::Reload && r.url == to.url && !to.fresh).map(|r| r.forms.clone());
         // Replacing `loading` drops the handle of the old load, which cancels it.
         t.loading = Some(Loading {
             url: to.url.clone(),
+            posted: to.post.is_some(),
+            target: scroll,
             initiator: to.initiator.clone(),
-            page: PageHandle::load(&self.shared, to, viewport, visible, &self.inbox, &self.waker),
+            page: PageHandle::load(&self.shared, to, viewport, visible, forms.unwrap_or_default(), &self.inbox, &self.waker),
             kind,
             started: now,
             loaded: false,
@@ -921,12 +1067,16 @@ impl Browser {
             self.resize_at = None;
             let viewport = self.viewport();
             if let Some(s) = self.shown_mut() {
-                if s.asked != viewport {
+                if s.asked != s.info.viewport {
+                    // Still at the last size.
+                    self.resize_at = Some(now + RESIZE_BEAT);
+                } else if s.asked != viewport {
                     s.asked = viewport;
                     s.page.send(Command::Resize(viewport));
+                    self.resize_at = Some(now + RESIZE_BEAT);
                 }
             }
-            if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()) {
+            if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()).filter(|_| self.resize_at.is_none()) {
                 l.page.send(Command::Resize(viewport));
             }
         }
@@ -954,6 +1104,66 @@ impl Browser {
             self.refresh_tiles();
             lean_sys::release_free_memory();
         }
+        if now >= self.tend_at {
+            self.tend(now);
+        }
+    }
+
+    /// Looks after the memory: discards tabs that were not used for long, and
+    /// takes one step if memory is short.
+    fn tend(&mut self, now: Instant) {
+        self.tend_at = now + TEND;
+        let old = |t: &Tab| t.used.is_some_and(|u| now.saturating_duration_since(u) >= self.options.discard_after);
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i != self.active && t.frozen && t.is_spare(now) && old(t) {
+                discard(t, now);
+            }
+        }
+        let level = self.pressure.poll();
+        if level == PressureLevel::None {
+            self.trimmed = false;
+        } else if self.relieve(level, now) {
+            self.tend_at = now + STEP;
+        }
+        if level != PressureLevel::None || !std::mem::replace(&mut self.swept, true) {
+            lean_sys::release_free_memory();
+        }
+    }
+
+    /// Takes the cheapest step that frees memory. Returns false if there is
+    /// none, or none that is worth it.
+    fn relieve(&mut self, level: PressureLevel, now: Instant) -> bool {
+        let critical = level == PressureLevel::Critical;
+        if !std::mem::replace(&mut self.trimmed, true) {
+            self.shared.client.trim_idle(if critical { MemoryPressure::Critical } else { MemoryPressure::Moderate });
+            if !self.moving() {
+                self.shared.raster.trim();
+                self.prefetch = false;
+                self.refresh_tiles();
+            }
+            return true;
+        }
+        let active = self.active;
+        if let Some(t) = oldest(&mut self.tabs, active, now, |t| !t.frozen) {
+            t.held = Some(now + HELD);
+            if let Some(s) = &t.shown {
+                s.page.send(Command::Freeze);
+            }
+            return true;
+        }
+        if !critical {
+            return false;
+        }
+        if let Some(t) = oldest(&mut self.tabs, active, now, |t| t.shown.as_ref().is_some_and(|s| !s.posted)) {
+            discard(t, now);
+            return true;
+        }
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i != active {
+                t.picture = None;
+            }
+        }
+        false
     }
 
     fn on_event(&mut self, index: usize, id: u64, event: PageEvent, now: Instant) {
@@ -971,10 +1181,9 @@ impl Browser {
             PageEvent::Layout(info) if from_loading => {
                 if let Some(l) = &mut t.loading {
                     if let (Kind::New, Some(y)) = (l.kind, info.anchor) {
-                        l.scroll = (0.0, y);
+                        l.target = (0.0, y);
                     }
-                    let limit = limits(&info);
-                    l.scroll = Scroll::at(l.scroll.0, l.scroll.1, limit).offset();
+                    l.scroll = Scroll::at(l.target.0, l.target.1, limits(&info)).offset();
                     l.info = Some(info);
                 }
                 if active {
@@ -986,6 +1195,7 @@ impl Browser {
             PageEvent::Layout(info) => {
                 if let Some(s) = &mut t.shown {
                     s.next = Some(info);
+                    s.next_scroll = s.next_scroll.or(s.target);
                 }
                 if active {
                     self.refresh_tiles();
@@ -1006,6 +1216,24 @@ impl Browser {
             }
             PageEvent::Update(command, update) => self.on_update(index, from_loading, command, update, now),
             PageEvent::LinkRect(r) => self.found_link = Some(r),
+            PageEvent::Frozen(frozen) if !active && !from_loading => {
+                t.frozen = frozen;
+                if frozen {
+                    // It can be discarded now.
+                    t.held = None;
+                }
+            }
+            PageEvent::Parting(hold, forms) if !active && t.loading.is_none() => {
+                if hold.is_none() {
+                    t.save_scroll();
+                    if let Some(s) = t.shown.take() {
+                        t.rest = Some(Rest { url: s.info.url.clone(), title: s.info.title.clone(), forms });
+                    }
+                    t.memory = PageMemory::default();
+                    t.frozen = false;
+                    self.swept = false;
+                }
+            }
             PageEvent::Memory(m) if !from_loading || t.shown.is_none() => t.memory = m,
             _ => {}
         }
@@ -1082,10 +1310,12 @@ impl Browser {
             },
             Update::ScrollTo(x, y) => match (&mut t.loading, &mut t.shown) {
                 (Some(l), _) if from_loading => {
+                    l.target = (x, y);
                     l.scroll = l.info.as_ref().map_or((x, y), |i| Scroll::at(x, y, limits(i)).offset());
                     self.refresh_tiles();
                 }
                 (_, Some(s)) => {
+                    s.target = None;
                     if s.next.is_some() {
                         s.next_scroll = Some((x, y));
                     } else {
@@ -1173,6 +1403,8 @@ impl Browser {
             kind,
             info: Some(mut info),
             scroll,
+            target,
+            posted,
             mut live,
             moves,
             ..
@@ -1215,6 +1447,8 @@ impl Browser {
             }
         }
         t.memory = PageMemory::default();
+        t.rest = None;
+        t.frozen = false;
         let asked = info.viewport;
         let limit = limits(&info);
         page.show(info.layout);
@@ -1232,6 +1466,8 @@ impl Browser {
             info,
             next: None,
             next_scroll: None,
+            target: Some(target).filter(|t| *t != scroll),
+            posted,
             asked,
             scroll: Scroll::at(scroll.0, scroll.1, limit),
             live,
@@ -1265,6 +1501,7 @@ impl Browser {
         if (x, y) != s.scroll.offset() {
             s.scroll.jump(x, y);
         }
+        s.target = s.target.filter(|t| *t != (x, y));
         // The URL may have got another fragment since the page was loaded.
         next.url = std::mem::take(&mut s.info.url);
         s.live.overlay = std::mem::take(&mut next.overlay);
@@ -1456,6 +1693,7 @@ impl Browser {
         self.acted_at.get_or_insert(now);
         if let Some(s) = self.shown_mut() {
             s.touched = Some(now);
+            s.target = None;
         }
     }
 
@@ -1541,7 +1779,7 @@ impl Browser {
             self.sync_address();
         }
         match zone {
-            Some(Zone::Tab(i)) => self.select_tab(i),
+            Some(Zone::Tab(i)) => self.select_tab(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
             Some(Zone::Back) => self.traverse(-1, now),
@@ -1616,6 +1854,7 @@ impl Browser {
 
     fn scroll_now(&mut self, (dx, dy): (f32, f32), notched: bool, now: Instant) {
         let Some(s) = self.shown_mut() else { return };
+        s.target = None;
         if notched {
             s.scroll.ease_by(dx, dy, now);
         } else if s.scroll.by(dx, dy) {
@@ -1626,6 +1865,7 @@ impl Browser {
     /// Scrolls at a constant speed (CSS px per second), for measurements.
     pub fn glide(&mut self, dy: f32, speed: f32, now: Instant) {
         if let Some(s) = self.shown_mut() {
+            s.target = None;
             s.scroll.glide(dy, speed, now);
         }
     }
@@ -1634,6 +1874,7 @@ impl Browser {
     pub fn scroll_to(&mut self, y: f32, now: Instant) {
         if let Some(s) = self.shown_mut() {
             let x = s.scroll.offset().0;
+            s.target = None;
             s.scroll.jump(x, y);
             self.after_move(now);
         }
@@ -1681,7 +1922,7 @@ impl Browser {
             }
             Key::Tab if mods.ctrl => {
                 let step = if mods.shift { count - 1 } else { 1 };
-                self.select_tab((self.active + step) % count);
+                self.select_tab((self.active + step) % count, now);
             }
             Key::Left if mods.alt && !editing => self.traverse(-1, now),
             Key::Right if mods.alt && !editing => self.traverse(1, now),
@@ -1694,9 +1935,9 @@ impl Browser {
                 "]" => self.traverse(1, now),
                 "d" => return self.shortcut(&Key::F(12), Mods::default(), now),
                 d if matches!(d.as_bytes(), [b'1'..=b'8']) => {
-                    self.select_tab((d.as_bytes()[0] - b'1') as usize)
+                    self.select_tab((d.as_bytes()[0] - b'1') as usize, now)
                 }
-                "9" => self.select_tab(count - 1),
+                "9" => self.select_tab(count - 1, now),
                 _ => return None,
             },
             _ => return None,
@@ -1788,6 +2029,7 @@ impl Browser {
     /// Keys that scroll.
     fn scroll_key(&mut self, key: &Key, mods: Mods, now: Instant) {
         let Some(s) = self.shown_mut() else { return };
+        s.target = None;
         // Keep some of the old view in sight.
         let page = (s.info.viewport.height * 0.875).max(LINE);
         let x = s.scroll.offset().0;
@@ -1887,41 +2129,28 @@ impl Browser {
         let bounds = f.bounds();
 
         self.gaps = Gaps::default();
-        match self.tabs.get(self.active).and_then(|t| t.shown.as_ref()) {
-            Some(s) => {
-                let view = view_of(&s.info, s.scroll.offset(), area);
-                let i = &s.info;
-                let spots = i.scene.spots(&visible(view, i.content_px));
-                let Tiles { cache, layers, .. } = &mut self.tiles;
-                for key in spots.iter().flat_map(|s| [s.key, s.before]).flatten() {
-                    cache.unpack(&key);
-                }
-                self.gaps = compose_page(
-                    &mut f,
-                    area,
-                    cache,
-                    &spots,
-                    i.content_px,
-                    (view.x, view.y),
-                    i.background,
-                );
-                match i.scene.layers() {
-                    Some(all) => {
-                        for (rect, key) in all {
-                            match layers.get(&key) {
-                                Some(tile) => compose_layer(&mut f, area, rect, tile),
-                                None => self.gaps.missing += 1,
-                            }
-                        }
-                    }
-                    None => self.gaps.missing += 1,
-                }
+        self.showing = Showing::Page;
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            let view = t.shown.as_ref().map(|s| view_of(&s.info, s.scroll.offset(), area));
+            let whole = t.shown.as_ref().zip(view).is_some_and(|(s, v)| self.tiles.complete(&s.info, v));
+            // The picture is of use until the page is painted or was scrolled.
+            let same = |p: &Picture| !whole && view.is_none_or(|v| p.scroll == (v.x, v.y));
+            t.picture = t.picture.take().filter(same);
+            if t.picture.as_ref().is_some_and(|p| p.draw(&mut f, area)) {
+                self.gaps.missing = 1;
+                self.showing = Showing::Picture;
+            } else if let Some((s, view)) = t.shown.as_ref().zip(view) {
+                self.gaps = compose(&mut f, area, &mut self.tiles, &s.info, view);
                 draw_overlay(&mut f, area, (view.x, view.y), &s.live.overlay, self.scale);
-                if let Some(bar) = scrollbar(area, view.y, i.content_px.1 as i32, self.scale) {
+                if let Some(bar) = scrollbar(area, view.y, s.info.content_px.1 as i32, self.scale) {
                     f.blend_rect(bar, area, 0x7030_3030);
                 }
+            } else {
+                f.fill(area, bounds, 0xffff_ffff);
+                self.showing = Showing::Nothing;
             }
-            None => f.fill(area, bounds, 0xffff_ffff),
+        } else {
+            f.fill(area, bounds, 0xffff_ffff);
         }
 
         if let (Some((r, rows)), Some(s)) = (self.popup_rect(), self.shown()) {
@@ -1976,6 +2205,17 @@ impl Browser {
 
     /// Records the times of the frame that [`draw`](Self::draw) composed.
     pub fn frame_done(&mut self, started: Instant, presented: Instant, period: Duration) {
+        if let Some(e) = &mut self.entered {
+            let after = presented.saturating_duration_since(e.at);
+            let page = self.showing == Showing::Page && self.gaps == Gaps::default();
+            if page || self.showing == Showing::Picture {
+                e.first.get_or_insert(after);
+            }
+            if let (true, Some(first)) = (page, e.first) {
+                self.returns.push(Return { from: e.from, first, live: after });
+                self.entered = None;
+            }
+        }
         let sample = FrameSample {
             started,
             presented,
@@ -2019,12 +2259,49 @@ impl Browser {
             let title: String = t.title.chars().take(28).collect();
             let mark = if i == self.active { "*" } else { " " };
             out.push(format!(
-                "{mark}{} {title}: {:.1} MB",
+                "{mark}{} {title}: {:.1} MB, {}",
                 i + 1,
-                mb(crate::script::total(&t.page) + t.tiles)
+                mb(crate::script::total(&t.page) + t.tiles),
+                t.state.name()
             ));
         }
         out
+    }
+}
+
+/// Draws what is painted of a page.
+fn compose(f: &mut Frame, area: PxRect, tiles: &mut Tiles, info: &LayoutInfo, view: PxRect) -> Gaps {
+    let spots = info.scene.spots(&visible(view, info.content_px));
+    let Tiles { cache, layers, .. } = tiles;
+    for key in spots.iter().flat_map(|s| [s.key, s.before]).flatten() {
+        cache.unpack(&key);
+    }
+    let mut gaps = compose_page(f, area, cache, &spots, info.content_px, (view.x, view.y), info.background);
+    let Some(all) = info.scene.layers() else {
+        gaps.missing += 1;
+        return gaps;
+    };
+    for (rect, key) in all {
+        match layers.get(&key) {
+            Some(tile) => compose_layer(f, area, rect, tile),
+            None => gaps.missing += 1,
+        }
+    }
+    gaps
+}
+
+/// Of the tabs that may be asked to give up memory and for which `fits` is
+/// true, the one that was not used for the longest time.
+fn oldest(tabs: &mut [Tab], active: usize, now: Instant, fits: impl Fn(&Tab) -> bool) -> Option<&mut Tab> {
+    let spare = tabs.iter_mut().enumerate().filter(|(i, t)| *i != active && t.is_spare(now) && fits(t));
+    spare.min_by_key(|(_, t)| t.used).map(|(_, t)| t)
+}
+
+/// Asks the page of a tab whether it can be dropped. Its answer does that.
+fn discard(t: &mut Tab, now: Instant) {
+    t.held = Some(now + HELD);
+    if let Some(s) = t.shown.as_ref().filter(|s| !s.posted) {
+        s.page.part();
     }
 }
 
