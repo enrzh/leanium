@@ -91,6 +91,18 @@ earlier ones export, so keep the public surface small and documented.
   with `tiny-skia`; PNG encode. Text runs carry glyph ids and positions; font
   loading and glyph outlines are owned here.
 
+## Crate contracts for milestone 1, wave 2
+
+- `lean_layout`: builds the box tree from `Document` + `StyleMap` (anonymous
+  boxes, `display: contents`, pseudo-elements, list markers), lays it out
+  (block and inline formatting contexts with line breaking, floats, positioned
+  boxes, tables, flex, grid, replaced elements) and emits a `lean_paint::DisplayList`
+  in correct paint order. Measures text through `lean_paint::FontContext`.
+  Exposes the document size for scrolling and hit-testing data for later.
+- `lean_shell`: the `leanium` binary. Loads a URL (document, stylesheets,
+  images, in parallel off the main thread), runs the pipeline and writes a
+  PNG. `--stats` prints per-stage timings and memory.
+
 ## Engineering rules
 
 - Each change keeps `cargo test -p <crate>` green and adds tests for new behaviour.

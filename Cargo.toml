@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lean_dom", "crates/lean_net", "crates/lean_style", "crates/lean_paint"]
+members = ["crates/lean_dom", "crates/lean_net", "crates/lean_style", "crates/lean_paint", "crates/lean_layout", "crates/lean_shell"]
 
 [workspace.package]
 version = "0.0.1"
