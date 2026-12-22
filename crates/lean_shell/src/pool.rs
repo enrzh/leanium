@@ -1,7 +1,8 @@
 //! A bounded pool of fetch threads.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use lean_net::Client;
@@ -16,6 +17,28 @@ pub(crate) struct Job {
     pub timeout: Duration,
 }
 
+/// Wakes a thread that waits for one of several things to arrive.
+#[derive(Clone, Default)]
+pub(crate) struct Wake(Arc<(Mutex<bool>, Condvar)>);
+
+impl Wake {
+    /// Something has arrived.
+    pub fn wake(&self) {
+        *self.0 .0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.0 .1.notify_one();
+    }
+
+    /// Waits until something arrives, or has since the last call.
+    pub fn wait(&self, most: Duration) {
+        let news = self.0 .0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut news = match self.0 .1.wait_timeout_while(news, most, |n| !*n) {
+            Ok((news, _)) => news,
+            Err(e) => e.into_inner().0,
+        };
+        *news = false;
+    }
+}
+
 type Fetched = Result<SubresourceResponse, String>;
 
 /// Fetch threads that outlive a single batch: results come back one by one,
@@ -24,16 +47,25 @@ pub(crate) struct Fetcher<T, R = SubresourceResponse> {
     jobs: mpsc::Sender<(T, Job, Arc<PageSecurity>)>,
     page: Arc<PageSecurity>,
     results: mpsc::Receiver<(T, Result<R, String>)>,
+    /// Starts another thread.
+    start: Box<dyn Fn() + Send>,
+    /// How many there are, and how many there may be.
+    threads: Cell<usize>,
+    workers: usize,
+    /// Jobs that wait or are being worked on.
+    busy: Arc<AtomicUsize>,
+    wake: Wake,
 }
 
 impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
-    /// Starts `workers` threads. They end when the fetcher is dropped; a
+    /// Starts up to `workers` threads as they are needed. They end when the
+    /// fetcher is dropped; a
     /// request in flight finishes in the background and is thrown away.
-    pub fn new(client: &Arc<Client>, page: &Arc<PageSecurity>, budget: &Arc<Budget>, workers: usize) -> Self
+    pub fn new(client: &Arc<Client>, page: &Arc<PageSecurity>, budget: &Arc<Budget>, workers: usize, wake: &Wake) -> Self
     where
         R: From<SubresourceResponse>,
     {
-        Self::with(client, page, budget, workers, |_, response| Ok(response.into()))
+        Self::with(client, page, budget, workers, wake, |_, response| Ok(response.into()))
     }
 
     /// The same, with work to do on each response before it is handed over.
@@ -42,29 +74,41 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         page: &Arc<PageSecurity>,
         budget: &Arc<Budget>,
         workers: usize,
+        wake: &Wake,
         prepare: fn(&Job, SubresourceResponse) -> Result<R, String>,
     ) -> Self {
         let (jobs, queue) = mpsc::channel::<(T, Job, Arc<PageSecurity>)>();
         let (tx, results) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
-        for _ in 0..workers.max(1) {
+        let busy = Arc::new(AtomicUsize::new(0));
+        let (client, budget, theirs, counter) = (client.clone(), budget.clone(), wake.clone(), busy.clone());
+        let start = Box::new(move || {
             let (client, budget, queue, tx) = (client.clone(), budget.clone(), queue.clone(), tx.clone());
+            let (wake, busy) = (theirs.clone(), counter.clone());
             std::thread::spawn(move || loop {
                 // The lock is held while waiting, which is fine: the others
                 // wait for the same thing.
                 let next = queue.lock().map(|q| q.recv());
                 let Ok(Ok((tag, job, page))) = next else { break };
                 let result = fetch_one(&client, &page, &job, &budget).and_then(|r| prepare(&job, r));
+                busy.fetch_sub(1, Ordering::Relaxed);
                 if tx.send((tag, result)).is_err() {
                     break;
                 }
+                wake.wake();
             });
-        }
-        Fetcher { jobs, page: page.clone(), results }
+        });
+        let (threads, workers) = (Cell::new(0), workers.max(1));
+        Fetcher { jobs, page: page.clone(), results, start, threads, workers, busy, wake: wake.clone() }
     }
 
     /// Queues a request.
     pub fn submit(&self, tag: T, job: Job) {
+        let waiting = self.busy.fetch_add(1, Ordering::Relaxed);
+        if waiting >= self.threads.get() && self.threads.get() < self.workers {
+            self.threads.set(self.threads.get() + 1);
+            (self.start)();
+        }
         // Cannot fail while the threads wait on the queue.
         let _ = self.jobs.send((tag, job, self.page.clone()));
     }
@@ -74,13 +118,15 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         self.page = page.clone();
     }
 
-    /// The next result, waiting at most `wait`.
+    /// The next result, waiting at most `wait`. Returns early, with nothing,
+    /// if something else arrives that has the same [`Wake`].
     pub fn next(&self, wait: Duration) -> Option<(T, Result<R, String>)> {
-        if wait.is_zero() {
-            self.results.try_recv().ok()
-        } else {
-            self.results.recv_timeout(wait).ok()
+        let mut result = self.results.try_recv().ok();
+        if result.is_none() && !wait.is_zero() {
+            self.wake.wait(wait);
+            result = self.results.try_recv().ok();
         }
+        result
     }
 }
 

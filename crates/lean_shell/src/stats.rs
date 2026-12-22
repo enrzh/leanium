@@ -135,6 +135,12 @@ pub fn stats_json(s: &StatsInput) -> String {
         )
         .uint("disk_hits", disk.disk_hits)
         .uint("disk_stores", disk.disk_stores);
+    let report = p.document.parse_report();
+    let stopped = report.stopped.map(|limit| format!("{limit:?}"));
+    let parse = JsonObject::new()
+        .string("stopped_by", stopped.as_deref().unwrap_or(""))
+        .boolean("attributes_dropped", report.attributes_dropped)
+        .uint("work", report.work);
     let mut out = JsonObject::new()
         .string("url", p.url.as_str())
         .uint("http_status", u64::from(p.status))
@@ -144,6 +150,7 @@ pub fn stats_json(s: &StatsInput) -> String {
         .uint("height", u64::from(c.height))
         .float("content_height", f64::from(c.content_height))
         .object("time_ms", times)
+        .object("parse", parse)
         .object("counts", counts)
         .object("network", network)
         .object("memory_bytes", memory);

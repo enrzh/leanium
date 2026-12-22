@@ -18,7 +18,7 @@ use lean_style::{
 use crate::fonts::{self, walk_displayed};
 use crate::options::{Budget, LoadOptions};
 use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, ResourceKind};
-use crate::pool::{Fetcher, Job};
+use crate::pool::{Fetcher, Job, Wake};
 use crate::security::{Destination, PageSecurity, SubresourceRequest};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
 use crate::warm::Known;
@@ -119,8 +119,9 @@ pub(crate) fn asset_fetcher(
     page: &Arc<PageSecurity>,
     budget: &Arc<Budget>,
     workers: usize,
+    wake: &Wake,
 ) -> AssetFetcher {
-    Fetcher::with(client, page, budget, workers, |job, response| {
+    Fetcher::with(client, page, budget, workers, wake, |job, response| {
         let response = response.into_internal();
         if !(200..300).contains(&response.status) {
             return Err(format!("HTTP {}", response.status));
@@ -318,7 +319,7 @@ pub(crate) fn load_images(
         return images;
     }
 
-    let fetcher = asset_fetcher(client, page, budget, opts.workers.min(jobs.len() + later.len()));
+    let fetcher = asset_fetcher(client, page, budget, opts.workers.min(jobs.len() + later.len()), &Wake::default());
     // Images whose results count: others were sent for ahead of time in vain.
     let mut wanted: HashSet<String> = HashSet::new();
     let mut in_flight = 0;
@@ -359,6 +360,7 @@ pub(crate) fn load_images(
     let mut fail = |url: &str, kind: ResourceKind, message: String| {
         errors.push(ResourceError { url: url.chars().take(160).collect(), kind, message });
     };
+    let give_up = Instant::now() + opts.overall_deadline;
     while in_flight > 0 {
         // Two sources of results: look at one while waiting for the other.
         let ahead = early.as_ref().filter(|_| early_in_flight > 0);
@@ -374,7 +376,7 @@ pub(crate) fn load_images(
         });
         let ((asset, result), was_early) = match next {
             Some(next) => next,
-            None if ahead.is_some() && both && started.elapsed() < opts.overall_deadline => continue,
+            None if Instant::now() < give_up => continue,
             None => break,
         };
         let (asset, result) = match asset {

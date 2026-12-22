@@ -11,7 +11,7 @@ use lean_style::{MediaQueryList, StyleContext, Url};
 use crate::fonts;
 use crate::images::{asset_fetcher, image_job, pick_image_source, Asset, AssetFetcher};
 use crate::options::{Budget, LoadOptions};
-use crate::pool::Job;
+use crate::pool::{Job, Wake};
 use crate::security::{preconnect, Destination, PageSecurity, RequestMode, SubresourceRequest};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width};
 
@@ -53,6 +53,11 @@ pub(crate) enum Known {
 }
 
 impl EarlyFonts {
+    /// A file was sent for.
+    pub fn flies(&mut self, url: &str) {
+        self.0.insert(url.to_owned(), State::Flying);
+    }
+
     /// The font of a rule is needed.
     pub fn want(&mut self, url: &str, rule: usize, source: usize) -> Known {
         match self.0.remove(url) {
@@ -116,31 +121,50 @@ fn preloaded_image(doc: &Document, link: NodeId, cx: &StyleContext) -> Option<St
     select_candidate(&set, cx.device_pixel_ratio, slot).map(|c| c.url.clone())
 }
 
-/// Looks through a fresh document: connects to the hosts it announces and
-/// sends for its preloads and first pictures. `None` if there are none.
-pub(crate) fn start(
+/// What was done ahead of time for a document so far.
+#[derive(Default)]
+pub(crate) struct Warm {
+    hosts: Vec<Url>,
+    seen: HashSet<String>,
+    /// How many files were sent for.
+    sent: usize,
+    /// Once a script has run the page may have a stricter policy, so nothing
+    /// behind the first one is sent for.
+    scripted: bool,
+}
+
+impl Warm {
+    /// Nothing more is sent for, as a script comes first.
+    pub fn stop(&mut self) {
+        self.scripted = true;
+    }
+}
+
+/// Looks through the next piece of a document: connects to the hosts that it
+/// announces, and lists its preloads and first pictures.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn look(
+    warm: &mut Warm,
     client: &Arc<Client>,
-    security: &Arc<PageSecurity>,
+    security: &PageSecurity,
     doc: &Document,
+    nodes: impl Iterator<Item = NodeId>,
     (page, base): (&Url, &Url),
     cx: &StyleContext,
     opts: &LoadOptions,
-    budget: &Arc<Budget>,
-) -> Option<Early> {
-    let mut hosts: Vec<Url> = Vec::new();
+) -> Vec<(Asset, Job)> {
+    let Warm { hosts, seen, sent, scripted } = warm;
+    let connected = hosts.len();
     let mut announce = |url: &Url| {
         if hosts.len() < MAX_HOSTS && may_connect(page, url) && hosts.iter().all(|h| h.origin() != url.origin()) {
             hosts.push(url.clone());
         }
     };
     let mut jobs: Vec<(Asset, Job)> = Vec::new();
-    let mut seen = HashSet::new();
-    // Once a script has run the page may have a stricter policy, so nothing
-    // behind the first one is sent for.
-    let mut scripted = false;
-    for node in doc.descendants(doc.root()).filter(|&n| doc.is_html_element(n)) {
+    let room = MAX_EARLY.saturating_sub(*sent);
+    for node in nodes.filter(|&n| doc.is_html_element(n)) {
         match doc.tag(node) {
-            Some(a::SCRIPT) => scripted |= opts.scripts.enabled && holds_up_the_parser(doc, node),
+            Some(a::SCRIPT) => *scripted |= opts.scripts.enabled && holds_up_the_parser(doc, node),
             Some(a::LINK) => {
                 let rel = doc.attr(node, a::REL).unwrap_or("").to_ascii_lowercase();
                 let has = |name| rel.split_ascii_whitespace().any(|r| r == name);
@@ -159,7 +183,7 @@ pub(crate) fn start(
                 announce(&url);
                 // Style sheets and scripts that are preloaded are nearly
                 // always in the document too, and those are sent for already.
-                if !has("preload") || scripted || jobs.len() >= MAX_EARLY || seen.contains(url.as_str()) {
+                if !has("preload") || *scripted || jobs.len() >= room || seen.contains(url.as_str()) {
                     continue;
                 }
                 match &*kind {
@@ -183,7 +207,7 @@ pub(crate) fn start(
                     _ => {}
                 }
             }
-            Some(a::IMG) if opts.load_images && !scripted && jobs.len() < MAX_EARLY => {
+            Some(a::IMG) if opts.load_images && !*scripted && jobs.len() < room => {
                 let lazy = doc.attr(node, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"));
                 let url = pick_image_source(doc, node, cx).filter(|_| !lazy);
                 let Some(url) = url.and_then(|h| resolve_url(Some(base), &h)) else { continue };
@@ -195,23 +219,29 @@ pub(crate) fn start(
         }
     }
     let fetched: HashSet<_> = jobs.iter().map(|j| j.1.request.url.origin()).collect();
-    for host in hosts.iter().filter(|h| !fetched.contains(&h.origin())) {
+    for host in hosts[connected..].iter().filter(|h| !fetched.contains(&h.origin())) {
         preconnect(client, security, host);
     }
-    if jobs.is_empty() {
-        return None;
+    *sent += jobs.len();
+    jobs
+}
+
+impl Early {
+    pub fn new(client: &Arc<Client>, security: &Arc<PageSecurity>, budget: &Arc<Budget>, wake: &Wake) -> Early {
+        let fetcher = asset_fetcher(client, security, budget, WORKERS, wake);
+        Early { fetcher, in_flight: 0, images: Vec::new(), fonts: EarlyFonts::default() }
     }
-    let fetcher = asset_fetcher(client, security, budget, WORKERS.min(jobs.len()));
-    let mut early = Early { fetcher, in_flight: jobs.len(), images: Vec::new(), fonts: EarlyFonts::default() };
-    for (asset, job) in jobs {
+
+    /// Sends for something that [`look`] has found.
+    pub fn send(&mut self, asset: Asset, job: Job) {
         match &asset {
-            Asset::EarlyFont(url) => drop(early.fonts.0.insert(url.clone(), State::Flying)),
-            Asset::Image(url) => early.images.push(url.clone()),
+            Asset::EarlyFont(url) => self.fonts.flies(url),
+            Asset::Image(url) => self.images.push(url.clone()),
             Asset::Font { .. } => {}
         }
-        early.fetcher.submit(asset, job);
+        self.in_flight += 1;
+        self.fetcher.submit(asset, job);
     }
-    Some(early)
 }
 
 #[cfg(test)]

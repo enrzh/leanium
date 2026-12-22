@@ -1,21 +1,24 @@
 //! `PageLoader`: document, style sheets, styles and images of one page.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use lean_dom::{parse_html_with, ParseOptions};
 use lean_net::{Client, ClientConfig, MemoryCookieJar};
 use lean_style::{compute_styles_with, StyleContext, StyleMap, Url};
 
-use crate::css::{document_base, load_sheets, sheet_signature, CssCache};
+use crate::arrive::{Ask, Incoming};
+use crate::css::{document_base, load_sheets};
 use crate::images::load_images;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{
     LoadCounts, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
 };
-use crate::scripts::{plan, run_scripts, start_fetches, ScriptInput, ScriptOutcome};
-use crate::security::{fetch_document, PageSecurity, ScriptContext};
+use crate::script_host::Services;
+use crate::scripts::loading::{Advance, Loading, Start};
+use crate::scripts::run_scripts;
+use crate::security::{PageSecurity, ScriptContext};
 use crate::urls::parse_input_url;
 
 /// Loads pages. Sub-resources are fetched on a bounded pool of threads.
@@ -71,9 +74,9 @@ impl PageLoader {
 
     /// Loads a page: `http(s):`, `file:` or `data:` URL, or a file path.
     ///
-    /// Stages: fetch the document, parse it (the HTTP charset is the encoding
-    /// hint), fetch style sheets in parallel waves, run the scripts (see
-    /// `scripts.rs`; their files travel with the sheets), compute styles for the
+    /// Stages: fetch the document and parse it as it arrives, sending for style
+    /// sheets, scripts and the first images on the way and running scripts
+    /// where they stand (see `scripts.rs`); compute styles for the
     /// load viewport (kept for the first [`style`] call), then fetch images
     /// in parallel. Failures of sub-resources land in [`LoadedPage::errors`];
     /// only a failing document is an `Err`.
@@ -84,24 +87,18 @@ impl PageLoader {
         let mut errors: Vec<ResourceError> = Vec::new();
         let mut timings = Timings::default();
 
-        // Document.
-        let fetched = fetch_document(
-            &self.client,
-            &url,
-            opts.initiator.as_ref(),
-            None,
-            opts.overall_deadline,
-            opts.max_document_bytes,
-        )
-        .map_err(|message| PageError::Fetch {
-            url: url.to_string(),
-            message,
-        })?;
-        let resp = fetched.response;
-        timings.fetch_document = started.elapsed();
-        let network = matches!(url.scheme(), "http" | "https");
-        budget.record_document(resp.body.len(), network);
-        let status = resp.status;
+        // The document. It is parsed as it arrives.
+        let failed = |message| PageError::Fetch { url: url.to_string(), message };
+        let ask = Ask {
+            url: &url,
+            initiator: opts.initiator.as_ref(),
+            post: None,
+            timeout: opts.overall_deadline,
+            max_bytes: opts.max_document_bytes,
+        };
+        let (head, space, mut incoming) = Incoming::open(&self.client, ask).map_err(failed)?;
+        incoming.check(head.charset.as_deref()).map_err(failed)?;
+        let status = head.status;
         if status >= 400 {
             errors.push(ResourceError {
                 url: url.to_string(),
@@ -109,120 +106,120 @@ impl PageLoader {
                 message: format!("HTTP {status}"),
             });
         }
-        let final_url = lean_style::Url::parse(&resp.final_url).unwrap_or_else(|_| url.clone());
-        let mut security = PageSecurity::new(&final_url, &resp.headers, fetched.address_space);
+        let final_url = lean_style::Url::parse(&head.final_url).unwrap_or_else(|_| url.clone());
+        let security = PageSecurity::new(&final_url, &head.headers, space);
         let scripting = opts.scripts.enabled && security.allows_scripts();
-
-        // Parse.
-        let t = Instant::now();
-        let mut document = parse_html_with(
-            &resp.body,
-            &ParseOptions {
-                encoding_hint: resp.charset.as_deref(),
-                scripting,
-            },
-        );
-        drop(resp);
-        security.add_meta(&document);
-        security.sanitize(&mut document);
-        let mut security = Arc::new(security);
-        timings.parse = t.elapsed();
-        let mut base_url = document_base(&document, &final_url);
-
-        // Style sheets.
+        let page = ScriptContext { security: Arc::new(security), cookies: self.cookies.clone() };
         let vp = opts.viewport;
         let cx = context(&final_url, vp);
-        let plan = scripting
-            .then(|| plan(&document, &base_url, &security))
-            .flatten();
-        let fetcher = plan
-            .as_ref()
-            .map(|p| start_fetches(p, &self.client, &security, &budget, opts));
-        budget.keep_early(crate::warm::start(&self.client, &security, &document, (&final_url, &base_url), &cx, opts, &budget));
-        let t = Instant::now();
-        let mut cache = CssCache::new();
-        let mut css = load_sheets(
-            &self.client,
-            &security,
-            &document,
-            &base_url,
-            &cx,
+        let services = Rc::new(RefCell::new(Services::new(page)));
+        let start = Start {
+            client: &self.client,
+            budget: &budget,
             opts,
-            &budget,
-            &mut errors,
-            &mut cache,
-            plan.is_some(),
-        );
-        timings.fetch_css = t.elapsed();
+            page_url: &final_url,
+            cx: &cx,
+            services: &services,
+        };
+        let (mut loading, mut document) = Loading::new(start, incoming, head.charset, false);
+        let patience = Duration::from_millis(50);
+        let engine = loop {
+            match loading.advance(&mut document, None, patience) {
+                Advance::Engine => break true,
+                Advance::Done => break false,
+                Advance::Moved | Advance::Waiting => {}
+            }
+        };
 
-        // Scripts.
-        let mut scripts = None;
-        let mut fonts = None;
-        timings.to_load = started.elapsed();
-        if let (Some(plan), Some(fetcher)) = (plan, fetcher) {
+        // Scripts, taking turns with the parser.
+        let mut outcome = None;
+        let mut left = Some(loading);
+        if engine {
             let t = Instant::now();
-            let input = ScriptInput {
-                plan,
-                page_url: &final_url,
-                page: ScriptContext { security: security.clone(), cookies: self.cookies.clone() },
-                cx: &cx,
-                opts,
-                fetcher,
-                sheets: css.sheets,
-                css: std::mem::take(&mut cache),
-            };
-            let result = run_scripts(document, input, &mut errors);
-            let mut outcome = result.unwrap_or_else(|failed| {
-                let (message, document) = *failed;
-                errors.push(ResourceError {
-                    url: final_url.to_string(),
-                    kind: ResourceKind::Script,
-                    message: format!("scripts did not run: {message}"),
-                });
-                ScriptOutcome::without_scripts(document)
-            });
-            document = outcome.document;
-            css.sheets = outcome.sheets;
-            // Scripts can add policies, but not take any away.
-            security = outcome.security.unwrap_or(security);
-            base_url = document_base(&document, &final_url);
-            if base_url != final_url && !security.allows_base(&base_url) {
-                base_url = final_url.clone();
+            let result = left.take().map(|l| run_scripts(document, l, &final_url, &cx, opts, services.clone()));
+            match result {
+                Some(Ok(mut done)) => {
+                    document = std::mem::take(&mut done.document);
+                    (timings.scripts, outcome) = (t.elapsed(), Some(done));
+                }
+                Some(Err(failed)) => {
+                    let failed = *failed;
+                    (document, left) = (failed.document, failed.loading);
+                    errors.push(ResourceError {
+                        url: final_url.to_string(),
+                        kind: ResourceKind::Script,
+                        message: format!("scripts did not run: {}", failed.message),
+                    });
+                }
+                None => document = lean_dom::Document::new(),
             }
-            if outcome.signature != Some(sheet_signature(&document)) {
-                cache = outcome.css;
-                css = load_sheets(
-                    &self.client,
-                    &security,
-                    &document,
-                    &base_url,
-                    &cx,
-                    opts,
-                    &budget,
-                    &mut errors,
-                    &mut cache,
-                    false,
-                );
+        }
+        let t = Instant::now();
+        if let Some(l) = &mut left {
+            while !l.is_parsed() {
+                l.advance(&mut document, None, patience);
             }
-            // SEAM: incremental restyling. `outcome.mutations` lists what the
+            while l.is_busy() {
+                if !l.receive() {
+                    l.wake.wait(patience);
+                }
+            }
+        }
+        let times = left.map(|l| (l.arrived, l.parse_time)).or(outcome.as_ref().and_then(|o| o.timings));
+        if let Some((arrived, parse)) = times {
+            timings.fetch_document = arrived.map(|a| a - started).unwrap_or_default();
+            timings.parse = parse;
+        }
+        let mut cache = {
+            let services = &mut *services.borrow_mut();
+            if let Some(message) = services.failure.take() {
+                return Err(failed(message));
+            }
+            errors.append(&mut services.errors);
+            std::mem::take(&mut services.css)
+        };
+
+        // What the page is now. Scripts can add policies, but not take any away.
+        let security = services.borrow().page.security.clone();
+        let mut base_url = document_base(&document, &final_url);
+        if base_url != final_url && !security.allows_base(&base_url) {
+            base_url = final_url.clone();
+        }
+        let mut late_fetches = 0;
+        let sheets = match &mut outcome {
+            Some(done) if done.fresh => std::mem::take(&mut done.sheets),
+            _ => {
+                let client = &self.client;
+                let css =
+                    load_sheets(client, &security, &document, &base_url, &cx, opts, &budget, &mut errors, &mut cache, false);
+                late_fetches = css.late_fetches;
+                css.sheets
+            }
+        };
+        drop(cache);
+        timings.fetch_css = t.elapsed();
+        timings.to_load = started.elapsed();
+        let mut fonts = None;
+        let scripts = outcome.map(|mut done| {
+            // SEAM: incremental restyling. `done.mutations` lists what the
             // scripts changed. The styles below are computed from scratch, as
             // none exist yet; once they are computed before the scripts (to
             // start image requests early), pass both to `lean_style` here.
-            drop(outcome.mutations);
-            outcome.report.restyles = 1;
-            scripts = Some(outcome.report);
-            fonts = outcome.fonts;
-            let loaded = outcome.loaded.map(|at| at - started);
-            timings.to_load = loaded.unwrap_or_else(|| started.elapsed());
-            timings.scripts = t.elapsed();
-        }
+            drop(done.mutations);
+            done.report.restyles = 1;
+            fonts = done.fonts;
+            if let Some(at) = done.loaded {
+                timings.to_load = at - started;
+            }
+            done.report
+        });
         if scripting {
             clear_noscript(&mut document);
         }
 
         // Styles, needed here to find `background-image` URLs.
         let t = Instant::now();
-        let styles = compute_styles_with(&document, &cx, &css.sheets);
+        let styles = compute_styles_with(&document, &cx, &sheets);
         timings.style = t.elapsed();
 
         // Images.
@@ -245,9 +242,9 @@ impl PageLoader {
         let counts = LoadCounts {
             bytes_downloaded: budget.downloaded(),
             resources_requested: budget.requested(),
-            stylesheets: css.sheets.sheets().count(),
-            rules: css.sheets.sheets().map(|s| s.rule_count()).sum(),
-            css_late_fetches: css.late_fetches,
+            stylesheets: sheets.sheets().count(),
+            rules: sheets.sheets().map(|s| s.rule_count()).sum(),
+            css_late_fetches: late_fetches,
             images: images.len(),
         };
         Ok(LoadedPage {
@@ -255,7 +252,7 @@ impl PageLoader {
             status,
             document,
             base_url,
-            sheets: css.sheets,
+            sheets,
             images,
             timings,
             counts,

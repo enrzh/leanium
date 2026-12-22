@@ -835,7 +835,7 @@ fn echo(rest: impl Fn(&Seen) -> Reply + Clone + Send + Sync + 'static) -> World 
     })
 }
 
-const OUT: &str = "<title></title><script nonce=n>const out = [], put = (...x) => { out.push(x.join(' ')); document.title = out.join('|') };</script>";
+const OUT: &str = "<title></title><body><script nonce=n>const out = [], put = (...x) => { out.push(x.join(' ')); document.title = out.join('|') };</script>";
 
 #[test]
 fn request_options_of_scripts_are_kept() {

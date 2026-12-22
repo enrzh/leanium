@@ -7,8 +7,9 @@
 //! * [`PageLoader::load`] fetches the document, style sheets (with `@import`s)
 //!   and images, the sub-resources in parallel on a bounded thread pool, and
 //!   returns a [`LoadedPage`].
-//!   Scripts run in between, after the whole document is parsed and the style
-//!   sheets are there (`scripts.rs`).
+//!   The document is parsed as it arrives (`arrive.rs`, `feed.rs`), and what it
+//!   needs is sent for at once (`loading.rs`). Scripts run where they stand
+//!   (`scripts.rs`).
 //! * [`security`] decides what may be loaded, read and run: origins, CORS,
 //!   cookies, private networks, mixed content, integrity and content policies.
 //! * [`style`] gives the [`StyleMap`](lean_style::StyleMap).
@@ -21,9 +22,11 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod arrive;
 mod clock;
 mod computed;
 mod css;
+mod feed;
 mod fonts;
 mod images;
 mod incremental;
@@ -35,6 +38,7 @@ mod pipeline;
 mod pool;
 mod relief;
 mod render;
+mod scan;
 mod script_host;
 mod scripts;
 pub mod security;

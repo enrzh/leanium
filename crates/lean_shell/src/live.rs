@@ -6,12 +6,12 @@
 //! one place. Only the order of things is different here.
 
 use super::*;
+use crate::images::Asset;
 use lean_js::{JsMemory, JsValue};
+use loading::{Course, Phase};
 
-/// The plan of a page that has event handlers but no `<script>`.
-pub(crate) fn no_scripts() -> Plan {
-    Plan { scripts: Vec::new(), import_maps: Vec::new(), preloads: Vec::new(), nonce: String::new() }
-}
+/// The parser gives way to other work after this time.
+const PARSE_SLICE: Duration = Duration::from_millis(8);
 
 /// The scripts of a page and their event loop.
 pub(crate) struct Live<'a> {
@@ -30,13 +30,8 @@ pub(crate) struct Live<'a> {
 
 impl<'a> Live<'a> {
     /// Starts the engine. A failure gives the document back.
-    pub fn new(input: DriverInput<'a>) -> Result<Live<'a>, Box<(String, Document)>> {
+    pub fn new(input: DriverInput<'a>) -> Result<Live<'a>, Box<Failed<'a>>> {
         Ok(Live { d: Driver::start(input)?, course: None, waiting: false, loaded: false, stirred: true, timer: None })
-    }
-
-    /// The policies now: scripts can add some.
-    pub fn security(&self) -> &Arc<PageSecurity> {
-        &self.d.security
     }
 
     pub fn js(&self) -> &JsRuntime {
@@ -53,7 +48,7 @@ impl<'a> Live<'a> {
         self.d.left = self.d.opts.scripts.budget;
         self.d.services.borrow_mut().layout_time = Duration::ZERO;
         // Kept for the report of a load; a live page has no end.
-        self.d.errors.truncate(1000);
+        self.d.services.borrow_mut().errors.truncate(1000);
         self.stirred = true;
     }
 
@@ -78,7 +73,7 @@ impl<'a> Live<'a> {
     /// Gets ready to run the scripts of the document.
     pub fn begin_document(&mut self) {
         self.renew();
-        self.course = Some(self.d.begin_document());
+        self.course = Some(self.d.begin_document(Some(PARSE_SLICE)));
     }
 
     /// Runs the next script of the document, or waits for it for `wait`.
@@ -98,13 +93,31 @@ impl<'a> Live<'a> {
     /// Whether only scripts are left that run after the document is parsed
     /// (`defer`, modules).
     pub fn only_deferred(&self) -> bool {
-        self.course.as_ref().is_none_or(|c| c.phase == When::Deferred)
+        self.course.as_ref().is_none_or(|c| c.phase == Phase::Deferred)
+    }
+
+    /// The document, while it is not complete with its style sheets.
+    pub fn loading(&self) -> Option<&Loading<'a>> {
+        self.d.loading.as_ref()
+    }
+
+    /// Waits for a missing style sheet for `wait`.
+    pub fn await_sheets(&mut self, wait: Duration) {
+        if let Some(l) = &mut self.d.loading {
+            l.receive();
+            l.await_sheets(wait);
+        }
+    }
+
+    /// The images and fonts to be sent for since the last call.
+    pub fn take_assets(&mut self) -> Vec<(Asset, Job)> {
+        self.d.loading.as_mut().map(|l| std::mem::take(&mut l.assets)).unwrap_or_default()
     }
 
     /// Handles what has arrived and what is due, for about `slice` at most.
     /// With `timers` off, only the network is served.
     pub fn turn(&mut self, slice: Duration, timers: bool, now: Instant) {
-        if self.d.in_flight > 0 || !self.d.answers.is_empty() {
+        if self.d.orders.in_flight > 0 || !self.d.answers.is_empty() {
             self.renew();
             self.d.deliver();
             let end = now + slice;
@@ -114,6 +127,14 @@ impl<'a> Live<'a> {
         if self.course.is_some() {
             let end = now + slice;
             while self.step_document(Duration::ZERO) == Step::Ran && Instant::now() < end {}
+        }
+        if self.course.is_none() {
+            if let Some(l) = &mut self.d.loading {
+                l.receive();
+                if !l.is_busy() && l.assets.is_empty() {
+                    self.d.loading = None;
+                }
+            }
         }
         if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
             self.loaded = true;
@@ -155,7 +176,7 @@ impl<'a> Live<'a> {
 
     /// Requests under way.
     pub fn in_flight(&self) -> usize {
-        self.d.in_flight
+        self.d.orders.in_flight + usize::from(self.d.loading.as_ref().is_some_and(Loading::is_busy))
     }
 
     pub fn loaded(&self) -> bool {
@@ -176,11 +197,11 @@ impl<'a> Live<'a> {
         std::mem::take(&mut self.d.mutations)
     }
 
-    /// Replaces the fetch threads by fewer, bound to the policies of now. Only
-    /// without requests under way.
-    pub fn shrink_pool(&mut self, make: impl FnOnce(&Arc<PageSecurity>) -> Fetcher<Tag>) {
-        if self.d.in_flight == 0 {
-            self.d.fetcher = make(&self.d.security);
+    /// Ends the fetch threads. From now on there are fewer. Only without requests
+    /// under way.
+    pub fn shrink_pool(&mut self, workers: usize) {
+        if self.d.orders.in_flight == 0 {
+            self.d.orders.rest(workers);
         }
     }
 

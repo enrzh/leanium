@@ -33,17 +33,30 @@ pub(crate) fn document_base(doc: &Document, url: &Url) -> Url {
 /// What `collect_sheets` will ask for first: `<link rel=stylesheet>` hrefs and
 /// the `@import`s of inline `<style>`, with the same filters it applies.
 fn first_wave(page: &PageSecurity, doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Vec<SubresourceRequest> {
+    doc.descendants(doc.root()).flat_map(|id| sheets_of(Some(page), doc, id, base, cx, quirks)).collect()
+}
+
+/// The part of [`first_wave`] that one element gives. Without `page` it is an
+/// element of another document, which is only looked through.
+pub(crate) fn sheets_of(
+    page: Option<&PageSecurity>,
+    doc: &Document,
+    id: NodeId,
+    base: &Url,
+    cx: &StyleContext,
+    quirks: bool,
+) -> Vec<SubresourceRequest> {
     let media_ok = |n| {
         doc.attr(n, a::MEDIA)
             .is_none_or(|m| MediaQueryList::parse(m).matches(cx))
     };
     let mut urls = Vec::new();
-    for id in doc.descendants(doc.root()) {
+    {
         match doc.tag(id) {
             Some(a::STYLE) => {
                 let kind = doc.attr(id, a::TYPE).unwrap_or("").trim();
                 if !(kind.is_empty() || kind.eq_ignore_ascii_case("text/css")) || !media_ok(id) {
-                    continue;
+                    return urls;
                 }
                 let mut css = String::new();
                 for c in doc
@@ -67,7 +80,7 @@ fn first_wave(page: &PageSecurity, doc: &Document, base: &Url, cx: &StyleContext
                     || !(kind.is_empty() || kind.to_ascii_lowercase().starts_with("text/css"))
                     || !media_ok(id)
                 {
-                    continue;
+                    return urls;
                 }
                 if let Some(href) = doc
                     .attr(id, a::HREF)
@@ -75,7 +88,11 @@ fn first_wave(page: &PageSecurity, doc: &Document, base: &Url, cx: &StyleContext
                     .filter(|h| !h.is_empty())
                 {
                     if let Ok(u) = base.join(href) {
-                        urls.push(SubresourceRequest::of_element(u, Destination::Style, doc, id).with_nonce(page, doc, id));
+                        let request = SubresourceRequest::of_element(u, Destination::Style, doc, id);
+                        urls.push(match page {
+                            Some(page) => request.with_nonce(page, doc, id),
+                            None => request,
+                        });
                     }
                 }
             }
@@ -86,12 +103,12 @@ fn first_wave(page: &PageSecurity, doc: &Document, base: &Url, cx: &StyleContext
 }
 
 /// The request for an `@import`: it has no attributes of its own.
-fn import_request(url: &str) -> Option<SubresourceRequest> {
+pub(crate) fn import_request(url: &str) -> Option<SubresourceRequest> {
     Url::parse(url).ok().map(|u| SubresourceRequest::new(u, Destination::Style))
 }
 
 /// Absolute URLs of the `@import`s that apply, parsing only if the text has one.
-fn imports_of(css: &str, base: Option<&Url>, quirks: bool, cx: &StyleContext) -> Vec<String> {
+pub(crate) fn imports_of(css: &str, base: Option<&Url>, quirks: bool, cx: &StyleContext) -> Vec<String> {
     if !css
         .as_bytes()
         .windows(7)
@@ -277,7 +294,7 @@ pub(crate) fn load_sheets(
             }
         }
     };
-    let sheets = collect(doc, &cx.clone().with_loader(&loader));
+    let sheets = collect(doc, &cx.clone().with_loader(&loader), false);
     errors.extend(late_errors.into_inner());
     CssOutcome {
         sheets,
@@ -287,20 +304,28 @@ pub(crate) fn load_sheets(
 
 /// Collects the sheets of `doc` from texts that are already here. For layout
 /// questions of a running script, which must not wait for the network.
-pub(crate) fn sheets_from_cache(doc: &Document, cx: &StyleContext, cache: &CssCache) -> SheetSet {
+/// With `hide`, `<noscript>` is not displayed.
+pub(crate) fn sheets_from_cache(doc: &Document, cx: &StyleContext, cache: &CssCache, hide: bool) -> SheetSet {
     let loader = |url: &str| -> Option<LoadedCss> { cache.get(url).cloned().flatten() };
-    collect(doc, &cx.clone().with_loader(&loader))
+    collect(doc, &cx.clone().with_loader(&loader), hide)
+}
+
+/// Whether there is an element whose content is only for pages without
+/// scripts.
+pub(crate) fn has_noscript(doc: &Document) -> bool {
+    doc.descendants(doc.root()).any(|n| doc.tag(n) == Some(a::NOSCRIPT))
 }
 
 /// `collect_sheets`, with the paint properties of SVG in `<style>` elements
 /// repeated like those in linked sheets. The document stays as it is, for
 /// scripts can read it: a small one with the same sheets takes its place.
-fn collect(doc: &Document, cx: &StyleContext) -> SheetSet {
+fn collect(doc: &Document, cx: &StyleContext, hide: bool) -> SheetSet {
     let ours = |id: &NodeId| matches!(doc.tag(*id), Some(a::STYLE | a::LINK | a::BASE));
     let paints = |id: NodeId| {
         doc.tag(id) == Some(a::STYLE) && doc.children(id).filter_map(|c| doc.text(c)).any(crate::svg::has_paint)
     };
-    if !doc.descendants(doc.root()).any(paints) {
+    let hide = hide && has_noscript(doc);
+    if !hide && !doc.descendants(doc.root()).any(paints) {
         return collect_sheets(doc, cx);
     }
     let mut copy = lean_dom::parse_html(b"<!doctype html><head></head>", None);
@@ -326,6 +351,12 @@ fn collect(doc: &Document, cx: &StyleContext) -> SheetSet {
             let text = copy.create_text(&crate::svg::expose(css));
             let _ = copy.append_child(new, text);
         }
+        let _ = copy.append_child(head, new);
+    }
+    if hide {
+        let new = copy.create_element("style");
+        let text = copy.create_text("noscript{display:none!important}");
+        let _ = copy.append_child(new, text);
         let _ = copy.append_child(head, new);
     }
     collect_sheets(&copy, cx)

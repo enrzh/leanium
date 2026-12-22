@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo};
+use lean_js::{ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, WriteOutcome};
 use lean_layout::{layout_document, Change, LayoutResult, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point};
 use lean_style::{
@@ -15,7 +15,6 @@ use lean_style::{
 };
 
 use crate::computed::computed_value;
-use crate::css::{sheet_signature, sheets_from_cache};
 use crate::incremental::Look;
 use crate::page::LoadedImage;
 use crate::render::resolved;
@@ -304,7 +303,7 @@ impl LiveHost {
         }
         let t = Instant::now();
         if !styled {
-            refresh_sheets(&mut services, &v.cx, dom.document);
+            services.refresh_sheets(&v.cx, dom.document);
             v.follow(dom.document, &services.sheets);
             v.style_version = version;
         }
@@ -340,20 +339,6 @@ impl LiveHost {
         }
         Some([at.x, at.y, found.content.width, found.content.height].map(f64::from))
     }
-}
-
-/// Collects the style sheets again if the document has others now, or if one
-/// has arrived. Returns whether they changed.
-pub(crate) fn refresh_sheets(services: &mut Services, cx: &StyleContext<'static>, doc: &Document) -> bool {
-    // An arrival counts as a change, so the number of texts is part of it.
-    let here = services.css.values().filter(|c| c.is_some()).count() as u64;
-    let signature = sheet_signature(doc) ^ here.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    if signature == services.signature {
-        return false;
-    }
-    services.sheets = sheets_from_cache(doc, cx, &services.css);
-    services.signature = signature;
-    true
 }
 
 impl JsHost for LiveHost {
@@ -401,6 +386,10 @@ impl JsHost for LiveHost {
 
     fn module_integrity(&mut self, url: &str, integrity: &str) {
         self.shell.module_integrity(url, integrity)
+    }
+
+    fn document_write(&mut self, document: &mut Document, markup: &str) -> WriteOutcome {
+        self.shell.document_write(document, markup)
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {

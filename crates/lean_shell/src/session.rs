@@ -13,6 +13,10 @@
 //!        -> changes of the document -> restyle -> layout -> new generation
 //! ```
 //!
+//! The document is shown as soon as its first style sheets are here and there
+//! is something in it; the rest is parsed in [`PageSession::run`]. Until then
+//! layouts are spaced out, see [`Pace`].
+//!
 //! Any number of tasks between two frames cost one style and layout pass, and
 //! none if nothing visible has changed.
 //!
@@ -33,11 +37,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lean_dom::{atoms as a, parse_html_with, Document, NodeId, ParseOptions};
+use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{InterruptHandle, MutationRecord, Mutations};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
-use lean_net::{AddressSpace, ClearWhat, Client, MemoryCookieJar, Response};
+use lean_net::{AddressSpace, ClearWhat, Client, MemoryCookieJar};
 use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
@@ -46,26 +50,28 @@ pub use input::{MouseKind, Overlay, Popup};
 pub use keys::{Key, Mods};
 pub use lean_style::Cursor;
 
+use crate::arrive::{Ask, Incoming};
 use crate::clock::Clock;
-use crate::css::{document_base, load_sheets, CssCache};
+use crate::css::document_base;
+use crate::feed::Edits;
 use crate::fonts;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
-use crate::loader::clear_noscript;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
-use crate::pool::Fetcher;
+use crate::pool::Wake;
 use crate::relief::Reliever;
 use crate::script_host::{too_deep, Services, ShellHost};
-use crate::scripts::live::{no_scripts, Live};
-use crate::scripts::{plan, start_fetches, DriverInput, Step};
+use crate::scripts::live::Live;
+use crate::scripts::loading::{Advance, Loading, Start};
+use crate::scripts::{DriverInput, Step};
 use crate::security::{
-    fetch_document, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
+    Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
 };
 use crate::svg::Drawings;
 use crate::urls::parse_input_url;
-use crate::warm::{self, EarlyFonts, Known};
-use view::{refresh_sheets, Images, LiveHost, View};
+use crate::warm::{EarlyFonts, Known};
+use view::{Images, LiveHost, View};
 
 /// The script that connects a page to its session.
 const BRIDGE: &str = include_str!("session/bridge.js");
@@ -78,10 +84,17 @@ const IDLE_WORKERS: usize = 2;
 const ASSET_WORKERS: usize = 6;
 /// Fonts that arrive within this time are shown together.
 const FONT_ROUND: Duration = Duration::from_millis(100);
-/// The first frame waits this long for scripts that block the parser, and
-/// this long for those that do not.
-const SCRIPT_PATIENCE: Duration = Duration::from_millis(1000);
-const DEFER_PATIENCE: Duration = Duration::from_millis(50);
+/// Once there is something to show, the first frame waits this long for the
+/// rest of the document and the scripts in it, or this long if there is always
+/// something to do meanwhile.
+const FIRST_PATIENCE: Duration = Duration::from_millis(50);
+const BUSY_PATIENCE: Duration = Duration::from_millis(300);
+/// The same if the URL names a place that is not there yet.
+const PLACE_PATIENCE: Duration = Duration::from_millis(2000);
+/// Time between two layouts of a document that is still arriving. It doubles
+/// from one to the other, so their number is bounded; and layout takes no more
+/// than a tenth of the time.
+const PACE: (Duration, Duration) = (Duration::from_millis(100), Duration::from_millis(1000));
 /// Frames without a script that measures, until the page stops being ready for
 /// one.
 const CALM: u32 = 30;
@@ -319,12 +332,13 @@ pub struct SessionMemory {
     pub script: usize,
 }
 
-/// A document that has arrived but is not parsed yet. The session borrows
+/// A document whose head has arrived; its body may still be on the way. The session borrows
 /// from it.
 pub struct Arrived {
     url: Url,
     status: u16,
-    response: Option<Response>,
+    /// The body, and the encoding that the response names.
+    body: Option<(Incoming, Option<String>)>,
     security: PageSecurity,
     options: SessionOptions,
     client: Arc<Client>,
@@ -332,7 +346,7 @@ pub struct Arrived {
 }
 
 impl Arrived {
-    /// Fetches the document of a page. Blocks.
+    /// Asks for the document of a page and waits until it begins to arrive.
     pub fn fetch(client: &Arc<Client>, to: &Navigation, mut options: SessionOptions) -> Result<Arrived, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
@@ -341,17 +355,22 @@ impl Arrived {
             let _ = client.clear_data(ClearWhat::Cache, Some(url.as_str()));
         }
         let load = &options.load;
-        let (initiator, post) = (load.initiator.as_ref(), to.post.as_deref());
-        let fetched =
-            fetch_document(client, &url, initiator, post, load.overall_deadline, load.max_document_bytes)
-                .map_err(|message| PageError::Fetch { url: url.to_string(), message })?;
-        let response = fetched.response;
+        let failed = |message| PageError::Fetch { url: url.to_string(), message };
+        let ask = Ask {
+            url: &url,
+            initiator: load.initiator.as_ref(),
+            post: to.post.as_deref(),
+            timeout: load.overall_deadline,
+            max_bytes: load.max_document_bytes,
+        };
+        let (response, space, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
+        incoming.check(response.charset.as_deref()).map_err(failed)?;
         let url = Url::parse(&response.final_url).unwrap_or(url);
         Ok(Arrived {
-            security: PageSecurity::new(&url, &response.headers, fetched.address_space),
+            security: PageSecurity::new(&url, &response.headers, space),
             url,
             status: response.status,
-            response: Some(response),
+            body: Some((incoming, response.charset)),
             options,
             client: client.clone(),
             errors: Vec::new(),
@@ -475,11 +494,13 @@ struct Pending {
     /// Pictures may have come or gone.
     images: bool,
     title: bool,
+    /// Style sheets have arrived.
+    sheets: bool,
 }
 
 impl Pending {
     fn any(&self) -> bool {
-        self.all || self.layout || self.images || self.title || !self.changes.is_empty() || self.arrived
+        self.all || self.sheets || self.layout || self.images || self.title || !self.changes.is_empty() || self.arrived
     }
 }
 
@@ -530,12 +551,15 @@ fn origin(url: &Url) -> String {
     url.origin().ascii_serialization()
 }
 
-/// Whether there are inline event handlers. They need scripts without a
-/// `<script>`.
-fn has_handlers(doc: &Document) -> bool {
-    doc.descendants(doc.root())
-        .filter(|&n| doc.is_element(n))
-        .any(|n| doc.attrs(n).any(|a| doc.atom_str(a.name).starts_with("on")))
+/// Whether the document has something to look at so far.
+fn has_content(doc: &Document) -> bool {
+    let body = doc.document_element().and_then(|h| doc.children(h).find(|c| doc.tag(*c) == Some(a::BODY)));
+    let Some(body) = body else { return false };
+    let hidden = |n| matches!(doc.tag(n), Some(a::SCRIPT | a::STYLE | a::NOSCRIPT | a::TEMPLATE | a::TITLE));
+    doc.descendants(body).take(5000).any(|n| match doc.text(n) {
+        Some(text) => !text.trim().is_empty() && !doc.parent(n).is_some_and(hidden),
+        None => matches!(doc.tag(n), Some(a::IMG | a::SVG | a::INPUT)),
+    })
 }
 
 /// Resolves the address of a link or form: `None` for those that lead nowhere
@@ -624,9 +648,45 @@ impl Assets {
     }
 }
 
+/// Hands the failed requests over when the session ends.
+struct Failures<'a> {
+    errors: &'a mut Vec<ResourceError>,
+    services: Rc<RefCell<Services>>,
+}
+
+impl Drop for Failures<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut services) = self.services.try_borrow_mut() {
+            self.errors.append(&mut services.errors);
+        }
+    }
+}
+
+/// When a document that is still arriving is laid out again.
+struct Pace {
+    next: Instant,
+    gap: Duration,
+    /// Someone waits for the current state.
+    urgent: bool,
+}
+
 /// A live page. See the module documentation.
 pub struct PageSession<'a> {
     engine: Engine<'a>,
+    /// The document while it is not complete; a script engine takes it over.
+    loading: Option<Loading<'a>>,
+    /// The engine could not be started.
+    no_engine: bool,
+    /// There is more to parse at once.
+    unread: bool,
+    /// The sheets of a page without scripts are final.
+    sheets_done: bool,
+    /// Style sheets that have arrived, as far as they are in use.
+    arrivals: u64,
+    pace: Pace,
+    cancel: Cancel,
+    /// Dropped with the session.
+    _failures: Failures<'a>,
     view: Rc<RefCell<View>>,
     services: Rc<RefCell<Services>>,
     options: &'a SessionOptions,
@@ -674,8 +734,9 @@ pub struct PageSession<'a> {
 }
 
 impl<'a> PageSession<'a> {
-    /// Parses the document, loads its style sheets, runs its scripts and makes
-    /// the first layout. `fonts` is reused if there is one. Blocks; `None` if
+    /// Parses the document as it arrives, loads its style sheets, runs its
+    /// scripts and makes the first layout as soon as there is something to
+    /// show; [`run`](Self::run) does the rest. `fonts` is reused if there is one. Blocks; `None` if
     /// it was cancelled.
     pub fn open(
         arrived: &'a mut Arrived,
@@ -685,11 +746,10 @@ impl<'a> PageSession<'a> {
         cancel: &Cancel,
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
-        let Arrived { url, response, security, options, client, errors, .. } = arrived;
+        let Arrived { url, body, security, options, client, errors, .. } = arrived;
         let (page_url, options): (&'a Url, &'a SessionOptions) = (url, options);
         let opts = &options.load;
-        let resp = response.take()?;
-        let budget = Arc::new(Budget::new(opts, started));
+        let (incoming, charset) = body.take()?;
         let endless = LoadOptions {
             max_resources: usize::MAX,
             total_byte_budget: usize::MAX >> 1,
@@ -698,56 +758,16 @@ impl<'a> PageSession<'a> {
         };
         let live_budget = Arc::new(Budget::new(&endless, started));
 
-        let mut security = security.clone();
-        let scripting = opts.scripts.enabled && security.allows_scripts();
-        let parse = ParseOptions {
-            encoding_hint: resp.charset.as_deref(),
-            scripting,
-        };
-        let mut document = parse_html_with(&resp.body, &parse);
-        drop(resp);
-        security.add_meta(&document);
-        security.sanitize(&mut document);
-        let mut security = Arc::new(security);
-        let mut base = allowed_base(&document, page_url, &security);
+        let security = Arc::new(security.clone());
         let vp = opts.viewport;
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(page_url.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
-        let plan = scripting
-            .then(|| plan(&document, &base, &security).or_else(|| has_handlers(&document).then(no_scripts)))
-            .flatten();
-        let fetcher = plan.as_ref().map(|p| start_fetches(p, client, &security, &live_budget, opts));
-        let early = warm::start(client, &security, &document, (page_url, &base), &cx, opts, &live_budget);
-        let mut cache = CssCache::new();
-        let css = load_sheets(
-            client, &security, &document, &base, &cx, opts, &budget, errors, &mut cache, plan.is_some(),
-        );
-        if cancel.is_cancelled() {
-            return None;
-        }
-
         let page = ScriptContext { security: security.clone(), cookies: options.script_cookies.clone() };
-        let mut services = Services::new(page, css.sheets, cache, &document);
-        services.signature = 0;
-        let live = plan.is_some();
-        if live {
-            refresh_sheets(&mut services, &cx, &document);
-        }
-        let services = Rc::new(RefCell::new(services));
-        let mut assets = Assets::default();
-        let mut by_url = HashMap::new();
-        if let Some(early) = early {
-            by_url.extend(early.images.into_iter().map(|u| (u, None)));
-            assets = Assets {
-                fetcher: Some(early.fetcher),
-                in_flight: early.in_flight,
-                early: early.fonts,
-                ..assets
-            };
-        }
-        let bridge = Bridge { name: random_name(), probe: random_name() };
+        let services = Rc::new(RefCell::new(Services::new(page)));
+        let start = Start { client, budget: &live_budget, opts, page_url, cx: &cx, services: &services };
+        let (loading, document) = Loading::new(start, incoming, charset, true);
         let view = Rc::new(RefCell::new(View {
-            cx: cx.clone(),
+            cx,
             states: ElementStates::new(),
             styles: None,
             layout: None,
@@ -766,7 +786,7 @@ impl<'a> PageSession<'a> {
             fonts,
             images: Images {
                 store: ImageStore::new(opts.image_decoded_budget),
-                by_url,
+                by_url: HashMap::new(),
                 by_node: HashMap::new(),
                 drawings: RefCell::new(Drawings::new(&security)),
             },
@@ -779,83 +799,21 @@ impl<'a> PageSession<'a> {
             console: Vec::new(),
         }));
 
-        let mut engine = match (plan, fetcher) {
-            (Some(plan), Some(fetcher)) => {
-                let clock = Clock::real();
-                let shell =
-                    ShellHost::new(services.clone(), clock, cx, vp, opts.scripts.console, opts.scripts.budget);
-                let host = LiveHost { shell, services: services.clone(), view: view.clone() };
-                let input = DriverInput {
-                    document,
-                    plan,
-                    page_url,
-                    opts,
-                    fetcher,
-                    services: services.clone(),
-                    clock,
-                    host: Box::new(host),
-                    errors,
-                };
-                match Live::new(input) {
-                    Ok(live) => Engine::Live(Box::new(live)),
-                    Err(failed) => {
-                        document = failed.1;
-                        Engine::Still(Box::new(document))
-                    }
-                }
-            }
-            _ => Engine::Still(Box::new(document)),
-        };
-        let mut connected = false;
-        if let Engine::Live(live) = &mut engine {
-            cancel.arm(live.js().interrupt_handle());
-            let secret = view.borrow().secret.clone();
-            let source = format!("{BRIDGE}(\"{}\", \"{secret}\", \"{}\")", bridge.name, bridge.probe);
-            connected = live.eval(&source).is_ok();
-            let begin = Instant::now();
-            let mut deferred = None;
-            live.begin_document();
-            loop {
-                let until = if live.only_deferred() {
-                    *deferred.get_or_insert_with(|| Instant::now() + DEFER_PATIENCE)
-                } else {
-                    begin + SCRIPT_PATIENCE
-                };
-                let left = until.saturating_duration_since(Instant::now());
-                // What is not here in time runs from `run`, after the page
-                // was shown.
-                if left.is_zero() || live.step_document(left.min(Duration::from_millis(10))) == Step::Done {
-                    break;
-                }
-                if cancel.is_cancelled() {
-                    return None;
-                }
-            }
-            if cancel.is_cancelled() {
-                return None;
-            }
-            live.run(|js| js.hide_unslotted());
-            live.turn(SLICE, true, Instant::now());
-        }
-        if scripting {
-            engine.edit(clear_noscript);
-        }
-        if let Engine::Live(live) = &engine {
-            security = live.security().clone();
-            // Requests sent ahead of the scripts were made under older ones.
-            if let Some(f) = &mut assets.fetcher {
-                f.set_page(&security);
-            }
-            view.borrow().images.drawings.borrow_mut().set_page(&security);
-        }
-        base = engine.doc(|d| allowed_base(d, page_url, &security));
         let mut current = page_url.clone();
         if let Some(f) = fragment {
             current.set_fragment(Some(f));
         }
         let now = Instant::now();
         let mut s = PageSession {
-            engine,
+            engine: Engine::Still(Box::new(document)),
+            loading: Some(loading),
+            no_engine: false,
+            unread: false,
+            sheets_done: false,
+            arrivals: 0,
+            pace: Pace { next: now, gap: PACE.0, urgent: false },
+            cancel: cancel.clone(),
+            _failures: Failures { errors, services: services.clone() },
             view,
             services,
             options,
@@ -863,17 +821,17 @@ impl<'a> PageSession<'a> {
             security,
             budget: live_budget,
             page_url,
-            base,
+            base: page_url.clone(),
             url: current,
             entry: 0,
             last_entry: 0,
             title: String::new(),
-            bridge: connected.then_some(bridge),
+            bridge: None,
             before: None,
             pending: Pending { all: true, title: true, ..Pending::default() },
             seen: 0,
             rects: RefCell::default(),
-            assets,
+            assets: Assets::default(),
             poll_at: now,
             poll: Duration::from_millis(2),
             visible,
@@ -889,6 +847,9 @@ impl<'a> PageSession<'a> {
             show: None,
             told: (-1.0, -1.0),
         };
+        if !s.load_first(cancel) {
+            return None;
+        }
         if let Engine::Live(live) = &mut s.engine {
             // Everything is styled from scratch, so what changed does not matter.
             live.take_mutations();
@@ -896,8 +857,12 @@ impl<'a> PageSession<'a> {
             live.js().with_document(|d| before.put_tree(d, d.root()));
             s.before = Some(before);
         }
+        if let Some(l) = &mut s.loading {
+            l.edits = Edits::default();
+        }
         s.scan_handlers();
         s.after_script();
+        s.arrivals = s.services.borrow().arrivals;
         s.pending.all = true;
         let target = s.url.fragment().and_then(|f| s.engine.doc(|d| fragment_target(d, f)));
         s.view.borrow_mut().states.set_target(target);
@@ -905,8 +870,204 @@ impl<'a> PageSession<'a> {
             return None;
         }
         s.autofocus();
-        s.refresh();
+        s.refresh_now();
         Some(s)
+    }
+
+    /// Parses, and runs the scripts on the way, until the page is worth a first
+    /// frame. Returns whether it is still wanted.
+    fn load_first(&mut self, cancel: &Cancel) -> bool {
+        const WAIT: Duration = Duration::from_millis(10);
+        // Since when there is something to show.
+        let mut shows = None;
+        loop {
+            let mut waiting = false;
+            let done = if let Engine::Live(l) = &mut self.engine {
+                let step = l.step_document(WAIT);
+                waiting = step == Step::Waiting;
+                let lacking = l.loading().is_some_and(|l| l.lacks_sheets());
+                if step == Step::Done && lacking {
+                    l.await_sheets(WAIT);
+                }
+                step == Step::Done && !lacking
+            } else {
+                match self.advance(WAIT) {
+                    Some(Advance::Done) | None => !self.loading.as_ref().is_some_and(|l| l.await_sheets(WAIT)),
+                    step => {
+                        waiting = step == Some(Advance::Waiting);
+                        false
+                    }
+                }
+            };
+            self.follow_security();
+            self.send_assets();
+            if cancel.is_cancelled() {
+                return false;
+            }
+            if done {
+                break;
+            }
+            let Some(loading) = self.loading() else { continue };
+            if loading.lacks_sheets() {
+                continue;
+            }
+            let now = Instant::now();
+            let content = shows.is_some() || loading.is_parsed() || self.engine.doc(has_content);
+            if !content || self.services.borrow().feed.as_ref().is_some_and(|f| f.in_style()) {
+                continue;
+            }
+            let since = now - *shows.get_or_insert(now);
+            let place = self.url.fragment().is_some_and(|f| self.engine.doc(|d| fragment_target(d, f)).is_none());
+            let patience = match () {
+                _ if place && !loading.is_parsed() => PLACE_PATIENCE,
+                _ if waiting => FIRST_PATIENCE,
+                _ => BUSY_PATIENCE,
+            };
+            // What is not here in time is dealt with in `run`, after the page
+            // was shown.
+            if since >= patience {
+                break;
+            }
+        }
+        if let Engine::Live(live) = &mut self.engine {
+            if live.only_deferred() {
+                live.run(|js| js.hide_unslotted());
+            }
+            live.turn(SLICE, true, Instant::now());
+        }
+        self.follow_security();
+        self.send_assets();
+        self.base = self.engine.doc(|d| allowed_base(d, self.page_url, &self.security));
+        !cancel.is_cancelled()
+    }
+
+    /// The document, while it is not complete with its style sheets.
+    fn loading(&self) -> Option<&Loading<'a>> {
+        match &self.engine {
+            Engine::Live(l) => l.loading(),
+            Engine::Still(_) => self.loading.as_ref(),
+        }
+    }
+
+    /// Whether the document itself is still being parsed.
+    fn is_parsing(&self) -> bool {
+        self.loading().is_some_and(|l| !l.is_parsed())
+    }
+
+    /// Goes on with a document that has had no script so far. `None` if it is
+    /// complete.
+    fn advance(&mut self, wait: Duration) -> Option<Advance> {
+        let Engine::Still(doc) = &mut self.engine else { return None };
+        let step = self.loading.as_mut()?.advance(doc, Some(SLICE), wait);
+        if step != Advance::Engine {
+            return Some(step);
+        }
+        if !self.no_engine {
+            self.go_live();
+        }
+        Some(Advance::Moved)
+    }
+
+    /// Starts a script engine around the document.
+    fn go_live(&mut self) {
+        self.absorb_edits();
+        let Some(loading) = self.loading.take() else { return };
+        let document = match &mut self.engine {
+            Engine::Still(doc) => std::mem::take(&mut **doc),
+            Engine::Live(_) => return,
+        };
+        let (options, services, view) = (self.options, &self.services, &self.view);
+        let opts = &options.load;
+        let clock = Clock::real();
+        let cx = view.borrow().cx.clone();
+        let shell = ShellHost::new(services.clone(), clock, cx, opts.viewport, opts.scripts.console, opts.scripts.budget);
+        let host = Box::new(LiveHost { shell, services: services.clone(), view: view.clone() });
+        let input = DriverInput { document, loading, page_url: self.page_url, opts, services: services.clone(), clock, host };
+        let mut live = match Live::new(input) {
+            Ok(live) => Box::new(live),
+            Err(failed) => {
+                self.no_engine = true;
+                self.engine = Engine::Still(Box::new(failed.document));
+                self.loading = failed.loading;
+                return;
+            }
+        };
+        self.cancel.arm(live.js().interrupt_handle());
+        let bridge = Bridge { name: random_name(), probe: random_name() };
+        let source = format!("{BRIDGE}(\"{}\", \"{}\", \"{}\")", bridge.name, self.view.borrow().secret, bridge.probe);
+        self.bridge = live.eval(&source).is_ok().then_some(bridge);
+        let mut before = Before::default();
+        live.js().with_document(|d| before.put_tree(d, d.root()));
+        self.before = Some(before);
+        live.begin_document();
+        self.engine = Engine::Live(live);
+        self.restate();
+        self.scan_handlers();
+    }
+
+    /// Notes what the parser has done to a document without scripts.
+    fn absorb_edits(&mut self) {
+        let Some(loading) = &mut self.loading else { return };
+        let edits = std::mem::take(&mut loading.edits);
+        let p = &mut self.pending;
+        if edits.other {
+            p.all = true;
+            p.layout = true;
+            p.images = true;
+            p.title = true;
+            return;
+        }
+        self.engine.doc(|doc| {
+            for (parent, node) in edits.inserted {
+                p.title |= matches!(doc.tag(parent), Some(a::TITLE | a::HEAD | a::HTML)) || parent == doc.root();
+                p.changes.push(StyleChange::Inserted { node });
+            }
+            for node in edits.text {
+                p.title |= doc.parent(node).is_some_and(|p| doc.tag(p) == Some(a::TITLE));
+                p.changes.push(StyleChange::Text { node });
+            }
+        });
+    }
+
+    /// Sends for images and fonts that the markup of the document names, before
+    /// styles and layout ask for them.
+    fn send_assets(&mut self) {
+        let jobs = match &mut self.engine {
+            Engine::Live(l) => l.take_assets(),
+            Engine::Still(_) => self.loading.as_mut().map(|l| std::mem::take(&mut l.assets)).unwrap_or_default(),
+        };
+        for (asset, job) in jobs {
+            match &asset {
+                Asset::Image(url) => {
+                    let by_url = &mut self.view.borrow_mut().images.by_url;
+                    if by_url.contains_key(url) {
+                        continue;
+                    }
+                    by_url.insert(url.clone(), None);
+                }
+                Asset::EarlyFont(url) => self.assets.early.flies(url),
+                Asset::Font { .. } => {}
+            }
+            self.fetch(asset, job);
+        }
+    }
+
+    /// What the network has brought for the document itself.
+    fn follow_loading(&mut self, was_parsing: bool) {
+        self.send_assets();
+        let (arrivals, notes) = {
+            let services = &mut *self.services.borrow_mut();
+            (services.arrivals, std::mem::take(&mut services.notes))
+        };
+        self.updates.extend(notes.into_iter().map(|n| Update::Console(format!("Warn: {n}"))));
+        if arrivals != self.arrivals {
+            self.arrivals = arrivals;
+            self.pending.sheets = true;
+            self.restate();
+        }
+        if was_parsing && !self.is_parsing() && self.url.fragment().is_some_and(|f| !f.is_empty()) {
+            self.mark_target();
+        }
     }
 
     /// Styles the page, waits a little for its images and lays it out.
@@ -916,9 +1077,7 @@ impl<'a> PageSession<'a> {
             let v = &mut *self.view.borrow_mut();
             self.engine.doc(|doc| {
                 if !too_deep(doc) {
-                    if matches!(self.engine, Engine::Live(_)) {
-                        refresh_sheets(services, &v.cx, doc);
-                    }
+                    services.refresh_sheets(&v.cx, doc);
                     if v.look.is_kept() {
                         v.follow(doc, &services.sheets);
                     } else {
@@ -948,7 +1107,7 @@ impl<'a> PageSession<'a> {
         }
         self.use_fonts(true);
         self.pending.images = false;
-        self.refresh();
+        self.refresh_now();
         self.assets.shown = true;
         !cancel.is_cancelled()
     }
@@ -1056,7 +1215,7 @@ impl<'a> PageSession<'a> {
     pub fn is_fetching(&self) -> bool {
         let scripts = match &self.engine {
             Engine::Live(l) => l.in_flight() > 0 || !l.loaded(),
-            Engine::Still(_) => false,
+            Engine::Still(_) => self.loading.is_some(),
         };
         scripts || self.assets.waiting()
     }
@@ -1066,8 +1225,18 @@ impl<'a> PageSession<'a> {
         self.frozen
     }
 
-    /// Whether [`refresh`](Self::refresh) has work.
+    /// Whether [`refresh`](Self::refresh) has work. While the document is
+    /// arriving, not at every piece of it.
     pub fn is_dirty(&self) -> bool {
+        self.is_outdated() && !self.is_held(Instant::now())
+    }
+
+    /// Whether a new layout has to wait for more of the document.
+    fn is_held(&self, now: Instant) -> bool {
+        !self.pace.urgent && now < self.pace.next && self.is_parsing()
+    }
+
+    fn is_outdated(&self) -> bool {
         let v = self.view.borrow();
         self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen
     }
@@ -1099,8 +1268,14 @@ impl<'a> PageSession<'a> {
                 add(Some(self.poll_at));
             }
         }
-        if self.assets.waiting() {
+        if self.assets.waiting() || self.loading.is_some() {
             add(Some(self.poll_at));
+        }
+        if self.unread {
+            add(Some(now));
+        }
+        if self.visible && self.is_held(now) && self.is_outdated() {
+            add(Some(self.pace.next));
         }
         if !self.visible {
             add(Some(self.hidden_since + self.options.freeze_after));
@@ -1158,6 +1333,7 @@ impl<'a> PageSession<'a> {
 
     /// Tells the page something.
     pub fn command(&mut self, command: Command, now: Instant) {
+        self.pace.urgent |= !matches!(command, Command::Eval(_));
         match command {
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
@@ -1186,7 +1362,7 @@ impl<'a> PageSession<'a> {
                 self.updates.push(Update::Evaluated(result));
             }
             Command::Contains(text) => {
-                self.refresh();
+                self.refresh_now();
                 let all = self.text();
                 self.updates.push(Update::Contains(all.contains(&text)));
             }
@@ -1207,16 +1383,29 @@ impl<'a> PageSession<'a> {
             self.hidden_turn = now + self.options.hidden_interval;
         }
         let mut arrived = false;
+        let was_parsing = self.is_parsing();
+        self.unread = false;
+        if matches!(self.engine, Engine::Still(_)) && self.loading.is_some() {
+            let step = self.advance(Duration::ZERO);
+            self.unread = step == Some(Advance::Moved);
+            arrived = self.unread;
+            self.absorb_edits();
+            self.follow_security();
+            if self.loading.as_ref().is_some_and(|l| l.is_parsed() && !l.is_busy() && l.assets.is_empty()) {
+                self.loading = None;
+            }
+        }
         if let Engine::Live(l) = &mut self.engine {
             let before = l.in_flight();
             l.turn(SLICE, timers, now);
-            arrived = l.in_flight() != before;
+            arrived |= l.in_flight() != before;
             if l.loaded() && l.in_flight() == 0 && !self.settled_pool {
                 self.settled_pool = true;
-                l.shrink_pool(|security| Fetcher::new(&self.client, security, &self.budget, IDLE_WORKERS));
+                l.shrink_pool(IDLE_WORKERS);
             }
             self.after_script();
         }
+        self.follow_loading(was_parsing);
         arrived |= self.receive_assets(Duration::ZERO);
         self.use_fonts(false);
         // The longer nothing comes, the less often it is worth looking.
@@ -1262,11 +1451,11 @@ impl<'a> PageSession<'a> {
 
     /// Takes over the policies that scripts have added.
     fn follow_security(&mut self) {
-        let Engine::Live(live) = &self.engine else { return };
-        if Arc::ptr_eq(live.security(), &self.security) {
+        let now = self.services.borrow().page.security.clone();
+        if Arc::ptr_eq(&now, &self.security) {
             return;
         }
-        self.security = live.security().clone();
+        self.security = now;
         if let Some(f) = &mut self.assets.fetcher {
             f.set_page(&self.security);
         }
@@ -1516,9 +1705,25 @@ impl<'a> PageSession<'a> {
     /// Brings styles and layout up to date. Returns whether there is a new
     /// layout to paint. Does nothing if nothing changed.
     pub fn refresh(&mut self) -> bool {
-        if !self.is_dirty() {
+        !self.is_held(Instant::now()) && self.refresh_now()
+    }
+
+    fn refresh_now(&mut self) -> bool {
+        if !self.is_outdated() {
             return false;
         }
+        let started = Instant::now();
+        let new = self.update();
+        if self.is_parsing() {
+            let now = Instant::now();
+            self.pace.next = now + self.pace.gap.max((now - started) * 10).min(PACE.1);
+            self.pace.gap = (self.pace.gap * 2).min(PACE.1);
+        }
+        self.pace.urgent = false;
+        new
+    }
+
+    fn update(&mut self) -> bool {
         let version = if self.view.borrow().computed { self.version() } else { None };
         let pending = std::mem::take(&mut self.pending);
         if !self.engine.doc(too_deep) {
@@ -1591,8 +1796,13 @@ impl<'a> PageSession<'a> {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
         let live = matches!(self.engine, Engine::Live(_));
+        let look = live || !std::mem::replace(&mut self.sheets_done, self.loading.is_none());
         self.engine.doc(|doc| {
-            let sheets_changed = live && refresh_sheets(services, &v.cx, doc);
+            let sheets_changed = look && services.refresh_sheets(&v.cx, doc);
+            if self.sheets_done && !live {
+                // Nobody will ask for the texts again.
+                services.css = Default::default();
+            }
             if sheets_changed {
                 v.style_version = None;
             }
@@ -1693,7 +1903,7 @@ impl<'a> PageSession<'a> {
     /// Results from the network are looked for at least this often. While the
     /// page loads, scripts wait for each other.
     fn longest_poll(&self) -> Duration {
-        let loading = matches!(&self.engine, Engine::Live(l) if !l.loaded());
+        let loading = self.loading.is_some() || matches!(&self.engine, Engine::Live(l) if !l.loaded());
         Duration::from_millis(if loading { 4 } else { 32 })
     }
 
@@ -1703,7 +1913,7 @@ impl<'a> PageSession<'a> {
         let pool = self
             .assets
             .fetcher
-            .get_or_insert_with(|| asset_fetcher(client, security, budget, ASSET_WORKERS));
+            .get_or_insert_with(|| asset_fetcher(client, security, budget, ASSET_WORKERS, &Wake::default()));
         self.assets.in_flight += 1;
         self.assets.fonts_in_flight += usize::from(matches!(asset, Asset::Font { .. }));
         pool.submit(asset, job);
@@ -2117,7 +2327,7 @@ impl<'a> PageSession<'a> {
     /// Scrolls to the fragment of the URL and marks its element as `:target`.
     fn follow_fragment(&mut self) {
         self.mark_target();
-        self.refresh();
+        self.refresh_now();
         let fragment = self.url.fragment().unwrap_or("").to_owned();
         if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
             if self.rect_of(target).is_some() {

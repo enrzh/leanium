@@ -785,19 +785,19 @@ fn written_markup_is_checked() {
     let write = "const s = (attrs, text) => `<script ${attrs}>${text}</` + 'script>';
         document.write(s('', 'put(1)') + s('nonce=n', 'put(2)') + s('src=/plain.js', '') + s('src=/nonce.js nonce=n', '')
           + '<p id=w style=\"color: red\" onclick=\"put(3)\">x</p>');
-        const w = document.getElementById('w');";
+        const written = document.getElementById('w');";
     let policy = "script-src 'nonce-n' 'strict-dynamic'; style-src 'self'";
     l.show(policy, &format!("<script nonce=n>const out = [], put = (x) => out.push(x); {write}</script>"));
     visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| {
-        assert_eq!(p.eval("w.hasAttribute('style')"), "false");
+        assert_eq!(p.eval("document.getElementById('w').hasAttribute('style')"), "false");
         p.click("w");
         assert_eq!(p.eval("out.join()"), "2,/nonce.js");
-        assert!(p.warned("/plain.js") && p.warned("an inline event handler"), "{:?}", p.s.security().warnings());
+        assert!(p.warned("/plain.js") && p.warned("an inline 'onclick' attribute"), "{:?}", p.s.security().warnings());
     });
     assert_eq!(l.w.outside.urls(), ["GET http://a.test/nonce.js", "GET http://a.test/page"]);
     // After the load it would replace the page, which is not done: nothing is
     // written, so nothing can run.
-    assert_eq!(l.all("", &format!("{write} put(w)")), "");
+    assert_eq!(l.all("", &format!("{write} put(written)")), "");
     assert_eq!(l.w.outside.urls(), [] as [String; 0]);
 }
 
@@ -908,7 +908,7 @@ fn later_policies_bind_inline_content() {
         try {{ eval('put(4)') }} catch (e) {{ put(e.name) }} fetch('/f').catch(() => put('fetch refused')) }})"));
     assert_eq!(out, ["2", "false true", "EvalError", "fetch refused"]);
     // Also for the rest of the script itself, and those of the page that follow.
-    l.show("", &format!("<script>var ran = ''; {meta} try {{ eval('ran += 9') }} catch {{ ran += 'e' }}</script><script nonce=n>
+    l.show("", &format!("<body><script>var ran = ''; {meta} try {{ eval('ran += 9') }} catch {{ ran += 'e' }}</script><script nonce=n>
         const s = document.createElement('script'); s.text = 'ran += 1'; document.body.append(s); try {{ eval('ran += 2') }} catch {{ ran += 3 }}</script>"));
     visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| assert_eq!(p.eval("ran"), "e3"));
 }

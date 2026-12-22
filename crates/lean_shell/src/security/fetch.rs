@@ -150,6 +150,18 @@ impl SubresourceRequest {
         request.referrer_policy = doc.attr(node, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse);
         request
     }
+
+    /// Whether both ask the network for the same and accept the same.
+    pub(crate) fn is_like(&self, other: &SubresourceRequest) -> bool {
+        let what = |r: &SubresourceRequest| (r.destination, r.mode, r.credentials, r.referrer_policy, r.parser_inserted);
+        self.url == other.url
+            && what(self) == what(other)
+            && self.nonce == other.nonce
+            && self.integrity == other.integrity
+            && self.method == other.method
+            && self.headers == other.headers
+            && self.body == other.body
+    }
 }
 
 /// How much of a response the page may see.

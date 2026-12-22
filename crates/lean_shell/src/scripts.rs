@@ -1,13 +1,14 @@
 //! Runs the scripts of a page, after the script processing model of the HTML
-//! standard, with one difference: the document is parsed completely before
-//! the first script runs. So no script blocks the parser, and
-//! `document.write` cannot feed it (`lean_js` inserts the markup behind the
-//! running script instead).
+//! standard.
 //!
-//! Order: classic scripts in document order; `async` ones whenever they have
-//! arrived; then `defer` scripts and modules in order; `DOMContentLoaded`;
-//! what scripts inserted; `load`; then the event loop until the page is quiet
-//! or the time is up. Waits for timers and frames are skipped, see [`Clock`].
+//! The document is parsed as it arrives, see [`loading`]. At a classic script
+//! the parser stops until that has run, for which the script and the style
+//! sheets in front of it have to be here; `document.write` puts markup where
+//! the parser stands. `async` scripts run whenever they have arrived; after the
+//! end of the document come `defer` scripts and modules in order;
+//! `DOMContentLoaded`; what scripts inserted; `load`; then the event loop until
+//! the page is quiet or the time is up. Waits for timers and frames are
+//! skipped, see [`Clock`].
 //!
 //! What scripts may load, read and run is decided in [`crate::security`]: here
 //! for what the shell fetches, in [`ShellHost`] for what happens inside
@@ -29,14 +30,20 @@ use lean_paint::FontContext;
 use lean_style::{SheetSet, StyleContext, Url};
 
 use crate::clock::Clock;
-use crate::css::{decode_css, sheet_response, CssCache, ACCEPT_CSS};
+use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions, Until};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
 use crate::script_host::{Services, ShellHost};
 use crate::security::{
-    element_nonce, CspUse, Destination, PageSecurity, ScriptContext, SubresourceRequest, SubresourceResponse,
+    element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse,
 };
+
+/// The parser and the requests of the document itself.
+#[path = "loading.rs"]
+pub(crate) mod loading;
+
+use loading::{Loading, Orders};
 
 /// The same driver for pages that stay alive.
 #[path = "live.rs"]
@@ -108,6 +115,8 @@ pub(crate) enum Tag {
     Inserted(lean_js::ResourceRequest),
     /// `fetch` or `XMLHttpRequest`.
     Fetch(u32),
+    /// A script or module that the parser has not reached, by URL.
+    Ahead(String, bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,102 +146,6 @@ struct Script {
     request: Option<SubresourceRequest>,
     module: bool,
     source: Source,
-}
-
-/// The scripts of a parsed document.
-pub(crate) struct Plan {
-    scripts: Vec<Script>,
-    import_maps: Vec<String>,
-    preloads: Vec<SubresourceRequest>,
-    /// A nonce of the page's scripts. What they import inherits it.
-    nonce: String,
-}
-
-/// Lists what has to run. `None` if that is nothing, so that pages without
-/// scripts never pay for V8.
-pub(crate) fn plan(doc: &Document, base: &Url, security: &PageSecurity) -> Option<Plan> {
-    let mut plan = Plan {
-        scripts: Vec::new(),
-        import_maps: Vec::new(),
-        preloads: Vec::new(),
-        nonce: String::new(),
-    };
-    let mut handlers = false;
-    let resolve = |href: &str| {
-        let href = href.trim();
-        (!href.is_empty())
-            .then(|| base.join(href).ok())
-            .flatten()
-            .filter(|u| allowed(base, u))
-    };
-    for node in doc.descendants(doc.root()) {
-        if !doc.is_html_element(node) {
-            continue;
-        }
-        if doc.tag(node) == Some(a::BODY) {
-            handlers |= doc.attr(node, a::ONLOAD).is_some();
-        }
-        if doc.tag(node) == Some(a::LINK) && doc.attr(node, a::REL) == Some("modulepreload") {
-            let url = doc.attr(node, a::HREF).and_then(resolve);
-            plan.preloads
-                .extend(url.map(|u| SubresourceRequest::of_element(u, Destination::Module, doc, node)));
-        }
-        if doc.tag(node) != Some(a::SCRIPT) {
-            continue;
-        }
-        let kind = script_kind(doc, node);
-        let has = |name| doc.attr(node, name).is_some();
-        let module = match kind {
-            ScriptKind::Data => continue,
-            ScriptKind::ImportMap => {
-                let text = doc.text_content(node);
-                if security.allows_inline(CspUse::Script, element_nonce(doc, node), &text, "an import map") {
-                    plan.import_maps.push(text);
-                }
-                continue;
-            }
-            ScriptKind::Classic if has(a::NOMODULE) => continue,
-            ScriptKind::Classic => false,
-            ScriptKind::Module => true,
-        };
-        let src = doc.attr(node, a::SRC);
-        let destination = if module { Destination::Module } else { Destination::Script };
-        let request = src
-            .and_then(resolve)
-            .map(|u| SubresourceRequest::of_element(u, destination, doc, node));
-        let nonce = element_nonce(doc, node);
-        let source = match (src, &request) {
-            (Some(src), None) => Source::Ready(Err(format!("cannot be loaded from '{src}'"))),
-            (Some(_), Some(_)) => Source::Waiting,
-            (None, _) => {
-                let text = doc.text_content(node);
-                if text.trim().is_empty()
-                    || !security.allows_inline(CspUse::Script, nonce, &text, "an inline script")
-                {
-                    continue;
-                }
-                Source::Ready(Ok((text, String::new())))
-            }
-        };
-        let external = src.is_some();
-        if plan.nonce.is_empty() {
-            plan.nonce = nonce.to_owned();
-        }
-        plan.scripts.push(Script {
-            node,
-            when: if has(a::ASYNC) && (external || module) {
-                When::Async
-            } else if module || (has(a::DEFER) && external) {
-                When::Deferred
-            } else {
-                When::InOrder
-            },
-            request,
-            module,
-            source,
-        });
-    }
-    (!plan.scripts.is_empty() || handlers).then_some(plan)
 }
 
 /// Pages from the network must not reach local files.
@@ -321,27 +234,11 @@ impl Drop for Watchdog {
     }
 }
 
-/// Everything the driver needs from the loader.
-pub(crate) struct ScriptInput<'a> {
-    pub plan: Plan,
-    pub page_url: &'a Url,
-    pub page: ScriptContext,
-    pub cx: &'a StyleContext<'static>,
-    pub opts: &'a LoadOptions,
-    pub fetcher: Fetcher<Tag>,
-    pub sheets: SheetSet,
-    pub css: CssCache,
-}
-
 pub(crate) struct ScriptOutcome {
     pub document: Document,
-    /// The policies at the end, also those whose `<meta>` is gone again.
-    /// `None` if no script ran.
-    pub security: Option<Arc<PageSecurity>>,
     pub sheets: SheetSet,
-    /// Signature of the document `sheets` belongs to; `None` if they are gone.
-    pub signature: Option<u64>,
-    pub css: CssCache,
+    /// Whether `sheets` are those of the document as it is now.
+    pub fresh: bool,
     pub report: ScriptReport,
     /// What scripts changed, for incremental styling.
     pub mutations: Mutations,
@@ -349,49 +246,8 @@ pub(crate) struct ScriptOutcome {
     pub loaded: Option<Instant>,
     /// Fonts that layout for scripts has loaded.
     pub fonts: Option<FontContext>,
-}
-
-impl ScriptOutcome {
-    /// For when the engine could not start.
-    pub fn without_scripts(document: Document) -> ScriptOutcome {
-        ScriptOutcome {
-            document,
-            security: None,
-            sheets: SheetSet::default(),
-            signature: None,
-            css: CssCache::new(),
-            report: ScriptReport::default(),
-            mutations: Mutations::default(),
-            loaded: None,
-            fonts: None,
-        }
-    }
-}
-
-/// Creates the fetch threads and sends for the scripts of a plan, to be
-/// called before style sheets are loaded so that both travel together.
-pub(crate) fn start_fetches(
-    plan: &Plan,
-    client: &Arc<Client>,
-    security: &Arc<PageSecurity>,
-    budget: &Arc<Budget>,
-    opts: &LoadOptions,
-) -> Fetcher<Tag> {
-    let fetcher = Fetcher::new(client, security, budget, opts.workers);
-    for (i, script) in plan.scripts.iter().enumerate() {
-        if let Some(request) = &script.request {
-            let tag = if script.module {
-                Tag::Module(request.url.to_string())
-            } else {
-                Tag::Script(i)
-            };
-            fetcher.submit(tag, script_job(request.clone(), opts));
-        }
-    }
-    for request in &plan.preloads {
-        fetcher.submit(Tag::Module(request.url.to_string()), script_job(request.clone(), opts));
-    }
-    fetcher
+    /// When the document had arrived, and how long it took to parse.
+    pub timings: Option<(Option<Instant>, Duration)>,
 }
 
 fn script_job(request: SubresourceRequest, opts: &LoadOptions) -> Job {
@@ -451,10 +307,12 @@ struct Driver<'a> {
     loaded: Option<Instant>,
     services: Rc<RefCell<Services>>,
     watchdog: Watchdog,
-    fetcher: Fetcher<Tag>,
+    orders: Orders,
+    /// The document, until it is complete with its style sheets.
+    loading: Option<Loading<'a>>,
     page_url: &'a Url,
     security: Arc<PageSecurity>,
-    /// See [`Plan::nonce`].
+    /// A nonce of the page's scripts. What they import inherits it.
     nonce: String,
     opts: &'a LoadOptions,
     scripts: Vec<Script>,
@@ -472,73 +330,50 @@ struct Driver<'a> {
     answers: VecDeque<Answer>,
     /// Requests under way that the `load` event waits for.
     blocking: usize,
-    /// Requests under way in total.
-    in_flight: usize,
     /// What is left of the time budget.
     left: Duration,
     report: ScriptReport,
     mutations: Mutations,
-    errors: &'a mut Vec<ResourceError>,
 }
 
 /// What a [`Driver`] is made from.
 pub(crate) struct DriverInput<'a> {
     pub document: Document,
-    pub plan: Plan,
+    pub loading: Loading<'a>,
     pub page_url: &'a Url,
     pub opts: &'a LoadOptions,
-    pub fetcher: Fetcher<Tag>,
     pub services: Rc<RefCell<Services>>,
     /// The clock of the host.
     pub clock: Clock,
     pub host: Box<dyn JsHost>,
-    pub errors: &'a mut Vec<ResourceError>,
 }
 
-/// Runs the scripts of a page. Takes the document and gives it back; the
-/// script engine and all its memory are gone afterwards.
-pub(crate) fn run_scripts(
+/// Runs the scripts of a page that is being parsed, and parses it to the end.
+/// Takes the document and gives it back; the script engine and all its memory
+/// are gone afterwards.
+pub(crate) fn run_scripts<'a>(
     document: Document,
-    input: ScriptInput,
-    errors: &mut Vec<ResourceError>,
-) -> Result<ScriptOutcome, Box<(String, Document)>> {
-    let ScriptInput {
-        plan,
-        page_url,
-        page,
-        cx,
-        opts,
-        fetcher,
-        sheets,
-        css,
-    } = input;
-    let services = Rc::new(RefCell::new(Services::new(page, sheets, css, &document)));
+    loading: Loading<'a>,
+    page_url: &'a Url,
+    cx: &StyleContext<'static>,
+    opts: &'a LoadOptions,
+    services: Rc<RefCell<Services>>,
+) -> Result<ScriptOutcome, Box<Failed<'a>>> {
     let console = opts.scripts.console;
     let clock = Clock::skipping();
     let host = ShellHost::new(services.clone(), clock, cx.clone(), opts.viewport, console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
-    let mut d = Driver::start(DriverInput {
-        document,
-        plan,
-        page_url,
-        opts,
-        fetcher,
-        services,
-        clock,
-        host: Box::new(host),
-        errors,
-    })?;
+    let host = Box::new(host);
+    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host })?;
     d.page();
     d.finish(max_depth)
 }
 
-/// How far the scripts of a document have come.
-struct Course {
-    started: Instant,
-    /// `async` scripts whose place in the document was not reached yet.
-    held: VecDeque<usize>,
-    phase: When,
-    at: usize,
+/// Why there is no engine, and everything that it was given.
+pub(crate) struct Failed<'a> {
+    pub message: String,
+    pub document: Document,
+    pub loading: Option<Loading<'a>>,
 }
 
 /// What [`Driver::step_document`] did.
@@ -555,8 +390,8 @@ pub(crate) enum Step {
 impl<'a> Driver<'a> {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
-    fn start(input: DriverInput<'a>) -> Result<Driver<'a>, Box<(String, Document)>> {
-        let DriverInput { document, plan, page_url, opts, fetcher, services, clock, host, errors } = input;
+    fn start(input: DriverInput<'a>) -> Result<Driver<'a>, Box<Failed<'a>>> {
+        let DriverInput { document, mut loading, page_url, opts, services, clock, host } = input;
         let security = services.borrow().page.security.clone();
         let vp = opts.viewport;
         let config = JsConfig {
@@ -570,38 +405,47 @@ impl<'a> Driver<'a> {
             device_pixel_ratio: f64::from(vp.device_pixel_ratio),
             ..JsConfig::default()
         };
-        let js = JsRuntime::new_or_return(config, host, document, page_url.as_str()).map_err(|failed| {
-            let (error, document) = *failed;
-            Box::new((error.to_string(), document))
-        })?;
-        let modules = plan.scripts.iter().filter(|s| s.module).filter_map(|s| s.request.as_ref());
-        let early = modules.chain(&plan.preloads).map(|request| (request.url.to_string(), None)).collect();
-        let in_flight = plan.scripts.iter().filter(|s| s.request.is_some()).count() + plan.preloads.len();
+        let mut js = match JsRuntime::new_or_return(config, host, document, page_url.as_str()) {
+            Ok(js) => js,
+            Err(failed) => {
+                let (error, document) = *failed;
+                return Err(Box::new(Failed { message: error.to_string(), document, loading: Some(loading) }));
+            }
+        };
+        if let Some(feed) = &mut services.borrow_mut().feed {
+            feed.scripted = true;
+            js.begin_parsing();
+        }
+        let Some(orders) = loading.orders.take() else {
+            let document = js.into_document();
+            return Err(Box::new(Failed { message: "started twice".into(), document, loading: Some(loading) }));
+        };
+        let early = loading.preloads.drain(..).map(|url| (url, None)).collect();
+        let import_maps = std::mem::take(&mut loading.import_maps);
         let mut d = Driver {
             watchdog: Watchdog::new(js.interrupt_handle()),
             js,
             clock,
             loaded: None,
             services,
-            fetcher,
+            orders,
             page_url,
             security,
-            nonce: plan.nonce,
+            nonce: loading.nonce.clone(),
             opts,
-            scripts: plan.scripts,
+            scripts: std::mem::take(&mut loading.first),
+            loading: Some(loading),
             early,
             wanted: Vec::new(),
             module_requests: HashMap::new(),
             inserted_modules: Vec::new(),
             answers: VecDeque::new(),
             blocking: 0,
-            in_flight,
             left: opts.scripts.budget,
             report: ScriptReport::default(),
             mutations: Mutations::default(),
-            errors,
         };
-        for map in &plan.import_maps {
+        for map in &import_maps {
             d.enter(|js| js.set_import_map(map));
         }
         Ok(d)
@@ -642,8 +486,7 @@ impl<'a> Driver<'a> {
     }
 
     fn submit(&mut self, tag: Tag, job: Job) {
-        self.in_flight += 1;
-        self.fetcher.submit(tag, job);
+        self.orders.send(tag, job, &self.security);
     }
 
     /// Sends the requests that scripts have made.
@@ -751,7 +594,6 @@ impl<'a> Driver<'a> {
         let services = self.services.borrow();
         if !Arc::ptr_eq(&services.page.security, &self.security) {
             self.security = services.page.security.clone();
-            self.fetcher.set_page(&self.security);
         }
     }
 
@@ -789,13 +631,12 @@ impl<'a> Driver<'a> {
     /// Takes one result from the network, if there is one within `wait`.
     /// Returns whether there was.
     fn receive(&mut self, wait: Duration) -> bool {
-        if self.in_flight == 0 {
+        if self.orders.in_flight == 0 {
             return false;
         }
-        let Some((tag, result)) = self.fetcher.next(wait) else {
+        let Some((tag, result)) = self.orders.next(wait) else {
             return false;
         };
-        self.in_flight -= 1;
         match tag {
             Tag::Script(i) => {
                 self.report.fetched += 1;
@@ -823,6 +664,8 @@ impl<'a> Driver<'a> {
                 }
                 self.run_ready_modules();
             }
+            // Only leaves `Orders::next` as what it stands for.
+            Tag::Ahead(..) => {}
             Tag::Fetch(id) => {
                 // The reason is for the developer; to the script, a refusal
                 // must look like any other failure.
@@ -850,7 +693,9 @@ impl<'a> Driver<'a> {
                     if let Err(message) = &css {
                         self.resource_error(request.url.clone(), ResourceKind::Stylesheet, message.clone());
                     }
-                    self.services.borrow_mut().css.insert(request.url, css.ok());
+                    let services = &mut *self.services.borrow_mut();
+                    services.css.insert(request.url, css.ok());
+                    services.arrivals += 1;
                     loaded
                 } else {
                     self.report.fetched += 1;
@@ -873,12 +718,19 @@ impl<'a> Driver<'a> {
     }
 
     fn resource_error(&mut self, url: String, kind: ResourceKind, message: String) {
-        self.errors.push(ResourceError { url, kind, message });
+        self.services.borrow_mut().errors.push(ResourceError { url, kind, message });
     }
 
     fn note_failure<T>(&mut self, url: Option<String>, result: &Result<T, String>) {
         if let (Some(url), Err(message)) = (url, result) {
             self.resource_error(url, ResourceKind::Script, message.clone());
+        }
+    }
+
+    /// Whether `document.write` reaches the parser.
+    fn let_write(&self, on: bool) {
+        if let Some(feed) = &mut self.services.borrow_mut().feed {
+            feed.let_write(on);
         }
     }
 
@@ -901,7 +753,9 @@ impl<'a> Driver<'a> {
                 url = self.page_url.to_string();
             }
             self.report.executed += 1;
+            self.let_write(self.scripts[i].when == When::InOrder);
             self.enter(|js| js.run_script(node, &text, &url));
+            self.let_write(false);
         }
         if external || !loaded {
             self.answers.push_back(Answer::Resource(node, loaded));
@@ -945,86 +799,8 @@ impl<'a> Driver<'a> {
 
     /// Runs the scripts of the document up to `DOMContentLoaded`.
     fn run_document(&mut self) {
-        let mut course = self.begin_document();
+        let mut course = self.begin_document(None);
         while self.step_document(&mut course, Duration::from_millis(20)) != Step::Done {}
-    }
-
-    /// Prepares running the scripts of the document one by one with
-    /// [`step_document`](Self::step_document).
-    fn begin_document(&mut self) -> Course {
-        let started = Instant::now();
-        for i in 0..self.scripts.len() {
-            let script = &mut self.scripts[i];
-            self.js.mark_script_started(script.node);
-            if script.module {
-                let inline = match &script.source {
-                    Source::Ready(Ok((text, _))) => Some(text.clone()),
-                    Source::Ready(Err(_)) => continue,
-                    _ => None,
-                };
-                let url = script.request.as_ref().map_or(self.page_url, |r| &r.url).to_string();
-                let module = self.js.add_module_script(script.node, &url, inline.as_deref());
-                script.source = Source::Module(module);
-            }
-        }
-        // An `async` script can be here before the first script runs, but the
-        // parser would have run the ones in front of it by then. Until those
-        // are done it counts as one in order, so that nobody starts it.
-        let held: VecDeque<usize> =
-            (0..self.scripts.len()).filter(|i| self.scripts[*i].when == When::Async).collect();
-        for i in &held {
-            self.scripts[*i].when = When::InOrder;
-        }
-        self.collect();
-        self.deliver();
-        Course { started, held, phase: When::InOrder, at: 0 }
-    }
-
-    /// Runs the next script of the document, or waits for it for `wait`.
-    fn step_document(&mut self, course: &mut Course, wait: Duration) -> Step {
-        loop {
-            let i = course.at;
-            if i >= self.scripts.len() {
-                if course.phase == When::InOrder {
-                    (course.phase, course.at) = (When::Deferred, 0);
-                    continue;
-                }
-                self.run_ready_modules();
-                self.enter(|js| {
-                    js.fire_dom_content_loaded();
-                    Ok(())
-                });
-                return Step::Done;
-            }
-            if course.held.front() == Some(&i) {
-                course.held.pop_front();
-                course.at += 1;
-                self.scripts[i].when = When::Async;
-                if self.is_ready(i) {
-                    self.run(i);
-                    return Step::Ran;
-                }
-                continue;
-            }
-            if self.scripts[i].when != course.phase {
-                course.at += 1;
-                continue;
-            }
-            // Waiting here is waiting for the page itself, so it is not
-            // charged to the budget, only to the load as a whole.
-            let hopeful = self.in_flight > 0 && !self.left.is_zero() && !self.overall_deadline_passed(course.started);
-            if !self.is_ready(i) && hopeful {
-                let before = (Instant::now(), self.report.script_time);
-                let step = if self.receive(wait) { Step::Ran } else { Step::Waiting };
-                self.report.fetch_wait += self.waited_since(before);
-                return step;
-            }
-            while self.receive(Duration::ZERO) {}
-            self.run_ready_modules();
-            course.at += 1;
-            self.run(i);
-            return Step::Ran;
-        }
     }
 
     /// The whole life of the page.
@@ -1080,7 +856,7 @@ impl<'a> Driver<'a> {
             }
             if self.report.mutations != before {
                 last_change = self.now();
-            } else if self.in_flight == 0 && (idle || self.now() - last_change >= QUIET) {
+            } else if self.orders.in_flight == 0 && (idle || self.now() - last_change >= QUIET) {
                 break;
             }
         }
@@ -1105,7 +881,8 @@ impl<'a> Driver<'a> {
 
     fn pending_before_load(&self) -> bool {
         let waiting = |s: &Script| s.when == When::Async && !matches!(s.source, Source::Done);
-        self.in_flight > 0
+        self.loading.as_ref().is_some_and(Loading::is_busy)
+            || self.orders.in_flight > 0
             && (self.blocking > 0 || !self.inserted_modules.is_empty() || self.scripts.iter().any(waiting))
     }
 
@@ -1121,7 +898,7 @@ impl<'a> Driver<'a> {
     fn wait(&mut self, time: Duration, why: For) {
         let time = time.min(self.left);
         let from = (Instant::now(), self.report.script_time);
-        let waited = if self.in_flight > 0 {
+        let waited = if self.orders.in_flight > 0 {
             self.receive(time);
             // Script time inside is already charged.
             self.waited_since(from)
@@ -1173,18 +950,18 @@ impl<'a> Driver<'a> {
             (Some(timer), Some(frame)) if timer < frame => self.wait(timer, For::Timer),
             (_, Some(frame)) => self.wait(frame, For::Frame),
             (None, None) => {
-                let waiting = self.in_flight;
+                let waiting = self.orders.in_flight;
                 if waiting > 0 {
                     self.wait(Duration::from_millis(50), For::Network);
                 }
                 // What came in may have queued tasks.
-                return self.in_flight == waiting;
+                return self.orders.in_flight == waiting;
             }
         }
         false
     }
 
-    fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<(String, Document)>> {
+    fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<Failed<'a>>> {
         self.watchdog.arm(Instant::now() + Duration::from_millis(200));
         self.js.hide_unslotted();
         self.watchdog.disarm();
@@ -1200,25 +977,23 @@ impl<'a> Driver<'a> {
             let root = document.root();
             document.limit_depth(root, max_depth);
         }
-        let services = match Rc::try_unwrap(self.services) {
-            Ok(cell) => cell.into_inner(),
-            Err(_) => return Err(Box::new(("the script host is still in use".into(), document))),
-        };
+        let timings = self.loading.as_ref().map(|l| (l.arrived, l.parse_time));
+        let services = &mut *self.services.borrow_mut();
         report.exceptions = services.exceptions;
         report.layouts = services.layouts;
         report.layout_time = services.layout_time;
-        report.errors = services.messages.into_iter().collect();
+        report.errors = std::mem::take(&mut services.messages).into_iter().collect();
         report.errors.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+        let fresh = services.is_fresh(&document);
         Ok(ScriptOutcome {
             document,
-            security: Some(services.page.security),
-            sheets: services.sheets,
-            signature: Some(services.signature),
-            css: services.css,
+            fresh,
+            sheets: std::mem::take(&mut services.sheets),
             report,
             mutations: self.mutations,
             loaded: self.loaded,
-            fonts: services.fonts,
+            fonts: services.fonts.take(),
+            timings,
         })
     }
 }

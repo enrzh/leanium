@@ -30,7 +30,7 @@ pub use fetch::{
 pub use integrity::integrity_matches;
 pub use navigate::{FormRules, Initiator};
 pub(crate) use fetch::preconnect;
-pub(crate) use navigate::fetch_document;
+pub(crate) use navigate::{fetch_document, Piece};
 pub use origin::{Origin, ReferrerPolicy};
 pub(crate) use page::element_nonce;
 pub use page::PageSecurity;

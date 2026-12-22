@@ -213,20 +213,30 @@ impl PageSecurity {
         allowed
     }
 
+    /// Whether a request that was made under the rules of `then` need not be
+    /// repeated: all that is forbidden now was forbidden already.
+    pub(crate) fn asks_no_more_than(&self, then: &PageSecurity) -> bool {
+        self.referrer_policy == then.referrer_policy && self.policies.iter().all(|p| then.policies.contains(p))
+    }
+
     /// Takes out of a parsed document what its policies forbid: event handler
     /// and `style` attributes, `<style>` content, and `<base href>`.
     /// (Scripts are dealt with where they are listed to run.)
     pub(crate) fn sanitize(&self, doc: &mut Document) {
+        // All nodes, as the contents of templates are not below the root.
+        let all: Vec<NodeId> = (0..doc.node_capacity()).filter_map(NodeId::from_index).collect();
+        self.sanitize_nodes(doc, all.into_iter());
+    }
+
+    /// The same for some nodes. Does not free any.
+    pub(crate) fn sanitize_nodes(&self, doc: &mut Document, nodes: impl Iterator<Item = NodeId>) {
         if self.policies.is_empty() {
             return;
         }
         let mut strip: Vec<(NodeId, String)> = Vec::new();
         let mut empty: Vec<NodeId> = Vec::new();
-        // Contents of templates are not among the descendants.
-        let mut roots = vec![doc.root()];
-        while let Some(root) = roots.pop() {
-            for node in doc.descendants(root) {
-                roots.extend(doc.template_contents(node));
+        {
+            for node in nodes.filter(|n| doc.is_element(*n)) {
                 for attr in doc.attrs(node).filter(|x| x.namespace == Namespace::None) {
                     let name = doc.atom_str(attr.name);
                     let kind = match name {
@@ -260,10 +270,9 @@ impl PageSecurity {
             let _ = doc.remove_attr(node, &name);
         }
         for node in empty {
-            while let Some(child) = doc.first_child(node) {
-                if doc.remove(child).is_err() {
-                    break;
-                }
+            let texts: Vec<NodeId> = doc.children(node).filter(|n| doc.is_text(*n)).collect();
+            for text in texts {
+                let _ = doc.set_text(text, "");
             }
         }
     }

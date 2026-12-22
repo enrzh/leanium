@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo,
+    ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, WriteOutcome,
 };
 use lean_layout::{LayoutResult, Size};
 use lean_paint::FontContext;
@@ -18,8 +18,10 @@ use lean_style::{MediaQueryList, SheetSet, StyleContext, StyleMap};
 use crate::clock::Clock;
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache};
+use crate::feed::Feed;
 use crate::incremental::Look;
 use crate::options::Viewport;
+use crate::page::ResourceError;
 use crate::security::{PageSecurity, ScriptContext};
 
 /// Different messages kept for the report.
@@ -31,9 +33,19 @@ pub(crate) struct Services {
     /// rendered once or stays open; there is none without it.
     pub page: ScriptContext,
     pub sheets: SheetSet,
-    /// [`sheet_signature`] of the document `sheets` was made from.
+    /// What `sheets` was made from, see [`Services::refresh_sheets`].
     pub signature: u64,
     pub css: CssCache,
+    /// Counts style sheets that have arrived for elements of the document.
+    pub arrivals: u64,
+    /// The parser, while the document is not complete.
+    pub feed: Option<Box<Feed>>,
+    /// Sub-resources that failed.
+    pub errors: Vec<ResourceError>,
+    /// Why the document did not arrive completely.
+    pub failure: Option<String>,
+    /// For the console.
+    pub notes: Vec<String>,
     /// Requests of `fetch` and `XMLHttpRequest`, to be sent by the driver.
     pub requests: Vec<FetchRequest>,
     pub exceptions: usize,
@@ -48,12 +60,17 @@ pub(crate) struct Services {
 }
 
 impl Services {
-    pub fn new(page: ScriptContext, sheets: SheetSet, css: CssCache, doc: &Document) -> Services {
+    pub fn new(page: ScriptContext) -> Services {
         Services {
             page,
-            sheets,
-            signature: sheet_signature(doc),
-            css,
+            sheets: SheetSet::default(),
+            signature: 0,
+            css: CssCache::new(),
+            arrivals: 0,
+            feed: None,
+            errors: Vec::new(),
+            failure: None,
+            notes: Vec::new(),
             requests: Vec::new(),
             exceptions: 0,
             messages: HashMap::new(),
@@ -61,6 +78,27 @@ impl Services {
             layout_time: Duration::ZERO,
             fonts: None,
         }
+    }
+
+    /// Collects the style sheets again if the document has others now, or if
+    /// one has arrived. Returns whether they changed.
+    pub fn refresh_sheets(&mut self, cx: &StyleContext<'static>, doc: &Document) -> bool {
+        let signature = self.sign(doc);
+        if signature == self.signature {
+            return false;
+        }
+        self.sheets = sheets_from_cache(doc, cx, &self.css, doc.scripting_enabled());
+        self.signature = signature;
+        true
+    }
+
+    fn sign(&self, doc: &Document) -> u64 {
+        sheet_signature(doc) ^ (self.arrivals + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
+    /// Whether `sheets` are those of the document as it is.
+    pub fn is_fresh(&self, doc: &Document) -> bool {
+        self.sign(doc) == self.signature
     }
 
     /// Counts an error. Returns whether it is new.
@@ -149,11 +187,7 @@ impl ShellHost {
         let t = Instant::now();
         let services = &mut *self.services.borrow_mut();
         if !styled {
-            let signature = sheet_signature(doc);
-            if signature != services.signature {
-                services.sheets = sheets_from_cache(doc, &self.cx, &services.css);
-                services.signature = signature;
-            }
+            services.refresh_sheets(&self.cx, doc);
             self.look.restyle(&mut self.styles, doc, &self.cx, &services.sheets, Vec::new());
             self.style_version = view.version;
         }
@@ -286,6 +320,14 @@ impl JsHost for ShellHost {
 
     fn module_integrity(&mut self, url: &str, integrity: &str) {
         self.security().set_module_integrity(url, integrity);
+    }
+
+    fn document_write(&mut self, document: &mut Document, markup: &str) -> WriteOutcome {
+        let services = &mut *self.services.borrow_mut();
+        match &mut services.feed {
+            Some(feed) => feed.write(document, &mut services.page.security, markup),
+            None => WriteOutcome::Unhandled,
+        }
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {
