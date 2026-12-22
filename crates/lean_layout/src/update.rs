@@ -920,6 +920,13 @@ impl Update<'_> {
         if old != NONE && self.b(old).extra & BESIDE != 0 {
             return climb;
         }
+        // Quirks mode drops margins at the edges of the body and of cells.
+        if self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks
+            && (head && (a.open_top || p == self.r.tree.body)
+                || tail && (a.open_bottom || self.b(p).kind == Kind::Cell))
+        {
+            return climb;
+        }
         // Cells and buttons may have moved their content down.
         if head && (self.b(p).kind == Kind::Cell || self.b(p).has(BUTTON)) {
             return climb;
@@ -962,7 +969,7 @@ impl Update<'_> {
         });
 
         let r = &mut *self.r;
-        let quirks = self.doc.quirks_mode() != lean_dom::QuirksMode::NoQuirks;
+        let quirks = self.doc.quirks_mode();
         let mut en = Engine::new(
             &mut r.tree,
             &r.styles,
@@ -1166,6 +1173,13 @@ impl Update<'_> {
                 stuck |= margin < 0.0 || l.height != Dim::Auto || l.max_height != Dim::None;
             }
             if d != 0.0 {
+                let t = &self.r.tree;
+                if x == t.root || x == t.body {
+                    let view = self.r.viewport.height;
+                    if b.h <= view || b.h + d <= view {
+                        return climb;
+                    }
+                }
                 if has_percent_padding(st) || st.rare.aspect_ratio.ratio.is_some() {
                     return climb;
                 }
@@ -1342,7 +1356,7 @@ impl Update<'_> {
             r.texts.get_mut(),
             self.fonts,
             r.viewport,
-            self.doc.quirks_mode() != lean_dom::QuirksMode::NoQuirks,
+            self.doc.quirks_mode(),
         );
         en.layout_absolute(from);
     }

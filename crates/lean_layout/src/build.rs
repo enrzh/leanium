@@ -119,6 +119,8 @@ struct Builder<'a> {
     doc: &'a Document,
     map: &'a StyleMap,
     images: &'a dyn ImageResolver,
+    /// Quirks mode, not only limited quirks.
+    quirks: bool,
     tree: Tree,
     styles: Vec<Rc<ComputedStyle>>,
     derived: Derived,
@@ -149,6 +151,7 @@ impl<'a> Builder<'a> {
             doc,
             map,
             images,
+            quirks: doc.quirks_mode() == lean_dom::QuirksMode::Quirks,
             tree: Tree::default(),
             styles: Vec::new(),
             derived: HashMap::new(),
@@ -305,6 +308,15 @@ pub fn collapses(ws: WhiteSpace) -> bool {
         ws,
         WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine
     )
+}
+
+/// Quirks mode: whether percentage heights in this box refer to the height
+/// that its own would refer to.
+pub fn passes_height(b: &BoxRec, styles: &[Rc<ComputedStyle>]) -> bool {
+    b.kind == Kind::Inline
+        || b.kind == Kind::Block
+            && !b.has(ABS)
+            && styles[b.style as usize].layout.height == Size::Auto
 }
 
 fn percent_height(st: &ComputedStyle) -> bool {
@@ -984,8 +996,7 @@ impl<'a> Builder<'a> {
         {
             rec.flags |= BFC;
         }
-        if l.position != Position::Static || st.rare.opacity < 1.0 || st.is_transformed()
-        {
+        if l.position != Position::Static || st.rare.opacity < 1.0 || st.is_transformed() {
             rec.flags |= LAYER;
         }
         rec
@@ -1017,6 +1028,12 @@ impl<'a> Builder<'a> {
                 parent
             };
             self.tree.m(at).flags |= PCT_H;
+            // In quirks mode percentages look for a height further up.
+            let mut at = at;
+            while self.quirks && at != 0 && passes_height(self.tree.b(at), &self.styles) {
+                at = self.tree.b(at).parent;
+                self.tree.m(at).flags |= PCT_H;
+            }
         }
         if last == NONE {
             self.tree.m(parent).first = id;
@@ -1166,6 +1183,15 @@ impl<'a> Builder<'a> {
                 continue;
             }
             // A block container.
+            if class == Class::Oof && anon && b + 1 == self.ctx.len() {
+                // Text in a flex or grid container ends in front of a box
+                // that is out of the flow; that one is the container's child.
+                let below = self.ctx[..b].iter().rfind(|c| c.kind != Kind::Inline);
+                if below.is_some_and(|c| c.flexish()) {
+                    self.close_at(b);
+                    continue;
+                }
+            }
             if class == Class::Inline || out {
                 if b + 1 < self.ctx.len() {
                     self.materialize(b);

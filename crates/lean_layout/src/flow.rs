@@ -130,6 +130,8 @@ impl Floats {
 pub struct Strut {
     pos: f32,
     neg: f32,
+    /// The largest one that vanishes at the end of a cell (quirks mode).
+    quirky: f32,
 }
 
 impl Strut {
@@ -138,7 +140,11 @@ impl Strut {
         self.neg = self.neg.min(m);
     }
     pub fn sum(&self) -> f32 {
-        self.pos + self.neg
+        self.pos.max(self.quirky) + self.neg
+    }
+    /// The bottom of a table cell follows.
+    pub fn end_of_cell(&mut self) {
+        self.quirky = 0.0;
     }
 }
 
@@ -154,6 +160,8 @@ pub struct Flow {
     pub floats: Floats,
     pub first: Option<f32>,
     pub last: Option<f32>,
+    /// Quirks mode: only margins since the start of the body or a cell.
+    pub start: bool,
 }
 
 impl Flow {
@@ -167,6 +175,7 @@ impl Flow {
             floats: Floats::default(),
             first: None,
             last: None,
+            start: false,
         }
     }
 
@@ -177,6 +186,7 @@ impl Flow {
 
     /// Turns pending margins into space.
     pub fn settle(&mut self) {
+        self.start = false;
         self.lead.get_or_insert(self.strut);
         self.y += self.strut.sum();
         self.strut = Strut::default();
@@ -185,6 +195,15 @@ impl Flow {
                 break;
             }
             *t = self.y;
+        }
+    }
+
+    /// Adds the lower margin of a block.
+    fn end_margin(&mut self, m: f32, quirky: u16) {
+        match quirky {
+            q if self.start && q & 4 != 0 => {}
+            q if q & 2 != 0 && m > 0.0 => self.strut.quirky = self.strut.quirky.max(m),
+            _ => self.strut.add(m),
         }
     }
 
@@ -257,10 +276,35 @@ impl Engine<'_> {
         full: bool,
     ) {
         let b = *self.t.b(id);
+        if self.spans(id) {
+            // Between the rows of columns; it is moved there later.
+            if let Some((cx, cw)) = self.across {
+                fl.settle();
+                let m = self.margins(id, cw);
+                let e = self.edges(id, cw);
+                let cb = Cb { w: cw, h: None };
+                let w = self.width_in(id, cb, cw - m[1] - m[3], &e);
+                let h = self.layout_root(id, w, None, cb, full).h;
+                let x = self.align_block(id, parent, cx, cw, w, m);
+                let y = fl.y + m[0] - fl.top();
+                let k = self.t.m(id);
+                (k.x, k.y) = (x - px, y);
+                fl.y += m[0] + h + m[2];
+                self.offset_relative(id, cb);
+                return;
+            }
+        }
         let st = self.st(id);
         let m = self.margins(id, cw);
         let e = self.edges(id, cw);
         let mut mt = m[0];
+        let quirky = match self.full_quirks {
+            true => st.layout.quirky_margins,
+            false => 0,
+        };
+        if fl.start && quirky & 1 != 0 {
+            mt = 0.0;
+        }
         if st.layout.clear != Clear::None {
             let bottom = fl.floats.clear(st.layout.clear);
             let mut s = fl.strut;
@@ -285,7 +329,7 @@ impl Engine<'_> {
             fl.settle();
             let from = fl.y;
             let (mut l, mut r) = (cx, cx + cw);
-            let mut w = self.fit_width(id, cw, cw - m[1] - m[3], &e);
+            let mut w = self.width_in(id, cb, cw - m[1] - m[3], &e);
             if !fl.floats.is_empty() {
                 // Such boxes stay beside floats, or move below them.
                 let fills = !self.shrinks(id) && st.layout.width == Dim::Auto;
@@ -333,13 +377,13 @@ impl Engine<'_> {
                 self.set_marker(id, laid.first);
             }
             fl.y = y + laid.h;
-            fl.strut.add(m[2]);
+            fl.end_margin(m[2], quirky);
             self.set_beside(id, floats > from || fl.floats.bottom() > fl.y);
             self.offset_relative(id, cb);
             return;
         }
 
-        let w = self.used_width(id, cw, cw - m[1] - m[3], &e);
+        let w = self.width_in(id, cb, cw - m[1] - m[3], &e);
         let x = self.align_block(id, parent, cx, cw, w, m);
         let (mut def, mut min, max) = self.heights(id, ch, &e);
         if def.is_none() {
@@ -352,13 +396,18 @@ impl Engine<'_> {
                 }
             }
         }
+        if let Some(room) = self.room_in_viewport(id) {
+            min = min.max(room.min(max));
+        }
         fl.open();
+        fl.start |= id == self.t.body && id != 0;
         if e.top() > 0.0 {
             fl.settle();
             fl.y += e.top();
         }
         let outer_first = if b.has(MARKER) { fl.first.take() } else { None };
         let inner = def.map(|h| (h - e.y()).max(0.0));
+        let inner = inner.or_else(|| self.height_through(id, ch));
         self.flow_inside(id, fl, x, x + e.left(), (w - e.x()).max(0.0), inner, full);
 
         if b.has(MARKER) && fl.first.is_none() {
@@ -405,7 +454,7 @@ impl Engine<'_> {
             self.set_marker(id, base);
             fl.first = outer_first.or(fl.first);
         }
-        fl.strut.add(m[2]);
+        fl.end_margin(m[2], quirky);
         let from = if top.is_nan() { fl.y } else { top };
         self.set_beside(id, floats > from || fl.floats.bottom() > fl.y);
         self.set_size(id, w, h);
@@ -481,7 +530,7 @@ impl Engine<'_> {
     pub fn float_width(&mut self, id: u32, cw: f32) -> f32 {
         let m = self.margins(id, cw);
         let e = self.edges(id, cw);
-        self.fit_width(id, cw, cw - m[1] - m[3], &e) + m[1] + m[3]
+        self.width_in(id, Cb { w: cw, h: None }, cw - m[1] - m[3], &e) + m[1] + m[3]
     }
 
     /// Places a float at or below the current position (or `at`, a position
@@ -502,7 +551,7 @@ impl Engine<'_> {
         let m = self.margins(id, cw);
         let e = self.edges(id, cw);
         let cb = Cb { w: cw, h: ch };
-        let w = self.fit_width(id, cw, cw - m[1] - m[3], &e);
+        let w = self.width_in(id, cb, cw - m[1] - m[3], &e);
         let h = self.layout_root(id, w, None, cb, full).h;
         let (mw, mh) = (w + m[1] + m[3], h + m[0] + m[2]);
         let start = match at {

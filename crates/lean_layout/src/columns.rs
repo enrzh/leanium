@@ -5,12 +5,14 @@
 //! formatting context), and the pieces move to their columns. Blocks that
 //! span columns keep the rectangle of their part in the first one.
 
+use lean_style::{BreakBetween, BreakInside, ColumnFill, ColumnSpan};
+
 use crate::boxes::*;
 use crate::engine::{finite, Edges, Engine, Laid};
 use crate::flow::Flow;
 
 /// Something that is not cut, with its place in the long column.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Piece {
     top: f32,
     bottom: f32,
@@ -18,6 +20,14 @@ struct Piece {
     dx: f32,
     dy: f32,
     column: u32,
+    /// Lower end of its row of columns, once placed.
+    floor: f32,
+    /// A new column starts with it.
+    forced: bool,
+    /// It should stay with the one before.
+    glued: bool,
+    /// It goes across all columns.
+    span: bool,
 }
 
 /// The result of cutting.
@@ -25,16 +35,46 @@ struct Cut {
     pieces: Vec<Piece>,
     /// For every box in document order whether it is cut itself.
     parts: Vec<bool>,
-    /// The lower end of the columns.
-    floor: f32,
 }
+
+/// What the cut remembers while going through the boxes.
+#[derive(Default)]
+struct Cutter {
+    cut: Vec<Piece>,
+    parts: Vec<bool>,
+    /// For the next piece.
+    forced: bool,
+    glued: bool,
+}
+
+impl Cutter {
+    fn push(&mut self, top: f32, bottom: f32, together: bool) {
+        self.cut.push(Piece {
+            top,
+            bottom,
+            forced: std::mem::take(&mut self.forced),
+            glued: std::mem::take(&mut self.glued) || together,
+            ..Default::default()
+        });
+    }
+
+    fn between(&mut self, b: BreakBetween) {
+        self.forced |= b == BreakBetween::Column;
+        self.glued |= b == BreakBetween::Avoid;
+    }
+}
+
+/// Lines of a paragraph that stay together at the end and at the start of a
+/// column (the initial values of `orphans` and `widows`).
+const LINES_TOGETHER: usize = 2;
 
 /// Number, width and distance of the columns in a content box of width `cw`.
 pub fn columns(st: &lean_style::ComputedStyle, cw: f32) -> (u32, f32, f32) {
     let r = &st.rare;
-    let gap = finite(st.rare.column_gap.resolve(cw)).max(0.0);
-    // `normal`; the style does not tell it from zero.
-    let gap = if gap == 0.0 { st.text.font_size } else { gap };
+    let gap = match r.column_gap_normal {
+        true => st.text.font_size,
+        false => finite(r.column_gap.resolve(cw)).max(0.0),
+    };
     let most = r.column_count.map_or(1000, |n| n.clamp(1, 1000));
     let n = match r.column_width {
         Some(w) => (((cw + gap) / (w.max(1.0) + gap)).floor().max(1.0) as u32).min(most),
@@ -47,81 +87,131 @@ pub fn columns(st: &lean_style::ComputedStyle, cw: f32) -> (u32, f32, f32) {
     (n, w, gap)
 }
 
-/// Fills columns of height `h`; returns how many it takes.
-fn fill(pieces: &mut [Piece], h: f32, step: f32) -> u32 {
-    let (mut column, mut start) = (0, pieces.first().map_or(0.0, |p| p.top.min(0.0)));
-    for p in pieces {
-        if p.bottom - start > h + 0.1 && p.top > start {
+/// Fills columns of height `h` from `from` on; returns how many it takes.
+fn fill(pieces: &mut [Piece], from: f32, h: f32, step: f32) -> u32 {
+    let (mut column, mut start, mut first) = (0, from, 0);
+    let mut i = 0;
+    while let Some(p) = pieces.get(i).copied() {
+        let full = p.bottom - start > h + 0.1 && p.top > start;
+        if i > first && (full || p.forced) {
+            let mut at = i;
+            if !p.forced {
+                // Not between pieces that belong together, if possible.
+                while at > first && pieces[at].glued && !pieces[at].forced {
+                    at -= 1;
+                }
+                if at == first {
+                    at = i;
+                }
+            }
             column += 1;
-            start = p.top;
+            (first, start, i) = (at, pieces[at].top, at);
         }
+        let p = &mut pieces[i];
         p.column = column;
         p.dx = column as f32 * step;
         p.dy = -start;
+        i += 1;
     }
     column + 1
 }
 
+/// The lowest height, up to `most`, at which the pieces fit into `n` columns.
+fn balance(pieces: &mut [Piece], from: f32, n: u32, most: f32, step: f32) -> f32 {
+    let total = pieces.last().map_or(0.0, |p| p.bottom) - from;
+    let (mut tallest, mut top) = (0.0f32, from);
+    for p in pieces.iter() {
+        if !p.glued || p.forced {
+            top = p.top;
+        }
+        tallest = tallest.max(p.bottom - top);
+    }
+    let forced = pieces.iter().skip(1).filter(|p| p.forced).count() as u32;
+    let n = n.max(forced + 1);
+    let mut high = total.max(tallest).min(most);
+    let mut low = (total / n as f32).max(tallest).min(high);
+    if fill(pieces, from, low, step) <= n {
+        high = low;
+    }
+    for _ in 0..12 {
+        if high - low < 0.5 {
+            break;
+        }
+        let middle = (low + high) / 2.0;
+        if fill(pieces, from, middle, step) <= n {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    high
+}
+
 impl Engine<'_> {
-    /// Lays out the inside of a box with columns.
-    pub fn layout_columns(&mut self, id: u32, w: f32, h: Option<f32>, e: &Edges) -> Laid {
+    /// Lays out the inside of a box with columns. Its height may be known, or
+    /// at least a limit for it.
+    pub fn layout_columns(
+        &mut self,
+        id: u32,
+        w: f32,
+        h: Option<f32>,
+        max_h: f32,
+        e: &Edges,
+    ) -> Laid {
         let cw = (w - e.x()).max(0.0);
         let (n, col, gap) = columns(self.st(id), cw);
         let mut fl = Flow::new(0.0);
         // Pieces are cut from finished lines, so this is never a dry run.
+        let outer = self.across.replace((e.left(), cw));
         self.flow_inside(id, &mut fl, 0.0, e.left(), col, None, true);
+        self.across = outer;
         fl.settle();
-        let total = fl.y.max(fl.floats.bottom());
-        let (mut pieces, mut parts) = (Vec::new(), Vec::new());
-        self.cut_up(id, 0.0, &mut pieces, &mut parts);
-        let step = if self.st(id).text.direction == lean_style::Direction::Rtl {
-            -(col + gap)
-        } else {
-            col + gap
-        };
-        let mut high = match h {
-            Some(h) => (h - e.y()).max(1.0),
-            // As low as possible.
-            None => {
-                let tallest = pieces.iter().map(|p| p.bottom - p.top).fold(0.0, f32::max);
-                let (mut low, mut high) = ((total / n as f32).max(tallest), total);
-                if fill(&mut pieces, low, step) <= n {
-                    high = low;
-                }
-                for _ in 0..12 {
-                    if high - low < 0.5 {
-                        break;
+        let mut c = Cutter::default();
+        self.cut_up(id, 0.0, false, &mut c);
+        let (mut pieces, parts) = (c.cut, c.parts);
+        let rtl = self.st(id).text.direction == lean_style::Direction::Rtl;
+        let step = if rtl { -(col + gap) } else { col + gap };
+        let auto_fill = self.st(id).rare.column_fill == ColumnFill::Auto;
+        let room = h.unwrap_or(max_h) - e.y();
+
+        // Rows of columns alternate with what goes across.
+        let (mut at, mut from, mut y) = (0, 0.0f32, 0.0f32);
+        while at < pieces.len() {
+            let end = pieces[at..].iter().position(|p| p.span);
+            let end = end.map_or(pieces.len(), |i| at + i);
+            let row = &mut pieces[at..end];
+            if let Some(first) = row.first() {
+                let from = from.min(first.top);
+                let left = (room - y).max(1.0);
+                let high = match h {
+                    Some(_) if auto_fill => left,
+                    _ => balance(row, from, n, left, step),
+                };
+                fill(row, from, high, step);
+                // The space that really is used.
+                let used = row.iter().map(|p| p.bottom + p.dy).fold(0.0, f32::max);
+                for p in row.iter_mut() {
+                    if rtl {
+                        p.dx += (n - 1) as f32 * -step;
                     }
-                    let middle = (low + high) / 2.0;
-                    if fill(&mut pieces, middle, step) <= n {
-                        high = middle;
-                    } else {
-                        low = middle;
-                    }
+                    p.dy += y + e.top();
+                    p.floor = y + used + e.top();
                 }
-                high
+                y += used;
             }
-        };
-        fill(&mut pieces, high, step);
-        if h.is_none() {
-            // The space that really is used, for one that was guessed.
-            high = pieces
-                .iter()
-                .map(|p| p.bottom + p.dy)
-                .fold(0.0, f32::max)
-                .min(high.max(1.0));
-        }
-        for p in &mut pieces {
-            if step < 0.0 {
-                p.dx += (n - 1) as f32 * -step;
+            if let Some(p) = pieces.get_mut(end) {
+                p.dy = y - p.top + e.top();
+                y += p.bottom - p.top;
+                p.floor = y + e.top();
+                from = p.bottom;
             }
-            p.dy += e.top();
+            at = end + 1;
         }
-        let cut = Cut {
-            pieces,
-            parts,
-            floor: high + e.top(),
+        let high = match h {
+            Some(_) => room.max(0.0),
+            None => y,
         };
+        let cut = Cut { pieces, parts };
         self.move_pieces(id, &cut, &mut (0, 0), (0.0, 0.0));
         let first = fl.first.map(|v| v + e.top());
         Laid {
@@ -138,37 +228,58 @@ impl Engine<'_> {
         b.kind == Kind::Block && !b.has(FLOAT | ABS | BFC | CLIP | ATOMIC)
     }
 
-    fn cut_up(&self, id: u32, y: f32, out: &mut Vec<Piece>, parts: &mut Vec<bool>) {
-        let piece = |top: f32, bottom: f32| Piece {
-            top,
-            bottom,
-            dx: 0.0,
-            dy: 0.0,
-            column: 0,
-        };
+    /// Whether a box goes across all columns around it.
+    pub fn spans(&self, id: u32) -> bool {
+        self.across.is_some()
+            && self.st(id).rare.column_span == ColumnSpan::All
+            && self.t.b(id).in_flow()
+    }
+
+    fn cut_up(&self, id: u32, y: f32, together: bool, out: &mut Cutter) {
         if self.t.b(id).has(INLINE_KIDS) {
-            for l in self.t.lines_of(id) {
-                out.push(piece(y + l.y, y + l.y + l.h));
+            let lines = self.t.lines_of(id);
+            let n = lines.len();
+            for (i, l) in lines.iter().enumerate() {
+                let near = i > 0 && (i < LINES_TOGETHER || n - i < LINES_TOGETHER);
+                out.push(y + l.y, y + l.y + l.h, i > 0 && (together || near));
             }
             return;
         }
+        let mut stay = false;
         for k in self.t.children(id) {
             let b = self.t.b(k);
-            let (start, part) = (out.len(), parts.len());
-            parts.push(false);
+            let r = &self.st(k).rare;
+            out.between(r.break_before);
+            let (start, part) = (out.cut.len(), out.parts.len());
+            out.parts.push(false);
+            if b.in_flow() && r.column_span == ColumnSpan::All {
+                let m = self.margins(k, 0.0);
+                out.push(y + b.y - m[0], y + b.y + b.h + m[2], false);
+                if let Some(p) = out.cut.last_mut() {
+                    p.span = true;
+                }
+                continue;
+            }
+            out.glued |= stay;
+            stay = together;
             if self.cuttable(k) {
-                crate::engine::deep(|| self.cut_up(k, y + b.y, out, parts));
+                let together = together || r.break_inside == BreakInside::Avoid;
+                crate::engine::deep(|| self.cut_up(k, y + b.y, together, out));
             }
-            if out.len() == start {
+            if out.cut.len() == start {
                 let h = if b.has(ABS) { 0.0 } else { b.h };
-                out.push(piece(y + b.y, y + b.y + h));
+                out.push(y + b.y, y + b.y + h, false);
             } else {
-                parts[part] = true;
+                out.parts[part] = true;
                 // Borders and padding stay with what is next to them.
-                out[start].top = out[start].top.min(y + b.y);
-                let last = out.len() - 1;
-                out[last].bottom = out[last].bottom.max(y + b.y + b.h);
+                if let Some(p) = out.cut.get_mut(start).filter(|p| !p.span) {
+                    p.top = p.top.min(y + b.y);
+                }
+                if let Some(p) = out.cut.last_mut().filter(|p| !p.span) {
+                    p.bottom = p.bottom.max(y + b.y + b.h);
+                }
             }
+            out.between(r.break_after);
         }
     }
 
@@ -191,8 +302,9 @@ impl Engine<'_> {
                 continue;
             }
             crate::engine::deep(|| self.move_pieces(k, cut, at, (first.dx, first.dy)));
-            if cut.pieces[at.0 - 1].column != first.column {
-                self.t.m(k).h = (cut.floor - first.top - first.dy).max(0.0);
+            let last = cut.pieces[at.0 - 1];
+            if last.column != first.column || last.floor != first.floor {
+                self.t.m(k).h = (first.floor - first.top - first.dy).max(0.0);
             }
         }
     }

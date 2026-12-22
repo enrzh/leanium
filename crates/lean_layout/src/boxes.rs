@@ -331,6 +331,9 @@ pub struct Tree {
     pub scrollers: Vec<Scroller>,
     /// Boxes with [`INDEXED`] and the range of their chunks, sorted by id.
     pub indexes: Vec<(u32, u32, u32)>,
+    /// The boxes of the root element and the body in quirks mode, or 0.
+    pub root: u32,
+    pub body: u32,
 }
 
 /// Appends; beyond 1 MB the vector grows by 1 MB (or an eighth) at a time.

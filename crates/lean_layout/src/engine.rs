@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use lean_dom::QuirksMode;
 use lean_paint::FontContext;
 use lean_style::{BoxSizing, ComputedStyle, LengthPercentage, Size as Dim};
 
@@ -66,6 +67,8 @@ struct Key {
     max_h: f32,
     /// Basis of percentage padding, if there is any.
     basis: f32,
+    /// What percentage heights inside refer to if `h` does not say.
+    through: Option<f32>,
 }
 
 #[derive(Default)]
@@ -82,13 +85,19 @@ pub struct Engine<'a> {
     pub texts: &'a mut TextCache,
     pub fonts: &'a FontContext,
     pub viewport: Size,
+    /// Lines are only as high as what is on them.
     pub quirks: bool,
+    /// Quirks mode, not only limited quirks.
+    pub full_quirks: bool,
     /// Nesting of flex and grid containers, whose items are measured repeatedly.
     pub probing: u32,
     /// The next `layout_root` ignores the height properties.
     pub natural: bool,
     /// Flex and grid items are only placed to find baselines.
     pub dry: bool,
+    /// Left edge and width of the content box of the columns around, for
+    /// `column-span`.
+    pub across: Option<(f32, f32)>,
     content: HashMap<u32, (f32, f32)>,
     memo: HashMap<u32, Memo>,
     pub scratch: Vec<crate::inline::Scratch>,
@@ -116,7 +125,7 @@ impl<'a> Engine<'a> {
         texts: &'a mut TextCache,
         fonts: &'a FontContext,
         viewport: Size,
-        quirks: bool,
+        quirks: QuirksMode,
     ) -> Self {
         Engine {
             t,
@@ -124,10 +133,12 @@ impl<'a> Engine<'a> {
             texts,
             fonts,
             viewport,
-            quirks,
+            quirks: quirks != QuirksMode::NoQuirks,
+            full_quirks: quirks == QuirksMode::Quirks,
             probing: 0,
             natural: false,
             dry: false,
+            across: None,
             content: HashMap::new(),
             memo: HashMap::new(),
             scratch: Vec::new(),
@@ -285,14 +296,55 @@ impl<'a> Engine<'a> {
     pub fn heights(&self, id: u32, basis: Option<f32>, e: &Edges) -> (Option<f32>, f32, f32) {
         let st = self.st(id);
         let l = &st.layout;
+        // Cells count their edges in quirks mode.
+        let whole = self.full_quirks && self.t.b(id).kind == Kind::Cell;
         let v = |s| {
-            self.length(s, basis)
-                .map(|v| Self::border_box(st, v, e.y()))
+            self.length(s, basis).map(|v| match whole {
+                true => v.max(e.y()),
+                false => Self::border_box(st, v, e.y()),
+            })
         };
         let max = v(&l.max_height).unwrap_or(f32::INFINITY);
         let min = v(&l.min_height).unwrap_or(0.0).max(e.y());
         let h = v(&l.height).map(|h| h.min(max).max(min));
         (h, min, max.max(min))
+    }
+
+    /// Quirks mode: what percentage heights in a box without a height of its
+    /// own refer to; `around` is what its own would.
+    pub fn height_through(&self, id: u32, around: Option<f32>) -> Option<f32> {
+        if !self.full_quirks || !crate::build::passes_height(self.t.b(id), self.styles) {
+            return None;
+        }
+        Some(match self.room_in_viewport(id) {
+            Some(h) => (h - self.edges(id, self.viewport.width).y()).max(0.0),
+            None => around?,
+        })
+    }
+
+    /// Quirks mode: the height the root element or the body at least has.
+    pub fn room_in_viewport(&self, id: u32) -> Option<f32> {
+        let (root, body) = (self.t.root, self.t.body);
+        if id == 0 || id != root && id != body {
+            return None;
+        }
+        let open = |id: u32| {
+            let b = self.t.b(id);
+            b.kind == Kind::Block && b.in_flow() && self.st(id).layout.height == Dim::Auto
+        };
+        let w = self.viewport.width;
+        let outer = |id: u32| {
+            let m = self.margins(id, w);
+            m[0] + m[2]
+        };
+        let mut h = self.viewport.height - outer(root);
+        if !open(root) || !open(id) {
+            return None;
+        }
+        if id == body {
+            h -= self.edges(root, w).y() + outer(body);
+        }
+        Some(h.max(0.0))
     }
 
     // ----- replaced content and controls -----
@@ -479,7 +531,16 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            _ => self.content_sizes(id),
+            _ => {
+                let h = match self.st(id).rare.aspect_ratio.ratio {
+                    Some(_) => self.heights(id, None, &e).0,
+                    None => None,
+                };
+                match h.and_then(|h| self.ratio_width(id, h, 0.0, 0.0, &e)) {
+                    Some(w) => (w, w),
+                    None => self.content_sizes(id),
+                }
+            }
         };
         if self.t.b(id).kind == Kind::Table {
             // Columns do not get narrower than their content.
@@ -503,6 +564,45 @@ impl<'a> Engine<'a> {
             return self.replaced_size(id, Some(basis), None, avail).0;
         }
         self.used_width(id, basis, avail, e)
+    }
+
+    /// The border box width that a given height and `aspect-ratio` lead to if
+    /// `width` is `auto`.
+    pub fn ratio_width(
+        &mut self,
+        id: u32,
+        h: f32,
+        basis: f32,
+        avail: f32,
+        e: &Edges,
+    ) -> Option<f32> {
+        let st = self.st(id);
+        let kind = self.t.b(id).kind;
+        let q = st.rare.aspect_ratio.ratio?;
+        if st.layout.width != Dim::Auto
+            || !(q.is_finite() && q > 0.0)
+            || matches!(kind, Kind::Replaced | Kind::Table | Kind::Control)
+        {
+            return None;
+        }
+        let w = match st.layout.box_sizing {
+            BoxSizing::BorderBox => finite(h * q),
+            BoxSizing::ContentBox => finite((h - e.y()).max(0.0) * q) + e.x(),
+        };
+        Some(self.clamp_width(id, w, Some(basis), avail, e))
+    }
+
+    /// [`fit_width`](Self::fit_width) for a box in a containing block: the
+    /// height counts if there is an `aspect-ratio`.
+    pub fn width_in(&mut self, id: u32, cb: Cb, avail: f32, e: &Edges) -> f32 {
+        if self.st(id).rare.aspect_ratio.ratio.is_some() {
+            if let Some(h) = self.heights(id, cb.h, e).0 {
+                if let Some(w) = self.ratio_width(id, h, cb.w, avail, e) {
+                    return w;
+                }
+            }
+        }
+        self.fit_width(id, cb.w, avail, e)
     }
 
     // ----- independent formatting contexts -----
@@ -546,7 +646,8 @@ impl<'a> Engine<'a> {
         let sensitive = matches!(
             b.kind,
             Kind::Flex | Kind::Grid | Kind::Table | Kind::Control
-        ) || b.has(PCT_H | BUTTON);
+        ) || b.has(PCT_H | BUTTON)
+            || crate::update::has_columns(self.st(id));
         let p = self.st(id).padding();
         let relative = [p.top, p.right, p.bottom, p.left]
             .iter()
@@ -561,6 +662,10 @@ impl<'a> Engine<'a> {
                 f32::INFINITY
             },
             basis: if relative { cb.w } else { 0.0 },
+            through: match def {
+                None if b.has(PCT_H) => self.height_through(id, cb.h),
+                _ => None,
+            },
         };
         let keep = self.probing > 0 || b.has(PCT_H);
         let known = self
@@ -572,7 +677,9 @@ impl<'a> Engine<'a> {
         let laid = match known {
             Some(laid) => laid,
             None => {
+                let outer = self.across.take();
                 let laid = deep(|| self.layout_inside(id, key, &e, full));
+                self.across = outer;
                 if keep {
                     let m = self.memo.entry(id).or_default();
                     m.placed = full.then_some(key);
@@ -662,15 +769,20 @@ impl<'a> Engine<'a> {
             _ => {}
         }
         if crate::update::has_columns(self.st(id)) && !b.has(BUTTON) {
-            return self.layout_columns(id, key.w, key.h, e);
+            let max = self.heights(id, None, e).2;
+            return self.layout_columns(id, key.w, key.h, max, e);
         }
         let mut fl = Flow::new(e.top());
         if b.first != NONE && !b.has(INLINE_KIDS) && self.t.b(b.first).extra & LEGEND != 0 {
             fl = Flow::new(e.top() + self.place_legend(b.first, key.w, e, full));
         }
-        let inner = key.h.map(|h| (h - e.y()).max(0.0));
+        let inner = key.h.map(|h| (h - e.y()).max(0.0)).or(key.through);
+        fl.start = b.kind == Kind::Cell && self.full_quirks;
         let cw = (key.w - e.x()).max(0.0);
         self.flow_inside(id, &mut fl, 0.0, e.left(), cw, inner, full);
+        if b.kind == Kind::Cell {
+            fl.strut.end_of_cell();
+        }
         fl.settle();
         let mut h = fl.y.max(fl.floats.bottom());
         let extra = &mut self.t.m(id).extra;

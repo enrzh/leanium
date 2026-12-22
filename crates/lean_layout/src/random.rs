@@ -88,6 +88,16 @@ pub const PROPS: &[&str] = &[
     "unicode-bidi:bidi-override;direction:rtl",
     "unicode-bidi:isolate",
     "quotes:'<' '>'",
+    "column-span:all",
+    "break-before:column",
+    "break-inside:avoid",
+    "break-after:avoid",
+    "columns:2;column-fill:auto;height:60px",
+    "translate:5px 9%",
+    "rotate:9deg",
+    "height:40px;aspect-ratio:2",
+    "position:absolute;inset:0;aspect-ratio:3",
+    "list-style:inside decimal;display:list-item",
 ];
 const WORDS: [&str; 8] = [
     "x ",
@@ -482,7 +492,9 @@ fn updates_equal_full_layout() {
         }
         let mut run = |html: &str, count: bool| {
             let mut rng = Random(start ^ 0xABCD);
-            let mut live = Live::new(&format!("<!DOCTYPE html><body>{html}"));
+            // Every fourth one in quirks mode.
+            let doctype = if seed % 4 == 3 { "" } else { "<!DOCTYPE html>" };
+            let mut live = Live::new(&format!("{doctype}<body>{html}"));
             for step in 0..8 {
                 let mut log = String::new();
                 let before = lean_dom::serialize(&live.doc, live.doc.root());

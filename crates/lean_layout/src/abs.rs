@@ -90,7 +90,29 @@ impl Engine<'_> {
         let own_size =
             matches!(b.kind, Kind::Replaced | Kind::Control | Kind::Table) || b.has(BUTTON);
 
+        let auto_h = st.layout.height == Dim::Auto;
+        let mut fixed = match (t, bottom) {
+            (Some(t), Some(q)) if auto_h && !own_size => {
+                let h = (area.h - t - q - m[0] - m[2]).max(0.0);
+                let (_, min, max) = self.heights(id, Some(area.h), &e);
+                Some(h.min(max).max(min))
+            }
+            _ => None,
+        };
+        // With an `aspect-ratio`, a width decides about the height, even one
+        // that comes from the insets. Otherwise the height decides.
+        let mut known = None;
+        if st.rare.aspect_ratio.ratio.is_some() {
+            if st.layout.width != Dim::Auto || auto_h && l.is_some() && r.is_some() {
+                fixed = None;
+            } else {
+                known = fixed.or(self.heights(id, Some(area.h), &e).0);
+            }
+        }
+        let by_ratio = known.and_then(|h| self.ratio_width(id, h, area.w, area.w, &e));
+
         let w = match (l, r) {
+            _ if by_ratio.is_some() => by_ratio.unwrap_or(0.0),
             (Some(l), Some(r)) if st.layout.width == Dim::Auto && !own_size => {
                 let w = area.w - l - r - m[1] - m[3];
                 self.clamp_width(id, w.max(0.0), Some(area.w), w, &e)
@@ -109,14 +131,6 @@ impl Engine<'_> {
             }
         };
         let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
-        let fixed = match (t, bottom) {
-            (Some(t), Some(q)) if st.layout.height == Dim::Auto && !own_size => {
-                let h = (area.h - t - q - m[0] - m[2]).max(0.0);
-                let (_, min, max) = self.heights(id, Some(area.h), &e);
-                Some(h.min(max).max(min))
-            }
-            _ => None,
-        };
         let h = self.layout_root(id, w, fixed, cb, true).h;
 
         let (jx, jy) = self.static_alignment(id);

@@ -1140,3 +1140,171 @@ fn legends_in_columns_are_content() {
     );
     assert!(p.rect("l").width > 100.0);
 }
+
+// ----- quirks mode -----
+
+/// Lays out in quirks mode.
+fn quirky(html: &str) -> Page {
+    raw(&format!(
+        "<style>body,td{{font:16px/20px sans-serif}}</style>{html}"
+    ))
+}
+
+#[test]
+fn quirky_margins_vanish_at_the_start() {
+    let p = quirky(
+        "<body id=b><div><p id=p>x</p></div><p id=q>y</p><table cellspacing=0 cellpadding=0><tr><td id=c><p id=r>z</td>
+         <td id=d><p id=s style='margin:5px 0'>z</table>",
+    );
+    p.at("p", [8.0, 8.0, 784.0, 20.0]);
+    p.at("q", [8.0, 44.0, 784.0, 20.0]);
+    // Neither above nor below the paragraph, unless the page says so.
+    assert_eq!(p.rect("c").height, 30.0);
+    assert_eq!(p.rect("r").y, p.rect("c").y + 5.0);
+    assert_eq!(p.rect("s").y, p.rect("d").y + 5.0);
+    let p = page("<div style='overflow:hidden'><p id=p>x</p></div>");
+    p.at("p", [0.0, 16.0, 800.0, 20.0]);
+}
+
+#[test]
+fn quirky_heights() {
+    // The body fills the window, and percentages see through `auto`.
+    let p = quirky("<body id=b><div><div id=d style='height:50%'>x</div></div>");
+    p.at("b", [8.0, 8.0, 784.0, 584.0]);
+    assert_eq!(p.rect("d").height, 292.0);
+    let p = page("<div id=b><div id=d style='height:50%'>x</div></div>");
+    assert_eq!(p.rect("d").height, 20.0);
+    let p = quirky("<body style='margin:0'><table id=t height=100% cellspacing=0><tr height=50><td id=a>x<tr><td id=c>y</table>");
+    assert_eq!(p.rect("t").height, 600.0);
+    assert_eq!(p.rect("a").height, 50.0);
+    assert_eq!(p.rect("c").height, 550.0);
+}
+
+#[test]
+fn quirky_lines_are_as_high_as_their_content() {
+    let html = "<style>*{margin:0}td{padding:0;font-size:40px;line-height:50px}</style>
+        <table cellspacing=0><tr><td id=c><img style='height:10px;width:10px'></table>";
+    assert_eq!(quirky(html).rect("c").height, 10.0);
+    assert!(page(html).rect("c").height >= 50.0);
+}
+
+#[test]
+fn quirky_pictures_stick_together_in_cells() {
+    let html = "<table width=1 cellspacing=0 cellpadding=0><tr><td id=a><img width=30 height=9><img width=30 height=9>
+        <td id=b style='width:1px'><img width=30 height=9><img width=30 height=9></table>";
+    let p = quirky(html);
+    assert_eq!(p.rect("a").width, 60.0);
+    assert_eq!(p.rect("b").width, 30.0);
+    assert_eq!(page(html).rect("a").width, 30.0);
+}
+
+#[test]
+fn body_margin_attributes() {
+    let p = quirky("<body leftmargin=0 topmargin=3><div id=d>x");
+    p.at("d", [0.0, 3.0, 800.0, 20.0]);
+}
+
+// ----- items, ratios, columns -----
+
+#[test]
+fn boxes_out_of_flow_end_anonymous_items() {
+    let p = page(
+        "<div style='display:grid;grid-template-columns:100px 1fr'><i>a</i>txt<b id=a style='position:absolute;right:3px'>x</b></div>
+         <div style='display:flex;height:60px;align-items:center;justify-content:flex-end;position:relative'>text<b id=c style='position:absolute;width:10px;height:20px'></b></div>",
+    );
+    assert_eq!(p.rect("a").y, 0.0);
+    p.at("c", [790.0, 40.0, 10.0, 20.0]);
+}
+
+#[test]
+fn aspect_ratio_gives_a_width() {
+    let p = page(
+        "<style>.r{position:relative;width:400px;height:200px}.a{position:absolute}</style>
+         <div id=a style='height:100px;aspect-ratio:2'>x</div>
+         <div id=b style='float:left;height:50px;aspect-ratio:2'>x</div><div style='clear:both'></div>
+         <div class=r><div class=a id=c style='top:0;bottom:0;aspect-ratio:1'>x</div></div>
+         <div class=r><div class=a id=d style='inset:0;aspect-ratio:1'>x</div></div>
+         <div class=r><div class=a id=e style='left:0;right:0;height:50px;aspect-ratio:1'>x</div></div>
+         <div class=r><div class=a id=f style='top:0;bottom:0;width:50px;aspect-ratio:var(--none,1)'>x</div></div>",
+    );
+    p.at("a", [0.0, 0.0, 200.0, 100.0]);
+    p.at("b", [0.0, 100.0, 100.0, 50.0]);
+    p.at("c", [0.0, 150.0, 200.0, 200.0]);
+    p.at("d", [0.0, 350.0, 400.0, 400.0]);
+    p.at("e", [0.0, 550.0, 50.0, 50.0]);
+    p.at("f", [0.0, 750.0, 50.0, 50.0]);
+}
+
+#[test]
+fn single_transform_properties() {
+    let list = page(
+        "<div style='translate:10px 5px;scale:2;width:20px;height:20px;background:red'></div>",
+    )
+    .paint();
+    let push = list.commands().iter().find_map(|c| match c {
+        Command::PushTransform(i) => Some(*i),
+        _ => None,
+    });
+    assert!(push.is_some());
+}
+
+const COLUMNS: &str =
+    "<style>.c{column-count:3;width:300px;column-gap:0}.c *{margin:0}.h{height:30px}</style>";
+
+#[test]
+fn columns_break_where_told() {
+    let p = page(&format!(
+        "{COLUMNS}<div class=c><div class=h>x</div><div class=h id=a style='break-before:column'>x</div>
+         <div class=h id=b style='page-break-after:always'>x</div><div class=h id=c>x</div></div>"
+    ));
+    // Without a gap, thirds of the width.
+    p.at("a", [100.0, 0.0, 100.0, 30.0]);
+    p.at("c", [200.0, 0.0, 100.0, 30.0]);
+    let item =
+        |i: u32| format!("<div id=i{i} style='break-inside:avoid'><div>a</div><div>b</div></div>");
+    let p = page(&format!(
+        "{COLUMNS}<div class=c>{}{}{}{}</div>",
+        item(0),
+        item(1),
+        item(2),
+        item(3)
+    ));
+    p.at("i1", [0.0, 40.0, 100.0, 40.0]);
+    p.at("i2", [100.0, 0.0, 100.0, 40.0]);
+    let p = page(&format!(
+        "{COLUMNS}<div class=c id=c><div class=h>x</div><h3 id=h style='break-after:avoid'>x</h3><div class=h id=n>x</div></div>"
+    ));
+    assert_eq!(p.rect("h").x, p.rect("n").x);
+}
+
+#[test]
+fn column_fill_and_height() {
+    let kids = "<div class=h>x</div><div id=b class=h>x</div><div id=c class=h>x</div>";
+    let p = page(&format!(
+        "{COLUMNS}<div class=c style='height:60px;column-fill:auto'>{kids}</div>"
+    ));
+    p.at("b", [0.0, 30.0, 100.0, 30.0]);
+    p.at("c", [100.0, 0.0, 100.0, 30.0]);
+    let p = page(&format!(
+        "{COLUMNS}<div class=c style='height:60px'>{kids}</div>"
+    ));
+    p.at("b", [100.0, 0.0, 100.0, 30.0]);
+}
+
+#[test]
+fn column_span_all() {
+    for (open, close) in [("", ""), ("<section>", "</section>")] {
+        let p = page(&format!(
+            "{COLUMNS}<div class=c id=m>{open}<div class=h>x</div><div class=h id=a>x</div>
+             <h2 id=s style='column-span:all;margin:10px 0;font:inherit'>x</h2><div class=h id=b>x</div>{close}<div class=h id=c>x</div></div><p id=n>"
+        ));
+        p.at("a", [100.0, 0.0, 100.0, 30.0]);
+        p.at("s", [0.0, 40.0, 300.0, 20.0]);
+        p.at("b", [0.0, 70.0, 100.0, 30.0]);
+        p.at("c", [100.0, 70.0, 100.0, 30.0]);
+        assert_eq!(p.rect("m").height, 100.0);
+    }
+    // Outside of columns the property does nothing.
+    let p = page("<h2 id=s style='column-span:all;margin:10px 0;font:inherit;width:50px'>x</h2>");
+    p.at("s", [0.0, 10.0, 50.0, 20.0]);
+}

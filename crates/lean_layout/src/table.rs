@@ -378,7 +378,40 @@ impl Engine<'_> {
                 gy * (heights.len() + 1) as f32
             };
             let have = heights.iter().sum::<f32>() + gaps + e.y();
-            grow(&mut heights, h - have);
+            let mut more = h - have;
+            // Rows with a percentage get their share of the table first.
+            if more > 0.0 {
+                let room = h - gaps - e.y();
+                let part = |s: &Dim| match s {
+                    Dim::Length(v) if v.has_percent() => finite(v.resolve(1.0)).clamp(0.0, 1.0),
+                    _ => 0.0,
+                };
+                let own = |id: u32| part(&self.st(id).layout.height);
+                let mut parts: Vec<f32> = g.rows.iter().map(|r| own(r.id)).collect();
+                for c in g.cells.iter().filter(|c| c.rows == 1) {
+                    let p = &mut parts[c.row as usize];
+                    *p = p.max(own(c.id));
+                }
+                for (row, p) in heights.iter_mut().zip(&parts) {
+                    let add = (p * room - *row).clamp(0.0, more.max(0.0));
+                    *row += add;
+                    more -= add;
+                }
+            }
+            // Then rows without a height grow, or all if there are none.
+            let auto = |id: u32| self.st(id).layout.height == Dim::Auto;
+            let mut free: Vec<bool> = g.rows.iter().map(|r| auto(r.id)).collect();
+            for c in g.cells.iter().filter(|c| c.rows == 1) {
+                free[c.row as usize] &= auto(c.id);
+            }
+            if !free.contains(&true) {
+                free.fill(true);
+            }
+            let rows = || heights.iter().zip(&free).filter(|r| *r.1);
+            let mut some: Vec<f32> = rows().map(|r| *r.0).collect();
+            grow(&mut some, more);
+            let rows = heights.iter_mut().zip(&free).filter(|r| *r.1);
+            rows.zip(some).for_each(|((h, _), v)| *h = v);
         }
 
         // Positions.
@@ -426,7 +459,15 @@ impl Engine<'_> {
                 _ => bases[r] - l.first.unwrap_or(l.h),
             };
             if self.t.b(c.id).has(PCT_H) && ch > l.h {
-                self.layout_root(c.id, cw, Some(ch), Cb { w: cw, h: Some(ch) }, full);
+                let l = self.layout_root(c.id, cw, Some(ch), Cb { w: cw, h: Some(ch) }, full);
+                let dy = match self.st(c.id).layout.vertical_align {
+                    VerticalAlign::Middle => (ch - l.content) / 2.0,
+                    VerticalAlign::Bottom => ch - l.content,
+                    _ => 0.0,
+                };
+                if full && dy > 0.0 {
+                    self.shift_inside(c.id, dy);
+                }
             } else if full && dy > 0.0 {
                 self.shift_inside(c.id, dy);
             }

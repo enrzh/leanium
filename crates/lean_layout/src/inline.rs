@@ -38,6 +38,8 @@ struct Item {
     nowrap: bool,
     /// No wrapping between this and the previous content.
     nowrap_before: bool,
+    /// Quirks mode: a picture that text without a space sticks to.
+    glued: bool,
     /// Text: may break between any two characters; `Some(true)` always,
     /// `Some(false)` only if a word does not fit on a line.
     break_any: Option<bool>,
@@ -369,6 +371,17 @@ impl Engine<'_> {
         let mut around = id;
         let mut any_break = false;
         let mut at = b.first;
+        // Quirks mode: pictures in cells without a width stay with their text
+        // when the cell looks for its smallest width.
+        let sticky = cb.is_none() && self.full_quirks && {
+            let up = self.t.b(b.parent.min(self.t.boxes.len() as u32 - 1));
+            let cell = match b.kind {
+                Kind::Cell => Some(b.style),
+                _ if b.node == 0 && up.kind == Kind::Cell => Some(up.style),
+                _ => None,
+            };
+            cell.is_some_and(|s| self.styles[s as usize].layout.width == lean_style::Size::Auto)
+        };
         // Where the current line of preformatted text starts, for tabs.
         let mut line_at = 0.0;
         loop {
@@ -387,6 +400,7 @@ impl Engine<'_> {
                     level: level(off.saturating_sub(1)),
                     nowrap: false,
                     nowrap_before: false,
+                    glued: false,
                     break_any: None,
                     id: parent,
                     off,
@@ -414,6 +428,7 @@ impl Engine<'_> {
                 level: level(off),
                 nowrap: false,
                 nowrap_before: false,
+                glued: false,
                 break_any: None,
                 id: at,
                 off,
@@ -499,7 +514,7 @@ impl Engine<'_> {
                     };
                     if let Some(cb) = cb {
                         let e = self.edges(at, basis);
-                        let w = self.fit_width(at, basis, basis - m[1] - m[3], &e);
+                        let w = self.width_in(at, cb, basis - m[1] - m[3], &e);
                         let laid = self.layout_root(at, w, None, cb, full);
                         atom.w = w + m[1] + m[3];
                         atom.h = laid.h + m[0] + m[2];
@@ -510,6 +525,7 @@ impl Engine<'_> {
                         };
                         atom.base = base.map_or(atom.h, |v| v + m[0]);
                     } else {
+                        item.glued = sticky && k.kind == Kind::Replaced;
                         (atom.min_w, atom.w) = self.contribution(at);
                         s.extras.push(Extra {
                             off,
@@ -551,8 +567,13 @@ impl Engine<'_> {
             let blocked = if k.off + size(k) > i {
                 k.nowrap
             } else {
+                let after = k.glued;
                 items.next();
-                items.peek().is_some_and(|k| k.nowrap_before)
+                let spaced = i > 0 && text.as_bytes().get(i as usize - 1) == Some(&b' ');
+                after
+                    || items
+                        .peek()
+                        .is_some_and(|k| k.nowrap_before || k.glued && !spaced)
             };
             if forced || !blocked {
                 breaks.push((i, forced));
@@ -1149,12 +1170,14 @@ impl Engine<'_> {
             match k.is {
                 Is::Text => {
                     solid = true;
-                    if cx.quirks {
+                    let a = k.off.max(start);
+                    let z = (k.off + k.len).min(visible);
+                    // Spaces that vanish do not make a line high.
+                    let kept = |ws| !matches!(ws, WhiteSpace::Normal | WhiteSpace::Nowrap);
+                    if cx.quirks && (a < z || kept(self.st(k.id).text.white_space)) {
                         let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
                         add(&mut s.groups, o.group, t, b, &mut empty);
                     }
-                    let a = k.off.max(start);
-                    let z = (k.off + k.len).min(visible);
                     self.place_text(s, base, &k, &o, a, z, &mut pen);
                     if k.off + k.len > end {
                         break;
@@ -1162,8 +1185,12 @@ impl Engine<'_> {
                 }
                 Is::Break => {
                     solid = true;
-                    let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
-                    add(&mut s.groups, o.group, t, b, &mut empty);
+                    // In quirks mode it only makes lines high that it has for
+                    // itself.
+                    if !cx.quirks || empty[0] {
+                        let (t, b) = (o.shift - o.font.above, o.shift + o.font.below);
+                        add(&mut s.groups, o.group, t, b, &mut empty);
+                    }
                 }
                 Is::Atom => {
                     solid = true;

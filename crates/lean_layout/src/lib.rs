@@ -166,6 +166,9 @@ pub fn layout_document(
     let mut tree = built.tree;
     let styles = built.styles;
     let mut texts = text::TextCache::new(styles.len());
+    if doc.quirks_mode() == lean_dom::QuirksMode::Quirks {
+        (tree.root, tree.body) = (built.root, built.body);
+    }
     let content = {
         let mut engine = engine::Engine::new(
             &mut tree,
@@ -173,7 +176,7 @@ pub fn layout_document(
             &mut texts,
             fonts,
             viewport,
-            doc.quirks_mode() != lean_dom::QuirksMode::NoQuirks,
+            doc.quirks_mode(),
         );
         engine.run();
         finish::finish(&mut tree, &styles, viewport, false)
