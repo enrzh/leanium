@@ -165,6 +165,9 @@ fn hide_nonce(shared: &Shared, state: &mut State, node: NodeId) {
         return;
     };
     let nonce: Box<str> = nonce.into();
+    if state.log.is_on() {
+        state.log.old = Some(nonce.clone());
+    }
     shared.host.borrow_mut().element_nonce(node, &nonce);
     state.policy.nonces.insert(node, nonce);
     // Cannot fail: the element is alive.
@@ -234,6 +237,14 @@ pub(crate) fn script_meta(state: &State, node: NodeId) -> ScriptMeta {
 /// Whether script made the element, so that nobody has checked it yet.
 pub(crate) fn is_scripted(state: &State, node: NodeId) -> bool {
     state.policy.scripted.contains(&node) || state.policy.written.contains(&node)
+}
+
+/// Notes a script element that the parser made out of what `document.write`
+/// gave it.
+pub(crate) fn note_written_script(state: &mut State, node: NodeId) {
+    if state.policy.on {
+        state.policy.written.insert(node);
+    }
 }
 
 /// Notes where the script elements among parsed nodes come from.

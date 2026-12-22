@@ -8,11 +8,12 @@ use crate::bindings::{
     check, guarded, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope,
 };
 use crate::ffi;
-use crate::host::DomView;
 use crate::limits::throw_too_many_nodes;
 use crate::observer::Change;
+use crate::host::WriteOutcome;
+use crate::parsing::MAX_WRITE_DEPTH;
 use crate::policy;
-use crate::scripts::settle;
+use crate::scripts::{run_written, settle};
 use crate::state::{Shared, State};
 use crate::strings::{js_name, js_str, to_js_string, to_text, with_str};
 
@@ -256,13 +257,66 @@ fn markup_fragment(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
-/// `write(html)`: `document.write`. All scripts run after parsing, so there
-/// is no parser to feed: the markup goes right behind the running script, or
-/// to the end of the body.
-fn document_write(scope: Scope, args: Args, _rv: Ret) {
+/// Offers the markup of `document.write` to the embedder's parser. Returns
+/// whether that is dealt with.
+fn feed_parser(scope: Scope, html: &str) -> bool {
+    let shared = ffi::shared(scope);
+    if shared.state.borrow().parsing.is_none() {
+        return false;
+    }
+    let mut markup = html;
+    loop {
+        let counted = shared.state.borrow_mut().may_parse(markup);
+        let Some(counted) = counted else {
+            throw_too_many_nodes(scope);
+            return true;
+        };
+        let outcome = {
+            let state = &mut *shared.state.borrow_mut();
+            let before = state.doc.node_count();
+            let outcome = crate::parsing::step(shared, state, |doc| {
+                shared.host.borrow_mut().document_write(doc, markup)
+            });
+            let made = state.doc.node_count().saturating_sub(before);
+            state.created = state.created.saturating_add(made.saturating_sub(counted));
+            outcome
+        };
+        if outcome == WriteOutcome::Unhandled {
+            return false;
+        }
+        settle(scope);
+        let WriteOutcome::Script(node) = outcome else {
+            return true;
+        };
+        // A script that writes itself would never end.
+        let depth = shared.writing.get();
+        if depth < MAX_WRITE_DEPTH {
+            shared.writing.set(depth + 1);
+            run_written(scope, node);
+            shared.writing.set(depth);
+        }
+        if scope.is_execution_terminating() {
+            return true;
+        }
+        markup = "";
+    }
+}
+
+/// `write(html)`: `document.write`. Without a parser to feed, as all scripts
+/// run after parsing, the markup goes right behind the running script, or to
+/// the end of the body. Returns whether there was one.
+fn document_write(scope: Scope, args: Args, mut rv: Ret) {
     let Some(html) = to_js_string(scope, args.get(0)) else {
         return;
     };
+    let parsing = ffi::shared(scope).state.borrow().parsing.is_some();
+    if parsing {
+        let text = html.to_rust_string_lossy(scope);
+        if feed_parser(scope, &text) {
+            rv.set_bool(true);
+            return;
+        }
+    }
     let outcome = {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
@@ -672,10 +726,7 @@ fn layout_rect(scope: Scope, args: Args, mut rv: Ret) {
     if !state.is_connected(node) {
         return;
     }
-    let view = DomView {
-        document: &state.doc,
-        version: state.version,
-    };
+    let view = state.view();
     let Some(rect) = shared.host.borrow_mut().layout_rect(&view, node) else {
         return;
     };
@@ -696,10 +747,7 @@ fn computed_style(scope: Scope, args: Args, mut rv: Ret) {
     if !state.is_connected(node) {
         return;
     }
-    let view = DomView {
-        document: &state.doc,
-        version: state.version,
-    };
+    let view = state.view();
     let value = shared
         .host
         .borrow_mut()

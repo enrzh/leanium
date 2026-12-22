@@ -16,9 +16,10 @@ use crate::host::JsHost;
 use crate::html::Interfaces;
 use crate::limits::JsLimits;
 use crate::modules::ModuleMap;
-use crate::mutation::{MutationRecord, Mutations};
+use crate::mutation::{ChangeLog, MutationRecord, Mutations};
 use crate::node::TreeIndex;
 use crate::observer::Observers;
+use crate::parsing::Parsing;
 use crate::policy::Policy;
 use crate::scripts::ResourceRequest;
 use crate::selector::SelectorList;
@@ -59,6 +60,8 @@ pub(crate) struct Shared {
     /// Set while an `error` event is dispatched: what fails in its listeners
     /// must not cause another one.
     pub reporting: Cell<bool>,
+    /// How many scripts of `document.write` are on the stack.
+    pub writing: Cell<u32>,
     pub limits: JsLimits,
 }
 
@@ -88,6 +91,8 @@ pub(crate) struct State {
     pub mutations: Mutations,
     /// Counts DOM changes, for the embedder's caches.
     pub version: u64,
+    /// The latest changes with old values, for hosts that ask during a script.
+    pub log: ChangeLog,
     pub observers: Observers,
     /// The script element that runs, for `document.currentScript`.
     pub current_script: Option<NodeId>,
@@ -99,6 +104,10 @@ pub(crate) struct State {
     pub requests: Vec<ResourceRequest>,
     /// Nodes the embedder still has a request for; they must not be freed.
     pub pinned: HashSet<NodeId>,
+    /// Nodes the embedder asked to keep, see `JsRuntime::pin_node`.
+    pub kept: HashSet<NodeId>,
+    /// What the embedder's parser may still refer to, while it is not done.
+    pub parsing: Option<Box<Parsing>>,
     /// The document base URL and the tree version it was computed for.
     pub base: Option<(u64, url::Url)>,
     pub strings: StringCaches,
@@ -195,12 +204,15 @@ impl State {
             index: TreeIndex::default(),
             mutations: Mutations::default(),
             version: 0,
+            log: ChangeLog::default(),
             observers: Observers::default(),
             current_script: None,
             running: Vec::new(),
             started_scripts: HashSet::new(),
             requests: Vec::new(),
             pinned: HashSet::new(),
+            kept: HashSet::new(),
+            parsing: None,
             base: None,
             strings: StringCaches::new(),
             collections: Collections::default(),
@@ -219,6 +231,25 @@ impl State {
     pub fn record(&mut self, record: MutationRecord) {
         self.version += 1;
         self.mutations.push(record);
+        if self.log.is_on() {
+            self.log.push(&self.doc, self.version, record);
+        }
+    }
+
+    /// The document changed in ways nobody has listed.
+    pub fn changed_unseen(&mut self) {
+        self.version += 1;
+        self.log.reset();
+    }
+
+    /// The document for a host that answers a question about it.
+    pub fn view(&mut self) -> crate::host::DomView<'_> {
+        self.log.show(self.version);
+        crate::host::DomView {
+            document: &self.doc,
+            version: self.version,
+            log: &self.log,
+        }
     }
 
     /// The URL relative references are resolved against.

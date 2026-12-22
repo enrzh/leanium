@@ -6,6 +6,7 @@ use std::time::Instant;
 use lean_dom::{Document, NodeId};
 
 use crate::error::JsError;
+use crate::mutation::{ChangeLog, DomChange};
 
 /// Severity of a console message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +205,45 @@ pub struct DomView<'a> {
     /// Grows with every change script makes. Answers computed for a version
     /// stay valid until it changes.
     pub version: u64,
+    pub(crate) log: &'a ChangeLog,
+}
+
+impl DomView<'_> {
+    /// What script changed after `version`, that of an earlier view, oldest
+    /// first. `None` means that it is not known, because it was too much or
+    /// too long ago: treat the whole document as new.
+    ///
+    /// With this, an answer that needs layout can update the last one instead
+    /// of starting over. The records describe each change at its time, the
+    /// document is the result of all of them: a node that is named may since
+    /// have moved, or been freed. Changes inside detached trees are listed as
+    /// well. The first view has no past, so remember its version.
+    ///
+    /// Recording starts with the first view, so pages that never measure do not
+    /// pay for it, and is bounded to 16,384 changes and 1 MB of old values.
+    pub fn changes_since(
+        &self,
+        version: u64,
+    ) -> Option<impl ExactSizeIterator<Item = &DomChange>> {
+        self.log.since(version)
+    }
+}
+
+/// What a host made of the markup of a `document.write` while it parses, see
+/// [`JsHost::document_write`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The host does not feed a parser. The runtime inserts the markup itself,
+    /// behind the running script.
+    Unhandled,
+    /// The markup is in the parser, which has parsed as much of it as it can
+    /// for now.
+    Parsed,
+    /// The parser has completed this inline classic script, which has to run
+    /// before it goes on. The runtime runs it, if the content policy agrees,
+    /// and calls [`document_write`](JsHost::document_write) again with empty
+    /// markup.
+    Script(NodeId),
 }
 
 /// Services the embedder provides to scripts.
@@ -313,6 +353,27 @@ pub trait JsHost {
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         let _ = (view, node, property);
         None
+    }
+
+    /// `document.write` was called while the embedder parses the document,
+    /// that is between [`JsRuntime::begin_parsing`](crate::JsRuntime::begin_parsing)
+    /// and [`JsRuntime::end_parsing`](crate::JsRuntime::end_parsing). The host
+    /// puts `markup` into its parser at the insertion point and lets it run up
+    /// to there:
+    ///
+    /// ```ignore
+    /// std::mem::swap(parser.document_mut(), document);
+    /// parser.insert(markup);
+    /// let progress = parser.run(None);
+    /// std::mem::swap(parser.document_mut(), document);
+    /// ```
+    ///
+    /// The runtime finds out what is new in `document` by itself. An external
+    /// script that the markup contains blocks the parser as usual; the host
+    /// runs it once the current one has returned.
+    fn document_write(&mut self, document: &mut Document, markup: &str) -> WriteOutcome {
+        let _ = (document, markup);
+        WriteOutcome::Unhandled
     }
 
     /// Whether a media query list matches, for `matchMedia`.

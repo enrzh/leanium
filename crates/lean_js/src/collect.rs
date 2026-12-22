@@ -78,7 +78,7 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
     // Computes connectedness if that has not happened yet.
     state.is_connected(state.doc.root());
     let mut listed = state.collections.listed();
-    listed.extend(state.pinned.iter().chain(&state.running).copied());
+    listed.extend(state.pinned.iter().chain(&state.running).chain(&state.kept).copied());
     state.observers.held_nodes(&mut listed);
     listed.extend(state.index.reactions.iter().map(|r| r.node()));
     let link = link_key(scope);
@@ -98,6 +98,9 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
         let mut nodes = Vec::new();
         subtree(doc, root, &mut nodes);
         if !listed.is_empty() && nodes.iter().any(|n| listed.contains(n)) {
+            continue;
+        }
+        if state.parsing.as_ref().is_some_and(|p| p.holds_any(&nodes)) {
             continue;
         }
         let handles: Vec<_> = nodes

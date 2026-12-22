@@ -75,7 +75,7 @@ impl TreeIndex {
         self.class_version += 1;
     }
 
-    fn ensure(&mut self, doc: &Document, wrappers: &mut WrapperTable) {
+    pub fn ensure(&mut self, doc: &Document, wrappers: &mut WrapperTable) {
         if self.valid {
             return;
         }
@@ -123,7 +123,7 @@ impl TreeIndex {
 
     /// Marks a tree as part of the document. With `react`, notes elements that
     /// act on insertion; with `policed`, also those a policy cares about.
-    fn connect(
+    pub fn connect(
         &mut self,
         doc: &Document,
         wrappers: &mut WrapperTable,
@@ -290,6 +290,9 @@ impl State {
                 self.inserted(child.into(), parent, n);
             }
         } else {
+            if self.log.is_on() {
+                self.log.next = old_siblings.1;
+            }
             self.inserted(old_parent, parent, child);
         }
         Ok(())
@@ -298,6 +301,7 @@ impl State {
     /// Bookkeeping after `child` moved from `old` to `parent`.
     fn inserted(&mut self, old: Option<NodeId>, parent: NodeId, child: NodeId) {
         if let Some(old) = old {
+            // `log.next` was set by `insert`.
             self.record(MutationRecord::ChildRemoved { parent: old, child });
         }
         self.record(MutationRecord::ChildInserted { parent, child });
@@ -345,6 +349,9 @@ impl State {
             self.observers
                 .children(&self.doc, parent, &[], &[child], siblings);
         }
+        if self.log.is_on() {
+            self.log.next = self.doc.next_sibling(child);
+        }
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
         let before = self.index.tree_version;
@@ -369,13 +376,20 @@ impl State {
         // Often called for each of many small trees.
         let mut nodes = std::mem::take(&mut self.scratch);
         subtree(&self.doc, root, &mut nodes);
-        let special = !self.pinned.is_empty() || !self.running.is_empty();
+        let special = !self.pinned.is_empty() || !self.running.is_empty() || !self.kept.is_empty();
         let held = |n: &NodeId| {
             self.wrappers.get(*n).is_some()
-                || (special && (self.pinned.contains(n) || self.running.contains(n)))
+                || (special
+                    && (self.pinned.contains(n)
+                        || self.running.contains(n)
+                        || self.kept.contains(n)))
         };
         if !nodes.iter().any(held) {
-            self.free(root, &nodes);
+            match &mut self.parsing {
+                // Later, if it is still garbage then.
+                Some(parsing) if parsing.holds_any(&nodes) => parsing.defer(root),
+                _ => self.free(root, &nodes),
+            }
         }
         if nodes.capacity() <= 1024 {
             nodes.clear();
@@ -387,6 +401,9 @@ impl State {
     pub fn free(&mut self, root: NodeId, nodes: &[NodeId]) {
         for &node in nodes {
             self.record(MutationRecord::Freed { node });
+            if let Some(parsing) = &mut self.parsing {
+                parsing.freed(node);
+            }
             if !self.started_scripts.is_empty() {
                 self.started_scripts.remove(&node);
             }
@@ -507,6 +524,9 @@ impl State {
                 .doc
                 .tag(el)
                 .is_some_and(|t| self.index.custom.contains(&t));
+        if self.log.is_on() {
+            self.log.old = self.doc.attr(el, name).map(Into::into);
+        }
         if !custom && !self.observers.active() {
             return;
         }

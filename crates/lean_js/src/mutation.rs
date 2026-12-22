@@ -1,6 +1,8 @@
 //! The record of DOM changes made by script.
 
-use lean_dom::{Atom, NodeId};
+use std::collections::VecDeque;
+
+use lean_dom::{Atom, Document, NodeId};
 
 /// One change. Ids name nodes as they were at that moment; see
 /// [`MutationRecord::Freed`].
@@ -71,5 +73,167 @@ impl Mutations {
             return;
         }
         self.records.push(record);
+    }
+}
+
+/// One change as [`DomView::changes_since`](crate::DomView::changes_since)
+/// reports it: like a [`MutationRecord`], with what it replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DomChange {
+    /// `child` was inserted into `parent`.
+    Inserted {
+        /// The new parent.
+        parent: NodeId,
+        /// The inserted node.
+        child: NodeId,
+    },
+    /// `child` was taken out of `parent`.
+    Removed {
+        /// The former parent.
+        parent: NodeId,
+        /// The removed node.
+        child: NodeId,
+        /// The sibling that followed it. `None` if it was the last child, and
+        /// for the children of a fragment that was inserted.
+        next: Option<NodeId>,
+    },
+    /// An attribute was set to a new value or removed.
+    Attribute {
+        /// The element.
+        element: NodeId,
+        /// The attribute name.
+        name: Atom,
+        /// The value before, `None` if there was none.
+        old: Option<Box<str>>,
+    },
+    /// The data of a text or comment node changed.
+    Text {
+        /// The node.
+        node: NodeId,
+        /// Its parent at that moment.
+        parent: Option<NodeId>,
+    },
+    /// The node was freed; its id may name another one from now on.
+    Freed {
+        /// The freed id.
+        node: NodeId,
+    },
+}
+
+/// Changes kept in the log: about 700 KB.
+const MAX_LOGGED: usize = 1 << 14;
+/// Bytes of old attribute values kept in the log.
+const MAX_LOGGED_BYTES: usize = 1 << 20;
+
+/// The latest changes, for hosts that keep style or layout up to date while a
+/// script runs. It is off, and costs a branch per change, until a host is
+/// asked about layout or style for the first time, and it goes off again when
+/// what the host saw last is too far back to be of use.
+#[derive(Default)]
+pub(crate) struct ChangeLog {
+    on: bool,
+    /// With the version each change led to, in ascending order.
+    entries: VecDeque<(u64, DomChange)>,
+    /// All changes after this version are in `entries`.
+    base: u64,
+    /// The version of the last view that was handed out.
+    seen: u64,
+    /// Bytes of old values in `entries`.
+    bytes: usize,
+    /// What the next record needs to know from before the change.
+    pub old: Option<Box<str>>,
+    pub next: Option<NodeId>,
+}
+
+impl ChangeLog {
+    #[inline(always)]
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Notes that a host sees `version` now.
+    pub fn show(&mut self, version: u64) {
+        if !self.on {
+            (self.on, self.base) = (true, version);
+        }
+        self.seen = version;
+    }
+
+    /// Forgets everything: the next answer is "all of it changed".
+    pub fn reset(&mut self) {
+        *self = ChangeLog::default();
+    }
+
+    fn weight(change: &DomChange) -> usize {
+        match change {
+            DomChange::Attribute { old: Some(old), .. } => old.len(),
+            _ => 0,
+        }
+    }
+
+    /// Adds the change that led to `version`. Called while the log is on.
+    pub fn push(&mut self, doc: &Document, version: u64, record: MutationRecord) {
+        let (old, next) = (self.old.take(), self.next.take());
+        let change = match record {
+            MutationRecord::ChildInserted { parent, child } => {
+                DomChange::Inserted { parent, child }
+            }
+            MutationRecord::ChildRemoved { parent, child } => DomChange::Removed {
+                parent,
+                child,
+                next,
+            },
+            MutationRecord::Attribute { element, name } => {
+                DomChange::Attribute { element, name, old }
+            }
+            MutationRecord::Text { node } => DomChange::Text {
+                node,
+                parent: doc.parent(node),
+            },
+            MutationRecord::Freed { node } => DomChange::Freed { node },
+        };
+        // Animations by script set one style over and over. The first old value
+        // counts, unless a host has seen the state in between.
+        if let Some((at, last)) = self.entries.back() {
+            let same = match (last, &change) {
+                (
+                    DomChange::Attribute { element, name, .. },
+                    DomChange::Attribute {
+                        element: e,
+                        name: n,
+                        ..
+                    },
+                ) => element == e && name == n,
+                (DomChange::Text { .. }, DomChange::Text { .. }) => *last == change,
+                _ => false,
+            };
+            if same && *at > self.seen {
+                return;
+            }
+        }
+        self.bytes += Self::weight(&change);
+        self.entries.push_back((version, change));
+        while self.entries.len() > MAX_LOGGED || self.bytes > MAX_LOGGED_BYTES {
+            let Some((at, dropped)) = self.entries.pop_front() else {
+                break;
+            };
+            if at > self.seen {
+                self.reset();
+                return;
+            }
+            self.bytes -= Self::weight(&dropped);
+            self.base = at;
+        }
+    }
+
+    pub fn since(&self, version: u64) -> Option<impl ExactSizeIterator<Item = &DomChange>> {
+        (self.on && version >= self.base).then(|| {
+            let start = self.entries.partition_point(|e| e.0 <= version);
+            self.entries.range(start..).map(|e| &e.1)
+        })
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<(u64, DomChange)>() + self.bytes
     }
 }

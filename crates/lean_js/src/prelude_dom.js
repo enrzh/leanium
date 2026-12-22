@@ -1839,8 +1839,9 @@
         native.log(3, 'document.write after load would replace the page; ignored');
         return;
       }
-      native.log(3, 'document.write puts its markup behind the running script');
-      native.write(text.join(''));
+      if (!native.write(text.join(''))) {
+        native.log(3, 'document.write puts its markup behind the running script');
+      }
     },
     writeln(...text) { this.write(...text, '\n'); },
     open() { return this; },

@@ -11,12 +11,13 @@ use lean_dom::{Document, NodeId};
 
 use crate::bindings::{wrap, Templates};
 use crate::error::{JsError, JsErrorKind};
-use crate::event_loop::{self, IdleState, Queues};
+use crate::event_loop::{self, Activity, IdleState, Pending, Queues};
 use crate::ffi::{self, Entered, Slot};
-use crate::host::{FetchResponse, JsHost, ResponseInfo, ResponseKind};
+use crate::host::{DomView, FetchResponse, JsHost, ResponseInfo, ResponseKind};
 use crate::limits::{self, JsLimits};
 use crate::modules::{self, ModuleScript};
 use crate::mutation::Mutations;
+use crate::parsing::Parsing;
 use crate::platform::{self, JsMode};
 use crate::policy::{self, ScriptMeta};
 use crate::scripts::{self, ResourceRequest};
@@ -135,6 +136,8 @@ pub struct JsMemory {
     pub heap_total: usize,
     /// The part of `heap_total` that is resident.
     pub heap_physical: usize,
+    /// What the heap may grow to before scripts are stopped.
+    pub heap_limit: usize,
     /// Memory outside the heap that V8 objects keep alive, such as array
     /// buffers and static node lists.
     pub external: usize,
@@ -148,8 +151,19 @@ pub struct JsMemory {
     pub global_handles: usize,
     /// Nodes that have a wrapper object.
     pub wrappers: usize,
-    /// Rust-side tables: wrapper table, tree index, collections.
+    /// Rust-side tables: wrapper table, tree index, collections, change log.
     pub wrapper_table: usize,
+}
+
+/// How badly memory is needed, for [`JsRuntime::low_memory`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryPressure {
+    /// Caches are dropped and a collection begins; takes well under a
+    /// millisecond at once.
+    Moderate,
+    /// Everything that can be freed is, as in [`JsRuntime::collect_garbage`],
+    /// which takes milliseconds.
+    Critical,
 }
 
 /// Stops a running script from another thread.
@@ -322,6 +336,9 @@ impl JsRuntime {
     pub fn next_timer_due(&self) -> Option<f64> {
         let ready = self.shared.modules.borrow().dynamic_ready;
         let queues = &mut *self.shared.queues.borrow_mut();
+        if queues.activity == Activity::Frozen {
+            return None;
+        }
         if ready || queues.has_tasks() {
             return Some(self.shared.now());
         }
@@ -377,9 +394,42 @@ impl JsRuntime {
         self.shared.queues.borrow().has_timers()
     }
 
-    /// Whether script waits for an animation frame.
+    /// Whether script waits for an animation frame. Never so in the background.
     pub fn wants_animation_frame(&self) -> bool {
-        !self.shared.queues.borrow().frames.is_empty()
+        let queues = self.shared.queues.borrow();
+        queues.activity == Activity::Active && !queues.frames.is_empty()
+    }
+
+    /// Slows down or stops what the page does by itself, or lets it go on.
+    /// It takes effect with the next task, and stays when the document is
+    /// replaced. [`JsRuntime::next_timer_due`] and
+    /// [`JsRuntime::run_until_idle`] take it into account, so an embedder that
+    /// sleeps until then needs to do nothing else.
+    pub fn set_activity(&mut self, activity: Activity) {
+        self.shared.queues.borrow_mut().set_activity(activity);
+    }
+
+    /// What was set with [`JsRuntime::set_activity`].
+    pub fn activity(&self) -> Activity {
+        self.shared.queues.borrow().activity
+    }
+
+    /// What the page waits for. `within` says which timers count: those due
+    /// in that time, and intervals that are shorter.
+    /// [`Pending::can_freeze`] tells whether a background tab may be stopped.
+    pub fn pending(&self, within: Duration) -> Pending {
+        let within = within.as_secs_f64() * 1e3;
+        let end = self.shared.now() + within;
+        let state = self.shared.state.borrow();
+        let modules = self.shared.modules.borrow();
+        let queues = self.shared.queues.borrow();
+        Pending {
+            tasks: queues.tasks.len() + usize::from(modules.dynamic_ready),
+            fetches: queues.fetches.len(),
+            resources: state.requests.len() + modules.loading(),
+            timers: queues.timers_within(end, within),
+            frames: queues.frames.len(),
+        }
     }
 
     /// Runs the `requestAnimationFrame` callbacks. Call it once per frame,
@@ -654,7 +704,7 @@ impl JsRuntime {
             state.strings.clear(scope);
             state.index.invalidate();
             state.mutations = Mutations::default();
-            state.version += 1;
+            state.changed_unseen();
             state.observers = Default::default();
             state.current_script = None;
             state.running.clear();
@@ -662,6 +712,8 @@ impl JsRuntime {
             state.started_scripts.clear();
             state.requests.clear();
             state.pinned.clear();
+            state.kept.clear();
+            state.parsing = None;
             state.base = None;
             state.index.arrived.clear();
             state.index.reactions.clear();
@@ -720,7 +772,118 @@ impl JsRuntime {
         let state = &mut *self.shared.state.borrow_mut();
         let result = f(&mut state.doc);
         state.index.invalidate();
+        state.changed_unseen();
         result
+    }
+
+    /// Says that the embedder is still parsing the document and will let
+    /// scripts run in between. From now on until [`JsRuntime::end_parsing`],
+    /// no node that is in the document now or that comes in through
+    /// [`JsRuntime::run_parser`] is freed, as the parser may refer to it:
+    /// script only detaches them. `document.write` goes to
+    /// [`JsHost::document_write`].
+    ///
+    /// An embedder that parses in steps goes like this, with the document in
+    /// the runtime whenever script can run:
+    ///
+    /// ```
+    /// use std::mem::swap;
+    /// use lean_dom::{Document, HtmlParser, ParseLimits, ParseOptions, Progress};
+    /// use lean_js::{ConsoleHost, JsConfig, JsRuntime};
+    ///
+    /// let options = ParseOptions { scripting: true, ..Default::default() };
+    /// let mut parser = HtmlParser::new(&options, &ParseLimits::default());
+    /// parser.pause_at_scripts(true);
+    /// parser.push(b"<p id=a><script>var n = document.querySelectorAll('*').length</script><p id=b>");
+    /// parser.close();
+    /// let config = JsConfig::default();
+    /// let mut js = JsRuntime::new(config, Box::new(ConsoleHost), Document::new(), "about:blank")?;
+    /// js.begin_parsing();
+    /// loop {
+    ///     let progress = js.run_parser(|doc| {
+    ///         swap(parser.document_mut(), doc);
+    ///         let progress = parser.run(None);
+    ///         swap(parser.document_mut(), doc);
+    ///         progress
+    ///     });
+    ///     let Progress::Script(script) = progress else { break };
+    ///     js.mark_script_started(script);
+    ///     let text = js.script_text(script);
+    ///     js.run_script(script, &text, "about:blank")?;
+    /// }
+    /// js.end_parsing();
+    /// assert_eq!(js.eval("n + ' ' + b.id", "")?.to_string(), "5 b");
+    /// # Ok::<(), lean_js::JsError>(())
+    /// ```
+    pub fn begin_parsing(&mut self) {
+        let state = &mut *self.shared.state.borrow_mut();
+        if state.parsing.is_none() {
+            state.parsing = Some(Box::new(Parsing::new(&state.doc)));
+        }
+    }
+
+    /// Runs `f` with the document for the work of a parser. Unlike
+    /// [`JsRuntime::with_document_mut`], this treats what it inserts like
+    /// insertions by script: it is in the mutation record, mutation observers
+    /// are told, custom elements are upgraded, nonces are hidden if there is a
+    /// content policy, and `<meta>` elements with a policy take effect.
+    ///
+    /// Not so scripts and style sheets: as in a document that arrives complete,
+    /// the embedder loads and runs them, and calls
+    /// [`JsRuntime::mark_script_started`] for the former.
+    ///
+    /// `f` may insert nodes, append text to the last text node and move open
+    /// elements, all that `lean_dom`'s parser does; it must not free nodes. It
+    /// may swap the document out as long as it swaps it back in.
+    pub fn run_parser<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
+        let (result, waiting) = {
+            let state = &mut *self.shared.state.borrow_mut();
+            let result = crate::parsing::step(&self.shared, state, f);
+            let index = &state.index;
+            let waiting = !index.arrived.is_empty()
+                || !index.reactions.is_empty()
+                || state.observers.has_records();
+            (result, waiting)
+        };
+        if waiting {
+            self.with_scope(|scope| {
+                scripts::settle(scope);
+                event_loop::checkpoint(scope);
+            });
+        }
+        result
+    }
+
+    /// Says that the parser is done and refers to no node any more. What script
+    /// has removed meanwhile is freed.
+    pub fn end_parsing(&mut self) {
+        self.shared.state.borrow_mut().end_parsing();
+    }
+
+    /// Keeps a node from being freed, whatever script does with it, until
+    /// [`JsRuntime::unpin_node`]. Nodes of a parser need this only outside of
+    /// [`JsRuntime::begin_parsing`] and [`JsRuntime::end_parsing`].
+    pub fn pin_node(&mut self, node: NodeId) {
+        let state = &mut *self.shared.state.borrow_mut();
+        if state.doc.is_alive(node) {
+            state.kept.insert(node);
+        }
+    }
+
+    /// Ends [`JsRuntime::pin_node`]. If the node is out of the document by now
+    /// and out of script's reach, it is freed.
+    pub fn unpin_node(&mut self, node: NodeId) {
+        let state = &mut *self.shared.state.borrow_mut();
+        if state.kept.remove(&node) {
+            let root = state.doc.ancestors(node).last().unwrap_or(node);
+            state.discard_detached(root);
+        }
+    }
+
+    /// Runs `f` with the document as [`JsHost::layout_rect`] sees it, to ask for
+    /// the changes since a version seen there or here.
+    pub fn with_view<R>(&mut self, f: impl FnOnce(&DomView) -> R) -> R {
+        f(&self.shared.state.borrow_mut().view())
     }
 
     /// Takes a node out of the document. Its memory is freed at once if script
@@ -763,6 +926,27 @@ impl JsRuntime {
         });
     }
 
+    /// Gives back memory, to be called when the system or the embedder's own
+    /// budget runs short. All of it is transparent to the page.
+    pub fn low_memory(&mut self, pressure: MemoryPressure) {
+        if pressure == MemoryPressure::Critical {
+            self.collect_garbage();
+        }
+        self.with_scope(|scope| {
+            let state = &mut *ffi::shared(scope).state.borrow_mut();
+            state.log.reset();
+            state.selectors.clear();
+            state.strings.clear(scope);
+            state.collections.drop_caches(scope);
+            state.scratch = Vec::new();
+            if pressure == MemoryPressure::Moderate {
+                // V8 starts to collect in steps that do not hold up the page.
+                scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+                scope.memory_pressure_notification(v8::MemoryPressureLevel::None);
+            }
+        });
+    }
+
     /// Heap statistics and the size of the binding tables.
     pub fn memory_usage(&mut self) -> JsMemory {
         let entered = Entered::new(&mut self.isolate);
@@ -773,13 +957,17 @@ impl JsRuntime {
             heap_used: heap.used_heap_size(),
             heap_total: heap.total_heap_size(),
             heap_physical: heap.total_physical_size(),
+            heap_limit: heap.heap_size_limit(),
             external: heap.external_memory(),
             malloced: heap.malloced_memory(),
             code: code.as_ref().map_or(0, |c| c.code_and_metadata_size()),
             bytecode: code.as_ref().map_or(0, |c| c.bytecode_and_metadata_size()),
             global_handles: heap.total_global_handles_size(),
             wrappers: state.wrappers.len(),
-            wrapper_table: state.wrappers.bytes() + state.index.bytes() + state.collections.bytes(),
+            wrapper_table: state.wrappers.bytes()
+                + state.index.bytes()
+                + state.collections.bytes()
+                + state.log.heap_bytes(),
         }
     }
 }
@@ -836,6 +1024,7 @@ pub(crate) fn new_shared(
         policed: Cell::new(false),
         roots: Cell::default(),
         reporting: Cell::new(false),
+        writing: Cell::new(0),
         limits: config.limits,
     })
 }

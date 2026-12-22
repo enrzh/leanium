@@ -213,6 +213,29 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
     None
 }
 
+/// Runs an inline script that the embedder's parser has completed while
+/// `document.write` fed it.
+pub(crate) fn run_written(scope: &mut v8::PinScope, node: NodeId) {
+    let source = {
+        let shared = ffi::shared(scope);
+        let state = &mut *shared.state.borrow_mut();
+        if !state.doc.is_alive(node) || state.started_scripts.contains(&node) {
+            return;
+        }
+        policy::note_written_script(state, node);
+        let text = script_text(&state.doc, node);
+        if script_kind(&state.doc, node) != ScriptKind::Classic || text.is_empty() {
+            return;
+        }
+        state.started_scripts.insert(node);
+        if !policy::admit_script(shared, state, node, false, Some(&text), None) {
+            return;
+        }
+        text
+    };
+    run_inline(scope, node, &source);
+}
+
 /// Runs an inline script inside the script that inserted it.
 fn run_inline(scope: &mut v8::PinScope, node: NodeId, source: &str) {
     let url = ffi::shared(scope).state.borrow().url.clone();

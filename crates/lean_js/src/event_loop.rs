@@ -21,6 +21,47 @@ pub enum IdleState {
     DeadlineReached,
 }
 
+/// How much a page may do by itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Activity {
+    /// All of it: the page is shown.
+    #[default]
+    Active,
+    /// The page is in a background tab. Timers run in batches at least this
+    /// far apart, and no animation frames are wanted.
+    Background {
+        /// Milliseconds between two batches of timers.
+        min_interval: f64,
+    },
+    /// Nothing runs by itself: neither tasks nor timers nor animation frames.
+    /// They wait until the page is resumed; intervals do not catch up. Events
+    /// that the embedder fires are still delivered.
+    Frozen,
+}
+
+/// What a page waits for, see [`JsRuntime::pending`](crate::JsRuntime::pending).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    /// Tasks that could run now, such as messages and answers to requests.
+    pub tasks: usize,
+    /// Requests of `fetch` and `XMLHttpRequest` without an answer.
+    pub fetches: usize,
+    /// Scripts, style sheets and modules that the embedder still loads.
+    pub resources: usize,
+    /// Timers due within the time asked for, and intervals shorter than it.
+    pub timers: usize,
+    /// Animation frame callbacks.
+    pub frames: usize,
+}
+
+impl Pending {
+    /// Whether nothing would be cut short by [`Activity::Frozen`]. Animation
+    /// frames do not count: they stop in the background in any case.
+    pub fn can_freeze(&self) -> bool {
+        self.tasks == 0 && self.fetches == 0 && self.resources == 0 && self.timers == 0
+    }
+}
+
 /// A callback with its arguments.
 pub(crate) struct Call {
     pub function: v8::Global<v8::Function>,
@@ -78,6 +119,11 @@ pub(crate) struct Queues {
     rejections: Vec<Option<Rejection>>,
     /// Identity hash of a promise -> places in `rejections`.
     rejected: HashMap<i32, Vec<usize>>,
+    pub activity: Activity,
+    /// In the background: when the last batch of timers ran, and when the next
+    /// one may.
+    batch: f64,
+    wake_at: f64,
 }
 
 /// The promise, why it was rejected, and whether the script that did it is one
@@ -125,8 +171,20 @@ impl Queues {
         }
     }
 
-    /// The time the next timer is due.
+    /// The time the next timer may run.
     pub fn next_due(&mut self) -> Option<f64> {
+        let at = self.next_set()?;
+        match self.activity {
+            Activity::Active => Some(at),
+            // Those that came due while the batch ran wait for the next one.
+            Activity::Background { .. } if at <= self.batch => Some(at),
+            Activity::Background { .. } => Some(at.max(self.wake_at)),
+            Activity::Frozen => None,
+        }
+    }
+
+    /// The time the next timer is set to.
+    fn next_set(&mut self) -> Option<f64> {
         while let Some(due) = self.heap.peek() {
             if self.timers.contains_key(&due.id) {
                 return Some(due.at);
@@ -141,7 +199,13 @@ impl Queues {
         if self.next_due()? > now {
             return None;
         }
-        let id = self.heap.pop()?.id;
+        let Due { id, at, .. } = self.heap.pop()?;
+        if let Activity::Background { min_interval } = self.activity {
+            if at > self.batch {
+                self.batch = now;
+                self.wake_at = now + min_interval.max(0.0);
+            }
+        }
         let timer = self.timers.get_mut(&id)?;
         self.nesting = timer.nesting;
         let Some(interval) = timer.interval else {
@@ -156,6 +220,21 @@ impl Queues {
         };
         self.schedule(id, now + interval);
         Some(call)
+    }
+
+    pub fn set_activity(&mut self, activity: Activity) {
+        self.activity = activity;
+        (self.batch, self.wake_at) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    }
+
+    /// Timers that fire before `end`, or more often than every `every` ms.
+    pub fn timers_within(&self, end: f64, every: f64) -> usize {
+        let due = self.heap.iter().filter(|d| {
+            self.timers
+                .get(&d.id)
+                .is_some_and(|t| d.at < end || t.interval.is_some_and(|i| i < every))
+        });
+        due.count()
     }
 
     /// How many timers are set.
@@ -197,6 +276,9 @@ impl Queues {
             next_timer: self.next_timer,
             next_frame: self.next_frame,
             next_fetch: self.next_fetch,
+            activity: self.activity,
+            batch: self.batch,
+            wake_at: self.wake_at,
             ..Default::default()
         };
     }
@@ -210,6 +292,9 @@ pub(crate) fn now(scope: &v8::Isolate) -> f64 {
 /// Runs the next due task or timer. Returns whether there was one.
 pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
     let shared = ffi::shared(scope);
+    if shared.queues.borrow().activity == Activity::Frozen {
+        return false;
+    }
     let now = now(scope);
     shared.state.borrow_mut().created = 0;
     if shared.modules.borrow().dynamic_ready {
@@ -234,6 +319,9 @@ pub(crate) fn run_frame(scope: &mut v8::PinScope, time: f64) {
     let shared = ffi::shared(scope);
     {
         let q = &mut *shared.queues.borrow_mut();
+        if q.activity != Activity::Active {
+            return;
+        }
         q.running_frames = std::mem::take(&mut q.frames).into();
     }
     loop {

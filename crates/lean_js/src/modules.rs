@@ -60,6 +60,12 @@ impl ModuleMap {
         std::mem::take(&mut self.requests)
     }
 
+    /// Modules that were asked for and have not come.
+    pub fn loading(&self) -> usize {
+        let waiting = |e: &&Entry| matches!(e, Entry::Fetching);
+        self.entries.values().filter(waiting).count()
+    }
+
     /// Asks for a module unless the map knows it. `meta` is that of the
     /// importing script, and `checked` says that the embedder has already
     /// decided to load it.
