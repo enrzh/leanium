@@ -1,0 +1,844 @@
+//! HTTP/2 transport (RFC 9113) on top of the `h2` crate.
+//!
+//! One dedicated thread (`lean-h2`) runs a `tokio` current-thread runtime. It is started the
+//! first time an https request needs it, and stops when the client is dropped. Callers stay
+//! blocking: [`H2Manager::request`] hands the request to the runtime and waits on a channel
+//! for the response head; the body then arrives as chunks through the same channel and is
+//! read through [`H2Body`], a plain `std::io::Read`, so everything above the transport (content
+//! decoding, size limits, redirects, cookies, cache, counters) is shared with the HTTP/1.1 path.
+//!
+//! Connection handling, per origin (`https://host:port`):
+//!
+//! * The first request of an unknown origin opens a connection whose TLS handshake offers ALPN
+//!   `h2, http/1.1` (the *probe*). If the server picks `h2`, the connection becomes the origin's
+//!   one shared HTTP/2 connection. If it picks `http/1.1`, the origin is remembered as such
+//!   (for 30 minutes), the finished TLS connection is parked in the HTTP/1.1 stash, and the
+//!   request is told to fall back to the `ureq` path, which picks the parked connection up.
+//! * Requests that arrive while the connection is being set up wait for it (one connection
+//!   attempt per origin at a time).
+//! * Streams beyond the peer's `MAX_CONCURRENT_STREAMS` wait inside `h2` (`SendRequest::ready`).
+//! * A connection that has no stream for `idle_timeout` is closed (the handle is dropped, `h2`
+//!   sends GOAWAY and ends). A connection that fails or receives GOAWAY is dropped from the
+//!   table; the next request opens a new one.
+//! * A request that fails before any response byte arrived is sent again (at most twice)
+//!   when that is safe: the server refused the stream or sent GOAWAY (never processed), or the
+//!   connection broke and the method is idempotent.
+//! * Dropping the reader of a response cancels its stream (`RST_STREAM(CANCEL)`).
+//!
+//! Flow control is left to `h2`: received data is handed to the caller at once and the window is
+//! released immediately (a caller reads whole bodies anyway, bounded by the size limit, and an
+//! over-limit body is cancelled), with 2 MiB per stream and 8 MiB per connection windows so
+//! that a high bandwidth-delay path is not window-limited.
+
+use std::collections::HashMap;
+use std::future::{poll_fn, Future};
+use std::io::{self, Read};
+use std::net::TcpStream as StdTcp;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use rustls::pki_types::ServerName;
+use rustls::ClientConnection;
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::Resolver;
+
+use crate::conn::{add, background_timeout, connect_happy, lock, micros, CachingResolver, Counters, LeanTls};
+use crate::NetError;
+
+/// How long an `http/1.1` verdict about an origin is trusted before probing for h2 again.
+const H1_VERDICT_TTL: Duration = Duration::from_secs(30 * 60);
+const PROTO_TABLE_MAX: usize = 512;
+/// A request is tried at most this many times (first attempt included).
+const MAX_TRIES: u8 = 3;
+const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+const CONN_WINDOW: u32 = 8 * 1024 * 1024;
+const MAX_FRAME: u32 = 64 * 1024;
+const MAX_HEADER_LIST: u32 = 256 * 1024;
+
+/// Called with a finished TLS connection that negotiated `http/1.1`: park it for the `ureq` path.
+pub(crate) type ParkFn = Box<dyn Fn(String, StdTcp, ClientConnection) + Send + Sync>;
+
+/// What an origin speaks, as far as we know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Proto {
+    H1,
+    H2,
+}
+
+/// The origin a request goes to.
+#[derive(Debug, Clone)]
+pub(crate) struct Target {
+    /// `scheme://host:port`, the key of every per-origin table.
+    pub key: String,
+    /// `https://host:port/`, for the resolver.
+    pub uri: Uri,
+    /// Host name for SNI and certificate checks (no brackets).
+    pub host: String,
+}
+
+/// Everything the HTTP/2 side needs from the rest of the connection layer.
+pub(crate) struct Env {
+    pub resolver: Arc<CachingResolver>,
+    pub ucfg: Config,
+    pub counters: Arc<Counters>,
+    pub tls: LeanTls,
+    pub connect_timeout: Option<Duration>,
+    pub happy_delay: Duration,
+    pub idle_timeout: Duration,
+    pub park: ParkFn,
+}
+
+/// A request to send over HTTP/2. Header names are lower-cased here; connection-specific headers
+/// are dropped (RFC 9113 section 8.2.2).
+pub(crate) struct H2Request {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Overall deadline of the fetch.
+    pub deadline: Option<Instant>,
+    /// Longest wait for the next chunk of the response (a stalled server).
+    pub read_timeout: Option<Duration>,
+}
+
+pub(crate) struct H2Response {
+    pub status: u16,
+    /// Header names are lower case; duplicates (`set-cookie`) are separate entries.
+    pub headers: Vec<(String, String)>,
+    pub body: H2Body,
+}
+
+pub(crate) enum H2Outcome {
+    Response(H2Response),
+    /// The origin speaks HTTP/1.1 only: use the `ureq` path (a connection is parked for it).
+    Fallback,
+}
+
+// ---------------------------------------------------------------- messages and cancellation
+
+enum Msg {
+    Head { status: u16, headers: Vec<(String, String)> },
+    Data(Bytes),
+    Done,
+    Fail(NetError),
+    Fallback,
+}
+
+/// Set by the caller when it no longer wants the response (drop, timeout, size limit).
+struct Cancel {
+    flag: AtomicBool,
+    notify: Notify,
+}
+
+impl Cancel {
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+    fn is_set(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+struct CancelOnDrop(Arc<Cancel>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Run `fut` unless `cancel` fires first (then `None`). `tokio::select!` needs the `macros`
+/// feature, which this crate does not enable.
+async fn unless_cancelled<F: Future>(cancel: &Cancel, fut: F) -> Option<F::Output> {
+    let mut fut = pin!(fut);
+    let mut notified = pin!(cancel.notify.notified());
+    poll_fn(|cx| {
+        if cancel.is_set() || notified.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(v) => Poll::Ready(Some(v)),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
+}
+
+struct ReqCmd {
+    req: H2Request,
+    target: Target,
+    tx: mpsc::Sender<Msg>,
+    cancel: Arc<Cancel>,
+    tries: u8,
+}
+
+impl ReqCmd {
+    fn dead(&self) -> bool {
+        self.cancel.is_set() || self.req.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+}
+
+// ---------------------------------------------------------------- the response body reader
+
+/// The body of an HTTP/2 response as a blocking reader. Dropping it cancels the stream.
+pub(crate) struct H2Body {
+    rx: mpsc::Receiver<Msg>,
+    cur: Bytes,
+    done: bool,
+    deadline: Option<Instant>,
+    read_timeout: Option<Duration>,
+    _cancel: CancelOnDrop,
+}
+
+fn wait_for(rx: &mpsc::Receiver<Msg>, limit: Option<Instant>) -> Result<Msg, mpsc::RecvTimeoutError> {
+    match limit {
+        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+        Some(t) => rx.recv_timeout(t.saturating_duration_since(Instant::now())),
+    }
+}
+
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+impl Read for H2Body {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.cur.is_empty() {
+            if self.done {
+                return Ok(0);
+            }
+            let limit = earliest(self.deadline, self.read_timeout.map(|d| Instant::now() + d));
+            match wait_for(&self.rx, limit) {
+                Ok(Msg::Data(b)) => self.cur = b,
+                Ok(Msg::Done) => {
+                    self.done = true;
+                    return Ok(0);
+                }
+                Ok(Msg::Fail(e)) => {
+                    self.done = true;
+                    return Err(io::Error::other(e));
+                }
+                Ok(Msg::Head { .. } | Msg::Fallback) => {
+                    self.done = true;
+                    return Err(io::Error::other(NetError::Protocol("unexpected message in h2 body".into())));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.done = true;
+                    return Err(io::Error::other(NetError::Connect("HTTP/2 transport stopped".into())));
+                }
+            }
+        }
+        let n = buf.len().min(self.cur.len());
+        buf[..n].copy_from_slice(&self.cur[..n]);
+        self.cur = self.cur.slice(n..);
+        Ok(n)
+    }
+}
+
+// ---------------------------------------------------------------- protocol table
+
+#[derive(Default)]
+struct Protos(Mutex<HashMap<String, (Proto, Instant)>>);
+
+impl Protos {
+    fn get(&self, key: &str) -> Option<Proto> {
+        let mut m = lock(&self.0);
+        match m.get(key) {
+            Some((Proto::H1, at)) if at.elapsed() > H1_VERDICT_TTL => {
+                m.remove(key);
+                None
+            }
+            Some((p, _)) => Some(*p),
+            None => None,
+        }
+    }
+
+    fn set(&self, key: &str, p: Proto) {
+        let mut m = lock(&self.0);
+        if m.len() >= PROTO_TABLE_MAX && !m.contains_key(key) {
+            m.clear();
+        }
+        m.insert(key.to_string(), (p, Instant::now()));
+    }
+}
+
+// ---------------------------------------------------------------- manager
+
+/// Front of the HTTP/2 transport: protocol memory per origin, and the runtime thread (lazy).
+pub(crate) struct H2Manager {
+    env: Arc<Env>,
+    protos: Arc<Protos>,
+    inner: OnceLock<Option<Arc<Inner>>>,
+    /// Dropping it ends the runtime thread.
+    _shutdown: OnceLock<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl H2Manager {
+    pub(crate) fn new(env: Env) -> H2Manager {
+        H2Manager { env: Arc::new(env), protos: Arc::new(Protos::default()), inner: OnceLock::new(), _shutdown: OnceLock::new() }
+    }
+
+    /// Worth trying h2 on this origin (it is not known to be HTTP/1.1 only).
+    pub(crate) fn eligible(&self, key: &str) -> bool {
+        self.protos.get(key) != Some(Proto::H1)
+    }
+
+    pub(crate) fn proto(&self, key: &str) -> Option<Proto> {
+        self.protos.get(key)
+    }
+
+    fn inner(&self) -> Option<&Arc<Inner>> {
+        self.inner
+            .get_or_init(|| {
+                let (htx, hrx) = mpsc::channel::<tokio::runtime::Handle>();
+                let (sd_tx, sd_rx) = tokio::sync::oneshot::channel::<()>();
+                thread_start(htx, sd_rx)?;
+                let handle = hrx.recv().ok()?;
+                let _ = self._shutdown.set(sd_tx);
+                Some(Arc::new(Inner {
+                    env: self.env.clone(),
+                    protos: self.protos.clone(),
+                    handle,
+                    state: Mutex::new(State::default()),
+                }))
+            })
+            .as_ref()
+    }
+
+    /// Send `req` over the origin's HTTP/2 connection (opening it if needed) and wait for the
+    /// response head. The body is read through the returned [`H2Body`].
+    pub(crate) fn request(&self, target: &Target, req: H2Request) -> Result<H2Outcome, NetError> {
+        let Some(inner) = self.inner() else { return Ok(H2Outcome::Fallback) };
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(Cancel { flag: AtomicBool::new(false), notify: Notify::new() });
+        let guard = CancelOnDrop(cancel.clone());
+        let (deadline, read_timeout) = (req.deadline, req.read_timeout);
+        // Connect, handshake and the server's think time all happen before the head arrives.
+        let head_limit = earliest(
+            deadline,
+            Some(Instant::now() + self.env.connect_timeout.unwrap_or(Duration::from_secs(30)) + read_timeout.unwrap_or(Duration::from_secs(60 * 60))),
+        );
+        let cmd = ReqCmd { req, target: target.clone(), tx, cancel, tries: 0 };
+        inner.submit(cmd);
+        match wait_for(&rx, head_limit) {
+            Ok(Msg::Head { status, headers }) => Ok(H2Outcome::Response(H2Response {
+                status,
+                headers,
+                body: H2Body { rx, cur: Bytes::new(), done: false, deadline, read_timeout, _cancel: guard },
+            })),
+            Ok(Msg::Fallback) => Ok(H2Outcome::Fallback),
+            Ok(Msg::Fail(e)) => Err(e),
+            Ok(Msg::Data(_) | Msg::Done) => Err(NetError::Protocol("h2 body before head".into())),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(NetError::Timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(NetError::Connect("HTTP/2 transport stopped".into())),
+        }
+    }
+
+    /// Open (or keep) the origin's connection in the background. For an unknown origin this is
+    /// the ALPN probe; if the origin turns out to be HTTP/1.1 only, the connection is parked.
+    pub(crate) fn preconnect(&self, target: Target) {
+        if let Some(inner) = self.inner() {
+            inner.ensure_connecting(&target);
+        }
+    }
+}
+
+fn thread_start(htx: mpsc::Sender<tokio::runtime::Handle>, sd_rx: tokio::sync::oneshot::Receiver<()>) -> Option<()> {
+    std::thread::Builder::new()
+        .name("lean-h2".into())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build() else {
+                return;
+            };
+            if htx.send(rt.handle().clone()).is_err() {
+                return;
+            }
+            rt.block_on(async {
+                let _ = sd_rx.await;
+            });
+        })
+        .ok()
+        .map(|_| ())
+}
+
+// ---------------------------------------------------------------- runtime side
+
+type SendReq = h2::client::SendRequest<Bytes>;
+
+struct Session {
+    id: u64,
+    send: SendReq,
+    active: usize,
+    idle_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Origin {
+    session: Option<Session>,
+    connecting: bool,
+    queue: Vec<ReqCmd>,
+}
+
+#[derive(Default)]
+struct State {
+    origins: HashMap<String, Origin>,
+    next_id: u64,
+}
+
+struct Inner {
+    env: Arc<Env>,
+    protos: Arc<Protos>,
+    handle: tokio::runtime::Handle,
+    state: Mutex<State>,
+}
+
+enum Connected {
+    H2(SendReq, h2::client::Connection<tokio_rustls::client::TlsStream<TcpStream>, Bytes>),
+    H1(tokio_rustls::client::TlsStream<TcpStream>),
+}
+
+/// Why a stream attempt failed before the caller saw a response head.
+struct Fail {
+    err: NetError,
+    /// Safe to send again on another connection: the request was never processed.
+    retry_always: bool,
+    /// Safe to send again if the method is idempotent (the connection broke).
+    retry_idempotent: bool,
+    /// The connection is unusable; drop it from the table.
+    kill: bool,
+    goaway: bool,
+}
+
+fn idempotent(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE")
+}
+
+fn map_h2_error(e: &h2::Error) -> NetError {
+    if let Some(io) = e.get_io() {
+        return match io.kind() {
+            io::ErrorKind::TimedOut => NetError::Timeout,
+            _ => NetError::Connect(format!("HTTP/2 connection lost: {io}")),
+        };
+    }
+    if e.is_go_away() {
+        return NetError::Connect(format!("HTTP/2 connection closed by the server (GOAWAY): {e}"));
+    }
+    if e.is_reset() {
+        return NetError::Protocol(format!("HTTP/2 stream reset: {e}"));
+    }
+    NetError::Protocol(format!("HTTP/2 error: {e}"))
+}
+
+impl Fail {
+    /// An error while getting a stream slot or sending headers: nothing reached the server
+    /// unless the headers went out.
+    fn before_send(e: &h2::Error) -> Fail {
+        Fail { err: map_h2_error(e), retry_always: true, retry_idempotent: true, kill: true, goaway: e.is_go_away() }
+    }
+
+    fn at_send(e: &h2::Error) -> Fail {
+        let conn = e.is_go_away() || e.is_io() || e.is_remote();
+        let refused = e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM);
+        Fail { err: map_h2_error(e), retry_always: conn || refused, retry_idempotent: conn || refused, kill: conn, goaway: e.is_go_away() }
+    }
+
+    /// An error after the request went out and before the response head.
+    fn after_send(e: &h2::Error) -> Fail {
+        let refused = e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM);
+        let lost = e.is_io() || (e.is_reset() && e.is_remote() && e.reason() == Some(h2::Reason::NO_ERROR));
+        Fail {
+            err: map_h2_error(e),
+            retry_always: e.is_go_away() || refused,
+            retry_idempotent: lost,
+            kill: e.is_go_away() || e.is_io(),
+            goaway: e.is_go_away(),
+        }
+    }
+
+    fn never(err: NetError) -> Fail {
+        Fail { err, retry_always: false, retry_idempotent: false, kill: false, goaway: false }
+    }
+}
+
+fn build_request(cmd: &ReqCmd) -> Result<http::Request<()>, NetError> {
+    let r = &cmd.req;
+    let bad = |what: &str| NetError::InvalidUrl(format!("bad request ({what})"));
+    let method = http::Method::from_bytes(r.method.as_bytes()).map_err(|_| bad("method"))?;
+    let mut b = http::Request::builder().method(method).uri(r.url.as_str()).version(http::Version::HTTP_2);
+    for (k, v) in &r.headers {
+        let lk = k.to_ascii_lowercase();
+        // RFC 9113 section 8.2.2: connection-specific fields are not sent; `host` becomes
+        // `:authority`; the length is set from the body below.
+        if matches!(lk.as_str(), "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "host" | "content-length") {
+            continue;
+        }
+        if lk == "te" && !v.trim().eq_ignore_ascii_case("trailers") {
+            continue;
+        }
+        let name = http::HeaderName::from_bytes(lk.as_bytes()).map_err(|_| bad("header name"))?;
+        let value = http::HeaderValue::from_bytes(v.as_bytes()).map_err(|_| bad("header value"))?;
+        b = b.header(name, value);
+    }
+    if !r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
+        b = b.header(http::header::CONTENT_LENGTH, r.body.len());
+    }
+    b.body(()).map_err(|_| bad("request"))
+}
+
+impl Inner {
+    /// Hand a request to its origin: send it on the live connection, or queue it and make sure
+    /// one is being opened. Callable from any thread.
+    fn submit(self: &Arc<Self>, cmd: ReqCmd) {
+        if cmd.dead() {
+            return;
+        }
+        let key = cmd.target.key.clone();
+        let mut st = lock(&self.state);
+        let o = st.origins.entry(key).or_default();
+        if let Some(s) = o.session.as_mut() {
+            s.active += 1;
+            s.idle_since = None;
+            self.env.counters.h2_peak_streams.fetch_max(s.active as u64, Ordering::Relaxed);
+            let (id, send) = (s.id, s.send.clone());
+            drop(st);
+            self.spawn_stream(id, send, cmd);
+            return;
+        }
+        let target = cmd.target.clone();
+        o.queue.push(cmd);
+        drop(st);
+        self.ensure_connecting(&target);
+    }
+
+    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, cmd: ReqCmd) {
+        let me = self.clone();
+        self.handle.spawn(async move { me.run_stream(id, send, cmd).await });
+    }
+
+    /// Start a connection attempt for the origin unless one exists or is under way.
+    fn ensure_connecting(self: &Arc<Self>, target: &Target) {
+        {
+            let mut st = lock(&self.state);
+            let o = st.origins.entry(target.key.clone()).or_default();
+            if o.session.is_some() || o.connecting {
+                return;
+            }
+            o.connecting = true;
+        }
+        let (me, t) = (self.clone(), target.clone());
+        let spawned = std::thread::Builder::new().name("lean-h2-connect".into()).spawn(move || {
+            let dialed = me.dial(&t);
+            let m2 = me.clone();
+            me.handle.spawn(async move { m2.on_connected(t, dialed).await });
+        });
+        if spawned.is_err() {
+            self.connection_failed(&target.key, NetError::Connect("could not start a connect thread".into()));
+        }
+    }
+
+    /// DNS (shared cache) and TCP (happy eyeballs) on the connecting thread.
+    fn dial(&self, t: &Target) -> Result<StdTcp, NetError> {
+        let env = &self.env;
+        let addrs = env
+            .resolver
+            .resolve(&t.uri, &env.ucfg, background_timeout(env.connect_timeout))
+            .map_err(|e| crate::client::map_ureq_error(&e))?;
+        let started = Instant::now();
+        let s = connect_happy(&addrs, env.connect_timeout, env.happy_delay, true).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                NetError::Timeout
+            } else {
+                NetError::Connect(e.to_string())
+            }
+        })?;
+        add(&env.counters.tcp_micros, micros(started.elapsed()));
+        Ok(s)
+    }
+
+    fn connection_failed(&self, key: &str, err: NetError) {
+        let queue = {
+            let mut st = lock(&self.state);
+            match st.origins.get_mut(key) {
+                Some(o) => {
+                    o.connecting = false;
+                    std::mem::take(&mut o.queue)
+                }
+                None => Vec::new(),
+            }
+        };
+        for c in queue {
+            let _ = c.tx.send(Msg::Fail(err.clone()));
+        }
+    }
+
+    async fn on_connected(self: Arc<Self>, t: Target, dialed: Result<StdTcp, NetError>) {
+        let result = match dialed {
+            Ok(std) => self.handshake(&t, std).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Err(e) => self.connection_failed(&t.key, e),
+            Ok(Connected::H1(tls)) => {
+                self.protos.set(&t.key, Proto::H1);
+                add(&self.env.counters.alpn_http1, 1);
+                let (tcp, conn) = tls.into_inner();
+                if let Ok(std) = tcp.into_std() {
+                    if std.set_nonblocking(false).is_ok() {
+                        (self.env.park)(t.key.clone(), std, conn);
+                    }
+                }
+                let queue = {
+                    let mut st = lock(&self.state);
+                    match st.origins.get_mut(&t.key) {
+                        Some(o) => {
+                            o.connecting = false;
+                            std::mem::take(&mut o.queue)
+                        }
+                        None => Vec::new(),
+                    }
+                };
+                for c in queue {
+                    let _ = c.tx.send(Msg::Fallback);
+                }
+            }
+            Ok(Connected::H2(send, conn)) => {
+                self.protos.set(&t.key, Proto::H2);
+                add(&self.env.counters.h2_connections, 1);
+                let (id, queue) = {
+                    let mut st = lock(&self.state);
+                    st.next_id += 1;
+                    let id = st.next_id;
+                    let o = st.origins.entry(t.key.clone()).or_default();
+                    o.session = Some(Session { id, send, active: 0, idle_since: Some(Instant::now()) });
+                    o.connecting = false;
+                    (id, std::mem::take(&mut o.queue))
+                };
+                let (me, key) = (self.clone(), t.key.clone());
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                    me.kill_session(&key, id, false);
+                });
+                let (me, key) = (self.clone(), t.key.clone());
+                tokio::spawn(async move { me.reap_when_idle(key, id).await });
+                for c in queue {
+                    self.dispatch(&t.key, c);
+                }
+            }
+        }
+    }
+
+    /// Send a queued request on the origin's (new) session, or queue it again.
+    fn dispatch(self: &Arc<Self>, key: &str, cmd: ReqCmd) {
+        if cmd.dead() {
+            return;
+        }
+        let mut st = lock(&self.state);
+        let Some(s) = st.origins.get_mut(key).and_then(|o| o.session.as_mut()) else {
+            drop(st);
+            self.submit(cmd);
+            return;
+        };
+        s.active += 1;
+        s.idle_since = None;
+        self.env.counters.h2_peak_streams.fetch_max(s.active as u64, Ordering::Relaxed);
+        let (id, send) = (s.id, s.send.clone());
+        drop(st);
+        self.spawn_stream(id, send, cmd);
+    }
+
+    /// TLS (ALPN `h2, http/1.1`) and, if the server chose h2, the HTTP/2 handshake.
+    async fn handshake(&self, t: &Target, std: StdTcp) -> Result<Connected, NetError> {
+        let io_err = |e: io::Error| NetError::Connect(e.to_string());
+        std.set_nonblocking(true).map_err(io_err)?;
+        let tcp = TcpStream::from_std(std).map_err(io_err)?;
+        let cfg = self.env.tls.config_h2().map_err(NetError::Tls)?;
+        let name = ServerName::try_from(t.host.clone()).map_err(|_| NetError::Tls("invalid DNS name".into()))?;
+        let connector = tokio_rustls::TlsConnector::from(cfg);
+        let counters = self.env.counters.clone();
+        let work = async move {
+            let started = Instant::now();
+            let tls = connector.connect(name, tcp).await.map_err(|e| {
+                let msg = e.to_string();
+                let l = msg.to_ascii_lowercase();
+                if e.kind() == io::ErrorKind::TimedOut {
+                    NetError::Timeout
+                } else if e.get_ref().is_some() || l.contains("certificate") || l.contains("handshake") || l.contains("alert") || l.contains("tls") {
+                    NetError::Tls(msg)
+                } else {
+                    NetError::Connect(msg)
+                }
+            })?;
+            add(&counters.tls_micros, micros(started.elapsed()));
+            add(&counters.tls_handshakes, 1);
+            add(&counters.connections_opened, 1);
+            let (_, conn) = tls.get_ref();
+            if matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed)) {
+                add(&counters.tls_resumed, 1);
+            }
+            if conn.alpn_protocol() != Some(b"h2".as_slice()) {
+                return Ok(Connected::H1(tls));
+            }
+            let (send, connection) = h2::client::Builder::new()
+                .initial_window_size(STREAM_WINDOW)
+                .initial_connection_window_size(CONN_WINDOW)
+                .max_frame_size(MAX_FRAME)
+                .max_header_list_size(MAX_HEADER_LIST)
+                .enable_push(false)
+                .handshake::<_, Bytes>(tls)
+                .await
+                .map_err(|e| map_h2_error(&e))?;
+            Ok(Connected::H2(send, connection))
+        };
+        match self.env.connect_timeout {
+            Some(d) => tokio::time::timeout(d, work).await.map_err(|_| NetError::Timeout)?,
+            None => work.await,
+        }
+    }
+
+    /// Drop the session when nothing used it for `idle_timeout`; the connection then ends.
+    async fn reap_when_idle(self: Arc<Self>, key: String, id: u64) {
+        let idle = self.env.idle_timeout;
+        loop {
+            tokio::time::sleep((idle / 2).max(Duration::from_millis(50))).await;
+            let mut st = lock(&self.state);
+            let Some(o) = st.origins.get_mut(&key) else { return };
+            match &o.session {
+                Some(s) if s.id == id => {
+                    if s.active == 0 && s.idle_since.is_some_and(|t| t.elapsed() >= idle) {
+                        o.session = None;
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Forget the session `id` of `key` (it failed, ended or got GOAWAY).
+    fn kill_session(&self, key: &str, id: u64, goaway: bool) {
+        let mut st = lock(&self.state);
+        if let Some(o) = st.origins.get_mut(key) {
+            if o.session.as_ref().is_some_and(|s| s.id == id) {
+                o.session = None;
+                if goaway {
+                    add(&self.env.counters.h2_goaways, 1);
+                }
+            }
+        }
+    }
+
+    fn stream_done(&self, key: &str, id: u64) {
+        let mut st = lock(&self.state);
+        if let Some(s) = st.origins.get_mut(key).and_then(|o| o.session.as_mut()) {
+            if s.id == id {
+                s.active = s.active.saturating_sub(1);
+                if s.active == 0 {
+                    s.idle_since = Some(Instant::now());
+                }
+            }
+        }
+    }
+
+    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, mut cmd: ReqCmd) {
+        add(&self.env.counters.h2_streams, 1);
+        let cancel = cmd.cancel.clone();
+        let outcome = unless_cancelled(&cancel, self.stream_inner(id, send, &cmd)).await;
+        self.stream_done(&cmd.target.key, id);
+        let Some(Err(f)) = outcome else { return };
+        if f.kill {
+            self.kill_session(&cmd.target.key, id, f.goaway);
+        }
+        let again = (f.retry_always || (f.retry_idempotent && idempotent(&cmd.req.method))) && cmd.tries + 1 < MAX_TRIES;
+        if again {
+            cmd.tries += 1;
+            add(&self.env.counters.h2_retries, 1);
+            self.submit(cmd);
+        } else {
+            let _ = cmd.tx.send(Msg::Fail(f.err));
+        }
+    }
+
+    /// One attempt. `Err` means nothing was handed to the caller yet; once the head went out,
+    /// later failures are reported through the channel and this returns `Ok`.
+    async fn stream_inner(&self, id: u64, send: SendReq, cmd: &ReqCmd) -> Result<(), Fail> {
+        let send = send.ready().await;
+        let mut send = send.map_err(|e| Fail::before_send(&e))?;
+        let req = build_request(cmd).map_err(Fail::never)?;
+        let has_body = !cmd.req.body.is_empty();
+        let (resp, mut out) = send.send_request(req, !has_body).map_err(|e| Fail::at_send(&e))?;
+        if has_body {
+            send_body(&mut out, &cmd.req.body).await.map_err(|e| Fail::after_send(&e))?;
+        }
+        drop(out);
+        let resp = resp.await.map_err(|e| Fail::after_send(&e))?;
+        let (parts, mut recv) = resp.into_parts();
+        let mut headers = Vec::with_capacity(parts.headers.len());
+        for (k, v) in &parts.headers {
+            headers.push((k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()));
+        }
+        if cmd.tx.send(Msg::Head { status: parts.status.as_u16(), headers }).is_err() {
+            return Ok(());
+        }
+        let mut flow = recv.flow_control().clone();
+        loop {
+            match poll_fn(|cx| recv.poll_data(cx)).await {
+                None => break,
+                Some(Ok(chunk)) => {
+                    // The caller reads whole bodies into memory anyway; give the window back at once.
+                    let _ = flow.release_capacity(chunk.len());
+                    if cmd.tx.send(Msg::Data(chunk)).is_err() {
+                        return Ok(());
+                    }
+                }
+                Some(Err(e)) => {
+                    if e.is_go_away() || e.is_io() {
+                        self.kill_session(&cmd.target.key, id, e.is_go_away());
+                    }
+                    let _ = cmd.tx.send(Msg::Fail(map_h2_error(&e)));
+                    return Ok(());
+                }
+            }
+        }
+        let _ = cmd.tx.send(Msg::Done);
+        Ok(())
+    }
+}
+
+/// Send a request body with flow control: wait for window, send what fits.
+async fn send_body(out: &mut h2::SendStream<Bytes>, body: &[u8]) -> Result<(), h2::Error> {
+    let mut sent = 0;
+    while sent < body.len() {
+        out.reserve_capacity(body.len() - sent);
+        let cap = match poll_fn(|cx| out.poll_capacity(cx)).await {
+            Some(Ok(c)) => c,
+            Some(Err(e)) => return Err(e),
+            None => return Err(h2::Reason::CANCEL.into()),
+        };
+        if cap == 0 {
+            continue;
+        }
+        let n = cap.min(body.len() - sent);
+        let last = sent + n == body.len();
+        out.send_data(Bytes::copy_from_slice(&body[sent..sent + n]), last)?;
+        sent += n;
+    }
+    Ok(())
+}

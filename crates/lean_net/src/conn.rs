@@ -64,6 +64,20 @@ pub struct NetStats {
     pub cache_hits: u64,
     /// Conditional requests answered `304 Not Modified`.
     pub cache_revalidated: u64,
+    /// HTTP/2 connections established (each one was also counted in `connections_opened`'s
+    /// sense: DNS, TCP and TLS happened, but only here).
+    pub h2_connections: u64,
+    /// HTTP/2 streams opened (one per request hop sent over h2, retries included).
+    pub h2_streams: u64,
+    /// Highest number of HTTP/2 streams open at the same time on one connection.
+    pub h2_peak_streams: u64,
+    /// Streams sent again on another stream or connection after the first attempt failed
+    /// before any response arrived (GOAWAY, refused stream, lost connection).
+    pub h2_retries: u64,
+    /// HTTP/2 connections retired because the server sent GOAWAY (or refused streams).
+    pub h2_goaways: u64,
+    /// Origins whose ALPN probe ended in `http/1.1` (the server does not speak h2).
+    pub alpn_http1: u64,
 }
 
 #[derive(Default, Debug)]
@@ -85,13 +99,19 @@ pub(crate) struct Counters {
     pub decoded_bytes: AtomicU64,
     pub cache_hits: AtomicU64,
     pub cache_revalidated: AtomicU64,
+    pub h2_connections: AtomicU64,
+    pub h2_streams: AtomicU64,
+    pub h2_peak_streams: AtomicU64,
+    pub h2_retries: AtomicU64,
+    pub h2_goaways: AtomicU64,
+    pub alpn_http1: AtomicU64,
 }
 
 pub(crate) fn add(c: &AtomicU64, n: u64) {
     c.fetch_add(n, Ordering::Relaxed);
 }
 
-fn micros(d: Duration) -> u64 {
+pub(crate) fn micros(d: Duration) -> u64 {
     d.as_micros().min(u64::MAX as u128) as u64
 }
 
@@ -116,11 +136,17 @@ impl Counters {
             decoded_bytes: g(&self.decoded_bytes),
             cache_hits: g(&self.cache_hits),
             cache_revalidated: g(&self.cache_revalidated),
+            h2_connections: g(&self.h2_connections),
+            h2_streams: g(&self.h2_streams),
+            h2_peak_streams: g(&self.h2_peak_streams),
+            h2_retries: g(&self.h2_retries),
+            h2_goaways: g(&self.h2_goaways),
+            alpn_http1: g(&self.alpn_http1),
         }
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -391,36 +417,69 @@ impl<In: Transport> Connector<In> for HappyTcp {
 
 // ---------------------------------------------------------------- TLS
 
-/// One rustls configuration for the whole client: webpki roots, TLS session
-/// resumption (in-memory session store and tickets), ALPN `http/1.1`.
-#[derive(Debug)]
+/// The rustls configurations of the whole client: webpki roots (plus optional extra roots
+/// for tests), TLS session resumption (in-memory session store and tickets). The HTTP/1.1
+/// configuration advertises ALPN `http/1.1` only; the HTTP/2 one advertises `h2, http/1.1`
+/// and shares the session store with it. Cheap to clone (shared state).
+#[derive(Debug, Clone)]
 pub(crate) struct LeanTls {
+    inner: Arc<TlsInner>,
+}
+
+#[derive(Debug)]
+struct TlsInner {
     config: OnceLock<Result<Arc<ClientConfig>, String>>,
+    config_h2: OnceLock<Result<Arc<ClientConfig>, String>>,
+    extra_roots: Vec<Vec<u8>>,
     counters: Arc<Counters>,
 }
 
 impl LeanTls {
+    #[cfg(test)]
     pub(crate) fn new(counters: Arc<Counters>) -> Self {
-        LeanTls { config: OnceLock::new(), counters }
+        Self::with_roots(counters, Vec::new())
+    }
+
+    pub(crate) fn with_roots(counters: Arc<Counters>, extra_roots: Vec<Vec<u8>>) -> Self {
+        LeanTls { inner: Arc::new(TlsInner { config: OnceLock::new(), config_h2: OnceLock::new(), extra_roots, counters }) }
+    }
+
+    fn build(&self) -> Result<ClientConfig, String> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        for der in &self.inner.extra_roots {
+            roots.add(rustls::pki_types::CertificateDer::from(der.clone())).map_err(|e| e.to_string())?;
+        }
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?;
+        let mut cfg = builder.with_root_certificates(roots).with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        cfg.resumption = rustls::client::Resumption::in_memory_sessions(256);
+        Ok(cfg)
     }
 
     fn config(&self) -> Result<Arc<ClientConfig>, UError> {
-        let r = self.config.get_or_init(|| {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            let builder = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| e.to_string())?;
-            let mut cfg = builder.with_root_certificates(roots).with_no_client_auth();
-            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-            cfg.resumption = rustls::client::Resumption::in_memory_sessions(256);
-            Ok(Arc::new(cfg))
-        });
-        match r {
+        match self.inner.config.get_or_init(|| self.build().map(Arc::new)) {
             Ok(c) => Ok(c.clone()),
             Err(_) => Err(UError::Tls("TLS configuration failed")),
         }
+    }
+
+    /// Configuration with ALPN `h2, http/1.1`, sharing the session store of [`Self::config`].
+    pub(crate) fn config_h2(&self) -> Result<Arc<ClientConfig>, String> {
+        let r = self.inner.config_h2.get_or_init(|| {
+            let base = self.config().map_err(|e| e.to_string())?;
+            let mut cfg = (*base).clone();
+            cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            Ok(Arc::new(cfg))
+        });
+        r.clone()
+    }
+
+    pub(crate) fn counters(&self) -> &Arc<Counters> {
+        &self.inner.counters
     }
 }
 
@@ -483,10 +542,10 @@ impl<In: Transport> Connector<In> for LeanTls {
         let mut sock = TransportAdapter::new(transport.boxed(), details.current_time.clone());
         sock.set_timeout(details.timeout);
         conn.complete_io(&mut sock)?;
-        add(&self.counters.tls_micros, micros(t.elapsed()));
-        add(&self.counters.tls_handshakes, 1);
+        add(&self.counters().tls_micros, micros(t.elapsed()));
+        add(&self.counters().tls_handshakes, 1);
         if matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed)) {
-            add(&self.counters.tls_resumed, 1);
+            add(&self.counters().tls_resumed, 1);
         }
         let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
         Ok(Some(Either::B(LeanTlsTransport { buffers, stream: StreamOwned { conn, sock } })))
@@ -517,16 +576,60 @@ struct Stash {
     waiting: HashMap<String, usize>,
 }
 
+/// The stash and the condition variable that announces changes to it.
+pub(crate) struct StashCell {
+    m: Mutex<Stash>,
+    /// Signalled when a preconnection finishes (parked or failed).
+    changed: Condvar,
+}
+
 /// Everything the connector, the resolver and `Client::preconnect` share.
 pub(crate) struct Shared {
     inner: Box<dyn Connector<(), Out = Boxed>>,
-    stash: Mutex<Stash>,
-    /// Signalled when a preconnection finishes (parked or failed).
-    stash_changed: Condvar,
+    stash: Arc<StashCell>,
     pub(crate) counters: Arc<Counters>,
     pub(crate) resolver: Arc<CachingResolver>,
     config: Config,
     connect_timeout: Option<Duration>,
+    /// The HTTP/2 transport, when enabled (`ClientConfig::http2`) and no proxy is configured.
+    pub(crate) h2: Option<crate::h2conn::H2Manager>,
+}
+
+/// Timeout descriptor for connection work done outside a `ureq` request.
+pub(crate) fn background_timeout(connect_timeout: Option<Duration>) -> NextTimeout {
+    use ureq::unversioned::transport::time::Duration as UDuration;
+    let after = match connect_timeout {
+        Some(d) => UDuration::Exact(d),
+        None => UDuration::from_secs(30),
+    };
+    NextTimeout { after, reason: ureq::Timeout::Connect, per_read: None, per_write: None }
+}
+
+/// A TLS connection that finished its handshake outside `ureq` (the ALPN probe of the HTTP/2
+/// path found `http/1.1`) as a `ureq` transport, ready to be parked and reused.
+pub(crate) fn tls_h1_transport(stream: TcpStream, conn: ClientConnection, config: &Config) -> Boxed {
+    use ureq::unversioned::transport::time::Instant as UInstant;
+    let buffers = LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size());
+    let tcp = LeanTcpTransport {
+        stream,
+        buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
+        timeout_read: None,
+        timeout_write: None,
+        tls_inside: true,
+        used: false,
+    };
+    let sock = TransportAdapter::new(Box::new(tcp) as Boxed, Arc::new(UInstant::now));
+    Box::new(LeanTlsTransport { buffers, stream: StreamOwned { conn, sock } })
+}
+
+/// Options of [`Shared::new`] beyond the `ureq` configuration.
+pub(crate) struct SharedOpts {
+    pub dns_ttl: Duration,
+    pub connect_timeout: Option<Duration>,
+    pub happy_delay: Duration,
+    pub http2: bool,
+    pub h2_idle_timeout: Duration,
+    pub extra_roots: Vec<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -547,25 +650,64 @@ pub(crate) fn origin_key(uri: &Uri) -> String {
 }
 
 impl Shared {
-    pub(crate) fn new(
-        config: Config,
-        counters: Arc<Counters>,
-        dns_ttl: Duration,
-        connect_timeout: Option<Duration>,
-        happy_delay: Duration,
-    ) -> Arc<Shared> {
-        let tcp = HappyTcp { delay: happy_delay, counters: counters.clone() };
-        let tls = LeanTls::new(counters.clone());
-        let chain = ().chain(ConnectProxyConnector::default()).chain(tcp).chain(tls);
+    pub(crate) fn new(config: Config, counters: Arc<Counters>, o: SharedOpts) -> Arc<Shared> {
+        let tcp = HappyTcp { delay: o.happy_delay, counters: counters.clone() };
+        let tls = LeanTls::with_roots(counters.clone(), o.extra_roots);
+        let chain = ().chain(ConnectProxyConnector::default()).chain(tcp).chain(tls.clone());
+        let resolver = Arc::new(CachingResolver::new(o.dns_ttl, counters.clone()));
+        let stash = Arc::new(StashCell { m: Mutex::new(Stash::default()), changed: Condvar::new() });
+        let h2 = if o.http2 && config.proxy().is_none() {
+            let (park_stash, park_config) = (stash.clone(), config.clone());
+            let park: crate::h2conn::ParkFn = Box::new(move |key, stream, conn| {
+                let transport = tls_h1_transport(stream, conn, &park_config);
+                lock(&park_stash.m).ready.push(Parked { key, at: Instant::now(), transport });
+                park_stash.changed.notify_all();
+            });
+            Some(crate::h2conn::H2Manager::new(crate::h2conn::Env {
+                resolver: resolver.clone(),
+                ucfg: config.clone(),
+                counters: counters.clone(),
+                tls,
+                connect_timeout: o.connect_timeout,
+                happy_delay: o.happy_delay,
+                idle_timeout: o.h2_idle_timeout,
+                park,
+            }))
+        } else {
+            None
+        };
         Arc::new(Shared {
             inner: Box::new(Boxing(chain)),
-            stash: Mutex::new(Stash::default()),
-            stash_changed: Condvar::new(),
-            resolver: Arc::new(CachingResolver::new(dns_ttl, counters.clone())),
+            stash,
+            resolver,
             counters,
             config,
-            connect_timeout,
+            connect_timeout: o.connect_timeout,
+            h2,
         })
+    }
+
+    /// The HTTP/2 target for `uri` if requests to it should try HTTP/2 first: https, h2 enabled,
+    /// and the origin is not already known to speak only HTTP/1.1.
+    pub(crate) fn h2_target(&self, uri: &Uri) -> Option<crate::h2conn::Target> {
+        let h2 = self.h2.as_ref()?;
+        if uri.scheme_str() != Some("https") {
+            return None;
+        }
+        let key = origin_key(uri);
+        if !h2.eligible(&key) {
+            return None;
+        }
+        let host = uri.host()?;
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host).to_string();
+        let uri: Uri = format!("{key}/").parse().ok()?;
+        Some(crate::h2conn::Target { key, uri, host })
+    }
+
+    /// Whether the origin is known to speak HTTP/2 (then the per-host connection limit does
+    /// not apply: the peer's stream limit does).
+    pub(crate) fn is_h2_origin(&self, key: &str) -> bool {
+        self.h2.as_ref().is_some_and(|h| h.proto(key) == Some(crate::h2conn::Proto::H2))
     }
 
     /// Connect, timing the whole setup; counts the connection.
@@ -581,7 +723,7 @@ impl Shared {
     /// started earlier than a connection opened now would) for up to `patience`.
     fn take_parked(&self, key: &str, patience: Duration) -> Option<Boxed> {
         let give_up = Instant::now() + patience;
-        let mut st = lock(&self.stash);
+        let mut st = lock(&self.stash.m);
         loop {
             let now = Instant::now();
             st.ready.retain(|p| now.duration_since(p.at) < STASH_MAX_AGE);
@@ -600,7 +742,7 @@ impl Shared {
                 return None;
             }
             *st.waiting.entry(key.to_string()).or_insert(0) += 1;
-            st = self.stash_changed.wait_timeout(st, give_up - now).unwrap_or_else(|e| e.into_inner()).0;
+            st = self.stash.changed.wait_timeout(st, give_up - now).unwrap_or_else(|e| e.into_inner()).0;
             if let Some(w) = st.waiting.get_mut(key) {
                 *w -= 1;
                 if *w == 0 {
@@ -615,9 +757,17 @@ impl Shared {
         if self.config.proxy().is_some() {
             return;
         }
+        // One HTTP/2 connection serves every stream; an unknown origin gets one ALPN probe, whose
+        // connection is parked if the server turns out to speak HTTP/1.1 only.
+        if let Some(t) = self.h2_target(&uri) {
+            if let Some(h2) = &self.h2 {
+                h2.preconnect(t);
+                return;
+            }
+        }
         let key = origin_key(&uri);
         let want = count.min(STASH_PER_HOST);
-        let mut st = lock(&self.stash);
+        let mut st = lock(&self.stash.m);
         let have = st.ready.iter().filter(|p| p.key == key).count() + st.pending.get(&key).copied().unwrap_or(0);
         let total = st.ready.len() + st.pending.values().sum::<usize>();
         let n = want.saturating_sub(have).min(STASH_MAX_TOTAL.saturating_sub(total));
@@ -640,7 +790,7 @@ impl Shared {
                 let (me, uri, key) = (me.clone(), uri.clone(), key.clone());
                 let job = move || {
                     let r = me.connect_in_background(&uri);
-                    let mut st = lock(&me.stash);
+                    let mut st = lock(&me.stash.m);
                     if let Some(p) = st.pending.get_mut(&key) {
                         *p = p.saturating_sub(1);
                         if *p == 0 {
@@ -652,7 +802,7 @@ impl Shared {
                         add(&me.counters.preconnects_ready, 1);
                     }
                     drop(st);
-                    me.stash_changed.notify_all();
+                    me.stash.changed.notify_all();
                 };
                 if i + 1 == n {
                     job();
@@ -666,20 +816,15 @@ impl Shared {
             }
         });
         if spawned.is_err() {
-            let mut st = lock(&self.stash);
+            let mut st = lock(&self.stash.m);
             st.pending.remove(&key_for_error);
             drop(st);
-            self.stash_changed.notify_all();
+            self.stash.changed.notify_all();
         }
     }
 
     fn background_timeout(&self) -> NextTimeout {
-        use ureq::unversioned::transport::time::Duration as UDuration;
-        let after = match self.connect_timeout {
-            Some(d) => UDuration::Exact(d),
-            None => UDuration::from_secs(30),
-        };
-        NextTimeout { after, reason: ureq::Timeout::Connect, per_read: None, per_write: None }
+        background_timeout(self.connect_timeout)
     }
 
     fn resolve_for(&self, uri: &Uri) -> Result<ResolvedSocketAddrs, UError> {
@@ -707,7 +852,7 @@ impl Shared {
 
     /// Number of parked connections (for tests and diagnostics).
     pub(crate) fn parked(&self) -> usize {
-        lock(&self.stash).ready.len()
+        lock(&self.stash.m).ready.len()
     }
 }
 

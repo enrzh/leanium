@@ -29,6 +29,10 @@ fn map_read_error(e: io::Error) -> NetError {
     if let Some(inner) = e.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()) {
         return crate::client::map_ureq_error(inner);
     }
+    // The HTTP/2 body reader carries a `NetError`.
+    if let Some(inner) = e.get_ref().and_then(|i| i.downcast_ref::<NetError>()) {
+        return inner.clone();
+    }
     match e.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => NetError::Timeout,
         _ => NetError::Protocol(format!("body read failed: {e}")),

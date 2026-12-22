@@ -96,9 +96,10 @@ mod cookies;
 mod data;
 mod decode;
 mod error;
+mod h2conn;
 mod mime;
 
-pub use client::{CacheOutcome, Client, ClientConfig, CookieJar, Fetched, Request, Response, MAX_REDIRECTS};
+pub use client::{CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, Request, Response, MAX_REDIRECTS};
 pub use conn::NetStats;
 pub use cookies::{CookieContext, CookieInfo, MemoryCookieJar, SameSite};
 pub use error::NetError;

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 use crate::cache::{policy, vary_names, Cache, Lookup, Validators};
-use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared};
+use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts};
+use crate::h2conn::{H2Body, H2Outcome, H2Request};
 use crate::decode::{read_limited, wrap_decoders};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::NetError;
@@ -58,8 +59,17 @@ pub struct ClientConfig {
     pub dns_ttl: Duration,
     /// Delay before the next address is tried in parallel (happy eyeballs). Default 250 ms.
     pub happy_eyeballs_delay: Duration,
-    /// Requests in flight to one origin at the same time. Default 6.
+    /// Requests in flight to one HTTP/1.1 origin at the same time. Default 6. Does not apply
+    /// to HTTP/2 origins, which use one connection and the peer's stream limit.
     pub max_connections_per_host: usize,
+    /// Offer HTTP/2 (ALPN `h2`) on https connections. Default `true`. With `false` the client
+    /// speaks HTTP/1.1 only, exactly as before HTTP/2 existed.
+    pub http2: bool,
+    /// An HTTP/2 connection without open streams is closed after this long. Default 60 s.
+    pub h2_idle_timeout: Duration,
+    /// Extra trusted root certificates (DER), added to the built-in web roots. For tests that
+    /// run their own TLS server; production code leaves this empty.
+    pub test_root_certs: Vec<Vec<u8>>,
 }
 
 impl Default for ClientConfig {
@@ -78,6 +88,9 @@ impl Default for ClientConfig {
             dns_ttl: Duration::from_secs(30),
             happy_eyeballs_delay: Duration::from_millis(250),
             max_connections_per_host: 6,
+            http2: true,
+            h2_idle_timeout: Duration::from_secs(60),
+            test_root_certs: Vec::new(),
         }
     }
 }
@@ -154,6 +167,17 @@ pub enum CacheOutcome {
     Revalidated,
 }
 
+/// Protocol that carried a response. See [`Fetched::protocol`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetProtocol {
+    /// No HTTP exchange: cache hit, `file:`, `data:` or `about:`.
+    None,
+    /// HTTP/1.1 (over TCP or TLS).
+    Http1,
+    /// HTTP/2 (over TLS, negotiated with ALPN).
+    Http2,
+}
+
 /// A response plus how it was obtained. See [`Client::fetch_detailed`].
 #[derive(Debug, Clone)]
 pub struct Fetched {
@@ -168,6 +192,9 @@ pub struct Fetched {
     pub decoded_bytes: u64,
     /// Whether the cache was involved.
     pub cache: CacheOutcome,
+    /// Protocol of the last network hop (the one that produced `response`); `None` when
+    /// nothing went over the network. A revalidated entry reports the protocol of the 304.
+    pub protocol: NetProtocol,
 }
 
 /// Limits requests in flight per origin (scheme, host, port).
@@ -238,6 +265,13 @@ struct Hop {
     response: Response,
     set_cookies: Vec<String>,
     wire_bytes: u64,
+    protocol: NetProtocol,
+}
+
+/// The body of a response before decoding, from either transport.
+enum WireBody {
+    Ureq(ureq::Body),
+    H2(H2Body),
 }
 
 /// Blocking HTTP client. `Send + Sync`; share it through an `Arc` or a reference.
@@ -266,7 +300,18 @@ impl Client {
             .max_idle_connections_per_host(config.max_idle_connections.min(config.max_connections_per_host.max(1)))
             .max_idle_age(Duration::from_secs(30))
             .build();
-        let net = Shared::new(ucfg.clone(), counters, config.dns_ttl, config.connect_timeout, config.happy_eyeballs_delay);
+        let net = Shared::new(
+            ucfg.clone(),
+            counters,
+            SharedOpts {
+                dns_ttl: config.dns_ttl,
+                connect_timeout: config.connect_timeout,
+                happy_delay: config.happy_eyeballs_delay,
+                http2: config.http2,
+                h2_idle_timeout: config.h2_idle_timeout,
+                extra_roots: config.test_root_certs.clone(),
+            },
+        );
         let agent = ureq::Agent::with_parts(ucfg, LeanConnector(net.clone()), crate::conn::SharedResolver(net.resolver.clone()));
         let cache = Mutex::new(Cache::new(config.cache_budget_bytes));
         let gate = HostGate { limit: config.max_connections_per_host, state: Mutex::new(HashMap::new()), freed: Condvar::new() };
@@ -338,6 +383,7 @@ impl Client {
             response,
             wire_bytes: 0,
             cache: CacheOutcome::Network,
+            protocol: NetProtocol::None,
         };
         match url.scheme() {
             "http" | "https" => self.fetch_http(req, url, limit),
@@ -418,7 +464,7 @@ impl Client {
                                 return;
                             }
                             let pick = s.pending.iter().position(|&i| {
-                                keys[i].is_empty() || s.inflight.get(&keys[i]).copied().unwrap_or(0) < limit
+                                keys[i].is_empty() || self.net.is_h2_origin(&keys[i]) || s.inflight.get(&keys[i]).copied().unwrap_or(0) < limit
                             });
                             if let Some(p) = pick {
                                 let i = s.pending.remove(p);
@@ -544,7 +590,7 @@ impl Client {
                 Lookup::Fresh(mut r) if r.body.len() <= limit => {
                     r.final_url = with_fragment_of(&r.final_url, &start);
                     add(&self.net.counters.cache_hits, 1);
-                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes: 0, cache: CacheOutcome::Hit });
+                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None });
                 }
                 // Only an entry stored for exactly this URL can be revalidated here: validators
                 // belong to the final URL of a redirect chain, not to its first hop.
@@ -562,6 +608,7 @@ impl Client {
         let mut headers: Vec<(String, String)> = req.headers.clone();
         let mut redirects = 0usize;
         let mut wire_bytes = 0u64;
+        let mut protocol;
 
         loop {
             let hop_timeout = match deadline {
@@ -581,6 +628,7 @@ impl Client {
             }
             let hop = self.one_hop(&url, &method, &hop_headers, &body, req.referrer.as_deref(), hop_timeout, deadline, limit)?;
             wire_bytes += hop.wire_bytes;
+            protocol = hop.protocol;
             if let Some(jar) = &self.config.cookie_jar {
                 if !hop.set_cookies.is_empty() {
                     jar.store(&url, &hop.set_cookies);
@@ -596,7 +644,7 @@ impl Client {
                     }
                     r.final_url = with_fragment_of(&r.final_url, &start);
                     add(&self.net.counters.cache_revalidated, 1);
-                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes, cache: CacheOutcome::Revalidated });
+                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes, cache: CacheOutcome::Revalidated, protocol });
                 }
                 // The entry vanished meanwhile (evicted): fetch again without validators.
                 stale = None;
@@ -653,7 +701,7 @@ impl Client {
                     self.cache().insert(&cache_key, resp.clone(), p, vary, Instant::now());
                 }
             }
-            return Ok(Fetched { decoded_bytes: resp.body.len() as u64, response: resp, wire_bytes, cache: CacheOutcome::Network });
+            return Ok(Fetched { decoded_bytes: resp.body.len() as u64, response: resp, wire_bytes, cache: CacheOutcome::Network, protocol });
         }
     }
 
@@ -669,73 +717,102 @@ impl Client {
         deadline: Option<Instant>,
         limit: usize,
     ) -> Result<Hop, NetError> {
-        // At most `max_connections_per_host` requests per origin at a time.
-        let origin = url
-            .as_str()
-            .parse::<ureq::http::Uri>()
-            .map(|u| origin_key(&u))
-            .unwrap_or_else(|_| url.origin().ascii_serialization());
-        let _slot = self.gate.acquire(&origin, deadline, &self.net.counters)?;
-        let timeout = match deadline {
-            Some(d) => Some(d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))),
-            None => timeout,
-        };
-        add(&self.net.counters.requests, 1);
+        let uri = url.as_str().parse::<ureq::http::Uri>().ok();
+        let origin = uri.as_ref().map(origin_key).unwrap_or_else(|| url.origin().ascii_serialization());
 
+        // Request headers, shared by both transports.
         let has = |name: &str| extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
-        let mut b = ureq::http::Request::builder().method(method).uri(url.as_str());
-        for (k, v) in extra {
-            b = b.header(k.as_str(), v.as_str());
-        }
+        let mut all: Vec<(String, String)> = extra.to_vec();
         if !has("user-agent") {
-            b = b.header("User-Agent", self.config.user_agent.as_str());
+            all.push(("User-Agent".into(), self.config.user_agent.clone()));
         }
         if !has("accept") {
-            b = b.header("Accept", self.config.accept.as_str());
+            all.push(("Accept".into(), self.config.accept.clone()));
         }
         if !has("accept-encoding") {
-            b = b.header("Accept-Encoding", ACCEPT_ENCODING);
+            all.push(("Accept-Encoding".into(), ACCEPT_ENCODING.into()));
         }
         if let Some(r) = referrer.and_then(|r| referrer_header(r, url)) {
             if !has("referer") {
-                b = b.header("Referer", r);
+                all.push(("Referer".into(), r));
             }
         }
         if let Some(jar) = &self.config.cookie_jar {
             if !has("cookie") {
                 if let Some(c) = jar.cookies_for(url) {
-                    b = b.header("Cookie", c);
+                    all.push(("Cookie".into(), c));
                 }
             }
         }
-        // Bodiless methods send no body headers; POST/PUT/PATCH always send a sized body.
-        let bodiless = body.is_empty() && matches!(method, "GET" | "HEAD" | "DELETE" | "OPTIONS");
-        let response = if bodiless {
-            let request = b
-                .body(())
-                .map_err(|e| NetError::InvalidUrl(format!("bad request: {e}")))?;
-            let request = self.agent.configure_request(request).timeout_global(timeout).build();
-            self.agent.run(request)
-        } else {
-            let request = b
-                .body(body)
-                .map_err(|e| NetError::InvalidUrl(format!("bad request: {e}")))?;
-            let request = self.agent.configure_request(request).timeout_global(timeout).build();
-            self.agent.run(request)
-        }
-        .map_err(|e| map_ureq_error(&e))?;
 
-        let status = response.status().as_u16();
-        let mut headers: Vec<(String, String)> = Vec::new();
-        let mut set_cookies = Vec::new();
-        let mut wire_bytes = 17u64; // "HTTP/1.1 200 OK\r\n" and the final CRLF, roughly
-        for (name, value) in response.headers() {
-            let v = String::from_utf8_lossy(value.as_bytes()).into_owned();
-            wire_bytes += (name.as_str().len() + value.as_bytes().len() + 4) as u64;
-            if name.as_str() == "set-cookie" {
-                set_cookies.push(v.clone());
+        // HTTP/2 first when the origin may speak it: no per-host connection limit there, the
+        // peer's stream limit applies. `Fallback` means the server chose HTTP/1.1.
+        let mut wire: Option<(u16, Vec<(String, String)>, WireBody, NetProtocol)> = None;
+        if let Some(target) = uri.as_ref().and_then(|u| self.net.h2_target(u)) {
+            let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
+            let req = H2Request {
+                method: method.to_string(),
+                url: url.as_str().to_string(),
+                headers: all.clone(),
+                body: body.to_vec(),
+                deadline: deadline.or_else(|| timeout.map(|t| Instant::now() + t)),
+                read_timeout: self.config.read_timeout,
+            };
+            match h2.request(&target, req)? {
+                H2Outcome::Response(r) => {
+                    add(&self.net.counters.requests, 1);
+                    wire = Some((r.status, r.headers, WireBody::H2(r.body), NetProtocol::Http2));
+                }
+                H2Outcome::Fallback => {}
             }
-            headers.push((name.as_str().to_string(), v));
+        }
+        let (status, mut headers, wire_body, protocol) = match wire {
+            Some(w) => w,
+            None => {
+                // At most `max_connections_per_host` requests per origin at a time.
+                let _slot = self.gate.acquire(&origin, deadline, &self.net.counters)?;
+                let timeout = match deadline {
+                    Some(d) => Some(d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))),
+                    None => timeout,
+                };
+                add(&self.net.counters.requests, 1);
+                let mut b = ureq::http::Request::builder().method(method).uri(url.as_str());
+                for (k, v) in &all {
+                    b = b.header(k.as_str(), v.as_str());
+                }
+                // Bodiless methods send no body headers; POST/PUT/PATCH always send a sized body.
+                let bodiless = body.is_empty() && matches!(method, "GET" | "HEAD" | "DELETE" | "OPTIONS");
+                let response = if bodiless {
+                    let request = b
+                        .body(())
+                        .map_err(|e| NetError::InvalidUrl(format!("bad request: {e}")))?;
+                    let request = self.agent.configure_request(request).timeout_global(timeout).build();
+                    self.agent.run(request)
+                } else {
+                    let request = b
+                        .body(body)
+                        .map_err(|e| NetError::InvalidUrl(format!("bad request: {e}")))?;
+                    let request = self.agent.configure_request(request).timeout_global(timeout).build();
+                    self.agent.run(request)
+                }
+                .map_err(|e| map_ureq_error(&e))?;
+                let (parts, ubody) = response.into_parts();
+                let hs = parts
+                    .headers
+                    .iter()
+                    .map(|(n, v)| (n.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+                    .collect();
+                (parts.status.as_u16(), hs, WireBody::Ureq(ubody), NetProtocol::Http1)
+            }
+        };
+
+        let mut set_cookies = Vec::new();
+        let mut wire_bytes = 17u64; // status line and the final CRLF, roughly
+        for (name, value) in &headers {
+            wire_bytes += (name.len() + value.len() + 4) as u64;
+            if name == "set-cookie" {
+                set_cookies.push(value.clone());
+            }
         }
         let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
         let encoding = get("content-encoding").unwrap_or_default();
@@ -751,7 +828,10 @@ impl Client {
         let mut data = Vec::new();
         if method != "HEAD" && !is_redirect && status != 204 && status != 304 {
             let counted = Arc::new(AtomicU64::new(0));
-            let raw = response.into_body().into_with_config().limit(u64::MAX).reader();
+            let raw: Box<dyn Read> = match wire_body {
+                WireBody::Ureq(b) => Box::new(b.into_with_config().limit(u64::MAX).reader()),
+                WireBody::H2(b) => Box::new(b),
+            };
             let raw = CountingReader { inner: raw, count: counted.clone() };
             let mut r = wrap_decoders(Box::new(raw), &encoding)?;
             let read = read_limited(&mut r, limit);
@@ -767,6 +847,7 @@ impl Client {
             response: Response { status, headers, body: data, final_url: url.to_string(), mime, charset },
             set_cookies,
             wire_bytes,
+            protocol,
         })
     }
 }
