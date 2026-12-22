@@ -1,38 +1,10 @@
-//! Backing stores: bounded growth, the shared string arena and the slice pool.
+//! Backing stores: the shared string arena and the slice pool, on
+//! [`PageVec`]s so that a dropped document leaves nothing behind.
 
-/// Above this many bytes a vector stops doubling.
-const CHUNK_BYTES: usize = 1 << 20;
+use lean_sys::{PageString, PageVec};
+
 /// Dead bytes tolerated before a string arena is worth compacting.
 const MIN_DEAD: usize = 64 * 1024;
-
-/// How many elements to reserve when `len` elements fill the store and `need`
-/// more are wanted. Doubles while small; past 1 MB it grows by 1 MB or 1/8 of
-/// the current size, whichever is larger, which bounds slack at about 12.5%
-/// while keeping the total copy cost linear.
-fn growth(len: usize, need: usize, elem_size: usize) -> usize {
-    let size = elem_size.max(1);
-    let step = if len * size < CHUNK_BYTES {
-        len.max(64 / size).max(4)
-    } else {
-        (CHUNK_BYTES / size).max(len / 8)
-    };
-    step.max(need)
-}
-
-/// `Vec::push` with bounded growth.
-pub(crate) fn push<T>(v: &mut Vec<T>, value: T) {
-    if v.len() == v.capacity() {
-        v.reserve_exact(growth(v.len(), 1, std::mem::size_of::<T>()));
-    }
-    v.push(value);
-}
-
-/// Reserves room for `need` more bytes with bounded growth.
-pub(crate) fn reserve_str(s: &mut String, need: usize) {
-    if s.capacity() - s.len() < need {
-        s.reserve_exact(growth(s.len(), need, 1));
-    }
-}
 
 /// A piece of a [`StrArena`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,14 +25,14 @@ impl Span {
 /// (stored as the empty string) instead of panicking.
 #[derive(Debug, Default)]
 pub(crate) struct StrArena {
-    buf: String,
+    buf: PageString,
     dead: usize,
 }
 
 impl StrArena {
     pub fn with_capacity(bytes: usize) -> Self {
         StrArena {
-            buf: String::with_capacity(bytes),
+            buf: PageString::with_capacity(bytes),
             dead: 0,
         }
     }
@@ -77,7 +49,6 @@ impl StrArena {
         if s.is_empty() || !self.fits(s.len()) {
             return Span::default();
         }
-        reserve_str(&mut self.buf, s.len());
         let off = self.buf.len() as u32;
         self.buf.push_str(s);
         Span {
@@ -121,7 +92,7 @@ impl StrArena {
         }
         let new_len = span.len as usize + s.len();
         if padded && new_len <= Self::footprint(span, true) {
-            self.buf.replace_range(span.end()..span.end() + s.len(), s);
+            self.buf.overwrite(span.end(), s);
             return (
                 Span {
                     off: span.off,
@@ -134,7 +105,6 @@ impl StrArena {
             if !self.fits(s.len()) {
                 return (span, padded);
             }
-            reserve_str(&mut self.buf, s.len());
             self.buf.push_str(s);
             return (
                 Span {
@@ -148,11 +118,10 @@ impl StrArena {
         if !self.fits(block) {
             return (span, padded);
         }
-        reserve_str(&mut self.buf, block);
         let off = self.buf.len() as u32;
         self.buf.extend_from_within(span.off as usize..span.end());
         self.buf.push_str(s);
-        self.buf.extend(std::iter::repeat_n('\0', block - new_len));
+        self.buf.pad(block - new_len);
         self.dead += Self::footprint(span, padded);
         (
             Span {
@@ -178,7 +147,7 @@ impl StrArena {
     }
 
     pub fn capacity(&self) -> usize {
-        self.buf.capacity()
+        self.buf.bytes_held()
     }
 
     pub fn shrink(&mut self) {
@@ -190,8 +159,8 @@ impl StrArena {
 /// its length (exact up to 8, then powers of two), so callers keep only
 /// `(start, len)`. Freed blocks are reused through one free list per capacity.
 #[derive(Debug, Default)]
-pub(crate) struct SlicePool<T> {
-    data: Vec<T>,
+pub(crate) struct SlicePool<T: Copy> {
+    data: PageVec<T>,
     /// Indexed by capacity class: 1..=8 exact, then 9 => 16, 10 => 32, ...
     free: Vec<Vec<u32>>,
 }
@@ -237,10 +206,6 @@ impl<T: Copy + Default> SlicePool<T> {
             return start;
         }
         let start = self.data.len();
-        if self.data.capacity() - start < size {
-            self.data
-                .reserve_exact(growth(start, size, std::mem::size_of::<T>()));
-        }
         self.data.resize(start + size, T::default());
         start as u32
     }
@@ -258,7 +223,7 @@ impl<T: Copy + Default> SlicePool<T> {
         if self.free.len() <= c {
             self.free.resize_with(c + 1, Vec::new);
         }
-        push(&mut self.free[c], start);
+        self.free[c].push(start);
     }
 
     /// Appends one item, moving the slice only when its block is full.
@@ -289,7 +254,7 @@ impl<T: Copy + Default> SlicePool<T> {
     }
 
     pub fn bytes(&self) -> usize {
-        self.data.capacity() * std::mem::size_of::<T>()
+        self.data.bytes()
             + self.free.capacity() * std::mem::size_of::<Vec<u32>>()
             + self.free.iter().map(|f| f.capacity() * 4).sum::<usize>()
     }
@@ -353,12 +318,5 @@ mod tests {
         }
         assert_eq!(p.get(start, 1), &[39]);
         assert_eq!(p.get(a, 3), &[7, 8, 9]);
-    }
-
-    #[test]
-    fn growth_is_bounded_past_a_megabyte() {
-        assert_eq!(growth(1024, 1, 1), 1024);
-        assert_eq!(growth(2 << 20, 1, 1), 1 << 20);
-        assert_eq!(growth(80 << 20, 1, 1), 10 << 20);
     }
 }

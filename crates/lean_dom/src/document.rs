@@ -7,7 +7,8 @@ use std::num::NonZeroU32;
 use crate::atom::{atoms, Atom, Interner, MAX_ATOMS};
 use crate::iter::{Ancestors, Children, Descendants, SiblingIndexer};
 use crate::mutation::{Mutation, MutationKind};
-use crate::storage::{push, SlicePool, Span, StrArena};
+use crate::storage::{SlicePool, Span, StrArena};
+use lean_sys::PageVec;
 
 /// Index of a node in its [`Document`].
 ///
@@ -165,8 +166,8 @@ pub struct AttrRef<'a> {
     pub value: &'a str,
 }
 
-/// Bytes held by a document, by category. Counts reserved capacity, not just
-/// live data.
+/// Bytes held by a document, by category. Counts heap blocks and pages in use,
+/// not just live data.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryReport {
     /// Node records.
@@ -296,16 +297,19 @@ impl AttrSlot {
 /// Freed node slots, attribute blocks and class lists are recycled through
 /// free lists. Dead text is reclaimed by compacting the text arena once more
 /// than half of it is dead, which keeps mutation amortised O(changed data).
-/// Interned names are never freed.
+/// Interned names are never freed while the document lives.
+///
+/// Each store is one [`PageVec`]: past 32 KB it is a mapping of its own, so
+/// dropping the document returns its memory to the OS at once.
 #[derive(Debug)]
 pub struct Document {
     /// Slot 0 is an unused dead node, so an id is its own index.
-    nodes: Vec<Node>,
+    nodes: PageVec<Node>,
     free: Option<NodeId>,
     live: usize,
     /// Slot 0 is unused.
-    elements: Vec<ElementData>,
-    free_elements: Vec<u32>,
+    elements: PageVec<ElementData>,
+    free_elements: PageVec<u32>,
     attrs: SlicePool<AttrSlot>,
     classes: SlicePool<Atom>,
     values: StrArena,
@@ -339,11 +343,11 @@ impl Document {
             ..DEAD
         };
         Document {
-            nodes: vec![DEAD, root],
+            nodes: PageVec::from(&[DEAD, root][..]),
             free: None,
             live: 1,
-            elements: vec![ElementData::default()],
-            free_elements: Vec::new(),
+            elements: PageVec::from(&[ElementData::default()][..]),
+            free_elements: PageVec::new(),
             attrs: SlicePool::default(),
             classes: SlicePool::default(),
             values: StrArena::default(),
@@ -615,7 +619,7 @@ impl Document {
         // 2^32 nodes would need 128 GB for this vector alone, so allocation
         // fails long before the index can overflow.
         let id = NodeId::from_index(self.nodes.len()).expect("node arena exceeds u32 indices");
-        push(&mut self.nodes, node);
+        self.nodes.push(node);
         id
     }
 
@@ -1071,7 +1075,7 @@ impl Document {
         let mut packed = StrArena::with_capacity(self.values.live());
         // Freed element slots are reset to zero attributes, so this visits
         // each live attribute once.
-        for e in &self.elements {
+        for e in self.elements.iter() {
             for slot in self.attrs.get_mut(e.attrs, e.attrs_len) {
                 if let Some(span) = slot.span() {
                     let span = packed.push(self.values.get(span));
@@ -1219,7 +1223,7 @@ impl Document {
             return Ok(n.a as usize);
         }
         let slot = self.free_elements.pop().unwrap_or_else(|| {
-            push(&mut self.elements, ElementData::default());
+            self.elements.push(ElementData::default());
             (self.elements.len() - 1) as u32
         });
         self.node_mut(id).a = slot;
@@ -1485,7 +1489,7 @@ impl Document {
                 }
                 self.attrs.release(e.attrs, e.attrs_len);
                 self.classes.release(e.classes, e.classes_len);
-                push(&mut self.free_elements, n.a);
+                self.free_elements.push(n.a);
             }
             _ => {}
         }
@@ -1512,9 +1516,9 @@ impl Document {
         use std::mem::size_of;
         let entry = |cap: usize, size: usize| cap * (size + 1);
         MemoryReport {
-            nodes: self.nodes.capacity() * size_of::<Node>(),
-            elements: self.elements.capacity() * size_of::<ElementData>()
-                + self.free_elements.capacity() * 4
+            nodes: self.nodes.bytes(),
+            elements: self.elements.bytes()
+                + self.free_elements.bytes()
                 + self.classes.bytes(),
             attributes: self.attrs.bytes() + self.values.capacity(),
             text: self.text.capacity(),

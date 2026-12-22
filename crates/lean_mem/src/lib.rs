@@ -10,6 +10,8 @@
 //! - [`SnapshotWriter`], [`Snapshot`]: the container for frozen tabs, and
 //!   [`tree`], an encoder for trees with names, attributes and text.
 //! - [`compact_ids`], [`ChunkedVec`]: closing holes in arenas addressed by `u32`.
+//! - [`PageVec`], [`PageString`] (from `lean_sys`): contiguous arrays that own
+//!   whole pages and give them back to the OS when dropped or shrunk.
 //! - [`StrPool`]: storing repeated strings once, with copy-on-write edits,
 //!   dead-byte accounting and compaction.
 //!
@@ -30,6 +32,27 @@
 //! - Still open: `lean_layout`'s shaped-text cache
 //!   (`LayoutResult::purge_caches`), the net cache and a raster tile cache
 //!   have no handler yet.
+//!
+//! # Which arena to use
+//!
+//! What is freed to macOS' malloc stays in the process: a document of 100k
+//! elements held 10 MB and left 12.7 MB behind when it was dropped. With its
+//! stores on [`PageVec`] it leaves under 0.5 MB, at the same speed. `lean_dom`
+//! uses it for all of its stores; layout and style can adopt it as follows.
+//!
+//! - Records without heap data (`T: Copy`), appended while a page loads and
+//!   freed together with it: [`PageVec`]. It is a contiguous slice, so reads,
+//!   loops and `&v[a..b]` are those of a `Vec`; replace `Vec<T>`, `vec![x]`
+//!   (`PageVec::from(&[x][..])`) and `capacity() * size_of::<T>()` in memory
+//!   reports ([`PageVec::bytes`]), and drop hand-written growth policies. Text:
+//!   [`PageString`] with `u32` spans.
+//! - Records that own heap data (`Rc`, `Vec`, `Box`): the array itself may be a
+//!   [`ChunkedVec`], but what the records own still goes through malloc. Move
+//!   it to a second `PageVec` and keep `(start, len)` in the record.
+//! - Slots that must be given back one by one while others stay: [`ChunkedVec`].
+//! - Not for many small arrays that are alive together: up to 32 KB a
+//!   `PageVec` is a heap block, above it is rounded up to pages (16 KB on
+//!   macOS) and reserves address space.
 //!
 //! # What a crate must expose to be frozen and thawed
 //!
@@ -79,6 +102,7 @@ pub use compact::{compact_ids, IdRemap};
 pub use compressed::{BytesRef, CompressedBytes, CompressedStr, HotBlocks, StrRef, DEFAULT_CHUNK};
 pub use dedup::{DedupStats, SpanRemap, StrPool, StrSpan};
 pub use error::MemError;
+pub use lean_sys::{PageString, PageVec};
 pub use pressure::{
     FootprintSource, HandlerId, MemoryPressure, PressureConfig, PressureController, PressureSource,
     ReclaimAction, ReclaimReport, ReclaimStage, Reclaimable, Reclaimed, StepBudget, Visibility,

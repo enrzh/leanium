@@ -3,7 +3,7 @@
 use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 
-use crate::storage::{push, reserve_str};
+use lean_sys::{PageString, PageVec};
 
 /// An interned string: a tag name, attribute name, id or class.
 ///
@@ -450,7 +450,7 @@ pub(crate) const MAX_ATOMS: u32 = 1 << 29;
 /// Open-addressing hash table of atom indices; 0 marks an empty slot.
 #[derive(Debug, Default)]
 struct Table {
-    slots: Vec<u32>,
+    slots: PageVec<u32>,
     used: usize,
 }
 
@@ -477,8 +477,9 @@ impl Table {
 
     fn grow(&mut self, hash_of: impl Fn(u32) -> u64) {
         let size = (self.slots.len() * 2).max(32);
-        let old = std::mem::replace(&mut self.slots, vec![0; size]);
-        for a in old.into_iter().filter(|&a| a != 0) {
+        let old = std::mem::take(&mut self.slots);
+        self.slots.resize(size, 0);
+        for a in old.iter().copied().filter(|&a| a != 0) {
             if let Err(i) = self.find(hash_of(a), |_| false) {
                 self.slots[i] = a;
             }
@@ -553,9 +554,9 @@ fn shared() -> &'static Shared {
 /// stored back to back in one string.
 #[derive(Debug, Default)]
 pub(crate) struct Interner {
-    text: String,
+    text: PageString,
     /// End offset in `text` of each dynamic atom.
-    ends: Vec<u32>,
+    ends: PageVec<u32>,
     table: Table,
 }
 
@@ -622,9 +623,8 @@ impl Interner {
                 Err(slot) => slot,
             };
         }
-        reserve_str(&mut self.text, s.len());
         self.text.push_str(s);
-        push(&mut self.ends, self.text.len() as u32);
+        self.ends.push(self.text.len() as u32);
         self.table.slots[slot] = index as u32;
         self.table.used += 1;
         Atom(index as u32)
@@ -636,7 +636,7 @@ impl Interner {
     }
 
     pub fn bytes(&self) -> usize {
-        self.text.capacity() + self.ends.capacity() * 4 + self.table.slots.capacity() * 4
+        self.text.bytes_held() + self.ends.bytes() + self.table.slots.bytes()
     }
 
     pub fn shrink(&mut self) {
