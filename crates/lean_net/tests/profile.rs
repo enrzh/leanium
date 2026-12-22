@@ -155,7 +155,9 @@ fn check_private(dir: &Path, min_files: usize) {
         let all = files(dir);
         assert!(all.len() >= min_files, "{all:?}");
         for f in &all {
-            assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o777, 0o600, "{f:?}");
+            // A temporary file of an atomic write may be renamed away meanwhile.
+            let Ok(meta) = fs::metadata(f) else { continue };
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{f:?}");
         }
         let mut dirs = vec![dir.to_path_buf(), dir.join("cache")];
         dirs.extend(fs::read_dir(dir.join("cache")).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_dir()));
