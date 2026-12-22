@@ -1,0 +1,98 @@
+//! Runs the real window with a script. Skipped where no window can be opened.
+
+use std::process::Command;
+
+fn run(name: &str, extra: &[&str], script: &str) -> Option<String> {
+    let dir = std::env::temp_dir().join(format!("lean_window-bin-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, stats) = (dir.join("script.txt"), dir.join("stats.json"));
+    let shot = dir.join("shot.png");
+    let script = script
+        .replace("STATS", stats.to_str().unwrap())
+        .replace("SHOT", shot.to_str().unwrap());
+    std::fs::write(&file, script).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+        .args(["--size", "640x480", "--script"])
+        .arg(&file)
+        .args(extra)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.code() == Some(3) {
+        eprintln!("skipped: {errors}");
+        return None;
+    }
+    assert!(out.status.success(), "{:?}: {errors}", out.status);
+    let png = std::fs::read(&shot).unwrap();
+    assert_eq!(&png[1..4], b"PNG");
+    let json = std::fs::read_to_string(&stats).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    Some(json)
+}
+
+const SCRIPT: &str = "
+open data:text/html,<title>Test</title><body><h1>Hello</h1><div style=height:5000px>text</div>
+wait-loaded
+expect-title Test
+glide 1500 3000
+expect-scroll 1500 1500
+key Home
+wait-loaded
+expect-scroll 0 0
+screenshot SHOT
+wait 2500
+idle 1
+stats STATS
+";
+
+/// The number after `\"key\":` in flat JSON.
+fn number(json: &str, key: &str) -> f64 {
+    let at = json
+        .find(&format!("\"{key}\""))
+        .unwrap_or_else(|| panic!("{key} in {json}"));
+    let rest = json[at..].split_once(':').unwrap().1.trim_start();
+    let end = rest.find([',', '}', '\n']).unwrap();
+    rest[..end].trim().parse().unwrap()
+}
+
+fn check(json: &str) {
+    assert!(number(json, "frames") >= 25.0, "{json}");
+    let idle = &json[json.find("\"idle\"").unwrap()..];
+    assert_eq!(number(idle, "frames"), 0.0, "{json}");
+    assert!(number(idle, "cpu_ms") < 100.0, "{json}");
+}
+
+#[test]
+fn window() {
+    if let Some(json) = run("window", &[], SCRIPT) {
+        check(&json);
+    }
+}
+
+#[test]
+fn offscreen_and_high_dpi() {
+    let json = run("offscreen", &["--offscreen", "--scale", "2"], SCRIPT).unwrap();
+    check(&json);
+}
+
+#[test]
+fn failed_expectations_and_bad_scripts_are_reported() {
+    let file = std::env::temp_dir().join(format!("lean_window-bad-{}.txt", std::process::id()));
+    let status = |script: &str| {
+        std::fs::write(&file, script).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_leanium-window"))
+            .args(["--offscreen", "--script"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, message) = status("open about:blank\nwait-loaded\nexpect-title nope");
+    assert_eq!(code, Some(1));
+    assert!(message.contains("line 3"), "{message}");
+    assert_eq!(status("dance").0, Some(2));
+    std::fs::remove_file(&file).unwrap();
+}
