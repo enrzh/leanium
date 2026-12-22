@@ -21,7 +21,8 @@ type Fetched = Result<SubresourceResponse, String>;
 /// Fetch threads that outlive a single batch: results come back one by one,
 /// tagged, while the caller does other work.
 pub(crate) struct Fetcher<T> {
-    jobs: mpsc::Sender<(T, Job)>,
+    jobs: mpsc::Sender<(T, Job, Arc<PageSecurity>)>,
+    page: Arc<PageSecurity>,
     results: mpsc::Receiver<(T, Fetched)>,
 }
 
@@ -29,29 +30,33 @@ impl<T: Send + 'static> Fetcher<T> {
     /// Starts `workers` threads. They end when the fetcher is dropped; a
     /// request in flight finishes in the background and is thrown away.
     pub fn new(client: &Arc<Client>, page: &Arc<PageSecurity>, budget: &Arc<Budget>, workers: usize) -> Fetcher<T> {
-        let (jobs, queue) = mpsc::channel::<(T, Job)>();
+        let (jobs, queue) = mpsc::channel::<(T, Job, Arc<PageSecurity>)>();
         let (tx, results) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
         for _ in 0..workers.max(1) {
-            let (client, page, budget, queue, tx) =
-                (client.clone(), page.clone(), budget.clone(), queue.clone(), tx.clone());
+            let (client, budget, queue, tx) = (client.clone(), budget.clone(), queue.clone(), tx.clone());
             std::thread::spawn(move || loop {
                 // The lock is held while waiting, which is fine: the others
                 // wait for the same thing.
                 let next = queue.lock().map(|q| q.recv());
-                let Ok(Ok((tag, job))) = next else { break };
+                let Ok(Ok((tag, job, page))) = next else { break };
                 if tx.send((tag, fetch_one(&client, &page, &job, &budget))).is_err() {
                     break;
                 }
             });
         }
-        Fetcher { jobs, results }
+        Fetcher { jobs, page: page.clone(), results }
     }
 
     /// Queues a request.
     pub fn submit(&self, tag: T, job: Job) {
         // Cannot fail while the threads wait on the queue.
-        let _ = self.jobs.send((tag, job));
+        let _ = self.jobs.send((tag, job, self.page.clone()));
+    }
+
+    /// What later requests are checked against: scripts can add policies.
+    pub fn set_page(&mut self, page: &Arc<PageSecurity>) {
+        self.page = page.clone();
     }
 
     /// The next result, waiting at most `wait`.

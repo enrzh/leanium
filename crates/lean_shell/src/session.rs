@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, parse_html_with, Document, NodeId, ParseOptions};
 use lean_js::{InterruptHandle, MutationRecord, Mutations};
 use lean_layout::LayoutResult;
-use lean_net::{Client, Request, Response};
+use lean_net::{Client, Response};
 use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{BackgroundImage, Damage, Display, ElementStates, StyleChange, StyleContext, StyleMap, Url};
 
@@ -52,8 +52,11 @@ use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{LoadedImage, PageError, ResourceError};
 use crate::pool::{Fetcher, Job};
 use crate::script_host::{too_deep, Services, ShellHost};
-use crate::scripts::live::{no_scripts, Live, LiveInput};
-use crate::scripts::{plan, start_fetches};
+use crate::scripts::live::{no_scripts, Live};
+use crate::scripts::{plan, start_fetches, DriverInput};
+use crate::security::{
+    fetch_document, Destination, Initiator, PageSecurity, Policy, ReferrerPolicy, SubresourceRequest,
+};
 use crate::urls::{parse_input_url, resolve_url};
 use hit::{BoxHits, HitTest, Scene};
 use view::{refresh_sheets, Images, LiveHost, View};
@@ -102,12 +105,13 @@ pub struct Navigation {
     pub url: String,
     /// The body of a form sent with POST.
     pub post: Option<Vec<u8>>,
-    /// The page that leads there.
-    pub referrer: Option<String>,
+    /// The page that leads there; `None` if the user asked for it. See
+    /// [`LoadOptions::initiator`].
+    pub initiator: Option<Initiator>,
 }
 
 impl Navigation {
-    /// Opens an address, as typed.
+    /// Opens an address, as typed: nobody leads there.
     pub fn to(url: impl Into<String>) -> Self {
         Navigation { url: url.into(), ..Navigation::default() }
     }
@@ -299,6 +303,7 @@ pub struct Arrived {
     url: Url,
     status: u16,
     response: Option<Response>,
+    security: PageSecurity,
     options: SessionOptions,
     client: Arc<Client>,
     errors: Vec<ResourceError>,
@@ -306,23 +311,19 @@ pub struct Arrived {
 
 impl Arrived {
     /// Fetches the document of a page. Blocks.
-    pub fn fetch(client: &Arc<Client>, to: &Navigation, options: SessionOptions) -> Result<Arrived, PageError> {
+    pub fn fetch(client: &Arc<Client>, to: &Navigation, mut options: SessionOptions) -> Result<Arrived, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
-        let mut req = Request::get(url.as_str());
-        if let Some(body) = &to.post {
-            req.method = "POST".into();
-            req.headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
-            req.body.clone_from(body);
-        }
-        req.timeout = Some(options.load.overall_deadline);
-        req.max_response_bytes = Some(options.load.max_document_bytes);
-        req.referrer.clone_from(&to.referrer);
-        let response = client.fetch(&req).map_err(|e| PageError::Fetch {
-            url: url.to_string(),
-            message: e.to_string(),
-        })?;
+        options.load.initiator.clone_from(&to.initiator);
+        let load = &options.load;
+        let (initiator, post) = (load.initiator.as_ref(), to.post.as_deref());
+        let fetched =
+            fetch_document(client, &url, initiator, post, load.overall_deadline, load.max_document_bytes)
+                .map_err(|message| PageError::Fetch { url: url.to_string(), message })?;
+        let response = fetched.response;
+        let url = Url::parse(&response.final_url).unwrap_or(url);
         Ok(Arrived {
-            url: Url::parse(&response.final_url).unwrap_or(url),
+            security: PageSecurity::new(&url, &response.headers, fetched.address_space),
+            url,
             status: response.status,
             response: Some(response),
             options,
@@ -476,6 +477,27 @@ fn displayed(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
         .all(|n| styles.get(n).is_some_and(|s| s.layout.display != Display::None))
 }
 
+/// The base for relative URLs, unless the policies forbid the page to set it.
+fn allowed_base(doc: &Document, page: &Url, security: &PageSecurity) -> Url {
+    let base = document_base(doc, page);
+    if base != *page && !security.allows_base(&base) {
+        return page.clone();
+    }
+    base
+}
+
+/// Whether a document may claim to be at `to` without a load
+/// (`history.pushState`; "can have its URL rewritten" in the HTML standard).
+fn may_become(page: &Url, to: &Url) -> bool {
+    let site = |u: &Url| {
+        let port = u.port_or_known_default();
+        (u.scheme().to_owned(), u.username().to_owned(), u.password().map(str::to_owned), u.host_str().map(str::to_owned), port)
+    };
+    let file = page.scheme() == "file";
+    let web = matches!(page.scheme(), "http" | "https");
+    site(page) == site(to) && (web || page.path() == to.path() && (file || page.query() == to.query()))
+}
+
 /// Whether there are inline event handlers. They need scripts without a
 /// `<script>`.
 fn has_handlers(doc: &Document) -> bool {
@@ -552,6 +574,10 @@ pub struct PageSession<'a> {
     services: Rc<RefCell<Services>>,
     options: &'a SessionOptions,
     client: Arc<Client>,
+    /// What the document is and allows. A new document has another session.
+    security: Arc<PageSecurity>,
+    /// `<meta>` elements have changed, which can set policies.
+    metas: bool,
     /// For requests after the load: no deadline and no total.
     budget: Arc<Budget>,
     /// The URL the document was loaded from.
@@ -604,7 +630,7 @@ impl<'a> PageSession<'a> {
         cancel: &Cancel,
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
-        let Arrived { url, response, options, client, errors, .. } = arrived;
+        let Arrived { url, response, security, options, client, errors, .. } = arrived;
         let (page_url, options): (&'a Url, &'a SessionOptions) = (url, options);
         let opts = &options.load;
         let resp = response.take()?;
@@ -617,25 +643,28 @@ impl<'a> PageSession<'a> {
         };
         let live_budget = Arc::new(Budget::new(&endless, started));
 
+        let mut security = security.clone();
+        let scripting = opts.scripts.enabled && security.allows_scripts();
         let parse = ParseOptions {
             encoding_hint: resp.charset.as_deref(),
-            scripting: opts.scripts.enabled,
+            scripting,
         };
         let mut document = parse_html_with(&resp.body, &parse);
         drop(resp);
-        let mut base = document_base(&document, page_url);
+        security.add_meta(&document);
+        security.sanitize(&mut document);
+        let mut security = Arc::new(security);
+        let mut base = allowed_base(&document, page_url, &security);
         let vp = opts.viewport;
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(page_url.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
-        let plan = opts
-            .scripts
-            .enabled
-            .then(|| plan(&document, &base).or_else(|| has_handlers(&document).then(no_scripts)))
+        let plan = scripting
+            .then(|| plan(&document, &base, &security).or_else(|| has_handlers(&document).then(no_scripts)))
             .flatten();
-        let fetcher = plan.as_ref().map(|p| start_fetches(p, client, &live_budget, page_url, opts));
+        let fetcher = plan.as_ref().map(|p| start_fetches(p, client, &security, &live_budget, opts));
         let mut cache = CssCache::new();
         let css = load_sheets(
-            client, &document, page_url, &base, &cx, opts, &budget, errors, &mut cache, plan.is_some(),
+            client, &security, &document, &base, &cx, opts, &budget, errors, &mut cache, plan.is_some(),
         );
         if cancel.is_cancelled() {
             return None;
@@ -678,10 +707,11 @@ impl<'a> PageSession<'a> {
                 let shell =
                     ShellHost::new(services.clone(), cx, vp, opts.scripts.console, opts.scripts.budget);
                 let host = LiveHost { shell, services: services.clone(), view: view.clone() };
-                let input = LiveInput {
+                let input = DriverInput {
                     document,
-                    plan: Some(plan),
+                    plan,
                     page_url,
+                    security: security.clone(),
                     opts,
                     fetcher,
                     services: services.clone(),
@@ -711,10 +741,11 @@ impl<'a> PageSession<'a> {
             live.run(|js| js.hide_unslotted());
             live.turn(SLICE, true, Instant::now());
         }
-        if opts.scripts.enabled {
+        if scripting {
             engine.edit(clear_noscript);
         }
-        base = engine.doc(|d| document_base(d, page_url));
+        read_policies(&mut engine, &mut security);
+        base = engine.doc(|d| allowed_base(d, page_url, &security));
         let mut current = page_url.clone();
         if let Some(f) = fragment {
             current.set_fragment(Some(f));
@@ -726,6 +757,8 @@ impl<'a> PageSession<'a> {
             services,
             options,
             client: client.clone(),
+            security,
+            metas: false,
             budget: live_budget,
             page_url,
             base,
@@ -885,6 +918,12 @@ impl<'a> PageSession<'a> {
                 .map(|r| r.y),
             None => decode(fragment, false).eq_ignore_ascii_case("top").then_some(0.0),
         })
+    }
+
+    /// The origin and the policies of the document. Its
+    /// [`warnings`](PageSecurity::warnings) list what was blocked.
+    pub fn security(&self) -> &PageSecurity {
+        &self.security
     }
 
     /// Whether scripts run on this page.
@@ -1048,7 +1087,7 @@ impl<'a> PageSession<'a> {
             arrived = l.in_flight() != before;
             if l.loaded() && l.in_flight() == 0 && !self.settled_pool {
                 self.settled_pool = true;
-                l.shrink_pool(|| Fetcher::new(&self.client, &self.budget, IDLE_WORKERS));
+                l.shrink_pool(|| Fetcher::new(&self.client, &self.security, &self.budget, IDLE_WORKERS));
             }
             self.after_script();
         }
@@ -1077,6 +1116,11 @@ impl<'a> PageSession<'a> {
                 Engine::Still(_) => return,
             };
             self.absorb(mutations);
+            if std::mem::take(&mut self.metas) && read_policies(&mut self.engine, &mut self.security) {
+                if let Some(p) = &mut self.pictures {
+                    p.set_page(&self.security);
+                }
+            }
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();
                 (std::mem::take(&mut v.messages), std::mem::take(&mut v.console))
@@ -1128,18 +1172,19 @@ impl<'a> PageSession<'a> {
             }
             "go" => {
                 if let Some(url) = resolve_link(self.page_url, &self.base, &arg(0)) {
-                    self.navigate(url, None, false, arg(1) == "1");
+                    self.navigate(url, None, false, arg(1) == "1", None);
                 }
             }
             "open" => {
                 if let Some(url) = resolve_link(self.page_url, &self.base, &arg(0)) {
-                    self.navigate(url, None, true, false);
+                    self.navigate(url, None, true, false, None);
                 }
             }
             "reload" => self.updates.push(Update::Reload),
             "travel" => self.updates.push(Update::Travel(number(0) as i32)),
             "hash" | "push" | "replace" => {
-                let Ok(url) = Url::parse(&arg(0)) else { return };
+                // The script behind this message runs in the page.
+                let Some(url) = Url::parse(&arg(0)).ok().filter(|u| may_become(self.page_url, u)) else { return };
                 let hash = m.kind == "hash";
                 let push = m.kind == "push" || (hash && arg(1) != "1");
                 let state = number(if hash { 2 } else { 1 }) as u32;
@@ -1199,6 +1244,7 @@ impl<'a> PageSession<'a> {
             self.pending.layout = true;
             self.pending.images = true;
             self.pending.title = true;
+            self.metas = true;
             if let Some(b) = &mut self.before {
                 *b = Before::default();
                 self.engine.doc(|d| b.put_tree(d, d.root()));
@@ -1224,6 +1270,7 @@ impl<'a> PageSession<'a> {
                         let class = name == a::CLASS;
                         let old = if class || name == a::ID { before.get(element, class) } else { None };
                         before.put(doc, element);
+                        self.metas |= doc.tag(element) == Some(a::META);
                         if !connected(doc, element) {
                             continue;
                         }
@@ -1241,6 +1288,8 @@ impl<'a> PageSession<'a> {
                         if !connected(doc, child) {
                             continue;
                         }
+                        // Policies are read from children of the head only.
+                        self.metas |= matches!(doc.tag(child), Some(a::META | a::HEAD | a::HTML));
                         p.title |= matches!(doc.tag(parent), Some(a::TITLE | a::HEAD));
                         if inserted.insert(child) {
                             before.put_tree(doc, child);
@@ -1364,7 +1413,7 @@ impl<'a> PageSession<'a> {
         self.seen = generation;
         if new {
             self.hits.reset();
-            self.base = self.engine.doc(|d| document_base(d, self.page_url));
+            self.base = self.engine.doc(|d| allowed_base(d, self.page_url, &self.security));
         }
         if self.has_scripts() {
             if let Some(current) = self.version() {
@@ -1470,7 +1519,7 @@ impl<'a> PageSession<'a> {
         if !self.options.load.load_images {
             return;
         }
-        let mut wanted: Vec<String> = Vec::new();
+        let mut wanted: Vec<SubresourceRequest> = Vec::new();
         {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
@@ -1481,13 +1530,14 @@ impl<'a> PageSession<'a> {
                         continue;
                     }
                     let url = pick_image_source(doc, n, cx).and_then(|href| resolve_url(Some(base), &href));
-                    match url.map(String::from) {
+                    match url {
                         Some(url) => {
-                            if !images.by_url.contains_key(&url) {
-                                images.by_url.insert(url.clone(), None);
-                                wanted.push(url.clone());
+                            let key = url.to_string();
+                            if !images.by_url.contains_key(&key) {
+                                images.by_url.insert(key.clone(), None);
+                                wanted.push(SubresourceRequest::of_element(url, Destination::Image, doc, n));
                             }
-                            images.by_node.insert(n, url);
+                            images.by_node.insert(n, key);
                         }
                         None => {
                             images.by_node.remove(&n);
@@ -1498,10 +1548,10 @@ impl<'a> PageSession<'a> {
             for style in styles.styles() {
                 for layer in style.visual.background_image.iter() {
                     let BackgroundImage::Url(u) = layer else { continue };
-                    let Some(url) = resolve_url(Some(base), u).map(String::from) else { continue };
-                    if !images.by_url.contains_key(&url) {
-                        images.by_url.insert(url.clone(), None);
-                        wanted.push(url);
+                    let Some(url) = resolve_url(Some(base), u) else { continue };
+                    if !images.by_url.contains_key(url.as_str()) {
+                        images.by_url.insert(url.to_string(), None);
+                        wanted.push(SubresourceRequest::new(url, Destination::Image));
                     }
                 }
             }
@@ -1509,28 +1559,17 @@ impl<'a> PageSession<'a> {
         if wanted.is_empty() {
             return;
         }
-        let referrer = self.referrer();
-        let (client, budget) = (&self.client, &self.budget);
-        let pool = self.pictures.get_or_insert_with(|| Fetcher::new(client, budget, IMAGE_WORKERS));
+        let (client, security, budget) = (&self.client, &self.security, &self.budget);
+        let pool = self.pictures.get_or_insert_with(|| Fetcher::new(client, security, budget, IMAGE_WORKERS));
         let opts = &self.options.load;
-        for url in wanted {
+        for mut request in wanted {
             self.pictures_in_flight += 1;
-            let job = Job {
-                url: url.clone(),
-                accept: ACCEPT_IMAGE,
-                max_bytes: opts.max_image_bytes,
-                timeout: opts.request_timeout,
-                referrer: referrer.clone(),
-                custom: None,
-            };
-            pool.submit(url, job);
+            request.accept = ACCEPT_IMAGE;
+            let url = request.url.to_string();
+            pool.submit(url, Job { request, max_bytes: opts.max_image_bytes, timeout: opts.request_timeout });
         }
         self.poll = Duration::from_millis(2);
         self.poll_at = Instant::now();
-    }
-
-    fn referrer(&self) -> Option<String> {
-        matches!(self.page_url.scheme(), "http" | "https").then(|| self.page_url.to_string())
     }
 
     /// Takes pictures that have arrived. Returns whether there were any.
@@ -1541,7 +1580,7 @@ impl<'a> PageSession<'a> {
             wait = Duration::ZERO;
             any = true;
             self.pictures_in_flight = self.pictures_in_flight.saturating_sub(1);
-            let Some(resp) = result.ok().filter(|r| (200..300).contains(&r.status)) else { continue };
+            let Some(resp) = result.ok().map(|r| r.into_internal()).filter(|r| (200..300).contains(&r.status)) else { continue };
             let view = self.view.clone();
             let v = &mut *view.borrow_mut();
             let images = &mut v.images;
@@ -1711,9 +1750,34 @@ impl<'a> PageSession<'a> {
 
     // ----- navigation -----
 
-    fn navigate(&mut self, to: Url, post: Option<Vec<u8>>, new_tab: bool, replace: bool) {
-        let to = Navigation { url: to.into(), post, referrer: self.referrer() };
+    /// Leaves the page. `referrer` is the policy of the element that leads
+    /// away, if it has one of its own.
+    fn navigate(
+        &mut self,
+        to: Url,
+        post: Option<Vec<u8>>,
+        new_tab: bool,
+        replace: bool,
+        referrer: Option<ReferrerPolicy>,
+    ) {
+        if new_tab && self.sandboxed("allow-popups") {
+            return;
+        }
+        let initiator = Initiator {
+            url: self.url.clone(),
+            referrer_policy: referrer.unwrap_or(self.security.referrer_policy()),
+        };
+        let to = Navigation { url: to.into(), post, initiator: Some(initiator) };
         self.updates.push(Update::Navigate { to, new_tab, replace });
+    }
+
+    /// Whether the `sandbox` directive forbids something.
+    fn sandboxed(&self, allowance: &str) -> bool {
+        let sandboxed = self.security.policies().iter().any(|p: &Policy| p.sandboxes(allowance));
+        if sandboxed {
+            self.security.warn(format!("refused by the content security policy (sandbox without {allowance})"));
+        }
+        sandboxed
     }
 
     fn same_document(&mut self, url: Url, state: u32, push: bool) {
@@ -1770,6 +1834,22 @@ impl<'a> PageSession<'a> {
         self.entry = state;
         self.mark_target();
     }
+}
+
+/// Takes in the policies that `<meta>` elements have set since. Scripts can add
+/// policies, but not take any away. Returns whether there are new ones.
+fn read_policies(engine: &mut Engine, security: &mut Arc<PageSecurity>) -> bool {
+    let mut new = PageSecurity::clone(security);
+    engine.doc(|d| new.add_meta(d));
+    let what = |s: &PageSecurity| (s.policies().len(), s.referrer_policy());
+    if what(&new) == what(security) {
+        return false;
+    }
+    *security = Arc::new(new);
+    if let Engine::Live(l) = engine {
+        l.set_security(security);
+    }
+    true
 }
 
 /// The element a URL fragment names: by id, or `<a name>`.

@@ -77,6 +77,7 @@ impl PageLoader {
             &self.client,
             &url,
             opts.initiator.as_ref(),
+            None,
             opts.overall_deadline,
             opts.max_document_bytes,
         )

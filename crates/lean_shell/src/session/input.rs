@@ -11,6 +11,7 @@ use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign,
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, TextKind};
 use super::{connected, displayed, js_string, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
+use crate::security::ReferrerPolicy;
 use std::time::{Duration, Instant};
 
 /// Two clicks within this time and distance are a double click.
@@ -541,9 +542,15 @@ impl PageSession<'_> {
     }
 
     fn follow(&mut self, link: NodeId, new_tab: bool) {
-        let (url, blank) = self.engine.doc(|d| {
+        let (url, blank, referrer) = self.engine.doc(|d| {
+            let rel = d.attr(link, a::REL).unwrap_or("");
+            let referrer = if rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("noreferrer")) {
+                Some(ReferrerPolicy::NoReferrer)
+            } else {
+                d.attr(link, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse)
+            };
             let url = d.attr(link, a::HREF).and_then(|h| resolve_link(self.page_url, &self.base, h));
-            (url, d.attr_by_name(link, "target").is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank")))
+            (url, d.attr_by_name(link, "target").is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank")), referrer)
         });
         let Some(url) = url else { return };
         let bare = |u: &Url| {
@@ -552,11 +559,11 @@ impl PageSession<'_> {
             u
         };
         if new_tab || blank {
-            self.navigate(url, None, true, false);
+            self.navigate(url, None, true, false, referrer);
         } else if url.fragment().is_some() && bare(&url) == bare(&self.url) {
             self.go_to_fragment(url);
         } else {
-            self.navigate(url, None, false, false);
+            self.navigate(url, None, false, false, referrer);
         }
     }
 
@@ -577,12 +584,15 @@ impl PageSession<'_> {
     }
 
     pub(super) fn submit(&mut self, form: NodeId, by: Option<NodeId>) {
+        if self.sandboxed("allow-forms") {
+            return;
+        }
         let to = self.engine.doc(|d| {
             let base = &self.base;
             connected(d, form).then(|| forms::submission(d, form, by, &self.url, base)).flatten()
         });
         if let Some((url, post, new_tab)) = to {
-            self.navigate(url, post, new_tab, false);
+            self.navigate(url, post, new_tab, false, None);
         }
     }
 

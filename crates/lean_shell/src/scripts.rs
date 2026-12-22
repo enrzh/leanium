@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
-    script_kind, FetchResponse, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsMode, JsRuntime,
-    ModuleScript, Mutations, ScriptKind,
+    script_kind, FetchResponse, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsMode,
+    JsRuntime, ModuleScript, Mutations, ScriptKind,
 };
 use lean_net::Client;
 use lean_style::{SheetSet, StyleContext, Url};
@@ -310,7 +310,7 @@ impl Drop for Watchdog {
 pub(crate) struct ScriptInput<'a> {
     pub plan: Plan,
     pub page_url: &'a Url,
-    pub security: &'a PageSecurity,
+    pub security: &'a Arc<PageSecurity>,
     pub cx: &'a StyleContext<'static>,
     pub opts: &'a LoadOptions,
     pub fetcher: Fetcher<Tag>,
@@ -418,7 +418,7 @@ struct Driver<'a> {
     watchdog: Watchdog,
     fetcher: Fetcher<Tag>,
     page_url: &'a Url,
-    security: &'a PageSecurity,
+    security: Arc<PageSecurity>,
     /// See [`Plan::nonce`].
     nonce: String,
     opts: &'a LoadOptions,
@@ -446,6 +446,19 @@ struct Driver<'a> {
     errors: &'a mut Vec<ResourceError>,
 }
 
+/// What a [`Driver`] is made from.
+pub(crate) struct DriverInput<'a> {
+    pub document: Document,
+    pub plan: Plan,
+    pub page_url: &'a Url,
+    pub security: Arc<PageSecurity>,
+    pub opts: &'a LoadOptions,
+    pub fetcher: Fetcher<Tag>,
+    pub services: Rc<RefCell<Services>>,
+    pub host: Box<dyn JsHost>,
+    pub errors: &'a mut Vec<ResourceError>,
+}
+
 /// Runs the scripts of a page. Takes the document and gives it back; the
 /// script engine and all its memory are gone afterwards.
 pub(crate) fn run_scripts(
@@ -463,73 +476,21 @@ pub(crate) fn run_scripts(
         sheets,
         css,
     } = input;
-    let budget = opts.scripts.budget;
-    let vp = opts.viewport;
     let services = Rc::new(RefCell::new(Services::new(sheets, css, &document)));
-    let host = ShellHost::new(services.clone(), cx.clone(), vp, opts.scripts.console, budget / 3);
-    let config = JsConfig {
-        mode: if opts.scripts.jitless {
-            JsMode::Jitless
-        } else {
-            JsMode::Jit
-        },
-        max_old_space: Some(opts.scripts.max_heap),
-        // Costs no measurable time on real pages, but keeps the heap from
-        // growing to more than twice its live size (bbc.com: 160 to 100 MB).
-        semi_space: Some(2 << 20),
-        max_array_buffers: opts.scripts.max_heap,
-        viewport: (vp.width as u32, vp.height as u32),
-        device_pixel_ratio: f64::from(vp.device_pixel_ratio),
-        ..JsConfig::default()
-    };
+    let console = opts.scripts.console;
+    let host = ShellHost::new(services.clone(), cx.clone(), opts.viewport, console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
-    let js = match JsRuntime::new_or_return(config, Box::new(host), document, page_url.as_str()) {
-        Ok(js) => js,
-        Err(failed) => {
-            let (error, document) = *failed;
-            return Err(Box::new((error.to_string(), document)));
-        }
-    };
-
-    let early = plan
-        .scripts
-        .iter()
-        .filter(|s| s.module)
-        .filter_map(|s| s.request.as_ref())
-        .chain(&plan.preloads)
-        .map(|request| (request.url.to_string(), None))
-        .collect();
-    let in_flight = plan.scripts.iter().filter(|s| s.request.is_some()).count() + plan.preloads.len();
-    let mut d = Driver {
-        watchdog: Watchdog::new(js.interrupt_handle()),
-        js,
-        services,
-        fetcher,
+    let mut d = Driver::start(DriverInput {
+        document,
+        plan,
         page_url,
-        security,
-        nonce: plan.nonce,
+        security: security.clone(),
         opts,
-        scripts: plan.scripts,
-        early,
-        wanted: Vec::new(),
-        module_requests: HashMap::new(),
-        inserted_modules: Vec::new(),
-        answers: VecDeque::new(),
-        blocking: 0,
-        in_flight,
-        left: budget,
-        report: ScriptReport::default(),
-        mutations: Mutations::default(),
+        fetcher,
+        services,
+        host: Box::new(host),
         errors,
-    };
-    let (eval, handlers) = (security.allows_eval(), security.allows_handlers());
-    if !(eval && handlers) {
-        let source = format!("({NO_COMPILER})({eval}, {handlers})");
-        d.enter(|js| js.eval(&source, "leanium:policy").map(drop));
-    }
-    for map in &plan.import_maps {
-        d.enter(|js| js.set_import_map(map));
-    }
+    })?;
     d.page();
     d.finish(max_depth)
 }
@@ -576,7 +537,63 @@ const NO_COMPILER: &str = r#"(evalAllowed, handlersAllowed) => {
   }
 }"#;
 
-impl Driver<'_> {
+impl<'a> Driver<'a> {
+    /// Starts the engine and applies the policies that concern the compiler,
+    /// before anything of the page runs. A failure gives the document back.
+    fn start(input: DriverInput<'a>) -> Result<Driver<'a>, Box<(String, Document)>> {
+        let DriverInput { document, plan, page_url, security, opts, fetcher, services, host, errors } = input;
+        let (eval, handlers) = (security.allows_eval(), security.allows_handlers());
+        let vp = opts.viewport;
+        let config = JsConfig {
+            mode: if opts.scripts.jitless { JsMode::Jitless } else { JsMode::Jit },
+            max_old_space: Some(opts.scripts.max_heap),
+            // Costs no measurable time on real pages, but keeps the heap from
+            // growing to more than twice its live size (bbc.com: 160 to 100 MB).
+            semi_space: Some(2 << 20),
+            max_array_buffers: opts.scripts.max_heap,
+            viewport: (vp.width as u32, vp.height as u32),
+            device_pixel_ratio: f64::from(vp.device_pixel_ratio),
+            ..JsConfig::default()
+        };
+        let js = JsRuntime::new_or_return(config, host, document, page_url.as_str()).map_err(|failed| {
+            let (error, document) = *failed;
+            Box::new((error.to_string(), document))
+        })?;
+        let modules = plan.scripts.iter().filter(|s| s.module).filter_map(|s| s.request.as_ref());
+        let early = modules.chain(&plan.preloads).map(|request| (request.url.to_string(), None)).collect();
+        let in_flight = plan.scripts.iter().filter(|s| s.request.is_some()).count() + plan.preloads.len();
+        let mut d = Driver {
+            watchdog: Watchdog::new(js.interrupt_handle()),
+            js,
+            services,
+            fetcher,
+            page_url,
+            security,
+            nonce: plan.nonce,
+            opts,
+            scripts: plan.scripts,
+            early,
+            wanted: Vec::new(),
+            module_requests: HashMap::new(),
+            inserted_modules: Vec::new(),
+            answers: VecDeque::new(),
+            blocking: 0,
+            in_flight,
+            left: opts.scripts.budget,
+            report: ScriptReport::default(),
+            mutations: Mutations::default(),
+            errors,
+        };
+        if !(eval && handlers) {
+            let source = format!("({NO_COMPILER})({eval}, {handlers})");
+            d.enter(|js| js.eval(&source, "leanium:policy").map(drop));
+        }
+        for map in &plan.import_maps {
+            d.enter(|js| js.set_import_map(map));
+        }
+        Ok(d)
+    }
+
     /// Runs script under the watchdog, then sends what it asked for.
     fn enter(&mut self, f: impl FnOnce(&mut JsRuntime) -> Result<(), JsError>) {
         self.enter_for(self.opts.scripts.budget, f);
@@ -902,8 +919,9 @@ impl Driver<'_> {
         started.elapsed() >= self.opts.overall_deadline
     }
 
-    /// The whole life of the page.
-    fn page(&mut self) {
+    /// Runs the scripts of the document up to `DOMContentLoaded`. Returns early
+    /// when `cancelled` says so.
+    fn run_document(&mut self, cancelled: &dyn Fn() -> bool) {
         let started = Instant::now();
         for i in 0..self.scripts.len() {
             let script = &mut self.scripts[i];
@@ -919,11 +937,27 @@ impl Driver<'_> {
                 script.source = Source::Module(module);
             }
         }
+        // An `async` script can be here before the first script runs, but the
+        // parser would have run the ones in front of it by then. Until those
+        // are done it counts as one in order, so that nobody starts it.
+        let mut held: VecDeque<usize> =
+            (0..self.scripts.len()).filter(|i| self.scripts[*i].when == When::Async).collect();
+        for i in &held {
+            self.scripts[*i].when = When::InOrder;
+        }
         self.collect();
         self.deliver();
 
         for phase in [When::InOrder, When::Deferred] {
             for i in 0..self.scripts.len() {
+                if held.front() == Some(&i) {
+                    held.pop_front();
+                    self.scripts[i].when = When::Async;
+                    if self.is_ready(i) {
+                        self.run(i);
+                    }
+                    continue;
+                }
                 if self.scripts[i].when != phase {
                     continue;
                 }
@@ -934,10 +968,16 @@ impl Driver<'_> {
                     && !self.left.is_zero()
                     && !self.overall_deadline_passed(started)
                 {
-                    self.receive(Duration::from_millis(100));
+                    if cancelled() {
+                        return;
+                    }
+                    self.receive(Duration::from_millis(20));
                 }
                 while self.receive(Duration::ZERO) {}
                 self.run_ready_modules();
+                if cancelled() {
+                    return;
+                }
                 self.run(i);
             }
         }
@@ -946,6 +986,11 @@ impl Driver<'_> {
             js.fire_dom_content_loaded();
             Ok(())
         });
+    }
+
+    /// The whole life of the page.
+    fn page(&mut self) {
+        self.run_document(&|| false);
 
         // `load` waits for async scripts and for what scripts inserted.
         while self.pending_before_load() && !self.left.is_zero() {

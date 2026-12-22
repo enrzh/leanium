@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use lean_net::{Client, ClientConfig, MemoryCookieJar};
 use lean_paint::Rect;
 use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::security::Initiator;
 use lean_shell::Viewport;
 
 use crate::clipboard;
@@ -96,6 +97,8 @@ struct Live {
 struct Loading {
     page: PageHandle,
     url: String,
+    /// See [`Entry::initiator`].
+    initiator: Option<Initiator>,
     kind: Kind,
     started: Instant,
     /// The document has arrived.
@@ -675,6 +678,7 @@ impl Browser {
         // Replacing `loading` drops the handle of the old load, which cancels it.
         t.loading = Some(Loading {
             url: to.url.clone(),
+            initiator: to.initiator.clone(),
             page: PageHandle::load(&self.shared, to, viewport, visible, &self.inbox, &self.waker),
             kind,
             started: now,
@@ -724,7 +728,10 @@ impl Browser {
                 self.sync_address();
                 self.toolbar_dirty = true;
             }
-            _ => self.load(self.active, Navigation::to(entry.url), Kind::Traverse(to), now),
+            _ => {
+                let back = Navigation { url: entry.url, initiator: entry.initiator, post: None };
+                self.load(self.active, back, Kind::Traverse(to), now);
+            }
         }
     }
 
@@ -919,6 +926,7 @@ impl Browser {
                         scroll: s.scroll.offset(),
                         document: s.page.id,
                         state,
+                        initiator: t.history.current().and_then(|e| e.initiator.clone()),
                     };
                     s.info.url = url;
                     if push {
@@ -1022,7 +1030,7 @@ impl Browser {
         };
         let Some(Loading {
             page,
-            url: _,
+            initiator,
             kind,
             info: Some(mut info),
             scroll,
@@ -1040,6 +1048,7 @@ impl Browser {
             scroll,
             document: page.id,
             state: 0,
+            initiator,
         };
         // Opening the current address again does not add an entry.
         let same = t.history.current().is_some_and(|e| e.url == entry.url);

@@ -1,5 +1,7 @@
 //! Session history of one tab.
 
+use lean_shell::security::Initiator;
+
 /// Most entries kept per tab.
 const MAX_ENTRIES: usize = 200;
 
@@ -17,6 +19,9 @@ pub struct Entry {
     pub document: u64,
     /// The number the page knows the entry by; it belongs to `document`.
     pub state: u32,
+    /// The page that led here. Going back does not turn the visit into one
+    /// that the user asked for.
+    pub initiator: Option<Initiator>,
 }
 
 /// A list of entries and the current position in it.
@@ -95,6 +100,7 @@ mod tests {
             scroll: (0.0, 0.0),
             document: 0,
             state: 0,
+            initiator: None,
         }
     }
 

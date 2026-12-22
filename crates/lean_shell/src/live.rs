@@ -6,23 +6,11 @@
 //! one place. Only the order of things is different here.
 
 use super::*;
-use lean_js::{JsHost, JsMemory, JsValue};
+use lean_js::{JsMemory, JsValue};
 
 /// The plan of a page that has event handlers but no `<script>`.
 pub(crate) fn no_scripts() -> Plan {
-    Plan { scripts: Vec::new(), import_maps: Vec::new(), preloads: Vec::new() }
-}
-
-/// What a [`Live`] is made from.
-pub(crate) struct LiveInput<'a> {
-    pub document: Document,
-    pub plan: Option<Plan>,
-    pub page_url: &'a Url,
-    pub opts: &'a LoadOptions,
-    pub fetcher: Fetcher<Tag>,
-    pub services: Rc<RefCell<Services>>,
-    pub host: Box<dyn JsHost>,
-    pub errors: &'a mut Vec<ResourceError>,
+    Plan { scripts: Vec::new(), import_maps: Vec::new(), preloads: Vec::new(), nonce: String::new() }
 }
 
 /// The scripts of a page and their event loop.
@@ -38,49 +26,14 @@ pub(crate) struct Live<'a> {
 
 impl<'a> Live<'a> {
     /// Starts the engine. A failure gives the document back.
-    pub fn new(input: LiveInput<'a>) -> Result<Live<'a>, Box<(String, Document)>> {
-        let LiveInput { document, plan, page_url, opts, fetcher, services, host, errors } = input;
-        let vp = opts.viewport;
-        let config = JsConfig {
-            mode: if opts.scripts.jitless { JsMode::Jitless } else { JsMode::Jit },
-            max_old_space: Some(opts.scripts.max_heap),
-            semi_space: Some(2 << 20),
-            max_array_buffers: opts.scripts.max_heap,
-            viewport: (vp.width as u32, vp.height as u32),
-            device_pixel_ratio: f64::from(vp.device_pixel_ratio),
-            ..JsConfig::default()
-        };
-        let js = JsRuntime::new_or_return(config, host, document, page_url.as_str()).map_err(|failed| {
-            let (error, document) = *failed;
-            Box::new((error.to_string(), document))
-        })?;
-        let plan = plan.unwrap_or_else(no_scripts);
-        let modules = plan.scripts.iter().filter(|s| s.module).filter_map(|s| s.url.clone());
-        let early = modules.chain(plan.preloads.iter().cloned()).map(|url| (url, None)).collect();
-        let in_flight = plan.scripts.iter().filter(|s| s.url.is_some()).count() + plan.preloads.len();
-        let mut d = Driver {
-            watchdog: Watchdog::new(js.interrupt_handle()),
-            js,
-            services,
-            fetcher,
-            page_url,
-            opts,
-            scripts: plan.scripts,
-            early,
-            wanted: Vec::new(),
-            inserted_modules: Vec::new(),
-            answers: VecDeque::new(),
-            blocking: 0,
-            in_flight,
-            left: opts.scripts.budget,
-            report: ScriptReport::default(),
-            mutations: Mutations::default(),
-            errors,
-        };
-        for map in &plan.import_maps {
-            d.enter(|js| js.set_import_map(map));
-        }
-        Ok(Live { d, loaded: false, stirred: true, timer: None })
+    pub fn new(input: DriverInput<'a>) -> Result<Live<'a>, Box<(String, Document)>> {
+        Ok(Live { d: Driver::start(input)?, loaded: false, stirred: true, timer: None })
+    }
+
+    /// Requests from now on are checked against these policies.
+    pub fn set_security(&mut self, security: &Arc<PageSecurity>) {
+        self.d.security = security.clone();
+        self.d.fetcher.set_page(security);
     }
 
     pub fn js(&self) -> &JsRuntime {
@@ -119,67 +72,10 @@ impl<'a> Live<'a> {
             .map_err(|e| e.to_string())
     }
 
-    /// Runs the page's own scripts up to `DOMContentLoaded`. Returns early
-    /// when `cancelled` says so. Mirrors the first half of `Driver::page`.
+    /// See [`Driver::run_document`].
     pub fn run_document(&mut self, cancelled: &dyn Fn() -> bool) {
-        let started = Instant::now();
         self.renew();
-        let d = &mut self.d;
-        for i in 0..d.scripts.len() {
-            let script = &mut d.scripts[i];
-            d.js.mark_script_started(script.node);
-            if script.module {
-                let inline = match &script.source {
-                    Source::Ready(Ok((text, _))) => Some(text.clone()),
-                    Source::Ready(Err(_)) => continue,
-                    _ => None,
-                };
-                let url = script.url.clone().unwrap_or_else(|| d.page_url.to_string());
-                let module = d.js.add_module_script(script.node, &url, inline.as_deref());
-                script.source = Source::Module(module);
-            }
-        }
-        // An `async` script can be here before the first script runs, but the
-        // parser would have run the ones in front of it by then. Until those
-        // are done it counts as one in order, so that nobody starts it.
-        let mut held: VecDeque<usize> = (0..d.scripts.len()).filter(|i| d.scripts[*i].when == When::Async).collect();
-        for i in &held {
-            d.scripts[*i].when = When::InOrder;
-        }
-        d.collect();
-        d.deliver();
-        for phase in [When::InOrder, When::Deferred] {
-            for i in 0..d.scripts.len() {
-                if held.front() == Some(&i) {
-                    held.pop_front();
-                    d.scripts[i].when = When::Async;
-                    if d.is_ready(i) {
-                        d.run(i);
-                    }
-                    continue;
-                }
-                if d.scripts[i].when != phase {
-                    continue;
-                }
-                while !d.is_ready(i) && d.in_flight > 0 && !d.left.is_zero() && !d.overall_deadline_passed(started) {
-                    if cancelled() {
-                        return;
-                    }
-                    d.receive(Duration::from_millis(20));
-                }
-                while d.receive(Duration::ZERO) {}
-                d.run_ready_modules();
-                if cancelled() {
-                    return;
-                }
-                d.run(i);
-            }
-        }
-        d.run_ready_modules();
-        d.enter(|js| {
-            js.fire_dom_content_loaded();
-            Ok(())
-        });
+        self.d.run_document(cancelled);
     }
 
     /// Handles what has arrived and what is due, for about `slice` at most.
