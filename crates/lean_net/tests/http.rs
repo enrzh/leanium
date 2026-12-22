@@ -446,3 +446,88 @@ fn live_https_bad_certificate_rejected() {
     let e = client().fetch(&Request::get("https://wrong.host.badssl.com/")).unwrap_err();
     assert!(matches!(e, NetError::Tls(_)), "{e:?}");
 }
+
+#[test]
+fn hostile_response_heads_are_errors_not_hangs_or_memory() {
+    let big_header = {
+        let mut v = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        v.extend(std::iter::repeat_n(b'a', 200 * 1024));
+        v.extend_from_slice(b"\r\nContent-Length: 0\r\n\r\n");
+        v
+    };
+    let many_headers = {
+        let mut v = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..400 {
+            v.extend_from_slice(format!("X-{i}: v\r\n").as_bytes());
+        }
+        v.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+        v
+    };
+    // Never ends: 24 MiB of header bytes, then the connection closes.
+    let endless = {
+        let mut v = b"HTTP/1.1 200 OK\r\nX-Endless: ".to_vec();
+        v.extend(std::iter::repeat_n(b'z', 24 << 20));
+        v
+    };
+    let long_status_line = {
+        let mut v = b"HTTP/1.1 200 ".to_vec();
+        v.extend(std::iter::repeat_n(b'x', 1 << 20));
+        v.extend_from_slice(b"\r\n\r\n");
+        v
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("one 200 KB header", big_header),
+        ("400 headers", many_headers),
+        ("endless header", endless),
+        ("1 MB status line", long_status_line),
+        ("NUL in a header", b"HTTP/1.1 200 OK\r\nX-A: a\0b\r\nContent-Length: 0\r\n\r\n".to_vec()),
+        ("bare LF line ends", b"HTTP/1.1 200 OK\nX-A: b\nContent-Length: 0\n\n".to_vec()),
+        ("conflicting lengths", b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab".to_vec()),
+        ("huge length, short body", b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999\r\n\r\nab".to_vec()),
+        ("negative length", b"HTTP/1.1 200 OK\r\nContent-Length: -5\r\n\r\nab".to_vec()),
+        ("chunk size overflow", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nFFFFFFFFFFFFFFFFFF\r\nab".to_vec()),
+    ];
+    for (name, bytes) in cases {
+        let b = bytes.clone();
+        let srv = serve(move |_| Reply { bytes: b.clone(), close: true, delay: std::time::Duration::ZERO });
+        let c = Client::new(ClientConfig { cache_budget_bytes: 0, read_timeout: Some(std::time::Duration::from_secs(3)), ..ClientConfig::default() });
+        let t = std::time::Instant::now();
+        let r = c.fetch(&Request::get(srv.url("/")));
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "{name}: took {:?}", t.elapsed());
+        match name {
+            // Lenient, harmless: a header with a NUL byte or bare LFs may be read as such.
+            "NUL in a header" | "bare LF line ends" => {
+                let _ = r;
+            }
+            _ => assert!(r.is_err(), "{name}: {r:?}"),
+        }
+        // The client is still usable afterwards.
+        let ok = serve(|_| http(200, &[], b"fine"));
+        assert_eq!(c.fetch(&Request::get(ok.url("/"))).unwrap().body, b"fine", "{name}");
+    }
+}
+
+#[test]
+fn a_redirect_loop_is_cut_after_the_third_visit_but_a_login_bounce_is_fine() {
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let h = hits.clone();
+    let srv = serve(move |r| {
+        h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match r.path.as_str() {
+            "/a" => redirect(302, "/b"),
+            "/b" => redirect(302, "/a"),
+            "/self" => redirect(302, "/self"),
+            "/login-start" if r.header("cookie").is_none() => http(302, &[("Location", "/login"), ("Set-Cookie", "s=1; Path=/")], b""),
+            "/login-start" => http(200, &[], b"in"),
+            "/login" => redirect(302, "/login-start"),
+            _ => http(200, &[], b"x"),
+        }
+    });
+    let jar = std::sync::Arc::new(lean_net::MemoryCookieJar::new());
+    let c = Client::new(ClientConfig { cache_budget_bytes: 0, cookie_jar: Some(jar), ..ClientConfig::default() });
+    assert_eq!(c.fetch(&Request::get(srv.url("/a"))), Err(NetError::TooManyRedirects));
+    assert!(hits.load(std::sync::atomic::Ordering::SeqCst) <= 6, "{}", hits.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(c.fetch(&Request::get(srv.url("/self"))), Err(NetError::TooManyRedirects));
+    // /login-start is visited twice (before and after the cookie): not a loop.
+    assert_eq!(c.fetch(&Request::get(srv.url("/login-start"))).unwrap().body, b"in");
+}

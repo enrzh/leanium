@@ -4,9 +4,26 @@ use std::io::{self, BufRead, BufReader, Read};
 
 use crate::NetError;
 
+/// Decoded output below this is never judged by its expansion ratio.
+const RATIO_FREE: usize = 16 * 1024 * 1024;
+/// Decoded bytes per encoded byte above which a large body is a decompression bomb. gzip cannot
+/// exceed about 1030:1, so a real gzip body never trips this; brotli can reach millions to one on
+/// zeros, which is what this is for.
+const MAX_EXPANSION: u64 = 1000;
+/// `Content-Encoding` lists longer than this are refused (each layer is a decoder with buffers).
+const MAX_ENCODINGS: usize = 4;
+
 /// Read at most `limit` bytes from `r`. If more data exists, returns `TooLarge`.
 /// Memory never exceeds `limit + 1` bytes of payload plus a small buffer.
+#[cfg(test)]
 pub(crate) fn read_limited(r: &mut dyn Read, limit: usize) -> Result<Vec<u8>, NetError> {
+    read_limited_ratio(r, limit, None)
+}
+
+/// Like [`read_limited`], and with `raw` (a counter of the encoded bytes consumed so far) also
+/// stops a body that expands by more than [`MAX_EXPANSION`] once it passes [`RATIO_FREE`]:
+/// the output is a `Vec`, so a bomb inside the size limit would still be allocated in full.
+pub(crate) fn read_limited_ratio(r: &mut dyn Read, limit: usize, raw: Option<&std::sync::atomic::AtomicU64>) -> Result<Vec<u8>, NetError> {
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -20,6 +37,11 @@ pub(crate) fn read_limited(r: &mut dyn Read, limit: usize) -> Result<Vec<u8>, Ne
             return Err(NetError::TooLarge { limit });
         }
         out.extend_from_slice(&buf[..n]);
+        if let Some(raw) = raw {
+            if out.len() > RATIO_FREE && out.len() as u64 / MAX_EXPANSION > raw.load(std::sync::atomic::Ordering::Relaxed).max(1) {
+                return Err(NetError::TooLarge { limit: out.len() });
+            }
+        }
     }
     Ok(out)
 }
@@ -52,6 +74,9 @@ pub(crate) fn wrap_decoders<'a>(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    if encs.len() > MAX_ENCODINGS {
+        return Err(NetError::Protocol(format!("{} stacked content-encodings", encs.len())));
+    }
     for enc in encs.iter().rev() {
         reader = match enc.as_str() {
             "identity" => reader,
@@ -128,6 +153,50 @@ mod tests {
         // Applied: deflate first, then gzip -> header lists "deflate, gzip".
         assert_eq!(decode_bytes(&g.finish().unwrap(), "deflate, gzip", 100).unwrap(), b"abc");
         assert_eq!(decode_bytes(b"xyz", "identity", 100).unwrap(), b"xyz");
+    }
+
+    #[test]
+    fn expansion_bombs_are_stopped_inside_the_size_limit_and_with_bounded_memory() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        // 200 MiB of zeros as brotli: a few hundred bytes. The size limit alone would allow it.
+        let mut out = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+            let chunk = vec![0u8; 1 << 20];
+            for _ in 0..200 {
+                w.write_all(&chunk).unwrap();
+            }
+        }
+        assert!(out.len() < 4_000, "{}", out.len());
+        struct Counting(io::Cursor<Vec<u8>>, Arc<AtomicU64>);
+        impl Read for Counting {
+            fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(b)?;
+                self.1.fetch_add(n as u64, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut r = wrap_decoders(Box::new(Counting(io::Cursor::new(out), counter.clone())), "br").unwrap();
+        let e = read_limited_ratio(&mut r, 1 << 30, Some(&counter)).unwrap_err();
+        assert!(matches!(e, NetError::TooLarge { .. }), "{e:?}");
+        // Without the ratio guard (no counter) the same body is read in full up to the limit.
+        let mut r = wrap_decoders(Box::new(io::Cursor::new({
+            let mut o = Vec::new();
+            let mut w = brotli::CompressorWriter::new(&mut o, 4096, 5, 22);
+            w.write_all(&vec![0u8; 20 << 20]).unwrap();
+            drop(w);
+            o
+        })), "br").unwrap();
+        assert_eq!(read_limited(&mut r, 1 << 30).unwrap().len(), 20 << 20);
+    }
+
+    #[test]
+    fn stacked_encodings_are_capped() {
+        assert!(wrap_decoders(Box::new(io::empty()), "gzip, gzip, gzip, gzip").is_ok());
+        let many = vec!["gzip"; 5000].join(", ");
+        assert!(matches!(wrap_decoders(Box::new(io::empty()), &many), Err(NetError::Protocol(_))));
     }
 
     #[test]

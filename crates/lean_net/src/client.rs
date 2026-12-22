@@ -16,7 +16,7 @@ use crate::profile::{ClearWhat, Profile, ProfileError};
 use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
 use crate::cookies::CookieContext;
 use crate::h2conn::{H2Body, H2Outcome, H2Request};
-use crate::decode::{read_limited, wrap_decoders};
+use crate::decode::{read_limited_ratio, wrap_decoders};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::NetError;
 
@@ -292,6 +292,9 @@ pub struct Fetched {
     pub address_space: Option<AddressSpace>,
 }
 
+/// Largest response head accepted on HTTP/1.1 (status line and all header lines). HTTP/2 has its
+/// own, in `h2conn::MAX_HEADER_LIST`. At most 128 header lines are parsed (`ureq-proto`).
+const MAX_RESPONSE_HEAD: usize = 64 * 1024;
 const INPUT_BUFFER: usize = 32 * 1024;
 const OUTPUT_BUFFER: usize = 16 * 1024;
 
@@ -438,8 +441,16 @@ impl Client {
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
+            // Every phase has a limit: name resolution and connecting (TLS included) share
+            // `connect_timeout`; sending the request, the wait for the response head and every read
+            // in between are bounded by `read_timeout`; the whole request, redirects and body
+            // included, by `Request::timeout` / `default_timeout` (`timeout_global`, per request).
+            .timeout_resolve(config.connect_timeout)
             .timeout_connect(config.connect_timeout)
+            .timeout_send_request(config.read_timeout)
+            .timeout_recv_response(config.read_timeout)
             .timeout_per_read(config.read_timeout)
+            .max_response_header_size(MAX_RESPONSE_HEAD)
             // `ureq` keeps no idle connections: it drops every connection it is done with, and
             // `conn::Tracked` hands the reusable ones to the client's own idle pool (counted
             // against the connection limits, swept on a timer, trimmed under memory pressure).
@@ -870,6 +881,9 @@ impl Client {
         let mut body: Vec<u8> = req.body.clone();
         let mut headers: Vec<(String, String)> = req.headers.clone();
         let mut redirects = 0usize;
+        // A URL that comes up a third time in a chain is a loop; the plain count (20) would take 20
+        // round trips to say so.
+        let mut visited: HashMap<String, u8> = HashMap::new();
         let mut wire_bytes = 0u64;
         let mut protocol;
 
@@ -898,7 +912,12 @@ impl Client {
                 }
             }
             let resp = hop.response;
-            if url.scheme() == "https" {
+            // HSTS is recorded (and deleted) by first-party responses only: a response whose host
+            // is not the site of the request's partition (a third party embedded in a page) may not
+            // plant state that another site can later read back by watching which `http://` hosts
+            // get upgraded (the HSTS super-cookie). The state itself is global: upgrading is a
+            // security feature that must also apply to the user's later top-level visits.
+            if url.scheme() == "https" && first_party(req.cache_partition.as_deref(), &url) {
                 if let Some(v) = resp.header("strict-transport-security") {
                     self.profile.hsts_note(&url, v);
                 }
@@ -959,6 +978,11 @@ impl Client {
                         });
                     }
                     url = self.profile.hsts_upgrade(&next).unwrap_or(next);
+                    let seen = visited.entry(url.as_str().to_string()).or_insert(0);
+                    *seen += 1;
+                    if *seen > 2 {
+                        return Err(NetError::TooManyRedirects);
+                    }
                     continue;
                 }
             }
@@ -1134,7 +1158,7 @@ impl Client {
             };
             let raw = CountingReader { inner: raw, count: counted.clone() };
             let mut r = wrap_decoders(Box::new(raw), &encoding)?;
-            let read = read_limited(&mut r, limit);
+            let read = read_limited_ratio(&mut r, limit, Some(&counted));
             wire_bytes += counted.load(Ordering::Relaxed);
             data = read?;
         } else if is_redirect && method != "HEAD" {
@@ -1159,6 +1183,13 @@ impl Client {
             space,
         })
     }
+}
+
+/// Whether a response from `url` is first-party for the request partition `partition` (the
+/// top-level site, see [`Request::cache_partition`]). No partition: the caller did not say, so
+/// the request counts as first-party (as before partitions existed).
+fn first_party(partition: Option<&str>, url: &Url) -> bool {
+    partition.is_none_or(|p| crate::profile::site_of_key(p) == crate::profile::site_of_url(url.as_str()))
 }
 
 /// The space of a URL that names an address directly.

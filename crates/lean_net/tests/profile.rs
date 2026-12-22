@@ -1172,3 +1172,42 @@ fn set_cookie_responses_are_cached_only_on_request_and_never_with_the_header() {
         }
     }
 }
+
+#[test]
+fn hsts_is_recorded_by_first_party_responses_only() {
+    let (addr, cert, _) = tls_server(|path, _| match path {
+        "/sts" => (200, vec![("Strict-Transport-Security".into(), "max-age=3600".into())], b"s".to_vec()),
+        "/sts0" => (200, vec![("Strict-Transport-Security".into(), "max-age=0".into())], b"s".to_vec()),
+        _ => (200, vec![], b"p".to_vec()),
+    });
+    let port = addr.port();
+    let p = Profile::ephemeral();
+    let c = Client::new(ClientConfig {
+        profile: Some(p.clone()),
+        test_root_certs: vec![cert],
+        test_resolver: Some(Arc::new(move |h: &str, _| h.ends_with("hsts.test").then(|| vec![addr]))),
+        cache_budget_bytes: 0,
+        ..ClientConfig::default()
+    });
+    let get = |path: &str, partition: Option<&str>| {
+        let mut r = Request::get(format!("https://hsts.test:{port}{path}"));
+        r.cache_partition = partition.map(str::to_string);
+        c.fetch(&r).unwrap();
+    };
+    // Embedded in another site's page (partition: that site): the header is ignored, so one
+    // site cannot encode bits in HSTS state of hosts that others can then probe.
+    get("/sts", Some("https://tracker.test"));
+    get("/sts", Some("https://tracker.test|private"));
+    assert!(!p.is_hsts_host("hsts.test"));
+    // The host's own site, as top-level or embedded in itself, records it ...
+    get("/sts", Some("https://www.hsts.test"));
+    assert!(p.is_hsts_host("hsts.test"));
+    // ... a third party cannot remove it ...
+    get("/sts0", Some("https://tracker.test"));
+    assert!(p.is_hsts_host("hsts.test"));
+    // ... the first party can, and a caller that gives no partition counts as first-party.
+    get("/sts0", None);
+    assert!(!p.is_hsts_host("hsts.test"));
+    get("/sts", None);
+    assert!(p.is_hsts_host("hsts.test"));
+}

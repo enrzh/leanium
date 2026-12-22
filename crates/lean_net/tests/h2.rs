@@ -795,3 +795,23 @@ fn address_policy_applies_to_shared_connections() {
     });
     assert_eq!(srv.requests.load(Ordering::SeqCst), 9);
 }
+
+#[test]
+fn oversized_h2_response_headers_are_an_error_and_the_connection_survives() {
+    let srv = start(Config::h2(|s| {
+        let mut r = Reply::ok(b"ok");
+        if s.path == "/huge" {
+            // 40 headers of 16 KiB: 640 KiB of header list, far above the 256 KiB the client accepts.
+            for i in 0..40 {
+                r.headers.push((format!("x-pad-{i}"), "a".repeat(16 * 1024)));
+            }
+        }
+        r
+    }));
+    let c = srv.client();
+    let t = Instant::now();
+    assert!(c.fetch(&Request::get(srv.url("/huge"))).is_err());
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    // A fresh request works (on the same or a new connection).
+    assert_eq!(c.fetch(&Request::get(srv.url("/fine"))).unwrap().body, b"ok");
+}
