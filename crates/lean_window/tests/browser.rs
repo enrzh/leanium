@@ -279,6 +279,63 @@ fn fixed_boxes_stay_while_scrolling() {
 }
 
 #[test]
+fn sticky_boxes_are_there_once_while_scrolling() {
+    // A side box in a tall column, over several rows of tiles, and heads.
+    let sections: String = (0..20)
+        .map(|_| "<div style='height:400px'><p style='position:sticky;top:0;margin:0;height:20px;background:#0000ff'></p></div>")
+        .collect();
+    let body = format!(
+        "<!doctype html><body style='margin:0'><div style='height:300px'></div>\
+         <div style='position:relative'><div style='position:absolute;height:8000px;width:100px'>\
+         <div style='position:sticky;top:30px;height:200px;background:#ff0000'></div></div>\
+         <div style='margin-left:200px'>{sections}</div></div>",
+    );
+    let site = Site::new("sticky", &[("one.html", &body)]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    // Where runs of a color start in a column of the page.
+    let runs = |t: &Bench, x: f32, color: u32| -> Vec<(u32, u32)> {
+        let mut all: Vec<(u32, u32)> = Vec::new();
+        for y in 0..310 {
+            if t.color(x, y as f32 + 0.5, 1.0) == color {
+                match all.last_mut() {
+                    Some(r) if r.0 + r.1 == y => r.1 += 1,
+                    _ => all.push((y, 1)),
+                }
+            }
+        }
+        all
+    };
+    for y in [0u32, 200, 290, 900, 2000, 2100, 7000, 500, 0] {
+        t.b.scroll_to(y as f32, Instant::now());
+        t.frame();
+        assert!(runs(&t, 50.0, 0xff0000).len() <= 1, "at {y}");
+        t.settle();
+        let top = 300u32.saturating_sub(y).max(30);
+        let want = (top, 200.min(310 - top));
+        assert_eq!(runs(&t, 50.0, 0xff0000), [want], "at {y}");
+        // The head of the section at the top, and maybe the next one.
+        let heads = runs(&t, 300.0, 0x0000ff);
+        if y >= 300 {
+            let next = 400 - (y - 300) % 400;
+            let mut want = vec![(0, 20.min(next)), (next, 20.min(310 - next.min(310)))];
+            want.retain(|r| r.1 > 0);
+            assert_eq!(heads, want, "at {y}");
+        }
+    }
+    // While it moves there is never a second box.
+    for i in 0..120 {
+        t.b.scroll_to((i * 23) as f32, Instant::now());
+        t.frame();
+        let n = runs(&t, 50.0, 0xff0000).len();
+        assert!(n <= 1, "{n} boxes in frame {i}");
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    t.settle();
+    assert_eq!(runs(&t, 50.0, 0xff0000), [(30, 200)]);
+}
+
+#[test]
 fn a_new_navigation_cancels_a_slow_one() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let slow = format!("http://{}/", listener.local_addr().unwrap());

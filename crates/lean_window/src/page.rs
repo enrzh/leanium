@@ -14,6 +14,11 @@
 //!
 //! Between other work the page records rows a few screens ahead of the view.
 //! So scrolling finds something to paint while a script runs.
+//!
+//! All rows of a scene are recorded for one scroll position, so that a box
+//! with `position: sticky` is in one place of it. When such a box has to be
+//! somewhere else after scrolling, the page sends another scene, in which only
+//! the rows that the box leaves or enters are recorded again.
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -22,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use lean_net::Client;
+use lean_layout::{StickyBox, View};
 use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, MouseKind, Navigation, Overlay, PageSession, SessionMemory, SessionOptions, Update,
@@ -56,6 +62,10 @@ pub type PageId = u64;
 
 /// Bytes a page holds.
 pub type PageMemory = SessionMemory;
+
+// The rows are recorded without the boxes that do not scroll, so nothing has to
+// be moved out of the way.
+const _: f32 = fixed::SHIFT;
 
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -359,6 +369,9 @@ fn run(
             viewport,
             scene: Arc::new(Scene::new(Geometry { content: (1, 1), scale: viewport.device_pixel_ratio, shift: 0 })),
             boxes: Vec::new(),
+            scroll: (0.0, 0.0),
+            sticky: Vec::new(),
+            same: None,
         },
         session,
         generation: 0,
@@ -384,6 +397,35 @@ struct Laid {
     scene: Arc<Scene>,
     /// The boxes that do not scroll; see [`fixed`].
     boxes: Vec<Rect>,
+    /// The scroll position that the rows are recorded for.
+    scroll: (f32, f32),
+    /// The boxes that stick to the window, as they are at that position.
+    sticky: Vec<StickyBox>,
+    /// If only sticky boxes have moved: the scene before.
+    same: Option<Same>,
+}
+
+/// A scene that another one has most rows in common with.
+struct Same {
+    scene: Arc<Scene>,
+    /// The parts of the page where they differ, in CSS px from the top.
+    except: Vec<(f32, f32)>,
+}
+
+impl Same {
+    fn differs(&self, row: Rect) -> bool {
+        self.except.iter().any(|(top, bottom)| *top < row.bottom() && *bottom > row.y)
+    }
+
+    /// The band of a row that looks the same.
+    fn band(&self, row: u32, area: Rect) -> Option<Band> {
+        if self.differs(area) {
+            return None;
+        }
+        let spot = self.scene.spots(&[(0, row)]).pop().filter(|s| s.fresh)?;
+        let band = self.scene.job(spot.key?, false)?.band;
+        Some(Band { list: band.list.clone(), assets: band.assets.clone(), scale: band.scale })
+    }
 }
 
 struct Worker<'a, 'p> {
@@ -472,6 +514,11 @@ impl Worker<'_, '_> {
                 self.flush(false);
                 continue;
             }
+            let moved = self.moved();
+            if moved && !blocked {
+                self.restick();
+                continue;
+            }
             if !rows.is_empty() {
                 self.record(rows);
                 self.laid.scene.announce();
@@ -493,11 +540,12 @@ impl Worker<'_, '_> {
             let frame = (self.visible && (dirty || animates)).then(|| {
                 self.frame_at.max(if blocked { self.published + UNSHOWN } else { self.frame_at })
             });
-            let until = [wake, frame].into_iter().flatten().min();
+            let moved = moved.then_some(self.published + UNSHOWN);
+            let until = [wake, frame, moved].into_iter().flatten().min();
             if self.unfilled {
                 continue;
             }
-            let quiet = !dirty && !animates && !self.session.is_fetching() && wake.is_none_or(|t| t > now + QUIET);
+            let quiet = !dirty && !animates && moved.is_none() && !self.session.is_fetching() && wake.is_none_or(|t| t > now + QUIET);
             if quiet {
                 self.rest();
             }
@@ -581,6 +629,7 @@ impl Worker<'_, '_> {
     /// Drops everything that can be made again.
     fn hide(&mut self) {
         self.laid.scene.clear();
+        self.laid.same = None;
         self.unfilled = false;
         self.session.drop_caches();
         lean_sys::release_free_memory();
@@ -611,24 +660,60 @@ impl Worker<'_, '_> {
         }
     }
 
+    /// Whether a sticky box that can be seen is no longer where the scene
+    /// shows it.
+    fn moved(&self) -> bool {
+        let laid = &self.laid;
+        if !self.visible || laid.sticky.is_empty() || laid.scroll == self.session.scroll() {
+            return false;
+        }
+        let window = self.window();
+        let now = self.session.paint(|result, fonts, _| result.sticky_boxes(fonts, window));
+        let seen = |b: &StickyBox| b.top < window.bottom() && b.bottom > window.y;
+        let now = now.unwrap_or_default();
+        laid.sticky.iter().zip(&now).any(|(a, b)| a != b && (seen(a) || seen(b)))
+    }
+
+    /// The part of the page that can be seen at the current scroll position.
+    fn window(&self) -> Rect {
+        let (x, y) = self.session.scroll();
+        Rect::new(x, y, self.laid.viewport.width, self.laid.viewport.height)
+    }
+
+    /// Sends the same layout with the sticky boxes in their new places.
+    fn restick(&mut self) {
+        self.spent = Duration::ZERO;
+        self.send(self.overlay.clone(), true);
+    }
+
     fn publish(&mut self, overlay: Overlay) {
         self.generation = self.session.generation();
-        self.report = true;
         // The scene holds what is needed to compare with it.
         drop(self.session.take_old_layout());
+        self.send(overlay, false);
+    }
+
+    /// Sends a scene. `same` if only sticky boxes differ from the one before.
+    fn send(&mut self, overlay: Overlay, same: bool) {
+        self.report = true;
         let viewport = self.laid.viewport;
-        let boxes = self.session.fixed_boxes();
-        let info = self.session.paint(|result, _, _| {
+        let boxes = match same {
+            true => std::mem::take(&mut self.laid.boxes),
+            false => self.session.fixed_boxes(),
+        };
+        let window = self.window();
+        let sent = self.session.paint(|result, fonts, _| {
             let scale = viewport.device_pixel_ratio;
             let content = result.content_size();
             let px = |v: f32, view: f32| (v.max(view) * scale).round().clamp(1.0, 16_000_000.0) as u32;
             let geometry = Geometry {
                 content: (px(content.width, viewport.width), px(content.height, viewport.height)),
                 scale,
-                shift: if boxes.is_empty() { 0 } else { (fixed::SHIFT * scale).round() as i32 },
+                shift: 0,
             };
             let c = result.canvas_color();
-            LayoutInfo {
+            let sticky = result.sticky_boxes(fonts, window);
+            let info = LayoutInfo {
                 layout: next_id(),
                 scene: Arc::new(Scene::after(&self.laid.scene, geometry)),
                 viewport,
@@ -641,14 +726,34 @@ impl Worker<'_, '_> {
                 overlay: overlay.clone(),
                 failed: self.failed,
                 time: self.spent,
-            }
+            };
+            (info, sticky)
         });
-        let Some(mut info) = info else { return };
-        self.laid = Laid { id: info.layout, viewport, scene: info.scene.clone(), boxes };
+        let Some((mut info, sticky)) = sent else { return };
+        let old = std::mem::replace(
+            &mut self.laid,
+            Laid {
+                id: info.layout,
+                viewport,
+                scene: info.scene.clone(),
+                boxes,
+                scroll: (window.x, window.y),
+                sticky,
+                same: None,
+            },
+        );
+        if same {
+            let pairs = old.sticky.iter().zip(&self.laid.sticky).filter(|(a, b)| a != b);
+            let except = pairs.flat_map(|(a, b)| [(a.top, a.bottom), (b.top, b.bottom)]).collect();
+            self.laid.same = Some(Same { scene: old.scene, except });
+        }
         if self.visible {
-            self.record_layers();
+            if !same {
+                self.record_layers();
+            }
             let view = self.view();
             self.record(view.clone().collect());
+            self.record(self.outdated());
             let end = Instant::now() + PREPARE;
             for row in self.around(&view, 1) {
                 if Instant::now() > end {
@@ -666,6 +771,15 @@ impl Worker<'_, '_> {
         if !self.visible {
             self.hide();
         }
+    }
+
+    /// The rows that still show a sticky box in its old place.
+    fn outdated(&self) -> Vec<u32> {
+        let Some(same) = &self.laid.same else { return Vec::new() };
+        let g = self.laid.scene.geometry();
+        let rows = (0..g.content.1.div_ceil(TILE)).filter(|r| same.differs(row_area(&g, *r)));
+        let spots = self.laid.scene.spots(&rows.map(|r| (0, r)).collect::<Vec<_>>());
+        spots.iter().filter(|s| s.key.is_some() && !s.fresh).map(|s| s.row).collect()
     }
 
     /// The rows of tiles that are on screen.
@@ -726,11 +840,16 @@ impl Worker<'_, '_> {
             if row >= count || scene.is_fresh(row) {
                 continue;
             }
-            let band = self.session.paint(|result, fonts, images| {
-                let mut list = result.display_list(fonts, row_area(&g, row));
-                list.shrink_to_fit();
-                let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
-                Band { list, assets, scale: g.scale }
+            let area = row_area(&g, row);
+            let band = self.laid.same.as_ref().and_then(|s| s.band(row, area)).or_else(|| {
+                let (v, (x, y)) = (self.laid.viewport, self.laid.scroll);
+                let view = View { viewport: Rect::new(x, y, v.width, v.height), clip: area, fixed: false };
+                self.session.paint(|result, fonts, images| {
+                    let mut list = result.display_view(fonts, &view);
+                    list.shrink_to_fit();
+                    let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
+                    Band { list, assets, scale: g.scale }
+                })
             });
             if let Some(band) = band {
                 scene.put(row, band);
