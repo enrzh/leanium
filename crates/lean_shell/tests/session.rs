@@ -549,3 +549,12 @@ y</textarea><select id=s><option>1<option>2</select><details><summary>s</summary
         });
     }
 }
+
+/// Even when the network was faster than the start of the engine.
+#[test]
+fn async_scripts_run_after_the_ones_in_front() {
+    let early = "<script async src='data:text/javascript,log.push(typeof%20first)'></script>";
+    with(&format!("{LOG}<script>var first=1</script>{early}<script>var second=1</script>"), |p| {
+        assert_eq!(p.eval("log.join()"), "number");
+    });
+}

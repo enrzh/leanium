@@ -139,10 +139,25 @@ impl<'a> Live<'a> {
                 script.source = Source::Module(module);
             }
         }
+        // An `async` script can be here before the first script runs, but the
+        // parser would have run the ones in front of it by then. Until those
+        // are done it counts as one in order, so that nobody starts it.
+        let mut held: VecDeque<usize> = (0..d.scripts.len()).filter(|i| d.scripts[*i].when == When::Async).collect();
+        for i in &held {
+            d.scripts[*i].when = When::InOrder;
+        }
         d.collect();
         d.deliver();
         for phase in [When::InOrder, When::Deferred] {
             for i in 0..d.scripts.len() {
+                if held.front() == Some(&i) {
+                    held.pop_front();
+                    d.scripts[i].when = When::Async;
+                    if d.is_ready(i) {
+                        d.run(i);
+                    }
+                    continue;
+                }
                 if d.scripts[i].when != phase {
                     continue;
                 }
