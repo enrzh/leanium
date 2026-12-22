@@ -218,6 +218,8 @@ pub(crate) struct DiskTier {
     /// together with each clean index write (`flush`, shutdown).
     marker: AtomicBool,
     pub counters: DiskCounters,
+    /// With a key, every file of the tier (entries and index) is sealed.
+    seal: Option<std::sync::Arc<super::seal::Seal>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -227,7 +229,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl DiskTier {
     /// Opens the tier in `root` (`<profile>/cache`). With `writable`, a dirty or damaged state is
     /// repaired on disk; otherwise it is only worked around in memory.
+    #[cfg(test)]
     pub(crate) fn open(root: PathBuf, salt: u64, budget: u64, max_entry: usize, writable: bool) -> DiskTier {
+        Self::open_keyed(root, salt, budget, max_entry, writable, None)
+    }
+
+    pub(crate) fn open_keyed(root: PathBuf, salt: u64, budget: u64, max_entry: usize, writable: bool, seal: Option<std::sync::Arc<super::seal::Seal>>) -> DiskTier {
         let t = DiskTier {
             root,
             salt,
@@ -238,11 +245,12 @@ impl DiskTier {
             wlock: Mutex::new(()),
             marker: AtomicBool::new(false),
             counters: DiskCounters::default(),
+            seal,
         };
         let marker = t.root.join("dirty");
         let was_dirty = marker.exists();
         let mut recovered = was_dirty;
-        let loaded = read_capped(&t.root.join("index"), INDEX_FILE_MAX).and_then(|d| decode_index(&d, salt));
+        let loaded = read_capped(&t.root.join("index"), INDEX_FILE_MAX).and_then(|d| t.unwrap_file("index", d)).and_then(|d| decode_index(&d, salt));
         let have_dir = t.root.is_dir();
         match loaded {
             Some(idx) => {
@@ -289,6 +297,37 @@ impl DiskTier {
     /// Brings the index and the files in line after an unclean exit or a lost index: files the
     /// index does not know are adopted (their heads are read), entries without a file are
     /// dropped, leftovers of interrupted writes are deleted.
+    /// The plain bytes of a file read from the tier (`None`: it does not open with the key).
+    fn unwrap_file(&self, role: &str, data: Vec<u8>) -> Option<Vec<u8>> {
+        match &self.seal {
+            Some(s) => s.open(role, &data),
+            None => Some(data),
+        }
+    }
+
+    /// The bytes to write for a file of the tier.
+    fn wrap_file(&self, role: &str, data: Vec<u8>) -> Vec<u8> {
+        match &self.seal {
+            Some(s) => s.seal(role, &data),
+            None => data,
+        }
+    }
+
+    /// Reads and opens an entry file.
+    fn read_entry(&self, path: &Path) -> Option<Vec<u8>> {
+        read_capped(path, self.max_entry as u64 + READ_SLACK).and_then(|d| self.unwrap_file("entry", d))
+    }
+
+    /// The head of an entry file (sealed files are read and opened whole).
+    fn head_of(&self, path: &Path) -> Option<Head> {
+        if self.seal.is_none() {
+            return head_of_file(path);
+        }
+        let data = self.read_entry(path)?;
+        let p = parse_entry(&data)?;
+        (p.body.len() as u64 == p.head.stored_len).then_some(p.head)
+    }
+
     fn reconcile(&self) {
         let mut found: Vec<(u64, PathBuf)> = Vec::new();
         let Ok(shards) = fs::read_dir(&self.root) else { return };
@@ -320,7 +359,7 @@ impl DiskTier {
         let mut adopt: Vec<(u64, u64, PathBuf)> = Vec::new();
         for (h, p) in found {
             if !idx.map.contains_key(&h) {
-                if let Some((stored_at, _)) = head_of_file(&p).map(|hd| (hd.stored_at, ())) {
+                if let Some((stored_at, _)) = self.head_of(&p).map(|hd| (hd.stored_at, ())) {
                     adopt.push((stored_at, h, p));
                 } else if self.writable {
                     let _ = fs::remove_file(&p);
@@ -329,7 +368,7 @@ impl DiskTier {
         }
         adopt.sort();
         for (_, h, p) in adopt {
-            let Some(head) = head_of_file(&p) else { continue };
+            let Some(head) = self.head_of(&p) else { continue };
             let Some(len) = fs::metadata(&p).ok().map(|m| m.len()) else { continue };
             // The name must be the hash of the key inside (also checks the salt).
             if self.key_hash(head.partition.as_deref(), &head.url) != h || len > u32::MAX as u64 {
@@ -358,7 +397,7 @@ impl DiskTier {
             return None;
         }
         let path = self.path(hash);
-        let data = match read_capped(&path, self.max_entry as u64 + READ_SLACK) {
+        let data = match self.read_entry(&path) {
             Some(d) => d,
             None => {
                 if !path.exists() {
@@ -431,7 +470,7 @@ impl DiskTier {
             return false;
         }
         let hash = self.key_hash(job.partition.as_deref(), &job.url);
-        let bytes = encode_entry(job, comp, now);
+        let bytes = self.wrap_file("entry", encode_entry(job, comp, now));
         if alloc(bytes.len() as u64) > self.budget / 2 || bytes.len() > u32::MAX as usize {
             self.counters.rejected.fetch_add(1, Ordering::Relaxed);
             return false;
@@ -468,7 +507,7 @@ impl DiskTier {
         let hash = self.key_hash(partition, url);
         let _w = lock(&self.wlock);
         let path = self.path(hash);
-        let data = read_capped(&path, self.max_entry as u64 + READ_SLACK)?;
+        let data = self.read_entry(&path)?;
         let mut parsed = parse_entry(&data)?;
         if parsed.head.raw_len > self.max_entry as u64 {
             return None;
@@ -499,7 +538,7 @@ impl DiskTier {
         } else {
             None
         };
-        let bytes = write_entry(&parsed.head, &data[parsed.body_at..]);
+        let bytes = self.wrap_file("entry", write_entry(&parsed.head, &data[parsed.body_at..]));
         self.ensure_marker();
         if bytes.len() > u32::MAX as usize || atomic_write_mkdir(&path, &bytes, false).is_err() {
             return response;
@@ -574,7 +613,7 @@ impl DiskTier {
                 return;
             }
             idx.dirty = false;
-            encode_index(&idx, self.salt)
+            self.wrap_file("index", encode_index(&idx, self.salt))
         };
         if atomic_write_mkdir(&self.root.join("index"), &bytes, false).is_ok() && clean {
             let _ = fs::remove_file(self.root.join("dirty"));

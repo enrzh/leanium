@@ -1211,3 +1211,118 @@ fn hsts_is_recorded_by_first_party_responses_only() {
     get("/sts", None);
     assert!(p.is_hsts_host("hsts.test"));
 }
+
+// ------------------------------------------------------------------------ encryption hook
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+#[test]
+fn a_keyed_profile_keeps_nothing_readable_and_reopens_with_the_key_only() {
+    let t = Tmp::new("keyed");
+    let dir = t.path().join("p");
+    let key = [42u8; 32];
+    let srv = cache_server();
+    {
+        let p = Profile::open_with_key(&dir, fast(), key).unwrap();
+        let c = client_with(&srv, &p, 1 << 20);
+        c.fetch(&Request::get(srv.url("/a"))).unwrap();
+        p.cookie_jar().store(&site(), &["sid=PERSISTENT; Max-Age=3600; Path=/".into()]);
+        p.hsts_note(&Url::parse("https://example.com/").unwrap(), "max-age=3600");
+        assert!(p.is_hsts_host("example.com"));
+        p.flush();
+    }
+    // Nothing of the content, the cookie, or the site names is readable in any file.
+    let all = files(&dir);
+    assert!(all.len() >= 4, "{all:?}");
+    for f in &all {
+        let raw = fs::read(f).unwrap();
+        assert!(!contains(&raw, b"PERSISTENT") && !contains(&raw, b"lorem ipsum") && !contains(&raw, b"127.0.0.1") && !contains(&raw, b"example.com"), "{f:?}");
+    }
+    check_private(&dir, 4);
+    {
+        let p = Profile::open_with_key(&dir, fast(), key).unwrap();
+        assert_eq!(p.disk_entries(), 1);
+        assert_eq!(p.cookie_jar().cookies_for(&site()).as_deref(), Some("sid=PERSISTENT"));
+        let c = client_with(&srv, &p, 1 << 20);
+        let hits = srv.hits();
+        let f = c.fetch_detailed(&Request::get(srv.url("/a"))).unwrap();
+        assert_eq!(f.cache, CacheOutcome::Hit);
+        assert_eq!(f.response.body, text_body(2000));
+        assert_eq!(srv.hits(), hits);
+    }
+    // The wrong key, and no key: the contents read as empty, nothing panics, and the profile
+    // works (and is replaced) afterwards.
+    for k in [Some([43u8; 32]), None] {
+        let copy = t.path().join("copy");
+        let _ = fs::remove_dir_all(&copy);
+        copy_dir(&dir, &copy);
+        let p = match k {
+            Some(k) => Profile::open_with_key(&copy, fast(), k).unwrap(),
+            None => reopen(&copy, fast()).unwrap(),
+        };
+        assert_eq!(p.disk_entries(), 0);
+        assert_eq!(p.cookie_jar().len(), 0);
+        let c = client_with(&srv, &p, 1 << 20);
+        assert_eq!(c.fetch_detailed(&Request::get(srv.url("/a"))).unwrap().cache, CacheOutcome::Network);
+    }
+}
+
+#[test]
+fn keyed_files_are_authenticated_a_flipped_byte_is_a_miss_and_swapped_files_do_not_open() {
+    let t = Tmp::new("keyed-tamper");
+    let dir = t.path().join("p");
+    let key = [9u8; 32];
+    let srv = cache_server();
+    {
+        let p = Profile::open_with_key(&dir, fast(), key).unwrap();
+        let c = client_with(&srv, &p, 1 << 20);
+        c.fetch(&Request::get(srv.url("/a"))).unwrap();
+        c.fetch(&Request::get(srv.url("/b"))).unwrap();
+        p.cookie_jar().store(&site(), &["sid=1; Max-Age=3600; Path=/".into()]);
+        p.hsts_note(&Url::parse("https://example.com/").unwrap(), "max-age=3600");
+        p.flush();
+    }
+    // One cache entry with a flipped byte: that entry misses, the other is served.
+    let entries = entry_files(&dir);
+    assert_eq!(entries.len(), 2);
+    let mut raw = fs::read(&entries[0]).unwrap();
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0x40;
+    fs::write(&entries[0], raw).unwrap();
+    // The cookie file, sealed for its own role, put in place of the HSTS file: not accepted.
+    fs::copy(dir.join("cookies"), dir.join("hsts")).unwrap();
+    let p = Profile::open_with_key(&dir, fast(), key).unwrap();
+    assert_eq!(p.cookie_jar().len(), 1);
+    assert!(!p.is_hsts_host("example.com"), "a file sealed for another role does not open");
+    let c = client_with(&srv, &p, 1 << 20);
+    let mut outcomes = [srv.url("/a"), srv.url("/b")].map(|u| c.fetch_detailed(&Request::get(u)).unwrap());
+    outcomes.sort_by_key(|f| format!("{:?}", f.cache));
+    let hits = outcomes.iter().filter(|f| f.cache == CacheOutcome::Hit).count();
+    assert_eq!(hits, 1, "the damaged entry is a miss, never wrong data: {:?}", outcomes.iter().map(|f| f.cache.clone()).collect::<Vec<_>>());
+    for f in &outcomes {
+        assert!(f.response.body == text_body(2000) || f.response.body == text_body(500));
+    }
+}
+
+#[test]
+fn a_keyed_cache_is_rebuilt_after_a_crash_from_its_sealed_entries() {
+    let t = Tmp::new("keyed-crash");
+    let dir = t.path().join("p");
+    let key = [5u8; 32];
+    let srv = cache_server();
+    {
+        let p = Profile::open_with_key(&dir, fast(), key).unwrap();
+        let c = client_with(&srv, &p, 1 << 20);
+        c.fetch(&Request::get(srv.url("/a"))).unwrap();
+        c.fetch(&Request::get(srv.url("/b"))).unwrap();
+        p.flush();
+    }
+    // The index is lost: entries are adopted again from their own heads (read and opened whole).
+    fs::remove_file(dir.join("cache").join("index")).unwrap();
+    let p = Profile::open_with_key(&dir, fast(), key).unwrap();
+    assert_eq!(p.disk_entries(), 2);
+    let c = client_with(&srv, &p, 1 << 20);
+    assert_eq!(c.fetch_detailed(&Request::get(srv.url("/b"))).unwrap().cache, CacheOutcome::Hit);
+}

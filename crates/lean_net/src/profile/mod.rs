@@ -74,7 +74,8 @@ pub(crate) mod bin;
 pub(crate) mod diskcache;
 pub(crate) mod fsutil;
 pub(crate) mod hsts;
-pub(crate) mod small;
+pub(crate) mod seal;
+mod small;
 
 use std::fmt;
 use std::fs::{self, File};
@@ -292,6 +293,7 @@ struct State {
     pending: AtomicUsize,
     dropped: AtomicU64,
     upgrades: AtomicU64,
+    seal: Option<std::sync::Arc<seal::Seal>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -366,7 +368,31 @@ impl Profile {
 
     /// Opens a profile with explicit options.
     pub fn open_with(path: impl AsRef<Path>, opts: ProfileOptions) -> Result<Profile, ProfileError> {
-        let dir = path.as_ref().to_path_buf();
+        Self::open_inner(path.as_ref(), opts, None)
+    }
+
+    /// Opens a profile whose cookie, HSTS, protocol, cache-entry and cache-index files are
+    /// encrypted and authenticated with `key` (ChaCha20-Poly1305, a fresh nonce for every file
+    /// write, the kind of file bound in as associated data). The key is the caller's to keep: it
+    /// comes from wherever the embedder stores secrets (nothing here touches a keychain) and a
+    /// profile should always be opened with the same one.
+    ///
+    /// What stays readable: file names (hashes of the cache keys, salted per profile), file
+    /// sizes and times, the `layout` and `lock` files. A file that does not open with the key (a
+    /// wrong key, a plaintext file from before, damage) is treated like any damaged file: it
+    /// reads as empty and is replaced by the next write, so a wrong key costs the profile's
+    /// contents, never a crash.
+    ///
+    /// Cost (measured, release build, loaded machine): about 0.5 GB/s for the portable cipher, that
+    /// is 2 us for a 512-byte file, 14 us for an 8 KiB cache entry, 0.45 ms for 256 KiB; each file
+    /// grows by 32 bytes. Entries are read whole to find their head when
+    /// the cache is reconciled after a crash (plaintext profiles read only the first bytes).
+    pub fn open_with_key(path: impl AsRef<Path>, opts: ProfileOptions, key: [u8; 32]) -> Result<Profile, ProfileError> {
+        Self::open_inner(path.as_ref(), opts, Some(std::sync::Arc::new(seal::Seal::new(&key))))
+    }
+
+    fn open_inner(path: &Path, opts: ProfileOptions, seal: Option<std::sync::Arc<seal::Seal>>) -> Result<Profile, ProfileError> {
+        let dir = path.to_path_buf();
         create_private_dir(&dir)?;
         tighten_dir(&dir);
         let lock_file = open_private_rw(&dir.join("lock"))?;
@@ -414,10 +440,14 @@ impl Profile {
                 }
             }
         }
-        let disk = (opts.cache_budget_bytes > 0).then(|| DiskTier::open(dir.join("cache"), salt, opts.cache_budget_bytes, opts.max_entry_bytes, writable));
+        let disk = (opts.cache_budget_bytes > 0).then(|| DiskTier::open_keyed(dir.join("cache"), salt, opts.cache_budget_bytes, opts.max_entry_bytes, writable, seal.clone()));
         let now = unix_now();
-        let hsts = read_capped(&dir.join(HSTS_FILE), SMALL_FILE_MAX).map_or_else(|| HstsStore::new(opts.max_hsts_hosts), |d| HstsStore::decode(&d, opts.max_hsts_hosts, now));
-        let protos = read_capped(&dir.join(PROTOS_FILE), SMALL_FILE_MAX).map_or_else(ProtoStore::default, |d| ProtoStore::decode(&d, now));
+        let read_small = |name: &str| read_capped(&dir.join(name), SMALL_FILE_MAX).and_then(|d| match &seal {
+            Some(sl) => sl.open(name, &d),
+            None => Some(d),
+        });
+        let hsts = read_small(HSTS_FILE).map_or_else(|| HstsStore::new(opts.max_hsts_hosts), |d| HstsStore::decode(&d, opts.max_hsts_hosts, now));
+        let protos = read_small(PROTOS_FILE).map_or_else(ProtoStore::default, |d| ProtoStore::decode(&d, now));
         let (tx, rx) = mpsc::channel::<Job>();
         let hook_tx = Mutex::new(tx.clone());
         let hook: crate::cookies::ChangeHook = if writable {
@@ -428,7 +458,7 @@ impl Profile {
             Arc::new(|| {})
         };
         let jar = Arc::new(MemoryCookieJar::persistent(opts.cookie_budget_bytes, opts.max_cookies, hook));
-        if let Some(d) = read_capped(&dir.join(COOKIES_FILE), SMALL_FILE_MAX) {
+        if let Some(d) = read_small(COOKIES_FILE) {
             jar.load_bulk(small::decode_cookies(&d, opts.max_cookies), SystemTime::now());
         }
         let st = Arc::new(State {
@@ -444,6 +474,7 @@ impl Profile {
             pending: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
             upgrades: AtomicU64::new(0),
+            seal,
         });
         let th = if writable {
             let st2 = st.clone();
@@ -475,6 +506,7 @@ impl Profile {
             pending: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
             upgrades: AtomicU64::new(0),
+            seal: None,
         });
         Profile { h: Arc::new(Handle { st, th: Mutex::new(None) }) }
     }
@@ -749,6 +781,14 @@ impl State {
 
     fn write_small(&self, name: &str, bytes: &[u8], sync: bool) {
         if let Some(dir) = &self.dir {
+            let sealed;
+            let bytes = match &self.seal {
+                Some(s) => {
+                    sealed = s.seal(name, bytes);
+                    &sealed[..]
+                }
+                None => bytes,
+            };
             let _ = atomic_write_mkdir(&dir.join(name), bytes, sync);
         }
     }
