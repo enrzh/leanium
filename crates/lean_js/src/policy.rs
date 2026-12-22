@@ -339,12 +339,13 @@ pub(crate) fn parse_markup(
     context: NodeId,
     html: &str,
     scripts: bool,
+    counted: usize,
 ) -> Vec<NodeId> {
     let before = state.doc.node_count();
     let nodes = state.parse_markup(context, html, scripts);
-    // In case it was more than the estimate.
+    // In case it was more than the estimate, which `counted` nodes are for.
     let made = state.doc.node_count().saturating_sub(before);
-    state.created = state.created.max(made);
+    state.created = state.created.saturating_add(made.saturating_sub(counted));
     if state.policy.on {
         let mut styled = Vec::new();
         let mut all = Vec::new();

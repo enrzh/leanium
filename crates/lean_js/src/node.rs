@@ -200,12 +200,13 @@ impl TreeIndex {
 
 /// Appends a node and everything below it, including template contents.
 pub(crate) fn subtree(doc: &Document, root: NodeId, out: &mut Vec<NodeId>) {
-    let mut roots = vec![root];
-    while let Some(root) = roots.pop() {
+    let (mut next, mut roots) = (Some(root), Vec::new());
+    while let Some(root) = next {
         for n in std::iter::once(root).chain(doc.descendants(root)) {
             out.push(n);
             roots.extend(doc.template_contents(n));
         }
+        next = roots.pop();
     }
 }
 
@@ -266,6 +267,10 @@ impl State {
         let old_parent = self.doc.parent(child);
         let old_siblings = (self.doc.prev_sibling(child), self.doc.next_sibling(child));
         self.doc.insert_before(parent, child, reference)?;
+        if !fragment {
+            let before = self.index.tree_version;
+            self.collections.child_moved(&self.doc, before, child, old_parent, Some(parent));
+        }
         self.index.tree_version += 1;
         if self.observers.active() {
             let nodes = if fragment { moved.clone() } else { vec![child] };
@@ -341,6 +346,8 @@ impl State {
         }
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
+        let before = self.index.tree_version;
+        self.collections.child_moved(&self.doc, before, child, Some(parent), None);
         self.index.tree_version += 1;
         self.record(MutationRecord::ChildRemoved { parent, child });
         if self.index.bit(child) {
@@ -357,11 +364,19 @@ impl State {
         if self.collections.has_static_lists() || self.observers.has_records() {
             return;
         }
-        let mut nodes = Vec::new();
+        // Often called for each of many small trees.
+        let mut nodes = std::mem::take(&mut self.scratch);
         subtree(&self.doc, root, &mut nodes);
-        let held = |n: &NodeId| self.wrappers.get(*n).is_some() || self.pinned.contains(n) || self.running.contains(n);
+        let special = !self.pinned.is_empty() || !self.running.is_empty();
+        let held = |n: &NodeId| {
+            self.wrappers.get(*n).is_some() || (special && (self.pinned.contains(n) || self.running.contains(n)))
+        };
         if !nodes.iter().any(held) {
             self.free(root, &nodes);
+        }
+        if nodes.capacity() <= 1024 {
+            nodes.clear();
+            self.scratch = nodes;
         }
     }
 
@@ -374,6 +389,15 @@ impl State {
             }
             self.policy.forget(node);
         }
+        if self.observers.active() || !self.index.reactions.is_empty() || !self.index.arrived.is_empty() {
+            self.forget_freed(nodes);
+        }
+        // Cannot fail: `root` is a live, detached node.
+        let _ = self.doc.remove(root);
+    }
+
+    /// Takes freed nodes out of all lists of nodes to be looked at.
+    fn forget_freed(&mut self, nodes: &[NodeId]) {
         // The usual tree is small, and looking through it costs less than
         // hashing; a large one must not make this quadratic.
         let set: FastSet<NodeId> = if nodes.len() > 32 {
@@ -395,8 +419,6 @@ impl State {
         if !self.index.arrived.is_empty() {
             self.index.arrived.retain(|&n| !freed(n));
         }
-        // Cannot fail: `root` is a live, detached node.
-        let _ = self.doc.remove(root);
     }
 
     /// Sets `textContent`.
@@ -540,7 +562,7 @@ impl State {
         } else {
             self.doc.parse_fragment(context, html)
         };
-        if !scripts && html.contains("<") {
+        if !scripts && crate::markup::may_have_script(html) {
             for &n in &nodes {
                 let doc = &self.doc;
                 for s in std::iter::once(n).chain(doc.descendants(n)) {

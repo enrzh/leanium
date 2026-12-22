@@ -99,6 +99,8 @@ pub(crate) struct State {
     pub created: usize,
     /// Bytes of source text compiled so far.
     pub source_bytes: usize,
+    /// An empty list, kept for its memory.
+    pub scratch: Vec<NodeId>,
 }
 
 /// Detached wrappers tolerated before a collection pass is considered. A pass
@@ -193,6 +195,7 @@ impl State {
             limits: JsLimits::default(),
             created: 0,
             source_bytes: 0,
+            scratch: Vec::new(),
         }
     }
 

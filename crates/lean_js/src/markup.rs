@@ -264,6 +264,55 @@ fn end_of_script(text: &[u8], from: usize, budget: &mut usize) -> usize {
     text.len()
 }
 
+/// Counts the bytes at which `is` holds for them and the two that follow.
+/// Written so that the compiler makes vector code of it.
+fn count(text: &[u8], is: impl Fn(u8, u8, u8) -> bool) -> usize {
+    let n = text.len().saturating_sub(2);
+    let (a, b, c) = (&text[..n], &text[text.len().min(1)..], &text[text.len().min(2)..]);
+    let chunks = a.chunks(240).zip(b.chunks(240)).zip(c.chunks(240));
+    chunks
+        .map(|((a, b), c)| {
+            let mut found = 0u8;
+            for ((&a, &b), &c) in a.iter().zip(b).zip(c) {
+                found += u8::from(is(a, b, c));
+            }
+            usize::from(found)
+        })
+        .sum()
+}
+
+/// Whether there may be a script element in the markup.
+pub(crate) fn may_have_script(html: &str) -> bool {
+    count(html.as_bytes(), |a, b, c| (a == b'<') & (b | 32 == b's') & (c | 32 == b'c')) > 0
+}
+
+/// What a `<` can cost at most: whether that bounds `text` well enough, no
+/// matter how the parser reads it. Returns the number of `<`.
+fn harmless(text: &[u8], most: usize) -> Option<usize> {
+    // The last two bytes are not looked at.
+    let tags = count(text, |a, _, _| a == b'<') + 2;
+    // Each may walk all open elements, once as a tag and once closing some.
+    if tags.checked_mul(tags)? > MAX_STEPS / 2 {
+        return None;
+    }
+    // Start tags of formatting elements, and some others.
+    let formatting = count(text, |a, b, c| {
+        let (b, c) = (b | 32, c | 32);
+        let one = (b == b'b') | (b == b'i') | (b == b'u') | (b == b's');
+        let ends = !((c >= b'a') & (c <= b'z'));
+        let two = ((b == b'e') & (c == b'm'))
+            | ((b == b's') & ((c == b't') | (c == b'm')))
+            | ((b == b'c') & (c == b'o'))
+            | ((b == b'f') & (c == b'o'))
+            | ((b == b'b') & (c == b'i'))
+            | ((b == b't') & (c == b't'));
+        (a == b'<') & ((one & ends) | two)
+    });
+    // Of links and `nobr` there is one at a time; three alike may be left open.
+    // Each `<` makes an element, a text, and those that are left open.
+    (tags.checked_mul(2 + formatting + 6)? < most).then_some(tags)
+}
+
 /// About how many nodes the parser makes of `html`; `None` if it would take
 /// too long or make more than `most`. Script is held to this by the engine; an
 /// embedder can ask the same about a document before it parses that.
@@ -277,6 +326,9 @@ pub fn estimate(html: &str, most: usize) -> Option<usize> {
             text.iter().filter(|&&b| b == b'<').count()
         };
         return Some(tags * 2 + 1).filter(|&n| n <= most);
+    }
+    if let Some(tags) = harmless(text, most) {
+        return Some(tags * 2 + 1);
     }
     let hasher = RandomState::new();
     let mut open = Stack {
@@ -409,6 +461,23 @@ mod tests {
         ] {
             let nodes = estimate(&html.repeat(20_000), MOST).unwrap();
             assert!(nodes <= tags * 20_000 * 6, "{html}: {nodes}");
+        }
+    }
+
+    #[test]
+    fn markup_is_counted() {
+        for n in [0, 1, 2, 3, 239, 240, 241, 1000] {
+            let text = "<b>".repeat(n);
+            assert_eq!(super::count(text.as_bytes(), |a, b, c| (a, b, c) == (b'<', b'b', b'>')), n);
+        }
+        assert!(super::may_have_script("x<ScRipt") && !super::may_have_script("<b>script</section>"));
+        // All that the estimate knows as formatting counts here too.
+        for tag in ["b", "i", "em", "strong", "small", "code", "u", "s", "font", "big", "strike", "tt"] {
+            assert_eq!(super::class_of(super::short_name(tag.as_bytes())), super::FORMATTING, "{tag}");
+            let text = format!("<{tag}>").repeat(1000) + "      ";
+            assert!(super::harmless(text.as_bytes(), 1002 * 1007).is_none(), "{tag}");
+            assert!(super::harmless(text.to_uppercase().as_bytes(), 1002 * 1007).is_none(), "{tag}");
+            assert!(super::harmless(text.as_bytes(), 1010 * 1010).is_some(), "{tag}");
         }
     }
 

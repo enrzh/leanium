@@ -51,9 +51,10 @@ impl State {
 
     /// Whether markup may be parsed: not if that makes too many nodes, or
     /// takes too long, as nothing can stop the parser.
-    pub fn may_parse(&mut self, html: &str) -> bool {
+    /// Returns how many were counted.
+    pub fn may_parse(&mut self, html: &str) -> Option<usize> {
         let most = self.limits.nodes_per_task;
-        crate::markup::estimate(html, most).is_some_and(|nodes| self.may_create(nodes))
+        crate::markup::estimate(html, most).filter(|&nodes| self.may_create(nodes))
     }
 }
 

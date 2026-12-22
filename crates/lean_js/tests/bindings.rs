@@ -111,3 +111,31 @@ fn cached_answers_are_never_stale() {
         ],
     );
 }
+
+/// Known lists and lengths follow the moves of single nodes; whatever order
+/// things happen in, they are what a walk over the siblings finds.
+#[test]
+fn followed_lists_stay_right() {
+    let (mut js, _) = page("<ul id=l></ul><ul id=m></ul>");
+    let source = "
+        const pick = (n) => (seed = seed * 16807 % 2147483647) % n; let seed = 11, bad = '';
+        const walk = (p, elements) => { const r = []; for (let c = p.firstChild; c; c = c.nextSibling) if (!elements || c.nodeType === 1) r.push(c); return r; };
+        const all = []; for (let i = 0; i < 60; i++) { const n = i % 3 ? document.createElement('li') : document.createTextNode('t' + i); all.push(n); }
+        const lists = [l.childNodes, l.children, m.childNodes, m.children];
+        const same = (list, want) => list.length === want.length && want.every((n, i) => list[i] === n) && list[want.length] === undefined;
+        for (let round = 0; round < 4000 && !bad; round++) {
+          const p = pick(2) ? l : m, n = all[pick(60)], kids = p.childNodes;
+          switch (pick(8)) {
+            case 0: n.remove(); break;
+            case 1: p.appendChild(n); break;
+            case 2: { const f = document.createDocumentFragment(); f.append(n, all[pick(60)]); p.prepend(f); break; }
+            case 3: if (n.parentNode === p) p.replaceChild(all[pick(60)], n); break;
+            case 4: if (!pick(20)) p.textContent = ''; break;
+            default: p.insertBefore(n, kids[pick(kids.length + 1)] ?? null);
+          }
+          if (pick(3)) { const at = pick(30), i = pick(4); if (lists[i][at] !== walk(i < 2 ? l : m, i % 2)[at]) bad = 'item ' + round; }
+          if (!pick(4)) lists.forEach((list, i) => { if (!same(list, walk(i < 2 ? l : m, i % 2))) bad = 'list ' + i + ' ' + round; });
+        }
+        bad";
+    assert_eq!(run(&mut js, source), "");
+}

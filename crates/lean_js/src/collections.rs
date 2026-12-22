@@ -94,6 +94,46 @@ impl Snapshot {
     }
 }
 
+/// Child lists up to this length are kept in step with changes in the middle.
+const MAX_FOLLOWED: usize = 4096;
+
+impl Snapshot {
+    /// Applies the move of one node, if that is cheap.
+    fn follow(&mut self, doc: &Document, child: NodeId, from: Option<NodeId>, to: Option<NodeId>) -> bool {
+        let elements = match self.key.kind {
+            Kind::ChildNodes => false,
+            Kind::Children => true,
+            _ => return false,
+        };
+        let root = Some(self.key.root);
+        if (from != root && to != root) || (elements && !doc.is_element(child)) {
+            return true;
+        }
+        let nodes = &mut self.nodes;
+        let small = nodes.len() <= MAX_FOLLOWED;
+        let place = |nodes: &[NodeId], n: NodeId| match nodes {
+            [.., last] if *last == n => Some(nodes.len() - 1),
+            _ if small => nodes.iter().position(|&x| x == n),
+            _ => None,
+        };
+        if from == root {
+            let Some(at) = place(nodes, child) else { return false };
+            nodes.remove(at);
+        }
+        if to == root {
+            let next = if elements { doc.next_element_sibling(child) } else { doc.next_sibling(child) };
+            match next {
+                None => nodes.push(child),
+                Some(next) => {
+                    let Some(at) = place(nodes, next) else { return false };
+                    nodes.insert(at, child);
+                }
+            }
+        }
+        true
+    }
+}
+
 /// A position in a child list: the node at `index`, valid for one tree version.
 #[derive(Clone, Copy)]
 struct Cursor {
@@ -131,6 +171,10 @@ pub(crate) struct Collections {
     cursor: Option<Cursor>,
     /// The last counted length of a child list.
     length: Option<(Key, u64, u32)>,
+    /// Nodes passed on walks since the last snapshot made instead of one, and
+    /// what that one cost.
+    walked: usize,
+    walk_budget: usize,
     /// Names used by tag and class collections; keys hold an index into this.
     args: Vec<Atom>,
     arg_index: FastMap<Atom, u32>,
@@ -175,6 +219,34 @@ impl Collections {
         self.snapshots.clear();
         self.cursor = None;
         self.length = None;
+    }
+
+    /// Keeps what is known about child lists when one node has moved, which
+    /// took the tree from version `before` to the next: loops that sort or
+    /// append rows look at the list after every step.
+    #[inline]
+    pub fn child_moved(&mut self, doc: &Document, before: u64, child: NodeId, from: Option<NodeId>, to: Option<NodeId>) {
+        let after = before + 1;
+        for s in &mut self.snapshots {
+            if s.tree_version == before && s.follow(doc, child, from, to) {
+                s.tree_version = after;
+            }
+        }
+        if let Some((key, version, n)) = &mut self.length {
+            if *version == before && *n > 0 {
+                *version = after;
+                if key.kind == Kind::ChildNodes || doc.is_element(child) {
+                    *n -= u32::from(from == Some(key.root));
+                    *n += u32::from(to == Some(key.root));
+                }
+            }
+        }
+        if let Some(cursor) = &mut self.cursor {
+            let root = Some(cursor.key.root);
+            if cursor.tree_version == before && from != root && to != root {
+                cursor.tree_version = after;
+            }
+        }
     }
 
     fn object_slot(key: Key) -> usize {
@@ -300,10 +372,11 @@ const WALK: u32 = 256;
 /// The node at `index`.
 ///
 /// Child lists are not snapshotted for each change of the tree: a loop that
-/// moves nodes and looks at `list[i]` in between would copy the list for every
-/// step. Instead a fresh snapshot is used if there is one, else the position is
-/// found by walking from the start or from the last position. Only repeated
-/// reads of a far index in an unchanged tree make a snapshot.
+/// changes nodes and looks at `list[i]` in between would copy the list for
+/// every step. Instead a fresh snapshot is used if there is one (they follow
+/// moves of single nodes), else the position is found by walking from the start
+/// or from the last position. Repeated reads of a far index make a snapshot,
+/// at the latest when the walks have cost as much as the last one.
 pub(crate) fn item(state: &mut State, key: Key, index: u32) -> Option<NodeId> {
     let direct = matches!(key.kind, Kind::ChildNodes | Kind::Children);
     if !direct {
@@ -344,7 +417,18 @@ pub(crate) fn item(state: &mut State, key: Key, index: u32) -> Option<NodeId> {
         Some(cur) if cur.tree_version == version => {
             return with_nodes(state, key, |n| n.get(index as usize).copied());
         }
-        _ => (0, first(&state.doc)?),
+        outdated => {
+            let c = &mut state.collections;
+            if outdated.is_some() && index > 8 {
+                c.walked += index as usize;
+                if c.walked > c.walk_budget {
+                    let (found, len) = with_nodes(state, key, |n| (n.get(index as usize).copied(), n.len()));
+                    (state.collections.walked, state.collections.walk_budget) = (0, len);
+                    return found;
+                }
+            }
+            (0, first(&state.doc)?)
+        }
     };
     while at < index {
         node = next(&state.doc, node)?;

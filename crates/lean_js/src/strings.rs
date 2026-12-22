@@ -153,8 +153,9 @@ impl ValueEntry {
 /// Caches that let repeated DOM calls skip hashing, copying and allocation.
 /// All are bounded and only hold strings.
 pub(crate) struct StringCaches {
-    /// Name string -> atom, indexed by V8's string hash.
-    names: Vec<Option<(Slot<v8::String>, Atom)>>,
+    /// Name string -> atom, indexed by V8's string hash. The number counts
+    /// other string objects with the same contents.
+    names: Vec<Option<(Slot<v8::String>, Atom, u8)>>,
     /// The address of a name string -> its slot in `names`. Only a hint: the
     /// garbage collector moves strings, so the slot has to be compared.
     known: Vec<u16>,
@@ -186,7 +187,7 @@ impl StringCaches {
 
     pub fn clear(&mut self, isolate: &mut v8::Isolate) {
         let old = std::mem::replace(self, Self::new());
-        let names = old.names.into_iter().flatten().map(|(name, _)| name);
+        let names = old.names.into_iter().flatten().map(|(name, ..)| name);
         let values = old.values.into_iter().filter_map(|v| v.value);
         for slot in names.chain(values).chain(old.tags.into_values()) {
             slot.release(isolate);
@@ -198,7 +199,7 @@ impl StringCaches {
     #[inline(always)]
     pub fn known_atom<'q>(&self, q: &Quick<'q>, name: Word<'q>) -> Option<Atom> {
         let at = self.known[known_slot(name.address())] as usize;
-        let (cached, atom) = self.names[at % NAME_SLOTS].as_ref()?;
+        let (cached, atom, _) = self.names[at % NAME_SLOTS].as_ref()?;
         (cached.word(q) == name).then_some(*atom)
     }
 
@@ -235,20 +236,22 @@ impl StringCaches {
     ) -> Option<Atom> {
         let key: v8::Local<v8::Name> = name.into();
         let slot = key.get_identity_hash().get() as u32 as usize % NAME_SLOTS;
-        if let Some((cached, atom)) = &self.names[slot] {
+        if let Some((cached, atom, _)) = &self.names[slot] {
             if cached.is(name) {
                 self.known[known_slot(ffi::address(name))] = slot as u16;
                 return Some(*atom);
             }
         }
-        let cached_atom = self.names[slot].as_ref().map(|(_, atom)| *atom);
+        let mut entry = self.names[slot].as_mut();
         let absent = &mut self.absent;
         let (atom, cacheable) = with_str(scope, name, |s| {
             // The same name as a different string object, such as one made
-            // by concatenation: the slot's atom answers without hashing.
-            if let Some(known) = cached_atom {
-                if doc.atom_str(known) == s {
-                    return (Some(known), false);
+            // by concatenation: the slot's atom answers without hashing. If
+            // that happens often, this object may be the one that is in use.
+            if let Some((_, known, others)) = &mut entry {
+                if doc.atom_str(*known) == s {
+                    *others = others.wrapping_add(1) % 16;
+                    return (Some(*known), *others == 0);
                 }
             }
             let upper = s.bytes().any(|b| b.is_ascii_uppercase());
@@ -271,8 +274,8 @@ impl StringCaches {
         let atom = atom?;
         if cacheable {
             self.known[known_slot(ffi::address(name))] = slot as u16;
-            let old = self.names[slot].replace((Slot::new(scope, name), atom));
-            if let Some((old, _)) = old {
+            let old = self.names[slot].replace((Slot::new(scope, name), atom, 0));
+            if let Some((old, ..)) = old {
                 old.release(scope);
             }
         }

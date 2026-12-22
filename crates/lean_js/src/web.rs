@@ -75,9 +75,7 @@ fn finish(scope: &mut v8::PinScope, outcome: Outcome) {
 /// Parses markup by the rules for the content of `node`; for the document and
 /// for fragments, those of a `body`.
 fn parse(shared: &Shared, state: &mut State, node: NodeId, html: &str, scripts: bool) -> Option<Vec<NodeId>> {
-    if !state.may_parse(html) {
-        return None;
-    }
+    let counted = state.may_parse(html)?;
     let doc = &state.doc;
     let known = if doc.is_element(node) {
         Some(node)
@@ -85,7 +83,7 @@ fn parse(shared: &Shared, state: &mut State, node: NodeId, html: &str, scripts: 
         doc.document_element().and_then(|e| doc.last_element_child(e))
     };
     let context = known.unwrap_or_else(|| state.doc.create_element("body"));
-    let nodes = policy::parse_markup(shared, state, context, html, scripts);
+    let nodes = policy::parse_markup(shared, state, context, html, scripts, counted);
     if known.is_none() {
         // Cannot fail: it was made above and has no parent.
         let _ = state.doc.remove(context);
