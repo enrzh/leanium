@@ -685,6 +685,8 @@ mod tests {
             "jump",
             "scroll NaN",
             "idle -1",
+            "drag-size 1 2 3 4",
+            "drag-size 800 600 700 600 0",
         ] {
             let e = parse(&format!("wait-loaded\n{bad}")).unwrap_err();
             assert!(e.starts_with("line 2:"), "{e}");

@@ -866,6 +866,44 @@ fn the_old_state_stays_until_the_new_one_is_painted() {
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
 }
 
+#[test]
+fn many_sizes_in_a_row_end_with_the_last() {
+    let site = Site::new("sizes", &[("one.html", "<div style='width:50%;height:100px;background:#ff0000'></div>")]);
+    let mut t = Bench::new(1.0);
+    t.open(&site.url("one.html"));
+    for i in 0..60 {
+        t.size = (600 - 5 * i, 400 - 2 * i);
+        t.pixels = vec![0; (t.size.0 * t.size.1) as usize];
+        t.b.resize(t.size, 1.0, Instant::now());
+        t.frame();
+        assert!(t.b.next_wakeup(Instant::now()).is_some());
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    t.settle();
+    assert_eq!(t.color(148.0, 50.0, 1.0), 0xff0000);
+    assert_eq!(t.color(156.0, 50.0, 1.0), 0xffffff);
+}
+
+#[test]
+fn browsing_data_goes_with_two_presses() {
+    let (url, log) = keeping_server();
+    let took = || std::mem::take(&mut *log.lock().unwrap());
+    let mut w = Bench::new(1.0);
+    w.open(&url);
+    took();
+    let keys = if cfg!(target_os = "macos") { "cmd+shift+Backspace" } else { "ctrl+shift+Backspace" };
+    w.key(keys);
+    assert!(w.b.window_title().contains("again"), "{}", w.b.window_title());
+    w.open(&url);
+    assert_eq!(took(), [], "nothing is gone yet");
+    w.key(keys);
+    assert_eq!(w.b.window_title(), "kept");
+    // It is deleted on another thread.
+    std::thread::sleep(Duration::from_millis(300));
+    w.open(&url);
+    assert_eq!(took().first(), Some(&("/".to_owned(), false)));
+}
+
 /// Counts what arrives. Everything may be kept for an hour.
 fn keeping_server() -> (String, Arc<std::sync::Mutex<Vec<(String, bool)>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
