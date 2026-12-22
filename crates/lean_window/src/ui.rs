@@ -3,6 +3,7 @@
 //! Lengths are CSS px. The result is kept as pixels and drawn again only when
 //! something on it changes.
 
+use lean_mem::PageVec;
 use lean_paint::{
     render, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
     ImageStore, Point, Rect,
@@ -117,7 +118,7 @@ pub struct Toolbar {
     fonts: FontContext,
     images: ImageStore,
     request: FontRequest,
-    pixels: Box<[u32]>,
+    pixels: PageVec<u32>,
     size: (u32, u32),
     /// How far the address is scrolled to the left.
     shift: f32,
@@ -136,7 +137,7 @@ impl Toolbar {
             fonts: FontContext::new(),
             images: ImageStore::new(0),
             request: FontRequest::new([FontFamily::Generic(GenericFamily::SystemUi)]),
-            pixels: Box::default(),
+            pixels: PageVec::new(),
             size: (0, 0),
             shift: 0.0,
         }
@@ -326,7 +327,7 @@ impl Toolbar {
         rows: usize,
         width: f32,
         scale: f32,
-    ) -> (Box<[u32]>, (u32, u32)) {
+    ) -> (PageVec<u32>, (u32, u32)) {
         let height = rows as f32 * ROW;
         let mut l = DisplayList::new();
         l.fill_rect(Rect::new(0.0, 0.0, width, height), Color::rgb(118, 118, 118));
@@ -345,12 +346,12 @@ impl Toolbar {
         let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
         match render(&l, &self.images, &self.fonts, w, h, scale, Color::TRANSPARENT) {
             Ok(p) => (to_argb(p.data()), (w, h)),
-            Err(_) => (Box::default(), (0, 0)),
+            Err(_) => (PageVec::new(), (0, 0)),
         }
     }
 
     /// Draws lines of text on a dark panel. Returns the pixels and their size.
-    pub fn panel(&self, lines: &[String], scale: f32) -> (Box<[u32]>, (u32, u32)) {
+    pub fn panel(&self, lines: &[String], scale: f32) -> (PageVec<u32>, (u32, u32)) {
         let width = lines.iter().map(|l| self.width_of(l)).fold(0.0, f32::max) + 20.0;
         let height = lines.len() as f32 * 17.0 + 12.0;
         let mut l = DisplayList::new();
@@ -381,7 +382,7 @@ impl Toolbar {
             Color::TRANSPARENT,
         ) {
             Ok(p) => (to_argb(p.data()), size),
-            Err(_) => (Box::default(), (0, 0)),
+            Err(_) => (PageVec::new(), (0, 0)),
         }
     }
 }

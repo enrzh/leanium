@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_mem::MemoryPressure;
-use lean_net::{AddressSpace, Client, ClientConfig, Profile, ProfileMode};
+use lean_mem::{MemoryPressure, PageVec};
+use lean_net::{AddressSpace, ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_paint::Rect;
 use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
 use lean_shell::security::Initiator;
@@ -20,7 +20,7 @@ use lean_sys::{OsPressure, OsPressureConfig, PressureLevel};
 use crate::clipboard;
 use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
-use crate::lifecycle::{Picture, Rest, Return, TabState, HELD, STEP, TEND};
+use crate::lifecycle::{Picture, Rest, Return, TabState, HELD, STEP, SWEEP, TEND};
 use crate::page::{Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::scene::Scene;
@@ -39,6 +39,8 @@ use crate::urlbar::{interpret, LineEdit, Motion};
 const RESIZE_BEAT: Duration = Duration::from_millis(33);
 /// After this long without movement, tiles outside the view are dropped.
 const TIDY_DELAY: Duration = Duration::from_secs(2);
+/// Time for pressing the keys that delete browsing data once more.
+const CLEAR_AGAIN: Duration = Duration::from_secs(4);
 /// Time between frames of the loading indicator.
 const LOADING_FRAME: Duration = Duration::from_millis(50);
 /// After scrolling, the page learns what is under the pointer once it has
@@ -352,7 +354,7 @@ impl Tiles {
 
 /// The debug panel as drawn last.
 struct Panel {
-    pixels: Box<[u32]>,
+    pixels: PageVec<u32>,
     size: (u32, u32),
     drawn: Instant,
 }
@@ -428,6 +430,8 @@ pub struct Browser {
     prefetch: bool,
     resize_at: Option<Instant>,
     tidy_at: Option<Instant>,
+    /// The keys that delete browsing data were pressed once.
+    clear_until: Option<Instant>,
     loading_at: Option<Instant>,
     input_at: Option<Instant>,
     panel_on: bool,
@@ -516,6 +520,7 @@ impl Browser {
             prefetch: true,
             resize_at: None,
             tidy_at: None,
+            clear_until: None,
             loading_at: None,
             input_at: None,
             panel_on: false,
@@ -608,6 +613,7 @@ impl Browser {
             self.moving().then_some(now),
             self.resize_at,
             self.tidy_at,
+            self.clear_until,
             self.loading_at,
             self.hover_at,
             self.shown().and_then(|s| s.wheel.front()).map(|w| w.1),
@@ -758,7 +764,7 @@ impl Browser {
         for (_, t) in self.tabs.iter_mut().enumerate().filter(|(i, _)| *i != self.active) {
             let Some(s) = t.shown.as_ref().filter(|_| t.loading.is_none()) else { continue };
             match to {
-                TabState::Frozen if !t.frozen => drop(s.page.send(Command::Freeze)),
+                TabState::Frozen if !t.frozen => s.page.freeze(true),
                 TabState::Discarded if !s.posted => s.page.part(),
                 _ => {}
             }
@@ -767,6 +773,9 @@ impl Browser {
 
     /// The window title.
     pub fn window_title(&self) -> String {
+        if self.clear_until.is_some() {
+            return "Press again to delete cookies and all cached data".into();
+        }
         self.tab()
             .map(|t| t.title())
             .filter(|t| !t.is_empty())
@@ -842,7 +851,7 @@ impl Browser {
             return;
         }
         let area = PxRect::new(0, 0, area.w, area.h);
-        let mut pixels = vec![0; area.w as usize * area.h as usize];
+        let mut pixels = PageVec::<u32>::zeroed(area.w as usize * area.h as usize);
         let mut f = Frame { pixels: &mut pixels, width: area.w, height: area.h };
         compose(&mut f, area, &mut self.tiles, &s.info, view);
         if let Some(bar) = scrollbar(area, view.y, s.info.content_px.1 as i32, self.scale) {
@@ -918,7 +927,7 @@ impl Browser {
         }
         self.tabs.remove(index);
         self.swept = false;
-        self.tend_at = now + TEND;
+        self.tend_at = now + SWEEP;
         if self.tabs.is_empty() {
             self.active = 0;
             self.toolbar_dirty = true;
@@ -1039,6 +1048,18 @@ impl Browser {
         self.shared.client.profile().flush();
     }
 
+    /// Deletes cookies, caches and everything else that sites have left. Open
+    /// pages stay as they are.
+    pub fn clear_data(&self) {
+        let shared = self.shared.clone();
+        // The disk may be slow.
+        let _ = std::thread::Builder::new().name("clear".into()).spawn(move || {
+            if let Err(e) = lean_shell::clear_data(&shared.client, ClearWhat::All, None) {
+                eprintln!("leanium-window: cannot delete browsing data: {e}");
+            }
+        });
+    }
+
     /// Gives up the load in progress.
     pub fn stop(&mut self) {
         if let Some(t) = self.tabs.get_mut(self.active) {
@@ -1120,6 +1141,9 @@ impl Browser {
             self.refresh_tiles();
             lean_sys::release_free_memory();
         }
+        if self.clear_until.is_some_and(|t| now >= t) {
+            self.clear_until = None;
+        }
         if now >= self.tend_at {
             self.tend(now);
         }
@@ -1141,7 +1165,15 @@ impl Browser {
         } else if self.relieve(level, now) {
             self.tend_at = now + STEP;
         }
-        if level != PressureLevel::None || !std::mem::replace(&mut self.swept, true) {
+        let swept = std::mem::replace(&mut self.swept, true);
+        if !swept && level == PressureLevel::None && !self.moving() {
+            // Heaps of pages that are gone have left their mark on the ones
+            // that share memory with them.
+            if let Some(s) = self.shown().filter(|s| s.page.quiet()) {
+                s.page.relieve(MemoryPressure::Critical);
+            }
+        }
+        if level != PressureLevel::None || !swept {
             lean_sys::release_free_memory();
         }
     }
@@ -1151,7 +1183,12 @@ impl Browser {
     fn relieve(&mut self, level: PressureLevel, now: Instant) -> bool {
         let critical = level == PressureLevel::Critical;
         if !std::mem::replace(&mut self.trimmed, true) {
-            self.shared.client.trim_idle(if critical { MemoryPressure::Critical } else { MemoryPressure::Moderate });
+            let pressure = if critical { MemoryPressure::Critical } else { MemoryPressure::Moderate };
+            lean_shell::relieve(pressure, Some(&self.shared.client), None);
+            // Hidden pages have dropped their caches when they were left.
+            if let Some(s) = self.shown() {
+                s.page.relieve(pressure);
+            }
             if !self.moving() {
                 self.shared.raster.trim();
                 self.prefetch = false;
@@ -1163,7 +1200,7 @@ impl Browser {
         if let Some(t) = oldest(&mut self.tabs, active, now, |t| !t.frozen) {
             t.held = Some(now + HELD);
             if let Some(s) = &t.shown {
-                s.page.send(Command::Freeze);
+                s.page.freeze(critical);
             }
             return true;
         }
@@ -1936,6 +1973,11 @@ impl Browser {
                 self.panel = None;
                 self.dirty = true;
             }
+            // It cannot be undone, so it takes two.
+            Key::Backspace if mods.primary() && mods.shift => match self.clear_until.take() {
+                Some(_) => self.clear_data(),
+                None => self.clear_until = Some(now + CLEAR_AGAIN),
+            },
             Key::Tab if mods.ctrl => {
                 let step = if mods.shift { count - 1 } else { 1 };
                 self.select_tab((self.active + step) % count, now);

@@ -24,13 +24,15 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use lean_mem::{decompress, Codec, Compressor};
+use lean_mem::{decompress, Codec, Compressor, PageVec};
 use lean_shell::session::FormValue;
 
 use crate::tiles::{Frame, PxRect};
 
 /// Time between two looks at the memory while there is enough.
 pub(crate) const TEND: Duration = Duration::from_secs(10);
+/// Time from closing a tab to looking for what it has left.
+pub(crate) const SWEEP: Duration = Duration::from_secs(3);
 /// Time for a step to have an effect before the next one is taken.
 pub(crate) const STEP: Duration = Duration::from_millis(250);
 /// A page that must stay as it is is asked again after this time.
@@ -89,12 +91,12 @@ pub(crate) struct Picture {
     /// The scroll position in device pixels.
     pub scroll: (i32, i32),
     /// Compressed strips; empty until that is done, and if it does not help.
-    strips: Arc<OnceLock<Vec<(Codec, Box<[u8]>)>>>,
+    strips: Arc<OnceLock<Vec<(Codec, PageVec<u8>)>>>,
 }
 
 impl Picture {
     /// Keeps `pixels`, rows of `size.0`. Another thread compresses them.
-    pub fn new(pixels: Vec<u32>, size: (i32, i32), scroll: (i32, i32)) -> Picture {
+    pub fn new(pixels: PageVec<u32>, size: (i32, i32), scroll: (i32, i32)) -> Picture {
         let strips = Arc::new(OnceLock::new());
         let done = strips.clone();
         let width = size.0.max(1) as usize;
@@ -136,7 +138,7 @@ impl Picture {
     }
 }
 
-fn pack(pixels: &[u32], width: usize) -> Option<Vec<(Codec, Box<[u8]>)>> {
+fn pack(pixels: &[u32], width: usize) -> Option<Vec<(Codec, PageVec<u8>)>> {
     let mut packer = Compressor::new();
     let (mut bytes, mut out, mut total) = (Vec::new(), Vec::new(), 0);
     let mut strips = Vec::new();
@@ -149,7 +151,7 @@ fn pack(pixels: &[u32], width: usize) -> Option<Vec<(Codec, Box<[u8]>)>> {
         if total > MAX_PICTURE {
             return None;
         }
-        strips.push((codec, out.as_slice().into()));
+        strips.push((codec, PageVec::from(out.as_slice())));
     }
     Some(strips)
 }
@@ -171,7 +173,7 @@ mod tests {
     fn pictures_come_back() {
         let (w, h) = (300, 150);
         let pixels: Vec<u32> = (0..w * h).map(|i| (i / 40 * 0x01_0203) as u32).collect();
-        let p = Picture::new(pixels.clone(), (w, h), (0, 5));
+        let p = Picture::new(pixels.iter().copied().collect(), (w, h), (0, 5));
         let out = drawn(&p, w, h).unwrap();
         assert!(out[..(w * 10) as usize].iter().all(|v| *v == 7));
         assert_eq!(out[(w * 10) as usize..], pixels);

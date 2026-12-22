@@ -8,8 +8,11 @@
 //! Tiles that are not on screen are kept packed: pages compress 12 to 44 times
 //! with LZ4, which takes 0.05 ms per tile on a raster thread, and 0.1 ms to
 //! unpack when the tile comes into view.
+//!
+//! Both are on memory of their own ([`PageVec`]), so that dropping a tile gives
+//! its memory back to the system and not to the allocator.
 
-use lean_mem::{decompress, BudgetedCache, Codec, Compressor};
+use lean_mem::{decompress, BudgetedCache, Codec, Compressor, PageVec};
 use lean_paint::Pixmap;
 
 use crate::scene::Spot;
@@ -45,9 +48,9 @@ pub enum Pixels {
     /// All pixels are equal; blank parts of pages cost nothing.
     Solid(u32),
     /// Row by row.
-    Bitmap(Box<[u32]>),
+    Bitmap(PageVec<u32>),
     /// Premultiplied RGBA bytes, compressed.
-    Packed(Codec, Box<[u8]>),
+    Packed(Codec, PageVec<u8>),
 }
 
 /// A painted tile.
@@ -63,12 +66,13 @@ pub struct Tile {
 }
 
 /// Converts premultiplied RGBA bytes to `0xAARRGGBB` words.
-pub(crate) fn to_argb(rgba: &[u8]) -> Box<[u32]> {
-    rgba.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b]))
-        .collect()
+pub(crate) fn to_argb(rgba: &[u8]) -> PageVec<u32> {
+    let from = rgba.as_chunks::<4>().0;
+    let mut out = PageVec::<u32>::zeroed(from.len());
+    for (to, &[r, g, b, a]) in out.iter_mut().zip(from) {
+        *to = u32::from_be_bytes([a, r, g, b]);
+    }
+    out
 }
 
 impl Tile {
@@ -88,7 +92,7 @@ impl Tile {
             if dense {
                 Pixels::Bitmap(to_argb(pixmap.data()))
             } else {
-                Pixels::Packed(codec, out.as_slice().into())
+                Pixels::Packed(codec, PageVec::from(out.as_slice()))
             }
         } else {
             Pixels::Bitmap(to_argb(pixmap.data()))
@@ -530,7 +534,7 @@ mod tests {
             width: TILE,
             height: TILE,
             dense: false,
-            pixels: Pixels::Bitmap(vec![value; (TILE * TILE) as usize].into()),
+            pixels: Pixels::Bitmap((0..TILE * TILE).map(|_| value).collect()),
         }
     }
 
@@ -597,7 +601,7 @@ mod tests {
         let (Pixels::Bitmap(a), Pixels::Bitmap(b)) = (&packed.pixels, &Tile::new(&p, None).pixels) else {
             panic!("not unpacked");
         };
-        assert_eq!(a, b);
+        assert_eq!(a[..], b[..]);
         // Noise stays as it is.
         for (i, v) in p.data_mut().iter_mut().enumerate() {
             *v = (i * i * 31 % 251) as u8;

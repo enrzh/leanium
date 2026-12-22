@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_net::{Profile, ProfileMode};
+use lean_net::{ClearWhat, Client, ClientConfig, Profile, ProfileMode};
 use lean_window::input::{Key, Mods};
 use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
@@ -39,6 +39,7 @@ usage: leanium-window [OPTIONS] [URL]
   --profile DIR       keep cookies and the HTTP cache there instead of in the
                       user's data directory
   --incognito         keep nothing; the default with --script
+  --clear-data        delete cookies, caches and all else in the profile, then quit
   --script FILE       run a script (see lean_window::script), then quit
   --offscreen         with --script: do not open a window
 
@@ -53,6 +54,7 @@ struct Args {
     offscreen: bool,
     profile: Option<PathBuf>,
     incognito: bool,
+    clear_data: bool,
 }
 
 fn seconds(text: &str) -> Result<Duration, String> {
@@ -70,6 +72,7 @@ fn parse_args() -> Result<Args, String> {
         offscreen: false,
         profile: None,
         incognito: false,
+        clear_data: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -133,6 +136,7 @@ fn parse_args() -> Result<Args, String> {
             "--offscreen" => a.offscreen = true,
             "--profile" => a.profile = Some(value()?.into()),
             "--incognito" => a.incognito = true,
+            "--clear-data" => a.clear_data = true,
             "--help" | "-h" => return Err(String::new()),
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ => a.url = Some(arg),
@@ -143,6 +147,9 @@ fn parse_args() -> Result<Args, String> {
     }
     if a.incognito && a.profile.is_some() {
         return Err("--incognito keeps nothing, so it takes no --profile".into());
+    }
+    if a.clear_data && (a.incognito || a.script.is_some() || a.url.is_some()) {
+        return Err("--clear-data only takes --profile".into());
     }
     Ok(a)
 }
@@ -571,6 +578,19 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.clear_data {
+        let Some(profile) = args.options.profile.take() else { return ExitCode::from(1) };
+        let client = Client::new(ClientConfig { profile: Some(profile), ..ClientConfig::default() });
+        let done = lean_shell::clear_data(&client, ClearWhat::All, None);
+        client.profile().flush();
+        return match done {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("leanium-window: cannot delete browsing data: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if args.offscreen {
         let script = args.script.unwrap_or_default();
         return match offscreen::run(args.options, args.size, args.scale.unwrap_or(1.0), script) {

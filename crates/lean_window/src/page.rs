@@ -26,13 +26,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use lean_mem::MemoryPressure;
 use lean_net::Client;
 use lean_layout::{StickyBox, View};
 use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
     Arrived, Cancel, Command, FormValue, Hold, MouseKind, Navigation, Overlay, PageSession, SessionMemory, SessionOptions, Update,
 };
-use lean_shell::Viewport;
+use lean_shell::{relieve, Viewport};
 
 use crate::fixed;
 use crate::pages;
@@ -145,6 +146,10 @@ enum Request {
     Session(Command),
     FindLink(String),
     Part,
+    /// To freeze a hidden page; only if that cuts nothing short, unless forced.
+    Freeze(bool),
+    /// To give memory back.
+    Relieve(MemoryPressure),
 }
 
 #[derive(Default)]
@@ -264,6 +269,17 @@ impl PageHandle {
         self.request(Request::Part);
     }
 
+    /// Asks a hidden page to stop and to keep only what it cannot make again.
+    /// Without `force`, a page that waits for something goes on.
+    pub fn freeze(&self, force: bool) {
+        self.request(Request::Freeze(force));
+    }
+
+    /// Has the page give back what it can make again.
+    pub fn relieve(&self, pressure: MemoryPressure) {
+        self.request(Request::Relieve(pressure));
+    }
+
     /// Tells the page whether its tab is active.
     pub fn set_visible(&self, visible: bool) {
         self.mailbox.lock().wanted.1.clear();
@@ -348,7 +364,7 @@ fn run(
     viewport: Viewport,
     visible: bool,
     forms: Vec<FormValue>,
-    mailbox: &Mailbox,
+    mailbox: &Arc<Mailbox>,
     cancel: &Cancel,
     post: Post,
     fonts: &mut Fonts,
@@ -371,6 +387,13 @@ fn run(
     let Some(session) = PageSession::open(&mut arrived, fragment, fonts.take(), visible, cancel) else {
         return;
     };
+    let mut session = session;
+    let bell = mailbox.clone();
+    // Workers and other pages have sent something.
+    session.set_waker(Arc::new(move || {
+        bell.lock().news = true;
+        bell.wake.notify_one();
+    }));
     let now = Instant::now();
     let mut w = Worker {
         url: first,
@@ -563,7 +586,10 @@ impl Worker<'_, '_> {
             if self.unfilled {
                 continue;
             }
-            let quiet = !dirty && !animates && moved.is_none() && !self.session.is_fetching() && wake.is_none_or(|t| t > now + QUIET);
+            let quiet = !dirty && !animates && moved.is_none() && !self.session.is_fetching() && wake.is_none_or(|t| t > now + QUIET) && {
+                let waits = self.session.pending(Duration::ZERO);
+                waits.tasks + waits.fetches + waits.resources == 0
+            };
             if quiet {
                 if !self.forms.is_empty() {
                     // What scripts have not made by now will not come.
@@ -635,7 +661,6 @@ impl Worker<'_, '_> {
                         self.unfilled = true;
                     }
                 }
-                let freeze = matches!(command, Command::Freeze);
                 let frozen = self.session.is_frozen();
                 let at_rest = matches!(command, Command::Resize(_)) && !self.visible;
                 self.session.command(command, now);
@@ -652,9 +677,16 @@ impl Worker<'_, '_> {
                         self.hide();
                     }
                 }
-                if freeze {
-                    self.froze();
+            }
+            Request::Freeze(force) => {
+                if force || self.session.can_freeze() {
+                    self.session.command(Command::Freeze, now);
                 }
+                self.froze();
+            }
+            Request::Relieve(pressure) => {
+                relieve(pressure, None, Some(&mut self.session));
+                self.report = true;
             }
             Request::Part => {
                 let hold = self.session.hold();
