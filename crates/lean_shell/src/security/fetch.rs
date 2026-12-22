@@ -1,20 +1,21 @@
 //! The gate every sub-resource and script request goes through, after "main
 //! fetch" and "HTTP fetch" of the Fetch standard.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{FetchCache, FetchOptions, FetchRedirect};
 use lean_net::{
-    AddressPolicy, Client, CookieContext, NetError, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS,
+    AddressPolicy, CacheMode, Client, CookieContext, NetError, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS,
 };
 use lean_style::Url;
 
 use super::csp::{declared_type, CspSubject, CspUse};
 use super::integrity::{integrity_matches, parse_integrity};
 use super::navigate::redirect_target;
-use super::origin::{is_trustworthy, process_number, Origin, ReferrerPolicy};
+use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
 use super::page::{element_nonce, short, PageSecurity};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
@@ -272,13 +273,42 @@ pub fn fetch_subresource(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<SubresourceResponse, String> {
-    run(client, page, request, timeout, max_bytes).map_err(|failure| match failure {
-        Failure::Refused(why) => {
-            page.warn(format!("{}: {why}", short(request.url.as_str())));
-            why
+    run(client, page, request, timeout, max_bytes, None).map_err(|failure| failure.tell(page, request))
+}
+
+/// A part of a response that passed all checks.
+pub(crate) enum Part<'a> {
+    /// The response, with the first part of its body or none.
+    Head(SubresourceResponse),
+    /// The next bytes.
+    Data(&'a [u8]),
+}
+
+/// The same as [`fetch_subresource`] for a response that is used while it
+/// arrives. If its integrity has to be checked, it comes in one piece. `false`
+/// from `sink` ends the request.
+pub(crate) fn stream_subresource(
+    client: &Client,
+    page: &PageSecurity,
+    request: &SubresourceRequest,
+    timeout: Duration,
+    max_bytes: usize,
+    sink: &mut dyn FnMut(Part) -> bool,
+) -> Result<(), String> {
+    run(client, page, request, timeout, max_bytes, Some(sink)).map(drop).map_err(|failure| failure.tell(page, request))
+}
+
+impl Failure {
+    /// Notes for the developer what a rule has forbidden.
+    fn tell(self, page: &PageSecurity, request: &SubresourceRequest) -> String {
+        match self {
+            Failure::Refused(why) => {
+                page.warn(format!("{}: {why}", short(request.url.as_str())));
+                why
+            }
+            Failure::Network(why) => why,
         }
-        Failure::Network(why) => why,
-    })
+    }
 }
 
 fn run(
@@ -287,6 +317,7 @@ fn run(
     request: &SubresourceRequest,
     timeout: Duration,
     max_bytes: usize,
+    mut sink: Option<&mut dyn FnMut(Part) -> bool>,
 ) -> Result<SubresourceResponse, Failure> {
     let deadline = Instant::now() + timeout;
     let own = &page.origin;
@@ -294,10 +325,17 @@ fn run(
     let (id, options) = page.complete_request(&mut request).unzip();
     let options: FetchOptions = options.unwrap_or_default();
     let request = &request;
-    if options.cache == FetchCache::OnlyIfCached {
-        // There is no telling what the cache holds without asking the server.
-        return refuse("nothing is known to be cached");
-    }
+    let cache_mode = match options.cache {
+        FetchCache::Default => page.cache_mode(),
+        FetchCache::NoStore => CacheMode::NoStore,
+        FetchCache::Reload => CacheMode::Reload,
+        FetchCache::NoCache => CacheMode::NoCache,
+        FetchCache::ForceCache => CacheMode::ForceCache,
+        FetchCache::OnlyIfCached if request.mode != RequestMode::SameOrigin => {
+            return refuse("only-if-cached needs the mode same-origin");
+        }
+        FetchCache::OnlyIfCached => CacheMode::OnlyIfCached,
+    };
     let mut url = request.url.clone();
     let mut method = request.method.clone();
     if ["CONNECT", "TRACE", "TRACK"].iter().any(|m| method.eq_ignore_ascii_case(m)) {
@@ -340,12 +378,12 @@ fn run(
             "data" => {}
             "file" => {
                 // A page in a file may show others next to it, but not read them.
-                if page.url.scheme() != "file" || request.mode != RequestMode::NoCors || connect {
+                if !page.local || own.is_opaque() && page.url.scheme() != "file" || request.mode != RequestMode::NoCors || connect {
                     return refuse("files cannot be read from here");
                 }
             }
             "http" | "https" => {
-                if page.url.scheme() == "file" && connect {
+                if page.local && connect {
                     return refuse("scripts of a local file may not use the network");
                 }
                 let same = own.is_origin_of(&url);
@@ -404,50 +442,87 @@ fn run(
         req.addresses = AddressPolicy::AtLeast(page.space);
         // A copy fetched for one site, origin or credentials mode is not for another.
         let asker = if cors { origin.as_str() } else { "-" };
-        let mut partition = format!("{}|{asker}|{include}", own.site());
-        let revalidate = match options.cache {
-            FetchCache::NoStore | FetchCache::Reload => {
-                // A place in the cache of its own, where nothing is yet.
-                partition.push_str(&format!("|{id:?}|{}", process_number()));
-                Some("no-cache")
-            }
-            FetchCache::NoCache => {
-                partition.push_str(&format!("|{id:?}|{}", process_number()));
-                Some("max-age=0")
-            }
-            _ => None,
-        };
-        if let Some(value) = revalidate.filter(|_| !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))) {
-            req.headers.push(("Cache-Control".into(), value.into()));
-        }
-        req.cache_partition = Some(partition);
-        let response = client.fetch(&req)?;
+        req.cache_partition = Some(format!("{}|{asker}|{include}", own.site()));
+        // Nobody finds what is kept for an origin that ends with the page.
+        req.disk_cache = !own.is_opaque();
+        req.cache_mode = cache_mode;
 
-        if cors {
-            cors_check(&response, &origin, include).map_err(Failure::Refused)?;
-        } else if tainting == Tainting::Opaque {
-            resource_policy_check(&response, own, &url).map_err(Failure::Refused)?;
-        }
-
-        let Some(next) = redirect_target(response.status, response.header("location"), &url) else {
-            let mut exposed = Vec::new();
+        // Decides by the status and the headers.
+        let judge = |response: &Response| {
             if cors {
-                exposed = tokens(&response, "access-control-expose-headers").unwrap_or_default();
-                exposed.iter_mut().for_each(|e| e.make_ascii_lowercase());
-                // With credentials the star is only a name.
-                exposed.retain(|e| e != "*" || request.credentials != Credentials::Include);
+                cors_check(response, &origin, include).map_err(Failure::Refused)?;
+            } else if tainting == Tainting::Opaque {
+                resource_policy_check(response, own, &url).map_err(Failure::Refused)?;
             }
-            break (response, exposed);
+            let Some(next) = redirect_target(response.status, response.header("location"), &url) else {
+                let mut exposed = Vec::new();
+                if cors {
+                    exposed = tokens(response, "access-control-expose-headers").unwrap_or_default();
+                    exposed.iter_mut().for_each(|e| e.make_ascii_lowercase());
+                    // With credentials the star is only a name.
+                    exposed.retain(|e| e != "*" || request.credentials != Credentials::Include);
+                }
+                return Ok(Verdict::Last { exposed, unfollowed: false });
+            };
+            match options.redirect {
+                FetchRedirect::Follow => Ok(Verdict::Leads(next)),
+                FetchRedirect::Error => refuse("redirected, which the request does not allow"),
+                FetchRedirect::Manual => Ok(Verdict::Last { exposed: Vec::new(), unfollowed: true }),
+            }
         };
-        match options.redirect {
-            FetchRedirect::Follow => {}
-            FetchRedirect::Error => return refuse("redirected, which the request does not allow"),
-            FetchRedirect::Manual => {
+        let (response, verdict) = match sink.as_deref_mut().filter(|_| !checks_integrity(request)) {
+            None => {
+                let response = client.fetch(&req)?;
+                let verdict = judge(&response)?;
+                (response, verdict)
+            }
+            Some(sink) => {
+                let sink = RefCell::new(sink);
+                let (verdict, passes) = (Cell::new(None), Cell::new(false));
+                let on_head = |head: &Response, _| {
+                    let judged = judge(head).and_then(|v| {
+                        let Verdict::Last { exposed, unfollowed } = &v else { return Ok(v) };
+                        if (200..300).contains(&head.status) {
+                            type_check(head, request.destination).map_err(Failure::Refused)?;
+                        }
+                        let tainting = if *unfollowed { Tainting::Opaque } else { tainting };
+                        let first = SubresourceResponse {
+                            response: head.clone(),
+                            tainting,
+                            redirected: redirects > 0,
+                            exposed: exposed.clone(),
+                        };
+                        page.note_response(request.destination, id, &first, &first.response.final_url, *unfollowed);
+                        passes.set((sink.borrow_mut())(Part::Head(first)));
+                        Ok(v)
+                    });
+                    let go_on = passes.get() || matches!(judged, Ok(Verdict::Leads(_)));
+                    verdict.set(Some(judged));
+                    go_on
+                };
+                let on_data = |data: &[u8]| !passes.get() || (sink.borrow_mut())(Part::Data(data));
+                let end = client.fetch_streaming(&req, on_head, on_data);
+                match (verdict.take(), end) {
+                    (Some(Err(refused)), _) => return Err(refused),
+                    (_, Err(e)) => return Err(e.into()),
+                    (None, _) => return Err(Failure::Network("there was no answer".into())),
+                    (Some(Ok(Verdict::Last { exposed, .. })), Ok(end)) => {
+                        // All of it was passed on.
+                        return Ok(SubresourceResponse { response: end.response, tainting, redirected: redirects > 0, exposed });
+                    }
+                    (Some(Ok(v)), Ok(end)) => (end.response, v),
+                }
+            }
+        };
+        let next = match verdict {
+            Verdict::Leads(next) => next,
+            Verdict::Last { exposed, unfollowed: true } => {
                 unfollowed = true;
                 tainting = Tainting::Opaque;
-                break (response, Vec::new());
+                break (response, exposed);
             }
-        }
+            Verdict::Last { exposed, .. } => break (response, exposed),
+        };
         let next = next.map_err(Failure::Network)?;
         redirects += 1;
         if redirects > MAX_REDIRECTS {
@@ -495,7 +570,22 @@ fn run(
     }
     let result = SubresourceResponse { response, tainting, redirected: redirects > 0, exposed };
     page.note_response(request.destination, id, &result, &result.response.final_url, unfollowed);
+    if let Some(sink) = sink {
+        sink(Part::Head(result.clone()));
+    }
     Ok(result)
+}
+
+/// What the head of a response means.
+enum Verdict {
+    /// A redirect to be followed.
+    Leads(Result<Url, String>),
+    Last { exposed: Vec<String>, unfollowed: bool },
+}
+
+/// Whether nothing of the body may be used before all of it was looked at.
+fn checks_integrity(request: &SubresourceRequest) -> bool {
+    request.integrity.iter().any(|i| !parse_integrity(i).is_empty())
 }
 
 fn has_credentials(url: &Url) -> bool {

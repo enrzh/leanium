@@ -42,7 +42,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{Activity, BroadcastGroup, InterruptHandle, MutationRecord, Mutations, Waker};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
-use lean_net::{AddressSpace, ClearWhat, Client, MemoryCookieJar};
+use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
 use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
@@ -59,7 +59,7 @@ use crate::feed::Edits;
 use crate::fonts;
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
-use crate::codestore::{clear_data, SiteCode};
+use crate::codestore::SiteCode;
 use crate::options::{Budget, LoadOptions, Viewport};
 use crate::page::{PageError, PendingFont, ResourceError};
 use crate::pool::Wake;
@@ -147,7 +147,7 @@ pub struct Navigation {
     /// The page that leads there; `None` if the user asked for it. See
     /// [`LoadOptions::initiator`].
     pub initiator: Option<Initiator>,
-    /// Past the cache: what is kept of the site is dropped first.
+    /// Past the cache, as [`LoadOptions::cache_mode`] with `Reload`.
     pub fresh: bool,
 }
 
@@ -356,9 +356,8 @@ impl Arrived {
     pub fn fetch(client: &Arc<Client>, to: &Navigation, mut options: SessionOptions) -> Result<Arrived, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
-        if to.fresh && matches!(url.scheme(), "http" | "https") {
-            // Fails if another process has the profile. Its copies are used then.
-            let _ = clear_data(client, ClearWhat::Cache, Some(url.as_str()));
+        if to.fresh {
+            options.load.cache_mode = CacheMode::Reload;
         }
         let load = &options.load;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };
@@ -368,12 +367,15 @@ impl Arrived {
             post: to.post.as_deref(),
             timeout: load.overall_deadline,
             max_bytes: load.max_document_bytes,
+            cache_mode: load.cache_mode,
         };
         let (response, space, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
         incoming.check(response.charset.as_deref()).map_err(failed)?;
         let url = Url::parse(&response.final_url).unwrap_or(url);
+        let security = PageSecurity::new(&url, &response.headers, space);
+        security.set_cache_mode(load.cache_mode_of_parts());
         Ok(Arrived {
-            security: PageSecurity::new(&url, &response.headers, space),
+            security,
             url,
             status: response.status,
             body: Some((incoming, response.charset)),
@@ -1236,7 +1238,7 @@ impl<'a> PageSession<'a> {
     /// Whether the page waits for something from the network.
     pub fn is_fetching(&self) -> bool {
         let scripts = match &self.engine {
-            Engine::Live(l) => l.in_flight() > 0 || !l.loaded(),
+            Engine::Live(l) => l.in_flight() > 0 || l.is_asking() || !l.loaded(),
             Engine::Still(_) => self.loading.is_some(),
         };
         scripts || self.assets.waiting()
@@ -1401,8 +1403,13 @@ impl<'a> PageSession<'a> {
         }
     }
 
-    /// Ends the page and gives the fonts back for the next one.
-    pub fn close(self) -> Option<FontContext> {
+    /// Ends the page and gives the fonts back for the next one. Script hears of
+    /// it and has a moment to send a last message with `navigator.sendBeacon`
+    /// or `keepalive`; these go on without the page, nothing else does.
+    pub fn close(mut self) -> Option<FontContext> {
+        if let (Engine::Live(l), Some(b), false) = (&mut self.engine, &self.bridge, self.frozen || self.cancel.is_cancelled()) {
+            l.leave(&format!("{}.leave()", b.name));
+        }
         if self.options.load.scripts.console {
             for warning in self.security.warnings() {
                 eprintln!("leanium: security: {}: {warning}", self.page_url);

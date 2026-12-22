@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use lean_net::{AddressPolicy, AddressSpace, Client, CookieContext, NetError, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
+use lean_net::{AddressPolicy, AddressSpace, CacheMode, Client, CookieContext, NetError, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
 use lean_style::Url;
 
 use super::csp::Policy;
@@ -58,8 +58,7 @@ pub(crate) fn fetch_document(
     url: &Url,
     initiator: Option<&Initiator>,
     mut post: Option<&[u8]>,
-    timeout: Duration,
-    max_bytes: usize,
+    (timeout, max_bytes, cache_mode): (Duration, usize, CacheMode),
     sink: &mut dyn FnMut(Piece) -> bool,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
@@ -82,6 +81,7 @@ pub(crate) fn fetch_document(
         let mut request = Request::get(current.as_str());
         request.timeout = Some(deadline.saturating_duration_since(Instant::now()));
         request.max_response_bytes = Some(max_bytes);
+        request.cache_mode = cache_mode;
         request.redirects = RedirectMode::Manual;
         request.addresses = initiator.map_or(AddressPolicy::Any, |i| AddressPolicy::AtLeast(i.space));
         // Its own top-level site. The copy fetched for a link on another site

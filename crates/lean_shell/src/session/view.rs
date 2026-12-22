@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms, Document, NodeId};
 use lean_js::{
     BroadcastGroup, CodeCache, CodeCacheKey, ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel,
-    ResponseInfo, Waker, WorkerRequest, WriteOutcome,
+    ResponseInfo, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_document, Change, LayoutResult, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point};
@@ -349,6 +349,30 @@ impl JsHost for LiveHost {
     // page that stays open is checked exactly like one rendered once.
     fn fetch_with(&mut self, request: FetchRequest, options: FetchOptions) -> Result<(), String> {
         self.shell.fetch_with(request, options)
+    }
+
+    fn abort_fetch(&mut self, id: u32) {
+        self.shell.abort_fetch(id)
+    }
+
+    fn knows_worker_origins(&mut self) -> bool {
+        self.shell.knows_worker_origins()
+    }
+
+    fn open_socket(&mut self, request: SocketRequest) -> Result<(), String> {
+        self.shell.open_socket(request)
+    }
+
+    fn send_socket(&mut self, id: u32, message: SocketMessage) {
+        self.shell.send_socket(id, message)
+    }
+
+    fn close_socket(&mut self, id: u32, code: Option<u16>, reason: &str) {
+        self.shell.close_socket(id, code, reason)
+    }
+
+    fn drop_socket(&mut self, id: u32) {
+        self.shell.drop_socket(id)
     }
 
     fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {

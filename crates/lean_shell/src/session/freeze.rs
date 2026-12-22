@@ -17,8 +17,8 @@ use super::{Before, Engine, PageSession, Update};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
     /// Something is on its way from the network: the page itself, its parts,
-    /// or an answer that a script waits for. (`lean_js` has no `WebSocket`
-    /// that opens, and no `EventSource`; once it does, those belong here.)
+    /// or an answer that a script waits for. Or something may come at any time,
+    /// as a `WebSocket` or an `EventSource` is open.
     Fetching,
     /// The page is about to be left, for example by a form that was sent.
     Leaving,
@@ -91,7 +91,8 @@ fn state_of(doc: &Document, node: NodeId) -> Option<ControlState> {
 impl PageSession<'_> {
     /// Why the page must stay as it is, if there is a reason.
     pub fn hold(&mut self) -> Option<Hold> {
-        if self.is_fetching() {
+        let connected = matches!(&self.engine, Engine::Live(l) if l.is_connected());
+        if self.is_fetching() || connected {
             return Some(Hold::Fetching);
         }
         if self.updates.iter().any(|u| matches!(u, Update::Navigate { .. } | Update::Reload(_))) {

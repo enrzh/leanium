@@ -10,6 +10,7 @@
 //! * `script`: answers for the script engine, and what script says about its
 //!   requests.
 //! * `navigate`: fetching the document.
+//! * `socket`: WebSockets.
 //!
 //! # Requests ahead of time
 //!
@@ -55,6 +56,7 @@ mod navigate;
 mod origin;
 mod page;
 mod script;
+mod socket;
 
 pub use csp::{CspSubject, CspUse, Policy};
 pub use fetch::{
@@ -62,7 +64,7 @@ pub use fetch::{
 };
 pub use integrity::integrity_matches;
 pub use navigate::{FormRules, Initiator};
-pub(crate) use fetch::preconnect;
+pub(crate) use fetch::{preconnect, stream_subresource, Part};
 pub(crate) use navigate::{fetch_document, Piece};
 pub use origin::{Origin, ReferrerPolicy};
 pub(crate) use page::element_nonce;

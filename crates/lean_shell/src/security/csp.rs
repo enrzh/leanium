@@ -284,12 +284,13 @@ fn parse_source(token: &str) -> Option<Source> {
     }))
 }
 
-/// A source with scheme `http` also stands for the secure variant.
+/// A source with scheme `http` also stands for the secure variant, and either
+/// for WebSockets.
 fn scheme_matches(source: &str, actual: &str) -> bool {
     source == actual
         || matches!(
             (source, actual),
-            ("http", "https") | ("ws", "wss" | "http" | "https") | ("wss", "https")
+            ("http", "https" | "ws" | "wss") | ("https", "wss") | ("ws", "wss" | "http" | "https") | ("wss", "https")
         )
 }
 
@@ -308,13 +309,11 @@ impl Source {
             Source::Scheme(s) => scheme_matches(s, url.scheme()),
             Source::Host(h) => h.matches(url, page, redirected),
             Source::SelfOrigin => {
-                let (Origin::Tuple { scheme: a, host: x, port: p }, Origin::Tuple { scheme: b, host: y, port: q }) =
-                    (page, &Origin::of(url))
-                else {
-                    return false;
-                };
-                let defaults = default_port(a) == Some(*p) && default_port(b) == Some(*q);
-                x == y && scheme_matches(a, b) && (p == q || defaults)
+                let Origin::Tuple { scheme, host, port } = page else { return false };
+                let (Some(actual), Some(there)) = (url.port_or_known_default(), url.host_str()) else { return false };
+                let to = url.scheme();
+                let defaults = default_port(scheme) == Some(*port) && default_port(to) == Some(actual);
+                host == there && scheme_matches(scheme, to) && (*port == actual || defaults)
             }
             _ => false,
         }

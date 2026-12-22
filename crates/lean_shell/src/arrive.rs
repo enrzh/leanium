@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use encoding_rs::{Decoder, Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252, X_USER_DEFINED};
 use lean_dom::atoms as a;
-use lean_net::{AddressSpace, Client, Response};
+use lean_net::{AddressSpace, CacheMode, Client, Response};
 use lean_style::Url;
 
 use crate::pool::Wake;
@@ -37,6 +37,7 @@ pub(crate) struct Ask<'a> {
     pub post: Option<&'a [u8]>,
     pub timeout: Duration,
     pub max_bytes: usize,
+    pub cache_mode: CacheMode,
 }
 
 /// The body of a document whose head is here. Dropping it ends the request.
@@ -57,7 +58,7 @@ impl Incoming {
         let wake = Wake::default();
         let (client, theirs) = (client.clone(), wake.clone());
         let (url, initiator, post) = (ask.url.clone(), ask.initiator.cloned(), ask.post.map(<[u8]>::to_vec));
-        let (timeout, max_bytes) = (ask.timeout, ask.max_bytes);
+        let limits = (ask.timeout, ask.max_bytes, ask.cache_mode);
         let thread = std::thread::spawn(move || {
             let send = |m| {
                 let sent = tx.send(m).is_ok();
@@ -70,7 +71,7 @@ impl Incoming {
                     Piece::Data(data) => Message::Data(data.to_vec()),
                 })
             };
-            let end = fetch_document(&client, &url, initiator.as_ref(), post.as_deref(), timeout, max_bytes, &mut sink);
+            let end = fetch_document(&client, &url, initiator.as_ref(), post.as_deref(), limits, &mut sink);
             send(Message::End(end));
         });
         match messages.recv() {

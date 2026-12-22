@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_dom::{atoms as a, Document, Namespace, NodeId};
-use lean_net::AddressSpace;
+use lean_net::{AddressSpace, CacheMode};
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
@@ -24,6 +24,10 @@ pub struct PageSecurity {
     pub(super) policies: Vec<Policy>,
     pub(super) referrer_policy: ReferrerPolicy,
     pub(super) space: AddressSpace,
+    /// The page came over https, or is a local file. For a worker, what holds
+    /// for the page.
+    pub(super) secure: bool,
+    pub(super) local: bool,
     /// `content` of the `<meta>` policies already in `policies`.
     seen_meta: Vec<String>,
     shared: Arc<Shared>,
@@ -34,6 +38,8 @@ struct Shared {
     warnings: Mutex<Vec<String>>,
     preflights: Mutex<Preflights>,
     script: Mutex<ScriptTables>,
+    /// How requests use the cache unless script says so, while the page loads.
+    cache: Mutex<CacheMode>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -67,9 +73,40 @@ impl PageSecurity {
             policies,
             referrer_policy,
             space,
+            secure: url.scheme() == "https",
+            local: url.scheme() == "file",
             seen_meta: Vec::new(),
             shared: Arc::default(),
         }
+    }
+
+    /// For the requests that a worker of this page makes with `fetch`,
+    /// `XMLHttpRequest`, `EventSource` and `WebSocket`, if its script came from
+    /// the network: the policies that came with it hold, not those of the page.
+    /// If it has none, those of the page do, which is stricter than the standard.
+    pub(crate) fn of_worker(&self, url: &Url, headers: &[(String, String)]) -> PageSecurity {
+        let own = PageSecurity::new(url, headers, Some(self.space));
+        let mut new = self.clone();
+        if own.enforced().next().is_some() {
+            new.policies.clear();
+        }
+        new.policies.extend(own.policies);
+        PageSecurity { url: own.url, referrer_policy: own.referrer_policy, ..new }
+    }
+
+    /// For a worker made from a `data:` URL: it has an origin of its own, which
+    /// is nobody's, and the policies of the page.
+    pub(crate) fn of_opaque_worker(&self) -> PageSecurity {
+        PageSecurity { origin: Origin::opaque(), url: Url::parse("data:,").unwrap_or(self.url.clone()), ..self.clone() }
+    }
+
+    /// Has the requests of the page use the cache like this from now on.
+    pub(crate) fn set_cache_mode(&self, mode: CacheMode) {
+        *lock(&self.shared.cache) = mode;
+    }
+
+    pub(super) fn cache_mode(&self) -> CacheMode {
+        *lock(&self.shared.cache)
     }
 
     /// For what a worker of this page imports, given where its script came from
@@ -123,7 +160,7 @@ impl PageSecurity {
     }
 
     pub(super) fn is_secure(&self) -> bool {
-        self.url.scheme() == "https"
+        self.secure
     }
 
     /// Notes a decision for the developer.

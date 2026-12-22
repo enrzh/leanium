@@ -16,6 +16,8 @@ const CODE_AFTER: Duration = Duration::from_secs(3);
 const CODE_SLICE: Duration = Duration::from_millis(5);
 /// When the page is left before that is done, the rest gets this long.
 const CODE_END: Duration = Duration::from_millis(100);
+/// What a page does when it is left ends after this time.
+const LEAVE: Duration = Duration::from_millis(50);
 /// If a hidden page still has work after a slice, it rests for this many.
 const HIDDEN_REST: u32 = 20;
 /// Workers that compute are looked after this often.
@@ -112,6 +114,12 @@ impl<'a> Live<'a> {
             .map_err(|e| e.to_string())
     }
 
+    /// Runs the last script of the page.
+    pub fn leave(&mut self, source: &str) {
+        self.renew();
+        self.d.enter_for(LEAVE, |js| js.eval(source, "leanium:session").map(drop));
+    }
+
     /// Gets ready to run the scripts of the document.
     pub fn begin_document(&mut self) {
         self.renew();
@@ -159,11 +167,19 @@ impl<'a> Live<'a> {
     /// Handles what has arrived and what is due, for about `slice` at most.
     pub fn turn(&mut self, slice: Duration, now: Instant) {
         self.d.mind_workers((self.activity != Activity::Active).then_some(minder::HIDDEN_BUSY));
-        if self.d.orders.in_flight > 0 || !self.d.answers.is_empty() {
+        // Before looking for what has arrived.
+        let rung = self.d.services.borrow().bell.hush();
+        if self.d.is_expecting() || !self.d.answers.is_empty() {
             self.renew();
             self.d.deliver();
             let end = now + slice;
-            while self.d.receive(Duration::ZERO) && Instant::now() < end {}
+            while self.d.receive(Duration::ZERO) {
+                if Instant::now() >= end {
+                    // There may be more, of which nobody tells again.
+                    self.d.services.borrow().bell.ring();
+                    break;
+                }
+            }
             self.d.run_ready_modules();
         }
         if self.course.is_some() {
@@ -181,16 +197,17 @@ impl<'a> Live<'a> {
         if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
             self.loaded = true;
             self.run(|js| js.fire_load());
+            self.d.security.set_cache_mode(CacheMode::Default);
             self.code = self.d.services.borrow().code.is_some().then(|| Instant::now() + CODE_AFTER);
         }
         if self.code.is_some_and(|at| at <= now) {
             self.keep_code(CODE_SLICE);
         }
+        self.stirred |= rung;
         if self.rest.is_some_and(|at| at > now) {
             return;
         }
         self.rest = None;
-        self.stirred |= self.d.services.borrow().bell.hush();
         if !(self.stirred || self.timer.is_some_and(|t| t <= now)) {
             return;
         }
@@ -201,7 +218,9 @@ impl<'a> Live<'a> {
             Ok(())
         });
         self.d.run_ready_modules();
-        self.stirred = !self.d.answers.is_empty();
+        // Script may have read what it was behind with.
+        let room = self.d.sockets.has_room(&self.d.js) || self.d.streams.has_room(&self.d.js);
+        self.stirred = !self.d.answers.is_empty() || room;
         self.timer = match state {
             IdleState::Idle => None,
             IdleState::DeadlineReached if self.activity != Activity::Active => {
@@ -229,7 +248,8 @@ impl<'a> Live<'a> {
             self.timer
         };
         let working = self.d.js.workers().iter().any(|w| w.busy_for().is_some());
-        for other in [self.code, working.then(|| now + MIND)].into_iter().flatten() {
+        let queued = self.d.streams.due().map(|after| now + after);
+        for other in [self.code, queued, working.then(|| now + MIND)].into_iter().flatten() {
             at = Some(at.map_or(other, |at| at.min(other)));
         }
         at
@@ -237,7 +257,7 @@ impl<'a> Live<'a> {
 
     /// Whether messages may arrive that nobody tells the owner of the page about.
     pub fn is_deaf(&self) -> bool {
-        !self.d.services.borrow().bell.has_outer() && !self.d.js.workers().is_empty()
+        !self.d.services.borrow().bell.has_outer() && (!self.d.js.workers().is_empty() || self.d.hears())
     }
 
     /// Stores code caches for about `most`, or plans to go on.
@@ -266,7 +286,9 @@ impl<'a> Live<'a> {
             _ => None,
         };
         if activity == Activity::Frozen {
-            // It would go on, and nobody would look after it.
+            self.d.end_sockets();
+            self.d.end_streams();
+            // They would go on, and nobody would look after them.
             self.stop_busy(Duration::ZERO, "the page was frozen");
         }
     }
@@ -292,7 +314,18 @@ impl<'a> Live<'a> {
         self.d.js.pending(within)
     }
 
-    /// Requests under way.
+    /// Whether script waits for the answer to a request.
+    pub fn is_asking(&self) -> bool {
+        self.d.streams.waiting() > 0
+    }
+
+    /// Whether the page is connected to a server that may send something at any
+    /// time.
+    pub fn is_connected(&self) -> bool {
+        self.d.hears()
+    }
+
+    /// Requests under way for scripts and style sheets.
     pub fn in_flight(&self) -> usize {
         self.d.orders.in_flight + usize::from(self.d.loading.as_ref().is_some_and(Loading::is_busy))
     }

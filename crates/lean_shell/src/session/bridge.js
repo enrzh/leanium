@@ -352,6 +352,16 @@
       });
     },
     seen(on) { visible = on; },
+    leave() {
+      const event = new window.Event('pagehide');
+      defineProperty(event, 'persisted', { value: false });
+      apply(send, window, [event]);
+      if (visible) {
+        visible = false;
+        apply(send, document, [new window.Event('visibilitychange', { bubbles: true })]);
+      }
+      api.fire('unload');
+    },
     travel(url, entry, hash) {
       const old = location.href;
       const state = states.get(entry) ?? null;

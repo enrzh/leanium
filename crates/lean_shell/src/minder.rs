@@ -9,6 +9,7 @@
 //! largest one is ended. The page hears of an `error` event in each case.
 
 use super::*;
+use lean_js::FetchWorker;
 
 /// A worker of a hidden page may compute for this long without a break.
 pub(super) const HIDDEN_BUSY: Duration = Duration::from_secs(30);
@@ -18,10 +19,17 @@ const EVERY: Duration = Duration::from_millis(100);
 /// takes a message and the one it says that it is at work, it looks idle.
 const CALM: Duration = Duration::from_millis(5);
 
+struct Rules {
+    /// For what the worker imports.
+    imports: Arc<PageSecurity>,
+    /// For what it asks for with `fetch` and the like.
+    requests: Arc<PageSecurity>,
+}
+
 #[derive(Default)]
 pub(super) struct Minder {
-    /// What the policies of a worker's own script allow it to import.
-    rules: HashMap<u32, Arc<PageSecurity>>,
+    /// What workers may do that go by other rules than the page.
+    rules: HashMap<u32, Rules>,
     /// Were told to end.
     stopped: HashSet<u32>,
     looked: Option<Instant>,
@@ -39,9 +47,26 @@ impl Driver<'_> {
                 continue;
             };
             let job = script_job(PageSecurity::worker_request(&request, url), self.opts);
-            let rules = self.minder.rules.get(&request.worker).unwrap_or(&self.security).clone();
+            let rules = self.minder.rules.get(&request.worker).map_or(&self.security, |r| &r.imports).clone();
             self.orders.send(Tag::Worker(request.id, request.worker, first), job, &rules);
         }
+    }
+
+    /// The rules for a request of a worker, or of the page itself. Those of a
+    /// worker from the network came with its script. One from a `blob:` or
+    /// `data:` URL has those of the page, but in the latter case an origin that
+    /// has nothing in common with any other.
+    pub(super) fn rules_of(&mut self, worker: Option<&FetchWorker>) -> Arc<PageSecurity> {
+        let Some(worker) = worker else { return self.security.clone() };
+        if let Some(rules) = self.minder.rules.get(&worker.id) {
+            return rules.requests.clone();
+        }
+        if !worker.is_opaque() || self.security.origin().is_opaque() {
+            return self.security.clone();
+        }
+        let own = Arc::new(self.security.of_opaque_worker());
+        self.minder.rules.insert(worker.id, Rules { imports: own.clone(), requests: own.clone() });
+        own
     }
 
     /// The text of a script for a worker.
@@ -65,7 +90,9 @@ impl Driver<'_> {
             if let Some(url) = url {
                 let own = PageSecurity::new(&url, &response.headers, None);
                 allow_eval = own.allows_eval() && own.allows_wasm();
-                self.minder.rules.insert(worker, Arc::new(self.security.for_worker(&url, &response.headers)));
+                let imports = Arc::new(self.security.for_worker(&url, &response.headers));
+                let requests = Arc::new(self.security.of_worker(&url, &response.headers));
+                self.minder.rules.insert(worker, Rules { imports, requests });
             }
         }
         // Scripts of workers are always UTF-8.
@@ -75,7 +102,7 @@ impl Driver<'_> {
 
     /// Whether the page is not finished because of a request or a worker.
     pub(super) fn awaits(&mut self) -> bool {
-        self.orders.awaited() > 0 || self.workers_work()
+        self.orders.awaited() > 0 || self.sockets.awaited() || self.workers_work()
     }
 
     /// Whether a worker starts, computes, or has a message to deal with, or the

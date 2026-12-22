@@ -25,7 +25,7 @@ use lean_js::{
     script_kind, FetchResponse, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
-use lean_net::Client;
+use lean_net::{CacheMode, Client};
 use lean_paint::FontContext;
 use lean_style::{SheetSet, StyleContext, Url};
 
@@ -36,7 +36,7 @@ use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
 use crate::script_host::{LayoutCost, Services, ShellHost};
 use crate::security::{
-    element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse,
+    element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse, Tainting,
 };
 
 /// The parser and the requests of the document itself.
@@ -50,6 +50,19 @@ use loading::{Loading, Orders};
 mod minder;
 
 use minder::Minder;
+
+/// Requests of script, and their answers bit by bit.
+#[path = "streams.rs"]
+mod streams;
+
+use streams::Streams;
+
+/// WebSockets.
+#[path = "sockets.rs"]
+mod sockets;
+
+pub(crate) use sockets::SocketOrder;
+use sockets::Sockets;
 
 /// The same driver for pages that stay alive.
 #[path = "live.rs"]
@@ -213,8 +226,6 @@ pub(crate) enum Tag {
     Module(String),
     /// A script or style sheet that a script inserted.
     Inserted(lean_js::ResourceRequest),
-    /// `fetch` or `XMLHttpRequest`.
-    Fetch(u32),
     /// A script of a worker, by number of request and worker; whether it is the first.
     Worker(u32, u32, bool),
     /// A script or module that the parser has not reached, by URL.
@@ -392,7 +403,11 @@ enum Answer {
     Resource(NodeId, bool),
     /// Requested URL; final URL and source.
     Module(String, Sourced),
+    /// The answer to a `fetch` as a whole, or in parts.
     Fetch(u32, Result<FetchResponse, String>),
+    Begin(u32, FetchResponse),
+    Data(u32, Vec<u8>),
+    End(u32, Result<(), String>),
     Worker(u32, Result<WorkerSource, String>),
 }
 
@@ -438,6 +453,8 @@ struct Driver<'a> {
     /// How many were answered.
     received: usize,
     minder: Minder,
+    streams: Streams,
+    sockets: Sockets,
     /// What is left of the time budget.
     left: Duration,
     report: ScriptReport,
@@ -532,6 +549,8 @@ impl<'a> Driver<'a> {
         };
         let early = loading.preloads.drain(..).map(|url| (url, None)).collect();
         let import_maps = std::mem::take(&mut loading.import_maps);
+        let bell = services.borrow().bell.clone();
+        let streams = Streams::new(&orders.client, &orders.budget, bell, opts.workers, !clock.skips());
         let mut d = Driver {
             watchdog: Watchdog::new(js.interrupt_handle()),
             js,
@@ -554,6 +573,8 @@ impl<'a> Driver<'a> {
             blocking: 0,
             received: 0,
             minder: Minder::default(),
+            streams,
+            sockets: Sockets::default(),
             left: opts.scripts.budget,
             report: ScriptReport::default(),
             mutations: Mutations::default(),
@@ -696,22 +717,8 @@ impl<'a> Driver<'a> {
             }
         }
         self.send_for_workers();
-        let requests = std::mem::take(&mut self.services.borrow_mut().requests);
-        for (request, patience) in requests {
-            let id = request.id;
-            let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u)) else {
-                self.answers.push_back(Answer::Fetch(id, Err(NETWORK_ERROR.into())));
-                continue;
-            };
-            self.report.requests += 1;
-            // The options of `fetch` are added in `fetch_subresource`.
-            let mut wanted = SubresourceRequest::new(url, Destination::Connect);
-            wanted.method = request.method;
-            wanted.headers = request.headers;
-            wanted.body = request.body.map(String::into_bytes).unwrap_or_default();
-            let job = script_job(wanted, self.opts);
-            self.orders.send_with(Tag::Fetch(id), job, &self.security, patience);
-        }
+        self.send_requests();
+        self.obey_sockets();
         self.drain_mutations();
     }
 
@@ -738,6 +745,9 @@ impl<'a> Driver<'a> {
                     Answer::Resource(node, loaded) => js.resource_done(node, loaded),
                     Answer::Module(url, result) => js.complete_module(&url, result),
                     Answer::Fetch(id, result) => js.complete_fetch(id, result),
+                    Answer::Begin(id, response) => js.begin_response(id, response),
+                    Answer::Data(id, data) => drop(js.response_data(id, data)),
+                    Answer::End(id, result) => js.end_response(id, result),
                     Answer::Worker(id, result) => js.complete_worker_script(id, result),
                 }
                 Ok(())
@@ -762,9 +772,13 @@ impl<'a> Driver<'a> {
     /// Takes one result from the network, if there is one within `wait`.
     /// Returns whether there was.
     fn receive(&mut self, wait: Duration) -> bool {
+        if self.read_streams() | self.read_sockets() {
+            self.received += 1;
+            return true;
+        }
         if self.orders.in_flight == 0 {
             if !wait.is_zero() {
-                // For a message of a worker.
+                // For a message of a worker, or the answer to a `fetch`.
                 self.orders.wake.wait(wait);
             }
             return false;
@@ -807,21 +821,6 @@ impl<'a> Driver<'a> {
                 self.answers.push_back(Answer::Worker(id, source));
                 self.deliver();
             }
-            Tag::Fetch(id) => {
-                // The reason is for the developer; to the script, a refusal
-                // must look like any other failure.
-                let result = result.map_err(|_| NETWORK_ERROR.to_owned()).map(|r| {
-                    let r = r.filtered();
-                    FetchResponse {
-                        status: r.status,
-                        url: r.final_url,
-                        headers: r.headers,
-                        body: r.body,
-                    }
-                });
-                self.answers.push_back(Answer::Fetch(id, result));
-                self.deliver();
-            }
             Tag::Inserted(request) => {
                 self.blocking -= 1;
                 let node = request.node;
@@ -856,6 +855,16 @@ impl<'a> Driver<'a> {
             }
         }
         true
+    }
+
+    /// Whether something may arrive for scripts.
+    fn is_expecting(&self) -> bool {
+        self.orders.in_flight > 0 || self.hears()
+    }
+
+    /// Whether something may arrive that rings the bell.
+    fn hears(&self) -> bool {
+        !self.streams.is_empty() || !self.sockets.is_empty()
     }
 
     fn resource_error(&mut self, url: String, kind: ResourceKind, message: String) {
@@ -958,6 +967,7 @@ impl<'a> Driver<'a> {
             js.fire_load();
             Ok(())
         });
+        self.security.set_cache_mode(CacheMode::Default);
 
         let loaded = Instant::now();
         self.loaded = Some(loaded);
@@ -1115,13 +1125,13 @@ impl<'a> Driver<'a> {
             (Some(timer), Some(frame)) if timer < frame => self.wait(timer, For::Timer),
             (_, Some(frame)) => self.wait(frame, For::Frame),
             (None, None) => {
-                let waiting = self.orders.in_flight;
+                let received = self.received;
                 let working = self.workers_work();
-                if working || self.orders.awaited() > 0 {
+                if working || self.awaits() {
                     self.wait(Duration::from_millis(50), For::Network);
                 }
                 // What came in may have queued tasks.
-                return self.orders.in_flight == waiting && !working;
+                return self.received == received && !working;
             }
         }
         false

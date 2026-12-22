@@ -35,8 +35,8 @@ const MAX_IMPORTS: usize = 8;
 
 /// The requests for scripts, also while there is no engine yet.
 pub(super) struct Orders {
-    client: Arc<Client>,
-    budget: Arc<Budget>,
+    pub(super) client: Arc<Client>,
+    pub(super) budget: Arc<Budget>,
     workers: usize,
     pub wake: Wake,
     fetcher: Option<Fetcher<(u64, Tag)>>,
@@ -131,7 +131,6 @@ impl Orders {
             Tag::Script(_) => "script",
             Tag::Module(_) => "module",
             Tag::Inserted(_) => "resource",
-            Tag::Fetch(_) => "fetch",
             Tag::Ahead(..) => "guess",
             Tag::Worker(..) => "worker",
         };
@@ -142,6 +141,28 @@ impl Orders {
         fetcher.set_page(page);
         fetcher.submit((self.last, tag), job);
         self.in_flight += 1;
+    }
+
+    /// Notes a request of script that [`Streams`] sends. Returns its number.
+    pub fn note(&mut self, url: Url, patience: Patience) -> u64 {
+        self.last += 1;
+        self.flights.insert(self.last, Flight { url, what: "fetch", sent: Instant::now(), patience });
+        self.last
+    }
+
+    /// Such a request has its answer, or needs none any more.
+    pub fn landed(&mut self, number: u64) {
+        if let (Some(flight), Some(landed)) = (self.flights.remove(&number), &mut self.landed) {
+            landed.push((flight, Instant::now()));
+        }
+    }
+
+    /// Has the page wait for a request until this long after it was sent, if it
+    /// does at all.
+    pub fn be_patient(&mut self, number: u64, most: Duration) {
+        if let Some(flight) = self.flights.get_mut(&number).filter(|f| f.patience != Patience::None) {
+            flight.patience = Patience::Until(most);
+        }
     }
 
     /// Sends for a script of the document, unless that was done already.
@@ -186,9 +207,7 @@ impl Orders {
                 Some(next) => next,
                 None => {
                     let ((number, tag), result) = self.fetcher.as_ref()?.next(wait)?;
-                    if let (Some(flight), Some(landed)) = (self.flights.remove(&number), &mut self.landed) {
-                        landed.push((flight, Instant::now()));
-                    }
+                    self.landed(number);
                     (tag, result)
                 }
             };
@@ -209,7 +228,6 @@ impl Orders {
     pub fn rest(&mut self, workers: usize) {
         self.workers = workers;
         self.fetcher = None;
-        self.flights.clear();
         self.ahead.clear();
     }
 
@@ -859,6 +877,9 @@ impl Driver<'_> {
     /// [`step_document`](Self::step_document).
     pub(super) fn begin_document(&mut self, slice: Option<Duration>) -> Course {
         let parsed = self.loading.as_ref().is_none_or(|l| l.is_parsed());
+        if parsed {
+            self.be_interactive();
+        }
         let phase = if parsed { Phase::Deferred } else { Phase::Parsing };
         let mut course = Course { started: Instant::now(), phase, blocker: None, at: 0, slice };
         // Those that the parser found before there was an engine.
@@ -938,6 +959,15 @@ impl Driver<'_> {
         stop
     }
 
+    /// The document is parsed: `readyState` is `interactive` before any of the
+    /// deferred scripts runs.
+    fn be_interactive(&mut self) {
+        self.enter(|js| {
+            js.fire_interactive();
+            Ok(())
+        });
+    }
+
     /// Sends for what new elements need.
     fn look(&mut self, loading: &mut Loading) {
         loading.orders = Some(self.orders.take());
@@ -1006,7 +1036,7 @@ impl Driver<'_> {
                 self.js.run_parser(|doc| loading.finish(feed, doc, &mut services.borrow_mut().page.security));
             }
             self.js.end_parsing();
-            self.collect();
+            self.be_interactive();
             course.phase = Phase::Deferred;
         }
         self.look(loading);

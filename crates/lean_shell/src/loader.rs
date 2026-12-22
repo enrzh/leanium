@@ -96,6 +96,7 @@ impl PageLoader {
             post: None,
             timeout: opts.overall_deadline,
             max_bytes: opts.max_document_bytes,
+            cache_mode: opts.cache_mode,
         };
         let (head, space, mut incoming) = Incoming::open(&self.client, ask).map_err(failed)?;
         incoming.check(head.charset.as_deref()).map_err(failed)?;
@@ -109,6 +110,7 @@ impl PageLoader {
         }
         let final_url = lean_style::Url::parse(&head.final_url).unwrap_or_else(|_| url.clone());
         let security = PageSecurity::new(&final_url, &head.headers, space);
+        security.set_cache_mode(opts.cache_mode_of_parts());
         let scripting = opts.scripts.enabled && security.allows_scripts();
         let page = ScriptContext { security: Arc::new(security), cookies: self.cookies.clone() };
         let vp = opts.viewport;

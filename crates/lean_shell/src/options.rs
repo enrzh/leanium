@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use lean_net::CacheMode;
+
 use crate::security::Initiator;
 use crate::warm::Early;
 
@@ -71,6 +73,24 @@ pub struct LoadOptions {
     /// typed the address. Decides about `SameSite` cookies, the referrer and
     /// whether local files may be opened.
     pub initiator: Option<Initiator>,
+    /// How the document, and what it loads until its `load` event, use the
+    /// cache. `Reload` is for a hard reload, `NoCache` for one that asks the
+    /// server whether the document is still the same, and `ForceCache` for
+    /// going back and forward: what is kept is good enough. `OnlyIfCached` does
+    /// that too, but fails if the document is not there, as for the answer to
+    /// a form, which must not be sent again without asking.
+    pub cache_mode: CacheMode,
+}
+
+impl LoadOptions {
+    /// The same for the parts of the document.
+    pub(crate) fn cache_mode_of_parts(&self) -> CacheMode {
+        match self.cache_mode {
+            CacheMode::NoCache => CacheMode::Default,
+            CacheMode::OnlyIfCached => CacheMode::ForceCache,
+            mode => mode,
+        }
+    }
 }
 
 /// Whether and how scripts run.
@@ -138,6 +158,7 @@ impl Default for LoadOptions {
             image_decoded_budget: 32 << 20,
             scripts: ScriptOptions::default(),
             initiator: None,
+            cache_mode: CacheMode::Default,
         }
     }
 }

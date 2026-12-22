@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    BroadcastGroup, CodeCache, CodeCacheKey, ContentCheck, DomView, FetchMode, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, Waker, WorkerRequest,
+    BroadcastGroup, CodeCache, CodeCacheKey, ContentCheck, DomView, FetchMode, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, SocketMessage, SocketRequest, Waker, WorkerRequest,
     WorkerScriptKind, WriteOutcome,
 };
 use lean_layout::{LayoutResult, Size};
@@ -26,7 +26,7 @@ use crate::incremental::Look;
 use crate::options::Viewport;
 use crate::page::ResourceError;
 use crate::pool::Wake;
-use crate::scripts::Patience;
+use crate::scripts::{Patience, SocketOrder};
 use crate::security::{PageSecurity, ScriptContext};
 
 /// A page is not finished while it waits for the answer to a request, but no
@@ -49,7 +49,8 @@ pub struct LayoutCost {
     pub containers: Duration,
 }
 
-/// Rings on any thread when a worker or another page has a message for the page.
+/// Rings on any thread when something has arrived for the scripts of a page: a
+/// message of a worker, another page or a WebSocket, or the answer to a request.
 #[derive(Clone, Default)]
 pub(crate) struct Bell {
     /// For the driver, if it waits for something. The same that ends its waits
@@ -60,7 +61,8 @@ pub(crate) struct Bell {
 }
 
 impl Bell {
-    fn ring(&self) {
+    /// Something has arrived.
+    pub fn ring(&self) {
         self.rung.store(true, Ordering::Release);
         self.wake.wake();
         let outer = self.outer.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -116,8 +118,13 @@ pub(crate) struct Services {
     /// For the console.
     pub notes: Vec<String>,
     /// Requests of `fetch` and `XMLHttpRequest`, to be sent by the driver, and
-    /// how long the page is not finished without the answer.
-    pub requests: Vec<(FetchRequest, Patience)>,
+    /// how long the page is not finished without the answer. The last one says
+    /// whether they outlive the page.
+    pub requests: Vec<(FetchRequest, Patience, bool)>,
+    /// Those that script does not want any more.
+    pub aborted: Vec<u32>,
+    /// What script does with WebSockets.
+    pub sockets: Vec<SocketOrder>,
     /// Scripts that workers need.
     pub worker_scripts: Vec<WorkerRequest>,
     pub bell: Bell,
@@ -153,6 +160,8 @@ impl Services {
             failure: None,
             notes: Vec::new(),
             requests: Vec::new(),
+            aborted: Vec::new(),
+            sockets: Vec::new(),
             worker_scripts: Vec::new(),
             bell: Bell::default(),
             workers: 0,
@@ -377,7 +386,7 @@ fn is_prefetch(request: &FetchRequest) -> bool {
 
 impl JsHost for ShellHost {
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
-        self.services.borrow_mut().requests.push((request, FETCH_PATIENCE));
+        self.services.borrow_mut().requests.push((request, FETCH_PATIENCE, false));
         Ok(())
     }
 
@@ -387,9 +396,36 @@ impl JsHost for ShellHost {
             FetchMode::NoCors => BLIND_PATIENCE,
             _ => FETCH_PATIENCE,
         };
+        let keepalive = options.keepalive;
         self.security().note_options(&mut request, options)?;
-        self.services.borrow_mut().requests.push((request, patience));
+        self.services.borrow_mut().requests.push((request, patience, keepalive));
         Ok(())
+    }
+
+    fn abort_fetch(&mut self, id: u32) {
+        self.services.borrow_mut().aborted.push(id);
+    }
+
+    fn knows_worker_origins(&mut self) -> bool {
+        true
+    }
+
+    // The answers of the policies come with those of the network.
+    fn open_socket(&mut self, request: SocketRequest) -> Result<(), String> {
+        self.services.borrow_mut().sockets.push(SocketOrder::Open(request));
+        Ok(())
+    }
+
+    fn send_socket(&mut self, id: u32, message: SocketMessage) {
+        self.services.borrow_mut().sockets.push(SocketOrder::Send(id, message));
+    }
+
+    fn close_socket(&mut self, id: u32, code: Option<u16>, reason: &str) {
+        self.services.borrow_mut().sockets.push(SocketOrder::Close(id, code, reason.to_owned()));
+    }
+
+    fn drop_socket(&mut self, id: u32) {
+        self.services.borrow_mut().sockets.push(SocketOrder::Drop(id));
     }
 
     fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
