@@ -76,6 +76,9 @@ pub fn compute_styles_with(doc: &Document, cx: &StyleContext, sheets: &SheetSet)
         basis: Basis::new(doc, cx, sheets),
         ..Default::default()
     };
+    for e in &sheets.entries {
+        map.dropped.merge(&e.sheet.dropped);
+    }
     let Some(root) = doc.document_element() else {
         return map;
     };

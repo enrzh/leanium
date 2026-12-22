@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use lean_dom::NodeId;
 
+use crate::dropped::{Counter, DroppedCss};
 use crate::engine::{Basis, Engine};
 use crate::properties::ComputedStyle;
 use crate::stylesheet::FontFace;
@@ -36,6 +37,7 @@ pub struct StyleMap {
     pub(crate) engine: Option<Box<Engine>>,
     /// Hidden elements styled on request, by node index.
     pub(crate) revealed: Vec<u32>,
+    pub(crate) dropped: Counter,
 }
 
 impl fmt::Debug for StyleMap {
@@ -171,6 +173,13 @@ impl StyleMap {
         self.elements
     }
 
+    /// The CSS of the document's sheets that was dropped because it is
+    /// invalid or not supported; `style` attributes are not looked at. For
+    /// finding out why a page looks different.
+    pub fn dropped_css(&self) -> DroppedCss {
+        self.dropped.list()
+    }
+
     /// Drops what is kept for restyling. The next restyle builds it again,
     /// which takes time in proportion to the number of rules.
     pub fn release_caches(&mut self) {
@@ -197,7 +206,8 @@ impl StyleMap {
             other_bytes: self.pseudo.capacity() * size_of::<PseudoStyles>()
                 + self.font_faces.capacity() * size_of::<FontFace>()
                 + self.revealed.capacity() * 4
-                + self.basis.bytes(),
+                + self.basis.bytes()
+                + self.dropped.bytes(),
             cache_bytes: self.engine.as_ref().map_or(0, |e| e.bytes()),
             ..Default::default()
         };

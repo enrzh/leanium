@@ -25,6 +25,7 @@
 mod cascade;
 mod collect;
 mod declarations;
+mod dropped;
 mod engine;
 mod hints;
 mod invalidate;
@@ -43,6 +44,7 @@ mod values;
 mod vars;
 
 pub use collect::{collect_sheets, SheetSet};
+pub use dropped::DroppedCss;
 pub use engine::{compute_styles, compute_styles_with};
 pub use map::{StyleMap, StyleMemory};
 pub use media::MediaQueryList;

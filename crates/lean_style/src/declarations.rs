@@ -83,6 +83,11 @@ pub(crate) struct BlockBuilder {
     important: Vec<Decl>,
     values: Vec<Value>,
     initial: TextStyle,
+    /// Whether to fill `dropped`.
+    pub collect_dropped: bool,
+    /// Declarations that are not understood: whether the name is known, name
+    /// and value.
+    pub dropped: Vec<(bool, Box<str>, Box<str>)>,
 }
 
 impl BlockBuilder {
@@ -93,6 +98,8 @@ impl BlockBuilder {
             important: vec![],
             values: vec![],
             initial: TextStyle::default(),
+            collect_dropped: false,
+            dropped: vec![],
         }
     }
 
@@ -236,14 +243,15 @@ fn split_important(text: &str) -> Option<(&str, bool)> {
     let mut input = Parser::new(text);
     let mut bang = None;
     loop {
-        let before = input.position();
         match input.next_including_whitespace_and_comments() {
             Err(_) => break,
             Ok(Token::Delim('!')) => {
                 if bang.is_some() {
                     return None;
                 }
-                bang = Some(before);
+                // The position before the token can be inside of a function
+                // that ends there.
+                bang = Some(input.position());
             }
             Ok(t) if t.is_parse_error() || matches!(t, Token::Semicolon) => return None,
             Ok(_) => {}
@@ -252,7 +260,7 @@ fn split_important(text: &str) -> Option<(&str, bool)> {
     let Some(at) = bang else {
         return Some((text.trim(), false));
     };
-    let tail = input.slice_from(at);
+    let tail = text.get(text.len() - input.slice_from(at).len() - 1..)?;
     let mut check = Parser::new(tail);
     cssparser::parse_important(&mut check).ok()?;
     check.expect_exhausted().ok()?;
@@ -283,11 +291,17 @@ pub(crate) fn parse_declaration(
 ) -> Res<()> {
     let start = input.position();
     while input.next_including_whitespace_and_comments().is_ok() {}
-    if builder.add(name, input.slice_from(start)) {
-        Ok(())
-    } else {
-        err()
+    let text = input.slice_from(start);
+    if builder.add(name, text) {
+        return Ok(());
     }
+    // With a block this is a nested rule such as `a:hover { }`.
+    if builder.collect_dropped && !text.contains('{') {
+        let known = Property::from_name(name).is_some() || name.starts_with("--");
+        let dropped = (known, name.into(), text.trim().into());
+        builder.dropped.push(dropped);
+    }
+    err()
 }
 
 impl<'i> AtRuleParser<'i> for BodyParser<'_> {

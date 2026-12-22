@@ -207,6 +207,13 @@ impl selectors::parser::PseudoElement for PseudoElement {
     fn is_before_or_after(&self) -> bool {
         *self != PseudoElement::Other
     }
+    fn valid_after_slotted(&self) -> bool {
+        true
+    }
+    /// `::before::marker` and the like.
+    fn valid_after_before_or_after(&self) -> bool {
+        *self == PseudoElement::Other
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -240,16 +247,19 @@ struct SelectorParser<'a> {
     nested: bool,
 }
 
-pub(crate) struct SelectorError;
+/// The pseudo-class or pseudo-element that is not known, if that is the
+/// reason.
+pub(crate) struct SelectorError(Option<Box<str>>);
 impl From<SelectorParseErrorKind> for SelectorError {
     fn from(_: SelectorParseErrorKind) -> Self {
-        SelectorError
+        SelectorError(None)
     }
 }
 type SelRes<T> = Result<T, cssparser::ParseError<SelectorError>>;
 
-fn unsupported<T>() -> SelRes<T> {
-    Err(cssparser::ParseError::custom(SelectorError))
+fn unsupported<T>(name: &str) -> SelRes<T> {
+    let name = name.to_ascii_lowercase().into();
+    Err(cssparser::ParseError::custom(SelectorError(Some(name))))
 }
 
 impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
@@ -263,6 +273,16 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         true
     }
     fn parse_has(&self) -> bool {
+        true
+    }
+    // There are no shadow trees, so these are valid and match nothing.
+    fn parse_host(&self) -> bool {
+        true
+    }
+    fn parse_slotted(&self) -> bool {
+        true
+    }
+    fn parse_part(&self) -> bool {
         true
     }
     fn parse_parent_selector(&self) -> bool {
@@ -308,6 +328,13 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "picture-in-picture",
             "local-link",
             "blank",
+            "has-slotted",
+            "active-view-transition",
+            "seeking",
+            "buffering",
+            "stalled",
+            "muted",
+            "volume-locked",
         ];
         let is = |s: &str| name.eq_ignore_ascii_case(s);
         Ok(match () {
@@ -323,7 +350,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("enabled") => PseudoClass::Disabled(false),
             _ if is("defined") => PseudoClass::Defined,
             _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
-            _ => return unsupported(),
+            _ => return unsupported(name),
         })
     }
 
@@ -343,7 +370,13 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             let dir = input.expect_ident_cloned()?;
             return Ok(PseudoClass::Dir(dir.eq_ignore_ascii_case("rtl")));
         }
-        unsupported()
+        const UNTRACKED: &[&str] = &["host-context", "state", "active-view-transition-type"];
+        if UNTRACKED.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+            input.next()?;
+            while input.next().is_ok() {}
+            return Ok(PseudoClass::Never);
+        }
+        unsupported(name)
     }
 
     fn parse_pseudo_element(&self, name: &str) -> SelRes<PseudoElement> {
@@ -361,6 +394,12 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "spelling-error",
             "target-text",
             "view-transition",
+            "checkmark",
+            "picker-icon",
+            "column",
+            "scroll-marker",
+            "scroll-marker-group",
+            "search-text",
         ];
         let is = |s: &str| name.eq_ignore_ascii_case(s);
         Ok(match () {
@@ -374,8 +413,33 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             {
                 PseudoElement::Other
             }
-            _ => return unsupported(),
+            _ => return unsupported(name),
         })
+    }
+
+    fn parse_functional_pseudo_element(
+        &self,
+        name: &str,
+        input: &mut Parser<'i>,
+    ) -> SelRes<PseudoElement> {
+        const KNOWN: &[&str] = &[
+            "highlight",
+            "cue",
+            "cue-region",
+            "picker",
+            "scroll-button",
+            "view-transition-group",
+            "view-transition-image-pair",
+            "view-transition-old",
+            "view-transition-new",
+            "view-transition-group-children",
+        ];
+        if !KNOWN.iter().any(|s| name.eq_ignore_ascii_case(s)) {
+            return unsupported(name);
+        }
+        input.next()?;
+        while input.next().is_ok() {}
+        Ok(PseudoElement::Other)
     }
 }
 
@@ -396,8 +460,12 @@ pub(crate) struct Parent {
 
 /// Parses a selector list without namespaces or nesting.
 pub(crate) fn parse_selectors(input: &mut Parser) -> Res<SelectorList<Selectors>> {
-    parse_rule_selectors(input, &Namespaces::default(), None)
+    parse_rule_selectors(input, &Namespaces::default(), None).map_err(|_| cssparser::ParseError::custom(()))
 }
+
+/// An invalid selector list, with the name of the pseudo-class or
+/// pseudo-element that is not known if that is the reason.
+pub(crate) struct Rejected(pub Option<Box<str>>);
 
 /// Parses the selectors of a style rule. In a nested rule `&` is replaced by
 /// the parent's selectors.
@@ -405,7 +473,7 @@ pub(crate) fn parse_rule_selectors(
     input: &mut Parser,
     namespaces: &Namespaces,
     parent: Option<&Parent>,
-) -> Res<SelectorList<Selectors>> {
+) -> Result<SelectorList<Selectors>, Rejected> {
     let parser = SelectorParser {
         namespaces,
         nested: parent.is_some(),
@@ -414,16 +482,18 @@ pub(crate) fn parse_rule_selectors(
         Some(_) => ParseRelative::ForNesting,
         None => ParseRelative::No,
     };
-    let list = SelectorList::parse(&parser, input, relative)
-        .map_err(|_| cssparser::ParseError::custom(()))?;
+    let list = SelectorList::parse(&parser, input, relative).map_err(|e| match e.kind {
+        cssparser::ParseErrorKind::Custom(SelectorError(name)) => Rejected(name),
+        _ => Rejected(None),
+    })?;
     if list.slice().iter().any(|s| s.len() > MAX_COMPONENTS) {
-        return crate::parse::err();
+        return Err(Rejected(None));
     }
     let Some(parent) = parent else {
         return Ok(list);
     };
     if weight(&list, parent.weight) > MAX_WEIGHT || parent.list.slice().is_empty() {
-        return crate::parse::err();
+        return Err(Rejected(None));
     }
     Ok(list.replace_parent_selector(&parent.list))
 }
@@ -475,6 +545,17 @@ fn weight(list: &SelectorList<Selectors>, parent: usize) -> usize {
     let mut sum = 0;
     add(list.slice(), parent, &mut sum);
     sum
+}
+
+/// Whether the selector can only match in a shadow tree or a state that is
+/// not tracked, that is, never.
+pub(crate) fn never_matches(s: &Selector<Selectors>) -> bool {
+    s.iter_raw_match_order().any(|c| match c {
+        Component::Host(_) | Component::Slotted(_) | Component::Part(_) => true,
+        Component::NonTSPseudoClass(p) => *p == PseudoClass::Never,
+        Component::Is(l) | Component::Where(l) => l.slice().iter().all(never_matches),
+        _ => false,
+    })
 }
 
 /// Whether `:has()` occurs anywhere in the selector.

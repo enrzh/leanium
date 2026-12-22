@@ -10,7 +10,7 @@ use selectors::bloom::BLOOM_HASH_MASK;
 use selectors::context::QuirksMode;
 use selectors::parser::{AncestorHashes, Combinator, Component, Selector};
 
-use crate::selector::{hash_str, uses_has, PseudoElement, Selectors, Tree};
+use crate::selector::{hash_str, never_matches, uses_has, PseudoElement, Selectors, Tree};
 
 /// Where a declaration comes from, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -195,7 +195,7 @@ impl RuleSet {
     /// Adds a rule. With a tree, drops it if that document cannot match it.
     /// Returns whether it was added.
     pub fn insert(&mut self, rule: Rule, only: Option<&Tree>) -> bool {
-        if only.is_some_and(|t| cannot_match(&rule.selector, t)) {
+        if never_matches(&rule.selector) || only.is_some_and(|t| cannot_match(&rule.selector, t)) {
             return false;
         }
         self.has_has |= uses_has(&rule.selector);

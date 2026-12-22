@@ -257,6 +257,22 @@ fn importance_and_inline() {
 }
 
 #[test]
+fn importance_right_after_a_function() {
+    let p = sheet(
+        ":root { --a: 3px } #y { left: var(--a)!important; top: calc(1px + 1px)!important;
+           color: rgb(1,2,3)!important; clip: rect(0,1px,1px,0)!important }
+         #y { left: 0; top: 0; color: red; clip: auto }",
+    );
+    let s = p.style("y");
+    assert_eq!((&s.layout.left, &s.layout.top), (&px(3.0), &px(2.0)));
+    assert_eq!(s.text.color, Rgba::rgb(1, 2, 3));
+    assert!(s.rare.clip.is_some());
+    for bad in ["left: var(--a)!nope", "left: 1px!important!important", "left: !important"] {
+        assert_eq!(inline(bad).layout.left, LengthOrAuto::Auto, "{bad}");
+    }
+}
+
+#[test]
 fn layers() {
     let base = "@layer one, two; @layer two { p { color: blue } } @layer one { #y { color: red } }";
     assert_eq!(sheet(base).style("y").text.color, BLUE);
@@ -352,6 +368,81 @@ fn selectors() {
     }
     // A bad selector inside :is() does not.
     assert!(red(":is(:frob, li)", "l1"));
+}
+
+#[test]
+fn valid_selectors_do_not_break_their_rule() {
+    let harmless = [
+        ":host",
+        ":host(.a)",
+        ":host(.a) p",
+        ":host-context(.dark) p",
+        "::slotted(p)",
+        "::slotted(p)::before",
+        ":state(open)",
+        ":defined:not(*)",
+        "::part(label)",
+        "::part(label):hover",
+        ":focus-visible",
+        ":placeholder-shown",
+        ":read-only",
+        ":dir(rtl)",
+        ":lang(xx)",
+        ":target-within",
+        "p::marker",
+        "::placeholder",
+        "::selection",
+        "::backdrop",
+        "::file-selector-button",
+        "::highlight(x)",
+        "::view-transition",
+        "::view-transition-group(root)",
+        "::view-transition-old(*)",
+        "::-webkit-scrollbar",
+        "::-webkit-scrollbar-thumb:hover",
+        "::details-content",
+        "li::before::marker",
+        ":is(:nonsense, ::before)",
+        ":where()",
+    ];
+    for s in harmless {
+        let p = sheet(&format!("#y, {s} {{ top: 1px }}"));
+        assert_eq!(p.style("y").layout.top, px(1.0), "{s}");
+        assert_eq!(p.style("x").layout.top, LengthOrAuto::Auto, "{s}");
+        assert_eq!(p.map.dropped_css(), DroppedCss::default(), "{s}");
+    }
+    // Only the bad branch is dropped.
+    for s in [":is(p, :nonsense)", ":where(:host, p)", ":not(:host, i)"] {
+        let p = sheet(&format!("{s} {{ top: 1px }}"));
+        assert_eq!(p.style("y").layout.top, px(1.0), "{s}");
+    }
+    for s in ["p, :nonsense", "p, ::nonsense", "p, ::-moz-x", "p, ::part()"] {
+        let p = sheet(&format!("{s} {{ top: 1px }}"));
+        assert_eq!(p.style("y").layout.top, LengthOrAuto::Auto, "{s}");
+        assert_eq!(p.map.dropped_css().rules, 1, "{s}");
+    }
+    let p = sheet(":root, :host { --a: 7px } p { top: var(--a) }");
+    assert_eq!(p.style("y").layout.top, px(7.0));
+}
+
+#[test]
+fn dropped_css_is_counted() {
+    let p = sheet(
+        "p::nope, a { color: red } b::nope { color: red }
+         @unheard-of x { p { color: red } }
+         p { zoom-zoom: 2; top: 1furlong; left: 1px; a:hover { color: red } }
+         @media screen { p { zoom-zoom: 3 } }",
+    );
+    let d = p.map.dropped_css();
+    assert_eq!((d.rules, d.at_rules, d.declarations), (2, 1, 3));
+    let reasons: Vec<_> = d.reasons.iter().map(|r| (&*r.0, r.1)).collect();
+    let want = [
+        ("property zoom-zoom", 2),
+        ("selector nope", 2),
+        ("at-rule @unheard-of", 1),
+        ("value top: 1furlong", 1),
+    ];
+    assert_eq!(reasons, want);
 }
 
 #[test]

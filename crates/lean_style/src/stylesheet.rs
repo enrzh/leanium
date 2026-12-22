@@ -5,12 +5,13 @@ use std::rc::Rc;
 
 use cssparser::{
     AtRuleParser, CowRcStr, DeclarationParser, Parser, ParserState, QualifiedRuleParser,
-    RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token, UnicodeRange,
+    ParseError, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token, UnicodeRange,
 };
 use selectors::SelectorList;
 use url::Url;
 
 use crate::declarations::{parse_body, parse_declaration, Block, BlockBuilder};
+use crate::dropped::{Counter, DroppedCss};
 use crate::media::{parse_list, supports_condition, MediaQueryList};
 use crate::parse::{self as p, err, Env, Res};
 use crate::selector::{clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Selectors};
@@ -36,6 +37,7 @@ pub struct Stylesheet {
     pub(crate) imports: Vec<ImportRule>,
     pub(crate) font_faces: Vec<(u32, FontFace)>,
     pub(crate) keyframes: Vec<(u32, Keyframes)>,
+    pub(crate) dropped: Counter,
 }
 
 /// First character of the made-up names of anonymous layers.
@@ -161,8 +163,10 @@ impl Stylesheet {
             style: None,
             depth: 0,
         };
+        parser.builder.collect_dropped = !parser.builder.env.ua;
         let mut input = Parser::new(css);
         for _ in StyleSheetParser::new(&mut input, &mut parser) {}
+        parser.count_declarations();
         clear_name_pool();
         sheet.rules.shrink_to_fit();
         sheet
@@ -171,6 +175,11 @@ impl Stylesheet {
     /// Number of style rules.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// The CSS that was dropped because it is invalid or not supported.
+    pub fn dropped_css(&self) -> DroppedCss {
+        self.dropped.list()
     }
 
     /// The `@import` rules in order.
@@ -227,6 +236,12 @@ enum AtRule {
 }
 
 impl SheetParser<'_> {
+    fn count_declarations(&mut self) {
+        for (known, name, value) in self.builder.dropped.drain(..) {
+            self.sheet.dropped.declaration(known, &name, &value);
+        }
+    }
+
     /// Parses a nested rule list under another condition or layer.
     fn rules(&mut self, input: &mut Parser, condition: u32, layer: u32) {
         let saved = (self.condition, self.layer, self.nested);
@@ -249,6 +264,7 @@ impl SheetParser<'_> {
     /// Ends a run of declarations with a rule of its own, so that nested rules
     /// and the declarations around them stay in order.
     fn flush(&mut self) {
+        self.count_declarations();
         let Some((selectors, _)) = &self.style else {
             return;
         };
@@ -311,6 +327,102 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
     type Error = ();
 
     fn parse_prelude(&mut self, name: CowRcStr<'i>, input: &mut Parser<'i>) -> Res<AtRule> {
+        let rule = self.at_rule(&name, input);
+        if rule.is_err() {
+            self.sheet.dropped.at_rule(&name);
+        }
+        rule
+    }
+
+    fn rule_without_block(&mut self, prelude: AtRule, _: &ParserState) -> Result<(), ()> {
+        match prelude {
+            AtRule::Import(mut rule, supported) => {
+                if let Some(l) = &rule.layer {
+                    self.layer(l);
+                }
+                rule.layers_before = self.sheet.layers.len();
+                if supported {
+                    self.sheet.imports.push(rule);
+                }
+                Ok(())
+            }
+            AtRule::Namespace(prefix, url) => {
+                match prefix {
+                    Some(p) => self.namespaces.prefixes.push((p, url)),
+                    None => self.namespaces.default = Some(url),
+                }
+                Ok(())
+            }
+            AtRule::Layers(names) if !names.is_empty() && self.style.is_none() => {
+                for n in &names {
+                    self.layer(n);
+                }
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn parse_block(&mut self, prelude: AtRule, _: &ParserState, input: &mut Parser<'i>) -> Res<()> {
+        self.flush();
+        match prelude {
+            AtRule::Container => while input.next().is_ok() {},
+            AtRule::Media(query) => {
+                self.sheet.conditions.push(MediaCondition {
+                    parent: self.condition,
+                    query,
+                });
+                let id = self.sheet.conditions.len() as u32 - 1;
+                self.rules(input, id, self.layer);
+            }
+            AtRule::Supports(true) => self.rules(input, self.condition, self.layer),
+            AtRule::Layers(names) => {
+                let path = match &names[..] {
+                    [] => self.anonymous_layer(),
+                    [one] => one.clone(),
+                    _ => return err(),
+                };
+                let id = self.layer(&path);
+                self.rules(input, self.condition, id);
+            }
+            AtRule::FontFace => {
+                let mut face = FontFace {
+                    weight: (400, 400),
+                    stretch: (1.0, 1.0),
+                    ..Default::default()
+                };
+                let env = self.builder.env.clone();
+                for _ in RuleBodyParser::new(
+                    input,
+                    &mut FontFaceParser {
+                        face: &mut face,
+                        env: &env,
+                    },
+                ) {}
+                if face.family.is_empty() || face.sources.is_empty() {
+                    return err();
+                }
+                self.sheet.font_faces.push((self.condition, face));
+            }
+            AtRule::Keyframes(name) => {
+                let mut frames = KeyframesParser {
+                    frames: vec![],
+                    builder: &mut self.builder,
+                };
+                for _ in RuleBodyParser::new(input, &mut frames) {}
+                let frames = frames.frames;
+                self.sheet
+                    .keyframes
+                    .push((self.condition, Keyframes { name, frames }));
+            }
+            AtRule::Supports(false) | AtRule::Import(..) | AtRule::Namespace(..) => return err(),
+        }
+        Ok(())
+    }}
+
+impl SheetParser<'_> {
+    /// Parses what comes before the block of an at-rule.
+    fn at_rule(&mut self, name: &str, input: &mut Parser) -> Res<AtRule> {
         let is = |s: &str| name.eq_ignore_ascii_case(s);
         let in_style = ["media", "supports", "layer", "container"];
         if self.style.is_some() && !in_style.iter().any(|s| is(s)) {
@@ -407,92 +519,6 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
         }
         err()
     }
-
-    fn rule_without_block(&mut self, prelude: AtRule, _: &ParserState) -> Result<(), ()> {
-        match prelude {
-            AtRule::Import(mut rule, supported) => {
-                if let Some(l) = &rule.layer {
-                    self.layer(l);
-                }
-                rule.layers_before = self.sheet.layers.len();
-                if supported {
-                    self.sheet.imports.push(rule);
-                }
-                Ok(())
-            }
-            AtRule::Namespace(prefix, url) => {
-                match prefix {
-                    Some(p) => self.namespaces.prefixes.push((p, url)),
-                    None => self.namespaces.default = Some(url),
-                }
-                Ok(())
-            }
-            AtRule::Layers(names) if !names.is_empty() && self.style.is_none() => {
-                for n in &names {
-                    self.layer(n);
-                }
-                Ok(())
-            }
-            _ => Err(()),
-        }
-    }
-
-    fn parse_block(&mut self, prelude: AtRule, _: &ParserState, input: &mut Parser<'i>) -> Res<()> {
-        self.flush();
-        match prelude {
-            AtRule::Container => while input.next().is_ok() {},
-            AtRule::Media(query) => {
-                self.sheet.conditions.push(MediaCondition {
-                    parent: self.condition,
-                    query,
-                });
-                let id = self.sheet.conditions.len() as u32 - 1;
-                self.rules(input, id, self.layer);
-            }
-            AtRule::Supports(true) => self.rules(input, self.condition, self.layer),
-            AtRule::Layers(names) => {
-                let path = match &names[..] {
-                    [] => self.anonymous_layer(),
-                    [one] => one.clone(),
-                    _ => return err(),
-                };
-                let id = self.layer(&path);
-                self.rules(input, self.condition, id);
-            }
-            AtRule::FontFace => {
-                let mut face = FontFace {
-                    weight: (400, 400),
-                    stretch: (1.0, 1.0),
-                    ..Default::default()
-                };
-                let env = self.builder.env.clone();
-                for _ in RuleBodyParser::new(
-                    input,
-                    &mut FontFaceParser {
-                        face: &mut face,
-                        env: &env,
-                    },
-                ) {}
-                if face.family.is_empty() || face.sources.is_empty() {
-                    return err();
-                }
-                self.sheet.font_faces.push((self.condition, face));
-            }
-            AtRule::Keyframes(name) => {
-                let mut frames = KeyframesParser {
-                    frames: vec![],
-                    builder: &mut self.builder,
-                };
-                for _ in RuleBodyParser::new(input, &mut frames) {}
-                let frames = frames.frames;
-                self.sheet
-                    .keyframes
-                    .push((self.condition, Keyframes { name, frames }));
-            }
-            AtRule::Supports(false) | AtRule::Import(..) | AtRule::Namespace(..) => return err(),
-        }
-        Ok(())
-    }
 }
 
 impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
@@ -502,7 +528,19 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
 
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Res<Self::Prelude> {
         let parent = self.style.as_ref().map(|s| &s.1);
-        parse_rule_selectors(input, &self.namespaces, parent)
+        let start = input.position();
+        parse_rule_selectors(input, &self.namespaces, parent).map_err(|why| {
+            while input.next().is_ok() {}
+            let text = input.slice_from(start).trim();
+            // In a style rule, a failed declaration is tried as a selector.
+            let declaration = self.builder.dropped.last().is_some_and(|(_, name, value)| {
+                text.starts_with(&**name) && text.ends_with(&**value)
+            });
+            if !declaration {
+                self.sheet.dropped.rule(text, why.0.as_deref());
+            }
+            ParseError::custom(())
+        })
     }
 
     fn parse_block(
