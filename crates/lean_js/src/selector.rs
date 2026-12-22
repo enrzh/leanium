@@ -2,10 +2,10 @@
 //!
 //! Supported: selector lists, compounds of type, `*`, `#id`, `.class`,
 //! attribute selectors (all operators, `i`/`s` flags), the combinators
-//! descendant, `>`, `+` and `~`, and the pseudo-classes `:root`, `:scope`,
-//! `:empty`, `:first-child`, `:last-child`, `:only-child` and `:not(<list>)`,
-//! `:is(<list>)`, `:where(<list>)`. Anything else is a parse error, which
-//! script sees as a `SyntaxError`.
+//! descendant, `>`, `+` and `~`, the structural pseudo-classes, `:not()`,
+//! `:is()`, `:where()`, `:has()` and the states of form controls that show in
+//! attributes. States that need a user, such as `:hover`, never match. Anything
+//! else is a parse error, which script sees as a `SyntaxError`.
 
 use lean_dom::{Atom, Document, NodeId, QuirksMode};
 
@@ -44,8 +44,35 @@ enum Simple {
     Empty,
     FirstChild,
     LastChild,
+    Nth(Nth),
     Not(SelectorList),
     Is(SelectorList),
+    /// Relative selectors: the leading combinator and the rest.
+    Has(Vec<(Combinator, SelectorList)>),
+    State(State),
+    /// Valid, but true of nothing here.
+    Never,
+}
+
+/// `an+b`, counted from either end, among all siblings or those of one type.
+#[derive(Clone, Copy, Debug)]
+struct Nth {
+    a: i32,
+    b: i32,
+    from_end: bool,
+    of_type: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum State {
+    Checked,
+    Disabled,
+    Enabled,
+    Required,
+    Optional,
+    Link,
+    Defined,
+    PlaceholderShown,
 }
 
 #[derive(Debug)]
@@ -207,6 +234,68 @@ impl Parser<'_, '_> {
                     Simple::Is(list)
                 }
             }
+            "first-of-type" => Simple::Nth(Nth::one(false)),
+            "last-of-type" => Simple::Nth(Nth::one(true)),
+            "only-of-type" => {
+                out.push(Simple::Nth(Nth::one(false)));
+                Simple::Nth(Nth::one(true))
+            }
+            "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                if !self.eat(b'(') {
+                    return None;
+                }
+                let rest = &self.src[self.pos..];
+                let end = rest.find(')')?;
+                let (a, b) = an_plus_b(&rest[..end])?;
+                self.pos += end + 1;
+                Simple::Nth(Nth {
+                    a,
+                    b,
+                    from_end: name.contains("last"),
+                    of_type: name.ends_with("type"),
+                })
+            }
+            "has" => {
+                if !self.eat(b'(') {
+                    return None;
+                }
+                let mut list = Vec::new();
+                loop {
+                    self.space();
+                    let combinator = match self.peek() {
+                        Some(b'>') => Combinator::Child,
+                        Some(b'+') => Combinator::Next,
+                        Some(b'~') => Combinator::Later,
+                        _ => Combinator::Descendant,
+                    };
+                    if combinator != Combinator::Descendant {
+                        self.pos += 1;
+                        self.space();
+                    }
+                    if depth >= MAX_DEPTH {
+                        return None;
+                    }
+                    let complex = self.complex(depth + 1)?;
+                    list.push((combinator, SelectorList(vec![complex])));
+                    if self.eat(b')') {
+                        break Simple::Has(list);
+                    }
+                    if !self.eat(b',') {
+                        return None;
+                    }
+                }
+            }
+            "checked" => Simple::State(State::Checked),
+            "disabled" => Simple::State(State::Disabled),
+            "enabled" => Simple::State(State::Enabled),
+            "required" => Simple::State(State::Required),
+            "optional" => Simple::State(State::Optional),
+            "link" | "any-link" => Simple::State(State::Link),
+            "defined" => Simple::State(State::Defined),
+            "placeholder-shown" => Simple::State(State::PlaceholderShown),
+            "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited"
+            | "target" | "indeterminate" | "invalid" | "user-invalid" | "autofill" | "modal"
+            | "popover-open" | "fullscreen" | "host" | "playing" => Simple::Never,
             _ => return None,
         };
         out.push(simple);
@@ -346,6 +435,142 @@ impl Parser<'_, '_> {
     }
 }
 
+impl Nth {
+    /// `:first-of-type` or `:last-of-type`.
+    fn one(from_end: bool) -> Nth {
+        Nth {
+            a: 0,
+            b: 1,
+            from_end,
+            of_type: true,
+        }
+    }
+
+    fn matches(self, doc: &Document, el: NodeId) -> bool {
+        let mut position = 1i32;
+        let mut cur = el;
+        loop {
+            let next = if self.from_end {
+                doc.next_element_sibling(cur)
+            } else {
+                doc.prev_element_sibling(cur)
+            };
+            let Some(n) = next else { break };
+            cur = n;
+            let same = doc.tag(n) == doc.tag(el) && doc.namespace(n) == doc.namespace(el);
+            position += (!self.of_type || same) as i32;
+        }
+        let offset = position.saturating_sub(self.b);
+        if self.a == 0 {
+            offset == 0
+        } else {
+            offset % self.a == 0 && offset / self.a >= 0
+        }
+    }
+}
+
+/// Parses `odd`, `even`, `3`, `2n+1`, `-n + 3`.
+fn an_plus_b(text: &str) -> Option<(i32, i32)> {
+    let text = text.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    let Some((a, b)) = text.split_once('n') else {
+        return Some((0, text.parse().ok()?));
+    };
+    let a = match a {
+        "" | "+" => 1,
+        "-" => -1,
+        a => a.parse().ok()?,
+    };
+    let b: String = b.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let b = if b.is_empty() {
+        0
+    } else if b.starts_with(['+', '-']) {
+        b.parse().ok()?
+    } else {
+        return None;
+    };
+    Some((a, b))
+}
+
+impl State {
+    fn matches(self, doc: &Document, el: NodeId) -> bool {
+        use lean_dom::atoms as a;
+        if !doc.is_html_element(el) {
+            return matches!(self, State::Defined);
+        }
+        let tag = doc.tag(el);
+        let has = |name| doc.attr(el, name).is_some();
+        let field = matches!(tag, Some(a::INPUT | a::SELECT | a::TEXTAREA));
+        let control =
+            field || matches!(tag, Some(a::BUTTON | a::FIELDSET | a::OPTION | a::OPTGROUP));
+        match self {
+            State::Checked => match tag {
+                Some(a::INPUT) => has(a::CHECKED),
+                Some(a::OPTION) => has(a::SELECTED),
+                _ => false,
+            },
+            State::Disabled => control && is_disabled(doc, el),
+            State::Enabled => control && !is_disabled(doc, el),
+            State::Required => field && has(a::REQUIRED),
+            State::Optional => field && !has(a::REQUIRED),
+            State::Link => matches!(tag, Some(a::A | a::AREA)) && has(a::HREF),
+            State::Defined => tag.is_none_or(|t| !doc.atom_str(t).contains('-')),
+            State::PlaceholderShown => {
+                has(a::PLACEHOLDER) && doc.attr(el, a::VALUE).unwrap_or("").is_empty()
+            }
+        }
+    }
+}
+
+/// Disabled itself or by a `fieldset` around it.
+fn is_disabled(doc: &Document, el: NodeId) -> bool {
+    use lean_dom::atoms as a;
+    doc.attr(el, a::DISABLED).is_some()
+        || (doc.tag(el) != Some(a::OPTION)
+            && doc
+                .ancestors(el)
+                .any(|n| doc.tag(n) == Some(a::FIELDSET) && doc.attr(n, a::DISABLED).is_some()))
+}
+
+/// Whether something in the given relation to `el` matches.
+fn has_related(
+    doc: &Document,
+    el: NodeId,
+    scope: NodeId,
+    combinator: Combinator,
+    list: &SelectorList,
+) -> bool {
+    let test = |n: NodeId| doc.is_element(n) && list.matches(doc, n, scope);
+    // The rest may contain more combinators, whose left ends must not leave
+    // the relation; for the common single compound this is exact.
+    match combinator {
+        Combinator::Descendant => doc.descendants(el).any(test),
+        Combinator::Child => {
+            let single = list.0.iter().all(|c| c.compounds.len() == 1);
+            if single {
+                doc.children(el).any(test)
+            } else {
+                doc.descendants(el).any(test)
+            }
+        }
+        Combinator::Next => doc.next_element_sibling(el).is_some_and(test),
+        Combinator::Later => {
+            let mut cur = doc.next_element_sibling(el);
+            while let Some(n) = cur {
+                if test(n) {
+                    return true;
+                }
+                cur = doc.next_element_sibling(n);
+            }
+            false
+        }
+    }
+}
+
 // ----- matching -----
 
 /// Result of matching the compounds left of a combinator.
@@ -456,6 +681,12 @@ fn matches_compound(simples: &[Simple], doc: &Document, el: NodeId, scope: NodeI
         Simple::LastChild => doc.next_element_sibling(el).is_none(),
         Simple::Not(list) => !list.matches(doc, el, scope),
         Simple::Is(list) => list.matches(doc, el, scope),
+        Simple::Nth(nth) => nth.matches(doc, el),
+        Simple::Has(list) => list
+            .iter()
+            .any(|(c, rest)| has_related(doc, el, scope, *c, rest)),
+        Simple::State(state) => state.matches(doc, el),
+        Simple::Never => false,
     })
 }
 
@@ -539,6 +770,15 @@ mod tests {
             ("b:empty", 1),
             (":root > body *", 6),
             ("html body div span b", 1),
+            ("p:nth-child(2)", 2),
+            ("p:nth-child(odd)", 1),
+            ("p:nth-of-type(2n + 1)", 2),
+            ("div > :nth-last-child(-n+2)", 2),
+            ("p:last-of-type", 2),
+            ("div:has(> span b)", 1),
+            ("p:has(+ span)", 1),
+            ("p:has(b)", 0),
+            ("p:hover, :focus", 0),
         ] {
             assert_eq!(count(html, selector), n, "{selector}");
         }
@@ -557,12 +797,12 @@ mod tests {
             "#",
             "[a",
             "[a=]",
-            ":hover",
+            ":unknown",
             "p::before",
             "a:not(",
             "a)",
             "[a='x]",
-            ":nth-child(2)",
+            ":nth-child(x)",
             "\\",
         ] {
             assert!(parse(bad, &mut doc).is_err(), "{bad}");
