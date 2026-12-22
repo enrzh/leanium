@@ -28,7 +28,7 @@ pub use fetch::{
     fetch_subresource, Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting,
 };
 pub use integrity::integrity_matches;
-pub use navigate::Initiator;
+pub use navigate::{FormRules, Initiator};
 pub(crate) use fetch::preconnect;
 pub(crate) use navigate::fetch_document;
 pub use origin::{Origin, ReferrerPolicy};

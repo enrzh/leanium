@@ -420,6 +420,77 @@ fn cookies_and_referrers_of_navigations() {
 }
 
 #[test]
+fn forms_go_only_where_the_policy_says() {
+    let page = "<form action=/x><button id=own name=q>o</button></form>
+        <form action=http://b.test/x method=post><button id=other name=q>o</button><button id=tab formtarget=_blank>t</button></form>
+        <form id=f action=http://b.test/x></form><button id=script onclick=\"document.getElementById('f').submit()\">s</button>
+        <form action=/away method=post><button id=away name=q>a</button></form>
+        <a id=link href=http://b.test/x>link</a><script>0</script>";
+    let w = world(move |r| match r.url.rsplit('/').next() {
+        Some("away") => (307, "location: http://b.test/x".into(), String::new()),
+        Some("enforced") => html("content-security-policy: form-action 'self'", page),
+        Some("watched") => html("content-security-policy-report-only: form-action 'self'", page),
+        Some("meta") => html("", &format!("<meta http-equiv=content-security-policy content=\"form-action 'self'\">{page}")),
+        _ => html("", ""),
+    });
+    for (kind, enforced) in [("enforced", true), ("meta", true), ("watched", false)] {
+        visit(&w.client, &Navigation::to(format!("http://a.test/{kind}")), |p| {
+            for id in ["other", "tab", "script"] {
+                p.click(id);
+                assert_eq!(p.leaves().is_none(), enforced, "{kind} {id}");
+                assert!(p.warned(if enforced { "http://b.test was refused" } else { "http://b.test would be refused" }), "{kind} {id}");
+            }
+            for id in ["own", "link"] {
+                p.click(id);
+                assert!(p.leaves().is_some(), "{kind} {id}");
+            }
+            // A redirect does not get around it.
+            p.click("away");
+            let to = p.leaves().unwrap();
+            w.outside.take();
+            let got = Arrived::fetch(&w.client, &to, SessionOptions::default()).map(|_| ()).map_err(|e| e.to_string());
+            assert_eq!(got.as_ref().is_err_and(|e| e.contains("form-action")), enforced, "{kind}: {got:?}");
+            let reached = w.outside.urls().iter().any(|u| u.contains("b.test"));
+            assert_eq!(reached, !enforced, "{kind}");
+        });
+    }
+}
+
+#[test]
+fn pages_lead_to_no_private_address() {
+    let page = "<a id=link href=http://inside.test/x>l</a> <a id=tab target=_blank href=http://inside.test/x>t</a>
+        <a id=round href=/go>r</a> <form action=http://inside.test/x method=post><button id=form name=q>f</button></form>
+        <button id=script onclick=\"location = 'http://inside.test/x'\">s</button>
+        <button id=popup onclick=\"window.open('http://inside.test/x')\">w</button>
+        <button id=again onclick=\"location.reload()\">a</button>";
+    let w = world(move |r| match r.url.ends_with("/go") {
+        true => (302, "location: http://inside.test/x".into(), String::new()),
+        false => html("", page),
+    });
+    for (site, allowed) in [("a", false), ("inside", true)] {
+        visit(&w.client, &Navigation::to(format!("http://{site}.test/")), |p| {
+            for id in ["link", "tab", "round", "form", "script", "popup"] {
+                p.click(id);
+                let to = p.leaves().unwrap();
+                w.inside.take();
+                let got = Arrived::fetch(&w.client, &to, SessionOptions::default()).map(|_| ()).map_err(|e| e.to_string());
+                assert_eq!(got.is_ok(), allowed, "{site} {id}: {got:?}");
+                assert!(allowed || got.unwrap_err().contains("more private network"), "{site} {id}");
+                assert_eq!(w.inside.take().is_empty(), !allowed, "{site} {id}");
+            }
+            p.click("again");
+            let space = p.updates.iter().find_map(|u| match u {
+                Update::Reload(space) => Some(*space),
+                _ => None,
+            });
+            assert_eq!(space, Some(if allowed { AddressSpace::Loopback } else { AddressSpace::Public }));
+        });
+    }
+    // Typed by the user.
+    visit(&w.client, &Navigation::to("http://inside.test/x"), |_| ());
+}
+
+#[test]
 fn where_links_and_scripts_cannot_lead() {
     let page = "<a id=js href=\"javascript:document.title='ran'\">js</a> <a id=file href=file:///etc/hosts>file</a>
         <a id=data href=data:text/html,x>data</a> <a id=here href=#p>here</a><p id=p></p>

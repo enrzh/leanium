@@ -76,7 +76,7 @@ struct HostSource {
 }
 
 /// One policy: directives by name with their sources.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Policy {
     directives: Vec<(String, Vec<Source>)>,
     /// Only watched, not enforced.
@@ -196,6 +196,13 @@ impl Policy {
     pub fn allows_base(&self, url: &Url, page: &Origin) -> bool {
         self.list(&["base-uri"])
             .is_none_or(|(_, sources)| sources.iter().any(|s| s.matches(url, page, false)))
+    }
+
+    /// Whether a form may be sent to this URL. After a redirect paths do not
+    /// count.
+    pub fn allows_form_action(&self, url: &Url, page: &Origin, redirected: bool) -> bool {
+        self.list(&["form-action"])
+            .is_none_or(|(_, sources)| sources.iter().any(|s| s.matches(url, page, redirected)))
     }
 }
 
@@ -527,6 +534,13 @@ mod tests {
         assert!(!policy("base-uri 'none'").allows_base(&u("https://a.test/"), &page));
         assert!(policy("base-uri 'self'").allows_base(&u("https://a.test/x/"), &page));
         assert!(policy("default-src 'none'").allows_base(&u("https://b.test/"), &page));
+
+        let form = |text: &str, url: &str, redirected| policy(text).allows_form_action(&u(url), &page, redirected);
+        assert!(!form("form-action 'none'", "https://a.test/", false) && !form("form-action", "https://a.test/", false));
+        assert!(form("form-action 'self'", "https://a.test/x", false) && !form("form-action 'self'", "https://b.test/", false));
+        assert!(form("default-src 'none'", "https://b.test/", false), "default-src says nothing about forms");
+        let path = "form-action https://b.test/pay";
+        assert!(form(path, "https://b.test/pay", false) && !form(path, "https://b.test/x", false) && form(path, "https://b.test/x", true));
 
         let two = Policy::parse("img-src a.test, , script-src 'none';IMG-SRC *;img-src 'none'", false, false);
         assert_eq!(two.len(), 2);

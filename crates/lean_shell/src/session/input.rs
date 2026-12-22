@@ -601,11 +601,11 @@ impl PageSession<'_> {
             u
         };
         if new_tab || blank {
-            self.navigate(url, None, true, false, referrer);
+            self.navigate(url, None, true, false, referrer, false);
         } else if url.fragment().is_some() && bare(&url) == bare(&self.url) {
             self.go_to_fragment(url);
         } else {
-            self.navigate(url, None, false, false, referrer);
+            self.navigate(url, None, false, false, referrer, false);
         }
     }
 
@@ -634,7 +634,9 @@ impl PageSession<'_> {
             connected(d, form).then(|| forms::submission(d, form, by, &self.url, base)).flatten()
         });
         if let Some((url, post, new_tab)) = to {
-            self.navigate(url, post, new_tab, false, None);
+            if self.security.allows_form_action(&url) {
+                self.navigate(url, post, new_tab, false, None, true);
+            }
         }
     }
 

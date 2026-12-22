@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_net::{ClientConfig, MemoryCookieJar, TestResolver};
+use lean_net::{ClientConfig, Profile, ProfileMode, TestResolver};
 use lean_paint::Color;
 use lean_shell::{
     capture, default_renderer, stats_json, style, sys, CaptureOptions, LoadOptions, PageLoader,
@@ -16,7 +16,8 @@ const USAGE: &str =
     "usage: leanium --headless --screenshot OUT.png [--width N] [--height N] [--scale F]
                [--full-page] [--stats] [--timeout SECONDS] [--no-images]
                [--no-js] [--jitless] [--js-budget-ms N] [--js-console]
-               [--screenshot-at load|settled] [--local-only] <url>
+               [--screenshot-at load|settled] [--local-only]
+               [--profile DIR] <url>
   <url> is an http(s) URL, a file path, or a file: or data: URL.
   --no-js         do not run scripts
   --jitless       run scripts without generating machine code
@@ -26,7 +27,9 @@ const USAGE: &str =
                   handled; settled (the default) runs timers, animation
                   frames and requests that follow it first, within limits
   --local-only    contact this machine only; no other host is found (for
-                  benchmarks and tests on saved pages)";
+                  benchmarks and tests on saved pages)
+  --profile DIR   keep cookies and the HTTP cache in this directory, which is
+                  made if it is not there; by default nothing is kept";
 
 struct Args {
     screenshot: Option<String>,
@@ -38,6 +41,7 @@ struct Args {
     timeout: Option<f64>,
     no_images: bool,
     local_only: bool,
+    profile: Option<String>,
     scripts: ScriptOptions,
     url: String,
 }
@@ -53,6 +57,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         timeout: None,
         no_images: false,
         local_only: false,
+        profile: None,
         scripts: ScriptOptions::default(),
         url: String::new(),
     };
@@ -84,6 +89,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
             }
             "--local-only" => a.local_only = true,
+            "--profile" => a.profile = Some(value("--profile")?),
             "--no-js" => a.scripts.enabled = false,
             "--jitless" => a.scripts.jitless = true,
             "--js-console" => a.scripts.console = true,
@@ -113,16 +119,26 @@ fn local_only() -> TestResolver {
     })
 }
 
-fn loader(args: &Args) -> PageLoader {
-    let cookies = Arc::new(MemoryCookieJar::new());
-    PageLoader::with_config(ClientConfig {
+fn loader(args: &Args) -> Result<PageLoader, String> {
+    let profile = match &args.profile {
+        Some(dir) => Profile::open(dir).map_err(|e| format!("cannot open the profile {dir}: {e}"))?,
+        None => Profile::ephemeral(),
+    };
+    if profile.mode() == ProfileMode::ReadOnly {
+        eprintln!("leanium: note: another process uses the profile, so nothing is written to it");
+    }
+    let cookies = profile.cookie_jar();
+    let config = ClientConfig {
         // Each URL is fetched once per page, see `PageLoader::new`.
         cache_budget_bytes: 0,
         cookie_jar: Some(cookies.clone()),
         test_resolver: args.local_only.then(local_only),
+        // Else hardly a page of some sites is kept. The cookies are not.
+        cache_set_cookie_responses: args.profile.is_some(),
+        profile: Some(profile),
         ..ClientConfig::default()
-    })
-    .with_script_cookies(cookies)
+    };
+    Ok(PageLoader::with_config(config).with_script_cookies(cookies))
 }
 
 fn main() -> ExitCode {
@@ -136,11 +152,21 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    run(&args)
+    let started = Instant::now();
+    let loader = match loader(&args) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("leanium: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let code = run(&args, &loader, started);
+    // Also after a failure: cookies and files have arrived all the same.
+    loader.client().profile().flush();
+    code
 }
 
-fn run(args: &Args) -> ExitCode {
-    let started = Instant::now();
+fn run(args: &Args, loader: &PageLoader, started: Instant) -> ExitCode {
     let viewport = Viewport {
         width: args.width,
         height: args.height,
@@ -159,7 +185,6 @@ fn run(args: &Args) -> ExitCode {
         opts.request_timeout = opts.request_timeout.min(limit);
     }
 
-    let loader = loader(args);
     let page = match loader.load(&args.url, &opts) {
         Ok(p) => p,
         Err(e) => {
@@ -229,7 +254,7 @@ fn run(args: &Args) -> ExitCode {
                 styles: &styles,
                 capture: &cap,
                 style_call,
-                net_cache_bytes: loader.client().memory_usage(),
+                client: loader.client(),
                 process,
                 total: started.elapsed(),
             })

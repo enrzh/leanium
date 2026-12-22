@@ -8,6 +8,7 @@ use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::Preflights;
+use super::navigate::{FormRules, Initiator};
 use super::origin::{Origin, ReferrerPolicy};
 use super::script::ScriptTables;
 
@@ -276,6 +277,35 @@ impl PageSecurity {
             allowed &= policy.report_only;
         }
         allowed
+    }
+
+    /// Whether a form of this page may be sent to `url`.
+    pub(crate) fn allows_form_action(&self, url: &Url) -> bool {
+        let mut allowed = true;
+        for policy in self.policies.iter().filter(|p| !p.allows_form_action(url, &self.origin, false)) {
+            let verb = if policy.report_only { "would be" } else { "was" };
+            let place = Origin::of(url);
+            self.warn(format!("sending a form to {place} {verb} refused by the content security policy (form-action)"));
+            allowed &= policy.report_only;
+        }
+        allowed
+    }
+
+    /// Where the document came from.
+    pub fn space(&self) -> AddressSpace {
+        self.space
+    }
+
+    /// For a load that a link or script of this page starts.
+    pub fn as_initiator(&self) -> Initiator {
+        Initiator { url: self.url.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None }
+    }
+
+    /// For a load that a form of this page starts. The policies of the page
+    /// apply to every address it leads to.
+    pub fn as_form_initiator(&self) -> Initiator {
+        let policies = self.policies.iter().filter(|p| !p.report_only).cloned().collect();
+        Initiator { form: Some(FormRules { origin: self.origin.clone(), policies }), ..self.as_initiator() }
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use lean_net::{Client, ProfileMode};
 use lean_style::StyleMap;
 
 use crate::json::JsonObject;
@@ -29,8 +30,8 @@ pub struct StatsInput<'a> {
     pub capture: &'a Capture,
     /// Time spent in the `style` call (near zero when the load's styles were reused).
     pub style_call: Duration,
-    /// Bytes in the network client's cache.
-    pub net_cache_bytes: usize,
+    /// The network client that loaded the page.
+    pub client: &'a Client,
     /// Process memory.
     pub process: ProcessMemory,
     /// Wall time of the whole run.
@@ -113,10 +114,27 @@ pub fn stats_json(s: &StatsInput) -> String {
                 .uint("lookup", mem.fonts.lookup_bytes as u64),
         )
         .uint("display_list", mem.display_list as u64)
-        .uint("net_cache", s.net_cache_bytes as u64)
+        .uint("net_cache", s.client.memory_usage() as u64)
         .opt_uint("rss", s.process.rss_bytes)
         .opt_uint("peak_rss", s.process.peak_rss_bytes)
         .boolean("released_to_os", s.process.released_to_os);
+    // Counted since the client was made, which for the command line is one page.
+    let (net, disk) = (s.client.stats(), s.client.profile().stats());
+    let network = JsonObject::new()
+        .uint("requests", net.requests)
+        .uint("cache_hits", net.cache_hits)
+        .uint("revalidated", net.cache_revalidated)
+        .uint("wire_bytes", net.wire_bytes)
+        .string(
+            "profile",
+            match s.client.profile().mode() {
+                ProfileMode::ReadWrite => "read-write",
+                ProfileMode::ReadOnly => "read-only",
+                ProfileMode::Ephemeral => "ephemeral",
+            },
+        )
+        .uint("disk_hits", disk.disk_hits)
+        .uint("disk_stores", disk.disk_stores);
     let mut out = JsonObject::new()
         .string("url", p.url.as_str())
         .uint("http_status", u64::from(p.status))
@@ -127,6 +145,7 @@ pub fn stats_json(s: &StatsInput) -> String {
         .float("content_height", f64::from(c.content_height))
         .object("time_ms", times)
         .object("counts", counts)
+        .object("network", network)
         .object("memory_bytes", memory);
     if let Some(js) = &p.scripts {
         let mut errors = JsonObject::new();

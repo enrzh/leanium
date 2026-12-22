@@ -1,10 +1,18 @@
 //! Origins and sites, after the HTML standard, and referrer policies.
 
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use lean_net::registrable_domain;
 use lean_style::Url;
+
+/// A random number that stays the same while the process runs.
+pub(super) fn process_number() -> u64 {
+    static NUMBER: OnceLock<u64> = OnceLock::new();
+    *NUMBER.get_or_init(|| RandomState::new().hash_one(std::process::id()))
+}
 
 /// Who a document or resource belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,7 +46,8 @@ impl Origin {
     /// A new opaque origin.
     pub fn opaque() -> Origin {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Origin::Opaque(NEXT.fetch_add(1, Ordering::Relaxed))
+        // Caches on disk outlive the process, so the numbers differ next time.
+        Origin::Opaque(process_number().wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)))
     }
 
     /// Whether this is an opaque origin.

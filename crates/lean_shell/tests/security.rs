@@ -10,7 +10,7 @@ use std::time::Duration;
 use lean_dom::atoms;
 use lean_net::{AddressSpace, Client, ClientConfig, CookieContext, CookieJar, MemoryCookieJar};
 use lean_shell::security::{
-    fetch_subresource, Credentials, Destination, Initiator, PageSecurity, ReferrerPolicy, RequestMode,
+    fetch_subresource, Credentials, Destination, Initiator, PageSecurity, RequestMode,
     SubresourceRequest, SubresourceResponse, Tainting,
 };
 use lean_shell::{LoadOptions, LoadedPage, PageLoader};
@@ -379,6 +379,68 @@ fn the_private_network() {
 }
 
 #[test]
+fn navigations_into_the_private_network() {
+    let w = world(|r| match r.url.ends_with("/go") {
+        true => (302, "location: http://inside.test/x".into(), vec![]),
+        false => reply("content-type: text/html", "<title>here</title>"),
+    });
+    let loader = PageLoader::with_config(w.config());
+    let load = |from: Option<Initiator>, url: &str| {
+        let got = loader.load(url, &LoadOptions { initiator: from, ..LoadOptions::default() });
+        got.map(|p| title(&p)).map_err(|e| e.to_string())
+    };
+    let outside = page("http://a.test/", &[]);
+    let inside = PageSecurity::new(&u("http://inside.test/"), &[], Some(AddressSpace::Loopback));
+    let literal = format!("http://127.0.0.1:{}/x", w.inside.addr.port());
+    for url in ["http://inside.test/x", "http://a.test/go", &literal] {
+        for from in [outside.as_initiator(), outside.as_form_initiator(), Initiator::again(u(url), AddressSpace::Public)] {
+            let got = load(Some(from), url);
+            assert!(got.as_ref().is_err_and(|e| e.contains("more private network")), "{url}: {got:?}");
+        }
+        assert!(w.inside.take().is_empty(), "{url}: nothing may arrive");
+        // Typed by the user, or from a page that is inside too.
+        for from in [None, Some(inside.as_initiator()), Some(Initiator::again(u(url), AddressSpace::Loopback))] {
+            assert_eq!(load(from, url).as_deref(), Ok("here"), "{url}");
+        }
+        w.inside.take();
+    }
+    assert_eq!(load(Some(outside.as_initiator()), "http://b.test/").as_deref(), Ok("here"));
+    assert_eq!(load(Some(inside.as_initiator()), "http://b.test/").as_deref(), Ok("here"));
+}
+
+#[test]
+fn where_forms_may_go() {
+    let w = world(|r| match r.url.split_once("?to=") {
+        Some((_, to)) => (302, format!("location: {to}"), vec![]),
+        None => reply("content-type: text/html", ""),
+    });
+    let loader = PageLoader::with_config(w.config());
+    const CSP: &str = "Content-Security-Policy";
+    // Policy, where the form goes, whether that is allowed.
+    let cases = [
+        ("form-action 'self'", "http://a.test/x", true),
+        ("form-action 'self'", "http://b.test/x", false),
+        ("form-action 'self'", "http://a.test/?to=http://b.test/x", false),
+        ("form-action 'self' b.test/pay", "http://a.test/?to=http://b.test/x", true),
+        ("form-action 'none'", "http://a.test/x", false),
+        ("default-src 'none'", "http://b.test/x", true),
+        ("form-action b.test, form-action a.test", "http://b.test/x", false),
+    ];
+    for (policy, url, want) in cases {
+        for name in [CSP, "Content-Security-Policy-Report-Only"] {
+            let me = page("http://a.test/", &[(name, policy)]);
+            let load = |from| loader.load(url, &LoadOptions { initiator: Some(from), ..LoadOptions::default() });
+            let got = load(me.as_form_initiator());
+            assert_eq!(got.is_ok(), want || name != CSP, "{name} {policy} {url}");
+            let refused = w.outside.take();
+            assert!(want || name != CSP || refused.iter().all(|r| r.url.starts_with("http://a.test/?")), "{refused:?}");
+            assert!(load(me.as_initiator()).is_ok(), "links are not forms: {policy} {url}");
+            w.outside.take();
+        }
+    }
+}
+
+#[test]
 fn dns_rebinding() {
     let html = r#"<title>-</title><script src="/first.js"></script>
         <script>setTimeout(() => fetch('/data').then(r => r.text()).then(t => { document.title = 'read ' + t },
@@ -529,7 +591,7 @@ fn cookies_of_documents_and_subresources() {
     opts.scripts.enabled = false;
     opts.load_images = false;
     for (from, want, referer) in [("http://b.test/x?q", "plain=1; h=1", "http://b.test/"), ("http://www.a.test/x", &everything, "http://www.a.test/")] {
-        opts.initiator = Some(Initiator { url: u(from), referrer_policy: ReferrerPolicy::default() });
+        opts.initiator = Some(page(from, &[]).as_initiator());
         loader.load("http://a.test/", &opts).unwrap();
         let first = w.outside.take().remove(0);
         assert_eq!((first.header("cookie"), first.header("referer")), (Some(want), Some(referer)), "{from}");

@@ -2,9 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use lean_net::{Client, CookieContext, Fetched, NetError, RedirectMode, Request, RequestCookies, MAX_REDIRECTS};
+use lean_net::{AddressPolicy, AddressSpace, Client, CookieContext, Fetched, NetError, RedirectMode, Request, RequestCookies, MAX_REDIRECTS};
 use lean_style::Url;
 
+use super::csp::Policy;
 use super::origin::{Origin, ReferrerPolicy};
 
 /// The page whose link or script starts a load.
@@ -14,12 +15,33 @@ pub struct Initiator {
     pub url: Url,
     /// Its referrer policy.
     pub referrer_policy: ReferrerPolicy,
+    /// Where it came from. It leads to no address on a more private network.
+    pub space: AddressSpace,
+    /// The page sends a form.
+    pub form: Option<FormRules>,
+}
+
+/// The rules of a page for where its forms go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FormRules {
+    pub(super) origin: Origin,
+    pub(super) policies: Vec<Policy>,
+}
+
+impl Initiator {
+    /// For loading `url` again because the user wants to: as if typed, but
+    /// still on no more private a network than the page in `space` that led
+    /// there.
+    pub fn again(url: Url, space: AddressSpace) -> Initiator {
+        Initiator { url, referrer_policy: ReferrerPolicy::NoReferrer, space, form: None }
+    }
 }
 
 /// Fetches a document. Without an initiator the user asked for it: all cookies
 /// go along and no referrer. From another site only `SameSite=Lax` and `None`
 /// cookies do, and a web page cannot open files or `data:` documents. `post`
 /// is the body of a form: it takes only `SameSite=None` cookies to other sites.
+/// The rules of the initiator for addresses and forms hold for redirects too.
 pub(crate) fn fetch_document(
     client: &Client,
     url: &Url,
@@ -38,12 +60,22 @@ pub(crate) fn fetch_document(
     let mut current = url.clone();
     let mut cross_site = false;
     let mut tainted_origin = false;
-    for _ in 0..=MAX_REDIRECTS {
+    for hop in 0..=MAX_REDIRECTS {
+        if let Some(rules) = initiator.and_then(|i| i.form.as_ref()) {
+            if !rules.policies.iter().all(|p| p.allows_form_action(&current, &rules.origin, hop > 0)) {
+                return Err("the content security policy of the page forbids sending the form there (form-action)".into());
+            }
+        }
         cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
         let mut request = Request::get(current.as_str());
         request.timeout = Some(deadline.saturating_duration_since(Instant::now()));
         request.max_response_bytes = Some(max_bytes);
         request.redirects = RedirectMode::Manual;
+        request.addresses = initiator.map_or(AddressPolicy::Any, |i| AddressPolicy::AtLeast(i.space));
+        // Its own top-level site. The copy fetched for a link on another site
+        // may be without `SameSite=Strict` cookies.
+        let from_where = if cross_site { "cross-site" } else { "same-site" };
+        request.cache_partition = Some(format!("{}|document|{from_where}", Origin::of(&current).site()));
         request.cookies = RequestCookies::Send(match (cross_site, post) {
             (false, _) => CookieContext::SameSite,
             (true, None) => CookieContext::CrossSiteNavigation,

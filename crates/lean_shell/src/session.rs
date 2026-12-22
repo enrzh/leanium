@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, parse_html_with, Document, NodeId, ParseOptions};
 use lean_js::{InterruptHandle, MutationRecord, Mutations};
 use lean_layout::{Change, LayoutResult};
-use lean_net::{Client, MemoryCookieJar, Response};
+use lean_net::{AddressSpace, ClearWhat, Client, MemoryCookieJar, Response};
 use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
@@ -124,6 +124,8 @@ pub struct Navigation {
     /// The page that leads there; `None` if the user asked for it. See
     /// [`LoadOptions::initiator`].
     pub initiator: Option<Initiator>,
+    /// Past the cache: what is kept of the site is dropped first.
+    pub fresh: bool,
 }
 
 impl Navigation {
@@ -234,8 +236,8 @@ pub enum Update {
         /// Without an entry in the history.
         replace: bool,
     },
-    /// Load this page again.
-    Reload,
+    /// Load this page again, from a network no more private than this.
+    Reload(AddressSpace),
     /// Go back (negative) or forward in the history.
     Travel(i32),
     /// The URL changed without a load: a fragment or `history.pushState`.
@@ -330,6 +332,10 @@ impl Arrived {
     pub fn fetch(client: &Arc<Client>, to: &Navigation, mut options: SessionOptions) -> Result<Arrived, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
+        if to.fresh && matches!(url.scheme(), "http" | "https") {
+            // Fails if another process has the profile. Its copies are used then.
+            let _ = client.clear_data(ClearWhat::Cache, Some(url.as_str()));
+        }
         let load = &options.load;
         let (initiator, post) = (load.initiator.as_ref(), to.post.as_deref());
         let fetched =
@@ -1285,15 +1291,15 @@ impl<'a> PageSession<'a> {
             }
             "go" => {
                 if let Some(url) = resolve_link(self.page_url, &self.base, &arg(0)) {
-                    self.navigate(url, None, false, arg(1) == "1", None);
+                    self.navigate(url, None, false, arg(1) == "1", None, false);
                 }
             }
             "open" => {
                 if let Some(url) = resolve_link(self.page_url, &self.base, &arg(0)) {
-                    self.navigate(url, None, true, false, None);
+                    self.navigate(url, None, true, false, None, false);
                 }
             }
-            "reload" => self.updates.push(Update::Reload),
+            "reload" => self.updates.push(Update::Reload(self.security.space())),
             "travel" => self.updates.push(Update::Travel(number(0) as i32)),
             "hash" | "push" | "replace" => {
                 // The script behind this message runs in the page.
@@ -1989,7 +1995,7 @@ impl<'a> PageSession<'a> {
     // ----- navigation -----
 
     /// Leaves the page. `referrer` is the policy of the element that leads
-    /// away, if it has one of its own.
+    /// away, if it has one of its own; `form` is set if a form does.
     fn navigate(
         &mut self,
         to: Url,
@@ -1997,15 +2003,15 @@ impl<'a> PageSession<'a> {
         new_tab: bool,
         replace: bool,
         referrer: Option<ReferrerPolicy>,
+        form: bool,
     ) {
         if new_tab && self.sandboxed("allow-popups") {
             return;
         }
-        let initiator = Initiator {
-            url: self.url.clone(),
-            referrer_policy: referrer.unwrap_or(self.security.referrer_policy()),
-        };
-        let to = Navigation { url: to.into(), post, initiator: Some(initiator) };
+        let mut initiator = if form { self.security.as_form_initiator() } else { self.security.as_initiator() };
+        initiator.url = self.url.clone();
+        initiator.referrer_policy = referrer.unwrap_or(initiator.referrer_policy);
+        let to = Navigation { url: to.into(), post, initiator: Some(initiator), fresh: false };
         self.updates.push(Update::Navigate { to, new_tab, replace });
     }
 

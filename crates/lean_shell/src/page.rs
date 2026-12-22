@@ -238,10 +238,7 @@ pub struct LoadedPage {
 impl LoadedPage {
     /// For [`LoadOptions::initiator`](crate::LoadOptions::initiator) of a load that a link on this page starts.
     pub fn as_initiator(&self) -> Initiator {
-        Initiator {
-            url: self.url.clone(),
-            referrer_policy: self.security.referrer_policy(),
-        }
+        self.security.as_initiator()
     }
 
     /// Fonts for the first rendering, those that the load has already used

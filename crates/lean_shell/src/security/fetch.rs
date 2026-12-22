@@ -14,7 +14,7 @@ use lean_style::Url;
 use super::csp::{declared_type, CspSubject, CspUse};
 use super::integrity::{integrity_matches, parse_integrity};
 use super::navigate::redirect_target;
-use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
+use super::origin::{is_trustworthy, process_number, Origin, ReferrerPolicy};
 use super::page::{element_nonce, short, PageSecurity};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
@@ -391,11 +391,11 @@ fn run(
         let revalidate = match options.cache {
             FetchCache::NoStore | FetchCache::Reload => {
                 // A place in the cache of its own, where nothing is yet.
-                partition.push_str(&format!("|{id:?}"));
+                partition.push_str(&format!("|{id:?}|{}", process_number()));
                 Some("no-cache")
             }
             FetchCache::NoCache => {
-                partition.push_str(&format!("|{id:?}"));
+                partition.push_str(&format!("|{id:?}|{}", process_number()));
                 Some("max-age=0")
             }
             _ => None,
