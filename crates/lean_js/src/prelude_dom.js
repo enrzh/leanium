@@ -1336,11 +1336,44 @@
     });
   });
   class PerformanceObserver {
-    constructor(callback) { callbackArg(callback); }
-    observe() {}
-    disconnect() {}
-    takeRecords() { return []; }
-    static get supportedEntryTypes() { return []; }
+    #callback; #types = new Set(); #records = [];
+    constructor(callback) { this.#callback = callbackArg(callback); }
+    static #observers = new Set();
+    static #seen(entry) {
+      for (const o of PerformanceObserver.#observers) o.#take(entry);
+    }
+    #take(entry) {
+      if (this.#types.has(entry.entryType) && this.#records.push(entry) === 1) later(() => this.#deliver());
+    }
+    #deliver() {
+      const records = this.takeRecords();
+      if (records.length === 0) return;
+      const list = as('PerformanceObserverEntryList', {
+        getEntries: () => [...records],
+        getEntriesByName: (name, type) => records.filter((e) => e.name === name && (type === undefined || e.entryType === type)),
+        getEntriesByType: (type) => records.filter((e) => e.entryType === type),
+      });
+      apply(this.#callback, this, [list, this]);
+    }
+    observe(options) {
+      const types = options?.entryTypes ?? (options?.type === undefined ? null : [options.type]);
+      if (types === null) throw new TypeError('either `entryTypes` or `type` is needed');
+      if (options.entryTypes) this.#types.clear();
+      for (const type of types) {
+        if (!PerformanceObserver.supportedEntryTypes.includes(type)) continue;
+        this.#types.add(type);
+        if (options.buffered) for (const entry of performance.getEntriesByType(type)) this.#take(entry);
+      }
+      internals.measured = PerformanceObserver.#seen;
+      if (this.#types.size) PerformanceObserver.#observers.add(this);
+    }
+    disconnect() {
+      PerformanceObserver.#observers.delete(this);
+      this.#types.clear();
+      this.#records = [];
+    }
+    takeRecords() { return this.#records.splice(0); }
+    static get supportedEntryTypes() { return ['mark', 'measure']; }
   }
   tag(PerformanceObserver);
   expose('PerformanceObserver', PerformanceObserver);

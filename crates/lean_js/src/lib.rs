@@ -55,6 +55,7 @@ mod shadow;
 mod snapshot;
 mod sockets;
 mod state;
+mod streams;
 mod strings;
 mod web;
 mod workers;

@@ -1,0 +1,357 @@
+//! Answers that arrive bit by bit, `EventSource`, beacons, and `performance`.
+mod common;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use common::{check, run};
+use lean_js::{
+    FetchMode, FetchOptions, FetchRequest, FetchResponse, JsConfig, JsHost, JsRuntime, LogLevel,
+    WorkerRequest, WorkerSource,
+};
+
+#[derive(Default)]
+struct Net {
+    now: f64,
+    requests: Vec<(FetchRequest, FetchOptions)>,
+    aborted: Vec<u32>,
+    refuse: bool,
+    scripts: Vec<WorkerRequest>,
+}
+
+#[derive(Clone, Default)]
+struct Host(Rc<RefCell<Net>>);
+
+impl JsHost for Host {
+    fn log(&mut self, _: LogLevel, _: &str) {}
+    fn now(&mut self) -> f64 {
+        self.0.borrow().now
+    }
+    fn fetch_with(&mut self, request: FetchRequest, options: FetchOptions) -> Result<(), String> {
+        let net = &mut *self.0.borrow_mut();
+        if net.refuse {
+            return Err("no".to_owned());
+        }
+        net.requests.push((request, options));
+        Ok(())
+    }
+    fn abort_fetch(&mut self, id: u32) {
+        self.0.borrow_mut().aborted.push(id);
+    }
+    fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
+        self.0.borrow_mut().scripts.push(request.clone());
+        Ok(())
+    }
+}
+
+struct Page(JsRuntime, Host);
+
+impl Page {
+    fn new() -> Page {
+        let host = Host::default();
+        let doc = lean_dom::parse_html(b"<p>", None);
+        let url = "https://a.example/x/y";
+        let js = JsRuntime::new(JsConfig::default(), Box::new(host.clone()), doc, url).unwrap();
+        assert!(js.uses_snapshot());
+        let mut page = Page(js, host);
+        page.run("var log = []; var take = () => { return log.splice(0).join('|') }");
+        page
+    }
+    /// Runs it and what follows; returns what it logged.
+    fn run(&mut self, source: &str) -> String {
+        let result = run(&mut self.0, &format!("{source}; 0"));
+        assert_eq!(result, "0", "{source}");
+        self.settle()
+    }
+    fn settle(&mut self) -> String {
+        self.0.run_until_idle(Duration::from_millis(100));
+        run(&mut self.0, "take()")
+    }
+    /// The number of the last request.
+    fn last(&self) -> u32 {
+        self.1 .0.borrow().requests.last().unwrap().0.id
+    }
+    fn begin(&mut self, id: u32, kind: &str, body: &str) -> String {
+        let response = FetchResponse {
+            status: 200,
+            url: "https://a.example/s".to_owned(),
+            headers: vec![("Content-Type".to_owned(), kind.to_owned())],
+            body: body.as_bytes().to_vec(),
+        };
+        self.0.begin_response(id, response);
+        self.settle()
+    }
+    fn more(&mut self, id: u32, body: &str) -> String {
+        self.0.response_data(id, body.as_bytes().to_vec());
+        self.settle()
+    }
+    fn end(&mut self, id: u32) -> String {
+        self.0.end_response(id, Ok(()));
+        self.settle()
+    }
+    fn aborted(&self) -> Vec<u32> {
+        std::mem::take(&mut self.1 .0.borrow_mut().aborted)
+    }
+    fn wait(&mut self, ms: f64) {
+        self.1 .0.borrow_mut().now += ms;
+    }
+}
+
+#[test]
+fn bodies_are_read_as_they_arrive() {
+    let mut p = Page::new();
+    p.run("var d = new TextDecoder(); fetch('/s').then(async (r) => { log.push(r.status); for await (const c of r.body) log.push(d.decode(c)); log.push('end') })");
+    let id = p.last();
+    assert_eq!(p.begin(id, "text/plain", "a"), "200|a");
+    assert_eq!(p.0.pending(Duration::ZERO).fetches, 1);
+    assert_eq!(p.more(id, ""), "");
+    assert_eq!(p.more(id, "bc"), "bc");
+    assert_eq!(p.0.response_backlog(id), 0);
+    assert_eq!(p.end(id), "end");
+    assert_eq!(p.0.pending(Duration::ZERO).fetches, 0);
+    assert_eq!(p.more(id, "late"), "");
+    // Nobody reads: it waits, and the host sees that.
+    p.run("fetch('/s').then((r) => { res = r }); var res");
+    let id = p.last();
+    p.begin(id, "text/plain", "12345");
+    assert_eq!(p.0.response_data(id, vec![b'6'; 100]), 105);
+    p.end(id);
+    p.run("res.text().then((t) => log.push(t.length))");
+    assert_eq!(p.settle(), "");
+    assert_eq!(p.0.response_backlog(id), 0);
+    // The whole at once is as before; a copy reads the same.
+    p.run("fetch('/s').then(async (r) => { const c = r.clone(); log.push(await r.text(), await c.text(), r.bodyUsed) })");
+    let id = p.last();
+    p.begin(id, "text/plain", "x");
+    p.more(id, "y");
+    assert_eq!(p.end(id), "xy|xy|true");
+    assert_eq!(p.aborted(), []);
+}
+
+#[test]
+fn a_body_may_break_off() {
+    let mut p = Page::new();
+    p.run("fetch('/s').then((r) => r.text()).then(log.push, (e) => log.push(e.name))");
+    let id = p.last();
+    p.begin(id, "text/plain", "x");
+    p.0.end_response(id, Err("reset".into()));
+    assert_eq!(p.settle(), "TypeError");
+    // Script does not want it, before and after the headers.
+    p.run("var c = new AbortController(); fetch('/s', { signal: c.signal }).catch((e) => log.push(e.name))");
+    let id = p.last();
+    assert_eq!(p.run("c.abort()"), "AbortError");
+    assert_eq!(p.aborted(), [id]);
+    assert_eq!(p.begin(id, "text/plain", "x"), "");
+    p.run("c = new AbortController(); fetch('/s', { signal: c.signal }).then((r) => r.text()).catch((e) => log.push(e.name))");
+    let id = p.last();
+    p.begin(id, "text/plain", "x");
+    assert_eq!(p.run("c.abort()"), "AbortError");
+    assert_eq!(p.aborted(), [id]);
+    assert_eq!(p.more(id, "x"), "");
+    p.run("fetch('/s').then((r) => r.body.cancel()).then(() => log.push('ok'))");
+    let id = p.last();
+    assert_eq!(p.begin(id, "text/plain", "x"), "ok");
+    assert_eq!(p.aborted(), [id]);
+    // An aborted signal does nothing to what is complete.
+    p.run("c = new AbortController(); fetch('/s', { signal: c.signal }).then((r) => r.text()).then((t) => log.push(t))");
+    let id = p.last();
+    p.begin(id, "text/plain", "x");
+    assert_eq!(p.end(id), "x");
+    p.run("c.abort()");
+    assert_eq!(p.aborted(), []);
+}
+
+#[test]
+fn xhr_gets_the_whole() {
+    let mut p = Page::new();
+    let ask = "var x = new XMLHttpRequest(); x.open('GET', '/s'); x.onload = () => log.push(x.responseText); x.onerror = () => log.push('error'); x.send()";
+    p.run(ask);
+    let id = p.last();
+    assert_eq!(p.begin(id, "text/plain", "a"), "");
+    assert_eq!(p.more(id, "b"), "");
+    assert_eq!(p.end(id), "ab");
+    p.run(ask);
+    let id = p.last();
+    p.begin(id, "text/plain", "a");
+    p.run("x.abort()");
+    assert_eq!(p.aborted(), [id]);
+}
+
+const EVENTS: &str = "var s = new EventSource('/s'); s.onopen = () => log.push('open'); s.onmessage = (e) => log.push(e.data + ',' + e.lastEventId + ',' + e.origin); s.addEventListener('own', (e) => log.push('own ' + e.data)); s.onerror = () => log.push('error ' + s.readyState)";
+
+#[test]
+fn event_source() {
+    let mut p = Page::new();
+    p.run(EVENTS);
+    check(
+        &mut p.0,
+        &[
+            (
+                "[s.url, s.readyState, s.withCredentials, EventSource.CLOSED].join()",
+                "https://a.example/s,0,false,2",
+            ),
+            (
+                "try { new EventSource('https://[') } catch (e) { e.name }",
+                "SyntaxError",
+            ),
+        ],
+    );
+    let id = p.last();
+    {
+        let net = p.1 .0.borrow();
+        let headers = &net.requests[0].0.headers;
+        assert!(
+            headers.contains(&("accept".into(), "text/event-stream".into())),
+            "{headers:?}"
+        );
+    }
+    let kind = "text/event-stream; charset=utf-8";
+    assert_eq!(p.begin(id, kind, "\u{feff}: hello\ndata: a\n"), "open");
+    assert_eq!(p.more(id, "data:b\nid: 7\n\r"), "a\nb,7,https://a.example");
+    assert_eq!(p.more(id, "\nevent: own\r\nda"), "");
+    assert_eq!(p.more(id, "ta: c\r\n\r"), "own c");
+    assert_eq!(
+        p.more(id, "\nid: 8\n\ndata\n\nretry: 50\nnonsense: 1\n\n"),
+        ",8,https://a.example"
+    );
+    // It connects again, with the last id.
+    assert_eq!(p.end(id), "error 0");
+    assert_eq!(p.last(), id);
+    p.wait(60.0);
+    p.settle();
+    let next = p.last();
+    assert_ne!(next, id);
+    {
+        let net = p.1 .0.borrow();
+        let headers = &net.requests.last().unwrap().0.headers;
+        assert!(
+            headers.contains(&("last-event-id".into(), "8".into())),
+            "{headers:?}"
+        );
+    }
+    assert_eq!(
+        p.begin(next, kind, "data: 1\n\n"),
+        "open|1,8,https://a.example"
+    );
+    p.run("s.close()");
+    assert_eq!(p.aborted(), [next]);
+    assert_eq!(p.more(next, "data: 2\n\n"), "");
+    assert_eq!(run(&mut p.0, "s.readyState"), "2");
+    // Something else is the end of it.
+    p.run(EVENTS);
+    let id = p.last();
+    assert_eq!(p.begin(id, "text/html", "data: 1\n\n"), "error 2");
+    assert_eq!(p.aborted(), [id]);
+    // So is a host that does not want to.
+    p.1 .0.borrow_mut().refuse = true;
+    assert_eq!(p.run(EVENTS), "error 2");
+    p.1 .0.borrow_mut().refuse = false;
+    // One that only knows whole answers.
+    p.run(EVENTS);
+    let id = p.last();
+    let response = FetchResponse {
+        status: 200,
+        url: "https://a.example/s".into(),
+        headers: vec![("content-type".into(), "text/event-stream".into())],
+        body: b"data: x\n\n".to_vec(),
+    };
+    p.0.complete_fetch(id, Ok(response));
+    assert_eq!(p.settle(), "open|x,,https://a.example|error 0");
+}
+
+#[test]
+fn workers_read_streams() {
+    let mut p = Page::new();
+    p.run("var w = new Worker('/w.js'); w.onmessage = (e) => log.push(e.data)");
+    let request = p.1 .0.borrow_mut().scripts.pop().unwrap();
+    let source = "const c = new AbortController(); fetch('https://a.example/s', { signal: c.signal }).then(async (r) => { const d = new TextDecoder(); postMessage(r.status); for await (const x of r.body) postMessage(d.decode(x)); }).catch((e) => postMessage(e.name)); onmessage = () => c.abort()";
+    let source = WorkerSource {
+        url: request.url,
+        source: source.into(),
+        allow_eval: true,
+    };
+    p.0.complete_worker_script(request.id, Ok(source));
+    let until = |p: &mut Page, what: &str| {
+        let begin = Instant::now();
+        let mut seen = String::new();
+        loop {
+            seen += &p.settle();
+            let gone = p.1 .0.borrow().aborted.len();
+            if seen == what
+                || what.is_empty() && gone > 0
+                || what == "?" && !p.1 .0.borrow().requests.is_empty()
+            {
+                break;
+            }
+            assert!(begin.elapsed() < Duration::from_secs(20), "{seen} {what}");
+            p.0.wait_for_messages(Duration::from_millis(2));
+        }
+    };
+    until(&mut p, "?");
+    let id = p.last();
+    let response = FetchResponse {
+        status: 200,
+        url: "https://a.example/s".into(),
+        ..Default::default()
+    };
+    p.0.begin_response(id, response);
+    until(&mut p, "200");
+    p.0.response_data(id, b"one".to_vec());
+    until(&mut p, "one");
+    assert_eq!(p.0.response_backlog(id), 0);
+    p.run("w.postMessage(0)");
+    until(&mut p, "AbortError");
+    until(&mut p, "");
+    assert_eq!(p.aborted(), [id]);
+    assert_eq!(p.0.pending(Duration::ZERO).fetches, 0);
+}
+
+#[test]
+fn beacons() {
+    let mut p = Page::new();
+    check(
+        &mut p.0,
+        &[
+            ("navigator.sendBeacon('/b', 'x=1')", "true"),
+            (
+                "navigator.sendBeacon('/b', new Blob(['{}'], { type: 'application/json' }))",
+                "true",
+            ),
+            ("navigator.sendBeacon('/b')", "true"),
+            ("navigator.sendBeacon('/b', 'x'.repeat(70000))", "false"),
+            (
+                "try { navigator.sendBeacon('data:,') } catch (e) { e.name }",
+                "TypeError",
+            ),
+        ],
+    );
+    let net = p.1 .0.borrow();
+    let (request, options) = &net.requests[0];
+    assert_eq!(
+        (&*request.method, request.body.as_deref()),
+        ("POST", Some("x=1"))
+    );
+    assert!(options.keepalive);
+    assert_eq!(options.mode, FetchMode::NoCors);
+    assert_eq!(net.requests[1].1.mode, FetchMode::Cors);
+    assert_eq!(net.requests.len(), 3);
+}
+
+#[test]
+fn performance_entries() {
+    let mut p = Page::new();
+    p.run("performance.mark('early'); new PerformanceObserver((l, o) => log.push(l.getEntries().map((e) => e.name + e.entryType).join())).observe({ type: 'mark', buffered: true })");
+    assert_eq!(
+        p.run("performance.mark('a'); performance.measure('m', 'early', 'a')"),
+        "amark"
+    );
+    check(
+        &mut p.0,
+        &[
+            ("performance.getEntries().map((e) => e.name).sort().join()", "a,early,m"),
+            ("performance.getEntriesByType('measure').length + performance.getEntriesByName('a', 'mark').length", "2"),
+            ("performance.clearMeasures(); performance.getEntries().length", "2"),
+            ("try { new PerformanceObserver(() => {}).observe({}) } catch (e) { e.name }", "TypeError"),
+        ],
+    );
+}

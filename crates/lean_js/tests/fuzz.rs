@@ -4,7 +4,9 @@ mod common;
 use std::time::Duration;
 
 use common::{page, page_with, run};
-use lean_js::{JsConfig, JsLimits, JsRuntime, SocketMessage, WorkerHandle, WorkerSource};
+use lean_js::{
+    FetchResponse, JsConfig, JsLimits, JsRuntime, SocketMessage, WorkerHandle, WorkerSource,
+};
 
 const PAGE: &str = "<!DOCTYPE html><html><head><title>t</title></head><body>
     <div id=i class='a b' style='color: red'>x<p>y</p></div><form name=f><input name=n></form>
@@ -43,6 +45,7 @@ fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<
     };
     let (mut js, host) = page_with(config, PAGE);
     host.0.borrow_mut().online = true;
+    host.0.borrow_mut().sockets = Some(Vec::new());
     host.0.borrow_mut().workers = workers;
     if policy {
         host.0.borrow_mut().policy = true;
@@ -69,9 +72,23 @@ fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<
         }
         let fetches = std::mem::take(&mut host.0.borrow_mut().fetches);
         for f in fetches {
-            js.complete_fetch(f.id, Err("no".into()));
+            if f.id % 3 == 0 {
+                js.complete_fetch(f.id, Err("no".into()));
+                continue;
+            }
+            let response = FetchResponse {
+                status: 200,
+                url: f.url,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: b"data: 1\n\n".to_vec(),
+            };
+            js.begin_response(f.id, response);
+            js.response_data(f.id, b"data: 2\r".to_vec());
+            if f.id % 3 == 1 {
+                js.end_response(f.id, Err("no".into()));
+            }
         }
-        let sockets = host.0.borrow().sockets.clone();
+        let sockets = host.0.borrow().sockets.clone().unwrap();
         for (i, &id) in sockets.iter().rev().take(20).enumerate() {
             match (i as u32 + seed) % 6 {
                 0 | 1 => js.socket_opened(id, "", ""),

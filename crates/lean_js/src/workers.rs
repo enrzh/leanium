@@ -28,6 +28,7 @@ use crate::messages::{self, BroadcastGroup, Endpoint, Event, Mail, Mailbox};
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
 use crate::sockets::{self, SocketEvent, SocketMessage, SocketOrder, SocketRequest, Ticket};
 use crate::state::Shared;
+use crate::streams::Piece;
 
 /// What a worker needs a script for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +88,8 @@ pub(crate) enum Report {
     /// Its script did not arrive.
     Failed(String),
     Fetch(Box<(FetchRequest, FetchOptions)>),
+    /// A request it does not want answered any more.
+    Abort(u32),
     Need {
         kind: WorkerScriptKind,
         url: String,
@@ -104,6 +107,15 @@ pub(crate) enum Report {
 /// What the host said about the code cache of a script, sent along with it.
 type Cached = Option<(CodeCacheKey, CodeCache)>;
 
+/// The worker's number of a request, the answer, how it came about, and whether
+/// the body follows.
+type Fetched = (
+    u32,
+    Result<FetchResponse, String>,
+    Option<ResponseInfo>,
+    bool,
+);
+
 /// What the page tells a worker.
 pub(crate) enum Order {
     Imported {
@@ -116,7 +128,9 @@ pub(crate) enum Order {
         result: Result<WorkerSource, String>,
         cache: Cached,
     },
-    Fetched(Box<(u32, Result<FetchResponse, String>, Option<ResponseInfo>)>),
+    Fetched(Box<Fetched>),
+    /// More of an answer, by the worker's number.
+    Piece(u32, Piece, Option<Ticket>),
     /// What happened to a WebSocket, by the worker's number.
     Socket(u32, SocketEvent, Option<Ticket>),
 }
@@ -252,6 +266,8 @@ struct Passed {
     own: u32,
     /// Set if the worker's origin is opaque and the host does not know that.
     guarded: Option<FetchMode>,
+    /// Set once the body is arriving: how many bytes wait in the worker.
+    stream: Option<Arc<AtomicUsize>>,
 }
 
 /// The workers of a page.
@@ -598,11 +614,25 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             };
             let answer = match answer {
                 Ok(None) => return,
-                Ok(Some((response, info))) => (own, Ok(response), Some(info)),
-                Err(why) => (own, Err(why), None),
+                Ok(Some((response, info))) => (own, Ok(response), Some(info), false),
+                Err(why) => (own, Err(why), None, false),
             };
             let order = Order::Fetched(Box::new(answer));
             shared.workers.borrow().send(id, order);
+        }
+        Report::Abort(own) => {
+            let found = {
+                let workers = &mut *shared.workers.borrow_mut();
+                let mut all = workers.fetches.iter();
+                let found = all.find(|(_, p)| p.worker == id && p.own == own);
+                let found = found.map(|(&id, _)| id);
+                found.inspect(|id| {
+                    workers.fetches.remove(id);
+                })
+            };
+            if let Some(id) = found {
+                shared.host.borrow_mut().abort_fetch(id);
+            }
         }
         Report::Socket(order) => sockets::on_order(shared, id, order),
         Report::Cache(key, bytes) => shared.host.borrow_mut().store_code_cache(&key, bytes),
@@ -699,6 +729,7 @@ fn pass_on(
         worker: id,
         own: request.id,
         guarded,
+        stream: None,
     };
     request.id = shared.queues.borrow_mut().reserve_fetch_id();
     let page_id = request.id;
@@ -809,6 +840,7 @@ pub(crate) fn on_fetched(
     shared: &Shared,
     id: u32,
     result: Result<FetchResponse, String>,
+    streamed: bool,
 ) -> Option<Result<FetchResponse, String>> {
     let Some(passed) = shared.workers.borrow_mut().fetches.remove(&id) else {
         return Some(result);
@@ -824,9 +856,30 @@ pub(crate) fn on_fetched(
         }
         (_, result) => result,
     };
-    let order = Order::Fetched(Box::new((passed.own, result, info)));
-    shared.workers.borrow().send(passed.worker, order);
+    let (worker, own) = (passed.worker, passed.own);
+    if streamed && result.is_ok() {
+        let mut workers = shared.workers.borrow_mut();
+        let stream = Some(Arc::default());
+        workers.fetches.insert(id, Passed { stream, ..passed });
+    } else if streamed {
+        shared.host.borrow_mut().abort_fetch(id);
+    }
+    let order = Order::Fetched(Box::new((own, result, info, streamed)));
+    shared.workers.borrow().send(worker, order);
     None
+}
+
+/// The worker whose request has an answer that is arriving, its number for it
+/// and how many bytes wait there.
+pub(crate) fn stream_of(shared: &Shared, id: u32) -> Option<(u32, u32, Arc<AtomicUsize>)> {
+    let workers = shared.workers.borrow();
+    let passed = workers.fetches.get(&id)?;
+    Some((passed.worker, passed.own, passed.stream.clone()?))
+}
+
+/// The answer is complete.
+pub(crate) fn forget_fetch(shared: &Shared, id: u32) {
+    shared.workers.borrow_mut().fetches.remove(&id);
 }
 
 // ----- the side of the worker -----
@@ -922,6 +975,9 @@ impl JsHost for WorkerHost {
         self.inside
             .report(Report::Fetch(Box::new((request, options))));
         Ok(())
+    }
+    fn abort_fetch(&mut self, id: u32) {
+        self.inside.report(Report::Abort(id));
     }
     fn open_socket(&mut self, mut request: SocketRequest) -> Result<(), String> {
         request.worker = Some(self.worker());
@@ -1210,8 +1266,11 @@ pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
             event_loop::checkpoint(scope);
         }
         Order::Fetched(answer) => {
-            let (id, result, info) = *answer;
-            crate::runtime::finish_fetch(scope, id, result, info);
+            let (id, result, info, streamed) = *answer;
+            crate::runtime::finish_fetch(scope, id, result, info, streamed);
+        }
+        Order::Piece(id, piece, ticket) => {
+            crate::streams::accept(ffi::shared(scope), id, piece, ticket);
         }
         Order::Socket(id, event, ticket) => {
             sockets::accept(ffi::shared(scope), id, event, ticket);

@@ -477,6 +477,7 @@ impl Templates {
         web::natives_into(s, natives);
         shadow::natives_into(s, natives);
         crate::sockets::natives_into(s, natives);
+        crate::streams::natives_into(s, natives);
         crate::crypto::natives_into(s, natives);
         window_functions(s, global);
 
@@ -2251,7 +2252,7 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     };
     let id = {
         let queues = &mut *shared.queues.borrow_mut();
-        if queues.fetches.len() >= shared.limits.fetches {
+        if queues.requests() >= shared.limits.fetches {
             return rv.set(js_name(scope, "too many requests at a time").into());
         }
         queues.next_fetch_id(&url)

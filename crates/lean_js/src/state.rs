@@ -192,6 +192,8 @@ pub(crate) struct Hooks {
     pub blob: Option<v8::Global<v8::Function>>,
     /// `()`: the next event of a WebSocket, see `sockets::next_event`.
     pub socket: Option<v8::Global<v8::Function>>,
+    /// `()`: there is more of a body, see `streams::arrived`.
+    pub arrived: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -220,6 +222,7 @@ impl Hooks {
             receive: function(11),
             blob: function(12),
             socket: function(13),
+            arrived: function(14),
         }
     }
 }

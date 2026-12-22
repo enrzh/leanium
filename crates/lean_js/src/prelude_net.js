@@ -432,15 +432,20 @@
     tee() {
       const reader = this.getReader();
       const targets = [];
-      let running = false;
-      const pull = async () => {
-        if (running) return;
-        running = true;
-        const { value, done } = await reader.read();
-        running = false;
-        for (const c of targets) if (done) c.close(); else c.enqueue(value);
+      let reading = null;
+      let cancelled = 0;
+      const all = (f) => {
+        reading = null;
+        // Those that were cancelled throw.
+        for (const c of targets) try { f(c); } catch {}
       };
-      const make = () => new ReadableStream({ start(c) { targets.push(c); }, pull });
+      // Both wait for the same read.
+      const pull = () => (reading ??= reader.read().then(
+        ({ value, done }) => all((c) => { if (done) c.close(); else c.enqueue(value); }),
+        (e) => all((c) => c.error(e)),
+      ));
+      const cancel = (reason) => (++cancelled === 2 ? reader.cancel(reason) : undefined);
+      const make = () => new ReadableStream({ start(c) { targets.push(c); }, pull, cancel });
       return [make(), make()];
     }
     async pipeTo(target) {
@@ -851,7 +856,7 @@
     }
     static {
       internals.received = (status, url, headers, bytes, type, redirected) =>
-        new Response({ bytes, type: null }, null, only,
+        new Response(bytes instanceof ReadableStream ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
           { status, url, type, redirected, headers: internals.freeze(headers) });
     }
     get status() { return this.#status; }
@@ -906,6 +911,66 @@
     else pending.set(id, callbacks);
     return id;
   };
+  // Bodies that arrive bit by bit, by request: what to do when there is more.
+  const arrivals = new Map();
+  const onArrived = () => {
+    const id = native.arrived();
+    const more = arrivals.get(id);
+    arrivals.delete(id);
+    more?.();
+  };
+  // Calls `take` with each piece, at last with `null` or a string that says
+  // what went wrong.
+  const follow = (id, take) => {
+    for (;;) {
+      const piece = native.nextPiece(id);
+      if (piece === undefined) return void arrivals.set(id, () => follow(id, take));
+      take(piece);
+      if (piece === null || typeof piece === 'string') return;
+    }
+  };
+  const forgetFetch = (id) => {
+    pending.delete(id);
+    arrivals.delete(id);
+    if (typeof id === 'number') native.abortFetch(id);
+  };
+  // The body of a response to a request that a signal may still abort.
+  const arriving = (id, signal) => {
+    let more;
+    let stop;
+    return new ReadableStream({
+      start(controller) {
+        stop = () => {
+          if (id === 0) return;
+          forgetFetch(id);
+          id = 0;
+          controller.error(signal.reason);
+          more?.();
+        };
+        signal?.addEventListener('abort', stop, { once: true });
+      },
+      async pull(controller) {
+        while (id !== 0) {
+          const piece = native.nextPiece(id);
+          if (piece === undefined) {
+            await new Promise((resolve) => arrivals.set(id, more = resolve));
+            continue;
+          }
+          if (piece !== null && typeof piece !== 'string') return controller.enqueue(piece);
+          id = 0;
+          signal?.removeEventListener('abort', stop);
+          if (piece === null) controller.close();
+          else controller.error(new TypeError(`network error: ${piece}`));
+        }
+      },
+      cancel() {
+        const old = id;
+        id = 0;
+        if (old !== 0) forgetFetch(old);
+        more?.();
+      },
+    });
+  };
   const fetchDone = (id, error, status, url, headers, body, type, redirected) => {
     const callbacks = pending.get(id);
     if (callbacks === undefined) return;
@@ -913,7 +978,15 @@
     if (error !== null) return callbacks.failed(error);
     const h = new Headers();
     for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
-    callbacks.done(status, withoutFragment(url), h, body ?? new Uint8Array(), type, redirected);
+    const done = (data) => callbacks.done(status, withoutFragment(url), h, data, type, redirected, id);
+    // Whoever does not know what to do with a part gets the whole.
+    if (body !== true || callbacks.parts) return done(body ?? new Uint8Array());
+    const chunks = [];
+    follow(id, (piece) => {
+      if (piece === null) done(joinBytes(chunks));
+      else if (typeof piece === 'string') callbacks.failed(piece);
+      else chunks.push(piece);
+    });
   };
   const fetch = async (input, init) => {
     const request = new Request(input, init);
@@ -922,8 +995,15 @@
     const body = internals.bodyOf(request);
     const bytes = body.stream ? await request.bytes() : body.bytes;
     return new Promise((resolve, reject) => {
+      const abort = () => {
+        forgetFetch(id);
+        reject(signal.reason);
+      };
       const id = send(request.url, request.method, request.headers, bytes, internals.requestOptions(request), {
+        parts: true,
         done(status, url, headers, data, type, redirected) {
+          signal?.removeEventListener('abort', abort);
+          if (data === true) data = arriving(id, signal);
           // Nothing of an opaque response is here to begin with.
           if (type === 'opaque') resolve(internals.received(0, '', headers, null, type, false));
           else if (type === 'opaqueredirect') {
@@ -932,11 +1012,22 @@
         },
         failed: (why) => reject(new TypeError(`Failed to fetch: ${why}`)),
       });
-      signal?.addEventListener('abort', () => {
-        pending.delete(id);
-        reject(signal.reason);
-      }, { once: true });
+      signal?.addEventListener('abort', abort, { once: true });
     });
+  };
+
+  internals.beacon = (url, data) => {
+    const href = native.resolve(`${url}`);
+    if (href === null || !/^https?:/.test(href)) throw new TypeError(`the URL ${url} is not valid`);
+    const body = makeBody(data);
+    if (body.stream) throw new TypeError('a stream cannot be sent');
+    // What a page may leave behind when it goes away.
+    if ((body.bytes?.length ?? 0) > 65_536) return false;
+    const headers = new Headers(body.type ? { 'content-type': body.type } : undefined);
+    // Like a form, a beacon may go anywhere; other types have to be allowed.
+    const simple = !body.type || /^(?:text\/plain|multipart\/form-data|application\/x-www-form-urlencoded)/i.test(body.type);
+    const options = { mode: simple ? 'no-cors' : 'cors', credentials: 'include', keepalive: true };
+    return typeof send(href, 'POST', headers, body.bytes, options, { done() {}, failed() {} }) !== 'string';
   };
 
   // ----- XMLHttpRequest -----
@@ -946,7 +1037,7 @@
     ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']);
   class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
   class XMLHttpRequest extends XMLHttpRequestEventTarget {
-    #state = 0; #method; #url; #async = true; #headers; #run = 0; #timer = 0; #type = '';
+    #state = 0; #method; #url; #async = true; #headers; #run = 0; #timer = 0; #type = ''; #id;
     #status = 0; #finalUrl = ''; #received = null; #bytes = null; #cached; #mime = null;
     #upload = new XMLHttpRequestUpload();
     #credentials = false; #sent = false;
@@ -1012,7 +1103,7 @@
       this.#event('loadstart');
       if (run !== this.#run) return;
       if (this.timeout > 0) this.#timer = setTimeout(() => run === this.#run && this.#fail('timeout'), this.timeout);
-      send(this.#url, this.#method, this.#headers, body.bytes, {
+      this.#id = send(this.#url, this.#method, this.#headers, body.bytes, {
         mode: 'cors', credentials: this.#credentials ? 'include' : 'same-origin', referrer: 'about:client',
       }, {
         done: (status, url, headers, bytes) => {
@@ -1035,6 +1126,7 @@
     }
     #fail(type) {
       this.#run++;
+      forgetFetch(this.#id);
       this.#sent = false;
       clearTimeout(this.#timer);
       this.#status = 0;
@@ -1197,20 +1289,116 @@
     tag(WebSocket);
     return WebSocket;
   });
-  // Needs answers that arrive bit by bit.
   lazy('EventSource', () => {
     class EventSource extends EventTarget {
-      readyState = 0; withCredentials = false;
-      constructor(url) {
+      #state = 0; #url; #credentials; #id; #timer = 0; #wait = 3000; #failures = 0; #last = '';
+      // Of the event that is arriving.
+      #text = ''; #data = []; #size = 0; #type = ''; #newId = ''; #half = false; #decoder;
+      constructor(url, options) {
         super();
-        this.url = native.resolve(`${url}`) ?? `${url}`;
-        later(() => {
-          if (this.readyState !== 0) return;
-          this.close();
-          dispatch(this, new Event('error'), true);
-        });
+        this.#url = native.resolve(`${url}`);
+        if (this.#url === null) throw new DOMException(`Failed to parse URL from ${url}`, 'SyntaxError');
+        this.#credentials = !!options?.withCredentials;
+        this.#connect();
       }
-      close() { this.readyState = 2; }
+      #connect() {
+        const headers = new Headers({ accept: 'text/event-stream', 'cache-control': 'no-cache' });
+        if (this.#last !== '') headers.set('last-event-id', String.fromCharCode(...new TextEncoder().encode(this.#last.slice(0, 1000))));
+        this.#text = this.#type = '';
+        this.#data = [];
+        this.#size = 0;
+        this.#newId = this.#last;
+        this.#half = false;
+        this.#decoder = new TextDecoder();
+        const options = { mode: 'cors', credentials: this.#credentials ? 'include' : 'same-origin', cache: 'no-store' };
+        let refused = true;
+        const id = this.#id = send(this.#url, 'GET', headers, null, options, {
+          parts: true,
+          done: (status, url, answer, body) => {
+            if (this.#state === 2) return;
+            const type = (answer.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+            if (status !== 200 || type !== 'text/event-stream') {
+              if (body === true) forgetFetch(id);
+              return this.#fail();
+            }
+            this.#failures = 0;
+            this.#state = 1;
+            dispatch(this, new Event('open'), true);
+            if (body === true) return follow(id, (piece) => this.#take(piece));
+            this.#take(body);
+            this.#take(null);
+          },
+          // The host may say no at once, and will the next time.
+          failed: () => { if (this.#state !== 2) refused ? this.#fail() : this.#again(); },
+        });
+        if (typeof id !== 'string') refused = false;
+      }
+      #fail() {
+        this.#state = 2;
+        dispatch(this, new Event('error'), true);
+      }
+      #again() {
+        this.#state = 0;
+        const wait = Math.min(this.#wait * 2 ** this.#failures++, Math.max(this.#wait, 300_000));
+        this.#timer = setTimeout(() => this.#connect(), wait);
+        dispatch(this, new Event('error'), true);
+      }
+      #take(piece) {
+        if (this.#state !== 1) return;
+        if (piece === null || typeof piece === 'string') return this.#again();
+        this.#text += this.#decoder.decode(piece, { stream: true });
+        let from = 0;
+        // The other half of the last line end.
+        if (this.#half && this.#text !== '') {
+          this.#half = false;
+          if (this.#text[0] === '\n') from = 1;
+        }
+        const end = /\r\n|\n|\r/g;
+        end.lastIndex = from;
+        for (let m; (m = end.exec(this.#text)) !== null; from = end.lastIndex) {
+          if (m[0] === '\r' && end.lastIndex === this.#text.length) this.#half = true;
+          this.#line(this.#text.slice(from, m.index));
+          if (this.#state !== 1) return;
+        }
+        this.#text = this.#text.slice(from);
+        if (this.#text.length + this.#size > 1 << 26) {
+          forgetFetch(this.#id);
+          this.#fail();
+        }
+      }
+      #line(line) {
+        if (line === '') return this.#emit();
+        const colon = line.indexOf(':');
+        const field = colon < 0 ? line : line.slice(0, colon);
+        const value = colon < 0 ? '' : line.slice(line[colon + 1] === ' ' ? colon + 2 : colon + 1);
+        if (field === 'data') {
+          this.#data.push(value);
+          this.#size += value.length + 32;
+        }
+        else if (field === 'event') this.#type = value;
+        else if (field === 'id') { if (!value.includes('\0')) this.#newId = value; }
+        else if (field === 'retry' && /^\d+$/.test(value)) this.#wait = Math.min(+value, 2 ** 31 - 1);
+      }
+      #emit() {
+        this.#last = this.#newId;
+        const type = this.#type || 'message';
+        const data = this.#data;
+        this.#size = 0;
+        this.#type = '';
+        this.#data = [];
+        if (data.length === 0) return;
+        const origin = /^[^/]*\/\/[^/?]*/.exec(this.#url)?.[0] ?? 'null';
+        dispatch(this, new (globals.MessageEvent())(type, { data: data.join('\n'), origin, lastEventId: this.#last }), true);
+      }
+      get url() { return this.#url; }
+      get readyState() { return this.#state; }
+      get withCredentials() { return this.#credentials; }
+      close() {
+        if (this.#state === 2) return;
+        this.#state = 2;
+        clearTimeout(this.#timer);
+        forgetFetch(this.#id);
+      }
     }
     states(EventSource, 'CONNECTING OPEN CLOSED');
     defineHandlers([EventSource.prototype], ['open', 'message', 'error']);

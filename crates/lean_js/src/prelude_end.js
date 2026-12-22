@@ -157,6 +157,7 @@
       if (blobOwners.get(url) === worker) forgetBlob(url);
     },
     onSocket,
+    onArrived,
   );
   if (startUrl !== 'about:blank') finish();
 })

@@ -6,6 +6,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use crate::error::{JsError, JsErrorKind};
 use crate::ffi;
 use crate::messages::{self, Mail};
+use crate::streams::Stream;
 use crate::strings::js_str;
 use crate::workers;
 
@@ -46,7 +47,8 @@ pub enum Activity {
 pub struct Pending {
     /// Tasks that could run now, such as messages and answers to requests.
     pub tasks: usize,
-    /// Requests of `fetch` and `XMLHttpRequest` without an answer.
+    /// Requests of `fetch` and `XMLHttpRequest` without an answer, or of which
+    /// the end has not arrived.
     pub fetches: usize,
     /// Scripts, style sheets and modules that the embedder still loads.
     pub resources: usize,
@@ -129,6 +131,10 @@ pub(crate) struct Queues {
     next_fetch: u32,
     /// Requests in flight, by id, with their URLs.
     pub fetches: HashMap<u32, String>,
+    /// Answers whose body is still arriving or not read to its end.
+    pub streams: HashMap<u32, Stream>,
+    /// The ones that the tasks for `Hooks::arrived` are about, in order.
+    pub arrived: VecDeque<u32>,
     /// The WebSockets that the tasks for `Hooks::socket` are about, in order.
     pub sockets: VecDeque<u32>,
     /// Promises rejected without a handler since the last checkpoint, in
@@ -291,6 +297,11 @@ impl Queues {
     pub fn reserve_fetch_id(&mut self) -> u32 {
         self.next_fetch = self.next_fetch.wrapping_add(1);
         self.next_fetch
+    }
+
+    /// Requests that the host is busy with.
+    pub fn requests(&self) -> usize {
+        self.fetches.len() + self.streams.values().filter(|s| !s.over).count()
     }
 
     /// Drops everything queued; ids keep counting.

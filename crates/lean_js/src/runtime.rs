@@ -25,6 +25,7 @@ use crate::policy::{self, ScriptMeta};
 use crate::scripts::{self, ResourceRequest};
 use crate::sockets::{self, SocketClose, SocketEvent, SocketMessage};
 use crate::state::{Hooks, Shared, State, MIN_COLLECT};
+use crate::streams::{self, Piece};
 use crate::strings::js_str;
 use crate::workers::{self, Inside, WorkerHandle, WorkerSource, Workers};
 
@@ -463,7 +464,7 @@ impl JsRuntime {
         let workers = self.shared.workers.borrow();
         Pending {
             tasks: queues.tasks.len() + usize::from(modules.dynamic_ready) + self.shared.mail.len(),
-            fetches: queues.fetches.len() + workers.fetches(),
+            fetches: queues.requests() + workers.fetches(),
             resources: state.requests.len() + modules.loading(),
             timers: queues.timers_within(end, within_ms) + workers.timers(within),
             frames: queues.frames.len(),
@@ -487,11 +488,46 @@ impl JsRuntime {
     /// `id` is the one of the [`FetchRequest`](crate::FetchRequest); unknown
     /// ids are ignored.
     pub fn complete_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
-        let Some(result) = workers::on_fetched(&self.shared, id, result) else {
+        self.settle_fetch(id, result, false);
+    }
+
+    fn settle_fetch(&mut self, id: u32, result: Result<FetchResponse, String>, streamed: bool) {
+        let Some(result) = workers::on_fetched(&self.shared, id, result, streamed) else {
             return;
         };
         let info = self.shared.host.borrow_mut().response_info(id);
-        self.with_scope(|scope| finish_fetch(scope, id, result, info));
+        self.with_scope(|scope| finish_fetch(scope, id, result, info, streamed));
+    }
+
+    /// The other way to answer a request: with the status and the headers as
+    /// soon as they are there and the body bit by bit. `response` may have the
+    /// first part of it. [`JsRuntime::response_data`] and
+    /// [`JsRuntime::end_response`] have to follow. Script can read each part as
+    /// it comes; `EventSource` needs this. If script loses interest, the host
+    /// hears of it with [`JsHost::abort_fetch`](crate::JsHost::abort_fetch).
+    pub fn begin_response(&mut self, id: u32, mut response: FetchResponse) {
+        let first = std::mem::take(&mut response.body);
+        self.settle_fetch(id, Ok(response), true);
+        self.response_data(id, first);
+    }
+
+    /// More of the body after [`JsRuntime::begin_response`]. Returns how many
+    /// bytes wait for script to read them; a host should stop reading from the
+    /// network while that is much, and look at
+    /// [`JsRuntime::response_backlog`] now and then. Unknown ids are ignored.
+    pub fn response_data(&mut self, id: u32, data: Vec<u8>) -> usize {
+        streams::on_piece(&self.shared, id, Piece::Data(data))
+    }
+
+    /// See [`JsRuntime::response_data`].
+    pub fn response_backlog(&self, id: u32) -> usize {
+        streams::on_piece(&self.shared, id, Piece::Data(Vec::new()))
+    }
+
+    /// The end of the body after [`JsRuntime::begin_response`], or the reason
+    /// why the rest does not come.
+    pub fn end_response(&mut self, id: u32, result: Result<(), String>) {
+        streams::on_piece(&self.shared, id, Piece::End(result));
     }
 
     // ----- WebSockets -----
@@ -1390,6 +1426,7 @@ pub(crate) fn finish_fetch(
     id: u32,
     result: Result<FetchResponse, String>,
     info: Option<ResponseInfo>,
+    streamed: bool,
 ) {
     let shared = ffi::shared(scope);
     let Some(function) = shared.state.borrow().hooks.fetch_done.clone() else {
@@ -1399,6 +1436,7 @@ pub(crate) fn finish_fetch(
     let Some(url) = shared.queues.borrow_mut().fetches.remove(&id) else {
         return;
     };
+    let number = id;
     let id = v8::Integer::new_from_unsigned(scope, id).into();
     let args: Vec<v8::Local<v8::Value>> = match result {
         Err(reason) => vec![id, js_str(scope, &reason).into()],
@@ -1410,6 +1448,13 @@ pub(crate) fn finish_fetch(
                 ResponseKind::Opaque => "opaque",
                 ResponseKind::OpaqueRedirect => "opaqueredirect",
             };
+            let visible = matches!(info.kind, ResponseKind::Basic | ResponseKind::Cors);
+            if streamed && visible {
+                let queues = &mut *shared.queues.borrow_mut();
+                queues.streams.insert(number, Default::default());
+            } else if streamed {
+                shared.host.borrow_mut().abort_fetch(number);
+            }
             // Whatever the host says of an opaque response stays here.
             let r = match info.kind {
                 ResponseKind::Basic | ResponseKind::Cors => r,
@@ -1428,6 +1473,7 @@ pub(crate) fn finish_fetch(
                 js_str(scope, &r.url).into(),
                 v8::Array::new_with_elements(scope, &flat).into(),
                 match crate::web::byte_array(scope, r.body) {
+                    _ if streamed && visible => v8::Boolean::new(scope, true).into(),
                     Some(bytes) => bytes.into(),
                     None => v8::null(scope).into(),
                 },

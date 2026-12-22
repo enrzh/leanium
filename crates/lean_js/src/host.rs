@@ -322,8 +322,17 @@ pub trait JsHost {
         self.fetch(request)
     }
 
+    /// Script does not want the answer to a request any more, or not the rest
+    /// of it: the host may drop the connection. What it still says about the
+    /// request is ignored. Not called for the requests of a page that is
+    /// replaced or dropped.
+    fn abort_fetch(&mut self, id: u32) {
+        let _ = id;
+    }
+
     /// How a request ended, asked during
-    /// [`JsRuntime::complete_fetch`](crate::JsRuntime::complete_fetch).
+    /// [`JsRuntime::complete_fetch`](crate::JsRuntime::complete_fetch) and
+    /// [`JsRuntime::begin_response`](crate::JsRuntime::begin_response).
     /// Without an answer, the runtime goes by the origins of the URLs.
     fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {
         let _ = id;

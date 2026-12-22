@@ -102,6 +102,13 @@ pub(crate) enum SocketOrder {
 #[derive(Debug)]
 pub(crate) struct Ticket(Arc<AtomicUsize>, usize);
 
+impl Ticket {
+    pub fn new(waiting: &Arc<AtomicUsize>, bytes: usize) -> Ticket {
+        waiting.fetch_add(bytes, Ordering::Relaxed);
+        Ticket(waiting.clone(), bytes)
+    }
+}
+
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.0.fetch_sub(self.1, Ordering::Relaxed);
@@ -175,8 +182,8 @@ pub(crate) fn on_event(shared: &Shared, id: u32, mut event: SocketEvent) {
             _ => return,
         };
         let size = message.len() + OVERHEAD;
-        let before = waiting.fetch_add(size, Ordering::Relaxed);
-        ticket = Some(Ticket(waiting, size));
+        let before = waiting.load(Ordering::Relaxed);
+        ticket = Some(Ticket::new(&waiting, size));
         let refused = if message.len() > limits.socket_message {
             Some("a message is too long")
         } else if before > 0 && before.saturating_add(size) > limits.socket_queue {

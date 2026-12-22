@@ -794,8 +794,7 @@
     get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
     get pdfViewerEnabled() { return false; }
     javaEnabled() { return false; }
-    // Nothing is sent; the caller only learns that it was queued.
-    sendBeacon() { return true; }
+    sendBeacon(url, data = null) { return internals.beacon(url, data); }
     vibrate() { return false; }
   }
   tag(Navigator);
@@ -830,7 +829,7 @@
       name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
     });
   class Performance extends EventTarget {
-    #marks = new Map();
+    #marks = new Map(); #measures = [];
     constructor(key) { guard(key); super(); }
     now() { return native.now(); }
     get timeOrigin() { return timeOrigin; }
@@ -839,6 +838,7 @@
     mark(name, options) {
       const e = entry(name, 'mark', options?.startTime ?? native.now(), 0, options?.detail);
       if (this.#marks.size < 10_000) this.#marks.set(e.name, e);
+      internals.measured?.(e);
       return e;
     }
     measure(name, from, to) {
@@ -846,15 +846,20 @@
       const options = typeof from === 'object' && from !== null;
       const start = time(options ? from.start : from) ?? 0;
       const end = time(options ? from.end : to) ?? native.now();
-      return entry(name, 'measure', start, end - start, options ? from.detail : null);
+      const e = entry(name, 'measure', start, end - start, options ? from.detail : null);
+      if (this.#measures.length < 10_000) this.#measures.push(e);
+      internals.measured?.(e);
+      return e;
     }
     clearMarks(name) { if (name === undefined) this.#marks.clear(); else this.#marks.delete(`${name}`); }
-    clearMeasures() {}
+    clearMeasures(name) { this.#measures = name === undefined ? [] : this.#measures.filter((e) => e.name !== `${name}`); }
     clearResourceTimings() {}
     setResourceTimingBufferSize() {}
-    getEntries() { return [...this.#marks.values()]; }
-    getEntriesByName(name) { return this.getEntries().filter((e) => e.name === name); }
-    getEntriesByType(type) { return type === 'mark' ? this.getEntries() : []; }
+    getEntries() { return [...this.#marks.values(), ...this.#measures].sort((a, b) => a.startTime - b.startTime); }
+    getEntriesByName(name, type) {
+      return this.getEntries().filter((e) => e.name === `${name}` && (type === undefined || e.entryType === type));
+    }
+    getEntriesByType(type) { return this.getEntries().filter((e) => e.entryType === type); }
     toJSON() { return { timeOrigin }; }
   }
   tag(Performance);
