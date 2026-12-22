@@ -28,6 +28,96 @@ const MAX_LINE: i32 = 1000;
 /// Grids with more rows than this are stacked instead.
 const MAX_ROWS: u32 = 20_000;
 
+/// Height of the items that [`settle_rows`] adds: practically nothing.
+const SPECK: f32 = 0.004;
+
+/// Number of rows of a template without automatic repetitions.
+fn explicit_rows(list: &[GridTemplateComponent<Name>]) -> Option<usize> {
+    let mut n = 0;
+    for t in list {
+        n += match t {
+            GridTemplateComponent::Single(_) => 1,
+            GridTemplateComponent::Repeat(r) => match r.count {
+                RepetitionCount::Count(k) => k as usize * r.tracks.len(),
+                _ => return None,
+            },
+        };
+    }
+    Some(n)
+}
+
+/// The growth limit of a row is infinite until an item gives it one (CSS
+/// Grid 2 section 12.5). `taffy` 0.17 forgets to set it if the item that does
+/// so spans several rows and is exactly as high as they are; items that span
+/// even more rows then put their height into the wrong ones. Specks in the
+/// rows of such an item set a limit early. They have no box (`NONE`).
+fn settle_rows(style: &Style, items: &mut Vec<(u32, Style)>) {
+    let several = |s: &Style| {
+        matches!(s.grid_row.start, GridPlacement::Line(_))
+            && !matches!(s.grid_row.end, GridPlacement::Auto)
+    };
+    if !items.iter().any(|i| several(&i.1)) {
+        return;
+    }
+    let Some(rows) = explicit_rows(&style.grid_template_rows).filter(|n| *n > 1) else {
+        return;
+    };
+    let line = |n: i16| match n {
+        0 => None,
+        n if n > 0 => Some(n as usize - 1),
+        n => (rows + 1).checked_sub(n.unsigned_abs() as usize),
+    };
+    let range = |s: &Style| {
+        let GridPlacement::Line(a) = s.grid_row.start else {
+            return None;
+        };
+        let a = line(a.as_i16())?;
+        let z = match &s.grid_row.end {
+            GridPlacement::Line(z) => line(z.as_i16())?,
+            GridPlacement::Span(n) => a + *n as usize,
+            GridPlacement::Auto => a + 1,
+            _ => return None,
+        };
+        let (a, z) = (a.min(z), a.max(z));
+        (a < z && z <= rows).then_some((a, z))
+    };
+    // The most rows of an item in a row; items of one row settle it.
+    let mut longest = vec![0; rows];
+    let mut settled = vec![false; rows];
+    for (a, z) in items.iter().filter_map(|i| range(&i.1)) {
+        longest[a..z].iter_mut().for_each(|n| *n = (z - a).max(*n));
+        settled[a] |= z == a + 1;
+    }
+    let mut specks = Vec::new();
+    for (_, s) in items.iter() {
+        let Some((a, z)) = range(s).filter(|(a, z)| z - a > 1) else {
+            continue;
+        };
+        if settled[a..z].contains(&true) || longest[a..z].iter().all(|n| *n <= z - a) {
+            continue;
+        }
+        for r in a..z {
+            settled[r] = true;
+            let speck = Style {
+                size: taffy::Size {
+                    width: Dimension::length(0.0),
+                    height: Dimension::length(SPECK),
+                },
+                grid_row: Line {
+                    start: GridPlacement::Line((r as i16 + 1).into()),
+                    end: GridPlacement::Auto,
+                },
+                grid_column: s.grid_column.clone(),
+                align_self: Some(AlignItems::START),
+                justify_self: Some(AlignItems::START),
+                ..Style::DEFAULT
+            };
+            specks.push((NONE, speck));
+        }
+    }
+    items.extend(specks);
+}
+
 /// One container and its items, as `taffy` sees them. Node 0 is the
 /// container, node `i + 1` is item `i`.
 struct Container<'e, 'a> {
@@ -81,6 +171,7 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
         let Some((id, _)) = usize::from(id)
             .checked_sub(1)
             .and_then(|i| self.items.get(i))
+            .filter(|i| i.0 != NONE)
         else {
             return;
         };
@@ -95,6 +186,7 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
             .checked_sub(1)
             .and_then(|i| self.items.get(i));
         match item {
+            Some((NONE, _)) => output(0.0, SPECK, None, None),
             Some((id, _)) if input.run_mode != RunMode::PerformHiddenLayout => {
                 self.engine.layout_item(*id, &input)
             }
@@ -584,10 +676,13 @@ impl<'a> Engine<'a> {
                 style.max_size.height = Lpa::length(limits.1);
             }
         }
-        let items = list
+        let mut items = list
             .iter()
             .map(|&c| (c, self.item_style(c, grid, Some(cw), ch)))
             .collect();
+        if grid {
+            settle_rows(&style, &mut items);
+        }
         let input = LayoutInput {
             // Only this gives baselines.
             run_mode: RunMode::PerformLayout,

@@ -1426,3 +1426,21 @@ fn balanced_lines() {
         page("<div id=a style='text-wrap:balance;width:200px'>aaaa aaaa aaaa aaaa aaaa aaaa</div>");
     assert_eq!(p.rect("a").width, 200.0);
 }
+
+#[test]
+fn spanning_items_fill_rows_without_a_limit() {
+    let p = page(
+        "<div style='display:grid;grid-template-rows:repeat(6,min-content)'>
+         <div id=a style='grid-row:2/-2;grid-column:1;height:700px'></div>
+         <div id=b style='grid-row:3;grid-column:1;height:100px'></div>
+         <div id=c style='grid-row:4;grid-column:1;height:30px'></div>
+         <div id=d style='grid-row:4/-2;grid-column:1'></div>
+         <div id=e style='grid-row:5/-1;grid-column:1;height:180px'></div></div>",
+    );
+    // Only the second row has no other item; it takes the rest.
+    p.at("a", [0.0, 0.0, 800.0, 700.0]);
+    p.at("b", [0.0, 480.0, 800.0, 100.0]);
+    p.at("c", [0.0, 580.0, 800.0, 30.0]);
+    p.at("d", [0.0, 580.0, 800.0, 120.0]);
+    p.at("e", [0.0, 610.0, 800.0, 180.0]);
+}
