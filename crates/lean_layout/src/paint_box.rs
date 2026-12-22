@@ -289,7 +289,7 @@ impl Painter<'_> {
                 t.lines_of(k)
                     .iter()
                     .flat_map(|l| {
-                        let all = &t.frags[l.frag_start as usize..l.frag_end as usize];
+                        let all = t.frags_of(l);
                         all.iter().map(|f| f.x)
                     })
                     .fold(0.0, f32::max)

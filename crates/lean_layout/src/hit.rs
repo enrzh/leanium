@@ -411,8 +411,12 @@ impl LayoutResult {
             return;
         };
         let corner = self.shown_at(block);
-        for l in &t.lines[ifc.line_start as usize..ifc.line_end as usize] {
-            for f in &t.frags[l.frag_start as usize..l.frag_end as usize] {
+        for l in t
+            .lines
+            .get(ifc.line_start as usize..ifc.line_end as usize)
+            .unwrap_or(&[])
+        {
+            for f in t.frags_of(l) {
                 let (a, z) = (f.a as usize, (f.a + f.b) as usize);
                 if f.kind != FragKind::Text || f.id != id || z <= first || a >= end {
                     continue;

@@ -374,6 +374,12 @@ impl Tree {
         lines.unwrap_or(&[])
     }
 
+    /// The fragments of a line.
+    pub fn frags_of(&self, l: &Line) -> &[Frag] {
+        let all = self.frags.get(l.frag_start as usize..l.frag_end as usize);
+        all.unwrap_or(&[])
+    }
+
     /// The nearest ancestor that `x`/`y` are relative to.
     pub fn frame_of(&self, id: u32) -> u32 {
         let mut p = self.b(id).parent;

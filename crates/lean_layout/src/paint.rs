@@ -656,7 +656,7 @@ impl<'a> Painter<'a> {
         let Some(ifc) = t.ifcs.get(t.b(id).aux as usize) else {
             return;
         };
-        let lines = &t.lines[ifc.line_start as usize..ifc.line_end as usize];
+        let lines = t.lines_of(id);
         let mut top = self.visible.y - y - LINE_SLACK;
         let mut bottom = self.visible.bottom() - y + LINE_SLACK;
         if t.b(id).extra & (TALL_LINES | SHUFFLED) != 0 {
@@ -667,7 +667,7 @@ impl<'a> Painter<'a> {
             if l.y > bottom {
                 break;
             }
-            for f in &t.frags[l.frag_start as usize..l.frag_end as usize] {
+            for f in t.frags_of(l) {
                 let (fx, fy) = (x + f.x, y + f.y);
                 match f.kind {
                     FragKind::Text => self.text(f, fx, fy),
@@ -1031,10 +1031,13 @@ fn decoration(st: &ComputedStyle, dim: &dyn Fn(Color) -> Color) -> Decoration {
 
 /// Widths of the other fragments of an inline box, before and after `f`.
 fn beside(t: &Tree, ifc: &Ifc, f: &Frag) -> (f32, f32) {
-    let lines = &t.lines[ifc.line_start as usize..ifc.line_end as usize];
+    let lines = t
+        .lines
+        .get(ifc.line_start as usize..ifc.line_end as usize)
+        .unwrap_or(&[]);
     let (mut before, mut after, mut seen) = (0.0, 0.0, false);
     for l in lines {
-        for k in &t.frags[l.frag_start as usize..l.frag_end as usize] {
+        for k in t.frags_of(l) {
             if std::ptr::eq(k, f) {
                 seen = true;
             } else if k.kind == FragKind::Box && k.id == f.id {

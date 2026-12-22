@@ -808,8 +808,9 @@ impl Update<'_> {
     fn around(&self, p: u32) -> Result<Around, Stop> {
         let b = self.b(p);
         let st = self.st(p);
-        let legend = b.first != NONE && self.b(b.first).extra & LEGEND != 0;
-        if legend
+        // Whether a legend is special depends on what is next to it.
+        let tag = self.node_of(p).and_then(|n| self.doc.tag(n));
+        if tag == Some(lean_dom::atoms::FIELDSET)
             || b.has(PCT_H | MARKER)
             || has_percent_padding(st)
             || st.rare.aspect_ratio.ratio.is_some()
@@ -1544,8 +1545,13 @@ impl Update<'_> {
             return Some(());
         };
         if id == NONE {
+            let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some();
             let inside = self.doc.descendants(node).any(|n| self.box_of(n) != NONE);
-            return if inside { self.content(node) } else { Some(()) };
+            return if inside || pseudo {
+                self.content(node)
+            } else {
+                Some(())
+            };
         }
         let b = *self.b(id);
         let old = self.r.styles[b.style as usize].clone();

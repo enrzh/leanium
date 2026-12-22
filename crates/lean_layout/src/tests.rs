@@ -1132,3 +1132,11 @@ fn pictures_of_split_inline_boxes_are_painted_once() {
     }
     assert!(seen.len() == 1 && seen[0].y >= 20.0, "{seen:?}");
 }
+
+#[test]
+fn legends_in_columns_are_content() {
+    let p = page(
+        "<fieldset style='columns:2;margin:0;border:0;padding:0'><legend id=l>some words</legend>x</fieldset>",
+    );
+    assert!(p.rect("l").width > 100.0);
+}

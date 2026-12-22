@@ -469,7 +469,11 @@ impl<'a> Builder<'a> {
             let outer = self.doc.parent(node).filter(|p| {
                 b.parent != NONE && {
                     let p = p.index() as u32;
-                    self.tree.b(b.parent).node == p && self.tree.b(b.parent).kind == Kind::Block
+                    let outer = self.tree.b(b.parent);
+                    // With columns it is content like any other.
+                    outer.node == p
+                        && outer.kind == Kind::Block
+                        && !crate::update::has_columns(&self.st(outer.style))
                 }
             });
             let first = b.parent != NONE && self.tree.b(b.parent).first == id;

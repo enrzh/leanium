@@ -511,3 +511,47 @@ fn updates_equal_full_layout() {
     println!("nothing, repainted, relaid, rebuilt: {kinds:?}");
     assert!(kinds[1] > 0 && kinds[2] > kinds[3] / 4, "{kinds:?}");
 }
+
+/// Legends are special only as the first child of their fieldset.
+#[test]
+fn updates_of_legends() {
+    for before in ["", "text ", "<i id=i>text</i>"] {
+        let mut l = Live::new(&format!(
+            "<!DOCTYPE html><fieldset>{before}<legend><p id=p></p><p>some words</p></legend>x</fieldset>"
+        ));
+        let root = l.doc.document_element().unwrap();
+        let find = |l: &Live, id: &str| {
+            let mut all = l.doc.descendants(root);
+            all.find(|n| l.doc.attr(*n, lean_dom::atoms::ID) == Some(id))
+        };
+        let p = find(&l, "p").unwrap();
+        l.change(|doc| {
+            let c = StyleChange::attribute(doc, p, "style");
+            doc.set_attr(p, "style", "margin-bottom:-9px").unwrap();
+            vec![c]
+        });
+        assert_eq!(l.difference(), None, "after {before:?}");
+        if let Some(i) = find(&l, "i") {
+            l.change(|doc| {
+                let c = StyleChange::removed(doc, i).unwrap();
+                doc.remove(i).unwrap();
+                vec![c]
+            });
+            assert_eq!(l.difference(), None, "without {before:?}");
+        }
+    }
+}
+
+#[test]
+fn updates_reach_generated_text_without_a_box() {
+    let mut l = Live::new("<!DOCTYPE html><p id=p>some<q style='display:contents'></q>");
+    let root = l.doc.document_element().unwrap();
+    let named = |n: &NodeId| l.doc.attr(*n, lean_dom::atoms::ID).is_some();
+    let p = l.doc.descendants(root).find(named).unwrap();
+    l.change(|doc| {
+        let c = StyleChange::attribute(doc, p, "style");
+        doc.set_attr(p, "style", "visibility:hidden").unwrap();
+        vec![c]
+    });
+    assert_eq!(l.difference(), None);
+}

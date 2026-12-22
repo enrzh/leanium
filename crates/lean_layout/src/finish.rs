@@ -389,9 +389,10 @@ fn compact(t: &mut Tree) {
     for i in &mut t.ifcs {
         let old = i.line_start as usize..i.line_end as usize;
         i.line_start = lines.len() as u32;
-        for l in &t.lines[old] {
+        for l in t.lines.get(old).unwrap_or(&[]) {
             let start = frags.len() as u32;
-            frags.extend_from_slice(&t.frags[l.frag_start as usize..l.frag_end as usize]);
+            let old = l.frag_start as usize..l.frag_end as usize;
+            frags.extend_from_slice(t.frags.get(old).unwrap_or(&[]));
             lines.push(Line {
                 frag_start: start,
                 frag_end: frags.len() as u32,
@@ -436,18 +437,16 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
         false => own_reach(b, st, false),
     };
     if b.has(INLINE_KIDS) {
-        if let Some(ifc) = t.ifcs.get(b.aux as usize) {
-            for l in &t.lines[ifc.line_start as usize..ifc.line_end as usize] {
-                for f in &t.frags[l.frag_start as usize..l.frag_end as usize] {
-                    let size = styles[t.b(f.id).style as usize].text.font_size;
-                    match f.kind {
-                        FragKind::Text => {
-                            ink.add(f.x, f.y - size, f.x + f.w, f.y + size * 0.4);
-                            scroll.add(f.x, l.y, f.x + f.w, l.y + l.h);
-                        }
-                        FragKind::Box => ink.add(f.x, f.y, f.x + f.w, f.y + f.h),
-                        FragKind::Atom => {}
+        for l in t.lines_of(id) {
+            for f in t.frags_of(l) {
+                let size = styles[t.b(f.id).style as usize].text.font_size;
+                match f.kind {
+                    FragKind::Text => {
+                        ink.add(f.x, f.y - size, f.x + f.w, f.y + size * 0.4);
+                        scroll.add(f.x, l.y, f.x + f.w, l.y + l.h);
                     }
+                    FragKind::Box => ink.add(f.x, f.y, f.x + f.w, f.y + f.h),
+                    FragKind::Atom => {}
                 }
             }
         }
