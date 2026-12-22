@@ -211,7 +211,10 @@ pub fn visible_parts(list: &DisplayList, window: Rect, dy: f32) -> Vec<[f32; 5]>
                 let t = &list.text_runs()[*i as usize];
                 let r = Rect::new(t.origin.x, t.origin.y - 4.0, t.width, 4.0);
                 if seen(&r).is_some() {
-                    let n = list.glyphs(t).len() as f32;
+                    // Also which ones, as a counter may just be off by one.
+                    let sum =
+                        |n: u32, g: &lean_paint::PositionedGlyph| (n * 7 + u32::from(g.id)) % 4093;
+                    let n = list.glyphs(t).iter().fold(1, sum) as f32;
                     out.push([n, t.origin.x, t.origin.y + dy, t.width, 0.0]);
                 }
             }
@@ -496,7 +499,7 @@ impl Live {
             return Some("boxes of missing nodes".into());
         }
         if (a.width - b.width).abs() > 0.1 || (a.height - b.height).abs() > 0.1 {
-            return Some(format!("size {a:?}, want {b:?}"));
+            return Some(format!("size {a:?}, want {b:?}{}", trees()));
         }
         // Hit testing and scrolling see the same page.
         let view = Rect::new(0.0, 0.0, b.width, b.height);
@@ -546,7 +549,7 @@ impl Live {
             let same = |edge| alike(&seen(&self.page, edge), &seen(&fresh, edge));
             if !same(2.6) && !same(4.1) {
                 let (got, want) = (seen(&self.page, 2.6), seen(&fresh, 2.6));
-                return Some(format!("at {y}: painted {got:?}, want {want:?}"));
+                return Some(format!("at {y}: painted {got:?}, want {want:?}{}", trees()));
             }
         }
         None
@@ -640,6 +643,41 @@ const FOUND: [u64; 18] = [
     777_052_904,
 ];
 
+/// The same since there are counters and several changes at once.
+const FOUND_LATER: [u64; 31] = [
+    5_013_170,
+    5_102_905,
+    5_115_365,
+    17_012_529,
+    17_026_612,
+    17_084_154,
+    18_060_909,
+    34_017_338,
+    34_026_527,
+    34_031_293,
+    34_055_661,
+    61_019_364,
+    62_040_205,
+    62_054_629,
+    62_060_263,
+    230_026_589,
+    230_042_850,
+    450_012_108,
+    450_068_162,
+    460_024_411,
+    460_025_947,
+    460_044_265,
+    470_069_553,
+    900_057_302,
+    900_069_593,
+    910_024_891,
+    910_031_479,
+    910_045_689,
+    910_078_471,
+    4_000_039_641,
+    4_100_068_813,
+];
+
 /// Updates give the same page as laying it out again.
 #[test]
 fn updates_equal_full_layout() {
@@ -648,7 +686,8 @@ fn updates_equal_full_layout() {
     let first: u64 = first.unwrap_or(1);
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
-    let known = FOUND.into_iter().filter(|_| rounds.is_none());
+    let known = FOUND.into_iter().chain(FOUND_LATER);
+    let known = known.filter(|_| rounds.is_none());
     for seed in known.chain(first..first + rounds.unwrap_or(150)) {
         let start = seed.wrapping_mul(0x9E37_79B9);
         // The same document again, with parts left out for a smaller report.

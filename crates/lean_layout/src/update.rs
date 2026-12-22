@@ -29,7 +29,7 @@ use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::build::{self, Class, Part};
-use crate::engine::{Edges, Engine, Key, Memory};
+use crate::engine::{Edges, Engine, Inside, Memory};
 use crate::finish::{self, Reach, SLACK};
 use crate::flow::{Flow, Strut};
 use crate::inline::plain;
@@ -309,7 +309,7 @@ struct Mark {
 
 #[derive(Default)]
 struct Saved {
-    boxes: Vec<(u32, BoxRec, Option<Key>)>,
+    boxes: Vec<(u32, BoxRec, Inside)>,
     markers: Vec<(usize, Marker)>,
     tables: Vec<(usize, TableArea)>,
     /// Columns place their lines even on trial.
@@ -318,9 +318,9 @@ struct Saved {
 
 impl Saved {
     fn restore(self, t: &mut Tree, memory: &mut Memory) {
-        for (id, b, placed) in self.boxes {
+        for (id, b, inside) in self.boxes {
             *t.m(id) = b;
-            memory.set_placed(id, placed);
+            memory.set_inside(id, inside);
         }
         for (i, m) in self.markers {
             t.markers[i] = m;
@@ -426,13 +426,20 @@ impl Update<'_> {
         // ids may be in use again.
         let mut work = Vec::new();
         let mut hollow = false;
+        // What such a node is now says nothing about the one before.
+        let mut reused = HashSet::new();
+        for c in changes.iter().filter(|_| first) {
+            if let Change::Inserted(n) = *c {
+                reused.extend(self.doc.descendants(n).chain([n]));
+            }
+        }
         for c in changes {
             if let Change::Removed { node, parent } = *c {
                 let mut id = self.box_of(node);
                 if id != NONE {
                     let own = self.subtree(id);
                     self.release(own.into_iter());
-                } else if first && !self.doc.is_text(node)
+                } else if first && (reused.contains(&node) || !self.doc.is_text(node))
                     || self.index().nodes.get(node.index()) == Some(&HOLLOW)
                 {
                     (id, hollow) = (HOLLOW, true);
@@ -606,7 +613,12 @@ impl Update<'_> {
     }
 
     /// Whether numbers or counters can be different after a change.
-    fn may_count(&self, gone: &Option<(NodeId, u32)>, c: &Change) -> bool {
+    fn may_count(
+        &self,
+        gone: &Option<(NodeId, u32)>,
+        c: &Change,
+        (above, lost): &(HashSet<NodeId>, bool),
+    ) -> bool {
         let counts = |s: &ComputedStyle| {
             s.layout.display == Display::ListItem
                 || !s.rare.counter_reset.is_empty()
@@ -624,6 +636,7 @@ impl Update<'_> {
             })
         };
         match (gone, c) {
+            (Some(_), _) if *lost => true,
             (Some((_, NONE)), _) => false,
             (Some((_, HOLLOW)), _) => true,
             (Some((_, id)), _) => boxes(*id),
@@ -633,17 +646,52 @@ impl Update<'_> {
                 let index = self.r.index.as_ref();
                 let hollow = index.and_then(|i| i.nodes.get(n.index())) == Some(&HOLLOW);
                 let id = self.box_of(*n);
-                hollow || id != NONE && boxes(id) || nodes(*n)
+                hollow || above.contains(n) || id != NONE && boxes(id) || nodes(*n)
             }
             _ => true,
         }
+    }
+
+    /// The elements that changed a counter and those around them, and whether
+    /// one of them is gone.
+    fn counting<'c>(&self, work: impl Iterator<Item = &'c Change>) -> (HashSet<NodeId>, bool) {
+        let (mut above, mut lost) = (HashSet::new(), false);
+        let all = &self.r.shown.counting;
+        if all.is_empty() {
+            return (above, lost);
+        }
+        // Their numbers may have been in use before.
+        let new: HashSet<NodeId> = work
+            .filter_map(|c| match c {
+                Change::Inserted(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        for &n in all {
+            let mut at = NodeId::from_index(n as usize);
+            let mut last = None;
+            while let Some(n) = at {
+                lost |= new.contains(&n);
+                last = at;
+                if !above.insert(n) {
+                    break;
+                }
+                at = self.doc.parent(n);
+            }
+            lost |= at.is_none() && last != Some(self.doc.root());
+        }
+        (above, lost)
     }
 
     /// Finds the numbers and counters that are different after changes to the
     /// structure, and adds their elements to the work.
     #[allow(clippy::type_complexity)]
     fn count_again(&mut self, work: &mut Vec<(usize, Option<(NodeId, u32)>, Change)>) {
-        if !work.iter().any(|(_, gone, c)| self.may_count(gone, c)) {
+        let counting = self.counting(work.iter().map(|w| &w.2));
+        if !work
+            .iter()
+            .any(|(_, gone, c)| self.may_count(gone, c, &counting))
+        {
             return;
         }
         let shows = |s: &Rc<ComputedStyle>| {
@@ -1206,8 +1254,8 @@ impl Update<'_> {
         if was == is {
             return Some(had);
         }
-        // It may concern boxes further out.
-        if quirks || self.b(p).kind == Kind::Inline {
+        // It may concern boxes further out, also those around anonymous ones.
+        if quirks || self.b(p).node == 0 || self.b(p).kind == Kind::Inline {
             return None;
         }
         if is {
@@ -1313,8 +1361,8 @@ impl Update<'_> {
         for id in ids.iter().flat_map(|&id| self.subtree(id)) {
             let b = *t.b(id);
             let index = self.r.index.as_ref();
-            let placed = index.and_then(|i| i.memory.placed(id));
-            out.boxes.push((id, b, placed));
+            let inside = index.map(|i| i.memory.inside(id));
+            out.boxes.push((id, b, inside.unwrap_or_default()));
             if b.has(MARKER) {
                 if let Ok(i) = t.markers.binary_search_by_key(&id, |m| m.id) {
                     out.markers.push((i, t.markers[i]));
@@ -1910,9 +1958,11 @@ impl Update<'_> {
             let r = &mut *self.r;
             let (ink, scroll) = finish::walk(&mut r.tree, &r.styles, id, record);
             let b = *r.tree.b(id);
+            // The page would be that much larger.
+            const FAR: f32 = 0.05;
             let inside = |r: Reach| {
                 let r = r.0;
-                r[0] >= -0.5 && r[1] >= -0.5 && r[2] <= b.w + 0.5 && r[3] <= b.h + 0.5
+                r[0] >= -FAR && r[1] >= -FAR && r[2] <= b.w + FAR && r[3] <= b.h + FAR
             };
             let around = r.tree.b(b.parent).w;
             // Without something that stuck out, the page may be smaller.
@@ -2268,6 +2318,12 @@ impl Update<'_> {
         }
         if relayout {
             self.forget(id);
+            // Lines in anonymous blocks are cut off as the element says.
+            let kids = self.r.tree.children(id);
+            let loose: Vec<u32> = kids.filter(|k| self.b(*k).node == 0).collect();
+            for k in loose {
+                self.index().memory.forget(k);
+            }
             self.again = true;
             self.out = self.out.max(Updated::Relaid);
             return Ok(());

@@ -35,6 +35,33 @@ impl Floats {
         self.bands.is_empty()
     }
 
+    /// What the floats leave free from `y` on, relative to there and to `x`,
+    /// as far as content of height `h` can tell. 0 if all of it.
+    pub fn shape(&self, x: f32, y: f32, h: f32) -> u32 {
+        // Lines look a bit further down than they reach.
+        const FURTHER: f32 = 200.0;
+        if self.bottom() <= y {
+            return 0;
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut add = |v: f32| {
+            hash = (hash ^ u64::from(v.to_bits())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            hash ^= hash >> 32;
+        };
+        for side in [self.left, self.right] {
+            add(side.map_or(0.0, |v| (v - y).max(0.0)));
+        }
+        for b in &self.bands[self.index(y)..] {
+            if b.y > y + h + FURTHER {
+                break;
+            }
+            add((b.y - y).max(0.0));
+            add(b.l - x);
+            add(b.r - x);
+        }
+        (hash as u32).max(1)
+    }
+
     pub fn count(&self) -> u32 {
         self.count
     }
@@ -278,15 +305,17 @@ impl Engine<'_> {
                     && fl.floats.bottom() <= y + f.least
             };
             if let Some(f) = self.memory.flows.get(id).filter(same).copied() {
+                fl.least = fl.least.min(y + f.least);
                 if let Some(lead) = f.lead {
                     fl.strut = lead;
                     fl.settle();
                 }
+                // From the first solid thing on, so that nothing stays nothing.
+                let y = fl.y;
                 for b in [f.first, f.last].into_iter().flatten() {
                     fl.baseline(y + b);
                 }
                 (fl.y, fl.strut) = (y + f.y, f.trail);
-                fl.least = fl.least.min(y + f.least);
                 return;
             }
         }
@@ -296,6 +325,8 @@ impl Engine<'_> {
         let count = fl.floats.count();
         self.flow_blocks(id, fl, px, cx, cw, ch, full);
         if alone && full && fl.floats.count() == count && fl.floats.bottom() <= fl.least {
+            let least = fl.least - y;
+            let y = y + fl.turned.map_or(0.0, |s| s.sum());
             let flowed = Flowed {
                 w: cw,
                 left: cx - px,
@@ -303,7 +334,7 @@ impl Engine<'_> {
                 strut,
                 loose,
                 floats,
-                least: fl.least - y,
+                least,
                 lead: fl.turned,
                 trail: fl.strut,
                 y: fl.y - y,
@@ -366,7 +397,11 @@ impl Engine<'_> {
                 let e = self.edges(id, cw);
                 let cb = Cb { w: cw, h: None };
                 let w = self.width_in(id, cb, cw - m[1] - m[3], &e);
-                let h = self.layout_root(id, w, None, cb, full).h;
+                let laid = self.layout_root(id, w, None, cb, full);
+                let h = laid.h;
+                if b.has(MARKER) {
+                    self.set_marker(id, laid.first);
+                }
                 let x = self.align_block(id, parent, cx, cw, w, m);
                 let y = fl.y + m[0] - fl.top();
                 let k = self.t.m(id);
@@ -518,7 +553,8 @@ impl Engine<'_> {
             if !fl.top().is_nan() {
                 h = fl.y - fl.top();
                 let used = h.min(max).max(min);
-                if used != h {
+                // Less is rounding, which must not cost a margin.
+                if (used - h).abs() > 0.002 {
                     fl.y = fl.top() + used;
                     fl.strut = Strut::default();
                     h = used;

@@ -47,12 +47,14 @@ pub struct Shown {
     pub texts: Vec<(u64, Box<str>)>,
     /// Numbers inside of list items, by node.
     pub inside: PageVec<(u32, i32)>,
+    /// Elements that change a counter. They may have no box to tell.
+    pub counting: Vec<u32>,
 }
 
 impl Shown {
     pub fn memory(&self) -> usize {
         let texts: usize = self.texts.iter().map(|t| t.1.len()).sum();
-        self.texts.capacity() * 24 + texts + self.inside.bytes()
+        self.texts.capacity() * 24 + texts + self.inside.bytes() + self.counting.capacity() * 4
     }
 }
 
@@ -506,7 +508,7 @@ impl<'a> Builder<'a> {
         }
         let tag = self.doc.tag(node).unwrap_or(a::DIV);
         let html = self.doc.is_html_element(node);
-        self.count(&st);
+        self.count(node, &st);
         let list = if html && matches!(tag, a::OL | a::UL | a::MENU | a::DIR) {
             Some(self.list_start(node, tag == a::OL))
         } else {
@@ -1466,7 +1468,7 @@ impl<'a> Builder<'a> {
             return;
         }
         let style = self.intern(st);
-        self.count(st);
+        self.count(node, st);
         let boxed = st.layout.display != Display::Contents && self.ctx.len() < MAX_DEPTH;
         if boxed {
             self.open(box_kind(st.layout.display), class_of(st), style, None, 0);
@@ -1587,10 +1589,11 @@ impl<'a> Builder<'a> {
     }
 
     /// Applies `counter-reset` and `counter-increment`.
-    fn count(&mut self, st: &ComputedStyle) {
+    fn count(&mut self, node: NodeId, st: &ComputedStyle) {
         if st.rare.counter_reset.is_empty() && st.rare.counter_increment.is_empty() {
             return;
         }
+        self.shown.counting.push(node.index() as u32);
         let depth = self.frames.len();
         for c in st.rare.counter_reset.iter() {
             match self

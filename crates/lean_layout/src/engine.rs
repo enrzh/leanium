@@ -115,6 +115,8 @@ pub struct Lined {
     pub left: f32,
     pub ch: Option<f32>,
     pub h: f32,
+    /// The floats next to them, see `Floats::shape`.
+    pub floats: u32,
     /// Baselines relative to the first line.
     pub first: Option<f32>,
     pub last: Option<f32>,
@@ -143,6 +145,8 @@ pub struct Flowed {
     pub first: Option<f32>,
     pub last: Option<f32>,
 }
+
+pub type Inside = (Option<Key>, Option<Lined>, Option<Flowed>);
 
 /// What layout found out about boxes. Updates keep it: only boxes with
 /// something new inside have to be looked at again.
@@ -200,6 +204,26 @@ impl Memory {
     pub fn set_placed(&mut self, id: u32, key: Option<Key>) {
         if let Some(m) = self.memo.get_mut(id) {
             m.placed = key;
+        }
+    }
+
+    /// What is known about the positions inside a box.
+    pub fn inside(&self, id: u32) -> Inside {
+        let lines = self.lines.get(id).copied();
+        let flow = self.flows.get(id).copied();
+        (self.placed(id), lines, flow)
+    }
+
+    /// The positions inside a box are those from when [`inside`](Self::inside)
+    /// gave this.
+    pub fn set_inside(&mut self, id: u32, (placed, lines, flow): Inside) {
+        self.set_placed(id, placed);
+        self.forget_lines(id);
+        if let Some(l) = lines {
+            self.lines.insert(id, l);
+        }
+        if let Some(f) = flow {
+            self.flows.insert(id, f);
         }
     }
 

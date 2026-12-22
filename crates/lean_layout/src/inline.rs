@@ -819,8 +819,11 @@ impl Engine<'_> {
     ) {
         // Columns move the lines afterwards, and floats may be in their way.
         let alone = self.memory.all && self.across.is_none();
-        if alone && fl.floats.bottom() <= fl.here() {
-            let same = |l: &&Lined| l.w == cw && l.left == cx - px && l.ch == ch;
+        if alone {
+            let same = |l: &&Lined| {
+                (l.w, l.left, l.ch) == (cw, cx - px, ch)
+                    && fl.floats.shape(cx, fl.here(), l.h) == l.floats
+            };
             if let Some(l) = self.memory.lines(id).filter(same).copied() {
                 fl.settle();
                 for b in [l.first, l.last].into_iter().flatten() {
@@ -844,14 +847,14 @@ impl Engine<'_> {
             let around = (fl.first.take(), fl.last.take());
             fl.settle();
             let (y, count) = (fl.y, fl.floats.count());
-            let free = fl.floats.bottom() <= y;
             self.fill_lines(id, &mut s, fl, px, cx, cw, ch, full);
-            if alone && full && free && fl.floats.count() == count {
+            if alone && full && fl.floats.count() == count {
                 let lines = Lined {
                     w: cw,
                     left: cx - px,
                     ch,
                     h: fl.y - y,
+                    floats: fl.floats.shape(cx, y, fl.y - y),
                     first: fl.first.map(|v| v - y),
                     last: fl.last.map(|v| v - y),
                 };
@@ -1658,19 +1661,11 @@ impl Engine<'_> {
                     s.entries[i].b = b;
                     s.entries[i].w = s.width(e.a, b);
                     last_text = Some(i);
-                    for e in &mut s.entries[i + 1..] {
-                        if matches!(e.part, Part::Text | Part::Atom) {
-                            e.part = Part::Skip;
-                        }
-                    }
+                    self.skip(&mut s.entries[i + 1..]);
                     break;
                 }
             }
-            for e in &mut s.entries[i..] {
-                if matches!(e.part, Part::Text | Part::Atom) {
-                    e.part = Part::Skip;
-                }
-            }
+            self.skip(&mut s.entries[i..]);
             break;
         }
         if let Some(i) = last_text {
@@ -1681,6 +1676,20 @@ impl Engine<'_> {
         for e in &mut s.entries {
             if e.part == Part::Box {
                 e.w = e.w.min((*pen - e.x).max(0.0));
+            }
+        }
+    }
+
+    /// Leaves out text and boxes that were cut off.
+    fn skip(&mut self, entries: &mut [Entry]) {
+        for e in entries {
+            if e.part == Part::Atom {
+                // It may have had a place before.
+                let b = self.t.m(e.id);
+                (b.x, b.y) = (0.0, 0.0);
+            }
+            if matches!(e.part, Part::Text | Part::Atom) {
+                e.part = Part::Skip;
             }
         }
     }
