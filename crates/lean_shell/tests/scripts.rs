@@ -49,6 +49,17 @@ fn answer(mut stream: TcpStream, routes: &[Route], hits: &Hits) {
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
     }
+    // Closing a connection with a part of the request unread resets it, and the
+    // client may lose the answer.
+    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    let length = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok()).unwrap_or(0);
+    while buf.len() < end + length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
     let head = String::from_utf8_lossy(&buf).into_owned();
     let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
     *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
