@@ -13,6 +13,7 @@ use lean_style::{ComputedStyle, Cursor, Overflow, PointerEvents, TextTransform, 
 use crate::boxes::*;
 use crate::build::collapses;
 use crate::finish::scrolls;
+use crate::nodes::Nodes;
 use crate::paint::{run, Painter};
 use crate::{LayoutResult, Size, View};
 
@@ -256,7 +257,11 @@ impl LayoutResult {
             matches!(doc.tag(*n), Some(atoms::A | atoms::AREA))
                 && doc.attr(*n, atoms::HREF).is_some()
         };
-        let own = std::iter::once(node).chain(doc.ancestors(node));
+        let nodes = Nodes {
+            doc,
+            flat: self.flat,
+        };
+        let own = std::iter::once(node).chain(nodes.ancestors(node));
         let st = p.st(id);
         let selectable = st.text.user_select != UserSelect::None;
         let cursor = match st.text.cursor {

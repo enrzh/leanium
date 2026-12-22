@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{Document, MutationKind, NodeId, ShadowRootInit, SlotAssignment};
 use lean_paint::{Command, DisplayList, Rect};
 use lean_style::StyleChange;
 
@@ -389,10 +389,23 @@ fn tiles_show_what_the_window_shows() {
     }
 }
 
+/// Parses a page; `<template shadowrootmode>` makes shadow trees.
+pub fn with_shadow_trees(html: &str) -> Document {
+    let mut p = lean_dom::HtmlParser::new(&Default::default(), &Default::default());
+    p.allow_shadow_roots(true);
+    p.feed(html.as_bytes());
+    let mut doc = p.finish();
+    doc.update_slots();
+    doc.take_slot_changes();
+    doc.set_mutation_tracking(true);
+    doc
+}
+
 /// A page that changes together with its document.
 struct Live {
     doc: Document,
     sheets: lean_style::SheetSet,
+    scoped: lean_style::ScopedSheets,
     styles: lean_style::StyleMap,
     page: LayoutResult,
 }
@@ -435,14 +448,18 @@ const PAINT_PROPS: &[&str] = &[
 
 impl Live {
     fn new(html: &str) -> Self {
-        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let doc = with_shadow_trees(html);
         let cx = lean_style::StyleContext::new(800.0, 600.0);
         let sheets = lean_style::collect_sheets(&doc, &cx);
+        let mut scoped = lean_style::ScopedSheets::new();
+        scoped.collect(&doc, &cx, None);
+        let cx = cx.with_shadow(&scoped);
         let styles = lean_style::compute_styles_with(&doc, &cx, &sheets);
         let page = layout_document(&doc, &styles, &fonts(), &Pictures, Size::new(800.0, 600.0));
         Live {
             doc,
             sheets,
+            scoped,
             styles,
             page,
         }
@@ -450,8 +467,20 @@ impl Live {
 
     /// Does `edit`, which returns what it changed.
     fn change(&mut self, edit: impl FnOnce(&mut Document) -> Vec<StyleChange>) -> Updated {
-        let changes = edit(&mut self.doc);
+        let mut changes = edit(&mut self.doc);
+        for m in self.doc.take_mutations() {
+            changes.extend(match m.kind {
+                MutationKind::ShadowAttached => {
+                    Some(StyleChange::ShadowAttached { host: m.target })
+                }
+                MutationKind::SlotChanged => Some(StyleChange::SlotChanged { slot: m.target }),
+                _ => None,
+            });
+        }
+        self.doc.take_slot_changes();
         let cx = lean_style::StyleContext::new(800.0, 600.0);
+        self.scoped.update(&self.doc, &cx, &changes, None);
+        let cx = cx.with_shadow(&self.scoped);
         let done = self.styles.restyle(&self.doc, &cx, &self.sheets, &changes);
         let list = Change::list(&changes, &done);
         self.page
@@ -568,6 +597,15 @@ fn mutate(doc: &mut Document, rng: &mut Random, effects: bool) -> Vec<StyleChang
         })
         .collect();
     let node = nodes[rng.below(nodes.len())];
+    mutate_at(doc, rng, node, effects)
+}
+
+fn mutate_at(
+    doc: &mut Document,
+    rng: &mut Random,
+    node: NodeId,
+    effects: bool,
+) -> Vec<StyleChange> {
     let element = doc.is_element(node);
     match rng.below(8) {
         0 | 1 if doc.is_text(node) => {
@@ -765,6 +803,233 @@ fn updates_equal_full_layout() {
     assert!(kinds[1] > 0 && kinds[2] > kinds[3] / 4, "{kinds:?}");
 }
 
+/// Like [`random_html`], with shadow trees.
+fn random_shadow_html(rng: &mut Random, props: &[&str], steps: usize) -> String {
+    const SHEETS: &[&str] = &[
+        ":host{display:block;border:2px solid red}",
+        ":host{display:contents}",
+        ":host{display:flex} ::slotted(*){margin:3px;color:green}",
+        "::slotted(b){display:block} slot{color:blue}",
+        "slot{display:block;background:yellow}",
+        ":host::before{content:'before'} ::slotted(*)::after{content:'after'}",
+        "li{display:list-item} div{background:red}",
+    ];
+    let mut html = String::new();
+    for _ in 0..steps {
+        html.push_str(&match rng.below(9) {
+            0..=2 => random_html(rng, props, 4),
+            3 | 4 => {
+                let host = ["div", "span", "p", "section", "x-a"][rng.below(5)];
+                let style = props[rng.below(props.len())];
+                let sheet = match rng.below(2) {
+                    0 => format!("<style>{}</style>", SHEETS[rng.below(SHEETS.len())]),
+                    _ => String::new(),
+                };
+                let n = 1 + rng.below(4);
+                let inside = random_shadow_html(rng, props, n);
+                format!("<{host} style='{style}'><template shadowrootmode=open>{sheet}{inside}</template>")
+            }
+            5 | 6 => {
+                let name = ["", "name=n", "name=m"][rng.below(3)];
+                let fallback = ["", "fallback", "<b>fallback</b>"][rng.below(3)];
+                format!("<slot {name}>{fallback}</slot>")
+            }
+            7 => {
+                let (tag, slot) = (["b", "div", "li"][rng.below(3)], ["n", "m"][rng.below(2)]);
+                format!("<{tag} slot={slot}>in a slot</{tag}>")
+            }
+            _ => ["</div>", "</span></x-a>", "</section></p>"][rng.below(3)].into(),
+        });
+    }
+    html
+}
+
+/// Changes something at random in any tree, or how they are put together.
+fn mutate_trees(doc: &mut Document, rng: &mut Random) -> Vec<StyleChange> {
+    let root = doc.document_element().unwrap();
+    let body = doc
+        .children(root)
+        .find(|n| doc.tag(*n) == Some(lean_dom::atoms::BODY));
+    let mut all = vec![body.unwrap()];
+    let mut next = 0;
+    while let Some(&n) = all.get(next) {
+        next += 1;
+        if doc.tag(n) != Some(lean_dom::atoms::STYLE) {
+            all.extend(doc.children(n));
+            all.extend(doc.shadow_root(n));
+        }
+    }
+    let is_root = |n: &NodeId| doc.is_shadow_root(*n);
+    let roots: Vec<NodeId> = all.iter().copied().filter(is_root).collect();
+    all.retain(|n| !roots.contains(n));
+    let node = all[rng.below(all.len())];
+    let set = |doc: &mut Document, n: NodeId, name: &str, value: Option<&str>| {
+        let c = StyleChange::attribute(doc, n, name);
+        match value {
+            Some(v) => doc.set_attr(n, name, v).unwrap(),
+            None => drop(doc.remove_attr(n, name)),
+        }
+        vec![c]
+    };
+    let name = [None, Some("n"), Some("m")][rng.below(3)];
+    match rng.below(12) {
+        0 | 1 if doc.is_element(node) => set(doc, node, "slot", name),
+        2 | 3 => {
+            let slots: Vec<NodeId> = all.iter().copied().filter(|n| doc.is_slot(*n)).collect();
+            match slots.get(rng.below(slots.len())) {
+                Some(&s) => set(doc, s, "name", name),
+                None => Vec::new(),
+            }
+        }
+        // A declarative root would be emptied.
+        4 if doc.shadow_root(node).is_none() => {
+            let slot_assignment = match rng.below(3) {
+                0 => SlotAssignment::Manual,
+                _ => SlotAssignment::Named,
+            };
+            let init = ShadowRootInit {
+                slot_assignment,
+                ..Default::default()
+            };
+            if let Ok(root) = doc.attach_shadow(node, init) {
+                for i in 0..rng.below(4) {
+                    let new = match rng.below(3) {
+                        0 => doc.create_text(WORDS[rng.below(WORDS.len())]),
+                        _ => doc.create_element(["slot", "slot", "p", "span"][rng.below(4)]),
+                    };
+                    if doc.is_slot(new) && i > 0 {
+                        doc.set_attr(new, "name", "n").unwrap();
+                    }
+                    doc.append_child(root, new).unwrap();
+                }
+            }
+            Vec::new()
+        }
+        5 | 6 => {
+            // Something new at the top of a shadow tree, or next to a slot.
+            let Some(&root) = roots.get(rng.below(roots.len())) else {
+                return Vec::new();
+            };
+            let new = doc.create_element(["slot", "slot", "div", "b"][rng.below(4)]);
+            let text = doc.create_text(WORDS[rng.below(WORDS.len())]);
+            doc.append_child(new, text).unwrap();
+            let inside: Vec<NodeId> = doc
+                .descendants(root)
+                .filter(|n| doc.is_element(*n))
+                .collect();
+            let (parent, at) = match inside.get(rng.below(inside.len() * 2 + 1)) {
+                Some(&n) if doc.tag(n) != Some(lean_dom::atoms::STYLE) => (n, doc.first_child(n)),
+                _ => (root, doc.last_child(root)),
+            };
+            doc.insert_before(parent, new, at).unwrap();
+            vec![StyleChange::inserted(new)]
+        }
+        7 => {
+            // In any order, and not all of them.
+            let slot = doc
+                .is_slot(node)
+                .then(|| doc.containing_shadow_root(node))
+                .flatten();
+            let Some(host) = slot.and_then(|r| doc.shadow_host(r)) else {
+                return Vec::new();
+            };
+            let mut kids: Vec<NodeId> = doc.children(host).filter(|_| rng.below(3) > 0).collect();
+            kids.reverse();
+            let _ = doc.assign_slot_nodes(node, &kids);
+            Vec::new()
+        }
+        8 if Some(node) != body => {
+            let to = all[rng.below(all.len())];
+            let gone = StyleChange::removed(doc, node).unwrap();
+            match doc.is_element(to) && doc.append_child(to, node).is_ok() {
+                true => vec![gone, StyleChange::inserted(node)],
+                false => Vec::new(),
+            }
+        }
+        _ => mutate_at(doc, rng, node, false),
+    }
+}
+
+/// Updates with shadow trees and slots give the same page as laying it out
+/// again.
+#[test]
+fn shadow_updates_equal_full_layout() {
+    let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+    let (rounds, first) = (number("ROUNDS").unwrap_or(400), number("SEED").unwrap_or(1));
+    let mut kinds = [0; 4];
+    let mut failed = Vec::new();
+    for seed in first..first + rounds {
+        let start = seed.wrapping_mul(0x9E37_79B9);
+        let mut rng = Random(start);
+        let props = if seed % 3 > 0 { &PROPS[..12] } else { PROPS };
+        let mut parts = Vec::new();
+        for _ in 0..2 + rng.below(6) {
+            let steps = 1 + rng.below(6);
+            let html = random_shadow_html(&mut rng, props, steps);
+            parts.extend(html.split_inclusive('>').map(str::to_owned));
+        }
+        let counters = if seed % 5 == 2 {
+            "<style>p::before{content:counter(x) ' '} b{counter-increment:x} \
+             li::after{content:counters(list-item,'.')}</style>"
+        } else {
+            ""
+        };
+        let mut run = |html: &str, count: bool| {
+            let mut rng = Random(start ^ 0xABCD);
+            let mut live = Live::new(&format!("<!DOCTYPE html>{counters}<body>{html}"));
+            for step in 0..8 {
+                let mut log = String::new();
+                let before = show(&live.doc, live.doc.root());
+                let more = if seed % 4 == 1 { rng.below(4) } else { 0 };
+                let did = live.change(|doc| {
+                    let c = (0..=more).flat_map(|_| mutate_trees(doc, &mut rng));
+                    let c: Vec<StyleChange> = c.collect();
+                    log = format!("{c:?}");
+                    c
+                });
+                if count {
+                    kinds[did as usize] += 1;
+                }
+                if let Some(d) = live.difference() {
+                    let after = show(&live.doc, live.doc.root());
+                    return Some(format!(
+                        "step {step}, {did:?} by {log}: {d}\nfrom {before}\nto   {after}"
+                    ));
+                }
+            }
+            None
+        };
+        if run(&parts.concat(), true).is_some() {
+            let html = smallest(parts, |h| run(h, false).is_some());
+            let what = run(&html, false).unwrap_or_default();
+            failed.push(format!("seed {seed}: {what}"));
+            if failed.len() == 4 {
+                break;
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+    println!("nothing, repainted, relaid, rebuilt: {kinds:?}");
+    assert!(kinds[2] > kinds[3], "{kinds:?}");
+}
+
+/// The composed tree with numbers, for reports.
+fn show(doc: &Document, n: NodeId) -> String {
+    let inside = |n| doc.children(n).map(|c| show(doc, c)).collect::<String>();
+    let Some(tag) = doc.tag_name(n) else {
+        return doc.text(n).map_or_else(|| inside(n), str::to_owned);
+    };
+    let attrs = ["slot", "name", "style"].iter().filter_map(|a| {
+        let v = doc.attr_by_name(n, a)?;
+        Some(format!(" {a}='{v}'"))
+    });
+    let root = doc
+        .shadow_root(n)
+        .map(|r| format!("#shadow({})", inside(r)));
+    let (attrs, root) = (attrs.collect::<String>(), root.unwrap_or_default());
+    format!("<{tag}:{}{attrs}>{root}{}</{tag}>", n.index(), inside(n))
+}
+
 /// Line breaks in a button whose content is centred, laid out twice.
 #[test]
 fn updates_of_absolute_buttons() {
@@ -848,6 +1113,26 @@ fn updates_reach_generated_text_without_a_box() {
         vec![c]
     });
     assert_eq!(l.difference(), None);
+}
+
+#[test]
+fn updates_drop_generated_content() {
+    let css =
+        "<style>.a::before{content:'before'} .b::after{content:'after';display:block}</style>";
+    for (class, style) in [("a", ""), ("b", ""), ("a b", ""), ("a", "display:contents")] {
+        let mut l = Live::new(&format!(
+            "<!DOCTYPE html>{css}<div id=x class='{class}' style='{style}'><p>text</p></div><p>more"
+        ));
+        let root = l.doc.document_element().unwrap();
+        let named = |n: &NodeId| l.doc.attr(*n, lean_dom::atoms::ID).is_some();
+        let x = l.doc.descendants(root).find(named).unwrap();
+        l.change(|doc| {
+            let c = StyleChange::attribute(doc, x, "class");
+            doc.remove_attr(x, "class").unwrap();
+            vec![c]
+        });
+        assert_eq!(l.difference(), None, "{class} {style}");
+    }
 }
 
 /// Text in the middle of a legend changes its width.

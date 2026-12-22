@@ -38,6 +38,7 @@ mod hit;
 #[cfg(test)]
 mod hit_tests;
 mod inline;
+mod nodes;
 mod paint;
 mod paint_box;
 #[cfg(test)]
@@ -237,6 +238,8 @@ pub struct LayoutResult {
     /// Built by the first update.
     pub(crate) index: Option<Box<update::Index>>,
     pub(crate) rebuilt: Option<&'static str>,
+    /// The boxes are those of the flat tree.
+    pub(crate) flat: bool,
 }
 
 /// Builds the box tree and lays it out for a viewport.
@@ -271,6 +274,7 @@ pub(crate) fn lay_out(
         }
     };
     let viewport = Size::new(clean(viewport.width), clean(viewport.height));
+    let flat = styles.is_flat();
     let built = build::build(doc, styles, images);
     let mut tree = built.tree;
     let styles = built.styles;
@@ -310,6 +314,7 @@ pub(crate) fn lay_out(
         scrolled: HashMap::new(),
         index: None,
         rebuilt: None,
+        flat,
     };
     (page, memory)
 }

@@ -33,6 +33,7 @@ use crate::engine::{Edges, Engine, Inside, Memory};
 use crate::finish::{self, Reach, SLACK};
 use crate::flow::{Flow, Strut};
 use crate::inline::plain;
+use crate::nodes::Nodes;
 use crate::{lay_out, ImageResolver, LayoutResult};
 
 /// Something that happened to a laid out document, for
@@ -54,6 +55,9 @@ pub enum Change {
     /// The content of an element or text node: its text, a loaded picture,
     /// or an attribute that shows, like `value` or `colspan`.
     Content(NodeId),
+    /// An element has other children in the flat tree than before, all told:
+    /// a slot, or a host that got its shadow root.
+    Children(NodeId),
 }
 
 impl Change {
@@ -64,7 +68,17 @@ impl Change {
             match c {
                 StyleChange::Attribute { node, name, .. } => {
                     // These only matter through styles.
-                    let silent = ["class", "style", "id", "href", "title", "role"];
+                    let silent = [
+                        "class",
+                        "style",
+                        "id",
+                        "href",
+                        "title",
+                        "role",
+                        "slot",
+                        "part",
+                        "exportparts",
+                    ];
                     let silent = silent.contains(&&**name)
                         || name.starts_with("data-")
                         || name.starts_with("aria-");
@@ -80,6 +94,8 @@ impl Change {
                     }));
                 }
                 StyleChange::Text { node } => out.push(Change::Content(*node)),
+                StyleChange::ShadowAttached { host: node }
+                | StyleChange::SlotChanged { slot: node } => out.push(Change::Children(*node)),
                 _ => {}
             }
         }
@@ -132,7 +148,7 @@ impl Index {
     }
 
     /// Makes the boxes from `from` on known.
-    fn add(&mut self, t: &Tree, doc: &Document, from: usize) {
+    fn add(&mut self, t: &Tree, nodes: Nodes, from: usize) {
         let boxes = t.boxes.iter().enumerate().skip(from);
         for (i, b) in boxes.filter(|(_, b)| b.node != 0) {
             let n = self.nodes.get_mut(b.node as usize);
@@ -142,13 +158,13 @@ impl Index {
             *n = i as u32;
             // Usually the parent was here just before. One without a box may
             // be known from earlier, but the one around it had a box then.
-            let mut up = NodeId::from_index(b.node as usize).and_then(|n| doc.parent(n));
+            let mut up = NodeId::from_index(b.node as usize).and_then(|n| nodes.parent(n));
             while let Some(p) = up {
                 match self.nodes.get_mut(p.index()) {
                     Some(n) if *n >= HOLLOW => *n = HOLLOW,
                     _ => break,
                 }
-                up = doc.parent(p);
+                up = nodes.parent(p);
             }
         }
         for &n in &t.loose {
@@ -174,7 +190,7 @@ impl Index {
             first_styles: r.styles.len(),
             first_lines: r.tree.lines.len() + r.tree.frags.len(),
         };
-        out.add(&r.tree, doc, 0);
+        out.add(&r.tree, Nodes { doc, flat: r.flat }, 0);
         out
     }
 }
@@ -225,6 +241,7 @@ pub fn update(
         return Updated::Nothing;
     }
     let mut u = Update {
+        nodes: Nodes { doc, flat: r.flat },
         r,
         doc,
         map,
@@ -256,6 +273,7 @@ pub fn update(
 struct Update<'a> {
     r: &'a mut LayoutResult,
     doc: &'a Document,
+    nodes: Nodes<'a>,
     map: &'a StyleMap,
     fonts: &'a FontContext,
     images: &'a dyn ImageResolver,
@@ -404,6 +422,9 @@ impl Update<'_> {
         if self.r.tree.boxes.len() < 2 {
             return Err("empty page");
         }
+        if self.r.flat != self.map.is_flat() {
+            return Err("first shadow tree");
+        }
         let first = self.r.index.is_none();
         if first {
             self.r.index = Some(Box::new(Index::new(self.r, self.doc)));
@@ -430,11 +451,12 @@ impl Update<'_> {
         let mut reused = HashSet::new();
         for c in changes.iter().filter(|_| first) {
             if let Change::Inserted(n) = *c {
-                reused.extend(self.doc.descendants(n).chain([n]));
+                reused.extend(self.nodes.descendants(n).chain([n]));
             }
         }
         for c in changes {
             if let Change::Removed { node, parent } = *c {
+                let parent = self.host_or(parent);
                 let mut id = self.box_of(node);
                 if id != NONE {
                     let own = self.subtree(id);
@@ -449,8 +471,12 @@ impl Update<'_> {
         }
         // Nothing is known yet about nodes that are new here.
         for c in changes {
-            if let Change::Inserted(node) = *c {
-                for n in self.doc.descendants(node).chain([node]) {
+            let (Change::Inserted(node) | Change::Children(node)) = *c else {
+                continue;
+            };
+            let own = matches!(c, Change::Inserted(_)).then_some(node);
+            if self.doc.is_alive(node) {
+                for n in self.nodes.descendants(node).chain(own) {
                     if let Some(v) = self.index().nodes.get_mut(n.index()) {
                         *v = if *v < HOLLOW { STALE } else { NONE };
                     }
@@ -485,19 +511,25 @@ impl Update<'_> {
             return Err("many changes");
         }
         self.count_again(&mut work);
+        if self.r.shown.odd_quotes && !work.is_empty() {
+            return Err("open quotes");
+        }
         // What is further out covers what is inside.
         for w in &mut work {
             let n = match w.2 {
-                Change::Removed { parent, .. } => parent,
-                Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => n,
+                Change::Removed { parent, .. } => self.host_or(parent),
+                Change::Style(n, _)
+                | Change::Inserted(n)
+                | Change::Content(n)
+                | Change::Children(n) => n,
             };
-            w.0 = self.doc.ancestors(n).count();
+            w.0 = self.nodes.ancestors(n).count();
         }
         work.sort_by_key(|w| w.0);
         for (_, gone, c) in work {
             match (gone, c) {
                 (Some((parent, id)), _) => self.removed(parent, id)?,
-                (_, Change::Content(n)) => self.content(n)?,
+                (_, Change::Content(n) | Change::Children(n)) => self.content(n)?,
                 (_, Change::Inserted(n)) => self.element(n, true)?,
                 (_, Change::Style(n, _)) => self.element(n, false)?,
                 _ => {}
@@ -523,6 +555,14 @@ impl Update<'_> {
         Ok(())
     }
 
+    /// The host instead of a shadow root, which is not in the flat tree.
+    fn host_or(&self, n: NodeId) -> NodeId {
+        match self.r.flat && self.doc.is_shadow_root(n) {
+            true => self.doc.shadow_host(n).unwrap_or(n),
+            false => n,
+        }
+    }
+
     /// Boxes lose their nodes.
     fn release(&mut self, boxes: impl Iterator<Item = u32>) {
         for k in boxes {
@@ -537,7 +577,7 @@ impl Update<'_> {
     /// Something was removed from `parent` that had no box itself. Finds the
     /// boxes that were inside of it and returns whether there are any.
     fn orphans(&mut self, parent: NodeId) -> bool {
-        let up = std::iter::once(parent).chain(self.doc.ancestors(parent));
+        let up = std::iter::once(parent).chain(self.nodes.ancestors(parent));
         let Some(top) = up.map(|n| self.box_of(n)).find(|b| *b != NONE) else {
             return true;
         };
@@ -548,12 +588,15 @@ impl Update<'_> {
             .filter(|&k| {
                 let n = self.b(k).node as usize;
                 let known = self.r.index.as_ref().and_then(|i| i.nodes.get(n));
-                let gone = |n: NodeId| !self.doc.ancestors(n).any(|a| a == root);
+                let gone = |n: NodeId| !self.nodes.ancestors(n).any(|a| a == root);
                 n != 0 && (known >= Some(&STALE) || NodeId::from_index(n).is_none_or(gone))
             })
             .collect();
+        // Known, but as nothing: it was moved.
         let loose = self.r.tree.loose.iter().any(|&n| {
-            NodeId::from_index(n as usize).is_none_or(|n| !self.doc.ancestors(n).any(|a| a == root))
+            let known = self.r.index.as_ref().and_then(|i| i.nodes.get(n as usize));
+            let gone = |n: NodeId| !self.nodes.ancestors(n).any(|a| a == root);
+            known >= Some(&STALE) || NodeId::from_index(n as usize).is_none_or(gone)
         });
         let any = !lost.is_empty() || loose;
         self.release(lost.into_iter());
@@ -632,7 +675,7 @@ impl Update<'_> {
             split || all.into_iter().any(|k| counts(self.st(k)))
         };
         let nodes = |n: NodeId| {
-            self.doc.descendants(n).chain([n]).any(|n| {
+            self.nodes.descendants(n).chain([n]).any(|n| {
                 let own = [self.map.get(n), self.map.before(n), self.map.after(n)];
                 own.into_iter().flatten().any(|s| counts(s))
             })
@@ -678,7 +721,7 @@ impl Update<'_> {
                 if !above.insert(n) {
                     break;
                 }
-                at = self.doc.parent(n);
+                at = self.nodes.parent(n);
             }
             lost |= at.is_none() && last != Some(self.doc.root());
         }
@@ -739,7 +782,7 @@ impl Update<'_> {
     fn covered(&self, node: NodeId) -> bool {
         !self.done.is_empty()
             && (self.done.contains(&node)
-                || self.doc.ancestors(node).any(|n| self.done.contains(&n)))
+                || self.nodes.ancestors(node).any(|n| self.done.contains(&n)))
     }
 
     /// The node is in the document and in nothing with `display: none`.
@@ -755,7 +798,7 @@ impl Update<'_> {
                     return false;
                 }
             }
-            at = self.doc.parent(n);
+            at = self.nodes.parent(n);
         }
         false
     }
@@ -827,7 +870,7 @@ impl Update<'_> {
 
     /// A node was inserted or has a very different style.
     fn element(&mut self, node: NodeId, new: bool) -> Result<(), Why> {
-        let Some(parent) = self.doc.parent(node) else {
+        let Some(parent) = self.nodes.parent(node) else {
             return Ok(());
         };
         if self.covered(node) || !self.rendered(parent) {
@@ -858,7 +901,7 @@ impl Update<'_> {
         if self.doc.tag(node) == Some(lean_dom::atoms::BODY) && !hidden {
             return Err("a new body");
         }
-        let lone = !new && self.doc.descendants(node).any(|n| self.box_of(n) != NONE);
+        let lone = !new && self.nodes.descendants(node).any(|n| self.box_of(n) != NONE);
         if hidden && !lone && new {
             return Ok(());
         }
@@ -918,7 +961,7 @@ impl Update<'_> {
                         // Never down, or this would not end.
                         let to = self
                             .node_of(to)
-                            .filter(|t| self.doc.ancestors(n).any(|a| a == *t));
+                            .filter(|t| self.nodes.ancestors(n).any(|a| a == *t));
                         if let Some(t) = to {
                             n = t;
                             continue;
@@ -926,7 +969,7 @@ impl Update<'_> {
                     }
                 }
             }
-            n = self.doc.parent(n).ok_or(why)?;
+            n = self.nodes.parent(n).ok_or(why)?;
         }
     }
 
@@ -1019,14 +1062,14 @@ impl Update<'_> {
         }
         // Usually the one of the element before it.
         let node = node.or_else(|| self.node_of(id));
-        let mut n = node.and_then(|n| self.doc.prev_sibling(n));
+        let mut n = node.and_then(|n| self.nodes.prev(n));
         for _ in 0..4 {
             let Some(k) = n else { break };
             let at = self.box_of(k);
             if at != NONE && self.b(at).next == id {
                 return at;
             }
-            n = self.doc.prev_sibling(k);
+            n = self.nodes.prev(k);
         }
         let mut at = self.b(p).first;
         while at != NONE && self.b(at).next != id {
@@ -1038,7 +1081,7 @@ impl Update<'_> {
     /// The container and the box before a node without a box, if there are
     /// only blocks or items around it.
     fn gap(&self, node: NodeId) -> Option<(u32, u32)> {
-        let parent = self.doc.parent(node)?;
+        let parent = self.nodes.parent(node)?;
         let p = self.box_of(parent);
         let items = self.holds_items(p);
         if !self.holds_blocks(p) && !items || self.is_fieldset(p) {
@@ -1053,9 +1096,9 @@ impl Update<'_> {
         };
         // Often many nodes are inserted one after the other.
         if let Some((last, q, id)) = self.last.filter(|l| l.1 == p) {
-            let mut before = self.doc.prev_sibling(node);
+            let mut before = self.nodes.prev(node);
             while before.is_some_and(blank) {
-                before = before.and_then(|n| self.doc.prev_sibling(n));
+                before = before.and_then(|n| self.nodes.prev(n));
             }
             if before == Some(last) && id != NONE && self.b(id).parent == q {
                 return Some((p, id));
@@ -1085,8 +1128,8 @@ impl Update<'_> {
             }
             Some(NONE)
         };
-        let mut prev = find(&|n| self.doc.prev_sibling(n))?;
-        let next = find(&|n| self.doc.next_sibling(n))?;
+        let mut prev = find(&|n| self.nodes.prev(n))?;
+        let next = find(&|n| self.nodes.next(n))?;
         let after = |prev: u32| match prev {
             NONE => self.b(p).first,
             prev => self.b(prev).next,
@@ -1175,6 +1218,9 @@ impl Update<'_> {
         let (first, flags) = (self.b(p).first, self.b(p).flags);
         let mut new = NONE;
         if let Some(node) = node {
+            if self.r.shown.odd_quotes {
+                return Err(Stop::Page("open quotes"));
+            }
             let styles = self.r.styles.len();
             let r = &mut *self.r;
             let Some(index) = r.index.as_mut() else {
@@ -1894,7 +1940,7 @@ impl Update<'_> {
         let Some(index) = r.index.as_mut() else {
             return;
         };
-        index.add(&r.tree, self.doc, from);
+        index.add(&r.tree, self.nodes, from);
     }
 
     fn place_absolute(&mut self, from: usize, mark: &Mark) {
@@ -2209,7 +2255,7 @@ impl Update<'_> {
     fn differs(&self, node: NodeId, id: u32, old: &ComputedStyle, st: &ComputedStyle) -> bool {
         let b = self.b(id);
         let item = st.layout.display == Display::ListItem;
-        let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some() || item;
+        let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some();
         let marks = &self.r.tree.markers;
         let mark = marks.binary_search_by_key(&id, |m| m.id);
         let mark = mark.map_or(NONE, |i| marks[i].style);
@@ -2218,6 +2264,7 @@ impl Update<'_> {
             || matches!(b.kind, Kind::Text | Kind::Break)
             || item && (mark != NONE || self.map.marker(node).is_some())
             || pseudo && !self.same_pseudo(node, id)
+            || !pseudo && self.has_generated(id)
     }
 
     /// The flags of a box that depend on its style.
@@ -2265,8 +2312,9 @@ impl Update<'_> {
         };
         if id == NONE {
             let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some();
-            let inside = self.doc.descendants(node).any(|n| self.box_of(n) != NONE);
-            return if inside || pseudo {
+            let inside = self.nodes.descendants(node).any(|n| self.box_of(n) != NONE);
+            let had = || self.r.tree.loose.iter().any(|n| *n == node.index() as u32);
+            return if inside || pseudo || had() {
                 self.content(node)
             } else {
                 Ok(())
@@ -2375,6 +2423,28 @@ impl Update<'_> {
         }
         // Anything inside anonymous boxes is not looked for.
         seen == now.iter().flatten().count()
+    }
+
+    /// Whether a box has generated content, also in anonymous boxes.
+    fn has_generated(&self, id: u32) -> bool {
+        let own = self.b(id).style;
+        let anon = |s: u32| self.r.derived.iter().any(|(k, v)| *v == s && k.0 == own);
+        let mut stack = vec![id];
+        while let Some(at) = stack.pop() {
+            for k in self.r.tree.children(at) {
+                let b = self.b(k);
+                if b.node != 0 {
+                    continue;
+                }
+                if b.style != own && !anon(b.style) {
+                    return true;
+                }
+                if b.kind != Kind::Text {
+                    stack.push(k);
+                }
+            }
+        }
+        false
     }
 
     /// Gives a box, its text and its anonymous boxes another style.

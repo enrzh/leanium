@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lean_dom::{atoms as a, Document, NodeId, NodeKind};
+use lean_dom::{atoms as a, Document, FlatChildren, NodeId, NodeKind};
 use lean_style::{
     Align, BackgroundImage, BorderStyle, ComputedStyle, Contain, ContainerType, Content,
     ContentItem, Direction, Display, Float, LengthOrAuto, LengthPercentage, ListStylePosition,
@@ -20,6 +20,7 @@ use lean_paint::IntrinsicSize;
 use lean_sys::PageVec;
 
 use crate::boxes::*;
+use crate::nodes::Nodes;
 use crate::{ImageResolver, ResolvedImage};
 
 /// Deepest box nesting. Elements further down are laid out as if they were
@@ -49,6 +50,9 @@ pub struct Shown {
     pub inside: PageVec<(u32, i32)>,
     /// Elements that change a counter. They may have no box to tell.
     pub counting: Vec<u32>,
+    /// Quotation marks are not closed by the elements that open them, so the
+    /// depth of others depends on what comes before.
+    pub odd_quotes: bool,
 }
 
 impl Shown {
@@ -169,6 +173,7 @@ struct Counter {
 
 struct Builder<'a> {
     doc: &'a Document,
+    nodes: Nodes<'a>,
     map: &'a StyleMap,
     images: &'a dyn ImageResolver,
     /// Quirks mode, not only limited quirks.
@@ -195,8 +200,12 @@ struct Builder<'a> {
     depth: usize,
     ctx: Vec<Ctx>,
     frames: Vec<Frame>,
+    /// What is left of the nodes assigned to open slots, with the number of
+    /// frames then.
+    slots: Vec<(usize, FlatChildren<'a>)>,
     counters: Vec<Counter>,
-    quotes: usize,
+    /// The elements with open quotation marks.
+    quotes: Vec<NodeId>,
     spare: Vec<String>,
     root: u32,
     body: u32,
@@ -206,6 +215,10 @@ impl<'a> Builder<'a> {
     fn new(doc: &'a Document, map: &'a StyleMap, images: &'a dyn ImageResolver) -> Self {
         Builder {
             doc,
+            nodes: Nodes {
+                doc,
+                flat: map.is_flat(),
+            },
             map,
             images,
             quirks: doc.quirks_mode() == lean_dom::QuirksMode::Quirks,
@@ -223,8 +236,9 @@ impl<'a> Builder<'a> {
             depth: 0,
             ctx: Vec::new(),
             frames: Vec::new(),
+            slots: Vec::new(),
             counters: Vec::new(),
-            quotes: 0,
+            quotes: Vec::new(),
             spare: Vec::new(),
             root: NONE,
             body: NONE,
@@ -242,10 +256,10 @@ pub fn build_part(
     p: Part,
     node: NodeId,
 ) -> bool {
-    let Some(outer) = doc.parent(node) else {
+    let mut b = Builder::new(doc, map, images);
+    let Some(outer) = b.nodes.parent(node) else {
         return false;
     };
-    let mut b = Builder::new(doc, map, images);
     b.part = true;
     (b.numbers, b.texts) = (Some(p.numbers), Some(p.texts));
     b.tree = std::mem::take(p.tree);
@@ -283,7 +297,7 @@ pub fn build_part(
     });
     b.element(node, deco);
     b.run(1);
-    b.entangled |= b.quotes != 0;
+    b.entangled |= b.shown.odd_quotes || !b.quotes.is_empty();
     let mut ok = !b.entangled && b.ctx.len() == 1;
     if p.atomic {
         let text = b.ctx.first().and_then(|c| c.buf.as_ref());
@@ -313,6 +327,7 @@ pub fn build(doc: &Document, map: &StyleMap, images: &dyn ImageResolver) -> Buil
         b.run(0);
     }
     b.close_ctx();
+    b.shown.odd_quotes |= !b.quotes.is_empty();
     let mut images = HashMap::new();
     style_images(&b.styles, b.images, &mut images);
     Built {
@@ -447,7 +462,7 @@ impl<'a> Builder<'a> {
                 _ => false,
             };
             self.entangled |= self.map.before(n).is_some_and(quotes);
-            at = self.doc.parent(n);
+            at = self.nodes.parent(n);
         }
         let mut deco = NONE;
         for st in path.iter().rev() {
@@ -466,6 +481,7 @@ impl<'a> Builder<'a> {
     /// Works until only `rest` elements are open.
     fn run(&mut self, rest: usize) {
         while self.frames.len() > rest {
+            let open = self.frames.len();
             let Some(f) = self.frames.last_mut() else {
                 break;
             };
@@ -473,7 +489,10 @@ impl<'a> Builder<'a> {
                 self.close_element();
                 continue;
             };
-            f.child = self.doc.next_sibling(c);
+            f.child = match self.slots.last_mut() {
+                Some((n, left)) if *n == open => left.next(),
+                _ => self.doc.next_sibling(c),
+            };
             let (style, deco, parent) = (f.style, f.deco, f.node);
             match self.doc.kind(c) {
                 Some(NodeKind::Text) => {
@@ -564,7 +583,7 @@ impl<'a> Builder<'a> {
         if html && tag == a::LEGEND && kind == Kind::Block {
             let id = self.top().id;
             let b = *self.tree.b(id);
-            let outer = self.doc.parent(node).filter(|p| {
+            let outer = self.nodes.parent(node).filter(|p| {
                 b.parent != NONE && {
                     let p = p.index() as u32;
                     let outer = self.tree.b(b.parent);
@@ -659,9 +678,13 @@ impl<'a> Builder<'a> {
     }
 
     fn enter(&mut self, node: NodeId, style: u32, deco: u32, ctx: bool, list: Option<(i32, i32)>) {
+        let child = match self.nodes.flat {
+            false => self.doc.first_child(node),
+            true => self.first_in_flat_tree(node),
+        };
         self.frames.push(Frame {
             node,
-            child: self.doc.first_child(node),
+            child,
             style,
             deco,
             ctx,
@@ -672,6 +695,17 @@ impl<'a> Builder<'a> {
         if let Some(st) = map.before(node) {
             self.generated(node, 0, st, deco);
         }
+    }
+
+    /// The first child in the flat tree. If the others are not next to it,
+    /// they are kept in `slots`.
+    fn first_in_flat_tree(&mut self, node: NodeId) -> Option<NodeId> {
+        let mut all = self.doc.flat_children(node);
+        let first = all.next()?;
+        if self.doc.assigned_slot(first).is_some() {
+            self.slots.push((self.frames.len() + 1, all));
+        }
+        Some(first)
     }
 
     fn close_element(&mut self) {
@@ -691,6 +725,9 @@ impl<'a> Builder<'a> {
             }
         }
         let depth = self.frames.len();
+        if self.slots.last().is_some_and(|s| s.0 > depth) {
+            self.slots.pop();
+        }
         while self.counters.last().is_some_and(|c| c.depth > depth) {
             self.counters.pop();
         }
@@ -1532,23 +1569,26 @@ impl<'a> Builder<'a> {
             }
             ContentItem::OpenQuote => {
                 let q = self.quote(node, style, 0);
-                self.quotes += 1;
+                self.quotes.push(node);
                 q
             }
             ContentItem::CloseQuote => {
-                self.entangled |= self.part && self.quotes == 0;
-                self.quotes = self.quotes.saturating_sub(1);
+                self.close_quote(node);
                 self.quote(node, style, 1)
             }
             ContentItem::NoOpenQuote => {
-                self.quotes += 1;
+                self.quotes.push(node);
                 "".into()
             }
             ContentItem::NoCloseQuote => {
-                self.quotes = self.quotes.saturating_sub(1);
+                self.close_quote(node);
                 "".into()
             }
         }
+    }
+
+    fn close_quote(&mut self, node: NodeId) {
+        self.shown.odd_quotes |= self.quotes.pop() != Some(node);
     }
 
     fn show(&mut self, text: String) -> Rc<str> {
@@ -1559,7 +1599,7 @@ impl<'a> Builder<'a> {
 
     /// The quotation mark for the current depth: 0 opens, 1 closes.
     fn quote(&self, node: NodeId, style: u32, side: usize) -> Rc<str> {
-        let depth = self.quotes;
+        let depth = self.quotes.len();
         match &self.styles[style as usize].text.quotes {
             Quotes::None => return "".into(),
             Quotes::Pairs(p) => {
@@ -1568,7 +1608,10 @@ impl<'a> Builder<'a> {
             }
             Quotes::Auto => {}
         }
-        let mut up = std::iter::once(node).chain(self.doc.ancestors(node));
+        // The language comes from the tree a node is in, and out of that.
+        let host = |n: NodeId| self.doc.shadow_host(n).filter(|_| self.nodes.flat);
+        let up = |n: &NodeId| self.doc.parent(*n).or_else(|| host(*n));
+        let mut up = std::iter::successors(Some(node), up);
         let lang = up.find_map(|n| self.doc.attr(n, a::LANG)).unwrap_or("");
         let lang = lang.split('-').next().unwrap_or("").to_ascii_lowercase();
         let marks = match &*lang {
@@ -1638,12 +1681,29 @@ impl<'a> Builder<'a> {
             .and_then(|v| v.trim().parse::<i32>().ok());
         if ordered && doc.attr(node, a::REVERSED).is_some() {
             let n = || {
+                if self.nodes.flat {
+                    return self.items_in_flat_tree(node);
+                }
                 let li = |&c: &NodeId| doc.tag(c) == Some(a::LI);
                 doc.children(node).filter(li).count() as i32
             };
             return (start.unwrap_or_else(n), -1);
         }
         (start.unwrap_or(1), 1)
+    }
+
+    /// The items of a list, also those in slots.
+    fn items_in_flat_tree(&self, list: NodeId) -> i32 {
+        let (mut n, mut open) = (0, vec![self.doc.flat_children(list)]);
+        while let Some(kids) = open.last_mut() {
+            match kids.next() {
+                None => drop(open.pop()),
+                Some(k) if self.doc.tag(k) == Some(a::LI) => n += 1,
+                Some(k) if self.doc.is_slot(k) => open.push(self.doc.flat_children(k)),
+                Some(_) => {}
+            }
+        }
+        n
     }
 
     /// The marker of a list item; `own` is the style of its `::marker`.
