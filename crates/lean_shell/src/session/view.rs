@@ -215,6 +215,10 @@ impl JsHost for LiveHost {
         self.shell.has_content_policy()
     }
 
+    fn meta_changed(&mut self, document: &Document) {
+        self.shell.meta_changed(document)
+    }
+
     fn allows(&mut self, check: &ContentCheck) -> bool {
         self.shell.allows(check)
     }

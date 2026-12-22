@@ -126,12 +126,6 @@ impl PageLoader {
         security.add_meta(&document);
         security.sanitize(&mut document);
         let mut security = Arc::new(security);
-        // For the script engine, and for nonces it takes out of the document.
-        let _context = ScriptContext {
-            security: PageSecurity::clone(&security),
-            cookies: self.cookies.clone(),
-        }
-        .enter();
         timings.parse = t.elapsed();
         let mut base_url = document_base(&document, &final_url);
 
@@ -168,7 +162,7 @@ impl PageLoader {
             let input = ScriptInput {
                 plan,
                 page_url: &final_url,
-                security: &security,
+                page: ScriptContext { security: security.clone(), cookies: self.cookies.clone() },
                 cx: &cx,
                 opts,
                 fetcher,

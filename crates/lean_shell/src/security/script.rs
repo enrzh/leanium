@@ -2,11 +2,10 @@
 //! page. The engine asks before it runs or inserts something; the network
 //! layer looks up what script asked for beyond URL, method and headers.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lean_dom::NodeId;
+use lean_dom::{Document, NodeId};
 use lean_js::{
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest, ResponseInfo, ResponseKind,
 };
@@ -16,7 +15,8 @@ use lean_style::Url;
 use super::csp::{CspSubject, CspUse};
 use super::fetch::{Credentials, Destination, RequestMode, SubresourceRequest, SubresourceResponse, Tainting};
 use super::origin::ReferrerPolicy;
-use super::page::PageSecurity;
+use super::origin::Origin;
+use super::page::{request_nonce, PageSecurity};
 
 /// Carries the number of a request of script to where it is sent. Not a name
 /// script could use, and never sent.
@@ -50,63 +50,42 @@ struct ModuleOptions {
     integrity: String,
 }
 
-/// What a page load has at hand for its scripts.
+/// What a document has at hand for its scripts, for as long as they run.
 #[derive(Clone)]
 pub(crate) struct ScriptContext {
-    pub security: PageSecurity,
+    /// Replaced when the document gets another policy.
+    pub security: Arc<PageSecurity>,
     pub cookies: Option<Arc<MemoryCookieJar>>,
 }
 
-thread_local! {
-    /// The page being loaded on this thread. The loader sets it, as the parts
-    /// in between do not pass it on.
-    static CURRENT: RefCell<Option<ScriptContext>> = const { RefCell::new(None) };
-}
-
-/// Makes a context the current one while it lives.
-pub(crate) struct ScriptContextGuard(Option<ScriptContext>);
-
 impl ScriptContext {
-    pub fn enter(self) -> ScriptContextGuard {
-        ScriptContextGuard(CURRENT.with(|c| c.replace(Some(self))))
-    }
-
-    pub fn current() -> Option<ScriptContext> {
-        CURRENT.with(|c| c.borrow().clone())
-    }
-
     /// `document.cookie`. `None` without a jar: the engine then keeps them.
     /// Opaque origins have none.
     pub fn cookie(&self, url: &str) -> Option<String> {
-        if self.security.origin.is_opaque() {
-            return Some(String::new());
-        }
-        let jar = self.cookies.as_ref()?;
-        let url = Url::parse(url).ok()?;
-        Some(jar.cookies_for_script(&url).unwrap_or_default())
+        let Some(url) = self.cookie_url(url) else { return Some(String::new()) };
+        Some(self.cookies.as_ref()?.cookies_for_script(&url).unwrap_or_default())
     }
 
     pub fn set_cookie(&self, url: &str, cookie: &str) {
-        if let (Some(jar), Ok(url), false) = (&self.cookies, Url::parse(url), self.security.origin.is_opaque()) {
+        if let (Some(jar), Some(url)) = (&self.cookies, self.cookie_url(url)) {
             jar.set_from_script(&url, cookie);
         }
     }
-}
 
-impl Drop for ScriptContextGuard {
-    fn drop(&mut self) {
-        let before = self.0.take();
-        CURRENT.with(|c| *c.borrow_mut() = before);
+    /// The document can change its path, but its cookies are those of its origin.
+    fn cookie_url(&self, url: &str) -> Option<Url> {
+        let origin: &Origin = &self.security.origin;
+        Url::parse(url).ok().filter(|u| !origin.is_opaque() && origin.is_origin_of(u))
     }
 }
 
-/// The nonce the engine took from an element of the page being loaded.
-pub(super) fn hidden_nonce(node: NodeId) -> Option<String> {
-    CURRENT.with(|c| {
-        let current = c.borrow();
-        let tables = current.as_ref()?.security.script_tables();
-        tables.nonces.get(&node).cloned()
-    })
+impl SubresourceRequest {
+    /// With the nonce of its element, also if the script engine has taken that
+    /// out of the document.
+    pub(crate) fn with_nonce(mut self, page: &PageSecurity, doc: &Document, node: NodeId) -> SubresourceRequest {
+        self.nonce = request_nonce(page, doc, node);
+        self
+    }
 }
 
 impl PageSecurity {
@@ -168,6 +147,11 @@ impl PageSecurity {
     /// once: the text alone is no permission.
     pub(super) fn was_admitted(&self, text: &str) -> bool {
         self.script_tables().admitted.remove(text)
+    }
+
+    /// The nonce the engine took from an element.
+    pub(super) fn hidden_nonce(&self, node: NodeId) -> Option<String> {
+        self.script_tables().nonces.get(&node).cloned()
     }
 
     pub(crate) fn set_nonce(&self, node: NodeId, nonce: &str) {

@@ -30,10 +30,9 @@ impl<'a> Live<'a> {
         Ok(Live { d: Driver::start(input)?, loaded: false, stirred: true, timer: None })
     }
 
-    /// Requests from now on are checked against these policies.
-    pub fn set_security(&mut self, security: &Arc<PageSecurity>) {
-        self.d.security = security.clone();
-        self.d.fetcher.set_page(security);
+    /// The policies now: scripts can add some.
+    pub fn security(&self) -> &Arc<PageSecurity> {
+        &self.d.security
     }
 
     pub fn js(&self) -> &JsRuntime {

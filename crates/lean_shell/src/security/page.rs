@@ -9,7 +9,7 @@ use lean_style::Url;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::Preflights;
 use super::origin::{Origin, ReferrerPolicy};
-use super::script::{hidden_nonce, ScriptTables};
+use super::script::ScriptTables;
 
 /// Warnings kept per page.
 const MAX_WARNINGS: usize = 200;
@@ -101,11 +101,6 @@ impl PageSecurity {
         self.enforced().all(Policy::allows_wasm)
     }
 
-    /// Whether any event handler attribute may be compiled.
-    pub(crate) fn allows_handlers(&self) -> bool {
-        self.enforced().all(|p| p.allows_inline(CspUse::ScriptAttribute, "", "").is_ok())
-    }
-
     fn enforced(&self) -> impl Iterator<Item = &Policy> {
         self.policies.iter().filter(|p| !p.report_only)
     }
@@ -158,6 +153,15 @@ impl PageSecurity {
                 self.referrer_policy = ReferrerPolicy::parse(content).unwrap_or(self.referrer_policy);
             }
         }
+    }
+
+    /// With what `<meta>` elements have set since, if there is anything. They
+    /// can add policies, but not take any away.
+    pub(crate) fn with_meta(&self, doc: &Document) -> Option<PageSecurity> {
+        let mut new = self.clone();
+        new.add_meta(doc);
+        let what = |s: &PageSecurity| (s.policies.len(), s.referrer_policy);
+        (what(&new) != what(self)).then_some(new)
     }
 
     pub(super) fn check_url(&self, kind: CspUse, url: &Url, subject: CspSubject) -> Result<(), String> {
@@ -271,9 +275,9 @@ pub(crate) fn element_nonce(doc: &Document, node: NodeId) -> &str {
 
 /// [`element_nonce`], also if the script engine has taken it out of the
 /// document.
-pub(super) fn request_nonce(doc: &Document, node: NodeId) -> String {
+pub(super) fn request_nonce(page: &PageSecurity, doc: &Document, node: NodeId) -> String {
     match doc.attr(node, a::NONCE) {
-        Some("") if is_nonceable(doc, node) => hidden_nonce(node).unwrap_or_default(),
+        Some("") if is_nonceable(doc, node) => page.hidden_nonce(node).unwrap_or_default(),
         _ => element_nonce(doc, node).to_owned(),
     }
 }

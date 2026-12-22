@@ -15,7 +15,7 @@ use super::csp::{declared_type, CspSubject, CspUse};
 use super::integrity::{integrity_matches, parse_integrity};
 use super::navigate::redirect_target;
 use super::origin::{is_trustworthy, Origin, ReferrerPolicy};
-use super::page::{request_nonce, short, PageSecurity};
+use super::page::{element_nonce, short, PageSecurity};
 
 /// Lifetime of a preflight result without `Access-Control-Max-Age`, and the
 /// longest one accepted.
@@ -121,7 +121,9 @@ impl SubresourceRequest {
     }
 
     /// The request of an element: heeds `crossorigin`, `integrity`, `nonce`
-    /// and `referrerpolicy`.
+    /// and `referrerpolicy`. Once scripts have run, use
+    /// [`with_nonce`](Self::with_nonce) too, as the document no longer shows
+    /// its nonces; without it, the request has none.
     pub(crate) fn of_element(url: Url, destination: Destination, doc: &Document, node: NodeId) -> SubresourceRequest {
         let mut request = SubresourceRequest::new(url, destination);
         if let Some(value) = doc.attr(node, a::CROSSORIGIN) {
@@ -137,7 +139,7 @@ impl SubresourceRequest {
             if !integrity.trim().is_empty() {
                 request.integrity.push(integrity.to_owned());
             }
-            request.nonce = request_nonce(doc, node);
+            request.nonce = element_nonce(doc, node).to_owned();
         }
         request.referrer_policy = doc.attr(node, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse);
         request

@@ -123,22 +123,24 @@ struct World {
     outside: Server,
     inside: Server,
     client: Arc<Client>,
+    jar: Arc<MemoryCookieJar>,
 }
 
 fn world(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> World {
     let handler: Handler = Arc::new(handler);
     let (outside, inside) = (Server::start(handler.clone(), None), Server::start(handler, None));
     let (out, within) = (outside.addr, inside.addr);
+    let jar = Arc::new(MemoryCookieJar::new());
     let client = Arc::new(Client::new(ClientConfig {
         cache_budget_bytes: 0,
-        cookie_jar: Some(Arc::new(MemoryCookieJar::new())),
+        cookie_jar: Some(jar.clone()),
         test_address_spaces: vec![(out, AddressSpace::Public)],
         test_resolver: Some(Arc::new(move |host, _| {
             host.ends_with(".test").then(|| vec![if host.contains("inside") { within } else { out }])
         })),
         ..ClientConfig::default()
     }));
-    World { outside, inside, client }
+    World { outside, inside, client, jar }
 }
 
 struct Page<'a> {
@@ -149,7 +151,10 @@ struct Page<'a> {
 
 /// Opens a page and hands it over. What `f` returns is passed on.
 fn visit<R>(client: &Arc<Client>, to: &Navigation, f: impl FnOnce(&mut Page) -> R) -> R {
-    let mut options = SessionOptions::default();
+    visit_with(client, to, SessionOptions::default(), f)
+}
+
+fn visit_with<R>(client: &Arc<Client>, to: &Navigation, mut options: SessionOptions, f: impl FnOnce(&mut Page) -> R) -> R {
     options.load.viewport = Viewport { width: 600.0, height: 400.0, device_pixel_ratio: 1.0 };
     let mut arrived = Arrived::fetch(client, to, options).unwrap();
     let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
@@ -329,9 +334,8 @@ fn content_policies_after_the_load() {
     });
 }
 
-/// `lean_js` runs classic inline scripts itself, without asking the shell.
+/// `lean_js` runs classic inline scripts itself, but asks the shell.
 #[test]
-
 fn inserted_inline_scripts_are_refused() {
     let w = world(|_| html("content-security-policy: script-src 'nonce-n'", "<script nonce=n>ran = 0</script>"));
     visit(&w.client, &Navigation::to("http://a.test/"), |p| {
@@ -493,4 +497,429 @@ fn mixed_content_after_the_load() {
     });
     assert!(plain.take().is_empty(), "nothing went out in the clear");
     assert_eq!(secure.urls(), ["GET https://a.test/", "GET https://a.test/own.js"]);
+}
+
+// ----- the rules of `security.rs` for scripts, long after the load -----
+
+/// A server for `later`: `/page` is what the test asks for, other paths go to
+/// `rest`.
+struct Late {
+    w: World,
+    page: Arc<Mutex<(String, String)>>,
+}
+
+fn late(rest: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Late {
+    let page = Arc::new(Mutex::new((String::new(), String::new())));
+    let shown = page.clone();
+    let w = world(move |r| match r.url.ends_with("/page") {
+        true => {
+            let (headers, body) = &*shown.lock().unwrap();
+            html(headers, body)
+        }
+        false => rest(r),
+    });
+    Late { w, page }
+}
+
+impl Late {
+    fn show(&self, policy: &str, body: &str) {
+        let headers = if policy.is_empty() { String::new() } else { format!("content-security-policy: {policy}") };
+        *self.page.lock().unwrap() = (headers, body.to_owned());
+    }
+
+    /// Runs `act` long after the load of a page with this policy, once from a
+    /// click of the user and once from a timer. Returns what it told `put`,
+    /// which has to be the same, and the warnings.
+    fn later(&self, policy: &str, act: &str) -> (Vec<String>, String) {
+        self.show(policy, &format!(
+            "<button id=b>go</button><div id=d></div><script nonce=n>
+             const out = [], put = (...x) => {{ out.push(x.join(' ')) }};
+             const add = (props, text = '') => {{ const s = document.createElement('script'); Object.assign(s, props); s.textContent = text; document.body.append(s); return s }};
+             const go = () => {{ {act} }}; b.onclick = go;</script>"));
+        let run = |start: &str| visit(&self.w.client, &Navigation::to("http://a.test/page"), |p| {
+            assert!(p.s.is_fetching() || p.eval("out.length + document.readyState") == "0complete");
+            self.w.outside.take();
+            match start {
+                "click" => p.click("b"),
+                _ => drop(p.eval("setTimeout(go, 20); 0")),
+            }
+            p.settle();
+            // WebAssembly is compiled on other threads, which wake nobody.
+            for _ in 0..if act.contains("instantiate") { 20 } else { 0 } {
+                std::thread::sleep(Duration::from_millis(5));
+                p.eval("0");
+            }
+            let out = p.eval("out.join('|')");
+            assert_eq!(p.leaves(), None);
+            let warnings = p.s.security().warnings().join("\n");
+            (out.split('|').filter(|x| !x.is_empty()).map(str::to_owned).collect::<Vec<_>>(), warnings)
+        });
+        let sorted = |mut v: Vec<String>| { v.sort(); v };
+        let (click, timer) = (run("click"), run("timer"));
+        assert_eq!(sorted(click.0.clone()), sorted(timer.0), "{policy}: {act}");
+        click
+    }
+
+    fn all(&self, policy: &str, act: &str) -> String {
+        self.later(policy, act).0.join(" ")
+    }
+}
+
+const JS: &str = "content-type: text/javascript\naccess-control-allow-origin: *";
+
+/// Scripts that say their path.
+fn scripts() -> Late {
+    late(|r| {
+        let path = format!("/{}", r.url.splitn(4, '/').nth(3).unwrap_or(""));
+        (200, JS.into(), format!("put('{path}')"))
+    })
+}
+
+#[test]
+fn later_strings_are_not_code() {
+    let l = late(|_| html("", ""));
+    let act = "const attempt = (f) => { try { f(); put('ran') } catch (e) { put(e.name) } };
+        attempt(() => eval('1')); attempt(() => (0, eval)('1')); attempt(() => Function('1')); attempt(() => new Function('1'));
+        attempt(() => (() => {}).constructor('1')); attempt(() => (async () => {}).constructor('1'));
+        attempt(() => (function* () {}).constructor('1')); attempt(() => Reflect.construct(Function, ['1']));
+        attempt(() => setTimeout('1')); attempt(() => setInterval('clearInterval(1)', 1e6));
+        put(eval(7), (() => {}) instanceof Function); setTimeout(put, 1, 'arg');";
+    let (free, refused) = ("ran ".repeat(10), "EvalError ".repeat(10));
+    for (policy, want) in [
+        ("", &free),
+        ("img-src *", &free),
+        ("script-src 'nonce-n' 'unsafe-eval'", &free),
+        ("script-src 'nonce-n'", &refused),
+        ("default-src 'unsafe-inline'", &refused),
+        ("script-src 'nonce-n' 'wasm-unsafe-eval'", &refused),
+    ] {
+        assert_eq!(l.all(policy, act), format!("{want}7 true arg"), "{policy}");
+    }
+}
+
+#[test]
+fn later_webassembly_needs_a_source() {
+    let l = late(|_| html("", ""));
+    let act = "const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+        try { new WebAssembly.Module(bytes); put('ok') } catch (e) { put(e.name) }
+        WebAssembly.instantiate(bytes).then(() => put('ok'), (e) => put(e.name));";
+    for (policy, want) in [("", "ok ok"), (" 'wasm-unsafe-eval'", "ok ok"), (" 'unsafe-eval'", "ok ok"), (" ", "CompileError CompileError")] {
+        let policy = if policy.is_empty() { String::new() } else { format!("script-src 'nonce-n'{policy}") };
+        assert_eq!(l.all(&policy, act), want, "{policy}");
+    }
+}
+
+/// `put(1)` as a hash source.
+const PUT_1: &str = "'sha256-qPQkqIkhHYSYvrZwPPm/aFJx73iEoztPQIUVCrZtK8c='";
+
+#[test]
+fn later_handlers_and_javascript_urls() {
+    let l = late(|_| html("", ""));
+    let act = "d.innerHTML = '<i onclick=\"put(1)\">'; d.firstChild.click();
+        d.firstChild.setAttribute('onclick', 'put(3)'); d.firstChild.click();
+        const e = document.createElement('i'); e.setAttribute('onclick', 'put(4)'); e.click();
+        e.onclick = () => put('function'); e.click();
+        for (const go of [() => location = 'javascript:put(1)', () => location.assign('javascript:put(1)'), () => window.open('javascript:put(1)'),
+          () => { const a = document.createElement('a'); a.href = 'javascript:put(1)'; document.body.append(a); a.click() }]) try { go() } catch (e) { put(e.name) }
+        put('end')";
+    // `javascript:` URLs do not run in live pages at all, whatever the policy.
+    for (policy, want) in [
+        (String::new(), "1 3 4 function end"),
+        ("script-src 'unsafe-inline'".into(), "1 3 4 function end"),
+        ("script-src 'nonce-n'".into(), "function end"),
+        (format!("script-src 'nonce-n' {PUT_1}"), "function end"),
+        (format!("script-src 'nonce-n' 'unsafe-hashes' {PUT_1}"), "1 function end"),
+        (format!("script-src-attr 'none'; script-src 'nonce-n' 'unsafe-hashes' {PUT_1}"), "function end"),
+    ] {
+        let (out, warnings) = l.later(&policy, act);
+        assert_eq!(out.join(" "), want, "{policy}");
+        assert_eq!(warnings.contains("event handler"), !want.contains('3'), "{policy}: {warnings}");
+    }
+    // Clicks of the user on what a script has inserted.
+    for (policy, want) in [("", "1"), ("script-src 'nonce-n'", "")] {
+        l.show(policy, "<div id=d></div><script nonce=n>const out = [], put = (x) => { out.push(x) }</script>");
+        visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| {
+            p.eval("d.innerHTML = '<p id=x onclick=\"put(1)\">x</p><a id=y href=\"javascript:put(2)\">y</a>'; 0");
+            p.click("x");
+            p.click("y");
+            assert_eq!(p.eval("out.join()"), want, "{policy}");
+        });
+    }
+}
+
+#[test]
+fn later_inserted_content_is_checked() {
+    let l = scripts();
+    let strict = "script-src 'nonce-n' 'strict-dynamic'; style-src 'nonce-n'";
+    let (out, warnings) = l.later(strict,
+        "const width = () => getComputedStyle(d).width;
+         add({}, 'put(\"inline\")'); add({ nonce: 'n' }, 'put(\"nonce\")'); add({ type: 'module' }, 'put(\"module\")');
+         add({ type: 'module', nonce: 'n' }, 'put(\"module nonce\")'); add({ src: '/dynamic.js' });
+         d.innerHTML = '<script>put(\"markup\")</' + 'script>';
+         d.setAttribute('style', 'width: 10px'); put(d.hasAttribute('style'));
+         d.innerHTML = '<u style=\"color: red\"></u>'; put(d.firstChild.hasAttribute('style'));
+         d.style.width = '20px'; put(width()); d.style.cssText = 'width: 25px'; put(width());
+         const s = document.createElement('style'); s.textContent = 'div { width: 30px !important }'; document.head.append(s); put(width());
+         const t = document.createElement('style'); t.nonce = 'n'; t.textContent = 'div { width: 40px !important }'; document.head.append(t); put(width());
+         put('end');");
+    let (now, mut then) = (out[..8].to_vec(), out[8..].to_vec());
+    then.sort();
+    assert_eq!(now, ["nonce", "false", "false", "20px", "25px", "25px", "40px", "end"]);
+    assert_eq!(then, ["/dynamic.js", "module nonce"]);
+    for what in ["an inline script", "an inline module", "'style' attribute", "an inline style sheet"] {
+        assert!(warnings.contains(what), "{what} in {warnings}");
+    }
+    // External ones go by their URL or nonce.
+    let act = "const link = (href, nonce) => document.head.append(Object.assign(document.createElement('link'), { rel: 'stylesheet', href, nonce }));
+        add({ src: '/plain.js' }); add({ src: '/nonce.js', nonce: 'n' }); add({ src: 'http://b.test/listed.js' });
+        add({ src: '/other.js', nonce: 'x' }); link('/plain.css', ''); link('/nonce.css', 'n');";
+    l.later("script-src 'nonce-n' b.test; style-src 'nonce-n'", act);
+    assert_eq!(l.w.outside.urls(), ["GET http://a.test/nonce.css", "GET http://a.test/nonce.js", "GET http://b.test/listed.js"]);
+    // Without a policy all of it works.
+    let act = "add({}, 'put(\"inline\")'); d.setAttribute('style', 'width: 10px'); put(getComputedStyle(d).width); add({ src: '/x.js' })";
+    assert_eq!(l.all("", act), "inline 10px /x.js");
+}
+
+#[test]
+fn later_base_elements_are_checked() {
+    let l = late(|_| open_to_all("text/plain", ""));
+    let act = "document.head.append(Object.assign(document.createElement('base'), { href: 'http://c.test/' }));
+        put(document.baseURI); fetch('x').then(() => put('done'), () => put('failed'))";
+    let (out, warnings) = l.later("base-uri 'self'", act);
+    assert_eq!(out, ["http://a.test/page", "done"]);
+    assert!(warnings.contains("base-uri"), "{warnings}");
+    assert_eq!(l.w.outside.urls(), ["GET http://a.test/x"]);
+    assert_eq!(l.all("base-uri c.test", act), "http://c.test/ done");
+    assert_eq!(l.w.outside.urls(), ["GET http://c.test/x"]);
+}
+
+#[test]
+fn later_nonces_are_out_of_reach() {
+    let l = late(|_| html("", ""));
+    let act = "const s = document.querySelector('script'), t = add({ nonce: 'n' }, '');
+        for (const e of [s, t]) put('[' + e.getAttribute('nonce') + ']', e.outerHTML.slice(0, 40).includes('nonce=\"n'), e.matches('[nonce^=n]'), e.nonce);";
+    assert_eq!(l.all("script-src 'nonce-n'", act), "[] false false n [] false false n");
+    assert_eq!(l.all("", act), "[n] true true n [n] true true n");
+}
+
+#[test]
+fn written_markup_is_checked() {
+    let l = scripts();
+    let write = "const s = (attrs, text) => `<script ${attrs}>${text}</` + 'script>';
+        document.write(s('', 'put(1)') + s('nonce=n', 'put(2)') + s('src=/plain.js', '') + s('src=/nonce.js nonce=n', '')
+          + '<p id=w style=\"color: red\" onclick=\"put(3)\">x</p>');
+        const w = document.getElementById('w');";
+    let policy = "script-src 'nonce-n' 'strict-dynamic'; style-src 'self'";
+    l.show(policy, &format!("<script nonce=n>const out = [], put = (x) => out.push(x); {write}</script>"));
+    visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| {
+        assert_eq!(p.eval("w.hasAttribute('style')"), "false");
+        p.click("w");
+        assert_eq!(p.eval("out.join()"), "2,/nonce.js");
+        assert!(p.warned("/plain.js") && p.warned("an inline event handler"), "{:?}", p.s.security().warnings());
+    });
+    assert_eq!(l.w.outside.urls(), ["GET http://a.test/nonce.js", "GET http://a.test/page"]);
+    // After the load it would replace the page, which is not done: nothing is
+    // written, so nothing can run.
+    assert_eq!(l.all("", &format!("{write} put(w)")), "");
+    assert_eq!(l.w.outside.urls(), [] as [String; 0]);
+}
+
+#[test]
+fn later_request_options_are_kept() {
+    let l = late(|r| match r.url.split('?').next().unwrap().rsplit('/').next() {
+        Some("go") => (302, "location: /end\naccess-control-allow-origin: *".into(), String::new()),
+        Some("cred") => (200, "access-control-allow-origin: http://a.test\naccess-control-allow-credentials: true\nx-hidden: 1\nx-shown: 2\nset-cookie: z=1\naccess-control-expose-headers: x-shown, set-cookie".into(), "cred".into()),
+        Some("closed") => (200, "x-secret: 1".into(), "secret".into()),
+        _ => open_to_all("text/plain", "text"),
+    });
+    l.w.jar.store_at(&lean_style::Url::parse("http://a.test/").unwrap(), "c=1; Domain=a.test", false, std::time::SystemTime::now());
+    let act = "const show = async (name, url, init) => {
+          try {
+            const r = await fetch(url, init);
+            put(name, r.type, r.status, r.url || '-', r.redirected, [...r.headers.keys()].filter((k) => /^x|cookie/.test(k)).join() || '-', await r.text());
+          } catch (e) { put(name, e.name) }
+        };
+        (async () => {
+          await show('plain', '/end');
+          await show('cors', 'http://www.a.test/cred');
+          await show('include', 'http://www.a.test/cred?i', { credentials: 'include' });
+          await show('omit', '/end?omit', { credentials: 'omit' });
+          await show('closed', 'http://b.test/closed');
+          await show('opaque', 'http://b.test/closed?o', { mode: 'no-cors', headers: { 'x-a': 'b' } });
+          await show('same', 'http://b.test/end', { mode: 'same-origin' });
+          await show('follow', '/go');
+          await show('error', '/go', { redirect: 'error' });
+          await show('manual', '/go', { redirect: 'manual' });
+          await show('integrity', '/end?i', { integrity: 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' });
+          await show('quiet', '/end?quiet', { referrer: '' });
+          for (const [url, withCredentials] of [['http://www.a.test/cred?x', true], ['http://b.test/closed?x', false]]) await new Promise((done) => {
+            const x = new XMLHttpRequest(); x.open('GET', url); x.withCredentials = withCredentials;
+            x.onloadend = () => { put('xhr', x.status, x.responseText, x.getResponseHeader('x-hidden')); done() }; x.send();
+          });
+        })()";
+    let (out, _) = l.later("", act);
+    assert_eq!(out, [
+        "plain basic 200 http://a.test/end false - text",
+        "cors cors 200 http://www.a.test/cred false x-shown cred",
+        "include cors 200 http://www.a.test/cred?i false x-shown cred",
+        "omit basic 200 http://a.test/end?omit false - text",
+        "closed TypeError",
+        "opaque opaque 0 - false - ",
+        "same TypeError",
+        "follow basic 200 http://a.test/end true - text",
+        "error TypeError",
+        "manual opaqueredirect 0 http://a.test/go false - ",
+        "integrity TypeError",
+        "quiet basic 200 http://a.test/end?quiet false - text",
+        "xhr 200 cred ",
+        "xhr 0  ",
+    ]);
+    let seen = l.w.outside.take();
+    let of = |url: &str| seen.iter().find(|r| r.url == url).unwrap_or_else(|| panic!("{url}"));
+    assert_eq!(of("http://a.test/end").header("cookie"), "c=1");
+    assert_eq!(of("http://www.a.test/cred").header("cookie"), "-");
+    assert!(of("http://www.a.test/cred?i").header("cookie").contains("c=1"));
+    assert!(of("http://www.a.test/cred?x").header("cookie").contains("c=1"));
+    assert_eq!(of("http://a.test/end?omit").header("cookie"), "-");
+    assert_eq!(of("http://a.test/end?quiet").header("referer"), "-");
+    let opaque = of("http://b.test/closed?o");
+    assert_eq!((opaque.header("origin"), opaque.header("x-a")), ("-", "-"));
+    assert!(seen.iter().all(|r| r.url != "http://b.test/end" && r.headers.iter().all(|(k, _)| !k.contains("leanium"))));
+}
+
+#[test]
+fn later_errors_of_foreign_scripts_are_muted() {
+    let l = late(|_| (200, JS.into(), "\n\nthrow new Error('secret')".into()));
+    let act = |props: &str| format!("onerror = (m, url, line, column, e) => {{ put(m, url || '-', line, e); return true }}; add({{ {props} }})");
+    assert_eq!(l.all("", &act("src: 'http://b.test/x.js'")), "Script error. - 0 ");
+    assert_eq!(l.all("", &act("src: 'http://b.test/x.js', crossOrigin: 'anonymous'")), "Uncaught Error: secret http://b.test/x.js 3 Error: secret");
+    assert_eq!(l.all("", &act("src: '/x.js'")), "Uncaught Error: secret http://a.test/x.js 3 Error: secret");
+}
+
+#[test]
+fn later_modules_pass_on_what_the_script_had() {
+    let l = late(|r| (200, JS.into(), match r.url.rsplit('/').next() {
+        Some("main.js") => "import '/dep.js'; import('/late.js').catch(() => put('late refused'))".into(),
+        Some(file) => format!("put('{file}')"),
+        None => String::new(),
+    }));
+    // No URL is listed: only the nonce lets them in.
+    let act = "import('/direct.js').catch(() => put('refused')); add({ type: 'module', src: '/main.js', nonce: 'n' }); add({ type: 'module', src: '/bare.js' })";
+    let mut out = l.later("script-src 'nonce-n'", act).0;
+    out.sort();
+    assert_eq!(out, ["dep.js", "direct.js", "late.js"]);
+    let (out, warnings) = l.later("script-src 'nonce-n' http://a.test/main.js", "add({ type: 'module', src: '/main.js' })");
+    assert!(out.is_empty() && warnings.contains("/dep.js"), "{out:?} {warnings}");
+    // Integrity from the import map of the page.
+    l.show("", "<script type=importmap>{\"integrity\":{\"/dep.js\":\"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}}</script><script>const out = [], put = (x) => out.push(x);
+        const go = () => { for (const x of ['/dep.js', '/ok.js']) import(x).catch(() => put('refused')) }</script>");
+    visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| {
+        p.eval("setTimeout(go, 20); 0");
+        p.settle();
+        assert_eq!(p.eval("out.sort().join()"), "ok.js,refused");
+    });
+}
+
+/// A policy that script adds to a page without one binds the engine too.
+#[test]
+fn later_policies_bind_inline_content() {
+    let l = scripts();
+    let meta = "document.head.append(Object.assign(document.createElement('meta'), { httpEquiv: 'content-security-policy', content: \"script-src 'nonce-n'; style-src 'none'; connect-src 'none'\" }));";
+    let (out, _) = l.later("", &format!("{meta} setTimeout(() => {{
+        add({{}}, 'put(1)'); add({{ nonce: 'n' }}, 'put(2)'); d.innerHTML = '<i style=color:red onclick=put(3)></i>'; d.firstChild.click();
+        put(d.firstChild.hasAttribute('style'), document.querySelector('script').getAttribute('nonce') === '');
+        try {{ eval('put(4)') }} catch (e) {{ put(e.name) }} fetch('/f').catch(() => put('fetch refused')) }})"));
+    assert_eq!(out, ["2", "false true", "EvalError", "fetch refused"]);
+    // Also for the rest of the script itself, and those of the page that follow.
+    l.show("", &format!("<script>var ran = ''; {meta} try {{ eval('ran += 9') }} catch {{ ran += 'e' }}</script><script nonce=n>
+        const s = document.createElement('script'); s.text = 'ran += 1'; document.body.append(s); try {{ eval('ran += 2') }} catch {{ ran += 3 }}</script>"));
+    visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| assert_eq!(p.eval("ran"), "e3"));
+}
+
+#[test]
+fn later_cookies_of_scripts_are_sent() {
+    let l = late(|r| match r.url.ends_with("/set") {
+        true => (200, "set-cookie: h=1; HttpOnly\nset-cookie: v=1".into(), String::new()),
+        false => (200, "content-type: text/plain".into(), r.header("cookie").to_owned()),
+    });
+    let options = || SessionOptions { script_cookies: Some(l.w.jar.clone()), ..SessionOptions::default() };
+    let to = Navigation::to("http://a.test/page");
+    l.show("", "<button id=b>go</button><script>const out = [], put = (x) => out.push(x);
+        b.onclick = async () => {
+          document.cookie = 'a=1'; document.cookie = 'x=1; HttpOnly'; document.cookie = 's=1; Secure'; document.cookie = 'e=1; Domain=b.test';
+          document.cookie = 'p=1; Path=/api'; put(document.cookie);
+          put(await (await fetch('/api')).text());
+          await fetch('/set'); document.cookie = 'h=2'; put(document.cookie);
+          history.pushState(0, '', '/api/x'); put(document.cookie);
+        }</script>");
+    visit_with(&l.w.client, &to, options(), |p| {
+        p.click("b");
+        assert_eq!(p.eval("out.join('|')"), "a=1|p=1; a=1|a=1; v=1|p=1; a=1; v=1");
+    });
+    l.w.outside.take();
+    // The next document has them, and so has the server.
+    visit_with(&l.w.client, &to, options(), |p| assert_eq!(p.eval("document.cookie"), "a=1; v=1"));
+    assert_eq!(l.w.outside.take()[0].header("cookie"), "a=1; h=1; v=1");
+    // Not another site, nor a sandboxed page.
+    visit_with(&l.w.client, &Navigation::to("http://b.test/page"), options(), |p| assert_eq!(p.eval("document.cookie"), ""));
+    l.show("sandbox allow-scripts", "<script>0</script>");
+    visit_with(&l.w.client, &to, options(), |p| assert_eq!(p.eval("document.cookie = 'q=1'; document.cookie"), ""));
+}
+
+/// What a click handler of a page can do to use everything up. The page has to
+/// stay usable, and so has the next one.
+#[test]
+fn later_floods_do_not_end_the_session() {
+    let l = late(|_| open_to_all("text/plain", ""));
+    l.show("", "<button id=b>go</button><button id=c>c</button><div id=d></div><script>
+        let why = '', clicks = 0; c.onclick = () => { clicks++ };
+        const until = (f) => { why = 'none'; try { for (let i = 0; i < 3e6; i++) f(i) } catch (e) { why = e.name } };</script>");
+    let mut options = SessionOptions::default();
+    options.load.scripts.budget = Duration::from_secs(6);
+    options.load.scripts.max_heap = 96 << 20;
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), options, |p| {
+        let cases = [
+            ("until(() => setTimeout(() => {}, 1e8))", "QuotaExceededError"),
+            ("until(() => requestAnimationFrame(() => {}))", "QuotaExceededError"),
+            ("d.innerHTML = '<p>x</p>'.repeat(1000); const t = d.cloneNode(true); until(() => d.append(t.cloneNode(true))); d.replaceChildren()", "QuotaExceededError"),
+            ("until((i) => { d.innerHTML = '<p>x'.repeat(1e6) })", "QuotaExceededError"),
+            ("until((i) => { d.innerHTML = '<div>'.repeat(1e6) })", "QuotaExceededError"),
+            ("why = 'stopped'; const a = []; for (;;) a.push(new Array(1000).fill(1.5))", "stopped"),
+            ("why = 'stopped'; const a = []; for (;;) a.push(new Uint8Array(1 << 24).fill(1))", "stopped"),
+            ("why = 'stopped'; for (;;) {}", "stopped"),
+            ("why = 'stopped'; (function f() { Promise.resolve().then(f) })()", "stopped"),
+        ];
+        for (i, (act, want)) in cases.into_iter().enumerate() {
+            let start = Instant::now();
+            // Only the click, as the next `eval` could be the one that is stopped.
+            p.eval(&format!("b.onclick = () => {{ {act} }}; 0"));
+            p.click("b");
+            assert_eq!(p.eval("why"), want, "{act}");
+            p.click("c");
+            assert_eq!(p.eval("clicks"), (i + 1).to_string(), "{act}");
+            assert!(start.elapsed() < Duration::from_secs(20), "{act}: {:?}", start.elapsed());
+        }
+        // More requests than may be under way.
+        p.eval("let ok = 0; const refused = new Set(); b.onclick = () => { for (let i = 0; i < 1200; i++) fetch('/f').then(() => ok++, (e) => refused.add(e.message)) }; 0");
+        l.w.outside.take();
+        p.click("b");
+        assert_eq!(p.eval("ok + [...refused].join()"), "1000Failed to fetch: too many requests at a time");
+        assert_eq!(l.w.outside.take().len(), 1000);
+    });
+    visit(&l.w.client, &Navigation::to("http://a.test/page"), |p| {
+        p.click("c");
+        assert_eq!(p.eval("clicks"), "1");
+    });
+}
+
+/// The parser cannot be stopped, so some documents are not even parsed.
+#[test]
+fn documents_that_explode_are_refused() {
+    let open: String = (0..5000).map(|i| format!("<b id={i}>")).collect();
+    let bomb = format!("<p>{open}</p>{}", "<p>x</p>".repeat(20_000));
+    let w = world(move |_| html("", &bomb));
+    let start = Instant::now();
+    let error = Arrived::fetch(&w.client, &Navigation::to("http://a.test/"), SessionOptions::default()).err().unwrap();
+    assert!(error.to_string().contains("too large"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(5));
 }

@@ -1,9 +1,10 @@
 //! What scripts can ask of the shell: requests, the console, and questions
 //! about style and layout.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
@@ -17,13 +18,16 @@ use lean_style::{compute_styles_with, MediaQueryList, SheetSet, StyleContext, St
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache};
 use crate::options::Viewport;
-use crate::security::ScriptContext;
+use crate::security::{PageSecurity, ScriptContext};
 
 /// Different messages kept for the report.
 const MAX_MESSAGES: usize = 200;
 
 /// Lives in both the host and the script driver.
 pub(crate) struct Services {
+    /// What the document allows. Every host asks here, whether the page is
+    /// rendered once or stays open; there is none without it.
+    pub page: ScriptContext,
     pub sheets: SheetSet,
     /// [`sheet_signature`] of the document `sheets` was made from.
     pub signature: u64,
@@ -39,8 +43,9 @@ pub(crate) struct Services {
 }
 
 impl Services {
-    pub fn new(sheets: SheetSet, css: CssCache, doc: &Document) -> Services {
+    pub fn new(page: ScriptContext, sheets: SheetSet, css: CssCache, doc: &Document) -> Services {
         Services {
+            page,
             sheets,
             signature: sheet_signature(doc),
             css,
@@ -79,8 +84,6 @@ pub(crate) struct ShellHost {
     /// Layout may take this long in total. After that, scripts get the last
     /// answers, however old: a page that measures in a loop must not hang.
     layout_budget: Duration,
-    /// Policies and cookies of the page, if it is loaded by a `PageLoader`.
-    page: Option<ScriptContext>,
 }
 
 impl ShellHost {
@@ -101,8 +104,11 @@ impl ShellHost {
             layout: None,
             fonts: None,
             layout_budget,
-            page: ScriptContext::current(),
         }
+    }
+
+    fn security(&self) -> Ref<'_, PageSecurity> {
+        Ref::map(self.services.borrow(), |s| &*s.page.security)
     }
 
     fn exhausted(&self) -> bool {
@@ -213,48 +219,47 @@ impl JsHost for ShellHost {
     }
 
     fn fetch_with(&mut self, mut request: FetchRequest, options: FetchOptions) -> Result<(), String> {
-        if let Some(page) = &self.page {
-            page.security.note_options(&mut request, options)?;
-        }
+        self.security().note_options(&mut request, options)?;
         self.fetch(request)
     }
 
     fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {
-        self.page.as_ref()?.security.take_info(id)
+        self.security().take_info(id)
     }
 
     fn has_content_policy(&mut self) -> bool {
-        self.page.as_ref().is_some_and(|p| p.security.has_policies())
+        self.security().has_policies()
+    }
+
+    fn meta_changed(&mut self, document: &Document) {
+        let page = &mut self.services.borrow_mut().page;
+        if let Some(new) = page.security.with_meta(document) {
+            page.security = Arc::new(new);
+        }
     }
 
     fn allows(&mut self, check: &ContentCheck) -> bool {
-        self.page.as_ref().is_none_or(|p| p.security.allows_content(check))
+        self.security().allows_content(check)
     }
 
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
-        if let Some(page) = &self.page {
-            page.security.set_nonce(node, nonce);
-        }
+        self.security().set_nonce(node, nonce);
     }
 
     fn document_cookie(&mut self, url: &str) -> Option<String> {
-        self.page.as_ref()?.cookie(url)
+        self.services.borrow().page.cookie(url)
     }
 
     fn set_document_cookie(&mut self, url: &str, cookie: &str) {
-        if let Some(page) = &self.page {
-            page.set_cookie(url, cookie);
-        }
+        self.services.borrow().page.set_cookie(url, cookie);
     }
 
     fn mutes_errors(&mut self, url: &str) -> bool {
-        self.page.as_ref().is_some_and(|p| p.security.mutes_errors(url))
+        self.security().mutes_errors(url)
     }
 
     fn module_integrity(&mut self, url: &str, integrity: &str) {
-        if let Some(page) = &self.page {
-            page.security.set_module_integrity(url, integrity);
-        }
+        self.security().set_module_integrity(url, integrity);
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {
