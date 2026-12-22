@@ -54,8 +54,19 @@
     prompt(m) { native.log(2, `prompt: ${m}`); return null; },
     reportError(e) { native.report(e); },
     postMessage(data, options) {
+      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
+      let target = typeof options === 'object' && options !== null ? options.targetOrigin : options;
+      target = target === undefined ? '/' : `${target}`;
+      if (target !== '*' && target !== '/') {
+        const url = native.url(target);
+        if (url === null) throw new DOMException(`'${target}' is not an origin`, 'SyntaxError');
+        // Opaque origins, "null", are equal to none.
+        target = url[10] === 'null' ? '' : url[10];
+      }
       const event = new window.MessageEvent('message', { data: structuredClone(data), origin: parts.origin, source: window });
-      later(() => dispatch(window, event, true));
+      later(() => {
+        if (target === '*' || target === '/' || target === parts.origin) dispatch(window, event, true);
+      });
     },
     requestIdleCallback(f) {
       callbackArg(f);
@@ -101,5 +112,9 @@
     construct,
     hideUnslotted,
     configure,
+    (message, filename, lineno, colno, error) => !dispatch(window,
+      new window.ErrorEvent('error', { cancelable: true, message, filename, lineno, colno, error }), true),
+    (promise, reason) => !dispatch(window,
+      new window.PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise, reason }), true),
   );
 })

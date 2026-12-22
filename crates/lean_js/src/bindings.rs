@@ -10,11 +10,16 @@ use crate::collect::maybe_collect;
 use crate::collections::{self, Collections, Key, Kind};
 use crate::event_loop::{now, Call};
 use crate::ffi;
-use crate::host::{FetchRequest, LogLevel};
+use crate::host::{
+    ContentKind, FetchCache, FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, LogLevel,
+};
+use crate::limits::{may_compile, reserve_nodes, throw_too_many_nodes, TOO_MUCH_SOURCE};
+use crate::node::CloneError;
+use crate::policy;
 use crate::scripts::settle;
 use crate::snapshot;
 use crate::state::State;
-use crate::strings::{js_name, js_str, to_js_string, with_str};
+use crate::strings::{js_name, js_str, to_js_string, to_text, with_str};
 use crate::web;
 
 pub(crate) type Scope<'a, 's, 'i> = &'a mut v8::PinScope<'s, 'i>;
@@ -59,6 +64,22 @@ const INTERFACE_NAMES: [&str; 13] = [
 
 // ----- building templates -----
 
+/// The function V8 calls for a native one: afterwards, with nothing borrowed
+/// any more, it completes the interfaces of the wrappers that were made.
+pub(crate) fn guarded<F>(callback: F) -> impl for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy
+where
+    F: for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy,
+{
+    move |scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, rv: v8::ReturnValue<v8::Value>| {
+        callback(scope, args, rv);
+        crate::html::complete(scope);
+    }
+}
+
+/// What a native function looks like, for the functions that register them.
+pub(crate) trait Native: for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy {}
+impl<F: for<'a, 's, 'i> Fn(Scope<'a, 's, 'i>, Args<'s>, Ret<'s>) + Copy> Native for F {}
+
 /// Adds members to the prototype of one interface.
 struct Interface<'s> {
     template: v8::Local<'s, v8::FunctionTemplate>,
@@ -100,9 +121,10 @@ impl<'s> Interface<'s> {
     fn function(
         &self,
         scope: &v8::PinScope<'s, '_, ()>,
-        callback: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
+        callback: impl Native,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
+        let callback = guarded(callback);
         snapshot::record_function(callback);
         v8::FunctionTemplate::builder(callback)
             .signature(self.signature)
@@ -116,7 +138,7 @@ impl<'s> Interface<'s> {
         scope: &v8::PinScope<'s, '_, ()>,
         name: &str,
         length: i32,
-        callback: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
+        callback: impl Native,
     ) {
         let f = self.function(scope, callback, length);
         self.proto.set(js_name(scope, name).into(), f.into());
@@ -126,7 +148,7 @@ impl<'s> Interface<'s> {
         &self,
         scope: &v8::PinScope<'s, '_, ()>,
         name: &str,
-        get: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
+        get: impl Native,
     ) {
         let get = self.function(scope, get, 0);
         self.proto.set_accessor_property(
@@ -141,8 +163,8 @@ impl<'s> Interface<'s> {
         &self,
         scope: &v8::PinScope<'s, '_, ()>,
         name: &str,
-        get: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
-        set: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
+        get: impl Native,
+        set: impl Native,
     ) {
         let get = self.function(scope, get, 0);
         let set = self.function(scope, set, 1);
@@ -438,8 +460,9 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
         s: &v8::PinScope<'_, '_, ()>,
         natives: v8::Local<v8::ObjectTemplate>,
         name: &str,
-        callback: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
+        callback: impl Native,
     ) {
+        let callback = guarded(callback);
         snapshot::record_function(callback);
         let f = v8::FunctionTemplate::new(s, callback);
         natives.set(js_name(s, name).into(), f.into());
@@ -452,6 +475,12 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "environment", environment);
     add(s, natives, "hooks", set_hooks);
     add(s, natives, "now", performance_now);
+    add(s, natives, "handler", compile_handler);
+    add(s, natives, "runUrl", run_javascript_url);
+    add(s, natives, "nonce", element_nonce);
+    add(s, natives, "setStyle", set_style);
+    add(s, natives, "sheetText", set_sheet_text);
+    add(s, natives, "cookie", cookie);
 }
 
 fn window_functions(s: &v8::PinScope<'_, '_, ()>, global: v8::Local<v8::ObjectTemplate>) {
@@ -460,8 +489,9 @@ fn window_functions(s: &v8::PinScope<'_, '_, ()>, global: v8::Local<v8::ObjectTe
         global: v8::Local<v8::ObjectTemplate>,
         name: &str,
         length: i32,
-        callback: impl v8::MapFnTo<v8::FunctionCallback> + Copy,
+        callback: impl Native,
     ) {
+        let callback = guarded(callback);
         snapshot::record_function(callback);
         let f = v8::FunctionTemplate::builder(callback)
             .length(length)
@@ -507,8 +537,7 @@ fn new_wrapper<'s>(
     let t = ffi::shared(scope).templates.get()?;
     if state.doc.is_html_element(node) {
         let tag = state.doc.tag(node)?;
-        let decorate = state.hooks.decorate.as_ref();
-        if let Some(template) = crate::html::instance_template(scope, tag, decorate) {
+        if let Some(template) = crate::html::instance_template(scope, tag) {
             let object = template.new_instance(scope)?;
             return Some(adopt_wrapper(scope, state, node, object));
         }
@@ -765,9 +794,13 @@ fn set_data(scope: Scope, args: Args, _rv: Ret) {
     let Some(text) = nullable_string(scope, args.get(0)) else {
         return;
     };
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    // Setting `nodeValue` of a node without data does nothing, per the spec.
-    let _ = with_str(scope, text, |text| state.set_data(node, text));
+    {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        // Setting `nodeValue` of a node without data does nothing, per the
+        // spec.
+        let _ = with_str(scope, text, |text| state.set_data(node, text));
+    }
+    settle(scope);
 }
 
 fn text_content(scope: Scope, args: Args, mut rv: Ret) {
@@ -794,6 +827,9 @@ fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
     let Some(text) = nullable_string(scope, args.get(0)) else {
         return;
     };
+    if !reserve_nodes(scope, 1) {
+        return;
+    }
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         with_str(scope, text, |text| state.set_text_content(node, text))
@@ -937,13 +973,15 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
     let copy = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let copy = state.clone_node(node, deep);
-        if copy.is_some() {
-            return_node(scope, &mut rv, state, copy);
+        if let Ok(copy) = copy {
+            return_node(scope, &mut rv, state, Some(copy));
         }
         copy
     };
-    if copy.is_none() {
-        throw_dom(scope, "NotSupportedError", "documents cannot be cloned");
+    match copy {
+        Ok(_) => {}
+        Err(CloneError::Document) => throw_dom(scope, "NotSupportedError", "documents cannot be cloned"),
+        Err(CloneError::TooManyNodes) => throw_too_many_nodes(scope),
     }
 }
 
@@ -981,6 +1019,14 @@ fn set_title(scope: Scope, args: Args, _rv: Ret) {
     }
 }
 
+/// The start of every function that makes a node: collects garbage if that is
+/// due, and throws if there are too many nodes.
+#[inline]
+fn may_make_node(scope: &mut v8::PinScope) -> bool {
+    maybe_collect(scope);
+    reserve_nodes(scope, 1)
+}
+
 fn ready_state(scope: Scope, _args: Args, mut rv: Ret) {
     let state = ffi::shared(scope).state.borrow();
     rv.set(js_name(scope, state.ready_state).into());
@@ -1005,7 +1051,9 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn create_element(scope: Scope, args: Args, mut rv: Ret) {
-    maybe_collect(scope);
+    if !may_make_node(scope) {
+        return;
+    }
     let Some(name) = to_js_string(scope, args.get(0)) else {
         return;
     };
@@ -1032,7 +1080,9 @@ fn create_element(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 fn create_element_ns(scope: Scope, args: Args, mut rv: Ret) {
-    maybe_collect(scope);
+    if !may_make_node(scope) {
+        return;
+    }
     let Some(ns) = nullable_string(scope, args.get(0)) else {
         return;
     };
@@ -1065,7 +1115,9 @@ fn create_element_ns(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 fn create_text_node(scope: Scope, args: Args, mut rv: Ret) {
-    maybe_collect(scope);
+    if !may_make_node(scope) {
+        return;
+    }
     let Some(text) = to_js_string(scope, args.get(0)) else {
         return;
     };
@@ -1075,7 +1127,9 @@ fn create_text_node(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 fn create_comment(scope: Scope, args: Args, mut rv: Ret) {
-    maybe_collect(scope);
+    if !may_make_node(scope) {
+        return;
+    }
     let Some(text) = to_js_string(scope, args.get(0)) else {
         return;
     };
@@ -1085,7 +1139,9 @@ fn create_comment(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 fn create_document_fragment(scope: Scope, _args: Args, mut rv: Ret) {
-    maybe_collect(scope);
+    if !may_make_node(scope) {
+        return;
+    }
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let node = state.doc.create_fragment();
     return_node(scope, &mut rv, state, Some(node));
@@ -1249,8 +1305,17 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
             .atom(scope, doc, name, lower, true)
             .filter(|&n| valid_attribute_name(doc.atom_str(n)));
         if let Some(name) = name {
+            let shared = ffi::shared(scope);
             // Cannot fail: the receiver is a live element.
-            let _ = with_str(scope, value, |value| state.set_attribute(node, name, value));
+            let _ = with_str(scope, value, |value| {
+                if name == atoms::STYLE && state.policy.on && !policy::admit_style_attribute(shared, value) {
+                    // The attribute is what style is computed from, so a
+                    // refused one cannot be kept.
+                    state.remove_attribute(node, name)
+                } else {
+                    state.set_attribute(node, name, value)
+                }
+            });
         }
         name.is_some()
     };
@@ -1587,8 +1652,11 @@ fn indexed_getter(
     let Some(key) = Key::load(args.holder()) else {
         return v8::Intercepted::kNo;
     };
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    let object = collections::item(state, key, index).and_then(|n| wrap(scope, state, n));
+    let object = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        collections::item(state, key, index).and_then(|n| wrap(scope, state, n))
+    };
+    crate::html::complete(scope);
     match object {
         Some(object) => {
             rv.set(object.into());
@@ -1651,9 +1719,16 @@ fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
         Ok(f) => f,
         Err(_) => {
             // A string is compiled now and run later.
-            let Some(source) = to_js_string(scope, args.get(0)) else {
+            let Some(text) = to_text(scope, args.get(0)) else {
                 return;
             };
+            if !policy::allows(ffi::shared(scope), ContentKind::Eval, &text) {
+                return throw_eval_error(scope);
+            }
+            if !may_compile(scope, text.len()) {
+                return throw_type_error(scope, TOO_MUCH_SOURCE);
+            }
+            let source = js_str(scope, &text);
             let mut source = v8::script_compiler::Source::new(source, None);
             let Some(f) = v8::script_compiler::compile_function(
                 scope,
@@ -1678,11 +1753,28 @@ fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
             .collect(),
     };
     let now = now(scope);
-    let id = ffi::shared(scope)
-        .queues
-        .borrow_mut()
-        .set_timer(call, delay, repeat, now);
+    let shared = ffi::shared(scope);
+    if shared.queues.borrow().timer_count() >= shared.limits.timers {
+        return throw_dom(scope, "QuotaExceededError", "too many timers");
+    }
+    let id = shared.queues.borrow_mut().set_timer(call, delay, repeat, now);
     rv.set_uint32(id);
+}
+
+fn throw_eval_error(scope: &mut v8::PinScope) {
+    // V8's API makes all errors but this one, so it takes the constructor.
+    let make = |scope: &mut v8::PinScope<'_, '_>| -> Option<()> {
+        v8::scope!(let scope, scope);
+        let global = scope.get_current_context().global(scope);
+        let key = js_name(scope, "EvalError");
+        let class = global.get(scope, key.into())?;
+        let class = v8::Local::<v8::Function>::try_from(class).ok()?;
+        let message = js_str(scope, "refused to compile a string: the content security policy forbids it");
+        let error = class.new_instance(scope, &[message.into()])?;
+        scope.throw_exception(error.into());
+        Some(())
+    };
+    make(scope);
 }
 
 fn set_timeout(scope: Scope, args: Args, rv: Ret) {
@@ -1708,6 +1800,10 @@ fn queue_microtask(scope: Scope, args: Args, _rv: Ret) {
 fn request_animation_frame(scope: Scope, args: Args, mut rv: Ret) {
     if let Some(function) = function_arg(scope, &args) {
         let function = v8::Global::new(scope, function);
+        let shared = ffi::shared(scope);
+        if shared.queues.borrow().frames.len() >= shared.limits.timers {
+            return throw_dom(scope, "QuotaExceededError", "too many animation frame callbacks");
+        }
         let id = ffi::shared(scope)
             .queues
             .borrow_mut()
@@ -1770,48 +1866,244 @@ fn log(scope: Scope, args: Args, _rv: Ret) {
         Some(4) => LogLevel::Error,
         _ => LogLevel::Log,
     };
-    let message = args.get(1).to_rust_string_lossy(scope);
+    let Some(message) = to_text(scope, args.get(1)) else { return };
     ffi::shared(scope).host.borrow_mut().log(level, &message);
 }
 
 /// `report(exception)`: an exception from an event listener.
 fn report_error(scope: Scope, args: Args, _rv: Ret) {
-    let error = crate::event_loop::describe(scope, args.get(0), "Uncaught");
-    crate::event_loop::report(scope, error);
+    let thrown = crate::event_loop::describe(scope, args.get(0), "Uncaught");
+    crate::event_loop::report(scope, thrown);
 }
 
-/// `fetch(url, method, headers, body)`: returns the request id, or a string
-/// saying why the host refused. `headers` is a flat array of strings.
+/// `fetch(url, method, headers, body, options)`: returns the request id, or a
+/// string saying why the request was not made. `headers` is a flat array of
+/// strings, `body` a byte array or null, `options` an array of mode,
+/// credentials, redirect and cache as numbers, then integrity, referrer
+/// (undefined for the page), referrer policy, and keepalive.
 fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
-    let href = args.get(0).to_rust_string_lossy(scope);
+    let Some(href) = to_text(scope, args.get(0)) else { return };
     let Some(url) = shared.state.borrow_mut().resolve(&href).map(String::from) else {
         return rv.set(js_name(scope, "invalid URL").into());
     };
-    let id = shared.queues.borrow_mut().next_fetch_id();
+    let Some(method) = to_text(scope, args.get(1)) else { return };
+    let list = |value| v8::Local::<v8::Array>::try_from(value).ok();
+    let text = |scope: &mut v8::PinScope, list: Option<v8::Local<v8::Array>>, i| {
+        let value = list.and_then(|l| l.get_index(scope, i)).filter(|v| v.is_string())?;
+        to_text(scope, value)
+    };
     let mut headers = Vec::new();
-    if let Ok(flat) = v8::Local::<v8::Array>::try_from(args.get(2)) {
-        let text = |i| {
-            flat.get_index(scope, i)
-                .map_or(String::new(), |v| v.to_rust_string_lossy(scope))
-        };
-        for i in 0..flat.length() / 2 {
-            headers.push((text(i * 2), text(i * 2 + 1)));
+    let flat = list(args.get(2));
+    for i in 0..flat.map_or(0, |f| f.length() / 2) {
+        let pair = (text(scope, flat, i * 2), text(scope, flat, i * 2 + 1));
+        if let (Some(name), Some(value)) = pair {
+            headers.push((name, value));
         }
     }
-    let body = args.get(3);
+    // Most bodies are text, which goes into the request itself.
+    let mut bytes = None;
+    let body = v8::Local::<v8::ArrayBufferView>::try_from(args.get(3)).ok().map(|view| {
+        let mut data = vec![0; view.byte_length()];
+        view.copy_contents(&mut data);
+        String::from_utf8(data).unwrap_or_else(|e| {
+            let lossy = String::from_utf8_lossy(e.as_bytes()).into_owned();
+            bytes = Some(e.into_bytes());
+            lossy
+        })
+    });
+    let given = list(args.get(4));
+    let number = |scope: &mut v8::PinScope, i| {
+        given
+            .and_then(|l| l.get_index(scope, i))
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+    };
+    let options = FetchOptions {
+        mode: match number(scope, 0) {
+            1 => FetchMode::NoCors,
+            2 => FetchMode::SameOrigin,
+            _ => FetchMode::Cors,
+        },
+        credentials: match number(scope, 1) {
+            1 => FetchCredentials::Omit,
+            2 => FetchCredentials::Include,
+            _ => FetchCredentials::SameOrigin,
+        },
+        redirect: match number(scope, 2) {
+            1 => FetchRedirect::Error,
+            2 => FetchRedirect::Manual,
+            _ => FetchRedirect::Follow,
+        },
+        cache: match number(scope, 3) {
+            1 => FetchCache::NoStore,
+            2 => FetchCache::Reload,
+            3 => FetchCache::NoCache,
+            4 => FetchCache::ForceCache,
+            5 => FetchCache::OnlyIfCached,
+            _ => FetchCache::Default,
+        },
+        integrity: text(scope, given, 4).unwrap_or_default(),
+        referrer: text(scope, given, 5),
+        referrer_policy: text(scope, given, 6).unwrap_or_default(),
+        keepalive: number(scope, 7) != 0,
+        body: bytes,
+    };
+    let id = {
+        let queues = &mut *shared.queues.borrow_mut();
+        if queues.fetches.len() >= shared.limits.fetches {
+            return rv.set(js_name(scope, "too many requests at a time").into());
+        }
+        queues.next_fetch_id(&url)
+    };
     let request = FetchRequest {
         id,
         url,
-        method: args.get(1).to_rust_string_lossy(scope),
+        method,
         headers,
-        body: (!body.is_null_or_undefined()).then(|| body.to_rust_string_lossy(scope)),
+        body,
     };
-    let result = shared.host.borrow_mut().fetch(request);
+    let result = shared.host.borrow_mut().fetch_with(request, options);
     match result {
         Ok(()) => rv.set_uint32(id),
-        Err(reason) => rv.set(js_str(scope, &reason).into()),
+        Err(reason) => {
+            shared.queues.borrow_mut().fetches.remove(&id);
+            rv.set(js_str(scope, &reason).into());
+        }
     }
+}
+
+/// `handler(target, type, source, form)`: compiles an event handler attribute
+/// as the HTML standard says: a function whose scope chain is the element, its
+/// form and the document. `null` if the content security policy forbids it;
+/// throws what the compiler throws.
+fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_null();
+    let (Some(name), Some(source)) = (to_text(scope, args.get(1)), to_text(scope, args.get(2))) else {
+        return;
+    };
+    let shared = ffi::shared(scope);
+    if !policy::allows(shared, ContentKind::Handler, &source) {
+        return;
+    }
+    if !may_compile(scope, source.len()) {
+        return throw_type_error(scope, TOO_MUCH_SOURCE);
+    }
+    let (document, url) = {
+        let state = &mut *shared.state.borrow_mut();
+        let root = state.doc.root();
+        let Some(document) = wrap(scope, state, root) else { return };
+        (document, js_str(scope, &state.url))
+    };
+    // The last one is the innermost scope. A handler on the window sees only
+    // the document.
+    let mut chain = vec![document];
+    let form = v8::Local::<v8::Object>::try_from(args.get(3)).ok();
+    let target = node_arg(scope, args.get(0)).and(v8::Local::<v8::Object>::try_from(args.get(0)).ok());
+    if let Some(target) = target {
+        chain.extend(form);
+        chain.push(target);
+    }
+    let names: &[&str] = if name == "error" && target.is_none() {
+        &["event", "source", "lineno", "colno", "error"]
+    } else {
+        &["event"]
+    };
+    let names: Vec<v8::Local<v8::String>> = names.iter().map(|n| js_name(scope, n)).collect();
+    let origin = v8::ScriptOrigin::new(scope, url.into(), 0, 0, false, -1, None, false, false, false, None);
+    let text = js_str(scope, &source);
+    let mut source = v8::script_compiler::Source::new(text, Some(&origin));
+    let function = v8::script_compiler::compile_function(
+        scope,
+        &mut source,
+        &names,
+        &chain,
+        v8::script_compiler::CompileOptions::NoCompileOptions,
+        v8::script_compiler::NoCacheReason::NoReason,
+    );
+    if let Some(function) = function {
+        function.set_name(js_str(scope, &format!("on{name}")));
+        rv.set(function.into());
+    }
+}
+
+/// `runUrl(url)`: queues the script of a `javascript:` URL.
+fn run_javascript_url(scope: Scope, args: Args, _rv: Ret) {
+    if let Some(url) = to_text(scope, args.get(0)) {
+        crate::scripts::queue_javascript_url(scope, &url);
+    }
+}
+
+/// `nonce(element, value)`: the `nonce` property, which stays readable when
+/// the attribute is hidden. Sets it if there is a value.
+fn element_nonce(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else { return };
+    let shared = ffi::shared(scope);
+    if args.length() > 1 {
+        let Some(value) = to_text(scope, args.get(1)) else { return };
+        policy::set_nonce(shared, &mut shared.state.borrow_mut(), node, &value);
+        return settle(scope);
+    }
+    let state = shared.state.borrow();
+    rv.set(js_str(scope, policy::nonce(&state, node)).into());
+}
+
+/// `setStyle(element, text)`: the `style` attribute as the CSS object model
+/// writes it, which no policy restricts.
+fn set_style(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else { return };
+    let Some(text) = to_js_string(scope, args.get(1)) else { return };
+    {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        if state.doc.is_element(node) {
+            let _ = with_str(scope, text, |text| state.set_attribute(node, atoms::STYLE, text));
+        }
+    }
+    settle(scope);
+}
+
+/// `sheetText(style, text, append)`: the text of a `<style>` element after a
+/// change through the CSS object model.
+fn set_sheet_text(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else { return };
+    let Some(text) = to_js_string(scope, args.get(1)) else { return };
+    let append = args.get(2).is_true();
+    if !reserve_nodes(scope, 1) {
+        return;
+    }
+    {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        if state.doc.tag(node) == Some(atoms::STYLE) {
+            with_str(scope, text, |text| {
+                policy::trusted_style(state, node, |state| {
+                    // Cannot fail: a live element takes text.
+                    let _ = if append {
+                        let new = state.doc.create_text(text);
+                        state.insert(node, new, None)
+                    } else {
+                        state.set_text_content(node, text)
+                    };
+                });
+            });
+        }
+    }
+    settle(scope);
+}
+
+/// `cookie()` reads `document.cookie`, `cookie(text)` sets one. `undefined` if
+/// the host has no cookies.
+fn cookie(scope: Scope, args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    let url = shared.state.borrow().url.clone();
+    let Some(known) = shared.host.borrow_mut().document_cookie(&url) else {
+        return;
+    };
+    if args.length() == 0 {
+        return rv.set(js_str(scope, &known).into());
+    }
+    let Some(text) = to_text(scope, args.get(0)) else { return };
+    shared.host.borrow_mut().set_document_cookie(&url, &text);
+    rv.set_bool(true);
 }
 
 /// `environment()`: values the prelude's `navigator`, `location` and window
@@ -1829,7 +2121,8 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
-/// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct, finish, configure)`
+/// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct, finish, configure,
+/// error, rejection)`
 fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
     let hooks = crate::state::Hooks::from_values(scope, |i| args.get(i as i32));
     ffi::shared(scope).state.borrow_mut().hooks = hooks;
@@ -1838,5 +2131,13 @@ fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
 fn performance_now(scope: Scope, _args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let now = shared.host.borrow_mut().now();
-    rv.set_double(now - shared.time_origin.get());
+    rv.set_double(coarse(now - shared.time_origin.get()));
+}
+
+/// Script gets times in steps of 100 microseconds: enough to measure itself,
+/// too coarse to time the caches of the processor (High Resolution Time,
+/// "coarsen time" without cross-origin isolation).
+pub(crate) fn coarse(ms: f64) -> f64 {
+    // Divided, not multiplied by 0.1, so that the steps print as such.
+    (ms * 10.0).floor() / 10.0
 }

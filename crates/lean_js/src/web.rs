@@ -4,20 +4,23 @@
 use lean_dom::{Atom, DomError, NodeId, NodeKind};
 use url::Url;
 
-use crate::bindings::{check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope};
+use crate::bindings::{check, guarded, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope};
 use crate::ffi;
 use crate::host::DomView;
+use crate::limits::throw_too_many_nodes;
 use crate::observer::Change;
+use crate::policy;
 use crate::scripts::settle;
-use crate::state::State;
-use crate::strings::{js_name, js_str, to_js_string, with_str};
+use crate::state::{Shared, State};
+use crate::strings::{js_name, js_str, to_js_string, to_text, with_str};
 
 /// Adds the functions of this module to the object only the prelude sees.
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
     macro_rules! add {
         ($($name:literal: $f:expr,)*) => {$({
-            crate::snapshot::record_function($f);
-            let f = v8::FunctionTemplate::new(s, $f);
+            let f = guarded($f);
+            crate::snapshot::record_function(f);
+            let f = v8::FunctionTemplate::new(s, f);
             natives.set(js_name(s, $name).into(), f.into());
         })*};
     }
@@ -51,26 +54,57 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
 
 // ----- markup -----
 
-/// Replaces the children of a node by parsed markup.
-fn replace_children(state: &mut State, node: NodeId, html: &str) -> Result<(), DomError> {
-    let target = state.doc.template_contents(node).unwrap_or(node);
-    let context = markup_context(state, node);
-    let nodes = state.parse_markup(context, html, false);
-    state.clear_children(target);
-    state.insert_all(target, nodes, None)
+/// What became of a change made with markup.
+enum Outcome {
+    Done(Result<(), DomError>),
+    /// Nothing was parsed, see [`JsLimits`](crate::JsLimits).
+    TooManyNodes,
 }
 
-/// The element whose rules markup is parsed by. For the document and for
-/// fragments that is a `body`.
-fn markup_context(state: &mut State, node: NodeId) -> NodeId {
-    if state.doc.is_element(node) {
-        return node;
+/// Throws for a change that failed, and runs what one that did not set off.
+fn finish(scope: &mut v8::PinScope, outcome: Outcome) {
+    match outcome {
+        Outcome::Done(result) => {
+            check(scope, result);
+        }
+        Outcome::TooManyNodes => throw_too_many_nodes(scope),
     }
-    let body = state
-        .doc
-        .document_element()
-        .and_then(|e| state.doc.last_element_child(e));
-    body.unwrap_or_else(|| state.doc.create_element("body"))
+    settle(scope);
+}
+
+/// Parses markup by the rules for the content of `node`; for the document and
+/// for fragments, those of a `body`.
+fn parse(shared: &Shared, state: &mut State, node: NodeId, html: &str, scripts: bool) -> Option<Vec<NodeId>> {
+    if !state.may_parse(html) {
+        return None;
+    }
+    let doc = &state.doc;
+    let known = if doc.is_element(node) {
+        Some(node)
+    } else {
+        doc.document_element().and_then(|e| doc.last_element_child(e))
+    };
+    let context = known.unwrap_or_else(|| state.doc.create_element("body"));
+    let nodes = policy::parse_markup(shared, state, context, html, scripts);
+    if known.is_none() {
+        // Cannot fail: it was made above and has no parent.
+        let _ = state.doc.remove(context);
+    }
+    Some(nodes)
+}
+
+/// Replaces the children of a node by parsed markup.
+fn replace_children(shared: &Shared, state: &mut State, node: NodeId, html: &str) -> Outcome {
+    let doc = &state.doc;
+    if !doc.is_element(node) && doc.kind(node) != Some(NodeKind::DocumentFragment) {
+        return Outcome::Done(Err(DomError::WrongKind));
+    }
+    let target = doc.template_contents(node).unwrap_or(node);
+    let Some(nodes) = parse(shared, state, node, html, false) else {
+        return Outcome::TooManyNodes;
+    };
+    state.clear_children(target);
+    Outcome::Done(state.insert_all(target, nodes, None))
 }
 
 /// The markup argument; `null` counts as empty.
@@ -91,12 +125,12 @@ pub(crate) fn set_inner_html(scope: Scope, args: Args, _rv: Ret) {
     let Some(html) = markup_arg(scope, args.get(0)) else {
         return;
     };
-    let result = {
-        let state = &mut *ffi::shared(scope).state.borrow_mut();
-        with_str(scope, html, |html| replace_children(state, node, html))
+    let outcome = {
+        let shared = ffi::shared(scope);
+        let state = &mut *shared.state.borrow_mut();
+        with_str(scope, html, |html| replace_children(shared, state, node, html))
     };
-    check(scope, result);
-    settle(scope);
+    finish(scope, outcome);
 }
 
 /// `setMarkup(node, html)`: `innerHTML` for fragments and shadow roots.
@@ -107,12 +141,12 @@ fn set_markup(scope: Scope, args: Args, _rv: Ret) {
     let Some(html) = markup_arg(scope, args.get(1)) else {
         return;
     };
-    let result = {
-        let state = &mut *ffi::shared(scope).state.borrow_mut();
-        with_str(scope, html, |html| replace_children(state, node, html))
+    let outcome = {
+        let shared = ffi::shared(scope);
+        let state = &mut *shared.state.borrow_mut();
+        with_str(scope, html, |html| replace_children(shared, state, node, html))
     };
-    check(scope, result);
-    settle(scope);
+    finish(scope, outcome);
 }
 
 /// The `outerHTML` setter.
@@ -121,23 +155,24 @@ pub(crate) fn set_outer_html(scope: Scope, args: Args, _rv: Ret) {
     let Some(html) = markup_arg(scope, args.get(0)) else {
         return;
     };
-    let result = {
-        let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let outcome = {
+        let shared = ffi::shared(scope);
+        let state = &mut *shared.state.borrow_mut();
         match state.doc.parent(node) {
             // The standard: nothing happens without a parent.
-            None => Ok(()),
-            Some(parent) if parent == state.doc.root() => Err(DomError::Hierarchy),
+            None => Outcome::Done(Ok(())),
+            Some(parent) if parent == state.doc.root() => Outcome::Done(Err(DomError::Hierarchy)),
             Some(parent) => with_str(scope, html, |html| {
-                let context = markup_context(state, parent);
-                let nodes = state.parse_markup(context, html, false);
+                let Some(nodes) = parse(shared, state, parent, html, false) else {
+                    return Outcome::TooManyNodes;
+                };
                 let next = state.doc.next_sibling(node);
                 state.detach(node);
-                state.insert_all(parent, nodes, next)
+                Outcome::Done(state.insert_all(parent, nodes, next))
             }),
         }
     };
-    check(scope, result);
-    settle(scope);
+    finish(scope, outcome);
 }
 
 /// `insertMarkup(element, where, html)` for `insertAdjacentHTML`; `where` is
@@ -150,8 +185,9 @@ fn insert_markup(scope: Scope, args: Args, _rv: Ret) {
     let Some(html) = to_js_string(scope, args.get(2)) else {
         return;
     };
-    let result = {
-        let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let outcome = {
+        let shared = ffi::shared(scope);
+        let state = &mut *shared.state.borrow_mut();
         let outside = matches!(place, 0 | 3);
         let parent = if outside {
             state.doc.parent(node)
@@ -164,17 +200,21 @@ fn insert_markup(scope: Scope, args: Args, _rv: Ret) {
             2 => None,
             _ => state.doc.next_sibling(node),
         };
-        match parent {
-            None => Err(DomError::Hierarchy),
+        // Markup goes into elements and fragments, not next to the root.
+        let fits = |p: &NodeId| {
+            state.doc.is_element(*p) || state.doc.kind(*p) == Some(NodeKind::DocumentFragment)
+        };
+        match parent.filter(fits) {
+            None => Outcome::Done(Err(DomError::Hierarchy)),
             Some(parent) => with_str(scope, html, |html| {
-                let context = markup_context(state, parent);
-                let nodes = state.parse_markup(context, html, false);
-                state.insert_all(parent, nodes, reference)
+                match parse(shared, state, parent, html, false) {
+                    Some(nodes) => Outcome::Done(state.insert_all(parent, nodes, reference)),
+                    None => Outcome::TooManyNodes,
+                }
             }),
         }
     };
-    check(scope, result);
-    settle(scope);
+    finish(scope, outcome);
 }
 
 /// `fragment(html, context)`: parsed markup in a new fragment. Its scripts
@@ -184,19 +224,25 @@ fn markup_fragment(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let context = node_arg(scope, args.get(1));
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    let fragment = with_str(scope, html, |html| {
-        let root = context.unwrap_or(state.doc.root());
-        let context = markup_context(state, root);
-        let nodes = state.parse_markup(context, html, true);
-        let fragment = state.doc.create_fragment();
-        for n in nodes {
-            // Cannot fail: fresh nodes in a fresh fragment.
-            let _ = state.doc.append_child(fragment, n);
-        }
+    let shared = ffi::shared(scope);
+    let fragment = {
+        let state = &mut *shared.state.borrow_mut();
+        let fragment = with_str(scope, html, |html| {
+            let context = context.unwrap_or(state.doc.root());
+            let nodes = parse(shared, state, context, html, true)?;
+            let fragment = state.doc.create_fragment();
+            for n in nodes {
+                // Cannot fail: fresh nodes in a fresh fragment.
+                let _ = state.doc.append_child(fragment, n);
+            }
+            Some(fragment)
+        });
+        return_node(scope, &mut rv, state, fragment);
         fragment
-    });
-    return_node(scope, &mut rv, state, Some(fragment));
+    };
+    if fragment.is_none() {
+        throw_too_many_nodes(scope);
+    }
 }
 
 /// `write(html)`: `document.write`. All scripts run after parsing, so there
@@ -206,8 +252,9 @@ fn document_write(scope: Scope, args: Args, _rv: Ret) {
     let Some(html) = to_js_string(scope, args.get(0)) else {
         return;
     };
-    let result = {
-        let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let outcome = {
+        let shared = ffi::shared(scope);
+        let state = &mut *shared.state.borrow_mut();
         let script = state.current_script.filter(|&s| state.is_connected(s));
         let in_body = |state: &State, n: NodeId| {
             state
@@ -228,16 +275,18 @@ fn document_write(scope: Scope, args: Args, _rv: Ret) {
             }
         };
         match place {
-            None => Ok(()),
+            None => Outcome::Done(Ok(())),
             Some((parent, reference)) => with_str(scope, html, |html| {
-                let context = markup_context(state, parent);
-                let nodes = state.parse_markup(context, html, true);
-                state.insert_all(parent, nodes, reference)
+                let Some(nodes) = parse(shared, state, parent, html, true) else {
+                    return Outcome::TooManyNodes;
+                };
+                // To a policy, this is the parser's work, not the script's.
+                policy::note_written(state, &nodes);
+                Outcome::Done(state.insert_all(parent, nodes, reference))
             }),
         }
     };
-    check(scope, result);
-    settle(scope);
+    finish(scope, outcome);
 }
 
 fn template_content(scope: Scope, args: Args, mut rv: Ret) {
@@ -327,12 +376,12 @@ fn url_parts<'s>(scope: &v8::PinScope<'s, '_>, url: &Url) -> v8::Local<'s, v8::V
 /// `url(href, base)`: the parts of a URL, or `null` if it is invalid. The
 /// order is that of `URL_PARTS` in the prelude.
 fn parse_url(scope: Scope, args: Args, mut rv: Ret) {
-    let href = args.get(0).to_rust_string_lossy(scope);
+    let Some(href) = to_text(scope, args.get(0)) else { return };
     let base = args.get(1);
     let url = if base.is_undefined() {
         Url::parse(&href)
     } else {
-        let base = base.to_rust_string_lossy(scope);
+        let Some(base) = to_text(scope, base) else { return };
         Url::parse(&base).and_then(|b| b.join(&href))
     };
     match url {
@@ -343,9 +392,9 @@ fn parse_url(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `urlSet(href, part, value)`: the parts after a setter ran.
 fn set_url_part(scope: Scope, args: Args, mut rv: Ret) {
-    let href = args.get(0).to_rust_string_lossy(scope);
-    let part = args.get(1).to_rust_string_lossy(scope);
-    let value = args.get(2).to_rust_string_lossy(scope);
+    let Some(href) = to_text(scope, args.get(0)) else { return };
+    let Some(part) = to_text(scope, args.get(1)) else { return };
+    let Some(value) = to_text(scope, args.get(2)) else { return };
     let Ok(mut url) = Url::parse(&href) else {
         return;
     };
@@ -392,33 +441,61 @@ fn set_url_part(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `resolve(href)`: absolute against the document base, or `null`.
 fn resolve_url(scope: Scope, args: Args, mut rv: Ret) {
-    let href = args.get(0).to_rust_string_lossy(scope);
+    let Some(href) = to_text(scope, args.get(0)) else { return };
     match ffi::shared(scope).state.borrow_mut().resolve(&href) {
         Some(url) => rv.set(js_str(scope, url.as_str()).into()),
         None => rv.set_null(),
     }
 }
 
-/// `setUrl(href)`: `history.pushState` and changes of the fragment.
-fn set_document_url(scope: Scope, args: Args, _rv: Ret) {
-    let url = args.get(0).to_rust_string_lossy(scope);
+/// `setUrl(href)`: `history.pushState` and changes of the fragment. Returns
+/// whether the document may have this URL.
+fn set_document_url(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(href) = to_text(scope, args.get(0)) else { return };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
-    state.url = url;
-    state.base = None;
+    let allowed = match (Url::parse(&state.url), Url::parse(&href)) {
+        (Ok(from), Ok(to)) => can_rewrite(&from, &to),
+        _ => false,
+    };
+    if allowed {
+        state.url = href;
+        state.base = None;
+    }
+    rv.set_bool(allowed);
+}
+
+/// "Can have its URL rewritten" of the HTML standard: a document can pretend
+/// to be at another path of its server, but neither elsewhere nor in another
+/// file.
+fn can_rewrite(from: &Url, to: &Url) -> bool {
+    let authority = |u: &Url| {
+        let port = u.port_or_known_default();
+        (u.scheme().to_owned(), u.username().to_owned(), u.password().map(str::to_owned), u.host_str().map(str::to_owned), port)
+    };
+    if authority(from) != authority(to) {
+        return false;
+    }
+    match to.scheme() {
+        "http" | "https" => true,
+        "file" => from.path() == to.path(),
+        _ => from.path() == to.path() && from.query() == to.query(),
+    }
 }
 
 // ----- encodings -----
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// The string's characters as bytes; `None` if one is above U+00FF.
-fn latin1(scope: Scope, value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
-    let text = value.to_rust_string_lossy(scope);
-    text.chars().map(|c| u8::try_from(c as u32).ok()).collect()
+/// The string's characters as bytes; `Err` if one is above U+00FF. `None` if
+/// there is an exception.
+fn latin1(scope: Scope, value: v8::Local<v8::Value>) -> Option<Result<Vec<u8>, ()>> {
+    let text = to_text(scope, value)?;
+    Some(text.chars().map(|c| u8::try_from(c as u32).map_err(drop)).collect())
 }
 
 fn btoa(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(bytes) = latin1(scope, args.get(0)) else {
+    let Some(bytes) = latin1(scope, args.get(0)) else { return };
+    let Ok(bytes) = bytes else {
         return throw_dom(
             scope,
             "InvalidCharacterError",
@@ -478,8 +555,8 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn atob(scope: Scope, args: Args, mut rv: Ret) {
-    let decoded = latin1(scope, args.get(0)).and_then(|bytes| decode_base64(&bytes));
-    let Some(bytes) = decoded else {
+    let Some(text) = latin1(scope, args.get(0)) else { return };
+    let Some(bytes) = text.ok().and_then(|bytes| decode_base64(&bytes)) else {
         return throw_dom(
             scope,
             "InvalidCharacterError",
@@ -504,7 +581,7 @@ pub(crate) fn byte_array<'s>(
 }
 
 fn encode_utf8(scope: Scope, args: Args, mut rv: Ret) {
-    let text = args.get(0).to_rust_string_lossy(scope);
+    let Some(text) = to_text(scope, args.get(0)) else { return };
     if let Some(array) = byte_array(scope, text.into_bytes()) {
         rv.set(array.into());
     }
@@ -570,7 +647,7 @@ fn computed_style(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let property = args.get(1).to_rust_string_lossy(scope);
+    let Some(property) = to_text(scope, args.get(1)) else { return };
     let shared = ffi::shared(scope);
     let state = &mut *shared.state.borrow_mut();
     if !state.is_connected(node) {
@@ -590,7 +667,7 @@ fn computed_style(scope: Scope, args: Args, mut rv: Ret) {
 }
 
 fn match_media(scope: Scope, args: Args, mut rv: Ret) {
-    let query = args.get(0).to_rust_string_lossy(scope);
+    let Some(query) = to_text(scope, args.get(0)) else { return };
     rv.set_bool(ffi::shared(scope).host.borrow_mut().match_media(&query));
 }
 
@@ -700,7 +777,7 @@ fn records(scope: Scope, args: Args, mut rv: Ret) {
 /// `defineElement(name)`: from now on, changes to elements with this name
 /// reach the `reactions` hook.
 fn define_element(scope: Scope, args: Args, _rv: Ret) {
-    let name = args.get(0).to_rust_string_lossy(scope);
+    let Some(name) = to_text(scope, args.get(0)) else { return };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let name = state.doc.intern(&name);
     // Connectedness must be known before changes are judged by it.

@@ -162,6 +162,32 @@ pub(crate) unsafe extern "C" fn import_meta(
     crate::modules::on_import_meta(scope, module, meta);
 }
 
+/// V8 asks whether a page may compile WebAssembly.
+pub(crate) unsafe extern "C" fn allow_wasm(context: v8::Local<v8::Context>, _source: v8::Local<v8::String>) -> bool {
+    // SAFETY: V8 passes the current context, valid for the whole callback.
+    v8::callback_scope!(unsafe scope, context);
+    crate::policy::allows(shared(scope), crate::ContentKind::Wasm, "")
+}
+
+/// Reads what [`ScriptMeta::to_options`] stored with a script. Scripts that
+/// were compiled without it (timers, handlers, `eval`) have an empty list.
+///
+/// [`ScriptMeta::to_options`]: crate::policy::ScriptMeta::to_options
+pub(crate) fn script_meta(scope: &mut v8::PinScope, options: v8::Local<v8::Data>) -> crate::policy::ScriptMeta {
+    // SAFETY: V8 hands the import callback the host-defined options of the
+    // referring script, which are always a `PrimitiveArray`: ours or its own
+    // empty one.
+    let options = unsafe { v8::Local::<v8::PrimitiveArray>::cast_unchecked(options) };
+    if options.length() < 2 {
+        return Default::default();
+    }
+    let nonce: v8::Local<v8::Value> = options.get(scope, 0).into();
+    crate::policy::ScriptMeta {
+        nonce: nonce.to_rust_string_lossy(scope),
+        parser_inserted: v8::Local::<v8::Value>::from(options.get(scope, 1)).is_true(),
+    }
+}
+
 /// Counts and limits the memory of array buffers, which V8's heap limit does
 /// not cover.
 struct BufferBudget {

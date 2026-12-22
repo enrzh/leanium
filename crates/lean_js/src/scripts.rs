@@ -7,7 +7,10 @@ use lean_dom::{atoms, Document, NodeId, NodeKind};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
 use crate::ffi;
+use crate::host::ContentKind;
+use crate::policy;
 use crate::node::Reaction;
+use crate::state::State;
 use crate::strings::js_str;
 
 /// What a `<script>` element is, from its `type` and `language`.
@@ -128,8 +131,20 @@ fn settle_now(scope: &mut v8::PinScope) {
 /// Decides about an inserted `<script>` or `<link>`. Returns the source of an
 /// inline script to run now.
 fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    if !state.doc.is_html_element(node) || !state.is_connected(node) {
+    let shared = ffi::shared(scope);
+    let state = &mut *shared.state.borrow_mut();
+    if !state.is_connected(node) {
+        return None;
+    }
+    if state.policy.on && state.doc.tag(node) == Some(atoms::STYLE) {
+        policy::check_style(shared, state, node);
+        return None;
+    }
+    if !state.doc.is_html_element(node) {
+        return None;
+    }
+    if state.policy.on && state.doc.tag(node) == Some(atoms::BASE) {
+        policy::check_base(shared, state, node);
         return None;
     }
     let (kind, reference) = if state.doc.tag(node) == Some(atoms::LINK) {
@@ -140,6 +155,7 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         if !sheet || state.doc.attr(node, atoms::DISABLED).is_some() {
             return None;
         }
+        policy::admit_link(shared, state, node);
         let href = state.doc.attr(node, atoms::HREF)?.to_owned();
         (ResourceKind::Stylesheet, href)
     } else {
@@ -154,6 +170,17 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
             return None;
         }
         state.started_scripts.insert(node);
+        if matches!(kind, ScriptKind::Classic | ScriptKind::Module) {
+            let url = src.as_deref().and_then(|s| state.resolve(s)).map(String::from);
+            // The embedder decides about inline modules: it is asked anyway.
+            let inline = (src.is_none() && kind == ScriptKind::Classic).then_some(text.as_str());
+            if !policy::admit_script(shared, state, node, inline, url.as_deref()) {
+                if src.is_some() {
+                    queue_event(scope, state, node, "error");
+                }
+                return None;
+            }
+        }
         match (kind, src) {
             (ScriptKind::Classic, None) => return Some(text),
             (ScriptKind::Classic, Some(src)) => (ResourceKind::Script, src),
@@ -174,9 +201,83 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
 /// Runs an inline script inside the script that inserted it.
 fn run_inline(scope: &mut v8::PinScope, node: NodeId, source: &str) {
     let url = ffi::shared(scope).state.borrow().url.clone();
+    // Errors have been reported to the window already.
     if let Err(error) = run(scope, node, source, &url, false) {
-        event_loop::report(scope, error);
+        ffi::shared(scope).host.borrow_mut().uncaught(&error);
     }
+}
+
+/// Queues a task that fires an event at an element.
+fn queue_event(scope: &mut v8::PinScope, state: &mut State, node: NodeId, name: &str) {
+    v8::scope!(let scope, scope);
+    let Some(function) = state.hooks.fire.clone() else { return };
+    let Some(element) = crate::bindings::wrap(scope, state, node) else { return };
+    let no: v8::Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    let args = [element.into(), js_str(scope, name).into(), no, no];
+    let args = args.into_iter().map(|a| v8::Global::new(scope, a)).collect();
+    let call = event_loop::Call { function, args };
+    ffi::shared(scope).queues.borrow_mut().tasks.push_back(call);
+}
+
+/// Queues the script of a `javascript:` URL as a task, as navigating to one
+/// does. Its result, which would replace the document, is dropped. Returns
+/// whether the content security policy allows it.
+pub(crate) fn queue_javascript_url(scope: &mut v8::PinScope, url: &str) -> bool {
+    let Some(source) = javascript_source(url) else { return false };
+    let shared = ffi::shared(scope);
+    if !policy::allows(shared, ContentKind::JavascriptUrl, url) {
+        return false;
+    }
+    v8::scope!(let scope, scope);
+    v8::tc_scope!(let tc, scope);
+    let page = shared.state.borrow().url.clone();
+    // A function from the start, so that the queue needs no second kind of
+    // task. A script in it would see the same scope.
+    let run = v8::Function::builder(run_javascript_source).data(js_str(tc, &source).into());
+    if let Some(function) = run.build(tc) {
+        let call = event_loop::Call {
+            function: v8::Global::new(tc, function),
+            args: vec![v8::Global::new(tc, v8::Local::<v8::Value>::from(js_str(tc, &page)))],
+        };
+        shared.queues.borrow_mut().tasks.push_back(call);
+        return true;
+    }
+    false
+}
+
+/// The task of [`queue_javascript_url`].
+fn run_javascript_source(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let source = args.data().to_rust_string_lossy(scope);
+    let url = args.get(0).to_rust_string_lossy(scope);
+    if let Some(script) = crate::runtime::compile(scope, &source, &url) {
+        script.run(scope);
+    }
+}
+
+/// The source text in a `javascript:` URL, with escapes decoded.
+fn javascript_source(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok().filter(|u| u.scheme() == "javascript")?;
+    let encoded = url.as_str().get("javascript:".len()..)?.as_bytes();
+    let hex = |b: Option<&u8>| b.and_then(|&b| char::from(b).to_digit(16));
+    let mut out = Vec::with_capacity(encoded.len());
+    let mut i = 0;
+    while let Some(&b) = encoded.get(i) {
+        match (b, hex(encoded.get(i + 1)), hex(encoded.get(i + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// Runs a classic script with `document.currentScript` set.
@@ -188,29 +289,42 @@ pub(crate) fn run(
     outermost: bool,
 ) -> Result<(), JsError> {
     let shared = ffi::shared(scope);
-    let before = shared.state.borrow_mut().current_script.replace(node);
+    let muted = shared.host.borrow_mut().mutes_errors(url);
+    let (before, meta) = {
+        let state = &mut *shared.state.borrow_mut();
+        // The script may take its element out and drop it; the id must not
+        // name something else meanwhile.
+        state.running.push(node);
+        (state.current_script.replace(node), policy::script_meta(state, node))
+    };
     let result = {
         v8::scope!(let scope, scope);
         v8::tc_scope!(let tc, scope);
-        match crate::runtime::compile(tc, source, url) {
+        let failed = match crate::runtime::compile_with(tc, source, url, muted, &meta) {
             Some(script) => match script.run(tc) {
-                Some(_) => Ok(()),
-                None => Err(event_loop::caught(tc)),
+                Some(_) => None,
+                None => Some(event_loop::caught(tc)),
             },
             None => {
-                let mut error = event_loop::caught(tc);
-                if error.kind == JsErrorKind::Exception {
-                    error.kind = JsErrorKind::Compile;
+                let mut thrown = event_loop::caught(tc);
+                if thrown.error.kind == JsErrorKind::Exception {
+                    thrown.error.kind = JsErrorKind::Compile;
                 }
-                Err(error)
+                Some(thrown)
             }
+        };
+        match failed {
+            Some(thrown) if !event_loop::fire_error(tc, &thrown) => Err(thrown.error),
+            _ => Ok(()),
         }
     };
     if outermost {
         // The microtasks of a script still see it as the current one.
         event_loop::checkpoint(scope);
     }
-    shared.state.borrow_mut().current_script = before;
+    let state = &mut *shared.state.borrow_mut();
+    state.running.pop();
+    state.current_script = before;
     result
 }
 
@@ -259,5 +373,6 @@ fn react(scope: &mut v8::PinScope, reaction: Reaction) {
         }
         (function, args)
     };
+    crate::html::complete(scope);
     event_loop::call(scope, &function, &args);
 }

@@ -78,7 +78,7 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
     // Computes connectedness if that has not happened yet.
     state.is_connected(state.doc.root());
     let mut listed = state.collections.listed();
-    listed.extend(state.pinned.iter().copied());
+    listed.extend(state.pinned.iter().chain(&state.running).copied());
     state.observers.held_nodes(&mut listed);
     listed.extend(state.index.reactions.iter().map(|r| r.node()));
     let link = link_key(scope);
@@ -108,7 +108,7 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
             state.free(root, &nodes);
             continue;
         }
-        state.wrappers.detached -= handles.len();
+        state.wrappers.detached = state.wrappers.detached.saturating_sub(handles.len());
         v8::scope!(let scope, scope);
         if handles.len() > 1 {
             let objects: Vec<v8::Local<v8::Value>> = handles
