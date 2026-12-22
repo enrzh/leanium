@@ -331,7 +331,7 @@ fn content_policies_after_the_load() {
 
 /// `lean_js` runs classic inline scripts itself, without asking the shell.
 #[test]
-#[ignore = "needs a hook in lean_js"]
+
 fn inserted_inline_scripts_are_refused() {
     let w = world(|_| html("content-security-policy: script-src 'nonce-n'", "<script nonce=n>ran = 0</script>"));
     visit(&w.client, &Navigation::to("http://a.test/"), |p| {
