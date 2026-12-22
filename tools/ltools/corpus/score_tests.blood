@@ -1,0 +1,19 @@
+namespace ltools.corpus
+
+test "warnings are grouped by their shape" {
+    assert mask_warning("leanium: warning: image https://a.b/c?d=1 took 120 ms") == "image <url> took N ms"
+    assert mask_warning("LEANIUM:x 1.5s") == "x N.Ns"
+    assert mask_warning("warning: x") == "warning: x"
+    assert mask_warning("data: 5 metadata:7") == "data: N meta<url>"
+    let top = top_warning(["b 1", "a", "b 22", "a"])
+    assert top.text == .Some("b N") && top.count == 2
+    assert top_warning([]).text == .None
+}
+
+test "a crash outranks everything and needs no reference" {
+    let rec = std.json.Value.parse("{\"viewport\":{\"crash_kind\":\"hang\"},\"full\":{\"crash_kind\":\"signal\"}}") catch { std.json.Bad { .. } => ltools.js.nil() }
+    provide { std.sys.Fs.Empty } {
+        let s = score_pair(rec, .None, 3000)
+        assert ltools.js.text(s, "cls") == .Some("crash") && ltools.js.text(s, "crash_kind") == .Some("signal")
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "ltools"
+    version: "0.1.0"
+    entry: "ltools.main"
+    ffi: Ffi { symbols: ["getloadavg", "killpg"] }
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

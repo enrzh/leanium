@@ -1,0 +1,19 @@
+namespace ltools
+
+/// Measures the Leanium browser engine against Chrome: benchmark tables and the rendering corpus.
+@derive(cli.Command)
+@cli.Command(name: "leanium-tools")
+pub enum Args {
+    /// Render real pages with both engines, score the pairs and list the worst first.
+    Corpus { action: ltools.corpus.Args }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    provide { std.tasks.PoolTasks } {
+        cli.run<Args> { args =>
+            match args {
+                .Corpus { action } => ltools.corpus.run(action)
+            }
+        }
+    }
+}

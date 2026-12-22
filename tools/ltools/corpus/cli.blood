@@ -1,0 +1,70 @@
+namespace ltools.corpus
+
+/// Snapshot pages, render them with Leanium and Chrome, score the pairs and report the worst first.
+@derive(cli.Command)
+pub enum Args {
+    /// Re-score and rewrite the reports of an existing out directory.
+    Report {
+        @cli.Command(positional: true, help: "output directory of an earlier run")
+        dir: str
+        @cli.Command(default: "3000", help: "top rows of full-page shots analysed")
+        full_cap: u64
+        @cli.Command(default: "3", help: "threads for scoring")
+        workers: u64
+    }
+}
+
+/// Scores the raw records under `out` and writes `report.md`, `report.html` and `report.json`.
+pub fn build_reports(out: str, full_cap: u64, workers: u64, only: Option<Vec<str>>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let meta = ltools.js.load("$out/meta.json")?
+    let pages: Vec<std.json.Value> = []
+    for entry in std.sys.Fs.list("$out/raw")? {
+        let stem = entry.name.strip_suffix(".json") catch { NotFound {} => continue }
+        if only is .Some(names) {
+            if !names.contains(stem) { continue }
+        }
+        pages.push(ltools.js.load("$out/raw/${entry.name}")?)
+    }
+    std.sys.Stdio.eprintln("scoring ${pages.len()} pages ($workers threads)")
+    let n = std.num.max(1, workers)
+    let shares = std.tasks.run_workers(n) { w =>
+        [score_page(pages[k], out, full_cap) for k in 0..pages.len() if k % n == w]
+    }
+    for k in 0..pages.len() {
+        let warnings: Vec<str> = []
+        for mode in ["nojs", "js"] {
+            for w in ltools.js.texts(pages[k], "leanium.$mode.viewport.warnings") { warnings.push(w.clone()) }
+        }
+        let top = top_warning(warnings)
+        let tw = ltools.js.obj()
+        ltools.js.set(mut tw, "text", ltools.js.opt_s(top.text))
+        ltools.js.set(mut tw, "count", ltools.js.u(top.count))
+        ltools.js.set(mut pages[k], "score", shares[k % n][k / n].clone())
+        ltools.js.set(mut pages[k], "top_warning", move tw)
+    }
+    write_reports(meta, pages, out)?
+    let results = ltools.js.obj()
+    ltools.js.set(mut results, "meta", move meta)
+    ltools.js.set(mut results, "pages", ltools.js.list(move pages))
+    ltools.js.save("$out/report.json", results)?
+    std.sys.Stdio.eprintln("wrote $out/report.md")
+}
+
+/// Runs one parsed command; the exit code is 1 when a file cannot be read, written or parsed.
+pub fn run(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        match args {
+            .Report { dir, full_cap, workers } => build_reports(dir, full_cap, workers, .None)?
+        }
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot access $path")
+            1
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("a JSON file of the run is damaged")
+            1
+        }
+    }
+}

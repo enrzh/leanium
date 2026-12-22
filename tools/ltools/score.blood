@@ -1,0 +1,372 @@
+namespace ltools.score
+
+// Coarse screenshot similarity: a colour grid with per-region ink coverage (viewport shots) and ink
+// projection profiles (full-page shots). Thresholds and definitions are in tools/bench/README.md and
+// tools/corpus/README.md. The order of the floating-point operations is part of the contract:
+// scores must not change when the tool does.
+
+const GRID_W: u64 = 64
+const GRID_H: u64 = 36
+const INK_W: u64 = 16
+const INK_H: u64 = 9
+const INK_THRESHOLD: i64 = 48
+/// Top rows of a full-page shot that are analysed by default.
+pub const PROFILE_ROWS: u64 = 3000
+const BIN_Y: u64 = 8
+const BIN_X: u64 = 16
+const DIST: u32 = 60
+
+@derive(Eq, Show)
+pub struct Comparison {
+    pub grid_diff: f64
+    pub ink_diff: f64
+    pub ink_a: f64
+    pub ink_b: f64
+    pub flag: str
+}
+
+@derive(Eq, Show)
+pub struct Structure {
+    pub struct_y: f64
+    pub struct_x: f64
+    pub structure: f64
+    pub ink_a: f64
+    pub ink_b: f64
+    pub ink_ratio: Option<f64>
+}
+
+/// `x` rounded to `digits` decimals the way Python's `round` does it: the exact binary value, ties to even.
+pub fn round_to(x: f64, digits: u64) -> f64 {
+    std.num.parse_f64(std.text.fmt_f64_fixed_ties_even(x, digits)) ?? x
+}
+
+struct Features {
+    grid: Vec<f64>
+    ink: Vec<f64>
+    bg_fraction: f64
+    ink_total: f64
+}
+
+@inline
+priv fn rgb_at(px: [u8], at: u64) -> u32 {
+    (px[at].to_u32() << 16) | (px[at + 1].to_u32() << 8) | px[at + 2].to_u32()
+}
+
+@inline
+priv fn luminance(c: u32) -> i64 {
+    (((c >> 16) * 299 + ((c >> 8) & 255) * 587 + (c & 255) * 114) / 1000).to_i64()
+}
+
+struct Background {
+    color: u32
+    count: u64
+    samples: u64
+}
+
+/// The most common colour of every third pixel of every third row; the first one seen wins a tie.
+priv fn background(img: ltools.png.Image) -> Background {
+    let px: [u8] = img.rgb
+    let counts: Map<u32, u64> = Map.new()
+    let samples: u64 = 0
+    let run_color: u32 = 0
+    let run: u64 = 0
+    let y: u64 = 0
+    while y < img.rows {
+        let x: u64 = 0
+        while x < img.width {
+            let c = rgb_at(px, (y * img.width + x) * 3)
+            if run > 0 && c != run_color {
+                counts.insert(run_color, (counts.get(run_color) ?? 0) + run)
+                samples += run
+                run = 0
+            }
+            run_color = c
+            run += 1
+            x += 3
+        }
+        y += 3
+    }
+    if run > 0 {
+        counts.insert(run_color, (counts.get(run_color) ?? 0) + run)
+        samples += run
+    }
+    let best = Background { color: 0, count: 0, samples }
+    let colors = counts.keys_view()
+    let totals = counts.values_view()
+    for i in 0..colors.len() {
+        if totals[i] > best.count {
+            best.color = colors[i]
+            best.count = totals[i]
+        }
+    }
+    best
+}
+
+priv fn sum(v: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for x in v { s += x }
+    s
+}
+
+priv fn features(img: ltools.png.Image) -> Features {
+    let w = img.width
+    let h = img.height
+    let px: [u8] = img.rgb
+    let grid: Vec<f64> = Vec.with_capacity(GRID_W * GRID_H * 3)
+    for gy in 0..GRID_H {
+        let y0 = gy * h / GRID_H
+        let y1 = std.num.max(y0 + 1, (gy + 1) * h / GRID_H)
+        for gx in 0..GRID_W {
+            let x0 = gx * w / GRID_W
+            let x1 = std.num.max(x0 + 1, (gx + 1) * w / GRID_W)
+            let r: u64 = 0
+            let g: u64 = 0
+            let b: u64 = 0
+            let n: u64 = 0
+            let y = y0
+            while y < y1 {
+                let row = px[(y * w + x0) * 3..(y * w + x1) * 3]
+                let i: u64 = 0
+                while i < row.len() {
+                    r += row[i].to_u64()
+                    g += row[i + 1].to_u64()
+                    b += row[i + 2].to_u64()
+                    i += 3
+                }
+                n += x1 - x0
+                y += 2
+            }
+            let den = n.to_f64() * 255.0
+            grid.push(r.to_f64() / den)
+            grid.push(g.to_f64() / den)
+            grid.push(b.to_f64() / den)
+        }
+    }
+    let bg = background(img)
+    let base = luminance(bg.color)
+    let hits: Vec<u64> = [0u64 for _ in 0..INK_W * INK_H]
+    let total: Vec<u64> = [0u64 for _ in 0..INK_W * INK_H]
+    let y: u64 = 0
+    while y < h {
+        let row = y * INK_H / h * INK_W
+        let x: u64 = 0
+        while x < w {
+            let cell = row + x * INK_W / w
+            total[cell] += 1
+            if (luminance(rgb_at(px, (y * w + x) * 3)) - base).abs() > INK_THRESHOLD { hits[cell] += 1 }
+            x += 2
+        }
+        y += 2
+    }
+    let ink = [if total[i] > 0 { hits[i].to_f64() / total[i].to_f64() } else { 0.0f64 } for i in 0..hits.len()]
+    let ink_total = sum(ink) / ink.len().to_f64()
+    Features { grid: move grid, ink: move ink, bg_fraction: bg.count.to_f64() / bg.samples.to_f64(), ink_total }
+}
+
+priv fn is_blank(f: Features) -> bool {
+    f.bg_fraction > 0.9995 || f.ink_total < 0.0005
+}
+
+priv fn mean_abs_diff(a: [f64], b: [f64]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..a.len() { s += (a[i] - b[i]).abs() }
+    s / a.len().to_f64()
+}
+
+/// Screenshot `a` (engine under test) against `b` (reference). A smoke test, not proof of correctness.
+pub fn compare_images(a: ltools.png.Image, b: ltools.png.Image) -> Comparison {
+    let fa = features(a)
+    let fb = features(b)
+    let grid = mean_abs_diff(fa.grid, fb.grid)
+    let ink = mean_abs_diff(fa.ink, fb.ink)
+    let flag = if is_blank(fa) && !is_blank(fb) { "blank" }
+        else if grid > 0.15 || ink > 0.08 { "mostly different" }
+        else if grid < 0.05 && ink < 0.03 { "similar" }
+        else { "partly similar" }
+    Comparison {
+        grid_diff: round_to(grid, 4)
+        ink_diff: round_to(ink, 4)
+        ink_a: round_to(fa.ink_total, 4)
+        ink_b: round_to(fb.ink_total, 4)
+        flag
+    }
+}
+
+priv fn sized(path: str, width: u64, height: u64) -> ltools.png.Image needs { std.sys.Fs } fails { ltools.png.Error } {
+    let img = ltools.png.decode(path, .None)?
+    if img.width != width || img.height != height {
+        fail ltools.png.Error.Format { why: "$path is ${img.width}x${img.height}, expected ${width}x${height}" }
+    }
+    img
+}
+
+/// [[compare_images]] on two files that must both be `width` x `height`.
+pub fn compare(a: str, b: str, width: u64, height: u64) -> Comparison needs { std.sys.Fs } fails { ltools.png.Error } {
+    compare_images(sized(a, width, height)?, sized(b, width, height)?)
+}
+
+// ---------------------------------------------------------------- structure
+
+/// Where the ink is: its share per 8 px row band and per 16 px column band of the decoded rows.
+/// "Ink" is a pixel whose RGB differs from the most common colour by more than 60 in sum.
+@derive(Eq, Show)
+pub struct Projections {
+    pub row_profile: Vec<f64>
+    pub col_profile: Vec<f64>
+    pub ink: f64
+}
+
+pub fn projections(img: ltools.png.Image) -> Projections {
+    if img.rows == 0 || img.width == 0 { return Projections { row_profile: [], col_profile: [], ink: 0.0 } }
+    let bg = background(img).color
+    let br = (bg >> 16).to_i32()
+    let bg_ = ((bg >> 8) & 255).to_i32()
+    let bb = (bg & 255).to_i32()
+    let px: [u8] = img.rgb
+    let samples = (img.width + 1) / 2
+    let cols: Vec<u64> = [0u64 for _ in 0..samples]
+    let row_profile: Vec<f64> = []
+    let acc: f64 = 0.0
+    let in_bin: u64 = 0
+    let total: u64 = 0
+    let sampled_rows: u64 = 0
+    let y: u64 = 0
+    while y < img.rows {
+        let row = px[y * img.width * 3..(y + 1) * img.width * 3]
+        let hits: u64 = 0
+        for i in 0..samples {
+            let at = i * 6
+            let d = (row[at].to_i32() - br).abs() + (row[at + 1].to_i32() - bg_).abs() + (row[at + 2].to_i32() - bb).abs()
+            if d.to_u32() > DIST {
+                cols[i] += 1
+                hits += 1
+            }
+        }
+        total += hits
+        acc += hits.to_f64() / samples.to_f64()
+        in_bin += 1
+        sampled_rows += 1
+        if (y + 2) % BIN_Y == 0 || y + 2 >= img.rows {
+            row_profile.push(acc / in_bin.to_f64())
+            acc = 0.0
+            in_bin = 0
+        }
+        y += 2
+    }
+    let col_profile: Vec<f64> = []
+    let j: u64 = 0
+    while j < samples {
+        let to = std.num.min(j + BIN_X / 2, samples)
+        let hits: u64 = 0
+        for i in j..to { hits += cols[i] }
+        col_profile.push(hits.to_f64() / ((to - j) * sampled_rows).to_f64())
+        j = to
+    }
+    Projections { row_profile: move row_profile, col_profile: move col_profile, ink: total.to_f64() / (samples * sampled_rows).to_f64() }
+}
+
+/// `v` padded with zeros to `n` and box-blurred by one bin (fonts differ; blocks should still match).
+priv fn blurred(v: [f64], n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let from = if i == 0 { 0u64 } else { i - 1 }
+        let to = std.num.min(n, i + 2)
+        let s: f64 = 0.0
+        for k in from..to { s += if k < v.len() { v[k] } else { 0.0 } }
+        out.push(s / (to - from).to_f64())
+    }
+    out
+}
+
+/// `1 - L1 / (sum a + sum b)` of two blurred profiles: 1 is the same distribution of ink, 0 nothing in
+/// common; two empty profiles are the same.
+pub fn profile_similarity(a: [f64], b: [f64]) -> f64 {
+    let n = std.num.max(a.len(), b.len())
+    let ba = blurred(a, n)
+    let bb = blurred(b, n)
+    let den = sum(ba) + sum(bb)
+    if den < 1e-9 { return 1.0 }
+    let l1: f64 = 0.0
+    for i in 0..n { l1 += (ba[i] - bb[i]).abs() }
+    1.0 - l1 / den
+}
+
+pub fn structure_images(a: ltools.png.Image, b: ltools.png.Image) -> Structure {
+    let fa = projections(a)
+    let fb = projections(b)
+    let sy = profile_similarity(fa.row_profile, fb.row_profile)
+    let sx = profile_similarity(fa.col_profile, fb.col_profile)
+    Structure {
+        struct_y: round_to(sy, 4)
+        struct_x: round_to(sx, 4)
+        structure: round_to((sy + sx) / 2.0, 4)
+        ink_a: round_to(fa.ink, 4)
+        ink_b: round_to(fb.ink, 4)
+        ink_ratio: if fb.ink > 1e-6 { .Some(round_to(fa.ink / fb.ink, 3)) } else { .None }
+    }
+}
+
+/// Structural comparison of the top `max_rows` rows of two screenshots; heights may differ, a missing
+/// part counts as empty.
+pub fn structure(a: str, b: str, max_rows: u64) -> Structure needs { std.sys.Fs } fails { ltools.png.Error } {
+    structure_images(ltools.png.decode(a, .Some(max_rows))?, ltools.png.decode(b, .Some(max_rows))?)
+}
+
+// ------------------------------------------------------ side-by-side thumbnails
+
+const MONTAGE_ROWS: u64 = 1200
+const GAP: u64 = 8
+
+/// A 2x2 box filter; an odd last row or column is dropped.
+priv fn half(img: ltools.png.Image) -> ltools.png.Image {
+    let w = img.width / 2
+    let h = img.rows / 2
+    let px: [u8] = img.rgb
+    let out = std.bytes.Bytes.zeroed(w * h * 3)
+    let stride = img.width * 3
+    for y in 0..h {
+        let top = px[y * 2 * stride..(y * 2 + 1) * stride]
+        let low = px[(y * 2 + 1) * stride..(y * 2 + 2) * stride]
+        let dst = out.slice_mut(y * w * 3, (y + 1) * w * 3)
+        for x in 0..w {
+            for c in 0..3u64 {
+                let i = x * 6 + c
+                dst[x * 3 + c] = ((top[i].to_u32() + top[i + 3].to_u32() + low[i].to_u32() + low[i + 3].to_u32()) >> 2).to_u8()
+            }
+        }
+    }
+    ltools.png.Image { width: w, height: h, rows: h, rgb: out.into_vec() }
+}
+
+/// Half-scale picture of the top 1200 rows of every file next to each other (an unreadable one becomes
+/// a grey panel), as PNG bytes.
+pub fn montage(paths: [str]) -> Vec<u8> needs { std.sys.Fs } {
+    let panels: Vec<ltools.png.Image> = []
+    for p in paths {
+        panels.push(try { half(ltools.png.decode(p, .Some(MONTAGE_ROWS))?) } catch {
+            ltools.png.Error.Format { .. } | ltools.png.Error.Io { .. } => ltools.png.Image { width: 640, height: 0, rows: 0, rgb: [] }
+        })
+    }
+    let height: u64 = 1
+    let width: u64 = 0
+    for p in panels {
+        height = std.num.max(height, p.rows)
+        width += p.width
+    }
+    if panels.len() > 1 { width += GAP * (panels.len() - 1) }
+    let out = std.bytes.Bytes.with_capacity(width * height * 3)
+    for y in 0..height {
+        for i in 0..panels.len() {
+            if i > 0 {
+                for _ in 0..GAP { out.push_bytes(b"\xc8\x3c\x3c") }
+            }
+            let w = panels[i].width
+            if y < panels[i].rows {
+                out.push_bytes(panels[i].rgb.view_of()[y * w * 3..(y + 1) * w * 3])
+            } else {
+                out.resize(out.len() + w * 3, 235)
+            }
+        }
+    }
+    ltools.png.encode_rgb(width, out)
+}

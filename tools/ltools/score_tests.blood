@@ -1,0 +1,48 @@
+namespace ltools.score
+
+/// A white picture with a black box from (`x`, `y`) of `w` x `h` pixels.
+priv fn boxed(width: u64, height: u64, x: u64, y: u64, w: u64, h: u64) -> ltools.png.Image {
+    let out = std.bytes.Bytes.new()
+    for row in 0..height {
+        for col in 0..width {
+            let inside = col >= x && col < x + w && row >= y && row < y + h
+            out.resize(out.len() + 3, if inside { 0 } else { 255 })
+        }
+    }
+    ltools.png.Image { width, height, rows: height, rgb: out.into_vec() }
+}
+
+test "a picture is the same as itself" {
+    let a = boxed(320, 180, 40, 40, 100, 60)
+    let c = compare_images(a, a)
+    assert c.grid_diff == 0.0 && c.ink_diff == 0.0 && c.flag == "similar"
+    let s = structure_images(a, a)
+    assert s.structure == 1.0 && s.ink_ratio == .Some(1.0)
+}
+
+test "an empty picture against a full one is blank" {
+    let c = compare_images(boxed(320, 180, 0, 0, 0, 0), boxed(320, 180, 40, 40, 100, 60))
+    assert c.flag == "blank" && c.ink_a == 0.0
+}
+
+test "ink elsewhere scores lower than ink in place" {
+    let a = boxed(320, 400, 0, 0, 320, 40)
+    let near = structure_images(a, boxed(320, 400, 0, 0, 320, 48))
+    let far = structure_images(a, boxed(320, 400, 0, 300, 320, 40))
+    assert near.structure > 0.9
+    assert far.struct_y == 0.0 && far.struct_x == 1.0
+}
+
+test "a taller picture is compared with an empty rest" {
+    let s = structure_images(boxed(64, 80, 0, 0, 64, 8), boxed(64, 800, 0, 0, 64, 8))
+    assert s.struct_y == 1.0
+}
+
+test "similarity is symmetric, bounded and 1 for equal profiles" {
+    verify.property(.{ name: "profile similarity", trials: 200 }) { t =>
+        let a = t.vec(30, { u => u.pick(100).to_f64() / 100.0 })
+        let b = t.vec(30, { u => u.pick(100).to_f64() / 100.0 })
+        let ab = profile_similarity(a, b)
+        ab == profile_similarity(b, a) && ab <= 1.0 && ab >= -1e-9 && profile_similarity(a, a) == 1.0
+    }
+}

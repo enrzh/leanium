@@ -1,0 +1,242 @@
+namespace ltools.corpus
+
+// report.md and report.html for the corpus tool.
+
+const CLASS_ORDER: [str; 8] = [
+    "crash", "blank", "layout-broken", "style-differs", "close", "close-needs-js", "ref-failed", "snapshot-failed",
+]
+
+priv fn color_of(cls: str) -> str {
+    match cls {
+        "close-needs-js" => "#7cb342"
+        "crash" => "#b00020"
+        "blank" => "#d84315"
+        "layout-broken" => "#ef6c00"
+        "style-differs" => "#f9a825"
+        "close" => "#2e7d32"
+        "ref-failed" | "snapshot-failed" => "#757575"
+        _ => "#555"
+    }
+}
+
+/// One line of the page table.
+struct Row {
+    name: str
+    category: str
+    cls: str
+    crash_kind: Option<str>
+    sim: Option<f64>
+    sim_on: Option<f64>
+    structure: Option<f64>
+    height: Option<f64>
+    grid: Option<f64>
+    lean_mb: Option<f64>
+    chrome_mb: Option<f64>
+    lean_ms: Option<f64>
+    warn: str
+    notes: str
+    thumb: Option<str>
+    url: str
+}
+
+/// The class used in counts and sorting. A page that matches Chrome with scripts off counts as `close`
+/// only when it is a static page: one that needs scripts matched an empty or partial reference.
+priv fn bucket(p: std.json.Value) -> str from {} {
+    let cls = ltools.js.text(p, "score.primary.cls") ?? "ref-failed"
+    let scripted = ltools.js.flag(p, "score.js_dependence.needs_js") || (ltools.js.text(p, "category") ?? "") == "client-rendered"
+    if cls == "close" && scripted { "close-needs-js" } else { cls }
+}
+
+priv fn row_of(p: std.json.Value) -> Row {
+    let notes: Vec<str> = []
+    if ltools.js.text(p, "score.primary.note") is .Some(n) { notes.push(n.clone()) }
+    if ltools.js.flag(p, "score.js_dependence.needs_js") { notes.push("needs JS (Chrome JS-off differs from JS-on)") }
+    if ltools.js.text(p, "note") is .Some(n) { notes.push(n.clone()) }
+    let mode = ltools.js.text(p, "score.primary_mode") ?? "-"
+    let warn = if ltools.js.text(p, "top_warning.text") is .Some(t) { "$t (x${ltools.js.shown(p, "top_warning.count")})" } else { "" }
+    Row {
+        name: ltools.js.text(p, "name") ?? ""
+        category: ltools.js.text(p, "category") ?? ""
+        cls: bucket(p)
+        crash_kind: ltools.js.text(p, "score.primary.crash_kind")
+        sim: ltools.js.num(p, "score.primary.similarity")
+        sim_on: ltools.js.num(p, "score.vs_js_on.similarity")
+        structure: ltools.js.num(p, "score.primary.structure")
+        height: ltools.js.num(p, "score.primary.height_ratio")
+        grid: ltools.js.num(p, "score.primary.grid_diff")
+        lean_mb: ltools.js.num(p, "leanium.$mode.viewport.footprint_mb")
+        chrome_mb: or_num(ltools.js.num(p, "chrome.on.footprint_mb"), ltools.js.num(p, "chrome.off.footprint_mb"))
+        lean_ms: or_num(ltools.js.num(p, "leanium.$mode.viewport.wall_ms_min"), ltools.js.num(p, "leanium.$mode.viewport.wall_ms"))
+        warn
+        notes: std.text.join(notes, "; ")
+        thumb: ltools.js.text(p, "score.thumb")
+        url: ltools.js.text(p, "url") ?? ""
+    }
+}
+
+priv fn or_num(a: Option<f64>, b: Option<f64>) -> Option<f64> { if a.is_some() { a } else { b } }
+
+/// Worst class first, then crash kind or similarity, then name.
+priv fn worse_first(a: Row, b: Row) -> Ordering {
+    let by_class = class_rank(a.cls).cmp(class_rank(b.cls))
+    if !(by_class is .Equal) { return by_class }
+    let by_score = if a.cls == "crash" {
+        crash_rank(a.crash_kind ?? "").cmp(crash_rank(b.crash_kind ?? ""))
+    } else {
+        let x = a.sim ?? 2.0
+        let y = b.sim ?? 2.0
+        if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+    }
+    if by_score is .Equal { std.text.cmp(a.name, b.name) } else { by_score }
+}
+
+priv fn class_rank(cls: str) -> u64 {
+    std.slice.find_index(CLASS_ORDER, { c => c == cls }) ?? 99
+}
+
+priv fn cell(v: Option<f64>, digits: u64) -> str {
+    if v is .Some(x) { ltools.js.fixed(x, digits) } else { "" }
+}
+
+priv fn bars(x: str) -> str { x.replace("|", "\\|") }
+
+struct Crash {
+    name: str
+    kind: str
+    run: str
+    exit: str
+    tail: str
+    extra: Vec<str>
+}
+
+priv fn crashes_of(pages: Vec<std.json.Value>) -> Vec<Crash> {
+    let out: Vec<Crash> = []
+    for p in pages {
+        for mode in ["nojs", "js"] {
+            for run in ["viewport", "full"] {
+                let base = "leanium.$mode.$run"
+                if ltools.js.text(p, "$base.crash_kind") is .Some(kind) {
+                    out.push(Crash {
+                        name: ltools.js.text(p, "name") ?? ""
+                        kind: kind.clone()
+                        run: run.clone()
+                        exit: ltools.js.shown(p, "$base.rc")
+                        tail: ltools.js.text(p, "$base.stderr_tail") ?? ""
+                        extra: ltools.js.texts(p, "leanium.$mode.extra")
+                    })
+                }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let by_kind = crash_rank(a.kind).cmp(crash_rank(b.kind))
+        if by_kind is .Equal { std.text.cmp(a.name, b.name) } else { by_kind }
+    }
+    out
+}
+
+priv fn counts_text(rows: Vec<Row>) -> str {
+    let parts: Vec<str> = []
+    for c in CLASS_ORDER {
+        let n: u64 = 0
+        for r in rows {
+            if r.cls == c { n += 1 }
+        }
+        if n > 0 { parts.push("$c $n") }
+    }
+    std.text.join(parts, ", ")
+}
+
+const REPRODUCE: str = "\nReproduce: `leanium --headless --screenshot out.png --width 1280 --height 720 [--full-page] <snapshot url>` (serve the snapshot with `bench.py serve tools/corpus/snapshots/<page>`).\n"
+
+const TABLE_HEAD: str = "| Page | Category | Class | Similarity | vs Chrome JS-on | Structure | Height L/C | Leanium peak MB | Chrome total MB | Leanium ms (min) | Top warning | Notes |\n|---|---|---|---|---|---|---|---|---|---|---|---|"
+
+const TABLE_NOTE: str = "\nSimilarity is against Chrome with JS off; `vs Chrome JS-on` scores the same Leanium render against Chrome with scripts on. `close-needs-js` = matches the JS-off reference but the page needs scripts (or is a client-rendered app), so it does not count as good rendering.\n"
+
+const MEASURE_NOTE: str = "Leanium ms: minimum of the viewport runs (fresh process each, includes fetch from the local snapshot server and PNG encode); the machine is shared and load varies, so treat as order of magnitude. Leanium peak MB: lifetime peak physical footprint from `/usr/bin/time -l`. Chrome total MB: de-duplicated footprint of all Chrome processes sampled once after load (JS-on session when present).\n"
+
+priv fn markdown(meta: std.json.Value, rows: Vec<Row>, crashes: Vec<Crash>) -> str {
+    let out: Vec<str> = []
+    out.push("# Leanium rendering corpus report\n")
+    out.push("Generated ${ltools.js.shown(meta, "date")}. ${rows.len()} pages. Viewport ${VIEW_W}x${VIEW_H}, full page analysed to the top ${ltools.js.shown(meta, "full_cap_rows")} rows. Chrome: `${ltools.js.shown(meta, "chrome_version")}`. Hang limit ${ltools.js.shown(meta, "timeout_s")}s.\n")
+    out.push("> Engine state (detected): ${ltools.js.shown(meta, "leanium_caps.statement")} Leanium modes run: ${std.text.join(ltools.js.texts(meta, "leanium_modes"), ", ")}. Chrome references: ${std.text.join(ltools.js.texts(meta, "chrome_keys"), ", ")} (the primary comparison is Leanium without scripts against Chrome with JS off).\n")
+    out.push("Classes: ${counts_text(rows)}.\n")
+    out.push("Similarity is a heuristic for sorting, not a verdict (see README: limits of the metrics).\n")
+    out.push("## Engine crashes and hangs (most important)\n")
+    if crashes.len() == 0 {
+        out.push("None: every invocation exited 0 and wrote a PNG.\n")
+    } else {
+        out.push("| Page | Kind | Run | Exit | Last stderr lines |")
+        out.push("|---|---|---|---|---|")
+        for c in crashes {
+            let tail = ltools.js.tail(bars(c.tail).replace("\n", "<br>"), 400)
+            let extra = if c.extra.len() > 0 { " ${std.text.join(c.extra, " ")}" } else { "" }
+            out.push("| ${c.name} | **${c.kind}** | ${c.run}$extra | ${c.exit} | $tail |")
+        }
+        out.push(REPRODUCE.clone())
+    }
+    out.push("## Pages, worst first\n")
+    out.push(TABLE_HEAD.clone())
+    for r in rows {
+        let kind = if r.crash_kind is .Some(k) { " ($k)" } else { "" }
+        out.push("| ${r.name} | ${r.category} | **${r.cls}$kind** | ${cell(r.sim, 2)} | ${cell(r.sim_on, 2)} | ${cell(r.structure, 2)} | ${cell(r.height, 2)} | ${cell(r.lean_mb, 1)} | ${cell(r.chrome_mb, 0)} | ${cell(r.lean_ms, 0)} | ${bars(r.warn)} | ${bars(r.notes)} |")
+    }
+    out.push(TABLE_NOTE.clone())
+    out.push(MEASURE_NOTE.clone())
+    out.push("## Snapshot and reference problems\n")
+    let bad: u64 = 0
+    for r in rows {
+        if r.cls == "snapshot-failed" || r.cls == "ref-failed" { bad += 1 }
+    }
+    if bad == 0 { out.push("None.\n") }
+    std.text.join(out, "\n")
+}
+
+const HTML_HEAD: str = "<!doctype html><meta charset=utf-8><title>Leanium corpus</title><style>body{font:14px -apple-system,sans-serif;margin:14px;color:#222}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 6px;vertical-align:top;text-align:left}.b{color:#fff;padding:1px 6px;border-radius:3px;font-weight:600}img.t{max-width:900px;border:1px solid #888;display:block}pre{white-space:pre-wrap;margin:0;font-size:12px}.m{font-size:12px;color:#555}</style>"
+
+priv fn page_html(meta: std.json.Value, rows: Vec<Row>, crashes: Vec<Crash>) -> str {
+    let out: str = HTML_HEAD.clone()
+    out.push("<h1>Leanium rendering corpus</h1><p>${ltools.js.escape(ltools.js.shown(meta, "date"))} &middot; ${ltools.js.escape(counts_text(rows))} &middot; left: Leanium, right: Chrome (JS off), third panel: Chrome JS on (page needs JS). Top 1200 px of the full page at half scale. Sorted worst first.</p>")
+    if crashes.len() > 0 {
+        out.push("<h2>Engine crashes and hangs</h2><table><tr><th>page<th>kind<th>run<th>exit<th>stderr</tr>")
+        for c in crashes {
+            out.push("<tr><td>${ltools.js.escape(c.name)}<td><b>${ltools.js.escape(c.kind)}</b><td>${c.run}<td>${ltools.js.escape(c.exit)}<td><pre>${ltools.js.escape(ltools.js.tail(c.tail, 500))}</pre></tr>")
+        }
+        out.push("</table>")
+    }
+    out.push("<h2>Pages</h2><table><tr><th>page<th>result<th>side by side</tr>")
+    for r in rows {
+        let name = ltools.js.escape(r.name)
+        let img = if r.thumb is .Some(t) {
+            "<a href='shots/$name.leanium-nojs.full.png'><img class=t src='${ltools.js.escape(t)}'></a>"
+        } else {
+            "<span class=m>no image</span>"
+        }
+        let kind = if r.crash_kind is .Some(k) { ltools.js.escape(" ($k)") } else { "" }
+        out.push("<tr><td><b>$name</b><br><span class=m>${ltools.js.escape(r.category)}</span><br><a href='${ltools.js.escape(r.url)}'>source</a></td>")
+        out.push("<td><span class=b style='background:${color_of(r.cls)}'>${ltools.js.escape(r.cls)}$kind</span><br>similarity ${cell(r.sim, 2)}<br>structure ${cell(r.structure, 2)}<br>height L/C ${cell(r.height, 2)}<br>")
+        out.push("grid diff ${cell(r.grid, 3)}<br>Leanium ${cell(r.lean_mb, 1)} MB, ${cell(r.lean_ms, 0)} ms<br>Chrome ${cell(r.chrome_mb, 0)} MB<br><span class=m>${ltools.js.escape(r.warn)}</span><br><span class=m>${ltools.js.escape(r.notes)}</span></td>")
+        out.push("<td>$img</td></tr>")
+    }
+    out.push("</table>")
+    out
+}
+
+/// Writes `report.md` and `report.html` for the scored page records.
+pub fn write_reports(meta: std.json.Value, pages: Vec<std.json.Value>, outdir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rows = [row_of(p) for p in pages]
+    rows.sort_by { a, b => worse_first(a, b) }
+    let crashes = crashes_of(pages)
+    let md = markdown(meta, rows, crashes)
+    for r in rows {
+        if r.cls != "snapshot-failed" && r.cls != "ref-failed" { continue }
+        for p in pages {
+            if (ltools.js.text(p, "name") ?? "") == r.name {
+                md.push("\n- ${r.name}: ${r.cls} ${ltools.js.text(p, "score.primary.note") ?? ""}")
+            }
+        }
+    }
+    md.push("\n")
+    std.sys.write_text("$outdir/report.md", md)?
+    std.sys.write_text("$outdir/report.html", page_html(meta, rows, crashes))?
+}

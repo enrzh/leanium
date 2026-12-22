@@ -1,0 +1,54 @@
+namespace ltools.js
+
+test "floats print as in Python" {
+    let cases = [
+        (1.0f64, "1.0"), (0.1, "0.1"), (-0.0, "-0.0"), (1e22, "1e+22"), (1e16, "1e+16"), (1000000000000000.0, "1000000000000000.0"),
+        (0.0001, "0.0001"), (0.00001, "1e-05"), (1.5e-7, "1.5e-07"), (1e100, "1e+100"), (5e-324, "5e-324"), (123456789012345680.0, "1.2345678901234568e+17"),
+    ]
+    for (x, want) in cases { assert float_text(x) == want }
+}
+
+test "every finite float survives a write and a read" {
+    verify.property(.{ name: "float text", trials: 400 }) { t =>
+        let x = t.pick(1000000000).to_f64() / (t.pick(1000000) + 1).to_f64() * (if t.bool() { 1e-9 } else { 1e9 })
+        (std.num.parse_f64(float_text(x)) ?? -1.0) == x
+    }
+}
+
+test "fixed decimals round half to even on the exact value" {
+    assert fixed(0.5, 0) == "0"
+    assert fixed(1.5, 0) == "2"
+    assert fixed(2.675, 2) == "2.67"
+    assert fixed(-1.25, 1) == "-1.2"
+    assert fixed(1234.0, 1) == "1234.0"
+}
+
+test "the layout is that of json.dump with indent 1" {
+    let o = obj()
+    set(mut o, "a", list([u(1), f(0.5), nil()]))
+    set(mut o, "b", obj())
+    set(mut o, "c", list([]))
+    set(mut o, "d", s("\u{e4}\"\n\u{1f600}"))
+    set(mut o, "a", b(true))
+    let got = pretty(o).into_str_lossy()
+    assert got == "{\n \"a\": true,\n \"b\": {},\n \"c\": [],\n \"d\": \"\\u00e4\\\"\\n\\ud83d\\ude00\"\n}"
+}
+
+test "paths, missing steps and null" {
+    let o = std.json.Value.parse("{\"a\":{\"b\":2,\"n\":null},\"t\":\"x\"}") catch { std.json.Bad { .. } => nil() }
+    assert num(o, "a.b") == .Some(2.0)
+    assert num(o, "a.n") == .None
+    assert num(o, "a.b.c") == .None
+    assert text(o, "t") == .Some("x")
+    assert !has(o, "q.r")
+    assert shown(o, "a.b") == "2" && shown(o, "q") == "None"
+}
+
+test "head and tail count characters" {
+    assert head("a\u{e4}b", 2) == "a\u{e4}" && tail("a\u{e4}b", 2) == "\u{e4}b"
+    assert head("ab", 9) == "ab" && tail("ab", 9) == "ab" && head("", 3) == ""
+}
+
+test "html special characters are escaped" {
+    assert escape("<a href=\"x\">'&'</a>") == "&lt;a href=&quot;x&quot;&gt;&#x27;&amp;&#x27;&lt;/a&gt;"
+}
