@@ -3,12 +3,16 @@
 //!
 //! - [`release_free_memory`] gives freed heap pages back to the OS.
 //! - [`memory`] reports resident and footprint bytes without spawning `ps`.
+//! - [`OsPressure`] reads the OS memory-pressure signal and the footprint.
 //! - [`available_parallelism`] is a thread-count helper.
 //!
 //! Every `unsafe` block carries a `SAFETY` comment and is exercised by the
 //! tests in `tests/`. Platforms other than macOS and Linux get no-op results
 //! (`false`, zeros, `None`).
 #![warn(missing_docs)]
+
+mod pressure;
+pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
 
 #[cfg(feature = "mimalloc")]
 pub use mimalloc::MiMalloc;
