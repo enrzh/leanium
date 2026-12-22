@@ -10,7 +10,7 @@ use crate::atom::{atoms, Atom, Interner, MAX_ATOMS};
 use crate::iter::{Ancestors, Children, Descendants, SiblingIndexer};
 use crate::mutation::{Mutation, MutationKind};
 use crate::parse::ParseReport;
-use crate::storage::{SlicePool, Span, StrArena};
+use crate::storage::{SlicePool, Span, StrArena, ValueArena};
 
 /// Index of a node in its [`Document`].
 ///
@@ -263,32 +263,49 @@ struct ElementData {
     classes_len: u16,
 }
 
-/// 12 bytes per attribute.
+/// 8 bytes per attribute.
 #[derive(Clone, Copy, Debug, Default)]
 struct AttrSlot {
     /// Name atom in the low 29 bits, namespace in the high 3.
     name: u32,
-    /// A span of the value arena, or an atom when `len == ATOM_VALUE`.
-    off: u32,
-    len: u32,
+    /// An address in the value arena, or an atom with `ATOM_VALUE` set.
+    value: u32,
 }
 
-const ATOM_VALUE: u32 = u32::MAX;
+const ATOM_VALUE: u32 = 1 << 31;
 const NAME_MASK: u32 = MAX_ATOMS - 1;
-/// Values up to this length are stored as an atom if one already exists.
-const SHARE_LIMIT: usize = 32;
+/// Values up to this length are stored as an atom if one already exists, or
+/// if the parser has just seen the same value.
+const SHARE_LIMIT: usize = 256;
 
 impl AttrSlot {
     fn key(ns: Namespace, name: Atom) -> u32 {
         name.0 | (ns as u32) << 29
     }
 
-    fn span(self) -> Option<Span> {
-        (self.len != ATOM_VALUE).then_some(Span {
-            off: self.off,
-            len: self.len,
-        })
+    fn atom(key: u32, value: Atom) -> AttrSlot {
+        AttrSlot {
+            name: key,
+            value: value.0 | ATOM_VALUE,
+        }
     }
+
+    /// The address of a value that is not an atom.
+    fn address(self) -> Option<u32> {
+        (self.value & ATOM_VALUE == 0).then_some(self.value)
+    }
+}
+
+/// Attribute values the parser stored lately, by hash: the second time a value
+/// comes up it becomes an atom, which all later elements share.
+///
+/// An entry is a hash and an address in the value arena. Addresses may go
+/// stale; whoever finds one compares the text.
+#[derive(Debug)]
+struct RecentValues([(u32, u32); RecentValues::SIZE]);
+
+impl RecentValues {
+    const SIZE: usize = 1024;
 }
 
 /// An HTML document: every node, name and piece of text in it.
@@ -314,7 +331,8 @@ pub struct Document {
     free_elements: PageVec<u32>,
     attrs: SlicePool<AttrSlot>,
     classes: SlicePool<Atom>,
-    values: StrArena,
+    values: ValueArena,
+    recent: Option<Box<RecentValues>>,
     text: StrArena,
     interner: Interner,
     doctypes: HashMap<NodeId, Doctype>,
@@ -353,7 +371,8 @@ impl Document {
             free_elements: PageVec::new(),
             attrs: SlicePool::default(),
             classes: SlicePool::default(),
-            values: StrArena::default(),
+            values: ValueArena::default(),
+            recent: None,
             text: StrArena::default(),
             interner: Interner::default(),
             doctypes: HashMap::new(),
@@ -744,6 +763,10 @@ impl Document {
                     .map(|a| (a.namespace, a.name, a.value.to_owned()))
                     .collect();
                 for (ns, name, value) in attrs {
+                    if value.len() <= SHARE_LIMIT {
+                        // Where there is one copy there are often many.
+                        self.interner.intern(&value);
+                    }
                     // Cannot fail: `copy` is a live element.
                     let _ = self.put_attr(copy, ns, name, &value);
                 }
@@ -919,9 +942,9 @@ impl Document {
     }
 
     fn value(&self, slot: AttrSlot) -> &str {
-        match slot.span() {
-            Some(span) => self.values.get(span),
-            None => self.atom_str(Atom(slot.off)),
+        match slot.address() {
+            Some(at) => self.values.get(at),
+            None => self.atom_str(Atom(slot.value & !ATOM_VALUE)),
         }
     }
 
@@ -1086,14 +1109,16 @@ impl Document {
     }
 
     fn compact_values(&mut self) {
-        let mut packed = StrArena::with_capacity(self.values.live());
+        let mut packed = ValueArena::with_capacity(self.values.live());
         // Freed element slots are reset to zero attributes, so this visits
         // each live attribute once.
         for e in self.elements.iter() {
             for slot in self.attrs.get_mut(e.attrs, e.attrs_len) {
-                if let Some(span) = slot.span() {
-                    let span = packed.push(self.values.get(span));
-                    (slot.off, slot.len) = (span.off, span.len);
+                if let Some(at) = slot.address() {
+                    // Fits, because it did before.
+                    slot.value = packed
+                        .push(self.values.get(at))
+                        .unwrap_or(Atom::EMPTY.0 | ATOM_VALUE);
                 }
             }
         }
@@ -1254,35 +1279,54 @@ impl Document {
             let id = self.interner.intern(value);
             self.elements[e].id = id;
             if id != Atom::EMPTY {
-                return AttrSlot {
-                    name: key,
-                    off: id.0,
-                    len: ATOM_VALUE,
-                };
+                return AttrSlot::atom(key, id);
             }
         } else if key == AttrSlot::key(Namespace::None, atoms::CLASS) {
             self.set_classes(e, value);
         }
+        if value.is_empty() {
+            return AttrSlot::atom(key, Atom::EMPTY);
+        }
+        let mut hash = 0;
         if value.len() <= SHARE_LIMIT {
-            if let Some(a) = self.interner.lookup(value) {
-                return AttrSlot {
-                    name: key,
-                    off: a.0,
-                    len: ATOM_VALUE,
-                };
+            hash = Interner::hash(value);
+            if let Some(a) = self.interner.lookup_hashed(value, hash) {
+                return AttrSlot::atom(key, a);
+            }
+            if let Some(recent) = &self.recent {
+                let (seen, at) = recent.0[hash as usize % RecentValues::SIZE];
+                if seen == (hash >> 32) as u32 && self.values.get(at) == value {
+                    let a = self.interner.intern(value);
+                    if a != Atom::EMPTY {
+                        return AttrSlot::atom(key, a);
+                    }
+                }
             }
         }
-        let span = self.values.push(value);
+        // Only a document with 2 GB of attribute values loses some.
+        let Some(at) = self.values.push(value) else {
+            return AttrSlot::atom(key, Atom::EMPTY);
+        };
+        if value.len() <= SHARE_LIMIT {
+            if let Some(recent) = &mut self.recent {
+                recent.0[hash as usize % RecentValues::SIZE] = ((hash >> 32) as u32, at);
+            }
+        }
         AttrSlot {
             name: key,
-            off: span.off,
-            len: span.len,
+            value: at,
         }
     }
 
+    /// Turns the sharing of repeated attribute values on or off; see
+    /// [`RecentValues`].
+    pub(crate) fn share_repeated_values(&mut self, on: bool) {
+        self.recent = on.then(|| Box::new(RecentValues([(0, 0); RecentValues::SIZE])));
+    }
+
     fn release_value(&mut self, slot: AttrSlot) {
-        if let Some(span) = slot.span() {
-            self.values.release(span, false);
+        if let Some(at) = slot.address() {
+            self.values.release(at);
         }
     }
 
@@ -1599,6 +1643,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<Node>(), 32);
         assert_eq!(std::mem::size_of::<Option<NodeId>>(), 4);
         assert_eq!(std::mem::size_of::<ElementData>(), 16);
-        assert_eq!(std::mem::size_of::<AttrSlot>(), 12);
+        assert_eq!(std::mem::size_of::<AttrSlot>(), 8);
     }
 }

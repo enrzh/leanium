@@ -155,6 +155,100 @@ impl StrArena {
     }
 }
 
+/// Append-only storage of attribute values, addressed by one `u32` each: the
+/// length is stored in front of the text, in ASCII so that the whole arena
+/// stays a string. A digit holds 6 bits, lowest first; `MORE` marks all but
+/// the last.
+///
+/// Holds at most 2 GB; the high bit of an address is free for the owner.
+#[derive(Debug, Default)]
+pub(crate) struct ValueArena {
+    buf: PageString,
+    dead: usize,
+}
+
+const MORE: u8 = 0x40;
+
+impl ValueArena {
+    pub fn with_capacity(bytes: usize) -> Self {
+        ValueArena {
+            buf: PageString::with_capacity(bytes),
+            dead: 0,
+        }
+    }
+
+    /// Where the text at address `at` starts and ends.
+    #[inline]
+    fn bounds(&self, at: u32) -> (usize, usize) {
+        let bytes = self.buf.as_bytes();
+        let (mut i, mut len, mut shift) = (at as usize, 0usize, 0);
+        while let Some(&digit) = bytes.get(i) {
+            i += 1;
+            len |= ((digit & (MORE - 1)) as usize) << shift;
+            shift += 6;
+            if digit & MORE == 0 || shift > 30 {
+                break;
+            }
+        }
+        (i, i + len)
+    }
+
+    #[inline]
+    pub fn get(&self, at: u32) -> &str {
+        let (start, end) = self.bounds(at);
+        self.buf.get(start..end).unwrap_or("")
+    }
+
+    /// Stores a value. `None` if there is no room.
+    pub fn push(&mut self, s: &str) -> Option<u32> {
+        let at = self.buf.len();
+        if at + s.len() + 6 >= 1 << 31 {
+            return None;
+        }
+        let (mut digits, mut n, mut rest) = ([0u8; 6], 0, s.len());
+        while rest >= MORE as usize {
+            digits[n] = (rest % MORE as usize) as u8 | MORE;
+            rest /= MORE as usize;
+            n += 1;
+        }
+        digits[n] = rest as u8;
+        // Cannot fail: all digits are ASCII.
+        self.buf.push_str(std::str::from_utf8(&digits[..=n]).ok()?);
+        self.buf.push_str(s);
+        Some(at as u32)
+    }
+
+    pub fn release(&mut self, at: u32) {
+        let (_, end) = self.bounds(at);
+        if end == self.buf.len() {
+            self.buf.truncate(at as usize);
+        } else {
+            self.dead += end - at as usize;
+        }
+    }
+
+    /// See [`StrArena::wants_compaction`].
+    pub fn wants_compaction(&self, records: usize) -> bool {
+        self.dead >= MIN_DEAD && self.dead >= self.live() && self.dead >= records
+    }
+
+    pub fn dead(&self) -> usize {
+        self.dead
+    }
+
+    pub fn live(&self) -> usize {
+        self.buf.len() - self.dead
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.buf.bytes_held()
+    }
+
+    pub fn shrink(&mut self) {
+        self.buf.shrink_to_fit();
+    }
+}
+
 /// Stores many short slices in one vector. A slice's capacity is a function of
 /// its length (exact up to 8, then powers of two), so callers keep only
 /// `(start, len)`. Freed blocks are reused through one free list per capacity.
@@ -287,6 +381,25 @@ mod tests {
         assert!(a.live() + a.dead() <= before);
         let (x, _) = a.append(x, p, "hi");
         assert_eq!(a.get(x), "abcdéfghi");
+    }
+
+    #[test]
+    fn values_of_all_lengths() {
+        let mut a = ValueArena::default();
+        let texts: Vec<String> = [0, 1, 63, 64, 65, 4095, 4096, 4097, 300_000]
+            .iter()
+            .map(|&n| "é".repeat(n / 2) + &"x".repeat(n % 2))
+            .collect();
+        let at: Vec<u32> = texts.iter().map(|t| a.push(t).unwrap()).collect();
+        for (t, &at) in texts.iter().zip(&at) {
+            assert_eq!(a.get(at), t);
+        }
+        let all = a.live();
+        a.release(at[3]);
+        assert_eq!((a.dead(), a.live()), (66, all - 66));
+        a.release(at[8]);
+        assert_eq!((a.dead(), a.get(at[7]).len()), (66, 4097));
+        assert_eq!(a.get(u32::MAX), "");
     }
 
     #[test]

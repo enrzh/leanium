@@ -66,9 +66,9 @@
 //! | `nodes` | 32 bytes | `parent`, `first`, `last`, `prev`, `next` as [`Column::DeltaPrev`]; `kind`, `ns`, `flags`, `b` as [`Column::Varint`]; `a` as `DeltaPrev` |
 //! | `free`, `live` | two `u32` | plain values (or rebuild the free list, as `shrink_to_fit` does) |
 //! | `elements`, `free_elements` | 16 and 4 bytes | one column per field |
-//! | `attrs`, `classes` (`data` of each `SlicePool`) | 12 and 4 bytes | one column per field |
+//! | `attrs`, `classes` (`data` of each `SlicePool`) | 8 and 4 bytes | one column per field |
 //! | `attrs.free`, `classes.free` | `u32` lists | one column per capacity class |
-//! | `values`, `text` (`buf` and `dead` of each `StrArena`) | bytes | [`SectionWriter::bytes`] and one value |
+//! | `values`, `text` (`buf` and `dead` of the `ValueArena` and the `StrArena`) | bytes | [`SectionWriter::bytes`] and one value |
 //! | `interner.text`, `interner.ends` | bytes, `u32` | bytes and `DeltaPrev`; the hash table is rebuilt, because its hasher is keyed per process |
 //! | `doctypes`, `templates` | rare maps | key column and values, sorted by key |
 //! | `quirks`, `html`, `scripting` | flags | one byte each |

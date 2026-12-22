@@ -24,6 +24,9 @@ use crate::sink::{Handle, Sink};
 /// about 0.15 ms.
 const CHUNK: usize = 16 * 1024;
 
+/// Fragments shorter than this do not look for repeated attribute values.
+const SHARE_FROM: usize = 4096;
+
 /// Options for [`parse_html_with`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ParseOptions<'a> {
@@ -212,6 +215,7 @@ impl HtmlParser {
         let mut doc = Document::new();
         doc.set_max_depth(limits.max_depth);
         doc.set_scripting_enabled(options.scripting);
+        doc.share_repeated_values(true);
         let sink = Sink::new(doc, NodeId::DOCUMENT, None, limits);
         let builder = TreeBuilder::new(
             sink,
@@ -339,6 +343,7 @@ impl HtmlParser {
         let (sink, report) = self.text.end();
         let mut doc = sink.finish();
         doc.set_parse_report(report);
+        doc.share_repeated_values(false);
         doc.limit_depth(NodeId::DOCUMENT, self.max_depth);
         doc.shrink_to_fit();
         doc
@@ -643,6 +648,7 @@ impl Document {
         let scratch = self.create_fragment();
         let mut doc = std::mem::take(self);
         doc.suspend_tracking();
+        doc.share_repeated_values(html.len() > SHARE_FROM);
         let builder = TreeBuilder::new_for_fragment(
             Sink::new(doc, scratch, Some(context), limits),
             handle,
@@ -699,6 +705,7 @@ impl Document {
             let _ = doc.remove(holder);
         }
         doc.resume_tracking(tracking);
+        doc.share_repeated_values(false);
         *self = doc;
         Fragment { nodes, report }
     }

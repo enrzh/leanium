@@ -593,7 +593,17 @@ impl Interner {
         if s.is_empty() {
             return Some(Atom::EMPTY);
         }
-        self.find(s, shared().hasher.hash_one(s)).ok()
+        self.find(s, Self::hash(s)).ok()
+    }
+
+    /// The hash of a string, for [`Interner::lookup_hashed`].
+    pub fn hash(s: &str) -> u64 {
+        shared().hasher.hash_one(s)
+    }
+
+    /// [`Interner::lookup`] for a string that is not empty.
+    pub fn lookup_hashed(&self, s: &str, hash: u64) -> Option<Atom> {
+        self.find(s, hash).ok()
     }
 
     /// Interns `s`. If the 32-bit space is exhausted, returns [`Atom::EMPTY`].
