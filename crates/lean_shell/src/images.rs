@@ -15,7 +15,7 @@ use crate::security::{Destination, PageSecurity, SubresourceRequest};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
 
 /// Formats the image store can decode.
-const ACCEPT_IMAGE: &str = "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.5,*/*;q=0.1";
+pub(crate) const ACCEPT_IMAGE: &str = "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.5,*/*;q=0.1";
 
 /// Image types a `<source type>` may name that the store can decode.
 fn type_supported(mime: &str) -> bool {

@@ -249,7 +249,7 @@ impl PageLoader {
 
 /// Empties `<noscript>`. With scripting on, its content is one piece of text
 /// that must not show.
-fn clear_noscript(doc: &mut lean_dom::Document) {
+pub(crate) fn clear_noscript(doc: &mut lean_dom::Document) {
     let all: Vec<_> = doc
         .descendants(doc.root())
         .filter(|&n| doc.tag(n) == Some(lean_dom::atoms::NOSCRIPT) && doc.is_html_element(n))

@@ -37,6 +37,10 @@ use crate::security::{
     element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse,
 };
 
+/// The same driver for pages that stay alive.
+#[path = "live.rs"]
+pub(crate) mod live;
+
 /// The page counts as finished when it has not changed for this long.
 const QUIET: Duration = Duration::from_millis(300);
 /// Timers further away than this are not waited for.

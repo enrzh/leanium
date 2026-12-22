@@ -1,0 +1,343 @@
+//! Form controls: what they are, what they hold and what a form sends.
+//!
+//! The document has no separate state for controls (`lean_js` and
+//! `lean_layout` agree on that): the current value of an `<input>` is its
+//! `value` attribute, `checked` and `selected` say what is chosen, and the
+//! value of a `<textarea>` is its text.
+
+use lean_dom::{atoms as a, Atom, Document, NodeId};
+use lean_style::Url;
+
+/// A field that text is typed into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextKind {
+    Line,
+    Password,
+    Area,
+}
+
+fn html(doc: &Document, node: NodeId) -> Option<Atom> {
+    doc.tag(node).filter(|_| doc.is_html_element(node))
+}
+
+/// The type of an `<input>`, lower case.
+pub(crate) fn input_type(doc: &Document, node: NodeId) -> Option<String> {
+    (html(doc, node) == Some(a::INPUT)).then(|| {
+        let kind = doc.attr(node, a::TYPE).unwrap_or("").trim().to_ascii_lowercase();
+        if kind.is_empty() { "text".into() } else { kind }
+    })
+}
+
+pub(crate) fn text_kind(doc: &Document, node: NodeId) -> Option<TextKind> {
+    if html(doc, node) == Some(a::TEXTAREA) {
+        return Some(TextKind::Area);
+    }
+    match input_type(doc, node)?.as_str() {
+        "password" => Some(TextKind::Password),
+        "checkbox" | "radio" | "submit" | "reset" | "button" | "file" | "image" | "hidden" | "range" | "color" => None,
+        _ => Some(TextKind::Line),
+    }
+}
+
+pub(crate) fn is_checkable(doc: &Document, node: NodeId) -> bool {
+    input_type(doc, node).is_some_and(|t| t == "checkbox" || t == "radio")
+}
+
+pub(crate) fn is_disabled(doc: &Document, node: NodeId) -> bool {
+    let off = |n| doc.attr(n, a::DISABLED).is_some();
+    match html(doc, node) {
+        Some(a::BUTTON | a::INPUT | a::SELECT | a::TEXTAREA) => {
+            // The first legend of a disabled fieldset stays usable; rare enough
+            // to leave out here, `lean_style` shows it correctly.
+            off(node) || doc.ancestors(node).any(|p| html(doc, p) == Some(a::FIELDSET) && off(p))
+        }
+        Some(a::OPTION | a::OPTGROUP) => {
+            off(node) || doc.parent(node).is_some_and(|p| html(doc, p) == Some(a::OPTGROUP) && off(p))
+        }
+        _ => false,
+    }
+}
+
+/// What a control holds, as a form would send it.
+pub(crate) fn value(doc: &Document, node: NodeId) -> String {
+    match html(doc, node) {
+        Some(a::TEXTAREA) => doc.text_content(node),
+        Some(a::SELECT) => chosen(doc, node).map(|o| option_value(doc, o)).unwrap_or_default(),
+        Some(a::INPUT) => {
+            let fallback = if is_checkable(doc, node) { "on" } else { "" };
+            doc.attr(node, a::VALUE).unwrap_or(fallback).to_owned()
+        }
+        _ => doc.attr(node, a::VALUE).unwrap_or("").to_owned(),
+    }
+}
+
+pub(crate) fn options(doc: &Document, select: NodeId) -> Vec<NodeId> {
+    doc.descendants(select).filter(|&n| html(doc, n) == Some(a::OPTION)).take(5000).collect()
+}
+
+pub(crate) fn option_label(doc: &Document, option: NodeId) -> String {
+    let own = doc.attr_by_name(option, "label").filter(|l| !l.is_empty()).map(str::to_owned);
+    let text = own.unwrap_or_else(|| doc.text_content(option));
+    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn option_value(doc: &Document, option: NodeId) -> String {
+    match doc.attr(option, a::VALUE) {
+        Some(v) => v.to_owned(),
+        None => doc.text_content(option).split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// The option a drop-down list shows: the last one selected, or the first.
+pub(crate) fn chosen(doc: &Document, select: NodeId) -> Option<NodeId> {
+    let all = options(doc, select);
+    let selected = all.iter().rev().find(|&&o| doc.attr(o, a::SELECTED).is_some());
+    selected.or_else(|| all.iter().find(|&&o| !is_disabled(doc, o))).copied()
+}
+
+pub(crate) fn by_id(doc: &Document, id: &str) -> Option<NodeId> {
+    let id = doc.atom(id)?;
+    doc.descendants(doc.root()).find(|&n| doc.id(n) == Some(id))
+}
+
+/// The form a control belongs to.
+pub(crate) fn form_of(doc: &Document, node: NodeId) -> Option<NodeId> {
+    match doc.attr_by_name(node, "form") {
+        Some(id) => by_id(doc, id).filter(|&n| html(doc, n) == Some(a::FORM)),
+        None => std::iter::once(node).chain(doc.ancestors(node)).find(|&n| html(doc, n) == Some(a::FORM)),
+    }
+}
+
+/// The controls of a form in document order.
+pub(crate) fn controls(doc: &Document, form: NodeId) -> Vec<NodeId> {
+    doc.descendants(doc.root())
+        .filter(|&n| matches!(html(doc, n), Some(a::INPUT | a::BUTTON | a::SELECT | a::TEXTAREA)))
+        .filter(|&n| form_of(doc, n) == Some(form))
+        .collect()
+}
+
+pub(crate) fn is_submit(doc: &Document, node: NodeId) -> bool {
+    match html(doc, node) {
+        Some(a::BUTTON) => {
+            let kind = doc.attr(node, a::TYPE).unwrap_or("");
+            !kind.eq_ignore_ascii_case("button") && !kind.eq_ignore_ascii_case("reset")
+        }
+        Some(a::INPUT) => input_type(doc, node).is_some_and(|t| t == "submit" || t == "image"),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_reset(doc: &Document, node: NodeId) -> bool {
+    match html(doc, node) {
+        Some(a::BUTTON) => doc.attr(node, a::TYPE).is_some_and(|t| t.eq_ignore_ascii_case("reset")),
+        Some(a::INPUT) => input_type(doc, node).as_deref() == Some("reset"),
+        _ => false,
+    }
+}
+
+/// The control a `<label>` is for.
+pub(crate) fn label_target(doc: &Document, label: NodeId) -> Option<NodeId> {
+    let labelable = |n: &NodeId| match html(doc, *n) {
+        Some(a::BUTTON | a::SELECT | a::TEXTAREA) => true,
+        Some(a::INPUT) => input_type(doc, *n).is_some_and(|t| t != "hidden"),
+        _ => false,
+    };
+    match doc.attr_by_name(label, "for") {
+        Some(id) => by_id(doc, id).filter(labelable),
+        None => doc.descendants(label).find(labelable),
+    }
+}
+
+/// The radio buttons that exclude each other with this one, itself included.
+pub(crate) fn radio_group(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let Some(name) = doc.attr(node, a::NAME).filter(|n| !n.is_empty()) else {
+        return vec![node];
+    };
+    let form = form_of(doc, node);
+    doc.descendants(doc.root())
+        .filter(|&n| {
+            input_type(doc, n).as_deref() == Some("radio")
+                && doc.attr(n, a::NAME) == Some(name)
+                && form_of(doc, n) == form
+        })
+        .collect()
+}
+
+/// Names and values a form sends, after "constructing the entry list" of the
+/// HTML standard. Files are not supported.
+pub(crate) fn entries(doc: &Document, form: NodeId, submitter: Option<NodeId>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for n in controls(doc, form) {
+        if is_disabled(doc, n) {
+            continue;
+        }
+        let kind = input_type(doc, n);
+        let button = html(doc, n) == Some(a::BUTTON)
+            || kind.as_deref().is_some_and(|k| matches!(k, "submit" | "button" | "reset" | "image"));
+        if button && submitter != Some(n) {
+            continue;
+        }
+        if is_checkable(doc, n) && doc.attr(n, a::CHECKED).is_none() {
+            continue;
+        }
+        let name = doc.attr(n, a::NAME).unwrap_or("").to_owned();
+        if kind.as_deref() == Some("image") {
+            let prefix = if name.is_empty() { String::new() } else { format!("{name}.") };
+            out.push((format!("{prefix}x"), "0".into()));
+            out.push((format!("{prefix}y"), "0".into()));
+            continue;
+        }
+        if name.is_empty() {
+            continue;
+        }
+        if html(doc, n) == Some(a::SELECT) && doc.attr_by_name(n, "multiple").is_some() {
+            for o in options(doc, n) {
+                if doc.attr(o, a::SELECTED).is_some() && !is_disabled(doc, o) {
+                    out.push((name.clone(), option_value(doc, o)));
+                }
+            }
+            continue;
+        }
+        if html(doc, n) == Some(a::SELECT) && chosen(doc, n).is_none() {
+            continue;
+        }
+        out.push((name, value(doc, n).replace("\r\n", "\n").replace('\n', "\r\n")));
+    }
+    out
+}
+
+/// `application/x-www-form-urlencoded`.
+pub(crate) fn encode(entries: &[(String, String)]) -> String {
+    let part = |text: &str| {
+        let mut out = String::with_capacity(text.len());
+        for b in text.bytes() {
+            match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => out.push(b as char),
+                b' ' => out.push('+'),
+                _ => out.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out
+    };
+    let pairs: Vec<String> = entries.iter().map(|(k, v)| format!("{}={}", part(k), part(v))).collect();
+    pairs.join("&")
+}
+
+/// Where a form goes and what it sends there. `None` if it stays, as with
+/// `method=dialog` or an address that forms must not use.
+pub(crate) fn submission(
+    doc: &Document,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    page: &Url,
+    base: &Url,
+) -> Option<(Url, Option<Vec<u8>>, bool)> {
+    let own = |name: &str| submitter.and_then(|s| doc.attr_by_name(s, &format!("form{name}")));
+    let of = |name: &str| own(name).or_else(|| doc.attr_by_name(form, name)).map(str::trim);
+    let action = of("action").filter(|s| !s.is_empty());
+    let mut url = match action {
+        Some(to) => super::resolve_link(page, base, to)?,
+        None => page.clone(),
+    };
+    url.set_fragment(None);
+    let new_tab = of("target").is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+    let data = encode(&entries(doc, form, submitter));
+    let method = of("method").unwrap_or("get").to_ascii_lowercase();
+    match method.as_str() {
+        "dialog" => None,
+        "post" if matches!(url.scheme(), "http" | "https") => Some((url, Some(data.into_bytes()), new_tab)),
+        _ => {
+            if matches!(url.scheme(), "http" | "https" | "file") {
+                url.set_query(Some(&data));
+            }
+            Some((url, None, new_tab))
+        }
+    }
+}
+
+/// Whether an element takes the focus, by a click or by the keyboard.
+pub(crate) fn is_focusable(doc: &Document, node: NodeId) -> bool {
+    if is_disabled(doc, node) {
+        return false;
+    }
+    if doc.attr_by_name(node, "tabindex").is_some_and(|t| t.trim().parse::<i32>().is_ok()) {
+        return true;
+    }
+    match html(doc, node) {
+        Some(a::BUTTON | a::SELECT | a::TEXTAREA) => true,
+        Some(a::INPUT) => input_type(doc, node).is_some_and(|t| t != "hidden"),
+        Some(a::A | a::AREA) => doc.attr(node, a::HREF).is_some(),
+        Some(_) => doc.tag_name(node).is_some_and(|t| t == "summary"),
+        None => false,
+    }
+}
+
+/// The position of an element in the order of the Tab key, `None` if the key
+/// skips it. Positive values come first.
+pub(crate) fn tab_index(doc: &Document, node: NodeId) -> Option<i32> {
+    let given = doc.attr_by_name(node, "tabindex").and_then(|t| t.trim().parse::<i32>().ok());
+    match given {
+        Some(n) => (n >= 0).then_some(n),
+        None => is_focusable(doc, node).then_some(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(html: &str) -> Document {
+        lean_dom::parse_html(html.as_bytes(), None)
+    }
+
+    #[test]
+    fn what_a_form_sends() {
+        let doc = parse(
+            "<form id=f action='/find?old=1#x'><input name=q value='a b&ü'><input name=off disabled value=1>\
+             <input type=checkbox name=c checked><input type=checkbox name=d>\
+             <input type=radio name=r value=1><input type=radio name=r value=2 checked>\
+             <select name=s><option>One<option value=two selected>Two</select>\
+             <textarea name=t>x\ny</textarea><input value=nameless>\
+             <button name=b value=go id=b>Go</button><input type=submit name=other></form>\
+             <input name=outside form=f value=yes>",
+        );
+        let form = by_id(&doc, "f").unwrap();
+        let page = Url::parse("https://a.test/dir/page?x#y").unwrap();
+        let (url, body, tab) = submission(&doc, form, by_id(&doc, "b"), &page, &page).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://a.test/find?q=a+b%26%C3%BC&c=on&r=2&s=two&t=x%0D%0Ay&b=go&outside=yes"
+        );
+        assert!(body.is_none() && !tab);
+    }
+
+    #[test]
+    fn post_and_refused_targets() {
+        let page = Url::parse("https://a.test/p").unwrap();
+        let of = |html: &str| {
+            let doc = parse(html);
+            let form = by_id(&doc, "f").unwrap();
+            submission(&doc, form, by_id(&doc, "b"), &page, &page)
+        };
+        let (url, body, _) = of("<form id=f method=POST><input name=a value=1></form>").unwrap();
+        assert_eq!((url.as_str(), body.as_deref()), ("https://a.test/p", Some(&b"a=1"[..])));
+        let (url, ..) = of("<form id=f><button id=b formaction=/other name=n value=v></form>").unwrap();
+        assert_eq!(url.as_str(), "https://a.test/other?n=v");
+        assert!(of("<form id=f action='javascript:1'></form>").is_none());
+        assert!(of("<form id=f method=dialog></form>").is_none());
+    }
+
+    #[test]
+    fn labels_and_focus() {
+        let doc = parse(
+            "<label id=l><span>x</span><input id=i></label><label id=m for=t>y</label><textarea id=t></textarea>\
+             <a id=a>no link</a><a id=h href=x>link</a><div id=d tabindex=-1></div><fieldset disabled><button id=b></button></fieldset>",
+        );
+        let id = |i| by_id(&doc, i).unwrap();
+        assert_eq!(label_target(&doc, id("l")), Some(id("i")));
+        assert_eq!(label_target(&doc, id("m")), Some(id("t")));
+        assert!(!is_focusable(&doc, id("a")) && is_focusable(&doc, id("h")));
+        assert!(is_focusable(&doc, id("d")) && tab_index(&doc, id("d")).is_none());
+        assert!(!is_focusable(&doc, id("b")));
+    }
+}

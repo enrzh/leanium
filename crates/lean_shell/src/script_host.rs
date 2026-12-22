@@ -171,7 +171,7 @@ impl lean_layout::ImageResolver for NoImages {
 /// Script can nest elements deeper than the parser allows; style and layout
 /// recurse, so such a document is not measured. (The driver caps the depth
 /// before the final layout.)
-fn too_deep(doc: &Document) -> bool {
+pub(crate) fn too_deep(doc: &Document) -> bool {
     let limit = match doc.max_depth() {
         0 => return false,
         limit => limit,

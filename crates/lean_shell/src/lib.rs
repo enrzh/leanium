@@ -34,6 +34,7 @@ mod render;
 mod script_host;
 mod scripts;
 pub mod security;
+pub mod session;
 mod stats;
 pub mod sys;
 mod urls;

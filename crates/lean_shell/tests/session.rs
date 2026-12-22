@@ -1,0 +1,549 @@
+//! Pages that stay alive: input, timers, default actions.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lean_net::Client;
+use lean_shell::session::{
+    Arrived, Cancel, Command, Key, Mods, MouseKind, Navigation, PageSession, SessionOptions, Update,
+};
+use lean_shell::Viewport;
+
+struct Page<'a> {
+    s: PageSession<'a>,
+    now: Instant,
+    updates: Vec<Update>,
+}
+
+fn data(html: &str) -> String {
+    let coded: String = html.bytes().map(|b| format!("%{b:02x}")).collect();
+    format!("data:text/html;charset=utf-8,{coded}")
+}
+
+fn options() -> SessionOptions {
+    let mut o = SessionOptions::default();
+    o.load.viewport = Viewport { width: 600.0, height: 400.0, device_pixel_ratio: 1.0 };
+    o
+}
+
+fn with(html: &str, f: impl FnOnce(&mut Page)) {
+    with_options(html, options(), f);
+}
+
+fn with_options(html: &str, options: SessionOptions, f: impl FnOnce(&mut Page)) {
+    let client = Arc::new(Client::new(Default::default()));
+    let html = format!("<!doctype html><style>body {{ margin: 0; font: 16px/20px sans-serif }}</style>{html}");
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(data(&html)), options).unwrap();
+    let s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let mut page = Page { s, now: Instant::now(), updates: Vec::new() };
+    page.settle();
+    f(&mut page);
+}
+
+impl Page<'_> {
+    fn settle(&mut self) {
+        self.now = self.now.max(Instant::now());
+        for _ in 0..20 {
+            if self.s.wake_at(self.now).is_some_and(|t| t <= self.now) {
+                self.s.run(self.now);
+            }
+            self.s.refresh();
+        }
+        self.updates.extend(self.s.take_updates());
+    }
+
+    fn send(&mut self, c: Command) {
+        self.s.command(c, self.now);
+        self.settle();
+    }
+
+    fn mouse(&mut self, kind: MouseKind, x: f32, y: f32) {
+        self.send(Command::Mouse { kind, point: (x, y), mods: Mods::default() });
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        self.now += Duration::from_secs(1);
+        self.click_again(x, y);
+    }
+
+    fn click_again(&mut self, x: f32, y: f32) {
+        self.mouse(MouseKind::Move, x, y);
+        self.mouse(MouseKind::Down(0), x, y);
+        self.mouse(MouseKind::Up(0), x, y);
+    }
+
+    fn key(&mut self, key: Key) {
+        self.key_with(key, Mods::default());
+    }
+
+    fn key_with(&mut self, key: Key, mods: Mods) {
+        self.send(Command::Key { key: key.clone(), mods, down: true, paste: None });
+        self.send(Command::Key { key, mods, down: false, paste: None });
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.key(Key::Text(c.to_string()));
+        }
+    }
+
+    fn eval(&mut self, js: &str) -> String {
+        self.send(Command::Eval(js.into()));
+        let at = self.updates.iter().rposition(|u| matches!(u, Update::Evaluated(_))).unwrap();
+        match self.updates.remove(at) {
+            Update::Evaluated(Ok(v)) => v,
+            Update::Evaluated(Err(e)) => panic!("{js}: {e}"),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Centre of an element.
+    fn at(&mut self, selector: &str) -> (f32, f32) {
+        let js = format!(
+            "(()=>{{const r=document.querySelector('{selector}').getBoundingClientRect();return (r.x+r.width/2)+' '+(r.y+r.height/2)}})()"
+        );
+        let text = self.eval(&js);
+        let mut n = text.split(' ').map(|v| v.parse::<f32>().unwrap());
+        (n.next().unwrap(), n.next().unwrap())
+    }
+
+    fn click_on(&mut self, selector: &str) {
+        let (x, y) = self.at(selector);
+        self.click(x, y);
+    }
+
+    fn shows(&mut self, text: &str) -> bool {
+        self.send(Command::Contains(text.into()));
+        let at = self.updates.iter().rposition(|u| matches!(u, Update::Contains(_))).unwrap();
+        self.updates.remove(at) == Update::Contains(true)
+    }
+
+    fn navigations(&self) -> Vec<(String, bool)> {
+        let one = |u: &Update| match u {
+            Update::Navigate { to, new_tab, .. } => Some((to.url.clone(), *new_tab)),
+            _ => None,
+        };
+        self.updates.iter().filter_map(one).collect()
+    }
+}
+
+const LOG: &str = "<script>const log=[];const note=(...a)=>log.push(a.join(':'));</script>";
+
+#[test]
+fn a_button_counts() {
+    with(
+        "<button id=b>+</button><p id=n>0</p><script>let n=0;b.onclick=()=>{n+=1;document.getElementById('n').textContent='count '+n}</script>",
+        |p| {
+            let before = p.s.generation();
+            p.click_on("#b");
+            p.click_on("#b");
+            assert!(p.shows("count 2"));
+            assert!(p.s.generation() > before);
+            let rest = p.s.generation();
+            p.settle();
+            assert_eq!(p.s.generation(), rest);
+            assert!(!p.s.is_dirty());
+            assert_eq!(p.s.wake_at(p.now), None);
+        },
+    );
+}
+
+#[test]
+fn events_of_a_click_come_in_order_and_are_typed() {
+    let html = format!(
+        "{LOG}<div id=o style='height:100px'><button id=b style='width:100px;height:40px'>x</button></div><script>
+        for (const t of ['pointerdown','mousedown','focusin','focus','pointerup','mouseup','click','dblclick','contextmenu'])
+          document.addEventListener(t, e => note(t, e.constructor.name, e.target.id, e.isTrusted, e.button, e.detail, e.clientX), true);
+        </script>"
+    );
+    with(&html, |p| {
+        p.click(10.0, 10.0);
+        assert_eq!(
+            p.eval("log.join(' ')"),
+            "pointerdown:PointerEvent:b:true:0:1:10 mousedown:MouseEvent:b:true:0:1:10 focus:FocusEvent:b:true::0: \
+             focusin:FocusEvent:b:true::0: pointerup:PointerEvent:b:true:0:1:10 mouseup:MouseEvent:b:true:0:1:10 \
+             click:PointerEvent:b:true:0:1:10"
+        );
+        p.eval("log.length=0");
+        p.click_again(10.0, 10.0);
+        assert!(p.eval("log.join(' ')").ends_with("dblclick:MouseEvent:b:true:0:2:10"));
+        p.eval("log.length=0");
+        p.mouse(MouseKind::Down(2), 10.0, 10.0);
+        p.mouse(MouseKind::Up(2), 10.0, 10.0);
+        assert!(p.eval("log.join(' ')").contains("contextmenu:PointerEvent:b"));
+    });
+}
+
+#[test]
+fn crossing_boxes() {
+    let html = format!(
+        "{LOG}<style>div{{width:100px;height:50px}} #a:hover{{color:rgb(255,0,0)}}</style><div id=a>a</div><div id=b>b</div><script>
+        for (const e of [a,b]) for (const t of ['mouseenter','mouseleave','mouseover','mouseout'])
+          e.addEventListener(t, ev => note(e.id, t.slice(5), ev.relatedTarget?.id ?? '-'));</script>"
+    );
+    with(&html, |p| {
+        p.mouse(MouseKind::Move, 10.0, 10.0);
+        assert_eq!(p.eval("getComputedStyle(a).color"), "rgb(255, 0, 0)");
+        p.mouse(MouseKind::Move, 10.0, 60.0);
+        assert_eq!(p.eval("getComputedStyle(a).color"), "rgb(0, 0, 0)");
+        assert_eq!(p.eval("log.slice(-4).join(' ')"), "a:out:b a:leave:b b:over:a b:enter:a");
+    });
+}
+
+#[test]
+fn text_goes_into_fields() {
+    let html = format!(
+        "{LOG}<input id=i><p id=m></p><textarea id=t></textarea><script>
+        i.addEventListener('input', e => {{ m.textContent = 'mirror ' + i.value; note(e.constructor.name, e.inputType, e.data) }});
+        i.addEventListener('change', () => note('change', i.value));
+        i.addEventListener('keydown', e => {{ note(e.key, e.code, e.keyCode); if (e.key === 'x') e.preventDefault(); }});
+        </script>"
+    );
+    with(&html, |p| {
+        p.click_on("#i");
+        assert_eq!(p.eval("document.activeElement.id"), "i");
+        assert!(p.s.overlay().caret.is_some());
+        p.type_text("héx");
+        assert_eq!(p.eval("log.join(' ')"), "h:KeyH:72 InputEvent:insertText:h é::0 InputEvent:insertText:é x:KeyX:88");
+        assert!(p.shows("mirror hé"));
+        p.key(Key::Left);
+        p.type_text("a");
+        p.key(Key::Backspace);
+        p.type_text("b");
+        assert_eq!(p.eval("i.value+i.selectionStart"), "hbé2");
+        p.eval("log.length=0");
+        p.key(Key::Tab);
+        assert_eq!(p.eval("document.activeElement.id"), "t");
+        assert!(p.eval("log.join(' ')").ends_with("change:hbé"));
+        p.type_text("one");
+        p.key(Key::Enter);
+        p.type_text("two");
+        assert_eq!(p.eval("JSON.stringify(t.value)"), "\"one\\ntwo\"");
+        p.key_with(Key::Tab, Mods { shift: true, ..Mods::default() });
+        assert_eq!(p.eval("document.activeElement.id"), "i");
+        // The whole field is selected now.
+        p.type_text("z");
+        assert_eq!(p.eval("i.value"), "z");
+        // Script clears it, as after sending a message.
+        p.eval("i.value=''");
+        p.type_text("q");
+        assert_eq!(p.eval("i.value"), "q");
+    });
+}
+
+#[test]
+fn the_caret_follows_the_pointer() {
+    with("<input id=i value='WWWWWWWWWW' style='width:300px'>", |p| {
+        let caret = |p: &mut Page| p.s.overlay().caret.map(|r| r.x);
+        p.click(200.0, 10.0);
+        let end = caret(p).unwrap();
+        p.click(4.0, 10.0);
+        let start = caret(p).unwrap();
+        p.click((start + end) / 2.0, 10.0);
+        let middle = caret(p).unwrap();
+        assert!(start < middle && middle < end, "{start} {middle} {end}");
+        p.mouse(MouseKind::Down(0), start + 1.0, 10.0);
+        p.mouse(MouseKind::Move, 290.0, 10.0);
+        assert_eq!(p.s.overlay().selection.len(), 1);
+        p.mouse(MouseKind::Up(0), 290.0, 10.0);
+    });
+}
+
+#[test]
+fn boxes_and_buttons_toggle() {
+    let html = format!(
+        "{LOG}<input type=checkbox id=c><label id=l for=c>label</label><input type=radio name=r id=x checked><input type=radio name=r id=y>
+        <input type=checkbox id=no><details id=d><summary id=s>sum</summary><p>secret text</p></details>
+        <script>c.onchange=()=>note('change',c.checked);no.onclick=e=>{{note('in',no.checked);e.preventDefault()}}</script>"
+    );
+    with(&html, |p| {
+        p.click_on("#c");
+        assert_eq!(p.eval("log.join()"), "change:true");
+        p.click_on("#l");
+        assert_eq!(p.eval("log.join()"), "change:true,change:false");
+        p.click_on("#y");
+        assert_eq!(p.eval("x.checked+' '+y.checked"), "false true");
+        p.key(Key::Left);
+        assert_eq!(p.eval("x.checked+' '+y.checked"), "true false");
+        p.click_on("#no");
+        assert_eq!(p.eval("log.at(-1)+no.checked"), "in:truefalse");
+        assert!(!p.shows("secret text"));
+        p.click_on("#s");
+        assert!(p.shows("secret text"));
+        p.key(Key::Enter);
+        assert!(!p.shows("secret text"));
+    });
+}
+
+#[test]
+fn lists() {
+    with(
+        "<select id=s><option>one<option disabled>two<option value=3>three</select><script>s.onchange=()=>{document.title='chose '+s.value}</script>",
+        |p| {
+            p.click_on("#s");
+            let popup = p.updates.iter().find_map(|u| match u {
+                Update::Popup(Some(x)) => Some(x.clone()),
+                _ => None,
+            });
+            let popup = popup.unwrap();
+            assert_eq!(popup.selected, Some(0));
+            assert_eq!(popup.options[1], ("two".into(), false));
+            p.send(Command::Choose(Some(2)));
+            assert_eq!(p.s.title(), "chose 3");
+            p.key(Key::Up);
+            assert_eq!(p.s.title(), "chose one");
+        },
+    );
+}
+
+#[test]
+fn links_forms_and_prevention() {
+    let html = "<a id=a href='https://a.test/x'>a</a> <a id=b href='https://b.test/' target=_blank>b</a> \
+        <a id=c href='https://c.test/' onclick='return false'>c</a> <a id=j href='javascript:document.title=1'>j</a>
+        <form id=f action='https://f.test/s?old=1'><input name=q id=q><input type=hidden name=h value='1 2'><button id=go name=b value=v>go</button></form>
+        <form id=g action='https://g.test/' method=post><input name=q id=r></form>";
+    with(&format!("{html}<script>0</script>"), |p| {
+        p.click_on("#a");
+        p.click_on("#b");
+        p.click_on("#c");
+        p.click_on("#j");
+        assert_eq!(p.navigations(), [("https://a.test/x".into(), false), ("https://b.test/".into(), true)]);
+        p.updates.clear();
+        p.click_on("#q");
+        p.type_text("a&b");
+        p.key(Key::Enter);
+        assert_eq!(p.navigations(), [("https://f.test/s?q=a%26b&h=1+2&b=v".into(), false)]);
+        p.updates.clear();
+        p.eval("f.onsubmit=e=>e.preventDefault()");
+        p.click_on("#go");
+        assert!(p.navigations().is_empty());
+        p.click_on("#r");
+        p.type_text("ö");
+        p.key(Key::Enter);
+        let post = p.updates.iter().find_map(|u| match u {
+            Update::Navigate { to, .. } => to.post.clone(),
+            _ => None,
+        });
+        assert_eq!(post.unwrap(), b"q=%C3%B6");
+        p.updates.clear();
+        p.eval("document.querySelector('#a').click()");
+        p.eval("location.href='https://l.test/'");
+        assert_eq!(p.navigations().len(), 2);
+    });
+}
+
+#[test]
+fn pages_without_scripts_answer_too() {
+    with(
+        "<a href='#x'>jump</a><form action='https://f.test/'><input name=q></form><p style='margin-top:900px' id=x>there</p><p style='height:900px'>",
+        |p| {
+            assert!(!p.s.has_scripts());
+            p.click(5.0, 10.0);
+            let ups = std::mem::take(&mut p.updates);
+            assert!(ups.iter().any(|u| matches!(u, Update::SameDocument { push: true, state: 1, url } if url.ends_with("#x"))));
+            assert!(ups.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 800.0)));
+            p.click(20.0, 32.0);
+            p.type_text("hi");
+            p.key(Key::Enter);
+            assert_eq!(p.navigations(), [("https://f.test/?q=hi".into(), false)]);
+        },
+    );
+}
+
+#[test]
+fn timers_run_and_sleep_when_hidden() {
+    with(
+        "<p id=t>0</p><script>let n=0,f=0;setInterval(()=>{t.textContent='tick '+(++n)},20);(function g(){f++;requestAnimationFrame(g)})()</script>",
+        |p| {
+            let until = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < until {
+                let now = Instant::now();
+                if p.s.wake_at(now).is_some_and(|t| t <= now) {
+                    p.s.run(now);
+                }
+                p.s.animate();
+                p.s.refresh();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let n: u32 = p.eval("n").parse().unwrap();
+            assert!((10..=21).contains(&n), "{n}");
+            assert!(p.s.wants_animation());
+            p.now = Instant::now();
+            p.send(Command::Visible(false));
+            assert!(!p.s.wants_animation());
+            let now = Instant::now();
+            p.s.run(now);
+            assert!(p.s.wake_at(now).unwrap() >= now + Duration::from_millis(900));
+            p.send(Command::Freeze);
+            assert!(p.s.is_frozen());
+            assert_eq!(p.s.wake_at(Instant::now() + Duration::from_secs(9)), None);
+            let m = p.s.memory();
+            assert_eq!((m.fonts, m.images_decoded), (0, 0));
+            p.send(Command::Visible(true));
+            assert!(p.s.wake_at(p.now).is_some());
+        },
+    );
+}
+
+#[test]
+fn history_and_scrolling_of_a_document() {
+    let html = format!(
+        "{LOG}<div style='height:3000px'></div><p id=low>low</p><script>
+        addEventListener('popstate',e=>note('pop',JSON.stringify(e.state)));addEventListener('scroll',()=>note('scroll',scrollY))</script>"
+    );
+    with(&html, |p| {
+        p.eval("scrollTo(0,500)");
+        assert!(p.updates.contains(&Update::ScrollTo(0.0, 500.0)));
+        p.send(Command::Scroll(0.0, 500.0));
+        assert_eq!(p.eval("log.join()+document.querySelector('#low').getBoundingClientRect().y"), "scroll:5002516");
+        p.updates.clear();
+        p.eval("document.querySelector('#low').scrollIntoView()");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 2500.0)), "{:?}", p.updates);
+        p.eval("history.replaceState({a:1},'')");
+        p.eval("location.hash='z'");
+        assert!(p.updates.iter().any(|u| matches!(u, Update::SameDocument { push: true, state: 1, .. })));
+        let first = p.eval("location.href.split('#')[0]");
+        p.send(Command::Travel { url: first, state: 0 });
+        assert_eq!(p.eval("log.at(-1)+location.hash"), "pop:{\"a\":1}");
+    });
+}
+
+#[test]
+fn changes_of_every_kind_reach_the_screen() {
+    with(
+        "<style>.r{width:50px;height:50px} .big{height:300px} #i{height:120px} p~p{height:77px}</style><div id=d class=r></div><script>0</script>",
+        |p| {
+            let h = |p: &mut Page| p.eval("Math.round(document.body.getBoundingClientRect().height)");
+            assert_eq!(h(p), "50");
+            p.eval("d.className='r big'");
+            assert_eq!(h(p), "300");
+            p.eval("d.className='';d.id='i';void(window.e=document.querySelector('#i'))");
+            assert_eq!(h(p), "120");
+            p.eval("e.remove()");
+            assert_eq!(h(p), "0");
+            p.eval("document.body.innerHTML='<p style=\"margin:0\">a<p style=\"margin:0\">b'");
+            assert_eq!(h(p), "97");
+            p.eval("document.querySelector('p').remove()");
+            assert_eq!(h(p), "20");
+            p.eval("document.head.insertAdjacentHTML('beforeend','<style>p{height:200px}</style>')");
+            assert_eq!(h(p), "200");
+        },
+    );
+}
+
+/// The incremental update must look like a page made from scratch.
+#[test]
+fn refresh_equals_a_fresh_layout() {
+    let html = "<style>.a{color:red} .b{padding:4px} .a+.b{margin:3px} li:nth-child(odd){font-size:20px} #x{border:2px solid} :empty{height:9px}</style>
+        <ul id=l><li>one<li class=a>two<li class=b>three</ul><script>0</script>";
+    with(html, |p| {
+        let steps = [
+            "l.children[0].className='a'", "l.children[1].className='b'", "l.append(l.firstChild)", "l.children[1].id='x'",
+            "l.children[1].id=''", "l.children[2].textContent=''", "l.insertBefore(document.createElement('li'),l.firstChild).textContent='new'",
+            "l.children[1].remove()", "l.firstChild.firstChild.data='changed text'", "l.classList.toggle('b')",
+        ];
+        for step in steps {
+            p.eval(&format!("void({step})"));
+            let lists = |p: &mut Page| {
+                p.s.paint(|l, f, _| format!("{:?}", l.display_list(f, lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0)))).unwrap()
+            };
+            let now = lists(p);
+            // Another size and back is a full restyle.
+            let size = |w: f32| Command::Resize(Viewport { width: w, height: 400.0, device_pixel_ratio: 1.0 });
+            p.send(size(500.0));
+            p.send(size(600.0));
+            assert_eq!(now, lists(p), "after {step}");
+        }
+    });
+}
+
+#[test]
+fn an_endless_script_is_cancelled() {
+    let client = Arc::new(Client::new(Default::default()));
+    let url = data("<p>x</p><script>for(;;);</script>");
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(url), options()).unwrap();
+    let cancel = Cancel::default();
+    let other = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        other.cancel();
+    });
+    let t = Instant::now();
+    assert!(PageSession::open(&mut arrived, None, None, true, &cancel).is_none());
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
+/// Any sequence of input is survived.
+#[test]
+fn random_input() {
+    let html = "<style>*:hover{outline:1px solid}</style><input id=i value=abc><input type=checkbox id=c><label for=c>l</label><textarea id=t>x
+y</textarea><select id=s><option>1<option>2</select><details><summary>s</summary>t</details><form id=f><input name=a type=password><input type=radio name=q><input type=radio name=q><button>go</button><input type=reset></form><a href='#t'>j</a><p tabindex=0 id=p>para</p>
+        <script>
+        let k=0;
+        for (const e of ['click','keydown','input','focusin','mouseover','mousedown','wheel']) addEventListener(e, ev => {
+          k++;
+          const all=document.body.children, n=all[k*7%all.length];
+          if (k%11==0) ev.preventDefault();
+          if (k%13==0) n?.remove();
+          if (k%5==0) document.body.append(n ?? 'x');
+          if (k%17==0) i.value='\u{1F600}'.repeat(k%4);
+          if (k%19==0) document.activeElement?.blur();
+          if (k%23==0) t.focus();
+          if (k%29==0) i.setSelectionRange(1,3);
+          if (k%31==0) document.body.innerHTML+='<input autofocus value=q><b>z';
+        }, {passive:false});
+        </script>";
+    for scripts in [true, false] {
+        let mut o = options();
+        o.load.scripts.enabled = scripts;
+        with_options(html, o, |p| {
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut next = |n: u64| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed % n
+            };
+            let keys = [
+                Key::Enter, Key::Escape, Key::Tab, Key::Backspace, Key::Delete, Key::Left, Key::Right, Key::Up, Key::Down,
+                Key::Home, Key::End, Key::PageUp, Key::PageDown, Key::F(5), Key::Text(" ".into()), Key::Text("a".into()),
+                Key::Text("v".into()), Key::Text("x".into()), Key::Text("👩‍👩‍👧".into()), Key::Text(String::new()),
+            ];
+            for _ in 0..1500 {
+                let point = (next(700) as f32 - 50.0, next(500) as f32 - 50.0);
+                let m = next(16);
+                let m = if next(3) == 0 { m } else { 0 };
+                let mods = Mods { shift: m & 1 > 0, ctrl: m & 2 > 0, alt: m & 4 > 0, meta: m & 8 > 0 };
+                let command = match next(12) {
+                    0 | 1 => Command::Mouse { kind: MouseKind::Move, point, mods },
+                    2 | 3 => Command::Mouse { kind: MouseKind::Down(next(4) as u8), point, mods },
+                    4 | 5 => Command::Mouse { kind: MouseKind::Up(next(4) as u8), point, mods },
+                    6 => Command::Wheel { point, delta: (0.0, 30.0), mods, notched: true },
+                    7 => Command::Choose((next(3) > 0).then(|| next(4) as usize)),
+                    8 => match next(5) {
+                        0 => Command::Visible(false),
+                        1 => Command::Freeze,
+                        2 => Command::Resize(Viewport { width: next(900) as f32, height: next(9) as f32 * 80.0, device_pixel_ratio: 2.0 }),
+                        3 => Command::Scroll(0.0, next(300) as f32),
+                        _ => Command::Mouse { kind: MouseKind::Leave, point, mods },
+                    },
+                    _ => Command::Key {
+                        key: keys[next(keys.len() as u64) as usize].clone(),
+                        mods,
+                        down: next(4) > 0,
+                        paste: Some("päste\nd".into()),
+                    },
+                };
+                p.s.command(command, p.now);
+                if next(3) == 0 {
+                    p.s.refresh();
+                    p.s.overlay();
+                }
+                if next(6) == 0 {
+                    p.s.command(Command::Visible(true), p.now);
+                    p.s.run(p.now);
+                }
+            }
+        });
+    }
+}

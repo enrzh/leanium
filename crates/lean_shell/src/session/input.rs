@@ -1,0 +1,1233 @@
+//! Input to a page: events for its scripts, then what the browser does.
+//!
+//! Every event goes to script first; the default action follows unless a
+//! listener prevented it. Pages without scripts take the same path without
+//! the events.
+
+use lean_dom::{atoms as a, Document, NodeId};
+use lean_paint::Rect;
+use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign, Url};
+
+use super::edit::{from_utf16, to_utf16};
+use super::forms::{self, TextKind};
+use super::{connected, displayed, js_string, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
+use std::time::{Duration, Instant};
+
+/// Two clicks within this time and distance are a double click.
+const DOUBLE: Duration = Duration::from_millis(500);
+const NEAR: f32 = 5.0;
+
+/// What the pointer did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseKind {
+    /// It moved, or the page moved under it.
+    Move,
+    /// It left the page.
+    Leave,
+    /// A button went down: 0 left, 1 middle, 2 right.
+    Down(u8),
+    /// A button went up.
+    Up(u8),
+}
+
+/// The list of a `<select>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Popup {
+    /// The control: in page coordinates, or in those of the viewport.
+    pub rect: Rect,
+    /// The control does not scroll with the page.
+    pub fixed: bool,
+    /// The entries, and whether each can be chosen.
+    pub options: Vec<(String, bool)>,
+    /// The current entry.
+    pub selected: Option<usize>,
+}
+
+/// Marks drawn over the page. They move without a layout.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overlay {
+    /// The rectangles are relative to the viewport, not to the page.
+    pub fixed: bool,
+    /// The caret in the focused text field.
+    pub caret: Option<Rect>,
+    /// Selected text.
+    pub selection: Vec<Rect>,
+    /// Around the focused element.
+    pub ring: Option<Rect>,
+}
+
+/// A text field being edited.
+pub(super) struct Edit {
+    node: NodeId,
+    kind: TextKind,
+    text: TextEdit,
+    /// The value when it was last reported by a `change` event.
+    reported: String,
+}
+
+/// The state of pointer and keyboard.
+#[derive(Default)]
+pub(super) struct Input {
+    pub focus: Option<NodeId>,
+    pub edit: Option<Edit>,
+    /// The focus came by keyboard.
+    ring: bool,
+    /// The next focus change comes from the keyboard.
+    by_key: bool,
+    hover: Option<NodeId>,
+    told: Option<(Cursor, Option<String>)>,
+    point: (f32, f32),
+    pressed: Option<(NodeId, u8)>,
+    buttons: u8,
+    /// Text is being selected with the pointer.
+    selecting: bool,
+    clicks: u32,
+    last_click: Option<(Instant, (f32, f32))>,
+    popup: Option<NodeId>,
+}
+
+/// What a click on an element does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Action {
+    Check(NodeId),
+    Submit(NodeId),
+    Reset(NodeId),
+    Follow(NodeId),
+    Label(NodeId),
+    Toggle(NodeId),
+}
+
+/// The closest element around `node`, itself included, that does something.
+fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
+    for n in std::iter::once(node).chain(doc.ancestors(node)) {
+        if !doc.is_html_element(n) {
+            continue;
+        }
+        match doc.tag(n) {
+            Some(a::INPUT | a::BUTTON | a::SELECT | a::TEXTAREA) => {
+                if forms::is_disabled(doc, n) {
+                    return None;
+                }
+                return if forms::is_checkable(doc, n) {
+                    Some(Action::Check(n))
+                } else if forms::is_submit(doc, n) {
+                    Some(Action::Submit(n))
+                } else {
+                    forms::is_reset(doc, n).then_some(Action::Reset(n))
+                };
+            }
+            Some(a::A | a::AREA) if doc.attr(n, a::HREF).is_some() => return Some(Action::Follow(n)),
+            Some(a::LABEL) => return Some(Action::Label(n)),
+            _ if doc.tag_name(n) == Some("summary") => {
+                let details = doc.parent(n).filter(|&p| doc.tag_name(p) == Some("details"))?;
+                let first = doc.children(details).find(|&c| doc.tag_name(c) == Some("summary"));
+                return (first == Some(n)).then_some(Action::Toggle(details));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The innermost element that contains both.
+fn common(doc: &Document, x: NodeId, y: NodeId) -> Option<NodeId> {
+    let around: Vec<NodeId> = std::iter::once(x).chain(doc.ancestors(x)).collect();
+    std::iter::once(y).chain(doc.ancestors(y)).find(|n| around.contains(n) && doc.is_element(*n))
+}
+
+/// Where the text of a control starts and ends, inside border and padding.
+fn content_box(r: Rect, st: &ComputedStyle) -> Rect {
+    let px = |l: &LengthPercentage| match l {
+        LengthPercentage::Px(v) => *v,
+        LengthPercentage::Percent(p) => p * r.width,
+        LengthPercentage::Calc(_) => 0.0,
+    };
+    let (l, v) = (&st.layout, &st.visual);
+    let left = v.border_left_width + px(&l.padding_left);
+    let top = v.border_top_width + px(&l.padding_top);
+    let right = v.border_right_width + px(&l.padding_right);
+    let bottom = v.border_bottom_width + px(&l.padding_bottom);
+    Rect::new(r.x + left, r.y + top, (r.width - left - right).max(1.0), (r.height - top - bottom).max(1.0))
+}
+
+/// The place in front of a character, and behind the last one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Stop {
+    x: f32,
+    top: f32,
+    height: f32,
+}
+
+impl PageSession<'_> {
+    // ----- events for scripts -----
+
+    /// Whether anything listens to one of these events.
+    fn heard(&self, types: &[&str]) -> bool {
+        self.bridge.is_some() && types.iter().any(|t| self.known.contains(*t))
+    }
+
+    /// Names a node to the next call of the bridge.
+    fn point_at(&mut self, node: NodeId) {
+        if let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) {
+            l.run(|js| js.dispatch_event(node, &b.probe, true));
+        }
+    }
+
+    /// Dispatches a trusted event of a class. `fields` are its properties in
+    /// JavaScript syntax. Returns false if it was prevented.
+    fn fire(&mut self, node: NodeId, name: &str, class: &str, bubbles: bool, fields: &str, related: Option<(&str, Option<NodeId>)>) -> bool {
+        if self.bridge.is_none() || !self.engine.doc(|d| connected(d, node)) {
+            return true;
+        }
+        if let Some((_, Some(other))) = related {
+            if self.engine.doc(|d| connected(d, other)) {
+                self.point_at(other);
+            }
+        }
+        let related = related.map_or("null".to_owned(), |(field, _)| js_string(field));
+        self.call(&format!("next(\"{name}\",\"{class}\",{{{fields}}},{related})"));
+        self.fire_plain(node, name, bubbles)
+    }
+
+    /// Dispatches a trusted event without properties of its own.
+    pub(super) fn fire_plain(&mut self, node: NodeId, name: &str, bubbles: bool) -> bool {
+        if self.bridge.is_none() || !self.engine.doc(|d| d.is_alive(node)) {
+            return true;
+        }
+        let Engine::Live(l) = &mut self.engine else { return true };
+        let go = l.run(|js| js.dispatch_event(node, name, bubbles)).unwrap_or(true);
+        self.after_script();
+        go
+    }
+
+    fn mouse_fields(&self, target: NodeId, button: i32, detail: u32, mods: Mods) -> String {
+        let (x, y) = self.input.point;
+        let (sx, sy) = self.view.borrow().scroll;
+        let (ox, oy) = match self.rect_of(target) {
+            Some((r, true)) => (x - r.x, y - r.y),
+            Some((r, false)) => (x + sx - r.x, y + sy - r.y),
+            None => (0.0, 0.0),
+        };
+        format!(
+            "clientX:{x},clientY:{y},x:{x},y:{y},screenX:{x},screenY:{y},pageX:{},pageY:{},offsetX:{ox},offsetY:{oy},\
+             button:{button},buttons:{},which:{},detail:{detail},{}",
+            x + sx,
+            y + sy,
+            self.input.buttons,
+            button + 1,
+            mods.fields()
+        )
+    }
+
+    /// The pointer event and the mouse event for one thing that happened.
+    /// Returns whether the mouse event was not prevented.
+    fn fire_mouse(&mut self, target: NodeId, what: &str, button: i32, detail: u32, mods: Mods) -> bool {
+        let pointer = format!("pointer{what}");
+        let mouse = format!("mouse{what}");
+        if !self.heard(&[&pointer, &mouse]) {
+            return true;
+        }
+        let fields = self.mouse_fields(target, button, detail, mods);
+        let pressure = if self.input.buttons == 0 { 0.0 } else { 0.5 };
+        let more = format!(
+            "{fields},pointerId:1,pointerType:\"mouse\",isPrimary:true,width:1,height:1,pressure:{pressure}"
+        );
+        if self.heard(&[&pointer]) {
+            self.fire(target, &pointer, "PointerEvent", true, &more, None);
+        }
+        !self.heard(&[&mouse]) || self.fire(target, &mouse, "MouseEvent", true, &fields, None)
+    }
+
+    // ----- the pointer -----
+
+    pub(super) fn mouse(&mut self, kind: MouseKind, point: (f32, f32), mods: Mods, now: Instant) {
+        // Positions have to be those of the document as it is now.
+        if self.is_dirty() {
+            self.refresh();
+        }
+        let moved = self.input.point != point;
+        self.input.point = point;
+        let target = if kind == MouseKind::Leave { None } else { self.hit(point) };
+        self.hover(target, mods);
+        let Some(target) = target else { return };
+        match kind {
+            MouseKind::Leave => {}
+            MouseKind::Move => {
+                if moved {
+                    self.fire_mouse(target, "move", -1, 0, mods);
+                }
+                if self.input.selecting {
+                    self.place_caret(point, true);
+                }
+            }
+            MouseKind::Down(button) => self.pressed(target, button, mods, now),
+            MouseKind::Up(button) => self.released(target, button, mods),
+        }
+    }
+
+    /// The pointer is over another element now.
+    fn hover(&mut self, target: Option<NodeId>, mods: Mods) {
+        let old = self.input.hover.filter(|&n| self.engine.doc(|d| connected(d, n)));
+        if old != target {
+            self.input.hover = target;
+            let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_hovered(d, target));
+            self.restated(changes);
+            self.fire_crossing(old, target, mods);
+        }
+        let told = target.map(|t| self.under_pointer(t)).unwrap_or((Cursor::Default, None));
+        if self.input.told.as_ref() != Some(&told) {
+            self.updates.push(Update::Hover { cursor: told.0, link: told.1.clone() });
+            self.input.told = Some(told);
+        }
+    }
+
+    fn fire_crossing(&mut self, old: Option<NodeId>, new: Option<NodeId>, mods: Mods) {
+        const ALL: [&str; 8] = [
+            "mouseover", "mouseout", "mouseenter", "mouseleave", "pointerover", "pointerout", "pointerenter", "pointerleave",
+        ];
+        if !self.heard(&ALL) {
+            return;
+        }
+        let chain = |d: &Document, n: Option<NodeId>| -> Vec<NodeId> {
+            std::iter::successors(n, |&n| d.parent_element(n)).collect()
+        };
+        let (left, entered) = self.engine.doc(|d| {
+            let (from, to) = (chain(d, old), chain(d, new));
+            let left: Vec<_> = from.iter().filter(|n| !to.contains(n)).copied().collect();
+            let mut entered: Vec<_> = to.iter().filter(|n| !from.contains(n)).copied().collect();
+            entered.reverse();
+            (left, entered)
+        });
+        for (class, prefix) in [("PointerEvent", "pointer"), ("MouseEvent", "mouse")] {
+            let one = |s: &mut Self, node: NodeId, what: &str, bubbles: bool, other: Option<NodeId>| {
+                let name = format!("{prefix}{what}");
+                if s.heard(&[&name]) {
+                    let mut fields = s.mouse_fields(node, 0, 0, mods);
+                    if prefix == "pointer" {
+                        fields.push_str(",pointerId:1,pointerType:\"mouse\",isPrimary:true");
+                    }
+                    s.fire(node, &name, class, bubbles, &fields, Some(("relatedTarget", other)));
+                }
+            };
+            if let Some(n) = old {
+                one(self, n, "out", true, new);
+            }
+            for &n in &left {
+                one(self, n, "leave", false, new);
+            }
+            if let Some(n) = new {
+                one(self, n, "over", true, old);
+            }
+            for &n in &entered {
+                one(self, n, "enter", false, old);
+            }
+        }
+    }
+
+    /// The shape of the pointer over an element, and the link there.
+    fn under_pointer(&self, node: NodeId) -> (Cursor, Option<String>) {
+        let v = self.view.borrow();
+        let set = v.styles.as_ref().and_then(|s| s.get(node)).map(|s| s.text.cursor);
+        self.engine.doc(|doc| {
+            let link = std::iter::once(node)
+                .chain(doc.ancestors(node))
+                .find(|&n| matches!(doc.tag(n), Some(a::A | a::AREA)) && doc.attr(n, a::HREF).is_some());
+            let cursor = match set.unwrap_or(Cursor::Auto) {
+                Cursor::Auto if forms::text_kind(doc, node).is_some() => Cursor::Text,
+                Cursor::Auto if link.is_some() => Cursor::Pointer,
+                Cursor::Auto => Cursor::Default,
+                other => other,
+            };
+            let href = link.and_then(|l| resolve_link(self.page_url, &self.base, doc.attr(l, a::HREF)?));
+            (cursor, href.map(String::from))
+        })
+    }
+
+    fn pressed(&mut self, target: NodeId, button: u8, mods: Mods, now: Instant) {
+        self.input.buttons |= [1, 4, 2].get(button as usize).copied().unwrap_or(0);
+        let point = self.input.point;
+        let again = self.input.last_click.is_some_and(|(t, p)| {
+            now.saturating_duration_since(t) < DOUBLE && (p.0 - point.0).hypot(p.1 - point.1) < NEAR
+        });
+        self.input.clicks = if again { self.input.clicks + 1 } else { 1 };
+        self.input.last_click = Some((now, point));
+        self.input.pressed = Some((target, button));
+        if button == 0 {
+            let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_active(d, Some(target)));
+            self.restated(changes);
+        }
+        let had_popup = self.input.popup;
+        let go = self.fire_mouse(target, "down", i32::from(button), self.input.clicks, mods);
+        if go && button == 0 {
+            let to = self.engine.doc(|d| {
+                let mut around = std::iter::once(target).chain(d.ancestors(target));
+                around.find(|&n| forms::is_focusable(d, n))
+            });
+            // A press on a label moves the focus when the click arrives.
+            let label = self.engine.doc(|d| matches!(action_of(d, target), Some(Action::Label(_))));
+            if !label || to.is_some() {
+                self.input.by_key = false;
+                self.set_focus(to);
+            }
+            if let Some(edit) = self.input.edit.as_ref().filter(|e| Some(e.node) == to) {
+                let whole = edit.kind != TextKind::Area;
+                self.place_caret(point, mods.shift);
+                match self.input.clicks {
+                    1 => self.input.selecting = true,
+                    2 => self.edit_caret(TextEdit::select_word),
+                    _ if whole => self.edit_caret(TextEdit::select_all),
+                    _ => {}
+                }
+            }
+            let select = to.filter(|&n| self.engine.doc(|d| d.tag(n) == Some(a::SELECT)));
+            if let Some(select) = select.filter(|s| had_popup != Some(*s)) {
+                self.open_popup(select);
+            }
+        }
+        if button == 2 && self.heard(&["contextmenu"]) {
+            let fields = self.mouse_fields(target, 2, 0, mods);
+            self.fire(target, "contextmenu", "PointerEvent", true, &fields, None);
+        }
+    }
+
+    fn released(&mut self, target: NodeId, button: u8, mods: Mods) {
+        self.input.buttons &= ![1, 4, 2].get(button as usize).copied().unwrap_or(0);
+        self.input.selecting = false;
+        let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_active(d, None));
+        self.restated(changes);
+        let detail = self.input.clicks.max(1);
+        self.fire_mouse(target, "up", i32::from(button), detail, mods);
+        let Some((down, _)) = self.input.pressed.take().filter(|p| p.1 == button) else { return };
+        let both = |d: &Document| connected(d, down) && connected(d, target);
+        let Some(target) = self.engine.doc(|d| both(d).then(|| common(d, down, target)).flatten()) else { return };
+        match button {
+            0 => {
+                self.click(target, mods, detail);
+                if detail == 2 && self.heard(&["dblclick"]) && self.engine.doc(|d| connected(d, target)) {
+                    let fields = self.mouse_fields(target, 0, 2, mods);
+                    self.fire(target, "dblclick", "MouseEvent", true, &fields, None);
+                }
+            }
+            1 => {
+                let fields = self.mouse_fields(target, 1, detail, mods);
+                if self.fire(target, "auxclick", "PointerEvent", true, &fields, None) {
+                    if let Some(Action::Follow(link)) = self.engine.doc(|d| action_of(d, target)) {
+                        self.follow(link, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn wheel(&mut self, point: (f32, f32), delta: (f32, f32), mods: Mods, notched: bool) {
+        self.input.point = point;
+        let go = match self.hit(point) {
+            Some(target) if self.listens.wheel => {
+                let fields = format!(
+                    "{},deltaX:{},deltaY:{},deltaZ:0,deltaMode:0",
+                    self.mouse_fields(target, 0, 0, mods),
+                    delta.0,
+                    delta.1
+                );
+                self.fire(target, "wheel", "WheelEvent", true, &fields, None)
+            }
+            _ => true,
+        };
+        // Nobody can prevent an event whose listeners are all passive.
+        if go || !self.listens.blocking_wheel {
+            self.updates.push(Update::WheelDefault { delta, notched });
+        }
+    }
+
+    // ----- clicks and what they do -----
+
+    /// Clicks an element, as pointer, keyboard or a label do.
+    fn click(&mut self, target: NodeId, mods: Mods, detail: u32) {
+        let action = self.engine.doc(|d| action_of(d, target));
+        // Disabled controls get no clicks.
+        let dead = self.engine.doc(|d| {
+            std::iter::once(target).chain(d.ancestors(target)).any(|n| forms::is_disabled(d, n))
+        });
+        if dead {
+            return;
+        }
+        let before = match action {
+            Some(Action::Check(n)) => Some(self.toggle(n)),
+            _ => None,
+        };
+        let mut fields = self.mouse_fields(target, 0, detail, mods);
+        fields.push_str(",pointerId:1,pointerType:\"mouse\",isPrimary:true");
+        if !self.fire(target, "click", "PointerEvent", true, &fields, None) {
+            for (node, on) in before.into_iter().flatten() {
+                self.set_attr(node, "checked", on.then_some(""));
+            }
+            return;
+        }
+        match action {
+            Some(Action::Check(n)) => {
+                let is_on = self.engine.doc(|d| d.attr(n, a::CHECKED).is_some());
+                let was_on = before.iter().flatten().any(|&(b, on)| b == n && on);
+                if is_on != was_on {
+                    self.fire_plain(n, "input", true);
+                    self.fire_plain(n, "change", true);
+                }
+            }
+            Some(action) if self.engine.doc(|d| connected(d, target)) => self.act(action, target, mods, false, detail),
+            _ => {}
+        }
+    }
+
+    /// The default action of a click that a script made. (Its checkbox is
+    /// toggled already.)
+    pub(super) fn activate(&mut self, target: NodeId, mods: Mods, new_tab: bool, detail: u32) {
+        match self.engine.doc(|d| action_of(d, target)) {
+            Some(Action::Check(_)) | None => {}
+            Some(action) => self.act(action, target, mods, new_tab, detail),
+        }
+    }
+
+    fn act(&mut self, action: Action, target: NodeId, mods: Mods, new_tab: bool, detail: u32) {
+        match action {
+            Action::Check(_) => {}
+            Action::Follow(link) => self.follow(link, new_tab || mods.primary()),
+            Action::Submit(by) => {
+                if let Some(form) = self.engine.doc(|d| forms::form_of(d, by)) {
+                    self.request_submit(form, Some(by));
+                }
+            }
+            Action::Reset(by) => {
+                if let Some(form) = self.engine.doc(|d| forms::form_of(d, by)) {
+                    if self.bridge.is_some() {
+                        self.point_at(form);
+                        self.call("reset()");
+                    } else {
+                        self.reset_form(form);
+                    }
+                }
+            }
+            Action::Label(label) => {
+                let Some(control) = self.engine.doc(|d| forms::label_target(d, label)) else { return };
+                let inside = self.engine.doc(|d| target == control || d.ancestors(target).any(|n| n == control));
+                if !inside && !self.engine.doc(|d| forms::is_disabled(d, control)) {
+                    self.input.by_key = false;
+                    self.set_focus(Some(control));
+                    self.click(control, mods, detail);
+                }
+            }
+            Action::Toggle(details) => {
+                let open = self.engine.doc(|d| d.attr_by_name(details, "open").is_some());
+                self.set_attr(details, "open", (!open).then_some(""));
+                self.fire_plain(details, "toggle", false);
+            }
+        }
+    }
+
+    /// Checks or unchecks a control. Returns how it was before, with the other
+    /// buttons of a group.
+    fn toggle(&mut self, node: NodeId) -> Vec<(NodeId, bool)> {
+        let radio = self.engine.doc(|d| forms::input_type(d, node).as_deref() == Some("radio"));
+        let group = if radio { self.engine.doc(|d| forms::radio_group(d, node)) } else { vec![node] };
+        let before: Vec<(NodeId, bool)> =
+            self.engine.doc(|d| group.iter().map(|&n| (n, d.attr(n, a::CHECKED).is_some())).collect());
+        for &(n, on) in &before {
+            self.remember(n);
+            let on = if radio { n == node } else { !on };
+            self.set_attr(n, "checked", on.then_some(""));
+        }
+        before
+    }
+
+    fn follow(&mut self, link: NodeId, new_tab: bool) {
+        let (url, blank) = self.engine.doc(|d| {
+            let url = d.attr(link, a::HREF).and_then(|h| resolve_link(self.page_url, &self.base, h));
+            (url, d.attr_by_name(link, "target").is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank")))
+        });
+        let Some(url) = url else { return };
+        let bare = |u: &Url| {
+            let mut u = u.clone();
+            u.set_fragment(None);
+            u
+        };
+        if new_tab || blank {
+            self.navigate(url, None, true, false);
+        } else if url.fragment().is_some() && bare(&url) == bare(&self.url) {
+            self.go_to_fragment(url);
+        } else {
+            self.navigate(url, None, false, false);
+        }
+    }
+
+    // ----- forms -----
+
+    /// Submits a form after asking its scripts.
+    fn request_submit(&mut self, form: NodeId, by: Option<NodeId>) {
+        if self.bridge.is_some() {
+            self.point_at(form);
+            if let Some(by) = by {
+                self.point_at(by);
+            }
+            // Comes back as a message unless the page prevents it.
+            self.call("submit()");
+        } else {
+            self.submit(form, by);
+        }
+    }
+
+    pub(super) fn submit(&mut self, form: NodeId, by: Option<NodeId>) {
+        let to = self.engine.doc(|d| {
+            let base = &self.base;
+            connected(d, form).then(|| forms::submission(d, form, by, &self.url, base)).flatten()
+        });
+        if let Some((url, post, new_tab)) = to {
+            self.navigate(url, post, new_tab, false);
+        }
+    }
+
+    /// Notes the state of a control before it is changed for the first time.
+    fn remember(&mut self, node: NodeId) {
+        if !self.defaults.iter().any(|d| d.0 == node) {
+            let state = self.engine.doc(|d| {
+                let area = forms::text_kind(d, node) == Some(TextKind::Area);
+                let value = if area { Some(d.text_content(node)) } else { d.attr(node, a::VALUE).map(str::to_owned) };
+                (value, d.attr(node, a::CHECKED).is_some(), d.attr(node, a::SELECTED).is_some())
+            });
+            self.defaults.push((node, state));
+        }
+    }
+
+    pub(super) fn reset_form(&mut self, form: NodeId) {
+        let mut nodes = self.engine.doc(|d| forms::controls(d, form));
+        nodes.extend(nodes.clone().into_iter().flat_map(|n| self.engine.doc(|d| forms::options(d, n))));
+        for (node, (value, checked, selected)) in self.defaults.clone() {
+            if !nodes.contains(&node) {
+                continue;
+            }
+            if self.engine.doc(|d| forms::text_kind(d, node)) == Some(TextKind::Area) {
+                self.write_area(node, value.as_deref().unwrap_or(""));
+            } else {
+                self.set_attr(node, "value", value.as_deref());
+            }
+            self.set_attr(node, "checked", checked.then_some(""));
+            self.set_attr(node, "selected", selected.then_some(""));
+        }
+        self.sync_edit();
+    }
+
+    // ----- lists -----
+
+    fn open_popup(&mut self, select: NodeId) {
+        let Some((rect, fixed)) = self.rect_of(select) else { return };
+        let (options, selected) = self.engine.doc(|d| {
+            let all = forms::options(d, select);
+            let chosen = forms::chosen(d, select);
+            let selected = all.iter().position(|o| Some(*o) == chosen);
+            let list = all.iter().map(|&o| (forms::option_label(d, o), !forms::is_disabled(d, o))).collect();
+            (list, selected)
+        });
+        self.input.popup = Some(select);
+        self.updates.push(Update::Popup(Some(Popup { rect, fixed, options, selected })));
+    }
+
+    pub(super) fn choose(&mut self, option: Option<usize>) {
+        let Some(select) = self.input.popup.take() else { return };
+        self.updates.push(Update::Popup(None));
+        if let Some(i) = option {
+            self.choose_option(select, i);
+        }
+    }
+
+    fn choose_option(&mut self, select: NodeId, index: usize) {
+        if !self.engine.doc(|d| connected(d, select)) {
+            return;
+        }
+        let all = self.engine.doc(|d| forms::options(d, select));
+        let Some(&option) = all.get(index) else { return };
+        if self.engine.doc(|d| forms::is_disabled(d, option) || forms::chosen(d, select) == Some(option)) {
+            return;
+        }
+        for &o in &all {
+            self.remember(o);
+            self.set_attr(o, "selected", (o == option).then_some(""));
+        }
+        self.fire_plain(select, "input", true);
+        self.fire_plain(select, "change", true);
+    }
+
+    // ----- focus -----
+
+    /// Focuses the element the page asks for with `autofocus`.
+    pub(super) fn autofocus(&mut self) {
+        if self.input.focus.is_some() {
+            return;
+        }
+        let wanted = self.engine.doc(|d| {
+            let mut all = d.descendants(d.root()).filter(|&n| d.is_element(n));
+            all.find(|&n| d.attr_by_name(n, "autofocus").is_some() && forms::is_focusable(d, n))
+        });
+        if wanted.is_some() {
+            self.set_focus(wanted);
+        }
+    }
+
+    /// Moves the focus as the user wants it.
+    fn set_focus(&mut self, to: Option<NodeId>) {
+        if to == self.input.focus {
+            return;
+        }
+        self.report_change();
+        if self.bridge.is_none() {
+            return self.focus_moved(to);
+        }
+        // The events are those of `focus()`, which reports back.
+        match to {
+            Some(node) => {
+                self.point_at(node);
+                self.call("focus()");
+            }
+            None => {
+                self.call("blur()");
+            }
+        }
+    }
+
+    /// The focus has moved.
+    pub(super) fn focus_moved(&mut self, to: Option<NodeId>) {
+        let to = to.filter(|&n| self.engine.doc(|d| connected(d, n)));
+        self.input.focus = to;
+        let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
+        self.input.ring = to.is_some() && self.input.by_key;
+        let visible = self.input.ring || kind.is_some();
+        let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_focused(d, to, visible));
+        self.restated(changes);
+        self.input.edit = to.zip(kind).map(|(node, kind)| {
+            let value = self.engine.doc(|d| forms::value(d, node));
+            let mut text = if kind == TextKind::Area { TextEdit::multiline() } else { TextEdit::default() };
+            text.sync(&value);
+            text.place(value.len(), false);
+            if self.input.by_key && kind != TextKind::Area {
+                text.select_all();
+            }
+            Edit { node, kind, text, reported: value }
+        });
+        if self.input.popup.is_some() && self.input.popup != to {
+            self.input.popup = None;
+            self.updates.push(Update::Popup(None));
+        }
+        self.update_listens();
+    }
+
+    /// Moves the focus to the next element in the order of the Tab key.
+    fn focus_next(&mut self, back: bool) {
+        let order: Vec<NodeId> = {
+            let v = self.view.borrow();
+            let Some(styles) = &v.styles else { return };
+            self.engine.doc(|d| {
+                let mut all: Vec<(bool, i32, NodeId)> = d
+                    .descendants(d.root())
+                    .filter_map(|n| forms::tab_index(d, n).map(|i| (i == 0, i, n)))
+                    .filter(|&(_, _, n)| displayed(d, styles, n))
+                    .collect();
+                // Stable, so elements with the same index stay in order.
+                all.sort_by_key(|&(zero, i, _)| (zero, i));
+                all.into_iter().map(|(_, _, n)| n).collect()
+            })
+        };
+        if order.is_empty() {
+            return;
+        }
+        let at = self.input.focus.and_then(|f| order.iter().position(|&n| n == f));
+        let next = match (at, back) {
+            (None, false) => 0,
+            (None, true) => order.len() - 1,
+            (Some(i), false) => (i + 1) % order.len(),
+            (Some(i), true) => (i + order.len() - 1) % order.len(),
+        };
+        self.input.by_key = true;
+        self.set_focus(Some(order[next]));
+        self.input.by_key = false;
+        self.show = self.input.focus.map(|n| (n, "nearest".into()));
+    }
+
+    // ----- the keyboard -----
+
+    fn key_target(&self) -> Option<NodeId> {
+        self.input.focus.or_else(|| {
+            self.engine.doc(|d| {
+                let html = d.document_element()?;
+                Some(d.children(html).find(|&c| d.tag(c) == Some(a::BODY)).unwrap_or(html))
+            })
+        })
+    }
+
+    pub(super) fn key(&mut self, key: Key, mods: Mods, down: bool, paste: Option<String>) {
+        let Some(target) = self.key_target() else {
+            if down {
+                self.updates.push(Update::KeyDefault(key, mods));
+            }
+            return;
+        };
+        let (name, code, number) = key.names();
+        let fields = |code_of: u32, char_code: u32| {
+            format!(
+                "key:{},code:{},keyCode:{code_of},which:{code_of},charCode:{char_code},location:0,repeat:false,isComposing:false,{}",
+                js_string(&name),
+                js_string(&code),
+                mods.fields()
+            )
+        };
+        if !down {
+            self.fire(target, "keyup", "KeyboardEvent", true, &fields(number, 0), None);
+            // Space presses a button when it is released.
+            if key == Key::Text(" ".into()) && self.input.focus == Some(target) && self.presses(target, true) {
+                self.click(target, mods, 0);
+            }
+            return;
+        }
+        if !self.fire(target, "keydown", "KeyboardEvent", true, &fields(number, 0), None) {
+            return;
+        }
+        let command = mods.primary() || (mods.ctrl && !mods.alt);
+        let typed = match &key {
+            Key::Text(t) if !command => t.chars().next().map(u32::from),
+            Key::Enter => Some(13),
+            _ => None,
+        };
+        if let (Some(c), true) = (typed, self.heard(&["keypress"])) {
+            let Some(target) = self.key_target() else { return };
+            if !self.fire(target, "keypress", "KeyboardEvent", true, &fields(c, c), None) {
+                return;
+            }
+        }
+        if !self.key_default(&key, mods, paste) {
+            self.updates.push(Update::KeyDefault(key, mods));
+        }
+    }
+
+    /// Whether Space or Enter clicks the element.
+    fn presses(&self, node: NodeId, space: bool) -> bool {
+        self.engine.doc(|d| match d.tag(node) {
+            Some(a::BUTTON) => true,
+            Some(a::INPUT) => {
+                forms::text_kind(d, node).is_none() && (space || !forms::is_checkable(d, node))
+            }
+            Some(a::A | a::AREA) => !space,
+            _ => d.tag_name(node) == Some("summary"),
+        })
+    }
+
+    /// What the browser does with a key. Returns whether it did anything.
+    fn key_default(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
+        if *key == Key::Tab && !mods.ctrl && !mods.alt && !mods.meta {
+            self.focus_next(mods.shift);
+            return true;
+        }
+        let Some(focus) = self.input.focus else { return false };
+        if self.input.edit.is_some() {
+            return self.edit_key(key, mods, paste);
+        }
+        let step = match key {
+            Key::Up | Key::Left => -1,
+            Key::Down | Key::Right => 1,
+            Key::Enter if self.presses(focus, false) => {
+                self.click(focus, mods, 0);
+                return true;
+            }
+            Key::Enter => {
+                // From a checkbox, for example.
+                let form = self.engine.doc(|d| forms::input_type(d, focus).and_then(|_| forms::form_of(d, focus)));
+                if let Some(form) = form {
+                    self.submit_implicitly(form);
+                }
+                return form.is_some();
+            }
+            Key::Text(t) if t == " " => {
+                if self.engine.doc(|d| d.tag(focus) == Some(a::SELECT)) {
+                    self.open_popup(focus);
+                    return true;
+                }
+                return self.presses(focus, true);
+            }
+            Key::Escape if self.input.popup.is_some() => {
+                self.choose(None);
+                return true;
+            }
+            _ => return false,
+        };
+        if self.engine.doc(|d| d.tag(focus) == Some(a::SELECT)) {
+            let (all, at) = self.engine.doc(|d| {
+                let all = forms::options(d, focus);
+                let at = forms::chosen(d, focus).and_then(|c| all.iter().position(|&o| o == c));
+                let usable: Vec<bool> = all.iter().map(|&o| !forms::is_disabled(d, o)).collect();
+                (usable, at)
+            });
+            let mut i = at.map_or(0, |i| i as isize + step);
+            while let Some(usable) = usize::try_from(i).ok().and_then(|i| all.get(i)) {
+                if *usable {
+                    self.choose_option(focus, i as usize);
+                    break;
+                }
+                i += step;
+            }
+            return true;
+        }
+        if self.engine.doc(|d| forms::input_type(d, focus).as_deref() == Some("radio")) {
+            let group = self.engine.doc(|d| {
+                let mut g = forms::radio_group(d, focus);
+                g.retain(|&n| !forms::is_disabled(d, n));
+                g
+            });
+            if let Some(at) = group.iter().position(|&n| n == focus) {
+                let next = group[(at as isize + step).rem_euclid(group.len() as isize) as usize];
+                self.input.by_key = true;
+                self.set_focus(Some(next));
+                self.input.by_key = false;
+                self.click(next, mods, 0);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Enter in a field submits its form: through the submit button if there
+    /// is one, else only if no other field waits for input.
+    fn submit_implicitly(&mut self, form: NodeId) {
+        let (button, disabled, fields) = self.engine.doc(|d| {
+            let all = forms::controls(d, form);
+            let button = all.iter().find(|&&n| forms::is_submit(d, n)).copied();
+            let fields = all.iter().filter(|&&n| forms::text_kind(d, n).is_some_and(|k| k != TextKind::Area)).count();
+            (button, button.is_some_and(|b| forms::is_disabled(d, b)), fields)
+        });
+        match button {
+            Some(_) if disabled => {}
+            Some(b) => self.click(b, Mods::default(), 0),
+            None if fields <= 1 => self.request_submit(form, None),
+            None => {}
+        }
+    }
+
+    // ----- editing text -----
+
+    /// Fires `change` for the edited field if its value is new.
+    fn report_change(&mut self) {
+        let Some(e) = &mut self.input.edit else { return };
+        let (node, value) = (e.node, e.text.text().to_owned());
+        if e.reported != value {
+            e.reported = value;
+            self.fire_plain(node, "change", true);
+        }
+    }
+
+    /// Takes the value from the document, where script may have changed it.
+    pub(super) fn sync_edit(&mut self) {
+        if let Some(e) = &mut self.input.edit {
+            let value = self.engine.doc(|d| forms::value(d, e.node));
+            e.text.sync(&value);
+        }
+    }
+
+    fn write_area(&mut self, node: NodeId, value: &str) {
+        let old = self.engine.doc(|d| d.text_content(node));
+        if old == value {
+            return;
+        }
+        // Keep the text node: script may hold on to it.
+        let first = self.engine.doc(|d| d.children(node).find(|&c| d.is_text(c)));
+        let text = self.engine.edit(|d| match first {
+            Some(t) => d.set_text(t, value).ok().map(|()| t),
+            None => {
+                let t = d.create_text(value);
+                d.append_child(node, t).ok().map(|()| t)
+            }
+        });
+        if let Some(t) = text {
+            self.pending.changes.push(lean_style::StyleChange::Text { node: t });
+        }
+        self.touched();
+    }
+
+    /// Moves the caret or the selection and tells script.
+    fn edit_caret(&mut self, f: impl FnOnce(&mut TextEdit)) {
+        self.sync_edit();
+        let Some(e) = &mut self.input.edit else { return };
+        f(&mut e.text);
+        self.tell_caret();
+    }
+
+    fn tell_caret(&mut self) {
+        let Some(e) = &self.input.edit else { return };
+        let sel = e.text.selection();
+        let (start, end) = (to_utf16(e.text.text(), sel.start), to_utf16(e.text.text(), sel.end));
+        self.call(&format!("caret({start},{end})"));
+    }
+
+    pub(super) fn selection_from_script(&mut self, start: usize, end: usize) {
+        self.sync_edit();
+        if let Some(e) = &mut self.input.edit {
+            let (start, end) = (from_utf16(e.text.text(), start), from_utf16(e.text.text(), end));
+            e.text.select(start, end);
+        }
+    }
+
+    /// Changes the text of the edited field and fires the events for it.
+    fn change_text(&mut self, kind: &str, data: Option<&str>, f: impl FnOnce(&mut TextEdit)) {
+        let Some(e) = &self.input.edit else { return };
+        let node = e.node;
+        let fixed = self.engine.doc(|d| {
+            d.attr_by_name(node, "readonly").is_some() || forms::is_disabled(d, node)
+        });
+        if fixed {
+            return;
+        }
+        let data = data.map_or("null".to_owned(), js_string);
+        let fields = format!("inputType:\"{kind}\",data:{data},isComposing:false");
+        if self.heard(&["beforeinput"]) && !self.fire(node, "beforeinput", "InputEvent", true, &fields, None) {
+            return;
+        }
+        self.sync_edit();
+        self.remember(node);
+        let Some(e) = &mut self.input.edit else { return };
+        let mut new = e.text.clone();
+        f(&mut new);
+        let limit = self.engine.doc(|d| d.attr_by_name(node, "maxlength").and_then(|m| m.trim().parse::<usize>().ok()));
+        let length = |t: &TextEdit| to_utf16(t.text(), t.text().len());
+        if limit.is_some_and(|l| length(&new) > l && length(&new) > length(&e.text)) || new == e.text {
+            return;
+        }
+        e.text = new;
+        let (value, area) = (e.text.text().to_owned(), e.kind == TextKind::Area);
+        if area {
+            self.write_area(node, &value);
+        } else {
+            self.set_attr(node, "value", Some(&value));
+        }
+        self.tell_caret();
+        self.fire(node, "input", "InputEvent", true, &fields, None);
+        self.sync_edit();
+    }
+
+    fn edit_key(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
+        let Some(e) = &self.input.edit else { return false };
+        let (area, password) = (e.kind == TextKind::Area, e.kind == TextKind::Password);
+        let line = cfg!(target_os = "macos") && mods.meta;
+        let pick = |all: Motion, word: Motion, one: Motion| {
+            if line {
+                all
+            } else if mods.word() {
+                word
+            } else {
+                one
+            }
+        };
+        let left = pick(Motion::Start, Motion::WordLeft, Motion::Left);
+        let right = pick(Motion::End, Motion::WordRight, Motion::Right);
+        let motion = match key {
+            Key::Text(t) if mods.primary() => {
+                let copied = if password { String::new() } else { e.text.selected().to_owned() };
+                match t.to_lowercase().as_str() {
+                    "a" => self.edit_caret(TextEdit::select_all),
+                    "c" => {
+                        if self.clipboard_event("copy", "") {
+                            self.updates.push(Update::Clipboard(copied));
+                        }
+                    }
+                    "x" => {
+                        if self.clipboard_event("cut", "") && !copied.is_empty() {
+                            self.updates.push(Update::Clipboard(copied));
+                            self.change_text("deleteByCut", None, |t| t.insert(""));
+                        }
+                    }
+                    "v" => {
+                        let text = paste.unwrap_or_default();
+                        if self.clipboard_event("paste", &text) {
+                            self.change_text("insertFromPaste", Some(&text), |t| t.insert(&text));
+                        }
+                    }
+                    _ => return false,
+                }
+                return true;
+            }
+            Key::Text(t) if !mods.ctrl => {
+                self.change_text("insertText", Some(t), |e| e.insert(t));
+                return true;
+            }
+            Key::Enter if area => {
+                self.change_text("insertLineBreak", None, |t| t.insert("\n"));
+                return true;
+            }
+            Key::Enter => {
+                self.report_change();
+                let form = self.input.edit.as_ref().map(|e| e.node);
+                let form = form.and_then(|n| self.engine.doc(|d| forms::form_of(d, n)));
+                if let Some(form) = form {
+                    self.submit_implicitly(form);
+                }
+                return true;
+            }
+            Key::Backspace | Key::Delete => {
+                let (kind, to) = if *key == Key::Backspace {
+                    ("deleteContentBackward", left)
+                } else {
+                    ("deleteContentForward", right)
+                };
+                self.change_text(kind, None, |t| t.delete(to));
+                return true;
+            }
+            Key::Left => left,
+            Key::Right => right,
+            Key::Up if area && !line => Motion::Up,
+            Key::Down if area && !line => Motion::Down,
+            Key::Up => Motion::Top,
+            Key::Down => Motion::Bottom,
+            Key::Home => Motion::Start,
+            Key::End => Motion::End,
+            _ => return false,
+        };
+        self.edit_caret(|t| t.move_caret(motion, mods.shift));
+        true
+    }
+
+    fn clipboard_event(&mut self, name: &str, text: &str) -> bool {
+        let Some(node) = self.input.focus else { return true };
+        self.fire(node, name, "ClipboardEvent", true, &format!("clipboardData:{}", js_string(text)), None)
+    }
+
+    // ----- caret, selection and focus ring -----
+
+    /// Marks to draw over the page.
+    pub fn overlay(&mut self) -> Overlay {
+        self.sync_edit();
+        let mut out = Overlay::default();
+        let Some(focus) = self.input.focus else { return out };
+        let Some((rect, fixed)) = self.rect_of(focus) else { return out };
+        out.fixed = fixed;
+        // Controls that the page has styled show the focus themselves.
+        let native = {
+            let v = self.view.borrow();
+            let style = v.styles.as_ref().and_then(|s| s.get(focus));
+            style.is_some_and(|s| s.rare.appearance != Appearance::None)
+        };
+        if self.input.ring || (self.input.edit.is_some() && native) {
+            out.ring = Some(rect);
+        }
+        let Some((stops, content)) = self.stops() else { return out };
+        let Some(e) = &self.input.edit else { return out };
+        let count = |offset: usize| e.text.text()[..offset].chars().count();
+        let sel = e.text.selection();
+        let within = |x: f32| x.clamp(content.x - 1.0, content.right());
+        if sel.is_empty() {
+            let s = stops[count(e.text.caret()).min(stops.len() - 1)];
+            if s.top < content.bottom() {
+                out.caret = Some(Rect::new(within(s.x), s.top, 1.0, s.height));
+            }
+            return out;
+        }
+        let (from, to) = (count(sel.start).min(stops.len() - 1), count(sel.end).min(stops.len() - 1));
+        let mut start = stops[from];
+        let mut last = start;
+        for s in &stops[from + 1..=to.max(from)] {
+            if (s.top - start.top).abs() > 1.0 {
+                out.selection.push(Rect::new(start.x, start.top, (within(last.x) - start.x).max(3.0), start.height));
+                start = *s;
+            }
+            last = *s;
+        }
+        let x = within(start.x);
+        out.selection.push(Rect::new(x, start.top, (within(last.x) - x).max(0.0), start.height));
+        out
+    }
+
+    /// Where each character of the edited field begins, taken from the glyphs
+    /// that layout paints there, and the area of the text.
+    /// SEAM: `lean_layout` knows this better.
+    fn stops(&self) -> Option<(Vec<Stop>, Rect)> {
+        let e = self.input.edit.as_ref()?;
+        let (rect, _) = self.rect_of(e.node)?;
+        let v = self.view.borrow();
+        let st = v.styles.as_ref()?.get(e.node)?.clone();
+        let content = content_box(rect, &st);
+        let size = st.text.font_size;
+        let mut pitch = 1.2 * size;
+        let line = |x: f32, middle: f32| Stop { x, top: middle - 0.6 * size, height: 1.2 * size };
+        let middle = if e.kind == TextKind::Area { content.y + 0.6 * size } else { content.y + content.height / 2.0 };
+        let align = match st.text.text_align {
+            TextAlign::Center => 0.5,
+            TextAlign::Right | TextAlign::End => 1.0,
+            _ => 0.0,
+        };
+        let start = content.x + align * content.width;
+        let text = e.text.text();
+        if text.is_empty() {
+            return Some((vec![line(start, middle)], content));
+        }
+        // The lines as painted: baseline, and the left end of every glyph.
+        let list = v.layout.as_ref()?.display_list(v.fonts.as_ref()?, rect);
+        let mut rows: Vec<(f32, Vec<f32>, f32)> = Vec::new();
+        for run in list.text_runs() {
+            let (x, y) = (rect.x + run.origin.x, rect.y + run.origin.y);
+            let glyphs = list.glyphs(run).iter().map(|g| x + g.x);
+            match rows.last_mut().filter(|r| (r.0 - y).abs() < 1.0) {
+                Some(row) => {
+                    row.1.extend(glyphs);
+                    row.2 = x + run.width;
+                }
+                None => rows.push((y, glyphs.collect(), x + run.width)),
+            }
+        }
+        if let [first, second, ..] = &rows[..] {
+            pitch = (second.0 - first.0).abs().max(1.0);
+        }
+        let mut stops = Vec::with_capacity(text.len() + 1);
+        let mut rows = rows.into_iter().peekable();
+        let mut last = line(start, middle);
+        for (i, hard) in text.split('\n').enumerate() {
+            if i > 0 {
+                stops.push(last);
+                last = Stop { x: start, top: last.top + pitch, ..last };
+            }
+            let mut left = hard.chars().count();
+            while left > 0 {
+                let Some((base, glyphs, end)) = rows.next() else { break };
+                let middle = base - 0.35 * size;
+                // Fewer glyphs than characters: white space at the end of a
+                // wrapped line, or ligatures.
+                let n = glyphs.len().min(left);
+                stops.extend(glyphs[..n].iter().map(|&x| line(x, middle)));
+                left -= n;
+                last = line(end, middle);
+                if e.kind != TextKind::Area && rows.peek().is_none() {
+                    break;
+                }
+            }
+            stops.extend(std::iter::repeat_n(last, left));
+        }
+        stops.push(last);
+        Some((stops, content))
+    }
+
+    /// Moves the caret to the character next to a point of the viewport.
+    fn place_caret(&mut self, point: (f32, f32), extend: bool) {
+        self.sync_edit();
+        let Some(node) = self.input.edit.as_ref().map(|e| e.node) else { return };
+        if self.is_dirty() {
+            self.refresh();
+        }
+        let Some((stops, _)) = self.stops() else { return };
+        let fixed = self.rect_of(node).is_some_and(|r| r.1);
+        let scroll = if fixed { (0.0, 0.0) } else { self.view.borrow().scroll };
+        let (x, y) = (point.0 + scroll.0, point.1 + scroll.1);
+        let away = |s: &Stop| {
+            let dy = (s.top - y).max(y - s.top - s.height).max(0.0);
+            (dy, (s.x - x).abs())
+        };
+        let near = stops.iter().enumerate().min_by(|a, b| {
+            let (a, b) = (away(a.1), away(b.1));
+            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+        });
+        let Some(index) = near.map(|(i, _)| i) else { return };
+        self.edit_caret(|t| {
+            let offset = t.text().char_indices().nth(index).map_or(t.text().len(), |(i, _)| i);
+            t.place(offset, extend);
+        });
+    }
+}
