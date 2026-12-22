@@ -688,28 +688,12 @@ fn line_value(id: PropertyId, w: f32, s: BorderStyle, c: Color) -> Value {
 }
 
 fn border_radius(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
-    let four = |i: &mut Parser| -> Res<[LengthPercentage; 4]> {
-        let a = p::positive(i, cx)?;
-        let b = i
-            .try_parse(|i| p::positive(i, cx))
-            .unwrap_or_else(|_| a.clone());
-        let c = i
-            .try_parse(|i| p::positive(i, cx))
-            .unwrap_or_else(|_| a.clone());
-        let d = i
-            .try_parse(|i| p::positive(i, cx))
-            .unwrap_or_else(|_| b.clone());
-        Ok([a, b, c, d])
-    };
-    let x = four(i)?;
-    let y = if slash(i) { four(i)? } else { x.clone() };
-    let [x0, x1, x2, x3] = x;
-    let [y0, y1, y2, y3] = y;
+    let [a, b, c, d] = p::corners(i, cx)?;
     out.extend([
-        Value::BorderTopLeftRadius(CornerRadius { x: x0, y: y0 }),
-        Value::BorderTopRightRadius(CornerRadius { x: x1, y: y1 }),
-        Value::BorderBottomRightRadius(CornerRadius { x: x2, y: y2 }),
-        Value::BorderBottomLeftRadius(CornerRadius { x: x3, y: y3 }),
+        Value::BorderTopLeftRadius(a),
+        Value::BorderTopRightRadius(b),
+        Value::BorderBottomRightRadius(c),
+        Value::BorderBottomLeftRadius(d),
     ]);
     Ok(())
 }

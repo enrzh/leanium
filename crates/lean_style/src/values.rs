@@ -866,6 +866,16 @@ pub struct ClipRect {
     pub left: LengthOrAuto,
 }
 
+/// `clip-path`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipPath {
+    /// `inset()` of the border box: distances from the top, right, bottom and
+    /// left, and the corners clockwise from the top left.
+    Inset([LengthPercentage; 4], [CornerRadius; 4]),
+    /// Another shape, which is not supported and does not clip.
+    Other,
+}
+
 /// `content`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
@@ -1042,6 +1052,18 @@ struct_fields! {
     Shadow { x, y, blur, spread, color, inset }
     AspectRatio { auto, ratio }
     ClipRect { top, right, bottom, left }
+}
+
+impl Field for Rc<ClipPath> {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        discriminant(&**self).hash(h);
+        if let ClipPath::Inset(sides, _) = &**self {
+            sides.iter().for_each(|s| s.feed(h));
+        }
+    }
+    fn heap(&self) -> usize {
+        16 + size_of::<ClipPath>()
+    }
 }
 
 impl Field for BackgroundImage {

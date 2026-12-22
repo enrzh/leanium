@@ -201,9 +201,14 @@ impl<'a> Cx<'a> {
 
     /// An absolute URL string for a reference in the sheet.
     pub fn url(&self, s: &str) -> Rc<str> {
-        let absolute = s.starts_with('#')
-            || s.is_empty()
-            || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+        let data = s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"));
+        if data && s.contains(['\t', '\n', '\r']) {
+            // A URL parser would drop these, and with them the only space
+            // between two attributes of a picture.
+            let kept = s.replace('\t', "%09").replace('\n', "%0A");
+            return kept.replace('\r', "%0D").into();
+        }
+        let absolute = data || s.starts_with('#') || s.is_empty();
         match &self.env.base {
             Some(base) if !absolute => base
                 .join(s)
@@ -2425,8 +2430,51 @@ pub(crate) fn filter(input: &mut Parser, _: &Cx) -> Res<Effect> {
     effect(input, false, Effect::Contains)
 }
 
-pub(crate) fn clip_path(input: &mut Parser, _: &Cx) -> Res<Effect> {
-    effect(input, true, Effect::Stacks)
+pub(crate) fn clip_path(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipPath>>> {
+    let inset = input.try_parse(|i| {
+        i.expect_function_matching("inset")?;
+        let shape = i.parse_nested_block(|i| -> Res<ClipPath> {
+            let sides = four(i, |i| length_percentage(i, cx))?;
+            let corners = match try_word(i, "round") {
+                true => corners(i, cx)?,
+                false => std::array::from_fn(|_| CornerRadius {
+                    x: LengthPercentage::ZERO,
+                    y: LengthPercentage::ZERO,
+                }),
+            };
+            Ok(ClipPath::Inset(sides, corners))
+        })?;
+        let _ = i.try_parse(|i| i.expect_ident_matching("border-box"));
+        i.expect_exhausted()?;
+        Ok(shape)
+    });
+    if let Ok(shape) = inset.map_err(|_: ParseError<()>| ()) {
+        return Ok(Some(Rc::new(shape)));
+    }
+    let other = effect(input, true, Effect::Stacks)?;
+    Ok((other != Effect::None).then(|| Rc::new(ClipPath::Other)))
+}
+
+/// One to four values for the sides or corners, clockwise.
+fn four<T: Clone>(input: &mut Parser, mut one: impl FnMut(&mut Parser) -> Res<T>) -> Res<[T; 4]> {
+    let a = one(input)?;
+    let mut or = |d: &T| input.try_parse(&mut one).unwrap_or_else(|_| d.clone());
+    let b = or(&a);
+    let c = or(&a);
+    let d = or(&b);
+    Ok([a, b, c, d])
+}
+
+/// The value of `border-radius`.
+pub(crate) fn corners(input: &mut Parser, cx: &Cx) -> Res<[CornerRadius; 4]> {
+    let x = four(input, |i| positive(i, cx))?;
+    let y = match input.try_parse(|i| i.expect_delim('/')) {
+        Ok(()) => four(input, |i| positive(i, cx))?,
+        Err(_) => x.clone(),
+    };
+    let mut pairs = x.into_iter().zip(y).map(|(x, y)| CornerRadius { x, y });
+    let mut next = || pairs.next().ok_or_else(|| ParseError::custom(()));
+    Ok([next()?, next()?, next()?, next()?])
 }
 
 pub(crate) fn will_change(input: &mut Parser, _: &Cx) -> Res<Effect> {

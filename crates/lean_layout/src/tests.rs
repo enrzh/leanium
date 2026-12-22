@@ -1513,3 +1513,29 @@ fn isolated_boxes_are_below_their_negative_layers() {
     ));
     assert_eq!(p.fills(), [RED, BLUE]);
 }
+
+#[test]
+fn clip_path_inset_cuts_painting_and_hits() {
+    let p = page(&format!(
+        "<div id=a style='clip-path:inset(5px 25% 0 round 2px);{BOX}red'></div>"
+    ));
+    let list = p.paint();
+    let clip = list.commands().iter().find_map(|c| match c {
+        Command::PushClipRoundedRect(i) => Some(list.rounded_rects()[*i as usize].rect),
+        _ => None,
+    });
+    let a = p.rect("a");
+    assert_eq!(clip, Some(Rect::new(a.x + 5.0, a.y + 5.0, 10.0, 15.0)));
+}
+
+#[test]
+fn borders_in_two_tones() {
+    let p = page("<div style='border:4px inset #808080;height:9px'></div>");
+    let list = p.paint();
+    let sides = list.commands().iter().find_map(|c| match c {
+        Command::Border(i) => Some(list.borders()[*i as usize].sides),
+        _ => None,
+    });
+    let tones = sides.map(|s| s.map(|s| s.color.r));
+    assert_eq!(tones, Some([44, 212, 212, 44]));
+}

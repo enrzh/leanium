@@ -393,8 +393,8 @@ longhands! {
         "filter" filter: Effect = Effect::None, Filter, p::filter;
         /// Only that there is one: filters are not painted.
         "backdrop-filter" backdrop_filter: Effect = Effect::None, BackdropFilter, p::filter;
-        /// Only that there is one: the box is not clipped.
-        "clip-path" clip_path: Effect = Effect::None, ClipPath, p::clip_path;
+        /// Clips the box and everything in it.
+        "clip-path" clip_path: Option<Rc<ClipPath>> = None, ClipPath, p::clip_path;
         /// What the properties that will change do to layers.
         "will-change" will_change: Effect = Effect::None, WillChange, p::will_change;
         /// Whether container queries can ask for the size of the box.
@@ -570,10 +570,11 @@ impl ComputedStyle {
     /// position.
     pub fn is_isolated(&self) -> bool {
         let r = &*self.rare;
-        let effects = [r.isolation, r.mix_blend_mode, r.clip_path, r.will_change];
+        let effects = [r.isolation, r.mix_blend_mode, r.will_change];
         r.opacity < 1.0
             || self.holds_fixed()
-            || effects != [Effect::None; 4]
+            || effects != [Effect::None; 3]
+            || r.clip_path.is_some()
             || !r.mask_image.is_empty()
     }
 

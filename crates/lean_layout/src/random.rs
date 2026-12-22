@@ -82,6 +82,7 @@ pub const PROPS: &[&str] = &[
     "position:sticky",
     "text-indent:40px",
     "clip:rect(0,5px,5px,0)",
+    "clip-path:inset(3px 10%)",
     "column-count:3",
     "columns:90px;column-rule:2px solid",
     "font-variant:small-caps",

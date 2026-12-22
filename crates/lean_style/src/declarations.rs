@@ -287,6 +287,16 @@ impl<'i> DeclarationParser<'i> for BodyParser<'_> {
     }
 }
 
+/// Whether a value of these properties is nothing that would be missed.
+fn is_done(text: &str) -> bool {
+    let text = text.trim_start();
+    let starts = |s: &str| {
+        text.get(..s.len())
+            .is_some_and(|t| t.eq_ignore_ascii_case(s))
+    };
+    ["none", "normal", "inset("].iter().any(|s| starts(s))
+}
+
 /// Effects that are not painted; they only change the order of layers and
 /// where fixed boxes belong.
 fn only_stacks(name: &str) -> bool {
@@ -309,7 +319,7 @@ pub(crate) fn parse_declaration(
     while input.next_including_whitespace_and_comments().is_ok() {}
     let text = input.slice_from(start);
     if builder.add(name, text) {
-        if builder.collect_dropped && only_stacks(name) && !text.trim().starts_with("none") {
+        if builder.collect_dropped && only_stacks(name) && !is_done(text) {
             let dropped = (true, name.into(), text.trim().into());
             builder.dropped.push(dropped);
         }

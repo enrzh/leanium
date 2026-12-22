@@ -22,16 +22,6 @@ pub fn color(c: lean_style::Color, st: &ComputedStyle) -> Color {
     Color::rgba(c.r, c.g, c.b, c.a)
 }
 
-fn lighter(c: Color, k: f32) -> Color {
-    let f = |v: u8| (f32::from(v) + (255.0 - f32::from(v)) * k) as u8;
-    Color::rgba(f(c.r), f(c.g), f(c.b), c.a)
-}
-
-fn darker(c: Color, k: f32) -> Color {
-    let f = |v: u8| (f32::from(v) * (1.0 - k)) as u8;
-    Color::rgba(f(c.r), f(c.g), f(c.b), c.a)
-}
-
 pub fn intersect(a: Rect, b: Rect) -> Option<Rect> {
     let (x, y) = (a.x.max(b.x), a.y.max(b.y));
     let (r, q) = (a.right().min(b.right()), a.bottom().min(b.bottom()));
@@ -50,6 +40,25 @@ fn shrink(r: Rect, by: [f32; 4]) -> Rect {
 /// Corner radii of a border box, reduced so that they fit.
 pub fn radii(st: &ComputedStyle, r: Rect) -> CornerRadii {
     let v = &st.visual;
+    let out = fitting(
+        [
+            &v.border_top_left_radius,
+            &v.border_top_right_radius,
+            &v.border_bottom_right_radius,
+            &v.border_bottom_left_radius,
+        ],
+        r,
+        r,
+    );
+    if out.is_zero() && st.rare.appearance != Appearance::None && untouched(st) {
+        return CornerRadii::uniform(4.0f32.min(r.height / 2.0).min(r.width / 2.0));
+    }
+    out
+}
+
+/// Corners, clockwise from the top left, scaled down so that they fit into
+/// `room`. Percentages are those of `r`.
+pub fn fitting(corners: [&lean_style::CornerRadius; 4], r: Rect, room: Rect) -> CornerRadii {
     let corner = |c: &lean_style::CornerRadius| {
         let (x, y) = (
             finite(c.x.resolve(r.width)).max(0.0),
@@ -62,22 +71,19 @@ pub fn radii(st: &ComputedStyle, r: Rect) -> CornerRadii {
         }
     };
     let mut out = CornerRadii {
-        top_left: corner(&v.border_top_left_radius),
-        top_right: corner(&v.border_top_right_radius),
-        bottom_right: corner(&v.border_bottom_right_radius),
-        bottom_left: corner(&v.border_bottom_left_radius),
+        top_left: corner(corners[0]),
+        top_right: corner(corners[1]),
+        bottom_right: corner(corners[2]),
+        bottom_left: corner(corners[3]),
     };
     if out.is_zero() {
-        if st.rare.appearance != Appearance::None && untouched(st) {
-            return CornerRadii::uniform(4.0f32.min(r.height / 2.0).min(r.width / 2.0));
-        }
         return out;
     }
     let fit = |a: f32, b: f32, room: f32| if a + b > room { room / (a + b) } else { 1.0 };
-    let k = fit(out.top_left.0, out.top_right.0, r.width)
-        .min(fit(out.bottom_left.0, out.bottom_right.0, r.width))
-        .min(fit(out.top_left.1, out.bottom_left.1, r.height))
-        .min(fit(out.top_right.1, out.bottom_right.1, r.height));
+    let k = fit(out.top_left.0, out.top_right.0, room.width)
+        .min(fit(out.bottom_left.0, out.bottom_right.0, room.width))
+        .min(fit(out.top_left.1, out.bottom_left.1, room.height))
+        .min(fit(out.top_right.1, out.bottom_right.1, room.height));
     if k < 1.0 {
         for c in [
             &mut out.top_left,
@@ -633,12 +639,31 @@ fn border_side(width: f32, style: BorderStyle, c: Color, side: u8) -> BorderSide
     BorderSide::new(width, c, line)
 }
 
-/// The two tones of `inset` and `outset`.
+/// The two tones of `inset` and `outset`. The specifications leave them open;
+/// these are the usual ones: a third of the range apart, brighter for colors
+/// that are too dark for that.
 fn shade(c: Color, dark: bool) -> Color {
-    let black = c.r < 32 && c.g < 32 && c.b < 32;
-    match (dark, black) {
-        (true, false) => darker(c, 0.35),
-        (false, true) => lighter(c, 0.35),
-        _ => c,
+    const STEP: f32 = 84.0;
+    let most = f32::from(c.r.max(c.g).max(c.b));
+    if most < 64.0 {
+        let by = if dark { STEP as u8 } else { 2 * STEP as u8 };
+        return Color {
+            r: c.r + by,
+            g: c.g + by,
+            b: c.b + by,
+            a: c.a,
+        };
+    }
+    let to = match dark {
+        true => (most - STEP).max(0.0),
+        false if most > 230.0 => most,
+        false => (most + STEP).min(255.0),
+    };
+    let f = |v: u8| (f32::from(v) * to / most).round() as u8;
+    Color {
+        r: f(c.r),
+        g: f(c.g),
+        b: f(c.b),
+        a: c.a,
     }
 }

@@ -184,6 +184,30 @@ impl<'a> Painter<'a> {
             .push_clip_rounded_rect(area, inner_radii(radii(st, r), by));
     }
 
+    /// Clips to the `clip-path`, if there is one.
+    fn clip_path(&mut self, id: u32, r: Rect) -> bool {
+        let st = self.st(id);
+        let Some(lean_style::ClipPath::Inset(by, corners)) = st.rare.clip_path.as_deref() else {
+            return false;
+        };
+        let across = |i: usize| finite(by[i].resolve(r.width));
+        let down = |i: usize| finite(by[i].resolve(r.height));
+        let area = Rect::new(
+            r.x + across(3),
+            r.y + down(0),
+            (r.width - across(1) - across(3)).max(0.0),
+            (r.height - down(0) - down(2)).max(0.0),
+        );
+        match &mut self.probe {
+            Some(p) => p.enter(area),
+            None => {
+                let round = crate::paint_box::fitting(corners.each_ref(), r, area);
+                self.list.push_clip_rounded_rect(area, round);
+            }
+        }
+        true
+    }
+
     fn unclip(&mut self) {
         match &mut self.probe {
             Some(p) => p.leave(),
@@ -500,10 +524,14 @@ impl<'a> Painter<'a> {
         deep(|| {
             let b = *self.t.b(id);
             let r = self.rect(id, x, y);
+            let shaped = self.clip_path(id, r);
             self.decorate(id, r, WHOLE);
             let clip = b.has(CLIP);
             let layers = self.layers(id);
             if clip && layers.is_empty() && intersect(r, self.visible).is_none() {
+                if shaped {
+                    self.unclip();
+                }
                 return;
             }
             if clip {
@@ -527,6 +555,9 @@ impl<'a> Painter<'a> {
             }
             if self.st(id).rare.outline_width > 0.0 {
                 self.outline(id, r);
+            }
+            if shaped {
+                self.unclip();
             }
         });
     }
@@ -961,9 +992,10 @@ impl<'a> Painter<'a> {
         let style = if m.style == NONE { b.style } else { m.style };
         let font = self.font(style);
         let ink = color(lean_style::Color::Current, &self.r.styles[style as usize]);
-        // Shapes are a third of an em wide and half an em from the text.
-        let d = (font.size * 0.35).round().max(3.0);
-        let gap = font.size * 0.5;
+        // Shapes are nearly a third of an em wide; small ones keep more of a
+        // distance from the text.
+        let d = (font.size * 0.31).round().max(3.0);
+        let gap = font.size * 0.31 + 3.2;
         let beside = |w: f32, gap: f32| if rtl { x + b.w + gap } else { x - gap - w };
         let shape = Rect::new(
             beside(d, gap).round(),

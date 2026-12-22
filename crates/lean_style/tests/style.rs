@@ -1836,6 +1836,7 @@ fn effects_make_stacking_contexts() {
     for css in [
         "isolation: isolate",
         "mix-blend-mode: multiply",
+        "clip-path: inset(1px 5% round 3px / 2px 1px) border-box",
         "clip-path: polygon(0 0, 1px 1px) border-box",
         "will-change: color, opacity",
         "opacity: .5",
@@ -1892,4 +1893,11 @@ fn math_functions() {
     ] {
         let _ = p(v);
     }
+}
+
+#[test]
+fn data_urls_keep_their_white_space() {
+    let p = sheet("#x { background-image: url('data:image/svg+xml,<svg \\\n\twidth=\"1\">') }");
+    let want = BackgroundImage::Url("data:image/svg+xml,<svg %09width=\"1\">".into());
+    assert_eq!(p.style("x").visual.background_image[..], [want]);
 }
