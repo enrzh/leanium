@@ -6,3 +6,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Font discovery, CSS matching and per-script fallback (CoreText, fontconfig, DirectWrite).
+fontique = "0.14"
+# HarfBuzz-compatible shaping. Shares its `Font` type with skrifa.
+harfrust = "0.16"
+# Glyph outlines, metrics and embedded bitmap glyphs.
+skrifa = "0.50"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+unicode-bidi = "0.3"
+unicode-segmentation = "1"

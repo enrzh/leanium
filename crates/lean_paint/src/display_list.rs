@@ -1,0 +1,627 @@
+//! The display list: a flat list of small paint commands.
+//!
+//! [`Command`] stays at 24 bytes. Anything larger (text runs, borders,
+//! gradients, ...) sits in a side table of its kind, and all glyphs share one
+//! buffer.
+
+use crate::fonts::FontId;
+use crate::geometry::{Affine, Color, CornerRadii, Point, Rect};
+use crate::images::ImageId;
+use crate::shape::ShapedRun;
+use std::ops::BitOr;
+
+/// One paint command. Numbers in tuple variants index the side table that the
+/// matching accessor of [`DisplayList`] reads.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Command {
+    /// Fills a rectangle, snapped to device pixels.
+    FillRect(Rect, Color),
+    /// Fills entry `.0` of [`DisplayList::rounded_rects`].
+    FillRoundedRect(u32, Color),
+    /// Draws entry `.0` of [`DisplayList::borders`].
+    Border(u32),
+    /// Draws entry `.0` of [`DisplayList::text_runs`].
+    TextRun(u32),
+    /// Draws entry `.0` of [`DisplayList::images`].
+    Image(u32),
+    /// Draws entry `.0` of [`DisplayList::gradients`].
+    LinearGradient(u32),
+    /// Draws entry `.0` of [`DisplayList::shadows`].
+    BoxShadow(u32),
+    /// Intersects the clip with a rectangle.
+    PushClipRect(Rect),
+    /// Intersects the clip with entry `.0` of [`DisplayList::rounded_rects`].
+    PushClipRoundedRect(u32),
+    /// Undoes the last clip.
+    PopClip,
+    /// Starts a group that is composited with this opacity.
+    PushOpacity(f32),
+    /// Composites the last group.
+    PopLayer,
+    /// Applies entry `.0` of [`DisplayList::transforms`] inside the current transform.
+    PushTransform(u32),
+    /// Undoes the last transform.
+    PopTransform,
+}
+
+/// A rectangle with rounded corners.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RoundedRect {
+    /// The box.
+    pub rect: Rect,
+    /// Its corner radii.
+    pub radii: CornerRadii,
+}
+
+/// How a border side or a text decoration line is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LineStyle {
+    /// One continuous line.
+    #[default]
+    Solid,
+    /// Dashes.
+    Dashed,
+    /// Dots.
+    Dotted,
+    /// Two parallel lines.
+    Double,
+    /// A wave. Only for text decorations; borders draw it solid.
+    Wavy,
+}
+
+/// One side of a border. A width of zero means no border on that side.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct BorderSide {
+    /// Width in CSS pixels.
+    pub width: f32,
+    /// Colour.
+    pub color: Color,
+    /// Style.
+    pub style: LineStyle,
+}
+
+impl BorderSide {
+    /// Creates a border side.
+    pub const fn new(width: f32, color: Color, style: LineStyle) -> Self {
+        Self {
+            width,
+            color,
+            style,
+        }
+    }
+}
+
+/// A box border, drawn inside `rect`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Border {
+    /// The border box.
+    pub rect: Rect,
+    /// Outer corner radii.
+    pub radii: CornerRadii,
+    /// Top, right, bottom and left sides.
+    pub sides: [BorderSide; 4],
+}
+
+/// A glyph and its offset from the run's baseline origin.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct PositionedGlyph {
+    /// Horizontal offset.
+    pub x: f32,
+    /// Vertical offset, positive is down.
+    pub y: f32,
+    /// Glyph id in the run's font.
+    pub id: u16,
+}
+
+/// Which decoration lines to draw. Combine with `|`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct DecorationLines(u8);
+
+impl DecorationLines {
+    /// No line.
+    pub const NONE: Self = Self(0);
+    /// A line under the text.
+    pub const UNDERLINE: Self = Self(1);
+    /// A line over the text.
+    pub const OVERLINE: Self = Self(2);
+    /// A line through the text.
+    pub const LINE_THROUGH: Self = Self(4);
+
+    /// True if all lines in `other` are set.
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for DecorationLines {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// Text decoration for a run. Positions come from the font.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Decoration {
+    /// The lines to draw.
+    pub lines: DecorationLines,
+    /// Their colour.
+    pub color: Color,
+    /// Their style.
+    pub style: LineStyle,
+    /// Thickness in CSS pixels, or `None` to use the font's.
+    pub thickness: Option<f32>,
+}
+
+/// A run of glyphs in one font, size and colour.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextRun {
+    /// The font.
+    pub font: FontId,
+    /// Font size in CSS pixels.
+    pub size: f32,
+    /// Text colour. Colour glyphs only use its alpha.
+    pub color: Color,
+    /// Left end of the baseline.
+    pub origin: Point,
+    /// Total advance; the length of decoration lines.
+    pub width: f32,
+    pub(crate) glyph_start: u32,
+    pub(crate) glyph_len: u32,
+    /// Smallest and largest glyph offset, for culling.
+    pub(crate) min: Point,
+    pub(crate) max: Point,
+    /// Index into the decoration table, or `u32::MAX`.
+    pub(crate) decoration: u32,
+}
+
+/// How image pixels are filtered when scaled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Sampling {
+    /// Smooth scaling (CSS `image-rendering: auto`).
+    #[default]
+    Smooth,
+    /// Nearest neighbour (CSS `image-rendering: pixelated`).
+    Pixelated,
+}
+
+/// An image placement.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct ImageDraw {
+    /// The image.
+    pub image: ImageId,
+    /// Where to draw it.
+    pub dest: Rect,
+    /// The part to draw in image pixels, or `None` for all of it.
+    pub src: Option<Rect>,
+    /// The filter.
+    pub sampling: Sampling,
+}
+
+/// A gradient colour stop.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct GradientStop {
+    /// Position along the gradient line; 0 is the start and 1 the end.
+    pub offset: f32,
+    /// Colour at that position.
+    pub color: Color,
+}
+
+/// A linear gradient that fills `rect`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct LinearGradient {
+    /// The filled box.
+    pub rect: Rect,
+    /// Start of the gradient line.
+    pub start: Point,
+    /// End of the gradient line.
+    pub end: Point,
+    pub(crate) stop_start: u32,
+    pub(crate) stop_len: u32,
+}
+
+/// An outer box shadow. It is not drawn under the box itself.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct BoxShadow {
+    /// The border box that casts the shadow.
+    pub rect: Rect,
+    /// The corner radii of that box.
+    pub radii: CornerRadii,
+    /// Shadow offset.
+    pub offset: Point,
+    /// CSS blur radius; the Gaussian's standard deviation is half of it.
+    pub blur: f32,
+    /// How far the shadow grows beyond the box.
+    pub spread: f32,
+    /// Shadow colour.
+    pub color: Color,
+}
+
+/// A recorded page or fragment, in CSS pixels with y pointing down.
+///
+/// Pushes and pops should balance. Extra pops are ignored, and open groups
+/// are closed at the end of the list.
+#[derive(Clone, Debug, Default)]
+pub struct DisplayList {
+    commands: Vec<Command>,
+    rounded: Vec<RoundedRect>,
+    borders: Vec<Border>,
+    texts: Vec<TextRun>,
+    glyphs: Vec<PositionedGlyph>,
+    decorations: Vec<Decoration>,
+    images: Vec<ImageDraw>,
+    gradients: Vec<LinearGradient>,
+    stops: Vec<GradientStop>,
+    shadows: Vec<BoxShadow>,
+    transforms: Vec<Affine>,
+}
+
+/// Appends and returns the index. Beyond 1 MB the vector grows by 1 MB at a
+/// time instead of doubling.
+fn push<T>(vec: &mut Vec<T>, item: T) -> u32 {
+    const CHUNK: usize = 1 << 20;
+    let size = size_of::<T>();
+    if vec.len() == vec.capacity() && vec.len() * size >= CHUNK {
+        vec.reserve_exact(CHUNK / size);
+    }
+    vec.push(item);
+    (vec.len() - 1) as u32
+}
+
+impl DisplayList {
+    /// Creates an empty list.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fills a rectangle.
+    pub fn fill_rect(&mut self, rect: Rect, color: Color) {
+        push(&mut self.commands, Command::FillRect(rect, color));
+    }
+
+    /// Fills a rounded rectangle; becomes a plain one if no corner is rounded.
+    pub fn fill_rounded_rect(&mut self, rect: Rect, radii: CornerRadii, color: Color) {
+        if radii.is_zero() {
+            return self.fill_rect(rect, color);
+        }
+        let i = push(&mut self.rounded, RoundedRect { rect, radii });
+        push(&mut self.commands, Command::FillRoundedRect(i, color));
+    }
+
+    /// Draws a border.
+    pub fn border(&mut self, border: Border) {
+        let i = push(&mut self.borders, border);
+        push(&mut self.commands, Command::Border(i));
+    }
+
+    /// Draws a shaped run with its baseline starting at `origin`.
+    ///
+    /// Move `origin.x` by [`ShapedRun::advance`] for the next run on the line.
+    pub fn shaped_run(
+        &mut self,
+        run: &ShapedRun,
+        origin: Point,
+        color: Color,
+        decoration: Option<Decoration>,
+    ) {
+        let mut pen = 0.0;
+        let glyphs = run.glyphs.iter().map(|g| {
+            let out = PositionedGlyph {
+                x: pen + g.x_offset,
+                y: g.y_offset,
+                id: g.id,
+            };
+            pen += g.x_advance;
+            out
+        });
+        self.text_run(
+            run.font_id,
+            run.size_px,
+            color,
+            origin,
+            run.advance,
+            glyphs,
+            decoration,
+        );
+    }
+
+    /// Draws glyphs that the caller has positioned. `width` is the length of
+    /// the decoration lines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_run(
+        &mut self,
+        font: FontId,
+        size: f32,
+        color: Color,
+        origin: Point,
+        width: f32,
+        glyphs: impl IntoIterator<Item = PositionedGlyph>,
+        decoration: Option<Decoration>,
+    ) {
+        let glyph_start = self.glyphs.len() as u32;
+        let (mut min, mut max) = (Point::default(), Point::default());
+        for g in glyphs {
+            min = Point::new(min.x.min(g.x), min.y.min(g.y));
+            max = Point::new(max.x.max(g.x), max.y.max(g.y));
+            push(&mut self.glyphs, g);
+        }
+        let decoration = decoration.map_or(u32::MAX, |d| push(&mut self.decorations, d));
+        let i = push(
+            &mut self.texts,
+            TextRun {
+                font,
+                size,
+                color,
+                origin,
+                width,
+                glyph_start,
+                glyph_len: self.glyphs.len() as u32 - glyph_start,
+                min,
+                max,
+                decoration,
+            },
+        );
+        push(&mut self.commands, Command::TextRun(i));
+    }
+
+    /// Draws an image, or the part `src` of it, scaled to `dest`.
+    pub fn image(&mut self, image: ImageId, dest: Rect, src: Option<Rect>, sampling: Sampling) {
+        let i = push(
+            &mut self.images,
+            ImageDraw {
+                image,
+                dest,
+                src,
+                sampling,
+            },
+        );
+        push(&mut self.commands, Command::Image(i));
+    }
+
+    /// Fills `rect` with a gradient from `start` to `end`. See
+    /// [`linear_gradient_line`] for the CSS angle rules.
+    pub fn linear_gradient(
+        &mut self,
+        rect: Rect,
+        start: Point,
+        end: Point,
+        stops: &[GradientStop],
+    ) {
+        let stop_start = self.stops.len() as u32;
+        for s in stops {
+            push(&mut self.stops, *s);
+        }
+        let i = push(
+            &mut self.gradients,
+            LinearGradient {
+                rect,
+                start,
+                end,
+                stop_start,
+                stop_len: stops.len() as u32,
+            },
+        );
+        push(&mut self.commands, Command::LinearGradient(i));
+    }
+
+    /// Draws an outer box shadow.
+    pub fn box_shadow(&mut self, shadow: BoxShadow) {
+        let i = push(&mut self.shadows, shadow);
+        push(&mut self.commands, Command::BoxShadow(i));
+    }
+
+    /// Clips to a rectangle until [`pop_clip`](Self::pop_clip).
+    pub fn push_clip_rect(&mut self, rect: Rect) {
+        push(&mut self.commands, Command::PushClipRect(rect));
+    }
+
+    /// Clips to a rounded rectangle until [`pop_clip`](Self::pop_clip).
+    pub fn push_clip_rounded_rect(&mut self, rect: Rect, radii: CornerRadii) {
+        if radii.is_zero() {
+            return self.push_clip_rect(rect);
+        }
+        let i = push(&mut self.rounded, RoundedRect { rect, radii });
+        push(&mut self.commands, Command::PushClipRoundedRect(i));
+    }
+
+    /// Undoes the last clip.
+    pub fn pop_clip(&mut self) {
+        push(&mut self.commands, Command::PopClip);
+    }
+
+    /// Starts a group with this opacity until [`pop_layer`](Self::pop_layer).
+    pub fn push_opacity(&mut self, opacity: f32) {
+        push(&mut self.commands, Command::PushOpacity(opacity));
+    }
+
+    /// Ends the last opacity group.
+    pub fn pop_layer(&mut self) {
+        push(&mut self.commands, Command::PopLayer);
+    }
+
+    /// Applies a transform until [`pop_transform`](Self::pop_transform). It
+    /// maps the coordinates of the enclosed commands to the current ones.
+    pub fn push_transform(&mut self, transform: Affine) {
+        let i = push(&mut self.transforms, transform);
+        push(&mut self.commands, Command::PushTransform(i));
+    }
+
+    /// Undoes the last transform.
+    pub fn pop_transform(&mut self) {
+        push(&mut self.commands, Command::PopTransform);
+    }
+
+    /// The commands in paint order.
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// True if nothing was recorded.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// Side table for rounded fills and clips.
+    pub fn rounded_rects(&self) -> &[RoundedRect] {
+        &self.rounded
+    }
+
+    /// Side table for borders.
+    pub fn borders(&self) -> &[Border] {
+        &self.borders
+    }
+
+    /// Side table for text runs.
+    pub fn text_runs(&self) -> &[TextRun] {
+        &self.texts
+    }
+
+    /// The glyphs of a run from [`text_runs`](Self::text_runs).
+    pub fn glyphs(&self, run: &TextRun) -> &[PositionedGlyph] {
+        let start = run.glyph_start as usize;
+        self.glyphs
+            .get(start..start + run.glyph_len as usize)
+            .unwrap_or_default()
+    }
+
+    /// The decoration of a run, if it has one.
+    pub fn decoration(&self, run: &TextRun) -> Option<&Decoration> {
+        self.decorations.get(run.decoration as usize)
+    }
+
+    /// Side table for images.
+    pub fn images(&self) -> &[ImageDraw] {
+        &self.images
+    }
+
+    /// Side table for gradients.
+    pub fn gradients(&self) -> &[LinearGradient] {
+        &self.gradients
+    }
+
+    /// The stops of a gradient from [`gradients`](Self::gradients).
+    pub fn stops(&self, gradient: &LinearGradient) -> &[GradientStop] {
+        let start = gradient.stop_start as usize;
+        self.stops
+            .get(start..start + gradient.stop_len as usize)
+            .unwrap_or_default()
+    }
+
+    /// Side table for shadows.
+    pub fn shadows(&self) -> &[BoxShadow] {
+        &self.shadows
+    }
+
+    /// Side table for transforms.
+    pub fn transforms(&self) -> &[Affine] {
+        &self.transforms
+    }
+
+    /// Releases spare capacity. Call it once the list is complete.
+    pub fn shrink_to_fit(&mut self) {
+        self.commands.shrink_to_fit();
+        self.rounded.shrink_to_fit();
+        self.borders.shrink_to_fit();
+        self.texts.shrink_to_fit();
+        self.glyphs.shrink_to_fit();
+        self.decorations.shrink_to_fit();
+        self.images.shrink_to_fit();
+        self.gradients.shrink_to_fit();
+        self.stops.shrink_to_fit();
+        self.shadows.shrink_to_fit();
+        self.transforms.shrink_to_fit();
+    }
+
+    /// Heap bytes held by the list.
+    pub fn memory_usage(&self) -> usize {
+        fn bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        bytes(&self.commands)
+            + bytes(&self.rounded)
+            + bytes(&self.borders)
+            + bytes(&self.texts)
+            + bytes(&self.glyphs)
+            + bytes(&self.decorations)
+            + bytes(&self.images)
+            + bytes(&self.gradients)
+            + bytes(&self.stops)
+            + bytes(&self.shadows)
+            + bytes(&self.transforms)
+    }
+
+    /// Area a drawing command can touch, in its own coordinates. `None` for
+    /// commands that only change state.
+    pub(crate) fn bounds(&self, command: &Command) -> Option<Rect> {
+        Some(match *command {
+            Command::FillRect(rect, _) => rect,
+            Command::FillRoundedRect(i, _) => self.rounded.get(i as usize)?.rect,
+            Command::Border(i) => self.borders.get(i as usize)?.rect,
+            Command::TextRun(i) => {
+                let t = self.texts.get(i as usize)?;
+                // Glyph ink rarely leaves two ems around its origin.
+                let pad = t.size * 2.0;
+                Rect::from_edges(
+                    t.origin.x + t.min.x - pad,
+                    t.origin.y + t.min.y - pad,
+                    t.origin.x + t.max.x.max(t.width) + pad,
+                    t.origin.y + t.max.y + pad,
+                )
+            }
+            Command::Image(i) => self.images.get(i as usize)?.dest,
+            Command::LinearGradient(i) => self.gradients.get(i as usize)?.rect,
+            Command::BoxShadow(i) => {
+                let s = self.shadows.get(i as usize)?;
+                let r = s.rect.inflate(s.spread + s.blur.max(0.0) * 1.5 + 2.0);
+                Rect::new(r.x + s.offset.x, r.y + s.offset.y, r.width, r.height)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// The gradient line for a CSS angle (0 points up, 90 points right), sized so
+/// that the corners get the end colours (CSS Images 3 section 3.1.1).
+pub fn linear_gradient_line(rect: Rect, degrees: f32) -> (Point, Point) {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let half = (rect.width * sin).abs() / 2.0 + (rect.height * cos).abs() / 2.0;
+    let (cx, cy) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+    (
+        Point::new(cx - sin * half, cy + cos * half),
+        Point::new(cx + sin * half, cy - cos * half),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_size_is_pinned() {
+        // Rect (16) + Color (4) + tag, rounded up to the f32 alignment.
+        assert_eq!(size_of::<Command>(), 24);
+        assert_eq!(size_of::<PositionedGlyph>(), 12);
+        assert!(size_of::<TextRun>() <= 56);
+    }
+
+    #[test]
+    fn growth_is_linear_past_one_megabyte() {
+        let mut list = DisplayList::new();
+        for i in 0..200_000 {
+            list.fill_rect(Rect::new(i as f32, 0.0, 1.0, 1.0), Color::BLACK);
+        }
+        let used = 200_000 * size_of::<Command>();
+        assert!(list.memory_usage() - used <= 1 << 20);
+        list.shrink_to_fit();
+        assert_eq!(list.memory_usage(), used);
+    }
+
+    #[test]
+    fn gradient_line_follows_css() {
+        let r = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let (s, e) = linear_gradient_line(r, 90.0);
+        assert!((s.x - 0.0).abs() < 1e-3 && (e.x - 100.0).abs() < 1e-3);
+        let (s, e) = linear_gradient_line(r, 180.0);
+        assert!((s.y - 0.0).abs() < 1e-3 && (e.y - 50.0).abs() < 1e-3);
+    }
+}

@@ -1,0 +1,808 @@
+//! Font discovery, CSS matching, per-character fallback and font loading.
+//!
+//! A [`FontId`] names a face plus its synthesised settings (weight axis, fake
+//! bold, slant). Ids stay valid for the life of the context. The font data
+//! behind an id is memory-mapped on demand and dropped again under budget
+//! pressure, so only the small record per id is permanent.
+
+use crate::glyphs::GlyphCache;
+use fontique::{
+    Attributes, Blob, Collection, CollectionOptions, FallbackKey, FamilyId, FontInfoOverride,
+    FontStyle, FontWeight, FontWidth, Language, ScriptExt, SourceCache, SourceCacheOptions,
+};
+use harfrust::{Buffer, ShapePlan};
+use skrifa::Font;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Identifies a face with its synthesised settings inside one [`FontContext`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct FontId(pub(crate) u32);
+
+/// A CSS generic font family.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum GenericFamily {
+    /// `serif`
+    Serif,
+    /// `sans-serif`
+    SansSerif,
+    /// `monospace` and `ui-monospace`
+    Monospace,
+    /// `cursive`
+    Cursive,
+    /// `fantasy`
+    Fantasy,
+    /// `system-ui`, `ui-sans-serif`
+    SystemUi,
+    /// `emoji`
+    Emoji,
+    /// `math`
+    Math,
+}
+
+/// One entry of a CSS `font-family` list.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum FontFamily {
+    /// A family name, matched without regard to case.
+    Named(String),
+    /// A generic family.
+    Generic(GenericFamily),
+}
+
+impl FontFamily {
+    /// Parses one unquoted list entry: a generic keyword or a family name.
+    ///
+    /// Quoted names are never keywords in CSS; use [`FontFamily::Named`] for them.
+    pub fn from_css(name: &str) -> Self {
+        use GenericFamily::*;
+        let generic = match name.trim().to_ascii_lowercase().as_str() {
+            "serif" | "ui-serif" => Serif,
+            "sans-serif" => SansSerif,
+            "monospace" | "ui-monospace" => Monospace,
+            "cursive" => Cursive,
+            "fantasy" => Fantasy,
+            "system-ui" | "ui-sans-serif" | "ui-rounded" | "-apple-system"
+            | "blinkmacsystemfont" => SystemUi,
+            "emoji" => Emoji,
+            "math" => Math,
+            _ => return Self::Named(name.trim().to_owned()),
+        };
+        Self::Generic(generic)
+    }
+}
+
+/// What CSS asks for: families, weight, slant and language.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct FontRequest {
+    /// Families in order of preference. Serif is the last resort.
+    pub families: Vec<FontFamily>,
+    /// `font-weight`, 1 to 1000.
+    pub weight: u16,
+    /// True for `font-style: italic` or `oblique`.
+    pub italic: bool,
+    /// BCP 47 content language, such as `de` or `zh-Hant`. It picks between
+    /// Han fallback fonts and language-specific glyph forms.
+    pub lang: Option<Box<str>>,
+}
+
+impl Default for FontRequest {
+    fn default() -> Self {
+        Self::new([FontFamily::Generic(GenericFamily::Serif)])
+    }
+}
+
+impl FontRequest {
+    /// A regular-weight, upright request.
+    pub fn new(families: impl IntoIterator<Item = FontFamily>) -> Self {
+        Self {
+            families: families.into_iter().collect(),
+            weight: 400,
+            italic: false,
+            lang: None,
+        }
+    }
+
+    /// Sets the weight.
+    pub fn with_weight(mut self, weight: u16) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    /// Sets italic.
+    pub fn with_italic(mut self, italic: bool) -> Self {
+        self.italic = italic;
+        self
+    }
+}
+
+/// Font-wide measures scaled to a size, in CSS pixels.
+///
+/// Offsets count downwards from the baseline, so a strikeout is negative.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct FontMetrics {
+    /// Height above the baseline, positive.
+    pub ascent: f32,
+    /// Depth below the baseline, positive.
+    pub descent: f32,
+    /// Extra space between lines.
+    pub line_gap: f32,
+    /// Height of a lowercase x (the `ex` unit).
+    pub x_height: f32,
+    /// Height of capitals.
+    pub cap_height: f32,
+    /// Centre of the underline.
+    pub underline_offset: f32,
+    /// Thickness of the underline.
+    pub underline_thickness: f32,
+    /// Centre of the strikeout line.
+    pub strikeout_offset: f32,
+    /// Thickness of the strikeout line.
+    pub strikeout_thickness: f32,
+}
+
+/// Cache limits of a [`FontContext`].
+#[derive(Clone, Copy, Debug)]
+pub struct FontBudget {
+    /// Mapped font files. These are clean, file-backed pages that the OS can
+    /// drop, so this bounds address space more than physical memory. The font
+    /// in use always stays loaded, even if it alone is larger.
+    pub mapped_font_bytes: usize,
+    /// Faces kept parsed at once. Bounds the heap used by shaping tables.
+    pub loaded_fonts: usize,
+    /// Rasterised glyphs.
+    pub glyph_bytes: usize,
+}
+
+impl Default for FontBudget {
+    fn default() -> Self {
+        Self {
+            mapped_font_bytes: 256 << 20,
+            loaded_fonts: 24,
+            glyph_bytes: 2 << 20,
+        }
+    }
+}
+
+/// Bytes held by a [`FontContext`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FontMemory {
+    /// Font files currently mapped (file-backed, not heap).
+    pub mapped_font_bytes: usize,
+    /// Fonts registered from memory (heap).
+    pub registered_font_bytes: usize,
+    /// Rasterised glyphs (heap).
+    pub glyph_cache_bytes: usize,
+    /// Font records and fallback tables (heap, estimated). Excludes the
+    /// system font index and parsed shaping tables, which the font crates own.
+    pub lookup_bytes: usize,
+}
+
+/// Finds, loads, shapes with and rasterises fonts.
+///
+/// Methods take `&self`; the caches use interior mutability. The type is
+/// `Send` but not `Sync`, so use one context per thread.
+pub struct FontContext {
+    pub(crate) inner: RefCell<Inner>,
+    pub(crate) glyphs: RefCell<GlyphCache>,
+}
+
+/// Everything needed to load a face again after eviction.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RecordKey {
+    family: FamilyId,
+    index: usize,
+    /// Axis settings as tag and `f32` bits.
+    axes: Vec<([u8; 4], u32)>,
+    embolden: bool,
+    skew: i8,
+}
+
+pub(crate) struct Record {
+    key: RecordKey,
+    /// Range of the optical size axis, if the face has one that is not set yet.
+    opsz: Option<(f32, f32)>,
+}
+
+pub(crate) struct Loaded {
+    pub font: Font,
+    /// Recently used shaping plans, oldest first.
+    pub plans: Vec<Arc<ShapePlan>>,
+    pub plan_features: Vec<u8>,
+    bytes: usize,
+    used: u64,
+}
+
+/// A resolved request.
+pub(crate) struct Stack {
+    request: FontRequest,
+    pub lang: Option<harfrust::Language>,
+    fonts: Vec<FontId>,
+    /// Characters that needed a search, with their result.
+    chars: HashMap<char, FontId>,
+    /// Whether the first font has all of printable ASCII, once known.
+    ascii: Option<bool>,
+}
+
+pub(crate) struct Inner {
+    collection: Collection,
+    sources: SourceCache,
+    records: Vec<Record>,
+    ids: HashMap<RecordKey, FontId>,
+    loaded: HashMap<FontId, Loaded>,
+    loaded_bytes: usize,
+    registered_bytes: usize,
+    clock: u64,
+    budget: FontBudget,
+    stacks: Vec<Stack>,
+    stack_index: HashMap<FontRequest, usize>,
+    /// Reused between shaping calls.
+    pub buffer: Option<Buffer>,
+}
+
+/// Fallback results kept per stack before starting over.
+const MAX_CACHED_CHARS: usize = 4096;
+/// Resolved requests kept before starting over.
+const MAX_STACKS: usize = 512;
+
+/// Fonts with wide symbol coverage, tried when script fallback finds nothing.
+const SYMBOL_FAMILIES: &[&str] = &[
+    "Apple Symbols",
+    "Zapf Dingbats",
+    "Lucida Grande",
+    "Menlo",
+    "STIX Two Math",
+    "Arial Unicode MS",
+    "Segoe UI Symbol",
+    "DejaVu Sans",
+    "Noto Sans Symbols",
+    "Noto Sans Symbols 2",
+    "Noto Sans Symbols2",
+    "Noto Sans Math",
+];
+
+impl Default for FontContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FontContext {
+    /// Indexes the system fonts, with default cache limits.
+    pub fn new() -> Self {
+        Self::with_budget(FontBudget::default())
+    }
+
+    /// Indexes the system fonts.
+    pub fn with_budget(budget: FontBudget) -> Self {
+        Self::build(budget, true)
+    }
+
+    /// A context that only knows fonts passed to [`register_font`](Self::register_font).
+    pub fn without_system_fonts(budget: FontBudget) -> Self {
+        Self::build(budget, false)
+    }
+
+    fn build(budget: FontBudget, system_fonts: bool) -> Self {
+        Self {
+            inner: RefCell::new(Inner {
+                collection: Collection::new(CollectionOptions {
+                    shared: false,
+                    system_fonts,
+                }),
+                // The shared store holds weak references: two faces of one
+                // file map it once, and eviction really unmaps it.
+                sources: SourceCache::new(SourceCacheOptions { shared: true }),
+                records: Vec::new(),
+                ids: HashMap::new(),
+                loaded: HashMap::new(),
+                loaded_bytes: 0,
+                registered_bytes: 0,
+                clock: 0,
+                budget,
+                stacks: Vec::new(),
+                stack_index: HashMap::new(),
+                buffer: None,
+            }),
+            glyphs: RefCell::new(GlyphCache::new(budget.glyph_bytes)),
+        }
+    }
+
+    /// Adds TrueType or OpenType data (`ttf`, `otf`, `ttc`), for example from
+    /// `@font-face`, optionally under another family name. Returns the number
+    /// of faces found; malformed data gives zero.
+    pub fn register_font(&self, data: Vec<u8>, family: Option<&str>) -> usize {
+        let inner = &mut *self.inner.borrow_mut();
+        let len = data.len();
+        let added = inner.collection.register_fonts(
+            Blob::from(data),
+            Some(FontInfoOverride {
+                family_name: family,
+                ..Default::default()
+            }),
+        );
+        let faces = added.iter().map(|(_, fonts)| fonts.len()).sum();
+        if faces > 0 {
+            inner.registered_bytes += len;
+            // Registering puts new faces in front, which shifts the indices
+            // that records use. Resolve them to their new places.
+            for (family, fonts) in &added {
+                for record in inner.records.iter_mut() {
+                    if record.key.family == *family {
+                        record.key.index += fonts.len();
+                    }
+                }
+            }
+            inner.ids = inner
+                .records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.key.clone(), FontId(i as u32)))
+                .collect();
+            inner.clear_stacks();
+        }
+        faces
+    }
+
+    /// The font that sets the line metrics for a request: the first available
+    /// one in its list.
+    pub fn primary_font(&self, request: &FontRequest, size_px: f32) -> Option<FontId> {
+        let inner = &mut *self.inner.borrow_mut();
+        let stack = inner.stack(request);
+        inner.primary(stack).map(|id| inner.sized(id, size_px))
+    }
+
+    /// Metrics of [`primary_font`](Self::primary_font), for the line strut
+    /// and for `ex` units.
+    pub fn primary_metrics(&self, request: &FontRequest, size_px: f32) -> FontMetrics {
+        self.primary_font(request, size_px)
+            .map(|id| self.metrics(id, size_px))
+            .unwrap_or_default()
+    }
+
+    /// Metrics of a font at a size.
+    pub fn metrics(&self, font: FontId, size_px: f32) -> FontMetrics {
+        let inner = &mut *self.inner.borrow_mut();
+        inner
+            .load(font)
+            .map(|l| scaled_metrics(&l.font, clean_size(size_px)))
+            .unwrap_or_default()
+    }
+
+    /// Family name of a font, for diagnostics.
+    pub fn family_name(&self, font: FontId) -> Option<String> {
+        let inner = &mut *self.inner.borrow_mut();
+        let family = inner.records.get(font.0 as usize)?.key.family;
+        inner.collection.family_name(family).map(str::to_owned)
+    }
+
+    /// Bytes held, by category.
+    pub fn memory_usage(&self) -> FontMemory {
+        let inner = self.inner.borrow();
+        let chars: usize = inner
+            .stacks
+            .iter()
+            .map(|s| s.chars.capacity() * (size_of::<(char, FontId)>() + 1))
+            .sum();
+        FontMemory {
+            mapped_font_bytes: inner.loaded_bytes,
+            registered_font_bytes: inner.registered_bytes,
+            glyph_cache_bytes: self.glyphs.borrow().bytes(),
+            lookup_bytes: chars
+                + inner.records.capacity() * size_of::<Record>()
+                + inner.ids.capacity() * size_of::<(RecordKey, FontId)>()
+                + inner.stacks.capacity() * size_of::<Stack>()
+                + inner.stack_index.capacity() * size_of::<(FontRequest, usize)>(),
+        }
+    }
+
+    /// Drops everything that can be rebuilt: glyphs, mapped fonts and
+    /// fallback results. Font ids stay valid.
+    pub fn purge(&self) {
+        self.glyphs.borrow_mut().clear();
+        let inner = &mut *self.inner.borrow_mut();
+        inner.loaded = HashMap::new();
+        inner.loaded_bytes = 0;
+        inner.clear_stacks();
+        inner.buffer = None;
+    }
+
+    pub(crate) fn font(&self, id: FontId) -> Option<Font> {
+        Some(self.inner.borrow_mut().load(id)?.font.clone())
+    }
+
+    /// Fake bold and slant in degrees for a font.
+    pub(crate) fn synthesis(&self, id: FontId) -> (bool, i8) {
+        self.inner
+            .borrow()
+            .records
+            .get(id.0 as usize)
+            .map_or((false, 0), |r| (r.key.embolden, r.key.skew))
+    }
+}
+
+/// Limits a font size to what the fixed-point font code handles.
+pub(crate) fn clean_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(0.0, 10_000.0)
+    } else {
+        0.0
+    }
+}
+
+fn scaled_metrics(font: &Font, size: f32) -> FontMetrics {
+    let m = font.metrics().scaled_f32(size);
+    let s = font.style_metrics().scaled_f32(size);
+    let line = m.h_line();
+    let (ascent, descent, gap) = line.map_or((size * 0.8, size * 0.2, 0.0), |l| {
+        (l.ascender, -l.descender, l.line_gap)
+    });
+    // Zero or missing values fall back to common proportions.
+    let or = |v: Option<f32>, factor: f32| v.filter(|v| *v > 0.0).unwrap_or(size * factor);
+    let x_height = or(m.x_height(), 0.5);
+    let underline = s.underline().filter(|u| u.thickness > 0.0);
+    let strike = s.strike_through().filter(|u| u.thickness > 0.0);
+    let thickness = underline.map_or(size / 14.0, |u| u.thickness);
+    FontMetrics {
+        ascent: ascent.max(0.0),
+        descent: descent.max(0.0),
+        line_gap: gap.max(0.0),
+        x_height,
+        cap_height: or(m.cap_height(), 0.7),
+        underline_offset: underline.map_or(size * 0.1, |u| -u.position),
+        underline_thickness: thickness,
+        strikeout_offset: strike.map_or(-x_height * 0.5, |u| -(u.position - u.thickness / 2.0)),
+        strikeout_thickness: strike.map_or(thickness, |u| u.thickness),
+    }
+}
+
+impl Inner {
+    fn clear_stacks(&mut self) {
+        self.stacks = Vec::new();
+        self.stack_index = HashMap::new();
+    }
+
+    /// Index of the resolved form of a request.
+    pub fn stack(&mut self, request: &FontRequest) -> usize {
+        if let Some(i) = self.stack_index.get(request) {
+            return *i;
+        }
+        if self.stacks.len() >= MAX_STACKS {
+            self.clear_stacks();
+        }
+        let mut fonts = Vec::new();
+        for family in &request.families {
+            match family {
+                FontFamily::Named(name) => {
+                    let id = self.collection.family_id(name);
+                    fonts.extend(id.and_then(|f| self.face(f, request)));
+                }
+                FontFamily::Generic(g) => self.push_generic(*g, request, &mut fonts),
+            }
+        }
+        if fonts.is_empty() {
+            self.push_generic(GenericFamily::Serif, request, &mut fonts);
+        }
+        if fonts.is_empty() {
+            // No known serif font: take any family, so that text is visible.
+            let any = self.collection.family_ids().next();
+            fonts.extend(any.and_then(|f| self.face(f, request)));
+        }
+        let mut seen = Vec::with_capacity(fonts.len());
+        fonts.retain(|f| {
+            !seen.contains(f) && {
+                seen.push(*f);
+                true
+            }
+        });
+        self.stacks.push(Stack {
+            lang: request.lang.as_deref().and_then(harfrust::Language::new),
+            request: request.clone(),
+            fonts,
+            chars: HashMap::new(),
+            ascii: None,
+        });
+        let i = self.stacks.len() - 1;
+        self.stack_index.insert(request.clone(), i);
+        i
+    }
+
+    fn push_generic(&mut self, g: GenericFamily, request: &FontRequest, out: &mut Vec<FontId>) {
+        use fontique::GenericFamily as F;
+        let generic = match g {
+            GenericFamily::Serif => F::Serif,
+            GenericFamily::SansSerif => F::SansSerif,
+            GenericFamily::Monospace => F::Monospace,
+            GenericFamily::Cursive => F::Cursive,
+            GenericFamily::Fantasy => F::Fantasy,
+            GenericFamily::SystemUi => F::SystemUi,
+            GenericFamily::Emoji => F::Emoji,
+            GenericFamily::Math => F::Math,
+        };
+        let families: Vec<FamilyId> = self.collection.generic_families(generic).collect();
+        for f in families {
+            out.extend(self.face(f, request));
+        }
+    }
+
+    /// Best face of a family. Does not load the font.
+    fn face(&mut self, family: FamilyId, request: &FontRequest) -> Option<FontId> {
+        let attributes = Attributes::new(
+            FontWidth::NORMAL,
+            if request.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+            FontWeight::new(f32::from(request.weight.clamp(1, 1000))),
+        );
+        let info = self.collection.family(family)?;
+        let index =
+            info.match_index(attributes.width, attributes.style, attributes.weight, true)?;
+        let face = info.fonts().get(index)?;
+        let synthesis = face.synthesis(attributes.width, attributes.style, attributes.weight);
+        let opsz = face
+            .axes()
+            .iter()
+            .find(|a| a.tag.into_bytes() == *b"opsz")
+            .map(|a| (a.min, a.max));
+        let axes = synthesis
+            .variation_settings()
+            .map(|(tag, v)| (tag.to_bytes(), v.to_bits()))
+            .collect();
+        Some(self.intern(
+            RecordKey {
+                family,
+                index,
+                axes,
+                embolden: synthesis.embolden(),
+                skew: synthesis.skew().unwrap_or(0.0) as i8,
+            },
+            opsz,
+        ))
+    }
+
+    fn intern(&mut self, key: RecordKey, opsz: Option<(f32, f32)>) -> FontId {
+        if let Some(id) = self.ids.get(&key) {
+            return *id;
+        }
+        let id = FontId(self.records.len() as u32);
+        self.records.push(Record {
+            key: key.clone(),
+            opsz,
+        });
+        self.ids.insert(key, id);
+        id
+    }
+
+    /// The variant of a font for a size (CSS `font-optical-sizing: auto`).
+    /// Fonts without an optical size axis are returned as they are.
+    pub fn sized(&mut self, id: FontId, size: f32) -> FontId {
+        let Some(record) = self.records.get(id.0 as usize) else {
+            return id;
+        };
+        let Some((min, max)) = record.opsz else {
+            return id;
+        };
+        // Whole pixels keep the number of instances small.
+        let opsz = clean_size(size).round().max(min).min(max);
+        let mut key = record.key.clone();
+        key.axes.push((*b"opsz", opsz.to_bits()));
+        self.intern(key, None)
+    }
+
+    pub fn load(&mut self, id: FontId) -> Option<&mut Loaded> {
+        self.clock += 1;
+        let clock = self.clock;
+        if !self.loaded.contains_key(&id) {
+            let key = &self.records.get(id.0 as usize)?.key;
+            let family = self.collection.family(key.family)?;
+            let info = family.fonts().get(key.index)?;
+            let blob = info.load(Some(&mut self.sources));
+            // Keep only the weak reference; `Font` owns the data from here.
+            self.sources.prune(0, false);
+            let blob = blob?;
+            let bytes = blob.as_ref().len();
+            let data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(blob);
+            let mut font = Font::new(data, info.index())?;
+            if !key.axes.is_empty() {
+                let settings = key
+                    .axes
+                    .iter()
+                    .map(|(tag, v)| (skrifa::Tag::new(tag), f32::from_bits(*v)));
+                font = font.instance_builder().variations(settings).build();
+            }
+            self.make_room(bytes);
+            self.loaded_bytes += bytes;
+            self.loaded.insert(
+                id,
+                Loaded {
+                    font,
+                    plans: Vec::new(),
+                    plan_features: Vec::new(),
+                    bytes,
+                    used: clock,
+                },
+            );
+        }
+        let loaded = self.loaded.get_mut(&id)?;
+        loaded.used = clock;
+        Some(loaded)
+    }
+
+    /// Evicts the least recently used fonts until `incoming` bytes fit.
+    fn make_room(&mut self, incoming: usize) {
+        while !self.loaded.is_empty()
+            && (self.loaded_bytes + incoming > self.budget.mapped_font_bytes
+                || self.loaded.len() >= self.budget.loaded_fonts.max(1))
+        {
+            let Some(oldest) = self.loaded.iter().min_by_key(|(_, l)| l.used).map(|e| *e.0) else {
+                return;
+            };
+            if let Some(l) = self.loaded.remove(&oldest) {
+                self.loaded_bytes -= l.bytes;
+            }
+        }
+    }
+
+    fn covers(&mut self, id: FontId, c: char) -> bool {
+        self.load(id)
+            .is_some_and(|l| l.font.charmap().map_unicode(c).is_some())
+    }
+
+    /// First font of a stack that can be loaded.
+    pub fn primary(&mut self, stack: usize) -> Option<FontId> {
+        for i in 0..self.stacks[stack].fonts.len() {
+            let id = self.stacks[stack].fonts[i];
+            if self.load(id).is_some() {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    pub fn stack_lang(&self, stack: usize) -> Option<harfrust::Language> {
+        self.stacks[stack].lang.clone()
+    }
+
+    /// The primary font, if it covers printable ASCII.
+    pub fn ascii_font(&mut self, stack: usize) -> Option<FontId> {
+        let id = self.primary(stack)?;
+        if self.stacks[stack].ascii.is_none() {
+            let ok = (' '..='~').all(|c| self.covers(id, c));
+            self.stacks[stack].ascii = Some(ok);
+        }
+        self.stacks[stack].ascii.unwrap_or(false).then_some(id)
+    }
+
+    /// The font for one grapheme cluster.
+    pub fn font_for_cluster(&mut self, stack: usize, cluster: &str) -> Option<FontId> {
+        let mut chars = cluster.chars().filter(|c| !is_ignorable(*c));
+        let base = chars.next().unwrap_or(' ');
+        let has_marks = chars.next().is_some();
+        let emoji = cluster.contains('\u{FE0F}')
+            || (is_emoji_by_default(base) && !cluster.contains('\u{FE0E}'));
+        if !has_marks && !cluster.contains('\u{FE0F}') && !cluster.contains('\u{FE0E}') {
+            if let Some(id) = self.stacks[stack].chars.get(&base) {
+                return Some(*id);
+            }
+            let id = self.search(stack, cluster, base, emoji)?;
+            let cache = &mut self.stacks[stack].chars;
+            if cache.len() >= MAX_CACHED_CHARS {
+                cache.clear();
+            }
+            cache.insert(base, id);
+            return Some(id);
+        }
+        self.search(stack, cluster, base, emoji)
+    }
+
+    fn search(&mut self, stack: usize, cluster: &str, base: char, emoji: bool) -> Option<FontId> {
+        let request = self.stacks[stack].request.clone();
+        let mut candidates = Vec::new();
+        if emoji {
+            self.push_generic(GenericFamily::Emoji, &request, &mut candidates);
+        }
+        candidates.extend_from_slice(&self.stacks[stack].fonts);
+
+        // A font with the whole cluster wins over one with only its base, so
+        // that marks attach; among equals, list order decides.
+        let mut base_only = None;
+        if let Some(id) = self.pick(&candidates, cluster, base, &mut base_only) {
+            return Some(id);
+        }
+        let mut fallback = Vec::new();
+        self.push_script_fallbacks(&request, cluster, &mut fallback);
+        self.push_generic(GenericFamily::Emoji, &request, &mut fallback);
+        for name in SYMBOL_FAMILIES {
+            if let Some(f) = self.collection.family_id(name) {
+                fallback.extend(self.face(f, &request));
+            }
+        }
+        self.pick(&fallback, cluster, base, &mut base_only)
+            .or(base_only)
+            .or_else(|| self.primary(stack))
+    }
+
+    fn pick(
+        &mut self,
+        fonts: &[FontId],
+        cluster: &str,
+        base: char,
+        base_only: &mut Option<FontId>,
+    ) -> Option<FontId> {
+        for &id in fonts {
+            if !self.covers(id, base) {
+                continue;
+            }
+            let all = cluster
+                .chars()
+                .all(|c| is_ignorable(c) || self.covers(id, c));
+            if all {
+                return Some(id);
+            }
+            base_only.get_or_insert(id);
+        }
+        None
+    }
+
+    fn push_script_fallbacks(
+        &mut self,
+        request: &FontRequest,
+        cluster: &str,
+        out: &mut Vec<FontId>,
+    ) {
+        use harfrust::Script;
+        let lang = request
+            .lang
+            .as_deref()
+            .and_then(|l| Language::parse(l).ok());
+        let script = cluster
+            .chars()
+            .map(|c| harfrust::unicode::script(c as u32))
+            .find(|s| ![Script::COMMON, Script::INHERITED, Script::UNKNOWN].contains(s));
+        // Shared punctuation such as "、" is found in Han fonts.
+        let han = *b"Hani";
+        let script = script.map_or(han, |s| s.tag().to_be_bytes());
+        for tag in [script, han] {
+            let script = fontique::Script::from_bytes(tag);
+            if script.sample().is_none() {
+                continue;
+            }
+            let key = FallbackKey::new(script, lang.as_ref());
+            let families: Vec<FamilyId> = self.collection.fallback_families(key).collect();
+            for f in families {
+                out.extend(self.face(f, request));
+            }
+            if tag == han {
+                break;
+            }
+        }
+    }
+}
+
+/// Characters that never need a glyph of their own.
+pub(crate) fn is_ignorable(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// Characters shown as emoji unless text style is asked for (Unicode's
+/// `Emoji_Presentation`, simplified to whole blocks above U+1F300).
+fn is_emoji_by_default(c: char) -> bool {
+    if c < '\u{231A}' {
+        return false;
+    }
+    matches!(c as u32,
+        0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE
+        | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA..=0x26AB
+        | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4 | 0x26EA | 0x26F2..=0x26F3
+        | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A..=0x270B | 0x2728 | 0x274C | 0x274E
+        | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C
+        | 0x2B50 | 0x2B55 | 0x1F004 | 0x1F0CF | 0x1F18E | 0x1F191..=0x1F19A
+        | 0x1F1E6..=0x1F202 | 0x1F21A | 0x1F22F | 0x1F232..=0x1F23A | 0x1F250..=0x1F251
+        | 0x1F300..=0x1F64F | 0x1F680..=0x1F6FF | 0x1F7E0..=0x1F7EB | 0x1F900..=0x1F9FF
+        | 0x1FA70..=0x1FAFF)
+}
