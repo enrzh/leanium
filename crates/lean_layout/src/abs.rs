@@ -38,7 +38,7 @@ impl Engine<'_> {
         let mut c = self.t.b(id).parent;
         while c != NONE {
             let st = self.st(c);
-            let holds = st.is_transformed() && self.t.b(c).kind != Kind::Inline
+            let holds = st.holds_fixed() && self.t.b(c).kind != Kind::Inline
                 || !fixed && st.layout.position != Position::Static;
             if holds {
                 break;

@@ -450,6 +450,7 @@ pub(crate) struct Styler {
     /// In quirks mode the color of `body`, which tables start with.
     pub body_color: Option<Rgba>,
     pub viewport: (f32, f32),
+    pub pixel_ratio: f32,
     pub dark: bool,
     pub styles: Vec<Rc<ComputedStyle>>,
     pub explicit: Bits,
@@ -487,6 +488,10 @@ impl Styler {
             quirks: tree.quirks(),
             body_color: None,
             viewport: cx.viewport,
+            pixel_ratio: match cx.device_pixel_ratio {
+                r if r.is_finite() && r > 0.0 => r,
+                _ => 1.0,
+            },
             dark: cx.color_scheme == ColorScheme::Dark,
             styles: Vec::new(),
             explicit: Bits::default(),

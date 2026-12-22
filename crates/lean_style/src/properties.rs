@@ -382,6 +382,11 @@ longhands! {
         "column-span" column_span: ColumnSpan = ColumnSpan::None, ColumnSpan, p::column_span;
         /// Whether columns get about the same height.
         "column-fill" column_fill: ColumnFill = ColumnFill::Balance, ColumnFill, p::column_fill;
+        /// How far the inside of the box is independent of the rest. See
+        /// also [`ComputedStyle::contains`].
+        "contain" contain: Contain = Contain::NONE, Contain, p::contain;
+        /// Whether container queries can ask for the size of the box.
+        "container-type" container_type: ContainerType = ContainerType::Normal, ContainerType, p::container_type;
         /// Column break before the box.
         "break-before" break_before: BreakBetween = BreakBetween::Auto, BreakBefore, p::break_between;
         /// Column break after the box.
@@ -527,6 +532,23 @@ impl ComputedStyle {
             && r.translate.is_empty()
             && r.rotate.is_empty()
             && r.scale.is_empty())
+    }
+
+    /// All containment, that of `container-type` included.
+    pub fn contains(&self) -> Contain {
+        let r = &*self.rare;
+        let size = match r.container_type {
+            ContainerType::Normal => Contain::NONE,
+            ContainerType::InlineSize => Contain::INLINE_SIZE,
+            ContainerType::Size => Contain::SIZE,
+        };
+        Contain(r.contain.0 | size.0)
+    }
+
+    /// Whether a box with this style is the containing block of fixed boxes
+    /// and a stacking context, whatever its position.
+    pub fn holds_fixed(&self) -> bool {
+        self.is_transformed() || self.rare.contain.0 & 3 != 0
     }
 
     /// The four margins.

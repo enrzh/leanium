@@ -10,9 +10,9 @@ use std::rc::Rc;
 
 use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_style::{
-    BackgroundImage, ComputedStyle, Content, ContentItem, Display, Float, LengthOrAuto,
-    LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Quotes, Rgba, Size,
-    StyleMap, TextStyle, TextTransform, WhiteSpace, ZIndex,
+    BackgroundImage, ComputedStyle, Contain, ContainerType, Content, ContentItem, Display, Float,
+    LengthOrAuto, LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Quotes,
+    Rgba, Size, StyleMap, TextStyle, TextTransform, WhiteSpace, ZIndex,
 };
 
 use lean_paint::IntrinsicSize;
@@ -298,7 +298,9 @@ fn accepts(parent: Kind, child: Class) -> bool {
 }
 
 pub fn clips(st: &ComputedStyle) -> bool {
-    st.layout.overflow_x != Overflow::Visible || st.layout.overflow_y != Overflow::Visible
+    st.layout.overflow_x != Overflow::Visible
+        || st.layout.overflow_y != Overflow::Visible
+        || st.rare.contain.has(Contain::PAINT)
 }
 
 fn is_space(b: u8) -> bool {
@@ -996,10 +998,13 @@ impl<'a> Builder<'a> {
             || (l.display.is_inline_level() && l.display != Display::Inline)
             || st.rare.column_count.is_some()
             || st.rare.column_width.is_some()
+            || st.rare.contain.has(Contain::LAYOUT)
+            || st.rare.contain.has(Contain::PAINT)
+            || st.rare.container_type != ContainerType::Normal
         {
             rec.flags |= BFC;
         }
-        if l.position != Position::Static || st.rare.opacity < 1.0 || st.is_transformed() {
+        if l.position != Position::Static || st.rare.opacity < 1.0 || st.holds_fixed() {
             rec.flags |= LAYER;
         }
         rec

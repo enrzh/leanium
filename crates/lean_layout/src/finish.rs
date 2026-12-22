@@ -25,7 +25,7 @@ pub fn stacks(st: &ComputedStyle, item: bool) -> bool {
     matches!(st.layout.position, Position::Fixed | Position::Sticky)
         || st.layout.z_index != ZIndex::Auto && (positioned || item)
         || st.rare.opacity < 1.0
-        || st.is_transformed()
+        || st.holds_fixed()
 }
 
 pub fn is_item(t: &Tree, id: u32) -> bool {
@@ -246,7 +246,7 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
         let b = *t.b(done.id);
         let st = &styles[b.style as usize];
         let (mut ink, mut scroll, mut escaped) = (done.ink, done.scroll, done.escaped);
-        let holds = st.layout.position != Position::Static || st.is_transformed();
+        let holds = st.layout.position != Position::Static || st.holds_fixed();
         if holds || stack.is_empty() {
             scroll.merge(std::mem::replace(&mut escaped, Reach::NONE), 0.0, 0.0);
         }

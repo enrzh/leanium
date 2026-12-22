@@ -1627,7 +1627,7 @@ impl Update<'_> {
         let layer = |s: &ComputedStyle| {
             s.layout.position != Position::Static
                 || s.rare.opacity < 1.0
-                || s.is_transformed()
+                || s.holds_fixed()
                 || s.layout.z_index != ZIndex::Auto && finish::is_item(&self.r.tree, id)
         };
         let is = b.kind != Kind::Inline && layer(&st);

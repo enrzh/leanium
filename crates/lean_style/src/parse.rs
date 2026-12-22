@@ -33,6 +33,8 @@ pub(crate) struct Env {
 pub(crate) struct Cx<'a> {
     pub env: &'a Env,
     pub em: f32,
+    /// Advance of the digit zero in em, for `ch`.
+    pub zero: f32,
     pub rem: f32,
     pub viewport: (f32, f32),
     /// The `medium` font size.
@@ -67,6 +69,7 @@ impl<'a> Cx<'a> {
         Cx {
             env,
             em: 16.0,
+            zero: 0.5,
             rem: 16.0,
             viewport: (1280.0, 720.0),
             medium: 16.0,
@@ -84,6 +87,7 @@ impl<'a> Cx<'a> {
     pub fn with_em(&self, em: f32) -> Cx<'a> {
         Cx {
             em,
+            zero: self.zero,
             rem: self.rem,
             viewport: self.viewport,
             medium: self.medium,
@@ -124,8 +128,10 @@ impl<'a> Cx<'a> {
             96.0 / 25.4
         } else if u("q") {
             96.0 / 101.6
-        } else if u("ex") || u("ch") {
+        } else if u("ex") {
             self.em() * 0.5
+        } else if u("ch") {
+            self.em() * self.zero
         } else if u("cap") {
             self.em() * 0.7
         } else if u("ic") {
@@ -215,7 +221,7 @@ keyword_parsers! {
     text_transform: TextTransform, white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
-    unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill,
+    unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
     break_inside: BreakInside, writing_mode: WritingMode, text_wrap_mode: TextWrapMode,
     text_wrap_style: TextWrapStyle,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
@@ -649,8 +655,6 @@ pub(crate) fn line_width(input: &mut Parser, cx: &Cx) -> Res<f32> {
         return Ok(w);
     }
     match positive(input, cx)? {
-        // Visible borders are at least one px wide.
-        LengthPercentage::Px(v) if v > 0.0 && v < 1.0 => Ok(1.0),
         LengthPercentage::Px(v) => Ok(v),
         _ => err(),
     }
@@ -759,6 +763,38 @@ pub(crate) fn font_family(input: &mut Parser, _: &Cx) -> Res<List<FontFamily>> {
         })
     })?;
     Ok(list.into())
+}
+
+/// How wide a zero is in the first family of a list that is known. Styles are
+/// computed without fonts; half an em is what the specification falls back to.
+pub(crate) fn zero_advance(list: &[FontFamily]) -> f32 {
+    const KNOWN: [(&str, f32); 14] = [
+        ("arial", 0.556),
+        ("helvetica", 0.556),
+        ("helvetica neue", 0.556),
+        ("liberation sans", 0.556),
+        ("-apple-system", 0.62),
+        ("blinkmacsystemfont", 0.62),
+        ("inter", 0.62),
+        ("georgia", 0.614),
+        ("verdana", 0.636),
+        ("menlo", 0.602),
+        ("sfmono-regular", 0.602),
+        ("consolas", 0.55),
+        ("courier new", 0.6),
+        ("times new roman", 0.5),
+    ];
+    let one = |f: &FontFamily| match f {
+        FontFamily::Named(n) => KNOWN
+            .iter()
+            .find(|k| n.eq_ignore_ascii_case(k.0))
+            .map(|k| k.1),
+        FontFamily::SansSerif => Some(0.556),
+        FontFamily::Monospace => Some(0.602),
+        FontFamily::SystemUi => Some(0.62),
+        _ => Some(0.5),
+    };
+    list.iter().find_map(one).unwrap_or(0.5)
 }
 
 pub(crate) fn is_monospace(list: &[FontFamily]) -> bool {
@@ -2180,6 +2216,40 @@ pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
 }
 
 /// `break-before` and `break-after`; what only concerns pages is `auto`.
+pub(crate) fn contain(input: &mut Parser, _: &Cx) -> Res<Contain> {
+    let one = |s: &str| {
+        let is = |k: &str| s.eq_ignore_ascii_case(k);
+        Some(match () {
+            _ if is("size") => Contain::SIZE,
+            _ if is("inline-size") => Contain::INLINE_SIZE,
+            _ if is("layout") => Contain::LAYOUT,
+            _ if is("paint") => Contain::PAINT,
+            _ if is("style") => Contain::STYLE,
+            _ => return None,
+        })
+    };
+    let first = input.expect_ident_cloned()?;
+    if first.eq_ignore_ascii_case("none") {
+        return Ok(Contain::NONE);
+    }
+    if first.eq_ignore_ascii_case("content") {
+        return Ok(Contain(7));
+    }
+    if first.eq_ignore_ascii_case("strict") {
+        return Ok(Contain(31));
+    }
+    let Some(mut all) = one(&first) else {
+        return err();
+    };
+    while let Some(c) = try_ident(input, one) {
+        if all.0 & c.0 != 0 {
+            return err();
+        }
+        all.0 |= c.0;
+    }
+    Ok(all)
+}
+
 pub(crate) fn break_between(input: &mut Parser, _: &Cx) -> Res<BreakBetween> {
     const PAGES: [&str; 9] = [
         "avoid-page",

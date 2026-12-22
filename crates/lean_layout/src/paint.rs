@@ -343,7 +343,7 @@ impl<'a> Painter<'a> {
         let mut p = self.t.b(id).parent;
         while p != NONE && p != owner {
             let st = self.st(p);
-            let turns = st.is_transformed();
+            let turns = st.holds_fixed();
             let holds = match position {
                 Position::Absolute => st.layout.position != Position::Static || turns,
                 Position::Fixed => turns,
@@ -442,7 +442,7 @@ impl<'a> Painter<'a> {
         }
         let mut p = self.t.b(id).parent;
         while p != NONE {
-            if self.st(p).is_transformed() && self.t.b(p).kind != Kind::Inline {
+            if self.st(p).holds_fixed() && self.t.b(p).kind != Kind::Inline {
                 return false;
             }
             p = self.t.b(p).parent;
@@ -469,9 +469,9 @@ impl<'a> Painter<'a> {
                 let st = self.st(p);
                 let holds = match position {
                     Position::Absolute => {
-                        st.layout.position != Position::Static || st.is_transformed()
+                        st.layout.position != Position::Static || st.holds_fixed()
                     }
-                    Position::Fixed => st.is_transformed(),
+                    Position::Fixed => st.holds_fixed(),
                     _ => true,
                 };
                 if p == frame {

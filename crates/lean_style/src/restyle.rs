@@ -213,7 +213,7 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
             }
             // Any transform makes a containing block for fixed boxes.
             P::Transform | P::Translate | P::Rotate | P::Scale
-                if old.is_transformed() == new.is_transformed() =>
+                if old.holds_fixed() == new.holds_fixed() =>
             {
                 Damage::Repaint
             }

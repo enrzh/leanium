@@ -94,6 +94,7 @@ shorthands! {
     FlexFlow "flex-flow" | "-webkit-flex-flow" => [FlexDirection, FlexWrap];
     Gap "gap" | "grid-gap" => [RowGap, ColumnGap, ColumnGapNormal];
     ColumnGap "column-gap" | "grid-column-gap" | "-webkit-column-gap" => [ColumnGap, ColumnGapNormal];
+    Container "container" => [ContainerType];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
     WhiteSpace "white-space" => [WhiteSpace, TextWrapMode];
     PlaceContent "place-content" => [AlignContent, JustifyContent];
@@ -452,6 +453,16 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 false => p::gap(i, cx)?,
             };
             out.extend([Value::ColumnGap(gap), Value::ColumnGapNormal(normal)]);
+            Ok(())
+        }
+        S::Container => {
+            // Names only matter to container queries.
+            while i.try_parse(|i| i.expect_ident().map(|_| ())).is_ok() {}
+            let kind = match i.try_parse(|i| i.expect_delim('/')).is_ok() {
+                true => p::container_type(i, cx)?,
+                false => ContainerType::Normal,
+            };
+            out.push(Value::ContainerType(kind));
             Ok(())
         }
         S::TextWrap => {

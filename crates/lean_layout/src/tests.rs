@@ -1444,3 +1444,22 @@ fn spanning_items_fill_rows_without_a_limit() {
     p.at("d", [0.0, 580.0, 800.0, 120.0]);
     p.at("e", [0.0, 610.0, 800.0, 180.0]);
 }
+
+#[test]
+fn containment_and_sizes() {
+    let p = page(
+        "<div id=a style='contain:layout'><p id=p>x</p><b id=b style='position:fixed;top:0;left:3px'>z</b></div>
+         <div id=c style='contain:strict'>x</div>
+         <div style='display:flex'><div id=d style='container-type:inline-size'><p>x</p></div></div>",
+    );
+    // Margins stay inside and the box holds fixed ones.
+    assert_eq!(
+        (p.rect("a").y, p.rect("p").y, p.rect("b").y),
+        (0.0, 16.0, 0.0)
+    );
+    let (a, c, d) = (p.rect("a"), p.rect("c"), p.rect("d"));
+    assert!(a.height > 40.0);
+    assert_eq!((c.y, c.height), (a.height, 0.0));
+    assert_eq!((d.y, d.width), (a.height, 0.0));
+    assert!(d.height > 40.0);
+}

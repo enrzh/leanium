@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use lean_dom::QuirksMode;
 use lean_paint::FontContext;
-use lean_style::{BoxSizing, ComputedStyle, LengthPercentage, Size as Dim};
+use lean_style::{BoxSizing, ComputedStyle, Contain, LengthPercentage, Size as Dim};
 
 use crate::boxes::*;
 use crate::flow::Flow;
@@ -306,8 +306,19 @@ impl<'a> Engine<'a> {
         };
         let max = v(&l.max_height).unwrap_or(f32::INFINITY);
         let min = v(&l.min_height).unwrap_or(0.0).max(e.y());
-        let h = v(&l.height).map(|h| h.min(max).max(min));
+        let mut h = v(&l.height);
+        if h.is_none() && self.contained(id, Contain::SIZE) && st.rare.aspect_ratio.ratio.is_none()
+        {
+            h = Some(0.0);
+        }
+        let h = h.map(|h| h.min(max).max(min));
         (h, min, max.max(min))
+    }
+
+    /// Whether a box is as large as if it had no content.
+    fn contained(&self, id: u32, how: Contain) -> bool {
+        matches!(self.t.b(id).kind, Kind::Block | Kind::Flex | Kind::Grid)
+            && self.st(id).contains().has(how)
     }
 
     /// Quirks mode: what percentage heights in a box without a height of its
@@ -466,6 +477,9 @@ impl<'a> Engine<'a> {
     fn compute_content_sizes(&mut self, id: u32) -> (f32, f32) {
         let b = *self.t.b(id);
         let e = self.edges(id, 0.0).x();
+        if self.contained(id, Contain::INLINE_SIZE) {
+            return (e, e);
+        }
         let (min, max) = match b.kind {
             Kind::Replaced => {
                 let w = self.replaced_size(id, None, None, 0.0).0;
@@ -625,7 +639,8 @@ impl<'a> Engine<'a> {
         }
         let (mut own, mut min, mut max) = self.heights(id, cb.h, &e);
         if std::mem::take(&mut self.natural) {
-            (own, min, max) = (None, e.y(), f32::INFINITY);
+            let empty = self.contained(id, Contain::SIZE).then(|| e.y());
+            (own, min, max) = (empty, e.y(), f32::INFINITY);
         }
         if own.is_none() && fixed.is_none() && !matches!(b.kind, Kind::Cell | Kind::Table) {
             if let Some(h) = Self::ratio_height(self.st(id), w, &e) {

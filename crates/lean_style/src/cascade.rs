@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::declarations::{Block, Decl, Late, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
-use crate::parse::{is_monospace, Cx};
+use crate::parse::{is_monospace, zero_advance, Cx};
 use crate::properties::*;
 use crate::rules::Origin;
 use crate::shorthands::{parse_property, Property, Shorthand};
@@ -112,6 +112,7 @@ impl Styler {
         let mut rest = Resolver::new(&cascade, parent_style, &style.custom, is_root);
         rest.explicit = Some(&explicit);
         rest.values.em = size;
+        rest.values.zero = zero_advance(&style.text.font_family);
         if is_root {
             rest.values.rem = size;
         }
@@ -292,9 +293,12 @@ impl<'s> Cascade<'s> {
                 Some((_, Decl::Wide(_, w))) => *w != Wide::Inherit,
                 _ => false,
             };
+            // Whole device pixels, but at least one.
+            let dpr = self.styler.pixel_ratio;
             let used = match line {
                 BorderStyle::None | BorderStyle::Hidden => 0.0,
                 _ if unset && width == 0.0 => 3.0,
+                _ if width > 0.0 => (width * dpr + 1e-3).floor().max(1.0) / dpr,
                 _ => width,
             };
             if used != width {
@@ -347,6 +351,7 @@ impl<'c, 's> Resolver<'c, 's> {
         let medium = styler.initial.text.font_size;
         let values = Cx {
             em: parent.text.font_size,
+            zero: zero_advance(&parent.text.font_family),
             rem: if is_root {
                 medium
             } else {

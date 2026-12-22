@@ -701,6 +701,40 @@ fn nesting_bombs_are_bounded() {
 }
 
 #[test]
+fn containment() {
+    let p = sheet(
+        "p { contain: layout style; } #x { contain: size layout paint; container: a b / inline-size }\
+         #y { contain: strict; contain: layout layout; container: side }",
+    );
+    let (x, y) = (p.style("x"), p.style("y"));
+    assert!(x.contains().has(Contain::SIZE) && x.contains().has(Contain::PAINT));
+    assert!(!x.contains().has(Contain::STYLE) && x.holds_fixed());
+    assert_eq!(x.rare.container_type, ContainerType::InlineSize);
+    assert!(y.contains().has(Contain::STYLE) && y.contains().has(Contain::SIZE));
+    let p = sheet("#x { container-type: size } #y { contain: inline-size }");
+    assert!(p.style("x").contains().has(Contain::SIZE) && !p.style("x").holds_fixed());
+    assert!(!p.style("y").contains().has(Contain::SIZE));
+}
+
+#[test]
+fn line_widths_are_whole_pixels_and_ch_depends_on_the_font() {
+    let p = sheet(
+        "#x, #y { font: 10px sans-serif; border: 1.6px solid; outline: 0.2px solid; width: 10ch }\
+         #y { font-family: Nothing, monospace; border-width: 2.99px }",
+    );
+    let (x, y) = (p.style("x"), p.style("y"));
+    assert_eq!(
+        (x.visual.border_top_width, x.rare.outline_width),
+        (1.0, 1.0)
+    );
+    assert_eq!(y.visual.border_left_width, 2.0);
+    assert_eq!(
+        (&x.layout.width, &y.layout.width),
+        (&Size::Length(PX(55.6)), &Size::Length(PX(60.2)))
+    );
+}
+
+#[test]
 fn container_rules_do_not_apply() {
     let p = sheet(
         "p { color: red } @container (min-width: 1px) { p { color: blue } }\

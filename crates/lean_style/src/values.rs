@@ -273,6 +273,8 @@ keywords! {
     }
     /// `column-span`.
     ColumnSpan { None = "none", All = "all", }
+    /// `container-type`.
+    ContainerType { Normal = "normal", InlineSize = "inline-size", Size = "size", }
     /// `column-fill`.
     ColumnFill { Balance = "balance" | "balance-all", Auto = "auto", }
     /// `break-before` and `break-after`, as far as they concern columns.
@@ -798,6 +800,32 @@ pub enum TransformOp {
     Rotate(f32),
     /// Degrees for x and y.
     Skew(f32, f32),
+}
+
+/// `contain`, as a set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Contain(pub(crate) u8);
+
+#[allow(missing_docs)]
+impl Contain {
+    pub const NONE: Contain = Contain(0);
+    pub const LAYOUT: Contain = Contain(1);
+    pub const PAINT: Contain = Contain(2);
+    pub const STYLE: Contain = Contain(4);
+    pub const INLINE_SIZE: Contain = Contain(8);
+    /// Includes [`INLINE_SIZE`](Self::INLINE_SIZE).
+    pub const SIZE: Contain = Contain(24);
+
+    /// Whether all kinds of containment of `other` are there.
+    pub fn has(self, other: Contain) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl Field for Contain {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.hash(h)
+    }
 }
 
 /// `aspect-ratio`.
