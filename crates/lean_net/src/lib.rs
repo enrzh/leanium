@@ -78,8 +78,40 @@
 //! parked for the `ureq` path (no second handshake), the origin is remembered as HTTP/1.1 for 30
 //! minutes, and nothing changes from before. [`Fetched::protocol`] says which one carried a
 //! response; [`NetStats`] counts `h2_connections`, `h2_streams`, `h2_peak_streams`, `h2_retries`,
-//! `h2_goaways` and `alpn_http1`. The per-host limit of [`ClientConfig::max_connections_per_host`]
-//! applies to HTTP/1.1 origins only; `fetch_many` lets all requests to an HTTP/2 origin go at once.
+//! `h2_goaways` and `alpn_http1`. `fetch_many` lets all requests to an HTTP/2 origin go at once
+//! (as streams of its one connection, up to the server's stream limit).
+//!
+//! # Connection limits and the idle pool
+//!
+//! [`ClientConfig::max_connections_per_host`] and [`ClientConfig::max_connections_total`] count
+//! every connection and every attempt to make one (requests, `preconnect`, the ALPN probe, an h2
+//! connection), each holding a permit from the start of the attempt until the socket is closed. A
+//! request to an HTTP/1.1 origin also holds its host slot until its body has been read. So the
+//! limits are invariants, not goals ([`NetStats::peak_host_connections`] and
+//! `peak_total_connections` record the peaks). Finished HTTP/1.1 connections wait in the client's
+//! own idle pool (not in `ureq`'s): closed after [`ClientConfig::idle_connection_timeout`] by a
+//! timer thread, closed oldest first when the total limit needs the room, and closed by
+//! [`Client::trim_idle`] under memory pressure (call it from the `lean_mem` pressure handler, then
+//! `lean_sys::release_free_memory()`). Idle h2 connections are closed by the same paths.
+//!
+//! # Hardening choices
+//!
+//! * HSTS is recorded (and removed) only by responses that are first-party for the request's
+//!   [`Request::cache_partition`] (the response's site is the partition's site) or when no
+//!   partition is given. A third-party subresource cannot plant HSTS state that its embedder or
+//!   another site could read back through which `http://` hosts get upgraded. The state is global
+//!   because upgrading must also protect the user's later top-level visits.
+//! * Cookies: `Set-Cookie` headers over 16 KiB are refused unparsed, name plus value at most 4096
+//!   bytes, 50 cookies per cookie domain and 180 per registrable domain, evicted expired first,
+//!   then least recently used within the offending scope. `Partitioned` cookies need `Secure` and,
+//!   as the jar has no partition key, are accepted only from same-site contexts.
+//! * Response heads: at most 64 KiB and 128 header lines on HTTP/1.1, 256 KiB on HTTP/2.
+//!   Decoded bodies are limited by size and, past 16 MiB, by expansion ratio (1000:1); at most
+//!   four stacked `Content-Encoding` layers.
+//! * A redirect chain that visits the same URL a third time ends with `TooManyRedirects`.
+//! * Timeouts: DNS and connect (with TLS) by `connect_timeout`; request write, response head and
+//!   every body read by `read_timeout`; everything by the request's total timeout.
+//! * [`Profile::open_with_key`] encrypts the profile's files (see there).
 //!
 //! Everything above the transport is shared: redirects, cookies, the cache (validation, `Vary`),
 //! content decoding, size limits, timeouts and the byte counters are the same code for both
