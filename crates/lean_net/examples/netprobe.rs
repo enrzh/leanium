@@ -3,6 +3,8 @@
 //!   cargo run --release -p lean_net --example netprobe -- seq <url> <n>
 //!   cargo run --release -p lean_net --example netprobe -- hosts <url> <url> ...
 //!   cargo run --release -p lean_net --example netprobe -- hn
+//!   cargo run --release -p lean_net --example netprobe -- hnwave [none|doc|start]
+//!   cargo run --release -p lean_net --example netprobe -- ureq   (stock agent counters, "before")
 //!
 //! `phases` times DNS, TCP connect, TLS handshake, time-to-first-byte and body by
 //! hand (std + rustls) for one cold connection. The other modes time `lean_net::Client`.
@@ -37,6 +39,7 @@ fn phases(host: &str) {
     let stream = stream.unwrap_or_else(|| panic!("connect: {last:?}"));
     let t_tcp = t1.elapsed();
     stream.set_nodelay(true).ok();
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let cfg = Arc::new(
@@ -78,6 +81,16 @@ fn phases(host: &str) {
     );
 }
 
+fn stats_line(c: &Client) -> String {
+    let s = c.stats();
+    format!(
+        "reqs={} conns={} dns={}+{}hit tls={} resumed={} pre={}/{} hits={} peak={} tcp={}ms tls={}ms wire={}B decoded={}B",
+        s.requests, s.connections_opened, s.dns_lookups, s.dns_cache_hits, s.tls_handshakes, s.tls_resumed,
+        s.preconnects_ready, s.preconnects_started, s.preconnect_hits, s.peak_host_concurrency,
+        s.tcp_micros / 1000, s.tls_micros / 1000, s.wire_bytes, s.decoded_bytes
+    )
+}
+
 fn client() -> Client {
     Client::new(ClientConfig { cache_budget_bytes: 0, ..ClientConfig::default() })
 }
@@ -100,7 +113,7 @@ fn seq(url: &str, n: usize) {
         let (d, s) = one(&c, url);
         each.push(format!("{d:.0}({s})"));
     }
-    println!("seq x{n} {url}: total {:.0} ms\n  {}", ms(t.elapsed()), each.join(" "));
+    println!("seq x{n} {url}: total {:.0} ms\n  {}\n  {}", ms(t.elapsed()), each.join(" "), stats_line(&c));
 }
 
 fn hosts(urls: &[String]) {
@@ -112,7 +125,7 @@ fn hosts(urls: &[String]) {
             let (d, _) = one(&c, u);
             each.push(format!("{d:.0}"));
         }
-        println!("hosts round {round}: total {:.0} ms  [{}]", ms(t.elapsed()), each.join(" "));
+        println!("hosts round {round}: total {:.0} ms  [{}] | {}", ms(t.elapsed()), each.join(" "), stats_line(&c));
     }
 }
 
@@ -129,19 +142,28 @@ fn hn() {
     let img = std::thread::scope(|s| s.spawn(|| one(&c, "https://news.ycombinator.com/y18.svg")).join().unwrap());
     let d2 = ms(t2.elapsed());
     println!(
-        "hn: document {d0:.0} ms ({s0}), css {d1:.0} ms ({}), svg {d2:.0} ms ({}), total {:.0} ms",
+        "hn: document {d0:.0} ms ({s0}), css {d1:.0} ms ({}), svg {d2:.0} ms ({}), total {:.0} ms | {}",
         css.1,
         img.1,
-        ms(t.elapsed())
+        ms(t.elapsed()),
+        stats_line(&c)
     );
 }
 
 /// The wave pattern of the shell: document, style sheet, then the images fetched
 /// concurrently on one thread each (the shell uses up to 8 workers per wave).
-fn hnwave() {
+fn hnwave(mode: &str) {
     let c = client();
     let t = Instant::now();
+    // `start`: warm 3 connections before the document request; `doc`: after the
+    // document arrived (while the style sheet is fetched); `none`: no preconnect.
+    if mode == "start" {
+        c.preconnect_many("https://news.ycombinator.com/", 3);
+    }
     let (d0, _) = one(&c, "https://news.ycombinator.com/");
+    if mode == "doc" {
+        c.preconnect_many("https://news.ycombinator.com/", 3);
+    }
     let (d1, _) = one(&c, "https://news.ycombinator.com/news.css");
     let t2 = Instant::now();
     let urls = ["y18.svg", "s.gif", "grayarrow.gif"];
@@ -156,10 +178,11 @@ fn hnwave() {
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
     println!(
-        "hnwave: document {d0:.0} css {d1:.0} images wave {:.0} ms (each {:?}) total {:.0} ms",
+        "hnwave[{mode}]: document {d0:.0} css {d1:.0} images wave {:.0} ms (each {:?}) total {:.0} ms | {}",
         ms(t2.elapsed()),
         each.iter().map(|d| d.round() as u64).collect::<Vec<_>>(),
-        ms(t.elapsed())
+        ms(t.elapsed()),
+        stats_line(&c)
     );
 }
 
@@ -218,7 +241,7 @@ fn main() {
         Some("seq") => seq(&a[1], a.get(2).and_then(|n| n.parse().ok()).unwrap_or(10)),
         Some("hosts") => hosts(&a[1..]),
         Some("hn") => hn(),
-        Some("hnwave") => hnwave(),
+        Some("hnwave") => hnwave(a.get(1).map(String::as_str).unwrap_or("none")),
         Some("ureq") => ureq_counts(),
         _ => eprintln!("usage: phases <host> | seq <url> <n> | hosts <url>... | hn"),
     }

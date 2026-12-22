@@ -1,0 +1,26 @@
+# after net2 changes (same host, same probe; HN RTT ~160 ms)
+seq x10 https://news.ycombinator.com/news.css: total 1941 ms
+seq x10 https://news.ycombinator.com/news.css: total 1912 ms
+seq x10 https://news.ycombinator.com/news.css: total 1938 ms
+seq x10 https://news.ycombinator.com/news.css: total 1908 ms
+seq x10 https://news.ycombinator.com/news.css: total 1916 ms
+hn: document 495 ms (200 31590B), css 157 ms (200 7456B), svg 158 ms (200 315B), total 810 ms | reqs=3 conns=1 dns=1+2hit tls=1 resumed=0 pre=0/0 hits=0 peak=1 tcp=160ms tls=170ms wire=8712B decoded=39361B
+hn: document 491 ms (200 31590B), css 158 ms (200 7456B), svg 155 ms (200 315B), total 804 ms | reqs=3 conns=1 dns=1+2hit tls=1 resumed=0 pre=0/0 hits=0 peak=1 tcp=161ms tls=168ms wire=8712B decoded=39361B
+hn: document 508 ms (200 31590B), css 164 ms (200 7456B), svg 165 ms (200 315B), total 837 ms | reqs=3 conns=1 dns=1+2hit tls=1 resumed=0 pre=0/0 hits=0 peak=1 tcp=167ms tls=171ms wire=8712B decoded=39361B
+hn: document 488 ms (200 31590B), css 158 ms (200 7456B), svg 157 ms (200 315B), total 803 ms | reqs=3 conns=1 dns=1+2hit tls=1 resumed=0 pre=0/0 hits=0 peak=1 tcp=162ms tls=166ms wire=8712B decoded=39361B
+hn: document 488 ms (200 31590B), css 159 ms (200 7456B), svg 177 ms (200 315B), total 824 ms | reqs=3 conns=1 dns=1+2hit tls=1 resumed=0 pre=0/0 hits=0 peak=1 tcp=158ms tls=166ms wire=8712B decoded=39361B
+hnwave[none]: document 510 css 163 images wave 507 ms (each [164, 485, 507]) total 1181 ms | reqs=5 conns=3 dns=1+4hit tls=3 resumed=2 pre=0/0 hits=0 peak=3 tcp=495ms tls=514ms wire=9379B decoded=39550B
+hnwave[none]: document 493 css 157 images wave 483 ms (each [483, 481, 157]) total 1134 ms | reqs=5 conns=3 dns=1+4hit tls=3 resumed=2 pre=0/0 hits=0 peak=3 tcp=484ms tls=496ms wire=9379B decoded=39550B
+hnwave[none]: document 523 css 163 images wave 837 ms (each [616, 837, 802]) total 1524 ms | reqs=5 conns=3 dns=1+4hit tls=3 resumed=2 pre=0/0 hits=0 peak=3 tcp=497ms tls=1146ms wire=9379B decoded=39550B
+hnwave[none]: document 498 css 157 images wave 485 ms (each [156, 483, 485]) total 1140 ms | reqs=5 conns=3 dns=1+4hit tls=3 resumed=2 pre=0/0 hits=0 peak=3 tcp=487ms tls=494ms wire=9379B decoded=39550B
+hnwave[none]: document 486 css 156 images wave 503 ms (each [503, 479, 158]) total 1145 ms | reqs=5 conns=3 dns=1+4hit tls=3 resumed=2 pre=0/0 hits=0 peak=3 tcp=484ms tls=499ms wire=9379B decoded=39550B
+hnwave[doc]: document 492 css 182 images wave 308 ms (each [159, 305, 308]) total 982 ms | reqs=5 conns=4 dns=1+8hit tls=4 resumed=2 pre=3/3 hits=2 peak=3 tcp=644ms tls=682ms wire=9379B decoded=39550B
+hnwave[doc]: document 503 css 159 images wave 363 ms (each [157, 362, 354]) total 1025 ms | reqs=5 conns=4 dns=1+8hit tls=4 resumed=2 pre=3/3 hits=2 peak=3 tcp=656ms tls=699ms wire=9379B decoded=39550B
+hnwave[doc]: document 494 css 160 images wave 331 ms (each [331, 157, 327]) total 985 ms | reqs=5 conns=4 dns=1+8hit tls=4 resumed=2 pre=3/3 hits=2 peak=3 tcp=655ms tls=687ms wire=9379B decoded=39550B
+hnwave[doc]: document 529 css 169 images wave 316 ms (each [163, 314, 316]) total 1014 ms | reqs=5 conns=4 dns=1+8hit tls=4 resumed=2 pre=3/3 hits=2 peak=3 tcp=656ms tls=687ms wire=9379B decoded=39550B
+hnwave[doc]: document 517 css 160 images wave 354 ms (each [179, 354, 326]) total 1032 ms | reqs=5 conns=4 dns=1+8hit tls=4 resumed=2 pre=3/3 hits=2 peak=3 tcp=673ms tls=697ms wire=9379B decoded=39550B
+hnwave[start]: document 495 css 159 images wave 228 ms (each [179, 227, 228]) total 882 ms | reqs=5 conns=3 dns=2+7hit tls=3 resumed=0 pre=3/3 hits=3 peak=3 tcp=485ms tls=506ms wire=9379B decoded=39550B
+hnwave[start]: document 629 css 157 images wave 163 ms (each [157, 157, 163]) total 950 ms | reqs=5 conns=3 dns=2+7hit tls=3 resumed=0 pre=3/3 hits=3 peak=3 tcp=501ms tls=899ms wire=9379B decoded=39550B
+hnwave[start]: document 511 css 159 images wave 160 ms (each [160, 158, 156]) total 829 ms | reqs=5 conns=3 dns=2+7hit tls=3 resumed=0 pre=3/3 hits=3 peak=3 tcp=496ms tls=523ms wire=9379B decoded=39550B
+hnwave[start]: document 502 css 157 images wave 157 ms (each [157, 157, 157]) total 816 ms | reqs=5 conns=3 dns=2+7hit tls=3 resumed=0 pre=3/3 hits=3 peak=3 tcp=488ms tls=514ms wire=9379B decoded=39550B
+hnwave[start]: document 496 css 157 images wave 165 ms (each [158, 157, 165]) total 818 ms | reqs=5 conns=3 dns=2+7hit tls=3 resumed=0 pre=3/3 hits=3 peak=3 tcp=501ms tls=510ms wire=9379B decoded=39550B
