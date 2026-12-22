@@ -154,3 +154,52 @@ fn followed_lists_stay_right() {
         bad";
     assert_eq!(run(&mut js, source), "");
 }
+
+#[test]
+fn setting_the_text_that_is_there() {
+    let (mut js, _) = page("<p id=p>x</p>");
+    check(
+        &mut js,
+        &[
+            // An unchanged text is left alone, however often it is set.
+            ("let n = 0; const o = new MutationObserver(() => 0); o.observe(p, { childList: true, subtree: true, characterData: true }); for (let i = 0; i < 9; i++) p.textContent = 'same'; n = o.takeRecords().length; o.disconnect(); n > 0 && p.textContent", "same"),
+            // A text node that script has seen is not reused.
+            ("const old = p.firstChild; for (let i = 0; i < 9; i++) p.textContent = 'same'; [old.isConnected, p.firstChild === old, old.data].join()", "false,false,same"),
+            ("p.textContent = 'a'; const kid = p.firstChild; for (let i = 0; i < 9; i++) kid.textContent = 'a'; p.firstChild === kid && kid.data", "a"),
+            // Half a surrogate pair is kept as U+FFFD, and is not that string.
+            ("for (let i = 0; i < 9; i++) p.textContent = '\\ud800'; const t = document.createElement('p'); let s; for (let i = 0; i < 9; i++) { t.textContent = '\\ufffd'; s = t.textContent; } s === '\\ufffd'", "true"),
+            ("for (let i = 0; i < 9; i++) p.textContent = ''; p.childNodes.length", "0"),
+            ("p.innerHTML = 'a<b>b</b>'; for (let i = 0; i < 9; i++) p.textContent = 'ab'; p.innerHTML", "ab"),
+        ],
+    );
+}
+
+#[test]
+fn queries_for_a_tag() {
+    let (mut js, _) = page("<div id=d><a><b><a></a></b></a><svg><linearGradient></linearGradient><a></a></svg></div><a id=after></a>");
+    check(
+        &mut js,
+        &[
+            ("d.querySelectorAll('a').length", "3"),
+            ("d.querySelectorAll('A').length", "2"),
+            ("document.querySelectorAll('a')[3] === after", "true"),
+            ("[d.querySelectorAll('linearGradient').length, d.querySelectorAll('lineargradient').length].join()", "1,0"),
+            ("after.querySelectorAll('a').length + d.querySelectorAll('nope').length", "0"),
+        ],
+    );
+}
+
+#[test]
+fn a_dataset_stays_with_its_element() {
+    let (mut js, _) = page("<p id=p data-a-b=1></p>");
+    check(
+        &mut js,
+        &[
+            ("p.dataset === p.dataset && p.dataset.aB", "1"),
+            ("const f = Object.freeze(document.createElement('i')); f.setAttribute('data-x', 'y'); f.dataset === f.dataset && f.dataset.x", "y"),
+            ("Object.getOwnPropertyNames(p).length + Object.getOwnPropertySymbols(p).length", "0"),
+            ("p.dataset.cD = 2; p.dataset.aB = 3; p.outerHTML", "<p id=\"p\" data-a-b=\"3\" data-c-d=\"2\"></p>"),
+            ("p.cloneNode().dataset === p.dataset", "false"),
+        ],
+    );
+}

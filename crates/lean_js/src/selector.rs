@@ -605,6 +605,49 @@ impl SelectorList {
         })
     }
 
+    /// The names, if the whole selector is a single `tag`.
+    fn as_tag(&self) -> Option<(Atom, Atom)> {
+        match self.0.as_slice() {
+            [c] if c.compounds.len() == 1 => match c.compounds[0].as_slice() {
+                [Simple::Type(exact, lower)] => Some((*exact, *lower)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// All of [`SelectorList::query`].
+    pub fn query_all(&self, doc: &Document, root: NodeId) -> Vec<NodeId> {
+        let Some((exact, lower)) = self.as_tag() else {
+            return self.query(doc, root).collect();
+        };
+        let mut found = Vec::new();
+        let mut next = doc.first_child(root);
+        while let Some(node) = next {
+            let tag = doc.tag(node);
+            if tag == Some(if exact == lower || doc.is_html_element(node) {
+                lower
+            } else {
+                exact
+            }) {
+                found.push(node);
+            }
+            next = doc.first_child(node).or_else(|| {
+                let mut at = node;
+                loop {
+                    if at == root {
+                        return None;
+                    }
+                    match doc.next_sibling(at) {
+                        None => at = doc.parent(at)?,
+                        next => return next,
+                    }
+                }
+            });
+        }
+        found
+    }
+
     /// The matching elements below `root` in document order.
     pub fn query<'a>(
         &'a self,

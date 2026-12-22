@@ -122,6 +122,15 @@ pub(crate) fn text_content(q: Quick) -> Answer {
     text_answer(q, state, text)
 }
 
+/// Setting the text that is there already, which user interfaces do a lot.
+pub(crate) fn set_text_content(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = &*q.shared().state.try_borrow().ok()?;
+    let old = state.doc.text(state.reusable_text(node)?)?;
+    let same = state.strings.known_value(old)?;
+    (same.word(&q) == q.arg(0)?).then_some(())
+}
+
 pub(crate) fn is_connected(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;

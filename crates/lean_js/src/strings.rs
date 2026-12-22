@@ -316,14 +316,52 @@ impl StringCaches {
             return js_str(scope, text);
         }
         let digest = Digest::new(text);
-        let entry = &mut self.values[digest.slot()];
-        let again = entry.digest == digest;
-        if again {
+        let entry = &self.values[digest.slot()];
+        if entry.digest == digest {
             if let Some(value) = entry.get(text) {
                 return value.local(scope);
             }
         }
         let made = js_str(scope, text);
+        self.replace(scope, digest, text, made);
+        made
+    }
+
+    /// Whether script sets the text that is there already. The string is then
+    /// cached, so that the quick path sees it the next time.
+    pub fn keep_same(
+        &mut self,
+        scope: &mut v8::Isolate,
+        old: &str,
+        new: v8::Local<v8::String>,
+    ) -> bool {
+        // A lone surrogate reads as U+FFFD, but is not the same.
+        if new.length() > MAX_CACHED_VALUE
+            || !with_str(scope, new, |new| new == old)
+            || old.contains('\u{FFFD}')
+        {
+            return false;
+        }
+        if old.len() <= MAX_CACHED_VALUE {
+            let digest = Digest::new(old);
+            let entry = &mut self.values[digest.slot()];
+            if !(entry.digest == digest && entry.get(old).is_some_and(|v| v.is(new))) {
+                self.replace(scope, digest, old, new);
+            }
+        }
+        true
+    }
+
+    /// Keeps the string of a text that was asked for before.
+    fn replace(
+        &mut self,
+        scope: &mut v8::Isolate,
+        digest: Digest,
+        text: &str,
+        made: v8::Local<v8::String>,
+    ) {
+        let entry = &mut self.values[digest.slot()];
+        let again = entry.digest == digest;
         let new = ValueEntry {
             digest,
             value: again.then(|| Slot::new(scope, made)),
@@ -332,7 +370,6 @@ impl StringCaches {
         if let Some(old) = std::mem::replace(entry, new).value {
             old.release(scope);
         }
-        made
     }
 
     /// `tagName`: uppercase for HTML elements.

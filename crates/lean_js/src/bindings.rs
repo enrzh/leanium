@@ -117,6 +117,20 @@ impl<'s, Q: Fn(Quick) -> Option<()> + Copy> Quicker<'_, 's, Q> {
         self.0.define(scope, name, get, None);
     }
 
+    /// Of an accessor, only the getter is quick, unless it is one of these.
+    fn accessor_with(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        get: impl Native,
+        quick_set: impl Fn(Quick) -> Option<()> + Copy,
+        set: impl Native,
+    ) {
+        let get = self.function(scope, get, 0);
+        let set = self.0.quick(quick_set).function(scope, set, 1);
+        self.0.define(scope, name, get, Some(set));
+    }
+
     /// Of an accessor, only the getter is quick.
     fn accessor(
         &self,
@@ -311,7 +325,7 @@ impl Templates {
         node.quick(quick::data)
             .accessor(s, "nodeValue", data, set_data);
         node.quick(quick::text_content)
-            .accessor(s, "textContent", text_content, set_text_content);
+            .accessor_with(s, "textContent", text_content, quick::set_text_content, set_text_content);
         node.quick(quick::parent)
             .getter(s, "parentNode", parent_node_getter);
         node.quick(quick::parent_element)
@@ -1023,6 +1037,10 @@ fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
     }
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let old = state.reusable_text(node).and_then(|n| state.doc.text(n));
+        if old.is_some_and(|old| state.strings.keep_same(scope, old, text)) {
+            return;
+        }
         with_str(scope, text, |text| state.set_text_content(node, text))
     };
     check(scope, result);
@@ -1672,7 +1690,7 @@ fn query_selector(scope: Scope, args: Args, mut rv: Ret) {
 fn query_selector_all(scope: Scope, args: Args, mut rv: Ret) {
     let Some(root) = this(&args) else { return };
     let found = with_selector(scope, &args, |state, list| {
-        list.query(&state.doc, root).collect::<Vec<_>>()
+        list.query_all(&state.doc, root)
     });
     let Some(nodes) = found else { return };
     let id = ffi::shared(scope)

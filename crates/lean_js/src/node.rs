@@ -451,15 +451,8 @@ impl State {
             Some(NodeKind::Element | NodeKind::DocumentFragment) => {}
             _ => return Ok(()),
         }
-        if let (Some(first), true) = (
-            self.doc.first_child(node),
-            self.doc.first_child(node) == self.doc.last_child(node),
-        ) {
-            // Nobody can tell a reused text node from a new one as long as
-            // script never saw it.
-            if self.doc.is_text(first) && !text.is_empty() && self.unseen(first) {
-                return self.set_data(first, text);
-            }
+        if let Some(only) = self.reusable_text(node).filter(|_| !text.is_empty()) {
+            return self.set_data(only, text);
         }
         self.clear_children(node);
         if !text.is_empty() {
@@ -467,6 +460,22 @@ impl State {
             self.insert(node, new, None)?;
         }
         Ok(())
+    }
+
+    /// The text node that takes the new text when `textContent` is set: the
+    /// node itself or its only child. Nobody can tell a reused one from a new
+    /// one as long as script never saw it.
+    #[inline]
+    pub fn reusable_text(&self, node: NodeId) -> Option<NodeId> {
+        match self.doc.kind(node)? {
+            NodeKind::Text | NodeKind::Comment => Some(node),
+            NodeKind::Element | NodeKind::DocumentFragment => {
+                self.doc.first_child(node).filter(|&n| {
+                    self.doc.is_text(n) && self.doc.next_sibling(n).is_none() && self.unseen(n)
+                })
+            }
+            NodeKind::Document | NodeKind::Doctype => None,
+        }
     }
 
     fn unseen(&self, node: NodeId) -> bool {

@@ -589,7 +589,9 @@
 
   const UPPER = /[A-Z]/g;
   const dashed = new Map();
-  const dataName = (key) => {
+  let lastKey, lastName;
+  const dataName = (key) => (key === lastKey ? lastName : (lastName = dashName(lastKey = key)));
+  const dashName = (key) => {
     let name = dashed.get(key);
     if (name === undefined) {
       name = 'data-' + key.replace(UPPER, (c) => '-' + c.toLowerCase());
@@ -628,13 +630,29 @@
     },
     defineProperty(t, k, d) { return datasetTraps.set(t, k, d.value); },
   };
+  // The dataset is a private field of the element, which is quicker to read
+  // than a WeakMap. An element that is not extensible does not take one.
+  class DatasetField extends function (element) { return element; } {
+    #dataset;
+    constructor(element, dataset) {
+      super(element);
+      this.#dataset = dataset;
+    }
+    static get(element) { return #dataset in element ? element.#dataset : undefined; }
+  }
+  const datasetField = DatasetField.get;
   const datasets = new WeakMap();
   const datasetOf = (element) => {
-    let set = datasets.get(element);
+    let set = datasetField(element) ?? datasets.get(element);
     if (set === undefined) {
       const target = new DOMStringMap();
       DOMStringMap.bind(target, element);
-      datasets.set(element, (set = new Proxy(target, datasetTraps)));
+      set = new Proxy(target, datasetTraps);
+      try {
+        new DatasetField(element, set);
+      } catch {
+        datasets.set(element, set);
+      }
     }
     return set;
   };
