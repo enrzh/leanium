@@ -339,12 +339,11 @@
 
   const dispatch = (target, event, trusted) => {
     const type = event.type;
-    const nodes = native.eventPath(target, 'on' + type);
-    if (nodes === false) return dispatchAround(target, event, trusted);
-    return dispatchAlong(nodes, target, event, trusted);
-  };
-  const dispatchAlong = (nodes, target, event, trusted) => {
-    const type = event.type;
+    let nodes = native.eventPath(target, 'on' + type);
+    if (nodes === false) {
+      nodes = dispatchAround(target, event, trusted);
+      if (typeof nodes === 'boolean') return nodes;
+    }
     const path = nodes ?? [target];
     // The window sees every event of the document except `load`.
     if (nodes !== undefined && type !== 'load' && nodes[nodes.length - 1] === document) {
@@ -370,13 +369,14 @@
     return internals.end(event);
   };
 
-  // In a document with shadow roots.
+  // In a document with shadow roots: does it, or returns the path if all nodes
+  // on it see the same targets.
   const dispatchAround = (target, event, trusted) => {
     const type = event.type;
     const related = internals.field(event, 'relatedTarget') ?? null;
     const found = native.composedEvent(target, 'on' + type, event.composed, related);
     if (found === null) return !event.defaultPrevented;
-    if (found[0] === target) return dispatchAlong(found, target, event, trusted);
+    if (found[0] === target) return found;
     const [nodes, targets, relateds, atTarget, clear] = found;
     let last = nodes.length - 1;
     if (type !== 'load' && nodes[last] === document) {

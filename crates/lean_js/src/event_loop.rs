@@ -56,6 +56,9 @@ pub struct Pending {
     pub frames: usize,
     /// Workers that are starting or at work.
     pub workers: usize,
+    /// WebSockets, whether they are open yet or not. Something may come at any
+    /// time, or never.
+    pub sockets: usize,
 }
 
 impl Pending {
@@ -67,6 +70,7 @@ impl Pending {
             && self.resources == 0
             && self.timers == 0
             && self.workers == 0
+            && self.sockets == 0
     }
 }
 
@@ -125,6 +129,8 @@ pub(crate) struct Queues {
     next_fetch: u32,
     /// Requests in flight, by id, with their URLs.
     pub fetches: HashMap<u32, String>,
+    /// The WebSockets that the tasks for `Hooks::socket` are about, in order.
+    pub sockets: VecDeque<u32>,
     /// Promises rejected without a handler since the last checkpoint, in
     /// order. An entry becomes `None` when its promise gets a handler.
     rejections: Vec<Option<Rejection>>,

@@ -49,7 +49,7 @@ const html = ['<p>a<b>b<i>c</p>d', '<script>window.ran=1</script>', '<table><tr>
   '<div style="x:y" onclick="1" nonce=n id=i class="a b">', '<slot name=s>', '<b><i><b><i>'.repeat(5),
   '<div><template shadowrootmode=open shadowrootclonable shadowrootserializable><slot></slot><p><slot name=s></template><i slot=s>x'];
 const names = ['id', 'class', 'style', 'href', 'src', 'onclick', 'nonce', 'name', 'a:b', '\0', '', ' ', 'A', 'slot'];
-const urls = ['javascript:1', 'file:///', '#x', '//', 'http://[', 'blob:x', 'https://example.com:8080/x', 'data:,'];
+const urls = ['wss://e.x/', 'javascript:1', 'file:///', '#x', '//', 'http://[', 'blob:x', 'https://example.com:8080/x', 'data:,'];
 const selectors = ['*', 'p > a', ':not(', '[a^=b]', ':has(p)', '#i', 'x|y', ':nth-child(2n+1)', ','];
 const big = 'x'.repeat(1 << 20);
 const elements = [];

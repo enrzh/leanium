@@ -1090,33 +1090,130 @@
 
   // ----- connections -----
 
-  // Connections that stay open are not supported: they fail at once, as if the
-  // server could not be reached.
-  for (const [name, states] of [['WebSocket', ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']],
-    ['EventSource', ['CONNECTING', 'OPEN', 'CLOSED']]]) {
-    lazy(name, () => {
-      const cls = {
-        [name]: class extends EventTarget {
-          readyState = 0; bufferedAmount = 0; protocol = ''; extensions = ''; binaryType = 'blob';
-          constructor(url) {
-            super();
-            this.url = native.resolve(`${url}`) ?? `${url}`;
-            later(() => {
-              if (this.readyState !== 0) return;
-              this.close();
-              dispatch(this, new Event('error'), true);
-              if (name === 'WebSocket') dispatch(this, new window.CloseEvent('close', { code: 1006 }), true);
-            });
+  const states = (cls, names) => names.split(' ').forEach((name, value) => {
+    for (const target of [cls, cls.prototype]) defineProperty(target, name, { value, enumerable: true });
+  });
+  // Those that are not closed; they live as long as the connection.
+  const sockets = new Map();
+  const onSocket = () => {
+    const [id, ...event] = native.socketEvent() ?? [];
+    const socket = sockets.get(id);
+    if (socket) internals.socketEvent(socket, ...event);
+  };
+  lazy('WebSocket', () => {
+    const wrong = (message) => { throw new DOMException(message, 'SyntaxError'); };
+    class WebSocket extends EventTarget {
+      #id = 0; #state = 0; #url; #asked; #protocol = ''; #extensions = ''; #binaryType = 'blob'; #unsent = 0;
+      constructor(url, protocols = []) {
+        super();
+        const href = (native.resolve(`${url}`) ?? wrong(`Failed to parse URL from ${url}`)).replace(/^http/, 'ws');
+        if (!/^wss?:/.test(href)) wrong('the URL of a WebSocket starts with ws: or wss:');
+        if (href.includes('#')) wrong('the URL of a WebSocket has no fragment');
+        const many = (typeof protocols === 'object' || typeof protocols === 'function') && protocols?.[Symbol.iterator];
+        const asked = many ? Array.from(protocols, (p) => `${p}`) : [`${protocols}`];
+        if (!asked.every((p) => /^[!#$%&'*+\-.^`|~\w]+$/.test(p)) || new Set(asked.map((p) => p.toLowerCase())).size !== asked.length) {
+          wrong('the protocols are not valid or not unique');
+        }
+        this.#url = href;
+        this.#asked = asked;
+        const id = native.openSocket(href, asked);
+        if (typeof id === 'string') later(() => this.#fail(0, id));
+        else sockets.set(this.#id = id, this);
+      }
+      static {
+        internals.socketEvent = (socket, kind, ...args) => {
+          if (kind === 0) socket.#opened(...args);
+          else if (kind === 1) socket.#message(args[0]);
+          else if (kind === 2) socket.#closed(...args);
+          else socket.#fail(...args);
+        };
+      }
+      #opened(protocol, extensions) {
+        if (this.#state !== 0) return;
+        if (protocol !== '' && !this.#asked.includes(protocol)) {
+          // Nobody asked for it. The end follows as an event.
+          native.closeSocket(this.#id, false);
+          return;
+        }
+        this.#state = 1;
+        this.#protocol = protocol;
+        this.#extensions = extensions;
+        dispatch(this, new Event('open'), true);
+      }
+      #message(data) {
+        // What is on its way when script closes the socket still arrives.
+        if (this.#state !== 1 && this.#state !== 2) return;
+        if (typeof data !== 'string') data = this.#binaryType === 'blob' ? new Blob(only, { bytes: data, type: '' }) : data.buffer;
+        const origin = /^[^/]*\/\/[^/?]*/.exec(this.#url)[0];
+        dispatch(this, new (globals.MessageEvent())('message', { data, origin }), true);
+      }
+      #closed(unsent, code, reason) { this.#end(unsent, { code, reason, wasClean: true }); }
+      #fail(unsent, why) {
+        native.log(3, `the WebSocket connection to '${this.#url}' failed: ${why}`);
+        this.#end(unsent, { code: 1006, reason: '', wasClean: false });
+      }
+      #end(unsent, how) {
+        sockets.delete(this.#id);
+        this.#id = 0;
+        this.#state = 3;
+        this.#unsent += unsent;
+        if (!how.wasClean) dispatch(this, new Event('error'), true);
+        dispatch(this, new (globals.CloseEvent())('close', how), true);
+      }
+      get url() { return this.#url; }
+      get readyState() { return this.#state; }
+      get protocol() { return this.#protocol; }
+      get extensions() { return this.#extensions; }
+      get bufferedAmount() { return this.#unsent + native.unsent(this.#id); }
+      get binaryType() { return this.#binaryType; }
+      set binaryType(type) { if (type === 'blob' || type === 'arraybuffer') this.#binaryType = type; }
+      send(data) {
+        if (arguments.length === 0) throw new TypeError('nothing to send');
+        if (this.#state === 0) throw new DOMException('the connection is not established yet', 'InvalidStateError');
+        if (data instanceof Blob) data = internals.blobBytes(data);
+        else if (data instanceof ArrayBuffer) data = new Uint8Array(data);
+        else if (!ArrayBuffer.isView(data)) data = `${data}`;
+        const open = this.#state === 1;
+        const size = native.sendSocket(open ? this.#id : 0, data);
+        if (!open) this.#unsent += size;
+      }
+      close(code, reason = '') {
+        if (code !== undefined) {
+          code = Math.min(Math.max(Math.round(+code) || 0, 0), 65535);
+          if (code !== 1000 && !(code >= 3000 && code <= 4999)) {
+            throw new DOMException(`the code ${code} is not for scripts`, 'InvalidAccessError');
           }
-          send() { if (this.readyState === 0) throw new DOMException('still connecting', 'InvalidStateError'); }
-          close() { this.readyState = states.length - 1; }
-        },
-      }[name];
-      states.forEach((s, value) => {
-        for (const target of [cls, cls.prototype]) defineProperty(target, s, { value, enumerable: true });
-      });
-      defineHandlers([cls.prototype], ['open', 'message', 'error', 'close']);
-      tag(cls, name);
-      return cls;
-    });
-  }
+        }
+        reason = `${reason}`;
+        if (native.sendSocket(0, reason) > 123) wrong('the reason is too long');
+        if (this.#state > 1) return;
+        const opened = this.#state === 1;
+        this.#state = 2;
+        native.closeSocket(this.#id, opened, code ?? (reason === '' ? undefined : 1000), reason);
+      }
+    }
+    states(WebSocket, 'CONNECTING OPEN CLOSING CLOSED');
+    defineHandlers([WebSocket.prototype], ['open', 'message', 'error', 'close']);
+    tag(WebSocket);
+    return WebSocket;
+  });
+  // Needs answers that arrive bit by bit.
+  lazy('EventSource', () => {
+    class EventSource extends EventTarget {
+      readyState = 0; withCredentials = false;
+      constructor(url) {
+        super();
+        this.url = native.resolve(`${url}`) ?? `${url}`;
+        later(() => {
+          if (this.readyState !== 0) return;
+          this.close();
+          dispatch(this, new Event('error'), true);
+        });
+      }
+      close() { this.readyState = 2; }
+    }
+    states(EventSource, 'CONNECTING OPEN CLOSED');
+    defineHandlers([EventSource.prototype], ['open', 'message', 'error']);
+    tag(EventSource);
+    return EventSource;
+  });

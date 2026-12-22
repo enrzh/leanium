@@ -27,6 +27,7 @@ use crate::policy::Policy;
 use crate::scripts::ResourceRequest;
 use crate::selector::SelectorList;
 use crate::shadow::AdoptedSheets;
+use crate::sockets::Sockets;
 use crate::strings::StringCaches;
 use crate::workers::{Inside, Workers};
 
@@ -45,6 +46,7 @@ pub(crate) struct Shared {
     pub mail: Arc<Mailbox>,
     pub ports: RefCell<Ports>,
     pub workers: RefCell<Workers>,
+    pub sockets: RefCell<Sockets>,
     /// Set in the runtime of a worker.
     pub inside: Option<Rc<Inside>>,
     pub interrupt: OnceCell<v8::IsolateHandle>,
@@ -188,6 +190,8 @@ pub(crate) struct Hooks {
     /// The `blob:` URLs of the page and its workers: `(url) -> [type, bytes]`,
     /// `(url, worker, type, bytes)` to add one, `(url, worker)` to remove it.
     pub blob: Option<v8::Global<v8::Function>>,
+    /// `()`: the next event of a WebSocket, see `sockets::next_event`.
+    pub socket: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -215,6 +219,7 @@ impl Hooks {
             rejection: function(10),
             receive: function(11),
             blob: function(12),
+            socket: function(13),
         }
     }
 }

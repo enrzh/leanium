@@ -53,6 +53,7 @@ mod scripts;
 mod selector;
 mod shadow;
 mod snapshot;
+mod sockets;
 mod state;
 mod strings;
 mod web;
@@ -78,4 +79,5 @@ pub use scripts::{script_kind, ResourceKind, ResourceRequest, ScriptKind};
 pub use snapshot::{
     build as build_snapshot, staleness as snapshot_staleness, Staleness as SnapshotStaleness,
 };
+pub use sockets::{SocketClose, SocketMessage, SocketRequest};
 pub use workers::{WorkerHandle, WorkerRequest, WorkerScriptKind, WorkerSource};

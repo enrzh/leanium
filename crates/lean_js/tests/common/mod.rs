@@ -5,7 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use lean_js::{
-    ContentCheck, FetchRequest, JsConfig, JsError, JsHost, JsRuntime, LogLevel, WorkerRequest,
+    ContentCheck, FetchRequest, JsConfig, JsError, JsHost, JsRuntime, LogLevel, SocketRequest,
+    WorkerRequest,
 };
 
 #[derive(Default)]
@@ -21,6 +22,8 @@ pub struct Record {
     /// Whether there may be workers, and what they asked for.
     pub workers: bool,
     pub scripts: Vec<WorkerRequest>,
+    /// WebSockets that were asked for while online.
+    pub sockets: Vec<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -51,6 +54,14 @@ impl JsHost for TestHost {
             return Err("workers are not supported".to_owned());
         }
         r.scripts.push(request.clone());
+        Ok(())
+    }
+    fn open_socket(&mut self, request: SocketRequest) -> Result<(), String> {
+        let mut r = self.0.borrow_mut();
+        if !r.online {
+            return Err("offline".to_owned());
+        }
+        r.sockets.push(request.id);
         Ok(())
     }
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {

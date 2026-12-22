@@ -11,6 +11,7 @@ use crate::fastmap::FastSet;
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange};
 use crate::shadow::AdoptedSheets;
+use crate::sockets::{SocketMessage, SocketRequest};
 use crate::workers::WorkerRequest;
 
 /// Severity of a console message.
@@ -338,6 +339,45 @@ pub trait JsHost {
     /// the page's origin only if `Access-Control-Allow-Origin` has it for all.
     fn knows_worker_origins(&mut self) -> bool {
         false
+    }
+
+    /// `new WebSocket()`: starts to connect. Later calls
+    /// [`JsRuntime::socket_opened`](crate::JsRuntime::socket_opened), or
+    /// [`socket_failed`](crate::JsRuntime::socket_failed); an error here does
+    /// the same as the latter. It is up to the host to apply the content
+    /// policy (`connect-src`), to refuse `ws:` for secure pages and to keep
+    /// pages away from private networks, also after a look at the address. The
+    /// runtime has checked the URL and the names of the protocols.
+    ///
+    /// The default refuses everything.
+    fn open_socket(&mut self, request: SocketRequest) -> Result<(), String> {
+        let _ = request;
+        Err("WebSockets are not available in this embedder".to_owned())
+    }
+
+    /// Sends a message on an open WebSocket. The host answers with
+    /// [`JsRuntime::socket_sent`](crate::JsRuntime::socket_sent) once it is on
+    /// its way; until then it counts for `bufferedAmount` and the
+    /// [limit](crate::JsLimits::socket_queue).
+    fn send_socket(&mut self, id: u32, message: SocketMessage) {
+        let _ = (id, message);
+    }
+
+    /// Script closes an open WebSocket: the host sends what is still to be
+    /// sent, then a close frame, with the code and the reason if there is a
+    /// code. Messages may go on to come until
+    /// [`JsRuntime::socket_closed`](crate::JsRuntime::socket_closed). A host
+    /// should not wait for the server for ever.
+    fn close_socket(&mut self, id: u32, code: Option<u16>, reason: &str) {
+        let _ = (id, code, reason);
+    }
+
+    /// Nobody needs a WebSocket any more: script has closed it before it was
+    /// open, a limit was exceeded, or the page or worker is gone. The host ends
+    /// the connection at once and forgets the id. Also called while the
+    /// runtime is dropped.
+    fn drop_socket(&mut self, id: u32) {
+        let _ = id;
     }
 
     /// Whether the document has a content security policy. Asked at the start

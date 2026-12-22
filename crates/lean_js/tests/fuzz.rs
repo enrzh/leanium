@@ -4,7 +4,7 @@ mod common;
 use std::time::Duration;
 
 use common::{page, page_with, run};
-use lean_js::{JsConfig, JsLimits, JsRuntime, WorkerHandle, WorkerSource};
+use lean_js::{JsConfig, JsLimits, JsRuntime, SocketMessage, WorkerHandle, WorkerSource};
 
 const PAGE: &str = "<!DOCTYPE html><html><head><title>t</title></head><body>
     <div id=i class='a b' style='color: red'>x<p>y</p></div><form name=f><input name=n></form>
@@ -70,6 +70,16 @@ fn storm_with(policy: bool, workers: bool, before: &str, seeds: std::ops::Range<
         let fetches = std::mem::take(&mut host.0.borrow_mut().fetches);
         for f in fetches {
             js.complete_fetch(f.id, Err("no".into()));
+        }
+        let sockets = host.0.borrow().sockets.clone();
+        for (i, &id) in sockets.iter().rev().take(20).enumerate() {
+            match (i as u32 + seed) % 6 {
+                0 | 1 => js.socket_opened(id, "", ""),
+                2 => drop(js.socket_message(id, SocketMessage::Text("t".into()))),
+                3 => drop(js.socket_message(id, SocketMessage::Binary(vec![1; 9]))),
+                4 => js.socket_sent(id, 1),
+                _ => js.socket_failed(id, "no"),
+            }
         }
         let scripts = std::mem::take(&mut host.0.borrow_mut().scripts);
         asked += scripts.len();

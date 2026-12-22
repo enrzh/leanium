@@ -26,6 +26,13 @@ pub struct JsLimits {
     /// Bytes the V8 heap of a worker may grow to; one that needs more is
     /// ended. Its array buffers may take twice as much.
     pub worker_heap: usize,
+    /// WebSockets at a time, those of workers included.
+    pub sockets: usize,
+    /// Bytes of one message on a WebSocket, in either direction.
+    pub socket_message: usize,
+    /// Bytes on a WebSocket that wait for script to take them, and as many
+    /// that wait for the host to send them. A connection with more ends.
+    pub socket_queue: usize,
 }
 
 impl Default for JsLimits {
@@ -39,6 +46,9 @@ impl Default for JsLimits {
             script_source: 256 << 20,
             workers: 16,
             worker_heap: 256 << 20,
+            sockets: 200,
+            socket_message: 64 << 20,
+            socket_queue: 128 << 20,
         }
     }
 }

@@ -26,6 +26,7 @@ use crate::host::{
 };
 use crate::messages::{self, BroadcastGroup, Endpoint, Event, Mail, Mailbox};
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
+use crate::sockets::{self, SocketEvent, SocketMessage, SocketOrder, SocketRequest, Ticket};
 use crate::state::Shared;
 
 /// What a worker needs a script for.
@@ -94,6 +95,8 @@ pub(crate) enum Report {
     Cache(CodeCacheKey, Vec<u8>),
     /// A `blob:` URL the worker has made, with type and content, or taken back.
     Blob(String, Option<(String, Vec<u8>)>),
+    /// Something about a WebSocket.
+    Socket(SocketOrder),
     /// The last thing it says.
     Ended,
 }
@@ -114,6 +117,8 @@ pub(crate) enum Order {
         cache: Cached,
     },
     Fetched(Box<(u32, Result<FetchResponse, String>, Option<ResponseInfo>)>),
+    /// What happened to a WebSocket, by the worker's number.
+    Socket(u32, SocketEvent, Option<Ticket>),
 }
 
 // ----- handles -----
@@ -343,7 +348,7 @@ impl Workers {
         }
     }
 
-    fn send(&self, worker: u32, order: Order) {
+    pub fn send(&self, worker: u32, order: Order) {
         if let Some(worker) = self.running.get(&worker) {
             worker.handle.0.mail.push(Mail::Order(order));
         }
@@ -453,6 +458,7 @@ pub(crate) fn create(
 /// `terminate()`
 pub(crate) fn terminate(shared: &Shared, id: u32) {
     shared.workers.borrow_mut().end(id);
+    sockets::worker_ended(shared, id);
 }
 
 /// Takes the answer of the host to a request.
@@ -579,7 +585,7 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             if let Some(worker) = shared.workers.borrow().running.get(&id) {
                 error.url.clone_from(&worker.handle.0.url);
             }
-            shared.workers.borrow_mut().end(id);
+            terminate(shared, id);
             failed(scope, error);
             messages::tell(scope, Event::WorkerEnded, id, &[]);
         }
@@ -598,6 +604,7 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             let order = Order::Fetched(Box::new(answer));
             shared.workers.borrow().send(id, order);
         }
+        Report::Socket(order) => sockets::on_order(shared, id, order),
         Report::Cache(key, bytes) => shared.host.borrow_mut().store_code_cache(&key, bytes),
         Report::Blob(url, data) => tell_blob(scope, &url, id, data),
         Report::Need { kind, url } => {
@@ -645,6 +652,7 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
                 workers.end(id);
                 stopped
             };
+            sockets::worker_ended(shared, id);
             // Not by the page, or it would no longer be in the list.
             if stopped {
                 let why = "the worker was stopped";
@@ -914,6 +922,23 @@ impl JsHost for WorkerHost {
         self.inside
             .report(Report::Fetch(Box::new((request, options))));
         Ok(())
+    }
+    fn open_socket(&mut self, mut request: SocketRequest) -> Result<(), String> {
+        request.worker = Some(self.worker());
+        self.inside
+            .report(Report::Socket(SocketOrder::Open(request)));
+        Ok(())
+    }
+    fn send_socket(&mut self, id: u32, message: SocketMessage) {
+        self.inside
+            .report(Report::Socket(SocketOrder::Send(id, message)));
+    }
+    fn close_socket(&mut self, id: u32, code: Option<u16>, reason: &str) {
+        let order = SocketOrder::Close(id, code, reason.to_owned());
+        self.inside.report(Report::Socket(order));
+    }
+    fn drop_socket(&mut self, id: u32) {
+        self.inside.report(Report::Socket(SocketOrder::Drop(id)));
     }
     fn keeps_code_cache(&mut self) -> bool {
         // Nothing is hashed for scripts the page's host is not interested in.
@@ -1187,6 +1212,9 @@ pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
         Order::Fetched(answer) => {
             let (id, result, info) = *answer;
             crate::runtime::finish_fetch(scope, id, result, info);
+        }
+        Order::Socket(id, event, ticket) => {
+            sockets::accept(ffi::shared(scope), id, event, ticket);
         }
     }
 }

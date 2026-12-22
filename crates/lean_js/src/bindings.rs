@@ -476,6 +476,7 @@ impl Templates {
         natives_into(s, natives);
         web::natives_into(s, natives);
         shadow::natives_into(s, natives);
+        crate::sockets::natives_into(s, natives);
         crate::crypto::natives_into(s, natives);
         window_functions(s, global);
 

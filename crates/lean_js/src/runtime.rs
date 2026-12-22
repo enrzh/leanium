@@ -23,6 +23,7 @@ use crate::parsing::Parsing;
 use crate::platform::{self, JsMode};
 use crate::policy::{self, ScriptMeta};
 use crate::scripts::{self, ResourceRequest};
+use crate::sockets::{self, SocketClose, SocketEvent, SocketMessage};
 use crate::state::{Hooks, Shared, State, MIN_COLLECT};
 use crate::strings::js_str;
 use crate::workers::{self, Inside, WorkerHandle, WorkerSource, Workers};
@@ -467,6 +468,7 @@ impl JsRuntime {
             timers: queues.timers_within(end, within_ms) + workers.timers(within),
             frames: queues.frames.len(),
             workers: workers.busy(),
+            sockets: self.shared.sockets.borrow().len(),
         }
     }
 
@@ -490,6 +492,60 @@ impl JsRuntime {
         };
         let info = self.shared.host.borrow_mut().response_info(id);
         self.with_scope(|scope| finish_fetch(scope, id, result, info));
+    }
+
+    // ----- WebSockets -----
+
+    /// The WebSocket is open. `protocol` is the one the server chose out of
+    /// [`SocketRequest::protocols`](crate::SocketRequest::protocols), or
+    /// empty; `extensions` are those in use, such as `permessage-deflate`.
+    ///
+    /// This and the calls below queue a task each. Unknown ids are ignored, such as those of
+    /// connections that script or a limit has ended meanwhile.
+    pub fn socket_opened(&mut self, id: u32, protocol: &str, extensions: &str) {
+        let event = SocketEvent::Opened {
+            protocol: protocol.to_owned(),
+            extensions: extensions.to_owned(),
+        };
+        sockets::on_event(&self.shared, id, event);
+    }
+
+    /// A message has arrived. Returns [`JsRuntime::socket_backlog`]. A message
+    /// longer than [`JsLimits::socket_message`](crate::JsLimits::socket_message)
+    /// ends the connection.
+    pub fn socket_message(&mut self, id: u32, message: SocketMessage) -> usize {
+        sockets::on_event(&self.shared, id, SocketEvent::Message(message));
+        self.socket_backlog(id)
+    }
+
+    /// Bytes that have arrived on a WebSocket and wait for script to take
+    /// them, with a little more for each message. A host should stop reading
+    /// from the connection while this is large, say above a megabyte, so that
+    /// the server notices; one that goes on until
+    /// [`JsLimits::socket_queue`](crate::JsLimits::socket_queue) ends the
+    /// connection.
+    pub fn socket_backlog(&self, id: u32) -> usize {
+        self.shared.sockets.borrow().waiting(id)
+    }
+
+    /// The next `count` messages of [`JsHost::send_socket`], in order, have
+    /// been handed to the network. Without this, `bufferedAmount` grows until
+    /// the limit ends the connection.
+    pub fn socket_sent(&mut self, id: u32, count: usize) {
+        sockets::on_event(&self.shared, id, SocketEvent::Sent(count));
+    }
+
+    /// The closing handshake is complete, whoever began it. Script gets a
+    /// `close` event; the id is forgotten.
+    pub fn socket_closed(&mut self, id: u32, close: SocketClose) {
+        sockets::on_event(&self.shared, id, SocketEvent::Closed(close));
+    }
+
+    /// The connection could not be established, or broke down. Script gets an
+    /// `error` and a `close` event with the code 1006 and does not learn why;
+    /// `reason` goes to the console. The id is forgotten.
+    pub fn socket_failed(&mut self, id: u32, reason: &str) {
+        sockets::on_event(&self.shared, id, SocketEvent::Failed(reason.to_owned()));
     }
 
     // ----- workers -----
@@ -1058,6 +1114,7 @@ impl JsRuntime {
 /// Ends the workers and closes the ports of a document.
 fn end_messages(shared: &Shared) {
     shared.workers.borrow_mut().end_all();
+    sockets::end_all(shared);
     let ports = &mut *shared.ports.borrow_mut();
     ports.clear(&shared.mail);
     if shared.inside.is_none() {
@@ -1119,6 +1176,7 @@ pub(crate) fn new_shared(
         mail,
         ports: RefCell::new(Ports::new(family)),
         workers: RefCell::new(Workers::new(config)),
+        sockets: RefCell::default(),
         inside,
         interrupt: OnceCell::new(),
         out_of_memory: Cell::new(None),
