@@ -327,11 +327,28 @@ pub trait JsHost {
         None
     }
 
-    /// Milliseconds on a monotonic clock. Timers and `performance.now()` use
-    /// it, so a test can supply virtual time.
+    /// Milliseconds on a monotonic clock. All times of the page derive from it:
+    /// timers, `performance.now()`, the time stamps of events and the argument
+    /// of animation frame callbacks. So a host can supply virtual time, which
+    /// need not pass while script runs.
+    ///
+    /// To make time pass without waiting, a host either advances this clock to
+    /// [`JsRuntime::next_timer_due`](crate::JsRuntime::next_timer_due) itself,
+    /// or leaves it alone and calls
+    /// [`JsRuntime::run_timers_at`](crate::JsRuntime::run_timers_at).
+    /// `Date` follows only with [`unix_time_origin`](JsHost::unix_time_origin).
     fn now(&mut self) -> f64 {
         static START: OnceLock<Instant> = OnceLock::new();
         START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1e3
+    }
+
+    /// The Unix time in milliseconds at which [`now`](JsHost::now) was or would
+    /// be 0. With it, `Date.now()`, `new Date()` and `performance.timeOrigin`
+    /// follow the runtime's clock. The default, `None`, leaves `Date` to the
+    /// system's clock, which is a little faster and right as long as no time is
+    /// skipped. Whether there is an origin is asked when a document starts.
+    fn unix_time_origin(&mut self) -> Option<f64> {
+        None
     }
 }
 

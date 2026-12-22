@@ -41,14 +41,13 @@ pub(crate) struct Templates {
     comment: v8::Global<v8::ObjectTemplate>,
     element: v8::Global<v8::ObjectTemplate>,
     html_element: v8::Global<v8::ObjectTemplate>,
-    html_function: v8::Global<v8::FunctionTemplate>,
     svg_element: v8::Global<v8::ObjectTemplate>,
     node_list: v8::Global<v8::ObjectTemplate>,
     html_collection: v8::Global<v8::ObjectTemplate>,
 }
 
 /// The interfaces exposed on `window`, in the order `Templates::new` makes them.
-const INTERFACE_NAMES: [&str; 13] = [
+const INTERFACE_NAMES: [&str; 14] = [
     "EventTarget",
     "Node",
     "Document",
@@ -62,6 +61,7 @@ const INTERFACE_NAMES: [&str; 13] = [
     "SVGElement",
     "NodeList",
     "HTMLCollection",
+    "HTMLDocument",
 ];
 
 // ----- building templates -----
@@ -436,6 +436,9 @@ impl Templates {
         let html_element = Interface::new(s, "HTMLElement", Some(&element), 1);
         let svg_element = Interface::new(s, "SVGElement", Some(&element), 1);
 
+        // What the document is an instance of; it adds nothing.
+        let html_document = Interface::new(s, "HTMLDocument", Some(&document), 1);
+
         let node_list = collection(s, "NodeList");
         let html_collection = collection(s, "HTMLCollection");
         html_collection.method(s, "namedItem", 1, named_item);
@@ -462,6 +465,7 @@ impl Templates {
             &svg_element,
             &node_list,
             &html_collection,
+            &html_document,
         ]
         .iter()
         .zip(INTERFACE_NAMES)
@@ -471,14 +475,13 @@ impl Templates {
             global: v8::Global::new(s, global),
             natives: v8::Global::new(s, natives),
             interfaces,
-            document: document.instance(s),
+            document: html_document.instance(s),
             fragment: fragment.instance(s),
             doctype: doctype.instance(s),
             text: text.instance(s),
             comment: comment.instance(s),
             element: element.instance(s),
             html_element: html_element.instance(s),
-            html_function: v8::Global::new(s, html_element.template),
             svg_element: svg_element.instance(s),
             node_list: node_list.instance(s),
             html_collection: html_collection.instance(s),
@@ -506,7 +509,6 @@ impl Templates {
             &self.comment,
             &self.element,
             &self.html_element,
-            &self.html_function,
             &self.svg_element,
             &self.node_list,
             &self.html_collection,
@@ -541,7 +543,6 @@ impl Templates {
             comment: get!(v8::ObjectTemplate),
             element: get!(v8::ObjectTemplate),
             html_element: get!(v8::ObjectTemplate),
-            html_function: get!(v8::FunctionTemplate),
             svg_element: get!(v8::ObjectTemplate),
             node_list: get!(v8::ObjectTemplate),
             html_collection: get!(v8::ObjectTemplate),
@@ -575,8 +576,13 @@ impl Templates {
         v8::Local::new(scope, &self.natives).new_instance(scope)
     }
 
-    /// Templates for one of the interfaces below `HTMLElement`.
-    pub fn html_interface(
+    /// One of the interfaces on `window`.
+    pub fn function(&self, name: &str) -> Option<&v8::Global<v8::FunctionTemplate>> {
+        self.interfaces.iter().find(|i| i.0 == name).map(|i| &i.1)
+    }
+
+    /// Templates for one of the interfaces below `Element`.
+    pub fn element_interface(
         &self,
         scope: &v8::PinScope<'_, '_, ()>,
         name: &str,
@@ -585,10 +591,11 @@ impl Templates {
         v8::Global<v8::FunctionTemplate>,
         v8::Global<v8::ObjectTemplate>,
     ) {
-        let parent = v8::Local::new(scope, parent.as_ref().unwrap_or(&self.html_function));
         let template = v8::FunctionTemplate::new(scope, illegal_constructor);
         template.set_class_name(js_name(scope, name));
-        template.inherit(parent);
+        if let Some(parent) = parent {
+            template.inherit(v8::Local::new(scope, parent));
+        }
         let instance = template.instance_template(scope);
         instance.set_internal_field_count(1);
         (
@@ -640,6 +647,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "environment", environment);
     add(s, natives, "hooks", set_hooks);
     add(s, natives, "now", performance_now);
+    add(s, natives, "unixTime", unix_time);
     add(s, natives, "handler", compile_handler);
     add(s, natives, "runUrl", run_javascript_url);
     add(s, natives, "nonce", element_nonce);
@@ -703,6 +711,19 @@ fn new_wrapper<'s>(
     if state.doc.is_html_element(node) {
         let tag = state.doc.tag(node)?;
         if let Some(template) = crate::html::instance_template(scope, tag) {
+            let object = template.new_instance(scope)?;
+            return Some(adopt_wrapper(scope, state, node, object));
+        }
+    }
+    if state.doc.kind(node) == Some(NodeKind::Element) {
+        let svg = match state.doc.namespace(node) {
+            Some(Namespace::Svg) => Some(true),
+            Some(Namespace::MathMl) => Some(false),
+            _ => None,
+        };
+        let name = state.doc.tag_name(node).unwrap_or("");
+        if let Some(template) = svg.and_then(|svg| crate::html::foreign_template(scope, svg, name))
+        {
             let object = template.new_instance(scope)?;
             return Some(adopt_wrapper(scope, state, node, object));
         }
@@ -2369,8 +2390,14 @@ fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
 
 fn performance_now(scope: Scope, _args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
-    let now = shared.host.borrow_mut().now();
-    rv.set_double(coarse(now - shared.time_origin.get()));
+    rv.set_double(coarse(shared.now() - shared.time_origin.get()));
+}
+
+/// `unixTime()`: what `Date.now()` is to return, or `undefined` for V8's clock.
+fn unix_time(scope: Scope, _args: Args, mut rv: Ret) {
+    if let Some(time) = ffi::shared(scope).unix_time() {
+        rv.set_double(time.floor());
+    }
 }
 
 /// Script gets times in steps of 100 microseconds: enough to measure itself,

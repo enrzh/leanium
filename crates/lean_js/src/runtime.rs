@@ -5,7 +5,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 
@@ -23,13 +23,18 @@ use crate::scripts::{self, ResourceRequest};
 use crate::state::{Hooks, Shared, State, MIN_COLLECT};
 use crate::strings::js_str;
 
-/// One function; the parts share its scope.
-const PRELUDE: &str = concat!(
-    include_str!("prelude.js"),
-    include_str!("prelude_dom.js"),
-    include_str!("prelude_html.js"),
-    include_str!("prelude_net.js"),
-    include_str!("prelude_end.js"),
+/// One function; the parts share its scope. V8 reads the text, which has to be
+/// ASCII, from the executable instead of keeping a copy in each heap.
+pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyte_const(
+    concat!(
+        include_str!("prelude.js"),
+        include_str!("prelude_dom.js"),
+        include_str!("prelude_html.js"),
+        include_str!("prelude_net.js"),
+        include_str!("prelude_more.js"),
+        include_str!("prelude_end.js"),
+    )
+    .as_bytes(),
 );
 
 /// Settings of a [`JsRuntime`].
@@ -292,11 +297,72 @@ impl JsRuntime {
     /// [`JsRuntime::interrupt_handle`] to stop a script that does not return.
     pub fn run_until_idle(&mut self, budget: Duration) -> IdleState {
         let end = event_loop::now(&self.isolate) + budget.as_secs_f64() * 1e3;
+        self.run_while(|scope| event_loop::now(scope) < end)
+    }
+
+    fn run_while(&mut self, go_on: impl Fn(&v8::Isolate) -> bool) -> IdleState {
         loop {
-            if let Some(state) = self.with_scope(|scope| run_tasks(scope, end)) {
+            if let Some(state) = self.with_scope(|scope| run_tasks(scope, &go_on)) {
                 return state;
             }
         }
+    }
+
+    /// The time on the runtime's clock: [`JsHost::now`], plus the time that
+    /// [`JsRuntime::run_timers_at`] skipped.
+    pub fn now(&self) -> f64 {
+        self.shared.now()
+    }
+
+    /// When the next timer is due, on the clock of [`JsRuntime::now`]. That is
+    /// the current time if a task waits already, and `None` if nothing will
+    /// happen by itself: what is left then depends on the embedder, which
+    /// knows about requests and
+    /// [animation frames](JsRuntime::wants_animation_frame).
+    pub fn next_timer_due(&self) -> Option<f64> {
+        let ready = self.shared.modules.borrow().dynamic_ready;
+        let queues = &mut *self.shared.queues.borrow_mut();
+        if ready || queues.has_tasks() {
+            return Some(self.shared.now());
+        }
+        queues.next_due()
+    }
+
+    /// Sets the runtime's clock to `at`, unless it is later already, and runs
+    /// what is due then. The clock stays ahead of the host's by what was
+    /// skipped, so time never goes back for the page.
+    ///
+    /// With this, an embedder that waits for nothing else need not sleep:
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use lean_js::{ConsoleHost, JsConfig, JsRuntime};
+    /// # let doc = lean_dom::parse_html(b"<p>", None);
+    /// # let mut js = JsRuntime::new(JsConfig::default(), Box::new(ConsoleHost), doc, "about:blank").unwrap();
+    /// js.eval("var done = false; setTimeout(() => done = true, 60_000)", "a.js").unwrap();
+    /// let end = js.now() + 100_000.0;
+    /// while let Some(due) = js.next_timer_due().filter(|&due| due <= end) {
+    ///     js.run_timers_at(due, Duration::from_secs(1));
+    /// }
+    /// assert_eq!(js.eval("done", "b.js").unwrap().to_string(), "true");
+    /// ```
+    ///
+    /// Unlike that of [`JsRuntime::run_until_idle`], the `budget` is real
+    /// time, as the clock may stand still. See [`JsHost::unix_time_origin`]
+    /// for `Date`.
+    pub fn run_timers_at(&mut self, at: f64, budget: Duration) -> IdleState {
+        let ahead = at - self.shared.now();
+        if ahead > 0.0 && ahead.is_finite() {
+            self.shared.skipped.set(self.shared.skipped.get() + ahead);
+            // Rounding must not leave the timer a tiny bit in the future.
+            if self.shared.now() < at {
+                self.shared
+                    .skipped
+                    .set(self.shared.skipped.get() + (at.abs().next_up() - at.abs()));
+            }
+        }
+        let start = Instant::now();
+        self.run_while(|_| start.elapsed() < budget)
     }
 
     /// Whether this runtime was made from the embedded startup snapshot. It is
@@ -572,7 +638,7 @@ impl JsRuntime {
     /// Replaces the document (a navigation): new context, all timers and
     /// pending work dropped, old wrappers cut off. Returns the old document.
     pub fn replace_document(&mut self, document: Document, url: &str) -> Result<Document, JsError> {
-        let now = self.shared.host.borrow_mut().now();
+        let now = self.shared.now();
         self.shared.time_origin.set(now);
         let old = self.with_scope(|scope| {
             let shared = ffi::shared(scope);
@@ -764,6 +830,7 @@ pub(crate) fn new_shared(
         buffer_refused,
         limit_raised: Cell::new(None),
         time_origin,
+        skipped: Cell::new(0.0),
         from_snapshot: Cell::new(false),
         undecorated: Cell::new(false),
         policed: Cell::new(false),
@@ -858,7 +925,24 @@ pub(crate) fn new_context(
     window.set(scope, key.into(), document.into());
 
     v8::tc_scope!(let tc, scope);
-    let run = run_script(tc, PRELUDE, "lean_js:prelude")
+    let run = v8::String::new_from_onebyte_const(tc, &PRELUDE)
+        .and_then(|source| {
+            let name = v8::String::new(tc, "lean_js:prelude")?;
+            let origin = v8::ScriptOrigin::new(
+                tc,
+                name.into(),
+                0,
+                0,
+                false,
+                -1,
+                None,
+                false,
+                false,
+                false,
+                None,
+            );
+            v8::Script::compile(tc, source, Some(&origin))?.run(tc)
+        })
         .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
         .and_then(|f| f.call(tc, window.into(), &[native.into(), window.into()]));
     if run.is_none() {
@@ -866,14 +950,6 @@ pub(crate) fn new_context(
     }
     policy::start(tc, context);
     Ok(v8::Global::new(tc, context))
-}
-
-fn run_script<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    source: &str,
-    url: &str,
-) -> Option<v8::Local<'s, v8::Value>> {
-    compile(scope, source, url)?.run(scope)
 }
 
 pub(crate) fn compile<'s>(
@@ -886,7 +962,7 @@ pub(crate) fn compile<'s>(
 
 /// Runs tasks until none is due or `end` has come. `None` if one used up the
 /// heap: that has to be cleaned up before the next one.
-fn run_tasks(scope: &mut v8::PinScope, end: f64) -> Option<IdleState> {
+fn run_tasks(scope: &mut v8::PinScope, go_on: &impl Fn(&v8::Isolate) -> bool) -> Option<IdleState> {
     platform::pump(scope);
     loop {
         if !event_loop::run_one(scope) {
@@ -895,13 +971,13 @@ fn run_tasks(scope: &mut v8::PinScope, end: f64) -> Option<IdleState> {
             return Some(match next {
                 None => IdleState::Idle,
                 // Became due just now.
-                Some(at) if at <= now && now < end => continue,
+                Some(at) if at <= now && go_on(scope) => continue,
                 Some(at) => IdleState::WaitingForTimer {
                     due_in_ms: (at - now).max(0.0),
                 },
             });
         }
-        if event_loop::now(scope) >= end {
+        if !go_on(scope) {
             return Some(IdleState::DeadlineReached);
         }
         if ffi::shared(scope).out_of_memory.get().is_some() {

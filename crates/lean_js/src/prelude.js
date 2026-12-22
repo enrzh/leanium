@@ -21,17 +21,25 @@
   const expose = (name, value) =>
     defineProperty(window, name, { value, writable: true, configurable: true, enumerable: false });
   // Defines a global whose value is made on first use.
-  const lazy = (name, make) =>
+  const lazy = (name, make) => {
+    let value;
+    const get = () => value ??= make();
+    globals[name] = get;
     defineProperty(window, name, {
       get() {
-        const value = make();
-        expose(name, value);
+        expose(name, get());
         return value;
       },
-      set(value) { expose(name, value); },
+      set(v) { expose(name, v); },
       configurable: true,
       enumerable: false,
     });
+  };
+  // Name -> function that returns the value, whatever the page did to the
+  // property of the window.
+  const globals = create(null);
+  // Gives an object the prototype of a lazy interface.
+  const as = (name, object) => setPrototypeOf(object, globals[name]().prototype);
   const define = (target, members) => {
     for (const key of ownKeys(members)) {
       const d = Object.getOwnPropertyDescriptor(members, key);
@@ -39,8 +47,16 @@
       defineProperty(target, key, d);
     }
   };
+  // Numbers the names in a list, as properties of an interface.
+  const constants = (cls, list) => list.split(' ').forEach((key, value) => {
+    if (key === '-') return;
+    for (const target of [cls, cls.prototype]) defineProperty(target, key, { value, enumerable: true });
+  });
   const tag = (cls, name = cls.name) =>
     defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
+
+  // V8 connects the prototypes of native interfaces, but not the constructors.
+  const inheritStatics = (proto) => setPrototypeOf(proto.constructor, Object.getPrototypeOf(proto).constructor);
 
   // ----- errors -----
 
@@ -196,7 +212,7 @@
     ['MediaQueryListEvent', 'Event', { media: '', matches: false }],
     ['BeforeUnloadEvent', 'Event', {}],
     ['SecurityPolicyViolationEvent', 'Event', { blockedURI: '', violatedDirective: '' }],
-  ]) lazy(name, () => eventClass(name, window[parent], fields));
+  ]) lazy(name, () => eventClass(name, parent === 'Event' ? Event : globals[parent](), fields));
 
   // Listener lists, by target and type. Entries live exactly as long as their
   // target, and cycles between a node and its listeners stay collectable.
@@ -705,8 +721,9 @@
     get productSub() { return '20030107'; }
     get vendorSub() { return ''; }
     get doNotTrack() { return null; }
-    get plugins() { return []; }
-    get mimeTypes() { return []; }
+    get plugins() { return asList('PluginArray', []); }
+    get mimeTypes() { return asList('MimeTypeArray', []); }
+    get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
     get pdfViewerEnabled() { return false; }
     javaEnabled() { return false; }
     // Nothing is sent; the caller only learns that it was queued.
@@ -716,6 +733,20 @@
   tag(Navigator);
   expose('Navigator', Navigator);
 
+  // With a clock of the host's, `Date` has to follow it. A proxy still looks
+  // like a native function, and all objects keep their prototype.
+  const followClock = () => {
+    if (native.unixTime() === undefined) return;
+    const Real = window.Date;
+    const now = { now() { return native.unixTime(); } }.now;
+    define(Real, { now });
+    expose('Date', new Proxy(Real, {
+      apply: () => new Real(now()).toString(),
+      construct: (target, args, cls) => Reflect.construct(target, args.length === 0 ? [now()] : args, cls),
+    }));
+    defineProperty(Real.prototype, 'constructor', { value: window.Date });
+  };
+  followClock();
   let timeOrigin = Date.now();
   const timing = {};
   for (const name of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
@@ -723,12 +754,13 @@
     'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
     'loadEventStart', 'loadEventEnd']) timing[name] = timeOrigin;
   const resetTiming = () => {
-    timeOrigin = Date.now();
+    timeOrigin = Math.round(Date.now() - native.now());
     for (const name in timing) timing[name] = timeOrigin;
   };
-  const entry = (name, entryType, startTime, duration, detail = null) => ({
-    name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
-  });
+  const entry = (name, entryType, startTime, duration, detail = null) =>
+    as(entryType === 'mark' ? 'PerformanceMark' : 'PerformanceMeasure', {
+      name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
+    });
   class Performance extends EventTarget {
     #marks = new Map();
     constructor(key) { guard(key); super(); }

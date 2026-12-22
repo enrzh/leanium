@@ -62,8 +62,12 @@ const any = () => {
   return pick(elements);
 };
 
-// Changes the tree under the feet of whoever asked.
+// Changes the tree under the feet of whoever asked. That may ask again: once
+// elements have a hostile prototype, each change causes several, without end.
+let nested = 0;
 const disturb = () => {
+  if (nested > 3) return;
+  nested++;
   try {
     switch (random(9)) {
       case 0: document.body?.replaceChildren(); break;
@@ -76,7 +80,7 @@ const disturb = () => {
       case 7: document.documentElement?.replaceWith(any()); break;
       default: any().textContent = '';
     }
-  } catch {}
+  } catch {} finally { nested--; }
 };
 const evil = {
   toString() { disturb(); return pick(names); },

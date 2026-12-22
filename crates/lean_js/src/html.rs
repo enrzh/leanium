@@ -1,4 +1,4 @@
-//! The `HTML*Element` interfaces, made when first used.
+//! The `HTML*Element` and `SVG*Element` interfaces, made when first used.
 //!
 //! A page meets a few dozen of them, so building all prototypes up front would
 //! only cost start time. The prelude adds the members of each interface when
@@ -88,10 +88,93 @@ const TABLE: &[(&str, &[Atom])] = &[
     ("HTMLUnknownElement", &[]),
 ];
 
-fn parent(name: &str) -> Option<usize> {
-    matches!(name, "HTMLVideoElement" | "HTMLAudioElement")
-        .then(|| TABLE.iter().position(|t| t.0 == "HTMLMediaElement"))
-        .flatten()
+const GRAPHICS: &str = "SVGGraphicsElement";
+const GEOMETRY: &str = "SVGGeometryElement";
+const GRADIENT: &str = "SVGGradientElement";
+const POSITIONED: &str = "SVGTextPositioningElement";
+const CONTENT: &str = "SVGTextContentElement";
+const ANIMATION: &str = "SVGAnimationElement";
+const PLAIN: &str = "SVGElement";
+
+/// Interfaces outside HTML: name, parent and element (none if abstract).
+const FOREIGN: &[(&str, &str, &str)] = &[
+    ("SVGPathElement", GEOMETRY, "path"),
+    ("SVGGElement", GRAPHICS, "g"),
+    ("SVGSVGElement", GRAPHICS, "svg"),
+    ("SVGUseElement", GRAPHICS, "use"),
+    ("SVGCircleElement", GEOMETRY, "circle"),
+    ("SVGRectElement", GEOMETRY, "rect"),
+    ("SVGLineElement", GEOMETRY, "line"),
+    ("SVGPolygonElement", GEOMETRY, "polygon"),
+    ("SVGPolylineElement", GEOMETRY, "polyline"),
+    ("SVGEllipseElement", GEOMETRY, "ellipse"),
+    ("SVGTextElement", POSITIONED, "text"),
+    ("SVGTSpanElement", POSITIONED, "tspan"),
+    ("SVGAElement", GRAPHICS, "a"),
+    ("SVGTitleElement", PLAIN, "title"),
+    ("SVGDescElement", PLAIN, "desc"),
+    ("SVGDefsElement", GRAPHICS, "defs"),
+    ("SVGSymbolElement", GRAPHICS, "symbol"),
+    ("SVGStopElement", PLAIN, "stop"),
+    ("SVGLinearGradientElement", GRADIENT, "linearGradient"),
+    ("SVGRadialGradientElement", GRADIENT, "radialGradient"),
+    ("SVGClipPathElement", PLAIN, "clipPath"),
+    ("SVGMaskElement", PLAIN, "mask"),
+    ("SVGPatternElement", PLAIN, "pattern"),
+    ("SVGMarkerElement", PLAIN, "marker"),
+    ("SVGImageElement", GRAPHICS, "image"),
+    ("SVGForeignObjectElement", GRAPHICS, "foreignObject"),
+    ("SVGFilterElement", PLAIN, "filter"),
+    ("SVGStyleElement", PLAIN, "style"),
+    ("SVGScriptElement", PLAIN, "script"),
+    ("SVGSwitchElement", GRAPHICS, "switch"),
+    ("SVGViewElement", PLAIN, "view"),
+    ("SVGMetadataElement", PLAIN, "metadata"),
+    ("SVGTextPathElement", CONTENT, "textPath"),
+    ("SVGAnimateElement", ANIMATION, "animate"),
+    ("SVGAnimateTransformElement", ANIMATION, "animateTransform"),
+    ("SVGAnimateMotionElement", ANIMATION, "animateMotion"),
+    ("SVGSetElement", ANIMATION, "set"),
+    (GRAPHICS, PLAIN, ""),
+    (GEOMETRY, GRAPHICS, ""),
+    (GRADIENT, PLAIN, ""),
+    (CONTENT, GRAPHICS, ""),
+    (POSITIONED, CONTENT, ""),
+    (ANIMATION, PLAIN, ""),
+    ("MathMLElement", "Element", ""),
+];
+
+const ROWS: usize = TABLE.len() + FOREIGN.len();
+
+fn name_of(row: usize) -> &'static str {
+    match TABLE.get(row) {
+        Some((name, _)) => name,
+        None => FOREIGN[row - TABLE.len()].0,
+    }
+}
+
+fn parent_of(row: usize) -> &'static str {
+    match row.checked_sub(TABLE.len()) {
+        Some(i) => FOREIGN[i].1,
+        None if matches!(TABLE[row].0, "HTMLVideoElement" | "HTMLAudioElement") => {
+            "HTMLMediaElement"
+        }
+        None => "HTMLElement",
+    }
+}
+
+/// The row of a parent, unless the templates hold it.
+fn row_named(name: &str) -> Option<usize> {
+    if matches!(name, "HTMLElement" | PLAIN | "Element") {
+        return None;
+    }
+    let foreign = || {
+        FOREIGN
+            .iter()
+            .position(|t| t.0 == name)
+            .map(|i| i + TABLE.len())
+    };
+    TABLE.iter().position(|t| t.0 == name).or_else(foreign)
 }
 
 struct Made {
@@ -154,16 +237,19 @@ fn ensure(scope: &v8::PinScope<'_, '_>, templates: &Templates, row: usize) -> bo
     {
         return !made.decorated;
     }
-    let (name, _) = TABLE[row];
-    let parent = parent(name).map(|p| {
-        ensure(scope, templates, p);
-        let interfaces = shared.interfaces.borrow();
-        interfaces.made[p].as_ref().map(|m| m.function.clone())
-    });
-    let (function, instance) = templates.html_interface(scope, name, parent.flatten());
+    let name = parent_of(row);
+    let parent = match row_named(name) {
+        Some(p) => {
+            ensure(scope, templates, p);
+            let interfaces = shared.interfaces.borrow();
+            interfaces.made[p].as_ref().map(|m| m.function.clone())
+        }
+        None => templates.function(name).cloned(),
+    };
+    let (function, instance) = templates.element_interface(scope, name_of(row), parent);
     let interfaces = &mut *shared.interfaces.borrow_mut();
-    if interfaces.made.len() < TABLE.len() {
-        interfaces.made.resize_with(TABLE.len(), || None);
+    if interfaces.made.len() < ROWS {
+        interfaces.made.resize_with(ROWS, || None);
     }
     interfaces.made[row] = Some(Made {
         function,
@@ -192,12 +278,12 @@ fn constructor<'s>(
             made.decorated = true;
         }
         if let Some(decorate) = decorate {
-            if let Some(parent) = parent(TABLE[row].0) {
+            if let Some(parent) = row_named(parent_of(row)) {
                 constructor(scope, parent, Some(decorate));
             }
             let key = js_name(scope, "prototype");
             let proto = function.get(scope, key.into())?;
-            let name = js_name(scope, TABLE[row].0);
+            let name = js_name(scope, name_of(row));
             let this = v8::undefined(scope).into();
             decorate.call(scope, this, &[name.into(), proto]);
         }
@@ -212,8 +298,32 @@ pub(crate) fn instance_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     tag: Atom,
 ) -> Option<v8::Local<'s, v8::ObjectTemplate>> {
+    let row = ffi::shared(scope).interfaces.borrow_mut().row(tag)?;
+    template_of(scope, row)
+}
+
+/// The same for the elements of SVG and MathML.
+pub(crate) fn foreign_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    svg: bool,
+    name: &str,
+) -> Option<v8::Local<'s, v8::ObjectTemplate>> {
+    let known = |t: &(&str, &str, &str)| {
+        if svg {
+            t.2 == name && !name.is_empty()
+        } else {
+            t.1 == "Element"
+        }
+    };
+    let row = FOREIGN.iter().position(known)?;
+    template_of(scope, row + TABLE.len())
+}
+
+fn template_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    row: usize,
+) -> Option<v8::Local<'s, v8::ObjectTemplate>> {
     let shared = ffi::shared(scope);
-    let row = shared.interfaces.borrow_mut().row(tag)?;
     if ensure(scope, shared.templates.get()?, row) {
         let pending = &mut shared.interfaces.borrow_mut().pending;
         if !pending.contains(&row) {
@@ -268,8 +378,8 @@ pub(crate) fn record_references() {
 
 /// Defines the interfaces on `window` as properties that resolve on first use.
 pub(crate) fn install(scope: &mut v8::PinScope, window: v8::Local<v8::Object>) -> Option<()> {
-    for (i, (name, _)) in TABLE.iter().enumerate() {
-        let name = js_name(scope, name).into();
+    for i in 0..ROWS {
+        let name = js_name(scope, name_of(i)).into();
         let row = v8::Integer::new(scope, i as i32).into();
         window.set_lazy_data_property_with_data(
             scope,

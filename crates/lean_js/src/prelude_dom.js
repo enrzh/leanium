@@ -241,8 +241,17 @@
 
   // ----- style sheets -----
 
-  lazy('StyleSheet', () => class StyleSheet {});
-  lazy('CSSRule', () => class CSSRule {});
+  lazy('StyleSheet', () => illegal('StyleSheet'));
+  lazy('CSSRule', () => {
+    const cls = illegal('CSSRule');
+    constants(cls, '- STYLE_RULE CHARSET_RULE IMPORT_RULE MEDIA_RULE FONT_FACE_RULE PAGE_RULE KEYFRAMES_RULE '
+      + 'KEYFRAME_RULE MARGIN_RULE NAMESPACE_RULE COUNTER_STYLE_RULE SUPPORTS_RULE');
+    return cls;
+  });
+  const ruleClasses = {
+    import: 'Import', media: 'Media', 'font-face': 'FontFace', page: 'Page', keyframes: 'Keyframes',
+    supports: 'Supports', container: 'Container', layer: 'LayerBlock', property: 'Property', namespace: 'Namespace',
+  };
   lazy('CSSStyleSheet', () => {
     const rule = (text, sheet) => {
       text = text.trim();
@@ -251,7 +260,8 @@
       const at = /^@([a-z-]+)/i.exec(prelude)?.[1].toLowerCase();
       const type = at === undefined ? 1
         : { import: 3, media: 4, 'font-face': 5, page: 6, keyframes: 7, supports: 12 }[at] ?? 0;
-      const r = Object.create(window.CSSRule.prototype);
+      const kind = at === undefined ? 'Style' : ruleClasses[at.replace(/^-[a-z]+-/, '')] ?? '';
+      const r = create(globals[`CSS${kind}Rule`]().prototype);
       define(r, { cssText: text, type, parentStyleSheet: sheet, parentRule: null });
       const inner = brace < 0 ? '' : text.slice(brace + 1, text.lastIndexOf('}'));
       if (type === 1 || type === 5) {
@@ -266,11 +276,11 @@
       return r;
     };
     // Rules of a <style> live in its text, so changes here reach the page.
-    return class CSSStyleSheet extends window.StyleSheet {
+    class CSSStyleSheet extends globals.StyleSheet() {
       #owner; #text = ''; #rules = null; #seen = null;
       disabled = false;
       constructor(key, owner) {
-        super();
+        super(only);
         this.#owner = key === only ? owner : null;
       }
       get ownerNode() { return this.#owner; }
@@ -287,7 +297,7 @@
         if (text !== this.#seen) {
           this.#seen = text;
           this.#rules = splitCss(stripComments(text), '}').map((t) => rule(t, this));
-          this.#rules.item = function item(i) { return this[i] ?? null; };
+          asList('CSSRuleList', this.#rules);
         }
         return this.#rules;
       }
@@ -324,7 +334,9 @@
       removeRule(index = 0) { this.deleteRule(index); }
       replaceSync(text) { this.#store(`${text}`); }
       async replace(text) { this.replaceSync(text); return this; }
-    };
+    }
+    tag(CSSStyleSheet);
+    return CSSStyleSheet;
   });
   const sheets = new WeakMap();
   const sheetOf = (element) => {
@@ -819,7 +831,7 @@
     getBoundingClientRect() { return boxOf(this); },
     getClientRects() {
       const r = native.rect(this);
-      return r === undefined ? [] : [new DOMRect(...r)];
+      return asList('DOMRectList', r === undefined ? [] : [new DOMRect(...r)]);
     },
     get clientWidth() { return isViewport(this) ? innerWidth : Math.round(boxOf(this).width); },
     get clientHeight() { return isViewport(this) ? innerHeight : Math.round(boxOf(this).height); },
@@ -857,7 +869,7 @@
 
   // Animations jump to their end: the page is shown at rest.
   const finishedAnimation = () => {
-    const animation = new EventTarget();
+    const animation = as('Animation', new EventTarget());
     define(animation, {
       playState: 'finished', currentTime: 0, playbackRate: 1, effect: null, pending: false,
       onfinish: null, oncancel: null,
@@ -926,15 +938,10 @@
       return new SVGAnimatedString(only, this, this.hasAttribute('href') ? 'href' : 'xlink:href');
     },
     get ownerSVGElement() { return this.parentElement?.closest('svg') ?? null; },
-    getBBox() { return boxOf(this); },
-    getCTM() { return null; },
-    getScreenCTM() { return null; },
-    getTotalLength() { return 0; },
-    getPointAtLength() { return { x: 0, y: 0 }; },
+    get viewportElement() { return this.ownerSVGElement; },
+    get style() { return styleOf(this); },
+    set style(v) { styleOf(this).cssText = v; },
   });
-  for (const name of ['SVGSVGElement', 'SVGPathElement', 'SVGGraphicsElement', 'SVGUseElement', 'MathMLElement']) {
-    lazy(name, () => illegal(name, SVGElement));
-  }
 
   reflect.string(HTMLElement.prototype, 'title lang dir accessKey');
   define(HTMLElement.prototype, {
@@ -1200,10 +1207,10 @@
   onceObserver('ResizeObserver', (target) => {
     const { width, height } = boxOf(target);
     const size = [{ inlineSize: width, blockSize: height }];
-    return {
+    return as('ResizeObserverEntry', {
       target, contentRect: new DOMRect(0, 0, width, height),
       borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size,
-    };
+    });
   });
   class PerformanceObserver {
     constructor(callback) { callbackArg(callback); }
@@ -1667,6 +1674,9 @@
       readyState: { value: 'complete' },
       compatMode: { value: 'CSS1Compat' },
       implementation: { value: document.implementation },
+      cookie: { value: '', writable: true },
+      adoptedStyleSheets: { value: [], writable: true },
+      activeElement: { value: null },
     });
     for (const name of ['createElement', 'createElementNS', 'createTextNode', 'createComment',
       'createDocumentFragment', 'createRange', 'createTreeWalker', 'createNodeIterator', 'createEvent',
@@ -1677,6 +1687,7 @@
       defineProperty(doc, name, { value: (x) => doc.querySelectorAll(
         name === 'getElementsByTagName' ? x : `${x}`.trim().split(/\s+/).map((c) => '.' + CSS.escape(c)).join('')) });
     }
+    dressAs(type === 'text/html' ? 'HTMLDocument' : 'XMLDocument', doc);
     return doc;
   };
   class DOMImplementation {
@@ -1731,7 +1742,7 @@
     messageevent: 'MessageEvent', focusevent: 'FocusEvent',
   };
   const list = (selector) => ({
-    get() { return document.querySelectorAll(selector); },
+    get() { return this.querySelectorAll(selector); },
     enumerable: true,
     configurable: true,
   });
@@ -1786,8 +1797,7 @@
     get implementation() { return implementation; },
     get styleSheets() {
       const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].map(sheetOf).filter(Boolean);
-      all.item = (i) => all[i] ?? null;
-      return all;
+      return asList('StyleSheetList', all);
     },
     get adoptedStyleSheets() { return adopted.map((a) => a.sheet); },
     set adoptedStyleSheets(v) { adopt(v); },

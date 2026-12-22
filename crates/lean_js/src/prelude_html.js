@@ -193,8 +193,6 @@
         get readyState() { return 0; },
         get networkState() { return 0; },
         get error() { return null; },
-        get buffered() { return { length: 0 }; },
-        get textTracks() { return []; },
         canPlayType() { return ''; },
         load() {},
         pause() {},
@@ -233,8 +231,7 @@
           const all = [...this.querySelectorAll('button, fieldset, input:not([type=image i]), object, output, select, textarea')];
           for (const e of all) for (const name of [e.name, e.id]) if (name && !(name in all)) all[name] = e;
           all.namedItem = (name) => all.find((e) => e.id === name || e.name === name) ?? null;
-          all.item = (i) => all[i] ?? null;
-          return all;
+          return asList('HTMLFormControlsCollection', all);
         },
         get length() { return this.elements.length; },
         submit() { native.log(3, 'form submission is not supported yet'); },
@@ -295,7 +292,7 @@
         get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); },
         set valueAsNumber(v) { this.value = `${v}`; },
         get valueAsDate() { return this.value ? new Date(this.value) : null; },
-        get files() { return this.type === 'file' ? [] : null; },
+        get files() { return this.type === 'file' ? asList('FileList', []) : null; },
         get list() { return document.getElementById(this.getAttribute('list') ?? '') ?? null; },
         stepUp(n = 1) { this.value = Number(this.value) + n * (Number(this.step) || 1); },
         stepDown(n = 1) { this.stepUp(-n); },
@@ -346,8 +343,9 @@
         get options() {
           const all = optionsOf(this);
           const select = this;
+          asList('HTMLOptionsCollection', all);
           define(all, {
-            item(i) { return all[i] ?? null; },
+            namedItem: (name) => select.namedItem(name),
             add(option, before) { select.add(option, before); },
             remove(i) { all[i]?.remove(); },
             get selectedIndex() { return select.selectedIndex; },
@@ -491,6 +489,7 @@
   const unselected = new WeakSet();
   const decorate = (name, proto) => {
     members[name]?.(proto);
+    inheritStatics(proto);
     defineProperty(proto, Symbol.toStringTag, { value: name, configurable: true });
   };
 

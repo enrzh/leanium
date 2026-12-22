@@ -58,7 +58,7 @@ fn interfaces() {
             ("document.querySelector('svg') instanceof SVGElement && !(document.querySelector('svg') instanceof HTMLElement)", "true"),
             ("document.querySelector('svg').tagName + document.querySelector('svg').namespaceURI", "svghttp://www.w3.org/2000/svg"),
             ("document.querySelector('svg').getAttribute('viewBox')", "0 0 1 1"),
-            ("`${main} ${document}`", "[object HTMLDivElement] [object Document]"),
+            ("`${main} ${document}`", "[object HTMLDivElement] [object HTMLDocument]"),
             ("Node.TEXT_NODE + main.ELEMENT_NODE", "4"),
             ("new Element()", "!Uncaught TypeError: Illegal constructor"),
             ("Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get.call({})", "!Uncaught TypeError: Illegal invocation"),

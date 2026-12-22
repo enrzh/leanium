@@ -87,6 +87,11 @@ pub(crate) fn references() -> &'static [v8::ExternalReference] {
                 v8::scope!(let scope, &mut isolate);
                 let _ = Templates::new(scope);
                 crate::html::record_references();
+                record(v8::ExternalReference {
+                    pointer: std::ptr::from_ref(&crate::runtime::PRELUDE)
+                        .cast_mut()
+                        .cast(),
+                });
             }
             drop(isolate);
             let all = RECORDING

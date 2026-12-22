@@ -15,6 +15,7 @@ pub struct Record {
     pub online: bool,
     /// Whether new documents have a content policy: one without any sense.
     pub policy: bool,
+    pub unix_origin: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -29,6 +30,9 @@ impl JsHost for TestHost {
     }
     fn now(&mut self) -> f64 {
         self.0.borrow().now
+    }
+    fn unix_time_origin(&mut self) -> Option<f64> {
+        self.0.borrow().unix_origin
     }
     fn has_content_policy(&mut self) -> bool {
         self.0.borrow().policy

@@ -163,6 +163,11 @@ impl Queues {
         self.timers.len()
     }
 
+    /// Whether a task waits, which needs no timer.
+    pub fn has_tasks(&self) -> bool {
+        !self.tasks.is_empty()
+    }
+
     pub fn has_timers(&self) -> bool {
         !self.timers.is_empty()
     }
@@ -197,9 +202,9 @@ impl Queues {
     }
 }
 
-/// Milliseconds from the host clock.
+/// Milliseconds on the runtime's clock: the host's, plus what was skipped.
 pub(crate) fn now(scope: &v8::Isolate) -> f64 {
-    ffi::shared(scope).host.borrow_mut().now()
+    ffi::shared(scope).now()
 }
 
 /// Runs the next due task or timer. Returns whether there was one.

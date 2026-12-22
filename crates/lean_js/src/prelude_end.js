@@ -47,7 +47,7 @@
     getComputedStyle, getSelection, CSS,
     matchMedia: (media) => new MediaQueryList(only, `${media}`),
     scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {}, close() {},
-    moveTo() {}, resizeTo() {},
+    moveTo() {}, resizeTo() {}, moveBy() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {},
     open() { native.log(3, 'window.open is not supported'); return null; },
     alert(m) { native.log(2, `alert: ${m}`); },
     confirm(m) { native.log(2, `confirm: ${m}`); return false; },
@@ -72,7 +72,7 @@
       callbackArg(f);
       return setTimeout(() => {
         const end = native.now() + 50;
-        f({ didTimeout: false, timeRemaining: () => Math.max(0, end - native.now()) });
+        f(as('IdleDeadline', { didTimeout: false, timeRemaining: () => Math.max(0, end - native.now()) }));
       }, 1);
     },
     cancelIdleCallback(id) { clearTimeout(id); },
@@ -82,12 +82,14 @@
   const applyEnvironment = () => define(window, {
     innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
     devicePixelRatio: pixelRatio,
-    screen: {
+    screen: as('Screen', {
       width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight,
-      colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() {} },
-    },
-    visualViewport: Object.assign(new EventTarget(), {
+      colorDepth: 24, pixelDepth: 24, availLeft: 0, availTop: 0, isExtended: false,
+      orientation: as('ScreenOrientation', { type: 'landscape-primary', angle: 0, onchange: null, unlock() {} }),
+    }),
+    visualViewport: as('VisualViewport', {
       width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
+      onresize: null, onscroll: null, onscrollend: null,
     }),
     origin: parts.origin, isSecureContext: parts.protocol !== 'http:',
   });
@@ -106,6 +108,7 @@
     [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
     href = startUrl;
     splitUrl();
+    followClock();
     resetTiming();
     applyEnvironment();
   };

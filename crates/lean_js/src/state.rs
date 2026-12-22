@@ -44,6 +44,9 @@ pub(crate) struct Shared {
     pub limit_raised: Cell<Option<usize>>,
     /// `now()` when the document was loaded.
     pub time_origin: Cell<f64>,
+    /// How far the runtime's clock is ahead of the host's, because the
+    /// embedder skipped the time until a timer.
+    pub skipped: Cell<f64>,
     /// Whether the isolate was made from a snapshot, so that contexts come
     /// from it too and the templates are the ones it holds.
     pub from_snapshot: Cell<bool>,
@@ -57,6 +60,19 @@ pub(crate) struct Shared {
     /// must not cause another one.
     pub reporting: Cell<bool>,
     pub limits: JsLimits,
+}
+
+impl Shared {
+    /// Milliseconds on the clock that all of the page's times come from.
+    pub fn now(&self) -> f64 {
+        self.host.borrow_mut().now() + self.skipped.get()
+    }
+
+    /// The same as Unix time, if the host says how they relate.
+    pub fn unix_time(&self) -> Option<f64> {
+        let origin = self.host.borrow_mut().unix_time_origin()?;
+        Some(origin + self.now())
+    }
 }
 
 pub(crate) struct State {
