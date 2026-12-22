@@ -3,13 +3,13 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use lean_net::{AddressSpace, ClearWhat, Client, ClientConfig, CookieContext, CookieJar, MemoryCookieJar, Profile};
+use lean_net::{AddressSpace, ClearWhat, Client, ClientConfig, CookieContext, CookieJar, MemoryCookieJar, Profile, ProfileMode};
 use lean_shell::session::{Arrived, Cancel, Navigation, PageSession, SessionOptions};
 use lean_shell::{clear_data, LoadOptions, PageLoader, ScriptReport};
 
@@ -157,11 +157,11 @@ fn cookies_survive_a_restart() {
         all.sort();
         all
     };
-    let jar = run(server, Profile::open(&dir.0).unwrap(), &["http://a.test/"]);
+    let jar = run(server, open(&dir), &["http://a.test/"]);
     assert_eq!(sorted(get(&jar)), ["net=1", "script=1", "session=1"], "one jar for the network and for scripts");
     drop(jar);
     log.lock().unwrap().clear();
-    let jar = run(server, Profile::open(&dir.0).unwrap(), &["http://a.test/other"]);
+    let jar = run(server, open(&dir), &["http://a.test/other"]);
     let sent = log.lock().unwrap().iter().find(|r| r.0 == "a.test/other").unwrap().1.clone();
     assert_eq!(sorted(Some(sent)), ["net=1", "script=1"], "without those of the last session");
     drop(jar);
@@ -176,7 +176,12 @@ fn the_command_line_keeps_only_what_it_is_told_to() {
     let leanium = |extra: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_leanium"));
         let out = c.args(["--headless", "--stats", "--no-js", "--local-only"]).args(extra).arg(&url);
-        let out = out.env("HOME", &home.0).env_remove("XDG_DATA_HOME").current_dir(&home.0).output().unwrap();
+        let out = out.env("HOME", &home.0).env_remove("XDG_DATA_HOME").current_dir(&home.0);
+        let out = out.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let spawns = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let out = out.spawn().unwrap();
+        drop(spawns);
+        let out = out.wait_with_output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned())
     };
     let cookie = |log: &Log| log.lock().unwrap().drain(..).next().unwrap().1;
@@ -221,19 +226,33 @@ fn visit(server: SocketAddr, profile: Profile, url: &str) -> (usize, usize) {
     (code_cache_hits, code_cache_stored)
 }
 
-/// The code caches in a profile, without the lists of what was seen.
+/// The files of the code caches in a profile, without the lists of what was seen.
 fn caches(dir: &Dir) -> Vec<PathBuf> {
-    let sites = std::fs::read_dir(dir.0.join("code")).into_iter().flatten().flatten();
-    let files = sites.flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten().map(|f| f.path()));
-    files.filter(|f| f.file_name().unwrap() != "seen").collect()
+    let folders = std::fs::read_dir(dir.0.join("blobs")).into_iter().flatten().flatten();
+    let files = folders.flat_map(|s| std::fs::read_dir(s.path()).unwrap().flatten().map(|f| f.path()));
+    // The lists have a few entries of 8 bytes here.
+    files.filter(|f| std::fs::metadata(f).unwrap().len() > 300).collect()
 }
+
+/// Opens a profile that nobody else has.
+///
+/// `flock` counts for a process, and a child has the files of its parent until
+/// it starts its program: while the test of the command line starts one, it
+/// would hold the lock too.
+fn open(dir: &Dir) -> Profile {
+    let _spawns = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let profile = Profile::open(&dir.0).unwrap();
+    assert_eq!(profile.mode(), ProfileMode::ReadWrite, "something of the last run still has it");
+    profile
+}
+
+static SPAWN: Mutex<()> = Mutex::new(());
 
 #[test]
 fn scripts_are_compiled_once() {
     let (server, _) = serve();
     let dir = Dir::new("code");
-    let open = || Profile::open(&dir.0).unwrap();
-    let go = |url| visit(server, open(), url);
+    let go = |url| visit(server, open(&dir), url);
     assert_eq!(go("http://a.test/big"), (0, 0), "most scripts are never seen again");
     assert_eq!(go("http://a.test/big"), (0, 1));
     assert_eq!(go("http://a.test/big"), (1, 0));
@@ -243,7 +262,8 @@ fn scripts_are_compiled_once() {
 
     let files = caches(&dir);
     assert_eq!(files.len(), 2);
-    for path in files.iter().chain([&dir.0.join("code")]) {
+    assert_eq!(open(&dir).blob_usage(Some("code")).blobs, 2);
+    for path in files.iter().chain([&dir.0.join("blobs")]) {
         let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, if path.is_file() { 0o600 } else { 0o700 }, "{path:?}");
         assert!(!path.to_string_lossy().contains(".test"), "no names of sites: {path:?}");
@@ -254,27 +274,29 @@ fn scripts_are_compiled_once() {
         caches(&dir).iter().for_each(|f| std::fs::write(f, damage).unwrap());
         assert_eq!(go("http://a.test/big").0, 0);
         assert_eq!(go("http://a.test/big"), (1, 0));
+        assert_eq!(go("http://b.test/big"), (0, 1));
     }
 
     let visited = |site| (go(site), go(site));
-    let client = Client::new(config(server, open()));
+    let client = Client::new(config(server, open(&dir)));
     clear_data(&client, ClearWhat::Cookies, None).unwrap();
     assert_eq!(caches(&dir).len(), 2);
     clear_data(&client, ClearWhat::Cache, Some("a.test")).unwrap();
     drop(client);
     assert_eq!(caches(&dir).len(), 1);
     assert_eq!(visited("http://a.test/big"), ((0, 0), (0, 1)));
-    let client = Client::new(config(server, open()));
+    let client = Client::new(config(server, open(&dir)));
     clear_data(&client, ClearWhat::All, None).unwrap();
     drop(client);
-    assert!(!dir.0.join("code").exists());
+    assert_eq!(caches(&dir).len(), 0);
 
     // Without a profile, or without the right to write to it, nothing is kept.
     visit(server, Profile::ephemeral(), "http://a.test/big");
-    let first = open();
-    assert_eq!((visit(server, open(), "http://a.test/big"), visit(server, open(), "http://a.test/big")), ((0, 0), (0, 0)));
-    drop(first);
-    assert!(!dir.0.join("code").exists());
+    let first = open(&dir);
+    let reader = || Profile::open(&dir.0).unwrap();
+    assert_eq!((visit(server, reader(), "http://a.test/big"), visit(server, reader(), "http://a.test/big")), ((0, 0), (0, 0)));
+    assert_eq!(first.blob_usage(None).blobs, 0);
+    assert_eq!(caches(&dir).len(), 0);
 }
 
 #[test]
@@ -282,7 +304,7 @@ fn live_pages_keep_compiled_scripts_when_they_rest() {
     let (server, _) = serve();
     let dir = Dir::new("code-live");
     let visit = |time: Duration| {
-        let client = Arc::new(Client::new(config(server, Profile::open(&dir.0).unwrap())));
+        let client = Arc::new(Client::new(config(server, open(&dir))));
         let mut arrived = Arrived::fetch(&client, &Navigation::to("http://a.test/big"), SessionOptions::default()).unwrap();
         let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
         let end = Instant::now() + time;

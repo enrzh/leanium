@@ -425,7 +425,7 @@ impl JsHost for ShellHost {
 
     fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
         if let Some(code) = &mut self.services.borrow_mut().code {
-            code.put(key, &bytes);
+            code.put(key, bytes);
         }
     }
 

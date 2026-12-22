@@ -65,8 +65,9 @@ const FRAME: Duration = Duration::from_millis(16);
 /// One round of the event loop ends after the task that reaches this.
 const SLICE: Duration = Duration::from_millis(100);
 
-/// Time for making code caches after a page was captured.
-const CODE_TIME: Duration = Duration::from_millis(100);
+/// Most time for making code caches after a page was captured. Rarely more than
+/// a tenth of it is needed, and only on the second visit.
+const CODE_TIME: Duration = Duration::from_millis(500);
 /// Most bytes for the heap of one worker; no more than half of the page's.
 const WORKER_HEAP: usize = 256 << 20;
 /// Requests listed in a [`SettleReport`].
@@ -1132,11 +1133,9 @@ impl<'a> Driver<'a> {
         self.watchdog.disarm();
         self.drain_mutations();
         // V8 can only do it while the scripts are there.
+        // They are written once the services are gone.
         if self.services.borrow().code.is_some() {
             self.js.store_code_caches(CODE_TIME);
-            if let Some(code) = &mut self.services.borrow_mut().code {
-                code.save();
-            }
         }
         let memory = self.js.memory_usage();
         let mut report = self.report;

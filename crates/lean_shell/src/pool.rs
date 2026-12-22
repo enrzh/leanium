@@ -1,8 +1,9 @@
 //! A bounded pool of fetch threads.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lean_net::Client;
@@ -44,23 +45,26 @@ type Fetched = Result<SubresourceResponse, String>;
 /// Fetch threads that outlive a single batch: results come back one by one,
 /// tagged, while the caller does other work.
 pub(crate) struct Fetcher<T, R = SubresourceResponse> {
-    jobs: mpsc::Sender<(T, Job, Arc<PageSecurity>)>,
+    /// `None` once it is over.
+    jobs: Option<mpsc::Sender<(T, Job, Arc<PageSecurity>)>>,
     page: Arc<PageSecurity>,
     results: mpsc::Receiver<(T, Result<R, String>)>,
     /// Starts another thread.
-    start: Box<dyn Fn() + Send>,
-    /// How many there are, and how many there may be.
-    threads: Cell<usize>,
+    start: Box<dyn Fn() -> JoinHandle<()> + Send>,
+    /// Those there are, and how many there may be.
+    threads: RefCell<Vec<JoinHandle<()>>>,
     workers: usize,
     /// Jobs that wait or are being worked on.
     busy: Arc<AtomicUsize>,
+    /// Nobody wants the rest of the jobs.
+    over: Arc<AtomicBool>,
     wake: Wake,
 }
 
 impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
     /// Starts up to `workers` threads as they are needed. They end when the
-    /// fetcher is dropped; a
-    /// request in flight finishes in the background and is thrown away.
+    /// fetcher is dropped; a request in flight finishes in the background and
+    /// is thrown away.
     pub fn new(client: &Arc<Client>, page: &Arc<PageSecurity>, budget: &Arc<Budget>, workers: usize, wake: &Wake) -> Self
     where
         R: From<SubresourceResponse>,
@@ -80,37 +84,43 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
         let (jobs, queue) = mpsc::channel::<(T, Job, Arc<PageSecurity>)>();
         let (tx, results) = mpsc::channel();
         let queue = Arc::new(Mutex::new(queue));
-        let busy = Arc::new(AtomicUsize::new(0));
-        let (client, budget, theirs, counter) = (client.clone(), budget.clone(), wake.clone(), busy.clone());
+        let (busy, over) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(false)));
+        let (client, budget, theirs) = (client.clone(), budget.clone(), wake.clone());
+        let (counter, end) = (busy.clone(), over.clone());
         let start = Box::new(move || {
             let (client, budget, queue, tx) = (client.clone(), budget.clone(), queue.clone(), tx.clone());
-            let (wake, busy) = (theirs.clone(), counter.clone());
+            let (wake, busy, over) = (theirs.clone(), counter.clone(), end.clone());
             std::thread::spawn(move || loop {
                 // The lock is held while waiting, which is fine: the others
                 // wait for the same thing.
                 let next = queue.lock().map(|q| q.recv());
                 let Ok(Ok((tag, job, page))) = next else { break };
+                if over.load(Ordering::Relaxed) {
+                    break;
+                }
                 let result = fetch_one(&client, &page, &job, &budget).and_then(|r| prepare(&job, r));
                 busy.fetch_sub(1, Ordering::Relaxed);
                 if tx.send((tag, result)).is_err() {
                     break;
                 }
                 wake.wake();
-            });
+            })
         });
-        let (threads, workers) = (Cell::new(0), workers.max(1));
-        Fetcher { jobs, page: page.clone(), results, start, threads, workers, busy, wake: wake.clone() }
+        let (threads, workers) = (RefCell::default(), workers.max(1));
+        Fetcher { jobs: Some(jobs), page: page.clone(), results, start, threads, workers, busy, over, wake: wake.clone() }
     }
 
     /// Queues a request.
     pub fn submit(&self, tag: T, job: Job) {
         let waiting = self.busy.fetch_add(1, Ordering::Relaxed);
-        if waiting >= self.threads.get() && self.threads.get() < self.workers {
-            self.threads.set(self.threads.get() + 1);
-            (self.start)();
+        let threads = &mut *self.threads.borrow_mut();
+        if waiting >= threads.len() && threads.len() < self.workers {
+            threads.push((self.start)());
         }
         // Cannot fail while the threads wait on the queue.
-        let _ = self.jobs.send((tag, job, self.page.clone()));
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send((tag, job, self.page.clone()));
+        }
     }
 
     /// What later requests are checked against: scripts can add policies.
@@ -127,6 +137,20 @@ impl<T: Send + 'static, R: Send + 'static> Fetcher<T, R> {
             result = self.results.try_recv().ok();
         }
         result
+    }
+}
+
+/// Without requests in flight, the threads are gone when this returns: each has
+/// the client, which keeps the profile locked for the next one who opens it.
+impl<T, R> Drop for Fetcher<T, R> {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::Relaxed);
+        self.jobs = None;
+        if self.busy.load(Ordering::Relaxed) == 0 {
+            for thread in self.threads.take() {
+                let _ = thread.join();
+            }
+        }
     }
 }
 

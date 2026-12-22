@@ -1,6 +1,7 @@
 //! A document on its way from the network: its bytes, and its text.
 
 use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use encoding_rs::{Decoder, Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252, X_USER_DEFINED};
@@ -46,6 +47,7 @@ pub(crate) struct Incoming {
     /// How it ended.
     end: Option<Result<(), String>>,
     wake: Wake,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Incoming {
@@ -56,7 +58,7 @@ impl Incoming {
         let (client, theirs) = (client.clone(), wake.clone());
         let (url, initiator, post) = (ask.url.clone(), ask.initiator.cloned(), ask.post.map(<[u8]>::to_vec));
         let (timeout, max_bytes) = (ask.timeout, ask.max_bytes);
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let send = |m| {
                 let sent = tx.send(m).is_ok();
                 theirs.wake();
@@ -72,8 +74,11 @@ impl Incoming {
             send(Message::End(end));
         });
         match messages.recv() {
-            Ok(Message::Head(head, space)) => Ok((*head, space, Incoming { messages, bytes: Vec::new(), end: None, wake })),
-            Ok(Message::End(Err(e))) => Err(e),
+            Ok(Message::Head(head, space)) => Ok((*head, space, Incoming { messages, bytes: Vec::new(), end: None, wake, thread: Some(thread) })),
+            Ok(Message::End(Err(e))) => {
+                let _ = thread.join();
+                Err(e)
+            }
             _ => Err("the request ended without an answer".into()),
         }
     }
@@ -129,6 +134,15 @@ impl Incoming {
             }
         }
         check_markup(&self.bytes, charset)
+    }
+}
+
+/// As for the threads of a [`Fetcher`](crate::pool::Fetcher).
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if self.end.is_some() {
+            let _ = self.thread.take().map(JoinHandle::join);
+        }
     }
 }
 

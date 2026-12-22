@@ -162,7 +162,7 @@ fn main() -> ExitCode {
     };
     let code = run(&args, &loader, started);
     // Also after a failure: cookies and files have arrived all the same.
-    loader.client().profile().flush();
+    loader.client().profile().flush_within(std::time::Duration::from_millis(50));
     code
 }
 

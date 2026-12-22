@@ -14,6 +14,8 @@ use loading::{Course, Phase};
 /// with the functions that were compiled by then; a little at a time.
 const CODE_AFTER: Duration = Duration::from_secs(3);
 const CODE_SLICE: Duration = Duration::from_millis(5);
+/// When the page is left before that is done, the rest gets this long.
+const CODE_END: Duration = Duration::from_millis(100);
 /// If a hidden page still has work after a slice, it rests for this many.
 const HIDDEN_REST: u32 = 20;
 /// Workers that compute are looked after this often.
@@ -43,6 +45,17 @@ pub(crate) struct Live<'a> {
     quiet: Option<Instant>,
     /// When code caches are made next.
     code: Option<Instant>,
+    /// Some were made already.
+    keeps: bool,
+}
+
+impl Drop for Live<'_> {
+    fn drop(&mut self) {
+        // What was made is written when the services are gone.
+        if self.code.is_some_and(|at| self.keeps || at <= Instant::now()) {
+            self.d.js.store_code_caches(CODE_END);
+        }
+    }
 }
 
 impl<'a> Live<'a> {
@@ -59,6 +72,7 @@ impl<'a> Live<'a> {
             rest: None,
             quiet: None,
             code: None,
+            keeps: false,
         })
     }
 
@@ -232,6 +246,7 @@ impl<'a> Live<'a> {
         if self.d.services.borrow().code.is_none() {
             return;
         }
+        self.keeps = true;
         if self.d.js.store_code_caches(most) {
             self.code = Some(Instant::now() + MIND / 10);
         } else if let Some(code) = &mut self.d.services.borrow_mut().code {
