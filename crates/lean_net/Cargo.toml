@@ -22,6 +22,10 @@ bytes = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 psl = "2" # MIT OR Apache-2.0; the Public Suffix List as compiled match code
+# Persistent profile (src/profile): block codecs from lean_mem (it brings crc32fast, lz4_flex, miniz_oxide: MIT or Apache-2.0 / Zlib),
+# and the CRC-32 of every file record.
+lean_mem = { path = "../lean_mem" }
+crc32fast = "1.5" # MIT OR Apache-2.0
 
 [dev-dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
