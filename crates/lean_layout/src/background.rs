@@ -3,8 +3,8 @@
 
 use lean_paint::{
     background_tiling, linear_gradient_line, radial_gradient_radii, BackgroundRepeat as Fit, Color,
-    CornerRadii, GradientKind, GradientStop, IntrinsicSize, Point, RadialExtent, Rect, Sampling,
-    Tiling,
+    CornerRadii, GradientKind, GradientStop, IntrinsicSize, MaskComposite, MaskImage, MaskLayer,
+    MaskMode, Point, RadialExtent, Rect, Sampling, Tiling,
 };
 use lean_style::{
     BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize, ColorStop, ComputedStyle,
@@ -91,8 +91,106 @@ impl Painter<'_> {
         self.fill_layer(st, &layer, area, clip, corners);
     }
 
-    /// Stands in for `mask-image`. The painter has no masks, but nearly all
-    /// of them are icons on an otherwise empty box: a one-colored background
+    /// Starts a group that is painted through the mask of a box with border
+    /// box `r`. Returns whether there is one.
+    pub fn push_mask(&mut self, st: &ComputedStyle, r: Rect, e: &Edges) -> bool {
+        let m = &st.rare;
+        let corners = CornerRadii::ZERO;
+        let mut shapes: Vec<Option<(Shape, bool)>> = Vec::new();
+        for image in m.mask_image.iter() {
+            if let BackgroundImage::Url(url) = image {
+                // `<mask>` elements are not supported.
+                if url.contains('#') && !self.r.images.contains_key(url) {
+                    return false;
+                }
+            }
+        }
+        let layers: Vec<_> = (0..m.mask_image.len())
+            .filter_map(|i| {
+                let image = &m.mask_image[i];
+                let area = |b: Option<&BackgroundBox>| {
+                    let b = b.copied().unwrap_or(BackgroundBox::BorderBox);
+                    clip_area(r, corners, e, b).0
+                };
+                let l = Layer {
+                    image,
+                    size: nth(&m.mask_size, i),
+                    position: nth(&m.mask_position, i),
+                    repeat: nth(&m.mask_repeat, i),
+                };
+                let picture = match image {
+                    BackgroundImage::Url(url) => self.r.images.get(url),
+                    _ => None,
+                };
+                let known = picture.is_some() || !matches!(image, BackgroundImage::Url(_));
+                let origin = area(nth(&m.mask_origin, i));
+                let t = tiling(&l, picture.map(|p| p.1), origin).filter(|_| known);
+                let composite = match nth(&m.mask_composite, i) {
+                    Some(lean_style::MaskComposite::Subtract) => MaskComposite::Subtract,
+                    Some(lean_style::MaskComposite::Intersect) => MaskComposite::Intersect,
+                    Some(lean_style::MaskComposite::Exclude) => MaskComposite::Exclude,
+                    _ => MaskComposite::Add,
+                };
+                let shape = t.and_then(|t| match image {
+                    BackgroundImage::LinearGradient(g) => {
+                        Some((linear(g, t.tile, st), g.repeating))
+                    }
+                    BackgroundImage::RadialGradient(g) => {
+                        Some((radial(g, t.tile, st), g.repeating))
+                    }
+                    BackgroundImage::ConicGradient(g) => Some((conic(g, t.tile, st), g.repeating)),
+                    _ => None,
+                });
+                let empty = picture.is_none() && shape.is_none();
+                if empty && composite == MaskComposite::Add {
+                    return None;
+                }
+                shapes.push(shape);
+                let clip = match empty {
+                    true => Rect::new(r.x, r.y, 0.0, 0.0),
+                    false => area(nth(&m.mask_clip, i)),
+                };
+                let once = Tiling {
+                    tile: clip,
+                    repeat_x: false,
+                    repeat_y: false,
+                    spacing: Point::default(),
+                };
+                Some((picture.map(|p| p.0.id), clip, t.unwrap_or(once), composite))
+            })
+            .collect();
+        let layers: Vec<MaskLayer> = layers
+            .iter()
+            .zip(&shapes)
+            .map(|((picture, area, tiling, composite), shape)| MaskLayer {
+                image: match (picture, shape) {
+                    (Some(id), _) => MaskImage::Image(*id, sampling(st)),
+                    (_, Some(((kind, stops), repeating))) => MaskImage::Gradient {
+                        kind: *kind,
+                        repeating: *repeating,
+                        stops,
+                    },
+                    _ => MaskImage::Gradient {
+                        kind: GradientKind::Linear {
+                            start: Point::default(),
+                            end: Point::default(),
+                        },
+                        repeating: false,
+                        stops: &[],
+                    },
+                },
+                area: *area,
+                tiling: *tiling,
+                mode: MaskMode::Alpha,
+                composite: *composite,
+            })
+            .collect();
+        self.list.push_mask_layers(&layers);
+        true
+    }
+
+    /// Stands in for `mask-image` on inline boxes, which are not painted as
+    /// a whole. Nearly all masks are icons on an otherwise empty box: a one-colored background
     /// cut into the shape of a picture. The picture itself is painted instead
     /// of the background, in its own color. Returns whether that happened.
     /// Gradient masks (soft edges) are ignored.

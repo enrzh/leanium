@@ -814,11 +814,15 @@ fn masked_icons_are_no_squares() {
          <div style='{style};border:0;mask-image:linear-gradient(red,transparent)'></div>"
     ));
     let list = p.paint();
-    // Only the box with the soft edge is a square.
-    assert_eq!(p.fills(), [RED]);
-    assert_eq!(list.images().len(), 1);
-    assert_eq!(list.images()[0].dest, Rect::new(1.0, 1.0, 40.0, 40.0));
-    assert_eq!(list.text_runs().len(), 1);
+    // Each box is painted through its mask, which may have nothing in it.
+    assert_eq!(p.fills(), [RED; 3]);
+    let masks = list.commands().iter().filter_map(|c| match c {
+        Command::PushMask(i) => Some(list.mask_parts(*i).len()),
+        _ => None,
+    });
+    assert_eq!(masks.collect::<Vec<_>>(), [1, 0, 1]);
+    let icon = list.tiled_images()[0];
+    assert_eq!(icon.tiling.tile, Rect::new(1.0, 1.0, 40.0, 40.0));
 }
 
 #[test]
@@ -1621,4 +1625,88 @@ fn columns_count_for_the_width_of_their_box() {
     let w = |id: &str| p.rect(id).width;
     let all = ["a", "b", "c", "d", "e"].map(w);
     assert_eq!(all, [90.0, 100.0, 300.0, 200.0, 40.0]);
+}
+
+/// Pixels of the page in rows of 100, and in one piece.
+fn pictures(p: &Page) -> [Vec<u8>; 2] {
+    let images = lean_paint::ImageStore::new(1024);
+    let draw = |y: f32, h: f32| {
+        let list = p.out.display_view(
+            &fonts(),
+            &View {
+                viewport: Rect::new(0.0, 0.0, 800.0, 600.0),
+                clip: Rect::new(0.0, y, 800.0, h),
+                fixed: true,
+            },
+        );
+        let (w, h) = (300, h as u32);
+        let white = Color::rgb(255, 255, 255);
+        let out = lean_paint::render(&list, &images, &fonts(), w, h, 1.0, white);
+        out.unwrap().data().to_vec()
+    };
+    let rows = (0..3).flat_map(|i| draw(i as f32 * 100.0, 100.0));
+    [rows.collect(), draw(0.0, 300.0)]
+}
+
+#[test]
+fn effects_reach_over_the_edges_of_tiles() {
+    let p = page(
+        "<style>div{position:absolute;width:60px}</style>
+         <div style='left:10px;top:70px;height:60px;background:red;filter:blur(8px)'></div>
+         <div style='left:90px;top:40px;height:40px;background:blue;filter:drop-shadow(0 60px 6px lime) hue-rotate(20deg)'></div>
+         <div style='left:180px;top:60px;height:30px;background:red'></div>
+         <div style='left:180px;top:80px;height:90px;border-radius:9px;backdrop-filter:blur(9px)'></div>
+         <div style='left:10px;top:180px;height:40px;background:yellow'></div>
+         <div style='left:30px;top:190px;height:40px;background:cyan;mix-blend-mode:multiply'></div>
+         <div style='left:120px;top:180px;height:40px;background:red;-webkit-mask:linear-gradient(red,transparent)'></div>
+         <div style='left:200px;top:180px;height:40px;background:red;padding:5px;-webkit-mask:linear-gradient(red 0 0) content-box,linear-gradient(red 0 0);-webkit-mask-composite:xor;mask-composite:exclude'></div>",
+    );
+    let [rows, whole] = pictures(&p);
+    let far = |(a, b): (&u8, &u8)| a.abs_diff(*b) > 1;
+    assert_eq!(rows.iter().zip(&whole).position(far), None);
+    let px = |x: usize, y: usize| {
+        let i = (y * 300 + x) * 4;
+        [whole[i], whole[i + 1], whole[i + 2]]
+    };
+    let red = |c: [u8; 3]| c[0] == 255 && (1..255).contains(&c[1]);
+    assert!(red(px(5, 100)) && px(40, 100)[1] < 40, "{:?}", px(5, 100));
+    // The shadow of the blue box, turned with it.
+    assert!(
+        px(120, 120)[1] > 200 && px(120, 120)[0] < 120,
+        "{:?}",
+        px(120, 120)
+    );
+    assert_eq!(px(200, 70), [255, 0, 0]);
+    // The red below is smeared inside of the box above it, not outside.
+    assert!(
+        red(px(200, 95)) && px(200, 160) == [255; 3],
+        "{:?}",
+        px(200, 95)
+    );
+    assert_eq!(
+        (px(20, 200), px(50, 200), px(80, 200)),
+        ([255, 255, 0], [0, 255, 0], [0, 255, 255])
+    );
+    assert!(px(150, 182)[1] < 20 && px(150, 217)[1] > 230);
+    assert_eq!((px(202, 200), px(230, 200)), ([255, 0, 0], [255; 3]));
+}
+
+#[test]
+fn effects_are_layers_with_the_right_size() {
+    let p = page(
+        "<div style='filter:drop-shadow(0 500px red);height:9px'>x</div>
+         <div style='isolation:isolate'><p style='mix-blend-mode:screen'>x</p></div>
+         <div style='filter:url(#f)'>x</div>",
+    );
+    let kinds = |list: &DisplayList| {
+        let of = |c: &Command| match c {
+            Command::PushFilter(i) => Some(format!("{:?}", list.filters(*i).len())),
+            Command::PushBlend(m) => Some(format!("{m:?}")),
+            _ => None,
+        };
+        list.commands().iter().filter_map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(kinds(&p.paint()), ["1", "Normal", "Screen"]);
+    let below = Rect::new(0.0, 480.0, 800.0, 100.0);
+    assert_eq!(kinds(&p.out.display_list(&fonts(), below)), ["1"]);
 }

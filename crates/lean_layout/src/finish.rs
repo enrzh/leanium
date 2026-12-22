@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use lean_paint::{Affine, Color, Point, Rect};
-use lean_style::{ComputedStyle, Position, TransformOp, ZIndex};
+use lean_style::{BlendMode, ComputedStyle, FilterFunction, Position, TransformOp, ZIndex};
 
 use crate::boxes::*;
 use crate::paint_box::color;
@@ -186,6 +186,7 @@ fn clear(t: &mut Tree) {
     t.chunks.clear();
     t.indexes.clear();
     t.scrollers.clear();
+    (t.backdrop, t.blends) = (0.0, false);
 }
 
 /// Visits everything in a box and returns the reach of what is painted with
@@ -207,6 +208,8 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
             let mut inner = context;
             let mut layer = NONE;
             if b.has(LAYER) && record {
+                t.blends |= st.rare.mix_blend_mode != BlendMode::Normal;
+                t.backdrop = t.backdrop.max(reach(&st.rare.backdrop_filter));
                 let z = match st.layout.z_index {
                     ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,
                     _ => 0,
@@ -280,6 +283,11 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
                 }
                 layers = Reach::NONE;
             }
+            if !st.rare.filter.is_empty() && all.0[0] <= all.0[2] {
+                let by = reach(&st.rare.filter);
+                let Reach(r) = all;
+                all.add(r[0] - by, r[1] - by, r[2] + by, r[3] + by);
+            }
             if st.is_transformed() {
                 all = turned(all, st, &b);
             }
@@ -330,6 +338,18 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
         parent.escaped.merge(escaped, x, y);
     }
     (Reach::NONE, Reach::NONE)
+}
+
+/// How far filters spread paint, in all directions.
+pub fn reach(filters: &[FilterFunction]) -> f32 {
+    // A little more than the painter does.
+    let blur = |s: f32| if s > 0.0 { s * 3.0 + 3.0 } else { 0.0 };
+    let one = |f: &FilterFunction| match *f {
+        FilterFunction::Blur(s) => blur(s),
+        FilterFunction::DropShadow { x, y, blur: s, .. } => blur(s) + x.abs().max(y.abs()),
+        _ => 0.0,
+    };
+    filters.iter().map(one).sum::<f32>().min(5000.0)
 }
 
 /// Whether the content of a clipping box can be moved.

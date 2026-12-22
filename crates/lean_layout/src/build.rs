@@ -10,9 +10,10 @@ use std::rc::Rc;
 
 use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_style::{
-    Align, BackgroundImage, ComputedStyle, Contain, ContainerType, Content, ContentItem, Display,
-    Float, LengthOrAuto, LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position,
-    Quotes, Rgba, Size, StyleMap, TextStyle, TextTransform, WhiteSpace, ZIndex,
+    Align, BackgroundImage, BorderStyle, ComputedStyle, Contain, ContainerType, Content,
+    ContentItem, Direction, Display, Float, LengthOrAuto, LengthPercentage, ListStylePosition,
+    ListStyleType, Overflow, Position, Quotes, Rgba, Size, StyleMap, TextStyle, TextTransform,
+    WhiteSpace, ZIndex,
 };
 
 use lean_paint::IntrinsicSize;
@@ -461,6 +462,9 @@ impl<'a> Builder<'a> {
         if display == Display::Contents {
             if self.leaf_tag(tag, html) {
                 return;
+            }
+            if self.map.before(node).is_some() || self.map.after(node).is_some() {
+                push(&mut self.tree.loose, node.index() as u32);
             }
             self.enter(node, style, deco, false, list);
             return;
@@ -1590,6 +1594,18 @@ impl<'a> Builder<'a> {
         let content = own.map(|st| st.rare.content.clone());
         let ink = own.map_or(style, |st| self.intern(st));
         let mut text = None;
+        let variant = match &t.list_style_type {
+            ListStyleType::DisclosureOpen => Some(OPENED),
+            ListStyleType::DisclosureClosed => Some(CLOSED),
+            _ => None,
+        };
+        let plain = !matches!(content, Some(Content::None | Content::Items(_)));
+        if let (Some(variant), true, true) = (variant, inside && image.is_none(), plain) {
+            let style = self.derive(ink, variant);
+            self.open(Kind::Block, Class::Inline, style, None, BFC);
+            self.close_ctx();
+            return;
+        }
         let kind = if let Some(Content::None) = content {
             return;
         } else if let Some(Content::Items(items)) = content {
@@ -1711,6 +1727,9 @@ const CELL: u8 = 3;
 const INLINE: u8 = 4;
 /// Placeholder text.
 const GRAY: u8 = 5;
+/// The triangle of a closed and of an open `<summary>`.
+const CLOSED: u8 = 6;
+const OPENED: u8 = 7;
 
 fn box_kind(d: Display) -> Kind {
     match d {
@@ -1891,6 +1910,37 @@ pub fn ordinal(value: i32, kind: &ListStyleType) -> String {
 }
 
 /// The style of an anonymous box, or of placeholder text.
+/// Makes a triangle in the color of the text from the borders of an empty box.
+fn triangle(st: &mut ComputedStyle, down: bool) {
+    let em = st.text.font_size;
+    let (long, half) = ((em * 0.56).round(), (em * 0.33).round());
+    let rtl = st.text.direction == Direction::Rtl;
+    let l = Rc::make_mut(&mut st.layout);
+    let v = Rc::make_mut(&mut st.visual);
+    let room = em * 0.84 - if down { half * 2.0 } else { long };
+    let room = LengthOrAuto::Length(LengthPercentage::Px(room));
+    let clear = lean_style::Color::Rgba(Rgba::TRANSPARENT);
+    match rtl {
+        true => l.margin_left = room,
+        false => l.margin_right = room,
+    }
+    let ink = lean_style::Color::Current;
+    let sides = match (down, rtl) {
+        (true, _) => [(long, ink), (half, clear), (0.0, clear), (half, clear)],
+        (_, false) => [(half, clear), (0.0, clear), (half, clear), (long, ink)],
+        (_, true) => [(half, clear), (long, ink), (half, clear), (0.0, clear)],
+    };
+    let [top, right, bottom, left] = sides;
+    (v.border_top_width, v.border_top_color) = top;
+    (v.border_right_width, v.border_right_color) = right;
+    (v.border_bottom_width, v.border_bottom_color) = bottom;
+    (v.border_left_width, v.border_left_color) = left;
+    v.border_top_style = BorderStyle::Solid;
+    v.border_right_style = BorderStyle::Solid;
+    v.border_bottom_style = BorderStyle::Solid;
+    v.border_left_style = BorderStyle::Solid;
+}
+
 pub fn derive(
     styles: &mut Vec<Rc<ComputedStyle>>,
     derived: &mut Derived,
@@ -1902,6 +1952,7 @@ pub fn derive(
     }
     let parent = &styles[style as usize];
     let mut st = parent.anonymous_child(match variant {
+        CLOSED | OPENED => Display::InlineBlock,
         TABLE => Display::Table,
         ROW => Display::TableRow,
         CELL => Display::TableCell,
@@ -1910,6 +1961,9 @@ pub fn derive(
     });
     if variant == GRAY {
         Rc::make_mut(&mut st.text).color = Rgba::rgb(117, 117, 117);
+    }
+    if matches!(variant, CLOSED | OPENED) {
+        triangle(&mut st, variant == OPENED);
     }
     let i = push(styles, Rc::new(st));
     derived.insert((style, variant), i);

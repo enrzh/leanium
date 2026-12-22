@@ -131,6 +131,11 @@ impl Index {
                 up = doc.parent(p);
             }
         }
+        for &n in &t.loose {
+            if let Some(n) = self.nodes.get_mut(n as usize).filter(|n| **n == NONE) {
+                *n = HOLLOW;
+            }
+        }
     }
 
     fn new(r: &LayoutResult, doc: &Document) -> Self {
@@ -806,10 +811,33 @@ impl Update<'_> {
             || new.is_some_and(|s| is && build::numbered(&s.text));
         // Items without a marker of their own still count.
         let silent = was && !self.b(old).has(MARKER);
-        if (was != is || is && (value || silent)) && shown {
+        if (was != is || is && (value || silent)) && (shown || self.numbers_near(p)) {
             return Err(Stop::Page);
         }
         Ok(())
+    }
+
+    /// Whether other items of the list around `p` have a visible number,
+    /// although those directly in `p` do not.
+    fn numbers_near(&self, p: u32) -> bool {
+        use lean_dom::atoms as a;
+        let shows =
+            |s: &ComputedStyle| s.layout.display == Display::ListItem && build::numbered(&s.text);
+        if !self.r.styles.iter().any(|s| shows(s)) {
+            return false;
+        }
+        let mut at = p;
+        while at != NONE && self.b(at).node == 0 {
+            at = self.b(at).parent;
+        }
+        let list = |n: &NodeId| matches!(self.doc.tag(*n), Some(a::OL | a::UL | a::MENU | a::DIR));
+        let around = |n: NodeId| std::iter::successors(Some(n), |n| self.doc.parent(*n)).find(list);
+        let own = NodeId::from_index(self.b(at).node as usize).and_then(around);
+        let root = own.or(self.doc.document_element());
+        let mut all = root.into_iter().flat_map(|r| self.doc.descendants(r));
+        all.any(|n| {
+            self.map.get(n).is_some_and(|s| shows(s)) && self.doc.parent(n).and_then(around) == own
+        })
     }
 
     /// The inside of a container as its layout saw it.
@@ -1270,7 +1298,8 @@ impl Update<'_> {
             if b.has(BUTTON) && (d != 0.0 || !same_widths) || b.has(MARKER) && head {
                 return climb;
             }
-            if b.has(BFC) && d != 0.0 && b.extra & BESIDE != 0 {
+            // Its width decides whether it fits next to floats.
+            if b.has(BFC) && (d != 0.0 || !same_widths) && b.extra & BESIDE != 0 {
                 return climb;
             }
             if head {
@@ -1495,6 +1524,12 @@ impl Update<'_> {
         if !self.rechunk(p, at, old, new, dy) {
             return false;
         }
+        // What did not reach out of a box before may do so when it is lower.
+        for &(x, d) in &chain.grown {
+            if d < 0.0 && self.sticks_out(x) {
+                return false;
+            }
+        }
         for &(x, d) in &chain.grown {
             if x != 0 && self.flows(x) && !self.rechunk(self.b(x).parent, x, NONE, NONE, d) {
                 return false;
@@ -1507,6 +1542,41 @@ impl Update<'_> {
             r.content.height = r.viewport.height.max(root.y + root.h);
         }
         true
+    }
+
+    /// Whether something in a box may reach below it.
+    fn sticks_out(&mut self, x: u32) -> bool {
+        let r = &mut *self.r;
+        let t = &r.tree;
+        let h = t.b(x).h + 0.5;
+        if t.b(x).extra & INDEXED != 0 {
+            let Ok(i) = t.indexes.binary_search_by_key(&x, |i| i.0) else {
+                return true;
+            };
+            let (_, a, z) = t.indexes[i];
+            let chunks = &t.chunks[a as usize..z as usize];
+            return chunks.iter().any(|c| c.bottom > h + SLACK + 1.0);
+        }
+        if t.b(x).has(INLINE_KIDS) {
+            return t.b(x).has(OVERFLOWS);
+        }
+        let mut k = t.b(x).first;
+        let mut looked = 0;
+        while k != NONE {
+            let b = *r.tree.b(k);
+            if b.kind != Kind::Text && b.y + b.h > h {
+                return true;
+            }
+            if b.has(OVERFLOWS) || b.extra & SPILLS != 0 {
+                looked += 1;
+                let (ink, scroll) = finish::walk(&mut r.tree, &r.styles, k, false);
+                if looked > 8 || b.y + ink.0[3].max(scroll.0[3]) > h {
+                    return true;
+                }
+            }
+            k = b.next;
+        }
+        false
     }
 
     /// `at` changed in `p`, and what comes after it moved by `dy`.
@@ -1652,6 +1722,9 @@ impl Update<'_> {
         self.finish |= is != b.has(LAYER)
             || stacks(&old) != stacks(&st)
             || old.layout.z_index != st.layout.z_index
+            || x.mix_blend_mode != y.mix_blend_mode
+            || x.filter != y.filter
+            || x.backdrop_filter != y.backdrop_filter
             || x.transform != y.transform
             || x.translate != y.translate
             || x.rotate != y.rotate

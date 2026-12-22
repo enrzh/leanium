@@ -374,6 +374,19 @@ struct Live {
     page: LayoutResult,
 }
 
+/// Effects on whole boxes. Only some seeds have them, so that the documents
+/// of the others stay as they are.
+const EFFECTS: &[&str] = &[
+    "filter:drop-shadow(3px 90px 2px red)",
+    "filter:none",
+    "backdrop-filter:blur(3px)",
+    "mix-blend-mode:multiply",
+    "mix-blend-mode:normal",
+    "mask:linear-gradient(red,transparent)",
+    "mask:none",
+    "filter:grayscale(1);position:relative",
+];
+
 const PAINT_PROPS: &[&str] = &[
     "color:green",
     "background:blue",
@@ -511,7 +524,7 @@ impl Live {
 }
 
 /// Changes something at random.
-fn mutate(doc: &mut Document, rng: &mut Random) -> Vec<StyleChange> {
+fn mutate(doc: &mut Document, rng: &mut Random, effects: bool) -> Vec<StyleChange> {
     let root = doc.document_element().unwrap();
     let nodes: Vec<NodeId> = doc
         .descendants(root)
@@ -554,7 +567,10 @@ fn mutate(doc: &mut Document, rng: &mut Random) -> Vec<StyleChange> {
             let props = if rng.below(4) == 0 {
                 PROPS
             } else {
-                PAINT_PROPS
+                match effects {
+                    true => EFFECTS,
+                    false => PAINT_PROPS,
+                }
             };
             let more = props[rng.below(props.len())];
             let new = if rng.below(3) == 0 {
@@ -572,7 +588,12 @@ fn mutate(doc: &mut Document, rng: &mut Random) -> Vec<StyleChange> {
 /// Found earlier: line breaks moved twice, floats in what is not a box any
 /// more, removed inline boxes that had been split, widths of columns, a page
 /// that got lower, empty boxes that moved.
-const FOUND: [u64; 7] = [
+const FOUND: [u64; 12] = [
+    100_113_798,
+    300_026_166,
+    300_051_633,
+    500_040_000,
+    500_143_524,
     808_104,
     128_025,
     20_021_938,
@@ -618,7 +639,7 @@ fn updates_equal_full_layout() {
                 let mut log = String::new();
                 let before = lean_dom::serialize(&live.doc, live.doc.root());
                 let did = live.change(|doc| {
-                    let c = mutate(doc, &mut rng);
+                    let c = mutate(doc, &mut rng, seed % 13 == 5);
                     log = format!("{c:?}");
                     c
                 });

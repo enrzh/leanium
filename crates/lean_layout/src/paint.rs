@@ -4,12 +4,12 @@
 use std::cell::RefMut;
 
 use lean_paint::{
-    Color, Decoration, DecorationLines, DisplayList, FontContext, LineStyle, Point,
-    PositionedGlyph, Rect, Sampling,
+    BlendMode, Color, Decoration, DecorationLines, DisplayList, Filter, FontContext, LineStyle,
+    Point, PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
-    BackgroundBox, ComputedStyle, LengthOrAuto, LengthPercentage, Position, TextDecorationStyle,
-    Visibility,
+    BackgroundBox, ComputedStyle, FilterFunction, LengthOrAuto, LengthPercentage, Position,
+    TextDecorationStyle, Visibility,
 };
 
 use crate::background::average;
@@ -94,13 +94,15 @@ pub fn painter<'a>(
         )
     };
     let (visible, port) = (clean(view.clip), clean(view.viewport));
+    // What is just outside gets into blurred backdrops.
+    let more = r.tree.backdrop;
     Painter {
         r,
         t: &r.tree,
         list: DisplayList::new(),
         visible: match point {
             Some(p) => around(p),
-            None => Rect::new(0.0, 0.0, visible.width, visible.height),
+            None => Rect::new(0.0, 0.0, visible.width, visible.height).inflate(more),
         },
         origin: Point::new(visible.x, visible.y),
         port: Rect::new(
@@ -122,6 +124,59 @@ pub fn painter<'a>(
 /// halves always go down the page.
 fn snap(v: f32) -> f32 {
     (v + 0.5).floor()
+}
+
+/// The filters of a style for the painter.
+fn filters(list: &[FilterFunction], st: &ComputedStyle) -> Vec<Filter> {
+    let one = |f: &FilterFunction| {
+        Some(match *f {
+            FilterFunction::Blur(v) => Filter::Blur(v),
+            FilterFunction::DropShadow {
+                x,
+                y,
+                blur,
+                color: c,
+            } => Filter::DropShadow {
+                offset: Point::new(x, y),
+                sigma: blur,
+                color: color(c, st),
+            },
+            FilterFunction::Brightness(v) => Filter::Brightness(v),
+            FilterFunction::Contrast(v) => Filter::Contrast(v),
+            FilterFunction::Grayscale(v) => Filter::Grayscale(v),
+            FilterFunction::HueRotate(v) => Filter::HueRotate(v),
+            FilterFunction::Invert(v) => Filter::Invert(v),
+            FilterFunction::Opacity(v) => Filter::Opacity(v),
+            FilterFunction::Saturate(v) => Filter::Saturate(v),
+            FilterFunction::Sepia(v) => Filter::Sepia(v),
+            FilterFunction::Url => return None,
+        })
+    };
+    list.iter().filter_map(one).collect()
+}
+
+fn blend_mode(m: lean_style::BlendMode) -> BlendMode {
+    use lean_style::BlendMode as S;
+    match m {
+        S::Normal => BlendMode::Normal,
+        S::Multiply => BlendMode::Multiply,
+        S::Screen => BlendMode::Screen,
+        S::Overlay => BlendMode::Overlay,
+        S::Darken => BlendMode::Darken,
+        S::Lighten => BlendMode::Lighten,
+        S::ColorDodge => BlendMode::ColorDodge,
+        S::ColorBurn => BlendMode::ColorBurn,
+        S::HardLight => BlendMode::HardLight,
+        S::SoftLight => BlendMode::SoftLight,
+        S::Difference => BlendMode::Difference,
+        S::Exclusion => BlendMode::Exclusion,
+        S::Hue => BlendMode::Hue,
+        S::Saturation => BlendMode::Saturation,
+        S::Color => BlendMode::Color,
+        S::Luminosity => BlendMode::Luminosity,
+        S::PlusDarker => BlendMode::PlusDarker,
+        S::PlusLighter => BlendMode::PlusLighter,
+    }
 }
 
 /// The part that matters when looking for a point.
@@ -313,7 +368,11 @@ impl<'a> Painter<'a> {
         };
         let r = self.rect(id, x, y);
         let context = stacks(st, is_item(self.t, id));
-        if self.hidden(id, r)
+        let blurred = match st.rare.filter.is_empty() {
+            true => 0.0,
+            false => crate::finish::reach(&st.rare.filter),
+        };
+        if self.hidden(id, r.inflate(blurred))
             && !st.is_transformed()
             && (b.first == NONE || b.has(CLIP) || !context || self.layers(id).is_empty())
         {
@@ -340,23 +399,62 @@ impl<'a> Painter<'a> {
         if self.probe.is_some() {
             self.look_into(id, x, y, r);
         } else if opacity > 0.0 {
+            let turn = st.is_transformed().then(|| transform(st, r));
+            if !st.rare.backdrop_filter.is_empty() {
+                if let Some(t) = turn {
+                    self.list.push_transform(t);
+                }
+                let filters = filters(&st.rare.backdrop_filter, st);
+                self.list.backdrop(r, radii(st, r), opacity, &filters);
+                if turn.is_some() {
+                    self.list.pop_transform();
+                }
+            }
+            let mut groups = 0;
+            let mode = blend_mode(st.rare.mix_blend_mode);
+            let blends =
+                |l: &Layer| self.st(l.id).rare.mix_blend_mode != lean_style::BlendMode::Normal;
+            if mode != BlendMode::Normal
+                || self.t.blends && context && self.layers(id).iter().any(blends)
+            {
+                self.list.push_blend(mode);
+                groups += 1;
+            }
             if opacity < 1.0 {
                 self.list.push_opacity(opacity);
+                groups += 1;
             }
-            if !st.is_transformed() {
-                self.atomic(id, x, y);
-            } else {
-                self.list.push_transform(transform(st, r));
+            let visible = self.visible;
+            if let Some(t) = turn {
+                self.list.push_transform(t);
                 // Everything inside is recorded; the painter culls again.
-                let all = Rect::new(-1e7, -1e7, 2e7, 2e7);
-                let visible = std::mem::replace(&mut self.visible, all);
+                self.visible = Rect::new(-1e7, -1e7, 2e7, 2e7);
                 self.turned += 1;
-                self.atomic(id, x, y);
+            }
+            // The transform goes around the mask, and that around the filter.
+            let mut inner = 0;
+            if b.kind != Kind::Inline && !st.rare.mask_image.is_empty() {
+                let e = self.edges(id);
+                inner += u32::from(self.push_mask(st, r, &e));
+            }
+            if !st.rare.filter.is_empty() {
+                let filters = filters(&st.rare.filter, st);
+                if !filters.is_empty() {
+                    self.list.push_filter(&filters);
+                    inner += 1;
+                    self.visible = self.visible.inflate(blurred);
+                }
+            }
+            self.atomic(id, x, y);
+            for _ in 0..inner {
+                self.list.pop_layer();
+            }
+            self.visible = visible;
+            if turn.is_some() {
                 self.turned -= 1;
-                self.visible = visible;
                 self.list.pop_transform();
             }
-            if opacity < 1.0 {
+            for _ in 0..groups {
                 self.list.pop_layer();
             }
         }

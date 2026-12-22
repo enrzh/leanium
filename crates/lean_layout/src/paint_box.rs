@@ -184,7 +184,9 @@ impl Painter<'_> {
             (e.border[1], e.padding[1]) = (0.0, 0.0);
             (corners.top_right, corners.bottom_right) = ((0.0, 0.0), (0.0, 0.0));
         }
-        if !st.rare.mask_image.is_empty() && self.mask(st, r, &e, corners) {
+        // Other boxes are painted through their mask as a whole.
+        let inline = b.kind == Kind::Inline && !st.rare.mask_image.is_empty();
+        if inline && self.mask(st, r, &e, corners) {
             return;
         }
         for s in st.rare.box_shadow.iter().rev().filter(|s| !s.inset) {

@@ -337,6 +337,13 @@ pub struct Tree {
     /// The boxes of the root element and the body in quirks mode, or 0.
     pub root: u32,
     pub body: u32,
+    /// How far a pixel can matter to others through any `backdrop-filter`.
+    pub backdrop: f32,
+    /// Whether any box has a `mix-blend-mode`.
+    pub blends: bool,
+    /// Elements without a box of their own whose `::before` or `::after` has
+    /// one.
+    pub loose: Vec<u32>,
 }
 
 /// Appends; beyond 1 MB the vector grows by 1 MB (or an eighth) at a time.
