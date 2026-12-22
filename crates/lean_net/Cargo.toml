@@ -30,3 +30,4 @@ crc32fast = "1.5" # MIT OR Apache-2.0
 [dev-dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] } # self-signed test certificates
+lean_sys = { path = "../lean_sys" } # examples only: release_free_memory() after trimming

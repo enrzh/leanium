@@ -7,7 +7,7 @@
 //!   cargo run --release -p lean_net --example localbench -- idle     (RSS with 6 idle hosts)
 //!   cargo run --release -p lean_net --example localbench -- inflight (RSS per in-flight request)
 //!
-//! `/small` answers 1 KiB, `/med` 64 KiB, `/big` 4 MiB, `/slow` 8 KiB per 20 ms for 2 s.
+//! `/small` answers 1 KiB, `/med` 64 KiB, `/big` 4 MiB, `/slow` 256 B per 20 ms for 2 s.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -25,6 +25,27 @@ fn ms(d: Duration) -> f64 {
 fn rss_kb() -> u64 {
     let out = Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+/// Physical footprint in KB (`footprint`): unlike RSS it does not count pages that were freed
+/// but are still resident (macOS keeps those until the system wants them back).
+fn footprint_kb() -> u64 {
+    let out = Command::new("footprint").args(["-p", &std::process::id().to_string()]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let Some(i) = text.find("Footprint: ") else { return 0 };
+    let mut it = text[i + 11..].split_whitespace();
+    let n: f64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    match it.next() {
+        Some("GB") => (n * 1024.0 * 1024.0) as u64,
+        Some("MB") => (n * 1024.0) as u64,
+        _ => n as u64,
+    }
+}
+
+/// TCP sockets this process has open (`lsof`), servers excluded (they are other processes).
+fn open_sockets() -> usize {
+    let out = Command::new("lsof").args(["-a", "-p", &std::process::id().to_string(), "-iTCP", "-n", "-P"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().skip(1).count()
 }
 
 // ------------------------------------------------------------ servers
@@ -65,10 +86,10 @@ fn h1_conn(mut s: TcpStream) {
         buf.drain(..end + 4);
         let path = head.split(' ').nth(1).unwrap_or("/").to_string();
         if path == "/slow" {
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 819200\r\n\r\n");
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 25600\r\n\r\n");
             for _ in 0..100 {
                 std::thread::sleep(Duration::from_millis(20));
-                if s.write_all(&[b's'; 8192]).is_err() {
+                if s.write_all(&[b's'; 256]).is_err() {
                     return;
                 }
             }
@@ -115,7 +136,7 @@ fn serve_h2() {
                         let path = req.uri().path().to_string();
                         let resp = http::Response::builder().status(200).header("content-type", "text/plain").body(()).unwrap();
                         let Ok(mut send) = respond.send_response(resp, false) else { return };
-                        let (body, slow) = if path == "/slow" { (vec![b's'; 8192], true) } else { (body_for(&path), false) };
+                        let (body, slow) = if path == "/slow" { (vec![b's'; 256], true) } else { (body_for(&path), false) };
                         let rounds = if slow { 100 } else { 1 };
                         for r in 0..rounds {
                             if slow {
@@ -207,6 +228,24 @@ fn warm(h2: bool) {
     println!("warm {}: median {med:.0} us, mean {mean:.0} us, p95 {p95:.0} us (1 KiB body, {} conns)", if h2 { "h2" } else { "h1" }, c.stats().connections_opened);
 }
 
+fn big(h2: bool) {
+    let srv = spawn_server(h2);
+    let c = srv.client();
+    let url = srv.url(h2, "/big");
+    for _ in 0..3 {
+        c.fetch(&Request::get(url.clone())).unwrap();
+    }
+    let mut t = Vec::new();
+    for _ in 0..25 {
+        let s = Instant::now();
+        let r = c.fetch(&Request::get(url.clone())).unwrap();
+        assert_eq!(r.body.len(), 4 << 20);
+        t.push(ms(s.elapsed()));
+    }
+    let med = median(&mut t);
+    println!("big {}: median {med:.2} ms for 4 MiB ({:.0} MB/s)", if h2 { "h2" } else { "h1" }, 4.0 / (med / 1000.0));
+}
+
 fn par50(h2: bool) {
     let srv = spawn_server(h2);
     let c = srv.client();
@@ -253,25 +292,42 @@ fn inflight() {
 }
 
 fn idle() {
-    let servers: Vec<Srv> = (0..6).map(|_| spawn_server(false)).collect();
+    let hosts: usize = std::env::var("IDLE_HOSTS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let per: usize = std::env::var("IDLE_PER").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let servers: Vec<Srv> = (0..hosts).map(|_| spawn_server(false)).collect();
     let c = Client::new(ClientConfig { cache_budget_bytes: 0, ..ClientConfig::default() });
     let before = rss_kb();
+    let fp0 = footprint_kb();
     for s in &servers {
         // Two parallel requests per host so the pool holds two idle sockets each.
-        let reqs: Vec<Request> = (0..2).map(|i| Request::get(s.url(false, &format!("/med?{i}")))).collect();
-        c.fetch_many(&reqs, 2);
+        let reqs: Vec<Request> = (0..per).map(|i| Request::get(s.url(false, &format!("/med?{i}")))).collect();
+        c.fetch_many(&reqs, per);
     }
-    println!("idle: RSS {before} KB at start, {} KB after 6 hosts x 2 connections ({} opened)", rss_kb(), c.stats().connections_opened);
+    println!("idle: footprint {fp0} KB at start, {} KB after {hosts} hosts x {per} connections ({} opened, {} sockets open); RSS {before} -> {} KB", footprint_kb(), c.stats().connections_opened, open_sockets(), rss_kb());
     let wait: u64 = std::env::var("IDLE_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     if wait > 0 {
         std::thread::sleep(Duration::from_millis(wait));
-        println!("idle: RSS {} KB after waiting {wait} ms", rss_kb());
+        lean_sys::release_free_memory();
+        println!("idle: footprint {} KB, RSS {} KB after waiting {wait} ms (and release_free_memory), {} sockets open", footprint_kb(), rss_kb(), open_sockets());
     }
     trim_hook(&c);
-    println!("idle: RSS {} KB after trim", rss_kb());
+    lean_sys::release_free_memory();
+    verbose_footprint("after trim");
+    println!("idle: footprint {} KB, RSS {} KB after trim (and release_free_memory), {} sockets open", footprint_kb(), rss_kb(), open_sockets());
 }
 
-fn trim_hook(_c: &Client) {}
+fn verbose_footprint(tag: &str) {
+    if std::env::var("IDLE_VERBOSE").is_ok() {
+        let out = Command::new("footprint").args(["-p", &std::process::id().to_string()]).output().unwrap();
+        println!("--- footprint {tag}\n{}", String::from_utf8_lossy(&out.stdout).lines().take(16).collect::<Vec<_>>().join("\n"));
+    }
+}
+
+fn trim_hook(c: &Client) {
+    verbose_footprint("before trim");
+    let n = c.trim_idle(lean_mem::MemoryPressure::Critical);
+    println!("idle: trim_idle(Critical) closed {n} connections");
+}
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
@@ -282,6 +338,7 @@ fn main() {
         "serve-h2" => serve_h2(),
         "warm" => warm(h2),
         "par50" => par50(h2),
+        "big" => big(h2),
         "idle" => idle(),
         "inflight" => inflight(),
         _ => {
@@ -289,6 +346,8 @@ fn main() {
             warm(true);
             par50(false);
             par50(true);
+            big(false);
+            big(true);
             inflight();
             idle();
         }

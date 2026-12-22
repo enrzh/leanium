@@ -640,7 +640,7 @@ type Boxed = Box<dyn Transport>;
 
 #[derive(Default)]
 struct LimState {
-    per_host: HashMap<String, usize>,
+    per_host: HashMap<Arc<str>, usize>,
     total: usize,
 }
 
@@ -666,7 +666,7 @@ pub(crate) struct Limits {
 /// The right to have one connection (or connection attempt) to an origin. Released on drop.
 pub(crate) struct ConnPermit {
     limits: Arc<Limits>,
-    key: String,
+    key: Arc<str>,
 }
 
 impl std::fmt::Debug for ConnPermit {
@@ -685,17 +685,20 @@ impl Limits {
         if st.total >= self.total {
             return Err(Full::Total);
         }
-        let n = st.per_host.get(key).copied().unwrap_or(0);
+        let (key, n): (Arc<str>, usize) = match st.per_host.get_key_value(key) {
+            Some((k, n)) => (k.clone(), *n),
+            None => (Arc::from(key), 0),
+        };
         if n >= self.per_host {
             return Err(Full::Host);
         }
-        st.per_host.insert(key.to_string(), n + 1);
+        st.per_host.insert(key.clone(), n + 1);
         st.total += 1;
         self.counters.peak_host_connections.fetch_max(n as u64 + 1, Ordering::Relaxed);
         self.counters.peak_total_connections.fetch_max(st.total as u64, Ordering::Relaxed);
         self.counters.live_connections.store(st.total as u64, Ordering::Relaxed);
         drop(st);
-        Ok(ConnPermit { limits: self.clone(), key: key.to_string() })
+        Ok(ConnPermit { limits: self.clone(), key })
     }
 
     /// Waits up to `patience` for a permit (another connection closing).
@@ -729,10 +732,10 @@ impl Limits {
 impl Drop for ConnPermit {
     fn drop(&mut self) {
         let mut st = lock(&self.limits.m);
-        if let Some(n) = st.per_host.get_mut(&self.key) {
+        if let Some(n) = st.per_host.get_mut(&*self.key) {
             *n -= 1;
             if *n == 0 {
-                st.per_host.remove(&self.key);
+                st.per_host.remove(&*self.key);
             }
         }
         st.total = st.total.saturating_sub(1);
@@ -744,7 +747,7 @@ impl Drop for ConnPermit {
 
 /// An idle connection waiting for its next request.
 struct Idle {
-    key: String,
+    key: Arc<str>,
     /// When it was parked (or last used).
     at: Instant,
     /// Opened by a preconnection and never used.
@@ -1027,7 +1030,7 @@ impl Shared {
             let (park_stash, park_config) = (stash.clone(), config.clone());
             let park: crate::h2conn::ParkFn = Box::new(move |key, stream, conn, permit| {
                 let transport = tls_h1_transport(stream, conn, &park_config);
-                let evicted = park_stash.park(Idle { key, at: Instant::now(), fresh: true, transport, permit });
+                let evicted = park_stash.park(Idle { key: Arc::from(key), at: Instant::now(), fresh: true, transport, permit });
                 drop(evicted);
             });
             Some(crate::h2conn::H2Manager::new(crate::h2conn::Env {
@@ -1107,14 +1110,17 @@ impl Shared {
             let now = Instant::now();
             {
                 let mut st = lock(&self.stash.m);
-                // Age out first.
-                let (keep, gone): (Vec<Idle>, Vec<Idle>) = std::mem::take(&mut st.ready).into_iter().partition(|p| {
+                // Age out first (no allocation unless something expired).
+                let expired = |p: &Idle| {
                     let max = if p.fresh { FRESH_MAX_AGE.min(self.stash.idle_timeout) } else { self.stash.idle_timeout };
-                    now.saturating_duration_since(p.at) < max
-                });
-                st.ready = keep;
-                trash.extend(gone);
-                while let Some(i) = st.ready.iter().rposition(|p| p.key == key) {
+                    now.saturating_duration_since(p.at) >= max
+                };
+                if st.ready.iter().any(expired) {
+                    let (keep, gone): (Vec<Idle>, Vec<Idle>) = std::mem::take(&mut st.ready).into_iter().partition(|p| !expired(p));
+                    st.ready = keep;
+                    trash.extend(gone);
+                }
+                while let Some(i) = st.ready.iter().rposition(|p| *p.key == *key) {
                     let mut p = st.ready.remove(i);
                     // is_open does a non-blocking peek; a server that already closed is skipped.
                     if p.transport.is_open() {
@@ -1188,7 +1194,7 @@ impl Shared {
         let want = count.min(STASH_PER_HOST);
         let n = {
             let st = lock(&self.stash.m);
-            let have = st.ready.iter().filter(|p| p.key == key).count() + st.pending.get(&key).copied().unwrap_or(0);
+            let have = st.ready.iter().filter(|p| *p.key == *key).count() + st.pending.get(&key).copied().unwrap_or(0);
             let total = st.ready.len() + st.pending.values().sum::<usize>();
             want.saturating_sub(have).min(STASH_MAX_TOTAL.saturating_sub(total))
         };
@@ -1223,7 +1229,7 @@ impl Shared {
                     drop(guard);
                     let mut parked = None;
                     match r {
-                        Ok(transport) => parked = Some(Idle { key: key.clone(), at: Instant::now(), fresh: true, transport, permit }),
+                        Ok(transport) => parked = Some(Idle { key: Arc::from(key.as_str()), at: Instant::now(), fresh: true, transport, permit }),
                         Err(_) => drop(permit),
                     }
                     let mut st = lock(&me.stash.m);

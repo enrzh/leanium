@@ -27,16 +27,17 @@
 //!
 //! Flow control: windows are 2 MiB per stream and 8 MiB per connection, so that a high
 //! bandwidth-delay path is not window-limited, and capacity is given back to the peer when the
-//! reader (`H2Body`) takes a chunk off the channel, not when it arrives. A slow reader therefore
-//! slows the sender down, and the data queued for one response never exceeds its stream window
-//! (an over-limit body is cancelled by dropping the reader).
+//! reader (`H2Body`) takes a chunk off the channel once more than `HIGH_WATER` is queued for it
+//! (before that, on arrival: no cross-thread wake-up per chunk). A slow reader therefore slows
+//! the sender down, and the data queued for one response never exceeds `HIGH_WATER` plus its
+//! stream window (an over-limit body is cancelled by dropping the reader).
 
 use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream as StdTcp};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
@@ -137,7 +138,8 @@ pub(crate) enum H2Outcome {
 
 enum Msg {
     Head { status: u16, peer: SocketAddr, headers: Vec<(String, String)>, flow: h2::FlowControl },
-    Data(Bytes),
+    /// A chunk, and whether its window was already given back (see `HIGH_WATER`).
+    Data(Bytes, bool),
     Done,
     Fail(NetError),
     Fallback,
@@ -147,7 +149,15 @@ enum Msg {
 struct Cancel {
     flag: AtomicBool,
     notify: Notify,
+    /// Body bytes sent to the caller and not yet read by it.
+    queued: AtomicUsize,
 }
+
+/// While no more than this is queued for the reader, the window of a chunk goes back to the peer
+/// at once, on the runtime thread (cheap: no cross-thread wake-up per chunk). Beyond it the window
+/// is returned only when the reader takes the chunk, so a slow reader stalls the sender after at
+/// most `HIGH_WATER` plus one stream window of queued data.
+const HIGH_WATER: usize = 256 * 1024;
 
 impl Cancel {
     fn cancel(&self) {
@@ -210,7 +220,27 @@ pub(crate) struct H2Body {
     /// Window is given back to the peer as the reader takes chunks, so a slow reader slows the
     /// sender down (bounded memory: at most one stream window is ever queued).
     flow: h2::FlowControl,
+    /// Bytes handed to the caller whose window has not been given back yet (batched: every
+    /// release locks the connection and may wake its task).
+    unreleased: usize,
     _cancel: CancelOnDrop,
+}
+
+/// Window given back to the peer in steps of at least this much (and at the end of the body).
+const RELEASE_STEP: usize = 32 * 1024;
+
+impl H2Body {
+    fn release(&mut self) {
+        if self.unreleased > 0 {
+            let _ = self.flow.release_capacity(std::mem::take(&mut self.unreleased));
+        }
+    }
+}
+
+impl Drop for H2Body {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 fn wait_for(rx: &mpsc::Receiver<Msg>, limit: Option<Instant>) -> Result<Msg, mpsc::RecvTimeoutError> {
@@ -239,12 +269,19 @@ impl Read for H2Body {
             }
             let limit = earliest(self.deadline, self.read_timeout.map(|d| Instant::now() + d));
             match wait_for(&self.rx, limit) {
-                Ok(Msg::Data(b)) => {
-                    let _ = self.flow.release_capacity(b.len());
+                Ok(Msg::Data(b, released)) => {
+                    self._cancel.0.queued.fetch_sub(b.len(), Ordering::AcqRel);
+                    if !released {
+                        self.unreleased += b.len();
+                        if self.unreleased >= RELEASE_STEP {
+                            self.release();
+                        }
+                    }
                     self.cur = b;
                 }
                 Ok(Msg::Done) => {
                     self.done = true;
+                    self.release();
                     return Ok(0);
                 }
                 Ok(Msg::Fail(e)) => {
@@ -374,7 +411,7 @@ impl H2Manager {
     pub(crate) fn request(&self, target: &Target, req: H2Request) -> Result<H2Outcome, NetError> {
         let Some(inner) = self.inner() else { return Ok(H2Outcome::Fallback) };
         let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(Cancel { flag: AtomicBool::new(false), notify: Notify::new() });
+        let cancel = Arc::new(Cancel { flag: AtomicBool::new(false), notify: Notify::new(), queued: AtomicUsize::new(0) });
         let guard = CancelOnDrop(cancel.clone());
         let (deadline, read_timeout) = (req.deadline, req.read_timeout);
         // Connect, handshake and the server's think time all happen before the head arrives.
@@ -389,11 +426,11 @@ impl H2Manager {
                 status,
                 peer: (peer, self.env.spaces.of(peer)),
                 headers,
-                body: H2Body { rx, cur: Bytes::new(), done: false, deadline, read_timeout, flow, _cancel: guard },
+                body: H2Body { rx, cur: Bytes::new(), done: false, deadline, read_timeout, flow, unreleased: 0, _cancel: guard },
             })),
             Ok(Msg::Fallback) => Ok(H2Outcome::Fallback),
             Ok(Msg::Fail(e)) => Err(e),
-            Ok(Msg::Data(_) | Msg::Done) => Err(NetError::Protocol("h2 body before head".into())),
+            Ok(Msg::Data(..) | Msg::Done) => Err(NetError::Protocol("h2 body before head".into())),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(NetError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(NetError::Connect("HTTP/2 transport stopped".into())),
         }
@@ -893,16 +930,23 @@ impl Inner {
         for (k, v) in &parts.headers {
             headers.push((k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()));
         }
-        let flow = recv.flow_control().clone();
-        if cmd.tx.send(Msg::Head { status: parts.status.as_u16(), peer, headers, flow }).is_err() {
+        let mut flow = recv.flow_control().clone();
+        if cmd.tx.send(Msg::Head { status: parts.status.as_u16(), peer, headers, flow: flow.clone() }).is_err() {
             return Ok(());
         }
         loop {
             match poll_fn(|cx| recv.poll_data(cx)).await {
                 None => break,
                 Some(Ok(chunk)) => {
-                    // The window is given back by the reader (`H2Body`) when it takes the chunk.
-                    if cmd.tx.send(Msg::Data(chunk)).is_err() {
+                    // Give the window back now unless the reader is behind (`HIGH_WATER`); then
+                    // the reader gives it back as it takes the chunk.
+                    let n = chunk.len();
+                    let queued = cmd.cancel.queued.fetch_add(n, Ordering::AcqRel) + n;
+                    let released = queued <= HIGH_WATER;
+                    if released {
+                        let _ = flow.release_capacity(n);
+                    }
+                    if cmd.tx.send(Msg::Data(chunk, released)).is_err() {
                         return Ok(());
                     }
                 }

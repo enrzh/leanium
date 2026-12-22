@@ -292,6 +292,9 @@ pub struct Fetched {
     pub address_space: Option<AddressSpace>,
 }
 
+const INPUT_BUFFER: usize = 32 * 1024;
+const OUTPUT_BUFFER: usize = 16 * 1024;
+
 /// Closes idle connections on a timer, so a quiet client holds no sockets (and no buffers)
 /// longer than [`ClientConfig::idle_connection_timeout`]. One thread per client, started
 /// with it, asleep almost always; it ends when the client is dropped.
@@ -442,6 +445,11 @@ impl Client {
             // against the connection limits, swept on a timer, trimmed under memory pressure).
             .max_idle_connections(0)
             .max_idle_connections_per_host(0)
+            // `ureq` allocates 128 KiB + 128 KiB per connection (twice for https: the socket has
+            // its own pair) the first time it is used and never shrinks them. Requests are a few
+            // hundred bytes and a larger read buffer only saves system calls on big bodies.
+            .input_buffer_size(INPUT_BUFFER)
+            .output_buffer_size(OUTPUT_BUFFER)
             .build();
         let spaces = Spaces(config.test_address_spaces.clone());
         let net = Shared::new(
