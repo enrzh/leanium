@@ -5,6 +5,7 @@
 //! are written under a temporary name in the same directory and renamed over the target, so a
 //! reader sees the old or the new file, never half of one.
 
+use lean_mem::PageVec;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -108,6 +109,20 @@ pub(crate) fn read_capped(path: &Path, max: u64) -> Option<Vec<u8>> {
     }
     let mut v = Vec::with_capacity(len as usize);
     f.take(max + 1).read_to_end(&mut v).ok()?;
+    Some(v)
+}
+
+/// Like [`read_capped`], straight into pages that go back to the system when they are dropped.
+pub(crate) fn read_capped_pages(path: &Path, max: u64) -> Option<PageVec<u8>> {
+    use std::io::Read;
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len > max {
+        return None;
+    }
+    let mut v = PageVec::<u8>::zeroed(usize::try_from(len).ok()?);
+    // Files are replaced, never changed; one that shrank is damaged.
+    f.read_exact(&mut v).ok()?;
     Some(v)
 }
 

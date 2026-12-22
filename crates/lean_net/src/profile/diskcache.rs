@@ -46,7 +46,7 @@ use lean_mem::{decompress, Codec, Compressor, PageVec};
 use url::Url;
 
 use super::bin::{hash64, seal, unseal, Rd, Wr};
-use super::fsutil::{atomic_write_mkdir, create_private_dir, open_private_rw, read_capped, TMP_PREFIX};
+use super::fsutil::{atomic_write_mkdir, create_private_dir, open_private_rw, read_capped_pages, TMP_PREFIX};
 use crate::body::Stored;
 use crate::{registrable_domain, AddressSpace, Response};
 
@@ -251,7 +251,7 @@ impl DiskTier {
         let marker = t.root.join("dirty");
         let was_dirty = marker.exists();
         let mut recovered = was_dirty;
-        let loaded = read_capped(&t.root.join("index"), INDEX_FILE_MAX).and_then(|d| t.unwrap_file("index", d)).and_then(|d| decode_index(&d, salt));
+        let loaded = read_capped_pages(&t.root.join("index"), INDEX_FILE_MAX).and_then(|d| t.unwrap_file("index", d)).and_then(|d| decode_index(&d, salt));
         let have_dir = t.root.is_dir();
         match loaded {
             Some(idx) => {
@@ -299,24 +299,24 @@ impl DiskTier {
     /// index does not know are adopted (their heads are read), entries without a file are
     /// dropped, leftovers of interrupted writes are deleted.
     /// The plain bytes of a file read from the tier (`None`: it does not open with the key).
-    fn unwrap_file(&self, role: &str, data: Vec<u8>) -> Option<Vec<u8>> {
+    fn unwrap_file(&self, role: &str, data: PageVec<u8>) -> Option<PageVec<u8>> {
         match &self.seal {
-            Some(s) => s.open(role, &data),
+            Some(s) => s.open_pages(role, data),
             None => Some(data),
         }
     }
 
     /// The bytes to write for a file of the tier.
-    fn wrap_file(&self, role: &str, data: Vec<u8>) -> Vec<u8> {
+    fn wrap_file(&self, role: &str, data: PageVec<u8>) -> PageVec<u8> {
         match &self.seal {
-            Some(s) => s.seal(role, &data),
+            Some(s) => s.seal_pages(role, &data),
             None => data,
         }
     }
 
     /// Reads and opens an entry file.
-    fn read_entry(&self, path: &Path) -> Option<Vec<u8>> {
-        read_capped(path, self.max_entry as u64 + READ_SLACK).and_then(|d| self.unwrap_file("entry", d))
+    fn read_entry(&self, path: &Path) -> Option<PageVec<u8>> {
+        read_capped_pages(path, self.max_entry as u64 + READ_SLACK).and_then(|d| self.unwrap_file("entry", d))
     }
 
     /// The head of an entry file (sealed files are read and opened whole).
@@ -433,14 +433,15 @@ impl DiskTier {
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let Some(body) = decode_body(&parsed) else {
+        let (head, body_at) = (parsed.head, parsed.body_at);
+        let Some(body) = take_body(&head, body_at, data) else {
             self.drop_corrupt(hash);
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
         let fresh_for = if head.stored_at > now.saturating_add(300) { 0 } else { head.expires.saturating_sub(now).min(MAX_FRESH_SECS) };
         let vary = head.vary.iter().map(|(n, _)| (n.clone(), cur(n))).collect();
-        let response = stored(head, body);
+        let response = stored(&head, body);
         let space = head.space;
         if self.writable {
             lock(&self.idx).touch(hash);
@@ -520,7 +521,7 @@ impl DiskTier {
         parsed.head.expires = now + fresh.as_secs();
         parsed.head.stored_at = now;
         let response = if want {
-            Some(stored(&parsed.head, decode_body(&parsed)?))
+            Some(stored(&parsed.head, decode_body(&parsed.head, parsed.body)?))
         } else {
             None
         };
@@ -599,7 +600,7 @@ impl DiskTier {
                 return;
             }
             idx.dirty = false;
-            self.wrap_file("index", encode_index(&idx, self.salt))
+            self.wrap_file("index", PageVec::from(&encode_index(&idx, self.salt)[..]))
         };
         if atomic_write_mkdir(&self.root.join("index"), &bytes, false).is_ok() && clean {
             let _ = fs::remove_file(self.root.join("dirty"));
@@ -807,9 +808,9 @@ fn read_head(d: &[u8]) -> Option<Head> {
     Some(Head { partition, url, final_url, mime, charset, status, space, codec, expires, stored_at, raw_len, stored_len, body_crc, headers, vary })
 }
 
-fn write_entry(head: &Head, stored_body: &[u8]) -> Vec<u8> {
+fn write_entry(head: &Head, stored_body: &[u8]) -> PageVec<u8> {
     let h = write_head(head);
-    let mut out = Vec::with_capacity(PREFIX + h.len() + stored_body.len());
+    let mut out = PageVec::with_capacity(PREFIX + h.len() + stored_body.len());
     out.extend_from_slice(ENTRY_MAGIC);
     out.extend_from_slice(&(h.len() as u32).to_le_bytes());
     out.extend_from_slice(&crc32fast::hash(&h).to_le_bytes());
@@ -818,14 +819,18 @@ fn write_entry(head: &Head, stored_body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn encode_entry(job: &StoreJob, comp: &mut Compressor, now: u64) -> Vec<u8> {
+fn encode_entry(job: &StoreJob, comp: &mut Compressor, now: u64) -> PageVec<u8> {
     let body = &job.response.body;
-    let mut packed = Vec::new();
-    let codec = if body.len() >= 128 && compressible(&job.response.head.mime) {
-        comp.compress(Codec::Dense, body, &mut packed)
-    } else {
-        Codec::Stored
-    };
+    let mut packed = PageVec::new();
+    let mut codec = Codec::Stored;
+    if body.len() >= 128 && compressible(&job.response.head.mime) {
+        // Not worth it if it saves less than 1/16.
+        packed = PageVec::<u8>::zeroed(body.len() - body.len() / 16);
+        if let Some(n) = comp.compress_into(Codec::Dense, body, &mut packed) {
+            packed.truncate(n);
+            codec = Codec::Dense;
+        }
+    }
     let stored: &[u8] = if codec == Codec::Stored { body } else { &packed };
     let head = Head {
         partition: job.partition.clone(),
@@ -870,17 +875,32 @@ fn parse_entry(data: &[u8]) -> Option<Parsed<'_>> {
     Some(Parsed { head, body_at, body: &data[body_at..] })
 }
 
-fn decode_body(p: &Parsed<'_>) -> Option<PageVec<u8>> {
-    if crc32fast::hash(p.body) != p.head.body_crc {
+/// The decoded body of the entry `data` holds. One stored as it is stays in the buffer it was
+/// read into.
+fn take_body(head: &Head, body_at: usize, mut data: PageVec<u8>) -> Option<PageVec<u8>> {
+    if head.codec != Codec::Stored {
+        return decode_body(head, &data[body_at..]);
+    }
+    let len = data.len() - body_at;
+    if crc32fast::hash(&data[body_at..]) != head.body_crc || head.raw_len != len as u64 {
         return None;
     }
-    let raw = usize::try_from(p.head.raw_len).ok()?;
-    if p.head.codec == Codec::Stored {
-        return (raw == p.body.len()).then(|| PageVec::from(p.body));
+    data.copy_within(body_at.., 0);
+    data.truncate(len);
+    data.shrink_to_fit();
+    Some(data)
+}
+
+fn decode_body(head: &Head, body: &[u8]) -> Option<PageVec<u8>> {
+    if crc32fast::hash(body) != head.body_crc {
+        return None;
     }
-    let mut out = PageVec::new();
-    out.resize(raw, 0);
-    decompress(p.head.codec, p.body, &mut out).ok()?;
+    let raw = usize::try_from(head.raw_len).ok()?;
+    if head.codec == Codec::Stored {
+        return (raw == body.len()).then(|| PageVec::from(body));
+    }
+    let mut out = PageVec::<u8>::zeroed(raw);
+    decompress(head.codec, body, &mut out).ok()?;
     Some(out)
 }
 
@@ -1000,7 +1020,7 @@ mod tests {
         for (body, mime, small) in [(text.as_bytes(), "text/html", true), (&[7u8; 5000][..], "image/png", false), (b"tiny", "text/plain", false)] {
             let bytes = encode_entry(&job(Some("https://p.example"), "https://a.example/x", body, mime), &mut c, 1000);
             let p = parse_entry(&bytes).unwrap();
-            assert_eq!(&*decode_body(&p).unwrap(), body);
+            assert_eq!(&*decode_body(&p.head, p.body).unwrap(), body);
             assert_eq!(p.head.partition.as_deref(), Some("https://p.example"));
             assert_eq!(p.head.expires, 1060);
             assert_eq!(p.head.codec != Codec::Stored, small, "{mime}");
@@ -1018,7 +1038,7 @@ mod tests {
         for i in 0..bytes.len() {
             let mut b = bytes.clone();
             b[i] ^= 0x10;
-            let ok = parse_entry(&b).is_some_and(|p| decode_body(&p).is_some_and(|x| *x == *body.as_bytes()));
+            let ok = parse_entry(&b).is_some_and(|p| decode_body(&p.head, p.body).is_some_and(|x| *x == *body.as_bytes()));
             assert!(!ok, "flip at {i} went unnoticed");
         }
         let mut longer = bytes.clone();
@@ -1069,7 +1089,7 @@ mod tests {
         p.head.expires = u64::MAX;
         p.head.stored_at = u64::MAX;
         let bytes = write_entry(&p.head, &good[p.body_at..]);
-        fs::write(&path, &bytes).unwrap();
+        fs::write(&path, &bytes[..]).unwrap();
         for now in [0, 1000, u64::MAX - 1, u64::MAX] {
             if let Some(h) = t.get(Some("https://p.example"), "https://a.example/x", &none, now) {
                 assert!(h.fresh_for.as_secs() <= MAX_FRESH_SECS, "now={now}");
@@ -1078,7 +1098,7 @@ mod tests {
         let mut p = parse_entry(&good).unwrap();
         p.head.expires = u64::MAX;
         p.head.stored_at = 0;
-        fs::write(&path, write_entry(&p.head, &good[p.body_at..])).unwrap();
+        fs::write(&path, &write_entry(&p.head, &good[p.body_at..])[..]).unwrap();
         let h = t.get(Some("https://p.example"), "https://a.example/x", &none, 1000);
         assert!(h.is_none_or(|h| h.fresh_for.as_secs() <= MAX_FRESH_SECS));
 
@@ -1088,7 +1108,7 @@ mod tests {
         let good = fs::read(&path).unwrap();
         let mut p = parse_entry(&good).unwrap();
         p.head.raw_len = u64::MAX / 2;
-        fs::write(&path, write_entry(&p.head, &good[p.body_at..])).unwrap();
+        fs::write(&path, &write_entry(&p.head, &good[p.body_at..])[..]).unwrap();
         assert!(t.get(Some("https://p.example"), "https://a.example/x", &none, 1000).is_none());
         let _ = t.refresh(Some("https://p.example"), "https://a.example/x", &[("etag".into(), "\"y\"".into())], 1000, true);
 

@@ -88,6 +88,20 @@ impl Compressor {
         }
     }
 
+    /// Compresses into memory of the caller's, for large blocks that should
+    /// not pass through the heap. Returns the length, or `None` if the result
+    /// does not fit `out`, whose contents are then unspecified.
+    pub fn compress_into(&mut self, codec: Codec, data: &[u8], out: &mut [u8]) -> Option<usize> {
+        match codec {
+            Codec::Stored => {
+                out.get_mut(..data.len())?.copy_from_slice(data);
+                Some(data.len())
+            }
+            Codec::Fast => lz4_flex::block::compress_into(data, out).ok(),
+            Codec::Dense => self.deflate(data, out),
+        }
+    }
+
     /// `None` if the result does not fit `out`.
     fn deflate(&mut self, data: &[u8], out: &mut [u8]) -> Option<usize> {
         let state = match &mut self.dense {

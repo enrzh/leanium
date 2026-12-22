@@ -32,4 +32,4 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 [dev-dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] } # self-signed test certificates
-lean_sys = { path = "../lean_sys" } # examples only: release_free_memory() after trimming
+lean_sys = { path = "../lean_sys" } # only looks at the memory of the process
