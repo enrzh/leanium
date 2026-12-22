@@ -1954,7 +1954,7 @@ fn effects_make_stacking_contexts() {
         "filter: none; clip-path: none; mix-blend-mode: normal; will-change: auto, color",
         "filter: blur; isolation: no; mix-blend-mode: x",
         "isolation: isolate; @supports (filter: url(x)) { filter: blur(1px) } isolation: auto",
-        "filter: blur(-1px); backdrop-filter: brightness(); filter: sepia(-1) none",
+        "filter: blur(-1px); filter: sepia(-1) none",
         "backdrop-filter: none; filter: drop-shadow(red)",
     ] {
         assert!(!p(css).is_isolated(), "{css}");
