@@ -2,7 +2,7 @@
 //! host that answers its scripts.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,8 @@ pub(crate) struct View {
     pub scrolls: HashMap<NodeId, Point>,
     /// Counts layouts.
     pub generation: u64,
+    /// Why the whole page was laid out, with counts.
+    pub rebuilt: BTreeMap<&'static str, usize>,
     /// The versions of the document that styles and layout belong to. `None`
     /// if it was changed since in a way that has no version.
     pub style_version: Option<u64>,
@@ -173,6 +175,8 @@ impl View {
             *at != Point::new(0.0, 0.0)
         });
         let old = self.layout.replace(new);
+        let why = if old.is_none() { "first layout" } else { "size, fonts, style sheets or too many changes" };
+        *self.rebuilt.entry(why).or_default() += 1;
         if self.old.is_none() && !self.edited {
             self.old = old;
         }
@@ -189,6 +193,9 @@ impl View {
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().changed();
         let updated = layout.update(doc, styles, fonts, &Resolver(&self.images, styles), changes);
+        if let Some(why) = layout.rebuilt_because().filter(|_| updated == Updated::Rebuilt) {
+            *self.rebuilt.entry(why).or_default() += 1;
+        }
         let settled = settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         if updated != Updated::Nothing || settled {
             self.moved();

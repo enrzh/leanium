@@ -49,6 +49,7 @@ fn main() {
     paint(&s);
     let mut last = footprint();
     println!("{level:?}: {:.1} MB, {:?}", mb(last), s.memory());
+    println!("whole layouts: {:?}", s.rebuilt());
     let mut rows = Vec::new();
     let relief = relieve_with(level, Some(&client), Some(&mut s), |step| {
         let now = footprint();

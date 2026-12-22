@@ -797,6 +797,7 @@ impl<'a> PageSession<'a> {
             edited: false,
             scrolls: HashMap::new(),
             generation: 0,
+            rebuilt: Default::default(),
             style_version: None,
             layout_version: None,
             computed: false,
@@ -1374,6 +1375,11 @@ impl<'a> PageSession<'a> {
     /// Takes what the page wants from the browser.
     pub fn take_updates(&mut self) -> Vec<Update> {
         std::mem::take(&mut self.updates)
+    }
+
+    /// Why the whole page was laid out instead of what had changed, with counts.
+    pub fn rebuilt(&self) -> Vec<(&'static str, usize)> {
+        self.view.borrow().rebuilt.iter().map(|(why, n)| (*why, *n)).collect()
     }
 
     /// What the page holds.
