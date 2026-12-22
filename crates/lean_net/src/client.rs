@@ -113,6 +113,9 @@ impl CacheMode {
     }
 }
 
+/// Most background revalidations at once.
+const MAX_SWR_THREADS: usize = 4;
+
 /// Client configuration.
 #[derive(Clone)]
 pub struct ClientConfig {
@@ -506,14 +509,16 @@ enum WireBody {
 /// One client owns one connection pool, one DNS cache, one TLS session store and one
 /// response cache, all shared by every thread that calls it.
 pub struct Client {
-    _reaper: Reaper,
+    _reaper: Arc<Reaper>,
     agent: ureq::Agent,
     pub(crate) config: ClientConfig,
-    cache: Mutex<Cache>,
+    cache: Arc<Mutex<Cache>>,
     pub(crate) profile: Profile,
     pub(crate) net: Arc<Shared>,
-    gate: HostGate,
+    gate: Arc<HostGate>,
     spaces: Spaces,
+    /// Keys of the background revalidations (`stale-while-revalidate`) under way.
+    swr_running: Arc<Mutex<std::collections::HashSet<String>>>,
     /// The thread of the WebSockets, started with the first one.
     pub(crate) ws_runtime: crate::ws::WsRuntimeCell,
 }
@@ -567,8 +572,8 @@ impl Client {
             },
         );
         let agent = ureq::Agent::with_parts(ucfg, LeanConnector(net.clone()), crate::conn::SharedResolver(net.resolver.clone()));
-        let cache = Mutex::new(Cache::new(config.cache_budget_bytes));
-        let gate = HostGate { limit: config.max_connections_per_host, state: Mutex::new(HashMap::new()), freed: Condvar::new() };
+        let cache = Arc::new(Mutex::new(Cache::new(config.cache_budget_bytes)));
+        let gate = Arc::new(HostGate { limit: config.max_connections_per_host, state: Mutex::new(HashMap::new()), freed: Condvar::new() });
         let profile = config.profile.clone().unwrap_or_else(Profile::ephemeral);
         if let Some(h2) = &net.h2 {
             use crate::h2conn::Proto;
@@ -584,7 +589,7 @@ impl Client {
             }));
         }
         let reaper = Reaper::start(&net, config.idle_connection_timeout);
-        Client { _reaper: reaper, agent, config, cache, profile, net, gate, spaces, ws_runtime: crate::ws::WsRuntimeCell::new() }
+        Client { _reaper: Arc::new(reaper), agent, config, cache, profile, net, gate, spaces, swr_running: Arc::default(), ws_runtime: crate::ws::WsRuntimeCell::new() }
     }
 
     /// The profile this client uses (a private in-memory one unless
@@ -686,6 +691,47 @@ impl Client {
     /// Number of preconnected connections currently parked (diagnostics).
     pub fn parked_connections(&self) -> usize {
         self.net.parked()
+    }
+
+    /// A second handle on the same pools, caches and profile, for background work.
+    fn shadow(&self) -> Client {
+        Client {
+            _reaper: self._reaper.clone(),
+            agent: self.agent.clone(),
+            config: self.config.clone(),
+            cache: self.cache.clone(),
+            profile: self.profile.clone(),
+            net: self.net.clone(),
+            gate: self.gate.clone(),
+            spaces: self.spaces.clone(),
+            swr_running: self.swr_running.clone(),
+            ws_runtime: crate::ws::WsRuntimeCell::new(),
+        }
+    }
+
+    /// Refreshes `req` in the background (`stale-while-revalidate`): one revalidation per cache key
+    /// at a time and at most [`MAX_SWR_THREADS`] together; otherwise the stale entry is simply
+    /// served again and the next request tries.
+    fn revalidate_in_background(&self, req: &Request, key: &str) {
+        {
+            let mut r = self.swr_running.lock().unwrap_or_else(|e| e.into_inner());
+            if r.len() >= MAX_SWR_THREADS || !r.insert(key.to_string()) {
+                return;
+            }
+        }
+        let (shadow, mut bg, key) = (self.shadow(), req.clone(), key.to_string());
+        bg.cache_mode = CacheMode::NoCache;
+        bg.timeout = Some(bg.timeout.unwrap_or(Duration::from_secs(30)).min(Duration::from_secs(30)));
+        let started = std::thread::Builder::new().name("lean-net-swr".into()).stack_size(256 * 1024).spawn({
+            let key = key.clone();
+            move || {
+                let _ = shadow.fetch(&bg);
+                shadow.swr_running.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            }
+        });
+        if started.is_err() {
+            self.swr_running.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
     }
 
     fn cache(&self) -> MutexGuard<'_, Cache> {
@@ -996,10 +1042,10 @@ impl Client {
                         space = d.space;
                         if self.config.cache_budget_bytes > 0 {
                             let mut cache = self.cache();
-                            cache.insert(&cache_key, d.response.clone(), Policy { fresh_for: d.fresh_for }, d.vary.clone(), Instant::now());
+                            cache.insert(&cache_key, d.response.clone(), Policy { fresh_for: d.fresh_for, swr: Duration::ZERO }, d.vary.clone(), Instant::now());
                             cache.set_space(&cache_key, d.space);
                         }
-                        found = if d.fresh_for.is_zero() { Lookup::Stale { response: d.response, validators } } else { Lookup::Fresh(d.response) };
+                        found = if d.fresh_for.is_zero() { Lookup::Stale { response: d.response, validators, swr_ok: false } } else { Lookup::Fresh(d.response) };
                     }
                 }
             }
@@ -1008,7 +1054,7 @@ impl Client {
                 let again = match &found {
                     Lookup::Fresh(r) if !crate::cache::is_immutable(&r.head.headers) => {
                         let validators = Validators::from_headers(&r.head.headers);
-                        Some(if validators.is_empty() { Lookup::Miss } else { Lookup::Stale { response: r.clone(), validators } })
+                        Some(if validators.is_empty() { Lookup::Miss } else { Lookup::Stale { response: r.clone(), validators, swr_ok: false } })
                     }
                     _ => None,
                 };
@@ -1022,7 +1068,12 @@ impl Client {
                 Lookup::Stale { response, .. } if serve_stale && response.body.len() <= limit => return self.serve_cached(sink, response, &start, space),
                 // Only an entry stored for exactly this URL can be revalidated here: validators
                 // belong to the final URL of a redirect chain, not to its first hop.
-                Lookup::Stale { response, validators } if response.head.final_url == plain_url => stale = Some(validators),
+                // Within `stale-while-revalidate`: answer now from memory, refresh behind the scenes.
+                Lookup::Stale { response, swr_ok: true, .. } if mode == CacheMode::Default && response.head.final_url == plain_url && response.body.len() <= limit => {
+                    self.revalidate_in_background(req, &cache_key);
+                    return self.serve_cached(sink, response, &start, space);
+                }
+                Lookup::Stale { response, validators, .. } if response.head.final_url == plain_url => stale = Some(validators),
                 _ => {}
             }
         }

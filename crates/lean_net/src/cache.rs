@@ -7,7 +7,7 @@
 //! * `Vary`: one variant per URL; the request header values named by `Vary` are stored
 //!   with the entry and must match, else the entry counts as a miss and is replaced.
 //! * `no-cache` entries are kept but always revalidated; `no-store` is never stored.
-//!   `stale-while-revalidate` and `stale-if-error` are recognised nowhere yet (future work).
+//!   `stale-while-revalidate` is served from the memory tier (see `Client`); `stale-if-error` is not recognised.
 //! * Responses with `Set-Cookie` are never stored (conservative).
 
 use std::collections::{BTreeMap, HashMap};
@@ -54,6 +54,8 @@ pub(crate) type VaryValues = Vec<(String, Option<String>)>;
 struct Entry {
     response: Stored,
     expires: Instant,
+    /// End of the `stale-while-revalidate` window.
+    swr_until: Instant,
     validators: Validators,
     vary: VaryValues,
     /// Where the response came from.
@@ -67,7 +69,12 @@ pub(crate) enum Lookup {
     Miss,
     Fresh(Stored),
     /// Stored but stale: revalidate with these validators.
-    Stale { response: Stored, validators: Validators },
+    Stale {
+        response: Stored,
+        validators: Validators,
+        /// Within `stale-while-revalidate`: may be served now and refreshed in the background.
+        swr_ok: bool,
+    },
 }
 
 /// LRU cache keyed by URL string. Not thread-safe by itself; `Client` wraps it in a `Mutex`.
@@ -120,7 +127,7 @@ impl Cache {
         if fresh {
             Lookup::Fresh(e.response.clone())
         } else {
-            Lookup::Stale { response: e.response.clone(), validators: e.validators.clone() }
+            Lookup::Stale { response: e.response.clone(), validators: e.validators.clone(), swr_ok: now < e.swr_until }
         }
     }
 
@@ -168,7 +175,7 @@ impl Cache {
         self.lru.insert(self.tick, key.to_string());
         self.map.insert(
             key.to_string(),
-            Entry { response, expires: now + policy.fresh_for, validators, vary, space: None, tick: self.tick, cost },
+            Entry { response, expires: now + policy.fresh_for, swr_until: now + policy.fresh_for + policy.swr, validators, vary, space: None, tick: self.tick, cost },
         );
         self.used += cost;
     }
@@ -178,8 +185,10 @@ impl Cache {
     pub(crate) fn refresh(&mut self, key: &str, not_modified: &[(String, String)], now: SystemTime, now_i: Instant) -> Option<Stored> {
         let e = self.map.get_mut(key)?;
         merge_not_modified(&mut e.response.head.headers, not_modified);
-        let fresh_for = policy(&e.response.head.headers, now).map_or(Duration::ZERO, |p| p.fresh_for);
+        let pol = policy(&e.response.head.headers, now);
+        let fresh_for = pol.map_or(Duration::ZERO, |p| p.fresh_for);
         e.expires = now_i + fresh_for;
+        e.swr_until = e.expires + pol.map_or(Duration::ZERO, |p| p.swr);
         e.validators = Validators::from_headers(&e.response.head.headers);
         let r = e.response.clone();
         let (cost_old, tick_old) = (e.cost, e.tick);
@@ -251,12 +260,17 @@ pub(crate) fn merge_not_modified(stored: &mut Vec<(String, String)>, not_modifie
 pub(crate) struct Policy {
     /// Time the response counts as fresh. Zero means: always revalidate before reuse.
     pub fresh_for: Duration,
+    /// After that, how long a stale response may be served while it is revalidated in the
+    /// background (`stale-while-revalidate`). Zero with `no-cache` and `must-revalidate`.
+    pub swr: Duration,
 }
 
 /// The longest freshness granted, one year.
 const MAX_FRESH: Duration = Duration::from_secs(31_536_000);
 /// Cap of heuristic freshness, one day.
 const MAX_HEURISTIC: Duration = Duration::from_secs(86_400);
+/// Longest `stale-while-revalidate` window used, one day.
+const MAX_SWR: Duration = Duration::from_secs(86_400);
 
 /// Whether the response says `Cache-Control: immutable`.
 pub(crate) fn is_immutable(headers: &[(String, String)]) -> bool {
@@ -298,6 +312,8 @@ pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_s
     let validators = Validators::from_headers(headers);
     let mut max_age: Option<u64> = None;
     let mut no_cache = false;
+    let mut must_revalidate = false;
+    let mut swr: Option<u64> = None;
     if let Some(cc) = get("cache-control") {
         for d in cc.split(',') {
             let d = d.trim().to_ascii_lowercase();
@@ -309,6 +325,8 @@ pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_s
                 "no-store" => return None,
                 // `private` is fine: this is a private (per-user-agent) cache.
                 "no-cache" => no_cache = true,
+                "must-revalidate" | "proxy-revalidate" => must_revalidate = true,
+                "stale-while-revalidate" => swr = val.and_then(|v| v.parse::<u64>().ok()),
                 "max-age" => max_age = Some(val.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)),
                 _ => {}
             }
@@ -324,12 +342,12 @@ pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_s
         Duration::from_secs(m.saturating_sub(age))
     } else if let Some(exp) = get("expires") {
         // An invalid Expires (such as "0") means already expired.
-        parse_http_date(exp).and_then(|e| e.duration_since(base).ok()).unwrap_or(Duration::ZERO)
+        parse_http_date(exp).and_then(|e| e.duration_since(base).ok()).unwrap_or(Duration::ZERO).saturating_sub(Duration::from_secs(age))
     } else if get("pragma").is_some_and(|p| p.to_ascii_lowercase().contains("no-cache")) {
         Duration::ZERO
     } else if let Some(lm) = get("last-modified").and_then(parse_http_date) {
         // Heuristic freshness: a tenth of the time since the last modification.
-        base.duration_since(lm).map_or(Duration::ZERO, |d| (d / 10).min(MAX_HEURISTIC))
+        base.duration_since(lm).map_or(Duration::ZERO, |d| (d / 10).min(MAX_HEURISTIC)).saturating_sub(Duration::from_secs(age))
     } else {
         Duration::ZERO
     };
@@ -337,7 +355,8 @@ pub(crate) fn policy_with(headers: &[(String, String)], now: SystemTime, allow_s
     if fresh_for.is_zero() && validators.is_empty() {
         return None;
     }
-    Some(Policy { fresh_for })
+    let swr = if no_cache || must_revalidate || validators.is_empty() { Duration::ZERO } else { Duration::from_secs(swr.unwrap_or(0)).min(MAX_SWR) };
+    Some(Policy { fresh_for, swr })
 }
 
 /// Seconds since the Unix epoch for a civil date and time (UTC). `None` before 1970.
@@ -405,7 +424,7 @@ mod tests {
     }
 
     fn pol(secs: u64) -> Policy {
-        Policy { fresh_for: Duration::from_secs(secs) }
+        Policy { fresh_for: Duration::from_secs(secs), swr: Duration::ZERO }
     }
 
     fn fresh_for(v: &[(&str, &str)], now: SystemTime) -> Option<Duration> {

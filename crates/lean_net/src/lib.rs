@@ -33,8 +33,16 @@
 //! * [`MemoryCookieJar`]: RFC 6265bis cookies; plug it in with
 //!   [`ClientConfig::cookie_jar`]. The cache works with a jar (`Vary: Cookie` is honoured).
 //! * Cache: `max-age`/`Expires`, heuristic freshness (10 % of age, at most a day),
-//!   `ETag`/`Last-Modified` revalidation, `Vary`, `no-cache`/`no-store`. Not done:
-//!   `stale-while-revalidate` and `stale-if-error`.
+//!   `ETag`/`Last-Modified` revalidation, `Vary`, `no-cache`/`must-revalidate`/`no-store`,
+//!   `immutable`, and `stale-while-revalidate` (memory tier: the stale entry is served at once and
+//!   refreshed by one background thread per key, at most four together; `must-revalidate` and
+//!   `no-cache` forbid it). `Age` is subtracted from `Expires` and heuristic freshness too. 206
+//!   responses and requests with `Range`, `Authorization` or conditional headers are not cached.
+//!   Not done: `stale-if-error`. Per-request control: [`CacheMode`] and [`Request::disk_cache`].
+//! * [`WebSocket`] (RFC 6455, `permessage-deflate`): [`Client::websocket`], see the `ws` module
+//!   documentation (`src/ws.rs`) for the event model, limits and back-pressure.
+//! * [`Profile::blob_put`] and friends: a size-capped, LRU, optionally sealed blob store for the
+//!   shell (code caches and the like).
 //!
 //! # Where the time went (measured on Hacker News, round trip about 160 ms)
 //!
@@ -149,16 +157,20 @@
 //!
 //! # HTTP/3: note, not implemented
 //!
-//! HTTP/3 would add QUIC (`quinn` with `quinn-proto`, rustls-based, MIT/Apache-2.0, plus `h3`
-//! and `h3-quinn`, `bytes`, a UDP socket and its own timers on the same tokio runtime). Expected
-//! cost, from the sizes of the HTTP/2 spike: another 1 to 1.5 MB of code and a few hundred KB of
-//! memory per connection (QUIC keeps per-connection packet, congestion and loss state in user
-//! space). The gain is one round trip less on a cold origin that is known to speak h3 (1-RTT
-//! handshake including TLS instead of TCP plus TLS), no head-of-line blocking across streams after
-//! loss, and connection migration. It needs `Alt-Svc` handling (an origin advertises h3 in an
-//! HTTP/2 or HTTP/1.1 response, so the first visit is never h3) and a fallback race against TCP
-//! because UDP is blocked on some networks. Worth doing after the shell's own startup costs
-//! dominate; it would be another transport behind the same `one_hop` seam as `h2conn.rs`.
+//! Measured with a throw-away probe outside this workspace (`quinn` 0.11 with `quinn-proto` and
+//! `quinn-udp`, `h3` 0.0.8, `h3-quinn` 0.0.10, rustls with `ring`; all MIT or Apache-2.0; about 14 new
+//! crates beyond what `lean_net` already links: `futures`, `rand`, `lru-slab`, `tinyvec` and the
+//! quinn/h3 family). A release client and server in one binary (opt-level z, LTO, stripped) is
+//! 1.5 MB, of which rustls, tokio and the certificate generator are shared with `lean_net`; the
+//! client side of QUIC plus h3 is roughly 0.6 to 0.8 MB of code. One loopback connection with one
+//! request: 2.5 ms; resident memory about 470 KiB for the first connection (endpoint, UDP
+//! buffers, TLS config) and about 65 to 70 KiB for each further one (50 connections: 3.6 MB).
+//! `lean_net` would need: a `quinn` endpoint on the `lean-h2` runtime (or its own), an
+//! `h3conn.rs` transport behind the `one_hop` seam, `Alt-Svc` parsing and a per-origin store (in
+//! the profile, next to the protocol memory), a race or fallback to TCP when UDP is blocked, the
+//! address policy applied to the resolved UDP addresses, and the same permit accounting.
+//! The gain is one round trip less on a repeat visit to a known h3 origin and no head-of-line
+//! blocking after loss; the first visit is never h3.
 //!
 //! # Persistent profile ([`Profile`])
 //!
@@ -178,8 +190,13 @@
 //! # Limits
 //!
 //!
-//! Proxies other than environment CONNECT proxies, WebSocket, HTTP/3 (see the note above) and
-//! cookie partitioning are out of scope here. Behind a proxy an [`AddressPolicy`] can only look
+//! Proxies other than environment CONNECT proxies (a WebSocket refuses to connect when one is
+//! configured), HTTP/3 (see the note above) and cookie partitioning are out of scope here.
+//! Partitioned by the top-level site: the response cache (both tiers), the blob store and HSTS
+//! recording (first-party responses only). Not partitioned: HTTP/1.1 and HTTP/2 connections, TLS
+//! session tickets and the DNS cache are shared by all partitions, because the connection carries
+//! no credentials (cookies and `Authorization` are per request); a partitioned pool would multiply sockets and handshakes for no change in
+//! what a server can see in the request. Behind a proxy an [`AddressPolicy`] can only look
 //! at the URL, because the proxy resolves the name.
 
 mod address;

@@ -97,7 +97,7 @@ use crate::client::{Client, RequestCookies};
 use crate::cookies::CookieContext;
 use crate::NetError;
 
-/// Callback that tells the host that [`WebSocket::try_recv`] has something. See the [module](self).
+/// Callback that tells the host that [`WebSocket::try_recv`] has something. See the module documentation of `ws.rs`.
 pub type WsWake = Arc<dyn Fn() + Send + Sync>;
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -108,7 +108,7 @@ const DEFLATE_MIN: usize = 128;
 const DEFLATE_MAX: usize = 1 << 20;
 const MAX_CONTROL: usize = 125;
 
-/// Size caps and timeouts of one WebSocket. See the [module](self).
+/// Size caps and timeouts of one WebSocket. See the module documentation of `ws.rs`.
 #[derive(Debug, Clone)]
 pub struct WsLimits {
     /// Largest message accepted (after decompression). Default 16 MiB.
@@ -382,7 +382,7 @@ impl Drop for WsRuntime {
     }
 }
 
-/// A WebSocket connection. See the [module](self). Dropping it closes the connection.
+/// A WebSocket connection. See the module documentation of `ws.rs`. Dropping it closes the connection.
 pub struct WebSocket {
     inner: Arc<Inner>,
     task: AbortHandle,
@@ -549,7 +549,7 @@ fn request_close(inner: &Inner, code: u16, reason: Vec<u8>, urgent: bool) {
 
 impl Client {
     /// Opens a WebSocket. Returns at once; connecting happens in the background and shows up as
-    /// events (see the [module](crate::ws)). `wake` is called when the event queue becomes non-empty.
+    /// events (see `ws.rs`). `wake` is called when the event queue becomes non-empty.
     ///
     /// # Errors
     ///
