@@ -1,0 +1,1322 @@
+//! The arena document: node records, side stores, navigation and mutation.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::num::NonZeroU32;
+
+use crate::atom::{atoms, Atom, Interner, MAX_ATOMS};
+use crate::iter::{Ancestors, Children, Descendants, SiblingIndexer};
+use crate::storage::{push, SlicePool, Span, StrArena};
+
+/// Index of a node in its [`Document`].
+///
+/// Ids are recycled: after [`Document::remove`] frees a node, a later creation
+/// may return the same id. Do not keep ids of removed nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub(crate) NonZeroU32);
+
+impl NodeId {
+    /// The document node; it exists in every document.
+    pub const DOCUMENT: NodeId = NodeId(NonZeroU32::MIN);
+
+    /// The arena index. Dense, so side tables may be plain vectors of
+    /// [`Document::node_capacity`] entries.
+    pub fn index(self) -> usize {
+        self.0.get() as usize
+    }
+
+    /// The id for an arena index; `None` for 0 or an index beyond `u32`.
+    pub fn from_index(index: usize) -> Option<NodeId> {
+        u32::try_from(index)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .map(NodeId)
+    }
+}
+
+/// What a node is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum NodeKind {
+    /// The root of the document.
+    Document,
+    /// `<!DOCTYPE ...>`.
+    Doctype,
+    /// An element.
+    Element,
+    /// Character data.
+    Text,
+    /// `<!-- ... -->`.
+    Comment,
+    /// A parentless container, such as the contents of a `<template>`.
+    DocumentFragment,
+}
+
+/// Namespace of an element or attribute.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Namespace {
+    /// No namespace: ordinary attributes.
+    #[default]
+    None,
+    /// `http://www.w3.org/1999/xhtml`
+    Html,
+    /// `http://www.w3.org/2000/svg`
+    Svg,
+    /// `http://www.w3.org/1998/Math/MathML`
+    MathMl,
+    /// `http://www.w3.org/1999/xlink`
+    XLink,
+    /// `http://www.w3.org/XML/1998/namespace`
+    Xml,
+    /// `http://www.w3.org/2000/xmlns/`
+    XmlNs,
+}
+
+impl Namespace {
+    /// The namespace URL; empty for [`Namespace::None`].
+    pub fn url(self) -> &'static str {
+        match self {
+            Namespace::None => "",
+            Namespace::Html => "http://www.w3.org/1999/xhtml",
+            Namespace::Svg => "http://www.w3.org/2000/svg",
+            Namespace::MathMl => "http://www.w3.org/1998/Math/MathML",
+            Namespace::XLink => "http://www.w3.org/1999/xlink",
+            Namespace::Xml => "http://www.w3.org/XML/1998/namespace",
+            Namespace::XmlNs => "http://www.w3.org/2000/xmlns/",
+        }
+    }
+
+    /// The namespace for a URL, if it is one of the known ones.
+    pub fn from_url(url: &str) -> Option<Namespace> {
+        Self::ALL.into_iter().find(|n| n.url() == url)
+    }
+
+    const ALL: [Namespace; 7] = [
+        Namespace::None,
+        Namespace::Html,
+        Namespace::Svg,
+        Namespace::MathMl,
+        Namespace::XLink,
+        Namespace::Xml,
+        Namespace::XmlNs,
+    ];
+}
+
+/// The document's rendering mode, chosen by the doctype.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum QuirksMode {
+    /// Standards mode.
+    #[default]
+    NoQuirks,
+    /// Almost standards mode.
+    LimitedQuirks,
+    /// Quirks mode: ids and classes match ASCII case-insensitively.
+    Quirks,
+}
+
+/// Why a mutation was refused. The document is unchanged in that case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomError {
+    /// The id does not name a live node.
+    StaleNode,
+    /// The node kinds do not allow this parent/child relation, or it would
+    /// create a cycle.
+    Hierarchy,
+    /// The reference node is not a child of the given parent.
+    NotAChild,
+    /// The operation does not apply to this kind of node.
+    WrongKind,
+}
+
+impl fmt::Display for DomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            DomError::StaleNode => "node is not alive",
+            DomError::Hierarchy => "node cannot be inserted there",
+            DomError::NotAChild => "reference node is not a child of the parent",
+            DomError::WrongKind => "operation does not apply to this node kind",
+        })
+    }
+}
+
+impl std::error::Error for DomError {}
+
+/// The data of a doctype node.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Doctype {
+    /// The name, normally `html`.
+    pub name: String,
+    /// The public identifier, or empty.
+    pub public_id: String,
+    /// The system identifier, or empty.
+    pub system_id: String,
+}
+
+/// One attribute of an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttrRef<'a> {
+    /// Local name (`href` for `xlink:href`).
+    pub name: Atom,
+    /// Namespace; [`Namespace::None`] for ordinary attributes.
+    pub namespace: Namespace,
+    /// The value.
+    pub value: &'a str,
+}
+
+/// Bytes held by a document, by category. Counts reserved capacity, not just
+/// live data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryReport {
+    /// Node records.
+    pub nodes: usize,
+    /// Per-element records and class lists.
+    pub elements: usize,
+    /// Attribute slots and values.
+    pub attributes: usize,
+    /// Text and comment data.
+    pub text: usize,
+    /// Interned names.
+    pub interner: usize,
+    /// Rare side tables (doctypes, template contents). Estimated.
+    pub rare: usize,
+}
+
+impl MemoryReport {
+    /// Sum of all categories.
+    pub fn total(&self) -> usize {
+        self.nodes + self.elements + self.attributes + self.text + self.interner + self.rare
+    }
+}
+
+/// Text block is padded to a power of two (see `StrArena::append`).
+const PADDED: u16 = 1;
+/// MathML `annotation-xml` acting as an HTML integration point.
+const INTEGRATION_POINT: u16 = 2;
+/// Element has an entry in `templates`.
+const TEMPLATE: u16 = 4;
+
+/// The fixed part of a node.
+///
+/// `a` and `b` depend on the kind:
+/// - element: `a` = index into `elements` (0 = no attributes), `b` = tag atom
+/// - text, comment: `a` = offset, `b` = length in the text arena
+/// - fragment: `a` = the owning `<template>` element, or 0
+/// - free slot (`kind` is `None`): `next` = next free slot
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Node {
+    parent: Option<NodeId>,
+    first: Option<NodeId>,
+    last: Option<NodeId>,
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+    kind: Option<NodeKind>,
+    ns: Namespace,
+    flags: u16,
+    a: u32,
+    b: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Node>() == 32);
+
+const DEAD: Node = Node {
+    parent: None,
+    first: None,
+    last: None,
+    prev: None,
+    next: None,
+    kind: None,
+    ns: Namespace::None,
+    flags: 0,
+    a: 0,
+    b: 0,
+};
+
+impl Node {
+    fn span(&self) -> Span {
+        Span {
+            off: self.a,
+            len: self.b,
+        }
+    }
+
+    fn is_chardata(&self) -> bool {
+        matches!(self.kind, Some(NodeKind::Text | NodeKind::Comment))
+    }
+}
+
+/// Present only for elements that have (or had) attributes.
+#[derive(Clone, Copy, Debug, Default)]
+struct ElementData {
+    /// `EMPTY` when the element has no id.
+    id: Atom,
+    attrs: u32,
+    classes: u32,
+    attrs_len: u16,
+    classes_len: u16,
+}
+
+/// 12 bytes per attribute.
+#[derive(Clone, Copy, Debug, Default)]
+struct AttrSlot {
+    /// Name atom in the low 29 bits, namespace in the high 3.
+    name: u32,
+    /// A span of the value arena, or an atom when `len == ATOM_VALUE`.
+    off: u32,
+    len: u32,
+}
+
+const ATOM_VALUE: u32 = u32::MAX;
+const NAME_MASK: u32 = MAX_ATOMS - 1;
+/// Values up to this length are stored as an atom if one already exists.
+const SHARE_LIMIT: usize = 32;
+
+impl AttrSlot {
+    fn key(ns: Namespace, name: Atom) -> u32 {
+        name.0 | (ns as u32) << 29
+    }
+
+    fn span(self) -> Option<Span> {
+        (self.len != ATOM_VALUE).then_some(Span {
+            off: self.off,
+            len: self.len,
+        })
+    }
+}
+
+/// An HTML document: every node, name and piece of text in it.
+///
+/// Reads with an id that is not alive return `None` or an empty result;
+/// mutations return [`DomError::StaleNode`].
+///
+/// Freed node slots, attribute blocks and class lists are recycled through
+/// free lists. Dead text is reclaimed by compacting the text arena once more
+/// than half of it is dead, which keeps mutation amortised O(changed data).
+/// Interned names are never freed.
+#[derive(Debug)]
+pub struct Document {
+    /// Slot 0 is an unused dead node, so an id is its own index.
+    nodes: Vec<Node>,
+    free: Option<NodeId>,
+    live: usize,
+    /// Slot 0 is unused.
+    elements: Vec<ElementData>,
+    free_elements: Vec<u32>,
+    attrs: SlicePool<AttrSlot>,
+    classes: SlicePool<Atom>,
+    values: StrArena,
+    text: StrArena,
+    interner: Interner,
+    doctypes: HashMap<NodeId, Doctype>,
+    templates: HashMap<NodeId, NodeId>,
+    quirks: QuirksMode,
+    html: bool,
+    scripting: bool,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Document {
+    /// An empty HTML document.
+    pub fn new() -> Self {
+        let root = Node {
+            kind: Some(NodeKind::Document),
+            ..DEAD
+        };
+        Document {
+            nodes: vec![DEAD, root],
+            free: None,
+            live: 1,
+            elements: vec![ElementData::default()],
+            free_elements: Vec::new(),
+            attrs: SlicePool::default(),
+            classes: SlicePool::default(),
+            values: StrArena::default(),
+            text: StrArena::default(),
+            interner: Interner::default(),
+            doctypes: HashMap::new(),
+            templates: HashMap::new(),
+            quirks: QuirksMode::NoQuirks,
+            html: true,
+            scripting: false,
+        }
+    }
+
+    // ----- document-level state -----
+
+    /// The document node.
+    pub fn root(&self) -> NodeId {
+        NodeId::DOCUMENT
+    }
+
+    /// The root element (`<html>`), if any.
+    pub fn document_element(&self) -> Option<NodeId> {
+        self.children(self.root()).find(|&n| self.is_element(n))
+    }
+
+    /// The rendering mode.
+    pub fn quirks_mode(&self) -> QuirksMode {
+        self.quirks
+    }
+
+    /// Sets the rendering mode.
+    pub fn set_quirks_mode(&mut self, mode: QuirksMode) {
+        self.quirks = mode;
+    }
+
+    /// True for HTML documents, where type selectors and attribute names match
+    /// HTML elements ASCII case-insensitively (their names are stored
+    /// lowercase). Always true today; there is no XML parser.
+    pub fn is_html_document(&self) -> bool {
+        self.html
+    }
+
+    /// Whether the document was parsed with scripting enabled (this decides
+    /// how `<noscript>` is parsed and serialized).
+    pub fn scripting_enabled(&self) -> bool {
+        self.scripting
+    }
+
+    pub(crate) fn set_scripting_enabled(&mut self, on: bool) {
+        self.scripting = on;
+    }
+
+    /// Number of live nodes, including the document node and nodes that are
+    /// detached.
+    pub fn node_count(&self) -> usize {
+        self.live
+    }
+
+    /// One more than the largest [`NodeId::index`] in use.
+    pub fn node_capacity(&self) -> usize {
+        self.nodes.len()
+    }
+
+    // ----- names -----
+
+    /// Interns a string, case-sensitively.
+    pub fn intern(&mut self, s: &str) -> Atom {
+        self.interner.intern(s)
+    }
+
+    /// The atom for a string if this document already knows it. `None` means
+    /// that nothing in the document can have this name, id or class.
+    pub fn atom(&self, s: &str) -> Option<Atom> {
+        self.interner.lookup(s)
+    }
+
+    /// The string of an atom.
+    pub fn atom_str(&self, atom: Atom) -> &str {
+        self.interner.resolve(atom)
+    }
+
+    // ----- node records -----
+
+    pub(crate) fn node(&self, id: NodeId) -> &Node {
+        self.nodes.get(id.index()).unwrap_or(&DEAD)
+    }
+
+    fn node_mut(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[id.index()]
+    }
+
+    fn live_node(&self, id: NodeId) -> Result<&Node, DomError> {
+        let n = self.node(id);
+        if n.kind.is_some() {
+            Ok(n)
+        } else {
+            Err(DomError::StaleNode)
+        }
+    }
+
+    fn alloc(&mut self, node: Node) -> NodeId {
+        self.live += 1;
+        if let Some(id) = self.free {
+            self.free = self.node(id).next;
+            *self.node_mut(id) = node;
+            return id;
+        }
+        // 2^32 nodes would need 128 GB for this vector alone, so allocation
+        // fails long before the index can overflow.
+        let id = NodeId::from_index(self.nodes.len()).expect("node arena exceeds u32 indices");
+        push(&mut self.nodes, node);
+        id
+    }
+
+    // ----- creation -----
+
+    /// Creates a detached HTML element. The name is ASCII-lowercased.
+    pub fn create_element(&mut self, tag: &str) -> NodeId {
+        let tag = self.intern_lower(tag);
+        self.create_element_ns(Namespace::Html, tag)
+    }
+
+    /// Creates a detached element with an exact, case-sensitive name.
+    /// HTML `<template>` elements get their contents fragment here.
+    pub fn create_element_ns(&mut self, namespace: Namespace, tag: Atom) -> NodeId {
+        let id = self.alloc(Node {
+            kind: Some(NodeKind::Element),
+            ns: namespace,
+            b: tag.0,
+            ..DEAD
+        });
+        if namespace == Namespace::Html && tag == atoms::TEMPLATE {
+            let kind = Some(NodeKind::DocumentFragment);
+            let contents = self.alloc(Node {
+                kind,
+                a: id.0.get(),
+                ..DEAD
+            });
+            self.templates.insert(id, contents);
+            self.node_mut(id).flags |= TEMPLATE;
+        }
+        id
+    }
+
+    /// Creates a detached text node.
+    pub fn create_text(&mut self, text: &str) -> NodeId {
+        self.create_chardata(NodeKind::Text, text)
+    }
+
+    /// Creates a detached comment node.
+    pub fn create_comment(&mut self, text: &str) -> NodeId {
+        self.create_chardata(NodeKind::Comment, text)
+    }
+
+    fn create_chardata(&mut self, kind: NodeKind, text: &str) -> NodeId {
+        let s = self.text.push(text);
+        self.alloc(Node {
+            kind: Some(kind),
+            a: s.off,
+            b: s.len,
+            ..DEAD
+        })
+    }
+
+    /// Creates a detached doctype node.
+    pub fn create_doctype(&mut self, doctype: Doctype) -> NodeId {
+        let id = self.alloc(Node {
+            kind: Some(NodeKind::Doctype),
+            ..DEAD
+        });
+        self.doctypes.insert(id, doctype);
+        id
+    }
+
+    /// Creates an empty document fragment.
+    pub fn create_fragment(&mut self) -> NodeId {
+        self.alloc(Node {
+            kind: Some(NodeKind::DocumentFragment),
+            ..DEAD
+        })
+    }
+
+    // ----- navigation -----
+
+    /// What the node is; `None` if the id is not alive.
+    pub fn kind(&self, id: NodeId) -> Option<NodeKind> {
+        self.node(id).kind
+    }
+
+    /// Whether the id names a live node.
+    pub fn is_alive(&self, id: NodeId) -> bool {
+        self.node(id).kind.is_some()
+    }
+
+    /// Whether the node is an element.
+    pub fn is_element(&self, id: NodeId) -> bool {
+        self.node(id).kind == Some(NodeKind::Element)
+    }
+
+    /// Whether the node is a text node.
+    pub fn is_text(&self, id: NodeId) -> bool {
+        self.node(id).kind == Some(NodeKind::Text)
+    }
+
+    /// Whether the node is the root element (matches `:root`).
+    pub fn is_root_element(&self, id: NodeId) -> bool {
+        self.is_element(id) && self.parent(id) == Some(self.root())
+    }
+
+    /// The parent node.
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id).parent
+    }
+
+    /// The first child.
+    pub fn first_child(&self, id: NodeId) -> Option<NodeId> {
+        self.live_node(id).ok()?.first
+    }
+
+    /// The last child.
+    pub fn last_child(&self, id: NodeId) -> Option<NodeId> {
+        self.live_node(id).ok()?.last
+    }
+
+    /// The sibling before this node.
+    pub fn prev_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.live_node(id).ok()?.prev
+    }
+
+    /// The sibling after this node.
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        self.live_node(id).ok()?.next
+    }
+
+    /// The parent, if it is an element.
+    pub fn parent_element(&self, id: NodeId) -> Option<NodeId> {
+        self.parent(id).filter(|&p| self.is_element(p))
+    }
+
+    /// The nearest element sibling before this node.
+    pub fn prev_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        std::iter::successors(self.prev_sibling(id), |&n| self.prev_sibling(n))
+            .find(|&n| self.is_element(n))
+    }
+
+    /// The nearest element sibling after this node.
+    pub fn next_element_sibling(&self, id: NodeId) -> Option<NodeId> {
+        std::iter::successors(self.next_sibling(id), |&n| self.next_sibling(n))
+            .find(|&n| self.is_element(n))
+    }
+
+    /// The first child that is an element.
+    pub fn first_element_child(&self, id: NodeId) -> Option<NodeId> {
+        self.children(id).find(|&n| self.is_element(n))
+    }
+
+    /// The last child that is an element.
+    pub fn last_element_child(&self, id: NodeId) -> Option<NodeId> {
+        self.children(id).rev().find(|&n| self.is_element(n))
+    }
+
+    /// The children, first to last; reversible.
+    pub fn children(&self, id: NodeId) -> Children<'_> {
+        Children::new(self, id)
+    }
+
+    /// The parent, its parent, and so on.
+    pub fn ancestors(&self, id: NodeId) -> Ancestors<'_> {
+        Ancestors::new(self, id)
+    }
+
+    /// Everything below the node in document order, without the node itself.
+    /// Does not enter `<template>` contents.
+    pub fn descendants(&self, id: NodeId) -> Descendants<'_> {
+        Descendants::new(self, id)
+    }
+
+    /// 1-based position among element siblings (`:nth-child`), by walking back
+    /// over them. To index many elements use [`Document::sibling_indexer`].
+    pub fn element_index(&self, id: NodeId) -> usize {
+        1 + std::iter::successors(self.prev_element_sibling(id), |&n| {
+            self.prev_element_sibling(n)
+        })
+        .count()
+    }
+
+    /// A cache that makes sibling positions O(1) amortised when elements are
+    /// visited in document order.
+    pub fn sibling_indexer(&self) -> SiblingIndexer<'_> {
+        SiblingIndexer::new(self)
+    }
+
+    /// Whether `:empty` matches: no element children and no non-empty text.
+    pub fn is_empty(&self, id: NodeId) -> bool {
+        !self.children(id).any(|c| match self.kind(c) {
+            Some(NodeKind::Element) => true,
+            Some(NodeKind::Text) => self.node(c).b != 0,
+            _ => false,
+        })
+    }
+
+    // ----- element data -----
+
+    /// The element's local name.
+    pub fn tag(&self, id: NodeId) -> Option<Atom> {
+        let n = self.node(id);
+        (n.kind == Some(NodeKind::Element)).then_some(Atom(n.b))
+    }
+
+    /// The element's local name as a string.
+    pub fn tag_name(&self, id: NodeId) -> Option<&str> {
+        self.tag(id).map(|t| self.atom_str(t))
+    }
+
+    /// The element's namespace.
+    pub fn namespace(&self, id: NodeId) -> Option<Namespace> {
+        let n = self.node(id);
+        (n.kind == Some(NodeKind::Element)).then_some(n.ns)
+    }
+
+    /// Whether this is an element in the HTML namespace.
+    pub fn is_html_element(&self, id: NodeId) -> bool {
+        self.namespace(id) == Some(Namespace::Html)
+    }
+
+    fn element(&self, id: NodeId) -> ElementData {
+        let n = self.node(id);
+        if n.kind == Some(NodeKind::Element) {
+            self.elements[n.a as usize]
+        } else {
+            ElementData::default()
+        }
+    }
+
+    fn slots(&self, id: NodeId) -> &[AttrSlot] {
+        let e = self.element(id);
+        self.attrs.get(e.attrs, e.attrs_len)
+    }
+
+    fn value(&self, slot: AttrSlot) -> &str {
+        match slot.span() {
+            Some(span) => self.values.get(span),
+            None => self.atom_str(Atom(slot.off)),
+        }
+    }
+
+    /// The value of an attribute without a namespace.
+    pub fn attr(&self, id: NodeId, name: Atom) -> Option<&str> {
+        self.attr_ns(id, Namespace::None, name)
+    }
+
+    /// The value of an attribute in a namespace.
+    pub fn attr_ns(&self, id: NodeId, namespace: Namespace, name: Atom) -> Option<&str> {
+        let key = AttrSlot::key(namespace, name);
+        self.slots(id)
+            .iter()
+            .find(|s| s.name == key)
+            .map(|&s| self.value(s))
+    }
+
+    /// The value of an attribute without a namespace, by name. Case-sensitive;
+    /// HTML attribute names are stored lowercase.
+    pub fn attr_by_name(&self, id: NodeId, name: &str) -> Option<&str> {
+        self.attr(id, self.atom(name)?)
+    }
+
+    /// All attributes in source order, including `id` and `class`.
+    pub fn attrs(&self, id: NodeId) -> impl ExactSizeIterator<Item = AttrRef<'_>> + '_ {
+        self.slots(id).iter().map(|&s| AttrRef {
+            name: Atom(s.name & NAME_MASK),
+            namespace: Namespace::ALL[(s.name >> 29) as usize % Namespace::ALL.len()],
+            value: self.value(s),
+        })
+    }
+
+    /// The element's id. `None` if absent or empty.
+    pub fn id(&self, id: NodeId) -> Option<Atom> {
+        Some(self.element(id).id).filter(|&a| a != Atom::EMPTY)
+    }
+
+    /// The element's classes, in order and without duplicates.
+    pub fn classes(&self, id: NodeId) -> &[Atom] {
+        let e = self.element(id);
+        self.classes.get(e.classes, e.classes_len)
+    }
+
+    /// Whether the element has the class (case-sensitive).
+    pub fn has_class(&self, id: NodeId, class: Atom) -> bool {
+        self.classes(id).contains(&class)
+    }
+
+    /// Whether the element has the class, ignoring ASCII case. Use this in
+    /// [`QuirksMode::Quirks`].
+    pub fn has_class_ignore_case(&self, id: NodeId, class: &str) -> bool {
+        self.classes(id)
+            .iter()
+            .any(|&c| self.atom_str(c).eq_ignore_ascii_case(class))
+    }
+
+    /// The fragment holding a `<template>` element's contents.
+    pub fn template_contents(&self, id: NodeId) -> Option<NodeId> {
+        if self.node(id).flags & TEMPLATE == 0 {
+            return None;
+        }
+        self.templates.get(&id).copied()
+    }
+
+    /// The `<template>` element that owns this contents fragment.
+    pub fn template_host(&self, fragment: NodeId) -> Option<NodeId> {
+        let n = self.node(fragment);
+        if n.kind != Some(NodeKind::DocumentFragment) {
+            return None;
+        }
+        NonZeroU32::new(n.a).map(NodeId)
+    }
+
+    /// The data of a doctype node.
+    pub fn doctype(&self, id: NodeId) -> Option<&Doctype> {
+        self.doctypes.get(&id)
+    }
+
+    // ----- text -----
+
+    /// The data of a text or comment node; `None` for other kinds.
+    pub fn text(&self, id: NodeId) -> Option<&str> {
+        let n = self.node(id);
+        n.is_chardata().then(|| self.text.get(n.span()))
+    }
+
+    /// The text of the node and all text nodes below it, concatenated.
+    pub fn text_content(&self, id: NodeId) -> String {
+        if let Some(t) = self.text(id) {
+            return t.to_owned();
+        }
+        let mut out = String::new();
+        for n in self.descendants(id).filter(|&n| self.is_text(n)) {
+            out.push_str(self.text.get(self.node(n).span()));
+        }
+        out
+    }
+
+    /// Replaces the data of a text or comment node.
+    pub fn set_text(&mut self, id: NodeId, text: &str) -> Result<(), DomError> {
+        self.release_text(id)?;
+        let span = self.text.push(text);
+        let n = self.node_mut(id);
+        (n.a, n.b) = (span.off, span.len);
+        self.compact_text_if_worthwhile();
+        Ok(())
+    }
+
+    /// Appends to the data of a text or comment node in amortised
+    /// O(`text.len()`).
+    pub fn append_text(&mut self, id: NodeId, text: &str) -> Result<(), DomError> {
+        let n = *self.live_node(id)?;
+        if !n.is_chardata() {
+            return Err(DomError::WrongKind);
+        }
+        let (span, padded) = self.text.append(n.span(), n.flags & PADDED != 0, text);
+        let n = self.node_mut(id);
+        (n.a, n.b) = (span.off, span.len);
+        n.flags = if padded {
+            n.flags | PADDED
+        } else {
+            n.flags & !PADDED
+        };
+        self.compact_text_if_worthwhile();
+        Ok(())
+    }
+
+    fn release_text(&mut self, id: NodeId) -> Result<(), DomError> {
+        let n = *self.live_node(id)?;
+        if !n.is_chardata() {
+            return Err(DomError::WrongKind);
+        }
+        self.text.release(n.span(), n.flags & PADDED != 0);
+        let n = self.node_mut(id);
+        (n.a, n.b) = (0, 0);
+        n.flags &= !PADDED;
+        Ok(())
+    }
+
+    fn compact_text_if_worthwhile(&mut self) {
+        if self.text.wants_compaction(self.nodes.len()) {
+            self.compact_text();
+        }
+    }
+
+    fn compact_text(&mut self) {
+        let mut packed = StrArena::with_capacity(self.text.live());
+        for n in self.nodes.iter_mut().filter(|n| n.is_chardata()) {
+            let span = packed.push(self.text.get(n.span()));
+            (n.a, n.b) = (span.off, span.len);
+            n.flags &= !PADDED;
+        }
+        self.text = packed;
+    }
+
+    fn compact_values_if_worthwhile(&mut self) {
+        if self.values.wants_compaction(self.elements.len()) {
+            self.compact_values();
+        }
+    }
+
+    fn compact_values(&mut self) {
+        let mut packed = StrArena::with_capacity(self.values.live());
+        // Freed element slots are reset to zero attributes, so this visits
+        // each live attribute once.
+        for e in &self.elements {
+            for slot in self.attrs.get_mut(e.attrs, e.attrs_len) {
+                if let Some(span) = slot.span() {
+                    let span = packed.push(self.values.get(span));
+                    (slot.off, slot.len) = (span.off, span.len);
+                }
+            }
+        }
+        self.values = packed;
+    }
+
+    // ----- attribute mutation -----
+
+    fn intern_lower(&mut self, s: &str) -> Atom {
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.interner.intern(&s.to_ascii_lowercase())
+        } else {
+            self.interner.intern(s)
+        }
+    }
+
+    /// Sets an attribute without a namespace. On HTML elements the name is
+    /// ASCII-lowercased. An element holds at most 65535 attributes and 65535
+    /// classes; more are ignored.
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) -> Result<(), DomError> {
+        let name = if self.is_html_element(id) {
+            self.intern_lower(name)
+        } else {
+            self.intern(name)
+        };
+        self.set_attr_ns(id, Namespace::None, name, value)
+    }
+
+    /// Sets an attribute by namespace and exact local name.
+    pub fn set_attr_ns(
+        &mut self,
+        id: NodeId,
+        namespace: Namespace,
+        name: Atom,
+        value: &str,
+    ) -> Result<(), DomError> {
+        let e = self.element_slot(id)?;
+        let key = AttrSlot::key(namespace, name);
+        let slot = self.store_attr(e, key, value);
+        let data = self.elements[e];
+        let slots = self.attrs.get_mut(data.attrs, data.attrs_len);
+        if let Some(old) = slots.iter_mut().find(|s| s.name == key) {
+            let old = std::mem::replace(old, slot);
+            self.release_value(old);
+        } else if data.attrs_len < u16::MAX {
+            self.elements[e].attrs = self.attrs.push(data.attrs, data.attrs_len, slot);
+            self.elements[e].attrs_len += 1;
+        } else {
+            self.release_value(slot);
+        }
+        self.compact_values_if_worthwhile();
+        Ok(())
+    }
+
+    /// Sets the attributes of a new element in one step, so the attribute
+    /// block is allocated once at its exact size. Names must be distinct.
+    pub(crate) fn init_attrs<'a>(
+        &mut self,
+        id: NodeId,
+        attrs: impl ExactSizeIterator<Item = (Namespace, &'a str, &'a str)>,
+    ) {
+        if attrs.len() == 0 {
+            return;
+        }
+        let Ok(e) = self.element_slot(id) else { return };
+        let mut slots = Vec::with_capacity(attrs.len());
+        for (ns, name, value) in attrs.take(u16::MAX as usize) {
+            let name = self.interner.intern(name);
+            slots.push(self.store_attr(e, AttrSlot::key(ns, name), value));
+        }
+        self.elements[e].attrs = self.attrs.insert(&slots);
+        self.elements[e].attrs_len = slots.len() as u16;
+    }
+
+    /// Removes an attribute without a namespace, with the same name rules as
+    /// [`Document::set_attr`]. Returns whether it existed.
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) -> Result<bool, DomError> {
+        let name = if self.is_html_element(id) {
+            self.atom(&name.to_ascii_lowercase())
+        } else {
+            self.atom(name)
+        };
+        match name {
+            Some(name) => self.remove_attr_ns(id, Namespace::None, name),
+            None => self.live_node(id).map(|_| false),
+        }
+    }
+
+    /// Removes an attribute by namespace and exact local name. Returns whether
+    /// it existed.
+    pub fn remove_attr_ns(
+        &mut self,
+        id: NodeId,
+        namespace: Namespace,
+        name: Atom,
+    ) -> Result<bool, DomError> {
+        let n = *self.live_node(id)?;
+        if n.kind != Some(NodeKind::Element) {
+            return Err(DomError::WrongKind);
+        }
+        let key = AttrSlot::key(namespace, name);
+        let Some(index) = self.slots(id).iter().position(|s| s.name == key) else {
+            return Ok(false);
+        };
+        let e = n.a as usize;
+        let data = self.elements[e];
+        let old = self.slots(id)[index];
+        self.elements[e].attrs = self.attrs.remove(data.attrs, data.attrs_len, index);
+        self.elements[e].attrs_len -= 1;
+        if key == AttrSlot::key(Namespace::None, atoms::ID) {
+            self.elements[e].id = Atom::EMPTY;
+        } else if key == AttrSlot::key(Namespace::None, atoms::CLASS) {
+            self.replace_classes(e, &[]);
+        }
+        self.release_value(old);
+        self.compact_values_if_worthwhile();
+        Ok(true)
+    }
+
+    /// The element's index in `elements`, created on first use.
+    fn element_slot(&mut self, id: NodeId) -> Result<usize, DomError> {
+        let n = *self.live_node(id)?;
+        if n.kind != Some(NodeKind::Element) {
+            return Err(DomError::WrongKind);
+        }
+        if n.a != 0 {
+            return Ok(n.a as usize);
+        }
+        let slot = self.free_elements.pop().unwrap_or_else(|| {
+            push(&mut self.elements, ElementData::default());
+            (self.elements.len() - 1) as u32
+        });
+        self.node_mut(id).a = slot;
+        Ok(slot as usize)
+    }
+
+    /// Stores a value and updates the parsed id or class list.
+    fn store_attr(&mut self, e: usize, key: u32, value: &str) -> AttrSlot {
+        if key == AttrSlot::key(Namespace::None, atoms::ID) {
+            let id = self.interner.intern(value);
+            self.elements[e].id = id;
+            if id != Atom::EMPTY {
+                return AttrSlot {
+                    name: key,
+                    off: id.0,
+                    len: ATOM_VALUE,
+                };
+            }
+        } else if key == AttrSlot::key(Namespace::None, atoms::CLASS) {
+            self.set_classes(e, value);
+        }
+        if value.len() <= SHARE_LIMIT {
+            if let Some(a) = self.interner.lookup(value) {
+                return AttrSlot {
+                    name: key,
+                    off: a.0,
+                    len: ATOM_VALUE,
+                };
+            }
+        }
+        let span = self.values.push(value);
+        AttrSlot {
+            name: key,
+            off: span.off,
+            len: span.len,
+        }
+    }
+
+    fn release_value(&mut self, slot: AttrSlot) {
+        if let Some(span) = slot.span() {
+            self.values.release(span, false);
+        }
+    }
+
+    fn set_classes(&mut self, e: usize, value: &str) {
+        let mut list: Vec<Atom> = Vec::new();
+        let mut seen = HashSet::new();
+        for token in value.split_ascii_whitespace() {
+            let c = self.interner.intern(token);
+            // A linear check is cheapest for ordinary lists; long ones switch
+            // to a set so hostile input stays linear.
+            let fresh = if list.len() < 16 {
+                !list.contains(&c)
+            } else {
+                if seen.is_empty() {
+                    seen.extend(list.iter().copied());
+                }
+                seen.insert(c)
+            };
+            if fresh && list.len() < u16::MAX as usize {
+                list.push(c);
+            }
+        }
+        self.replace_classes(e, &list);
+    }
+
+    fn replace_classes(&mut self, e: usize, list: &[Atom]) {
+        let old = self.elements[e];
+        self.classes.release(old.classes, old.classes_len);
+        self.elements[e].classes = self.classes.insert(list);
+        self.elements[e].classes_len = list.len() as u16;
+    }
+
+    pub(crate) fn mark_integration_point(&mut self, id: NodeId) {
+        self.node_mut(id).flags |= INTEGRATION_POINT;
+    }
+
+    pub(crate) fn is_integration_point(&self, id: NodeId) -> bool {
+        self.node(id).flags & INTEGRATION_POINT != 0
+    }
+
+    // ----- tree mutation -----
+
+    /// Appends a node as the last child, moving it from its current parent if
+    /// it has one. Appending a fragment appends its children instead.
+    ///
+    /// O(1) for a node without children, plus O(depth of `parent`) for the
+    /// cycle check when it has some.
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), DomError> {
+        self.insert_before(parent, child, None)
+    }
+
+    /// Inserts a node before `reference`, a child of `parent`, or at the end
+    /// if `reference` is `None`. Same rules and cost as
+    /// [`Document::append_child`].
+    pub fn insert_before(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        reference: Option<NodeId>,
+    ) -> Result<(), DomError> {
+        let parent_kind = self.live_node(parent)?.kind;
+        let node = *self.live_node(child)?;
+        if let Some(r) = reference {
+            self.live_node(r)?;
+            if self.parent(r) != Some(parent) {
+                return Err(DomError::NotAChild);
+            }
+        }
+        let fragment = node.kind == Some(NodeKind::DocumentFragment);
+        let allowed = if fragment {
+            self.children(child)
+                .all(|c| Self::may_contain(parent_kind, self.kind(c)))
+        } else {
+            Self::may_contain(parent_kind, node.kind)
+        };
+        if !allowed || self.contains_inclusive(child, parent) {
+            return Err(DomError::Hierarchy);
+        }
+        if fragment {
+            while let Some(c) = self.first_child(child) {
+                self.unlink(c);
+                self.link(parent, c, reference);
+            }
+            return Ok(());
+        }
+        if reference == Some(child) {
+            return Ok(());
+        }
+        self.unlink(child);
+        self.link(parent, child, reference);
+        Ok(())
+    }
+
+    fn may_contain(parent: Option<NodeKind>, child: Option<NodeKind>) -> bool {
+        use NodeKind::*;
+        matches!(
+            (parent, child),
+            (Some(Document), Some(Element | Comment | Doctype))
+                | (
+                    Some(Element | DocumentFragment),
+                    Some(Element | Comment | Text)
+                )
+        )
+    }
+
+    /// Whether `node` is `root` or below it, counting template contents as
+    /// being below their `<template>`.
+    fn contains_inclusive(&self, root: NodeId, node: NodeId) -> bool {
+        if root == node {
+            return true;
+        }
+        let r = self.node(root);
+        if r.first.is_none() && r.flags & TEMPLATE == 0 {
+            return false;
+        }
+        let up = |&n: &NodeId| self.parent(n).or_else(|| self.template_host(n));
+        std::iter::successors(up(&node), up).any(|n| n == root)
+    }
+
+    /// Links a detached node. No checks: callers guarantee that `child` is
+    /// detached, `reference` is a child of `parent`, and no cycle arises.
+    pub(crate) fn link(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
+        let prev = match reference {
+            Some(r) => self.node_mut(r).prev.replace(child),
+            None => self.node_mut(parent).last.replace(child),
+        };
+        match prev {
+            Some(p) => self.node_mut(p).next = Some(child),
+            None => self.node_mut(parent).first = Some(child),
+        }
+        let c = self.node_mut(child);
+        (c.parent, c.prev, c.next) = (Some(parent), prev, reference);
+    }
+
+    /// Takes a node out of its parent's child list, if it has a parent.
+    pub(crate) fn unlink(&mut self, id: NodeId) {
+        let n = *self.node(id);
+        let Some(parent) = n.parent else { return };
+        match n.prev {
+            Some(p) => self.node_mut(p).next = n.next,
+            None => self.node_mut(parent).first = n.next,
+        }
+        match n.next {
+            Some(x) => self.node_mut(x).prev = n.prev,
+            None => self.node_mut(parent).last = n.prev,
+        }
+        let c = self.node_mut(id);
+        (c.parent, c.prev, c.next) = (None, None, None);
+    }
+
+    /// Takes a node out of the tree but keeps it and its subtree alive, so it
+    /// can be inserted again. O(1).
+    pub fn detach(&mut self, id: NodeId) -> Result<(), DomError> {
+        self.live_node(id)?;
+        self.unlink(id);
+        Ok(())
+    }
+
+    /// Takes a node out of the tree and frees it with its whole subtree,
+    /// including template contents. Their ids become invalid and may be reused
+    /// by later creations. O(size of the subtree).
+    ///
+    /// The document node and template contents fragments cannot be removed.
+    pub fn remove(&mut self, id: NodeId) -> Result<(), DomError> {
+        self.live_node(id)?;
+        if id == self.root() || self.template_host(id).is_some() {
+            return Err(DomError::Hierarchy);
+        }
+        self.unlink(id);
+        let mut roots = vec![id];
+        while let Some(root) = roots.pop() {
+            // Post-order walk without recursion: go down to a leaf, free it,
+            // continue with its next sibling or its parent.
+            let mut cur = root;
+            loop {
+                while let Some(c) = self.node(cur).first {
+                    cur = c;
+                }
+                let n = *self.node(cur);
+                if n.flags & TEMPLATE != 0 {
+                    roots.extend(self.templates.remove(&cur));
+                }
+                self.free_node(cur);
+                if cur == root {
+                    break;
+                }
+                match (n.next, n.parent) {
+                    (Some(next), _) => cur = next,
+                    (None, Some(parent)) => {
+                        self.node_mut(parent).first = None;
+                        cur = parent;
+                    }
+                    (None, None) => break,
+                }
+            }
+        }
+        self.compact_text_if_worthwhile();
+        self.compact_values_if_worthwhile();
+        Ok(())
+    }
+
+    fn free_node(&mut self, id: NodeId) {
+        let n = *self.node(id);
+        match n.kind {
+            None => return,
+            Some(NodeKind::Text | NodeKind::Comment) => {
+                self.text.release(n.span(), n.flags & PADDED != 0);
+            }
+            Some(NodeKind::Doctype) => {
+                self.doctypes.remove(&id);
+            }
+            Some(NodeKind::Element) if n.a != 0 => {
+                let e = std::mem::take(&mut self.elements[n.a as usize]);
+                for i in (0..e.attrs_len as usize).rev() {
+                    let slot = self.attrs.get(e.attrs, e.attrs_len)[i];
+                    self.release_value(slot);
+                }
+                self.attrs.release(e.attrs, e.attrs_len);
+                self.classes.release(e.classes, e.classes_len);
+                push(&mut self.free_elements, n.a);
+            }
+            _ => {}
+        }
+        *self.node_mut(id) = Node {
+            next: self.free,
+            ..DEAD
+        };
+        self.free = Some(id);
+        self.live -= 1;
+    }
+
+    /// Moves all children of `from` to the end of `to`. O(children moved).
+    pub(crate) fn reparent_children(&mut self, from: NodeId, to: NodeId) {
+        while let Some(c) = self.first_child(from) {
+            self.unlink(c);
+            self.link(to, c, None);
+        }
+    }
+
+    // ----- memory -----
+
+    /// Bytes this document holds, by category.
+    pub fn memory_usage(&self) -> MemoryReport {
+        use std::mem::size_of;
+        let entry = |cap: usize, size: usize| cap * (size + 1);
+        MemoryReport {
+            nodes: self.nodes.capacity() * size_of::<Node>(),
+            elements: self.elements.capacity() * size_of::<ElementData>()
+                + self.free_elements.capacity() * 4
+                + self.classes.bytes(),
+            attributes: self.attrs.bytes() + self.values.capacity(),
+            text: self.text.capacity(),
+            interner: self.interner.bytes(),
+            rare: entry(self.doctypes.capacity(), size_of::<(NodeId, Doctype)>())
+                + entry(self.templates.capacity(), size_of::<(NodeId, NodeId)>()),
+        }
+    }
+
+    /// Gives unused memory back to the allocator: drops dead text, trailing
+    /// free node slots and spare capacity. Live ids stay valid. O(document);
+    /// meant for after load and for idle time.
+    pub fn shrink_to_fit(&mut self) {
+        if self.text.dead() > 0 {
+            self.compact_text();
+        }
+        if self.values.dead() > 0 {
+            self.compact_values();
+        }
+        while self.nodes.len() > 2 && self.nodes.last().is_some_and(|n| n.kind.is_none()) {
+            self.nodes.pop();
+        }
+        self.free = None;
+        for i in (2..self.nodes.len()).rev() {
+            if self.nodes[i].kind.is_none() {
+                self.nodes[i].next = self.free;
+                self.free = NodeId::from_index(i);
+            }
+        }
+        self.nodes.shrink_to_fit();
+        self.elements.shrink_to_fit();
+        self.free_elements.shrink_to_fit();
+        self.attrs.shrink();
+        self.classes.shrink();
+        self.values.shrink();
+        self.text.shrink();
+        self.interner.shrink();
+        self.doctypes.shrink_to_fit();
+        self.templates.shrink_to_fit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_sizes() {
+        assert_eq!(std::mem::size_of::<Node>(), 32);
+        assert_eq!(std::mem::size_of::<Option<NodeId>>(), 4);
+        assert_eq!(std::mem::size_of::<ElementData>(), 16);
+        assert_eq!(std::mem::size_of::<AttrSlot>(), 12);
+    }
+}
