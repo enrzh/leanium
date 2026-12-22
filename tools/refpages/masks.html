@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>masks</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+.b { display: inline-block; width: 200px; height: 140px; margin: 8px; background: linear-gradient(45deg, #06c, #c06) }
+</style>
+<div class="b" style="mask-image: linear-gradient(to right, #000, transparent)"></div><div class="b" style="mask-image: radial-gradient(circle, #000 50%, transparent 52%)"></div><div class="b" style="mask: url(assets/star.svg) center / 100px no-repeat"></div><div class="b" style="mask: url(assets/star.svg) 0 0 / 40px"></div><div class="b" style="mask-image: linear-gradient(#000, transparent), linear-gradient(to right, #000, transparent); mask-composite: intersect"></div><div class="b" style="mask: url(assets/star.svg) center / contain no-repeat; mask-mode: luminance"></div><div class="b" style="-webkit-mask-image: linear-gradient(to top, #000 30%, transparent)"></div>

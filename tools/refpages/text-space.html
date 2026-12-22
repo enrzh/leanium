@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>text-space</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+div { border: 1px solid #aaa; width: 300px; margin: 0 0 10px } .e { white-space: nowrap; overflow: hidden; text-overflow: ellipsis } .b { overflow-wrap: anywhere } .k { word-break: break-all } .c { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden }
+</style>
+<div style="white-space: pre">pre   three spaces
+	tab</div>
+<div style="white-space: pre-wrap">pre-wrap   three spaces and a line that has to wrap at the end
+  indented</div>
+<div style="white-space: pre-line">pre-line   three spaces
+second line</div>
+<div class="e">ellipsis The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. </div>
+<div class="b">Averyveryveryveryveryveryveryveryverylongwordthatmustbreaksomewhere</div>
+<div class="k">break-all The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. </div>
+<div class="c">clamp The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. </div>
+<div>soft&shy;hy&shy;phen&shy;ated extra&shy;ordi&shy;narily long&shy;winded com&shy;po&shy;si&shy;tions, a<wbr>b&nbsp;c</div>

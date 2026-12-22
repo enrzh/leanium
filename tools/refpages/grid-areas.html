@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>grid-areas</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+.g { display: grid; grid-template: "h h h" 50px "n m a" 1fr "n f f" 40px / 140px 1fr 120px; gap: 6px; height: 320px; width: 760px } .g > * { background: #bd9; padding: 6px } .d { display: grid; grid-template-columns: repeat(6, 60px); grid-auto-rows: 40px; grid-auto-flow: dense; gap: 4px; margin-top: 12px } .d > * { background: #e9b } .s { display: grid; grid-template-columns: subgrid; grid-column: span 3 }
+</style>
+<div class="g"><div style="grid-area: h">head</div><div style="grid-area: n">nav</div><div style="grid-area: m">The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. </div><div style="grid-area: a">aside</div><div style="grid-area: f">foot</div></div>
+<div class="d"><div style="grid-column: span 3">1</div><div style="grid-column: span 4">2</div><div>3</div><div style="grid-row: span 2">4</div><div style="grid-area: 3 / 2 / 5 / 5">5</div><div>6</div><div>7</div><div class="s"><b>a</b><b>b</b><b>c</b></div></div>

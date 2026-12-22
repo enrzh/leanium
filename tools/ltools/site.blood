@@ -37,8 +37,45 @@ enum Body {
 /// Request headers longer than this end the connection.
 const HEAD_LIMIT: u64 = 65536
 
-/// Loads `dir/manifest.json` and every file it names.
+/// Every file below `dir` as a path from there (`a.html`, `assets/b.svg`), sorted; hidden ones are left out.
+pub fn files_below(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let open: Vec<str> = [""]
+    let at: u64 = 0
+    while at < open.len() {
+        let here = open[at].clone()
+        at += 1
+        for e in std.sys.Fs.list("$dir/$here")? {
+            if e.name.starts_with(".") { continue }
+            if e.kind is .Dir { open.push("$here${e.name}/") } else { out.push("$here${e.name}") }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn kind_of(file: str) -> str {
+    for (end, kind) in [(".html", "text/html; charset=utf-8"), (".css", "text/css"), (".js", "text/javascript"), (".svg", "image/svg+xml"), (".png", "image/png"), (".ttf", "font/ttf"), (".woff2", "font/woff2")] {
+        if file.ends_with(end) { return kind.clone() }
+    }
+    "application/octet-stream"
+}
+
+/// A directory without a manifest: every file under its own path.
+priv fn load_files(dir: str) -> Site needs { std.sys.Fs } fails { std.sys.IoError } {
+    let site = Site { index: Map.new(), resources: [], requests: 0, bytes: 0, not_found: [] }
+    for file in files_below(dir)? {
+        site.index.insert("/$file", site.resources.len())
+        site.resources.push(Resource { kind: kind_of(file), body: std.sys.Fs.read("$dir/$file")? })
+    }
+    site
+}
+
+/// Loads `dir/manifest.json` and every file it names; without a manifest, all files of the directory.
 pub fn load(dir: str) -> Site needs { std.sys.Fs } fails { ltools.Failure } {
+    if !(std.sys.Fs.exists("$dir/manifest.json") ?? false) {
+        return load_files(dir) catch { e => fail ltools.io_failure(e) }
+    }
     let manifest = ltools.js.load("$dir/manifest.json") catch {
         std.json.Bad { .. } => fail ltools.Failure { why: "$dir/manifest.json is not JSON" }
         std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })

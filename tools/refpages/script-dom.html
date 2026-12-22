@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>script-dom</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+li.on { color: #c00 } .bar { height: 12px; background: #39c; margin: 2px } canvas { border: 1px solid #999 }
+</style>
+<ul id="l"></ul><div id="b"></div><canvas id="c" width="300" height="120"></canvas><p id="t">before</p>
+<script>
+const l = document.getElementById("l")
+for (let i = 0; i < 6; i++) { const e = document.createElement("li"); e.textContent = "made by a script " + i; e.classList.toggle("on", i % 2 == 0); l.append(e) }
+l.insertBefore(l.lastChild, l.firstChild)
+document.getElementById("b").innerHTML = [40, 90, 60, 130].map(w => `<div class="bar" style="width:${w * 3}px"></div>`).join("")
+const c = document.getElementById("c").getContext("2d")
+if (c) { c.fillStyle = "#fc6"; c.fillRect(10, 10, 80, 60); c.strokeStyle = "#036"; c.lineWidth = 4; c.beginPath(); c.arc(160, 60, 40, 0, 5); c.stroke(); c.fillStyle = "#000"; c.font = "20px Helvetica"; c.fillText("canvas", 210, 70) }
+requestAnimationFrame(() => setTimeout(() => { document.getElementById("t").textContent = "after a frame and a timer: " + l.offsetHeight }, 20))
+</script>

@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>table-spans</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+table { border-collapse: collapse; margin-bottom: 12px } td, th { border: 1px solid #555; padding: 4px } .f { table-layout: fixed; width: 500px }
+</style>
+<table><tr><th rowspan="3">rows</th><th colspan="2">columns</th><td>1</td></tr><tr><td>2</td><td rowspan="2" style="vertical-align: middle">middle</td><td>3</td></tr><tr><td>4</td><td style="height: 60px; vertical-align: bottom">bottom</td></tr></table>
+<table class="f"><colgroup><col style="width: 100px"><col><col style="width: 30%"></colgroup><tr><td>100</td><td>The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. </td><td>30%</td></tr></table>
+<table style="width: 600px"><tr><td style="width: 20%">20%</td><td>auto</td><td nowrap>does not wrap at all here</td></tr><tr><td colspan="3" align="center">centred</td></tr></table>
+<div style="display: table; border: 1px solid red"><div style="display: table-row"><div style="display: table-cell; padding: 8px">css</div><div style="display: table-cell">table</div></div></div>

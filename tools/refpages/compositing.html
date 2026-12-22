@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>compositing</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+.s { position: relative; display: inline-block; width: 190px; height: 130px; margin: 8px; background: linear-gradient(90deg, #f80, #08f) } .s i { position: absolute; inset: 25px; background: #6a6; color: #fff }
+</style>
+<div class="s"><i style="opacity: .5">opacity</i></div><div class="s"><i style="mix-blend-mode: multiply">multiply</i></div><div class="s"><i style="mix-blend-mode: screen">screen</i></div><div class="s"><i style="mix-blend-mode: overlay">overlay</i></div><div class="s"><i style="mix-blend-mode: difference">difference</i></div><div class="s"><i style="mix-blend-mode: color-dodge">color-dodge</i></div><div class="s"><i style="mix-blend-mode: luminosity">luminosity</i></div><div class="s" style="isolation: isolate; background: none"><i style="mix-blend-mode: multiply">isolated</i></div><div class="s" style="background-blend-mode: multiply; background-image: url(assets/picture.svg), linear-gradient(red, blue)"></div>

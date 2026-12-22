@@ -1,0 +1,272 @@
+namespace ltools.stats
+
+// Is one set of runs slower or larger than another, or is that the noise of the machine?
+
+pub struct Limits {
+    pub time: f64
+    pub memory: f64
+}
+
+@derive(Eq, Show, Copy)
+pub enum Outcome {
+    Same
+    Better
+    Worse
+    /// Beyond the limit, but not beyond what the runs vary by themselves.
+    Unclear
+}
+
+pub fn Outcome.text(o: Outcome) -> str {
+    match o {
+        .Same => "same"
+        .Better => "better"
+        .Worse => "WORSE"
+        .Unclear => "unclear"
+    }
+}
+
+/// The medians of a field in both sets of runs and what follows from them.
+@derive(Copy)
+pub struct Verdict {
+    pub a: f64
+    pub b: f64
+    /// The growth of the median relative to A; infinite when A is 0.
+    pub change: f64
+    /// The growth that these runs could show by chance.
+    pub noise: f64
+    pub outcome: Outcome
+}
+
+/// Below this a difference is never worth a word: 0.2 ms, a million instructions, 64 KiB.
+priv fn floor_of(field: str) -> f64 {
+    if field == "process.instructions" { 1000000.0 } else if kind_of(field) is .Memory { 65536.0 } else { 0.2 }
+}
+
+/// The standard error of the median, from the median absolute deviation, which a few disturbed runs
+/// do not move.
+pub fn error_of_median(sorted_values: [f64]) -> f64 {
+    let n = sorted_values.len()
+    if n < 2 { return 0.0 }
+    let m = quantile(sorted_values, 0.5)
+    let off = [(x - m).abs() for x in sorted_values]
+    std.slice.sort_f64_stable(mut off)
+    1.2533 * 1.4826 * quantile(off, 0.5) / std.f64.sqrt(n.to_f64())
+}
+
+pub fn judge(field: str, a: Vec<f64>, b: Vec<f64>, limits: Limits) -> Verdict {
+    let sa = sorted(a)
+    let sb = sorted(b)
+    let ma = quantile(sa, 0.5)
+    let mb = quantile(sb, 0.5)
+    let ea = error_of_median(sa)
+    let eb = error_of_median(sb)
+    let grown = mb - ma
+    let least = 3.0 * std.f64.sqrt(ea * ea + eb * eb)
+    let limit = if kind_of(field) is .Memory { limits.memory } else { limits.time }
+    let outcome: Outcome = if grown.abs() < floor_of(field) || grown.abs() <= limit * ma.abs() { .Same }
+        else if grown.abs() <= least { .Unclear }
+        else if grown > 0.0 { .Worse }
+        else { .Better }
+    Verdict { a: ma, b: mb, change: relative(grown, ma), noise: relative(least, ma), outcome }
+}
+
+priv fn relative(x: f64, base: f64) -> f64 { if x == 0.0 { 0.0 } else { x / base.abs() } }
+
+/// Fields that stand for a whole run and are shown even when nothing happened to them.
+const HEADLINES: [str; 5] = ["wall_ms", "time_ms.total", "process.instructions", "process.footprint", "memory_bytes.peak_rss"]
+
+priv fn percent(x: f64) -> str {
+    if x.is_infinite() || x.is_nan() { return "new" }
+    let t = ltools.js.fixed(x * 100.0, 1)
+    if x > 0.0 { "+$t %" } else { "$t %" }
+}
+
+/// A number with the unit of its field.
+priv fn amount(field: str, x: f64) -> str {
+    if field == "process.instructions" { return "${ltools.js.fixed(x / 1e6, 1)} M" }
+    match kind_of(field) {
+        .Time => "${ltools.js.fixed(x, 2)} ms"
+        .Memory => if x >= 1048576.0 { "${ltools.js.fixed(x / 1048576.0, 2)} MB" } else { "${ltools.js.fixed(x / 1024.0, 1)} KB" }
+        .Count => ltools.js.fixed(x, 0)
+    }
+}
+
+/// Compares all pages both sides have. With `again`, fresh runs of the pages that looked worse, only
+/// what is worse in both is a regression.
+pub fn judge_all(a: Side, b: Side, again: Option<(Side, Side)>, limits: Limits) -> std.json.Value {
+    let pages = ltools.js.obj()
+    let regressions: u64 = 0
+    let unclear: u64 = 0
+    let names = a.pages.keys_view()
+    for name in names {
+        let .Some(sa) = a.pages.get_view(name) else { continue }
+        let .Some(sb) = b.pages.get_view(name) else { continue }
+        let page = ltools.js.obj()
+        for field in sa.fields.keys_view() {
+            let .Some(xs) = sa.fields.get_view(field) else { continue }
+            let .Some(ys) = sb.fields.get_view(field) else { continue }
+            let v = judge(field, xs, ys, limits)
+            if kind_of(field) is .Count {
+                // work that is counted differs only when the engine does something else
+                if v.a == v.b { continue }
+                v.outcome = .Same
+            }
+            let confirmed = true
+            if v.outcome is .Worse && again is .Some((ra, rb)) {
+                if ra.pages.get_view(name) is .Some(ta) && rb.pages.get_view(name) is .Some(tb) {
+                    if ta.fields.get_view(field) is .Some(us) && tb.fields.get_view(field) is .Some(vs) {
+                        confirmed = judge(field, us, vs, limits).outcome is .Worse
+                    }
+                }
+            }
+            if v.outcome is .Worse && !confirmed { v.outcome = .Unclear }
+            if v.outcome is .Worse { regressions += 1 }
+            if v.outcome is .Unclear { unclear += 1 }
+            let r = ltools.js.obj()
+            ltools.js.set(mut r, "kind", ltools.js.s(kind_of(field).text()))
+            ltools.js.set(mut r, "a", ltools.js.f(v.a))
+            ltools.js.set(mut r, "b", ltools.js.f(v.b))
+            ltools.js.set(mut r, "change", if v.change.is_infinite() { ltools.js.nil() } else { ltools.js.f(v.change) })
+            ltools.js.set(mut r, "noise", if v.noise.is_infinite() { ltools.js.nil() } else { ltools.js.f(v.noise) })
+            ltools.js.set(mut r, "outcome", ltools.js.s(v.outcome.text()))
+            ltools.js.set(mut page, field, move r)
+        }
+        ltools.js.set(mut pages, name, move page)
+    }
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "a", a.meta.clone())
+    ltools.js.set(mut v, "b", b.meta.clone())
+    ltools.js.set(mut v, "time_limit", ltools.js.f(limits.time))
+    ltools.js.set(mut v, "memory_limit", ltools.js.f(limits.memory))
+    ltools.js.set(mut v, "regressions", ltools.js.u(regressions))
+    ltools.js.set(mut v, "unclear", ltools.js.u(unclear))
+    ltools.js.set(mut v, "pages", move pages)
+    v
+}
+
+/// Runs both binaries in turn, and the pages where B looks worse a second time.
+pub fn compare_binaries(plan: Plan, programs: Vec<str>, limits: Limits, mut problems: Vec<str>) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let first = measure(plan, programs)?
+    for s in first { problems.append_move(s.problems.clone()) }
+    let once = judge_all(first[0], first[1], .None, limits)
+    let suspects = [p.clone() for p in plan.pages if has_worse(once, p.name)]
+    if suspects.len() == 0 { return once }
+    std.sys.Stdio.eprintln("once more, to be sure: ${std.text.join([p.name.clone() for p in suspects], ", ")}")
+    let second = measure(Plan { pages: suspects, snapshots: plan.snapshots.clone(), runs: plan.runs, extra: plan.extra.clone() }, programs)?
+    for s in second { problems.append_move(s.problems.clone()) }
+    judge_all(first[0], first[1], .Some((second[0].clone(), second[1].clone())), limits)
+}
+
+priv fn has_worse(v: std.json.Value, page: str) -> bool {
+    let .Some(pages) = v.get_view("pages") else { return false }
+    let .Some(p) = pages.get_view(page) else { return false }
+    if p is .Object { values, .. } {
+        for k in 0..values.len() {
+            if (ltools.js.text(values.get(k), "outcome") ?? "") == "WORSE" { return true }
+        }
+    }
+    false
+}
+
+// ------------------------------------------------------------------- reports
+
+/// One table row per page with the medians of the headline fields.
+pub fn headlines(v: std.json.Value) -> str {
+    let l: Vec<str> = ["| Page | runs | wall ms: median [min-max] p95 | engine total ms | instructions | peak footprint |", "|---|---|---|---|---|---|"]
+    let .Some(pages) = v.get_view("pages") else { return "" }
+    if pages is .Object { keys, values } {
+        for k in 0..keys.len() {
+            let p = values.get(k)
+            let cell = "${cell_of(p, "wall_ms")} [${value_of(p, "wall_ms", "min")}-${value_of(p, "wall_ms", "max")}] ${value_of(p, "wall_ms", "p95")}"
+            let n = if p.get_view("wall_ms") is .Some(w) { ltools.js.shown(w, "n") } else { "0" }
+            l.push("| ${keys.get(k)} | $n | $cell | ${cell_of(p, "time_ms.total")} | ${cell_of(p, "process.instructions")} | ${cell_of(p, "process.footprint")} |")
+        }
+    }
+    std.text.join(l, "\n")
+}
+
+/// `part` (such as `max`) of a field, with its unit.
+priv fn value_of(page: std.json.Value, field: str, part: str) -> str {
+    let .Some(f) = page.get_view(field) else { return "n/a" }
+    amount(field, ltools.js.num(f, part) ?? 0.0)
+}
+
+priv fn cell_of(page: std.json.Value, field: str) -> str { value_of(page, field, "median") }
+
+/// The load average of the last minute.
+priv fn load_of(v: std.json.Value, member: str) -> str {
+    let .Some(list) = ltools.js.at(v, member) else { return "n/a" }
+    let .Some(x) = list.at_view(0) else { return "n/a" }
+    ltools.js.fixed(x.as_f64() ?? 0.0, 1)
+}
+
+/// stats.md: the headlines, then every field of every page.
+pub fn markdown(v: std.json.Value) -> str {
+    let l: Vec<str> = ["# Leanium --stats\n"]
+    l.push("${ltools.js.shown(v, "meta.date")}, `${ltools.js.shown(v, "meta.leanium")}` (xxh64 ${ltools.js.shown(v, "meta.leanium_xxh64")}), ${ltools.js.shown(v, "meta.runs")} runs per page after a warm-up, options `${std.text.join(ltools.js.texts(v, "meta.options"), " ")}`, load average ${load_of(v, "meta.loadavg_start")} to ${load_of(v, "meta.loadavg_end")}.\n")
+    l.push(headlines(v))
+    for p in ltools.js.texts(v, "problems") { l.push("\n- PROBLEM: $p") }
+    if v.get_view("pages") is .Some(pages) {
+        if pages is .Object { keys, values } {
+            for k in 0..keys.len() {
+                let page = values.get(k)
+                l.push("\n## ${keys.get(k)}\n\n| Field | median | min | max | p95 |\n|---|---|---|---|---|")
+                if page is .Object { keys: fields, .. } {
+                    for i in 0..fields.len() {
+                        let f = fields.get(i)
+                        l.push("| $f | ${value_of(page, f, "median")} | ${value_of(page, f, "min")} | ${value_of(page, f, "max")} | ${value_of(page, f, "p95")} |")
+                    }
+                }
+            }
+        }
+    }
+    "${std.text.join(l, "\n")}\n"
+}
+
+/// compare.md.
+pub fn comparison_markdown(v: std.json.Value) -> str {
+    let l: Vec<str> = ["# Leanium stats: A against B\n"]
+    for side in ["a", "b"] {
+        l.push("- ${std.text.ascii_upper_str(side)}: `${ltools.js.shown(v, "$side.leanium")}` (xxh64 ${ltools.js.shown(v, "$side.leanium_xxh64")}), ${ltools.js.shown(v, "$side.runs")} runs, ${ltools.js.shown(v, "$side.date")}, load average ${load_of(v, "$side.loadavg_start")}")
+    }
+    let bad = ltools.js.num(v, "regressions") ?? 0.0
+    l.push("\n**${if bad > 0.0 { "REGRESSION" } else { "OK" }}**: ${bad.to_u64()} fields worse, ${ltools.js.shown(v, "unclear")} unclear. Limits: time ${percent(ltools.js.num(v, "time_limit") ?? 0.0)}, memory ${percent(ltools.js.num(v, "memory_limit") ?? 0.0)}. Noise is what the medians of these runs can differ by chance; `unclear` is beyond the limit and within the noise, or was not confirmed by a second set of runs.\n")
+    let flagged: Vec<str> = []
+    let overview: Vec<str> = []
+    let work: Vec<str> = []
+    if v.get_view("pages") is .Some(pages) {
+        if pages is .Object { keys, values } {
+            for k in 0..keys.len() {
+                let name = keys.get(k).clone()
+                if values.get(k) is .Object { keys: fields, values: records } {
+                    for i in 0..fields.len() {
+                        let f = fields.get(i).clone()
+                        let r = records.get(i)
+                        let a = ltools.js.num(r, "a") ?? 0.0
+                        let b = ltools.js.num(r, "b") ?? 0.0
+                        let change = if ltools.js.num(r, "change") is .Some(c) { percent(c) } else { "new" }
+                        let noise = if ltools.js.num(r, "noise") is .Some(n) { ltools.js.fixed(n * 100.0, 1) } else { "-" }
+                        let outcome = ltools.js.text(r, "outcome") ?? ""
+                        let row = "| $name | $f | ${amount(f, a)} | ${amount(f, b)} | $change | $noise % | $outcome |"
+                        if kind_of(f) is .Count { work.push("$name $f ${ltools.js.fixed(a, 0)} -> ${ltools.js.fixed(b, 0)}") }
+                        else if outcome != "same" { flagged.push(row.clone()) }
+                        if std.slice.find_index(HEADLINES, { h => h == f }).is_some() { overview.push(row) }
+                    }
+                }
+            }
+        }
+    }
+    let head = "| Page | Field | A | B | change | noise | |\n|---|---|---|---|---|---|---|"
+    if flagged.len() > 0 {
+        l.push("## Beyond the limits\n\n$head")
+        l.append_move(move flagged)
+        l.push("")
+    }
+    l.push("## Overview\n\n$head")
+    l.append_move(move overview)
+    if work.len() > 0 {
+        l.push("\n## Counts that differ (not judged)\n")
+        for w in work { l.push("- $w") }
+    }
+    "${std.text.join(l, "\n")}\n"
+}

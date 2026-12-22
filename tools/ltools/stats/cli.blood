@@ -1,0 +1,106 @@
+namespace ltools.stats
+
+/// Leanium's own `--stats` over many runs.
+@derive(cli.Command)
+pub enum Args {
+    /// Run the pages and write the median, minimum, maximum and 95th percentile of every field.
+    Run {
+        @cli.Command(help: "leanium binary (or env LEANIUM_BENCH_LEANIUM)")
+        leanium: Option<str>
+        @cli.Command(help: "pages.json (default: tools/bench/pages.json)")
+        pages: Option<str>
+        @cli.Command(help: "snapshot directory (default: tools/bench/snapshots)")
+        snapshots: Option<str>
+        @cli.Command(help: "comma separated page names or generator names")
+        only: Option<str>
+        @cli.Command(default: "10", help: "runs per page, after one that does not count")
+        runs: u64
+        @cli.Command(help: "more options for leanium, separated by spaces, such as \"--no-js\"")
+        engine_args: Option<str>
+        @cli.Command(help: "output directory for stats.json and stats.md (default: tools/bench/out/stats)")
+        out: Option<str>
+        @cli.Command(help: "print stats.json instead of the summary")
+        json: bool
+    }
+    /// Is B slower or larger than A? Both are leanium binaries, which then run in turn, or both are
+    /// stats.json files. Fails when a time grew by more than 5 % or memory by more than 3 %.
+    Compare {
+        @cli.Command(positional: true, help: "leanium binary or stats.json: the state before")
+        a: str
+        @cli.Command(positional: true, help: "leanium binary or stats.json: the state after")
+        b: str
+        @cli.Command(help: "pages.json (default: tools/bench/pages.json)")
+        pages: Option<str>
+        @cli.Command(help: "snapshot directory (default: tools/bench/snapshots)")
+        snapshots: Option<str>
+        @cli.Command(help: "comma separated page names or generator names")
+        only: Option<str>
+        @cli.Command(default: "10", help: "runs per page and binary, after one that does not count")
+        runs: u64
+        @cli.Command(help: "more options for leanium, separated by spaces, such as \"--no-js\"")
+        engine_args: Option<str>
+        @cli.Command(default: "5", help: "growth of a time in percent that is allowed")
+        time_limit: f64
+        @cli.Command(default: "3", help: "growth of memory in percent that is allowed")
+        memory_limit: f64
+        @cli.Command(help: "output directory for compare.json and compare.md (default: tools/bench/out/stats)")
+        out: Option<str>
+        @cli.Command(help: "print compare.json instead of compare.md")
+        json: bool
+    }
+}
+
+priv fn target(out: Option<str>) -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let dir = ltools.engine.absolute(if out is .Some(o) { o.clone() } else { "${ltools.engine.tools_dir()?}/bench/out/stats" })
+    std.sys.Fs.make_dir_all(dir) catch { e => fail ltools.io_failure(e) }
+    dir
+}
+
+priv fn write_both(dir: str, name: str, v: std.json.Value, md: str) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    try {
+        std.sys.write_text("$dir/$name.json", "${v.encode()}\n")?
+        std.sys.write_text("$dir/$name.md", md)?
+    } catch { e => fail ltools.io_failure(e) }
+}
+
+pub fn run(args: Args) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    match move args.clone() {
+        .Run { leanium, pages, snapshots, only, runs, engine_args, out, json } => {
+            let program = ltools.engine.leanium_path(leanium, true)?
+            let dir = target(out)?
+            let plan = plan_of(pages, snapshots, only, runs, engine_args, program)?
+            let side = measure(plan, [program])?
+            let v = side[0].record()
+            write_both(dir, "stats", v, markdown(v))?
+            if json { ltools.bench.say(v.encode()) } else {
+                ltools.bench.say(headlines(v))
+                ltools.bench.say("every field: $dir/stats.md")
+            }
+            fail_on(side[0].problems)?
+        }
+        .Compare { a, b, pages, snapshots, only, runs, engine_args, time_limit, memory_limit, out, json } => {
+            let limits = Limits { time: time_limit / 100.0, memory: memory_limit / 100.0 }
+            let saved = a.ends_with(".json")
+            if saved != b.ends_with(".json") { fail ltools.Failure { why: "compare two binaries or two stats.json files, not one of each" } }
+            let dir = target(out)?
+            let problems: Vec<str> = []
+            let v = if saved {
+                judge_all(Side.load(a)?, Side.load(b)?, .None, limits)
+            } else {
+                let programs: Vec<str> = [ltools.engine.leanium_path(.Some(a), false)?, ltools.engine.leanium_path(.Some(b), false)?]
+                let plan = plan_of(pages, snapshots, only, runs, engine_args, programs[0])?
+                compare_binaries(plan, programs, limits, mut problems)?
+            }
+            let md = comparison_markdown(v)
+            write_both(dir, "compare", v, md)?
+            ltools.bench.say(if json { v.encode() } else { md })
+            fail_on(problems)?
+            let bad = ltools.js.num(v, "regressions") ?? 0.0
+            if bad > 0.0 { fail ltools.Failure { why: "stats: ${bad.to_u64()} regressions ($dir/compare.md)" } }
+        }
+    }
+}
+
+priv fn fail_on(problems: Vec<str>) fails { ltools.Failure } {
+    if problems.len() > 0 { fail ltools.Failure { why: std.text.join(problems, "\n") } }
+}

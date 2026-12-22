@@ -1,0 +1,13 @@
+namespace ltools.trace
+
+test "messages are counted, continued lines left out" {
+    let m = messages_in("leanium: warning: a\nTypeError: more\nleanium: console Log: x\nleanium: console Log: x\n")
+    assert m == [Said { text: "console Log: x", times: 2 }, Said { text: "warning: a", times: 1 }]
+}
+
+test "stages by size, late requests in the text" {
+    let v = std.json.Value.parse("{\"time_ms\":{\"parse\":2,\"layout\":8,\"total\":10,\"to_load\":4},\"scripts\":{\"script_ms\":0,\"executed\":3,\"settle\":{\"requests\":{\"0\":{\"url\":\"/x.js\",\"what\":\"module\",\"sent_ms\":1,\"answered_ms\":null,\"awaited\":true}}}}}") catch { std.json.Bad { .. } => ltools.js.nil() }
+    assert stages_in(v) == [("layout", 8.0), ("parse", 2.0)]
+    let t = text_of(summary(v, ""))
+    assert t.contains("never * module /x.js") && t.contains("executed") && !t.contains("script_ms") && !t.contains("Messages")
+}

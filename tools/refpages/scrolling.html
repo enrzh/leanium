@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>scrolling</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+.s { width: 300px; height: 150px; overflow: auto; border: 1px solid #777; display: inline-block; margin: 6px } .in { width: 600px; height: 500px; background: repeating-linear-gradient(45deg, #cde 0 20px, #fff 20px 40px) }
+</style>
+<div class="s"><div class="in">auto</div></div><div class="s" style="overflow: scroll">scroll</div><div class="s" style="overflow: hidden" id="h"><div class="in">hidden, scrolled <b style="position: absolute; margin: 120px 0 0 110px">target</b></div></div><div class="s" style="overflow: clip"><div class="in">clip</div></div><div class="s" style="overflow: visible; height: 40px">visible The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. The quick brown fox jumps over the lazy dog while five wizards box and pack my jug with liquor. </div>
+<script>document.getElementById("h").scrollTo(100, 100)</script>

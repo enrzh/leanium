@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>flex-align</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+.f { display: flex; gap: 6px; height: 110px; border: 1px solid #999; margin-bottom: 8px; width: 700px } .f > * { background: #fc9; padding: 4px } .w { flex-wrap: wrap; height: 160px } .w > * { width: 150px }
+</style>
+<div class="f" style="align-items: stretch"><div>stretch</div><div style="font-size: 30px">Big</div><div style="align-self: flex-end">end</div><div style="margin: auto">auto</div><div>two<br>lines</div></div>
+<div class="f" style="align-items: flex-start"><div>flex-start</div><div style="font-size: 30px">Big</div><div style="align-self: flex-end">end</div><div style="margin: auto">auto</div><div>two<br>lines</div></div>
+<div class="f" style="align-items: center"><div>center</div><div style="font-size: 30px">Big</div><div style="align-self: flex-end">end</div><div style="margin: auto">auto</div><div>two<br>lines</div></div>
+<div class="f" style="align-items: baseline"><div>baseline</div><div style="font-size: 30px">Big</div><div style="align-self: flex-end">end</div><div style="margin: auto">auto</div><div>two<br>lines</div></div>
+<div class="f w" style="align-content: stretch"><div style="order: 0">0</div><div style="order: -1">1</div><div style="order: -2">2</div><div style="order: 0">3</div><div style="order: -1">4</div><div style="order: -2">5</div><div style="order: 0">6</div></div>
+<div class="f w" style="align-content: center"><div style="order: 0">0</div><div style="order: -1">1</div><div style="order: -2">2</div><div style="order: 0">3</div><div style="order: -1">4</div><div style="order: -2">5</div><div style="order: 0">6</div></div>
+<div class="f w" style="align-content: space-between"><div style="order: 0">0</div><div style="order: -1">1</div><div style="order: -2">2</div><div style="order: 0">3</div><div style="order: -1">4</div><div style="order: -2">5</div><div style="order: 0">6</div></div>

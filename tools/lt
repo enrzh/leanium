@@ -1,0 +1,27 @@
+#!/bin/sh
+# Runs leanium-tools and builds it first when its sources are newer: tools/lt <command> [options]
+#
+# Blood writes its caches below $HOME, so it gets another home: LT_CACHE, or a directory on the
+# external disk when there is one, else inside the git-ignored store. Only the build sees that home.
+set -eu
+dir=$(cd "$(dirname "$0")/ltools" && pwd)
+bin=$dir/leanium-tools
+
+if [ ! -x "$bin" ] || [ -n "$(find "$dir" -path "$dir/.blood" -prune -o -name '*.blood' -newer "$bin" -print | head -1)" ]; then
+    if [ -n "${LT_CACHE:-}" ]; then cache=$LT_CACHE
+    elif [ -d /Volumes/Predator/Caches ]; then cache=/Volumes/Predator/Caches/leanium-tools
+    else cache=$dir/.blood/cache; fi
+    blood_home=${BLOOD_HOME:-/Volumes/Predator/Developer/blood}
+    PATH=$blood_home/bin:$PATH
+    command -v blood >/dev/null || { echo "lt: blood 0.0.19 not found; set BLOOD_HOME" >&2; exit 1; }
+    mkdir -p "$cache/home" "$cache/tmp"
+    (
+        cd "$dir"
+        export HOME="$cache/home" TMPDIR="$cache/tmp" BLOOD_HOME="$blood_home" BLOOD_JOBS="${BLOOD_JOBS:-4}"
+        # a new home does not know the packages of package.lock yet
+        [ -e "$cache/fetched" ] || { blood pkg fetch && : > "$cache/fetched"; }
+        blood build -o leanium-tools
+    ) >&2 || { echo "lt: the build failed" >&2; exit 1; }
+    touch "$bin"
+fi
+exec "$bin" "$@"

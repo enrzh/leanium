@@ -70,7 +70,7 @@ priv fn log(text: str) needs { ltools.proc.Machine } { std.sys.Stdio.eprintln(te
 priv fn saved(dir: str) -> bool needs { ltools.proc.Machine } { std.sys.Fs.exists("$dir/manifest.json") ?? false }
 
 /// The snapshot directory of `page`; makes it first when it is missing (the Python tool does that).
-priv fn ensure_snapshot(page: Page, snapshots: str, leanium: str) -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
+pub fn ensure_snapshot(page: Page, snapshots: str, leanium: str) -> str needs { ltools.proc.Machine } fails { ltools.Failure } {
     let dir = "$snapshots/${page.name}"
     if saved(dir) { return dir }
     if page.generator.len() > 0 {

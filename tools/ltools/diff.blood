@@ -1,0 +1,101 @@
+namespace ltools.diff
+
+// Two pictures pixel by pixel: what a rendering change touched, and a picture of it.
+
+/// Where and how much two pictures differ. A pixel only one of them has counts as changed by 255.
+@derive(Eq, Show, Copy)
+pub struct Change {
+    pub changed: u64
+    /// The smallest rectangle around the changed pixels; `right` and `bottom` are outside of it.
+    pub left: u64
+    pub top: u64
+    pub right: u64
+    pub bottom: u64
+    /// The largest difference of one colour channel.
+    pub max_delta: u64
+    /// Pixels of the larger of the two pictures.
+    pub total: u64
+}
+
+@inline
+priv fn apart(a: u8, b: u8) -> u64 { if a > b { (a - b).to_u64() } else { (b - a).to_u64() } }
+
+priv fn row_of(img: ltools.png.Image, y: u64) -> [u8] {
+    if y < img.rows { img.rgb.view_of()[y * img.width * 3..(y + 1) * img.width * 3] } else { img.rgb.view_of()[0..0] }
+}
+
+/// The largest channel difference of pixel `x` of two rows that may have different lengths.
+@inline
+priv fn delta(a: [u8], b: [u8], x: u64) -> u64 {
+    let at = x * 3
+    let in_a = at < a.len()
+    let in_b = at < b.len()
+    if !in_a && !in_b { return 0 }
+    if !in_a || !in_b { return 255 }
+    std.num.max(apart(a[at], b[at]), std.num.max(apart(a[at + 1], b[at + 1]), apart(a[at + 2], b[at + 2])))
+}
+
+pub fn measure(a: ltools.png.Image, b: ltools.png.Image) -> Change {
+    let width = std.num.max(a.width, b.width)
+    let height = std.num.max(a.rows, b.rows)
+    let c = Change { changed: 0, left: width, top: height, right: 0, bottom: 0, max_delta: 0, total: width * height }
+    for y in 0..height {
+        let ra = row_of(a, y)
+        let rb = row_of(b, y)
+        if std.bytes.eq(ra, rb) { continue }
+        for x in 0..width {
+            let d = delta(ra, rb, x)
+            if d == 0 { continue }
+            c.changed += 1
+            c.max_delta = std.num.max(c.max_delta, d)
+            c.left = std.num.min(c.left, x)
+            c.right = std.num.max(c.right, x + 1)
+            c.top = std.num.min(c.top, y)
+            c.bottom = y + 1
+        }
+    }
+    if c.changed == 0 {
+        c.left = 0
+        c.top = 0
+    }
+    c
+}
+
+/// The first picture, pale and grey, with every changed pixel in red, as PNG bytes.
+pub fn picture(a: ltools.png.Image, b: ltools.png.Image) -> Vec<u8> {
+    let width = std.num.max(a.width, b.width)
+    let height = std.num.max(a.rows, b.rows)
+    let out = std.bytes.Bytes.zeroed(width * height * 3)
+    for y in 0..height {
+        let ra = row_of(a, y)
+        let rb = row_of(b, y)
+        let dst = out.slice_mut(y * width * 3, (y + 1) * width * 3)
+        for x in 0..width {
+            let at = x * 3
+            if delta(ra, rb, x) > 0 {
+                dst[at] = 230
+            } else if at < ra.len() {
+                let grey = (ra[at].to_u32() * 3 + ra[at + 1].to_u32() * 6 + ra[at + 2].to_u32()) / 10
+                for k in 0..3u64 { dst[at + k] = (190 + grey / 4).to_u8() }
+            } else {
+                for k in 0..3u64 { dst[at + k] = 255 }
+            }
+        }
+    }
+    ltools.png.encode_rgb(width, out)
+}
+
+/// `12 px (0.01 %), box 3,4 10x2, max delta 77`.
+pub fn Change.text(c: Change) -> str {
+    let share = 100.0 * c.changed.to_f64() / std.num.max(c.total, 1).to_f64()
+    "${c.changed} px (${ltools.js.fixed(share, 3)} %), box ${c.left},${c.top} ${c.right - c.left}x${c.bottom - c.top}, max delta ${c.max_delta}"
+}
+
+pub fn Change.record(c: Change) -> std.json.Value {
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "changed_pixels", ltools.js.u(c.changed))
+    ltools.js.set(mut v, "total_pixels", ltools.js.u(c.total))
+    ltools.js.set(mut v, "box", ltools.js.list([ltools.js.u(c.left), ltools.js.u(c.top), ltools.js.u(c.right - c.left), ltools.js.u(c.bottom - c.top)]))
+    ltools.js.set(mut v, "max_delta", ltools.js.u(c.max_delta))
+    v
+}

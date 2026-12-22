@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>selectors</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+div > p { margin: 4px 0; padding: 2px 6px } p:nth-child(3n+1) { background: #fdd } p:not(.x):nth-of-type(even) { color: #06c } p:has(b) { border-left: 6px solid #c60 } p:is(.x, .y)::after { content: " [" attr(data-n) "]"; color: #090 } p::first-letter { font-size: 1.5em } .q::before { content: open-quote } .q::after { content: close-quote } @layer low, high; @layer high { .z { color: #909 } } @layer low { .z { color: red } } .n { & b { color: #c00; &:hover { color: blue } } } :root { --w: 40% } .v { width: calc(var(--w) + 20px); background: var(--none, #cfc) }
+</style>
+<div><p class="" data-n="0">Paragraph 0 <b>bold</b></p><p class="x" data-n="1">Paragraph 1</p><p class="y" data-n="2">Paragraph 2</p><p class="" data-n="3">Paragraph 3</p><p class="q" data-n="4">Paragraph 4 <b>bold</b></p><p class="z" data-n="5">Paragraph 5</p><p class="n" data-n="6">Paragraph 6</p><p class="v" data-n="7">Paragraph 7</p><p class="" data-n="8">Paragraph 8 <b>bold</b></p><p class="x" data-n="9">Paragraph 9</p></div>
+<p style="width: clamp(200px, 50%, 380px); background: color-mix(in srgb, red 30%, blue); color: #fff">clamp and color-mix</p><p style="background: oklch(80% .12 150)">oklch</p>

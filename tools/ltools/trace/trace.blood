@@ -1,0 +1,141 @@
+namespace ltools.trace
+
+// What Leanium tells about one load, on one page: the stages and script times of `--stats`, the
+// requests sent after the load event, and the messages of `--js-console`. The engine writes no times
+// for its stages, scripts and earlier requests, so this is a summary, not a timeline of everything.
+
+/// A message and how often it was written.
+@derive(Eq, Show)
+pub struct Said {
+    pub text: str
+    pub times: u64
+}
+
+/// The messages of `err`, the most frequent first. Lines without the prefix continue the one before
+/// and are left out.
+pub fn messages_in(err: str) -> Vec<Said> {
+    let counts: Map<str, u64> = Map.new()
+    for line in std.text.lines(err) {
+        let text = line.strip_prefix("leanium: ") catch { NotFound {} => continue }
+        counts.insert(text.clone(), (counts.get(text) ?? 0) + 1)
+    }
+    let out: Vec<Said> = []
+    counts.for_each { text, times => out.push(Said { text: text.clone(), times }) }
+    std.slice.sort_by(mut out, { a, b => b.times.cmp(a.times) })
+    out
+}
+
+/// The parts of `time_ms`, the largest first, without the sums.
+pub fn stages_in(stats: std.json.Value) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    ltools.stats.numbers_in(stats).for_each { field, ms =>
+        if field.starts_with("time_ms.") {
+            let name = field[8..].clone()
+            if name != "total" && name != "to_load" && name != "to_first_paint_ready" { out.push((name, ms)) }
+        }
+    }
+    std.slice.sort_by(mut out, { a, b => if b.1 < a.1 { .Less } else if b.1 > a.1 { .Greater } else { .Equal } })
+    out
+}
+
+/// The whole summary as one JSON value.
+pub fn summary(stats: std.json.Value, err: str) -> std.json.Value {
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "total_ms", ltools.js.f(ltools.js.num(stats, "time_ms.total") ?? 0.0))
+    ltools.js.set(mut v, "to_load_ms", ltools.js.f(ltools.js.num(stats, "time_ms.to_load") ?? 0.0))
+    let stages = ltools.js.list([])
+    for (name, ms) in stages_in(stats) {
+        let s = ltools.js.obj()
+        ltools.js.set(mut s, "stage", ltools.js.s(name))
+        ltools.js.set(mut s, "ms", ltools.js.f(ms))
+        ltools.js.push(mut stages, move s)
+    }
+    ltools.js.set(mut v, "stages", move stages)
+    let scripts = ltools.js.obj()
+    ltools.stats.numbers_in(stats).for_each { field, x =>
+        if field.starts_with("scripts.") && x != 0.0 { ltools.js.set(mut scripts, field[8..].clone(), ltools.js.f(x)) }
+    }
+    ltools.js.set(mut v, "scripts", move scripts)
+    let requests = ltools.js.list([])
+    if ltools.js.at(stats, "scripts.settle.requests") is .Some(all) {
+        if all is .Object { values, .. } {
+            for k in 0..values.len() { ltools.js.push(mut requests, values.get(k).clone()) }
+        }
+    }
+    ltools.js.set(mut v, "late_requests", move requests)
+    let messages = ltools.js.list([])
+    for m in messages_in(err) {
+        let one = ltools.js.obj()
+        ltools.js.set(mut one, "text", ltools.js.s(m.text))
+        ltools.js.set(mut one, "times", ltools.js.u(m.times))
+        ltools.js.push(mut messages, move one)
+    }
+    ltools.js.set(mut v, "messages", move messages)
+    v
+}
+
+priv fn bar(x: f64, of: f64, width: f64) -> str {
+    let n = if of > 0.0 { std.num.min((x / of * width + 0.5).to_u64(), width.to_u64()) } else { 0 }
+    std.text.repeat("#", n)
+}
+
+priv fn left(x: str, width: u64) -> str { "$x${std.text.repeat(" ", if x.len() < width { width - x.len() } else { 0 })}" }
+priv fn right(x: str, width: u64) -> str { "${std.text.repeat(" ", if x.len() < width { width - x.len() } else { 0 })}$x" }
+
+pub fn text_of(v: std.json.Value) -> str {
+    let total = ltools.js.num(v, "total_ms") ?? 0.0
+    let l: Vec<str> = ["total ${ltools.js.fixed(total, 1)} ms, load event at ${ltools.js.fixed(ltools.js.num(v, "to_load_ms") ?? 0.0, 1)} ms\n\nStages"]
+    if v.get_view("stages") is .Some(all) {
+        for k in 0..all.len() {
+            let .Some(s) = all.at_view(k) else { continue }
+            let ms = ltools.js.num(s, "ms") ?? 0.0
+            let name = ltools.js.text(s, "stage") ?? ""
+            l.push("  ${left(name, 16)} ${right(ltools.js.fixed(ms, 2), 9)} ms  ${bar(ms, total, 40.0)}")
+        }
+    }
+    if v.get_view("scripts") is .Some(all) {
+        if all is .Object { keys, values } {
+            if keys.len() > 0 { l.push("\nScripts (what is not zero)") }
+            for k in 0..keys.len() { l.push("  ${left(keys.get(k), 28)} ${ltools.js.fixed(values.get(k).as_f64() ?? 0.0, if keys.get(k).ends_with("_ms") { 2 } else { 0 })}") }
+        }
+    }
+    if v.get_view("late_requests") is .Some(all) {
+        if all.len() > 0 { l.push("\nRequests after the load event: sent, answered (ms), * holds up the picture") }
+        for k in 0..all.len() {
+            let .Some(r) = all.at_view(k) else { continue }
+            let done = if ltools.js.num(r, "answered_ms") is .Some(x) { ltools.js.fixed(x, 1) } else { "never" }
+            let star = if ltools.js.flag(r, "awaited") { "*" } else { " " }
+            l.push("  ${right(ltools.js.fixed(ltools.js.num(r, "sent_ms") ?? 0.0, 1), 8)} ${right(done, 8)} $star ${ltools.js.text(r, "what") ?? ""} ${ltools.js.text(r, "url") ?? ""}")
+        }
+    }
+    if v.get_view("messages") is .Some(all) {
+        if all.len() > 0 { l.push("\nMessages") }
+        for k in 0..all.len() {
+            let .Some(m) = all.at_view(k) else { continue }
+            l.push("  ${ltools.js.shown(m, "times")}x ${ltools.js.head(ltools.js.text(m, "text") ?? "", 200)}")
+        }
+    }
+    std.text.join(l, "\n")
+}
+
+/// Loads a page of a snapshot directory once and prints what the engine told.
+pub fn run(dir: str, path: str, leanium: Option<str>, engine_args: Option<str>, json: bool) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let program = ltools.engine.leanium_path(leanium, true)?
+    let extra: Vec<str> = if engine_args is .Some(x) { std.text.split_whitespace(x) } else { [] }
+    extra.push("--local-only")
+    extra.push("--js-console")
+    // a `fail` inside the block would leave the server open, so the outcome is a value
+    let got = ltools.site.while_served<Result<std.json.Value, ltools.Failure>>(ltools.engine.absolute(dir), { port =>
+        try load(program, "http://127.0.0.1:$port$path", extra)
+    })?
+    match move got {
+        .Ok { value } => ltools.bench.say(if json { ltools.js.pretty(value).into_str_lossy() } else { text_of(value) })
+        .Err { error } => fail error
+    }
+}
+
+priv fn load(program: str, url: str, extra: Vec<str>) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let r = ltools.proc.run(ltools.engine.screenshot_command(program, url, "/dev/null", extra), 180.0) catch { e => fail ltools.io_failure(e) }
+    let .Some(stats) = ltools.engine.last_line_json(r.out) else { fail ltools.Failure { why: "no --stats: exit ${r.rc}: ${ltools.js.tail(std.text.trim(r.err), 300)}" } }
+    summary(stats, r.err)
+}

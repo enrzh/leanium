@@ -1,0 +1,67 @@
+namespace ltools.refcheck
+
+/// Render a fixed list of local pages and compare the pictures with those of an earlier build.
+@derive(cli.Command)
+pub enum Args {
+    /// Render the pages and keep the pictures and a manifest as the reference.
+    Record {
+        @cli.Command(positional: true, help: "directory of the references")
+        dir: str
+        @cli.Command(help: "leanium binary (or env LEANIUM_BENCH_LEANIUM)")
+        leanium: Option<str>
+        @cli.Command(help: "directory of the hand-written pages (default: tools/refpages)")
+        pages: Option<str>
+        @cli.Command(help: "directory of the bench snapshots (default: tools/bench/snapshots)")
+        snapshots: Option<str>
+        @cli.Command(help: "leave out the bench snapshots")
+        no_snapshots: bool
+        @cli.Command(default: "5", help: "renders per page; all must be the same picture")
+        runs: u64
+        @cli.Command(help: "comma separated page names")
+        only: Option<str>
+        @cli.Command(help: "print the manifest instead of a table")
+        json: bool
+    }
+    /// Render again, tell the differences and fail when there are any.
+    Compare {
+        @cli.Command(positional: true, help: "directory of the references")
+        dir: str
+        @cli.Command(help: "leanium binary (or env LEANIUM_BENCH_LEANIUM)")
+        leanium: Option<str>
+        @cli.Command(help: "directory for new pictures, diff pictures and report.json (default: DIR)")
+        out: Option<str>
+        @cli.Command(help: "directory of the hand-written pages (default: as recorded)")
+        pages: Option<str>
+        @cli.Command(help: "directory of the bench snapshots (default: as recorded)")
+        snapshots: Option<str>
+        @cli.Command(default: "5", help: "renders per page")
+        runs: u64
+        @cli.Command(default: "0", help: "changed pixels per page that are tolerated")
+        max_pixels: u64
+        @cli.Command(default: "0", help: "difference of a colour channel (0-255) that is tolerated")
+        max_delta: u64
+        @cli.Command(help: "comma separated page names")
+        only: Option<str>
+        @cli.Command(help: "print the report as JSON instead of text")
+        json: bool
+    }
+}
+
+pub fn run(args: Args) needs { ltools.proc.Machine } fails { ltools.Failure } {
+    match move args.clone() {
+        .Record { dir, leanium, pages, snapshots, no_snapshots, runs, only, json } => {
+            let tools = ltools.engine.tools_dir()?
+            let hand = ltools.engine.absolute(pages ?? "$tools/refpages")
+            let saved = if no_snapshots { "" } else { ltools.engine.absolute(snapshots ?? "$tools/bench/snapshots") }
+            record(ltools.engine.absolute(dir), ltools.engine.leanium_path(leanium, true)?, hand, saved, std.num.max(runs, 1), only, json)?
+        }
+        .Compare { dir, leanium, out, pages, snapshots, runs, max_pixels, max_delta, only, json } => {
+            let refs = ltools.engine.absolute(dir)
+            let target = if out is .Some(o) { ltools.engine.absolute(o) } else { refs.clone() }
+            compare(Check {
+                refs, out: target, leanium: ltools.engine.leanium_path(leanium, true)?, pages, snapshots,
+                runs: std.num.max(runs, 1), max_pixels, max_delta, only, json,
+            })?
+        }
+    }
+}

@@ -1,0 +1,65 @@
+namespace ltools.stats
+
+const LIMITS: Limits = Limits { time: 0.05, memory: 0.03 }
+
+test "numbers under their paths, lists of requests left out" {
+    let v = std.json.Value.parse("{\"url\":\"x\",\"time_ms\":{\"parse\":1.5},\"scripts\":{\"script_ms\":2,\"timed_out\":false,\"settle\":{\"layouts\":3,\"requests\":{\"0\":{\"sent_ms\":1}}},\"errors\":{\"x\":1}},\"memory_bytes\":{\"dom\":{\"total\":9}}}") catch { std.json.Bad { .. } => ltools.js.nil() }
+    let n = numbers_in(v)
+    assert n.keys() == ["time_ms.parse", "scripts.script_ms", "scripts.settle.layouts", "memory_bytes.dom.total"]
+    assert kind_of("time_ms.parse") is .Time && kind_of("scripts.settle.layout_ms") is .Time && kind_of("wall_ms") is .Time
+    assert kind_of("memory_bytes.dom.nodes") is .Memory && kind_of("scripts.heap_used") is .Memory
+    assert kind_of("counts.nodes") is .Count && kind_of("scripts.layouts_for_script") is .Count
+}
+
+test "quantiles" {
+    let xs: Vec<f64> = [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert quantile(xs, 0.5) == 3.0 && quantile(xs, 0.0) == 1.0 && quantile(xs, 1.0) == 5.0 && (quantile(xs, 0.95) - 4.8).abs() < 1e-9
+    assert quantile([], 0.5) == 0.0 && quantile([7.0], 0.95) == 7.0
+}
+
+test "limits, floors and noise" {
+    let steady: Vec<f64> = [100.0, 100.5, 99.5, 100.2, 99.8]
+    let slower: Vec<f64> = [x * 1.08 for x in steady]
+    assert judge("wall_ms", steady, slower, LIMITS).outcome is .Worse
+    assert judge("wall_ms", slower, steady, LIMITS).outcome is .Better
+    assert judge("wall_ms", steady, [x * 1.04 for x in steady], LIMITS).outcome is .Same
+    // 4 % is too much for memory, but not when it is 4 bytes
+    assert judge("process.footprint", [x * 1e6 for x in steady], [x * 1.04e6 for x in steady], LIMITS).outcome is .Worse
+    assert judge("process.footprint", steady, slower, LIMITS).outcome is .Same
+    let wild: Vec<f64> = [60.0, 140.0, 100.0, 75.0, 125.0]
+    assert judge("wall_ms", wild, [x * 1.08 for x in wild], LIMITS).outcome is .Unclear
+    // one disturbed run is no spread
+    assert judge("wall_ms", [100.0, 100.1, 99.9, 100.0, 500.0], slower, LIMITS).outcome is .Worse
+    let fresh = judge("time_ms.new", [0.0, 0.0], [4.0, 4.0], LIMITS)
+    assert fresh.outcome is .Worse && fresh.change.is_infinite()
+}
+
+test "equal runs are never a regression" {
+    verify.property(.{ name: "same runs", trials: 300 }) { t =>
+        let xs = t.vec(12, { u => u.pick(100000).to_f64() / 7.0 })
+        xs.push(1.0)
+        judge("wall_ms", xs, xs, LIMITS).outcome is .Same
+    }
+}
+
+priv fn side(values: Vec<f64>) -> Side {
+    let fields: Map<str, Vec<f64>> = Map.new()
+    fields.insert("wall_ms", values.clone())
+    fields.insert("counts.nodes", [3.0, 3.0])
+    let pages: Map<str, Samples> = Map.new()
+    pages.insert("a.b", Samples { fields })
+    Side { meta: ltools.js.obj(), pages, problems: [] }
+}
+
+test "a saved side reads back, and a second look can clear a page" {
+    let a = side([10.0, 10.0])
+    let b = side([12.0, 12.0])
+    let back = Side.parse(a.record())
+    assert judge_all(back, a, .None, LIMITS).encode() == judge_all(a, a, .None, LIMITS).encode()
+    assert ltools.js.num(judge_all(back, b, .None, LIMITS), "regressions") == .Some(1.0)
+    let cleared = judge_all(a, b, .Some((side([10.0, 10.0]), side([10.0, 10.0]))), LIMITS)
+    assert ltools.js.num(cleared, "regressions") == .Some(0.0) && ltools.js.num(cleared, "unclear") == .Some(1.0)
+    let kept = judge_all(a, b, .Some((side([10.0, 10.0]), side([12.0, 12.0]))), LIMITS)
+    assert ltools.js.num(kept, "regressions") == .Some(1.0)
+    assert comparison_markdown(kept).contains("| a.b | wall_ms | 10.00 ms | 12.00 ms | +20.0 % | 0.0 % | WORSE |")
+}

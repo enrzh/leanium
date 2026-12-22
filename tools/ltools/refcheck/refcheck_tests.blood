@@ -1,0 +1,41 @@
+namespace ltools.refcheck
+
+priv fn change(changed: u64, max_delta: u64) -> Option<ltools.diff.Change> {
+    .Some(ltools.diff.Change { changed, left: 0, top: 0, right: 1, bottom: 1, max_delta, total: 100 })
+}
+
+test "what makes the check fail" {
+    assert judge(5, 5, 1, .None, 0, 0) is .Identical
+    assert judge(0, 5, 1, change(0, 0), 0, 0) is .SamePixels
+    assert judge(0, 5, 1, change(3, 9), 0, 0) is .Differs
+    assert judge(0, 5, 1, change(3, 9), 3, 0) is .Tolerated
+    assert judge(0, 5, 1, change(3, 9), 0, 9) is .Tolerated
+    assert judge(4, 5, 1, change(3, 9), 0, 0) is .Unstable
+    assert judge(4, 5, 2, change(3, 9), 0, 0) is .KnownUnstable
+    assert judge(0, 5, 2, change(3, 9), 0, 0) is .Differs
+    assert !Status.KnownUnstable.is_bad() && Status.Unstable.is_bad() && Status.Differs.is_bad() && !Status.Tolerated.is_bad()
+}
+
+/// Two pixels as a PNG.
+priv fn pair(a: u8, b: u8) -> Vec<u8> { ltools.png.encode_rgb(2, [a, a, a, b, b, b]) }
+
+test "a render is held against the nearest reference" {
+    let n = nearest(pair(1, 9), [pair(5, 5), pair(1, 7)])?
+    assert n.at == 1 && n.change.changed == 1 && n.change.max_delta == 2
+    assert index_of([pair(1, 2), pair(3, 4)], pair(3, 4)) == .Some(1)
+}
+
+test "an edited page or asset has another source, another page does not matter" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/assets")?
+        std.sys.write_text("/p/a.html", "a")?
+        std.sys.write_text("/p/b.html", "b")?
+        std.sys.write_text("/p/assets/x.svg", "x")?
+        let page = Page { name: "a", dir: "/p", path: "/a.html", kind: "hand", full: true }
+        let was = source_of(page)?
+        std.sys.write_text("/p/b.html", "edited")?
+        assert source_of(page)? == was
+        std.sys.write_text("/p/assets/x.svg", "edited")?
+        assert source_of(page)? != was
+    }
+}

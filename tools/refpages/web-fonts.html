@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>web-fonts</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+@font-face { font-family: Boxes; src: url(assets/refboxes.ttf) format("truetype") }
+@font-face { font-family: Never; src: url(assets/none.woff2) format("woff2"), url(assets/refboxes.ttf) }
+@font-face { font-family: Digits; src: url(assets/refboxes.ttf); unicode-range: U+30-39 }
+p { margin: 0 0 12px } .b { font-family: Boxes }
+</style>
+<p class="b">Pixel font 0123456789</p>
+<p class="b" style="font-size: 48px">ABC xyz 42</p>
+<p class="b" style="font-weight: bold; font-size: 30px">synthetic bold</p><p class="b" style="font-style: italic; font-size: 30px">synthetic italic</p>
+<p style="font-family: Never, serif; font-size: 24px">second source</p>
+<p style="font-family: Digits, Helvetica; font-size: 24px">only digits 2026 are boxes</p>
+<p class="b" style="font-size: 24px">missing: &auml;&ouml;&uuml; ! ?</p>
+<p style="font: 20px/2 Missing, Boxes; background: #eef">line height <span style="font-family: Helvetica">and mixed</span></p>
+<p style="font: 3em Boxes; width: 10ch; background: #fee; font-size: 20px">ten ch wide box</p>

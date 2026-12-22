@@ -1,6 +1,6 @@
 namespace ltools
 
-/// Measures the Leanium browser engine against Chrome: benchmark tables and the rendering corpus.
+/// Measures the Leanium browser engine: against Chrome, against real pages, and against its own earlier builds.
 @derive(cli.Command)
 @cli.Command(name: "leanium-tools")
 pub enum Args {
@@ -8,6 +8,23 @@ pub enum Args {
     Bench { action: ltools.bench.Args }
     /// Render real pages with both engines, score the pairs and list the worst first (tools/corpus/README.md).
     Corpus { action: ltools.corpus.Args }
+    /// Reference pictures of Leanium: did a change of the engine change what it draws?
+    Refcheck { action: ltools.refcheck.Args }
+    /// Times and memory of Leanium alone, and whether another build is slower or larger.
+    Stats { action: ltools.stats.Args }
+    /// What Leanium tells about one load: stages, late requests, messages.
+    Trace {
+        @cli.Command(positional: true, help: "snapshot directory (with manifest.json), or a directory of files")
+        dir: str
+        @cli.Command(default: "/", help: "path of the page in it")
+        path: str
+        @cli.Command(help: "leanium binary (or env LEANIUM_BENCH_LEANIUM)")
+        leanium: Option<str>
+        @cli.Command(help: "more options for leanium, separated by spaces, such as \"--no-js\"")
+        engine_args: Option<str>
+        @cli.Command(help: "print JSON instead of text")
+        json: bool
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
@@ -29,11 +46,15 @@ priv fn dispatch(args: Args) -> u8 needs { ltools.proc.Machine, std.sys.Signals,
     let browsers = match args {
         .Bench { action } => action.starts_browsers()
         .Corpus { action } => action.starts_browsers()
+        .Refcheck { .. } | .Stats { .. } | .Trace { .. } => false
     }
     if browsers && !ltools.guard.is_inside() { return ltools.guard.run()? }
     match args {
         .Bench { action } => ltools.bench.run(action)?
         .Corpus { action } => ltools.corpus.run(action)?
+        .Refcheck { action } => ltools.refcheck.run(action)?
+        .Stats { action } => ltools.stats.run(action)?
+        .Trace { dir, path, leanium, engine_args, json } => ltools.trace.run(dir, path, leanium, engine_args, json)?
     }
     0
 }

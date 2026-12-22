@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>table-borders</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+table { margin-bottom: 12px } .c { border-collapse: collapse } .c td, .c th { border: 1px solid #555; padding: 4px 8px } .c tr:nth-child(2n) { background: #eef } .s { border-spacing: 6px 2px; border: 3px outset #999 } .s td { border: 1px inset #999 }
+</style>
+<table class="c"><caption>Collapsed</caption><thead><tr><th>a</th><th>b</th><th>c</th><th>d</th><th>e</th></tr></thead><tbody><tr><td>a longer cell 0.0</td><td>cell 0.1</td><td>cell 0.2</td><td>a longer cell 0.3</td><td>cell 0.4</td></tr><tr><td>cell 1.0</td><td>cell 1.1</td><td>a longer cell 1.2</td><td>cell 1.3</td><td>cell 1.4</td></tr><tr><td>cell 2.0</td><td>a longer cell 2.1</td><td>cell 2.2</td><td>cell 2.3</td><td>a longer cell 2.4</td></tr><tr><td>a longer cell 3.0</td><td>cell 3.1</td><td>cell 3.2</td><td>a longer cell 3.3</td><td>cell 3.4</td></tr><tr><td>cell 4.0</td><td>cell 4.1</td><td>a longer cell 4.2</td><td>cell 4.3</td><td>cell 4.4</td></tr></tbody></table>
+<table class="s"><tr><td>a longer cell 0.0</td><td>cell 0.1</td><td>cell 0.2</td><td>a longer cell 0.3</td><td>cell 0.4</td></tr><tr><td>cell 1.0</td><td>cell 1.1</td><td>a longer cell 1.2</td><td>cell 1.3</td><td>cell 1.4</td></tr><tr><td>cell 2.0</td><td>a longer cell 2.1</td><td>cell 2.2</td><td>cell 2.3</td><td>a longer cell 2.4</td></tr><tr><td>a longer cell 3.0</td><td>cell 3.1</td><td>cell 3.2</td><td>a longer cell 3.3</td><td>cell 3.4</td></tr><tr><td>cell 4.0</td><td>cell 4.1</td><td>a longer cell 4.2</td><td>cell 4.3</td><td>cell 4.4</td></tr></table>
+<table class="c"><tr><td style="border: 5px solid red">thick wins</td><td style="border-style: dashed">dashed</td></tr><tr><td style="border: hidden">hidden</td><td style="border: 3px double blue">double</td></tr></table>

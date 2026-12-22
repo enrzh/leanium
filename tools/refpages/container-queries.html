@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>container-queries</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+.c { container-type: inline-size; border: 1px solid #888; margin-bottom: 10px } .i { background: #ddd; padding: 8px } @container (min-width: 400px) { .i { background: #9d9; display: flex; gap: 20px } } @container (min-width: 700px) { .i { background: #99d; font-size: 5cqw } } @media (min-width: 1000px) { .m { color: #c00 } } @supports (display: grid) { .g { font-weight: bold } } @media (prefers-color-scheme: dark) { body { background: #000 } }
+</style>
+<div class="c" style="width: 300px"><div class="i"><span>width</span><span>300</span></div></div>
+<div class="c" style="width: 500px"><div class="i"><span>width</span><span>500</span></div></div>
+<div class="c" style="width: 900px"><div class="i"><span>width</span><span>900</span></div></div>
+<p class="m g">media and supports</p>

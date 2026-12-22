@@ -1,0 +1,222 @@
+namespace ltools.stats
+
+// Runs of one or two binaries on the same pages in turn, and the numbers they report.
+
+/// What a field measures, and so how much of it is too much.
+@derive(Eq, Show, Copy)
+pub enum Kind { Time, Memory, Count }
+
+pub fn Kind.text(k: Kind) -> str {
+    match k {
+        .Time => "time"
+        .Memory => "memory"
+        .Count => "count"
+    }
+}
+
+/// `process.*` and `wall_ms` are measured from outside, the others are those of `--stats`.
+pub fn kind_of(field: str) -> Kind {
+    if field.ends_with("_ms") || field.starts_with("time_ms.") || field == "process.instructions" { .Time }
+    else if field.starts_with("memory_bytes.") || field.starts_with("scripts.heap_") || field == "process.footprint" || field == "process.max_rss" { .Memory }
+    else { .Count }
+}
+
+/// Every number in `v` under its dotted path. The requests and errors of a page are lists, not measures.
+pub fn numbers_in(v: std.json.Value) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new()
+    gather(v, "", mut out)
+    out
+}
+
+priv fn gather(v: std.json.Value, path: str, mut out: Map<str, f64>) {
+    match v {
+        .Number { .. } => { out.insert(path.clone(), v.as_f64() ?? 0.0) }
+        .Object { keys, values } => {
+            if path == "scripts.settle.requests" || path == "scripts.errors" { return }
+            for k in 0..keys.len() {
+                gather(values.get(k), if path.len() == 0 { keys.get(k).clone() } else { "$path.${keys.get(k)}" }, mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The values of every field of one page, one for each run.
+pub struct Samples {
+    pub fields: Map<str, Vec<f64>>
+}
+
+/// What one binary did.
+pub struct Side {
+    pub meta: std.json.Value
+    pub pages: Map<str, Samples>
+    /// Runs that failed or received something from elsewhere.
+    pub problems: Vec<str>
+}
+
+/// The linear interpolation between the two values around the share `q` of a sorted list.
+pub fn quantile(sorted: [f64], q: f64) -> f64 {
+    if sorted.len() == 0 { return 0.0 }
+    let at = q * (sorted.len() - 1).to_f64()
+    let low = at.to_u64()
+    let high = std.num.min(low + 1, sorted.len() - 1)
+    sorted[low] + (sorted[high] - sorted[low]) * (at - low.to_f64())
+}
+
+pub fn sorted(values: Vec<f64>) -> Vec<f64> {
+    let v = values.clone()
+    std.slice.sort_f64_stable(mut v)
+    v
+}
+
+priv fn field_record(field: str, values: Vec<f64>) -> std.json.Value {
+    let s = sorted(values)
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "kind", ltools.js.s(kind_of(field).text()))
+    for (name, q) in [("median", 0.5f64), ("min", 0.0), ("max", 1.0), ("p95", 0.95)] { ltools.js.set(mut v, name, ltools.js.f(quantile(s, q))) }
+    ltools.js.set(mut v, "n", ltools.js.u(s.len()))
+    ltools.js.set(mut v, "values", ltools.js.list([ltools.js.f(x) for x in values]))
+    v
+}
+
+pub fn Side.record(s: Side) -> std.json.Value {
+    let pages = ltools.js.obj()
+    s.pages.for_each { name, samples =>
+        let p = ltools.js.obj()
+        samples.fields.for_each { field, values => ltools.js.set(mut p, field, field_record(field, values)) }
+        ltools.js.set(mut pages, name, move p)
+    }
+    let v = ltools.js.obj()
+    ltools.js.set(mut v, "meta", s.meta.clone())
+    ltools.js.set(mut v, "problems", ltools.js.strings(s.problems))
+    ltools.js.set(mut v, "pages", move pages)
+    v
+}
+
+/// Reads what [[Side.record]] wrote.
+pub fn Side.load(path: str) -> Side needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let v = ltools.js.load(path) catch {
+        std.json.Bad { .. } => fail ltools.Failure { why: "$path is not JSON" }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+    }
+    Side.parse(v)
+}
+
+pub fn Side.parse(v: std.json.Value) -> Side {
+    let out = Side { meta: if ltools.js.at(v, "meta") is .Some(m) { m.to_owned() } else { ltools.js.obj() }, pages: Map.new(), problems: ltools.js.texts(v, "problems") }
+    let .Some(pages) = v.get_view("pages") else { return out }
+    if pages is .Object { keys, values } {
+        for k in 0..keys.len() {
+            let samples = Samples { fields: Map.new() }
+            if values.get(k) is .Object { keys: fields, values: records } {
+                for i in 0..fields.len() {
+                    let all: Vec<f64> = []
+                    if records.get(i).get_view("values") is .Some(list) {
+                        for n in 0..list.len() {
+                            if list.at_view(n) is .Some(x) { all.push(x.as_f64() ?? 0.0) }
+                        }
+                    }
+                    samples.fields.insert(fields.get(i).clone(), move all)
+                }
+            }
+            out.pages.insert(keys.get(k).clone(), move samples)
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------- running
+
+/// Which pages to run, how often and how.
+pub struct Plan {
+    pub pages: Vec<ltools.bench.Page>
+    pub snapshots: str
+    pub runs: u64
+    pub extra: Vec<str>
+}
+
+pub fn plan_of(pages: Option<str>, snapshots: Option<str>, only: Option<str>, runs: u64, engine_args: Option<str>, leanium: str) -> Plan needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let bench = "${ltools.engine.tools_dir()?}/bench"
+    let list = pages ?? "$bench/pages.json"
+    let all = ltools.bench.pages_in(ltools.js.load(list) catch {
+        std.json.Bad { .. } => fail ltools.Failure { why: "$list is not JSON" }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+    })
+    if only is .Some(names) {
+        let want = std.text.split(names, ",")
+        all = [p.clone() for p in all if want.contains(p.name) || want.contains(p.generator)]
+    }
+    if all.len() == 0 { fail ltools.Failure { why: "no pages" } }
+    let extra: Vec<str> = if engine_args is .Some(x) { std.text.split_whitespace(x) } else { [] }
+    extra.push("--local-only")
+    let dir = ltools.engine.absolute(snapshots ?? "$bench/snapshots")
+    for p in all { let _ = ltools.bench.ensure_snapshot(p, dir, leanium)? }
+    Plan { pages: move all, snapshots: dir, runs: std.num.max(runs, 1), extra: move extra }
+}
+
+/// One run under `/usr/bin/time -l`: the numbers of `--stats` and those of the system.
+priv fn sample(leanium: str, port: u16, extra: Vec<str>) -> Map<str, f64> needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let argv: Vec<str> = ["/usr/bin/time", "-l"]
+    argv.append_move(ltools.engine.screenshot_command(leanium, "http://127.0.0.1:$port/", "/dev/null", extra))
+    let before = ltools.site.sent(port)
+    let r = ltools.proc.run(argv, 180.0) catch { e => fail ltools.io_failure(e) }
+    if r.timed_out { fail ltools.Failure { why: "timeout" } }
+    if r.rc != 0 { fail ltools.Failure { why: "exit ${r.rc}: ${ltools.js.tail(std.text.trim(r.err), 200)}" } }
+    let .Some(stats) = ltools.engine.last_line_json(r.out) else { fail ltools.Failure { why: "bad --stats JSON" } }
+    let far = ltools.site.elsewhere(port, before, stats)
+    if far > 0 { fail ltools.Failure { why: "received $far bytes from outside the local snapshot server" } }
+    let out: Map<str, f64> = Map.new()
+    out.insert("wall_ms", r.wall_ms)
+    for (field, label) in [("process.instructions", "instructions retired"), ("process.footprint", "peak memory footprint"), ("process.max_rss", "maximum resident set size")] {
+        if ltools.engine.time_value(r.err, label) is .Some(x) { out.insert(field.clone(), x) }
+    }
+    numbers_in(stats).for_each { field, x => out.insert(field.clone(), x) }
+    out
+}
+
+priv fn meta_of(leanium: str, plan: Plan) -> std.json.Value needs { ltools.proc.Machine } {
+    let v = ltools.js.obj()
+    let bytes = std.sys.Fs.read(leanium) ?? []
+    ltools.js.set(mut v, "date", ltools.js.s(ltools.engine.local_time("%Y-%m-%d %H:%M:%S")))
+    ltools.js.set(mut v, "leanium", ltools.js.s(leanium))
+    ltools.js.set(mut v, "leanium_bytes", ltools.js.u(bytes.len()))
+    ltools.js.set(mut v, "leanium_xxh64", ltools.js.s(std.text.fmt_hex_u64(std.hash.xxh64(bytes, 0), 16)))
+    ltools.js.set(mut v, "options", ltools.js.strings(plan.extra))
+    ltools.js.set(mut v, "runs", ltools.js.u(plan.runs))
+    ltools.js.set(mut v, "cpus", ltools.js.u(ltools.engine.cpus()))
+    ltools.js.set(mut v, "loadavg_start", ltools.engine.loads_record())
+    v
+}
+
+/// Runs every page `plan.runs` times with each of `programs`. The programs take turns and the order is
+/// reversed each time (A B, B A, ...), so that a change of the machine's speed meets all of them.
+pub fn measure(plan: Plan, programs: Vec<str>) -> Vec<Side> needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let sides: Vec<Side> = [Side { meta: meta_of(p, plan), pages: Map.new(), problems: [] } for p in programs]
+    let n = programs.len()
+    for page in plan.pages {
+        std.sys.Stdio.eprintln("== ${page.name}")
+        let taken: Vec<Map<str, Vec<f64>>> = [Map.new() for _ in programs]
+        let problems: Vec<Vec<str>> = [[] for _ in programs]
+        ltools.site.while_served<()>("${plan.snapshots}/${page.name}", { port =>
+            for round in 0..plan.runs + 1 {
+                for turn in 0..n {
+                    let k = if round % 2 == 0 { turn } else { n - 1 - turn }
+                    let got: Result<Map<str, f64>, ltools.Failure> = try sample(programs[k], port, plan.extra)
+                    match move got {
+                        .Ok { value } => {
+                            // the first round fills caches
+                            if round > 0 { value.for_each { field, x => taken[k].push_entry(field.clone(), x) } }
+                        }
+                        .Err { error } => problems[k].push("${page.name}: run $round of ${programs[k]}: ${error.why}")
+                    }
+                }
+            }
+        })?
+        for k in 0..n {
+            sides[k].problems.append_move(problems[k].clone())
+            sides[k].pages.insert(page.name.clone(), Samples { fields: taken[k].clone() })
+        }
+    }
+    for s in mut sides { ltools.js.set(mut s.meta, "loadavg_end", ltools.engine.loads_record()) }
+    sides
+}

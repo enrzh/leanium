@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>shadow-dom</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+x-card { display: block; width: 300px; margin-bottom: 10px }
+</style>
+<x-card><b slot="title">Slotted title</b>Default slot</x-card>
+<div><template shadowrootmode="open"><style>:host { display: block; border: 2px dashed #a0a; padding: 6px } ::slotted(i) { color: #a0a }</style><slot></slot></template><i>declarative</i> shadow root</div>
+<script>customElements.define("x-card", class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = `<style>div { border: 1px solid #06c; border-radius: 8px; padding: 8px } header { background: #def }</style><div><header><slot name="title"></slot></header><slot></slot></div>` } })</script>

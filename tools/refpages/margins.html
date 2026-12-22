@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>margins</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+div { background: #def } .a { margin: 20px 0; } .b { margin: 30px 0 10px } .n { margin-top: -12px; background: #fdd8 } .p { padding: 1px; background: #cfc } .m { width: 300px; margin: 0 auto } .bb { box-sizing: border-box; width: 300px; padding: 20px; border: 10px solid #58a }
+</style>
+<div class="a">twenty</div><div class="b">collapses to thirty</div><div class="n">negative</div>
+<div><div class="a">escapes the parent</div></div>
+<div class="p"><div class="a">held by padding</div></div>
+<div class="m">centred</div><div class="bb">border box</div><div style="width: 50%; min-width: 700px; max-width: 720px">min and max</div>

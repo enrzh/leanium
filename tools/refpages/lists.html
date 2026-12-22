@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>lists</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+ol, ul { margin: 0 0 10px } .a { list-style: upper-roman inside } .b { list-style: lower-greek } .c { list-style: square } .n { counter-reset: s; list-style: none } .n li { counter-increment: s } .n li::before { content: counters(s, ".") " \2013  "; color: #c00 } li::marker { color: #06c; font-weight: bold }
+</style>
+<ul><li>one<ul><li>nested<ul><li>deeper</li></ul></li></ul></li><li>two</li></ul>
+<ol start="8"><li>eight</li><li>nine</li><li value="20">twenty</li><li>next</li></ol>
+<ol reversed><li>c</li><li>b</li><li>a</li></ol>
+<ol class="a"><li>inside</li><li>inside</li></ol><ol class="b"><li>alpha</li><li>beta</li></ol><ul class="c"><li>square</li></ul>
+<ol class="n"><li>a<ol class="n"><li>b</li><li>c</li></ol></li><li>d</li></ol>
+<dl><dt>Term</dt><dd>Description</dd></dl>

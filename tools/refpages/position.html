@@ -1,0 +1,8 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>position</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+.r { position: relative; width: 600px; height: 260px; border: 1px solid #888; background: #f7f7f7 } .r > div { position: absolute; padding: 6px; background: #9cda; border: 1px solid #357 }
+</style>
+<div class="r"><div style="top: 10px; left: 10px">top left</div><div style="right: 0; bottom: 0">bottom right</div><div style="inset: 60px 100px auto 200px">inset</div><div style="left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 2; background: #fc6">centre z 2</div><div style="left: 45%; top: 45%; width: 200px; z-index: 1; background: #6c9">below z 1</div><div style="left: 260px; top: 120px; z-index: -1; background: #f99; width: 300px">negative</div></div>
+<p>In <span style="position: relative; top: -6px; color: #c00">moved</span> flow</p><div style="position: fixed; right: 20px; top: 20px; background: #333; color: #fff; padding: 8px">fixed</div>

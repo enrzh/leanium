@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><title>flex-row</title>
+<style>
+body { font: 16px/1.4 Helvetica, Arial, sans-serif; margin: 16px; color: #222; background: #fff }
+.f { display: flex; gap: 8px; border: 1px solid #999; margin-bottom: 10px; width: 800px } .f > * { background: #9cf; padding: 6px }
+</style>
+<div class="f" style=""><div>one</div><div style="flex: 1">grows</div><div style="flex: 2 1 200px">grows twice, from 200</div><div style="width: 90px; flex-shrink: 0">fixed</div></div>
+<div class="f" style="flex-direction: row-reverse"><div>one</div><div style="flex: 1">grows</div><div style="flex: 2 1 200px">grows twice, from 200</div><div style="width: 90px; flex-shrink: 0">fixed</div></div>
+<div class="f" style="width: 330px"><div>one</div><div style="flex: 1">grows</div><div style="flex: 2 1 200px">grows twice, from 200</div><div style="width: 90px; flex-shrink: 0">fixed</div></div>
+<div class="f" style="justify-content: flex-end"><div>a</div><div>bb</div><div>ccc</div></div>
+<div class="f" style="justify-content: center"><div>a</div><div>bb</div><div>ccc</div></div>
+<div class="f" style="justify-content: space-between"><div>a</div><div>bb</div><div>ccc</div></div>
+<div class="f" style="justify-content: space-around"><div>a</div><div>bb</div><div>ccc</div></div>
+<div class="f" style="justify-content: space-evenly"><div>a</div><div>bb</div><div>ccc</div></div>
