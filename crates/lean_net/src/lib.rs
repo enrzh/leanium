@@ -59,34 +59,67 @@
 //! `preconnect_many` yet; the place is the start of `PageLoader::load`. A single sequential
 //! request cannot get below 1 RTT without HTTP/2 or QUIC.
 //!
-//! # HTTP/2: not implemented, plan
+//! # HTTP/2
 //!
-//! `ureq` speaks HTTP/1.1 only, and the TLS connector here advertises ALPN `http/1.1`. The
-//! win of HTTP/2 for Leanium is exactly the case above: many small same-host sub-resources
-//! on one connection instead of up to six extra connections (each 2 RTT to set up and each a
-//! separate slow-start). Measured on a spike (release, thin LTO, stripped, one request): the `lean_net` client alone is
-//! 2.47 MB and 14.4 MB peak RSS; the same binary with an `h2` client linked in as well
-//! (`h2`, `tokio` current-thread with `rt`/`net`/`time`, `tokio-rustls`, one extra HTTPS
-//! request over h2) is 3.24 MB and 15.2 MB, so about +0.8 MB of code and +0.8 MB of memory.
-//! The cost is mostly engineering and tests:
+//! https origins are tried with HTTP/2 first ([`ClientConfig::http2`], default on). The first
+//! request to an unknown origin opens a connection whose TLS handshake offers ALPN
+//! `h2, http/1.1`. If the server picks `h2`, that connection becomes the origin's single shared
+//! connection and every later request is a stream on it, concurrently, up to the server's
+//! `MAX_CONCURRENT_STREAMS` (more wait). If it picks `http/1.1`, the finished TLS connection is
+//! parked for the `ureq` path (no second handshake), the origin is remembered as HTTP/1.1 for 30
+//! minutes, and nothing changes from before. [`Fetched::protocol`] says which one carried a
+//! response; [`NetStats`] counts `h2_connections`, `h2_streams`, `h2_peak_streams`, `h2_retries`,
+//! `h2_goaways` and `alpn_http1`. The per-host limit of [`ClientConfig::max_connections_per_host`]
+//! applies to HTTP/1.1 origins only; `fetch_many` lets all requests to an HTTP/2 origin go at once.
 //!
-//! 1. A dedicated `lean-h2` thread running a `tokio` current-thread runtime and
-//!    `h2::client`, one `SendRequest` per origin, behind the same blocking `Client` API
-//!    (`fetch` sends a command through a channel and blocks on a reply channel; bodies
-//!    arrive as `Bytes` and go through the existing decoder chain, so `wire_bytes` works).
-//! 2. TLS ALPN `["h2", "http/1.1"]`; the connector must hand an `h2` connection to the h2
-//!    thread and an `http/1.1` one to `ureq`. The origin table remembers which protocol
-//!    an origin spoke so `preconnect` opens the right kind and the per-host limit becomes
-//!    "one connection, up to the server's `MAX_CONCURRENT_STREAMS`".
-//! 3. Cookies, cache validation, redirects, DNS cache and stats stay in `Client` and need no
-//!    change; only `one_hop` branches on the protocol.
-//! 4. Tests need a local TLS server with ALPN `h2` (self-signed certificate plus an
-//!    opt-in test root) or h2c with prior knowledge; the std-only HTTP/1.1 test server cannot
-//!    serve either. That harness is the main missing piece and why this is not in this change.
+//! Everything above the transport is shared: redirects, cookies, the cache (validation, `Vary`),
+//! content decoding, size limits, timeouts and the byte counters are the same code for both
+//! protocols (`Client::one_hop` only chooses the transport; the response body is a `Read` in both
+//! cases). The transport is in `h2conn.rs`: one thread named `lean-h2` with a `tokio`
+//! current-thread runtime, started at the first https request that can use it and stopped with the
+//! client. Callers block on channels; dropping a response early (size limit, timeout) cancels its
+//! stream. Failures before any response byte are retried transparently (at most twice) when safe:
+//! refused streams and GOAWAY for every method, a broken connection for idempotent methods.
+//! [`Client::preconnect`] on an HTTP/2 origin opens one connection (more would be wasted).
+//!
+//! Not done: connection coalescing across hosts, PING keep-alive (idle connections are closed
+//! after [`ClientConfig::h2_idle_timeout`] instead; a connection that dies silently is found out on
+//! the next request and retried), h2c (prior knowledge over plain http), request bodies streamed
+//! from a reader (bodies are byte vectors), server push (disabled), trailers (ignored), 0-RTT.
+//! With an HTTP proxy configured HTTP/2 is off.
+//!
+//! ## What it costs and gains (live, 2026-12-22; `examples/h2.txt`, `netprobe pages`)
+//!
+//! * Hacker News (round trip about 160 ms), document plus its 3 sub-resources, medians of 5 with
+//!   a cold client each time: through `fetch_many` 987 ms with HTTP/1.1 (three extra cold
+//!   connections) against 668 ms with HTTP/2 (one connection, 3 streams); one after the other
+//!   1002 ms against 963 ms (a lone request cannot beat one round trip).
+//! * Wikipedia "Web browser" (round trip about 30 ms), document plus 15 style sheets and images on
+//!   two hosts: `fetch_many` 232 ms against 188 ms (3 connections instead of 12); sequential 476
+//!   against 458 ms.
+//! * Binary: the stripped probe grows from 2.91 MB to 3.76 MB (+0.84 MB, `h2`, `tokio`,
+//!   `tokio-rustls`, `http`, `bytes`, plus a few KB of new probe code). Memory: the runtime thread
+//!   is not measurable at idle (process RSS after one document 14.5 MB either way); during a
+//!   parallel load HTTP/2 uses less (Wikipedia, 15 sub-resources: 16.6 MB against 22.5 MB, because
+//!   fewer connections hold fewer buffers). Threads: one extra (`lean-h2`) once HTTP/2 was used,
+//!   plus short-lived `lean-h2-connect` threads while a connection is being opened.
+//!
+//! # HTTP/3: note, not implemented
+//!
+//! HTTP/3 would add QUIC (`quinn` with `quinn-proto`, rustls-based, MIT/Apache-2.0, plus `h3`
+//! and `h3-quinn`, `bytes`, a UDP socket and its own timers on the same tokio runtime). Expected
+//! cost, from the sizes of the HTTP/2 spike: another 1 to 1.5 MB of code and a few hundred KB of
+//! memory per connection (QUIC keeps per-connection packet, congestion and loss state in user
+//! space). The gain is one round trip less on a cold origin that is known to speak h3 (1-RTT
+//! handshake including TLS instead of TCP plus TLS), no head-of-line blocking across streams after
+//! loss, and connection migration. It needs `Alt-Svc` handling (an origin advertises h3 in an
+//! HTTP/2 or HTTP/1.1 response, so the first visit is never h3) and a fallback race against TCP
+//! because UDP is blocked on some networks. Worth doing after the shell's own startup costs
+//! dominate; it would be another transport behind the same `one_hop` seam as `h2conn.rs`.
 //!
 //! # Limits
 //!
-//! Proxies other than environment CONNECT proxies, WebSocket, HTTP/3, a full public suffix
+//! Proxies other than environment CONNECT proxies, WebSocket, HTTP/3 (see the note above), a full public suffix
 //! list for cookies, and cookie partitioning are out of scope here.
 
 mod cache;

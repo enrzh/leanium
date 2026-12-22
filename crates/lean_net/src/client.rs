@@ -268,6 +268,9 @@ struct Hop {
     protocol: NetProtocol,
 }
 
+/// Status, headers, body and protocol of a response, from either transport.
+type WireHead = (u16, Vec<(String, String)>, WireBody, NetProtocol);
+
 /// The body of a response before decoding, from either transport.
 enum WireBody {
     Ureq(ureq::Body),
@@ -747,7 +750,7 @@ impl Client {
 
         // HTTP/2 first when the origin may speak it: no per-host connection limit there, the
         // peer's stream limit applies. `Fallback` means the server chose HTTP/1.1.
-        let mut wire: Option<(u16, Vec<(String, String)>, WireBody, NetProtocol)> = None;
+        let mut wire: Option<WireHead> = None;
         if let Some(target) = uri.as_ref().and_then(|u| self.net.h2_target(u)) {
             let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
             let req = H2Request {

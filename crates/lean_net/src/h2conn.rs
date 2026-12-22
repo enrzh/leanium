@@ -411,7 +411,7 @@ struct Inner {
 }
 
 enum Connected {
-    H2(SendReq, h2::client::Connection<tokio_rustls::client::TlsStream<TcpStream>, Bytes>),
+    H2(SendReq, Box<h2::client::Connection<tokio_rustls::client::TlsStream<TcpStream>, Bytes>>),
     H1(tokio_rustls::client::TlsStream<TcpStream>),
 }
 
@@ -705,7 +705,7 @@ impl Inner {
                 .handshake::<_, Bytes>(tls)
                 .await
                 .map_err(|e| map_h2_error(&e))?;
-            Ok(Connected::H2(send, connection))
+            Ok(Connected::H2(send, Box::new(connection)))
         };
         match self.env.connect_timeout {
             Some(d) => tokio::time::timeout(d, work).await.map_err(|_| NetError::Timeout)?,

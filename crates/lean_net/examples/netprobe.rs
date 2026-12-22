@@ -5,6 +5,8 @@
 //!   cargo run --release -p lean_net --example netprobe -- hn
 //!   cargo run --release -p lean_net --example netprobe -- hnwave [none|doc|doc1|start]
 //!   cargo run --release -p lean_net --example netprobe -- ureq   (stock agent counters, "before")
+//!   cargo run --release -p lean_net --example netprobe -- pages <url> [reps] [max-subresources]   (HTTP/1.1 vs HTTP/2, medians)
+//!   cargo run --release -p lean_net --example netprobe -- mem <url> <h1|h2> [max]   (RSS and threads after a load)
 //!
 //! `phases` times DNS, TCP connect, TLS handshake, time-to-first-byte and body by
 //! hand (std + rustls) for one cold connection. The other modes time `lean_net::Client`.
@@ -14,7 +16,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lean_net::{Client, ClientConfig, Request};
+use lean_net::{Client, ClientConfig, NetProtocol, Request};
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -88,7 +90,7 @@ fn stats_line(c: &Client) -> String {
         s.requests, s.connections_opened, s.dns_lookups, s.dns_cache_hits, s.tls_handshakes, s.tls_resumed,
         s.preconnects_ready, s.preconnects_started, s.preconnect_hits, s.peak_host_concurrency,
         s.tcp_micros / 1000, s.tls_micros / 1000, s.wire_bytes, s.decoded_bytes
-    )
+    ) + &format!(" h2: conns={} streams={} peak={} retries={} alpn_h1={}", s.h2_connections, s.h2_streams, s.h2_peak_streams, s.h2_retries, s.alpn_http1)
 }
 
 fn client() -> Client {
@@ -237,6 +239,166 @@ fn ureq_counts() {
     );
 }
 
+/// Attribute value of `name` inside one tag's text (naive but enough for the probe).
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(name) {
+        let at = from + i;
+        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
+        let rest = tag[at + name.len()..].trim_start();
+        if before_ok && rest.starts_with('=') {
+            let v = rest[1..].trim_start();
+            let (q, body) = match v.chars().next()? {
+                c @ ('"' | '\'') => (c, &v[1..]),
+                _ => (' ', v),
+            };
+            let end = body.find(|c: char| c == q || (q == ' ' && c == '>')).unwrap_or(body.len());
+            return Some(body[..end].to_string());
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+/// Style sheets first, then images, in document order, resolved against `base`, without duplicates.
+fn subresources(html: &str, base: &url::Url, max: usize) -> Vec<String> {
+    let mut css = Vec::new();
+    let mut img = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+    while let Some(i) = lower[pos..].find('<') {
+        let start = pos + i;
+        let Some(len) = lower[start..].find('>') else { break };
+        let tag = &html[start..start + len + 1];
+        let ltag = &lower[start..start + len + 1];
+        if ltag.starts_with("<link") && ltag.contains("stylesheet") {
+            if let Some(h) = attr(tag, "href") {
+                css.push(h);
+            }
+        } else if ltag.starts_with("<img") {
+            if let Some(h) = attr(tag, "src") {
+                img.push(h);
+            }
+        }
+        pos = start + len + 1;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for r in css.into_iter().chain(img) {
+        let r = r.replace("&amp;", "&");
+        if let Ok(u) = base.join(r.trim()) {
+            if matches!(u.scheme(), "http" | "https") && !out.contains(&u.to_string()) {
+                out.push(u.to_string());
+            }
+        }
+    }
+    out.truncate(max);
+    out
+}
+
+fn client_for(h2: bool) -> Client {
+    Client::new(ClientConfig { cache_budget_bytes: 0, http2: h2, ..ClientConfig::default() })
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+/// Document, then its sub-resources one after the other; and document, then the same
+/// sub-resources through `fetch_many` (8 at a time, like the shell's waves). Fresh client
+/// (cold DNS, TCP and TLS) for each measurement; HTTP/1.1 and HTTP/2 alternate.
+fn pages(url: &str, reps: usize, max: usize) {
+    let base = url::Url::parse(url).expect("url");
+    let probe = client_for(true);
+    let doc = probe.fetch(&Request::get(url)).expect("document");
+    let html = String::from_utf8_lossy(&doc.body).to_string();
+    let subs = subresources(&html, &base, max);
+    let mut hosts: Vec<String> = subs.iter().filter_map(|u| url::Url::parse(u).ok()?.host_str().map(String::from)).collect();
+    hosts.sort();
+    hosts.dedup();
+    println!("{url}: document {} B, {} sub-resources on hosts {:?}", doc.body.len(), subs.len(), hosts);
+    let reqs: Vec<Request> = subs.iter().map(|u| {
+        let mut r = Request::get(u.clone());
+        r.referrer = Some(url.to_string());
+        r
+    }).collect();
+    let mut res: [(Vec<f64>, Vec<f64>, Vec<f64>, String, String); 2] = Default::default();
+    for _ in 0..reps {
+        for (k, h2) in [false, true].into_iter().enumerate() {
+            let c = client_for(h2);
+            let t = Instant::now();
+            let d = c.fetch(&Request::get(url)).map(|r| r.body.len()).unwrap_or(0);
+            let t_doc = ms(t.elapsed());
+            let mut ok = 0;
+            for r in &reqs {
+                ok += c.fetch(r).is_ok() as usize;
+            }
+            let t_seq = ms(t.elapsed());
+            res[k].0.push(t_doc);
+            res[k].1.push(t_seq);
+            let seq_stats = stats_line(&c);
+            let c = client_for(h2);
+            let t = Instant::now();
+            let _ = c.fetch(&Request::get(url));
+            let out = c.fetch_many(&reqs, 8);
+            let t_many = ms(t.elapsed());
+            let ok2 = out.iter().filter(|r| r.is_ok()).count();
+            res[k].2.push(t_many);
+            let s = c.stats();
+            res[k].3 = format!("seq: ok {ok}/{d}B conns={} h2conns={} streams={} | {}", c.stats().connections_opened, s.h2_connections, s.h2_streams, seq_stats);
+            res[k].4 = format!("many: ok {ok2}/{} conns={} h2conns={} streams={} peak={} retries={}", reqs.len(), s.connections_opened, s.h2_connections, s.h2_streams, s.h2_peak_streams, s.h2_retries);
+        }
+    }
+    let _ = NetProtocol::Http2;
+    for (k, name) in ["http/1.1", "http/2  "].iter().enumerate() {
+        let (mut a, mut b, mut c) = (res[k].0.clone(), res[k].1.clone(), res[k].2.clone());
+        println!(
+            "  {name}: median over {reps}: document {:.0} ms | doc+{} seq {:.0} ms | doc+fetch_many {:.0} ms",
+            median(&mut a), reqs.len(), median(&mut b), median(&mut c)
+        );
+        println!("      {}\n      {}", res[k].3, res[k].4);
+    }
+}
+
+fn ps(pid: u32, what: &str) -> String {
+    let o = std::process::Command::new("ps").args(["-o", what, "-p", &pid.to_string()]).output().expect("ps");
+    String::from_utf8_lossy(&o.stdout).lines().nth(1).unwrap_or("").trim().to_string()
+}
+
+fn threads(pid: u32) -> usize {
+    let o = std::process::Command::new("ps").args(["-M", "-p", &pid.to_string()]).output().expect("ps");
+    String::from_utf8_lossy(&o.stdout).lines().count().saturating_sub(1)
+}
+
+/// Resident memory and thread count: before the client exists, after the document and the
+/// sub-resources, and after one idle second. One process per measurement, so run it per protocol.
+fn mem(url: &str, h2: bool, max: usize) {
+    let pid = std::process::id();
+    let rss = || ps(pid, "rss").parse::<u64>().unwrap_or(0);
+    let r0 = rss();
+    let t0 = threads(pid);
+    let c = client_for(h2);
+    let base = url::Url::parse(url).unwrap();
+    let doc = c.fetch(&Request::get(url)).unwrap();
+    let r1 = rss();
+    let subs = subresources(&String::from_utf8_lossy(&doc.body), &base, max);
+    let reqs: Vec<Request> = subs.iter().map(|u| Request::get(u.clone())).collect();
+    let out = c.fetch_many(&reqs, 8);
+    let ok = out.iter().filter(|r| r.is_ok()).count();
+    let r2 = rss();
+    let t2 = threads(pid);
+    std::thread::sleep(Duration::from_millis(1500));
+    let r3 = rss();
+    let t3 = threads(pid);
+    println!(
+        "{} {url}: rss KB start {r0} | after document {r1} | after {ok}/{} sub-resources {r2} | idle {r3}; threads start {t0}, after load {t2}, idle {t3}; {}",
+        if h2 { "h2" } else { "h1" },
+        reqs.len(),
+        stats_line(&c)
+    );
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(String::as_str) {
@@ -246,6 +408,8 @@ fn main() {
         Some("hn") => hn(),
         Some("hnwave") => hnwave(a.get(1).map(String::as_str).unwrap_or("none")),
         Some("ureq") => ureq_counts(),
+        Some("pages") => pages(&a[1], a.get(2).and_then(|n| n.parse().ok()).unwrap_or(5), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(40)),
+        Some("mem") => mem(&a[1], a.get(2).map(String::as_str) == Some("h2"), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(40)),
         _ => eprintln!("usage: phases <host> | seq <url> <n> | hosts <url>... | hn"),
     }
 }

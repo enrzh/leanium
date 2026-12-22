@@ -1,0 +1,29 @@
+# HTTP/2 vs HTTP/1.1, live, medians of 5 (netprobe pages); HN round trip ~160 ms, Wikipedia ~30 ms. 2026-12-22
+https://news.ycombinator.com/: document 31693 B, 3 sub-resources on hosts ["news.ycombinator.com"]
+  http/1.1: median over 5: document 509 ms | doc+3 seq 1002 ms | doc+fetch_many 987 ms
+      seq: ok 3/31693B conns=3 h2conns=0 streams=0 | reqs=4 conns=1 dns=1+3hit tls=1 resumed=0 pre=0/0 hits=0 peak=1 tcp=163ms tls=171ms wire=9134B decoded=39507B h2: conns=0 streams=0 peak=0 retries=0 alpn_h1=0
+      many: ok 3/3 conns=3 h2conns=0 streams=0 peak=0 retries=0
+  http/2  : median over 5: document 491 ms | doc+3 seq 963 ms | doc+fetch_many 668 ms
+      seq: ok 3/31693B conns=1 h2conns=1 streams=4 | reqs=4 conns=1 dns=1+0hit tls=1 resumed=0 pre=0/0 hits=0 peak=0 tcp=161ms tls=168ms wire=8982B decoded=39507B h2: conns=1 streams=4 peak=1 retries=0 alpn_h1=0
+      many: ok 3/3 conns=1 h2conns=1 streams=4 peak=3 retries=0
+https://en.wikipedia.org/wiki/Web_browser: document 421762 B, 15 sub-resources on hosts ["en.wikipedia.org", "thumb.wikimedia.org"]
+  http/1.1: median over 5: document 101 ms | doc+15 seq 476 ms | doc+fetch_many 232 ms
+      seq: ok 15/421762B conns=12 h2conns=0 streams=0 | reqs=17 conns=3 dns=3+14hit tls=3 resumed=0 pre=0/0 hits=0 peak=1 tcp=61ms tls=72ms wire=262935B decoded=854761B h2: conns=0 streams=0 peak=0 retries=0 alpn_h1=0
+      many: ok 15/15 conns=12 h2conns=0 streams=0 peak=0 retries=0
+  http/2  : median over 5: document 101 ms | doc+15 seq 458 ms | doc+fetch_many 188 ms
+      seq: ok 15/421762B conns=3 h2conns=3 streams=17 | reqs=17 conns=3 dns=3+0hit tls=3 resumed=0 pre=0/0 hits=0 peak=0 tcp=63ms tls=73ms wire=262704B decoded=854761B h2: conns=3 streams=17 peak=1 retries=0 alpn_h1=0
+      many: ok 15/15 conns=3 h2conns=3 streams=17 peak=7 retries=0
+
+# resident memory and threads, one process per run (netprobe mem); stripped binary of the probe: 2912800 B before, 3756288 B after (+0.84 MB, includes the new probe modes)
+h1 https://news.ycombinator.com/: rss KB start 2160 | after document 14576 | after 3/3 sub-resources 15904 | idle 15904; threads start 1, after load 1, idle 1;
+h2 https://news.ycombinator.com/: rss KB start 2160 | after document 14464 | after 3/3 sub-resources 14544 | idle 14576; threads start 1, after load 2, idle 2;
+h1 https://news.ycombinator.com/: rss KB start 2160 | after document 14640 | after 3/3 sub-resources 15952 | idle 13216; threads start 1, after load 1, idle 1;
+h2 https://news.ycombinator.com/: rss KB start 2160 | after document 14496 | after 3/3 sub-resources 14624 | idle 13808; threads start 1, after load 2, idle 2;
+h1 https://news.ycombinator.com/: rss KB start 2160 | after document 14560 | after 3/3 sub-resources 15984 | idle 15984; threads start 1, after load 1, idle 1;
+h2 https://news.ycombinator.com/: rss KB start 2160 | after document 14512 | after 3/3 sub-resources 14720 | idle 13440; threads start 1, after load 2, idle 2;
+h1 https://en.wikipedia.org/wiki/Web_browser: rss KB start 2160 | after document 15072 | after 15/15 sub-resources 22528 | idle 22528; threads start 1, after load 1, idle 1;
+h2 https://en.wikipedia.org/wiki/Web_browser: rss KB start 2160 | after document 15024 | after 15/15 sub-resources 16560 | idle 16560; threads start 1, after load 2, idle 2;
+h1 https://en.wikipedia.org/wiki/Web_browser: rss KB start 2160 | after document 15152 | after 15/15 sub-resources 22720 | idle 22720; threads start 1, after load 1, idle 1;
+h2 https://en.wikipedia.org/wiki/Web_browser: rss KB start 2160 | after document 15008 | after 15/15 sub-resources 16736 | idle 14768; threads start 1, after load 2, idle 2;
+h1 https://en.wikipedia.org/wiki/Web_browser: rss KB start 2160 | after document 15200 | after 15/15 sub-resources 21696 | idle 17280; threads start 1, after load 1, idle 1;
+h2 https://en.wikipedia.org/wiki/Web_browser: rss KB start 2160 | after document 15056 | after 15/15 sub-resources 16560 | idle 14384; threads start 1, after load 2, idle 2;
