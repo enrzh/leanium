@@ -671,7 +671,13 @@ fn updates_equal_full_layout() {
             } else {
                 ""
             };
-            let mut live = Live::new(&format!("{doctype}{sheet}<body>{html}"));
+            let counters = if seed % 7 == 3 && !FOUND.contains(&seed) {
+                "<style>p::before{content:counter(x) ' '} ul{counter-reset:x} b{counter-increment:x} \
+                 li::after{content:counters(list-item,'.')}</style>"
+            } else {
+                ""
+            };
+            let mut live = Live::new(&format!("{doctype}{sheet}{counters}<body>{html}"));
             for step in 0..8 {
                 let mut log = String::new();
                 let before = lean_dom::serialize(&live.doc, live.doc.root());
@@ -808,4 +814,119 @@ fn updates_make_legends_wider() {
         vec![StyleChange::text(text)]
     });
     assert_eq!(l.difference(), None);
+}
+
+/// Changes the style of `#x`, takes it out and puts it back, and does the same
+/// with what is next to it. None of it needs a new layout of everything.
+fn stays_local(html: &str) {
+    let mut l = Live::new(&format!("<!DOCTYPE html>{html}"));
+    let root = l.doc.document_element().unwrap();
+    let named = |n: &NodeId| l.doc.attr(*n, lean_dom::atoms::ID).is_some();
+    let x = l.doc.descendants(root).find(named).unwrap();
+    let parent = l.doc.parent(x).unwrap();
+    let all: Vec<NodeId> = l.doc.children(parent).collect();
+    let mut check = |edit: &mut dyn FnMut(&mut Document) -> Vec<StyleChange>, what: &str| {
+        let did = l.change(edit);
+        assert_eq!(l.difference(), None, "{what} in {html}");
+        let why = l.page.rebuilt_because();
+        assert_ne!(did, Updated::Rebuilt, "{what} in {html}: {why:?}");
+    };
+    for node in std::iter::once(x).chain(all) {
+        for style in ["height:33px", "width:41px", "display:none", "color:red", ""] {
+            let mut edit = |doc: &mut Document| {
+                if !doc.is_element(node) {
+                    return Vec::new();
+                }
+                let old = doc.attr_by_name(node, "style").unwrap_or("").to_owned();
+                let c = StyleChange::attribute(doc, node, "style");
+                let base = old.split("/**/").next().unwrap_or("");
+                doc.set_attr(node, "style", &format!("{base}/**/;{style}"))
+                    .unwrap();
+                vec![c]
+            };
+            check(&mut edit, style);
+        }
+        let mut next = None;
+        let mut remove = |doc: &mut Document| {
+            next = doc.next_sibling(node);
+            let c = StyleChange::removed(doc, node).unwrap();
+            doc.detach(node).unwrap();
+            vec![c]
+        };
+        check(&mut remove, "removing");
+        let mut insert = |doc: &mut Document| {
+            doc.insert_before(parent, node, next).unwrap();
+            vec![StyleChange::inserted(node)]
+        };
+        check(&mut insert, "inserting");
+        let mut more = |doc: &mut Document| {
+            let new: Vec<NodeId> = (0..3).map(|_| doc.create_element("div")).collect();
+            for &n in &new {
+                let text = doc.create_text("new");
+                doc.append_child(n, text).unwrap();
+                doc.insert_before(parent, n, Some(node)).unwrap();
+            }
+            new.into_iter().map(StyleChange::inserted).collect()
+        };
+        check(&mut more, "inserting more");
+    }
+}
+
+#[test]
+fn updates_of_items() {
+    stays_local("<p>a<div style='display:flex'><b>one</b><i id=x>two</i><u>three</u></div><p>b");
+    stays_local("<div style='display:flex'>loose<i id=x>two</i>text</div><p>b");
+    stays_local(
+        "<div style='display:grid;grid-template-columns:1fr 2fr'><p>one<p id=x>two<p>three</div>c",
+    );
+    stays_local(
+        "<div style='display:flex;flex-direction:column;height:300px'><p>one\
+         <p id=x style='flex:1'>two<p style='position:absolute'>three</div>",
+    );
+}
+
+#[test]
+fn updates_of_floats_and_pictures() {
+    stays_local("<div>some text <img id=x src=a.png> more <b>text</b></div><p>b");
+    stays_local("<div>some <i id=x style='float:left;width:50px'>float</i> more text</div><p>b");
+    stays_local("<div><p>a</p><i id=x style='float:right'>float</i><p>b</p></div><p>c");
+    stays_local("<div>a <i id=x style='position:absolute'>b</i> <u>c</u></div><p>c");
+    stays_local("<div>a <i id=x style='display:inline-block'>b <s>c</s></i> d</div><p>c");
+}
+
+#[test]
+fn updates_of_tables() {
+    stays_local("<table><tr><td>a<td id=x>b b<td>c<tr><td colspan=3>d</table><p>e");
+    stays_local("<table><tr><td>a<tr id=x><td>b b<tr><td>d</table><p>e");
+    stays_local("<table><tr><td><p>a<p id=x>b b<p>c<td style='vertical-align:middle'>d</table>e");
+}
+
+#[test]
+fn updates_of_numbers() {
+    stays_local("<ol><li>a<li id=x>b<li>c</ol><p>d");
+    stays_local(
+        "<style>p{counter-increment:n} p::before{content:counter(n) '. '}</style>\
+         <div><p>a</p><p id=x>b</p><p>c</p></div><p>d</p>",
+    );
+    stays_local(
+        "<style>li::after{content:counters(list-item,'.')}</style>\
+         <ol><li>a<ol><li>x</ol><li id=x>b<ol><li>x<li>y</ol><li>c</ol><p>d",
+    );
+}
+
+/// Margins, floats further up, and content that is cut off.
+#[test]
+fn updates_next_to_what_stays() {
+    stays_local("<div><div><p>a</div><div><p id=x>b</div><div><div><p>c</div></div></div>d");
+    stays_local(
+        "<i style='float:left;height:60px'>f</i><p>a<p>b<p>c<div><p id=x>d</div>\
+         <div><p style='clear:both'>e<p style='margin-top:-30px'>f</div>",
+    );
+    stays_local(
+        "<div style='columns:2'><p>a a<p id=x>b b<div style='display:grid'><p>c</div></div>d",
+    );
+    stays_local(
+        "<div style='-webkit-line-clamp:1;width:90px'>some words and more \
+         <i id=x style='float:left'>f</i> <b style='position:absolute'>a</b></div>",
+    );
 }
