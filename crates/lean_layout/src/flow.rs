@@ -126,7 +126,7 @@ impl Floats {
 }
 
 /// Adjoining margins.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Strut {
     pos: f32,
     neg: f32,
@@ -137,7 +137,7 @@ impl Strut {
         self.pos = self.pos.max(m);
         self.neg = self.neg.min(m);
     }
-    fn sum(&self) -> f32 {
+    pub fn sum(&self) -> f32 {
         self.pos + self.neg
     }
 }
@@ -146,7 +146,9 @@ impl Strut {
 pub struct Flow {
     /// Bottom of the last solid thing.
     pub y: f32,
-    strut: Strut,
+    pub strut: Strut,
+    /// The margins in front of the first solid thing.
+    pub lead: Option<Strut>,
     /// Border box tops of the open boxes; NaN while a margin may still move them.
     tops: Vec<f32>,
     pub floats: Floats,
@@ -160,6 +162,7 @@ impl Flow {
         Flow {
             y,
             strut: Strut::default(),
+            lead: None,
             tops: vec![0.0],
             floats: Floats::default(),
             first: None,
@@ -167,8 +170,14 @@ impl Flow {
         }
     }
 
+    /// Opens a box whose top margin may still collapse with what is in it.
+    pub fn open(&mut self) {
+        self.tops.push(f32::NAN);
+    }
+
     /// Turns pending margins into space.
     pub fn settle(&mut self) {
+        self.lead.get_or_insert(self.strut);
         self.y += self.strut.sum();
         self.strut = Strut::default();
         for t in self.tops.iter_mut().rev() {
@@ -236,7 +245,7 @@ impl Engine<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn flow_block(
+    pub fn flow_block(
         &mut self,
         id: u32,
         parent: u32,
@@ -265,9 +274,16 @@ impl Engine<'_> {
         }
         fl.strut.add(mt);
         let cb = Cb { w: cw, h: ch };
+        let cleared = st.layout.clear != Clear::None && !fl.floats.is_empty();
+        let floats = if cleared {
+            f32::INFINITY
+        } else {
+            fl.floats.bottom()
+        };
 
         if b.has(BFC) {
             fl.settle();
+            let from = fl.y;
             let (mut l, mut r) = (cx, cx + cw);
             let mut w = self.fit_width(id, cw, cw - m[1] - m[3], &e);
             if !fl.floats.is_empty() {
@@ -318,6 +334,7 @@ impl Engine<'_> {
             }
             fl.y = y + laid.h;
             fl.strut.add(m[2]);
+            self.set_beside(id, floats > from || fl.floats.bottom() > fl.y);
             self.offset_relative(id, cb);
             return;
         }
@@ -335,7 +352,7 @@ impl Engine<'_> {
                 }
             }
         }
-        fl.tops.push(f32::NAN);
+        fl.open();
         if e.top() > 0.0 {
             fl.settle();
             fl.y += e.top();
@@ -389,10 +406,20 @@ impl Engine<'_> {
             fl.first = outer_first.or(fl.first);
         }
         fl.strut.add(m[2]);
+        let from = if top.is_nan() { fl.y } else { top };
+        self.set_beside(id, floats > from || fl.floats.bottom() > fl.y);
         self.set_size(id, w, h);
         let k = self.t.m(id);
         (k.x, k.y) = (x - px, y);
         self.offset_relative(id, cb);
+    }
+
+    fn set_beside(&mut self, id: u32, beside: bool) {
+        let extra = &mut self.t.m(id).extra;
+        *extra &= !BESIDE;
+        if beside {
+            *extra |= BESIDE;
+        }
     }
 
     fn set_marker(&mut self, id: u32, baseline: Option<f32>) {

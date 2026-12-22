@@ -8,13 +8,15 @@ use lean_paint::{
     PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
-    BackgroundBox, ComputedStyle, LengthPercentage, Position, TextDecorationStyle, Visibility,
+    BackgroundBox, ComputedStyle, LengthOrAuto, LengthPercentage, Position, TextDecorationStyle,
+    Visibility,
 };
 
 use crate::background::average;
 use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
 use crate::finish::{is_item, stacks, transform};
+use crate::hit::Probe;
 use crate::paint_box::{color, inner_radii, intersect, radii, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
 use crate::LayoutResult;
@@ -31,6 +33,12 @@ pub struct Painter<'a> {
     pub visible: Rect,
     /// Scroll position.
     pub origin: Point,
+    /// The viewport in the list's coordinates.
+    port: Rect,
+    /// Nesting of transforms.
+    turned: u32,
+    /// Instead of recording, look for what is at a point.
+    pub probe: Option<Probe>,
     fonts: &'a FontContext,
     texts: RefMut<'a, TextCache>,
     /// Reused by `line_of_words`.
@@ -38,6 +46,16 @@ pub struct Painter<'a> {
 }
 
 pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayList {
+    run(r, fonts, visible, None).list
+}
+
+/// Paints, or looks for what is at a point of the visible part.
+pub fn run<'a>(
+    r: &'a LayoutResult,
+    fonts: &'a FontContext,
+    visible: Rect,
+    point: Option<Point>,
+) -> Painter<'a> {
     let visible = Rect::new(
         finite(visible.x),
         finite(visible.y),
@@ -48,15 +66,28 @@ pub fn paint(r: &LayoutResult, fonts: &FontContext, visible: Rect) -> DisplayLis
         r,
         t: &r.tree,
         list: DisplayList::new(),
-        visible: Rect::new(0.0, 0.0, visible.width, visible.height),
+        visible: match point {
+            Some(p) => around(p),
+            None => Rect::new(0.0, 0.0, visible.width, visible.height),
+        },
         origin: Point::new(visible.x, visible.y),
+        port: Rect::new(0.0, 0.0, visible.width, visible.height),
+        turned: 0,
+        probe: point.map(Probe::new),
         fonts,
         texts: r.texts.borrow_mut(),
         glyphs: Vec::new(),
     };
-    p.canvas(p.visible);
+    if p.probe.is_none() {
+        p.canvas(p.visible);
+    }
     p.atomic(0, -visible.x, -visible.y);
-    p.list
+    p
+}
+
+/// The part that matters when looking for a point.
+fn around(p: Point) -> Rect {
+    Rect::new(p.x - 0.5, p.y - 0.5, 1.0, 1.0)
 }
 
 impl<'a> Painter<'a> {
@@ -66,6 +97,11 @@ impl<'a> Painter<'a> {
 
     pub fn font(&mut self, style: u32) -> FontInfo {
         self.texts.info(style, &self.r.styles, self.fonts)
+    }
+
+    pub fn shape(&mut self, style: u32, rtl: bool, text: &str) -> crate::text::Shaped {
+        let info = self.texts.index(style, &self.r.styles, self.fonts);
+        self.texts.shape(info, rtl, text, self.fonts)
     }
 
     /// Used border and padding widths.
@@ -141,8 +177,26 @@ impl<'a> Painter<'a> {
             (r.width - by[1] - by[3]).max(0.0),
             (r.height - by[0] - by[2]).max(0.0),
         );
+        if let Some(p) = &mut self.probe {
+            return p.enter(area);
+        }
         self.list
             .push_clip_rounded_rect(area, inner_radii(radii(st, r), by));
+    }
+
+    fn unclip(&mut self) {
+        match &mut self.probe {
+            Some(p) => p.leave(),
+            None => self.list.pop_clip(),
+        }
+    }
+
+    /// The scroll offset of a box.
+    fn scrolled(&self, id: u32) -> Point {
+        if self.r.scrolled.is_empty() {
+            return Point::new(0.0, 0.0);
+        }
+        self.r.scroll_of(id)
     }
 
     // ----- layers -----
@@ -158,10 +212,16 @@ impl<'a> Painter<'a> {
     /// Paints a positioned box or stacking context; `x`, `y` is the corner of
     /// its owner.
     fn layer(&mut self, l: &Layer, x: f32, y: f32) {
+        let id = l.id;
+        // Scrolling between the stacking context and the box.
+        let moved = match self.r.scrolled.is_empty() {
+            true => Point::new(0.0, 0.0),
+            false => self.moved(l),
+        };
+        let (x, y) = (x - moved.x, y - moved.y);
         if y + l.top > self.visible.bottom() || y + l.bottom < self.visible.y {
             return;
         }
-        let id = l.id;
         let b = *self.t.b(id);
         let st = self.st(id);
         let (x, y) = if self.pinned(id) {
@@ -169,6 +229,13 @@ impl<'a> Painter<'a> {
         } else {
             let (dx, dy) = self.t.offset_to(id, l.owner);
             (x + dx, y + dy)
+        };
+        let fixed = (x, y);
+        let (x, y) = if st.layout.position == Position::Sticky {
+            let d = self.stuck(id, x, y);
+            (x + d.x, y + d.y)
+        } else {
+            (x, y)
         };
         let r = self.rect(id, x, y);
         let context = stacks(st, is_item(self.t, id));
@@ -178,7 +245,7 @@ impl<'a> Painter<'a> {
         {
             return;
         }
-        let clips = self.ancestor_clips(l, x, y);
+        let clips = self.ancestor_clips(l, fixed.0, fixed.1);
         for (id, r) in clips.iter().rev() {
             self.clip(*id, *r);
         }
@@ -188,12 +255,17 @@ impl<'a> Painter<'a> {
             let (left, top) = (v(&c.left, 0.0), v(&c.top, 0.0));
             let (right, bottom) = (v(&c.right, r.width), v(&c.bottom, r.height));
             let (w, h) = ((right - left).max(0.0), (bottom - top).max(0.0));
-            self.list
-                .push_clip_rect(Rect::new(r.x + left, r.y + top, w, h));
+            let area = Rect::new(r.x + left, r.y + top, w, h);
+            match &mut self.probe {
+                Some(p) => p.enter(area),
+                None => self.list.push_clip_rect(area),
+            }
             cut = true;
         }
         let opacity = st.rare.opacity;
-        if opacity > 0.0 {
+        if self.probe.is_some() {
+            self.look_into(id, x, y, r);
+        } else if opacity > 0.0 {
             if opacity < 1.0 {
                 self.list.push_opacity(opacity);
             }
@@ -204,7 +276,9 @@ impl<'a> Painter<'a> {
                 // Everything inside is recorded; the painter culls again.
                 let all = Rect::new(-1e7, -1e7, 2e7, 2e7);
                 let visible = std::mem::replace(&mut self.visible, all);
+                self.turned += 1;
                 self.atomic(id, x, y);
+                self.turned -= 1;
                 self.visible = visible;
                 self.list.pop_transform();
             }
@@ -213,11 +287,152 @@ impl<'a> Painter<'a> {
             }
         }
         if cut {
-            self.list.pop_clip();
+            self.unclip();
         }
         for _ in clips {
-            self.list.pop_clip();
+            self.unclip();
         }
+    }
+
+    /// Looks for the point in a layer.
+    fn look_into(&mut self, id: u32, x: f32, y: f32, r: Rect) {
+        let st = self.st(id);
+        let Some(point) = self.probe.as_ref().map(|p| p.point) else {
+            return;
+        };
+        if st.rare.transform.is_empty() {
+            return self.atomic(id, x, y);
+        }
+        let Some(inner) = crate::hit::undo(&transform(st, r), point) else {
+            return;
+        };
+        let visible = std::mem::replace(&mut self.visible, around(inner));
+        self.turned += 1;
+        if let Some(p) = &mut self.probe {
+            p.point = inner;
+        }
+        self.atomic(id, x, y);
+        if let Some(p) = &mut self.probe {
+            p.point = point;
+        }
+        self.turned -= 1;
+        self.visible = visible;
+    }
+
+    /// Sum of the scroll offsets of the boxes between a layer and its
+    /// stacking context that it scrolls with.
+    fn moved(&self, l: &Layer) -> Point {
+        let mut out = Point::new(0.0, 0.0);
+        let mut at = l.id;
+        loop {
+            at = self.holder(at, l.owner);
+            if at == NONE {
+                return out;
+            }
+            if self.t.b(at).has(CLIP) {
+                let s = self.scrolled(at);
+                (out.x, out.y) = (out.x + s.x, out.y + s.y);
+            }
+        }
+    }
+
+    /// The box whose clipping and scrolling applies to `id` next; `NONE` if
+    /// there is none before `owner`.
+    fn holder(&self, id: u32, owner: u32) -> u32 {
+        let position = self.st(id).layout.position;
+        let mut p = self.t.b(id).parent;
+        while p != NONE && p != owner {
+            let st = self.st(p);
+            let turns = !st.rare.transform.is_empty();
+            let holds = match position {
+                Position::Absolute => st.layout.position != Position::Static || turns,
+                Position::Fixed => turns,
+                _ => true,
+            };
+            if holds {
+                return p;
+            }
+            p = self.t.b(p).parent;
+        }
+        NONE
+    }
+
+    /// How far a sticky box at (`x`, `y`) moves to stay in view.
+    fn stuck(&self, id: u32, x: f32, y: f32) -> Point {
+        let t = self.t;
+        let b = *t.b(id);
+        // The nearest box that scrolls.
+        let mut port = self.port;
+        let mut p = t.frame_of(id);
+        while p != NONE && !(t.b(p).has(CLIP) && crate::finish::scrolls(self.st(p))) {
+            p = t.frame_of(p);
+        }
+        if p != NONE {
+            let (dx, dy) = t.offset_to(id, p);
+            let s = self.scrolled(p);
+            let k = t.b(p);
+            let by = self.edges(p).border;
+            port = Rect::new(
+                x - dx + s.x + by[3],
+                y - dy + s.y + by[0],
+                k.w - by[1] - by[3],
+                k.h - by[0] - by[2],
+            );
+        } else if self.turned > 0 {
+            return Point::new(0.0, 0.0);
+        }
+        // It stays inside its containing block.
+        let mut c = t.frame_of(id);
+        while c != NONE && matches!(t.b(c).kind, Kind::Row | Kind::RowGroup) {
+            c = t.frame_of(c);
+        }
+        if c == NONE {
+            return Point::new(0.0, 0.0);
+        }
+        let (dx, dy) = t.offset_to(id, c);
+        let (k, e) = (t.b(c), self.edges(c));
+        let all = |i: usize| e.border[i] + e.padding[i];
+        let st = self.st(id);
+        let margin = st.margin();
+        let m = |v: &LengthOrAuto| v.resolve(k.w).unwrap_or(0.0);
+        let inset = st.inset();
+        let axis =
+            |at: f32, size: f32, port: (f32, f32), hold: (f32, f32), i: [&LengthOrAuto; 2]| {
+                let start = i[0].resolve(port.1 - port.0);
+                let end = i[1].resolve(port.1 - port.0);
+                let mut to = at;
+                if let Some(v) = end {
+                    to = to.min(port.1 - v - size);
+                }
+                if let Some(v) = start {
+                    to = to.max(port.0 + v);
+                }
+                // The margins at both ends count only as far as there is room.
+                to.max(hold.0.min(at)).min((hold.1 - size).max(at)) - at
+            };
+        let (cx, cy) = (x - dx, y - dy);
+        Point::new(
+            axis(
+                x,
+                b.w,
+                (port.x, port.right()),
+                (
+                    cx + all(3) + m(margin.left),
+                    cx + k.w - all(1) - m(margin.right),
+                ),
+                [inset.left, inset.right],
+            ),
+            axis(
+                y,
+                b.h,
+                (port.y, port.bottom()),
+                (
+                    cy + all(0) + m(margin.top),
+                    cy + k.h - all(2) - m(margin.bottom),
+                ),
+                [inset.top, inset.bottom],
+            ),
+        )
     }
 
     /// Fixed to the viewport, not to a transformed ancestor.
@@ -262,6 +477,8 @@ impl<'a> Painter<'a> {
                 if p == frame {
                     let k = self.t.b(p);
                     if holds && k.has(CLIP) {
+                        let s = self.scrolled(p);
+                        (fx, fy) = (fx + s.x, fy + s.y);
                         out.push((p, Rect::new(fx, fy, k.w, k.h)));
                     }
                     (fx, fy) = (fx - k.x, fy - k.y);
@@ -292,6 +509,11 @@ impl<'a> Painter<'a> {
             if clip {
                 self.clip(id, r);
             }
+            let s = match clip {
+                true => self.scrolled(id),
+                false => Point::new(0.0, 0.0),
+            };
+            let (x, y) = (x - s.x, y - s.y);
             let below = layers.partition_point(|l| l.z < 0);
             for l in &layers[..below] {
                 self.layer(l, x, y);
@@ -301,7 +523,7 @@ impl<'a> Painter<'a> {
                 self.layer(l, x, y);
             }
             if clip {
-                self.list.pop_clip();
+                self.unclip();
             }
             if self.st(id).rare.outline_width > 0.0 {
                 self.outline(id, r);
@@ -369,10 +591,11 @@ impl<'a> Painter<'a> {
     /// Text, pictures and other foreground content.
     fn content(&mut self, id: u32, x: f32, y: f32) {
         let b = *self.t.b(id);
-        if b.has(MARKER) {
+        if b.has(MARKER) && self.probe.is_none() {
             self.marker(id, x, y);
         }
-        let shown = self.st(id).text.visibility == Visibility::Visible;
+        let seen = self.st(id).text.visibility == Visibility::Visible;
+        let shown = seen && self.probe.is_none();
         match b.kind {
             Kind::Replaced => {
                 if shown {
@@ -388,7 +611,7 @@ impl<'a> Painter<'a> {
                     let k = *self.t.b(b.first);
                     self.clip(id, self.rect(id, x, y));
                     self.content(b.first, x + k.x, y + k.y);
-                    self.list.pop_clip();
+                    self.unclip();
                 }
                 return;
             }
@@ -413,8 +636,9 @@ impl<'a> Painter<'a> {
             if k.has(CLIP) {
                 if intersect(r, self.visible).is_some() {
                     self.clip(at, r);
-                    deep(|| self.inside(at, kx, ky));
-                    self.list.pop_clip();
+                    let s = self.scrolled(at);
+                    deep(|| self.inside(at, kx - s.x, ky - s.y));
+                    self.unclip();
                 }
             } else {
                 deep(|| self.content(at, kx, ky));
@@ -502,6 +726,11 @@ impl<'a> Painter<'a> {
             return;
         };
         let info = self.texts.index(b.style, &self.r.styles, self.fonts);
+        if self.probe.is_some() {
+            let font = self.font(b.style);
+            let r = Rect::new(x, y - font.ascent, f.w, font.ascent + font.descent);
+            return self.touch(f.id, r, Some((*f, x)));
+        }
         let y = y.round();
         let fade = self.inline_opacity(f.id);
         let dim = |mut c: Color| {

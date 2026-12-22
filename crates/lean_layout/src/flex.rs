@@ -589,10 +589,8 @@ impl<'a> Engine<'a> {
             .map(|&c| (c, self.item_style(c, grid, Some(cw), ch)))
             .collect();
         let input = LayoutInput {
-            run_mode: match full {
-                true => RunMode::PerformLayout,
-                false => RunMode::ComputeSize,
-            },
+            // Only this gives baselines.
+            run_mode: RunMode::PerformLayout,
             sizing_mode: SizingMode::ContentSize,
             axis: RequestedAxis::Both,
             known_dimensions: taffy::Size {
@@ -616,7 +614,9 @@ impl<'a> Engine<'a> {
                 end: false,
             },
         };
+        let dry = std::mem::replace(&mut self.dry, !full);
         let out = self.run_taffy(style, items, grid, input);
+        self.dry = dry;
         if full {
             let cb = Cb { w: cw, h: ch };
             for c in list {
@@ -699,8 +699,9 @@ impl<'a> Engine<'a> {
             }
         };
         let w = finite(w).max(0.0);
-        let full = input.run_mode == RunMode::PerformLayout;
-        if !full && input.axis == RequestedAxis::Horizontal {
+        let place = input.run_mode == RunMode::PerformLayout;
+        let full = place && !self.dry;
+        if !place && input.axis == RequestedAxis::Horizontal {
             return output(w, 0.0, None, None);
         }
         self.natural = !own && known.height.is_none();

@@ -56,7 +56,7 @@ impl FontInfo {
     }
 }
 
-type Shaped = Rc<[ShapedRun]>;
+pub type Shaped = Rc<[ShapedRun]>;
 
 struct Entry {
     info: u32,
@@ -135,6 +135,9 @@ impl TextCache {
 
     /// Index of the font info for a style.
     pub fn index(&mut self, style: u32, styles: &[Rc<ComputedStyle>], fonts: &FontContext) -> u32 {
+        if self.by_style.len() < styles.len() {
+            self.by_style.resize(styles.len(), NONE);
+        }
         let known = self.by_style[style as usize];
         if known != NONE {
             return known;

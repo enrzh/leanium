@@ -12,7 +12,7 @@ use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_style::{
     BackgroundImage, ComputedStyle, Content, ContentItem, Display, Float, LengthOrAuto,
     LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Rgba, Size, StyleMap,
-    TextTransform, WhiteSpace, ZIndex,
+    TextStyle, TextTransform, WhiteSpace, ZIndex,
 };
 
 use crate::boxes::*;
@@ -31,13 +31,35 @@ pub struct Built {
     pub images: HashMap<Rc<str>, ResolvedImage>,
     pub root: u32,
     pub body: u32,
+    pub derived: Derived,
+    pub counted: Vec<u32>,
+}
+
+/// Anonymous styles by parent style and variant.
+pub type Derived = HashMap<(u32, u8), u32>;
+
+/// What is needed to build a single element of a page again.
+pub struct Part<'a> {
+    pub tree: &'a mut Tree,
+    pub styles: &'a mut Vec<Rc<ComputedStyle>>,
+    pub derived: &'a mut Derived,
+    /// Positions in `styles` by address.
+    pub known: &'a mut HashMap<usize, u32>,
+    pub counted: &'a mut Vec<u32>,
+    pub root: u32,
+    pub body: u32,
+    /// The box that gets the element's box as its only child.
+    pub parent: u32,
+    /// The number of the element if it is a list item.
+    pub number: Option<i32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Class {
     Inline,
-    /// Floats and absolutely positioned boxes.
+    /// Absolutely positioned boxes.
     Oof,
+    Float,
     Block,
     Part(Kind),
     Caption,
@@ -99,9 +121,19 @@ struct Builder<'a> {
     images: &'a dyn ImageResolver,
     tree: Tree,
     styles: Vec<Rc<ComputedStyle>>,
-    /// Anonymous styles by parent style and variant.
-    derived: HashMap<(u32, u8), u32>,
-    pseudo: HashMap<usize, u32>,
+    derived: Derived,
+    /// Styles of pseudo-elements, or of everything when `part` is set.
+    known: HashMap<usize, u32>,
+    /// Elements with counters.
+    counted: Vec<u32>,
+    /// Only one element is built.
+    part: bool,
+    /// Its number as a list item.
+    number: Option<i32>,
+    /// Something depends on what comes before the element, or the other way
+    /// around, so it cannot be built alone.
+    entangled: bool,
+    depth: usize,
     ctx: Vec<Ctx>,
     frames: Vec<Frame>,
     counters: Vec<Counter>,
@@ -111,23 +143,89 @@ struct Builder<'a> {
     body: u32,
 }
 
-pub fn build(doc: &Document, map: &StyleMap, images: &dyn ImageResolver) -> Built {
-    let mut b = Builder {
-        doc,
-        map,
-        images,
-        tree: Tree::default(),
-        styles: map.styles().to_vec(),
-        derived: HashMap::new(),
-        pseudo: HashMap::new(),
-        ctx: Vec::new(),
-        frames: Vec::new(),
-        counters: Vec::new(),
-        quotes: 0,
-        spare: Vec::new(),
-        root: NONE,
-        body: NONE,
+impl<'a> Builder<'a> {
+    fn new(doc: &'a Document, map: &'a StyleMap, images: &'a dyn ImageResolver) -> Self {
+        Builder {
+            doc,
+            map,
+            images,
+            tree: Tree::default(),
+            styles: Vec::new(),
+            derived: HashMap::new(),
+            known: HashMap::new(),
+            counted: Vec::new(),
+            part: false,
+            number: None,
+            entangled: false,
+            depth: 0,
+            ctx: Vec::new(),
+            frames: Vec::new(),
+            counters: Vec::new(),
+            quotes: 0,
+            spare: Vec::new(),
+            root: NONE,
+            body: NONE,
+        }
+    }
+}
+
+/// Builds the box of one block-level element inside `p.parent`, which must be
+/// a block container with block-level children. Returns false if the element
+/// cannot be built alone. Whatever happens, `first` of the parent is
+/// overwritten.
+pub fn build_part(
+    doc: &Document,
+    map: &StyleMap,
+    images: &dyn ImageResolver,
+    p: Part,
+    node: NodeId,
+) -> bool {
+    let Some(outer) = doc.parent(node) else {
+        return false;
     };
+    let mut b = Builder::new(doc, map, images);
+    b.part = true;
+    b.number = p.number;
+    b.tree = std::mem::take(p.tree);
+    b.styles = std::mem::take(p.styles);
+    b.derived = std::mem::take(p.derived);
+    b.known = std::mem::take(p.known);
+    b.counted = std::mem::take(p.counted);
+    (b.root, b.body) = (p.root, p.body);
+    let mut at = p.parent;
+    while at != NONE {
+        b.depth += 1;
+        at = b.tree.b(at).parent;
+    }
+    let rec = *b.tree.b(p.parent);
+    b.tree.m(p.parent).first = NONE;
+    let mut ctx = Ctx::new(p.parent, rec.style, rec.kind);
+    ctx.mode = Mode::Block;
+    b.ctx.push(ctx);
+    let deco = b.outer_decorations(outer);
+    b.frames.push(Frame {
+        node: outer,
+        child: None,
+        style: rec.style,
+        deco,
+        ctx: false,
+        list: None,
+    });
+    b.element(node, deco);
+    b.run(1);
+    b.entangled |= b.quotes != 0;
+    let ok = !b.entangled && b.ctx.len() == 1;
+    *p.tree = b.tree;
+    *p.styles = b.styles;
+    *p.derived = b.derived;
+    *p.known = b.known;
+    *p.counted = b.counted;
+    ok
+}
+
+pub fn build(doc: &Document, map: &StyleMap, images: &dyn ImageResolver) -> Built {
+    let mut b = Builder::new(doc, map, images);
+    b.styles = map.styles().to_vec();
     // Box 0 is the initial containing block.
     let mut initial = ComputedStyle::default();
     Rc::make_mut(&mut initial.layout).display = Display::Block;
@@ -139,16 +237,19 @@ pub fn build(doc: &Document, map: &StyleMap, images: &dyn ImageResolver) -> Buil
     b.ctx.push(Ctx::new(0, style, Kind::Block));
     if let Some(root) = doc.document_element() {
         b.element(root, NONE);
-        b.run();
+        b.run(0);
     }
     b.close_ctx();
-    let images = b.style_images();
+    let mut images = HashMap::new();
+    style_images(&b.styles, b.images, &mut images);
     Built {
         tree: b.tree,
         styles: b.styles,
         images,
         root: b.root,
         body: b.body,
+        derived: b.derived,
+        counted: b.counted,
     }
 }
 
@@ -227,8 +328,52 @@ impl<'a> Builder<'a> {
         self.styles[i as usize].clone()
     }
 
-    fn run(&mut self) {
-        while let Some(f) = self.frames.last_mut() {
+    /// The position of a style in `styles`.
+    fn intern(&mut self, st: &Rc<ComputedStyle>) -> u32 {
+        let key = Rc::as_ptr(st) as usize;
+        if let Some(&i) = self.known.get(&key) {
+            return i;
+        }
+        let i = push(&mut self.styles, st.clone());
+        self.known.insert(key, i);
+        i
+    }
+
+    /// The decorations that apply to the content of an element.
+    fn outer_decorations(&mut self, node: NodeId) -> u32 {
+        let mut path = Vec::new();
+        let mut at = Some(node);
+        while let Some(n) = at {
+            if let Some(st) = self.map.get(n) {
+                path.push(st.clone());
+            }
+            let quotes = |st: &Rc<ComputedStyle>| match &st.rare.content {
+                Content::Items(i) => i.contains(&ContentItem::OpenQuote),
+                _ => false,
+            };
+            self.entangled |= self.map.before(n).is_some_and(quotes);
+            at = self.doc.parent(n);
+        }
+        let mut deco = NONE;
+        for st in path.iter().rev() {
+            if apart(st) {
+                deco = NONE;
+            }
+            if decorates(st) {
+                let style = self.intern(st);
+                let parent = deco;
+                deco = push(&mut self.tree.decos, Deco { parent, style });
+            }
+        }
+        deco
+    }
+
+    /// Works until only `rest` elements are open.
+    fn run(&mut self, rest: usize) {
+        while self.frames.len() > rest {
+            let Some(f) = self.frames.last_mut() else {
+                break;
+            };
             let Some(c) = f.child else {
                 self.close_element();
                 continue;
@@ -256,9 +401,11 @@ impl<'a> Builder<'a> {
     // ----- elements -----
 
     fn element(&mut self, node: NodeId, deco: u32) {
-        let Some(style) = self.map.style_index(node) else {
-            return;
+        let found = match self.part {
+            true => self.map.get(node).map(|st| self.intern(st)),
+            false => self.map.style_index(node),
         };
+        let Some(style) = found else { return };
         let st = self.st(style);
         let display = st.layout.display;
         if display == Display::None {
@@ -266,7 +413,7 @@ impl<'a> Builder<'a> {
         }
         let tag = self.doc.tag(node).unwrap_or(a::DIV);
         let html = self.doc.is_html_element(node);
-        self.count(&st);
+        self.count(&st, node);
         let list = if html && matches!(tag, a::OL | a::UL | a::MENU | a::DIR) {
             Some(self.list_start(node, tag == a::OL))
         } else {
@@ -274,13 +421,8 @@ impl<'a> Builder<'a> {
         };
 
         let is_root = self.root == NONE;
-        let d = &st.rare.text_decoration_line;
-        let own = d.underline || d.overline || d.line_through;
-        let apart = st.layout.float != Float::None
-            || matches!(st.layout.position, Position::Absolute | Position::Fixed)
-            || (display.is_inline_level() && display != Display::Inline);
-        let mut deco = if apart { NONE } else { deco };
-        if own {
+        let mut deco = if apart(&st) { NONE } else { deco };
+        if decorates(&st) {
             deco = push(
                 &mut self.tree.decos,
                 Deco {
@@ -307,7 +449,8 @@ impl<'a> Builder<'a> {
             return;
         }
         // Table columns only carry sizes.
-        if self.ctx.len() >= MAX_DEPTH {
+        if self.ctx.len() + self.depth >= MAX_DEPTH {
+            self.entangled |= self.part;
             self.enter(node, style, deco, false, list);
             return;
         }
@@ -845,7 +988,7 @@ impl<'a> Builder<'a> {
         let out = rec.flags & ABS != 0;
         let id = push(&mut self.tree.boxes, rec);
         if out {
-            self.tree.abs.push(id);
+            self.tree.abs.push(Abs { id, x: 0.0, y: 0.0 });
         }
         if pct && !out {
             let at = if self.tree.b(parent).kind == Kind::Inline {
@@ -945,6 +1088,7 @@ impl<'a> Builder<'a> {
     fn place(&mut self, class: Class) -> usize {
         // Each round opens or closes an anonymous box; the longest chain is
         // table, row, cell.
+        let out = matches!(class, Class::Oof | Class::Float);
         for _ in 0..16 {
             let b = self.base();
             let (kind, anon, mode) = (self.ctx[b].kind, self.ctx[b].anon, self.ctx[b].mode);
@@ -994,7 +1138,7 @@ impl<'a> Builder<'a> {
             if flexish {
                 match class {
                     Class::Inline => self.push_anon(b, Kind::Block),
-                    Class::Oof | Class::Block => return b,
+                    Class::Oof | Class::Float | Class::Block => return b,
                     _ => {
                         self.push_anon(b, Kind::Table);
                     }
@@ -1002,14 +1146,14 @@ impl<'a> Builder<'a> {
                 continue;
             }
             // A block container.
-            if class == Class::Inline || class == Class::Oof {
+            if class == Class::Inline || out {
                 if b + 1 < self.ctx.len() {
                     self.materialize(b);
                     let b = self.base();
                     self.ctx[b].has_inline = true;
                     return self.ctx.len() - 1;
                 }
-                if class == Class::Oof {
+                if out {
                     return b;
                 }
                 if mode == Mode::Block {
@@ -1165,23 +1309,7 @@ impl<'a> Builder<'a> {
     // ----- styles -----
 
     fn derive(&mut self, style: u32, variant: u8) -> u32 {
-        if let Some(&i) = self.derived.get(&(style, variant)) {
-            return i;
-        }
-        let parent = &self.styles[style as usize];
-        let mut st = parent.anonymous_child(match variant {
-            TABLE => Display::Table,
-            ROW => Display::TableRow,
-            CELL => Display::TableCell,
-            INLINE => Display::Inline,
-            _ => Display::Block,
-        });
-        if variant == GRAY {
-            Rc::make_mut(&mut st.text).color = Rgba::rgb(117, 117, 117);
-        }
-        let i = push(&mut self.styles, Rc::new(st));
-        self.derived.insert((style, variant), i);
-        i
+        derive(&mut self.styles, &mut self.derived, style, variant)
     }
 
     // ----- generated content -----
@@ -1194,16 +1322,8 @@ impl<'a> Builder<'a> {
         if st.layout.display == Display::None {
             return;
         }
-        let key = Rc::as_ptr(st) as usize;
-        let style = match self.pseudo.get(&key) {
-            Some(&i) => i,
-            None => {
-                let i = push(&mut self.styles, st.clone());
-                self.pseudo.insert(key, i);
-                i
-            }
-        };
-        self.count(st);
+        let style = self.intern(st);
+        self.count(st, node);
         let boxed = st.layout.display != Display::Contents && self.ctx.len() < MAX_DEPTH;
         if boxed {
             self.open(box_kind(st.layout.display), class_of(st), style, None, 0);
@@ -1239,11 +1359,13 @@ impl<'a> Builder<'a> {
                     }
                 }
                 ContentItem::Counter(name, kind) => {
+                    self.entangled |= self.part;
                     let v = self.counter(name).unwrap_or(0);
                     let t = ordinal(v, kind);
                     self.text(&t, style, deco, None);
                 }
                 ContentItem::Counters(name, sep, kind) => {
+                    self.entangled |= self.part;
                     let t: Vec<String> = self
                         .counters
                         .iter()
@@ -1267,6 +1389,7 @@ impl<'a> Builder<'a> {
                     self.text(q, style, deco, None);
                 }
                 ContentItem::CloseQuote => {
+                    self.entangled |= self.part && self.quotes == 0;
                     self.quotes = self.quotes.saturating_sub(1);
                     let q = if self.quotes == 0 {
                         "\u{201D}"
@@ -1285,7 +1408,12 @@ impl<'a> Builder<'a> {
     }
 
     /// Applies `counter-reset` and `counter-increment`.
-    fn count(&mut self, st: &ComputedStyle) {
+    fn count(&mut self, st: &ComputedStyle, node: NodeId) {
+        if st.rare.counter_reset.is_empty() && st.rare.counter_increment.is_empty() {
+            return;
+        }
+        self.entangled |= self.part;
+        self.counted.push(node.index() as u32);
         let depth = self.frames.len();
         for c in st.rare.counter_reset.iter() {
             match self
@@ -1345,8 +1473,15 @@ impl<'a> Builder<'a> {
             .find(|&i| self.frames[i].list.is_some())
             .or(n.checked_sub(1));
         let mut value = 1;
+        let t = self.styles[style as usize].text.clone();
         if let Some(i) = owner {
-            let (next, step) = self.frames[i].list.unwrap_or((1, 1));
+            let (mut next, step) = self.frames[i].list.unwrap_or((1, 1));
+            if self.part && i == 0 {
+                match self.number.take() {
+                    Some(n) if self.frames.len() == 1 => next = n,
+                    _ => self.entangled |= numbered(&t),
+                }
+            }
             value = self
                 .doc
                 .attr(node, a::VALUE)
@@ -1355,7 +1490,6 @@ impl<'a> Builder<'a> {
                 .unwrap_or(next);
             self.frames[i].list = Some((value.saturating_add(step), step));
         }
-        let t = self.styles[style as usize].text.clone();
         let inside = t.list_style_position == ListStylePosition::Inside;
         let id = self.top().id;
         let image = t
@@ -1395,29 +1529,64 @@ impl<'a> Builder<'a> {
         self.tree.m(id).flags |= MARKER;
         self.tree.markers.push(Marker {
             id,
+            value,
             kind,
             baseline: 0.0,
         });
     }
+}
 
-    // ----- images in styles -----
-
-    fn style_images(&self) -> HashMap<Rc<str>, ResolvedImage> {
-        let mut out = HashMap::new();
-        for st in &self.styles {
-            let layers = st.visual.background_image.iter();
-            for layer in layers.chain(st.rare.mask_image.iter()) {
-                if let BackgroundImage::Url(u) = layer {
-                    if !out.contains_key(u) {
-                        if let Some(i) = self.images.url_image(u) {
-                            out.insert(u.clone(), i);
-                        }
+/// Finds the pictures of backgrounds and masks.
+pub fn style_images(
+    styles: &[Rc<ComputedStyle>],
+    images: &dyn ImageResolver,
+    out: &mut HashMap<Rc<str>, ResolvedImage>,
+) {
+    for st in styles {
+        let layers = st.visual.background_image.iter();
+        for layer in layers.chain(st.rare.mask_image.iter()) {
+            if let BackgroundImage::Url(u) = layer {
+                if !out.contains_key(u) {
+                    if let Some(i) = images.url_image(u) {
+                        out.insert(u.clone(), i);
                     }
                 }
             }
         }
-        out
     }
+}
+
+/// Decorations of ancestors do not apply inside.
+fn apart(st: &ComputedStyle) -> bool {
+    let l = &*st.layout;
+    l.float != Float::None
+        || matches!(l.position, Position::Absolute | Position::Fixed)
+        || (l.display.is_inline_level() && l.display != Display::Inline)
+}
+
+/// Whether the element draws a line at its text.
+pub fn decorates(st: &ComputedStyle) -> bool {
+    let d = &st.rare.text_decoration_line;
+    d.underline || d.overline || d.line_through
+}
+
+/// Whether the marker of a list item shows its number.
+pub fn numbered(t: &TextStyle) -> bool {
+    !matches!(
+        t.list_style_type,
+        ListStyleType::None
+            | ListStyleType::Disc
+            | ListStyleType::Circle
+            | ListStyleType::Square
+            | ListStyleType::DisclosureOpen
+            | ListStyleType::DisclosureClosed
+            | ListStyleType::String(_)
+    )
+}
+
+/// Whether the element gets one block-level box in normal flow.
+pub fn is_block(st: &ComputedStyle) -> bool {
+    class_of(st) == Class::Block && st.layout.display != Display::None
 }
 
 const BLOCK: u8 = 0;
@@ -1447,8 +1616,11 @@ fn box_kind(d: Display) -> Kind {
 
 fn class_of(st: &ComputedStyle) -> Class {
     let l = &*st.layout;
-    if l.float != Float::None || matches!(l.position, Position::Absolute | Position::Fixed) {
+    if matches!(l.position, Position::Absolute | Position::Fixed) {
         return Class::Oof;
+    }
+    if l.float != Float::None {
+        return Class::Float;
     }
     if l.display.is_inline_level() {
         return Class::Inline;
@@ -1601,4 +1773,30 @@ pub fn ordinal(value: i32, kind: &ListStyleType) -> String {
         ListStyleType::Decimal | ListStyleType::Named(_) => None,
     };
     special.unwrap_or_else(|| value.to_string())
+}
+
+/// The style of an anonymous box, or of placeholder text.
+pub fn derive(
+    styles: &mut Vec<Rc<ComputedStyle>>,
+    derived: &mut Derived,
+    style: u32,
+    variant: u8,
+) -> u32 {
+    if let Some(&i) = derived.get(&(style, variant)) {
+        return i;
+    }
+    let parent = &styles[style as usize];
+    let mut st = parent.anonymous_child(match variant {
+        TABLE => Display::Table,
+        ROW => Display::TableRow,
+        CELL => Display::TableCell,
+        INLINE => Display::Inline,
+        _ => Display::Block,
+    });
+    if variant == GRAY {
+        Rc::make_mut(&mut st.text).color = Rgba::rgb(117, 117, 117);
+    }
+    let i = push(styles, Rc::new(st));
+    derived.insert((style, variant), i);
+    i
 }

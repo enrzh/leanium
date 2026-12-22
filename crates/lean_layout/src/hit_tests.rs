@@ -1,0 +1,197 @@
+//! Tests of hit testing, scrolling and selections.
+
+use lean_dom::NodeId;
+use lean_paint::{Command, Point, Rect};
+use lean_style::Cursor;
+
+use crate::tests::{fonts, page, Page};
+use crate::{HitResult, TextPosition};
+
+const VIEW: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
+
+fn find(p: &Page, id: &str) -> NodeId {
+    let mut all = p.doc.descendants(p.doc.root());
+    all.find(|n| p.doc.attr_by_name(*n, "id") == Some(id))
+        .unwrap()
+}
+
+fn hit_in(p: &Page, view: Rect, x: f32, y: f32) -> Option<HitResult> {
+    p.out.hit_test(&p.doc, &fonts(), view, Point::new(x, y))
+}
+
+fn hit(p: &Page, x: f32, y: f32) -> HitResult {
+    hit_in(p, VIEW, x, y).unwrap()
+}
+
+fn id_at(p: &Page, x: f32, y: f32) -> String {
+    let node = hit(p, x, y).node;
+    p.doc.attr_by_name(node, "id").unwrap_or("").to_owned()
+}
+
+/// Rectangles filled with a color, as seen in a list.
+fn fills(p: &Page, view: Rect, red: u8) -> Vec<Rect> {
+    let list = p.out.display_list(&fonts(), view);
+    let of = |c: &Command| match c {
+        Command::FillRect(r, c) if c.r == red => Some(*r),
+        _ => None,
+    };
+    list.commands().iter().filter_map(of).collect()
+}
+
+#[test]
+fn finds_what_is_on_top() {
+    let p = page(
+        "<style>body{margin:0}div{position:absolute;width:100px;height:100px}</style>
+         <div id=a style='left:0;top:0'></div>
+         <div id=b style='left:50px;top:0;z-index:1'></div>
+         <div id=c style='left:50px;top:50px'></div>
+         <div id=d style='left:0;top:200px;pointer-events:none'></div>
+         <div id=e style='left:0;top:300px;visibility:hidden'></div>
+         <div id=f style='left:200px;top:0;transform:translate(100px,0) scale(.5)'></div>
+         <div id=g style='left:400px;top:0;overflow:hidden'><p id=h style='height:500px'></div>",
+    );
+    assert_eq!(id_at(&p, 10.0, 10.0), "a");
+    assert_eq!(id_at(&p, 60.0, 60.0), "b");
+    assert_eq!(id_at(&p, 60.0, 120.0), "c");
+    for y in [210.0, 310.0] {
+        assert_eq!(hit(&p, 10.0, y).node, p.doc.document_element().unwrap());
+    }
+    // A quarter of the size, in the middle of where it was moved to.
+    assert_eq!(id_at(&p, 350.0, 50.0), "f");
+    assert_ne!(id_at(&p, 310.0, 50.0), "f");
+    assert_ne!(id_at(&p, 250.0, 50.0), "f");
+    assert_eq!(id_at(&p, 410.0, 50.0), "h");
+    assert_ne!(id_at(&p, 410.0, 150.0), "h");
+    assert!(hit_in(&p, VIEW, f32::NAN, 0.0).is_none());
+}
+
+#[test]
+fn links_cursors_and_text() {
+    let p = page(
+        "<style>body{margin:0;font:16px monospace}</style>
+         <p id=p style='margin:0'>  one   two <a id=l href=x>a <b id=b>link</b></a></p>
+         <p id=q style='margin:0;cursor:move'>move</p><button id=c>ok</button>",
+    );
+    let b = p.out.node_rect(find(&p, "b")).unwrap();
+    let h = hit(&p, b.x + 1.0, b.y + 5.0);
+    assert_eq!(h.node, find(&p, "b"));
+    assert_eq!(h.link_href_node, Some(find(&p, "l")));
+    assert_eq!(h.cursor, Cursor::Pointer);
+    assert_eq!(h.text_offset.unwrap().offset, 0);
+    let w = b.width / 4.0;
+    let h = hit(&p, b.x + 2.0 * w + 1.0, b.y + 5.0);
+    assert_eq!(h.text_offset.unwrap().offset, 2);
+    // Five characters into "one two", behind collapsed spaces.
+    let h = hit(&p, 5.0 * w - 1.0, 8.0);
+    assert_eq!(h.cursor, Cursor::Text);
+    let at = h.text_offset.unwrap();
+    assert_eq!(&p.doc.text(at.node).unwrap()[at.offset..], "wo ");
+    assert_eq!(h.link_href_node, None);
+    let h = hit(&p, 700.0, 8.0);
+    assert_eq!((h.cursor, h.text_offset), (Cursor::Default, None));
+    let q = p.out.node_rect(find(&p, "q")).unwrap();
+    assert_eq!(hit(&p, 5.0, q.y + 5.0).cursor, Cursor::Move);
+}
+
+#[test]
+fn elements_scroll() {
+    let mut p = page(
+        "<style>body{margin:0}</style>
+         <div id=s style='width:100px;height:100px;overflow:auto;border:1px solid'>
+         <p id=a style='margin:0;height:80px;background:#010000'></p>
+         <p id=b style='margin:0;height:80px;background:#020000;position:relative'></p>
+         <p id=c style='margin:0;height:80px'></p></div>
+         <div id=n style='overflow:hidden;height:20px'><p>much<p>more</div>",
+    );
+    let all = p.out.scroll_boxes();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].node, find(&p, "s"));
+    assert_eq!(all[0].rect, Rect::new(1.0, 1.0, 100.0, 100.0));
+    assert_eq!(all[0].content.height, 240.0);
+    assert!(all[0].scroll_y && !all[0].scroll_x);
+    assert!(!all[1].scroll_y && all[1].content.height > 20.0);
+    assert_eq!(id_at(&p, 50.0, 90.0), "b");
+    assert_eq!(hit(&p, 50.0, 90.0).scroll_node, Some(find(&p, "s")));
+    let s = find(&p, "s");
+    let now = p.out.scroll_to(s, Point::new(9.0, 90.0));
+    assert_eq!(now, Point::new(0.0, 90.0));
+    assert!(fills(&p, VIEW, 1).is_empty());
+    assert_eq!(fills(&p, VIEW, 2)[0].y, 1.0 + 80.0 - 90.0);
+    assert_eq!(id_at(&p, 50.0, 60.0), "b");
+    assert_eq!(id_at(&p, 50.0, 90.0), "c");
+    let now = p.out.scroll_to(s, Point::new(0.0, 1e9));
+    assert_eq!(now.y, 140.0);
+    let a = find(&p, "a");
+    assert_eq!(p.out.scroll_to(a, Point::new(0.0, 5.0)).y, 0.0);
+}
+
+#[test]
+fn fixed_and_sticky_follow_the_window() {
+    let mut p = page(
+        "<style>body{margin:0}</style>
+         <div style='height:300px'></div>
+         <div style='height:500px'>
+           <h2 style='position:sticky;top:10px;margin:0;height:50px;background:#010000'></h2>
+         </div>
+         <div style='position:fixed;top:5px;width:9px;height:9px;background:#020000'></div>
+         <div id=s style='height:200px;overflow:scroll'><div style='height:400px'>
+           <b style='position:sticky;bottom:0;top:0;display:block;height:20px;margin-top:30px;
+             background:#030000'></b></div></div>
+         <div style='height:3000px'></div>",
+    );
+    let top = |p: &Page, scroll: f32, red| {
+        fills(p, Rect::new(0.0, scroll, 800.0, 600.0), red)
+            .first()
+            .map(|r| r.y)
+    };
+    assert_eq!(top(&p, 0.0, 1), Some(300.0));
+    assert_eq!(top(&p, 100.0, 1), Some(200.0));
+    assert_eq!(top(&p, 400.0, 1), Some(10.0));
+    // At the end of its container it leaves with it.
+    assert_eq!(top(&p, 780.0, 1), Some(-30.0));
+    for y in [0.0, 1000.0] {
+        assert_eq!(top(&p, y, 2), Some(5.0));
+    }
+    let view = Rect::new(0.0, 400.0, 800.0, 600.0);
+    let node = hit_in(&p, view, 20.0, 15.0).unwrap().node;
+    assert_eq!(p.doc.tag_name(node), Some("h2"));
+    // In a box that scrolls itself.
+    let s = find(&p, "s");
+    assert_eq!(top(&p, 700.0, 3), Some(130.0));
+    p.out.scroll_to(s, Point::new(0.0, 100.0));
+    assert_eq!(top(&p, 700.0, 3), Some(100.0));
+}
+
+#[test]
+fn table_heads_stick() {
+    let rows = "<tr><td>x".repeat(100);
+    let p = page(&format!(
+        "<style>body{{margin:0}}th{{position:sticky;top:0;background:#010000;height:30px}}</style>
+         <table><tr><th>head{rows}</table>"
+    ));
+    let view = Rect::new(0.0, 700.0, 800.0, 600.0);
+    assert_eq!(fills(&p, view, 1)[0].y, 0.0);
+}
+
+#[test]
+fn selections_have_rectangles() {
+    let p = page(
+        "<style>body{margin:0;font:16px monospace}p{margin:0}</style>
+         <p id=a>first line</p><p id=n style='user-select:none'>not this</p><p id=b>last  one</p>",
+    );
+    let text = |id| p.doc.children(find(&p, id)).next().unwrap();
+    let place = |id, offset| TextPosition {
+        node: text(id),
+        offset,
+    };
+    let rects = |a, b| p.out.selection_rects(&p.doc, &fonts(), a, b);
+    let one = rects(place("a", 0), place("a", 10));
+    let w = one[0].width / 10.0;
+    assert_eq!((one.len(), one[0].x, one[0].y), (1, 0.0, 0.0));
+    let two = rects(place("a", 6), place("b", 6));
+    assert_eq!(two, rects(place("b", 6), place("a", 6)));
+    assert_eq!(two.len(), 2, "{two:?}");
+    assert!((two[0].x - 6.0 * w).abs() < 0.1 && (two[0].width - 4.0 * w).abs() < 0.1);
+    assert!(two[1].x == 0.0 && (two[1].width - 5.0 * w).abs() < 0.1);
+    assert!(rects(place("a", 3), place("a", 3)).is_empty());
+}

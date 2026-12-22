@@ -479,8 +479,9 @@ impl Engine<'_> {
     /// Resolves the borders of all tables in the collapsing model. Each
     /// shared border goes to the cell on its left or above it, so tables
     /// have the right size and every line is drawn once.
-    pub fn collapse_borders(&mut self) {
-        let tables: Vec<u32> = (0..self.t.boxes.len() as u32)
+    /// Looks at boxes starting with `from`.
+    pub fn collapse_borders(&mut self, from: u32) {
+        let tables: Vec<u32> = (from..self.t.boxes.len() as u32)
             .filter(|&i| self.t.b(i).kind == Kind::Table && self.collapses(i))
             .collect();
         for id in tables {

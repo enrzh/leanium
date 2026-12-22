@@ -71,6 +71,14 @@ pub const CAPTION: u16 = 1 << 15;
 pub const INDEXED: u8 = 1;
 /// In `BoxRec::extra`: something on a line is painted outside of the line.
 pub const TALL_LINES: u8 = 1 << 1;
+/// In `BoxRec::extra`: a block next to or right below floats that are not its own.
+pub const BESIDE: u8 = 1 << 2;
+/// In `BoxRec::extra`: its block formatting context has floats.
+pub const FLOATED: u8 = 1 << 3;
+/// In `BoxRec::extra`: replaced by an update; not part of the page any more.
+pub const DEAD: u8 = 1 << 4;
+/// In `BoxRec::extra`: more than the box can be scrolled to.
+pub const SPILLS: u8 = 1 << 5;
 
 /// A box. `x`/`y` give the border box relative to the border box of the nearest
 /// ancestor that is not [`Kind::Inline`].
@@ -234,6 +242,8 @@ pub enum MarkerKind {
 #[derive(Clone, Copy, Debug)]
 pub struct Marker {
     pub id: u32,
+    /// The number of the item.
+    pub value: i32,
     pub kind: MarkerKind,
     /// Relative to the list item.
     pub baseline: f32,
@@ -267,6 +277,22 @@ pub struct Layer {
     pub bottom: f32,
 }
 
+/// An absolutely positioned box and its static position.
+#[derive(Clone, Copy, Debug)]
+pub struct Abs {
+    pub id: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// A box whose content can be scrolled, and the size of that content.
+#[derive(Clone, Copy, Debug)]
+pub struct Scroller {
+    pub id: u32,
+    pub w: f32,
+    pub h: f32,
+}
+
 /// A row of neighbouring children of a box and how far up and down their
 /// painting reaches, relative to the box. Long pages are searched by these.
 #[derive(Clone, Copy, Debug)]
@@ -293,8 +319,10 @@ pub struct Tree {
     pub collapsed: Vec<CollapsedBorder>,
     pub layers: Vec<Layer>,
     /// Absolutely positioned boxes, ancestors first.
-    pub abs: Vec<u32>,
+    pub abs: Vec<Abs>,
     pub chunks: Vec<Chunk>,
+    /// Sorted by id.
+    pub scrollers: Vec<Scroller>,
     /// Boxes with [`INDEXED`] and the range of their chunks, sorted by id.
     pub indexes: Vec<(u32, u32, u32)>,
 }
@@ -408,6 +436,7 @@ impl Tree {
             + bytes(&self.layers)
             + bytes(&self.abs)
             + bytes(&self.chunks)
+            + bytes(&self.scrollers)
             + bytes(&self.indexes)
     }
 

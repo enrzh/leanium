@@ -65,7 +65,7 @@ pub fn transform(st: &ComputedStyle, r: Rect) -> Affine {
 
 /// Left, top, right, bottom.
 #[derive(Clone, Copy)]
-struct Reach([f32; 4]);
+pub struct Reach(pub [f32; 4]);
 
 impl Reach {
     const NONE: Reach = Reach([
@@ -118,14 +118,14 @@ struct Open {
 }
 
 /// Children in a chunk.
-const CHUNK: u32 = 64;
+pub const CHUNK: u32 = 64;
 /// Chunks and layers reach a bit further than the numbers say: glyphs may
 /// stick out of their boxes.
-const SLACK: f32 = 32.0;
+pub const SLACK: f32 = 32.0;
 
 impl Open {
     fn count(&mut self, id: u32, reach: Option<Reach>, done: &mut Vec<Chunk>) {
-        if self.kids % CHUNK == 0 {
+        if self.kids.is_multiple_of(CHUNK) {
             if self.kids > 0 {
                 done.push(self.current());
             }
@@ -149,17 +149,51 @@ impl Open {
 }
 
 /// Fills `Tree::layers`, sets the flags for painting and returns the size of
-/// the page.
-pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Size {
+/// the page. `again` if the tree has been through this before.
+pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size, again: bool) -> Size {
     compact(t);
+    if again {
+        clear(t);
+    }
     // The viewport itself scrolls: nothing is cut off at the root element.
     let root = t.b(0).first;
     if root != NONE {
         t.m(root).flags &= !CLIP;
     }
-    let mut stack = vec![open(t, styles, 0, 0)];
+    let scroll = walk(t, styles, 0, true).1;
+    t.layers.sort_by_key(|l| (l.owner, l.z));
+    t.indexes.sort_unstable_by_key(|i| i.0);
+    t.scrollers.sort_unstable_by_key(|s| s.id);
+    let clean = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1e7)
+        } else {
+            0.0
+        }
+    };
+    Size::new(
+        clean(viewport.width.max(scroll.0[2])),
+        clean(viewport.height.max(scroll.0[3])),
+    )
+}
+
+/// Forgets what an earlier run left.
+fn clear(t: &mut Tree) {
+    for b in &mut t.boxes {
+        b.flags &= !(OVERFLOWS | FLOATS_IN);
+        b.extra &= !(INDEXED | TALL_LINES | SPILLS);
+    }
+    t.layers.clear();
+    t.chunks.clear();
+    t.indexes.clear();
+    t.scrollers.clear();
+}
+
+/// Visits everything in a box and returns the reach of what is painted with
+/// it and of what can be scrolled to. `record` stores what painting needs.
+pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool) -> (Reach, Reach) {
+    let mut stack = vec![open(t, styles, root, root)];
     let mut chunks = Vec::new();
-    let mut size = viewport;
     while let Some(top) = stack.last_mut() {
         if top.child != NONE {
             let id = top.child;
@@ -173,7 +207,7 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
             let st = &styles[b.style as usize];
             let mut inner = context;
             let mut layer = NONE;
-            if b.has(LAYER) {
+            if b.has(LAYER) && record {
                 let z = match st.layout.z_index {
                     ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,
                     _ => 0,
@@ -198,7 +232,7 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
             continue;
         }
         let Some(done) = stack.pop() else { break };
-        if done.kids > CHUNK && !t.b(done.id).has(INLINE_KIDS) {
+        if record && done.kids > CHUNK && !t.b(done.id).has(INLINE_KIDS) {
             let start = t.chunks.len() as u32;
             for c in chunks.drain(done.chunks..) {
                 push(&mut t.chunks, c);
@@ -217,18 +251,28 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
             scroll.merge(std::mem::replace(&mut escaped, Reach::NONE), 0.0, 0.0);
         }
         if b.has(CLIP) {
+            if record && scrolls(st) && b.kind != Kind::Control {
+                let (w, h) = content_size(&b, st, &scroll);
+                t.scrollers.push(Scroller { id: done.id, w, h });
+            }
             ink = own_reach(&b, st, true);
             scroll = own_reach(&b, st, false);
         }
         let i = ink.0;
-        if i[0] < -0.5 || i[1] < -0.5 || i[2] > b.w + 0.5 || i[3] > b.h + 0.5 {
+        if !record {
+            // Only looking.
+        } else if i[0] < -0.5 || i[1] < -0.5 || i[2] > b.w + 0.5 || i[3] > b.h + 0.5 {
             t.m(done.id).flags |= OVERFLOWS;
         }
-        if done.floats {
+        let s = scroll.0;
+        if record && (s[0] < -0.5 || s[1] < -0.5 || s[2] > b.w + 0.5 || s[3] > b.h + 0.5) {
+            t.m(done.id).extra |= SPILLS;
+        }
+        if done.floats && record {
             t.m(done.id).flags |= FLOATS_IN;
         }
         let mut layers = done.layers;
-        if b.has(LAYER) {
+        if b.has(LAYER) && done.layer != NONE {
             let context = done.context == done.id;
             let mut all = ink;
             if context {
@@ -250,16 +294,14 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
             (l.top, l.bottom) = (all.0[1] + y - SLACK, all.0[3] + y + SLACK);
             layers.merge(all, 0.0, 0.0);
         }
-        if b.has(ATOMIC) && !b.has(LAYER) && t.b(done.id).has(OVERFLOWS | FLOATS_IN) {
+        if record && b.has(ATOMIC) && !b.has(LAYER) && t.b(done.id).has(OVERFLOWS | FLOATS_IN) {
             let block = t.frame_of(done.id);
             if block != NONE {
                 t.m(block).extra |= TALL_LINES;
             }
         }
         let Some(parent) = stack.last_mut() else {
-            size.width = size.width.max(scroll.0[2]);
-            size.height = size.height.max(scroll.0[3]);
-            break;
+            return (ink, scroll);
         };
         let alone = b.has(FLOAT | ATOMIC | CLIP | LAYER);
         parent.floats |= b.has(FLOAT) && !b.has(LAYER) || done.floats && !alone;
@@ -285,16 +327,36 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
         }
         parent.escaped.merge(escaped, x, y);
     }
-    t.layers.sort_by_key(|l| (l.owner, l.z));
-    t.indexes.sort_unstable_by_key(|i| i.0);
-    let clean = |v: f32| {
-        if v.is_finite() {
-            v.clamp(0.0, 1e7)
+    (Reach::NONE, Reach::NONE)
+}
+
+/// Whether the content of a clipping box can be moved.
+pub fn scrolls(st: &ComputedStyle) -> bool {
+    use lean_style::Overflow::{Auto, Hidden, Scroll};
+    let moves = |o| matches!(o, Auto | Hidden | Scroll);
+    moves(st.layout.overflow_x) || moves(st.layout.overflow_y)
+}
+
+/// The size of what a box scrolls, at least its padding box.
+fn content_size(b: &BoxRec, st: &ComputedStyle, inside: &Reach) -> (f32, f32) {
+    let v = &st.visual;
+    let along = |size: f32, reach: f32, edges: [f32; 2], padding: &lean_style::LengthPercentage| {
+        let own = (size - edges[0] - edges[1]).max(0.0);
+        let end = if reach > size - edges[1] + 0.5 {
+            (reach - edges[0]).min(1e7) + padding.resolve(0.0)
         } else {
             0.0
-        }
+        };
+        own.max(end)
     };
-    Size::new(clean(size.width), clean(size.height))
+    let (x, y) = (
+        [v.border_left_width, v.border_right_width],
+        [v.border_top_width, v.border_bottom_width],
+    );
+    (
+        along(b.w, inside.0[2], x, &st.layout.padding_right),
+        along(b.h, inside.0[3], y, &st.layout.padding_bottom),
+    )
 }
 
 /// The reach of a box after its transform.
@@ -368,7 +430,11 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
     let b = t.b(id);
     let st = &styles[b.style as usize];
     let mut ink = own_reach(b, st, true);
-    let mut scroll = own_reach(b, st, false);
+    // What a clipping box scrolls is its content only.
+    let mut scroll = match b.has(CLIP) {
+        true => Reach::NONE,
+        false => own_reach(b, st, false),
+    };
     if b.has(INLINE_KIDS) {
         if let Some(ifc) = t.ifcs.get(b.aux as usize) {
             for l in &t.lines[ifc.line_start as usize..ifc.line_end as usize] {

@@ -87,6 +87,8 @@ pub struct Engine<'a> {
     pub probing: u32,
     /// The next `layout_root` ignores the height properties.
     pub natural: bool,
+    /// Flex and grid items are only placed to find baselines.
+    pub dry: bool,
     content: HashMap<u32, (f32, f32)>,
     memo: HashMap<u32, Memo>,
     pub scratch: Vec<crate::inline::Scratch>,
@@ -125,6 +127,7 @@ impl<'a> Engine<'a> {
             quirks,
             probing: 0,
             natural: false,
+            dry: false,
             content: HashMap::new(),
             memo: HashMap::new(),
             scratch: Vec::new(),
@@ -133,14 +136,14 @@ impl<'a> Engine<'a> {
     }
 
     pub fn run(&mut self) {
-        self.collapse_borders();
+        self.collapse_borders(0);
         let v = self.viewport;
         let cb = Cb {
             w: v.width,
             h: Some(v.height),
         };
         self.layout_root(0, v.width, Some(v.height), cb, true);
-        self.layout_absolute();
+        self.layout_absolute(0);
     }
 
     pub fn st(&self, id: u32) -> &'a ComputedStyle {
@@ -637,6 +640,11 @@ impl<'a> Engine<'a> {
         self.flow_inside(id, &mut fl, 0.0, e.left(), cw, inner, full);
         fl.settle();
         let mut h = fl.y.max(fl.floats.bottom());
+        let extra = &mut self.t.m(id).extra;
+        *extra &= !FLOATED;
+        if !fl.floats.is_empty() {
+            *extra |= FLOATED;
+        }
         if b.has(MARKER) && fl.first.is_none() {
             h = h.max(e.top() + self.font(b.style).line_height());
         }

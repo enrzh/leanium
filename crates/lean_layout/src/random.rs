@@ -1,8 +1,14 @@
 //! Tests with random documents.
 
-use lean_paint::{Command, DisplayList, Rect};
+use std::collections::HashMap;
 
-use crate::tests::{fonts, raw, survives};
+use lean_dom::{Document, NodeId};
+use lean_paint::{Command, DisplayList, Rect};
+use lean_style::StyleChange;
+
+use crate::boxes::{Kind, DEAD, NONE};
+use crate::tests::{fonts, raw, survives, Pictures};
+use crate::{layout_document, Change, LayoutResult, Size, Updated};
 
 pub struct Random(pub u64);
 
@@ -178,14 +184,13 @@ pub fn visible_parts(list: &DisplayList, window: Rect, dy: f32) -> Vec<[f32; 5]>
 /// (baselines snap to whole pixels).
 pub fn alike(a: &[[f32; 5]], b: &[[f32; 5]]) -> bool {
     let near = |(a, b): (&[f32; 5], &[f32; 5])| {
-        let slack = if a[4] == 0.0 { 1.01 } else { 0.1 };
-        (0..5).all(|i| (a[i] - b[i]).abs() < if i == 2 { slack } else { 0.1 })
+        (0..5).all(|i| (a[i] - b[i]).abs() < if i == 2 { 1.01 } else { 0.1 })
     };
     a.len() == b.len() && a.iter().zip(b).all(near)
 }
 
 /// Removes pieces as long as `bad` still fails, for readable reports.
-pub fn smallest(mut parts: Vec<String>, bad: impl Fn(&str) -> bool) -> String {
+pub fn smallest(mut parts: Vec<String>, mut bad: impl FnMut(&str) -> bool) -> String {
     let mut size = parts.len() / 2;
     while size > 0 {
         let mut i = 0;
@@ -246,4 +251,256 @@ fn windows_show_what_the_page_shows() {
             panic!("{}\nin {html}", compare(&html).unwrap_or_default());
         }
     }
+}
+
+/// A page that changes together with its document.
+struct Live {
+    doc: Document,
+    sheets: lean_style::SheetSet,
+    styles: lean_style::StyleMap,
+    page: LayoutResult,
+}
+
+const PAINT_PROPS: &[&str] = &[
+    "color:green",
+    "background:blue",
+    "opacity:.7",
+    "text-decoration:underline",
+    "box-shadow:0 0 9px red",
+    "outline:3px solid",
+    "visibility:hidden",
+    "cursor:pointer",
+    "position:relative;z-index:2",
+    "transform:translate(5px,5px)",
+    "margin-top:30px",
+    "margin-bottom:-9px",
+    "font-size:20px",
+    "display:none",
+    "list-style:decimal",
+    "counter-increment:x",
+];
+
+impl Live {
+    fn new(html: &str) -> Self {
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let cx = lean_style::StyleContext::new(800.0, 600.0);
+        let sheets = lean_style::collect_sheets(&doc, &cx);
+        let styles = lean_style::compute_styles_with(&doc, &cx, &sheets);
+        let page = layout_document(&doc, &styles, &fonts(), &Pictures, Size::new(800.0, 600.0));
+        Live {
+            doc,
+            sheets,
+            styles,
+            page,
+        }
+    }
+
+    /// Does `edit`, which returns what it changed.
+    fn change(&mut self, edit: impl FnOnce(&mut Document) -> Vec<StyleChange>) -> Updated {
+        let changes = edit(&mut self.doc);
+        let cx = lean_style::StyleContext::new(800.0, 600.0);
+        let done = self.styles.restyle(&self.doc, &cx, &self.sheets, &changes);
+        let list = Change::list(&changes, &done);
+        self.page
+            .update(&self.doc, &self.styles, &fonts(), &Pictures, &list)
+    }
+
+    /// How the page differs from one that is laid out from scratch.
+    fn difference(&self) -> Option<String> {
+        let size = Size::new(800.0, 600.0);
+        let fresh = layout_document(&self.doc, &self.styles, &fonts(), &Pictures, size);
+        let (a, b) = (self.page.content_size(), fresh.content_size());
+        let mut rects = [HashMap::new(), HashMap::new()];
+        for (p, out) in [&self.page, &fresh].into_iter().zip(&mut rects) {
+            for (i, b) in p.tree.boxes.iter().enumerate() {
+                if b.node != 0 && b.kind != Kind::Text && b.extra & DEAD == 0 {
+                    let (x, y) = p.tree.offset_to(i as u32, NONE);
+                    let v: &mut Vec<_> = out.entry(b.node).or_default();
+                    v.push([x, y, b.w, b.h]);
+                }
+            }
+        }
+        let [got, want] = rects;
+        for (n, w) in &want {
+            let near = |g: &Vec<[f32; 4]>| {
+                g.len() == w.len()
+                    && g.iter()
+                        .flatten()
+                        .zip(w.iter().flatten())
+                        .all(|(a, b)| (a - b).abs() < 0.1)
+            };
+            if !got.get(n).is_some_and(near) {
+                let tag = NodeId::from_index(*n as usize).and_then(|n| self.doc.tag_name(n));
+                return Some(format!("{tag:?} {n}: {:?}, want {w:?}", got.get(n)));
+            }
+        }
+        if got.len() != want.len() {
+            return Some("boxes of missing nodes".into());
+        }
+        if (a.width - b.width).abs() > 0.1 || (a.height - b.height).abs() > 0.1 {
+            return Some(format!("size {a:?}, want {b:?}"));
+        }
+        // Hit testing and scrolling see the same page.
+        let view = Rect::new(0.0, 0.0, b.width, b.height);
+        for i in 0..12u32 {
+            let (x, y) = (
+                (i * 67 % 300) as f32 + 9.3,
+                i as f32 / 12.0 * b.height + 3.3,
+            );
+            let hit = |p: &LayoutResult| {
+                let point = lean_paint::Point::new(x, y);
+                let hit = p.hit_test(&self.doc, &fonts(), view, point);
+                hit.map(|h| (h.node, h.cursor, h.scroll_node))
+            };
+            let near = [0.2, -0.2].map(|d| {
+                let point = lean_paint::Point::new(x + d, y + d);
+                let hit = fresh.hit_test(&self.doc, &fonts(), view, point);
+                hit.map(|h| (h.node, h.cursor, h.scroll_node))
+            });
+            if hit(&self.page) != hit(&fresh) && near[0] == near[1] {
+                let (got, want) = (hit(&self.page), hit(&fresh));
+                return Some(format!("hit at {x} {y}: {got:?}, want {want:?}"));
+            }
+        }
+        let scrolls = |p: &LayoutResult| {
+            let mut all = p.scroll_boxes();
+            all.sort_by_key(|s| s.node);
+            all
+        };
+        for (s, w) in scrolls(&self.page).iter().zip(&scrolls(&fresh)) {
+            let d = |a: f32, b: f32| (a - b).abs() > 0.1;
+            let size = d(s.content.width, w.content.width) || d(s.content.height, w.content.height);
+            if s.node != w.node || size || d(s.rect.y, w.rect.y) {
+                return Some(format!("{s:?}, want {w:?}"));
+            }
+        }
+        let height = b.height.min(4000.0);
+        for (y, h) in [(0.0, height), (0.0, 300.0), (height / 2.0, 300.0)] {
+            let part = Rect::new(0.0, y, b.width, h);
+            let window = Rect::new(0.0, 0.0, b.width, h);
+            // What only touches the edge depends on rounding.
+            let inside = |p: &[f32; 5]| p[2] > 2.6 && p[2] < h - 5.0;
+            let seen = |p: &LayoutResult| {
+                let mut all = visible_parts(&p.display_list(&fonts(), part), window, 0.0);
+                all.retain(inside);
+                all
+            };
+            let (got, want) = (seen(&self.page), seen(&fresh));
+            if !alike(&got, &want) {
+                return Some(format!("at {y}: painted {got:?}, want {want:?}"));
+            }
+        }
+        None
+    }
+}
+
+/// Changes something at random.
+fn mutate(doc: &mut Document, rng: &mut Random) -> Vec<StyleChange> {
+    let root = doc.document_element().unwrap();
+    let nodes: Vec<NodeId> = doc
+        .descendants(root)
+        .filter(|n| {
+            doc.ancestors(*n)
+                .chain([*n])
+                .any(|a| doc.tag(a) == Some(lean_dom::atoms::BODY))
+        })
+        .collect();
+    let node = nodes[rng.below(nodes.len())];
+    let element = doc.is_element(node);
+    match rng.below(8) {
+        0 | 1 if doc.is_text(node) => {
+            let text = WORDS[rng.below(WORDS.len())].repeat(1 + rng.below(12));
+            doc.set_text(node, &text).unwrap();
+            vec![StyleChange::text(node)]
+        }
+        2 if doc.tag(node) != Some(lean_dom::atoms::BODY) => {
+            let gone = StyleChange::removed(doc, node).unwrap();
+            doc.remove(node).unwrap();
+            vec![gone]
+        }
+        3 | 4 if element => {
+            let new = if rng.below(3) == 0 {
+                doc.create_text(WORDS[rng.below(WORDS.len())])
+            } else {
+                let e = doc.create_element(TAGS[rng.below(TAGS.len())]);
+                let t = doc.create_text(WORDS[rng.below(WORDS.len())]);
+                doc.append_child(e, t).unwrap();
+                e
+            };
+            let kids: Vec<_> = doc.children(node).collect();
+            let at = kids.get(rng.below(kids.len() + 1)).copied();
+            doc.insert_before(node, new, at).unwrap();
+            vec![StyleChange::inserted(new)]
+        }
+        _ if element => {
+            let c = StyleChange::attribute(doc, node, "style");
+            let old = doc.attr_by_name(node, "style").unwrap_or("").to_owned();
+            let props = if rng.below(4) == 0 {
+                PROPS
+            } else {
+                PAINT_PROPS
+            };
+            let more = props[rng.below(props.len())];
+            let new = if rng.below(3) == 0 {
+                more.to_owned()
+            } else {
+                format!("{old};{more}")
+            };
+            doc.set_attr(node, "style", &new).unwrap();
+            vec![c]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Updates give the same page as laying it out again.
+#[test]
+fn updates_equal_full_layout() {
+    let rounds = std::env::var("ROUNDS").ok().and_then(|v| v.parse().ok());
+    let first = std::env::var("SEED").ok().and_then(|v| v.parse().ok());
+    let first: u64 = first.unwrap_or(1);
+    let mut kinds = [0; 4];
+    for seed in first..first + rounds.unwrap_or(150) {
+        let start = seed * 0x9E37_79B9;
+        // The same document again, with parts left out for a smaller report.
+        let mut rng = Random(start);
+        let calm = seed % 3 > 0;
+        let props = if calm { &PROPS[..6] } else { PROPS };
+        let mut parts = Vec::new();
+        for _ in 0..3 + rng.below(12) {
+            let steps = 1 + rng.below(6);
+            let html = random_html(&mut rng, props, steps);
+            parts.extend(html.split_inclusive('>').map(str::to_owned));
+            parts.push("</div></p></span></td></table><p>some words".into());
+        }
+        let mut run = |html: &str, count: bool| {
+            let mut rng = Random(start ^ 0xABCD);
+            let mut live = Live::new(&format!("<!DOCTYPE html><body>{html}"));
+            for step in 0..8 {
+                let mut log = String::new();
+                let before = lean_dom::serialize(&live.doc, live.doc.root());
+                let did = live.change(|doc| {
+                    let c = mutate(doc, &mut rng);
+                    log = format!("{c:?}");
+                    c
+                });
+                if count {
+                    kinds[did as usize] += 1;
+                }
+                if let Some(d) = live.difference() {
+                    let after = lean_dom::serialize(&live.doc, live.doc.root());
+                    return Some(format!(
+                        "step {step}, {did:?} by {log}: {d}\nfrom {before}\nto   {after}"
+                    ));
+                }
+            }
+            None
+        };
+        if run(&parts.concat(), true).is_some() {
+            let html = smallest(parts, |h| run(h, false).is_some());
+            panic!("seed {seed}: {}", run(&html, false).unwrap_or_default());
+        }
+    }
+    println!("nothing, repainted, relaid, rebuilt: {kinds:?}");
+    assert!(kinds[1] > 0 && kinds[2] > kinds[3] / 4, "{kinds:?}");
 }

@@ -7,8 +7,8 @@
 
 use lean_paint::visual_order;
 use lean_style::{
-    BorderStyle, Clear, Color, Direction, OverflowWrap, TextAlign, TextOverflow, VerticalAlign,
-    WhiteSpace, WordBreak,
+    BorderStyle, Clear, Color, ComputedStyle, Direction, OverflowWrap, TextAlign, TextOverflow,
+    VerticalAlign, WhiteSpace, WordBreak,
 };
 
 use crate::boxes::*;
@@ -485,7 +485,7 @@ impl Engine<'_> {
         let info = self.texts.index(style, self.styles, self.fonts);
         let (off, end) = (off as usize, end as usize);
         let text = self.t.text.get(base + off..base + end).unwrap_or("");
-        if level % 2 == 0 {
+        if level.is_multiple_of(2) {
             if self.texts.widths(info, text, sums, self.fonts) {
                 self.widen_tabs(style, off, end, base, sums, line_at);
             }
@@ -1250,13 +1250,7 @@ impl Engine<'_> {
             (k.w, k.h) = (right - k.x, bottom - k.y);
         }
         let st = self.st(e.id);
-        let v = &st.visual;
-        let plain = v.background_color == Color::TRANSPARENT
-            && v.background_image.is_empty()
-            && edges.border == [0.0; 4]
-            && st.rare.box_shadow.is_empty()
-            && (st.rare.outline_width == 0.0 || st.rare.outline_style == BorderStyle::None);
-        if !plain {
+        if !plain(st) {
             let flags = if starts { 0 } else { NO_START } | if ends { 0 } else { NO_END };
             frags.push(Frag {
                 id: e.id,
@@ -1432,6 +1426,19 @@ impl Entry {
         dy: 0.0,
         extra: 0.0,
     };
+}
+
+/// Whether an inline box has nothing to paint itself.
+pub fn plain(st: &ComputedStyle) -> bool {
+    let v = &st.visual;
+    v.background_color == Color::TRANSPARENT
+        && v.background_image.is_empty()
+        && v.border_top_width == 0.0
+        && v.border_right_width == 0.0
+        && v.border_bottom_width == 0.0
+        && v.border_left_width == 0.0
+        && st.rare.box_shadow.is_empty()
+        && (st.rare.outline_width == 0.0 || st.rare.outline_style == BorderStyle::None)
 }
 
 fn box_entry(o: &Open, x: f32, fresh: bool) -> Entry {

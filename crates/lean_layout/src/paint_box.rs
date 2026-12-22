@@ -148,6 +148,9 @@ impl Painter<'_> {
             Some(a) if b.kind == Kind::Table => Rect::new(r.x, r.y + a.y, r.width, a.h),
             _ => r,
         };
+        if self.probe.is_some() {
+            return self.touch(id, r, None);
+        }
         let v = &st.visual;
         let mut e = self.edges(id);
         let mut corners = radii(st, r);
@@ -265,6 +268,9 @@ impl Painter<'_> {
     }
 
     pub fn outline(&mut self, id: u32, r: Rect) {
+        if self.probe.is_some() {
+            return;
+        }
         let st = self.st(id);
         let v = &st.rare;
         let hidden = matches!(v.outline_style, BorderStyle::None | BorderStyle::Hidden);

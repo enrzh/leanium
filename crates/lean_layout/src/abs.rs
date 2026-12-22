@@ -7,7 +7,7 @@ use crate::engine::{Cb, Engine};
 
 /// A containing block: its corner relative to the border box of the frame of
 /// the positioned box, and its size.
-struct Area {
+pub struct Area {
     x: f32,
     y: f32,
     w: f32,
@@ -16,11 +16,14 @@ struct Area {
 
 impl Engine<'_> {
     /// Places all absolutely positioned boxes. Ancestors come first, so the
-    /// containing blocks and static positions are known by then.
-    pub fn layout_absolute(&mut self) {
-        for i in 0..self.t.abs.len() {
-            let id = self.t.abs[i];
-            let parent = self.t.b(id).parent;
+    /// containing blocks and static positions are known by then. The first
+    /// `from` boxes are left out.
+    pub fn layout_absolute(&mut self, from: usize) {
+        for i in from..self.t.abs.len() {
+            let id = self.t.abs[i].id;
+            let b = *self.t.b(id);
+            self.t.abs[i] = Abs { id, x: b.x, y: b.y };
+            let parent = b.parent;
             if parent == NONE {
                 continue;
             }
@@ -29,7 +32,7 @@ impl Engine<'_> {
         }
     }
 
-    fn containing_area(&self, id: u32) -> Area {
+    pub fn containing_area(&self, id: u32) -> Area {
         let fixed = self.st(id).layout.position == Position::Fixed;
         let frame = self.t.frame_of(id);
         let mut c = self.t.b(id).parent;

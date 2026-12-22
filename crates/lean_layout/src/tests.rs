@@ -47,7 +47,7 @@ impl ImageResolver for Pictures {
 }
 
 /// Lays out in standards mode at 800 x 600 without body margins.
-fn page(html: &str) -> Page {
+pub fn page(html: &str) -> Page {
     raw(&format!(
         "<!DOCTYPE html><style>body{{margin:0;font:16px/20px sans-serif}}</style><body>{html}"
     ))

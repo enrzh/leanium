@@ -32,6 +32,9 @@ mod engine;
 mod finish;
 mod flex;
 mod flow;
+mod hit;
+#[cfg(test)]
+mod hit_tests;
 mod inline;
 mod paint;
 mod paint_box;
@@ -41,6 +44,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod text;
+mod update;
 mod words;
 
 use std::cell::RefCell;
@@ -51,7 +55,9 @@ use lean_dom::{Document, NodeId};
 use lean_paint::{Color, DisplayList, FontContext, ImageId};
 use lean_style::{ComputedStyle, StyleMap};
 
-pub use lean_paint::Rect;
+pub use hit::{HitResult, ScrollBox, TextPosition};
+pub use lean_paint::{Point, Rect};
+pub use update::{Change, Updated};
 
 /// A width and height in CSS px.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -125,6 +131,15 @@ pub struct LayoutResult {
     pub(crate) viewport: Size,
     pub(crate) content: Size,
     pub(crate) canvas: finish::Canvas,
+    /// Boxes of the root element and the body.
+    pub(crate) root: (u32, u32),
+    pub(crate) derived: build::Derived,
+    /// Elements that touch counters, by arena index.
+    pub(crate) counted: Vec<u32>,
+    /// Scroll offsets of elements, by arena index.
+    pub(crate) scrolled: HashMap<u32, Point>,
+    /// Built by the first update.
+    pub(crate) index: Option<Box<update::Index>>,
 }
 
 /// Builds the box tree and lays it out for a viewport.
@@ -160,7 +175,7 @@ pub fn layout_document(
             doc.quirks_mode() != lean_dom::QuirksMode::NoQuirks,
         );
         engine.run();
-        finish::finish(&mut tree, &styles, viewport)
+        finish::finish(&mut tree, &styles, viewport, false)
     };
     let canvas = finish::canvas(&mut tree, &styles, built.root, built.body);
     tree.shrink();
@@ -173,6 +188,11 @@ pub fn layout_document(
         viewport,
         content,
         canvas,
+        root: (built.root, built.body),
+        derived: built.derived,
+        counted: built.counted,
+        scrolled: HashMap::new(),
+        index: None,
     }
 }
 
@@ -185,7 +205,8 @@ impl LayoutResult {
     /// Records the part of the page inside `visible`, given in page
     /// coordinates (the scroll offset and the viewport size). The list's
     /// origin is the top left corner of `visible`; `position: fixed` boxes
-    /// move along with it.
+    /// move along with it and `position: sticky` ones stay inside of it.
+    /// Elements are scrolled as set by [`scroll_to`](Self::scroll_to).
     ///
     /// For a picture of the whole page pass its [`content_size`](Self::content_size).
     /// The list starts by filling the canvas if the page has a background.
@@ -204,7 +225,8 @@ impl LayoutResult {
     pub fn node_rect(&self, node: NodeId) -> Option<Rect> {
         let mut out: Option<Rect> = None;
         for (i, b) in self.tree.boxes.iter().enumerate() {
-            if b.node as usize != node.index() || b.kind == boxes::Kind::Text {
+            let other = b.node as usize != node.index() || b.extra & boxes::DEAD != 0;
+            if other || b.kind == boxes::Kind::Text {
                 continue;
             }
             let (x, y) = self.tree.offset_to(i as u32, boxes::NONE);
@@ -226,6 +248,7 @@ impl LayoutResult {
         self.tree.memory()
             + self.styles.capacity() * size_of::<Rc<ComputedStyle>>()
             + self.texts.borrow().memory()
+            + self.index.as_ref().map_or(0, |i| i.memory())
     }
 
     /// Drops the cache of shaped text, for pages in the background.
@@ -233,10 +256,31 @@ impl LayoutResult {
         self.texts.borrow_mut().purge();
     }
 
+    /// Lays out again what `changes` affect, for the same viewport. `doc` and
+    /// `styles` are the current ones, and `changes` must list everything that
+    /// happened to them since the last layout or update; the order does not
+    /// matter.
+    ///
+    /// The result is the same as that of [`layout_document`], which this
+    /// falls back to when a change reaches too far. Changes to one block of a
+    /// long page only cost the layout of that block and moving the ones after
+    /// it; changes that only need painting do not cause any layout.
+    pub fn update(
+        &mut self,
+        doc: &Document,
+        styles: &StyleMap,
+        fonts: &FontContext,
+        images: &dyn ImageResolver,
+        changes: &[Change],
+    ) -> Updated {
+        update::update(self, doc, styles, fonts, images, changes)
+    }
+
     /// Counts of boxes, lines and text runs.
     pub fn stats(&self) -> LayoutStats {
+        let live = |b: &&boxes::BoxRec| b.extra & boxes::DEAD == 0;
         LayoutStats {
-            boxes: self.tree.boxes.len(),
+            boxes: self.tree.boxes.iter().filter(live).count(),
             lines: self.tree.lines.len(),
             text_runs: self
                 .tree
