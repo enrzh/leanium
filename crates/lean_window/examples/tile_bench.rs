@@ -1,7 +1,7 @@
 //! Cost of the steps behind a scrolled frame, without a window:
 //! `cargo run --release -p lean_window --example tile_bench -- URL [SCALE]`.
 use lean_layout::{layout_document, Size};
-use lean_paint::{render_region, Color, DeviceRect, FontContext, Rect};
+use lean_paint::{recycle, render_region, Color, DeviceRect, FontContext, Rect};
 use lean_shell::{style, LoadOptions, PageLoader, Viewport};
 use std::time::Instant;
 
@@ -99,6 +99,7 @@ fn main() {
             )
             .unwrap();
             std::hint::black_box(p.data().len());
+            recycle(p);
             ras.push(t.elapsed().as_secs_f64() * 1e3);
         }
     }

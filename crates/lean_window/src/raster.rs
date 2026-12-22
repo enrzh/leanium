@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use lean_mem::Compressor;
-use lean_paint::{Color, DecodedImages, DeviceRect, Rasterizer, Undecoded};
+use lean_paint::{recycle, Color, DecodedImages, DeviceRect, Rasterizer, Undecoded};
 
 use crate::page::Waker;
 use crate::scene::Band;
@@ -251,7 +251,11 @@ fn work(pool: &Arc<Pool>) {
             rasterizer.render_region(list, assets, band.scale, below, job.region).map(|p| (p, Vec::new()))
         };
         let (tile, missing) = match painted {
-            Ok((p, missing)) => (Some(Tile::new(&p, job.pack.then_some(&mut packer))), missing),
+            Ok((p, missing)) => {
+                let tile = Tile::new(&p, job.pack.then_some(&mut packer));
+                recycle(p);
+                (Some(tile), missing)
+            }
             Err(_) => (None, Vec::new()),
         };
         let key = job.key;
