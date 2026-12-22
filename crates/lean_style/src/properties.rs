@@ -390,12 +390,12 @@ longhands! {
         "contain" contain: Contain = Contain::NONE, Contain, p::contain;
         /// Whether the box is a stacking context.
         "isolation" isolation: Effect = Effect::None, Isolation, p::isolation;
-        /// Only that there is one: blending is not painted.
-        "mix-blend-mode" mix_blend_mode: Effect = Effect::None, MixBlendMode, p::mix_blend_mode;
-        /// Only that there is one: filters are not painted.
-        "filter" filter: Effect = Effect::None, Filter, p::filter;
-        /// Only that there is one: filters are not painted.
-        "backdrop-filter" backdrop_filter: Effect = Effect::None, BackdropFilter, p::filter;
+        /// How the box is mixed with what is below it.
+        "mix-blend-mode" mix_blend_mode: BlendMode = BlendMode::Normal, MixBlendMode, p::blend_mode;
+        /// Applied to the box and everything in it.
+        "filter" filter: List<FilterFunction> = List::EMPTY, Filter, p::filter;
+        /// Applied to what is below the box.
+        "backdrop-filter" backdrop_filter: List<FilterFunction> = List::EMPTY, BackdropFilter, p::filter;
         /// Clips the box and everything in it.
         "clip-path" clip_path: Option<Rc<ClipPath>> = None, ClipPath, p::clip_path;
         /// What the properties that will change do to layers.
@@ -425,6 +425,8 @@ longhands! {
         "mask-origin" mask_origin: List<BackgroundBox> = List::EMPTY, MaskOrigin, |i: &mut Parser, c: &Cx| p::layers(i, c, p::mask_box);
         /// Initially `border-box`.
         "mask-clip" mask_clip: List<BackgroundBox> = List::EMPTY, MaskClip, |i: &mut Parser, c: &Cx| p::layers(i, c, p::mask_box);
+        /// Initially `add`.
+        "mask-composite" mask_composite: List<MaskComposite> = List::EMPTY, MaskComposite, |i: &mut Parser, c: &Cx| p::layers(i, c, p::mask_composite);
         /// Applied before `rotate`, `scale` and `transform`; at most one step.
         "translate" translate: List<TransformOp> = List::EMPTY, Translate, p::translate;
         /// At most one step.
@@ -570,7 +572,8 @@ impl ComputedStyle {
         let r = &*self.rare;
         self.is_transformed()
             || r.contain.0 & 3 != 0
-            || [r.filter, r.backdrop_filter, r.will_change].contains(&Effect::Contains)
+            || r.will_change == Effect::Contains
+            || !(r.filter.is_empty() && r.backdrop_filter.is_empty())
     }
 
     /// Whether a box with this style is a stacking context whatever its
@@ -578,10 +581,11 @@ impl ComputedStyle {
     #[inline]
     pub fn is_isolated(&self) -> bool {
         let r = &*self.rare;
-        let effects = [r.isolation, r.mix_blend_mode, r.will_change];
+        let effects = [r.isolation, r.will_change];
         r.opacity < 1.0
             || self.holds_fixed()
-            || effects != [Effect::None; 3]
+            || effects != [Effect::None; 2]
+            || r.mix_blend_mode != BlendMode::Normal
             || r.clip_path.is_some()
             || !r.mask_image.is_empty()
     }

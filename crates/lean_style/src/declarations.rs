@@ -294,19 +294,18 @@ fn is_done(text: &str) -> bool {
         text.get(..s.len())
             .is_some_and(|t| t.eq_ignore_ascii_case(s))
     };
-    ["none", "normal", "inset("].iter().any(|s| starts(s))
+    ["none", "inset("].iter().any(|s| starts(s))
 }
 
-/// Effects that are not painted; they only change the order of layers and
-/// where fixed boxes belong.
-fn only_stacks(name: &str) -> bool {
+/// Shapes and filters that are not painted; they only change the order of
+/// layers and where fixed boxes belong.
+fn only_stacks(name: &str, text: &str) -> bool {
     let name = match name.get(..8) {
         Some(p) if p.eq_ignore_ascii_case("-webkit-") => &name[8..],
         _ => name,
     };
-    ["filter", "backdrop-filter", "mix-blend-mode", "clip-path"]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
+    let is = |n: &str| name.eq_ignore_ascii_case(n);
+    is("clip-path") || (is("filter") || is("backdrop-filter")) && text.contains("url(")
 }
 
 /// Adds a declaration whose value is the rest of the input.
@@ -319,7 +318,7 @@ pub(crate) fn parse_declaration(
     while input.next_including_whitespace_and_comments().is_ok() {}
     let text = input.slice_from(start);
     if builder.add(name, text) {
-        if builder.collect_dropped && only_stacks(name) && !is_done(text) {
+        if builder.collect_dropped && only_stacks(name, text) && !is_done(text) {
             let dropped = (true, name.into(), text.trim().into());
             builder.dropped.push(dropped);
         }
@@ -380,5 +379,5 @@ pub(crate) fn parse_style_attribute(text: &str, env: &Rc<Env>) -> Block {
 /// Whether `name: value` is supported, for `@supports`.
 pub(crate) fn supports(name: &str, value: &str) -> bool {
     // Pages have to know that these are not painted.
-    !only_stacks(name) && BlockBuilder::new(Rc::default()).add(name, value)
+    !only_stacks(name, value) && BlockBuilder::new(Rc::default()).add(name, value)
 }

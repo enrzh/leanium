@@ -200,7 +200,10 @@ impl StyleQuery {
     pub fn parse(input: &mut Parser, outer: Option<&Rc<StyleQuery>>) -> Option<StyleQuery> {
         let name = input.try_parse(|i| -> Res<Rc<str>> {
             let name = i.expect_ident_cloned()?;
-            match ["none", "and", "or", "not"].iter().any(|w| name.eq_ignore_ascii_case(w)) {
+            match ["none", "and", "or", "not"]
+                .iter()
+                .any(|w| name.eq_ignore_ascii_case(w))
+            {
                 true => err(),
                 false => Ok((&*name).into()),
             }
@@ -215,7 +218,10 @@ impl StyleQuery {
         while input.next().is_ok() {}
         let condition = condition?;
         let size = condition.any(&|c| {
-            matches!(c, Condition::Range(..) | Condition::Length(..) | Condition::Landscape(_))
+            matches!(
+                c,
+                Condition::Range(..) | Condition::Length(..) | Condition::Landscape(_)
+            )
         });
         let height = condition.any(&|c| match c {
             Condition::Length(f, ..) => *f == Feature::Height,

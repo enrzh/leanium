@@ -161,6 +161,7 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
             | P::TextShadow
             | P::EmptyCells
             | P::Opacity
+            | P::MixBlendMode
             | P::ZIndex
             | P::TextDecorationLine
             | P::TextDecorationStyle
@@ -191,6 +192,7 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
             | P::MaskSize
             | P::MaskOrigin
             | P::MaskClip
+            | P::MaskComposite
             | P::AccentColor
             | P::ImageRendering
             | P::ColumnRuleWidth
@@ -214,8 +216,8 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
             {
                 Damage::Repaint
             }
-            // Any transform makes a containing block for fixed boxes.
-            P::Transform | P::Translate | P::Rotate | P::Scale
+            // Any transform or filter makes a containing block for fixed boxes.
+            P::Transform | P::Translate | P::Rotate | P::Scale | P::Filter | P::BackdropFilter
                 if old.holds_fixed() == new.holds_fixed() =>
             {
                 Damage::Repaint

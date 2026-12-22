@@ -289,6 +289,20 @@ keywords! {
     }
     /// `text-wrap-mode`. The computed `white-space` already includes it.
     TextWrapMode { Wrap = "wrap", Nowrap = "nowrap", }
+    /// `mix-blend-mode`.
+    BlendMode {
+        Normal = "normal", Multiply = "multiply", Screen = "screen", Overlay = "overlay",
+        Darken = "darken", Lighten = "lighten", ColorDodge = "color-dodge", ColorBurn = "color-burn",
+        HardLight = "hard-light", SoftLight = "soft-light", Difference = "difference",
+        Exclusion = "exclusion", Hue = "hue", Saturation = "saturation", Color = "color",
+        Luminosity = "luminosity", PlusDarker = "plus-darker", PlusLighter = "plus-lighter",
+    }
+    /// `mask-composite`: how a layer is combined with those below it. The
+    /// aliases are the words of `-webkit-mask-composite`.
+    MaskComposite {
+        Add = "add" | "source-over", Subtract = "subtract" | "source-out",
+        Intersect = "intersect" | "source-in", Exclude = "exclude" | "xor",
+    }
     /// `text-wrap-style`; the finer points of `pretty` and `stable` are not
     /// told apart from `auto`.
     TextWrapStyle { Auto = "auto" | "pretty" | "stable", Balance = "balance", }
@@ -802,6 +816,43 @@ pub enum TransformOp {
     Skew(f32, f32),
 }
 
+/// One function of `filter` or `backdrop-filter`. Amounts are numbers where
+/// percentages are allowed, too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FilterFunction {
+    /// The standard deviation in pixels.
+    Blur(f32),
+    /// `drop-shadow()`: offset, standard deviation and colour.
+    DropShadow {
+        /// To the right.
+        x: f32,
+        /// Down.
+        y: f32,
+        /// The standard deviation.
+        blur: f32,
+        /// The colour.
+        color: Color,
+    },
+    /// 1 changes nothing.
+    Brightness(f32),
+    /// 1 changes nothing.
+    Contrast(f32),
+    /// 0 to 1.
+    Grayscale(f32),
+    /// Degrees.
+    HueRotate(f32),
+    /// 0 to 1.
+    Invert(f32),
+    /// 0 to 1.
+    Opacity(f32),
+    /// 1 changes nothing.
+    Saturate(f32),
+    /// 0 to 1.
+    Sepia(f32),
+    /// A reference to an SVG filter, which is not painted.
+    Url,
+}
+
 /// What a property does to the layers of a page, whether or not it is painted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Effect {
@@ -1042,6 +1093,7 @@ summary_fields!(
     LineHeight,
     BackgroundSize,
     TransformOp,
+    FilterFunction,
     Content,
     TrackBreadth,
     TrackSize,

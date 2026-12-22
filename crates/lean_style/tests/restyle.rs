@@ -121,7 +121,11 @@ fn declarations(r: &mut Rng) -> String {
                 22 => format!("float: {}; clear: both", r.pick(&["left", "none"])),
                 24 => format!("container-type: {}", r.pick(&["size", "inline-size"])),
                 25 => format!("container: {} / size", r.pick(&["one", "two"])),
-                26 => format!("{}: {k}{}", r.pick(&["width", "font-size"]), r.pick(&["cqw", "cqh"])),
+                26 => format!(
+                    "{}: {k}{}",
+                    r.pick(&["width", "font-size"]),
+                    r.pick(&["cqw", "cqh"])
+                ),
                 0 => format!("color: rgb({k},0,0)"),
                 1 => format!("font-size: {}%", 95 + k),
                 2 => format!("width: {k}em"),
@@ -540,7 +544,12 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
                 width: 100.0 * r.below(3) as f32,
                 height: 100.0 * r.below(3) as f32,
             };
-            sizes = page.elements().into_iter().filter(is).map(&mut size).collect();
+            sizes = page
+                .elements()
+                .into_iter()
+                .filter(is)
+                .map(&mut size)
+                .collect();
             map.resize_containers(&page.doc, &cx, &sheets, &sizes);
             let mut fresh = compute_styles_with(&page.doc, &cx, &sheets);
             fresh.resize_containers(&page.doc, &cx, &sheets, &sizes);

@@ -253,7 +253,7 @@ keyword_parsers! {
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
     break_inside: BreakInside, writing_mode: WritingMode, text_wrap_mode: TextWrapMode,
-    text_wrap_style: TextWrapStyle,
+    text_wrap_style: TextWrapStyle, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
     text_overflow: TextOverflow, flex_direction: FlexDirection, flex_wrap: FlexWrap,
@@ -2048,7 +2048,10 @@ pub(crate) fn container_name(input: &mut Parser, _: &Cx) -> Res<ContainerNames> 
     }
     let mut names: Vec<Rc<str>> = Vec::new();
     while let Ok(name) = input.try_parse(|i| i.expect_ident_cloned()) {
-        if ["none", "and", "or", "not"].iter().any(|w| name.eq_ignore_ascii_case(w)) {
+        if ["none", "and", "or", "not"]
+            .iter()
+            .any(|w| name.eq_ignore_ascii_case(w))
+        {
             return err();
         }
         names.push((&*name).into());
@@ -2400,33 +2403,6 @@ pub(crate) fn isolation(input: &mut Parser, _: &Cx) -> Res<Effect> {
     })
 }
 
-pub(crate) fn mix_blend_mode(input: &mut Parser, _: &Cx) -> Res<Effect> {
-    const MODES: [&str; 17] = [
-        "multiply",
-        "screen",
-        "overlay",
-        "darken",
-        "lighten",
-        "color-dodge",
-        "color-burn",
-        "hard-light",
-        "soft-light",
-        "difference",
-        "exclusion",
-        "hue",
-        "saturation",
-        "color",
-        "luminosity",
-        "plus-darker",
-        "plus-lighter",
-    ];
-    ident(input, |s| match () {
-        _ if s.eq_ignore_ascii_case("normal") => Some(Effect::None),
-        _ if MODES.iter().any(|m| s.eq_ignore_ascii_case(m)) => Some(Effect::Stacks),
-        _ => None,
-    })
-}
-
 /// `none` or anything made of functions, images and words.
 fn effect(input: &mut Parser, words: bool, effect: Effect) -> Res<Effect> {
     if try_word(input, "none") {
@@ -2448,8 +2424,81 @@ fn effect(input: &mut Parser, words: bool, effect: Effect) -> Res<Effect> {
     }
 }
 
-pub(crate) fn filter(input: &mut Parser, _: &Cx) -> Res<Effect> {
-    effect(input, false, Effect::Contains)
+pub(crate) fn filter(input: &mut Parser, cx: &Cx) -> Res<List<FilterFunction>> {
+    if try_word(input, "none") {
+        return Ok(List::EMPTY);
+    }
+    let mut out = Vec::new();
+    while !input.is_exhausted() || out.is_empty() {
+        let f = match input.next()?.clone() {
+            Token::Function(name) => {
+                input.parse_nested_block(|i| filter_function(&name.to_ascii_lowercase(), i, cx))?
+            }
+            Token::UnquotedUrl(_) => FilterFunction::Url,
+            _ => return err(),
+        };
+        out.push(f);
+    }
+    Ok(out.into())
+}
+
+fn filter_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<FilterFunction> {
+    use FilterFunction::*;
+    // Without an argument, the function has its full effect or none.
+    let mut amount = |most: f32| -> Res<f32> {
+        match i.is_exhausted() {
+            true => Ok(1.0),
+            false => {
+                let v = fraction(i, cx)?;
+                (v >= 0.0)
+                    .then_some(v.min(most))
+                    .ok_or_else(|| ParseError::custom(()))
+            }
+        }
+    };
+    Ok(match name {
+        "blur" => match i.is_exhausted() {
+            true => Blur(0.0),
+            false => Blur(positive_px(i, cx)?),
+        },
+        "brightness" => Brightness(amount(f32::MAX)?),
+        "contrast" => Contrast(amount(f32::MAX)?),
+        "grayscale" => Grayscale(amount(1.0)?),
+        "invert" => Invert(amount(1.0)?),
+        "opacity" => Opacity(amount(1.0)?),
+        "saturate" => Saturate(amount(f32::MAX)?),
+        "sepia" => Sepia(amount(1.0)?),
+        "hue-rotate" => match i.is_exhausted() {
+            true => HueRotate(0.0),
+            false => HueRotate(angle(i)?),
+        },
+        "drop-shadow" => {
+            let mut color = i.try_parse(|i| self::color(i, cx)).ok();
+            let (x, y) = (length(i, cx)?, length(i, cx)?);
+            let blur = i.try_parse(|i| positive_px(i, cx)).unwrap_or(0.0);
+            if color.is_none() {
+                color = i.try_parse(|i| self::color(i, cx)).ok();
+            }
+            DropShadow {
+                x,
+                y,
+                blur,
+                color: color.unwrap_or(Color::Current),
+            }
+        }
+        "url" | "src" => {
+            while i.next().is_ok() {}
+            Url
+        }
+        _ => return err(),
+    })
+}
+
+fn positive_px(i: &mut Parser, cx: &Cx) -> Res<f32> {
+    let v = length(i, cx)?;
+    (v >= 0.0)
+        .then_some(v)
+        .ok_or_else(|| ParseError::custom(()))
 }
 
 pub(crate) fn clip_path(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipPath>>> {

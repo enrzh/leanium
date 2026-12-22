@@ -108,7 +108,7 @@ shorthands! {
         GridTemplateRows, GridTemplateColumns, GridTemplateAreas, GridAutoRows, GridAutoColumns, GridAutoFlow,
     ];
     ColumnRule "column-rule" | "-webkit-column-rule" => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
-    Mask "mask" | "-webkit-mask" => [MaskImage, MaskRepeat, MaskPosition, MaskSize, MaskOrigin, MaskClip];
+    Mask "mask" | "-webkit-mask" => [MaskImage, MaskRepeat, MaskPosition, MaskSize, MaskOrigin, MaskClip, MaskComposite];
     Columns "columns" | "-webkit-columns" => [ColumnWidth, ColumnCount];
 }
 
@@ -232,6 +232,7 @@ const PREFIXED: &[PropertyId] = &[
     P::MaskSize,
     P::MaskOrigin,
     P::MaskClip,
+    P::MaskComposite,
     P::ColumnRuleWidth,
     P::ColumnRuleStyle,
     P::ColumnRuleColor,
@@ -779,21 +780,13 @@ fn background(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
 }
 
 fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
-    // Compositing and masking modes are accepted and ignored.
-    const MODES: [&str; 7] = [
-        "add",
-        "subtract",
-        "intersect",
-        "exclude",
-        "alpha",
-        "luminance",
-        "match-source",
-    ];
+    // Accepted, but masks always go by their alpha.
+    const MODES: [&str; 3] = ["alpha", "luminance", "match-source"];
     let (mut images, mut repeats, mut positions, mut sizes) = (vec![], vec![], vec![], vec![]);
-    let (mut origins, mut clips) = (vec![], vec![]);
+    let (mut origins, mut clips, mut composites) = (vec![], vec![], vec![]);
     i.parse_comma_separated(|i| -> Res<()> {
         let (mut image, mut repeat, mut position, mut size) = (None, None, None, None);
-        let (mut origin, mut clip) = (None, None);
+        let (mut origin, mut clip, mut composite) = (None, None, None);
         let mut any = false;
         while !i.is_exhausted() {
             if set(&mut position, i, |i| p::position_2d(i, cx)) {
@@ -804,6 +797,7 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
                 || set(&mut repeat, i, |i| p::background_repeat(i, cx))
                 || set(&mut origin, i, |i| p::mask_box(i, cx))
                 || set(&mut clip, i, |i| p::mask_box(i, cx))
+                || set(&mut composite, i, |i| p::mask_composite(i, cx))
                 || MODES.iter().any(|m| try_word(i, m)))
             {
                 return err();
@@ -819,8 +813,10 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         sizes.push(size.unwrap_or(AUTO_SIZE));
         clips.push(clip.or(origin).unwrap_or(BackgroundBox::BorderBox));
         origins.push(origin.unwrap_or(BackgroundBox::BorderBox));
+        composites.push(composite.unwrap_or(MaskComposite::Add));
         Ok(())
     })?;
+    clear_initial(&mut composites, &MaskComposite::Add);
     if images.iter().all(|i| *i == BackgroundImage::None) {
         images.clear();
         clear_initial(&mut repeats, &REPEAT);
@@ -836,6 +832,7 @@ fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         Value::MaskSize(sizes.into()),
         Value::MaskOrigin(origins.into()),
         Value::MaskClip(clips.into()),
+        Value::MaskComposite(composites.into()),
     ]);
     Ok(())
 }

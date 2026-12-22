@@ -98,7 +98,7 @@ fn style_record_is_small() {
         std::mem::size_of::<VisualStyle>()
     );
     assert!(
-        std::mem::size_of::<RareStyle>() <= 712,
+        std::mem::size_of::<RareStyle>() <= 760,
         "{}",
         std::mem::size_of::<RareStyle>()
     );
@@ -801,18 +801,38 @@ fn size_queries_ask_the_nearest_container() {
     let mut map = compute_styles_with(&doc, &cx, &sheets);
     assert!(map.has_containers());
     assert_eq!(map.get(id("x")).unwrap().layout.left, LengthOrAuto::Auto);
-    assert_eq!(map.get(id("x")).unwrap().layout.width, Size::Length(PX(500.0)));
-    let size = |s: &str, width, height| ContainerSize { node: id(s), width, height };
-    let sizes = [size("a", 600.0, 50.0), size("side", 310.0, 100.0), size("b", 200.0, 500.0)];
+    assert_eq!(
+        map.get(id("x")).unwrap().layout.width,
+        Size::Length(PX(500.0))
+    );
+    let size = |s: &str, width, height| ContainerSize {
+        node: id(s),
+        width,
+        height,
+    };
+    let sizes = [
+        size("a", 600.0, 50.0),
+        size("side", 310.0, 100.0),
+        size("b", 200.0, 500.0),
+    ];
     let r = map.resize_containers(&doc, &cx, &sheets, &sizes);
     assert!(r.relayout().any(|n| n == id("x")) && !r.relayout().any(|n| n == id("o")));
     let get = |map: &StyleMap, s: &str| map.get(id(s)).unwrap().clone();
     let o = get(&map, "o");
-    assert_eq!((&o.layout.left, &o.layout.width), (&LengthOrAuto::Auto, &Size::Length(PX(500.0))));
+    assert_eq!(
+        (&o.layout.left, &o.layout.width),
+        (&LengthOrAuto::Auto, &Size::Length(PX(500.0)))
+    );
     let x = get(&map, "x");
     assert_eq!((&x.layout.left, &x.layout.right), (&px(1.0), &px(5.0)));
-    assert_eq!((&x.layout.top, &x.layout.bottom), (&LengthOrAuto::Auto, &LengthOrAuto::Auto));
-    assert_eq!((&x.layout.width, &x.layout.height), (&Size::Length(PX(300.0)), &Size::Length(PX(81.0))));
+    assert_eq!(
+        (&x.layout.top, &x.layout.bottom),
+        (&LengthOrAuto::Auto, &LengthOrAuto::Auto)
+    );
+    assert_eq!(
+        (&x.layout.width, &x.layout.height),
+        (&Size::Length(PX(300.0)), &Size::Length(PX(81.0)))
+    );
     assert_eq!((&x.layout.margin_left, x.text.font_size), (&px(6.0), 60.0));
     let before = map.before(id("a")).unwrap().layout.width.clone();
     assert_eq!(before, Size::Length(PX(600.0)));
@@ -820,11 +840,20 @@ fn size_queries_ask_the_nearest_container() {
     assert_eq!((&y.layout.left, &y.layout.top), (&px(2.0), &px(3.0)));
     assert_eq!((&y.layout.right, &y.layout.bottom), (&px(5.0), &px(6.0)));
     assert_eq!((y.layout.z_index, y.rare.order), (ZIndex::Index(7), 8));
-    assert_eq!((&y.layout.width, y.text.font_size), (&Size::Length(PX(155.0)), 10.0));
+    assert_eq!(
+        (&y.layout.width, y.text.font_size),
+        (&Size::Length(PX(155.0)), 10.0)
+    );
     // The height is that of the next one further out that has it.
     let z = get(&map, "z");
-    assert_eq!((&z.layout.top, &z.layout.right), (&px(3.0), &LengthOrAuto::Auto));
-    assert_eq!((z.layout.z_index, &z.layout.height), (ZIndex::Index(7), &Size::Length(PX(11.0))));
+    assert_eq!(
+        (&z.layout.top, &z.layout.right),
+        (&px(3.0), &LengthOrAuto::Auto)
+    );
+    assert_eq!(
+        (z.layout.z_index, &z.layout.height),
+        (ZIndex::Index(7), &Size::Length(PX(11.0)))
+    );
 
     // Only what is in a container of another size is styled again.
     let r = map.resize_containers(&doc, &cx, &sheets, &sizes);
@@ -1924,10 +1953,60 @@ fn effects_make_stacking_contexts() {
     for css in [
         "filter: none; clip-path: none; mix-blend-mode: normal; will-change: auto, color",
         "filter: blur; isolation: no; mix-blend-mode: x",
-        "isolation: isolate; @supports (filter: blur(1px)) { filter: blur(1px) } isolation: auto",
+        "isolation: isolate; @supports (filter: url(x)) { filter: blur(1px) } isolation: auto",
+        "filter: blur(-1px); backdrop-filter: brightness(); filter: sepia(-1) none",
+        "backdrop-filter: none; filter: drop-shadow(red)",
     ] {
         assert!(!p(css).is_isolated(), "{css}");
     }
+}
+
+#[test]
+fn filters_and_blending() {
+    use FilterFunction::*;
+    let p = |css: &str| {
+        sheet(&format!("#x {{ color: lime; {css} }}"))
+            .style("x")
+            .clone()
+    };
+    let x = p(
+        "filter: blur(2px) brightness(50%) contrast(3) opacity(7) invert() hue-rotate(.5turn);
+        -webkit-backdrop-filter: saturate(180%) blur(20px) url(#x); mix-blend-mode: color-dodge",
+    );
+    let want = [
+        Blur(2.0),
+        Brightness(0.5),
+        Contrast(3.0),
+        Opacity(1.0),
+        Invert(1.0),
+        HueRotate(180.0),
+    ];
+    assert_eq!(x.rare.filter[..], want);
+    assert_eq!(x.rare.backdrop_filter[..], [Saturate(1.8), Blur(20.0), Url]);
+    assert_eq!(x.rare.mix_blend_mode, BlendMode::ColorDodge);
+    let shadow = |v: &str| p(&format!("filter: drop-shadow({v})")).rare.filter[0];
+    let red = Color::Rgba(Rgba::rgb(255, 0, 0));
+    let want = |blur, color| DropShadow {
+        x: 1.0,
+        y: -2.0,
+        blur,
+        color,
+    };
+    assert_eq!(shadow("1px -2px 3px red"), want(3.0, red));
+    assert_eq!(shadow("red 1px -2px"), want(0.0, red));
+    assert_eq!(shadow("1px -2px"), want(0.0, Color::Current));
+    // The names of the old property stand for the same.
+    let masks = |css: &str| p(css).rare.mask_composite.to_vec();
+    use MaskComposite::{Add, Exclude, Intersect};
+    assert_eq!(
+        masks("-webkit-mask-composite: xor, source-in"),
+        [Exclude, Intersect]
+    );
+    assert_eq!(
+        masks("mask: url(a) exclude, url(b) luminance"),
+        [Exclude, Add]
+    );
+    assert_eq!(masks("mask-composite: exclude; mask: url(a)"), []);
 }
 
 #[test]
