@@ -44,8 +44,10 @@ impl Floats {
         if self.is_empty() {
             return (l, r);
         }
-        for (i, b) in self.bands[self.index(y)..].iter().enumerate() {
-            if i > 0 && b.y >= y + h {
+        // What only touches because of rounding is not in the way.
+        const TOUCH: f32 = 0.002;
+        for (i, b) in self.bands[self.index(y + TOUCH)..].iter().enumerate() {
+            if i > 0 && b.y >= y + h - TOUCH {
                 break;
             }
             l = l.max(b.l);

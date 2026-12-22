@@ -765,6 +765,17 @@ impl Update<'_> {
                 return Err(Stop::Climb(p));
             }
         }
+        // More or fewer items inside count for the numbers of others.
+        let item = |b: &BoxRec| {
+            let st = &self.r.styles[b.style as usize];
+            b.node != 0 && st.layout.display == Display::ListItem
+        };
+        let fresh = &self.r.tree.boxes[mark.boxes..];
+        let was = gone.iter().filter(|&&id| item(self.b(id))).count();
+        if was != fresh.iter().filter(|b| item(b)).count() && self.numbers_near(p) {
+            self.go_back(&mark);
+            return Err(Stop::Page);
+        }
         let result = self.fit(&around, prev, old, new, &gone, &mark);
         if result.is_err() {
             self.go_back(&mark);
@@ -1094,12 +1105,14 @@ impl Update<'_> {
             && self.r.tree.boxes[mark.boxes..].iter().filter(ratio).count() == ratios;
         let lines_before = before.iter().any(|&b| self.has_line(b));
         let fresh = &self.r.tree.boxes[mark.boxes..];
-        let floats = fresh.iter().chain(gone.iter().map(|&id| self.b(id)));
-        let floats = floats.into_iter().any(|b| b.has(FLOAT));
-        let hangs = [old, new].iter().any(|&id| {
-            let margin = |id| self.st(id).layout.margin_bottom.resolve(0.0);
-            id != NONE && margin(id).is_some_and(|m| m < 0.0)
-        });
+        let every = || fresh.iter().chain(gone.iter().map(|&id| self.b(id)));
+        let floats = every().any(|b| b.has(FLOAT));
+        // Margins of boxes inside may be those of the box.
+        let hangs = floats
+            && every().any(|b| {
+                let m = &self.r.styles[b.style as usize].layout.margin_bottom;
+                m.resolve(0.0).is_some_and(|m| m < 0.0)
+            });
         let chain = self.chain(
             p,
             dy,
@@ -1208,12 +1221,19 @@ impl Update<'_> {
         let (mut x, mut d) = (p, dy);
         // Floats may reach out of a box that does not grow with them.
         let mut stuck = floats && hangs;
+        // They concern what comes next until a box keeps them inside.
+        let mut loose = floats;
         while x != 0 {
             let b = *self.b(x);
             let st = self.st(x);
             let l = &st.layout;
             let climb = Err(Stop::Climb(x));
             if keyword_width(st) && !same_widths || has_columns(st) {
+                return climb;
+            }
+            if self.closed(x) {
+                loose = false;
+            } else if loose && self.next_rises(x) {
                 return climb;
             }
             if self.closed(x) {
@@ -1317,6 +1337,36 @@ impl Update<'_> {
             x = b.parent;
         }
         Ok(out)
+    }
+
+    /// Whether what follows a box may be next to floats in it, although these
+    /// do not reach out: negative margins move it up.
+    fn next_rises(&self, x: u32) -> bool {
+        let up = |id: u32| {
+            let m = self.st(id).layout.margin_top.resolve(0.0);
+            self.b(id).extra & BESIDE != 0 || m.is_some_and(|m| m < 0.0)
+        };
+        let mut at = self.b(x).next;
+        for _ in 0..8 {
+            if at == NONE {
+                return false;
+            }
+            let mut k = at;
+            while k != NONE && self.b(k).kind == Kind::Block && self.b(k).in_flow() {
+                if up(k) {
+                    return true;
+                }
+                if self.closed(k) || self.b(k).has(INLINE_KIDS) {
+                    break;
+                }
+                k = self.b(k).first;
+            }
+            if self.b(at).in_flow() && self.solid(at) {
+                return false;
+            }
+            at = self.b(at).next;
+        }
+        true
     }
 
     /// Whether the last block in a box, not a float, decides its height.
@@ -1533,9 +1583,13 @@ impl Update<'_> {
             return false;
         }
         // What did not reach out of a box before may do so when it is lower.
+        let mut fine = NONE;
         for &(x, d) in &chain.grown {
-            if d < 0.0 && self.sticks_out(x) {
-                return false;
+            if d < 0.0 {
+                if self.sticks_out(x, fine) {
+                    return false;
+                }
+                fine = x;
             }
         }
         for &(x, d) in &chain.grown {
@@ -1552,33 +1606,59 @@ impl Update<'_> {
         true
     }
 
-    /// Whether something in a box may reach below it.
-    fn sticks_out(&mut self, x: u32) -> bool {
-        let r = &mut *self.r;
-        let t = &r.tree;
-        let h = t.b(x).h + 0.5;
-        if t.b(x).extra & INDEXED != 0 {
+    /// Whether something in a box may reach below it. Nothing reaches out of
+    /// `fine`, which is known already.
+    fn sticks_out(&mut self, x: u32, fine: u32) -> bool {
+        let t = &self.r.tree;
+        let b = *t.b(x);
+        if b.extra & INDEXED != 0 {
             let Ok(i) = t.indexes.binary_search_by_key(&x, |i| i.0) else {
                 return true;
             };
             let (_, a, z) = t.indexes[i];
-            let chunks = &t.chunks[a as usize..z as usize];
-            return chunks.iter().any(|c| c.bottom > h + SLACK + 1.0);
+            // The chunks have some room; only a few get beyond it because of
+            // a glyph.
+            let mut near = Vec::new();
+            for k in a as usize..z as usize {
+                if t.chunks[k].bottom > b.h + SLACK {
+                    let stop = match k + 1 < z as usize {
+                        true => t.chunks[k + 1].first,
+                        false => NONE,
+                    };
+                    near.push((t.chunks[k].first, stop));
+                }
+            }
+            return near.len() > 4
+                || near
+                    .into_iter()
+                    .any(|(from, stop)| self.kids_stick_out(x, from, stop, fine, 100));
         }
-        if t.b(x).has(INLINE_KIDS) {
-            return t.b(x).has(OVERFLOWS);
+        if b.has(INLINE_KIDS) {
+            return b.has(OVERFLOWS);
         }
-        let mut k = t.b(x).first;
-        let mut looked = 0;
-        while k != NONE {
+        self.kids_stick_out(x, b.first, NONE, fine, 8)
+    }
+
+    /// The same for its children before `stop`; `most` of them are looked at
+    /// closely.
+    fn kids_stick_out(&mut self, x: u32, from: u32, stop: u32, fine: u32, most: usize) -> bool {
+        let r = &mut *self.r;
+        // If it is known that paint reaches out, a bit less does not matter.
+        let known = r.tree.b(x).has(OVERFLOWS);
+        let h = r.tree.b(x).h + 0.5;
+        let (mut k, mut looked) = (from, 0);
+        while k != NONE && k != stop {
             let b = *r.tree.b(k);
             if b.kind != Kind::Text && b.y + b.h > h {
                 return true;
             }
-            if b.has(OVERFLOWS) || b.extra & SPILLS != 0 {
+            if k != fine && (b.has(OVERFLOWS) || b.extra & SPILLS != 0) {
                 looked += 1;
+                if looked > most {
+                    return true;
+                }
                 let (ink, scroll) = finish::walk(&mut r.tree, &r.styles, k, false);
-                if looked > 8 || b.y + ink.0[3].max(scroll.0[3]) > h {
+                if b.y + scroll.0[3] > h || !known && b.y + ink.0[3] > h {
                     return true;
                 }
             }

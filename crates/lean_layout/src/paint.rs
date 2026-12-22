@@ -337,13 +337,15 @@ impl<'a> Painter<'a> {
             false => self.moved(l),
         };
         let (x, y) = (x - moved.x, y - moved.y);
-        let st = self.st(id);
-        let sticky = st.layout.position == Position::Sticky;
+        // There may be very many layers, and looking at a style takes longer
+        // than the rest.
+        let sticky = self.t.sticky && self.st(id).layout.position == Position::Sticky;
         let seen =
             |p: &Self, y: f32| y + l.top <= p.visible.bottom() && y + l.bottom >= p.visible.y;
         if !sticky && !seen(self, y) {
             return;
         }
+        let st = self.st(id);
         let b = *self.t.b(id);
         let (x, y) = if self.pinned(id) {
             if !self.fixed {

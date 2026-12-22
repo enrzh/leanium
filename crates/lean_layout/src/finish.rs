@@ -186,7 +186,7 @@ fn clear(t: &mut Tree) {
     t.chunks.clear();
     t.indexes.clear();
     t.scrollers.clear();
-    (t.backdrop, t.blends) = (0.0, false);
+    (t.backdrop, t.blends, t.sticky) = (0.0, false, false);
 }
 
 /// Visits everything in a box and returns the reach of what is painted with
@@ -209,6 +209,7 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
             let mut layer = NONE;
             if b.has(LAYER) && record {
                 t.blends |= st.rare.mix_blend_mode != BlendMode::Normal;
+                t.sticky |= st.layout.position == Position::Sticky;
                 t.backdrop = t.backdrop.max(reach(&st.rare.backdrop_filter));
                 let z = match st.layout.z_index {
                     ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,

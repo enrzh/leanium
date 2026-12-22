@@ -589,8 +589,13 @@ fn mutate(doc: &mut Document, rng: &mut Random, effects: bool) -> Vec<StyleChang
 
 /// Found earlier: line breaks moved twice, floats in what is not a box any
 /// more, removed inline boxes that had been split, widths of columns, a page
-/// that got lower, empty boxes that moved, pictures on lines that are cut off, ratios.
-const FOUND: [u64; 14] = [
+/// that got lower, empty boxes that moved, pictures on lines that are cut off,
+/// ratios, items inserted into something else, negative margins around floats.
+const FOUND: [u64; 18] = [
+    15_000_040_580,
+    12_000_078_969,
+    10_000_047_681,
+    7_000_120_773,
     2_800_056_602,
     1_300_046_883,
     100_113_798,
@@ -617,7 +622,7 @@ fn updates_equal_full_layout() {
     let mut failed = Vec::new();
     let known = FOUND.into_iter().filter(|_| rounds.is_none());
     for seed in known.chain(first..first + rounds.unwrap_or(150)) {
-        let start = seed * 0x9E37_79B9;
+        let start = seed.wrapping_mul(0x9E37_79B9);
         // The same document again, with parts left out for a smaller report.
         let mut rng = Random(start);
         let calm = seed % 3 > 0;

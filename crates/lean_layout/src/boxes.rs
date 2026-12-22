@@ -341,6 +341,8 @@ pub struct Tree {
     pub backdrop: f32,
     /// Whether any box has a `mix-blend-mode`.
     pub blends: bool,
+    /// There is a box with `position: sticky`.
+    pub sticky: bool,
     /// Elements without a box of their own whose `::before` or `::after` has
     /// one.
     pub loose: Vec<u32>,
