@@ -558,3 +558,115 @@ fn async_scripts_run_after_the_ones_in_front() {
         assert_eq!(p.eval("log.join()"), "number");
     });
 }
+
+fn drawn(p: &Page) -> String {
+    p.s.paint(|l, f, _| format!("{:?}", l.display_list(f, lean_paint::Rect::new(0.0, 0.0, 600.0, 400.0)))).unwrap()
+}
+
+/// Pictures move and change with the elements around them.
+#[test]
+fn drawings_follow_updates() {
+    let html = "<style>svg{width:20px;height:20px} .big{padding:10px}</style><p id=a>a</p><svg id=s viewBox='0 0 4 4' fill=currentColor><rect id=r width=4 height=4 /></svg><p>b</p><script>0</script>";
+    with(html, |p| {
+        let steps = [
+            "a.textContent='longer '.repeat(90)", "s.style.color='red'", "r.setAttribute('width',2)", "a.className='big'",
+            "s.innerHTML='<circle r=2 />'", "(window.k=s).remove()", "document.body.append(k)", "k.style.width='70px'",
+        ];
+        for step in steps {
+            let before = drawn(p);
+            p.eval(&format!("void({step})"));
+            let now = drawn(p);
+            assert_ne!(now, before, "{step}");
+            let size = |w: f32| Command::Resize(Viewport { width: w, height: 400.0, device_pixel_ratio: 1.0 });
+            p.send(size(500.0));
+            p.send(size(600.0));
+            assert_eq!(now, drawn(p), "after {step}");
+        }
+    });
+}
+
+#[test]
+fn the_topmost_box_is_hit() {
+    let html = format!(
+        "{LOG}<style>div,a,span{{position:absolute;width:100px;height:50px}} a{{position:static;width:auto}}</style>
+        <div id=low style='top:0'>l</div><div id=high style='top:0;left:50px;z-index:2'>h</div>
+        <div id=glass style='top:0;z-index:9;pointer-events:none'></div>
+        <div id=clip style='top:100px;overflow:hidden'><div id=out style='top:60px'>o</div></div>
+        <div id=fix style='position:fixed;top:200px;left:0'>f</div>
+        <p style='position:absolute;top:300px;left:0;margin:0;width:120px'>some <a id=link href='#x'>words that wrap</a></p><script>
+        addEventListener('mousedown',e=>note(e.target.id||e.target.tagName))</script>"
+    );
+    with(&html, |p| {
+        let mut hit = |x, y| {
+            p.mouse(MouseKind::Down(0), x, y);
+            p.mouse(MouseKind::Up(0), x, y);
+            p.eval("log.at(-1)")
+        };
+        assert_eq!(hit(10.0, 10.0), "low");
+        assert_eq!(hit(70.0, 10.0), "high");
+        assert_ne!(hit(10.0, 170.0), "out");
+        assert_eq!(hit(10.0, 210.0), "fix");
+        // Both lines of a wrapped link, not the start of the first line.
+        assert_eq!(hit(70.0, 310.0), "link");
+        assert_eq!(hit(10.0, 330.0), "link");
+        assert_eq!(hit(5.0, 310.0), "P");
+    });
+}
+
+#[test]
+fn boxes_scroll_under_the_wheel() {
+    let html = format!(
+        "{LOG}<div id=box style='width:200px;height:100px;overflow:auto'><p id=q style='margin:0;height:50px'>q</p><div style='height:300px'></div><p id=end style='margin:0;height:50px'>e</p></div>
+        <div style='height:3000px'></div><script>box.addEventListener('scroll',()=>note('scroll',box.scrollTop))</script>"
+    );
+    with(&html, |p| {
+        let wheel = |p: &mut Page, dy| {
+            p.updates.clear();
+            p.now += Duration::from_secs(1);
+            p.mouse(MouseKind::Move, 20.0, 20.0);
+            p.send(Command::Wheel { point: (20.0, 20.0), delta: (0.0, dy), mods: Mods::default(), notched: true });
+        };
+        let page_scrolls = |p: &Page| p.updates.iter().any(|u| matches!(u, Update::WheelDefault { .. }));
+        assert_eq!(p.eval("box.scrollHeight+' '+box.clientHeight"), "400 100");
+        wheel(p, 60.0);
+        assert!(!page_scrolls(p));
+        assert_eq!(p.eval("box.scrollTop+' '+q.getBoundingClientRect().y+' '+log.join()"), "60 -60 scroll:60");
+        wheel(p, 9000.0);
+        assert_eq!(p.eval("box.scrollTop"), "300");
+        // At its end the page goes on.
+        wheel(p, 60.0);
+        assert!(page_scrolls(p));
+        // The offset outlives a change of the page.
+        p.eval("q.textContent='changed'");
+        assert_eq!(p.eval("box.scrollTop+' '+end.getBoundingClientRect().y"), "300 50");
+        p.eval("box.scrollTop=10");
+        assert_eq!(p.eval("box.scrollTop+' '+log.at(-1)"), "10 scroll:10");
+        p.eval("end.scrollIntoView()");
+        assert_eq!(p.eval("box.scrollTop"), "300");
+    });
+}
+
+#[test]
+fn text_is_selected_and_copied() {
+    let html = "<style>p{margin:0;height:20px}</style><p>first line</p><p>second line</p><p style='user-select:none'>x</p><script>0</script>";
+    with(html, |p| {
+        p.mouse(MouseKind::Down(0), 0.0, 10.0);
+        p.mouse(MouseKind::Move, 590.0, 30.0);
+        assert!(p.s.overlay().selection.len() >= 2);
+        p.mouse(MouseKind::Up(0), 590.0, 30.0);
+        p.key_with(Key::Text("c".into()), Mods { meta: true, ..Mods::default() });
+        let copied = p.updates.iter().rev().find_map(|u| match u {
+            Update::Clipboard(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert_eq!(copied.as_deref().map(str::trim_end), Some("first line\nsecond line"));
+        p.click(300.0, 200.0);
+        assert!(p.s.overlay().selection.is_empty());
+        // Two clicks take the word.
+        p.click(5.0, 10.0);
+        p.click_again(5.0, 10.0);
+        p.updates.clear();
+        p.key_with(Key::Text("c".into()), Mods { meta: true, ..Mods::default() });
+        assert!(p.updates.contains(&Update::Clipboard("first".into())), "{:?}", p.updates);
+    });
+}
