@@ -1,22 +1,29 @@
 //! The blocking [`Client`].
 
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use url::Url;
 
-use crate::cache::{freshness, Cache};
+use crate::cache::{policy, vary_names, Cache, Lookup, Validators};
+use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared};
 use crate::decode::{read_limited, wrap_decoders};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::NetError;
 
+/// Request header sent when the caller does not set `Accept-Encoding`.
+const ACCEPT_ENCODING: &str = "gzip, deflate, br";
+
 /// Maximum number of redirects followed per fetch.
 pub const MAX_REDIRECTS: usize = 20;
 
-/// Hook for a future cookie jar. The client calls [`CookieJar::cookies_for`] before
-/// each HTTP(S) hop and [`CookieJar::store`] with every `Set-Cookie` value of each
-/// response. No implementation ships yet; set [`ClientConfig::cookie_jar`] to plug one in.
+/// Cookie jar hook. The client calls [`CookieJar::cookies_for`] before each HTTP(S) hop
+/// (including every redirect hop) and [`CookieJar::store`] with every `Set-Cookie` value of
+/// each response, redirects included. [`crate::MemoryCookieJar`] is the implementation that
+/// ships; set [`ClientConfig::cookie_jar`] to plug it in.
 pub trait CookieJar: Send + Sync {
     /// Value for the `Cookie` request header for `url`, if any.
     fn cookies_for(&self, url: &Url) -> Option<String>;
@@ -43,6 +50,16 @@ pub struct ClientConfig {
     pub max_idle_connections: usize,
     /// Optional cookie jar hook (none by default).
     pub cookie_jar: Option<Arc<dyn CookieJar>>,
+    /// Limit for establishing a TCP connection (and the TLS handshake). Default 10 s.
+    pub connect_timeout: Option<Duration>,
+    /// Limit for a single read from a connection (a stalled server). Default 20 s.
+    pub read_timeout: Option<Duration>,
+    /// How long resolved addresses are reused. Default 30 s; zero disables the DNS cache.
+    pub dns_ttl: Duration,
+    /// Delay before the next address is tried in parallel (happy eyeballs). Default 250 ms.
+    pub happy_eyeballs_delay: Duration,
+    /// Requests in flight to one origin at the same time. Default 6.
+    pub max_connections_per_host: usize,
 }
 
 impl Default for ClientConfig {
@@ -56,6 +73,11 @@ impl Default for ClientConfig {
             default_max_response_bytes: 256 * 1024 * 1024,
             max_idle_connections: 16,
             cookie_jar: None,
+            connect_timeout: Some(Duration::from_secs(10)),
+            read_timeout: Some(Duration::from_secs(20)),
+            dns_ttl: Duration::from_secs(30),
+            happy_eyeballs_delay: Duration::from_millis(250),
+            max_connections_per_host: 6,
         }
     }
 }
@@ -121,34 +143,134 @@ impl Response {
     }
 }
 
+/// How the cache took part in a fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheOutcome {
+    /// Not served from the cache (fetched from the network, or not cacheable).
+    Network,
+    /// Served from the cache; the server was not contacted.
+    Hit,
+    /// A stale entry was revalidated; the server answered `304 Not Modified`.
+    Revalidated,
+}
+
+/// A response plus how it was obtained. See [`Client::fetch_detailed`].
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    /// The response, as returned by [`Client::fetch`].
+    pub response: Response,
+    /// Bytes received for this fetch, all redirect hops included: response heads
+    /// (reconstructed from the parsed headers, so approximate) plus the encoded body
+    /// before content decoding. Zero for cache hits and local schemes. TLS and TCP
+    /// framing overhead is not counted.
+    pub wire_bytes: u64,
+    /// Body size after content decoding (`response.body.len()`).
+    pub decoded_bytes: u64,
+    /// Whether the cache was involved.
+    pub cache: CacheOutcome,
+}
+
+/// Limits requests in flight per origin (scheme, host, port).
+struct HostGate {
+    limit: usize,
+    state: Mutex<HashMap<String, usize>>,
+    freed: Condvar,
+}
+
+struct GateGuard<'a> {
+    gate: &'a HostGate,
+    key: String,
+}
+
+impl HostGate {
+    fn acquire(&self, key: &str, deadline: Option<Instant>, counters: &Counters) -> Result<GateGuard<'_>, NetError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let n = st.get(key).copied().unwrap_or(0);
+            if n < self.limit.max(1) {
+                st.insert(key.to_string(), n + 1);
+                counters.peak_host_concurrency.fetch_max(n as u64 + 1, Ordering::Relaxed);
+                return Ok(GateGuard { gate: self, key: key.to_string() });
+            }
+            st = match deadline {
+                None => self.freed.wait(st).unwrap_or_else(|e| e.into_inner()),
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        return Err(NetError::Timeout);
+                    }
+                    self.freed.wait_timeout(st, d - now).unwrap_or_else(|e| e.into_inner()).0
+                }
+            };
+        }
+    }
+}
+
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = st.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                st.remove(&self.key);
+            }
+        }
+        drop(st);
+        self.gate.freed.notify_all();
+    }
+}
+
+/// Counts bytes read from the wrapped reader.
+struct CountingReader<R> {
+    inner: R,
+    count: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+struct Hop {
+    response: Response,
+    set_cookies: Vec<String>,
+    wire_bytes: u64,
+}
+
 /// Blocking HTTP client. `Send + Sync`; share it through an `Arc` or a reference.
+///
+/// One client owns one connection pool, one DNS cache, one TLS session store and one
+/// response cache, all shared by every thread that calls it.
 pub struct Client {
     agent: ureq::Agent,
     config: ClientConfig,
     cache: Mutex<Cache>,
+    net: Arc<Shared>,
+    gate: HostGate,
 }
 
 impl Client {
     /// Create a client.
     pub fn new(config: ClientConfig) -> Client {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::Rustls)
-            .unversioned_rustls_crypto_provider(provider)
-            .root_certs(ureq::tls::RootCerts::WebPki)
-            .build();
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let counters = Arc::new(Counters::default());
+        let ucfg = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
-            .tls_config(tls)
+            .timeout_connect(config.connect_timeout)
+            .timeout_per_read(config.read_timeout)
             .max_idle_connections(config.max_idle_connections)
-            .max_idle_connections_per_host(config.max_idle_connections.min(6))
-            .build()
-            .into();
+            .max_idle_connections_per_host(config.max_idle_connections.min(config.max_connections_per_host.max(1)))
+            .max_idle_age(Duration::from_secs(30))
+            .build();
+        let net = Shared::new(ucfg.clone(), counters, config.dns_ttl, config.connect_timeout, config.happy_eyeballs_delay);
+        let agent = ureq::Agent::with_parts(ucfg, LeanConnector(net.clone()), crate::conn::SharedResolver(net.resolver.clone()));
         let cache = Mutex::new(Cache::new(config.cache_budget_bytes));
-        Client { agent, config, cache }
+        let gate = HostGate { limit: config.max_connections_per_host, state: Mutex::new(HashMap::new()), freed: Condvar::new() };
+        Client { agent, config, cache, net, gate }
     }
 
     /// Bytes currently held by the response cache.
@@ -161,35 +283,174 @@ impl Client {
         self.cache().clear();
     }
 
+    /// Counters of the connection layer: DNS lookups and cache hits, connections opened,
+    /// TLS handshakes and resumptions, time per phase, bytes on the wire.
+    pub fn stats(&self) -> NetStats {
+        self.net.counters.snapshot()
+    }
+
+    /// Start opening a connection to the origin of `url` (DNS, TCP and, for `https`, TLS)
+    /// on a background thread and park it for the next request to that origin. Returns
+    /// at once. Meant for hosts the shell finds while parsing, before it needs them.
+    /// Ignored for other schemes, invalid URLs, and when an HTTP proxy is configured.
+    pub fn preconnect(&self, url: &str) {
+        self.preconnect_many(url, 1);
+    }
+
+    /// Like [`preconnect`](Self::preconnect), but keep up to `connections` (at most
+    /// [`ClientConfig::max_connections_per_host`]) connections warm, for a burst of
+    /// parallel sub-resource requests to the same origin.
+    pub fn preconnect_many(&self, url: &str, connections: usize) {
+        let Ok(u) = Url::parse(url.trim()) else { return };
+        if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
+            return;
+        }
+        let mut origin = u.clone();
+        origin.set_path("/");
+        origin.set_query(None);
+        origin.set_fragment(None);
+        let Ok(uri) = origin.as_str().parse::<ureq::http::Uri>() else { return };
+        self.net.preconnect(uri, connections.clamp(1, self.config.max_connections_per_host.max(1)));
+    }
+
+    /// Number of preconnected connections currently parked (diagnostics).
+    pub fn parked_connections(&self) -> usize {
+        self.net.parked()
+    }
+
     fn cache(&self) -> MutexGuard<'_, Cache> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Fetch a resource.
     pub fn fetch(&self, req: &Request) -> Result<Response, NetError> {
+        self.fetch_detailed(req).map(|f| f.response)
+    }
+
+    /// Fetch a resource and report how it was obtained: bytes on the wire versus decoded
+    /// bytes, and whether the cache answered.
+    pub fn fetch_detailed(&self, req: &Request) -> Result<Fetched, NetError> {
         let url = Url::parse(req.url.trim())
             .map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let limit = req.max_response_bytes.unwrap_or(self.config.default_max_response_bytes);
+        let local = |response: Response| Fetched {
+            decoded_bytes: response.body.len() as u64,
+            response,
+            wire_bytes: 0,
+            cache: CacheOutcome::Network,
+        };
         match url.scheme() {
             "http" | "https" => self.fetch_http(req, url, limit),
-            "data" => self.fetch_data(&url, limit),
+            "data" => self.fetch_data(&url, limit).map(local),
             "about" => {
                 if url.path() == "blank" {
-                    Ok(Response {
+                    Ok(local(Response {
                         status: 200,
                         headers: vec![("content-type".into(), "text/html;charset=utf-8".into())],
                         body: Vec::new(),
                         final_url: "about:blank".into(),
                         mime: "text/html".into(),
                         charset: Some("utf-8".into()),
-                    })
+                    }))
                 } else {
                     Err(NetError::UnsupportedScheme(format!("about:{}", url.path())))
                 }
             }
-            "file" => self.fetch_file(&url, limit),
+            "file" => self.fetch_file(&url, limit).map(local),
             other => Err(NetError::UnsupportedScheme(other.to_string())),
         }
+    }
+
+    /// Fetch many resources, up to `max_parallel` at a time, and return the results in
+    /// the order of `requests`. Requests start in the order given (earlier ones have
+    /// priority) except that no origin gets more than
+    /// [`ClientConfig::max_connections_per_host`] requests at once; a request blocked by
+    /// that limit does not hold back later requests to other origins. All requests share
+    /// this client's connection pool, DNS cache and response cache.
+    pub fn fetch_many(&self, requests: &[Request], max_parallel: usize) -> Vec<Result<Response, NetError>> {
+        let mut out: Vec<Option<Result<Response, NetError>>> = (0..requests.len()).map(|_| None).collect();
+        self.fetch_many_streaming(requests, max_parallel, |i, r| out[i] = Some(r));
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(NetError::Protocol("fetch worker failed".into()))))
+            .collect()
+    }
+
+    /// Like [`fetch_many`](Self::fetch_many), but calls `on_done(index, result)` on the
+    /// calling thread as each request finishes, so the caller can start parsing early.
+    pub fn fetch_many_streaming<F>(&self, requests: &[Request], max_parallel: usize, mut on_done: F)
+    where
+        F: FnMut(usize, Result<Response, NetError>),
+    {
+        let n = requests.len();
+        if n == 0 {
+            return;
+        }
+        struct Sched {
+            pending: Vec<usize>,
+            inflight: HashMap<String, usize>,
+        }
+        let keys: Vec<String> = requests
+            .iter()
+            .map(|r| {
+                Url::parse(r.url.trim())
+                    .ok()
+                    .filter(|u| matches!(u.scheme(), "http" | "https"))
+                    .and_then(|u| u.as_str().parse::<ureq::http::Uri>().ok())
+                    .map(|u| origin_key(&u))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let limit = self.config.max_connections_per_host.max(1);
+        let sched = Mutex::new(Sched { pending: (0..n).collect(), inflight: HashMap::new() });
+        let wake = Condvar::new();
+        let (tx, rx) = mpsc::channel::<(usize, Result<Response, NetError>)>();
+        let workers = max_parallel.clamp(1, 64).min(n);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let (sched, wake, keys) = (&sched, &wake, &keys);
+                scope.spawn(move || loop {
+                    // Take the first pending request whose origin has a free slot.
+                    let idx = {
+                        let mut s = sched.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if s.pending.is_empty() {
+                                return;
+                            }
+                            let pick = s.pending.iter().position(|&i| {
+                                keys[i].is_empty() || s.inflight.get(&keys[i]).copied().unwrap_or(0) < limit
+                            });
+                            if let Some(p) = pick {
+                                let i = s.pending.remove(p);
+                                if !keys[i].is_empty() {
+                                    *s.inflight.entry(keys[i].clone()).or_insert(0) += 1;
+                                }
+                                break i;
+                            }
+                            s = wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let result = self.fetch(&requests[idx]);
+                    {
+                        let mut s = sched.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(c) = s.inflight.get_mut(&keys[idx]) {
+                            *c -= 1;
+                            if *c == 0 {
+                                s.inflight.remove(&keys[idx]);
+                            }
+                        }
+                    }
+                    wake.notify_all();
+                    if tx.send((idx, result)).is_err() {
+                        return;
+                    }
+                });
+            }
+            drop(tx);
+            for (i, r) in rx {
+                on_done(i, r);
+            }
+        });
     }
 
     fn fetch_data(&self, url: &Url, limit: usize) -> Result<Response, NetError> {
@@ -247,38 +508,60 @@ impl Client {
         })
     }
 
-    fn fetch_http(&self, req: &Request, start: Url, limit: usize) -> Result<Response, NetError> {
+    /// Value of request header `name` as this client would send it (for `Vary` matching).
+    fn request_value(&self, name: &str, req: &Request, url: &Url) -> Option<String> {
+        if let Some((_, v)) = req.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            return Some(v.clone());
+        }
+        match name {
+            "accept" => Some(self.config.accept.clone()),
+            "accept-encoding" => Some(ACCEPT_ENCODING.to_string()),
+            "user-agent" => Some(self.config.user_agent.clone()),
+            "cookie" => self.config.cookie_jar.as_ref().and_then(|j| j.cookies_for(url)),
+            "referer" => req.referrer.as_deref().and_then(|r| referrer_header(r, url)),
+            _ => None,
+        }
+    }
+
+    fn fetch_http(&self, req: &Request, start: Url, limit: usize) -> Result<Fetched, NetError> {
         let method = req.method.to_ascii_uppercase();
         let cacheable_req = method == "GET"
             && req.body.is_empty()
             && !req.headers.iter().any(|(k, _)| {
-                k.eq_ignore_ascii_case("authorization")
-                    || k.eq_ignore_ascii_case("range")
-                    || k.eq_ignore_ascii_case("cookie")
-            })
-            && self.config.cookie_jar.is_none();
+                ["authorization", "range", "cookie", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"]
+                    .iter()
+                    .any(|n| k.eq_ignore_ascii_case(n))
+            });
         let cache_key = {
             let mut u = start.clone();
             u.set_fragment(None);
             u.to_string()
         };
+        let mut stale: Option<Validators> = None;
         if cacheable_req {
-            if let Some(mut r) = self.cache().get(&cache_key, Instant::now()) {
-                if r.body.len() <= limit {
+            let cur = |n: &str| self.request_value(n, req, &start);
+            match self.cache().lookup(&cache_key, &cur, Instant::now()) {
+                Lookup::Fresh(mut r) if r.body.len() <= limit => {
                     r.final_url = with_fragment_of(&r.final_url, &start);
-                    return Ok(r);
+                    add(&self.net.counters.cache_hits, 1);
+                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes: 0, cache: CacheOutcome::Hit });
                 }
+                // Only an entry stored for exactly this URL can be revalidated here: validators
+                // belong to the final URL of a redirect chain, not to its first hop.
+                Lookup::Stale { response, validators } if response.final_url == cache_key => stale = Some(validators),
+                _ => {}
             }
         }
 
         let timeout = req.timeout.or(self.config.default_timeout);
         let deadline = timeout.map(|t| Instant::now() + t);
 
-        let mut url = start;
+        let mut url = start.clone();
         let mut method = method;
         let mut body: Vec<u8> = req.body.clone();
         let mut headers: Vec<(String, String)> = req.headers.clone();
         let mut redirects = 0usize;
+        let mut wire_bytes = 0u64;
 
         loop {
             let hop_timeout = match deadline {
@@ -291,14 +574,34 @@ impl Client {
                 }
                 None => None,
             };
-            let (resp, set_cookies) =
-                self.one_hop(&url, &method, &headers, &body, req.referrer.as_deref(), hop_timeout, limit)?;
+            let mut hop_headers = headers.clone();
+            let conditional = redirects == 0 && stale.is_some();
+            if let (true, Some(v)) = (conditional, &stale) {
+                hop_headers.extend(v.request_headers());
+            }
+            let hop = self.one_hop(&url, &method, &hop_headers, &body, req.referrer.as_deref(), hop_timeout, deadline, limit)?;
+            wire_bytes += hop.wire_bytes;
             if let Some(jar) = &self.config.cookie_jar {
-                if !set_cookies.is_empty() {
-                    jar.store(&url, &set_cookies);
+                if !hop.set_cookies.is_empty() {
+                    jar.store(&url, &hop.set_cookies);
                 }
             }
+            let resp = hop.response;
             let status = resp.status;
+            if conditional && status == 304 {
+                let merged = self.cache().refresh(&cache_key, &resp.headers, SystemTime::now(), Instant::now());
+                if let Some(mut r) = merged {
+                    if r.body.len() > limit {
+                        return Err(NetError::TooLarge { limit });
+                    }
+                    r.final_url = with_fragment_of(&r.final_url, &start);
+                    add(&self.net.counters.cache_revalidated, 1);
+                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes, cache: CacheOutcome::Revalidated });
+                }
+                // The entry vanished meanwhile (evicted): fetch again without validators.
+                stale = None;
+                continue;
+            }
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(loc) = resp.header("location").map(str::to_owned) {
                     redirects += 1;
@@ -338,11 +641,19 @@ impl Client {
             }
             // Final response.
             if cacheable_req && status == 200 {
-                if let Some(ttl) = freshness(&resp.headers, SystemTime::now()) {
-                    self.cache().insert(&cache_key, resp.clone(), ttl, Instant::now());
+                if let Some(p) = policy(&resp.headers, SystemTime::now()) {
+                    let vary: Vec<(String, Option<String>)> = vary_names(&resp.headers)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|n| {
+                            let v = self.request_value(&n, req, &start);
+                            (n, v)
+                        })
+                        .collect();
+                    self.cache().insert(&cache_key, resp.clone(), p, vary, Instant::now());
                 }
             }
-            return Ok(resp);
+            return Ok(Fetched { decoded_bytes: resp.body.len() as u64, response: resp, wire_bytes, cache: CacheOutcome::Network });
         }
     }
 
@@ -355,8 +666,22 @@ impl Client {
         body: &[u8],
         referrer: Option<&str>,
         timeout: Option<Duration>,
+        deadline: Option<Instant>,
         limit: usize,
-    ) -> Result<(Response, Vec<String>), NetError> {
+    ) -> Result<Hop, NetError> {
+        // At most `max_connections_per_host` requests per origin at a time.
+        let origin = url
+            .as_str()
+            .parse::<ureq::http::Uri>()
+            .map(|u| origin_key(&u))
+            .unwrap_or_else(|_| url.origin().ascii_serialization());
+        let _slot = self.gate.acquire(&origin, deadline, &self.net.counters)?;
+        let timeout = match deadline {
+            Some(d) => Some(d.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))),
+            None => timeout,
+        };
+        add(&self.net.counters.requests, 1);
+
         let has = |name: &str| extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
         let mut b = ureq::http::Request::builder().method(method).uri(url.as_str());
         for (k, v) in extra {
@@ -369,7 +694,7 @@ impl Client {
             b = b.header("Accept", self.config.accept.as_str());
         }
         if !has("accept-encoding") {
-            b = b.header("Accept-Encoding", "gzip, deflate, br");
+            b = b.header("Accept-Encoding", ACCEPT_ENCODING);
         }
         if let Some(r) = referrer.and_then(|r| referrer_header(r, url)) {
             if !has("referer") {
@@ -403,8 +728,10 @@ impl Client {
         let status = response.status().as_u16();
         let mut headers: Vec<(String, String)> = Vec::new();
         let mut set_cookies = Vec::new();
+        let mut wire_bytes = 17u64; // "HTTP/1.1 200 OK\r\n" and the final CRLF, roughly
         for (name, value) in response.headers() {
             let v = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            wire_bytes += (name.as_str().len() + value.as_bytes().len() + 4) as u64;
             if name.as_str() == "set-cookie" {
                 set_cookies.push(v.clone());
             }
@@ -423,17 +750,24 @@ impl Client {
         let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308) && get("location").is_some();
         let mut data = Vec::new();
         if method != "HEAD" && !is_redirect && status != 204 && status != 304 {
+            let counted = Arc::new(AtomicU64::new(0));
             let raw = response.into_body().into_with_config().limit(u64::MAX).reader();
+            let raw = CountingReader { inner: raw, count: counted.clone() };
             let mut r = wrap_decoders(Box::new(raw), &encoding)?;
-            data = read_limited(&mut r, limit)?;
+            let read = read_limited(&mut r, limit);
+            wire_bytes += counted.load(Ordering::Relaxed);
+            data = read?;
         }
         let content_type = get("content-type");
         headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
         let (mime, charset) = resolve_mime(content_type.as_deref(), &data, url.path());
-        Ok((
-            Response { status, headers, body: data, final_url: url.to_string(), mime, charset },
+        add(&self.net.counters.wire_bytes, wire_bytes);
+        add(&self.net.counters.decoded_bytes, data.len() as u64);
+        Ok(Hop {
+            response: Response { status, headers, body: data, final_url: url.to_string(), mime, charset },
             set_cookies,
-        ))
+            wire_bytes,
+        })
     }
 }
 

@@ -1,0 +1,783 @@
+//! Connection layer under `ureq`: DNS cache, happy-eyeballs TCP, one shared TLS
+//! configuration with session resumption, a stash of pre-opened connections
+//! (`preconnect`), and counters that say where the time goes.
+//!
+//! Measured before this module existed (stock `ureq` agent): the resolver ran on
+//! every request, even for reused connections, and `configure_request` with a timeout
+//! made `ureq` build a fresh rustls `ClientConfig` per connection, so TLS session
+//! resumption never happened. Both are fixed here by owning the resolver and the
+//! TLS connector.
+
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
+    TransportAdapter,
+};
+use ureq::Error as UError;
+
+/// Counters of the connection layer. All values are totals since the client was created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetStats {
+    /// HTTP exchanges sent over the wire (every redirect hop counts; cache hits do not).
+    pub requests: u64,
+    /// DNS lookups that went to the system resolver.
+    pub dns_lookups: u64,
+    /// Lookups answered from the DNS cache.
+    pub dns_cache_hits: u64,
+    /// Time spent in system DNS lookups, microseconds.
+    pub dns_micros: u64,
+    /// New connections established (TCP, plus TLS for https), including preconnects.
+    pub connections_opened: u64,
+    /// Time spent connecting TCP sockets, microseconds (summed over connections).
+    pub tcp_micros: u64,
+    /// Time spent in TLS handshakes, microseconds (summed over connections).
+    pub tls_micros: u64,
+    /// TLS handshakes performed.
+    pub tls_handshakes: u64,
+    /// Of those, handshakes that resumed an earlier session.
+    pub tls_resumed: u64,
+    /// `preconnect` connections requested.
+    pub preconnects_started: u64,
+    /// Preconnections that finished and were parked.
+    pub preconnects_ready: u64,
+    /// Requests that took a parked preconnection instead of connecting.
+    pub preconnect_hits: u64,
+    /// Highest number of requests in flight to one host at the same time.
+    pub peak_host_concurrency: u64,
+    /// Response bytes on the wire: head (approximate) plus encoded body, before decoding.
+    pub wire_bytes: u64,
+    /// Response body bytes after content decoding.
+    pub decoded_bytes: u64,
+    /// Responses served from the cache without contacting the server.
+    pub cache_hits: u64,
+    /// Conditional requests answered `304 Not Modified`.
+    pub cache_revalidated: u64,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Counters {
+    pub requests: AtomicU64,
+    pub dns_lookups: AtomicU64,
+    pub dns_cache_hits: AtomicU64,
+    pub dns_micros: AtomicU64,
+    pub connections_opened: AtomicU64,
+    pub tcp_micros: AtomicU64,
+    pub tls_micros: AtomicU64,
+    pub tls_handshakes: AtomicU64,
+    pub tls_resumed: AtomicU64,
+    pub preconnects_started: AtomicU64,
+    pub preconnects_ready: AtomicU64,
+    pub preconnect_hits: AtomicU64,
+    pub peak_host_concurrency: AtomicU64,
+    pub wire_bytes: AtomicU64,
+    pub decoded_bytes: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub cache_revalidated: AtomicU64,
+}
+
+pub(crate) fn add(c: &AtomicU64, n: u64) {
+    c.fetch_add(n, Ordering::Relaxed);
+}
+
+fn micros(d: Duration) -> u64 {
+    d.as_micros().min(u64::MAX as u128) as u64
+}
+
+impl Counters {
+    pub(crate) fn snapshot(&self) -> NetStats {
+        let g = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        NetStats {
+            requests: g(&self.requests),
+            dns_lookups: g(&self.dns_lookups),
+            dns_cache_hits: g(&self.dns_cache_hits),
+            dns_micros: g(&self.dns_micros),
+            connections_opened: g(&self.connections_opened),
+            tcp_micros: g(&self.tcp_micros),
+            tls_micros: g(&self.tls_micros),
+            tls_handshakes: g(&self.tls_handshakes),
+            tls_resumed: g(&self.tls_resumed),
+            preconnects_started: g(&self.preconnects_started),
+            preconnects_ready: g(&self.preconnects_ready),
+            preconnect_hits: g(&self.preconnect_hits),
+            peak_host_concurrency: g(&self.peak_host_concurrency),
+            wire_bytes: g(&self.wire_bytes),
+            decoded_bytes: g(&self.decoded_bytes),
+            cache_hits: g(&self.cache_hits),
+            cache_revalidated: g(&self.cache_revalidated),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---------------------------------------------------------------- DNS
+
+const DNS_CACHE_MAX: usize = 256;
+
+/// System resolver with a short-lived cache. `ureq` calls the resolver for every request,
+/// also when the connection is reused, and spawns a thread per lookup when a timeout is set.
+#[derive(Debug)]
+pub(crate) struct CachingResolver {
+    inner: DefaultResolver,
+    ttl: Duration,
+    map: Mutex<HashMap<String, (Instant, ResolvedSocketAddrs)>>,
+    counters: Arc<Counters>,
+}
+
+impl CachingResolver {
+    pub(crate) fn new(ttl: Duration, counters: Arc<Counters>) -> Self {
+        CachingResolver { inner: DefaultResolver::default(), ttl, map: Mutex::new(HashMap::new()), counters }
+    }
+}
+
+impl Resolver for CachingResolver {
+    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, UError> {
+        let key = format!("{}://{}", uri.scheme_str().unwrap_or(""), uri.authority().map(|a| a.as_str()).unwrap_or(""));
+        let now = Instant::now();
+        if !self.ttl.is_zero() {
+            if let Some((at, addrs)) = lock(&self.map).get(&key) {
+                if now.duration_since(*at) < self.ttl {
+                    add(&self.counters.dns_cache_hits, 1);
+                    return Ok(addrs.clone());
+                }
+            }
+        }
+        add(&self.counters.dns_lookups, 1);
+        let r = self.inner.resolve(uri, config, timeout);
+        add(&self.counters.dns_micros, micros(now.elapsed()));
+        if let (Ok(addrs), false) = (&r, self.ttl.is_zero()) {
+            let mut map = lock(&self.map);
+            if map.len() >= DNS_CACHE_MAX {
+                let ttl = self.ttl;
+                map.retain(|_, (at, _)| now.duration_since(*at) < ttl);
+                if map.len() >= DNS_CACHE_MAX {
+                    map.clear();
+                }
+            }
+            map.insert(key, (now, addrs.clone()));
+        }
+        r
+    }
+}
+
+// ---------------------------------------------------------------- TCP
+
+/// Order addresses for connecting: the resolver's first address family first, then
+/// alternating families (RFC 8305, section 4).
+pub(crate) fn interleave_families(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first() else { return Vec::new() };
+    let first_v6 = first.is_ipv6();
+    let (a, b): (Vec<SocketAddr>, Vec<SocketAddr>) = addrs.iter().copied().partition(|x| x.is_ipv6() == first_v6);
+    let mut out = Vec::with_capacity(addrs.len());
+    let (mut ia, mut ib) = (a.into_iter(), b.into_iter());
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => break,
+            (x, y) => {
+                out.extend(x);
+                out.extend(y);
+            }
+        }
+    }
+    out
+}
+
+/// Connect to the first address that answers. With one address this is a plain connect.
+/// With several, attempts start `delay` apart (or at once when the previous one failed)
+/// and the first success wins (happy eyeballs, RFC 8305). Losing attempts finish on
+/// their own threads and close their sockets.
+pub(crate) fn connect_happy(
+    addrs: &[SocketAddr],
+    budget: Option<Duration>,
+    delay: Duration,
+    nodelay: bool,
+) -> io::Result<TcpStream> {
+    let order = interleave_families(addrs);
+    let budget_each = budget.unwrap_or(Duration::from_secs(30));
+    let finish = |s: TcpStream| {
+        if nodelay {
+            let _ = s.set_nodelay(true);
+        }
+        s
+    };
+    match order.len() {
+        0 => return Err(io::Error::new(io::ErrorKind::NotFound, "no addresses to connect to")),
+        1 => return TcpStream::connect_timeout(&order[0], budget_each).map(finish),
+        _ => {}
+    }
+    let started = Instant::now();
+    let deadline = started + budget_each;
+    let (tx, rx) = mpsc::channel::<io::Result<TcpStream>>();
+    let mut launched = 0usize;
+    let mut finished = 0usize;
+    let mut last_err: Option<io::Error> = None;
+    loop {
+        if launched < order.len() {
+            let addr = order[launched];
+            launched += 1;
+            let tx = tx.clone();
+            let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(10));
+            let spawned = thread::Builder::new().name("lean-connect".into()).spawn(move || {
+                let _ = tx.send(TcpStream::connect_timeout(&addr, left));
+            });
+            if let Err(e) = spawned {
+                finished += 1;
+                last_err = Some(e);
+            }
+        }
+        let wait = if launched < order.len() { delay } else { deadline.saturating_duration_since(Instant::now()) };
+        // Wait for the next result, or for the stagger delay to pass.
+        match rx.recv_timeout(wait) {
+            Ok(Ok(s)) => return Ok(finish(s)),
+            Ok(Err(e)) => {
+                // A failure lets the next attempt start immediately.
+                finished += 1;
+                last_err = Some(e);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "connection failed")))
+            }
+        }
+        if finished >= order.len() {
+            return Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "connection failed")));
+        }
+        if launched >= order.len() && Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out"));
+        }
+    }
+}
+
+/// A TCP socket as a `ureq` transport (the stock one is not constructible from outside).
+pub(crate) struct LeanTcpTransport {
+    stream: TcpStream,
+    buffers: LazyBuffers,
+    timeout_read: Option<Duration>,
+    timeout_write: Option<Duration>,
+    /// TLS runs on top of this socket. Bytes waiting on an idle TLS socket are then
+    /// normal (TLS 1.3 session tickets, sent right after the handshake), not garbage.
+    tls_inside: bool,
+}
+
+impl std::fmt::Debug for LeanTcpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeanTcpTransport").field("peer", &self.stream.peer_addr().ok()).finish()
+    }
+}
+
+fn set_timeout(
+    stream: &TcpStream,
+    cached: &mut Option<Duration>,
+    wanted: Option<Duration>,
+    set: fn(&TcpStream, Option<Duration>) -> io::Result<()>,
+) -> io::Result<()> {
+    if *cached != wanted {
+        match set(stream, wanted) {
+            Ok(()) => *cached = wanted,
+            // macOS rejects timeout changes on a socket the peer already reset; the I/O reports it.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn check_timeout(t: NextTimeout) -> Result<NextTimeout, UError> {
+    if t.after.is_zero() {
+        Err(UError::Timeout(t.reason))
+    } else {
+        Ok(t)
+    }
+}
+
+fn timed_out(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
+impl Transport for LeanTcpTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UError> {
+        let timeout = check_timeout(timeout.for_write())?;
+        set_timeout(&self.stream, &mut self.timeout_write, timeout.not_zero().map(|d| *d), TcpStream::set_write_timeout)?;
+        let output = &self.buffers.output()[..amount];
+        match (&self.stream).write_all(output) {
+            Ok(()) => Ok(()),
+            Err(e) if timed_out(&e) => Err(UError::Timeout(timeout.reason)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, UError> {
+        let timeout = check_timeout(timeout.for_read())?;
+        set_timeout(&self.stream, &mut self.timeout_read, timeout.not_zero().map(|d| *d), TcpStream::set_read_timeout)?;
+        let input = self.buffers.input_append_buf();
+        let amount = loop {
+            match (&self.stream).read(input) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && timeout.not_zero().is_none() => return Err(e.into()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if timed_out(&e) => return Err(UError::Timeout(timeout.reason)),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut b = [0u8];
+        // Peek, so nothing is consumed: no data means open; zero bytes means the peer closed.
+        let open = match self.stream.peek(&mut b) {
+            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+            Ok(0) => false,
+            Ok(_) => self.tls_inside,
+        };
+        open && self.stream.set_nonblocking(false).is_ok()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct HappyTcp {
+    delay: Duration,
+    counters: Arc<Counters>,
+}
+
+impl<In: Transport> Connector<In> for HappyTcp {
+    type Out = Either<In, LeanTcpTransport>;
+
+    fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, UError> {
+        if chained.is_some() {
+            // A proxy tunnel was already opened by an earlier connector.
+            return Ok(chained.map(Either::A));
+        }
+        let t = Instant::now();
+        let budget = details.timeout.not_zero().map(|d| *d);
+        let stream = connect_happy(&details.addrs, budget, self.delay, details.config.no_delay()).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                UError::Timeout(ureq::Timeout::Connect)
+            } else {
+                UError::Io(e)
+            }
+        })?;
+        add(&self.counters.tcp_micros, micros(t.elapsed()));
+        let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
+        Ok(Some(Either::B(LeanTcpTransport { stream, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls() })))
+    }
+}
+
+// ---------------------------------------------------------------- TLS
+
+/// One rustls configuration for the whole client: webpki roots, TLS session
+/// resumption (in-memory session store and tickets), ALPN `http/1.1`.
+#[derive(Debug)]
+pub(crate) struct LeanTls {
+    config: OnceLock<Result<Arc<ClientConfig>, String>>,
+    counters: Arc<Counters>,
+}
+
+impl LeanTls {
+    pub(crate) fn new(counters: Arc<Counters>) -> Self {
+        LeanTls { config: OnceLock::new(), counters }
+    }
+
+    fn config(&self) -> Result<Arc<ClientConfig>, UError> {
+        let r = self.config.get_or_init(|| {
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            let builder = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?;
+            let mut cfg = builder.with_root_certificates(roots).with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            cfg.resumption = rustls::client::Resumption::in_memory_sessions(256);
+            Ok(Arc::new(cfg))
+        });
+        match r {
+            Ok(c) => Ok(c.clone()),
+            Err(_) => Err(UError::Tls("TLS configuration failed")),
+        }
+    }
+}
+
+pub(crate) struct LeanTlsTransport {
+    buffers: LazyBuffers,
+    stream: StreamOwned<ClientConnection, TransportAdapter>,
+}
+
+impl std::fmt::Debug for LeanTlsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeanTlsTransport").finish()
+    }
+}
+
+impl Transport for LeanTlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UError> {
+        self.stream.sock.set_timeout(timeout);
+        let output = &self.buffers.output()[..amount];
+        self.stream.write_all(output)?;
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, UError> {
+        self.stream.sock.set_timeout(timeout);
+        let input = self.buffers.input_append_buf();
+        let amount = self.stream.read(input)?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.sock.get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+impl<In: Transport> Connector<In> for LeanTls {
+    type Out = Either<In, LeanTlsTransport>;
+
+    fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, UError> {
+        let Some(transport) = chained else {
+            return Err(UError::ConnectionFailed);
+        };
+        if !details.needs_tls() || transport.is_tls() {
+            return Ok(Some(Either::A(transport)));
+        }
+        let cfg = self.config()?;
+        let host = details.uri.host().unwrap_or("");
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+        let name = ServerName::try_from(host.to_string()).map_err(|_| UError::Tls("invalid DNS name"))?;
+        let t = Instant::now();
+        let mut conn = ClientConnection::new(cfg, name)?;
+        let mut sock = TransportAdapter::new(transport.boxed(), details.current_time.clone());
+        sock.set_timeout(details.timeout);
+        conn.complete_io(&mut sock)?;
+        add(&self.counters.tls_micros, micros(t.elapsed()));
+        add(&self.counters.tls_handshakes, 1);
+        if matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed)) {
+            add(&self.counters.tls_resumed, 1);
+        }
+        let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
+        Ok(Some(Either::B(LeanTlsTransport { buffers, stream: StreamOwned { conn, sock } })))
+    }
+}
+
+// ---------------------------------------------------------------- stash and connector
+
+/// Parked connections older than this are dropped (servers close idle sockets).
+const STASH_MAX_AGE: Duration = Duration::from_secs(8);
+const STASH_MAX_TOTAL: usize = 16;
+const STASH_PER_HOST: usize = 6;
+
+type Boxed = Box<dyn Transport>;
+
+struct Parked {
+    key: String,
+    at: Instant,
+    transport: Boxed,
+}
+
+#[derive(Default)]
+struct Stash {
+    ready: Vec<Parked>,
+    /// Preconnections being opened, per key.
+    pending: HashMap<String, usize>,
+}
+
+/// Everything the connector, the resolver and `Client::preconnect` share.
+pub(crate) struct Shared {
+    inner: Box<dyn Connector<(), Out = Boxed>>,
+    stash: Mutex<Stash>,
+    /// Signalled when a preconnection finishes (parked or failed).
+    stash_changed: Condvar,
+    pub(crate) counters: Arc<Counters>,
+    pub(crate) resolver: Arc<CachingResolver>,
+    config: Config,
+    connect_timeout: Option<Duration>,
+}
+
+#[derive(Debug)]
+struct Boxing<C>(C);
+
+impl<C: Connector<()>> Connector<()> for Boxing<C> {
+    type Out = Boxed;
+    fn connect(&self, d: &ConnectionDetails, c: Option<()>) -> Result<Option<Boxed>, UError> {
+        Ok(self.0.connect(d, c)?.map(|t| Box::new(t) as Boxed))
+    }
+}
+
+/// Key of the stash and of the per-host limit: `scheme://host:port`.
+pub(crate) fn origin_key(uri: &Uri) -> String {
+    let scheme = uri.scheme_str().unwrap_or("http");
+    let port = uri.port_u16().unwrap_or(if scheme == "https" { 443 } else { 80 });
+    format!("{scheme}://{}:{port}", uri.host().unwrap_or("").to_ascii_lowercase())
+}
+
+impl Shared {
+    pub(crate) fn new(
+        config: Config,
+        counters: Arc<Counters>,
+        dns_ttl: Duration,
+        connect_timeout: Option<Duration>,
+        happy_delay: Duration,
+    ) -> Arc<Shared> {
+        let tcp = HappyTcp { delay: happy_delay, counters: counters.clone() };
+        let tls = LeanTls::new(counters.clone());
+        let chain = ().chain(ConnectProxyConnector::default()).chain(tcp).chain(tls);
+        Arc::new(Shared {
+            inner: Box::new(Boxing(chain)),
+            stash: Mutex::new(Stash::default()),
+            stash_changed: Condvar::new(),
+            resolver: Arc::new(CachingResolver::new(dns_ttl, counters.clone())),
+            counters,
+            config,
+            connect_timeout,
+        })
+    }
+
+    /// Connect, timing the whole setup; counts the connection.
+    fn open(&self, details: &ConnectionDetails) -> Result<Boxed, UError> {
+        let out = self.inner.connect(details, None)?.ok_or(UError::ConnectionFailed);
+        if out.is_ok() {
+            add(&self.counters.connections_opened, 1);
+        }
+        out
+    }
+
+    /// A parked connection for `key`. If one is still being opened, wait for it (it
+    /// started earlier than a connection opened now would) for up to `patience`.
+    fn take_parked(&self, key: &str, patience: Duration) -> Option<Boxed> {
+        let give_up = Instant::now() + patience;
+        let mut st = lock(&self.stash);
+        loop {
+            let now = Instant::now();
+            st.ready.retain(|p| now.duration_since(p.at) < STASH_MAX_AGE);
+            while let Some(i) = st.ready.iter().position(|p| p.key == key) {
+                let mut p = st.ready.remove(i);
+                // is_open does a non-blocking peek; a server that already closed is skipped.
+                if p.transport.is_open() {
+                    return Some(p.transport);
+                }
+            }
+            if st.pending.get(key).copied().unwrap_or(0) == 0 || now >= give_up {
+                return None;
+            }
+            st = self.stash_changed.wait_timeout(st, give_up - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// Open up to `count` connections to `uri` in the background and park them.
+    pub(crate) fn preconnect(self: &Arc<Self>, uri: Uri, count: usize) {
+        if self.config.proxy().is_some() {
+            return;
+        }
+        let key = origin_key(&uri);
+        let want = count.min(STASH_PER_HOST);
+        let mut st = lock(&self.stash);
+        let have = st.ready.iter().filter(|p| p.key == key).count() + st.pending.get(&key).copied().unwrap_or(0);
+        let total = st.ready.len() + st.pending.values().sum::<usize>();
+        let n = want.saturating_sub(have).min(STASH_MAX_TOTAL.saturating_sub(total));
+        if n == 0 {
+            return;
+        }
+        *st.pending.entry(key.clone()).or_insert(0) += n;
+        drop(st);
+        for _ in 0..n {
+            add(&self.counters.preconnects_started, 1);
+        }
+        let me = self.clone();
+        let key_for_error = key.clone();
+        let spawned = thread::Builder::new().name("lean-preconnect".into()).spawn(move || {
+            // One lookup for all connections; the others then hit the DNS cache.
+            let _ = me.resolve_for(&uri);
+            let first = me.clone();
+            let mut handles = Vec::new();
+            for i in 0..n {
+                let (me, uri, key) = (me.clone(), uri.clone(), key.clone());
+                let job = move || {
+                    let r = me.connect_in_background(&uri);
+                    let mut st = lock(&me.stash);
+                    if let Some(p) = st.pending.get_mut(&key) {
+                        *p = p.saturating_sub(1);
+                        if *p == 0 {
+                            st.pending.remove(&key);
+                        }
+                    }
+                    if let Ok(transport) = r {
+                        st.ready.push(Parked { key, at: Instant::now(), transport });
+                        add(&me.counters.preconnects_ready, 1);
+                    }
+                    drop(st);
+                    me.stash_changed.notify_all();
+                };
+                if i + 1 == n {
+                    job();
+                } else if let Ok(h) = thread::Builder::new().name("lean-preconnect".into()).spawn(job) {
+                    handles.push(h);
+                }
+            }
+            drop(first);
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        if spawned.is_err() {
+            let mut st = lock(&self.stash);
+            st.pending.remove(&key_for_error);
+            drop(st);
+            self.stash_changed.notify_all();
+        }
+    }
+
+    fn background_timeout(&self) -> NextTimeout {
+        use ureq::unversioned::transport::time::Duration as UDuration;
+        let after = match self.connect_timeout {
+            Some(d) => UDuration::Exact(d),
+            None => UDuration::from_secs(30),
+        };
+        NextTimeout { after, reason: ureq::Timeout::Connect, per_read: None, per_write: None }
+    }
+
+    fn resolve_for(&self, uri: &Uri) -> Result<ResolvedSocketAddrs, UError> {
+        self.resolver.resolve(uri, &self.config, self.background_timeout())
+    }
+
+    fn connect_in_background(&self, uri: &Uri) -> Result<Boxed, UError> {
+        use ureq::unversioned::transport::time::Instant as UInstant;
+        let timeout = self.background_timeout();
+        let addrs = self.resolve_for(uri)?;
+        let details = ConnectionDetails {
+            uri,
+            addrs,
+            config: &self.config,
+            request_level: false,
+            resolver: &*self.resolver,
+            now: UInstant::now(),
+            timeout,
+            current_time: Arc::new(UInstant::now),
+            run_connector: Arc::new(|_d: &ConnectionDetails| Err(UError::ConnectionFailed)),
+            register_shutdown: Arc::new(|_h| Ok(())),
+        };
+        self.open(&details)
+    }
+
+    /// Number of parked connections (for tests and diagnostics).
+    pub(crate) fn parked(&self) -> usize {
+        lock(&self.stash).ready.len()
+    }
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared").finish()
+    }
+}
+
+/// Resolver handed to `ureq`; shares the cache with `preconnect`.
+#[derive(Debug)]
+pub(crate) struct SharedResolver(pub(crate) Arc<CachingResolver>);
+
+impl Resolver for SharedResolver {
+    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, UError> {
+        self.0.resolve(uri, config, timeout)
+    }
+}
+
+/// The connector handed to `ureq`: parked connection first, else open a new one.
+#[derive(Debug)]
+pub(crate) struct LeanConnector(pub(crate) Arc<Shared>);
+
+impl Connector<()> for LeanConnector {
+    type Out = Boxed;
+
+    fn connect(&self, details: &ConnectionDetails, _chained: Option<()>) -> Result<Option<Boxed>, UError> {
+        let key = origin_key(details.uri);
+        let patience = details.timeout.not_zero().map(|d| *d).unwrap_or(Duration::from_secs(30));
+        if let Some(t) = self.0.take_parked(&key, patience) {
+            add(&self.0.counters.preconnect_hits, 1);
+            return Ok(Some(t));
+        }
+        self.0.open(details).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn a(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn interleave_alternates_families_starting_with_the_first() {
+        let v = interleave_families(&[a("[::1]:1"), a("[::2]:1"), a("1.1.1.1:1"), a("2.2.2.2:1")]);
+        assert_eq!(v, vec![a("[::1]:1"), a("1.1.1.1:1"), a("[::2]:1"), a("2.2.2.2:1")]);
+        let v = interleave_families(&[a("1.1.1.1:1"), a("[::1]:1"), a("2.2.2.2:1")]);
+        assert_eq!(v, vec![a("1.1.1.1:1"), a("[::1]:1"), a("2.2.2.2:1")]);
+        assert!(interleave_families(&[]).is_empty());
+    }
+
+    #[test]
+    fn happy_connect_skips_a_dead_first_address() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = l.local_addr().unwrap();
+        // A port nobody listens on: refused at once.
+        let dead = {
+            let t = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            t.local_addr().unwrap()
+        };
+        let t = Instant::now();
+        let s = connect_happy(&[dead, good], Some(Duration::from_secs(5)), Duration::from_millis(250), true).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), good);
+        assert!(t.elapsed() < Duration::from_millis(200), "{:?}", t.elapsed());
+        // All dead: an error, quickly.
+        assert!(connect_happy(&[dead, dead], Some(Duration::from_secs(5)), Duration::from_millis(250), true).is_err());
+        assert!(connect_happy(&[], None, Duration::from_millis(250), true).is_err());
+    }
+
+    #[test]
+    fn happy_connect_starts_second_attempt_after_the_delay() {
+        // 192.0.2.1 is TEST-NET-1: packets are dropped or rejected, never answered.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = l.local_addr().unwrap();
+        let t = Instant::now();
+        let s = connect_happy(&[a("192.0.2.1:9"), good], Some(Duration::from_secs(5)), Duration::from_millis(100), false).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), good);
+        assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn tls_config_builds_with_resumption_and_alpn() {
+        let tls = LeanTls::new(Arc::new(Counters::default()));
+        let cfg = tls.config().unwrap();
+        assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+}
