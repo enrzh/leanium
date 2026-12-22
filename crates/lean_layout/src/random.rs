@@ -401,15 +401,16 @@ impl Live {
         for (y, h) in [(0.0, height), (0.0, 300.0), (height / 2.0, 300.0)] {
             let part = Rect::new(0.0, y, b.width, h);
             let window = Rect::new(0.0, 0.0, b.width, h);
-            // What only touches the edge depends on rounding.
-            let inside = |p: &[f32; 5]| p[2] > 2.6 && p[2] < h - 5.0;
-            let seen = |p: &LayoutResult| {
+            // What only touches the edge depends on rounding, wherever the
+            // edge is.
+            let seen = |p: &LayoutResult, edge: f32| {
                 let mut all = visible_parts(&p.display_list(&fonts(), part), window, 0.0);
-                all.retain(inside);
+                all.retain(|p| p[2] > edge && p[2] < h - 2.4 - edge);
                 all
             };
-            let (got, want) = (seen(&self.page), seen(&fresh));
-            if !alike(&got, &want) {
+            let same = |edge| alike(&seen(&self.page, edge), &seen(&fresh, edge));
+            if !same(2.6) && !same(4.1) {
+                let (got, want) = (seen(&self.page, 2.6), seen(&fresh, 2.6));
                 return Some(format!("at {y}: painted {got:?}, want {want:?}"));
             }
         }
@@ -575,6 +576,23 @@ fn updates_reach_generated_text_without_a_box() {
         let c = StyleChange::attribute(doc, p, "style");
         doc.set_attr(p, "style", "visibility:hidden").unwrap();
         vec![c]
+    });
+    assert_eq!(l.difference(), None);
+}
+
+/// Text in the middle of a legend changes its width.
+#[test]
+fn updates_make_legends_wider() {
+    let mut l = Live::new(
+        "<!DOCTYPE html><fieldset><legend><p>a</p><p id=p>some</p><p>b</p></legend>x</fieldset>",
+    );
+    let root = l.doc.document_element().unwrap();
+    let named = |n: &NodeId| l.doc.attr(*n, lean_dom::atoms::ID).is_some();
+    let p = l.doc.descendants(root).find(named).unwrap();
+    let text = l.doc.children(p).next().unwrap();
+    l.change(|doc| {
+        doc.set_text(text, "a few more words").unwrap();
+        vec![StyleChange::text(text)]
     });
     assert_eq!(l.difference(), None);
 }

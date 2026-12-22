@@ -1127,7 +1127,8 @@ impl Update<'_> {
     /// Whether a box is a block in the flow of its parent.
     fn flows(&self, id: u32) -> bool {
         let b = self.b(id);
-        if id == 0 || !b.in_flow() || b.has(ATOMIC | CAPTION) {
+        // Legends are as wide as their content and moved onto the border.
+        if id == 0 || !b.in_flow() || b.has(ATOMIC | CAPTION) || b.extra & LEGEND != 0 {
             return false;
         }
         let p = self.b(b.parent);

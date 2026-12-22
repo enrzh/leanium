@@ -538,6 +538,7 @@ impl ComputedStyle {
 
     /// Whether any of the transform properties is set, even if it does not
     /// move anything.
+    #[inline]
     pub fn is_transformed(&self) -> bool {
         let r = &*self.rare;
         !(r.transform.is_empty()
@@ -559,6 +560,7 @@ impl ComputedStyle {
 
     /// Whether a box with this style is the containing block of fixed boxes
     /// and a stacking context, whatever its position.
+    #[inline]
     pub fn holds_fixed(&self) -> bool {
         let r = &*self.rare;
         self.is_transformed()
@@ -568,6 +570,7 @@ impl ComputedStyle {
 
     /// Whether a box with this style is a stacking context whatever its
     /// position.
+    #[inline]
     pub fn is_isolated(&self) -> bool {
         let r = &*self.rare;
         let effects = [r.isolation, r.mix_blend_mode, r.will_change];
