@@ -18,3 +18,5 @@ default = []
 # workspace enables it; a binary opts in with
 # `#[global_allocator] static A: lean_sys::MiMalloc = lean_sys::MiMalloc;`.
 mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+# Use mimalloc 2.x instead of the 3.x that the `mimalloc` crate builds by default.
+mimalloc-v2 = ["mimalloc", "libmimalloc-sys/v2"]

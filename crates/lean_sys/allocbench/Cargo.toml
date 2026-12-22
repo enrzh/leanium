@@ -1,0 +1,25 @@
+# Standalone package (own workspace) so that nothing in the engine workspace
+# depends on `lean_shell` through `lean_sys`. See README in this directory's
+# `run.sh` for how the allocator comparison is run.
+[package]
+name = "allocbench"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+lean_shell = { path = "../../lean_shell" }
+lean_paint = { path = "../../lean_paint" }
+lean_sys = { path = ".." }
+
+[features]
+mimalloc = ["lean_sys/mimalloc"]
+mimalloc-v2 = ["lean_sys/mimalloc-v2"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"

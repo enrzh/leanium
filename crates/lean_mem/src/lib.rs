@@ -15,6 +15,22 @@
 //!
 //! Nothing here panics on damaged input; decoding returns [`MemError`].
 //!
+//! # Adoption so far
+//!
+//! - `lean_paint` keeps its glyph cache and decoded images in a
+//!   [`BudgetedCache`] and offers `FontReclaim` and `ImageReclaim`, which
+//!   implement [`Reclaimable`] for the [`ReclaimStage::TrimCaches`] stage
+//!   (register them as [`Visibility::Foreground`]: they run at Critical, or as
+//!   background handlers to trim at Moderate). `tests/paint_pressure.rs`
+//!   shows the whole round trip.
+//! - With the `os-pressure` feature, `lean_sys::OsPressure` is a
+//!   [`PressureSource`] (macOS memorystatus level, Linux PSI or
+//!   `MemAvailable`, plus footprint thresholds). `lean_sys` does not depend
+//!   on this crate; the dependency points from here to there.
+//! - Still open: `lean_layout`'s shaped-text cache
+//!   (`LayoutResult::purge_caches`), the net cache and a raster tile cache
+//!   have no handler yet.
+//!
 //! # What a crate must expose to be frozen and thawed
 //!
 //! [`tree`] freezes a document through `lean_dom`'s public API today, but thawing
