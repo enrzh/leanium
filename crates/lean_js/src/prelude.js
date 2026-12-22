@@ -1,6 +1,11 @@
 // The part of the web API that is not worth crossing into native code for:
 // events, observers, storage, location, console. Runs once per context, before
-// any page script. `native` holds the functions of bindings.rs.
+// any page script. `native` holds the functions of bindings.rs and web.rs.
+//
+// This is the first of five parts that runtime.rs joins into one function:
+// prelude.js (events, window), prelude_dom.js, prelude_html.js (interfaces per
+// tag), prelude_net.js (URL, fetch, encodings) and prelude_end.js. Classes that
+// few pages use sit behind `lazy`, so V8 only skims them at start.
 (function (native, window) {
   'use strict';
   const { apply, ownKeys } = Reflect;
@@ -10,10 +15,22 @@
     Element, HTMLElement, SVGElement, NodeList, HTMLCollection, DocumentType,
   } = window;
   const document = window.document;
-  const [userAgent, language, href, innerWidth, innerHeight] = native.environment();
+  const [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
 
   const expose = (name, value) =>
     defineProperty(window, name, { value, writable: true, configurable: true, enumerable: false });
+  // Defines a global whose value is made on first use.
+  const lazy = (name, make) =>
+    defineProperty(window, name, {
+      get() {
+        const value = make();
+        expose(name, value);
+        return value;
+      },
+      set(value) { expose(name, value); },
+      configurable: true,
+      enumerable: false,
+    });
   const define = (target, members) => {
     for (const key of ownKeys(members)) {
       const d = Object.getOwnPropertyDescriptor(members, key);
@@ -46,7 +63,7 @@
 
   let internals;
   class Event {
-    #type; #bubbles; #cancelable; #composed;
+    #type; #bubbles; #cancelable; #composed; #init;
     #target = null; #current = null; #phase = 0; #path = null;
     #prevented = false; #stop = false; #stopNow = false; #passive = false;
     #trusted = false; #time = native.now();
@@ -56,6 +73,7 @@
       this.#bubbles = !!init?.bubbles;
       this.#cancelable = !!init?.cancelable;
       this.#composed = !!init?.composed;
+      this.#init = init;
     }
     get type() { return this.#type; }
     get target() { return this.#target; }
@@ -87,6 +105,8 @@
       internals = {
         is: (e) => typeof e === 'object' && e !== null && #type in e,
         busy: (e) => e.#phase !== 0,
+        field: (e, name) => e.#init?.[name],
+        setFields(e, fields) { e.#init = fields; },
         begin(e, target, path, trusted) {
           e.#target = target;
           e.#path = path;
@@ -110,50 +130,161 @@
     defineProperty(Event, name, { value, enumerable: true });
     defineProperty(Event.prototype, name, { value, enumerable: true });
   }
-  class CustomEvent extends Event {
-    #detail;
-    constructor(type, init) {
-      super(...arguments);
-      this.#detail = init?.detail ?? null;
+  // An event class whose fields come from the init dictionary.
+  const eventClass = (name, parent, fields) => {
+    const cls = { [name]: class extends parent {} }[name];
+    for (const key in fields) {
+      const fallback = fields[key];
+      defineProperty(cls.prototype, key, {
+        get() { return internals.field(this, key) ?? fallback; },
+        enumerable: true,
+        configurable: true,
+      });
     }
-    get detail() { return this.#detail; }
-  }
-  tag(CustomEvent);
+    tag(cls, name);
+    return cls;
+  };
+  const CustomEvent = eventClass('CustomEvent', Event, { detail: null });
+  define(CustomEvent.prototype, {
+    initCustomEvent(type, bubbles, cancelable, detail) {
+      this.initEvent(type, bubbles, cancelable);
+      internals.setFields(this, { detail });
+    },
+  });
   expose('Event', Event);
   expose('CustomEvent', CustomEvent);
+  lazy('UIEvent', () => eventClass('UIEvent', Event, { view: null, detail: 0, which: 0 }));
+  const modifiers = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
+  const mouse = {
+    ...modifiers, screenX: 0, screenY: 0, clientX: 0, clientY: 0, pageX: 0, pageY: 0, x: 0, y: 0,
+    offsetX: 0, offsetY: 0, movementX: 0, movementY: 0, button: 0, buttons: 0, relatedTarget: null,
+  };
+  const key = {
+    ...modifiers, key: '', code: '', location: 0, repeat: false, isComposing: false, charCode: 0,
+    keyCode: 0,
+  };
+  const pointer = {
+    pointerId: 0, width: 1, height: 1, pressure: 0, tiltX: 0, tiltY: 0, pointerType: '',
+    isPrimary: false,
+  };
+  for (const [name, parent, fields] of [
+    ['MouseEvent', 'UIEvent', mouse],
+    ['PointerEvent', 'MouseEvent', pointer],
+    ['WheelEvent', 'MouseEvent', { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 }],
+    ['DragEvent', 'MouseEvent', { dataTransfer: null }],
+    ['KeyboardEvent', 'UIEvent', key],
+    ['FocusEvent', 'UIEvent', { relatedTarget: null }],
+    ['InputEvent', 'UIEvent', { data: null, inputType: '', isComposing: false }],
+    ['CompositionEvent', 'UIEvent', { data: '' }],
+    ['TouchEvent', 'UIEvent', { ...modifiers, touches: [], targetTouches: [], changedTouches: [] }],
+    ['AnimationEvent', 'Event', { animationName: '', elapsedTime: 0, pseudoElement: '' }],
+    ['TransitionEvent', 'Event', { propertyName: '', elapsedTime: 0, pseudoElement: '' }],
+    ['ClipboardEvent', 'Event', { clipboardData: null }],
+    ['ProgressEvent', 'Event', { lengthComputable: false, loaded: 0, total: 0 }],
+    ['MessageEvent', 'Event', { data: null, origin: '', lastEventId: '', source: null, ports: [] }],
+    ['ErrorEvent', 'Event', { message: '', filename: '', lineno: 0, colno: 0, error: null }],
+    ['PromiseRejectionEvent', 'Event', { promise: null, reason: undefined }],
+    ['PopStateEvent', 'Event', { state: null, hasUAVisualTransition: false }],
+    ['HashChangeEvent', 'Event', { oldURL: '', newURL: '' }],
+    ['PageTransitionEvent', 'Event', { persisted: false }],
+    ['StorageEvent', 'Event', { key: null, oldValue: null, newValue: null, url: '', storageArea: null }],
+    ['SubmitEvent', 'Event', { submitter: null }],
+    ['FormDataEvent', 'Event', { formData: null }],
+    ['ToggleEvent', 'Event', { oldState: '', newState: '' }],
+    ['CloseEvent', 'Event', { wasClean: false, code: 0, reason: '' }],
+    ['MediaQueryListEvent', 'Event', { media: '', matches: false }],
+    ['BeforeUnloadEvent', 'Event', {}],
+    ['SecurityPolicyViolationEvent', 'Event', { blockedURI: '', violatedDirective: '' }],
+  ]) lazy(name, () => eventClass(name, window[parent], fields));
 
   // Listener lists, by target and type. Entries live exactly as long as their
   // target, and cycles between a node and its listeners stay collectable.
   const registry = new WeakMap();
 
-  const invoke = (event, target, type, capture) => {
-    const list = registry.get(target)?.[type];
-    if (list !== undefined) {
-      // `list` is replaced, never changed, by add and remove.
-      for (let i = 0; i < list.length; i++) {
-        const l = list[i];
-        if (l.removed || l.capture !== capture) continue;
-        if (l.once) unlisten(target, type, l);
-        internals.passive(event, l.passive);
-        try {
-          const cb = l.callback;
-          if (typeof cb === 'function') apply(cb, target, [event]);
-          else cb.handleEvent(event);
-        } catch (e) {
-          native.report(e);
-        }
-        internals.passive(event, false);
-        if (internals.stoppedNow(event)) return;
+  // `onclick` and friends: target -> type -> { value, source, entry }. A
+  // handler is an entry of the listener list, so it keeps its place there.
+  const handlers = new WeakMap();
+  // Events that `<body onload=...>` hears on behalf of the window.
+  const windowEvents = new Set(('load error blur focus resize scroll afterprint beforeprint '
+    + 'beforeunload hashchange languagechange message messageerror offline online pagehide '
+    + 'pageshow popstate rejectionhandled storage unhandledrejection unload').split(' '));
+
+  const handlerOf = (target, type) => handlers.get(target)?.[type];
+  const setHandler = (target, type, value, source) => {
+    let all = handlers.get(target);
+    if (all === undefined) handlers.set(target, (all = create(null)));
+    let h = all[type];
+    if (h === undefined) h = all[type] = { value: null, source: null, entry: null };
+    h.value = typeof value === 'function' || (typeof value === 'object' && value) ? value : null;
+    h.source = source;
+    if (h.value === null) {
+      if (h.entry !== null) unlisten(target, type, h.entry);
+      h.entry = null;
+    } else if (h.entry === null) {
+      h.entry = { callback: h, handler: true, capture: false, once: false, passive: false, removed: false };
+      let lists = registry.get(target);
+      if (lists === undefined) registry.set(target, (lists = create(null)));
+      lists[type] = [...lists[type] ?? [], h.entry];
+    }
+  };
+  // The attribute behind a handler, or null.
+  const handlerSource = (target, type) => {
+    if (target === window) {
+      return windowEvents.has(type) ? document.body?.getAttribute('on' + type) ?? null : null;
+    }
+    if (!(target instanceof Element)) return null;
+    const source = target.getAttribute('on' + type);
+    return source !== null && windowEvents.has(type) && target === document.body ? null : source;
+  };
+  // Compiles an `onclick="..."` attribute that is new or has changed.
+  const syncHandler = (target, type) => {
+    const source = handlerSource(target, type);
+    if (source === (handlerOf(target, type)?.source ?? null)) return;
+    let f = null;
+    if (source !== null) {
+      try {
+        const args = type === 'error' && target === window
+          ? 'event, source, lineno, colno, error' : 'event';
+        f = Function('scope1', 'scope2', `with (scope1) with (scope2) with (this) {
+return function on${type}(${args}) {
+${source}
+}; }`);
+        f = apply(f, target === window ? {} : target, [document, target.form ?? {}]);
+      } catch (e) {
+        f = null;
+        native.report(e);
       }
     }
-    if (capture) return;
-    const handler = target['on' + type];
-    if (typeof handler === 'function') {
+    setHandler(target, type, f, source);
+  };
+  const callHandler = (value, event, target) => {
+    if (typeof value !== 'function') return value.handleEvent?.(event);
+    if (target === window && event.type === 'error' && typeof event.message === 'string') {
+      const { message, filename, lineno, colno, error } = event;
+      if (apply(value, target, [message, filename, lineno, colno, error]) === true) event.preventDefault();
+    } else if (apply(value, target, [event]) === false) event.preventDefault();
+  };
+
+  const invoke = (event, target, type, capture) => {
+    if (!capture) syncHandler(target, type);
+    const list = registry.get(target)?.[type];
+    if (list === undefined) return;
+    // `list` is replaced, never changed, by add and remove.
+    for (let i = 0; i < list.length; i++) {
+      const l = list[i];
+      if (l.removed || l.capture !== capture) continue;
+      if (l.once) unlisten(target, type, l);
+      internals.passive(event, l.passive);
       try {
-        if (apply(handler, target, [event]) === false) event.preventDefault();
+        const cb = l.callback;
+        if (l.handler) callHandler(cb.value, event, target);
+        else if (typeof cb === 'function') apply(cb, target, [event]);
+        else cb.handleEvent(event);
       } catch (e) {
         native.report(e);
       }
+      internals.passive(event, false);
+      if (internals.stoppedNow(event)) return;
     }
   };
   const unlisten = (target, type, l) => {
@@ -166,13 +297,15 @@
 
   const dispatch = (target, event, trusted) => {
     const type = event.type;
-    const nodes = native.eventPath(target);
+    const nodes = target instanceof Node ? native.eventPath(target, 'on' + type) : undefined;
     const path = nodes ?? [target];
     // The window sees every event of the document except `load`.
     if (nodes !== undefined && type !== 'load' && nodes[nodes.length - 1] === document) {
       nodes[nodes.length] = window;
     }
     internals.begin(event, target, path, trusted);
+    const outer = window.event;
+    window.event = event;
     for (let i = path.length - 1; i > 0 && !internals.stopped(event); i--) {
       internals.at(event, path[i], 1);
       invoke(event, path[i], type, true);
@@ -186,6 +319,7 @@
       }
       invoke(event, path[i], type, false);
     }
+    window.event = outer;
     return internals.end(event);
   };
 
@@ -228,6 +362,43 @@
     },
   });
 
+  // `on*` properties. One accessor pair per event, shared by all targets.
+  const handlerNames = ('abort animationcancel animationend animationiteration animationstart '
+    + 'auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close '
+    + 'contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
+    + 'drop durationchange emptied ended error focus formdata gotpointercapture input invalid '
+    + 'keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown '
+    + 'mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing '
+    + 'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover '
+    + 'pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked '
+    + 'seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate '
+    + 'toggle touchcancel touchend touchmove touchstart transitioncancel transitionend '
+    + 'transitionrun transitionstart volumechange waiting wheel').split(' ');
+  const handlerAccessor = (type) => ({
+    get() {
+      const target = this ?? window;
+      if (target === document.body && windowEvents.has(type)) return window['on' + type];
+      syncHandler(target, type);
+      return handlerOf(target, type)?.value ?? null;
+    },
+    set(value) {
+      const target = this ?? window;
+      if (target === document.body && windowEvents.has(type)) window['on' + type] = value;
+      else setHandler(target, type, value, handlerSource(target, type));
+    },
+    enumerable: true,
+    configurable: true,
+  });
+  const defineHandlers = (targets, types) => {
+    for (const type of types) {
+      const accessor = handlerAccessor(type);
+      for (const target of targets) defineProperty(target, 'on' + type, accessor);
+    }
+  };
+  defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
+  defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
+  defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange', 'fullscreenchange']);
+
   const signalKey = {};
   class AbortSignal extends EventTarget {
     #aborted = false; #reason;
@@ -248,6 +419,27 @@
         dispatch(s, new Event('abort'), true);
       };
     }
+    static abort(reason) {
+      const s = internals.signal();
+      internals.abort(s, reason);
+      return s;
+    }
+    static timeout(ms) {
+      const s = internals.signal();
+      setTimeout(() => internals.abort(s, new DOMException('signal timed out', 'TimeoutError')), ms);
+      return s;
+    }
+    static any(signals) {
+      const s = internals.signal();
+      for (const other of signals) {
+        if (other.aborted) {
+          internals.abort(s, other.reason);
+          break;
+        }
+        other.addEventListener('abort', () => internals.abort(s, other.reason), { once: true });
+      }
+      return s;
+    }
   }
   class AbortController {
     #signal = internals.signal();
@@ -256,6 +448,7 @@
   }
   tag(AbortSignal);
   tag(AbortController);
+  defineHandlers([AbortSignal.prototype], ['abort']);
   expose('AbortSignal', AbortSignal);
   expose('AbortController', AbortController);
 
@@ -345,6 +538,7 @@
     constructor(key, element) { guard(key); this.#element = element; }
     get value() { return this.#element.className; }
     set value(v) { this.#element.className = v; }
+    supports() { return false; }
     #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
     get length() { return this.#tokens().length; }
     item(i) { return this.#tokens()[i] ?? null; }
@@ -405,31 +599,46 @@
   setPrototypeOf(window, Window.prototype);
   expose('Window', Window);
 
-  const url = /^([a-z][a-z0-9+.-]*:)(?:\/\/(?:[^/?#@]*@)?([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(href) ?? [];
-  const host = (url[2] ?? '').toLowerCase();
-  const port = /:(\d+)$/.exec(host)?.[1] ?? '';
-  const parts = {
-    href,
-    protocol: (url[1] ?? 'about:').toLowerCase(),
-    host,
-    hostname: port ? host.slice(0, -port.length - 1) : host,
-    port,
-    pathname: url[3] || (host ? '/' : ''),
-    search: url[4] === '?' ? '' : url[4] ?? '',
-    hash: url[5] === '#' ? '' : url[5] ?? '',
+  const URL_PARTS = ['href', 'protocol', 'username', 'password', 'host', 'hostname', 'port',
+    'pathname', 'search', 'hash', 'origin'];
+  let href = startUrl;
+  let parts = {};
+  const splitUrl = () => {
+    const values = native.url(href) ?? ['about:blank', 'about:', '', '', '', '', '', 'blank', '', '', 'null'];
+    URL_PARTS.forEach((name, i) => { parts[name] = values[i]; });
   };
-  parts.origin = /^https?:$/.test(parts.protocol) ? `${parts.protocol}//${host}` : 'null';
+  splitUrl();
+  const moveTo = (url) => {
+    href = url;
+    native.setUrl(url);
+    splitUrl();
+  };
+  const navigate = (to) => {
+    const url = native.resolve(`${to}`);
+    if (url !== null && url !== href && url.split('#')[0] === href.split('#')[0] && url.includes('#')) {
+      const old = href;
+      moveTo(url);
+      setTimeout(() => dispatch(window, new window.HashChangeEvent('hashchange', { oldURL: old, newURL: url }), true), 0);
+      return;
+    }
+    native.log(3, `navigation from script is not supported yet: ${url ?? to}`);
+  };
   class Location {
     constructor(key) { guard(key); }
     toString() { return href; }
-    assign() { native.log(3, 'navigation from script is not supported yet'); }
-    replace() { this.assign(); }
-    reload() { this.assign(); }
+    assign(to) { navigate(to); }
+    replace(to) { navigate(to); }
+    reload() { navigate('(reload)'); }
+    get ancestorOrigins() { return []; }
   }
-  for (const name in parts) {
+  for (const name of URL_PARTS) {
+    if (name === 'username' || name === 'password') continue;
     defineProperty(Location.prototype, name, {
       get: () => parts[name],
-      set() { this.assign(); },
+      set(value) {
+        if (name === 'href') navigate(value);
+        else if (name !== 'origin') navigate(native.urlSet(href, name, `${value}`)?.[0] ?? '');
+      },
       enumerable: true,
       configurable: true,
     });
@@ -437,9 +646,35 @@
   tag(Location);
   expose('Location', Location);
   const location = new Location(only);
-  const fixedLocation = { get: () => location, set() { location.assign(); }, enumerable: true, configurable: true };
+  const fixedLocation = { get: () => location, set(v) { navigate(v); }, enumerable: true, configurable: true };
   defineProperty(window, 'location', fixedLocation);
   defineProperty(document, 'location', fixedLocation);
+
+  // Only the entry of the page itself; nothing navigates.
+  class History {
+    #state = null; #length = 1;
+    constructor(key) { guard(key); }
+    get length() { return this.#length; }
+    get state() { return this.#state; }
+    scrollRestoration = 'auto';
+    #change(state, url) {
+      if (url !== undefined && url !== null) {
+        const to = native.resolve(`${url}`);
+        if (to === null || native.url(to)[10] !== parts.origin) {
+          throw new DOMException('the URL is not of the same origin', 'SecurityError');
+        }
+        moveTo(to);
+      }
+      this.#state = state;
+    }
+    pushState(state, title, url) { this.#change(state, url); this.#length++; }
+    replaceState(state, title, url) { this.#change(state, url); }
+    back() {}
+    forward() {}
+    go() {}
+  }
+  tag(History);
+  expose('History', History);
 
   class Navigator {
     constructor(key) { guard(key); }
@@ -453,39 +688,64 @@
     get language() { return language; }
     get languages() { return Object.freeze([language]); }
     get onLine() { return true; }
-    get cookieEnabled() { return false; }
+    get cookieEnabled() { return true; }
     get hardwareConcurrency() { return 1; }
     get maxTouchPoints() { return 0; }
+    get webdriver() { return false; }
+    get productSub() { return '20030107'; }
+    get vendorSub() { return ''; }
+    get doNotTrack() { return null; }
+    get plugins() { return []; }
+    get mimeTypes() { return []; }
+    get pdfViewerEnabled() { return false; }
     javaEnabled() { return false; }
+    // Nothing is sent; the caller only learns that it was queued.
+    sendBeacon() { return true; }
+    vibrate() { return false; }
   }
   tag(Navigator);
   expose('Navigator', Navigator);
 
-  const defaultView = { get: () => window, enumerable: true, configurable: true };
-  defineProperty(Document.prototype, 'defaultView', defaultView);
-  define(Document.prototype, {
-    get cookie() { return ''; },
-    set cookie(v) {},
-    get referrer() { return ''; },
-    get characterSet() { return 'UTF-8'; },
-    get visibilityState() { return 'visible'; },
-    get hidden() { return false; },
-    get activeElement() { return this.body; },
-    get currentScript() { return null; },
-    hasFocus() { return true; },
-    createEvent() { return new Event(''); },
-  });
-
   const timeOrigin = Date.now();
-  const performance = {
-    now: () => native.now(),
-    timeOrigin,
-    mark() {},
-    measure() {},
-    getEntriesByName: () => [],
-    getEntriesByType: () => [],
-    toJSON: () => ({ timeOrigin }),
-  };
+  const timing = {};
+  for (const name of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd',
+    'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading',
+    'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete',
+    'loadEventStart', 'loadEventEnd']) timing[name] = timeOrigin;
+  const entry = (name, entryType, startTime, duration, detail = null) => ({
+    name: `${name}`, entryType, startTime, duration, detail, toJSON() { return { ...this }; },
+  });
+  class Performance extends EventTarget {
+    #marks = new Map();
+    constructor(key) { guard(key); super(); }
+    now() { return native.now(); }
+    get timeOrigin() { return timeOrigin; }
+    get timing() { return timing; }
+    get navigation() { return { type: 0, redirectCount: 0 }; }
+    mark(name, options) {
+      const e = entry(name, 'mark', options?.startTime ?? native.now(), 0, options?.detail);
+      if (this.#marks.size < 10_000) this.#marks.set(e.name, e);
+      return e;
+    }
+    measure(name, from, to) {
+      const time = (x) => (typeof x === 'number' ? x : this.#marks.get(x)?.startTime);
+      const options = typeof from === 'object' && from !== null;
+      const start = time(options ? from.start : from) ?? 0;
+      const end = time(options ? from.end : to) ?? native.now();
+      return entry(name, 'measure', start, end - start, options ? from.detail : null);
+    }
+    clearMarks(name) { if (name === undefined) this.#marks.clear(); else this.#marks.delete(`${name}`); }
+    clearMeasures() {}
+    clearResourceTimings() {}
+    setResourceTimingBufferSize() {}
+    getEntries() { return [...this.#marks.values()]; }
+    getEntriesByName(name) { return this.getEntries().filter((e) => e.name === name); }
+    getEntriesByType(type) { return type === 'mark' ? this.getEntries() : []; }
+    toJSON() { return { timeOrigin }; }
+  }
+  tag(Performance);
+  expose('Performance', Performance);
+  const performance = new Performance(only);
 
   // ----- storage -----
 
@@ -517,151 +777,3 @@
   tag(Storage);
   expose('Storage', Storage);
 
-  // ----- things that exist so that pages do not fail -----
-
-  class MediaQueryList extends EventTarget {
-    #media;
-    constructor(key, media) { guard(key); super(); this.#media = media; }
-    get media() { return this.#media; }
-    get matches() { return false; }
-    addListener(f) { this.addEventListener('change', f); }
-    removeListener(f) { this.removeEventListener('change', f); }
-  }
-  tag(MediaQueryList);
-  for (const name of ['MutationObserver', 'IntersectionObserver', 'ResizeObserver']) {
-    const cls = {
-      [name]: class {
-        constructor(callback) {
-          if (typeof callback !== 'function') throw new TypeError("parameter 1 is not of type 'Function'");
-        }
-        observe() {}
-        unobserve() {}
-        disconnect() {}
-        takeRecords() { return []; }
-      },
-    }[name];
-    tag(cls, name);
-    expose(name, cls);
-  }
-
-  // Every property of a computed style reads as the empty string for now.
-  const emptyStyle = new Proxy(Object.freeze({
-    length: 0,
-    getPropertyValue: () => '',
-    getPropertyPriority: () => '',
-    item: () => '',
-  }), { get: (t, k) => (k in t ? t[k] : typeof k === 'string' ? '' : undefined) });
-
-  // ----- fetch -----
-
-  const pending = new Map();
-  class Headers {
-    #list = new Map();
-    constructor(init) {
-      if (!init) return;
-      const pairs = typeof init[Symbol.iterator] === 'function' ? init : Object.entries(init);
-      for (const [k, v] of pairs) this.append(k, v);
-    }
-    append(k, v) {
-      k = `${k}`.toLowerCase();
-      const old = this.#list.get(k);
-      this.#list.set(k, old === undefined ? `${v}` : `${old}, ${v}`);
-    }
-    set(k, v) { this.#list.set(`${k}`.toLowerCase(), `${v}`); }
-    get(k) { return this.#list.get(`${k}`.toLowerCase()) ?? null; }
-    has(k) { return this.#list.has(`${k}`.toLowerCase()); }
-    delete(k) { this.#list.delete(`${k}`.toLowerCase()); }
-    forEach(f, self) { for (const [k, v] of this) apply(f, self, [v, k, this]); }
-    entries() { return [...this.#list].sort((a, b) => (a[0] < b[0] ? -1 : 1)).values(); }
-    [Symbol.iterator]() { return this.entries(); }
-  }
-  tag(Headers);
-  expose('Headers', Headers);
-  class Response {
-    #status; #url; #headers; #body; #used = false;
-    constructor(key, status, url, headers, body) {
-      guard(key);
-      this.#status = status;
-      this.#url = url;
-      this.#headers = headers;
-      this.#body = body;
-    }
-    get status() { return this.#status; }
-    get ok() { return this.#status >= 200 && this.#status < 300; }
-    get url() { return this.#url; }
-    get headers() { return this.#headers; }
-    get bodyUsed() { return this.#used; }
-    async text() {
-      if (this.#used) throw new TypeError('body stream already read');
-      this.#used = true;
-      const body = this.#body;
-      this.#body = '';
-      return body;
-    }
-    async json() { return JSON.parse(await this.text()); }
-  }
-  tag(Response);
-  expose('Response', Response);
-  const fetch = (input, init) => new Promise((resolve, reject) => {
-    const headers = [...new Headers(init?.headers)].flat();
-    const body = init?.body;
-    const id = native.fetch(`${input}`, `${init?.method ?? 'GET'}`.toUpperCase(), headers,
-      body === undefined || body === null ? null : `${body}`);
-    if (typeof id === 'string') reject(new TypeError(`Failed to fetch: ${id}`));
-    else pending.set(id, { resolve, reject });
-  });
-  const fetchDone = (id, error, status, url, headers, body) => {
-    const p = pending.get(id);
-    if (p === undefined) return;
-    pending.delete(id);
-    if (error !== null) return p.reject(new TypeError(`Failed to fetch: ${error}`));
-    const h = new Headers();
-    for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
-    p.resolve(new Response(only, status, url, h, body));
-  };
-
-  // ----- console -----
-
-  const show = (v) => {
-    if (typeof v === 'string') return v;
-    if (typeof v === 'symbol' || typeof v === 'function') return String(v);
-    if (typeof v !== 'object' || v === null) return `${v}`;
-    try {
-      if (v instanceof Error) return `${v.stack || v}`;
-      if (v instanceof Node) return v instanceof Element ? v.cloneNode(false).outerHTML : v.nodeName;
-      return JSON.stringify(v) ?? String(v);
-    } catch {
-      return Object.prototype.toString.call(v);
-    }
-  };
-  const print = (level) => (...args) => native.log(level, args.map(show).join(' '));
-  const console = {
-    debug: print(0), log: print(1), info: print(2), warn: print(3), error: print(4),
-    trace: print(0), dir: print(1), table: print(1), group: print(1), groupCollapsed: print(1),
-    groupEnd() {}, time() {}, timeEnd() {}, timeLog() {}, count() {}, countReset() {}, clear() {},
-    assert(ok, ...args) { if (!ok) native.log(4, `Assertion failed: ${args.map(show).join(' ')}`); },
-  };
-
-  // ----- installing on window -----
-
-  define(window, {
-    window, self: window, frames: window, parent: window, top: window, length: 0,
-    navigator: new Navigator(only), performance, fetch,
-    innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
-    devicePixelRatio: 1, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
-    screen: { width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight, colorDepth: 24, pixelDepth: 24 },
-    localStorage: new Storage(only), sessionStorage: new Storage(only),
-    getComputedStyle: () => emptyStyle,
-    matchMedia: (media) => new MediaQueryList(only, `${media}`),
-    scrollTo() {}, scrollBy() {}, scroll() {}, alert(m) { native.log(2, `alert: ${m}`); },
-    name: '',
-  });
-  expose('console', console);
-  defineProperty(window, 'document', { value: document, enumerable: true });
-
-  native.hooks(
-    (name, message) => new DOMException(message, name),
-    (target, type, bubbles, cancelable) => dispatch(target, new Event(type, { bubbles, cancelable }), true),
-    fetchDone,
-  );
-})

@@ -77,7 +77,10 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
     scope.adjust_amount_of_external_allocated_memory(-freed);
     // Computes connectedness if that has not happened yet.
     state.is_connected(state.doc.root());
-    let listed = state.collections.listed();
+    let mut listed = state.collections.listed();
+    listed.extend(state.pinned.iter().copied());
+    state.observers.held_nodes(&mut listed);
+    listed.extend(state.index.reactions.iter().map(|r| r.node()));
     let link = link_key(scope);
     let mut index = 0;
     while index + 1 < state.doc.node_capacity() {

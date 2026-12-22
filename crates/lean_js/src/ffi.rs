@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lean_dom::NodeId;
 
@@ -126,4 +127,92 @@ pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessa
     // SAFETY: V8 passes a message that is valid for the whole callback.
     v8::callback_scope!(unsafe scope, &message);
     crate::event_loop::on_promise_rejected(scope, &message);
+}
+
+/// V8 asks for the module behind an `import` while it links a graph.
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn resolve_module<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    _attributes: v8::Local<'s, v8::FixedArray>,
+    referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    // SAFETY: V8 passes the current context, valid for the whole callback.
+    v8::callback_scope!(unsafe scope, context);
+    crate::modules::on_resolve(scope, specifier, referrer)
+}
+
+/// V8 asks for the contents of `import.meta`.
+pub(crate) unsafe extern "C" fn import_meta(
+    context: v8::Local<v8::Context>,
+    module: v8::Local<v8::Module>,
+    meta: v8::Local<v8::Object>,
+) {
+    // SAFETY: as in `resolve_module`.
+    v8::callback_scope!(unsafe scope, context);
+    v8::scope!(let scope, scope);
+    crate::modules::on_import_meta(scope, module, meta);
+}
+
+/// Counts and limits the memory of array buffers, which V8's heap limit does
+/// not cover.
+struct BufferBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl BufferBudget {
+    fn allocate(&self, len: usize) -> *mut c_void {
+        let before = self.used.fetch_add(len, Ordering::Relaxed);
+        if before.saturating_add(len) <= self.limit {
+            // Zeroed in all cases: fresh pages come zeroed from the system,
+            // so large buffers cost nothing until touched.
+            // SAFETY: `calloc` has no preconditions.
+            let data = unsafe { calloc(len.max(1), 1) };
+            if !data.is_null() {
+                return data;
+            }
+        }
+        self.used.fetch_sub(len, Ordering::Relaxed);
+        std::ptr::null_mut()
+    }
+}
+
+extern "C" {
+    fn calloc(count: usize, size: usize) -> *mut c_void;
+    fn free(data: *mut c_void);
+}
+
+unsafe extern "C" fn buffer_allocate(budget: &BufferBudget, len: usize) -> *mut c_void {
+    budget.allocate(len)
+}
+
+unsafe extern "C" fn buffer_free(budget: &BufferBudget, data: *mut c_void, len: usize) {
+    budget.used.fetch_sub(len, Ordering::Relaxed);
+    // SAFETY: V8 returns what `allocate` handed out, once.
+    unsafe { free(data) };
+}
+
+unsafe extern "C" fn budget_drop(budget: *const BufferBudget) {
+    // SAFETY: `budget` came from `Box::into_raw` below; V8 calls this once.
+    drop(unsafe { Box::from_raw(budget.cast_mut()) });
+}
+
+/// An allocator for array buffers that fails beyond `limit` bytes, which
+/// script sees as a `RangeError`.
+pub(crate) fn limited_allocator(limit: usize) -> v8::UniqueRef<v8::Allocator> {
+    static VTABLE: v8::RustAllocatorVtable<BufferBudget> = v8::RustAllocatorVtable {
+        allocate: buffer_allocate,
+        allocate_uninitialized: buffer_allocate,
+        free: buffer_free,
+        drop: budget_drop,
+        max_allocation_size: None,
+    };
+    let budget = Box::into_raw(Box::new(BufferBudget {
+        used: AtomicUsize::new(0),
+        limit,
+    }));
+    // SAFETY: the functions match the handle type, `BufferBudget` is `Sync`,
+    // and `budget_drop` frees it.
+    unsafe { v8::new_rust_allocator(budget, &VTABLE) }
 }

@@ -12,12 +12,21 @@ use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, IdleState, Queues};
 use crate::ffi::{self, Entered};
 use crate::host::{FetchResponse, JsHost};
+use crate::modules::{self, ModuleScript};
 use crate::mutation::Mutations;
 use crate::platform::{self, JsMode};
+use crate::scripts::{self, ResourceRequest};
 use crate::state::{Shared, State, MIN_COLLECT};
 use crate::strings::js_str;
 
-const PRELUDE: &str = include_str!("prelude.js");
+/// One function; the parts share its scope.
+const PRELUDE: &str = concat!(
+    include_str!("prelude.js"),
+    include_str!("prelude_dom.js"),
+    include_str!("prelude_html.js"),
+    include_str!("prelude_net.js"),
+    include_str!("prelude_end.js"),
+);
 
 /// Settings of a [`JsRuntime`].
 #[derive(Clone, Debug)]
@@ -41,6 +50,11 @@ pub struct JsConfig {
     pub language: String,
     /// `window.innerWidth` and `innerHeight`
     pub viewport: (u32, u32),
+    /// `window.devicePixelRatio`
+    pub device_pixel_ratio: f64,
+    /// Bytes script may hold in array buffers. Allocations beyond it throw a
+    /// `RangeError`.
+    pub max_array_buffers: usize,
 }
 
 impl Default for JsConfig {
@@ -54,6 +68,8 @@ impl Default for JsConfig {
             user_agent: "Mozilla/5.0 (compatible; Leanium/0.0)".to_owned(),
             language: "en-US".to_owned(),
             viewport: (1280, 720),
+            device_pixel_ratio: 1.0,
+            max_array_buffers: 512 << 20,
         }
     }
 }
@@ -155,7 +171,8 @@ impl JsRuntime {
         url: &str,
     ) -> Result<JsRuntime, JsError> {
         platform::ensure_initialized(config.mode, config.stack_size)?;
-        let mut params = v8::CreateParams::default();
+        let mut params = v8::CreateParams::default()
+            .array_buffer_allocator(ffi::limited_allocator(config.max_array_buffers));
         if let Some(bytes) = config.max_old_space {
             params = params.set_max_old_generation_size_in_bytes(bytes);
         }
@@ -171,12 +188,15 @@ impl JsRuntime {
         state.user_agent = config.user_agent;
         state.language = config.language;
         state.viewport = config.viewport;
+        state.device_pixel_ratio = config.device_pixel_ratio;
         let time_origin = Cell::new(host.now());
         let shared = Rc::new(Shared {
             state: RefCell::new(state),
             queues: RefCell::new(Queues::default()),
             host: RefCell::new(host),
             templates: OnceCell::new(),
+            interfaces: RefCell::default(),
+            modules: RefCell::default(),
             interrupt: OnceCell::new(),
             out_of_memory: Cell::new(None),
             time_origin,
@@ -186,6 +206,8 @@ impl JsRuntime {
         let _ = shared.interrupt.set(isolate.thread_safe_handle());
         isolate.set_promise_reject_callback(ffi::promise_rejected);
         ffi::watch_heap_limit(&mut isolate, &shared);
+        isolate.set_host_import_module_dynamically_callback(modules::on_dynamic_import);
+        isolate.set_host_initialize_import_meta_object_callback(ffi::import_meta);
 
         let context = {
             v8::scope!(let scope, &mut isolate);
@@ -309,7 +331,10 @@ impl JsRuntime {
                         v8::Integer::new(scope, r.status.into()).into(),
                         js_str(scope, &r.url).into(),
                         v8::Array::new_with_elements(scope, &flat).into(),
-                        js_str(scope, &String::from_utf8_lossy(&r.body)).into(),
+                        match crate::web::byte_array(scope, r.body) {
+                            Some(bytes) => bytes.into(),
+                            None => v8::null(scope).into(),
+                        },
                     ]
                 }
             };
@@ -323,6 +348,103 @@ impl JsRuntime {
                 .tasks
                 .push_back(event_loop::Call { function, args });
         });
+    }
+
+    // ----- scripts and resources -----
+
+    /// Marks a script element as started, so that moving it does not run it
+    /// again. Call it for every script the embedder took from the parsed
+    /// document.
+    pub fn mark_script_started(&mut self, node: NodeId) {
+        let state = &mut *self.shared.state.borrow_mut();
+        state.started_scripts.insert(node);
+        state.pinned.insert(node);
+    }
+
+    /// Runs the source of a classic script element, with
+    /// `document.currentScript` set, and then the microtasks it queued.
+    pub fn run_script(&mut self, node: NodeId, source: &str, url: &str) -> Result<(), JsError> {
+        self.with_scope(|scope| {
+            let result = scripts::run(scope, node, source, url);
+            event_loop::checkpoint(scope);
+            result
+        })
+    }
+
+    /// The text of an inline script.
+    pub fn script_text(&self, node: NodeId) -> String {
+        self.with_document(|doc| scripts::script_text(doc, node))
+    }
+
+    /// What elements that script inserted want loaded. Call it after each
+    /// task. Inline classic scripts are not listed; they have already run.
+    pub fn take_resource_requests(&mut self) -> Vec<ResourceRequest> {
+        std::mem::take(&mut self.shared.state.borrow_mut().requests)
+    }
+
+    /// Reports the end of a resource: fires `load`, or `error` if it
+    /// failed, at its element.
+    pub fn resource_done(&mut self, node: NodeId, loaded: bool) {
+        let alive = {
+            let state = &mut *self.shared.state.borrow_mut();
+            state.pinned.remove(&node);
+            state.doc.is_alive(node)
+        };
+        if alive {
+            let name = if loaded { "load" } else { "error" };
+            self.fire(Target::Node(node), name, false, false);
+        }
+    }
+
+    /// Whether script holds an object for the node, and so may listen to it.
+    pub fn is_node_known(&self, node: NodeId) -> bool {
+        self.shared.state.borrow().wrappers.get(node).is_some()
+    }
+
+    /// Takes in an import map (`<script type=importmap>`).
+    pub fn set_import_map(&mut self, json: &str) -> Result<(), JsError> {
+        let base = self.shared.state.borrow_mut().base_url();
+        let base = base.map(String::from).unwrap_or_default();
+        self.with_scope(|scope| modules::set_import_map(scope, json, &base))
+    }
+
+    /// Starts loading a module script: from `url`, or `inline` source whose
+    /// imports are relative to `url`.
+    pub fn add_module_script(
+        &mut self,
+        node: NodeId,
+        url: &str,
+        inline: Option<&str>,
+    ) -> ModuleScript {
+        self.with_scope(|scope| modules::add_script(scope, node, url, inline))
+    }
+
+    /// URLs of modules to fetch, for static and dynamic imports. Each must be
+    /// answered with [`JsRuntime::complete_module`].
+    pub fn take_module_requests(&mut self) -> Vec<String> {
+        self.shared.modules.borrow_mut().take_requests()
+    }
+
+    /// Delivers a module: its URL after redirects and its source.
+    pub fn complete_module(&mut self, url: &str, result: Result<(String, String), String>) {
+        self.with_scope(|scope| {
+            modules::complete(scope, url, result);
+            event_loop::checkpoint(scope);
+        });
+    }
+
+    /// Whether all modules a script needs have been delivered.
+    pub fn is_module_ready(&mut self, script: &ModuleScript) -> bool {
+        self.with_scope(|scope| modules::is_complete(scope, &script.key))
+    }
+
+    /// Runs a module script that is ready.
+    pub fn run_module(&mut self, script: &ModuleScript) -> Result<(), JsError> {
+        self.with_scope(|scope| {
+            let result = modules::run(scope, script);
+            event_loop::checkpoint(scope);
+            result
+        })
     }
 
     // ----- document lifecycle -----
@@ -418,6 +540,18 @@ impl JsRuntime {
             state.strings.clear();
             state.index.invalidate();
             state.mutations = Mutations::default();
+            state.version += 1;
+            state.observers = Default::default();
+            state.current_script = None;
+            state.started_scripts.clear();
+            state.requests.clear();
+            state.pinned.clear();
+            state.base = None;
+            state.index.arrived.clear();
+            state.index.reactions.clear();
+            state.index.custom.clear();
+            *shared.modules.borrow_mut() = Default::default();
+            shared.interfaces.borrow_mut().new_context();
             state.hooks = Default::default();
             state.ready_state = "loading";
             state.collect_at = MIN_COLLECT;
@@ -429,6 +563,13 @@ impl JsRuntime {
         self.context = new_context(scope)?;
         scope.context_disposed_notification(v8::ContextDependants::NoDependants);
         Ok(old)
+    }
+
+    /// Ends the runtime and hands the document back. All of V8's memory for
+    /// it is released.
+    pub fn into_document(self) -> Document {
+        let state = &mut *self.shared.state.borrow_mut();
+        std::mem::take(&mut state.doc)
     }
 
     // ----- the document -----
@@ -471,6 +612,12 @@ impl JsRuntime {
     /// A handle to stop a running script from another thread.
     pub fn interrupt_handle(&self) -> InterruptHandle {
         InterruptHandle(self.isolate.thread_safe_handle())
+    }
+
+    /// Withdraws an interrupt that came after the script it was meant for had
+    /// ended.
+    pub fn clear_interrupt(&mut self) {
+        self.isolate.cancel_terminate_execution();
     }
 
     /// Runs a full GC, frees detached trees script no longer reaches and
@@ -566,7 +713,7 @@ fn run_script<'s>(
     compile(scope, source, url)?.run(scope)
 }
 
-fn compile<'s>(
+pub(crate) fn compile<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: &str,
     url: &str,

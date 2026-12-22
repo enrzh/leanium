@@ -3,6 +3,8 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use lean_dom::{Document, NodeId};
+
 use crate::error::JsError;
 
 /// Severity of a console message.
@@ -25,7 +27,7 @@ pub enum LogLevel {
 pub struct FetchRequest {
     /// Identifies the request in [`JsRuntime::complete_fetch`](crate::JsRuntime::complete_fetch).
     pub id: u32,
-    /// The URL as script gave it; not resolved against the document.
+    /// The absolute URL.
     pub url: String,
     /// The method, uppercase.
     pub method: String,
@@ -44,8 +46,17 @@ pub struct FetchResponse {
     pub url: String,
     /// Response headers in order.
     pub headers: Vec<(String, String)>,
-    /// The body. Script sees it as UTF-8 text.
+    /// The body.
     pub body: Vec<u8>,
+}
+
+/// The document as a host sees it when script asks about style or layout.
+pub struct DomView<'a> {
+    /// The document.
+    pub document: &'a Document,
+    /// Grows with every change script makes. Answers computed for a version
+    /// stay valid until it changes.
+    pub version: u64,
 }
 
 /// Services the embedder provides to scripts.
@@ -68,6 +79,34 @@ pub trait JsHost {
     /// The default logs them.
     fn uncaught(&mut self, error: &JsError) {
         self.log(LogLevel::Error, &error.to_string());
+    }
+
+    /// The border box of an element in viewport coordinates, as `[x, y, width,
+    /// height]` in CSS px. The host may compute styles and layout now (the
+    /// view has all it needs) or return `None`, which script sees as an empty
+    /// box. The default knows no layout.
+    fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        let _ = (view, node);
+        None
+    }
+
+    /// The value of a CSS property for `getComputedStyle`. `None` reads as
+    /// the empty string.
+    fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
+        let _ = (view, node, property);
+        None
+    }
+
+    /// Whether a media query list matches, for `matchMedia`.
+    fn match_media(&mut self, query: &str) -> bool {
+        let _ = query;
+        false
+    }
+
+    /// The natural size of the picture of an `<img>`, once loaded.
+    fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
+        let _ = node;
+        None
     }
 
     /// Milliseconds on a monotonic clock. Timers and `performance.now()` use

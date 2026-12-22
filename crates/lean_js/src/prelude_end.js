@@ -1,0 +1,89 @@
+
+  // ===== prelude_end.js: console, and installing it all on the window =====
+
+  // ----- console -----
+
+  const show = (v) => {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'symbol' || typeof v === 'function') return String(v);
+    if (typeof v !== 'object' || v === null) return `${v}`;
+    try {
+      if (v instanceof Error) return `${v.stack || v}`;
+      if (v instanceof Node) return v instanceof Element ? v.cloneNode(false).outerHTML : v.nodeName;
+      return JSON.stringify(v) ?? String(v);
+    } catch {
+      return Object.prototype.toString.call(v);
+    }
+  };
+  const print = (level) => (...args) => native.log(level, args.map(show).join(' '));
+  const console = {
+    debug: print(0), log: print(1), info: print(2), warn: print(3), error: print(4),
+    trace: print(0), dir: print(1), table: print(1), group: print(1), groupCollapsed: print(1),
+    groupEnd() {}, time() {}, timeEnd() {}, timeLog() {}, count() {}, countReset() {}, clear() {},
+    assert(ok, ...args) { if (!ok) native.log(4, `Assertion failed: ${args.map(show).join(' ')}`); },
+  };
+
+  class MediaQueryList extends EventTarget {
+    #media;
+    constructor(key, media) { guard(key); super(); this.#media = media; }
+    get media() { return this.#media; }
+    get matches() { return native.media(this.#media); }
+    addListener(f) { this.addEventListener('change', f); }
+    removeListener(f) { this.removeEventListener('change', f); }
+  }
+  tag(MediaQueryList);
+  expose('MediaQueryList', MediaQueryList);
+  defineHandlers([MediaQueryList.prototype], ['change']);
+
+  define(window, {
+    window, self: window, frames: window, parent: window, top: window, length: 0,
+    navigator: new Navigator(only), performance, fetch, history: new History(only),
+    customElements: new CustomElementRegistry(only),
+    innerWidth, innerHeight, outerWidth: innerWidth, outerHeight: innerHeight,
+    devicePixelRatio: pixelRatio, scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
+    screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
+    screen: {
+      width: innerWidth, height: innerHeight, availWidth: innerWidth, availHeight: innerHeight,
+      colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener() {} },
+    },
+    visualViewport: Object.assign(new EventTarget(), {
+      width: innerWidth, height: innerHeight, scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0,
+    }),
+    localStorage: new Storage(only), sessionStorage: new Storage(only),
+    origin: parts.origin, isSecureContext: parts.protocol !== 'http:', crossOriginIsolated: false,
+    closed: false, opener: null, frameElement: null, name: '', status: '',
+    getComputedStyle, getSelection, CSS,
+    matchMedia: (media) => new MediaQueryList(only, `${media}`),
+    scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {}, close() {},
+    moveTo() {}, resizeTo() {},
+    open() { native.log(3, 'window.open is not supported'); return null; },
+    alert(m) { native.log(2, `alert: ${m}`); },
+    confirm(m) { native.log(2, `confirm: ${m}`); return false; },
+    prompt(m) { native.log(2, `prompt: ${m}`); return null; },
+    reportError(e) { native.report(e); },
+    postMessage(data, options) {
+      const event = new window.MessageEvent('message', { data: structuredClone(data), origin: parts.origin, source: window });
+      later(() => dispatch(window, event, true));
+    },
+    requestIdleCallback(f) {
+      callbackArg(f);
+      return setTimeout(() => {
+        const end = native.now() + 50;
+        f({ didTimeout: false, timeRemaining: () => Math.max(0, end - native.now()) });
+      }, 1);
+    },
+    cancelIdleCallback(id) { clearTimeout(id); },
+  });
+  expose('console', console);
+  defineProperty(window, 'document', { value: document, enumerable: true });
+
+  native.hooks(
+    (name, message) => new DOMException(message, name),
+    (target, type, bubbles, cancelable) => dispatch(target, new Event(type, { bubbles, cancelable }), true),
+    fetchDone,
+    deliver,
+    reactions,
+    decorate,
+    construct,
+  );
+})

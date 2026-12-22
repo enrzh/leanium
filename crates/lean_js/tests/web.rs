@@ -1,0 +1,375 @@
+//! The web APIs pages expect beyond the DOM core.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{check, page, run};
+use lean_js::{FetchResponse, ResourceKind};
+
+const LONG: Duration = Duration::from_secs(5);
+
+#[test]
+fn markup_insertion() {
+    let (mut js, host) = page("<div id=d><p>old</p></div>");
+    check(
+        &mut js,
+        &[
+            ("d = document.getElementById('d'); d.innerHTML = '<b>1</b>two&amp;<i>3</i>'; d.childNodes.length + d.textContent", "31two&3"),
+            ("d.innerHTML", "<b>1</b>two&amp;<i>3</i>"),
+            ("d.innerHTML = 'plain'; d.firstChild.data", "plain"),
+            ("d.innerHTML = null; d.childNodes.length", "0"),
+            ("d.innerHTML = '<p></p>'; d.firstChild.outerHTML = '<u>a</u><s>b</s>'; d.innerHTML", "<u>a</u><s>b</s>"),
+            ("u = d.firstChild; u.insertAdjacentHTML('beforebegin', '0'); u.insertAdjacentHTML('afterbegin', '<i>1</i>'); u.insertAdjacentHTML('beforeend', '2'); u.insertAdjacentHTML('AfterEnd', '3'); d.innerHTML", "0<u><i>1</i>a2</u>3<s>b</s>"),
+            ("try { u.insertAdjacentHTML('x', '') } catch (e) { e.name }", "SyntaxError"),
+            ("t = document.createElement('table'); t.innerHTML = '<tr><td>x</td></tr>'; t.innerHTML", "<tbody><tr><td>x</td></tr></tbody>"),
+            ("t.rows.length + t.rows[0].cells[0].textContent", "1x"),
+            ("p = document.createElement('template'); p.innerHTML = '<li>a</li><li>b</li>'; [p.childNodes.length, p.content.childNodes.length, p.innerHTML].join()", "0,2,<li>a</li><li>b</li>"),
+            ("document.importNode(p.content, true).querySelectorAll('li').length", "2"),
+            // Scripts that come in as markup never run, clones included.
+            ("ran = 0; d.innerHTML = '<script>ran++<\\/script>'; d.appendChild(d.firstChild.cloneNode(true)); ran", "0"),
+            ("document.createRange().createContextualFragment('<b>x</b>').firstChild.localName", "b"),
+            ("new DOMParser().parseFromString('<title>T</title><p id=q>x', 'text/html').title", "T"),
+            ("new DOMParser().parseFromString('<p id=q>x', 'text/html').body.innerHTML", "<p id=\"q\">x</p>"),
+            ("document.implementation.createHTMLDocument('').body.childNodes.length", "0"),
+        ],
+    );
+    assert!(host.0.borrow().errors.is_empty());
+}
+
+#[test]
+fn inserted_scripts() {
+    let (mut js, host) = page("<head></head><body></body>");
+    check(
+        &mut js,
+        &[
+            ("s = document.createElement('script'); s.textContent = 'log = [document.currentScript === s, 1]'; document.head.appendChild(s); log.join()", "true,1"),
+            ("document.currentScript", "null"),
+            ("document.head.appendChild(s); log.length", "2"),
+            ("s = document.createElement('script'); s.text = 'throw new Error(\"inside\")'; document.head.append(s); 'on'", "on"),
+            ("s = document.createElement('script'); s.type = 'text/template'; s.text = 'nope('; document.head.append(s); 'on'", "on"),
+            ("s = document.createElement('script'); document.head.append(s); s.src = '/x.js'; s.onload = () => log.push('load'); s.src", "https://example.com:8080/x.js"),
+        ],
+    );
+    assert_eq!(host.0.borrow().errors.len(), 1);
+    let requests = js.take_resource_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].kind, ResourceKind::Script);
+    assert_eq!(requests[0].url, "https://example.com:8080/x.js");
+    js.run_script(
+        requests[0].node,
+        "log.push(document.currentScript.src)",
+        "x",
+    )
+    .unwrap();
+    js.resource_done(requests[0].node, true);
+    check(
+        &mut js,
+        &[
+            ("log.slice(2).join()", "https://example.com:8080/x.js,load"),
+            ("l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'a.css'; document.head.append(l); l.relList.contains('stylesheet')", "true"),
+        ],
+    );
+    let requests = js.take_resource_requests();
+    assert_eq!(requests[0].kind, ResourceKind::Stylesheet);
+    assert_eq!(requests[0].url, "https://example.com:8080/a/a.css");
+}
+
+#[test]
+fn style_and_dataset() {
+    let (mut js, _) =
+        page("<div id=d style='color: red; MARGIN-top:1px !important' data-foo-bar=1></div>");
+    check(
+        &mut js,
+        &[
+            ("s = (d = document.getElementById('d')).style; [s.color, s.marginTop, s['margin-top'], s.getPropertyPriority('margin-top'), s.length].join()", "red,1px,1px,important,2"),
+            ("s.backgroundImage = 'url(\"a;b\")'; d.getAttribute('style')", "color: red; margin-top: 1px !important; background-image: url(\"a;b\");"),
+            ("s.margin = '2px'; s.marginTop", ""),
+            ("s.color = ''; s.setProperty('--x', ' 1 '); s.cssText", "background-image: url(\"a;b\"); margin: 2px; --x: 1;"),
+            ("s.removeProperty('--x') + s.getPropertyValue('--x')", "1"),
+            ("d.setAttribute('style', 'top:0'); s.top + s === d.style", "false"),
+            ("s.top", "0"),
+            ("s.cssText = 'left: 1px'; d.style = 'right: 2px'; s.left + s.right", "2px"),
+            ("'transform' in s && 'webkitTransform' in s && !('nonsense' in s)", "true"),
+            ("s.cssFloat = 'left'; s.float", "left"),
+            ("d.dataset.fooBar + ('fooBar' in d.dataset) + Object.keys(d.dataset)", "1truefooBar"),
+            ("d.dataset.aB = 2; delete d.dataset.fooBar; d.getAttributeNames().join()", "id,style,data-a-b"),
+            ("d.dataset.none", "undefined"),
+            ("getComputedStyle(d).color", ""),
+        ],
+    );
+}
+
+#[test]
+fn handlers() {
+    let (mut js, host) = page(
+        "<body onload='log.push(\"body\")'><p id=p onclick='log.push(this.id + event.type); return false'>\
+         <a id=a onclick='syntax error('></a></p>",
+    );
+    check(
+        &mut js,
+        &[
+            ("log = []; a = document.getElementById('a'); a.click(); log.join()", "pclick"),
+            ("p = document.getElementById('p'); typeof p.onclick", "function"),
+            ("p.addEventListener('click', () => log.push(2)); p.onclick = () => log.push(1); log = []; p.click(); log.join()", "1,2"),
+            ("p.onclick = null; log = []; p.click(); log.join()", "2"),
+            ("p.setAttribute('onclick', 'log.push(3)'); log = []; p.click(); log.join()", "2,3"),
+            ("log = []; typeof window.onload + (document.body.onload === window.onload)", "functiontrue"),
+            ("'onclick' in p && 'onscroll' in window && 'ontouchstart' in document", "true"),
+            ("p.onclick = (e) => { r = e.defaultPrevented; return false }; [p.dispatchEvent(new MouseEvent('click', { cancelable: true, clientX: 3 })), r].join()", "false,false"),
+            ("new MouseEvent('x', { clientX: 3 }).clientX + new KeyboardEvent('x').key.length", "3"),
+        ],
+    );
+    assert_eq!(host.0.borrow().errors.len(), 1);
+    run(&mut js, "log = []");
+    js.fire_load();
+    assert_eq!(run(&mut js, "log.join()"), "body");
+}
+
+#[test]
+fn mutation_observer() {
+    let (mut js, host) = page("<div id=d a=1><p>x</p></div>");
+    check(
+        &mut js,
+        &[
+            ("seen = []; d = document.getElementById('d'); o = new MutationObserver((rs, me) => { for (const r of rs) seen.push([r.type, r.target.nodeName, r.attributeName, r.oldValue, r.addedNodes.length, r.removedNodes.length].join(':')); same = me === o }); o.observe(d, { childList: true, subtree: true, attributes: true, attributeOldValue: true, characterData: true, characterDataOldValue: true }); d.setAttribute('a', 2); d.firstChild.firstChild.data = 'y'; d.innerHTML = '<b></b><i></i>'; seen.length", "0"),
+            ("seen.join(' ')", "attributes:DIV:a:1:0:0 characterData:#text::x:0:0 childList:DIV:::0:1 childList:DIV:::2:0"),
+            ("same", "true"),
+            ("seen = []; d.append('t'); o.takeRecords().length + ':' + seen.length", "1:0"),
+            ("o.disconnect(); d.append('t'); 0", "0"),
+            ("seen.length", "0"),
+            ("f = new MutationObserver((r) => seen.push(r.length)); f.observe(document, { subtree: true, attributeFilter: ['x'] }); d.setAttribute('y', 1); d.setAttribute('x', 1); 0", "0"),
+            ("seen.join()", "1"),
+            // Removed nodes survive until their record is delivered.
+            ("f.disconnect(); names = ''; g = new MutationObserver((rs) => { names = rs.flatMap((r) => [...r.removedNodes]).map((n) => n.nodeName).join() }); g.observe(d, { childList: true }); d.textContent = ''; 0", "0"),
+            ("names", "B,I,#text,#text"),
+        ],
+    );
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
+}
+
+#[test]
+fn initial_observations() {
+    let (mut js, _) = page("<p id=p></p>");
+    run(&mut js, "r = []; p = document.getElementById('p'); new IntersectionObserver((es) => r.push(es.length, es[0].isIntersecting, es[0].target === p)).observe(p); new ResizeObserver((es) => r.push(es[0].contentRect.width)).observe(p)");
+    js.run_until_idle(LONG);
+    assert_eq!(run(&mut js, "r.join()"), "1,true,true,0");
+}
+
+#[test]
+fn custom_elements() {
+    let (mut js, host) = page("<x-a k=1></x-a><x-a></x-a>");
+    check(
+        &mut js,
+        &[
+            ("log = []; class A extends HTMLElement { static observedAttributes = ['k']; f = 1; constructor() { super(); log.push('new') } connectedCallback() { log.push('in') } disconnectedCallback() { log.push('out') } attributeChangedCallback(n, a, b) { log.push(n + a + b) } }; customElements.define('x-a', A); log.join()", "new,knull1,in,new,in"),
+            ("log = []; e = document.createElement('x-a'); [e instanceof A, e.f, log.join()].join()", "true,1,new"),
+            ("log = []; document.body.append(e); e.setAttribute('k', 2); e.remove(); log.join()", "in,knull2,out"),
+            ("log = []; document.body.innerHTML = '<div><x-a></x-a></div>'; log.join()", "out,out,new,in"),
+            ("new A().localName + customElements.get('x-a').name", "x-aA"),
+            ("try { new HTMLElement() } catch (e) { e.message }", "Illegal constructor"),
+            ("try { customElements.define('x-a', class extends HTMLElement {}) } catch (e) { e.name }", "NotSupportedError"),
+            ("s = e.attachShadow({ mode: 'open' }); s.innerHTML = '<b>s</b>'; [e.shadowRoot === s, s.host === e, s instanceof ShadowRoot, s.querySelector('b').textContent].join()", "true,true,true,s"),
+        ],
+    );
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
+}
+
+#[test]
+fn html_interfaces() {
+    let (mut js, host) = page(
+        "<a id=a href='/p?x=1#h'></a><form id=f><input id=i value=v name=n><input id=c type=checkbox>\
+         <select id=s name=s><option value=1>one<option selected>two</select><textarea id=t>text</textarea></form>\
+         <img id=m src=x.png width=5>",
+    );
+    check(
+        &mut js,
+        &[
+            ("$ = (i) => document.getElementById(i); [$('a').href, $('a').pathname, $('a').hash, $('a').search].join(' ')", "https://example.com:8080/p?x=1#h /p #h ?x=1"),
+            ("$('a') instanceof HTMLAnchorElement && $('a').constructor === HTMLAnchorElement && !($('a') instanceof HTMLDivElement)", "true"),
+            ("Object.prototype.toString.call($('i'))", "[object HTMLInputElement]"),
+            ("i = $('i'); i.value = 'w'; [i.value, i.defaultValue, i.type, i.form === $('f'), i.name].join()", "w,v,text,true,n"),
+            ("c = $('c'); c.click(); [c.checked, c.value, c.matches(':checked')].join()", "true,on,true"),
+            ("s = $('s'); [s.value, s.selectedIndex, s.options.length].join()", "two,1,2"),
+            ("s.value = '1'; [s.selectedIndex, s.options[0].selected, s.options[1].selected].join()", "0,true,false"),
+            ("$('t').value += '!'; $('t').value", "text!"),
+            ("[...new FormData($('f'))].join(' ')", "n,w s,1"),
+            ("$('f').elements.n === i", "true"),
+            ("[$('m').src, $('m').width].join()", "https://example.com:8080/a/x.png,5"),
+            ("new Image(3, 4).height + new Option('t', 'v').value", "4v"),
+            ("typeof HTMLVideoElement + (document.createElement('video') instanceof HTMLMediaElement)", "functiontrue"),
+            ("document.forms.length + document.images.length + document.links.length", "3"),
+            ("document.createElement('nonsense') instanceof HTMLElement", "true"),
+            ("$('i').getBoundingClientRect().width + $('i').offsetWidth + document.documentElement.clientWidth", "1280"),
+            ("[...$('a').attributes].map((a) => a.name + a.value).join()", "ida,href/p?x=1#h"),
+        ],
+    );
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
+}
+
+#[test]
+fn urls_and_encodings() {
+    let (mut js, _) = page("");
+    check(
+        &mut js,
+        &[
+            ("u = new URL('../x?a=1&b=%20#z', 'https://u:p@h.example:81/a/b/c'); [u.href, u.port, u.origin, u.username, u.searchParams.get('b')].join('|')", "https://u:p@h.example:81/a/x?a=1&b=%20#z|81|https://h.example:81|u| "),
+            ("u.searchParams.append('c', 'ä &'); u.search", "?a=1&b=+&c=%C3%A4+%26"),
+            ("u.pathname = '/n'; u.hash = ''; u.port = ''; u.search = 'q=2'; u.href + u.searchParams.get('q')", "https://u:p@h.example/n?q=22"),
+            ("try { new URL('nope') } catch (e) { e instanceof TypeError }", "true"),
+            ("URL.canParse('a', 'https://b')", "true"),
+            ("p = new URLSearchParams({ a: 1, b: 2 }); p.set('a', 3); p.delete('b'); p.has('b') + `${p}`", "falsea=3"),
+            ("new URLSearchParams('?x=%zz&y=%ff').get('x') + new URLSearchParams([['k', 'v']]).size", "%zz1"),
+            ("btoa('hé') + atob('aOk=')", "aOk=hé"),
+            ("try { btoa('€') } catch (e) { e.name }", "InvalidCharacterError"),
+            ("new TextEncoder().encode('€').join()", "226,130,172"),
+            ("d = new TextDecoder(); d.decode(new Uint8Array([226, 130]), { stream: true }) + d.decode(new Uint8Array([172]))", "€"),
+            ("try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255])) } catch (e) { e.name }", "TypeError"),
+            ("new Set(crypto.getRandomValues(new Uint8Array(64))).size > 8", "true"),
+            ("/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID())", "true"),
+            ("a = { d: new Date(5), m: new Map([[1, new Set([2])]]), b: new Uint8Array([7]) }; a.self = a; c = structuredClone(a); [c !== a, c.self === c, c.d.getTime(), c.m.get(1).has(2), c.b[0]].join()", "true,true,5,true,7"),
+            ("try { structuredClone(() => 1) } catch (e) { e.name }", "DataCloneError"),
+            ("history.pushState({ a: 1 }, '', '/new?q'); [location.pathname, history.state.a, history.length, document.URL].join()", "/new,1,2,https://example.com:8080/new?q"),
+            ("try { history.pushState(0, '', 'https://other.example/') } catch (e) { e.name }", "SecurityError"),
+            ("location.hash = 'x'; location.href", "https://example.com:8080/new?q#x"),
+            ("location.href = 'https://elsewhere.example/'; location.pathname", "/new"),
+            ("document.cookie = 'a=1; path=/'; document.cookie = 'b=2'; document.cookie = 'a=; max-age=0'; document.cookie", "b=2"),
+            ("CSS.escape('1a b')", "\\31 a\\ b"),
+        ],
+    );
+}
+
+#[test]
+fn network_objects() {
+    let (mut js, host) = page("");
+    host.0.borrow_mut().online = true;
+    run(
+        &mut js,
+        "log = []; x = new XMLHttpRequest(); x.onreadystatechange = () => log.push(x.readyState); x.onload = () => log.push(x.responseText, x.getResponseHeader('X-A')); x.open('POST', 'q'); x.setRequestHeader('K', 'V'); x.send('body'); \
+         j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', '/j'); j.addEventListener('loadend', () => log.push(j.response.k)); j.send(); \
+         fetch(new Request('/f', { method: 'post', body: new URLSearchParams({ a: 1 }) })).then(async (r) => { const c = r.clone(); log.push((await c.arrayBuffer()).byteLength, await r.text(), r.bodyUsed) }); \
+         c = new AbortController(); fetch('/a', { signal: c.signal }).catch((e) => log.push(e.name)); 0",
+    );
+    let sent = std::mem::take(&mut host.0.borrow_mut().fetches);
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[0].url, "https://example.com:8080/a/q");
+    assert_eq!(sent[0].body.as_deref(), Some("body"));
+    assert!(sent[0].headers.contains(&("k".into(), "V".into())));
+    assert_eq!(sent[2].method, "POST");
+    assert_eq!(sent[2].body.as_deref(), Some("a=1"));
+    run(&mut js, "c.abort()");
+    for (request, body) in sent.iter().zip(["one", "{\"k\":\"kv\"}", "three", ""]) {
+        js.complete_fetch(
+            request.id,
+            Ok(FetchResponse {
+                status: 200,
+                url: request.url.clone(),
+                headers: vec![("x-a".into(), "h".into())],
+                body: body.into(),
+            }),
+        );
+    }
+    js.run_until_idle(LONG);
+    assert_eq!(
+        run(&mut js, "log.join()"),
+        "1,AbortError,2,3,4,one,h,kv,5,three,true"
+    );
+    run(&mut js, "log = []; m = new MessageChannel(); m.port1.onmessage = (e) => log.push(e.data.a); m.port2.postMessage({ a: 1 }); s = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('st')); c.close() } }); new Response(s).text().then((t) => log.push(t)); requestIdleCallback((d) => log.push(d.didTimeout)); new WebSocket('wss://example.com').onclose = (e) => log.push(e.code); 0");
+    host.0.borrow_mut().now += 10.0;
+    js.run_until_idle(LONG);
+    assert_eq!(run(&mut js, "log.sort().join()"), "1,1006,false,st");
+    assert!(
+        host.0.borrow().errors.is_empty(),
+        "{:?}",
+        host.0.borrow().errors
+    );
+}
+
+#[test]
+fn style_sheets() {
+    let (mut js, _) = page("<style>a { color: red } @media print { b { top: 0 } }</style>");
+    check(
+        &mut js,
+        &[
+            ("s = document.styleSheets[0]; [s.cssRules.length, s.cssRules[0].selectorText, s.cssRules[0].style.color, s.cssRules[1].cssRules.length].join()", "2,a,red,1"),
+            ("s.insertRule('i{left:1px}', 2); s.deleteRule(0); s.ownerNode.textContent.includes('i{left:1px}') && !s.ownerNode.textContent.includes('red')", "true"),
+            ("n = new CSSStyleSheet(); n.replaceSync('p{top:1px}'); document.adoptedStyleSheets = [n]; document.head.lastChild.textContent", "p{top:1px}"),
+        ],
+    );
+}
+
+#[test]
+fn walking() {
+    let (mut js, _) = page("<div id=d>a<!--c--><b>d<i>e</i></b></div>");
+    check(
+        &mut js,
+        &[
+            ("d = document.getElementById('d'); w = document.createTreeWalker(d, 5); r = []; while (w.nextNode()) r.push(w.currentNode.nodeName); r.join()", "#text,B,#text,I,#text"),
+            ("w.previousNode().nodeName + w.parentNode().nodeName", "IB"),
+            ("d.compareDocumentPosition(d.lastChild) + ',' + d.lastChild.compareDocumentPosition(d.firstChild)", "20,2"),
+            ("d.isEqualNode(d.cloneNode(true))", "true"),
+            ("g = document.createRange(); g.setStart(d.firstChild, 0); g.setEnd(d.lastChild.firstChild, 1); `${g}`", "ad"),
+            ("d.append('x', 'y'); d.normalize(); d.lastChild.data", "xy"),
+        ],
+    );
+}
+
+#[test]
+fn modules() {
+    let (mut js, host) = page("<script type=module></script>");
+    let node = js.with_document(|d| {
+        d.descendants(d.root())
+            .find(|&n| d.tag(n) == Some(lean_dom::atoms::SCRIPT))
+            .unwrap()
+    });
+    js.set_import_map(r#"{"imports": {"lib": "/lib.js", "pkg/": "/packages/"}}"#)
+        .unwrap();
+    let script = js.add_module_script(
+        node,
+        "https://example.com:8080/a/b",
+        Some("import { a } from './m.js'; import lib from 'lib'; globalThis.out = a + lib + import.meta.url; import('pkg/dyn.js').then((m) => { globalThis.out += m.default })"),
+    );
+    assert!(!js.is_module_ready(&script));
+    let mut order = Vec::new();
+    for _ in 0..4 {
+        for url in js.take_module_requests() {
+            let source = match url.rsplit('/').next().unwrap() {
+                "m.js" => "import './leaf.js'; export const a = 'A'",
+                "lib.js" => "export default 'L'",
+                "leaf.js" => "globalThis.leaf = 1",
+                "dyn.js" => "export default 'D'",
+                other => panic!("{other}"),
+            };
+            order.push(url.clone());
+            js.complete_module(&url, Ok((url.clone(), source.into())));
+        }
+        if order.len() == 3 {
+            assert!(js.is_module_ready(&script));
+            js.run_module(&script).unwrap();
+        }
+    }
+    assert_eq!(order.len(), 4, "{order:?}");
+    assert_eq!(
+        run(&mut js, "out + leaf"),
+        "ALhttps://example.com:8080/a/bD1"
+    );
+    let broken = js.add_module_script(node, "https://example.com/x.js", None);
+    js.take_module_requests();
+    js.complete_module("https://example.com/x.js", Err("404".into()));
+    assert!(js.is_module_ready(&broken));
+    let error = js.run_module(&broken).unwrap_err();
+    assert!(error.message.contains("404"), "{error}");
+    assert!(host.0.borrow().errors.is_empty());
+}

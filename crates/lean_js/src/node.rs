@@ -3,7 +3,7 @@
 //! Nothing here touches V8 beyond dropping cached handles.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lean_dom::{atoms, Atom, Document, DomError, Namespace, NodeId, NodeKind};
 
@@ -25,6 +25,29 @@ pub(crate) struct TreeIndex {
     pub tree_version: u64,
     /// Counts changes of class attributes.
     pub class_version: u64,
+    /// `<script>` and `<link>` elements that entered the document and were
+    /// not looked at yet.
+    pub arrived: Vec<NodeId>,
+    /// Names of defined custom elements.
+    pub custom: HashSet<Atom>,
+    /// What happened to custom elements since their callbacks last ran.
+    pub reactions: Vec<Reaction>,
+}
+
+/// A change that may call a custom element callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Reaction {
+    Connected(NodeId),
+    Disconnected(NodeId),
+    Attribute(NodeId, Atom, Option<String>),
+}
+
+impl Reaction {
+    pub fn node(&self) -> NodeId {
+        match self {
+            Reaction::Connected(n) | Reaction::Disconnected(n) | Reaction::Attribute(n, ..) => *n,
+        }
+    }
 }
 
 struct IdEntry {
@@ -48,7 +71,7 @@ impl TreeIndex {
         self.valid = true;
         self.connected.clear();
         wrappers.detached = wrappers.len();
-        self.connect(doc, wrappers, doc.root());
+        self.connect(doc, wrappers, doc.root(), false);
     }
 
     fn bit(&self, node: NodeId) -> bool {
@@ -70,9 +93,20 @@ impl TreeIndex {
         *word = *word & !(1 << (i % 64)) | (on as u64) << (i % 64);
     }
 
-    fn connect(&mut self, doc: &Document, wrappers: &mut WrapperTable, root: NodeId) {
+    /// Marks a tree as part of the document. With `react`, notes elements that
+    /// act on insertion.
+    fn connect(&mut self, doc: &Document, wrappers: &mut WrapperTable, root: NodeId, react: bool) {
         for n in std::iter::once(root).chain(doc.descendants(root)) {
             self.set_bit(n, true);
+            if react {
+                if let Some(tag) = doc.tag(n) {
+                    if tag == atoms::SCRIPT || tag == atoms::LINK {
+                        self.arrived.push(n);
+                    } else if !self.custom.is_empty() && self.custom.contains(&tag) {
+                        self.reactions.push(Reaction::Connected(n));
+                    }
+                }
+            }
             wrappers.detached -= wrappers.get(n).is_some() as usize;
             if let Some(id) = doc.id(n) {
                 self.add_id(id, n);
@@ -83,6 +117,9 @@ impl TreeIndex {
     fn disconnect(&mut self, doc: &Document, wrappers: &mut WrapperTable, root: NodeId) {
         for n in std::iter::once(root).chain(doc.descendants(root)) {
             self.set_bit(n, false);
+            if !self.custom.is_empty() && doc.tag(n).is_some_and(|t| self.custom.contains(&t)) {
+                self.reactions.push(Reaction::Disconnected(n));
+            }
             wrappers.detached += wrappers.get(n).is_some() as usize;
             if let Some(id) = doc.id(n) {
                 self.remove_id(id, n);
@@ -187,8 +224,21 @@ impl State {
             Vec::new()
         };
         let old_parent = self.doc.parent(child);
+        let old_siblings = (self.doc.prev_sibling(child), self.doc.next_sibling(child));
         self.doc.insert_before(parent, child, reference)?;
         self.index.tree_version += 1;
+        if self.observers.active() {
+            let nodes = if fragment { moved.clone() } else { vec![child] };
+            if let Some(old) = old_parent {
+                self.observers
+                    .children(&self.doc, old, &[], &nodes, old_siblings);
+            }
+            if let (Some(&first), Some(&last)) = (nodes.first(), nodes.last()) {
+                let siblings = (self.doc.prev_sibling(first), self.doc.next_sibling(last));
+                self.observers
+                    .children(&self.doc, parent, &nodes, &[], siblings);
+            }
+        }
         if fragment {
             for n in moved {
                 self.inserted(child.into(), parent, n);
@@ -202,13 +252,13 @@ impl State {
     /// Bookkeeping after `child` moved from `old` to `parent`.
     fn inserted(&mut self, old: Option<NodeId>, parent: NodeId, child: NodeId) {
         if let Some(old) = old {
-            self.mutations
-                .push(MutationRecord::ChildRemoved { parent: old, child });
+            self.record(MutationRecord::ChildRemoved { parent: old, child });
         }
-        self.mutations
-            .push(MutationRecord::ChildInserted { parent, child });
+        self.record(MutationRecord::ChildInserted { parent, child });
         match (self.index.bit(child), self.index.bit(parent)) {
-            (false, true) => self.index.connect(&self.doc, &mut self.wrappers, child),
+            (false, true) => self
+                .index
+                .connect(&self.doc, &mut self.wrappers, child, true),
             (true, false) => self.index.disconnect(&self.doc, &mut self.wrappers, child),
             // Moved inside the document: order may have changed, which only
             // matters for duplicate ids, and those are looked up by a walk.
@@ -239,11 +289,15 @@ impl State {
             return;
         };
         self.index.ensure(&self.doc, &mut self.wrappers);
+        if self.observers.active() {
+            let siblings = (self.doc.prev_sibling(child), self.doc.next_sibling(child));
+            self.observers
+                .children(&self.doc, parent, &[], &[child], siblings);
+        }
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
         self.index.tree_version += 1;
-        self.mutations
-            .push(MutationRecord::ChildRemoved { parent, child });
+        self.record(MutationRecord::ChildRemoved { parent, child });
         if self.index.bit(child) {
             self.index.disconnect(&self.doc, &mut self.wrappers, child);
         }
@@ -252,12 +306,13 @@ impl State {
     /// Frees a detached tree right away if script cannot reach any node of it.
     /// Otherwise the collection pass takes care of it.
     pub fn discard(&mut self, root: NodeId) {
-        if self.collections.has_static_lists() {
+        if self.collections.has_static_lists() || self.observers.has_records() {
             return;
         }
         let mut nodes = Vec::new();
         subtree(&self.doc, root, &mut nodes);
-        if nodes.iter().all(|&n| self.wrappers.get(n).is_none()) {
+        let held = |n: &NodeId| self.wrappers.get(*n).is_some() || self.pinned.contains(n);
+        if !nodes.iter().any(held) {
             self.free(root, &nodes);
         }
     }
@@ -265,8 +320,16 @@ impl State {
     /// Frees a detached tree whose nodes (`nodes`) have no wrappers.
     pub fn free(&mut self, root: NodeId, nodes: &[NodeId]) {
         for &node in nodes {
-            self.mutations.push(MutationRecord::Freed { node });
+            self.record(MutationRecord::Freed { node });
+            if !self.started_scripts.is_empty() {
+                self.started_scripts.remove(&node);
+            }
         }
+        self.observers.forget(nodes);
+        if !self.index.reactions.is_empty() {
+            self.index.reactions.retain(|r| !nodes.contains(&r.node()));
+        }
+        self.index.arrived.retain(|n| !nodes.contains(n));
         // Cannot fail: `root` is a live, detached node.
         let _ = self.doc.remove(root);
     }
@@ -288,10 +351,7 @@ impl State {
                 return self.set_data(first, text);
             }
         }
-        while let Some(child) = self.doc.last_child(node) {
-            self.detach(child);
-            self.discard(child);
-        }
+        self.clear_children(node);
         if !text.is_empty() {
             let new = self.doc.create_text(text);
             self.insert(node, new, None)?;
@@ -308,8 +368,12 @@ impl State {
         if self.doc.text(node) == Some(text) {
             return Ok(());
         }
+        if self.observers.active() {
+            let old = self.doc.text(node).unwrap_or("").to_owned();
+            self.observers.text(&self.doc, node, old);
+        }
         self.doc.set_text(node, text)?;
-        self.mutations.push(MutationRecord::Text { node });
+        self.record(MutationRecord::Text { node });
         Ok(())
     }
 
@@ -319,6 +383,7 @@ impl State {
         }
         self.index.ensure(&self.doc, &mut self.wrappers);
         let old_id = self.doc.id(el);
+        self.before_attribute(el, name);
         self.doc.set_attr_ns(el, Namespace::None, name, value)?;
         self.attribute_changed(el, name, old_id);
         Ok(())
@@ -327,10 +392,33 @@ impl State {
     pub fn remove_attribute(&mut self, el: NodeId, name: Atom) -> Result<(), DomError> {
         self.index.ensure(&self.doc, &mut self.wrappers);
         let old_id = self.doc.id(el);
+        if self.doc.attr(el, name).is_none() {
+            return Ok(());
+        }
+        self.before_attribute(el, name);
         if self.doc.remove_attr_ns(el, Namespace::None, name)? {
             self.attribute_changed(el, name, old_id);
         }
         Ok(())
+    }
+
+    /// Tells observers and custom elements about a change to come.
+    fn before_attribute(&mut self, el: NodeId, name: Atom) {
+        let custom = !self.index.custom.is_empty()
+            && self
+                .doc
+                .tag(el)
+                .is_some_and(|t| self.index.custom.contains(&t));
+        if !custom && !self.observers.active() {
+            return;
+        }
+        let old = self.doc.attr(el, name).map(str::to_owned);
+        if custom {
+            self.index
+                .reactions
+                .push(Reaction::Attribute(el, name, old.clone()));
+        }
+        self.observers.attribute(&self.doc, el, name, old);
     }
 
     fn attribute_changed(&mut self, el: NodeId, name: Atom, old_id: Option<Atom>) {
@@ -344,13 +432,83 @@ impl State {
                 self.index.add_id(new, el);
             }
         }
-        self.mutations
-            .push(MutationRecord::Attribute { element: el, name });
+        if (name == atoms::SRC || name == atoms::HREF)
+            && matches!(self.doc.tag(el), Some(atoms::SCRIPT | atoms::LINK))
+            && self.index.bit(el)
+        {
+            self.index.arrived.push(el);
+        }
+        self.record(MutationRecord::Attribute { element: el, name });
+    }
+
+    /// Parses markup for `innerHTML` and friends. Scripts in it never run.
+    pub fn parse_markup(&mut self, context: NodeId, html: &str, scripts: bool) -> Vec<NodeId> {
+        // Text without markup is common and needs no parser.
+        let nodes = if self.doc.is_html_element(context)
+            && !html
+                .bytes()
+                .any(|b| matches!(b, b'<' | b'&' | b'\r' | b'\0'))
+            && matches!(
+                self.doc.tag(context),
+                Some(atoms::DIV | atoms::SPAN | atoms::P | atoms::A | atoms::BUTTON | atoms::LI)
+            ) {
+            if html.is_empty() {
+                Vec::new()
+            } else {
+                vec![self.doc.create_text(html)]
+            }
+        } else {
+            self.doc.parse_fragment(context, html)
+        };
+        if !scripts && html.contains("<") {
+            for &n in &nodes {
+                let doc = &self.doc;
+                for s in std::iter::once(n).chain(doc.descendants(n)) {
+                    if doc.tag(s) == Some(atoms::SCRIPT) {
+                        self.started_scripts.insert(s);
+                    }
+                }
+            }
+        }
+        nodes
+    }
+
+    /// Inserts parsed nodes before `reference`.
+    pub fn insert_all(
+        &mut self,
+        parent: NodeId,
+        nodes: Vec<NodeId>,
+        reference: Option<NodeId>,
+    ) -> Result<(), DomError> {
+        if let [only] = nodes[..] {
+            return self.insert(parent, only, reference);
+        }
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        let fragment = self.doc.create_fragment();
+        for n in nodes {
+            self.doc.append_child(fragment, n)?;
+        }
+        let result = self.insert(parent, fragment, reference);
+        self.free(fragment, &[fragment]);
+        result
+    }
+
+    /// Removes all children.
+    pub fn clear_children(&mut self, node: NodeId) {
+        while let Some(child) = self.doc.first_child(node) {
+            self.detach(child);
+            self.discard(child);
+        }
     }
 
     /// `cloneNode`. Iterative, so depth is not limited by the stack.
     pub fn clone_node(&mut self, node: NodeId, deep: bool) -> Option<NodeId> {
         let root = self.clone_one(node)?;
+        if self.started_scripts.contains(&node) {
+            self.started_scripts.insert(root);
+        }
         if !deep {
             return Some(root);
         }
@@ -360,6 +518,9 @@ impl State {
             let mut child = self.doc.first_child(from);
             while let Some(c) = child {
                 let copy = self.clone_one(c)?;
+                if self.started_scripts.contains(&c) {
+                    self.started_scripts.insert(copy);
+                }
                 // Cannot fail: same parent/child kinds as the original.
                 let _ = self.doc.append_child(to, copy);
                 if self.doc.first_child(c).is_some() || self.doc.template_contents(c).is_some() {

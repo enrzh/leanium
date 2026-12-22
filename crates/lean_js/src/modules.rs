@@ -1,0 +1,469 @@
+//! ES modules: the module map, graph loading and dynamic `import()`.
+//!
+//! The runtime never fetches. It lists the URLs it needs
+//! ([`JsRuntime::take_module_requests`](crate::JsRuntime::take_module_requests)),
+//! the embedder answers each, and once a graph is complete it can run.
+
+use std::collections::{HashMap, HashSet};
+
+use lean_dom::NodeId;
+use url::Url;
+
+use crate::error::{JsError, JsErrorKind};
+use crate::event_loop;
+use crate::ffi;
+use crate::strings::{js_name, js_str};
+
+enum Entry {
+    Fetching,
+    Failed(String),
+    Ready(v8::Global<v8::Module>),
+}
+
+/// An `import()` that waits for its graph.
+struct Dynamic {
+    key: String,
+    resolver: v8::Global<v8::PromiseResolver>,
+}
+
+#[derive(Default)]
+pub(crate) struct ModuleMap {
+    entries: HashMap<String, Entry>,
+    /// Identity hash -> modules with their base URL.
+    urls: HashMap<i32, Vec<(v8::Global<v8::Module>, String)>>,
+    requests: Vec<String>,
+    dynamic: Vec<Dynamic>,
+    /// `imports` of the import map: specifier or prefix ending in `/`.
+    imports: Vec<(String, String)>,
+    inline_count: u32,
+}
+
+/// A module script of the document, to be run with
+/// [`JsRuntime::run_module`](crate::JsRuntime::run_module).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleScript {
+    pub(crate) key: String,
+    /// The script element.
+    pub node: NodeId,
+}
+
+impl ModuleMap {
+    pub fn take_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// Asks for a module unless the map knows it.
+    fn want(&mut self, url: &str) {
+        if !self.entries.contains_key(url) {
+            self.entries.insert(url.to_owned(), Entry::Fetching);
+            self.requests.push(url.to_owned());
+        }
+    }
+
+    /// Resolves a module specifier.
+    fn resolve(&self, specifier: &str, base: &str) -> Result<String, String> {
+        let base = Url::parse(base).ok();
+        let relative = ["/", "./", "../"].iter().any(|p| specifier.starts_with(p));
+        let direct = if relative {
+            base.as_ref().and_then(|b| b.join(specifier).ok())
+        } else {
+            Url::parse(specifier).ok()
+        };
+        let key = direct.as_ref().map_or(specifier, |u| u.as_str());
+        let mapped = self
+            .imports
+            .iter()
+            .filter(|(from, _)| {
+                from == key || (from.ends_with('/') && key.starts_with(from.as_str()))
+            })
+            .max_by_key(|(from, _)| from.len());
+        if let Some((from, to)) = mapped {
+            return Ok(format!("{to}{}", &key[from.len()..]));
+        }
+        direct
+            .map(String::from)
+            .ok_or_else(|| format!("Failed to resolve module specifier \"{specifier}\""))
+    }
+
+    fn url_of(&self, scope: &v8::Isolate, module: v8::Local<v8::Module>) -> Option<&str> {
+        let _ = scope;
+        self.urls
+            .get(&module.get_identity_hash().get())?
+            .iter()
+            .find(|(m, _)| module == *m)
+            .map(|(_, u)| u.as_str())
+    }
+}
+
+/// The specifiers a module asks for.
+fn specifiers(scope: &mut v8::PinScope, module: v8::Local<v8::Module>) -> Vec<String> {
+    let requests = module.get_module_requests();
+    (0..requests.length())
+        .filter_map(|i| {
+            let request = requests.get(scope, i)?;
+            let request = v8::Local::<v8::ModuleRequest>::try_from(request).ok()?;
+            Some(request.get_specifier().to_rust_string_lossy(scope))
+        })
+        .collect()
+}
+
+/// Compiles a module and asks for its dependencies.
+fn compile(scope: &mut v8::PinScope, key: &str, base: &str, source: &str) -> Result<(), String> {
+    v8::scope!(let scope, scope);
+    v8::tc_scope!(let tc, scope);
+    let text = js_str(tc, source);
+    let name = js_str(tc, base).into();
+    let origin = v8::ScriptOrigin::new(tc, name, 0, 0, false, -1, None, false, false, true, None);
+    let mut src = v8::script_compiler::Source::new(text, Some(&origin));
+    let Some(module) = v8::script_compiler::compile_module(tc, &mut src) else {
+        return Err(event_loop::caught(tc).to_string());
+    };
+    let wanted = specifiers(tc, module);
+    let map = &mut *ffi::shared(tc).modules.borrow_mut();
+    let handle = v8::Global::new(tc, module);
+    map.urls
+        .entry(module.get_identity_hash().get())
+        .or_default()
+        .push((handle.clone(), base.to_owned()));
+    map.entries.insert(key.to_owned(), Entry::Ready(handle));
+    for specifier in wanted {
+        // One that does not resolve fails when the graph is linked.
+        if let Ok(url) = map.resolve(&specifier, base) {
+            map.want(&url);
+        }
+    }
+    Ok(())
+}
+
+/// Adds a module script; `inline` is its text if it has no `src`.
+pub(crate) fn add_script(
+    scope: &mut v8::PinScope,
+    node: NodeId,
+    url: &str,
+    inline: Option<&str>,
+) -> ModuleScript {
+    let shared = ffi::shared(scope);
+    let key = match inline {
+        None => {
+            shared.modules.borrow_mut().want(url);
+            url.to_owned()
+        }
+        Some(source) => {
+            let key = {
+                let map = &mut *shared.modules.borrow_mut();
+                map.inline_count += 1;
+                format!("inline:{}", map.inline_count)
+            };
+            if let Err(message) = compile(scope, &key, url, source) {
+                let mut map = shared.modules.borrow_mut();
+                map.entries.insert(key.clone(), Entry::Failed(message));
+            }
+            key
+        }
+    };
+    ModuleScript { key, node }
+}
+
+/// Takes the answer to a request.
+pub(crate) fn complete(
+    scope: &mut v8::PinScope,
+    url: &str,
+    result: Result<(String, String), String>,
+) {
+    let shared = ffi::shared(scope);
+    let outcome = result.and_then(|(final_url, source)| compile(scope, url, &final_url, &source));
+    if let Err(message) = outcome {
+        let mut map = shared.modules.borrow_mut();
+        map.entries.insert(url.to_owned(), Entry::Failed(message));
+    }
+    settle_dynamic(scope);
+}
+
+/// Whether every module below `key` has arrived or failed.
+pub(crate) fn is_complete(scope: &mut v8::PinScope, key: &str) -> bool {
+    let shared = ffi::shared(scope);
+    let mut seen = HashSet::from([key.to_owned()]);
+    let mut todo = vec![key.to_owned()];
+    while let Some(key) = todo.pop() {
+        v8::scope!(let scope, scope);
+        let module = match shared.modules.borrow().entries.get(&key) {
+            Some(Entry::Fetching) | None => return false,
+            Some(Entry::Failed(_)) => continue,
+            Some(Entry::Ready(m)) => v8::Local::new(scope, m),
+        };
+        let wanted = specifiers(scope, module);
+        let map = shared.modules.borrow();
+        let base = map.url_of(scope, module).unwrap_or("").to_owned();
+        for specifier in wanted {
+            if let Ok(url) = map.resolve(&specifier, &base) {
+                if seen.insert(url.clone()) {
+                    todo.push(url);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Links and evaluates a complete graph. Returns the module and the promise
+/// of its evaluation, or `None` with an exception pending.
+fn evaluate<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    key: &str,
+) -> Option<(v8::Local<'s, v8::Module>, v8::Local<'s, v8::Value>)> {
+    let shared = ffi::shared(scope);
+    let found = match shared.modules.borrow().entries.get(key) {
+        Some(Entry::Ready(m)) => Ok(v8::Local::new(scope, m)),
+        Some(Entry::Failed(why)) => Err(why.clone()),
+        _ => Err("module is not loaded".to_owned()),
+    };
+    let module = match found {
+        Ok(module) => module,
+        Err(why) => {
+            throw(scope, &format!("Failed to load module {key}: {why}"));
+            return None;
+        }
+    };
+    if module.get_status() == v8::ModuleStatus::Uninstantiated {
+        module.instantiate_module(scope, ffi::resolve_module)?;
+    }
+    let promise = module.evaluate(scope)?;
+    Some((module, promise))
+}
+
+fn throw(scope: &mut v8::PinScope, message: &str) {
+    let message = js_str(scope, message);
+    let error = v8::Exception::type_error(scope, message);
+    scope.throw_exception(error);
+}
+
+/// Runs a module script whose graph is complete.
+pub(crate) fn run(scope: &mut v8::PinScope, script: &ModuleScript) -> Result<(), JsError> {
+    v8::scope!(let scope, scope);
+    v8::tc_scope!(let tc, scope);
+    let Some((_, promise)) = evaluate(tc, &script.key) else {
+        return Err(event_loop::caught(tc));
+    };
+    let Ok(promise) = v8::Local::<v8::Promise>::try_from(promise) else {
+        return Ok(());
+    };
+    if promise.state() == v8::PromiseState::Rejected {
+        // Reported here, not as an unhandled rejection.
+        promise.mark_as_handled();
+        let reason = promise.result(tc);
+        let mut error = event_loop::describe(tc, reason, "Uncaught");
+        error.kind = JsErrorKind::Exception;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// The callback of `Module::instantiate_module`.
+pub(crate) fn on_resolve<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    specifier: v8::Local<'s, v8::String>,
+    referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let shared = ffi::shared(scope);
+    let specifier = specifier.to_rust_string_lossy(scope);
+    let found = {
+        let map = shared.modules.borrow();
+        let base = map.url_of(scope, referrer).unwrap_or("").to_owned();
+        map.resolve(&specifier, &base)
+            .and_then(|url| match map.entries.get(&url) {
+                Some(Entry::Ready(m)) => Ok(v8::Local::new(scope, m)),
+                Some(Entry::Failed(why)) => Err(format!("Failed to load module {url}: {why}")),
+                _ => Err(format!("Module {url} is not loaded")),
+            })
+    };
+    match found {
+        Ok(module) => Some(module),
+        Err(why) => {
+            throw(scope, &why);
+            None
+        }
+    }
+}
+
+/// The callback behind `import(specifier)`.
+pub(crate) fn on_dynamic_import<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    _options: v8::Local<'s, v8::Data>,
+    referrer: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    _attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let promise = resolver.get_promise(scope);
+    let shared = ffi::shared(scope);
+    let specifier = specifier.to_rust_string_lossy(scope);
+    let mut base = if referrer.is_string() {
+        referrer.to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    if Url::parse(&base).is_err() {
+        // Code from `eval` or a timer string has no URL of its own.
+        let own = shared.state.borrow_mut().base_url();
+        base = own.map(String::from).unwrap_or_default();
+    }
+    let key = {
+        let map = &mut *shared.modules.borrow_mut();
+        let key = map.resolve(&specifier, &base);
+        if let Ok(key) = &key {
+            map.want(key);
+        }
+        key
+    };
+    match key {
+        Ok(key) => {
+            let resolver = v8::Global::new(scope, resolver);
+            let map = &mut *shared.modules.borrow_mut();
+            map.dynamic.push(Dynamic { key, resolver });
+        }
+        Err(why) => {
+            let message = js_str(scope, &why);
+            let error = v8::Exception::type_error(scope, message);
+            resolver.reject(scope, error);
+        }
+    }
+    Some(promise)
+}
+
+/// Settles the `import()` calls whose graphs are complete.
+pub(crate) fn settle_dynamic(scope: &mut v8::PinScope) {
+    let shared = ffi::shared(scope);
+    let waiting = std::mem::take(&mut shared.modules.borrow_mut().dynamic);
+    let mut left = Vec::new();
+    for d in waiting {
+        if !is_complete(scope, &d.key) {
+            left.push(d);
+            continue;
+        }
+        v8::scope!(let scope, scope);
+        v8::tc_scope!(let tc, scope);
+        let resolver = v8::Local::new(tc, &d.resolver);
+        match evaluate(tc, &d.key) {
+            Some((module, promise)) => {
+                let namespace = module.get_module_namespace();
+                match v8::Local::<v8::Promise>::try_from(promise) {
+                    // `evaluation.then(() => namespace)`
+                    Ok(evaluation) => {
+                        let then = v8::Function::builder(return_data).data(namespace).build(tc);
+                        if let Some(p) = then.and_then(|f| evaluation.then(tc, f)) {
+                            resolver.resolve(tc, p.into());
+                        }
+                    }
+                    Err(_) => {
+                        resolver.resolve(tc, namespace);
+                    }
+                }
+            }
+            None => {
+                let error = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
+                if !tc.has_terminated() {
+                    tc.reset();
+                    resolver.reject(tc, error);
+                }
+            }
+        }
+    }
+    shared.modules.borrow_mut().dynamic.append(&mut left);
+}
+
+fn return_data(
+    _scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    rv.set(args.data());
+}
+
+/// Fills in `import.meta`.
+pub(crate) fn on_import_meta(
+    scope: &mut v8::PinScope,
+    module: v8::Local<v8::Module>,
+    meta: v8::Local<v8::Object>,
+) {
+    let shared = ffi::shared(scope);
+    let url = {
+        let map = shared.modules.borrow();
+        map.url_of(scope, module).unwrap_or("").to_owned()
+    };
+    let (key, value) = (js_name(scope, "url"), js_str(scope, &url));
+    meta.create_data_property(scope, key.into(), value.into());
+    if let Some(resolve) = v8::Function::builder(meta_resolve)
+        .data(value.into())
+        .build(scope)
+    {
+        let key = js_name(scope, "resolve");
+        meta.create_data_property(scope, key.into(), resolve.into());
+    }
+}
+
+fn meta_resolve(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let specifier = args.get(0).to_rust_string_lossy(scope);
+    let base = args.data().to_rust_string_lossy(scope);
+    let found = ffi::shared(scope)
+        .modules
+        .borrow()
+        .resolve(&specifier, &base);
+    match found {
+        Ok(url) => rv.set(js_str(scope, &url).into()),
+        Err(why) => throw(scope, &why),
+    }
+}
+
+/// Reads an import map. Only `imports` is supported, not `scopes`.
+pub(crate) fn set_import_map(
+    scope: &mut v8::PinScope,
+    json: &str,
+    base: &str,
+) -> Result<(), JsError> {
+    v8::scope!(let scope, scope);
+    v8::tc_scope!(let tc, scope);
+    let text = js_str(tc, json);
+    let Some(map) = v8::json::parse(tc, text) else {
+        return Err(event_loop::caught(tc));
+    };
+    let Ok(map) = v8::Local::<v8::Object>::try_from(map) else {
+        return Ok(());
+    };
+    let key = js_name(tc, "imports");
+    let imports = map
+        .get(tc, key.into())
+        .and_then(|i| v8::Local::<v8::Object>::try_from(i).ok());
+    let Some(imports) = imports else {
+        return Ok(());
+    };
+    let Some(names) = imports.get_own_property_names(tc, Default::default()) else {
+        return Ok(());
+    };
+    let base = Url::parse(base).ok();
+    let absolute = |s: &str| match &base {
+        Some(b) if ["/", "./", "../"].iter().any(|p| s.starts_with(p)) => {
+            b.join(s).ok().map(String::from)
+        }
+        _ => Url::parse(s).ok().map(String::from),
+    };
+    for i in 0..names.length() {
+        let Some(name) = names.get_index(tc, i) else {
+            continue;
+        };
+        let Some(target) = imports.get(tc, name).filter(|t| t.is_string()) else {
+            continue;
+        };
+        let name = name.to_rust_string_lossy(tc);
+        let target = target.to_rust_string_lossy(tc);
+        if let Some(target) = absolute(&target) {
+            let from = absolute(&name).unwrap_or(name);
+            let map = &mut *ffi::shared(tc).modules.borrow_mut();
+            map.imports.push((from, target));
+        }
+    }
+    Ok(())
+}

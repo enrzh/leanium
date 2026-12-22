@@ -1,7 +1,7 @@
 //! The state shared between the runtime and its V8 callbacks.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
@@ -10,8 +10,12 @@ use crate::bindings::Templates;
 use crate::collections::Collections;
 use crate::event_loop::Queues;
 use crate::host::JsHost;
-use crate::mutation::Mutations;
+use crate::html::Interfaces;
+use crate::modules::ModuleMap;
+use crate::mutation::{MutationRecord, Mutations};
 use crate::node::TreeIndex;
+use crate::observer::Observers;
+use crate::scripts::ResourceRequest;
 use crate::selector::SelectorList;
 use crate::strings::StringCaches;
 
@@ -22,6 +26,9 @@ pub(crate) struct Shared {
     pub queues: RefCell<Queues>,
     pub host: RefCell<Box<dyn JsHost>>,
     pub templates: OnceCell<Templates>,
+    /// `HTMLDivElement` and its siblings, made on first use.
+    pub interfaces: RefCell<Interfaces>,
+    pub modules: RefCell<ModuleMap>,
     pub interrupt: OnceCell<v8::IsolateHandle>,
     /// Set to the original heap limit when the limit was hit.
     pub out_of_memory: Cell<Option<usize>>,
@@ -36,9 +43,23 @@ pub(crate) struct State {
     pub user_agent: String,
     pub language: String,
     pub viewport: (u32, u32),
+    pub device_pixel_ratio: f64,
     pub wrappers: WrapperTable,
     pub index: TreeIndex,
     pub mutations: Mutations,
+    /// Counts DOM changes, for the embedder's caches.
+    pub version: u64,
+    pub observers: Observers,
+    /// The script element that runs, for `document.currentScript`.
+    pub current_script: Option<NodeId>,
+    /// Script elements that ran or never will ("already started").
+    pub started_scripts: HashSet<NodeId>,
+    /// Resources of inserted elements, for the embedder to load.
+    pub requests: Vec<ResourceRequest>,
+    /// Nodes the embedder still has a request for; they must not be freed.
+    pub pinned: HashSet<NodeId>,
+    /// The document base URL and the tree version it was computed for.
+    pub base: Option<(u64, url::Url)>,
     pub strings: StringCaches,
     pub collections: Collections,
     pub selectors: SelectorCache,
@@ -59,6 +80,15 @@ pub(crate) struct Hooks {
     pub fire: Option<v8::Global<v8::Function>>,
     /// Settles a `fetch()` promise.
     pub fetch_done: Option<v8::Global<v8::Function>>,
+    /// Delivers queued mutation records.
+    pub deliver: Option<v8::Global<v8::Function>>,
+    /// `(node, kind, ...)`: runs custom element reactions.
+    pub reactions: Option<v8::Global<v8::Function>>,
+    /// `(name, prototype)`: adds the members of an HTML interface. Runs while
+    /// the state is borrowed, so it must not call native functions.
+    pub decorate: Option<v8::Global<v8::Function>>,
+    /// `(new.target) -> element`: the `HTMLElement` constructor.
+    pub construct: Option<v8::Global<v8::Function>>,
 }
 
 impl State {
@@ -70,14 +100,57 @@ impl State {
             user_agent: String::new(),
             language: String::new(),
             viewport: (0, 0),
+            device_pixel_ratio: 1.0,
             wrappers: WrapperTable::default(),
             index: TreeIndex::default(),
             mutations: Mutations::default(),
+            version: 0,
+            observers: Observers::default(),
+            current_script: None,
+            started_scripts: HashSet::new(),
+            requests: Vec::new(),
+            pinned: HashSet::new(),
+            base: None,
             strings: StringCaches::new(),
             collections: Collections::default(),
             selectors: SelectorCache::default(),
             hooks: Hooks::default(),
             collect_at: MIN_COLLECT,
+        }
+    }
+
+    /// Logs a change for the embedder.
+    pub fn record(&mut self, record: MutationRecord) {
+        self.version += 1;
+        self.mutations.push(record);
+    }
+
+    /// The URL relative references are resolved against.
+    pub fn base_url(&mut self) -> Option<url::Url> {
+        let version = self.index.tree_version;
+        if let Some((at, url)) = &self.base {
+            if *at == version {
+                return Some(url.clone());
+            }
+        }
+        let own = url::Url::parse(&self.url).ok()?;
+        let doc = &self.doc;
+        let base = doc
+            .descendants(doc.root())
+            .filter(|&n| doc.tag(n) == Some(lean_dom::atoms::BASE) && doc.is_html_element(n))
+            .find_map(|n| doc.attr(n, lean_dom::atoms::HREF))
+            .and_then(|href| own.join(href.trim()).ok())
+            .filter(|u| !matches!(u.scheme(), "data" | "javascript"))
+            .unwrap_or(own);
+        self.base = Some((version, base.clone()));
+        Some(base)
+    }
+
+    /// Resolves a reference as written in an attribute or passed by script.
+    pub fn resolve(&mut self, href: &str) -> Option<url::Url> {
+        match self.base_url() {
+            Some(base) => base.join(href.trim()).ok(),
+            None => url::Url::parse(href.trim()).ok(),
         }
     }
 }

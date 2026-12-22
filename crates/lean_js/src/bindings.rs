@@ -11,12 +11,14 @@ use crate::collections::{self, Collections, Key, Kind};
 use crate::event_loop::{now, Call};
 use crate::ffi;
 use crate::host::{FetchRequest, LogLevel};
+use crate::scripts::settle;
 use crate::state::State;
 use crate::strings::{js_name, js_str, to_js_string, with_str};
+use crate::web;
 
-type Scope<'a, 's, 'i> = &'a mut v8::PinScope<'s, 'i>;
-type Args<'s> = v8::FunctionCallbackArguments<'s>;
-type Ret<'s> = v8::ReturnValue<'s, v8::Value>;
+pub(crate) type Scope<'a, 's, 'i> = &'a mut v8::PinScope<'s, 'i>;
+pub(crate) type Args<'s> = v8::FunctionCallbackArguments<'s>;
+pub(crate) type Ret<'s> = v8::ReturnValue<'s, v8::Value>;
 
 /// Templates live as long as the isolate and serve all its contexts.
 pub(crate) struct Templates {
@@ -31,6 +33,7 @@ pub(crate) struct Templates {
     comment: v8::Global<v8::ObjectTemplate>,
     element: v8::Global<v8::ObjectTemplate>,
     html_element: v8::Global<v8::ObjectTemplate>,
+    html_function: v8::Global<v8::FunctionTemplate>,
     svg_element: v8::Global<v8::ObjectTemplate>,
     node_list: v8::Global<v8::ObjectTemplate>,
     html_collection: v8::Global<v8::ObjectTemplate>,
@@ -54,6 +57,8 @@ impl<'s> Interface<'s> {
     ) -> Self {
         let template = if name == "EventTarget" {
             v8::FunctionTemplate::new(scope, construct_event_target)
+        } else if name == "HTMLElement" {
+            v8::FunctionTemplate::new(scope, construct_html_element)
         } else {
             v8::FunctionTemplate::new(scope, illegal_constructor)
         };
@@ -177,6 +182,7 @@ impl Templates {
         document.getter(s, "body", body);
         document.accessor(s, "title", title, set_title);
         document.getter(s, "readyState", ready_state);
+        document.getter(s, "currentScript", web::current_script);
         document.getter(s, "compatMode", compat_mode);
         document.getter(s, "URL", document_url);
         document.getter(s, "documentURI", document_url);
@@ -221,8 +227,8 @@ impl Templates {
         element.method(s, "getAttributeNames", 0, get_attribute_names);
         element.getter(s, "nextElementSibling", next_element_sibling);
         element.getter(s, "previousElementSibling", previous_element_sibling);
-        element.getter(s, "innerHTML", inner_html);
-        element.getter(s, "outerHTML", outer_html);
+        element.accessor(s, "innerHTML", inner_html, web::set_inner_html);
+        element.accessor(s, "outerHTML", outer_html, web::set_outer_html);
         element.method(s, "matches", 1, matches);
         element.method(s, "closest", 1, closest);
         element.method(s, "remove", 0, remove);
@@ -238,6 +244,7 @@ impl Templates {
         let natives = v8::ObjectTemplate::new(s);
         let global = v8::ObjectTemplate::new(s);
         natives_into(s, natives);
+        web::natives_into(s, natives);
         window_functions(s, global);
 
         let interfaces = [
@@ -268,6 +275,7 @@ impl Templates {
             comment: comment.instance(s),
             element: element.instance(s),
             html_element: html_element.instance(s),
+            html_function: v8::Global::new(s, html_element.template),
             svg_element: svg_element.instance(s),
             node_list: node_list.instance(s),
             html_collection: html_collection.instance(s),
@@ -297,7 +305,30 @@ impl Templates {
                 v8::PropertyAttribute::DONT_ENUM,
             )?;
         }
+        crate::html::install(scope, window)?;
         v8::Local::new(scope, &self.natives).new_instance(scope)
+    }
+
+    /// Templates for one of the interfaces below `HTMLElement`.
+    pub fn html_interface(
+        &self,
+        scope: &v8::PinScope<'_, '_, ()>,
+        name: &str,
+        parent: Option<v8::Global<v8::FunctionTemplate>>,
+    ) -> (
+        v8::Global<v8::FunctionTemplate>,
+        v8::Global<v8::ObjectTemplate>,
+    ) {
+        let parent = v8::Local::new(scope, parent.as_ref().unwrap_or(&self.html_function));
+        let template = v8::FunctionTemplate::new(scope, illegal_constructor);
+        template.set_class_name(js_name(scope, name));
+        template.inherit(parent);
+        let instance = template.instance_template(scope);
+        instance.set_internal_field_count(1);
+        (
+            v8::Global::new(scope, template),
+            v8::Global::new(scope, instance),
+        )
     }
 }
 
@@ -386,6 +417,14 @@ fn new_wrapper<'s>(
     node: NodeId,
 ) -> Option<v8::Local<'s, v8::Object>> {
     let t = ffi::shared(scope).templates.get()?;
+    if state.doc.is_html_element(node) {
+        let tag = state.doc.tag(node)?;
+        let decorate = state.hooks.decorate.as_ref();
+        if let Some(template) = crate::html::instance_template(scope, tag, decorate) {
+            let object = template.new_instance(scope)?;
+            return Some(adopt_wrapper(scope, state, node, object));
+        }
+    }
     let template = match state.doc.kind(node)? {
         NodeKind::Element => match state.doc.namespace(node) {
             Some(Namespace::Html) => &t.html_element,
@@ -399,15 +438,25 @@ fn new_wrapper<'s>(
         NodeKind::Doctype => &t.doctype,
     };
     let object = v8::Local::new(scope, template).new_instance(scope)?;
+    Some(adopt_wrapper(scope, state, node, object))
+}
+
+/// Ties a new object to its node.
+fn adopt_wrapper<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    state: &mut State,
+    node: NodeId,
+    object: v8::Local<'s, v8::Object>,
+) -> v8::Local<'s, v8::Object> {
     ffi::set_field(object, 0, node.index() as u32);
     let connected = state.is_connected(node);
     state.wrappers.insert(node, v8::Global::new(scope, object));
     state.wrappers.detached += !connected as usize;
-    Some(object)
+    object
 }
 
 #[inline]
-fn return_node<'s>(
+pub(crate) fn return_node<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     rv: &mut Ret,
     state: &mut State,
@@ -421,12 +470,12 @@ fn return_node<'s>(
 
 /// The receiver's node. The signature guarantees that it is a node wrapper.
 #[inline(always)]
-fn this(args: &Args) -> Option<NodeId> {
+pub(crate) fn this(args: &Args) -> Option<NodeId> {
     ffi::wrapper_node(args.this())
 }
 
 /// The node an arbitrary value wraps.
-fn node_arg(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<NodeId> {
+pub(crate) fn node_arg(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<NodeId> {
     let object = v8::Local::<v8::Object>::try_from(value).ok()?;
     if !ffi::is_wrapper(object) {
         return None;
@@ -458,7 +507,7 @@ fn throw_type_error(scope: &v8::PinScope, message: &str) {
 }
 
 /// Throws a `DOMException` with the given name.
-fn throw_dom(scope: &mut v8::PinScope, name: &str, message: &str) {
+pub(crate) fn throw_dom(scope: &mut v8::PinScope, name: &str, message: &str) {
     let factory = {
         let state = ffi::shared(scope).state.borrow();
         state
@@ -475,7 +524,7 @@ fn throw_dom(scope: &mut v8::PinScope, name: &str, message: &str) {
 }
 
 /// Throws for a failed document operation; returns whether it succeeded.
-fn check(scope: &mut v8::PinScope, result: Result<(), DomError>) -> bool {
+pub(crate) fn check(scope: &mut v8::PinScope, result: Result<(), DomError>) -> bool {
     let Err(error) = result else { return true };
     let name = match error {
         DomError::NotAChild => "NotFoundError",
@@ -488,6 +537,26 @@ fn check(scope: &mut v8::PinScope, result: Result<(), DomError>) -> bool {
 
 fn illegal_constructor(scope: Scope, _args: Args, _rv: Ret) {
     throw_type_error(scope, "Illegal constructor");
+}
+
+/// `super()` in the constructor of a custom element, or `new` on its class.
+/// The prelude knows the definitions.
+fn construct_html_element(scope: Scope, args: Args, mut rv: Ret) {
+    let construct = {
+        let state = ffi::shared(scope).state.borrow();
+        state
+            .hooks
+            .construct
+            .as_ref()
+            .map(|f| v8::Local::new(scope, f))
+    };
+    let Some(construct) = construct.filter(|_| args.is_construct_call()) else {
+        return throw_type_error(scope, "Illegal constructor");
+    };
+    let this = v8::undefined(scope).into();
+    if let Some(element) = construct.call(scope, this, &[args.new_target()]) {
+        rv.set(element);
+    }
 }
 
 fn construct_event_target(scope: Scope, args: Args, _rv: Ret) {
@@ -642,6 +711,7 @@ fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
         with_str(scope, text, |text| state.set_text_content(node, text))
     };
     check(scope, result);
+    settle(scope);
 }
 
 fn is_connected(scope: Scope, args: Args, mut rv: Ret) {
@@ -673,6 +743,7 @@ fn append_child(scope: Scope, args: Args, mut rv: Ret) {
         .insert(parent, child, None);
     if check(scope, result) {
         rv.set(args.get(0));
+        settle(scope);
     }
 }
 
@@ -695,6 +766,7 @@ fn insert_before(scope: Scope, args: Args, mut rv: Ret) {
         .insert(parent, child, reference);
     if check(scope, result) {
         rv.set(args.get(0));
+        settle(scope);
     }
 }
 
@@ -714,6 +786,7 @@ fn remove_child(scope: Scope, args: Args, mut rv: Ret) {
     };
     if check(scope, result) {
         rv.set(args.get(0));
+        settle(scope);
     }
 }
 
@@ -731,6 +804,7 @@ fn replace_child(scope: Scope, args: Args, mut rv: Ret) {
     };
     if check(scope, result) {
         rv.set(args.get(1));
+        settle(scope);
     }
 }
 
@@ -758,6 +832,7 @@ fn replace(state: &mut State, parent: NodeId, new: NodeId, old: NodeId) -> Resul
 fn remove(scope: Scope, args: Args, _rv: Ret) {
     let Some(node) = this(&args) else { return };
     ffi::shared(scope).state.borrow_mut().detach(node);
+    settle(scope);
 }
 
 fn contains(scope: Scope, args: Args, mut rv: Ret) {
@@ -983,9 +1058,12 @@ fn set_reflected(scope: Scope, args: Args, name: lean_dom::Atom) {
     let Some(value) = to_js_string(scope, args.get(0)) else {
         return;
     };
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    // Cannot fail: the receiver is a live element.
-    let _ = with_str(scope, value, |value| state.set_attribute(node, name, value));
+    {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        // Cannot fail: the receiver is a live element.
+        let _ = with_str(scope, value, |value| state.set_attribute(node, name, value));
+    }
+    settle(scope);
 }
 
 fn id(scope: Scope, args: Args, rv: Ret) {
@@ -1059,6 +1137,7 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
             "the attribute name is not a valid name",
         );
     }
+    settle(scope);
 }
 
 fn valid_attribute_name(name: &str) -> bool {
@@ -1070,13 +1149,16 @@ fn remove_attribute(scope: Scope, args: Args, _rv: Ret) {
     let Some(name) = to_js_string(scope, args.get(0)) else {
         return;
     };
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    let State { doc, strings, .. } = state;
-    let lower = doc.is_html_element(node);
-    if let Some(name) = strings.atom(scope, doc, name, lower, false) {
-        // Cannot fail: the receiver is a live element.
-        let _ = state.remove_attribute(node, name);
+    {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let State { doc, strings, .. } = state;
+        let lower = doc.is_html_element(node);
+        if let Some(name) = strings.atom(scope, doc, name, lower, false) {
+            // Cannot fail: the receiver is a live element.
+            let _ = state.remove_attribute(node, name);
+        }
     }
+    settle(scope);
 }
 
 fn has_attributes(scope: Scope, args: Args, mut rv: Ret) {
@@ -1116,7 +1198,12 @@ fn outer_html(scope: Scope, args: Args, mut rv: Ret) {
 
 /// `classToken(element, token, op)`: 0 tests, 1 adds, 2 removes a class.
 /// Returns whether the element had it.
-fn class_token(scope: Scope, args: Args, mut rv: Ret) {
+fn class_token(scope: Scope, args: Args, rv: Ret) {
+    change_class(scope, args, rv);
+    settle(scope);
+}
+
+fn change_class(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
@@ -1508,19 +1595,40 @@ fn cancel_animation_frame(scope: Scope, args: Args, _rv: Ret) {
 
 // ----- functions for the prelude -----
 
-/// `eventPath(target)`: the target followed by those of its ancestors that
-/// have a wrapper. Nodes script never saw cannot have listeners. `undefined`
-/// if the target is not a node.
+/// `eventPath(target, handler)`: the target followed by those of its
+/// ancestors that can have a listener: script has seen them, or they have the
+/// attribute `handler` (`onclick`). `undefined` if the target is not a node.
 fn event_path(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
     };
-    let state = ffi::shared(scope).state.borrow();
-    let path: Vec<v8::Local<v8::Value>> = std::iter::once(node)
-        .chain(state.doc.ancestors(node))
-        .filter_map(|n| state.wrappers.get(n))
-        .map(|g| v8::Local::new(scope, g).into())
-        .collect();
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let State {
+        doc,
+        wrappers,
+        strings,
+        ..
+    } = &mut *state;
+    let handler = v8::Local::<v8::String>::try_from(args.get(1))
+        .ok()
+        .and_then(|name| strings.atom(scope, doc, name, false, false));
+    let mut path: Vec<v8::Local<v8::Value>> = Vec::new();
+    let mut unseen = Vec::new();
+    for n in std::iter::once(node).chain(doc.ancestors(node)) {
+        match wrappers.get(n) {
+            Some(g) => path.push(v8::Local::new(scope, g).into()),
+            None if handler.is_some_and(|h| doc.attr(n, h).is_some()) => {
+                unseen.push((path.len(), n));
+                path.push(v8::null(scope).into());
+            }
+            None => {}
+        }
+    }
+    for (at, n) in unseen {
+        if let Some(object) = wrap(scope, state, n) {
+            path[at] = object.into();
+        }
+    }
     rv.set(v8::Array::new_with_elements(scope, &path).into());
 }
 
@@ -1547,6 +1655,10 @@ fn report_error(scope: Scope, args: Args, _rv: Ret) {
 /// saying why the host refused. `headers` is a flat array of strings.
 fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
+    let href = args.get(0).to_rust_string_lossy(scope);
+    let Some(url) = shared.state.borrow_mut().resolve(&href).map(String::from) else {
+        return rv.set(js_name(scope, "invalid URL").into());
+    };
     let id = shared.queues.borrow_mut().next_fetch_id();
     let mut headers = Vec::new();
     if let Ok(flat) = v8::Local::<v8::Array>::try_from(args.get(2)) {
@@ -1561,7 +1673,7 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
     let body = args.get(3);
     let request = FetchRequest {
         id,
-        url: args.get(0).to_rust_string_lossy(scope),
+        url,
         method: args.get(1).to_rust_string_lossy(scope),
         headers,
         body: (!body.is_null_or_undefined()).then(|| body.to_rust_string_lossy(scope)),
@@ -1577,17 +1689,18 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
 /// size are made of.
 fn environment(scope: Scope, _args: Args, mut rv: Ret) {
     let state = ffi::shared(scope).state.borrow();
-    let values: [v8::Local<v8::Value>; 5] = [
+    let values: [v8::Local<v8::Value>; 6] = [
         js_str(scope, &state.user_agent).into(),
         js_str(scope, &state.language).into(),
         js_str(scope, &state.url).into(),
         v8::Integer::new_from_unsigned(scope, state.viewport.0).into(),
         v8::Integer::new_from_unsigned(scope, state.viewport.1).into(),
+        v8::Number::new(scope, state.device_pixel_ratio).into(),
     ];
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
-/// `hooks(domException, fire, fetchDone)`
+/// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct)`
 fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
     let function = |i| {
         v8::Local::<v8::Function>::try_from(args.get(i))
@@ -1598,6 +1711,10 @@ fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
         dom_exception: function(0),
         fire: function(1),
         fetch_done: function(2),
+        deliver: function(3),
+        reactions: function(4),
+        decorate: function(5),
+        construct: function(6),
     };
     ffi::shared(scope).state.borrow_mut().hooks = hooks;
 }

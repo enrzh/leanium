@@ -1,0 +1,740 @@
+//! Native helpers behind the prelude's web APIs: markup insertion, URLs,
+//! encodings, layout questions and mutation records.
+
+use lean_dom::{Atom, DomError, NodeId, NodeKind};
+use url::Url;
+
+use crate::bindings::{check, node_arg, return_node, this, throw_dom, wrap, Args, Ret, Scope};
+use crate::ffi;
+use crate::host::DomView;
+use crate::observer::Change;
+use crate::scripts::settle;
+use crate::state::State;
+use crate::strings::{js_name, js_str, to_js_string, with_str};
+
+/// Adds the functions of this module to the object only the prelude sees.
+pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+    macro_rules! add {
+        ($($name:literal: $f:expr,)*) => {$({
+            let f = v8::FunctionTemplate::new(s, $f);
+            natives.set(js_name(s, $name).into(), f.into());
+        })*};
+    }
+    add! {
+        "setMarkup": set_markup,
+        "insertMarkup": insert_markup,
+        "fragment": markup_fragment,
+        "write": document_write,
+        "templateContent": template_content,
+        "position": compare_position,
+        "url": parse_url,
+        "urlSet": set_url_part,
+        "resolve": resolve_url,
+        "setUrl": set_document_url,
+        "atob": atob,
+        "btoa": btoa,
+        "encode": encode_utf8,
+        "decode": decode_text,
+        "random": random_bytes,
+        "rect": layout_rect,
+        "computed": computed_style,
+        "media": match_media,
+        "imageSize": image_size,
+        "observe": observe,
+        "disconnect": disconnect,
+        "records": records,
+        "waiting": waiting,
+        "defineElement": define_element,
+    }
+}
+
+// ----- markup -----
+
+/// Replaces the children of a node by parsed markup.
+fn replace_children(state: &mut State, node: NodeId, html: &str) -> Result<(), DomError> {
+    let target = state.doc.template_contents(node).unwrap_or(node);
+    let context = markup_context(state, node);
+    let nodes = state.parse_markup(context, html, false);
+    state.clear_children(target);
+    state.insert_all(target, nodes, None)
+}
+
+/// The element whose rules markup is parsed by. For the document and for
+/// fragments that is a `body`.
+fn markup_context(state: &mut State, node: NodeId) -> NodeId {
+    if state.doc.is_element(node) {
+        return node;
+    }
+    let body = state
+        .doc
+        .document_element()
+        .and_then(|e| state.doc.last_element_child(e));
+    body.unwrap_or_else(|| state.doc.create_element("body"))
+}
+
+/// The markup argument; `null` counts as empty.
+fn markup_arg<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::String>> {
+    if value.is_null() {
+        Some(v8::String::empty(scope))
+    } else {
+        to_js_string(scope, value)
+    }
+}
+
+/// The `innerHTML` setter.
+pub(crate) fn set_inner_html(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(html) = markup_arg(scope, args.get(0)) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        with_str(scope, html, |html| replace_children(state, node, html))
+    };
+    check(scope, result);
+    settle(scope);
+}
+
+/// `setMarkup(node, html)`: `innerHTML` for fragments and shadow roots.
+fn set_markup(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let Some(html) = markup_arg(scope, args.get(1)) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        with_str(scope, html, |html| replace_children(state, node, html))
+    };
+    check(scope, result);
+    settle(scope);
+}
+
+/// The `outerHTML` setter.
+pub(crate) fn set_outer_html(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = this(&args) else { return };
+    let Some(html) = markup_arg(scope, args.get(0)) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        match state.doc.parent(node) {
+            // The standard: nothing happens without a parent.
+            None => Ok(()),
+            Some(parent) if parent == state.doc.root() => Err(DomError::Hierarchy),
+            Some(parent) => with_str(scope, html, |html| {
+                let context = markup_context(state, parent);
+                let nodes = state.parse_markup(context, html, false);
+                let next = state.doc.next_sibling(node);
+                state.detach(node);
+                state.insert_all(parent, nodes, next)
+            }),
+        }
+    };
+    check(scope, result);
+    settle(scope);
+}
+
+/// `insertMarkup(element, where, html)` for `insertAdjacentHTML`; `where` is
+/// 0 `beforebegin`, 1 `afterbegin`, 2 `beforeend`, 3 `afterend`.
+fn insert_markup(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let place = args.get(1).uint32_value(scope).unwrap_or(2);
+    let Some(html) = to_js_string(scope, args.get(2)) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let outside = matches!(place, 0 | 3);
+        let parent = if outside {
+            state.doc.parent(node)
+        } else {
+            Some(node)
+        };
+        let reference = match place {
+            0 => Some(node),
+            1 => state.doc.first_child(node),
+            2 => None,
+            _ => state.doc.next_sibling(node),
+        };
+        match parent {
+            None => Err(DomError::Hierarchy),
+            Some(parent) => with_str(scope, html, |html| {
+                let context = markup_context(state, parent);
+                let nodes = state.parse_markup(context, html, false);
+                state.insert_all(parent, nodes, reference)
+            }),
+        }
+    };
+    check(scope, result);
+    settle(scope);
+}
+
+/// `fragment(html, context)`: parsed markup in a new fragment. Its scripts
+/// run when inserted, as for `Range.createContextualFragment`.
+fn markup_fragment(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(html) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let context = node_arg(scope, args.get(1));
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let fragment = with_str(scope, html, |html| {
+        let root = context.unwrap_or(state.doc.root());
+        let context = markup_context(state, root);
+        let nodes = state.parse_markup(context, html, true);
+        let fragment = state.doc.create_fragment();
+        for n in nodes {
+            // Cannot fail: fresh nodes in a fresh fragment.
+            let _ = state.doc.append_child(fragment, n);
+        }
+        fragment
+    });
+    return_node(scope, &mut rv, state, Some(fragment));
+}
+
+/// `write(html)`: `document.write`. All scripts run after parsing, so there
+/// is no parser to feed: the markup goes right behind the running script, or
+/// to the end of the body.
+fn document_write(scope: Scope, args: Args, _rv: Ret) {
+    let Some(html) = to_js_string(scope, args.get(0)) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let script = state.current_script.filter(|&s| state.is_connected(s));
+        let in_body = |state: &State, n: NodeId| {
+            state
+                .doc
+                .ancestors(n)
+                .any(|a| state.doc.tag(a) == Some(lean_dom::atoms::BODY))
+        };
+        let place = match script.filter(|&s| in_body(state, s)) {
+            Some(s) => state.doc.parent(s).map(|p| (p, state.doc.next_sibling(s))),
+            None => {
+                let doc = &state.doc;
+                let html = doc.document_element();
+                let body = html.and_then(|h| {
+                    doc.children(h)
+                        .find(|&c| doc.tag(c) == Some(lean_dom::atoms::BODY))
+                });
+                body.map(|b| (b, None))
+            }
+        };
+        match place {
+            None => Ok(()),
+            Some((parent, reference)) => with_str(scope, html, |html| {
+                let context = markup_context(state, parent);
+                let nodes = state.parse_markup(context, html, true);
+                state.insert_all(parent, nodes, reference)
+            }),
+        }
+    };
+    check(scope, result);
+    settle(scope);
+}
+
+fn template_content(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let content = state.doc.template_contents(node);
+    return_node(scope, &mut rv, state, content);
+}
+
+/// `position(a, b)`: `a.compareDocumentPosition(b)`.
+fn compare_position(scope: Scope, args: Args, mut rv: Ret) {
+    let (Some(a), Some(b)) = (node_arg(scope, args.get(0)), node_arg(scope, args.get(1))) else {
+        return;
+    };
+    let state = ffi::shared(scope).state.borrow();
+    let doc = &state.doc;
+    let path = |n: NodeId| {
+        let mut path: Vec<NodeId> = std::iter::once(n).chain(doc.ancestors(n)).collect();
+        path.reverse();
+        path
+    };
+    const PRECEDING: i32 = 2;
+    const FOLLOWING: i32 = 4;
+    let (pa, pb) = (path(a), path(b));
+    let common = pa.iter().zip(&pb).take_while(|(x, y)| x == y).count();
+    let bits = if a == b {
+        0
+    } else if common == 0 {
+        // Disconnected, implementation specific, in a consistent order.
+        1 | 32
+            | if a.index() < b.index() {
+                FOLLOWING
+            } else {
+                PRECEDING
+            }
+    } else if common == pa.len() {
+        16 | FOLLOWING
+    } else if common == pb.len() {
+        8 | PRECEDING
+    } else {
+        let mut next = doc.next_sibling(pa[common]);
+        while next.is_some_and(|n| n != pb[common]) {
+            next = next.and_then(|n| doc.next_sibling(n));
+        }
+        if next.is_some() {
+            FOLLOWING
+        } else {
+            PRECEDING
+        }
+    };
+    rv.set_int32(bits);
+}
+
+// ----- URLs -----
+
+fn url_parts<'s>(scope: &v8::PinScope<'s, '_>, url: &Url) -> v8::Local<'s, v8::Value> {
+    let host = url.host_str().unwrap_or("");
+    let port = url.port().map(|p| p.to_string()).unwrap_or_default();
+    let full_host = if port.is_empty() {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    let prefixed = |mark: &str, part: Option<&str>| match part {
+        Some(p) if !p.is_empty() => format!("{mark}{p}"),
+        _ => String::new(),
+    };
+    let parts: [&str; 11] = [
+        url.as_str(),
+        &format!("{}:", url.scheme()),
+        url.username(),
+        url.password().unwrap_or(""),
+        &full_host,
+        host,
+        &port,
+        url.path(),
+        &prefixed("?", url.query()),
+        &prefixed("#", url.fragment()),
+        &url.origin().ascii_serialization(),
+    ];
+    let parts = parts.map(|p| js_str(scope, p).into());
+    v8::Array::new_with_elements(scope, &parts).into()
+}
+
+/// `url(href, base)`: the parts of a URL, or `null` if it is invalid. The
+/// order is that of `URL_PARTS` in the prelude.
+fn parse_url(scope: Scope, args: Args, mut rv: Ret) {
+    let href = args.get(0).to_rust_string_lossy(scope);
+    let base = args.get(1);
+    let url = if base.is_undefined() {
+        Url::parse(&href)
+    } else {
+        let base = base.to_rust_string_lossy(scope);
+        Url::parse(&base).and_then(|b| b.join(&href))
+    };
+    match url {
+        Ok(url) => rv.set(url_parts(scope, &url)),
+        Err(_) => rv.set_null(),
+    }
+}
+
+/// `urlSet(href, part, value)`: the parts after a setter ran.
+fn set_url_part(scope: Scope, args: Args, mut rv: Ret) {
+    let href = args.get(0).to_rust_string_lossy(scope);
+    let part = args.get(1).to_rust_string_lossy(scope);
+    let value = args.get(2).to_rust_string_lossy(scope);
+    let Ok(mut url) = Url::parse(&href) else {
+        return;
+    };
+    // Setters ignore values that do not fit, per the URL standard.
+    let _ = match part.as_str() {
+        "protocol" => url.set_scheme(value.split(':').next().unwrap_or("")),
+        "username" => url.set_username(&value),
+        "password" => url.set_password(Some(value.as_str()).filter(|v| !v.is_empty())),
+        "hostname" => url.set_host(Some(&value)).map_err(|_| ()),
+        "host" => {
+            let (host, port) = match value.rsplit_once(':') {
+                Some((h, p)) if !h.is_empty() && !p.contains(']') => (h, p.parse().ok()),
+                _ => (value.as_str(), None),
+            };
+            url.set_host(Some(host))
+                .map_err(|_| ())
+                .and_then(|()| match port {
+                    Some(p) => url.set_port(Some(p)),
+                    None => Ok(()),
+                })
+        }
+        "port" => {
+            let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+            url.set_port(digits.parse().ok())
+        }
+        "pathname" => {
+            url.set_path(&value);
+            Ok(())
+        }
+        "search" => {
+            let query = value.strip_prefix('?').unwrap_or(&value);
+            url.set_query(Some(query).filter(|q| !q.is_empty()));
+            Ok(())
+        }
+        "hash" => {
+            let fragment = value.strip_prefix('#').unwrap_or(&value);
+            url.set_fragment(Some(fragment).filter(|f| !f.is_empty()));
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+    rv.set(url_parts(scope, &url));
+}
+
+/// `resolve(href)`: absolute against the document base, or `null`.
+fn resolve_url(scope: Scope, args: Args, mut rv: Ret) {
+    let href = args.get(0).to_rust_string_lossy(scope);
+    match ffi::shared(scope).state.borrow_mut().resolve(&href) {
+        Some(url) => rv.set(js_str(scope, url.as_str()).into()),
+        None => rv.set_null(),
+    }
+}
+
+/// `setUrl(href)`: `history.pushState` and changes of the fragment.
+fn set_document_url(scope: Scope, args: Args, _rv: Ret) {
+    let url = args.get(0).to_rust_string_lossy(scope);
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    state.url = url;
+    state.base = None;
+}
+
+// ----- encodings -----
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// The string's characters as bytes; `None` if one is above U+00FF.
+fn latin1(scope: Scope, value: v8::Local<v8::Value>) -> Option<Vec<u8>> {
+    let text = value.to_rust_string_lossy(scope);
+    text.chars().map(|c| u8::try_from(c as u32).ok()).collect()
+}
+
+fn btoa(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(bytes) = latin1(scope, args.get(0)) else {
+        return throw_dom(
+            scope,
+            "InvalidCharacterError",
+            "the string contains characters outside of the Latin1 range",
+        );
+    };
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(BASE64[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    rv.set(js_str(scope, &out).into());
+}
+
+/// Forgiving base64 decode of the Infra standard.
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let mut data: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if data.len().is_multiple_of(4) {
+        for _ in 0..2 {
+            if data.last() == Some(&b'=') {
+                data.pop();
+            }
+        }
+    }
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len() / 4 * 3 + 2);
+    for chunk in data.chunks(4) {
+        let mut n = 0u32;
+        for &b in chunk {
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            n = n << 6 | u32::from(v);
+        }
+        n <<= 6 * (4 - chunk.len());
+        let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&bytes[..chunk.len() - 1]);
+    }
+    Some(out)
+}
+
+fn atob(scope: Scope, args: Args, mut rv: Ret) {
+    let decoded = latin1(scope, args.get(0)).and_then(|bytes| decode_base64(&bytes));
+    let Some(bytes) = decoded else {
+        return throw_dom(
+            scope,
+            "InvalidCharacterError",
+            "the string to be decoded is not correctly encoded",
+        );
+    };
+    let made = v8::String::new_from_one_byte(scope, &bytes, v8::NewStringType::Normal);
+    if let Some(text) = made {
+        rv.set(text.into());
+    }
+}
+
+/// A new `Uint8Array` that owns `bytes`.
+pub(crate) fn byte_array<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    bytes: Vec<u8>,
+) -> Option<v8::Local<'s, v8::Uint8Array>> {
+    let len = bytes.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    v8::Uint8Array::new(scope, buffer, 0, len)
+}
+
+fn encode_utf8(scope: Scope, args: Args, mut rv: Ret) {
+    let text = args.get(0).to_rust_string_lossy(scope);
+    if let Some(array) = byte_array(scope, text.into_bytes()) {
+        rv.set(array.into());
+    }
+}
+
+/// `decode(bytes, encoding, fatal)`; encoding 0 is UTF-8, 1 UTF-16LE, 2
+/// windows-1252. `null` if the input is malformed and `fatal` is set.
+fn decode_text(scope: Scope, args: Args, mut rv: Ret) {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
+        return;
+    };
+    let mut bytes = vec![0; view.byte_length()];
+    view.copy_contents(&mut bytes);
+    let encoding = match args.get(1).uint32_value(scope) {
+        Some(1) => encoding_rs::UTF_16LE,
+        Some(2) => encoding_rs::WINDOWS_1252,
+        _ => encoding_rs::UTF_8,
+    };
+    let (text, malformed) = encoding.decode_without_bom_handling(&bytes);
+    if malformed && args.get(2).is_true() {
+        rv.set_null();
+    } else {
+        rv.set(js_str(scope, &text).into());
+    }
+}
+
+fn random_bytes(scope: Scope, args: Args, mut rv: Ret) {
+    let len = args.get(0).uint32_value(scope).unwrap_or(0).min(65_536);
+    let mut bytes = vec![0; len as usize];
+    if getrandom::fill(&mut bytes).is_err() {
+        return throw_dom(scope, "OperationError", "no source of randomness");
+    }
+    if let Some(array) = byte_array(scope, bytes) {
+        rv.set(array.into());
+    }
+}
+
+// ----- questions to the embedder -----
+
+/// `rect(node)`: `[x, y, width, height]` of the border box, or `undefined`.
+fn layout_rect(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let shared = ffi::shared(scope);
+    let state = &mut *shared.state.borrow_mut();
+    if !state.is_connected(node) {
+        return;
+    }
+    let view = DomView {
+        document: &state.doc,
+        version: state.version,
+    };
+    let Some(rect) = shared.host.borrow_mut().layout_rect(&view, node) else {
+        return;
+    };
+    let values = rect.map(|v| v8::Number::new(scope, v).into());
+    rv.set(v8::Array::new_with_elements(scope, &values).into());
+}
+
+/// `computed(element, property)`: a resolved value, or `undefined`.
+fn computed_style(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let property = args.get(1).to_rust_string_lossy(scope);
+    let shared = ffi::shared(scope);
+    let state = &mut *shared.state.borrow_mut();
+    if !state.is_connected(node) {
+        return;
+    }
+    let view = DomView {
+        document: &state.doc,
+        version: state.version,
+    };
+    let value = shared
+        .host
+        .borrow_mut()
+        .computed_style(&view, node, &property);
+    if let Some(value) = value {
+        rv.set(js_str(scope, &value).into());
+    }
+}
+
+fn match_media(scope: Scope, args: Args, mut rv: Ret) {
+    let query = args.get(0).to_rust_string_lossy(scope);
+    rv.set_bool(ffi::shared(scope).host.borrow_mut().match_media(&query));
+}
+
+/// `imageSize(img)`: `[width, height]` once the picture is there.
+fn image_size(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let size = ffi::shared(scope).host.borrow_mut().image_size(node);
+    if let Some((w, h)) = size {
+        let values = [w, h].map(|v| v8::Integer::new_from_unsigned(scope, v).into());
+        rv.set(v8::Array::new_with_elements(scope, &values).into());
+    }
+}
+
+// ----- mutation observers -----
+
+/// `observe(id, node, options, names)`
+fn observe(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(1)) else {
+        return;
+    };
+    let id = args.get(0).uint32_value(scope).unwrap_or(0);
+    let options = args.get(2).uint32_value(scope).unwrap_or(0);
+    let names: Option<Vec<String>> = v8::Local::<v8::Array>::try_from(args.get(3)).ok().map(|a| {
+        (0..a.length())
+            .filter_map(|i| a.get_index(scope, i))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .collect()
+    });
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let filter: Option<Vec<Atom>> =
+        names.map(|names| names.iter().map(|n| state.doc.intern(n)).collect());
+    state.observers.observe(id, node, options, filter);
+    rv.set_bool(true);
+}
+
+fn disconnect(scope: Scope, args: Args, _rv: Ret) {
+    if let Some(id) = args.get(0).uint32_value(scope) {
+        ffi::shared(scope)
+            .state
+            .borrow_mut()
+            .observers
+            .disconnect(id);
+    }
+}
+
+fn waiting(scope: Scope, _args: Args, mut rv: Ret) {
+    let ids = ffi::shared(scope).state.borrow().observers.waiting();
+    let ids: Vec<v8::Local<v8::Value>> = ids
+        .into_iter()
+        .map(|i| v8::Integer::new_from_unsigned(scope, i).into())
+        .collect();
+    rv.set(v8::Array::new_with_elements(scope, &ids).into());
+}
+
+/// `records(id)`: takes the records of an observer as arrays
+/// `[kind, target, added, removed, previous, next, name, old]`.
+fn records(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(id) = args.get(0).uint32_value(scope) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let taken = state.observers.take(id);
+    let mut out: Vec<v8::Local<v8::Value>> = Vec::with_capacity(taken.len());
+    for (record, old) in taken {
+        let null: v8::Local<v8::Value> = v8::null(scope).into();
+        let mut node = |n: Option<NodeId>| -> v8::Local<v8::Value> {
+            match n.and_then(|n| wrap(scope, state, n)) {
+                Some(object) => object.into(),
+                None => null,
+            }
+        };
+        let target = node(Some(record.target));
+        let mut fields = [null; 8];
+        fields[1] = target;
+        let kind = match &record.change {
+            Change::Children {
+                added,
+                removed,
+                previous,
+                next,
+            } => {
+                let added: Vec<_> = added.iter().map(|&n| node(Some(n))).collect();
+                let removed: Vec<_> = removed.iter().map(|&n| node(Some(n))).collect();
+                fields[4] = node(*previous);
+                fields[5] = node(*next);
+                fields[2] = v8::Array::new_with_elements(scope, &added).into();
+                fields[3] = v8::Array::new_with_elements(scope, &removed).into();
+                0
+            }
+            Change::Attribute(name) => {
+                fields[6] = js_name(scope, state.doc.atom_str(*name)).into();
+                1
+            }
+            Change::Text => 2,
+        };
+        fields[0] = v8::Integer::new(scope, kind).into();
+        if let Some(old) = old {
+            fields[7] = js_str(scope, &old).into();
+        }
+        out.push(v8::Array::new_with_elements(scope, &fields).into());
+    }
+    rv.set(v8::Array::new_with_elements(scope, &out).into());
+}
+
+/// `defineElement(name)`: from now on, changes to elements with this name
+/// reach the `reactions` hook.
+fn define_element(scope: Scope, args: Args, _rv: Ret) {
+    let name = args.get(0).to_rust_string_lossy(scope);
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let name = state.doc.intern(&name);
+    // Connectedness must be known before changes are judged by it.
+    let root = state.doc.root();
+    state.is_connected(root);
+    state.index.custom.insert(name);
+}
+
+/// `document.currentScript`
+pub(crate) fn current_script(scope: Scope, _args: Args, mut rv: Ret) {
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let script = state
+        .current_script
+        .filter(|&s| state.doc.kind(s) == Some(NodeKind::Element));
+    return_node(scope, &mut rv, state, script);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_base64;
+
+    #[test]
+    fn forgiving_base64() {
+        for (input, want) in [
+            ("", Some("")),
+            ("YQ==", Some("a")),
+            ("YQ", Some("a")),
+            (" Y W I= ", Some("ab")),
+            ("YWJj", Some("abc")),
+            ("Y", None),
+            ("YQ=", None),
+            ("Y*Jj", None),
+        ] {
+            let got = decode_base64(input.as_bytes());
+            assert_eq!(got.as_deref(), want.map(str::as_bytes), "{input}");
+        }
+    }
+}

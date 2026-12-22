@@ -221,6 +221,21 @@ pub(crate) fn run_frame(scope: &mut v8::PinScope, time: f64) {
     }
 }
 
+/// Calls a prelude function; reports what it throws. No microtasks run.
+pub(crate) fn call<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    function: &v8::Global<v8::Function>,
+    args: &[v8::Local<'s, v8::Value>],
+) {
+    let function = v8::Local::new(scope, function);
+    let this = v8::undefined(scope).into();
+    v8::tc_scope!(let tc, scope);
+    if function.call(tc, this, args).is_none() {
+        let error = caught(tc);
+        report(tc, error);
+    }
+}
+
 /// Calls a function as one task: reports what it throws, then runs microtasks.
 pub(crate) fn run_call(scope: &mut v8::PinScope, call: &Call) {
     v8::scope!(let scope, scope);
@@ -240,10 +255,24 @@ pub(crate) fn run_call(scope: &mut v8::PinScope, call: &Call) {
 /// Runs microtasks, then reports promises that were left rejected.
 pub(crate) fn checkpoint(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
-    scope.perform_microtask_checkpoint();
-    if scope.is_execution_terminating() {
-        let error = terminated(scope);
-        report(scope, error);
+    // Mutation observers run after the microtasks that are queued, and may
+    // queue more. The bound stops observers that keep triggering themselves.
+    for _ in 0..1000 {
+        scope.perform_microtask_checkpoint();
+        if scope.is_execution_terminating() {
+            let error = terminated(scope);
+            report(scope, error);
+            break;
+        }
+        let deliver = {
+            let state = shared.state.borrow();
+            if !state.observers.has_records() {
+                break;
+            }
+            state.hooks.deliver.clone()
+        };
+        let Some(function) = deliver else { break };
+        call(scope, &function, &[]);
     }
     let rejections = std::mem::take(&mut shared.queues.borrow_mut().rejections);
     for (_, value) in rejections {

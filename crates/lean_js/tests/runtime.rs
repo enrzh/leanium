@@ -248,7 +248,7 @@ fn fetch_goes_through_the_host() {
     .unwrap();
     let requests = std::mem::take(&mut host.0.borrow_mut().fetches);
     assert_eq!(requests[0].method, "POST");
-    assert_eq!(requests[0].headers, [("a".to_owned(), "b".to_owned())]);
+    assert_eq!(requests[0].headers[0], ("a".to_owned(), "b".to_owned()));
     assert_eq!(requests[0].body.as_deref(), Some("hi"));
     js.complete_fetch(
         requests[0].id,
@@ -292,10 +292,10 @@ fn page_environment() {
             ("getComputedStyle(document.body).display === ''", "true"),
             ("getComputedStyle(document.body).getPropertyValue('x')", ""),
             ("matchMedia('(min-width: 1px)').matches", "false"),
-            ("new MutationObserver(() => {}).observe(document, {})", "undefined"),
+            ("new MutationObserver(() => {}).observe(document, { childList: true })", "undefined"),
             ("new IntersectionObserver(() => {}).takeRecords().length", "0"),
             ("new ResizeObserver(() => {}).disconnect()", "undefined"),
-            ("typeof XMLHttpRequest", "undefined"),
+            ("typeof XMLHttpRequest", "function"),
             ("localStorage.setItem('a', 1); localStorage.getItem('a') + localStorage.length", "11"),
             ("sessionStorage.getItem('a')", "null"),
             ("try { localStorage.setItem('b', 'x'.repeat(6e6)) } catch (e) { e.name }", "QuotaExceededError"),

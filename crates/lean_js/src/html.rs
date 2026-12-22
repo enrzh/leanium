@@ -1,0 +1,260 @@
+//! The `HTML*Element` interfaces, made when first used.
+//!
+//! A page meets a few dozen of them, so building all prototypes up front would
+//! only cost start time. The prelude adds the members of each interface when
+//! its prototype comes into being.
+
+use lean_dom::{atoms as a, Atom};
+
+use crate::bindings::Templates;
+use crate::ffi;
+use crate::strings::js_name;
+
+/// Interface names and the elements that have them. The parent is
+/// `HTMLElement` unless noted in [`parent`].
+const TABLE: &[(&str, &[Atom])] = &[
+    ("HTMLDivElement", &[a::DIV]),
+    ("HTMLSpanElement", &[a::SPAN]),
+    ("HTMLAnchorElement", &[a::A]),
+    ("HTMLParagraphElement", &[a::P]),
+    ("HTMLHtmlElement", &[a::HTML]),
+    ("HTMLHeadElement", &[a::HEAD]),
+    ("HTMLBodyElement", &[a::BODY]),
+    ("HTMLTitleElement", &[a::TITLE]),
+    ("HTMLBaseElement", &[a::BASE]),
+    ("HTMLLinkElement", &[a::LINK]),
+    ("HTMLMetaElement", &[a::META]),
+    ("HTMLStyleElement", &[a::STYLE]),
+    ("HTMLScriptElement", &[a::SCRIPT]),
+    ("HTMLTemplateElement", &[a::TEMPLATE]),
+    ("HTMLSlotElement", &[a::SLOT]),
+    (
+        "HTMLHeadingElement",
+        &[a::H1, a::H2, a::H3, a::H4, a::H5, a::H6],
+    ),
+    ("HTMLHRElement", &[a::HR]),
+    ("HTMLPreElement", &[a::PRE]),
+    ("HTMLQuoteElement", &[a::BLOCKQUOTE, a::Q]),
+    ("HTMLOListElement", &[a::OL]),
+    ("HTMLUListElement", &[a::UL]),
+    ("HTMLLIElement", &[a::LI]),
+    ("HTMLDListElement", &[a::DL]),
+    ("HTMLMenuElement", &[a::MENU]),
+    ("HTMLDataElement", &[a::DATA]),
+    ("HTMLTimeElement", &[a::TIME]),
+    ("HTMLBRElement", &[a::BR]),
+    ("HTMLModElement", &[a::INS, a::DEL]),
+    ("HTMLPictureElement", &[a::PICTURE]),
+    ("HTMLSourceElement", &[a::SOURCE]),
+    ("HTMLImageElement", &[a::IMG]),
+    ("HTMLIFrameElement", &[a::IFRAME]),
+    ("HTMLEmbedElement", &[a::EMBED]),
+    ("HTMLObjectElement", &[a::OBJECT]),
+    ("HTMLMediaElement", &[]),
+    ("HTMLVideoElement", &[a::VIDEO]),
+    ("HTMLAudioElement", &[a::AUDIO]),
+    ("HTMLTrackElement", &[a::TRACK]),
+    ("HTMLCanvasElement", &[a::CANVAS]),
+    ("HTMLMapElement", &[a::MAP]),
+    ("HTMLAreaElement", &[a::AREA]),
+    ("HTMLTableElement", &[a::TABLE]),
+    ("HTMLTableCaptionElement", &[a::CAPTION]),
+    ("HTMLTableColElement", &[a::COLGROUP, a::COL]),
+    ("HTMLTableSectionElement", &[a::TBODY, a::THEAD, a::TFOOT]),
+    ("HTMLTableRowElement", &[a::TR]),
+    ("HTMLTableCellElement", &[a::TD, a::TH]),
+    ("HTMLFormElement", &[a::FORM]),
+    ("HTMLLabelElement", &[a::LABEL]),
+    ("HTMLInputElement", &[a::INPUT]),
+    ("HTMLButtonElement", &[a::BUTTON]),
+    ("HTMLSelectElement", &[a::SELECT]),
+    ("HTMLDataListElement", &[a::DATALIST]),
+    ("HTMLOptGroupElement", &[a::OPTGROUP]),
+    ("HTMLOptionElement", &[a::OPTION]),
+    ("HTMLTextAreaElement", &[a::TEXTAREA]),
+    ("HTMLOutputElement", &[a::OUTPUT]),
+    ("HTMLProgressElement", &[a::PROGRESS]),
+    ("HTMLMeterElement", &[a::METER]),
+    ("HTMLFieldSetElement", &[a::FIELDSET]),
+    ("HTMLLegendElement", &[a::LEGEND]),
+    ("HTMLDetailsElement", &[a::DETAILS]),
+    ("HTMLDialogElement", &[a::DIALOG]),
+    ("HTMLUnknownElement", &[]),
+];
+
+fn parent(name: &str) -> Option<usize> {
+    matches!(name, "HTMLVideoElement" | "HTMLAudioElement")
+        .then(|| TABLE.iter().position(|t| t.0 == "HTMLMediaElement"))
+        .flatten()
+}
+
+struct Made {
+    function: v8::Global<v8::FunctionTemplate>,
+    instance: v8::Global<v8::ObjectTemplate>,
+    /// Whether the prelude has added the members in this context.
+    decorated: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Interfaces {
+    made: Vec<Option<Made>>,
+    /// Tag atom -> table row + 1, for the atoms known up front.
+    by_tag: Vec<u8>,
+}
+
+impl Interfaces {
+    /// Prototypes belong to a context; a new one needs its members again.
+    pub fn new_context(&mut self) {
+        for made in self.made.iter_mut().flatten() {
+            made.decorated = false;
+        }
+    }
+
+    fn row(&mut self, tag: Atom) -> Option<usize> {
+        if self.by_tag.is_empty() {
+            for (i, (_, tags)) in TABLE.iter().enumerate() {
+                for tag in *tags {
+                    let at = tag.index() as usize;
+                    if self.by_tag.len() <= at {
+                        self.by_tag.resize(at + 1, 0);
+                    }
+                    self.by_tag[at] = i as u8 + 1;
+                }
+            }
+        }
+        let row = *self.by_tag.get(tag.index() as usize)?;
+        (row as usize).checked_sub(1)
+    }
+}
+
+/// Makes the template of a row if needed; returns whether its prototype still
+/// lacks its members.
+fn ensure(scope: &v8::PinScope<'_, '_>, templates: &Templates, row: usize) -> bool {
+    let shared = ffi::shared(scope);
+    if let Some(made) = shared
+        .interfaces
+        .borrow()
+        .made
+        .get(row)
+        .and_then(Option::as_ref)
+    {
+        return !made.decorated;
+    }
+    let (name, _) = TABLE[row];
+    let parent = parent(name).map(|p| {
+        ensure(scope, templates, p);
+        let interfaces = shared.interfaces.borrow();
+        interfaces.made[p].as_ref().map(|m| m.function.clone())
+    });
+    let (function, instance) = templates.html_interface(scope, name, parent.flatten());
+    let interfaces = &mut *shared.interfaces.borrow_mut();
+    if interfaces.made.len() < TABLE.len() {
+        interfaces.made.resize_with(TABLE.len(), || None);
+    }
+    interfaces.made[row] = Some(Made {
+        function,
+        instance,
+        decorated: false,
+    });
+    true
+}
+
+/// The constructor of a row, with its prototype complete. `decorate` is the
+/// prelude's hook.
+fn constructor<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    row: usize,
+    decorate: Option<v8::Local<v8::Function>>,
+) -> Option<v8::Local<'s, v8::Function>> {
+    let shared = ffi::shared(scope);
+    let bare = ensure(scope, shared.templates.get()?, row);
+    let function = {
+        let interfaces = shared.interfaces.borrow();
+        v8::Local::new(scope, &interfaces.made[row].as_ref()?.function)
+    }
+    .get_function(scope)?;
+    if bare {
+        if let Some(made) = shared.interfaces.borrow_mut().made[row].as_mut() {
+            made.decorated = true;
+        }
+        if let Some(decorate) = decorate {
+            if let Some(parent) = parent(TABLE[row].0) {
+                constructor(scope, parent, Some(decorate));
+            }
+            let key = js_name(scope, "prototype");
+            let proto = function.get(scope, key.into())?;
+            let name = js_name(scope, TABLE[row].0);
+            let this = v8::undefined(scope).into();
+            decorate.call(scope, this, &[name.into(), proto]);
+        }
+    }
+    Some(function)
+}
+
+/// The instance template for an HTML element, or `None` for plain
+/// `HTMLElement`s. Called with the state borrowed.
+pub(crate) fn instance_template<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    tag: Atom,
+    decorate: Option<&v8::Global<v8::Function>>,
+) -> Option<v8::Local<'s, v8::ObjectTemplate>> {
+    let shared = ffi::shared(scope);
+    let row = shared.interfaces.borrow_mut().row(tag)?;
+    let ready = {
+        let interfaces = shared.interfaces.borrow();
+        interfaces
+            .made
+            .get(row)
+            .and_then(Option::as_ref)
+            .is_some_and(|m| m.decorated)
+    };
+    if !ready {
+        let decorate = decorate.map(|f| v8::Local::new(scope, f));
+        constructor(scope, row, decorate)?;
+    }
+    let interfaces = shared.interfaces.borrow();
+    Some(v8::Local::new(
+        scope,
+        &interfaces.made[row].as_ref()?.instance,
+    ))
+}
+
+/// Defines the interfaces on `window` as properties that resolve on first use.
+pub(crate) fn install(scope: &mut v8::PinScope, window: v8::Local<v8::Object>) -> Option<()> {
+    for (i, (name, _)) in TABLE.iter().enumerate() {
+        let name = js_name(scope, name).into();
+        let row = v8::Integer::new(scope, i as i32).into();
+        window.set_lazy_data_property_with_data(
+            scope,
+            name,
+            lazy_interface,
+            row,
+            v8::PropertyAttribute::DONT_ENUM,
+            v8::SideEffectType::HasNoSideEffect,
+            v8::SideEffectType::HasSideEffect,
+        )?;
+    }
+    Some(())
+}
+
+fn lazy_interface(
+    scope: &mut v8::PinScope,
+    _name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(row) = args.data().uint32_value(scope) else {
+        return;
+    };
+    let decorate = {
+        let state = ffi::shared(scope).state.borrow();
+        state
+            .hooks
+            .decorate
+            .as_ref()
+            .map(|f| v8::Local::new(scope, f))
+    };
+    if let Some(function) = constructor(scope, row as usize, decorate) {
+        rv.set(function.into());
+    }
+}

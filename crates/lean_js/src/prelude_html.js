@@ -1,0 +1,521 @@
+
+  // ===== prelude_html.js: members of the HTML*Element interfaces =====
+
+  // Runs when native code first needs an interface, with the document locked:
+  // define properties here and nothing else.
+  const { string, bool, number, url: links, nullable } = reflect;
+  const inputs = 'autocomplete name placeholder pattern min max step accept alt autocapitalize '
+    + 'enterKeyHint inputMode formTarget formMethod formEnctype';
+  const validity = {
+    get willValidate() { return !this.disabled; },
+    get validity() { return { valid: !(this.required && !this.value), valueMissing: !!(this.required && !this.value), customError: false }; },
+    get validationMessage() { return ''; },
+    checkValidity() { return this.validity.valid; },
+    reportValidity() { return this.validity.valid; },
+    setCustomValidity() {},
+  };
+  const formOf = {
+    get form() {
+      const id = this.getAttribute('form');
+      return id ? document.getElementById(id) : this.closest('form');
+    },
+    get labels() {
+      const byId = this.id ? [...document.querySelectorAll(`label[for="${CSS.escape(this.id)}"]`)] : [];
+      const around = this.closest('label');
+      return around && !byId.includes(around) ? [...byId, around] : byId;
+    },
+  };
+  const textControl = {
+    select() {},
+    setSelectionRange(start, end, direction = 'none') { selections.set(this, [start, end, direction]); },
+    get selectionStart() { return selections.get(this)?.[0] ?? this.value.length; },
+    set selectionStart(v) { this.setSelectionRange(v, this.selectionEnd); },
+    get selectionEnd() { return selections.get(this)?.[1] ?? this.value.length; },
+    set selectionEnd(v) { this.setSelectionRange(this.selectionStart, v); },
+    get selectionDirection() { return selections.get(this)?.[2] ?? 'none'; },
+    setRangeText(text) { this.value = text; },
+  };
+  const selections = new WeakMap();
+  // The value a control had in the markup. Rendering reads attributes and text,
+  // so that is where script changes go too.
+  const initial = new WeakMap();
+  const keep = (element, key, value) => {
+    let all = initial.get(element);
+    if (all === undefined) initial.set(element, (all = {}));
+    if (!(key in all)) all[key] = value;
+  };
+  const urlPart = (proto, names) => {
+    for (const name of names) {
+      accessor(proto, name,
+        function get() { return native.url(this.href)?.[URL_PARTS.indexOf(name)] ?? ''; },
+        function set(v) {
+          const changed = native.urlSet(this.href, name, `${v}`);
+          if (changed) this.setAttribute('href', changed[0]);
+        });
+    }
+  };
+  const optionsOf = (select) => [...select.querySelectorAll('option')];
+  const rowMembers = {
+    get rows() { return this.querySelectorAll(':scope > tr'); },
+    insertRow(index = -1) {
+      const row = document.createElement('tr');
+      this.insertBefore(row, index < 0 ? null : this.rows[index] ?? null);
+      return row;
+    },
+    deleteRow(index) { this.rows[index < 0 ? this.rows.length - 1 : index]?.remove(); },
+  };
+  const requestImage = (image) => {
+    // Pictures are fetched after scripts, when the page is drawn. Script that
+    // waits for one goes on as if it had arrived.
+    later(() => { if (image.getAttribute('src')) dispatch(image, new Event('load'), true); });
+  };
+
+  const members = {
+    HTMLAnchorElement(p) {
+      links(p, 'href');
+      string(p, 'target rel download type hreflang name ping referrerPolicy');
+      tokenProperty(p, 'relList', 'rel');
+      urlPart(p, URL_PARTS.slice(1));
+      define(p, {
+        toString() { return this.href; },
+        get text() { return this.textContent; },
+        set text(v) { this.textContent = v; },
+      });
+    },
+    HTMLAreaElement(p) {
+      links(p, 'href');
+      string(p, 'target alt coords shape rel');
+      urlPart(p, URL_PARTS.slice(1));
+    },
+    HTMLBaseElement(p) { links(p, 'href'); string(p, 'target'); },
+    HTMLLinkElement(p) {
+      links(p, 'href');
+      string(p, 'rel type media as hreflang integrity referrerPolicy fetchPriority imageSrcset imageSizes');
+      nullable(p, 'crossOrigin');
+      bool(p, 'disabled');
+      tokenProperty(p, 'relList', 'rel', ['stylesheet', 'preload', 'modulepreload', 'icon', 'alternate']);
+      tokenProperty(p, 'sizes', 'sizes');
+      accessor(p, 'sheet', function get() { return /\bstylesheet\b/i.test(this.rel) ? sheetOf(this) : null; });
+    },
+    HTMLMetaElement(p) { string(p, 'name content media httpEquiv=http-equiv charset'); },
+    HTMLStyleElement(p) {
+      string(p, 'media type');
+      accessor(p, 'sheet', function get() { return sheetOf(this); });
+      let disabled;
+      accessor(p, 'disabled', () => !!disabled, (v) => { disabled = !!v; });
+    },
+    HTMLScriptElement(p) {
+      links(p, 'src');
+      string(p, 'type charset integrity referrerPolicy fetchPriority event htmlFor=for');
+      nullable(p, 'crossOrigin');
+      bool(p, 'defer noModule');
+      // Scripts made by script are async unless told otherwise.
+      const ordered = new WeakSet();
+      define(p, {
+        get async() { return this.hasAttribute('async') || (!ordered.has(this) && !this.isConnected); },
+        set async(v) {
+          if (!v) ordered.add(this);
+          this.toggleAttribute('async', !!v);
+        },
+        get text() { return this.textContent; },
+        set text(v) { this.textContent = v; },
+      });
+    },
+    HTMLTitleElement(p) {
+      accessor(p, 'text', function get() { return this.textContent; }, function set(v) { this.textContent = v; });
+    },
+    HTMLTemplateElement(p) {
+      accessor(p, 'content', function get() { return native.templateContent(this); });
+      string(p, 'shadowRootMode');
+    },
+    HTMLSlotElement(p) {
+      string(p, 'name');
+      define(p, { assignedNodes() { return []; }, assignedElements() { return []; }, assign() {} });
+    },
+    HTMLImageElement(p) {
+      string(p, 'alt srcset sizes loading decoding useMap referrerPolicy fetchPriority name align');
+      nullable(p, 'crossOrigin');
+      bool(p, 'isMap');
+      const size = (name, axis) => accessor(p, name,
+        function get() {
+          const r = native.rect(this);
+          if (r) return Math.round(r[axis + 2]);
+          return parseInt(this.getAttribute(name), 10) || (native.imageSize(this)?.[axis] ?? 0);
+        },
+        function set(v) { this.setAttribute(name, v | 0); });
+      size('width', 0);
+      size('height', 1);
+      define(p, {
+        get src() {
+          const v = this.getAttribute('src');
+          return v === null ? '' : native.resolve(v) ?? v;
+        },
+        set src(v) {
+          this.setAttribute('src', v);
+          requestImage(this);
+        },
+        get currentSrc() { return this.src; },
+        get complete() { return true; },
+        get naturalWidth() { return native.imageSize(this)?.[0] ?? (parseInt(this.getAttribute('width'), 10) || 0); },
+        get naturalHeight() { return native.imageSize(this)?.[1] ?? (parseInt(this.getAttribute('height'), 10) || 0); },
+        get x() { return boxOf(this).left; },
+        get y() { return boxOf(this).top; },
+        async decode() {},
+      });
+    },
+    HTMLIFrameElement(p) {
+      links(p, 'src');
+      string(p, 'name width height allow loading srcdoc referrerPolicy');
+      bool(p, 'allowFullscreen');
+      tokenProperty(p, 'sandbox', 'sandbox');
+      // Frames are not loaded.
+      define(p, { get contentWindow() { return null; }, get contentDocument() { return null; } });
+    },
+    HTMLEmbedElement(p) { links(p, 'src'); string(p, 'type width height'); },
+    HTMLObjectElement(p) { links(p, 'data'); string(p, 'type name width height'); },
+    HTMLMediaElement(p) {
+      links(p, 'src');
+      string(p, 'preload');
+      nullable(p, 'crossOrigin');
+      bool(p, 'autoplay loop controls defaultMuted=muted');
+      const values = new WeakMap();
+      for (const [name, initialValue] of [['currentTime', 0], ['volume', 1], ['muted', false],
+        ['playbackRate', 1], ['defaultPlaybackRate', 1]]) {
+        accessor(p, name, function get() { return values.get(this)?.[name] ?? initialValue; },
+          function set(v) { values.set(this, { ...values.get(this), [name]: v }); });
+      }
+      define(p, {
+        get currentSrc() { return this.src; },
+        get paused() { return true; },
+        get ended() { return false; },
+        get seeking() { return false; },
+        get duration() { return NaN; },
+        get readyState() { return 0; },
+        get networkState() { return 0; },
+        get error() { return null; },
+        get buffered() { return { length: 0 }; },
+        get textTracks() { return []; },
+        canPlayType() { return ''; },
+        load() {},
+        pause() {},
+        async play() { throw new DOMException('media playback is not supported', 'NotSupportedError'); },
+      });
+    },
+    HTMLVideoElement(p) {
+      number(p, 'width height');
+      links(p, 'poster');
+      bool(p, 'playsInline');
+      define(p, { get videoWidth() { return 0; }, get videoHeight() { return 0; } });
+    },
+    HTMLSourceElement(p) { links(p, 'src'); string(p, 'srcset sizes media type'); },
+    HTMLTrackElement(p) { links(p, 'src'); string(p, 'kind label srclang'); },
+    HTMLCanvasElement(p) {
+      number(p, 'width', 300);
+      number(p, 'height', 150);
+      define(p, {
+        // No canvas yet; null is what pages get when a context is not available.
+        getContext() { return null; },
+        toDataURL() { return 'data:,'; },
+        toBlob(f) { later(() => f(null)); },
+      });
+    },
+    HTMLFormElement(p) {
+      string(p, 'name target acceptCharset=accept-charset autocomplete rel');
+      bool(p, 'noValidate');
+      define(p, {
+        get action() { return native.resolve(this.getAttribute('action') ?? '') ?? ''; },
+        set action(v) { this.setAttribute('action', v); },
+        get method() { return /^(post|dialog)$/i.exec(this.getAttribute('method'))?.[0].toLowerCase() ?? 'get'; },
+        set method(v) { this.setAttribute('method', v); },
+        get enctype() { return this.getAttribute('enctype') ?? 'application/x-www-form-urlencoded'; },
+        set enctype(v) { this.setAttribute('enctype', v); },
+        get elements() {
+          const all = [...this.querySelectorAll('button, fieldset, input:not([type=image i]), object, output, select, textarea')];
+          for (const e of all) for (const name of [e.name, e.id]) if (name && !(name in all)) all[name] = e;
+          all.namedItem = (name) => all.find((e) => e.id === name || e.name === name) ?? null;
+          all.item = (i) => all[i] ?? null;
+          return all;
+        },
+        get length() { return this.elements.length; },
+        submit() { native.log(3, 'form submission is not supported yet'); },
+        requestSubmit(submitter = null) {
+          const event = new window.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter });
+          if (dispatch(this, event, true)) this.submit();
+        },
+        reset() { dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true); },
+        checkValidity() { return this.elements.every((e) => e.checkValidity?.() ?? true); },
+        reportValidity() { return this.checkValidity(); },
+      });
+    },
+    HTMLLabelElement(p) {
+      string(p, 'htmlFor=for');
+      define(p, {
+        get control() {
+          return this.htmlFor ? document.getElementById(this.htmlFor)
+            : this.querySelector('button, input, meter, output, progress, select, textarea');
+        },
+        get form() { return this.control?.form ?? null; },
+      });
+    },
+    HTMLInputElement(p) {
+      string(p, inputs);
+      links(p, 'src formAction');
+      number(p, 'width height');
+      number(p, 'maxLength minLength', -1);
+      number(p, 'size', 20);
+      bool(p, 'disabled readOnly required multiple autofocus formNoValidate');
+      define(p, formOf);
+      define(p, validity);
+      define(p, textControl);
+      const mixed = new WeakSet();
+      define(p, {
+        get type() { return (this.getAttribute('type') ?? 'text').toLowerCase() || 'text'; },
+        set type(v) { this.setAttribute('type', v); },
+        get value() { return this.getAttribute('value') ?? (/^(checkbox|radio)$/.test(this.type) ? 'on' : ''); },
+        set value(v) {
+          keep(this, 'value', this.getAttribute('value') ?? '');
+          v = v === null ? '' : `${v}`;
+          if (this.getAttribute('value') !== v && (v !== '' || this.hasAttribute('value'))) this.setAttribute('value', v);
+        },
+        get defaultValue() { return initial.get(this)?.value ?? this.getAttribute('value') ?? ''; },
+        set defaultValue(v) { this.setAttribute('value', v); },
+        get checked() { return this.hasAttribute('checked'); },
+        set checked(v) {
+          keep(this, 'checked', this.hasAttribute('checked'));
+          if (v && this.type === 'radio' && this.name) {
+            const group = (this.form ?? document).querySelectorAll(`input[type=radio i][name="${CSS.escape(this.name)}"][checked]`);
+            for (const other of group) if (other !== this) other.removeAttribute('checked');
+          }
+          if (this.hasAttribute('checked') !== !!v) this.toggleAttribute('checked', !!v);
+        },
+        get defaultChecked() { return initial.get(this)?.checked ?? this.hasAttribute('checked'); },
+        set defaultChecked(v) { this.toggleAttribute('checked', !!v); },
+        get indeterminate() { return mixed.has(this); },
+        set indeterminate(v) { if (v) mixed.add(this); else mixed.delete(this); },
+        get valueAsNumber() { return this.value === '' ? NaN : Number(this.value); },
+        set valueAsNumber(v) { this.value = `${v}`; },
+        get valueAsDate() { return this.value ? new Date(this.value) : null; },
+        get files() { return this.type === 'file' ? [] : null; },
+        get list() { return document.getElementById(this.getAttribute('list') ?? '') ?? null; },
+        stepUp(n = 1) { this.value = Number(this.value) + n * (Number(this.step) || 1); },
+        stepDown(n = 1) { this.stepUp(-n); },
+        showPicker() {},
+      });
+    },
+    HTMLButtonElement(p) {
+      string(p, 'name value formTarget formMethod');
+      links(p, 'formAction');
+      bool(p, 'disabled autofocus formNoValidate');
+      define(p, formOf);
+      define(p, validity);
+      define(p, {
+        get type() { return /^(button|reset)$/i.exec(this.getAttribute('type'))?.[0].toLowerCase() ?? 'submit'; },
+        set type(v) { this.setAttribute('type', v); },
+      });
+    },
+    HTMLTextAreaElement(p) {
+      string(p, 'name placeholder wrap autocomplete');
+      number(p, 'rows', 2);
+      number(p, 'cols', 20);
+      number(p, 'maxLength minLength', -1);
+      bool(p, 'disabled readOnly required autofocus');
+      define(p, formOf);
+      define(p, validity);
+      define(p, textControl);
+      define(p, {
+        get type() { return 'textarea'; },
+        get value() { return this.textContent; },
+        set value(v) {
+          keep(this, 'value', this.textContent);
+          v = v === null ? '' : `${v}`;
+          if (this.textContent !== v) this.textContent = v;
+        },
+        get defaultValue() { return initial.get(this)?.value ?? this.textContent; },
+        set defaultValue(v) { this.textContent = v; },
+        get textLength() { return this.value.length; },
+      });
+    },
+    HTMLSelectElement(p) {
+      string(p, 'name autocomplete');
+      number(p, 'size');
+      bool(p, 'disabled required multiple autofocus');
+      define(p, formOf);
+      define(p, validity);
+      define(p, {
+        get type() { return this.multiple ? 'select-multiple' : 'select-one'; },
+        get options() {
+          const all = optionsOf(this);
+          const select = this;
+          define(all, {
+            item(i) { return all[i] ?? null; },
+            add(option, before) { select.add(option, before); },
+            remove(i) { all[i]?.remove(); },
+            get selectedIndex() { return select.selectedIndex; },
+            set selectedIndex(v) { select.selectedIndex = v; },
+          });
+          return all;
+        },
+        get length() { return optionsOf(this).length; },
+        set length(n) { for (const o of optionsOf(this).slice(n)) o.remove(); },
+        get selectedOptions() {
+          const chosen = optionsOf(this).filter((o) => o.hasAttribute('selected'));
+          if (this.multiple) return chosen;
+          const one = chosen.at(-1) ?? optionsOf(this).find((o) => !o.disabled);
+          return one && !unselected.has(this) ? [one] : [];
+        },
+        get selectedIndex() {
+          const o = this.selectedOptions[0];
+          return o ? optionsOf(this).indexOf(o) : -1;
+        },
+        set selectedIndex(v) {
+          optionsOf(this).forEach((o, i) => o.toggleAttribute('selected', i === v));
+          if (v < 0) unselected.add(this);
+          else unselected.delete(this);
+        },
+        get value() { return this.selectedOptions[0]?.value ?? ''; },
+        set value(v) { this.selectedIndex = optionsOf(this).findIndex((o) => o.value === `${v}`); },
+        add(option, before = null) {
+          if (typeof before === 'number') before = optionsOf(this)[before] ?? null;
+          (before?.parentNode ?? this).insertBefore(option, before);
+        },
+        item(i) { return optionsOf(this)[i] ?? null; },
+        namedItem(name) { return optionsOf(this).find((o) => o.id === name) ?? null; },
+        remove(i) {
+          if (i === undefined) Element.prototype.remove.call(this);
+          else optionsOf(this)[i]?.remove();
+        },
+        [Symbol.iterator]() { return optionsOf(this).values(); },
+      });
+    },
+    HTMLOptGroupElement(p) { string(p, 'label'); bool(p, 'disabled'); },
+    HTMLOptionElement(p) {
+      bool(p, 'disabled defaultSelected=selected');
+      define(p, {
+        get text() { return this.textContent.trim().replace(/\s+/g, ' '); },
+        set text(v) { this.textContent = v; },
+        get value() { return this.getAttribute('value') ?? this.text; },
+        set value(v) { this.setAttribute('value', v); },
+        get label() { return this.getAttribute('label') ?? this.text; },
+        set label(v) { this.setAttribute('label', v); },
+        get index() { return Math.max(0, optionsOf(this.closest('select') ?? this).indexOf(this)); },
+        get form() { return this.closest('form'); },
+        get selected() {
+          const select = this.closest('select');
+          return select ? select.selectedOptions.includes(this) : this.hasAttribute('selected');
+        },
+        set selected(v) {
+          const select = this.closest('select');
+          if (v && select && !select.multiple) select.selectedIndex = this.index;
+          else this.toggleAttribute('selected', !!v);
+        },
+      });
+    },
+    HTMLOutputElement(p) {
+      string(p, 'name');
+      define(p, formOf);
+      accessor(p, 'value', function get() { return this.textContent; }, function set(v) { this.textContent = v; });
+    },
+    HTMLFieldSetElement(p) {
+      string(p, 'name');
+      bool(p, 'disabled');
+      define(p, formOf);
+      define(p, { get elements() { return this.querySelectorAll('button, fieldset, input, output, select, textarea'); } });
+    },
+    HTMLProgressElement(p) {
+      define(p, {
+        get value() { return Number(this.getAttribute('value')) || 0; },
+        set value(v) { this.setAttribute('value', v); },
+        get max() { return Number(this.getAttribute('max')) || 1; },
+        set max(v) { this.setAttribute('max', v); },
+        get position() { return this.hasAttribute('value') ? Math.min(1, this.value / this.max) : -1; },
+      });
+    },
+    HTMLMeterElement(p) { number(p, 'value min low high optimum'); number(p, 'max', 1); },
+    HTMLDetailsElement(p) { bool(p, 'open'); string(p, 'name'); },
+    HTMLDialogElement(p) {
+      bool(p, 'open');
+      string(p, 'returnValue');
+      define(p, {
+        show() { this.open = true; },
+        showModal() { this.open = true; },
+        close(value) {
+          if (!this.open) return;
+          if (value !== undefined) this.returnValue = value;
+          this.open = false;
+          later(() => dispatch(this, new Event('close'), true));
+        },
+      });
+    },
+    HTMLTableElement(p) {
+      define(p, {
+        get caption() { return this.querySelector(':scope > caption'); },
+        get tHead() { return this.querySelector(':scope > thead'); },
+        get tFoot() { return this.querySelector(':scope > tfoot'); },
+        get tBodies() { return this.querySelectorAll(':scope > tbody'); },
+        get rows() { return this.querySelectorAll(':scope > tr, :scope > * > tr'); },
+        createTHead() { return this.tHead ?? this.insertBefore(document.createElement('thead'), this.firstChild); },
+        createTFoot() { return this.tFoot ?? this.appendChild(document.createElement('tfoot')); },
+        createTBody() { return this.appendChild(document.createElement('tbody')); },
+        createCaption() { return this.caption ?? this.insertBefore(document.createElement('caption'), this.firstChild); },
+        insertRow(index = -1) {
+          const body = [...this.tBodies].at(-1) ?? this.createTBody();
+          return rowMembers.insertRow.call(body, index);
+        },
+        deleteRow(index) { rowMembers.deleteRow.call(this, index); },
+      });
+    },
+    HTMLTableSectionElement(p) { define(p, rowMembers); },
+    HTMLTableRowElement(p) {
+      define(p, {
+        get cells() { return this.querySelectorAll(':scope > td, :scope > th'); },
+        get rowIndex() { return [...this.closest('table')?.rows ?? []].indexOf(this); },
+        get sectionRowIndex() { return [...this.parentNode?.children ?? []].indexOf(this); },
+        insertCell(index = -1) {
+          return this.insertBefore(document.createElement('td'), index < 0 ? null : this.cells[index] ?? null);
+        },
+        deleteCell(index) { this.cells[index]?.remove(); },
+      });
+    },
+    HTMLTableCellElement(p) {
+      number(p, 'colSpan rowSpan', 1);
+      string(p, 'headers scope abbr');
+      define(p, { get cellIndex() { return [...this.parentNode?.children ?? []].indexOf(this); } });
+    },
+    HTMLOListElement(p) { number(p, 'start', 1); bool(p, 'reversed'); string(p, 'type'); },
+    HTMLLIElement(p) { number(p, 'value'); },
+    HTMLTimeElement(p) { string(p, 'dateTime'); },
+    HTMLDataElement(p) { string(p, 'value'); },
+    HTMLQuoteElement(p) { links(p, 'cite'); },
+    HTMLMapElement(p) { string(p, 'name'); },
+  };
+  const unselected = new WeakSet();
+  const decorate = (name, proto) => {
+    members[name]?.(proto);
+    defineProperty(proto, Symbol.toStringTag, { value: name, configurable: true });
+  };
+
+  // `new Image()` and its two siblings.
+  const factory = (name, tagName, interfaceName, fill) => lazy(name, () => {
+    const f = {
+      [name]: function (...args) {
+        if (!new.target) throw new TypeError(`${name} is a constructor`);
+        const element = document.createElement(tagName);
+        fill(element, ...args);
+        return element;
+      },
+    }[name];
+    f.prototype = window[interfaceName].prototype;
+    return f;
+  });
+  factory('Image', 'img', 'HTMLImageElement', (e, width, height) => {
+    if (width !== undefined) e.width = width;
+    if (height !== undefined) e.height = height;
+  });
+  factory('Option', 'option', 'HTMLOptionElement', (e, text = '', value, isDefault, selected) => {
+    e.textContent = text;
+    if (value !== undefined) e.value = value;
+    if (isDefault || selected) e.setAttribute('selected', '');
+  });
+  factory('Audio', 'audio', 'HTMLAudioElement', (e, src) => {
+    if (src !== undefined) e.src = src;
+  });
