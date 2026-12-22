@@ -1035,3 +1035,30 @@ fn assets_are_reused_and_survive_the_page() {
     // Without assets there is no text, but the shapes are there.
     assert!(a != paint(&list, &RasterAssets::default()));
 }
+
+/// Large images do not hold up a tile: it is painted without at first.
+#[test]
+fn drafts_leave_out_large_images() {
+    let (fonts, images) = (no_fonts(), ImageStore::default());
+    let mut list = DisplayList::new();
+    for (side, x) in [(1200, 0.0), (20, 50.0)] {
+        let mut p = Pixmap::new(side, side).unwrap();
+        p.data_mut().as_chunks_mut::<4>().0.fill(RED4);
+        let id = images.add(encode_png(&p)).unwrap();
+        list.image(id, Rect::new(x, 0.0, 40.0, 40.0), None, Sampling::Smooth);
+    }
+    let assets = RasterAssets::new(&list, &fonts, &images);
+    let decoded = DecodedImages::new(32 << 20);
+    let rasterizer = Rasterizer::new(1 << 20, decoded.clone());
+    let region = DeviceRect { x: 0, y: 0, width: 100, height: 50 };
+    let draft = || rasterizer.render_draft(&list, &assets, 1.0, Color::WHITE, region).unwrap();
+    let (first, missing) = draft();
+    assert_eq!((px(&first, 20, 20), px(&first, 70, 20)), (WHITE4, RED4));
+    assert_eq!(missing.len(), 1);
+    let waiting = missing[0].clone();
+    std::thread::spawn(move || decoded.decode(&waiting)).join().unwrap();
+    let (second, missing) = draft();
+    assert!(missing.is_empty());
+    let whole = rasterizer.render_region(&list, &assets, 1.0, Color::WHITE, region).unwrap();
+    assert!(second == whole && px(&second, 20, 20) == RED4);
+}

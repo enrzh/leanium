@@ -294,7 +294,7 @@ pub(crate) fn rasterize(data: &[u8], request: &Request) -> Option<Pixels> {
     Some(Pixels {
         width,
         height,
-        data: pixmap.take(),
+        data: pixmap.data().into(),
     })
 }
 

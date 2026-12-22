@@ -12,6 +12,7 @@ use crate::progressive;
 use crate::svg::{self, InlineSvg, IntrinsicSize, Request};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use lean_sys::PageVec;
 use lean_mem::BudgetedCache;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -64,7 +65,8 @@ const MAX_DECODE_BYTES: u64 = 512 << 20;
 pub(crate) struct Pixels {
     pub width: u32,
     pub height: u32,
-    pub data: Vec<u8>,
+    /// Freed images leave no unused memory behind in this process.
+    pub data: PageVec<u8>,
 }
 
 impl Pixels {
@@ -417,7 +419,7 @@ impl ImageStore {
         let pixels = Pixels {
             width,
             height,
-            data: rgba,
+            data: rgba.as_slice().into(),
         };
         let inner = &mut *self.inner.borrow_mut();
         Ok(inner.insert(Entry::new(Source::Raw(Arc::new(pixels)), width, height)))
@@ -745,7 +747,7 @@ fn swaps_axes(o: Orientation) -> bool {
 /// Decodes to premultiplied RGBA at full size.
 pub(crate) fn decode_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let p = decode(data, 1)?;
-    Some((p.width, p.height, p.data))
+    Some((p.width, p.height, p.data.to_vec()))
 }
 
 fn decode(data: &[u8], factor: u32) -> Option<Pixels> {
@@ -770,13 +772,13 @@ fn decode(data: &[u8], factor: u32) -> Option<Pixels> {
     if orientation == Orientation::NoTransforms {
         return Some(pixels);
     }
-    let raw = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.data)?;
+    let raw = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.data.to_vec())?;
     let mut turned = DynamicImage::ImageRgba8(raw);
     turned.apply_orientation(orientation);
     Some(Pixels {
         width: turned.width(),
         height: turned.height(),
-        data: turned.into_rgba8().into_raw(),
+        data: turned.into_rgba8().as_raw().as_slice().into(),
     })
 }
 
@@ -785,7 +787,8 @@ fn convert(image: DynamicImage, factor: u32) -> Pixels {
     // Reducing from the decoder's own layout avoids a full-size RGBA copy.
     match image {
         DynamicImage::ImageRgba8(i) if factor == 1 => {
-            let mut data = i.into_raw();
+            let mut data = PageVec::from(i.as_raw().as_slice());
+            drop(i);
             premultiply(&mut data);
             Pixels {
                 width,
@@ -878,7 +881,8 @@ struct Reducer {
     sums: Vec<[u32; 5]>,
     /// Rows in `sums`.
     rows: usize,
-    data: Vec<u8>,
+    line: Vec<u8>,
+    data: PageVec<u8>,
 }
 
 impl Reducer {
@@ -891,7 +895,8 @@ impl Reducer {
             height,
             sums: vec![[0; 5]; width as usize],
             rows: 0,
-            data: Vec::with_capacity(width as usize * height as usize * 4),
+            line: Vec::with_capacity(width as usize * 4),
+            data: PageVec::with_capacity(width as usize * height as usize * 4),
         }
     }
 
@@ -925,10 +930,11 @@ impl Reducer {
             let n = s[4].max(1);
             let alpha = (s[3] + n / 2) / n;
             let channel = |c: u32| ((c + n * 255 / 2) / (n * 255)).min(alpha) as u8;
-            self.data
-                .extend([channel(s[0]), channel(s[1]), channel(s[2]), alpha as u8]);
+            self.line.extend([channel(s[0]), channel(s[1]), channel(s[2]), alpha as u8]);
             *s = [0; 5];
         }
+        self.data.extend_from_slice(&self.line);
+        self.line.clear();
         self.rows = 0;
     }
 
@@ -975,9 +981,9 @@ mod tests {
         // Opaque red and transparent green average to half-transparent red.
         let p = reduce(&[255, 0, 0, 255, 0, 255, 0, 0], 4, 2, 1, 2);
         assert_eq!((p.width, p.height), (1, 1));
-        assert_eq!(p.data, [128, 0, 0, 128]);
+        assert_eq!(*p.data, [128, 0, 0, 128]);
         // An odd width keeps its last column.
         let p = reduce(&[10, 20, 30], 1, 3, 1, 2);
-        assert_eq!(p.data, [15, 15, 15, 255, 30, 30, 30, 255]);
+        assert_eq!(*p.data, [15, 15, 15, 255, 30, 30, 30, 255]);
     }
 }

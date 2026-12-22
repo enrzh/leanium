@@ -10,6 +10,8 @@
 //! Written from ITU-T T.81 (annexes B, F and G). Anything unusual or damaged
 //! gives `None`; the caller has a general decoder for that.
 
+use lean_sys::PageVec;
+
 /// Position in the block, row by row, of each coefficient of the file.
 #[rustfmt::skip]
 const ZIGZAG: [u8; 64] = [
@@ -26,7 +28,7 @@ pub(crate) struct Plain {
     pub width: u32,
     pub height: u32,
     pub channels: usize,
-    pub data: Vec<u8>,
+    pub data: PageVec<u8>,
 }
 
 struct Huffman {
@@ -178,7 +180,7 @@ struct Component {
     all: (usize, usize),
     own: (usize, usize),
     /// The low frequencies of each block, row by row.
-    low: Vec<i16>,
+    low: PageVec<i16>,
     /// Which coefficients are not zero, in the order of the file.
     set: Vec<u64>,
     dc: i32,
@@ -347,7 +349,7 @@ impl Decoder<'_> {
                 steps: None,
                 all,
                 own,
-                low: vec![0; blocks * self.n * self.n],
+                low: zeros(blocks * self.n * self.n),
                 set: vec![0; if self.n > 1 { blocks } else { 0 }],
                 dc: 0,
             });
@@ -456,17 +458,20 @@ impl Decoder<'_> {
         let (n, most) = (self.n, self.most);
         let mut planes: Vec<Plane> = self.parts.into_iter().map(|c| Plane::new(c, n, most, (width, height))).collect();
         let channels = planes.len();
-        let mut data = Vec::with_capacity(width * height * channels);
+        let mut data = PageVec::with_capacity(width * height * channels);
+        let mut line = Vec::with_capacity(width * channels);
         for y in 0..height {
             let rows: Vec<&[u8]> = planes.iter_mut().map(|p| &p.row(y)[..width]).collect();
             match rows[..] {
                 [r, g, b] if self.rgb => {
-                    data.extend(r.iter().zip(g).zip(b).flat_map(|((r, g), b)| [*r, *g, *b]));
+                    line.extend(r.iter().zip(g).zip(b).flat_map(|((r, g), b)| [*r, *g, *b]));
                 }
-                [y, cb, cr] => data.extend(y.iter().zip(cb).zip(cr).flat_map(|((y, cb), cr)| rgb(*y, *cb, *cr))),
-                [y, ..] => data.extend_from_slice(y),
+                [y, cb, cr] => line.extend(y.iter().zip(cb).zip(cr).flat_map(|((y, cb), cr)| rgb(*y, *cb, *cr))),
+                [y, ..] => line.extend_from_slice(y),
                 [] => {}
             }
+            data.extend_from_slice(&line);
+            line.clear();
         }
         Plain { width: width as u32, height: height as u32, channels, data }
     }
@@ -606,9 +611,15 @@ fn correct(bits: &mut Bits, one: i16, place: Option<u8>, block: &mut [i16]) {
     }
 }
 
+fn zeros<T: Copy + Default>(count: usize) -> PageVec<T> {
+    let mut v = PageVec::with_capacity(count);
+    v.resize(count, T::default());
+    v
+}
+
 /// The samples of a component, enlarged to the size of the picture.
 struct Plane {
-    samples: Vec<u8>,
+    samples: PageVec<u8>,
     stride: usize,
     /// Rows that belong to the picture.
     rows: usize,
@@ -632,7 +643,7 @@ impl Plane {
     fn new(c: Component, n: usize, most: (usize, usize), (width, _): (usize, usize)) -> Plane {
         let steps = c.steps.unwrap_or([1; 64]);
         let stride = c.all.0 * n;
-        let mut samples = vec![0u8; stride * c.all.1 * n];
+        let mut samples = zeros::<u8>(stride * c.all.1 * n);
         // An inverse DCT of n points. The gain of the forward one with eight
         // points is in it.
         let mut wave = [[0f32; 4]; 4];
