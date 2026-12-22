@@ -198,10 +198,12 @@ fn bad_resources_become_errors() {
     let page = PageLoader::new().load(&server.url("/p.html"), &LoadOptions::default()).unwrap();
     let kinds: Vec<_> = page.errors.iter().map(|e| (e.kind, e.url.rsplit('/').next().unwrap().to_owned())).collect();
     assert!(kinds.contains(&(ResourceKind::Stylesheet, "missing.css".into())), "{kinds:?}");
-    for name in ["gone.png", "x.svg", "junk.png"] {
+    for name in ["gone.png", "junk.png"] {
         assert!(kinds.contains(&(ResourceKind::Image, name.into())), "{name}: {kinds:?}");
     }
-    assert_eq!(page.counts.images, 0);
+    // SVG is a supported image format.
+    assert!(!kinds.contains(&(ResourceKind::Image, "x.svg".into())), "{kinds:?}");
+    assert_eq!(page.counts.images, 1);
     // The page still renders.
     let styles = style(&page, Viewport::default());
     assert!(styles.element_count() > 0);
