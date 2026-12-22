@@ -279,6 +279,10 @@ impl Guard {
     }
 }
 
+/// Work for one token of a fragment from which on it is a walk over the open
+/// elements.
+const LONG_WALK: u64 = 256;
+
 struct Collector(RefCell<Vec<Handle>>);
 
 impl Tracer for Collector {
@@ -341,7 +345,19 @@ impl TokenSink for Guard {
             _ => {}
         }
         self.note_position();
-        self.builder.process_token(token, line)
+        let sink = &self.builder.sink;
+        if sink.context.is_none() {
+            return self.builder.process_token(token, line);
+        }
+        let before = sink.work.get();
+        let result = self.builder.process_token(token, line);
+        let steps = sink.work.get() - before;
+        if steps > LONG_WALK {
+            // Measured: in foreign content a step costs twice as much as in a
+            // document.
+            self.charge(steps);
+        }
+        result
     }
 
     fn end(&self) {
