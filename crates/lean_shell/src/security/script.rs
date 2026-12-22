@@ -22,8 +22,9 @@ use super::page::PageSecurity;
 /// script could use, and never sent.
 const ID_HEADER: &str = ":leanium-request";
 
-/// Entries per table. Past it, requests simply get no special treatment
-/// beyond the strictest one.
+/// Entries of the tables where a missing one means a refusal. The others are
+/// not limited, as forgetting would allow something; the engine's limits on
+/// source text and requests bound them.
 const MAX_ENTRIES: usize = 10_000;
 
 /// Shared by all clones of a [`PageSecurity`], on whatever thread.
@@ -108,12 +109,6 @@ pub(super) fn hidden_nonce(node: NodeId) -> Option<String> {
     })
 }
 
-fn put<K: std::hash::Hash + Eq, V>(map: &mut HashMap<K, V>, key: K, value: V) {
-    if map.len() < MAX_ENTRIES || map.contains_key(&key) {
-        map.insert(key, value);
-    }
-}
-
 impl PageSecurity {
     /// Whether scripts have to ask about anything.
     pub(crate) fn has_policies(&self) -> bool {
@@ -157,7 +152,7 @@ impl PageSecurity {
                     let tables = &mut *self.script_tables();
                     let mut options = tables.modules.get(check.text).cloned().unwrap_or_default();
                     options.nonce = Some((check.nonce.to_owned(), check.parser_inserted));
-                    put(&mut tables.modules, check.text.to_owned(), options);
+                    tables.modules.insert(check.text.to_owned(), options);
                 }
                 allowed
             }
@@ -179,8 +174,8 @@ impl PageSecurity {
         let tables = &mut *self.script_tables();
         if nonce.is_empty() {
             tables.nonces.remove(&node);
-        } else {
-            put(&mut tables.nonces, node, nonce.to_owned());
+        } else if tables.nonces.len() < MAX_ENTRIES || tables.nonces.contains_key(&node) {
+            tables.nonces.insert(node, nonce.to_owned());
         }
     }
 
@@ -188,7 +183,7 @@ impl PageSecurity {
         let tables = &mut *self.script_tables();
         let mut options = tables.modules.get(url).cloned().unwrap_or_default();
         options.integrity = integrity.to_owned();
-        put(&mut tables.modules, url.to_owned(), options);
+        tables.modules.insert(url.to_owned(), options);
     }
 
     /// Whether errors of the script at `url` are none of the page's business.
@@ -267,11 +262,11 @@ impl PageSecurity {
                 Tainting::Cors => ResponseKind::Cors,
                 Tainting::Opaque => ResponseKind::Opaque,
             };
-            put(&mut tables.infos, id, ResponseInfo { kind, redirected: response.redirected });
+            tables.infos.insert(id, ResponseInfo { kind, redirected: response.redirected });
         }
         if destination == Destination::Script {
             // Once hidden, always hidden: the same file may be there twice.
-            if response.tainting == Tainting::Opaque && tables.opaque_scripts.len() < MAX_ENTRIES {
+            if response.tainting == Tainting::Opaque {
                 tables.opaque_scripts.insert(url.to_owned());
             }
         }
