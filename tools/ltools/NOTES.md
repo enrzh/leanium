@@ -88,7 +88,11 @@ macOS arm64, December 2026. Blood is pre-alpha; check these again after an updat
 - Repeated the same day on the final state, with `--local-only` in both corpus tools: 47 of 47 classes equal,
   the similarity differs on 2 pages by 0.001, and the reports of Python's pictures are identical byte by byte.
   Python's `corpus.py`, `cpreport.py` and the measuring half of `lbench` were deleted after that.
-@@BENCH@@
+- Bench again, 16 pages, 3 runs: 15 picture comparisons equal, the other (`wikipedia`) differs by 0.0001 with the
+  same flag; Leanium's memory medians within 18.3 %; the reports from Python's `results.json` identical byte by byte.
+- `stats compare` of one binary with itself (16 pages, 10 runs, load 3 to 6): nothing worse; one field looked worse
+  at first and was cleared by the second set of runs. With `--jitless` as B, `example` is reported worse (+6.1 %
+  instructions).
 
 ## Where it could fit next
 

@@ -51,7 +51,8 @@ up as a difference; look at it and record again. Text depends on the fonts of th
 in the manifest. Generated bench pages are drawn at their smallest size and only the top 720 rows.
 
 The current references are in `/Volumes/Predator/Caches/leanium-refs/2026-12-22` (11 MB, not in the repository;
-a copy of the manifest is `refpages-manifest.json`), drawn from the snapshots in `leanium-refs/snapshots`. To
+a copy of the manifest is `refpages-manifest.json`), drawn from the snapshots in `leanium-refs/snapshots`, with
+`stats.json` of the same engine beside them. To
 replace them after an intended change: `tools/lt refcheck record DIR --snapshots /Volumes/Predator/Caches/leanium-refs/snapshots`.
 
 A page is a file `refpages/<name>.html`; what it loads belongs in `refpages/assets/`.
