@@ -48,6 +48,13 @@ pub(crate) struct BoxHits {
     layers: RefCell<Option<Vec<Layer>>>,
 }
 
+/// Whether a box is transparent to the pointer. SEAM: `pointer-events` is not
+/// known yet. Pages use it for invisible layers over their content, so those
+/// are skipped; invisible controls under a drawn one are meant to be hit.
+fn unseen(doc: &Document, node: NodeId, st: &ComputedStyle) -> bool {
+    st.rare.opacity <= 0.0 && !matches!(doc.tag(node), Some(a::INPUT | a::SELECT | a::TEXTAREA))
+}
+
 fn inside(r: &Rect, (x, y): (f32, f32)) -> bool {
     x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
 }
@@ -107,7 +114,7 @@ impl BoxHits {
         while let Some(c) = child {
             child = doc.prev_sibling(c);
             let Some(st) = page.styles.get(c) else { continue };
-            if st.layout.display == Display::None || st.rare.opacity <= 0.0 || level(st).is_some() {
+            if st.layout.display == Display::None || unseen(doc, c, st) || level(st).is_some() {
                 continue;
             }
             let Some(r) = self.rect(page, c) else {
@@ -149,7 +156,7 @@ impl HitTest for BoxHits {
         let try_layer = |l: &Layer| {
             let p = if l.fixed { point } else { on_page };
             let st = page.styles.get(l.node)?;
-            if st.rare.opacity <= 0.0 || self.clipped(page, l.node, p) {
+            if unseen(page.doc, l.node, st) || self.clipped(page, l.node, p) {
                 return None;
             }
             let own = self.rect(page, l.node).is_some_and(|r| inside(&r, p));
@@ -271,6 +278,7 @@ mod tests {
              <div id=gone style='position:absolute;z-index:3;opacity:0;top:0;left:0;width:90px;height:90px'></div>\
              <div id=none style='position:absolute;z-index:3;display:none;top:0;left:0;width:90px;height:90px'></div>\
              <div id=bar style='position:fixed;top:60px;left:0;width:100px;height:20px'><i id=in>x</i></div>\
+             <input id=box style='position:absolute;opacity:0;top:130px;left:300px;width:30px;height:30px'>\
              <div id=back style='position:absolute;z-index:-1;top:0;left:0;width:200px;height:200px'></div>\
              <div id=flow style='height:120px;width:120px'></div><div style='height:2000px'></div>",
         );
@@ -278,6 +286,7 @@ mod tests {
         assert_eq!(p.hit(40.0, 40.0, 0.0), "low");
         assert_eq!(p.hit(80.0, 10.0, 0.0), "flow");
         assert_eq!(p.hit(190.0, 10.0, 0.0), "", "a block spans the width");
+        assert_eq!(p.hit(310.0, 140.0, 0.0), "box");
         assert_eq!(p.hit(2.0, 70.0, 700.0), "in");
         assert_eq!(p.hit(80.0, 70.0, 700.0), "bar");
     }

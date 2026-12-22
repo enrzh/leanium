@@ -140,15 +140,13 @@
 
   // ----- navigation -----
 
-  const assign = window.Location.prototype.assign;
   const fail = (message, kind) => { throw new window.DOMException(message, kind); };
   const go = (to, replace) => {
     let url;
     try { url = new URL(`${to}`, document.baseURI).href; } catch { fail(`'${to}' is not a valid URL`, 'SyntaxError'); }
     const here = location.href;
     if (url.includes('#') && url.split('#')[0] === here.split('#')[0]) {
-      if (url !== here) apply(assign, location, [url]);
-      if (url !== here && !replace) { states.set(++last, null); current = last; }
+      if (url !== here) later(moved(url, !replace));
       post('hash', url, replace || url === here ? 1 : 0, current);
     } else {
       post('go', url, replace ? 1 : 0);
@@ -175,6 +173,17 @@
   const states = new Map([[0, null]]);
   let current = 0;
   let last = 0;
+  const later = window.setTimeout;
+  // Moves to a fragment of this document. Returns what fires the events.
+  const moved = (url, push) => {
+    const old = location.href;
+    if (push) { states.set(++last, null); current = last; }
+    apply(replaceState, history, [states.get(current) ?? null, '', url]);
+    return () => {
+      apply(send, window, [new window.PopStateEvent('popstate', { state: history.state })]);
+      apply(send, window, [new window.HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
+    };
+  };
   method(H, 'pushState', function (state, title, url) {
     apply(pushState, history, [state, title, url]);
     states.set(++last, state);
@@ -334,10 +343,7 @@
       if (hash) apply(send, window, [new window.HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
     },
     hash(url, push) {
-      const old = location.href;
-      apply(replaceState, history, [push ? null : history.state, '', url]);
-      if (push) { states.set(++last, null); current = last; }
-      if (old !== url) apply(send, window, [new window.HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
+      if (location.href !== url) moved(url, push)();
       return current;
     },
   };

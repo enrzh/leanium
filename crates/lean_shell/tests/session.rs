@@ -402,6 +402,7 @@ fn history_and_scrolling_of_a_document() {
         assert!(p.updates.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 2500.0)), "{:?}", p.updates);
         p.eval("history.replaceState({a:1},'')");
         p.eval("location.hash='z'");
+        assert_eq!(p.eval("log.at(-1)"), "pop:null");
         assert!(p.updates.iter().any(|u| matches!(u, Update::SameDocument { push: true, state: 1, .. })));
         let first = p.eval("location.href.split('#')[0]");
         p.send(Command::Travel { url: first, state: 0 });

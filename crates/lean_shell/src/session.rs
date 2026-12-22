@@ -1339,7 +1339,8 @@ impl<'a> PageSession<'a> {
         let deep = self.engine.doc(too_deep);
         if !deep {
             self.restyle(&pending, version);
-            if pending.images {
+            // New styles can bring backgrounds or show pictures that were hidden.
+            if pending.images || self.pending.layout {
                 self.find_images();
             }
         }
