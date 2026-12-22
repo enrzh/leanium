@@ -105,7 +105,8 @@ struct Entry {
     fresh: bool,
     group: u16,
     id: u32,
-    /// Text range, or for boxes the entry after their last one.
+    /// Text range. For boxes the entry after their last one, and 1 if the
+    /// box ends on this line.
     a: u32,
     b: u32,
     x: f32,
@@ -161,6 +162,20 @@ impl Scratch {
         self.bidi = false;
         self.rtl = false;
         self.next = 0;
+    }
+
+    /// Whether text in `p..q` may be cut between any two characters.
+    fn breaks_anywhere(&self, p: u32, q: u32) -> bool {
+        let i = self.items.partition_point(|k| k.off < q);
+        for k in self.items[..i].iter().rev().filter(|k| k.is == Is::Text) {
+            if k.off + k.len > p && k.break_any == Some(true) {
+                return true;
+            }
+            if k.off < p {
+                break;
+            }
+        }
+        false
     }
 
     fn width(&self, a: u32, b: u32) -> f32 {
@@ -245,7 +260,11 @@ impl Engine<'_> {
                     break;
                 }
                 let p = *self.t.b(parent);
-                let w = if p.has(NO_END) { 0.0 } else { self.edge(parent, basis, s.rtl) };
+                let w = if p.has(NO_END) {
+                    0.0
+                } else {
+                    self.edge(parent, basis, s.rtl)
+                };
                 s.items.push(Item {
                     is: Is::Close,
                     level: level(off.saturating_sub(1)),
@@ -293,7 +312,11 @@ impl Engine<'_> {
             match k.kind {
                 Kind::Inline => {
                     item.is = Is::Open;
-                    item.w = if k.has(NO_START) { 0.0 } else { self.edge(at, basis, !s.rtl) };
+                    item.w = if k.has(NO_START) {
+                        0.0
+                    } else {
+                        self.edge(at, basis, !s.rtl)
+                    };
                     s.items.push(item);
                     if item.w != 0.0 {
                         s.extras.push(Extra {
@@ -534,7 +557,11 @@ impl Engine<'_> {
     pub fn measure_inline(&mut self, id: u32) -> (f32, f32) {
         let mut s = self.scratch.pop().unwrap_or_default();
         self.gather(id, &mut s, None, false);
-        let base = self.t.ifcs.get(self.t.b(id).aux as usize).map_or(0, |i| i.text);
+        let base = self
+            .t
+            .ifcs
+            .get(self.t.b(id).aux as usize)
+            .map_or(0, |i| i.text);
         let len = s.sums.len().saturating_sub(1) as u32;
         let indent = self
             .st(id)
@@ -565,18 +592,16 @@ impl Engine<'_> {
                 _ => {}
             }
         }
+        let any = s.items.iter().any(|k| k.break_any == Some(true));
         let (mut p, mut x, mut i) = (0u32, 0, 0);
         while i <= s.breaks.len() {
             let (q, forced) = s.breaks.get(i).copied().unwrap_or((len, true));
             let (extra, give) = take_extras(&s.extras, &mut x, q, q == len);
             let w = s.width(p, q) + extra;
             let trail = s.width(self.trimmed(base, p, q, &s), q);
-            let any = |k: &Item| k.break_any == Some(true) && k.off < q && k.off + k.len > p;
-            let word = if w - trail > min && s.items.iter().any(any) {
+            let word = if any && w - trail > min && s.breaks_anywhere(p, q) {
                 // One character at a time.
-                (p + 1..=q)
-                    .map(|b| s.width(b - 1, b))
-                    .fold(0.0, f32::max)
+                (p + 1..=q).map(|b| s.width(b - 1, b)).fold(0.0, f32::max)
             } else {
                 w - give - trail
             };
@@ -642,8 +667,7 @@ impl Engine<'_> {
         if solid {
             self.fill_lines(id, &mut s, fl, px, cx, cw, ch, full);
         } else {
-            for i in 0..s.items.len() {
-                let k = s.items[i];
+            for k in &s.items {
                 match k.is {
                     Is::Float => self.place_float(k.id, fl, px, cx, cw, ch, None, full),
                     Is::Abs | Is::Open => {
@@ -707,7 +731,11 @@ impl Engine<'_> {
         } else {
             id
         };
-        let clamp = self.st(owner).rare.line_clamp.map_or(u32::MAX, |n| n.max(1));
+        let clamp = self
+            .st(owner)
+            .rare
+            .line_clamp
+            .map_or(u32::MAX, |n| n.max(1));
         let cx_lines = Lines {
             id,
             px,
@@ -757,8 +785,8 @@ impl Engine<'_> {
                 if k.is != Is::Float {
                     continue;
                 }
-                let fits = start == p
-                    || used - trail + indent + self.float_width(k.id, cw) <= r - l + EPS;
+                let fits =
+                    start == p || used - trail + indent + self.float_width(k.id, cw) <= r - l + EPS;
                 if fits && late.is_empty() {
                     self.place_float(k.id, fl, px, cx, cw, ch, Some(fl.y), full);
                     (l, r) = space(fl);
@@ -774,7 +802,11 @@ impl Engine<'_> {
                     break;
                 }
                 if start < p {
-                    let end = if lines + 1 == clamp { End::Clamped } else { End::Soft };
+                    let end = if lines + 1 == clamp {
+                        End::Clamped
+                    } else {
+                        End::Soft
+                    };
                     self.finish_line(&cx_lines, s, fl, start, p, end, l + indent, r);
                     lines += 1;
                     if end == End::Clamped {
@@ -807,10 +839,7 @@ impl Engine<'_> {
                 let extra = w - s.width(p, q);
                 let mut cut = p;
                 for b in p + 1..q {
-                    let ok = self
-                        .t
-                        .text
-                        .is_char_boundary((base + b) as usize)
+                    let ok = self.t.text.is_char_boundary((base + b) as usize)
                         && s.sums[b as usize] > s.sums[b as usize - 1];
                     if ok {
                         if cut > p && s.width(p, b) + extra > room + EPS {
@@ -822,6 +851,7 @@ impl Engine<'_> {
                 if cut == p {
                     break;
                 }
+                used += s.width(p, cut);
                 w -= s.width(p, cut);
                 p = cut;
                 tail = tail.min(w);
@@ -934,7 +964,13 @@ impl Engine<'_> {
         }
         let root = cx.root;
         if !cx.quirks {
-            add(&mut s.groups, 0, -root.font.above, root.font.below, &mut empty);
+            add(
+                &mut s.groups,
+                0,
+                -root.font.above,
+                root.font.below,
+                &mut empty,
+            );
         }
         let mut pen = 0.0f32;
         // Boxes that continue from the line above.
@@ -1037,6 +1073,7 @@ impl Engine<'_> {
                     if let Some(e) = s.entries.get_mut(o.entry as usize) {
                         e.w = pen - e.x;
                         e.a = n;
+                        e.b = 1;
                     }
                 }
                 Is::Abs => s.entries.push(Entry {
@@ -1106,7 +1143,9 @@ impl Engine<'_> {
             a => a,
         };
         match align {
-            TextAlign::Right | TextAlign::LegacyRight => x0 += if s.rtl { room - pen } else { slack },
+            TextAlign::Right | TextAlign::LegacyRight => {
+                x0 += if s.rtl { room - pen } else { slack }
+            }
             TextAlign::Center | TextAlign::LegacyCenter => x0 += slack / 2.0,
             _ => {}
         }
@@ -1149,8 +1188,7 @@ impl Engine<'_> {
                     });
                 }
                 Part::Box => {
-                    let last = s.open.iter().all(|o| o.id != e.id);
-                    self.place_box(e, x, y, cx.cw, last, &mut s.frags);
+                    self.place_box(e, x, y, cx.cw, &mut s.frags);
                 }
                 Part::Abs => {
                     let b = self.t.m(e.id);
@@ -1170,12 +1208,12 @@ impl Engine<'_> {
     }
 
     /// Sets the area of an inline box and records its background and border.
-    fn place_box(&mut self, e: &Entry, x: f32, y: f32, cw: f32, last: bool, frags: &mut Vec<Frag>) {
+    fn place_box(&mut self, e: &Entry, x: f32, y: f32, cw: f32, frags: &mut Vec<Frag>) {
         let edges = self.edges(e.id, cw);
         let m = self.margins(e.id, cw);
         let b = *self.t.b(e.id);
         let starts = e.fresh && !b.has(NO_START);
-        let ends = last && !b.has(NO_END);
+        let ends = e.b == 1 && !b.has(NO_END);
         let (mut x, mut w) = (x, e.w);
         if starts {
             x += m[3];

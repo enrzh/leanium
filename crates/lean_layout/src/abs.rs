@@ -84,7 +84,8 @@ impl Engine<'_> {
             w: area.w,
             h: Some(area.h),
         };
-        let own_size = matches!(b.kind, Kind::Replaced | Kind::Control | Kind::Table) || b.has(BUTTON);
+        let own_size =
+            matches!(b.kind, Kind::Replaced | Kind::Control | Kind::Table) || b.has(BUTTON);
 
         let w = match (l, r) {
             (Some(l), Some(r)) if st.layout.width == Dim::Auto && !own_size => {

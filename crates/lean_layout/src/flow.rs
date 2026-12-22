@@ -56,7 +56,11 @@ impl Floats {
 
     /// The next position below `y` where the space changes.
     pub fn below(&self, y: f32) -> Option<f32> {
-        self.bands.iter().skip(self.index(y)).map(|b| b.y).find(|v| *v > y)
+        self.bands
+            .iter()
+            .skip(self.index(y))
+            .map(|b| b.y)
+            .find(|v| *v > y)
     }
 
     fn split(&mut self, y: f32) -> usize {
@@ -70,9 +74,17 @@ impl Floats {
     }
 
     fn insert(&mut self, y: f32, h: f32, edge: f32, left: bool) {
-        self.last_top = if self.is_empty() { y } else { self.last_top.max(y) };
+        self.last_top = if self.is_empty() {
+            y
+        } else {
+            self.last_top.max(y)
+        };
         let bottom = y + h.max(0.0);
-        let side = if left { &mut self.left } else { &mut self.right };
+        let side = if left {
+            &mut self.left
+        } else {
+            &mut self.right
+        };
         *side = Some(side.map_or(bottom, |v| v.max(bottom)));
         if self.is_empty() {
             self.bands.push(Band {
@@ -513,8 +525,8 @@ impl Engine<'_> {
             if at == NONE {
                 level += 1;
                 let open = fl.tops.len() as i32 - 1 - level;
-                let pending =
-                    level <= 0 || (open >= 0 && fl.tops.get(open as usize).is_some_and(|t| t.is_nan()));
+                let pending = level <= 0
+                    || (open >= 0 && fl.tops.get(open as usize).is_some_and(|t| t.is_nan()));
                 if !pending || self.edges(parent, cw).bottom() > 0.0 {
                     break;
                 }

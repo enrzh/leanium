@@ -68,7 +68,12 @@ pub fn transform(st: &ComputedStyle, r: Rect) -> Affine {
 struct Reach([f32; 4]);
 
 impl Reach {
-    const NONE: Reach = Reach([f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]);
+    const NONE: Reach = Reach([
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ]);
     fn add(&mut self, l: f32, t: f32, r: f32, b: f32) {
         let v = &mut self.0;
         *v = [v[0].min(l), v[1].min(t), v[2].max(r), v[3].max(b)];
@@ -96,6 +101,7 @@ struct Open {
 /// Fills `Tree::layers`, sets the flags for painting and returns the size of
 /// the page.
 pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Size {
+    compact(t);
     // The viewport itself scrolls: nothing is cut off at the root element.
     let root = t.b(0).first;
     if root != NONE {
@@ -103,8 +109,7 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
     }
     let mut stack = vec![open(t, styles, 0, 0)];
     let mut size = viewport;
-    loop {
-        let Some(top) = stack.last_mut() else { break };
+    while let Some(top) = stack.last_mut() {
         if top.child != NONE {
             let id = top.child;
             let context = top.context;
@@ -157,7 +162,11 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
         };
         let alone = b.has(FLOAT | ATOMIC | CLIP | LAYER);
         parent.floats |= b.has(FLOAT) && !b.has(LAYER) || done.floats && !alone;
-        let (x, y) = if b.kind == Kind::Inline { (0.0, 0.0) } else { (b.x, b.y) };
+        let (x, y) = if b.kind == Kind::Inline {
+            (0.0, 0.0)
+        } else {
+            (b.x, b.y)
+        };
         if !b.has(LAYER) {
             parent.ink.merge(ink, x, y);
         }
@@ -176,8 +185,43 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size) -> Siz
         }
     }
     t.layers.sort_by_key(|l| (l.owner, l.z));
-    let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 1e7) } else { 0.0 };
+    let clean = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1e7)
+        } else {
+            0.0
+        }
+    };
     Size::new(clean(size.width), clean(size.height))
+}
+
+/// Drops the lines of earlier attempts: flex and grid items and some table
+/// cells are laid out more than once.
+fn compact(t: &mut Tree) {
+    let used: usize = t
+        .ifcs
+        .iter()
+        .map(|i| (i.line_end - i.line_start) as usize)
+        .sum();
+    if used + used / 4 >= t.lines.len() {
+        return;
+    }
+    let (mut lines, mut frags) = (Vec::with_capacity(used), Vec::new());
+    for i in &mut t.ifcs {
+        let old = i.line_start as usize..i.line_end as usize;
+        i.line_start = lines.len() as u32;
+        for l in &t.lines[old] {
+            let start = frags.len() as u32;
+            frags.extend_from_slice(&t.frags[l.frag_start as usize..l.frag_end as usize]);
+            lines.push(Line {
+                frag_start: start,
+                frag_end: frags.len() as u32,
+                ..*l
+            });
+        }
+        i.line_end = lines.len() as u32;
+    }
+    (t.lines, t.frags) = (lines, frags);
 }
 
 fn own_reach(b: &BoxRec, st: &ComputedStyle, ink: bool) -> Reach {

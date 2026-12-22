@@ -1,1 +1,968 @@
+//! Geometry of small documents. Text sizes come from the same font context;
+//! everything else is exact.
 
+use std::cell::OnceCell;
+
+use lean_dom::{Document, NodeId};
+use lean_paint::{Command, FontContext};
+
+use crate::boxes::FragKind;
+use crate::*;
+
+thread_local! {
+    static FONTS: OnceCell<Rc<FontContext>> = const { OnceCell::new() };
+}
+
+fn fonts() -> Rc<FontContext> {
+    FONTS.with(|f| f.get_or_init(|| Rc::new(FontContext::new())).clone())
+}
+
+struct Page {
+    doc: Document,
+    out: LayoutResult,
+}
+
+struct Pictures;
+
+impl ImageResolver for Pictures {
+    fn element_image(&self, doc: &Document, node: NodeId) -> Option<ResolvedImage> {
+        let img = doc.tag(node) == Some(lean_dom::atoms::IMG);
+        let store = lean_paint::ImageStore::new(1024);
+        let id = store.add_rgba(1, 1, vec![0; 4]).ok()?;
+        img.then_some(ResolvedImage {
+            id,
+            size: Size::new(200.0, 100.0),
+        })
+    }
+    fn url_image(&self, _: &str) -> Option<ResolvedImage> {
+        None
+    }
+}
+
+/// Lays out in standards mode at 800 x 600 without body margins.
+fn page(html: &str) -> Page {
+    raw(&format!(
+        "<!DOCTYPE html><style>body{{margin:0;font:16px/20px sans-serif}}</style><body>{html}"
+    ))
+}
+
+fn raw(html: &str) -> Page {
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+    let size = Size::new(800.0, 600.0);
+    let out = layout_document(&doc, &styles, &fonts(), &Pictures, size);
+    Page { doc, out }
+}
+
+impl Page {
+    fn node(&self, id: &str) -> NodeId {
+        let root = self.doc.document_element().unwrap();
+        self.doc
+            .descendants(root)
+            .find(|n| self.doc.attr(*n, lean_dom::atoms::ID) == Some(id))
+            .unwrap_or_else(|| panic!("no element {id}"))
+    }
+    fn rect(&self, id: &str) -> Rect {
+        self.out
+            .node_rect(self.node(id))
+            .unwrap_or_else(|| panic!("no box for {id}"))
+    }
+    /// x, y, width, height
+    #[track_caller]
+    fn at(&self, id: &str, want: [f32; 4]) {
+        let r = self.rect(id);
+        let got = [r.x, r.y, r.width, r.height];
+        let same = got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.06);
+        assert!(same, "{id}: got {got:?}, want {want:?}");
+    }
+    /// Text of each line in document order.
+    fn lines(&self) -> Vec<String> {
+        let t = &self.out.tree;
+        let text = |l: &boxes::Line| {
+            t.frags[l.frag_start as usize..l.frag_end as usize]
+                .iter()
+                .filter(|f| f.kind == FragKind::Text)
+                .map(|f| &t.text[f.a as usize..(f.a + f.b) as usize])
+                .collect()
+        };
+        t.lines.iter().map(text).collect()
+    }
+    fn paint(&self) -> DisplayList {
+        let s = self.out.content_size();
+        self.out
+            .display_list(&fonts(), Rect::new(0.0, 0.0, s.width, s.height))
+    }
+    /// Colors of plain rectangles in painting order.
+    fn fills(&self) -> Vec<(u8, u8, u8)> {
+        let list = self.paint();
+        let fill = |c: &Command| match c {
+            Command::FillRect(_, color) => Some((color.r, color.g, color.b)),
+            _ => None,
+        };
+        list.commands().iter().filter_map(fill).collect()
+    }
+}
+
+fn width(text: &str) -> f32 {
+    let p = page(&format!("<span id=a>{text}</span>"));
+    p.rect("a").width
+}
+
+const RED: (u8, u8, u8) = (255, 0, 0);
+const LIME: (u8, u8, u8) = (0, 255, 0);
+const BLUE: (u8, u8, u8) = (0, 0, 255);
+
+// ----- blocks -----
+
+#[test]
+fn block_widths_and_box_sizing() {
+    let p = page(
+        "<div id=a style='margin:0 10px;padding:0 5px;border:1px solid'>
+           <div id=b style='height:10px'></div></div>
+         <div id=c style='width:200px;padding:10px;height:30px'></div>
+         <div id=d style='width:200px;padding:10px;height:30px;box-sizing:border-box'></div>
+         <div id=e style='width:50%;min-width:500px;height:25%'></div>
+         <div id=f style='width:90%;max-width:300px'></div>
+         <div id=g style='width:calc(100% - 60px)'></div>",
+    );
+    p.at("a", [10.0, 0.0, 780.0, 12.0]);
+    p.at("b", [16.0, 1.0, 768.0, 10.0]);
+    p.at("c", [0.0, 12.0, 220.0, 50.0]);
+    p.at("d", [0.0, 62.0, 200.0, 30.0]);
+    p.at("e", [0.0, 92.0, 500.0, 0.0]);
+    p.at("f", [0.0, 92.0, 300.0, 0.0]);
+    p.at("g", [0.0, 92.0, 740.0, 0.0]);
+}
+
+#[test]
+fn auto_margins_and_legacy_alignment() {
+    let p = page(
+        "<div id=a style='width:200px;margin:0 auto'></div>
+         <div id=b style='width:200px;margin-left:auto'></div>
+         <center><div id=c style='width:100px'></div><table id=t cellspacing=0 cellpadding=0><td width=60></table></center>
+         <div align=right><div id=d style='width:100px'></div></div>
+         <div style='text-align:center'><div id=e style='width:100px'></div></div>
+         <div dir=rtl><div id=f style='width:100px'></div></div>",
+    );
+    p.at("a", [300.0, 0.0, 200.0, 0.0]);
+    p.at("b", [600.0, 0.0, 200.0, 0.0]);
+    p.at("c", [350.0, 0.0, 100.0, 0.0]);
+    p.at("t", [370.0, 0.0, 60.0, 0.0]);
+    p.at("d", [700.0, 0.0, 100.0, 0.0]);
+    p.at("e", [0.0, 0.0, 100.0, 0.0]);
+    p.at("f", [700.0, 0.0, 100.0, 0.0]);
+}
+
+#[test]
+fn margins_collapse() {
+    // Siblings: the larger one counts; negative ones are added.
+    let p = page(
+        "<div style='height:10px;margin-bottom:20px'></div><div id=a style='height:10px;margin-top:30px;margin-bottom:20px'></div>
+         <div id=b style='height:10px;margin-top:-5px'></div>",
+    );
+    p.at("a", [0.0, 40.0, 800.0, 10.0]);
+    p.at("b", [0.0, 65.0, 800.0, 10.0]);
+    // Parent and first child; stopped by padding.
+    let p = page(
+        "<div id=a style='margin-top:10px'><div id=b style='margin-top:25px;height:5px'></div></div>
+         <div id=c style='padding-top:1px'><div id=d style='margin-top:25px;height:5px'></div></div>",
+    );
+    p.at("a", [0.0, 25.0, 800.0, 5.0]);
+    p.at("b", [0.0, 25.0, 800.0, 5.0]);
+    p.at("c", [0.0, 30.0, 800.0, 31.0]);
+    p.at("d", [0.0, 56.0, 800.0, 5.0]);
+    // Parent and last child, through an empty box.
+    let p = page(
+        "<div id=a><div style='height:5px;margin-bottom:12px'></div><div id=e style='margin:30px 0'></div></div>
+         <div id=b style='height:5px;margin-top:8px'></div>",
+    );
+    p.at("a", [0.0, 0.0, 800.0, 5.0]);
+    p.at("b", [0.0, 35.0, 800.0, 5.0]);
+    p.at("e", [0.0, 35.0, 800.0, 0.0]);
+    // A new formatting context keeps margins inside.
+    let p = page(
+        "<div id=a style='overflow:hidden'><div style='margin:10px 0;height:5px'></div></div>",
+    );
+    p.at("a", [0.0, 0.0, 800.0, 25.0]);
+}
+
+#[test]
+fn heights() {
+    let p = page(
+        "<div style='height:200px'><div id=a style='height:50%'></div></div>
+         <div id=b style='min-height:40px'><div style='height:10px;margin-bottom:9px'></div></div>
+         <div id=c style='max-height:15px'><div id=d style='height:60px'></div></div>
+         <div id=e style='height:10px'></div>
+         <div id=f style='width:160px;aspect-ratio:16/9'></div>",
+    );
+    p.at("a", [0.0, 0.0, 800.0, 100.0]);
+    p.at("b", [0.0, 200.0, 800.0, 40.0]);
+    p.at("c", [0.0, 240.0, 800.0, 15.0]);
+    p.at("d", [0.0, 240.0, 800.0, 60.0]);
+    p.at("e", [0.0, 255.0, 800.0, 10.0]);
+    p.at("f", [0.0, 265.0, 160.0, 90.0]);
+}
+
+#[test]
+fn display_none_and_contents() {
+    let p = page(
+        "<div id=n style='display:none'>x</div>
+         <div style='display:contents;padding:50px'><div id=a style='height:10px'></div></div>",
+    );
+    assert!(p.out.node_rect(p.node("n")).is_none());
+    p.at("a", [0.0, 0.0, 800.0, 10.0]);
+}
+
+#[test]
+fn block_inside_inline_splits_it() {
+    let p = page("<span id=s>one<div id=d style='height:30px'></div>two</span>");
+    p.at("d", [0.0, 20.0, 800.0, 30.0]);
+    assert_eq!(p.lines(), ["one", "two"]);
+    assert_eq!(p.out.content_size().height, 600.0);
+}
+
+#[test]
+fn content_size_covers_overflow() {
+    let p = page("<div style='width:1000px;height:700px'></div><p style='margin:0 0 50px'>x</p>");
+    assert_eq!(p.out.content_size(), Size::new(1000.0, 770.0));
+    let p =
+        page("<div style='position:absolute;left:900px;top:900px;width:10px;height:10px'></div>");
+    assert_eq!(p.out.content_size(), Size::new(910.0, 910.0));
+    let p = page("<div style='overflow:hidden;width:50px;height:50px'><div style='width:2000px;height:2000px'></div></div>");
+    assert_eq!(p.out.content_size(), Size::new(800.0, 600.0));
+}
+
+// ----- inline -----
+
+#[test]
+fn lines_break_at_words() {
+    let w = width("aaa bbb");
+    let p = page(&format!(
+        "<p style='margin:0;width:{}px' id=a>aaa bbb ccc ddd eee</p>",
+        w + 1.0
+    ));
+    assert_eq!(p.lines(), ["aaa bbb", "ccc ddd", "eee"]);
+    p.at("a", [0.0, 0.0, w + 1.0, 60.0]);
+    let p = page("<div style='width:1px'>a b<br>c&nbsp;d e-f</div>");
+    assert_eq!(p.lines(), ["a", "b", "c\u{a0}d", "e-", "f"]);
+}
+
+#[test]
+fn white_space_modes() {
+    let p = page("<div>  a \n  b  </div>");
+    assert_eq!(p.lines(), ["a b"]);
+    let p = page("<pre style='margin:0;width:1px'>a  b\n c</pre>");
+    assert_eq!(p.lines(), ["a  b", " c"]);
+    let p = page("<div style='white-space:nowrap;width:1px'>a  b c</div>");
+    assert_eq!(p.lines(), ["a b c"]);
+    let p = page("<div style='white-space:pre-line;width:500px'>a   b\nc</div>");
+    assert_eq!(p.lines(), ["a b", "c"]);
+    let p = page("<div style='white-space:pre-wrap;width:1px'>a b\n\nc</div>");
+    assert_eq!(p.lines().len(), 4);
+    // Collapsing works across elements.
+    let p = page("a <b> b</b> <i>c</i>");
+    assert_eq!(p.lines(), ["a b c"]);
+}
+
+#[test]
+fn long_words() {
+    let w = width("mmm");
+    let style = |s: &str| {
+        page(&format!(
+            "<div style='width:{}px;{s}'>mmmmm xx</div>",
+            w + 1.0
+        ))
+    };
+    assert_eq!(style("").lines(), ["mmmmm", "xx"]);
+    assert_eq!(style("overflow-wrap:anywhere").lines()[0], "mmm");
+    assert_eq!(style("overflow-wrap:break-word").lines()[0], "mmm");
+    assert_eq!(style("word-break:break-all").lines()[0], "mmm");
+}
+
+#[test]
+fn text_alignment() {
+    let p = page(
+        "<div style='text-align:center;width:300px'><i id=a style='display:inline-block;width:100px;height:9px'></i></div>
+         <div style='text-align:right;width:300px'><i id=b style='display:inline-block;width:100px;height:9px'></i></div>
+         <div style='text-indent:50px;width:300px'><i id=c style='display:inline-block;width:100px;height:9px'></i></div>",
+    );
+    assert_eq!(
+        [p.rect("a").x, p.rect("b").x, p.rect("c").x],
+        [100.0, 200.0, 50.0]
+    );
+    // Justified lines reach the edge, the last one does not.
+    let w = width("aa bb") + 13.0;
+    let p = page(&format!(
+        "<div style='text-align:justify;width:{w}px'>aa bb cc<span id=z> dd</span></div>"
+    ));
+    let f: Vec<_> = p
+        .out
+        .tree
+        .frags
+        .iter()
+        .filter(|f| f.kind == FragKind::Text)
+        .collect();
+    assert!((f[0].x + f[0].w - w).abs() < 0.1, "{f:?}");
+    assert!(f[0].h > 12.0);
+    assert_eq!(f[1].h, 0.0);
+}
+
+#[test]
+fn line_height_and_vertical_align() {
+    let p = page(
+        "<div id=a style='line-height:30px'>x</div><div id=b style='line-height:2'>x</div>
+         <div id=c>x<i id=i style='display:inline-block;width:10px;height:50px'></i></div>
+         <div id=d>x<i id=j style='display:inline-block;width:10px;height:50px;vertical-align:top'></i></div>",
+    );
+    assert_eq!([p.rect("a").height, p.rect("b").height], [30.0, 32.0]);
+    // On the baseline: the line's part below the baseline is added.
+    let c = p.rect("c");
+    assert!(c.height > 50.0 && c.height < 60.0, "{c:?}");
+    assert_eq!(p.rect("i").y, c.y);
+    p.at("d", [0.0, c.bottom(), 800.0, 50.0]);
+    p.at("j", [p.rect("j").x, c.bottom(), 10.0, 50.0]);
+}
+
+#[test]
+fn inline_boxes_have_edges() {
+    let w = width("ab");
+    let p = page("x<span id=a style='margin:0 7px;padding:3px 5px;border:1px solid'>ab</span>y");
+    let r = p.rect("a");
+    assert!((r.width - w - 12.0).abs() < 0.06, "{r:?}");
+    assert!((r.x - width("x") - 7.0).abs() < 0.06);
+    assert_eq!(p.rect("a").height, p.rect("a").height.round());
+}
+
+#[test]
+fn inline_block_baseline_and_shrink_to_fit() {
+    let p = page("<div id=l><span id=a style='display:inline-block;padding:4px'>ab</span></div>");
+    assert!((p.rect("a").width - width("ab") - 8.0).abs() < 0.06);
+    assert_eq!(p.rect("a").height, 28.0);
+    assert_eq!(p.rect("l").height, 28.0);
+}
+
+#[test]
+fn bidi_order() {
+    let p = page("<div>abc \u{5d0}\u{5d1} \u{5d2} def</div><div dir=rtl id=r>\u{5d0} abc</div>");
+    let f: Vec<_> = p
+        .out
+        .tree
+        .frags
+        .iter()
+        .filter(|f| f.kind == FragKind::Text)
+        .collect();
+    assert!(f.len() >= 5);
+    assert!(f[0].x < f[1].x && f[1].x < f[2].x);
+    assert!(f[1].rtl && !f[2].rtl);
+    // Right to left: the Hebrew letter comes last and touches the right edge.
+    let r: Vec<_> = f.iter().filter(|f| f.y > 20.0 || f.x > 400.0).collect();
+    let right = r.iter().map(|f| f.x + f.w).fold(0.0, f32::max);
+    assert!((right - 800.0).abs() < 0.1, "{r:?}");
+}
+
+#[test]
+fn ellipsis_and_clamp() {
+    let p = page("<div style='width:60px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>a long line of text</div>");
+    let f = p.out.tree.frags[0];
+    assert!(f.ellipsis && f.w < 60.0);
+    let p = page("<div id=a style='width:60px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2'>one two three four five six seven</div>");
+    p.at("a", [0.0, 0.0, 60.0, 40.0]);
+    assert_eq!(p.lines().len(), 2);
+}
+
+#[test]
+fn text_transform_and_generated_content() {
+    let p = raw(
+        "<!DOCTYPE html><style>#a::before{content:'<' counter(n) '>';counter-increment:n} #a::after{content:'!'}</style>
+         <body><div id=a style='text-transform:uppercase'>stra\u{df}e</div>",
+    );
+    assert_eq!(p.lines(), ["<1>STRASSE!"]);
+}
+
+// ----- floats -----
+
+#[test]
+fn floats_and_clear() {
+    let p = page(
+        "<div id=a style='float:left;width:100px;height:50px'></div>
+         <div id=b style='float:right;width:100px;height:30px'></div>
+         <div id=c style='float:left;width:650px;height:10px'></div>
+         <div id=t style='clear:both'>x</div>",
+    );
+    p.at("a", [0.0, 0.0, 100.0, 50.0]);
+    p.at("b", [700.0, 0.0, 100.0, 30.0]);
+    p.at("c", [100.0, 30.0, 650.0, 10.0]);
+    p.at("t", [0.0, 50.0, 800.0, 20.0]);
+}
+
+#[test]
+fn text_runs_around_floats() {
+    let p = page(
+        "<div style='width:200px'><div style='float:left;width:150px;height:30px'></div>
+         <span id=a>aaaa</span> <span id=b>bbbb</span> <span id=c>cccc</span></div>",
+    );
+    assert_eq!((p.rect("a").x, p.lines()[0].as_str()), (150.0, "aaaa"));
+    assert_eq!(p.rect("b").x, 150.0);
+    assert_eq!(p.rect("c").x, 0.0);
+}
+
+#[test]
+fn formatting_contexts_avoid_floats() {
+    let p = page(
+        "<div style='float:left;width:100px;height:50px'></div>
+         <div id=a style='overflow:hidden;height:10px'></div>
+         <div id=b style='overflow:hidden;height:10px;width:750px'></div>
+         <div id=c style='height:5px'></div>",
+    );
+    p.at("a", [100.0, 0.0, 700.0, 10.0]);
+    p.at("b", [0.0, 50.0, 750.0, 10.0]);
+    p.at("c", [0.0, 60.0, 800.0, 5.0]);
+}
+
+#[test]
+fn containers_and_floats() {
+    // Only formatting contexts grow around floats.
+    let p = page(
+        "<div id=a><div style='float:left;height:40px;width:9px'></div></div>
+         <div id=b style='overflow:auto;clear:left'><div style='float:left;height:40px;width:9px'></div></div>",
+    );
+    p.at("a", [0.0, 0.0, 800.0, 0.0]);
+    p.at("b", [0.0, 40.0, 800.0, 40.0]);
+    // A float before the first line starts where the collapsed margin ends.
+    let p = page("<div><div id=f style='float:left;width:9px;height:9px'></div><p style='margin:15px 0'>x</p></div>");
+    assert_eq!(p.rect("f").y, 15.0);
+}
+
+// ----- positioned -----
+
+#[test]
+fn absolute_positions() {
+    let p = page(
+        "<div style='position:relative;margin:10px;border:5px solid;width:300px;height:200px'>
+           <div id=a style='position:absolute;left:10px;top:20px;width:30px;height:40px'></div>
+           <div id=b style='position:absolute;right:10px;bottom:20px;width:30px;height:40px'></div>
+           <div id=c style='position:absolute;left:10px;right:20px;top:0;bottom:10%'></div>
+           <div id=d style='position:absolute;inset:0;margin:auto;width:100px;height:50px'></div>
+           <div style='height:33px'></div><div id=e style='position:absolute;width:50%;height:1px'></div>
+         </div><div id=f style='position:fixed;right:0;bottom:0;width:10px;height:10px'></div>",
+    );
+    p.at("a", [25.0, 35.0, 30.0, 40.0]);
+    p.at("b", [275.0, 155.0, 30.0, 40.0]);
+    p.at("c", [25.0, 15.0, 270.0, 180.0]);
+    p.at("d", [115.0, 90.0, 100.0, 50.0]);
+    p.at("e", [15.0, 48.0, 150.0, 1.0]);
+    p.at("f", [790.0, 590.0, 10.0, 10.0]);
+}
+
+#[test]
+fn relative_positions() {
+    let p = page(
+        "<div id=a style='position:relative;left:10px;top:5px;height:20px'></div>
+         <div id=b style='height:1px'></div>
+         x<span id=s style='position:relative;top:7px'>y</span>",
+    );
+    p.at("a", [10.0, 5.0, 800.0, 20.0]);
+    p.at("b", [0.0, 20.0, 800.0, 1.0]);
+    let plain = page("<div style='height:21px'></div>x<span id=s>y</span>");
+    assert_eq!(p.rect("s").y, plain.rect("s").y + 7.0);
+}
+
+#[test]
+fn absolute_shrinks_to_fit() {
+    let p = page("<div id=a style='position:absolute'>ab</div><div id=b style='position:absolute;left:780px'>ab cd</div>");
+    assert!((p.rect("a").width - width("ab")).abs() < 0.06);
+    // Between the longest word and the whole text, as far as there is room.
+    assert_eq!(p.rect("b").width, 20.0);
+}
+
+// ----- tables -----
+
+#[test]
+fn table_columns() {
+    let p = page(
+        "<table id=t style='width:400px;border-spacing:10px'>
+         <tr><td id=a style='width:100px;padding:0;height:20px'><td id=b style='padding:0'><tr><td colspan=2 id=c style='padding:0;height:30px'></table>",
+    );
+    p.at("t", [0.0, 0.0, 400.0, 80.0]);
+    p.at("a", [10.0, 10.0, 100.0, 20.0]);
+    p.at("b", [120.0, 10.0, 270.0, 20.0]);
+    p.at("c", [10.0, 40.0, 380.0, 30.0]);
+}
+
+#[test]
+fn table_percent_and_auto_width() {
+    let p = page(
+        "<table id=t cellspacing=0 cellpadding=0 width=100%><tr><td id=a width=25%><td id=b><td id=c width=200></table>
+         <table id=u cellspacing=0 cellpadding=3><tr><td id=d>ab<td id=e>abcd</table>",
+    );
+    p.at("a", [0.0, 0.0, 200.0, 0.0]);
+    p.at("b", [200.0, 0.0, 400.0, 0.0]);
+    p.at("c", [600.0, 0.0, 200.0, 0.0]);
+    let (d, e) = (width("ab") + 6.0, width("abcd") + 6.0);
+    p.at("u", [0.0, 0.0, d + e, 26.0]);
+    p.at("e", [d, 0.0, e, 26.0]);
+}
+
+#[test]
+fn table_spans_and_valign() {
+    let p = page(
+        "<table cellspacing=0 cellpadding=0><tr><td id=a rowspan=2 valign=bottom><div id=x style='width:10px;height:10px'></div>
+         <td id=b height=30 width=50><tr><td id=c height=50><div id=y style='height:10px'></div></table>",
+    );
+    p.at("a", [0.0, 0.0, 10.0, 80.0]);
+    p.at("x", [0.0, 70.0, 10.0, 10.0]);
+    p.at("b", [10.0, 0.0, 50.0, 30.0]);
+    p.at("c", [10.0, 30.0, 50.0, 50.0]);
+    p.at("y", [10.0, 50.0, 50.0, 10.0]);
+}
+
+#[test]
+fn table_borders_captions_and_fixed_layout() {
+    let p = page(
+        "<table id=t style='border-collapse:collapse'><caption id=k>c</caption>
+         <tr><td id=a style='border:2px solid;padding:0;width:50px;height:20px'><td id=b style='border:6px solid;padding:0;width:50px;height:20px'></table>",
+    );
+    // Each cell owns its right and bottom line, the first ones also the others.
+    p.at("k", [0.0, 0.0, 114.0, 20.0]);
+    p.at("a", [0.0, 20.0, 58.0, 32.0]);
+    p.at("b", [58.0, 20.0, 56.0, 32.0]);
+    let p = page(
+        "<table style='table-layout:fixed;width:300px;border-spacing:0'><tr><td id=a style='width:100px;padding:0'>x<td id=b style='padding:0'>wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww</table>",
+    );
+    assert_eq!((p.rect("a").width, p.rect("b").width), (100.0, 200.0));
+}
+
+#[test]
+fn nested_table_layout_of_a_link_list() {
+    let mut rows = String::new();
+    for i in 0..30 {
+        rows.push_str(&format!(
+            "<tr><td align=right valign=top>{i}.<td valign=top><center><div style='width:10px;height:10px;margin:3px 2px 6px'></div></center><td id=t{i}>Title {i}<tr><td colspan=2><td id=s{i}>sub"
+        ));
+    }
+    let p = raw(&format!(
+        "<style>td{{font:10pt/14px sans-serif}}</style><center><table id=m width='85%' cellpadding=0 cellspacing=0><tr><td><table cellpadding=0 cellspacing=0>{rows}</table></table></center>"
+    ));
+    let m = p.rect("m");
+    assert!((m.width - 784.0 * 0.85).abs() < 0.1 && (m.x - (800.0 - m.width) / 2.0).abs() < 0.1);
+    for i in 0..30 {
+        let (t, s) = (p.rect(&format!("t{i}")), p.rect(&format!("s{i}")));
+        assert_eq!((t.x, t.width), (s.x, s.width));
+        assert_eq!((t.height, s.height), (19.0, 14.0));
+        assert!((t.y - (m.y + 33.0 * i as f32)).abs() < 0.1);
+    }
+}
+
+#[test]
+fn anonymous_table_parts() {
+    let p = page("<div style='display:table-cell;width:40px;height:10px' id=a></div><div style='display:table-cell;width:30px' id=b></div>");
+    p.at("a", [0.0, 0.0, 40.0, 10.0]);
+    p.at("b", [40.0, 0.0, 30.0, 10.0]);
+}
+
+// ----- flex and grid -----
+
+#[test]
+fn flex_rows() {
+    let p = page(
+        "<div style='display:flex;width:600px;gap:10px;height:50px'><div id=a style='width:100px'></div><div id=b style='flex:1'></div><div id=c style='flex:2 0 0;height:20px;align-self:center'></div></div>
+         <div style='display:flex;justify-content:space-between'><i id=d style='width:50px;height:5px'></i><i id=e style='width:50px'></i></div>
+         <div id=w style='display:flex;flex-wrap:wrap;width:100px'><i id=f style='width:60px;height:5px'></i><i id=g style='width:60px;height:5px'></i></div>",
+    );
+    p.at("a", [0.0, 0.0, 100.0, 50.0]);
+    p.at("b", [110.0, 0.0, 160.0, 50.0]);
+    p.at("c", [280.0, 15.0, 320.0, 20.0]);
+    p.at("d", [0.0, 50.0, 50.0, 5.0]);
+    p.at("e", [750.0, 50.0, 50.0, 5.0]);
+    p.at("w", [0.0, 55.0, 100.0, 10.0]);
+    p.at("g", [0.0, 60.0, 60.0, 5.0]);
+}
+
+#[test]
+fn flex_columns_and_shrinking() {
+    let p = page(
+        "<div style='display:flex;flex-direction:column;height:100px;width:200px'><div id=a style='height:20px'></div><div id=b style='flex:1'></div><div id=c style='margin-top:auto'>x</div></div>
+         <div style='display:flex;width:100px'><div id=d style='width:100px'></div><div id=e style='width:300px'></div></div>
+         <div style='display:flex'><div id=f>ab</div><img id=i style='width:50px'></div>
+         <div style='display:flex;flex-direction:row-reverse;width:100px'><p id=g style='width:10px;order:1'></p><p id=h style='width:10px'></p></div>",
+    );
+    p.at("a", [0.0, 0.0, 200.0, 20.0]);
+    p.at("b", [0.0, 20.0, 200.0, 60.0]);
+    p.at("c", [0.0, 80.0, 200.0, 20.0]);
+    p.at("d", [0.0, 100.0, 25.0, 0.0]);
+    p.at("e", [25.0, 100.0, 75.0, 0.0]);
+    p.at("f", [0.0, 100.0, width("ab"), 25.0]);
+    p.at("i", [width("ab"), 100.0, 50.0, 25.0]);
+    assert_eq!((p.rect("h").x, p.rect("g").x), (90.0, 80.0));
+}
+
+#[test]
+fn flex_grows_to_min_height() {
+    let p = page(
+        "<div id=a style='display:flex;flex-direction:column;min-height:100vh'><div style='height:50px'></div><div id=m style='flex:1 0 auto;margin:20px 0'>x</div><div id=f style='height:50px'></div></div>",
+    );
+    p.at("a", [0.0, 0.0, 800.0, 600.0]);
+    p.at("m", [0.0, 70.0, 800.0, 460.0]);
+    p.at("f", [0.0, 550.0, 800.0, 50.0]);
+}
+
+#[test]
+fn body_as_flex_container() {
+    let p = page("<style>body{display:flex}</style><p id=a style='width:10px'></p><p id=b style='width:10px'></p>");
+    assert_eq!((p.rect("a").x, p.rect("b").x), (0.0, 10.0));
+}
+
+#[test]
+fn tables_take_loose_content() {
+    let p = page("<div style='display:table'><div id=a style='height:7px;width:9px'></div>text<div id=b style='display:table-row;height:5px'></div></div>");
+    p.at("a", [0.0, 0.0, 9.0, 7.0]);
+    p.at("b", [0.0, 27.0, width("text"), 5.0]);
+}
+
+#[test]
+fn grid_tracks() {
+    let p = page(
+        "<div style='display:grid;grid-template-columns:100px 1fr 2fr;gap:10px;width:420px'><p id=a style='margin:0;height:30px'></p><p id=b style='margin:0'></p><p id=c></p><p id=d style='margin:0;grid-column:2/4;height:5px'></p></div>
+         <div style='display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));width:500px'><p id=e style='margin:0;height:9px'></p><p></p><p></p><p id=f style='margin:0'></p></div>",
+    );
+    p.at("a", [0.0, 0.0, 100.0, 30.0]);
+    // Row one is as tall as the default margins of `c`.
+    assert_eq!((p.rect("b").x, p.rect("b").width), (110.0, 100.0));
+    assert_eq!((p.rect("c").x, p.rect("c").width), (220.0, 200.0));
+    p.at("d", [110.0, 42.0, 310.0, 5.0]);
+    assert_eq!(p.rect("e").width, 500.0 / 3.0);
+    assert_eq!(p.rect("f").x, 0.0);
+}
+
+#[test]
+fn grid_areas() {
+    let p = page(
+        "<div style=\"display:grid;width:300px;grid-template:'h h' 20px 's m' 30px / 100px 1fr\"><b id=m style='grid-area:m'></b><b id=h style='grid-area:h'></b><b id=s style='grid-area:s'></b></div>",
+    );
+    p.at("h", [0.0, 0.0, 300.0, 20.0]);
+    p.at("s", [0.0, 20.0, 100.0, 30.0]);
+    p.at("m", [100.0, 20.0, 200.0, 30.0]);
+}
+
+// ----- replaced content, controls, lists -----
+
+#[test]
+fn images() {
+    let p = page(
+        "<img id=a><br><img id=b width=100><br><img id=c style='max-width:50px;display:block'>
+         <img id=d style='display:block;height:20px'><img id=e style='display:block;width:100%'>",
+    );
+    assert_eq!((p.rect("a").width, p.rect("a").height), (200.0, 100.0));
+    assert_eq!((p.rect("b").width, p.rect("b").height), (100.0, 50.0));
+    assert_eq!((p.rect("c").width, p.rect("c").height), (50.0, 25.0));
+    assert_eq!((p.rect("d").width, p.rect("d").height), (40.0, 20.0));
+    assert_eq!((p.rect("e").width, p.rect("e").height), (800.0, 400.0));
+}
+
+#[test]
+fn controls_have_a_size_and_text() {
+    let p = page("<input id=a value=hello><button id=b>Go</button><select id=c><option>x<option selected>chosen</select><input id=d type=hidden>");
+    assert!(p.rect("a").width > 100.0 && p.rect("a").height > 15.0);
+    assert!(p.rect("b").width > 20.0);
+    assert!(p.out.node_rect(p.node("d")).is_none());
+    let text = p.lines().join("|");
+    assert!(text.contains("hello") && text.contains("chosen"), "{text}");
+}
+
+#[test]
+fn list_markers() {
+    let p = page("<ol style='margin:0' start=4><li id=a>x<li>y<li value=9>z</ol><ul style='margin:0'><li></ul>");
+    p.at("a", [40.0, 0.0, 760.0, 20.0]);
+    let t = &p.out.tree;
+    let label = |m: &boxes::Marker| match m.kind {
+        boxes::MarkerKind::Text(a, n) => t.text[a as usize..(a + n) as usize].trim().to_string(),
+        boxes::MarkerKind::Disc => "disc".into(),
+        _ => "?".into(),
+    };
+    let labels: Vec<_> = t.markers.iter().map(label).collect();
+    assert_eq!(labels, ["4.", "5.", "9.", "disc"]);
+}
+
+// ----- painting -----
+
+const BOX: &str = "width:20px;height:20px;background:";
+
+#[test]
+fn painting_order() {
+    // Negative layers, blocks, floats, positioned, then higher layers.
+    let p = page(&format!(
+        "<div style='position:absolute;z-index:1;{BOX}rgb(6,0,0)'></div>
+         <div style='position:relative;{BOX}rgb(4,0,0)'></div>
+         <div style='float:left;{BOX}rgb(3,0,0)'></div>
+         <div style='{BOX}rgb(2,0,0)'></div>
+         <div style='position:absolute;z-index:-1;{BOX}rgb(1,0,0)'></div>
+         <div style='opacity:.5;{BOX}rgb(5,0,0)'></div>"
+    ));
+    let order: Vec<u8> = p.fills().iter().map(|c| c.0).collect();
+    assert_eq!(order, [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn stacking_contexts_contain_their_layers() {
+    let p = page(&format!(
+        "<div style='position:relative;z-index:1'><div style='position:relative;z-index:99;{BOX}red'></div></div>
+         <div style='position:relative;z-index:2;{BOX}blue'></div>
+         <div style='position:relative'><div style='position:relative;z-index:3;{BOX}lime'></div></div>"
+    ));
+    assert_eq!(p.fills(), [RED, BLUE, LIME]);
+}
+
+#[test]
+fn canvas_background() {
+    let p = page("<style>body{background:red}</style>");
+    assert_eq!(p.fills(), [RED]);
+    assert_eq!(p.out.canvas_color(), Color::rgb(255, 0, 0));
+    let p = page("<style>html{background:lime} body{background:blue;height:10px}</style>");
+    assert_eq!(p.fills(), [LIME, BLUE]);
+}
+
+#[test]
+fn clips_are_balanced_and_skip_escaping_boxes() {
+    let p = page(&format!(
+        "<div style='overflow:hidden;width:10px;height:10px'><div style='position:absolute;{BOX}red'></div>
+         <div style='position:relative;{BOX}blue'></div></div>"
+    ));
+    let list = p.paint();
+    let mut depth = 0;
+    let mut seen = Vec::new();
+    for c in list.commands() {
+        match c {
+            Command::PushClipRect(_) | Command::PushClipRoundedRect(_) => depth += 1,
+            Command::PopClip => depth -= 1,
+            Command::FillRect(..) => seen.push(depth),
+            _ => {}
+        }
+    }
+    // The absolute box is not inside its containing block's clip.
+    assert_eq!((depth, seen), (0, vec![0, 1]));
+}
+
+#[test]
+fn only_the_visible_part_is_recorded() {
+    let p = page(&"<p>word</p>".repeat(1000));
+    let list = p
+        .out
+        .display_list(&fonts(), Rect::new(0.0, 5000.0, 800.0, 600.0));
+    let n = list.text_runs().len();
+    assert!((15..30).contains(&n), "{n}");
+    assert!(list
+        .text_runs()
+        .iter()
+        .all(|t| t.origin.y > -100.0 && t.origin.y < 700.0));
+}
+
+#[test]
+fn fixed_boxes_stay_in_view() {
+    let p = page("<div style='position:fixed;top:0;width:9px;height:9px;background:red'></div><div style='height:5000px'></div>");
+    let list = p
+        .out
+        .display_list(&fonts(), Rect::new(0.0, 3000.0, 800.0, 600.0));
+    let y = list.commands().iter().find_map(|c| match c {
+        Command::FillRect(rect, _) => Some(rect.y),
+        _ => None,
+    });
+    assert_eq!(y, Some(0.0));
+}
+
+// ----- robustness -----
+
+fn survives(html: &str) -> Page {
+    let p = raw(html);
+    p.paint();
+    p
+}
+
+#[test]
+fn deep_trees() {
+    for tag in [
+        "div",
+        "span",
+        "table><tr><td",
+        "div style=display:flex",
+        "div style=display:grid",
+        "div style=float:left",
+        "ul><li",
+        "div style=display:inline-block",
+        "div style=position:absolute",
+    ] {
+        survives(&format!(
+            "<!DOCTYPE html>{}x",
+            format!("<{tag}>").repeat(5000)
+        ));
+    }
+}
+
+#[test]
+fn nesting_is_not_exponential() {
+    let start = std::time::Instant::now();
+    for style in [
+        "display:flex",
+        "display:flex;flex-direction:column",
+        "display:grid",
+        "display:inline-flex;padding:1px",
+        "display:table;height:100%",
+        "display:grid;height:50%",
+    ] {
+        let open = format!("<div style='{style}'>").repeat(60);
+        survives(&format!(
+            "<!DOCTYPE html>{open}text {}",
+            "</div>x".repeat(60)
+        ));
+    }
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
+fn odd_documents() {
+    for html in [
+        "", "<", "<html>", "<body style='display:none'>x", "<html style='display:none'>x", "<html style='position:absolute;float:left'>x",
+        "<table><tr><td colspan=999999999 rowspan=999999999>x<td></table>", "<table><caption>x</table>", "<table></table>", "<td>x",
+        "<div style='width:1e30px;height:1e30px;margin:-1e30px;padding:1e30px'>x</div>",
+        "<div style='font-size:0'>x y</div><div style='font-size:1e9px'>x</div><div style='line-height:-5;letter-spacing:-99px'>x y z</div>",
+        "<div style='display:grid;grid-template-columns:repeat(9999,1px);grid-auto-rows:0'><p style='grid-row:9999/span 9999;grid-column:-9999'>x</div>",
+        "<div style='display:grid;grid-template-columns:repeat(auto-fill,0px)'><p>x</div>",
+        "<div style='display:flex;aspect-ratio:0;gap:1e30px'><p>x<p>y</div>",
+        "<img style='aspect-ratio:1/0;width:1px'><img width=0 height=0><svg><g><text>x</svg><canvas></canvas><iframe></iframe><video></video>",
+        "<div style='transform:scale(0)'>x</div><div style='transform:matrix(1e30,0,0,1e30,0,0)'>x</div>",
+        "<div style='background:repeating-linear-gradient(1deg,red 0,blue 0) 0/0.001px 0.001px;height:99px'>x</div>",
+        "<p style='text-indent:-9999px'>\u{202e}a\u{5d0}\u{0}\u{fffc}\u{ad}\t\u{2028}b</p><pre>\r\n\n\t\t</pre>",
+        "<ol start=99999999999><li>x<li value=-2147483648>y</ol><ol reversed style='list-style:upper-roman'><li>x</ol>",
+        "<span style='float:left'><span style='position:absolute'><td><br clear=all>x", "<select><optgroup><option></select><textarea>\n\n</textarea><fieldset><legend>x</fieldset>",
+        "<div style='columns:3'>x</div><div style='position:sticky;top:0'>x</div>", "<tr style='position:relative'><td style='position:absolute'>x",
+        "<div style='border-collapse:collapse;display:table'><div style='display:table-row;border:9px solid'></div></div>",
+        "<span style='padding:9px'><div>x</div></span><span style='padding:9px'></span>",
+    ] {
+        survives(html);
+        survives(&format!("<!DOCTYPE html>{html}"));
+    }
+}
+
+#[test]
+fn many_grid_items_and_floats() {
+    survives(&format!(
+        "<!DOCTYPE html><div style='display:grid'>{}</div>",
+        "<p>x</p>".repeat(12_000)
+    ));
+    survives(&format!(
+        "<!DOCTYPE html>{}",
+        "<i style='float:left;width:9px;height:9px'></i>".repeat(20_000)
+    ));
+}
+
+/// Random combinations of tags and styles must neither panic nor lose
+/// finite geometry.
+#[test]
+fn random_documents() {
+    let tags = [
+        "div", "span", "p", "table", "tr", "td", "ul", "li", "a", "img", "button", "input", "b",
+        "center", "br", "tbody", "caption", "select", "h1", "pre",
+    ];
+    let props = [
+        "display:flex",
+        "display:grid",
+        "display:inline-block",
+        "display:table",
+        "display:inline",
+        "display:block",
+        "display:contents",
+        "display:table-cell",
+        "display:table-row",
+        "display:inline-flex",
+        "float:left",
+        "float:right",
+        "clear:both",
+        "position:absolute",
+        "position:relative",
+        "position:fixed",
+        "overflow:hidden",
+        "width:50%",
+        "width:120px",
+        "width:min-content",
+        "height:50%",
+        "height:30px",
+        "margin:-20px",
+        "margin:auto",
+        "padding:7%",
+        "border:3px solid red",
+        "border-collapse:collapse",
+        "white-space:pre",
+        "white-space:nowrap",
+        "word-break:break-all",
+        "text-align:justify",
+        "text-align:center",
+        "vertical-align:top",
+        "vertical-align:middle",
+        "direction:rtl",
+        "z-index:-1",
+        "z-index:3",
+        "opacity:.5",
+        "transform:rotate(9deg)",
+        "flex:1",
+        "flex-direction:column",
+        "flex-wrap:wrap",
+        "grid-template-columns:1fr 2fr",
+        "grid-column:2/span 3",
+        "min-width:300px",
+        "max-width:40px",
+        "max-height:10px",
+        "aspect-ratio:2",
+        "text-overflow:ellipsis",
+        "-webkit-line-clamp:1",
+        "background:linear-gradient(red,blue)",
+        "border-radius:50%",
+        "outline:2px solid",
+        "position:sticky",
+        "text-indent:40px",
+        "clip:rect(0,5px,5px,0)",
+    ];
+    let words = [
+        "x ",
+        "hello world ",
+        "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ",
+        "\n",
+        "supercalifragilistic",
+        "\u{65e5}\u{672c}\u{8a9e} ",
+        " ",
+    ];
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as usize % n
+    };
+    for round in 0..3000 {
+        let mut html = String::from(if round % 2 == 0 {
+            "<!DOCTYPE html>"
+        } else {
+            ""
+        });
+        let mut open = Vec::new();
+        for _ in 0..40 {
+            match next(10) {
+                0..=4 => {
+                    let tag = tags[next(tags.len())];
+                    let style: Vec<_> = (0..next(4)).map(|_| props[next(props.len())]).collect();
+                    html.push_str(&format!("<{tag} style='{}'>", style.join(";")));
+                    open.push(tag);
+                }
+                5..=7 => html.push_str(words[next(words.len())]),
+                _ => {
+                    if let Some(tag) = open.pop() {
+                        html.push_str(&format!("</{tag}>"));
+                    }
+                }
+            }
+        }
+        let p = std::panic::catch_unwind(|| survives(&html)).unwrap_or_else(|_| panic!("{html}"));
+        for b in &p.out.tree.boxes {
+            let ok = [b.x, b.y, b.w, b.h].iter().all(|v| v.is_finite());
+            assert!(ok && b.w >= 0.0 && b.h >= 0.0, "{b:?} in {html}");
+        }
+    }
+}

@@ -34,9 +34,9 @@ mod inline;
 mod paint;
 mod paint_box;
 mod table;
-mod text;
 #[cfg(test)]
 mod tests;
+mod text;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -133,7 +133,13 @@ pub fn layout_document(
     images: &dyn ImageResolver,
     viewport: Size,
 ) -> LayoutResult {
-    let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 1e6) } else { 0.0 };
+    let clean = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, 1e6)
+        } else {
+            0.0
+        }
+    };
     let viewport = Size::new(clean(viewport.width), clean(viewport.height));
     let built = build::build(doc, styles, images);
     let mut tree = built.tree;

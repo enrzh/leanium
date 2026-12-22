@@ -51,6 +51,8 @@ pub struct Cb {
 pub struct Laid {
     /// Border box height.
     pub h: f32,
+    /// The height its content asks for.
+    pub content: f32,
     pub first: Option<f32>,
     pub last: Option<f32>,
 }
@@ -228,7 +230,14 @@ impl<'a> Engine<'a> {
         }
     }
 
-    pub fn clamp_width(&mut self, id: u32, w: f32, basis: Option<f32>, avail: f32, e: &Edges) -> f32 {
+    pub fn clamp_width(
+        &mut self,
+        id: u32,
+        w: f32,
+        basis: Option<f32>,
+        avail: f32,
+        e: &Edges,
+    ) -> f32 {
         let l = &self.st(id).layout;
         let max = self
             .width_value(id, &l.max_width, basis, avail, e)
@@ -531,8 +540,10 @@ impl<'a> Engine<'a> {
         }
         let def = fixed.or(own).map(|h| h.max(e.y()));
         // Only some boxes look different inside when their height changes.
-        let sensitive = matches!(b.kind, Kind::Flex | Kind::Grid | Kind::Table | Kind::Control)
-            || b.has(PCT_H | BUTTON);
+        let sensitive = matches!(
+            b.kind,
+            Kind::Flex | Kind::Grid | Kind::Table | Kind::Control
+        ) || b.has(PCT_H | BUTTON);
         let p = self.st(id).padding();
         let relative = [p.top, p.right, p.bottom, p.left]
             .iter()
@@ -541,7 +552,11 @@ impl<'a> Engine<'a> {
             w,
             h: def.filter(|_| sensitive),
             min_h: if sensitive && def.is_none() { min } else { 0.0 },
-            max_h: if sensitive && def.is_none() { max } else { f32::INFINITY },
+            max_h: if sensitive && def.is_none() {
+                max
+            } else {
+                f32::INFINITY
+            },
             basis: if relative { cb.w } else { 0.0 },
         };
         let keep = self.probing > 0 || b.has(PCT_H);
@@ -572,7 +587,11 @@ impl<'a> Engine<'a> {
         };
         let h = def.unwrap_or(laid.h.min(max).max(min));
         self.set_size(id, w, h);
-        Laid { h, ..laid }
+        Laid {
+            h,
+            content: laid.h,
+            ..laid
+        }
     }
 
     /// Positions inside the box were changed from outside.
@@ -626,6 +645,7 @@ impl<'a> Engine<'a> {
             h,
             first: fl.first,
             last: fl.last,
+            ..Default::default()
         };
         if b.has(BUTTON) {
             let spare = (key.h.unwrap_or(key.min_h) - h) / 2.0;
@@ -648,7 +668,11 @@ impl<'a> Engine<'a> {
         let inner = h.map_or(natural, |h| (h - e.y()).max(0.0));
         let font = self.font(b.style);
         let area = kind == Some(ControlKind::TextArea);
-        let space = if area { 0.0 } else { (inner - font.line_height()) / 2.0 };
+        let space = if area {
+            0.0
+        } else {
+            (inner - font.line_height()) / 2.0
+        };
         if b.first != NONE {
             let cw = (w - e.x()).max(0.0);
             let cb = Cb { w: cw, h: None };
@@ -661,12 +685,15 @@ impl<'a> Engine<'a> {
             Some(
                 ControlKind::Text | ControlKind::Select | ControlKind::Push | ControlKind::TextArea,
             ) => Some(e.top() + space + font.above),
+            // These stand on the baseline without their margin.
+            Some(ControlKind::Check | ControlKind::Radio) => Some(h.unwrap_or(natural + e.y())),
             _ => None,
         };
         Laid {
             h: natural + e.y(),
             first: base,
             last: base.filter(|_| !area),
+            ..Default::default()
         }
     }
 

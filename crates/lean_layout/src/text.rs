@@ -83,12 +83,12 @@ pub struct TextCache {
 fn hash(info: u32, rtl: bool, text: &str) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut h = (u64::from(info) << 1 | u64::from(rtl)).wrapping_mul(K) ^ text.len() as u64;
-    let mut chunks = text.as_bytes().chunks_exact(8);
-    for c in &mut chunks {
-        let v = u64::from_le_bytes(c.try_into().unwrap_or([0; 8]));
+    let (chunks, rest) = text.as_bytes().as_chunks::<8>();
+    for c in chunks {
+        let v = u64::from_le_bytes(*c);
         h = (h.rotate_left(23) ^ v).wrapping_mul(K);
     }
-    for b in chunks.remainder() {
+    for b in rest {
         h = (h.rotate_left(9) ^ u64::from(*b)).wrapping_mul(K);
     }
     h ^ (h >> 29)
@@ -131,7 +131,12 @@ impl TextCache {
         i
     }
 
-    pub fn info(&mut self, style: u32, styles: &[Rc<ComputedStyle>], fonts: &FontContext) -> FontInfo {
+    pub fn info(
+        &mut self,
+        style: u32,
+        styles: &[Rc<ComputedStyle>],
+        fonts: &FontContext,
+    ) -> FontInfo {
         let i = self.index(style, styles, fonts);
         self.infos[i as usize]
     }
@@ -160,7 +165,11 @@ impl TextCache {
             LineHeight::Number(n) => n * size,
             LineHeight::Px(v) => v,
         };
-        let line = if line.is_finite() { line.clamp(0.0, 1e6) } else { content };
+        let line = if line.is_finite() {
+            line.clamp(0.0, 1e6)
+        } else {
+            content
+        };
         let above = ascent + ((line - content) / 2.0).floor();
         let space = fonts
             .shape(" ", &request, size)
@@ -178,7 +187,11 @@ impl TextCache {
             descent,
             above,
             below: line - above,
-            x_height: if m.x_height > 0.0 { m.x_height } else { size / 2.0 },
+            x_height: if m.x_height > 0.0 {
+                m.x_height
+            } else {
+                size / 2.0
+            },
             space: space + t.word_spacing,
             letter_spacing: t.letter_spacing,
             word_spacing: t.word_spacing,
@@ -202,7 +215,11 @@ impl TextCache {
         let entry = entry.unwrap_or_else(|| {
             let i = self.infos[info as usize];
             let options = ShapeOptions {
-                direction: if rtl { BaseDirection::Rtl } else { BaseDirection::Ltr },
+                direction: if rtl {
+                    BaseDirection::Rtl
+                } else {
+                    BaseDirection::Ltr
+                },
                 letter_spacing: i.letter_spacing,
                 word_spacing: i.word_spacing,
                 ..Default::default()

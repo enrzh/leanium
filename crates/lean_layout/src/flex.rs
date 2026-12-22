@@ -78,7 +78,10 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
     }
 
     fn set_unrounded_layout(&mut self, id: NodeId, layout: &Layout) {
-        let Some((id, _)) = usize::from(id).checked_sub(1).and_then(|i| self.items.get(i)) else {
+        let Some((id, _)) = usize::from(id)
+            .checked_sub(1)
+            .and_then(|i| self.items.get(i))
+        else {
             return;
         };
         self.engine
@@ -88,7 +91,9 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
     }
 
     fn compute_child_layout(&mut self, id: NodeId, input: LayoutInput) -> LayoutOutput {
-        let item = usize::from(id).checked_sub(1).and_then(|i| self.items.get(i));
+        let item = usize::from(id)
+            .checked_sub(1)
+            .and_then(|i| self.items.get(i));
         match item {
             Some((id, _)) if input.run_mode != RunMode::PerformHiddenLayout => {
                 self.engine.layout_item(*id, &input)
@@ -292,6 +297,8 @@ fn placement(l: &GridLine) -> GridPlacement<Name> {
         GridLine::Auto | GridLine::Line(0) => GridPlacement::Auto,
         GridLine::Line(n) => GridPlacement::Line(line(*n).into()),
         GridLine::Span(n) => GridPlacement::Span(span(*n)),
+        // 0 means "no number", which looks for an area of that name first.
+        GridLine::Named(name, 1) => GridPlacement::NamedLine(name.clone(), 0),
         GridLine::Named(name, n) => GridPlacement::NamedLine(name.clone(), line(*n)),
         GridLine::SpanNamed(name, n) => GridPlacement::NamedSpan(name.clone(), span(*n)),
     }
@@ -567,6 +574,7 @@ impl<'a> Engine<'a> {
                 h: fl.y + e.bottom(),
                 first: fl.first,
                 last: fl.last,
+                ..Default::default()
             };
         }
         let mut style = self.container_style(id, Some(cw), ch, &e);
@@ -619,6 +627,7 @@ impl<'a> Engine<'a> {
             h: finite(out.size.height),
             first: out.baselines.first.map(finite),
             last: out.baselines.last.or(out.baselines.first).map(finite),
+            ..Default::default()
         }
     }
 
@@ -738,7 +747,10 @@ impl<'a> Engine<'a> {
             );
         }
         let r = &self.st(id).rare;
-        let row = matches!(r.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let row = matches!(
+            r.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
         let gap = r.column_gap.to_px().map_or(0.0, finite);
         let gaps = gap * list.len().saturating_sub(1) as f32;
         let (mut widest, mut sum) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));

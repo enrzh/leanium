@@ -228,7 +228,11 @@ impl Engine<'_> {
     fn cell_sizes(&mut self, id: u32, fixed: bool) -> Column {
         let e = self.edges(id, 0.0);
         let l = &self.st(id).layout;
-        let (min, max) = if fixed { (0.0, 0.0) } else { self.content_sizes(id) };
+        let (min, max) = if fixed {
+            (0.0, 0.0)
+        } else {
+            self.content_sizes(id)
+        };
         let min = self.clamp_width(id, min, None, 0.0, &e);
         let mut k = Column {
             min,
@@ -368,7 +372,11 @@ impl Engine<'_> {
             grow(rows, l.h - have);
         }
         if let Some(h) = h {
-            let gaps = if heights.is_empty() { 0.0 } else { gy * (heights.len() + 1) as f32 };
+            let gaps = if heights.is_empty() {
+                0.0
+            } else {
+                gy * (heights.len() + 1) as f32
+            };
             let have = heights.iter().sum::<f32>() + gaps + e.y();
             grow(&mut heights, h - have);
         }
@@ -413,8 +421,8 @@ impl Engine<'_> {
             let ch = ys[r + c.rows as usize] - gy - ys[r];
             let dy = match self.st(c.id).layout.vertical_align {
                 VerticalAlign::Top => 0.0,
-                VerticalAlign::Middle => (ch - l.h) / 2.0,
-                VerticalAlign::Bottom => ch - l.h,
+                VerticalAlign::Middle => (ch - l.content) / 2.0,
+                VerticalAlign::Bottom => ch - l.content,
                 _ => bases[r] - l.first.unwrap_or(l.h),
             };
             if self.t.b(c.id).has(PCT_H) && ch > l.h {
@@ -462,6 +470,7 @@ impl Engine<'_> {
             h: y,
             first,
             last: first,
+            ..Default::default()
         }
     }
 
@@ -588,7 +597,11 @@ impl Engine<'_> {
 }
 
 fn add_column(g: &mut Grid, id: u32, span: u32, column: &mut u32) {
-    let span = if span == NONE { 1 } else { span.min(MAX_COLUMNS) };
+    let span = if span == NONE {
+        1
+    } else {
+        span.min(MAX_COLUMNS)
+    };
     if *column < MAX_COLUMNS {
         g.cols.push((id, *column, span));
     }
@@ -655,7 +668,9 @@ fn grow(rows: &mut [f32], more: f32) {
 fn span_over(cols: &mut [Column], s: Column, gaps: f32) {
     if s.percent > 0.0 {
         let have: f32 = cols.iter().map(|k| k.percent).sum();
-        let free: Vec<usize> = (0..cols.len()).filter(|&i| cols[i].percent == 0.0).collect();
+        let free: Vec<usize> = (0..cols.len())
+            .filter(|&i| cols[i].percent == 0.0)
+            .collect();
         let weight: f32 = free.iter().map(|&i| cols[i].max).sum();
         let more = s.percent - have;
         if more > 0.0 {
@@ -679,7 +694,11 @@ fn span_over(cols: &mut [Column], s: Column, gaps: f32) {
         let weight: f32 = cols.iter().filter(|k| takes(k)).map(|k| k.max).sum();
         let n = cols.iter().filter(|k| takes(k)).count() as f32;
         for k in cols.iter_mut().filter(|k| takes(k)) {
-            let share = if weight > 0.0 { k.max / weight } else { 1.0 / n };
+            let share = if weight > 0.0 {
+                k.max / weight
+            } else {
+                1.0 / n
+            };
             *get(k) += more * share;
         }
     };
@@ -702,9 +721,20 @@ fn distribute(cols: &[Column], w: f32, fixed: bool) -> Vec<f32> {
         let given = |k: &Column| k.fixed || k.percent > 0.0;
         let mut out: Vec<f32> = cols
             .iter()
-            .map(|k| if k.percent > 0.0 { k.percent * w } else { k.max })
+            .map(|k| {
+                if k.percent > 0.0 {
+                    k.percent * w
+                } else {
+                    k.max
+                }
+            })
             .collect();
-        let sum: f32 = out.iter().zip(cols).filter(|(_, k)| given(k)).map(|(v, _)| v).sum();
+        let sum: f32 = out
+            .iter()
+            .zip(cols)
+            .filter(|(_, k)| given(k))
+            .map(|(v, _)| v)
+            .sum();
         let auto = cols.iter().filter(|k| !given(k)).count();
         for (v, k) in out.iter_mut().zip(cols) {
             if auto > 0 && !given(k) {
@@ -739,7 +769,11 @@ fn distribute(cols: &[Column], w: f32, fixed: bool) -> Vec<f32> {
         let high: f32 = next.iter().sum();
         if w < high {
             let t = (w - low) / (high - low);
-            return below.iter().zip(&next).map(|(a, b)| a + (b - a) * t).collect();
+            return below
+                .iter()
+                .zip(&next)
+                .map(|(a, b)| a + (b - a) * t)
+                .collect();
         }
         (below, low) = (next, high);
     }

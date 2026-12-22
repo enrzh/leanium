@@ -7,9 +7,7 @@ use lean_paint::{
     Color, Decoration, DecorationLines, DisplayList, FontContext, LineStyle, Point,
     PositionedGlyph, Rect, Sampling, ShapedRun,
 };
-use lean_style::{
-    ComputedStyle, LengthPercentage, Position, TextDecorationStyle, Visibility,
-};
+use lean_style::{ComputedStyle, LengthPercentage, Position, TextDecorationStyle, Visibility};
 
 use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
@@ -556,9 +554,8 @@ impl<'a> Painter<'a> {
                 continue;
             }
             // Justified: every space gets a share of the free room.
-            let space = |g: &lean_paint::Glyph| {
-                text.as_bytes().get(g.cluster as usize) == Some(&b' ')
-            };
+            let space =
+                |g: &lean_paint::Glyph| text.as_bytes().get(g.cluster as usize) == Some(&b' ');
             let count = r.glyphs.iter().filter(|g| space(g)).count();
             let width = r.advance + f.h * count as f32;
             let mut pen = 0.0;
@@ -656,7 +653,10 @@ fn decoration(st: &ComputedStyle, dim: &dyn Fn(Color) -> Color) -> Decoration {
     for (on, line) in [
         (d.text_decoration_line.underline, DecorationLines::UNDERLINE),
         (d.text_decoration_line.overline, DecorationLines::OVERLINE),
-        (d.text_decoration_line.line_through, DecorationLines::LINE_THROUGH),
+        (
+            d.text_decoration_line.line_through,
+            DecorationLines::LINE_THROUGH,
+        ),
     ] {
         if on {
             lines = lines | line;

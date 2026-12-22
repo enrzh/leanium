@@ -243,7 +243,11 @@ impl Painter<'_> {
         }
         let (px, py) = match v.background_position.len() {
             0 => (0.0, 0.0),
-            n => place(&v.background_position[i % n], area.width - w, area.height - h),
+            n => place(
+                &v.background_position[i % n],
+                area.width - w,
+                area.height - h,
+            ),
         };
         let repeat = match v.background_repeat.len() {
             0 => BackgroundRepeat {
@@ -429,7 +433,12 @@ impl Painter<'_> {
         if !corners.is_zero() {
             corners = inner_radii(corners, [-by; 4]);
         }
-        let side = border_side(v.outline_width, v.outline_style, color(v.outline_color, st), 0);
+        let side = border_side(
+            v.outline_width,
+            v.outline_style,
+            color(v.outline_color, st),
+            0,
+        );
         self.list.border(Border {
             rect: shrink(r, [-by; 4]),
             radii: corners,
@@ -534,7 +543,8 @@ impl Painter<'_> {
                     let turn = lean_paint::Affine::translate(r.x + 5.4 * k, r.y + 9.6 * k)
                         .concat(&lean_paint::Affine::rotate_degrees(-45.0));
                     self.list.push_transform(turn);
-                    let bar = |x: f32, y: f32, w: f32, h: f32| Rect::new(x * k, y * k, w * k, h * k);
+                    let bar =
+                        |x: f32, y: f32, w: f32, h: f32| Rect::new(x * k, y * k, w * k, h * k);
                     self.list.fill_rect(bar(0.0, -1.8, 8.0, 1.8), Color::WHITE);
                     self.list.fill_rect(bar(0.0, -5.0, 1.8, 5.0), Color::WHITE);
                     self.list.pop_transform();
@@ -615,7 +625,9 @@ fn place(p: &Position2D, dx: f32, dy: f32) -> (f32, f32) {
 }
 
 fn tile_size(size: &BackgroundSize, natural: Option<(f32, f32)>, area: Rect) -> (f32, f32) {
-    let ratio = natural.filter(|n| n.0 > 0.0 && n.1 > 0.0).map(|n| n.0 / n.1);
+    let ratio = natural
+        .filter(|n| n.0 > 0.0 && n.1 > 0.0)
+        .map(|n| n.0 / n.1);
     let (fit_w, fit_h) = (area.width, area.height);
     match (size, ratio) {
         (BackgroundSize::Cover | BackgroundSize::Contain, None) => (fit_w, fit_h),
@@ -644,7 +656,9 @@ fn tile_size(size: &BackgroundSize, natural: Option<(f32, f32)>, area: Rect) -> 
 fn border_side(width: f32, style: BorderStyle, c: Color, side: u8) -> BorderSide {
     let dark = side == 0 || side == 3;
     let (line, c) = match style {
-        BorderStyle::None | BorderStyle::Hidden => return BorderSide::new(0.0, c, LineStyle::Solid),
+        BorderStyle::None | BorderStyle::Hidden => {
+            return BorderSide::new(0.0, c, LineStyle::Solid)
+        }
         BorderStyle::Solid => (LineStyle::Solid, c),
         BorderStyle::Dotted => (LineStyle::Dotted, c),
         BorderStyle::Dashed => (LineStyle::Dashed, c),

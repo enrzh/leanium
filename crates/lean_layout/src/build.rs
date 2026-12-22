@@ -281,7 +281,13 @@ impl<'a> Builder<'a> {
             || (display.is_inline_level() && display != Display::Inline);
         let mut deco = if apart { NONE } else { deco };
         if own {
-            deco = push(&mut self.tree.decos, Deco { parent: deco, style });
+            deco = push(
+                &mut self.tree.decos,
+                Deco {
+                    parent: deco,
+                    style,
+                },
+            );
         }
         if display == Display::Contents {
             if self.leaf_tag(tag, html) {
@@ -316,7 +322,10 @@ impl<'a> Builder<'a> {
         self.open(kind, class_of(&st), style, Some(node), flags);
         if matches!(kind, Kind::Cell | Kind::Column | Kind::ColumnGroup) && html {
             let span = |name, max: u32| {
-                let v = self.doc.attr(node, name).and_then(|v| v.trim().parse().ok());
+                let v = self
+                    .doc
+                    .attr(node, name)
+                    .and_then(|v| v.trim().parse().ok());
                 v.unwrap_or(1u32).min(max)
             };
             let spans = match kind {
@@ -336,8 +345,11 @@ impl<'a> Builder<'a> {
                 clips(&self.styles[s as usize])
             };
             if !root_clips && self.body != NONE {
-                let keep = self.tree.b(self.body).flags & !(CLIP | BFC);
-                self.tree.m(self.body).flags = keep;
+                let body = self.tree.m(self.body);
+                body.flags &= !CLIP;
+                if body.kind == Kind::Block && body.in_flow() {
+                    body.flags &= !BFC;
+                }
             }
         }
         if display == Display::ListItem {
@@ -346,14 +358,7 @@ impl<'a> Builder<'a> {
         self.enter(node, style, deco, true, list);
     }
 
-    fn enter(
-        &mut self,
-        node: NodeId,
-        style: u32,
-        deco: u32,
-        ctx: bool,
-        list: Option<(i32, i32)>,
-    ) {
+    fn enter(&mut self, node: NodeId, style: u32, deco: u32, ctx: bool, list: Option<(i32, i32)>) {
         self.frames.push(Frame {
             node,
             child: self.doc.first_child(node),
@@ -675,7 +680,15 @@ impl<'a> Builder<'a> {
         self.control(node, style, class, c, &label(chosen.or(first)), false);
     }
 
-    fn control(&mut self, node: NodeId, style: u32, class: Class, c: Control, text: &str, gray: bool) {
+    fn control(
+        &mut self,
+        node: NodeId,
+        style: u32,
+        class: Class,
+        c: Control,
+        text: &str,
+        gray: bool,
+    ) {
         let i = push(&mut self.tree.controls, c);
         let id = self.leaf(Kind::Control, i, node, style, class);
         if id == NONE || text.is_empty() {
@@ -806,9 +819,7 @@ impl<'a> Builder<'a> {
         {
             rec.flags |= BFC;
         }
-        if l.position != Position::Static
-            || st.rare.opacity < 1.0
-            || !st.rare.transform.is_empty()
+        if l.position != Position::Static || st.rare.opacity < 1.0 || !st.rare.transform.is_empty()
         {
             rec.flags |= LAYER;
         }
@@ -904,7 +915,26 @@ impl<'a> Builder<'a> {
         let id = self.link(i, rec);
         let mut c = Ctx::new(id, style, kind);
         c.anon = true;
-        self.ctx.push(c);
+        // Suspended inline boxes stay on top.
+        self.ctx.insert(i + 1, c);
+    }
+
+    /// Whether a box below context `b`, reached through anonymous ones only,
+    /// takes a table part.
+    fn outer_takes(&self, b: usize, class: Class) -> bool {
+        for c in self.ctx[..b]
+            .iter()
+            .rev()
+            .filter(|c| c.kind != Kind::Inline)
+        {
+            if accepts(c.kind, class) {
+                return true;
+            }
+            if !c.anon {
+                break;
+            }
+        }
+        false
     }
 
     /// Prepares the open boxes for a child of the class and returns the index
@@ -916,11 +946,12 @@ impl<'a> Builder<'a> {
             let b = self.base();
             let (kind, anon, mode) = (self.ctx[b].kind, self.ctx[b].anon, self.ctx[b].mode);
             let (tableish, flexish) = (self.ctx[b].tableish(), self.ctx[b].flexish());
-            if matches!(class, Class::Part(_) | Class::Caption) {
+            let part = matches!(class, Class::Part(_) | Class::Caption);
+            if part {
                 if accepts(kind, class) {
                     return b;
                 }
-                if tableish && !anon {
+                if tableish && (!anon || kind == Kind::Table) {
                     let wrap = match (kind, class) {
                         (Kind::Table | Kind::RowGroup, Class::Part(Kind::Cell)) => Kind::Row,
                         (Kind::ColumnGroup, _) => return b,
@@ -935,10 +966,25 @@ impl<'a> Builder<'a> {
                 if class == Class::Oof {
                     return b;
                 }
-                if anon && b > 0 {
+                // An anonymous row inside of a real table takes any content.
+                let below = self.ctx[..b].iter().rfind(|c| c.kind != Kind::Inline);
+                let real = below.is_some_and(|c| c.tableish() && !c.anon);
+                let leave = if part {
+                    self.outer_takes(b, class)
+                } else {
+                    !real
+                };
+                if anon && b > 0 && leave {
                     self.close_at(b);
                 } else {
-                    self.push_anon(b, if kind == Kind::Row { Kind::Cell } else { Kind::Row });
+                    self.push_anon(
+                        b,
+                        if kind == Kind::Row {
+                            Kind::Cell
+                        } else {
+                            Kind::Row
+                        },
+                    );
                 }
                 continue;
             }
@@ -971,7 +1017,8 @@ impl<'a> Builder<'a> {
                 return b;
             }
             self.suspend(b);
-            if anon && b > 0 {
+            // Anonymous blocks hold only lines, anonymous cells also blocks.
+            if anon && b > 0 && (kind == Kind::Block || part && self.outer_takes(b, class)) {
                 let next = self.ctx.len();
                 self.close_at(b);
                 debug_assert!(self.ctx.len() < next);
@@ -986,6 +1033,7 @@ impl<'a> Builder<'a> {
             }
             self.push_anon(b, Kind::Table);
         }
+        debug_assert!(false, "no place for {class:?}");
         self.base()
     }
 
@@ -1002,9 +1050,7 @@ impl<'a> Builder<'a> {
     fn materialize(&mut self, b: usize) {
         let mut b = b;
         if self.ctx[b].mode == Mode::Block {
-            let above = self.ctx.split_off(b + 1);
             self.push_anon(b, Kind::Block);
-            self.ctx.extend(above);
             b += 1;
         }
         self.start_inline(b);
@@ -1208,13 +1254,21 @@ impl<'a> Builder<'a> {
                     self.text(&t, style, deco, None);
                 }
                 ContentItem::OpenQuote => {
-                    let q = if self.quotes == 0 { "\u{201C}" } else { "\u{2018}" };
+                    let q = if self.quotes == 0 {
+                        "\u{201C}"
+                    } else {
+                        "\u{2018}"
+                    };
                     self.quotes += 1;
                     self.text(q, style, deco, None);
                 }
                 ContentItem::CloseQuote => {
                     self.quotes = self.quotes.saturating_sub(1);
-                    let q = if self.quotes == 0 { "\u{201D}" } else { "\u{2019}" };
+                    let q = if self.quotes == 0 {
+                        "\u{201D}"
+                    } else {
+                        "\u{2019}"
+                    };
                     self.text(q, style, deco, None);
                 }
                 ContentItem::NoOpenQuote => self.quotes += 1,
