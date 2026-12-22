@@ -58,6 +58,8 @@ pub(crate) struct Sink {
     max_attribute_bytes: usize,
     /// Attributes left out so far.
     pub dropped: Cell<bool>,
+    /// The `<body>` that a `<frameset>` replaced.
+    pub replaced: Cell<Option<NodeId>>,
     names: NameCache,
 }
 
@@ -108,6 +110,7 @@ impl Sink {
             max_attributes: or_unlimited(limits.max_attributes).min(u16::MAX as usize),
             max_attribute_bytes: or_unlimited(limits.max_attribute_bytes),
             dropped: Cell::new(false),
+            replaced: Cell::new(None),
             names: NameCache(RefCell::new(std::array::from_fn(|_| Default::default()))),
         }
     }
@@ -328,6 +331,9 @@ impl TreeSink for Sink {
 
     fn remove_from_parent(&self, target: &Handle) {
         self.doc.borrow_mut().unlink(target.id);
+        if target.local == html5ever::local_name!("body") {
+            self.replaced.set(Some(target.id));
+        }
     }
 
     fn reparent_children(&self, node: &Handle, new_parent: &Handle) {

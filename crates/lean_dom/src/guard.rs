@@ -32,6 +32,17 @@ const CHECK_EVERY: u32 = 128;
 /// Work every parse may do regardless of its input size; one unit is about 1 ns.
 const BASE_WORK: u64 = 60_000_000;
 
+/// The work a parse of `bytes` of input may do.
+pub(crate) fn work_budget(limits: &ParseLimits, bytes: usize) -> u64 {
+    match limits.max_work_per_byte {
+        0 => TOO_MANY_NODES - 1,
+        n => (bytes as u64)
+            .saturating_mul(n as u64)
+            .saturating_add(BASE_WORK)
+            .min(TOO_MANY_NODES - 1),
+    }
+}
+
 pub(crate) struct Guard {
     pub builder: TreeBuilder<Handle, Sink>,
     /// The tokenizer's input, to see how far it has read.
@@ -50,6 +61,9 @@ pub(crate) struct Guard {
     /// Names of elements that were closed to bound the stack, innermost last.
     /// Their end tags are still to come and must not close anything else.
     closed: RefCell<Vec<LocalName>>,
+    /// Whether elements were closed for that. At which depth they were depends
+    /// on how many start tags came before.
+    pub flattened: Cell<bool>,
     budget: Cell<u64>,
     stopped: Cell<Option<LimitHit>>,
     limits: ParseLimits,
@@ -72,6 +86,7 @@ impl Guard {
             formatting_attributes: Cell::new(0),
             measured: Cell::new(0),
             closed: RefCell::default(),
+            flattened: Cell::new(false),
             budget: Cell::new(0),
             stopped: Cell::new(None),
             limits,
@@ -115,13 +130,7 @@ impl Guard {
 
     /// Sets the budget for an input of `total` bytes so far.
     pub fn allow_bytes(&self, total: usize) {
-        self.budget.set(match self.limits.max_work_per_byte {
-            0 => TOO_MANY_NODES - 1,
-            n => (total as u64)
-                .saturating_mul(n as u64)
-                .saturating_add(BASE_WORK)
-                .min(TOO_MANY_NODES - 1),
-        });
+        self.budget.set(work_budget(&self.limits, total));
     }
 
     /// Stops the parse if its time is up or it was cancelled.
@@ -192,6 +201,7 @@ impl Guard {
 
         let limit = self.max_open();
         if open > limit {
+            self.flattened.set(true);
             let excess = &handles[1 + limit..1 + open];
             for h in excess.iter().rev() {
                 // An end tag for the current element always closes it.

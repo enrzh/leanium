@@ -14,9 +14,11 @@ use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts};
 use html5ever::{LocalName, TokenizerResult};
 use lean_sys::PageVec;
 
+use crate::atom::atoms;
 use crate::document::{Document, NodeId, NodeKind, QuirksMode, DEFAULT_MAX_DEPTH};
 use crate::encoding;
-use crate::guard::{Guard, Step, TagScan};
+use crate::guard::{work_budget, Guard, Step, TagScan};
+use crate::simple;
 use crate::sink::{Handle, Sink};
 
 /// Bytes of decoded text handed to the parser at a time. Limits and the
@@ -628,14 +630,75 @@ impl Document {
         if self.kind(context) != Some(NodeKind::Element) {
             return Fragment::default();
         }
+        if self.is_html_element(context) {
+            let budget = work_budget(limits, html.len());
+            self.share_repeated_values(html.len() > SHARE_FROM);
+            let mut simple = simple::parse(self, context, html, limits, budget);
+            self.share_repeated_values(false);
+            let mut report = ParseReport { work: simple.work, ..ParseReport::default() };
+            if simple.read == html.len() && !html.is_empty() {
+                return Fragment { nodes: simple.nodes, report };
+            }
+            if simple.read > 0 {
+                let left = ParseLimits {
+                    max_nodes: limits.max_nodes.saturating_sub(simple.made),
+                    ..*limits
+                };
+                let (rest, flattened) = self.run_fragment(context, &html[simple.read..], &left);
+                report.work += rest.report.work;
+                if rest.report.stopped.is_none() && !flattened && report.work <= budget {
+                    simple.nodes.extend(rest.nodes);
+                    report.attributes_dropped = rest.report.attributes_dropped;
+                    return Fragment { nodes: simple.nodes, report };
+                }
+                // Where a limit takes effect depends on all that came before.
+                for n in simple.nodes.into_iter().chain(rest.nodes) {
+                    // Cannot fail: these are live and not the document.
+                    let _ = self.remove(n);
+                }
+            }
+        }
+        self.parse_fragment_fully(context, html, limits)
+    }
+
+    /// [`Document::parse_fragment_limited`] without the shortcut for ordinary
+    /// markup, which gives the same nodes. Exported for tests that compare
+    /// the two.
+    #[doc(hidden)]
+    pub fn parse_fragment_fully(
+        &mut self,
+        context: NodeId,
+        html: &str,
+        limits: &ParseLimits,
+    ) -> Fragment {
+        self.run_fragment(context, html, limits).0
+    }
+
+    /// Also returns whether the parser closed elements because of the depth
+    /// limit.
+    fn run_fragment(
+        &mut self,
+        context: NodeId,
+        html: &str,
+        limits: &ParseLimits,
+    ) -> (Fragment, bool) {
         let (Some(tag), Some(ns)) = (self.tag(context), self.namespace(context)) else {
-            return Fragment::default();
+            return Default::default();
         };
         let handle = Handle {
             id: context,
             ns: html5ever::Namespace::from(ns.url()),
             local: LocalName::from(self.atom_str(tag)),
         };
+        // A `<form>` around the place keeps others from being opened in it.
+        let form = std::iter::once(context)
+            .chain(self.ancestors(context))
+            .find(|&n| self.is_html_element(n) && self.tag(n) == Some(atoms::FORM))
+            .map(|id| Handle {
+                id,
+                ns: html5ever::ns!(html),
+                local: html5ever::local_name!("form"),
+            });
         let tracking = self.mutation_tracking();
         let scripting = self.scripting_enabled();
         let quirks = match self.quirks_mode() {
@@ -652,7 +715,7 @@ impl Document {
         let builder = TreeBuilder::new_for_fragment(
             Sink::new(doc, scratch, Some(context), limits),
             handle,
-            None,
+            form,
             TreeBuilderOpts {
                 scripting_enabled: scripting,
                 quirks_mode: quirks,
@@ -661,6 +724,8 @@ impl Document {
         );
         let options = TokenizerOpts {
             initial_state: Some(builder.tokenizer_state_for_context_elem(scripting)),
+            // A string has no byte order mark, U+FEFF is text in it.
+            discard_bom: false,
             ..Default::default()
         };
         let mut parser = TextParser::new(builder, options, limits);
@@ -682,8 +747,13 @@ impl Document {
         if input.len() < html.len() {
             parser.guard().stop(LimitHit::Bytes);
         }
+        let flattened = parser.guard().flattened.get();
         let (sink, report) = parser.end();
+        let replaced = sink.replaced.get();
         let mut doc = sink.finish();
+        if let Some(body) = replaced.filter(|&b| doc.parent(b).is_none()) {
+            let _ = doc.remove(body);
+        }
         let root = doc.first_child(scratch);
         let mut nodes: Vec<NodeId> = root.map(|r| doc.children(r).collect()).unwrap_or_default();
         for &n in &nodes {
@@ -707,6 +777,6 @@ impl Document {
         doc.resume_tracking(tracking);
         doc.share_repeated_values(false);
         *self = doc;
-        Fragment { nodes, report }
+        (Fragment { nodes, report }, flattened)
     }
 }

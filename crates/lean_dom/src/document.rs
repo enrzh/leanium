@@ -706,6 +706,74 @@ impl Document {
         })
     }
 
+    /// Creates a node as the last child of `parent`, which must be live, or
+    /// detached. `node` says what it is and has no links.
+    #[inline]
+    fn append_new(&mut self, parent: Option<NodeId>, node: Node) -> NodeId {
+        let Some(parent) = parent else {
+            return self.alloc(node);
+        };
+        let prev = self.node(parent).last;
+        let id = self.alloc(Node {
+            parent: Some(parent),
+            prev,
+            ..node
+        });
+        match prev {
+            Some(p) => self.node_mut(p).next = Some(id),
+            None => self.node_mut(parent).first = Some(id),
+        }
+        self.node_mut(parent).last = Some(id);
+        id
+    }
+
+    /// Creates an element as the last child of `parent`, for the parser. Not
+    /// for `<template>`, which has contents.
+    pub(crate) fn append_new_element(
+        &mut self,
+        parent: Option<NodeId>,
+        namespace: Namespace,
+        tag: Atom,
+    ) -> NodeId {
+        self.append_new(
+            parent,
+            Node {
+                kind: Some(NodeKind::Element),
+                ns: namespace,
+                b: tag.0,
+                ..DEAD
+            },
+        )
+    }
+
+    /// Creates a text node as the last child of `parent`, for the parser.
+    pub(crate) fn append_new_text(&mut self, parent: Option<NodeId>, text: &str) -> NodeId {
+        self.append_new_chardata(parent, NodeKind::Text, text)
+    }
+
+    /// Creates a comment as the last child of `parent`, for the parser.
+    pub(crate) fn append_new_comment(&mut self, parent: Option<NodeId>, text: &str) -> NodeId {
+        self.append_new_chardata(parent, NodeKind::Comment, text)
+    }
+
+    fn append_new_chardata(
+        &mut self,
+        parent: Option<NodeId>,
+        kind: NodeKind,
+        text: &str,
+    ) -> NodeId {
+        let s = self.text.push(text);
+        self.append_new(
+            parent,
+            Node {
+                kind: Some(kind),
+                a: s.off,
+                b: s.len,
+                ..DEAD
+            },
+        )
+    }
+
     /// Creates a detached doctype node.
     pub fn create_doctype(&mut self, doctype: Doctype) -> NodeId {
         let id = self.alloc(Node {

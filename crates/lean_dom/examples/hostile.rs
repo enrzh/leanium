@@ -1,5 +1,6 @@
-//! Parse times of hostile inputs of at most 2 MB each.
-use lean_dom::parse_html;
+//! Parse times of hostile inputs of at most 2 MB each, as a document and as a
+//! fragment.
+use lean_dom::{parse_html, Document};
 use std::time::Instant;
 
 fn main() {
@@ -79,7 +80,13 @@ fn main() {
         let d = parse_html(src.as_bytes(), None);
         let ms = t.elapsed().as_secs_f64() * 1e3;
         worst = worst.max(ms);
-        println!("{ms:8.1} ms  {:>8} nodes {:>5} MB  {name}", d.node_count(), d.memory_usage().total() >> 20);
+        let mut doc = Document::new();
+        let div = doc.create_element("div");
+        let t = Instant::now();
+        doc.parse_fragment(div, &src);
+        let fragment = t.elapsed().as_secs_f64() * 1e3;
+        worst = worst.max(fragment);
+        println!("{ms:8.1} ms {fragment:8.1} ms  {:>8} nodes {:>5} MB  {name}", d.node_count(), d.memory_usage().total() >> 20);
     }
     println!("worst {worst:.1} ms");
 }
