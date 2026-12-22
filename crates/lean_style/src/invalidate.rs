@@ -6,7 +6,7 @@
 //! A change then marks those elements only.
 
 use std::collections::{HashMap, HashSet};
-use std::mem::size_of;
+use std::mem::{size_of, take};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selector};
@@ -29,6 +29,8 @@ const EARLIER: Region = 1 << 3;
 /// Shift from a region to what is below it.
 const BELOW: u32 = 4;
 const LEVEL: Region = 0xf;
+/// Below the element, and nowhere else.
+const BENEATH: Region = SELF << BELOW;
 /// Anywhere in the document.
 const ANYWHERE: Region = 1 << 8;
 
@@ -90,8 +92,16 @@ const BEFORE: Up = 2;
 /// One consequence of a change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Dep {
+    /// Bucket the element that changed has to be in; 0 for any. If it was in
+    /// there before, that name has changed as well and has its own [`Dep`].
+    own: u32,
+    /// The same for one of the ancestors of that element.
+    outer: u32,
     /// Bucket of the elements that may match differently; 0 for all.
     subject: u32,
+    /// Bucket of an element between, if the subjects are below and could be
+    /// anything otherwise.
+    via: u32,
     /// With `up`: bucket of the elements that have the `:has()`.
     anchor: u32,
     region: Region,
@@ -104,19 +114,32 @@ struct Path {
     region: Region,
     up: Up,
     anchors: Vec<u32>,
+    /// As in [`Dep`], for changes of the element the path starts from.
+    own: u32,
+    outer: u32,
+    via: u32,
 }
 
 impl Path {
+    fn new(region: Region) -> Path {
+        Path {
+            region,
+            up: 0,
+            anchors: vec![],
+            own: 0,
+            outer: 0,
+            via: 0,
+        }
+    }
+
     /// The path of an element that sees the start of this one in `region`.
     fn from(&self, region: Region) -> Path {
         if self.up != 0 && region != SELF {
-            return Path {
-                region: ANYWHERE,
-                up: 0,
-                anchors: vec![],
-            };
+            return Path::new(ANYWHERE);
         }
         Path {
+            own: 0,
+            outer: 0,
             region: compose(region, self.region),
             ..self.clone()
         }
@@ -144,6 +167,12 @@ pub(crate) struct Deps {
     has: Vec<Dep>,
 }
 
+/// See [`Builder::keys`].
+struct Keys {
+    own: u32,
+    outer: u32,
+}
+
 /// Nested selector lists looked into; the parser's limit is lower.
 const MAX_DEPTH: usize = 200;
 
@@ -166,12 +195,7 @@ impl Deps {
             for j in 0..b.rules.buckets[i].len() {
                 b.subjects = vec![i as u32];
                 let selector = b.rules.buckets[i][j].selector.clone();
-                let path = Path {
-                    region: SELF,
-                    up: 0,
-                    anchors: vec![],
-                };
-                b.selector(&selector, &path, 0);
+                b.selector(&selector, &Path::new(SELF), 0);
             }
         }
         let mut deps = b.deps;
@@ -249,7 +273,13 @@ impl Builder<'_> {
         for &subject in &self.subjects {
             for &anchor in anchors {
                 out.push(Dep {
+                    own: path.own,
+                    outer: path.outer,
                     subject,
+                    via: match (subject, path.region) {
+                        (0, BENEATH) => path.via,
+                        _ => 0,
+                    },
                     anchor,
                     region: path.region,
                     up: path.up,
@@ -281,15 +311,31 @@ impl Builder<'_> {
         if depth > MAX_DEPTH {
             return;
         }
+        let parts = s.iter_raw_match_order().as_slice();
+        let keys = self.keys(parts);
+        let around = path;
         let mut path = path.clone();
-        let mut compound: Vec<&Component<Selectors>> = Vec::new();
-        for c in s.iter_raw_match_order() {
-            let Component::Combinator(c) = c else {
-                compound.push(c);
-                continue;
+        // Whether this is still the element `around` is about, or a sibling.
+        let (mut same, mut level) = (true, true);
+        let mut combinators = parts.iter().filter_map(|c| match c {
+            Component::Combinator(c) => Some(*c),
+            _ => None,
+        });
+        for (i, compound) in parts
+            .split(|c| matches!(c, Component::Combinator(_)))
+            .enumerate()
+        {
+            path.own = match keys[i].own {
+                0 if same => around.own,
+                k => k,
             };
+            path.outer = match keys[i].outer {
+                0 if level => around.outer,
+                k => k,
+            };
+            let compound: Vec<_> = compound.iter().collect();
             self.compound(&compound, &path, depth);
-            compound.clear();
+            let Some(c) = combinators.next() else { return };
             match c {
                 Combinator::NextSibling => {
                     let d = self.deps(&path);
@@ -301,9 +347,56 @@ impl Builder<'_> {
                 }
                 _ => {}
             }
-            path = path.from(region_of(*c));
+            same &= c == Combinator::PseudoElement;
+            level &= matches!(
+                c,
+                Combinator::PseudoElement | Combinator::NextSibling | Combinator::LaterSibling
+            );
+            let via = match path.region {
+                BENEATH if path.via == 0 => path.own,
+                _ => path.via,
+            };
+            path = path.from(region_of(c));
+            path.via = via;
         }
-        self.compound(&compound, &path, depth);
+    }
+
+    /// For each compound of a selector what [`Dep::own`] and [`Dep::outer`]
+    /// are as far as this selector tells.
+    fn keys(&mut self, parts: &[Component<Selectors>]) -> Vec<Keys> {
+        let mut out: Vec<Keys> = parts
+            .split(|c| matches!(c, Component::Combinator(_)))
+            .map(|compound| {
+                let mut keys = Vec::new();
+                compound
+                    .iter()
+                    .for_each(|c| compound_keys(c, 0, &mut keys));
+                let own = match keys.as_slice() {
+                    [one] => self.rules.bucket(one),
+                    _ => 0,
+                };
+                Keys { own, outer: 0 }
+            })
+            .collect();
+        // From left to right.
+        let combinators = parts.iter().rev().filter_map(|c| match c {
+            Component::Combinator(c) => Some(*c),
+            _ => None,
+        });
+        let last = out.len() - 1;
+        for (n, c) in combinators.enumerate() {
+            let left = &out[last - n];
+            out[last - n - 1].outer = match c {
+                Combinator::Child | Combinator::Descendant if left.own != 0 => left.own,
+                Combinator::Child
+                | Combinator::Descendant
+                | Combinator::PseudoElement
+                | Combinator::NextSibling
+                | Combinator::LaterSibling => left.outer,
+                _ => 0,
+            };
+        }
+        out
     }
 
     fn compound(&mut self, parts: &[&Component<Selectors>], path: &Path, depth: usize) {
@@ -324,7 +417,8 @@ impl Builder<'_> {
                 Component::Nth(n) => self.position(n, path),
                 Component::NthOf(n) => {
                     self.position(n.nth_data(), path);
-                    let from = path.from(SELF | LATER | EARLIER);
+                    let mut from = path.from(SELF | LATER | EARLIER);
+                    from.outer = path.outer;
                     for s in n.selectors() {
                         self.selector(s, &from, depth + 1);
                     }
@@ -339,7 +433,12 @@ impl Builder<'_> {
                     for c in parts {
                         compound_keys(c, 0, &mut keys);
                     }
-                    let anchors: Vec<u32> = keys.iter().map(|k| self.rules.bucket(k)).collect();
+                    let mut anchors: Vec<u32> =
+                        keys.iter().map(|k| self.rules.bucket(k)).collect();
+                    if anchors.is_empty() && path.own != 0 {
+                        // As for `:not(:has(x))` in a larger compound.
+                        anchors.push(path.own);
+                    }
                     for r in list.iter() {
                         self.relative(&r.selector, path, &anchors, depth + 1);
                     }
@@ -353,7 +452,12 @@ impl Builder<'_> {
         if path.up == 0 && path.region == SELF {
             return;
         }
-        let deps = self.deps(path);
+        // Several names of an element may go at once, so none can ask for
+        // the others.
+        let deps = self.deps(&Path {
+            own: 0,
+            ..path.clone()
+        });
         let name = self.rules.fold(name);
         let map = if class {
             &mut self.deps.classes
@@ -414,19 +518,19 @@ impl Builder<'_> {
         let parts = s.iter_raw_match_order().as_slice();
         let anchored = |up: Up| match path.up {
             0 => Path {
-                region: path.region,
                 up,
                 anchors: anchors.to_vec(),
+                // What the anchor is in, all it has is in as well.
+                outer: path.outer,
+                via: path.via,
+                ..Path::new(path.region)
             },
             // Nested `:has()` is invalid, but `&` may bring one in.
-            _ => Path {
-                region: ANYWHERE,
-                up: 0,
-                anchors: vec![],
-            },
+            _ => Path::new(ANYWHERE),
         };
         let d = self.deps(&anchored(combinators(parts)));
         self.deps.has.extend(d);
+        let keys = self.keys(parts);
         for (i, compound) in parts
             .split(|c| matches!(c, Component::Combinator(_)))
             .enumerate()
@@ -439,7 +543,12 @@ impl Builder<'_> {
                 .nth(i);
             let Some((start, _)) = start else { return };
             let compound: Vec<&Component<Selectors>> = compound.iter().collect();
-            self.compound(&compound, &anchored(combinators(&parts[start..])), depth);
+            let mut path = anchored(combinators(&parts[start..]));
+            path.own = keys[i].own;
+            if keys[i].outer != 0 {
+                path.outer = keys[i].outer;
+            }
+            self.compound(&compound, &path, depth);
         }
     }
 }
@@ -505,6 +614,8 @@ struct Wanted {
     later: Buckets,
     earlier: Buckets,
     below: Buckets,
+    /// All elements below those that are below.
+    via: Buckets,
     below_next: Buckets,
     below_later: Buckets,
     below_earlier: Buckets,
@@ -512,8 +623,13 @@ struct Wanted {
 }
 
 impl Wanted {
-    fn add(&mut self, region: Region, subject: u32) {
+    /// Adds the subjects of a dependency for a part of its region.
+    fn add(&mut self, region: Region, d: &Dep) {
         self.any = true;
+        if d.via != 0 {
+            return self.via.add(d.via);
+        }
+        let subject = d.subject;
         let below = region >> BELOW;
         for (r, bit, set) in [
             (region, SELF, &mut self.own),
@@ -543,6 +659,10 @@ pub(crate) struct Invalidator<'a> {
     anywhere: Buckets,
     /// Parents for which `:has()` was already considered.
     has_done: HashSet<NodeId>,
+    /// An element and the buckets of it and its ancestors.
+    around: (Option<NodeId>, Vec<u32>),
+    /// Kept for its memory.
+    own: Vec<u32>,
 }
 
 /// Elements that changed in the same way.
@@ -571,6 +691,8 @@ impl<'a> Invalidator<'a> {
             root,
             anywhere: Buckets::default(),
             has_done: HashSet::new(),
+            around: (None, Vec::new()),
+            own: Vec::new(),
         }
     }
 
@@ -602,18 +724,125 @@ impl<'a> Invalidator<'a> {
         }
     }
 
-    fn apply(&mut self, at: Changed, deps: &[Dep]) {
-        let mut wanted = Wanted::default();
-        for d in deps {
-            if d.region & ANYWHERE != 0 {
-                self.anywhere.add(d.subject);
-            } else if d.up == 0 {
-                wanted.add(d.region, d.subject);
-            } else if let Changed::One(node) = at {
-                self.apply_up(node, d);
+    fn mark_beneath(&mut self, id: NodeId, w: &Wanted) {
+        self.mark_below(id, &w.below);
+        if w.via.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        let after = |mut n: NodeId| loop {
+            if n == id {
+                return None;
             }
-            // Positions inside `:has()` only change with the structure, and
-            // then `structure` looks at every `:has()`.
+            if let Some(next) = doc.next_element_sibling(n) {
+                return Some(next);
+            }
+            n = doc.parent(n)?;
+        };
+        let mut cur = doc.first_element_child(id);
+        while let Some(n) = cur {
+            cur = if self.has(n, &w.via) {
+                let mut all = Buckets::default();
+                all.add(0);
+                self.mark_below(n, &all);
+                after(n)
+            } else {
+                doc.first_element_child(n).or_else(|| after(n))
+            };
+        }
+    }
+
+    /// Whether an element at this place can be inside of `bucket`.
+    fn is_inside(&mut self, parent: Option<NodeId>, bucket: u32) -> bool {
+        let Some(parent) = parent.filter(|_| bucket != 0) else {
+            return bucket == 0;
+        };
+        if self.around.0 != Some(parent) {
+            let mut all = take(&mut self.around.1);
+            all.clear();
+            let doc = self.doc;
+            for n in std::iter::once(parent).chain(doc.ancestors(parent)) {
+                self.atoms.buckets(self.rules, doc, n, |b| all.push(b));
+            }
+            all.sort_unstable();
+            all.dedup();
+            self.around = (Some(parent), all);
+        }
+        self.around.1.binary_search(&bucket).is_ok()
+    }
+
+    fn apply(&mut self, at: Changed, deps: &[Dep]) {
+        if deps.is_empty() {
+            return;
+        }
+        let doc = self.doc;
+        let mut wanted = Wanted::default();
+        // What only happens if an element has a certain name.
+        let mut named: HashMap<u32, Wanted> = HashMap::new();
+        let mut names = Buckets::default();
+        let (from, until) = match at {
+            Changed::One(node) => {
+                let mut own = take(&mut self.own);
+                own.clear();
+                self.atoms
+                    .buckets(self.rules, doc, node, |b| own.push(b));
+                let parent = doc.parent_element(node);
+                for d in deps {
+                    if d.own != 0 && !own.contains(&d.own) || !self.is_inside(parent, d.outer) {
+                        continue;
+                    }
+                    if d.region & ANYWHERE != 0 {
+                        self.anywhere.add(d.subject);
+                    } else if d.up == 0 {
+                        wanted.add(d.region, d);
+                    } else {
+                        self.apply_up(node, d);
+                    }
+                }
+                self.own = own;
+                return self.apply_wanted(at, &wanted);
+            }
+            Changed::Children(parent, from, until) => {
+                // Positions inside `:has()` only change with the structure, and
+                // then `structure` looks at every `:has()`.
+                for d in deps {
+                    let own = d.region & (SELF | SELF << BELOW);
+                    let region = match d.own {
+                        0 => d.region,
+                        // These come below.
+                        _ => d.region & !own,
+                    };
+                    if !self.is_inside(Some(parent), d.outer) {
+                        continue;
+                    }
+                    if d.region & ANYWHERE != 0 {
+                        self.anywhere.add(d.subject);
+                    } else if d.up == 0 {
+                        if region != 0 {
+                            wanted.add(region, d);
+                        }
+                        if region != d.region {
+                            named.entry(d.own).or_default().add(own, d);
+                            names.add(d.own);
+                        }
+                    }
+                }
+                (from, until)
+            }
+        };
+        if !names.is_empty() {
+            let mut cur = from;
+            while let Some(n) = cur.filter(|n| Some(*n) != until) {
+                if self.has(n, &names) {
+                    let mut own = Vec::new();
+                    self.atoms.buckets(self.rules, doc, n, |b| own.push(b));
+                    for w in own.iter().filter_map(|b| named.get(b)) {
+                        self.mark_if(n, &w.own);
+                        self.mark_beneath(n, w);
+                    }
+                }
+                cur = doc.next_element_sibling(n);
+            }
         }
         self.apply_wanted(at, &wanted);
     }
@@ -627,7 +856,7 @@ impl<'a> Invalidator<'a> {
         match at {
             Changed::One(node) => {
                 self.mark_if(node, &w.own);
-                self.mark_below(node, &w.below);
+                self.mark_beneath(node, w);
                 if let Some(next) = doc.next_element_sibling(node) {
                     self.mark_if(next, &w.next);
                     self.mark_below(next, &w.below_next);
@@ -649,7 +878,7 @@ impl<'a> Invalidator<'a> {
             Changed::Children(parent, from, until) => {
                 for n in after(from).take_while(|&n| Some(n) != until) {
                     self.mark_if(n, &w.own);
-                    self.mark_below(n, &w.below);
+                    self.mark_beneath(n, w);
                 }
                 // Siblings of many siblings: all of them.
                 let siblings = [&w.next, &w.later, &w.earlier];
@@ -671,7 +900,7 @@ impl<'a> Invalidator<'a> {
         let mut anchor = Buckets::default();
         anchor.add(d.anchor);
         let mut wanted = Wanted::default();
-        wanted.add(d.region, d.subject);
+        wanted.add(d.region, d);
         let only_below = d.region == SELF << BELOW;
         let mut path: Vec<NodeId> = doc.ancestors(node).filter(|&n| doc.is_element(n)).collect();
         if d.up & BEFORE != 0 {
@@ -725,6 +954,10 @@ impl<'a> Invalidator<'a> {
     /// An attribute got another value.
     pub fn attribute(&mut self, node: NodeId, name: &str, old: Option<&str>) {
         let (doc, deps) = (self.doc, self.deps);
+        let new = doc.attr_by_name(node, name);
+        if old.is_some() && old == new {
+            return;
+        }
         self.marks.mark(doc, node);
         let at = Changed::One(node);
         if let Some(d) = deps.attrs.get(name) {
@@ -734,7 +967,6 @@ impl<'a> Invalidator<'a> {
                 self.apply(at, d);
             }
         }
-        let new = doc.attr_by_name(node, name);
         let map = match name {
             "class" => &deps.classes,
             "id" => &deps.ids,
@@ -847,6 +1079,9 @@ impl<'a> Invalidator<'a> {
     fn structure(&mut self, parent: NodeId) {
         let deps = self.deps;
         for d in &deps.has {
+            if !self.is_inside(Some(parent), d.outer) {
+                continue;
+            }
             if d.region & ANYWHERE != 0 {
                 self.anywhere.add(d.subject);
                 continue;
@@ -854,7 +1089,7 @@ impl<'a> Invalidator<'a> {
             let mut anchor = Buckets::default();
             anchor.add(d.anchor);
             let mut wanted = Wanted::default();
-            wanted.add(d.region, d.subject);
+            wanted.add(d.region, d);
             if d.up & BEFORE != 0 {
                 self.apply_before(parent, None, &anchor, &wanted);
             }
@@ -869,7 +1104,7 @@ impl<'a> Invalidator<'a> {
 
     /// Marks what could be anywhere in the document.
     pub fn finish(mut self) {
-        let set = std::mem::take(&mut self.anywhere);
+        let set = take(&mut self.anywhere);
         if !set.is_empty() {
             self.mark_if(self.root, &set);
             self.mark_below(self.root, &set);

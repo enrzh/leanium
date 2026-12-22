@@ -514,11 +514,7 @@ impl ComputedStyle {
 
     /// Whether all custom properties have equal values.
     pub(crate) fn same_custom_properties(&self, other: &Self) -> bool {
-        match (&self.custom, &other.custom) {
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a.values() == b.values(),
-            (None, None) => true,
-            (Some(a), None) | (None, Some(a)) => a.values().is_empty(),
-        }
+        CustomProperties::same_values(self.custom.as_ref(), other.custom.as_ref())
     }
 
     /// Style for an anonymous box inside this one: inherited values from

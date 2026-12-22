@@ -1,8 +1,9 @@
 //! Custom properties and `var()` substitution.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use cssparser::{ParseError, Parser, Token};
 
@@ -19,11 +20,25 @@ const MAX_CHAIN: u32 = 8;
 /// A name and its value; `None` is the guaranteed-invalid value.
 type Entry = (Rc<str>, Option<Rc<str>>);
 
+/// What one name and its value add to [`CustomProperties::sum`]. The key is
+/// random, so a page cannot make two sets look the same.
+fn entry_sum(name: &str, value: Option<&Rc<str>>) -> u64 {
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    value.map_or(0, |v| {
+        KEY.get_or_init(RandomState::new).hash_one((name, &**v))
+    })
+}
+
 /// The custom properties of an element: its own ones and a link to the
 /// inherited set, so that a page's `:root` variables exist once.
+///
+/// Sets are equal if all names have equal values, however that came about.
+/// Pages have thousands of names, so this compares sums of hashes.
 #[derive(Debug)]
 pub(crate) struct CustomProperties {
     parent: Option<Rc<CustomProperties>>,
+    /// Over all names with a value, inherited ones included.
+    sum: u64,
     /// Sorted by name.
     own: Box<[Entry]>,
     depth: u32,
@@ -34,15 +49,13 @@ pub(crate) struct CustomProperties {
 
 impl PartialEq for CustomProperties {
     fn eq(&self, other: &Self) -> bool {
-        let link = |c: &Self| c.parent.as_ref().map(Rc::as_ptr);
-        link(self) == link(other) && self.own == other.own && self.local == other.local
+        self.sums() == other.sums()
     }
 }
 
 impl Field for CustomProperties {
     fn feed<H: Hasher>(&self, h: &mut H) {
-        self.parent.as_ref().map(Rc::as_ptr).hash(h);
-        self.own.hash(h);
+        self.sums().hash(h);
     }
     fn heap(&self) -> usize {
         let text = |s: &Rc<str>| s.len() + 16;
@@ -84,6 +97,28 @@ impl CustomProperties {
         })
     }
 
+    /// Stands for the element's own values and for those its children get.
+    fn sums(&self) -> (u64, u64) {
+        let outer = self.parent.as_ref().filter(|_| self.local);
+        (self.sum, outer.map_or(self.sum, |p| p.sum))
+    }
+
+    /// Whether all names have equal values.
+    pub fn same_values(a: Option<&Rc<Self>>, b: Option<&Rc<Self>>) -> bool {
+        let sum = |c: Option<&Rc<Self>>| c.map_or(0, |c| c.sum);
+        sum(a) == sum(b)
+    }
+
+    /// The sum with the names in `own` replaced.
+    fn sum_with(parent: Option<&Rc<Self>>, own: &[Entry]) -> u64 {
+        own.iter()
+            .fold(parent.map_or(0, |p| p.sum), |sum, (name, v)| {
+                let old = entry_sum(name, parent.and_then(|p| p.get(name)));
+                sum.wrapping_sub(old)
+                    .wrapping_add(entry_sum(name, v.as_ref()))
+            })
+    }
+
     pub fn get(&self, name: &str) -> Option<&Rc<str>> {
         let mut set = self;
         loop {
@@ -94,29 +129,17 @@ impl CustomProperties {
         }
     }
 
-    /// All names that have a value, own and inherited.
-    pub fn values(&self) -> BTreeMap<&str, &str> {
-        let mut all = BTreeMap::new();
-        let mut set = Some(self);
-        while let Some(s) = set {
-            for (k, v) in s.own.iter() {
-                all.entry(&**k).or_insert(v.as_deref());
-            }
-            set = s.parent.as_deref();
-        }
-        let given = all.into_iter().filter_map(|(k, v)| Some((k, v?)));
-        given.collect()
-    }
-
     pub fn parent(&self) -> Option<&Rc<CustomProperties>> {
         self.parent.as_ref()
     }
 
     fn extend(parent: Option<&Rc<Self>>, own: Vec<Entry>) -> Rc<Self> {
         let depth = parent.map_or(0, |p| p.depth + 1);
+        let sum = Self::sum_with(parent, &own);
         if depth < MAX_CHAIN {
             return Rc::new(CustomProperties {
                 parent: parent.cloned(),
+                sum,
                 own: own.into(),
                 depth,
                 local: false,
@@ -132,6 +155,7 @@ impl CustomProperties {
         }
         Rc::new(CustomProperties {
             parent: None,
+            sum,
             own: all.into_iter().collect(),
             depth: 0,
             local: false,
@@ -182,9 +206,11 @@ pub(crate) fn resolve(
     if !local.is_empty() {
         local.sort();
         let depth = set.as_ref().map_or(0, |s| s.depth + 1);
+        let sum = CustomProperties::sum_with(set.as_ref(), &local);
         set = Some(Rc::new(CustomProperties {
             // Without one, children would get nothing instead of this.
             parent: set.or_else(|| Some(CustomProperties::extend(None, Vec::new()))),
+            sum,
             own: local.into(),
             depth,
             local: true,

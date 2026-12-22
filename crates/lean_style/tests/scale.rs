@@ -242,7 +242,8 @@ fn toggling_a_class_is_cheap() {
             last.restyled,
             last.changed.len()
         );
-        assert_eq!(last.full, tag == "body");
+        // For `body` it may be done with several threads.
+        assert!(!last.full || tag == "body");
         if !cfg!(debug_assertions) && tag != "body" {
             assert!(
                 times[times.len() / 2] < 1000.0,

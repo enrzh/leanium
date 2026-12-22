@@ -559,6 +559,11 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
     (matched / (steps - full).max(1), full)
 }
 
+/// Another range of documents: `SEED=5000 cargo test ...`.
+fn first_seed() -> u64 {
+    std::env::var("SEED").map_or(1, |v| v.parse().unwrap())
+}
+
 fn seeds() -> u64 {
     if cfg!(debug_assertions) {
         60
@@ -570,7 +575,7 @@ fn seeds() -> u64 {
 #[test]
 fn random_changes_match_a_full_run() {
     let mut share = 0;
-    for seed in 1..=seeds() {
+    for seed in first_seed()..first_seed() + seeds() {
         share += run(seed, 25, seed % 5 == 0, false).0;
     }
     println!(
@@ -581,7 +586,7 @@ fn random_changes_match_a_full_run() {
 
 #[test]
 fn random_changes_with_hidden_elements_skipped() {
-    for seed in 1..=seeds() / 2 {
+    for seed in first_seed()..first_seed() + seeds() / 2 {
         run(seed + 10_000, 25, seed % 5 == 0, true);
     }
 }
