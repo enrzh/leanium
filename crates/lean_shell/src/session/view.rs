@@ -72,17 +72,6 @@ pub(crate) struct Message {
     missing: usize,
 }
 
-/// Why the session asks for the version of the document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Probe {
-    /// To take over what script did until now.
-    Gather,
-    /// The document was changed by the session, which has told so.
-    Edited,
-    /// Styles and layout are up to date.
-    Fresh,
-}
-
 pub(crate) struct View {
     pub cx: StyleContext<'static>,
     pub states: ElementStates,
@@ -117,9 +106,6 @@ pub(crate) struct View {
     /// Starts the messages of the bridge.
     pub secret: String,
     pub messages: Vec<Message>,
-    /// The next question for a rectangle only names a node and a version.
-    pub probing: Option<Probe>,
-    pub probed: Option<u64>,
     /// The next question for a rectangle asks for scroll offset and size of
     /// the content, after scrolling there.
     pub measuring: Option<Option<(f32, f32)>>,
@@ -429,15 +415,6 @@ impl JsHost for LiveHost {
     fn layout_rect(&mut self, dom: &DomView, node: NodeId) -> Option<[f64; 4]> {
         {
             let mut v = self.view.borrow_mut();
-            if let Some(why) = v.probing.take() {
-                match why {
-                    Probe::Gather => v.look.gather(dom),
-                    Probe::Edited => v.look.goes_to(dom.version),
-                    Probe::Fresh => v.look.note(dom.version),
-                }
-                v.probed = Some(dom.version);
-                return None;
-            }
             if let Some(m) = v.messages.last_mut().filter(|m| m.missing > 0) {
                 m.missing -= 1;
                 m.nodes.push(node);

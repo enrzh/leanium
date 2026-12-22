@@ -331,7 +331,6 @@
       const e = editable();
       if (e) apply(range, e, [start, end]);
     },
-    version() { tell(document.documentElement); },
     fire(type) { apply(send, window, [new window.Event(type)]); },
     scrolled(x, y, toX, toY) {
       maxX = toX;

@@ -73,7 +73,7 @@ use crate::security::{
 use crate::svg::Drawings;
 use crate::urls::parse_input_url;
 use crate::warm::{EarlyFonts, Known};
-use view::{Images, LiveHost, Probe, View};
+use view::{Images, LiveHost, View};
 
 /// The script that connects a page to its session.
 const BRIDGE: &str = include_str!("session/bridge.js");
@@ -474,6 +474,17 @@ impl Before {
 /// `value`, `checked` and `selected` of a control before the user changed it.
 type Defaults = (Option<String>, bool, bool);
 
+/// Why the version of the document is asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// To take over what script did until now.
+    Gather,
+    /// The document was changed by the session, which has told so.
+    Edited,
+    /// Styles and layout are up to date.
+    Fresh,
+}
+
 /// Names of the bridge in the page.
 struct Bridge {
     name: String,
@@ -793,8 +804,6 @@ impl<'a> PageSession<'a> {
             scroll: (0.0, 0.0),
             secret: random_name(),
             messages: Vec::new(),
-            probing: None,
-            probed: None,
             measuring: None,
             console: Vec::new(),
         }));
@@ -1717,12 +1726,16 @@ impl<'a> PageSession<'a> {
 
     /// The version of the document, as the host of the scripts sees it.
     fn version(&mut self, why: Probe) -> Option<u64> {
-        let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) else { return None };
-        self.view.borrow_mut().probing = Some(why);
-        let _ = l.eval(&format!("{}.version()", b.name));
-        let mut v = self.view.borrow_mut();
-        v.probing = None;
-        v.probed.take()
+        let Engine::Live(l) = &mut self.engine else { return None };
+        let look = &mut self.view.borrow_mut().look;
+        Some(l.js_mut().with_view(|dom| {
+            match why {
+                Probe::Gather => look.gather(dom),
+                Probe::Edited => look.goes_to(dom.version),
+                Probe::Fresh => look.note(dom.version),
+            }
+            dom.version
+        }))
     }
 
     /// Brings styles and layout up to date. Returns whether there is a new
