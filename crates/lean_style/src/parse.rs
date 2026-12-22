@@ -46,6 +46,8 @@ pub(crate) struct Cx<'a> {
     /// See `Styler::body_color`.
     pub body_color: Option<Rgba>,
     pub dependent: Cell<bool>,
+    /// A length refers to `container`.
+    pub measures: Cell<bool>,
     /// The font size derives from a keyword / from the parent's size.
     pub size_keyword: Cell<bool>,
     pub size_relative: Cell<bool>,
@@ -100,6 +102,7 @@ impl<'a> Cx<'a> {
             dark: false,
             body_color: None,
             dependent: Cell::new(false),
+            measures: Cell::new(false),
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
             channels: Cell::new(None),
@@ -175,6 +178,7 @@ impl<'a> Cx<'a> {
                     if p.eq_ignore_ascii_case(&b'c') && a.eq_ignore_ascii_case(&b'q') =>
                 {
                     (vw, vh) = self.container;
+                    self.measures.set(true);
                     c
                 }
                 [p, a, c @ ..]

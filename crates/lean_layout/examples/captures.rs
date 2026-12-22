@@ -70,6 +70,9 @@ impl Bench {
         let t = Instant::now();
         let mut layout = layout_document(&doc, &styles, &self.fonts, &NoImages, VIEW);
         let full = ms(t);
+        let t = Instant::now();
+        styles.restyle(&doc, &cx, &sheets, &[]);
+        let engine = ms(t);
         let (mut settle, mut relayout) = (0.0, 0.0);
         settle_containers(
             &mut layout,
@@ -87,9 +90,6 @@ impl Bench {
                 relayout += ms(t);
             },
         );
-        let t = Instant::now();
-        styles.restyle(&doc, &cx, &sheets, &[]);
-        let engine = ms(t);
         let page = Page {
             doc,
             sheets,

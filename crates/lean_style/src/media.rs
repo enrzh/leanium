@@ -1,12 +1,14 @@
 //! Media queries and `@supports` conditions.
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use cssparser::{Parser, Token};
 
-use crate::containers::Containers;
+use crate::containers::{Containers, QuerySize, Questions};
 use crate::parse::{self as p, err, Cx, Env, Res};
 use crate::properties::{ComputedStyle, TextStyle};
+use crate::values::ContainerNames;
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Deepest nesting of parentheses in a condition.
@@ -173,6 +175,15 @@ impl Condition {
         }
     }
 
+    /// The number of parts that [`walk`](Self::walk) asks for.
+    fn count(&self) -> usize {
+        match self {
+            Condition::Not(c) => c.count(),
+            Condition::And(v) | Condition::Or(v) => v.iter().map(Condition::count).sum(),
+            _ => 1,
+        }
+    }
+
     fn any(&self, test: &dyn Fn(&Condition) -> bool) -> bool {
         match self {
             Condition::Not(c) => c.any(test),
@@ -193,6 +204,8 @@ pub(crate) struct StyleQuery {
     /// Whether it asks for a size, and for the height.
     size: bool,
     height: bool,
+    /// Whether it asks for custom properties.
+    custom: bool,
 }
 
 impl StyleQuery {
@@ -227,59 +240,125 @@ impl StyleQuery {
             Condition::Length(f, ..) => *f == Feature::Height,
             c => matches!(c, Condition::Range(..) | Condition::Landscape(_)),
         });
+        let custom = condition.any(&|c| matches!(c, Condition::Custom(..)));
         // The names of elements without a size are not kept.
-        let custom = name.is_err() && condition.any(&|c| matches!(c, Condition::Custom(..)));
-        (size || custom).then(|| StyleQuery {
+        (size || custom && name.is_err()).then(|| StyleQuery {
             outer: outer.cloned(),
             name: name.ok(),
             condition,
             size,
             height,
+            custom,
         })
     }
 
-    pub fn matches(&self, parent: &ComputedStyle, containers: &Containers, rem: f32) -> bool {
-        let scope = match self.size {
-            true => match containers.find(parent.text.container, self.name.as_deref(), self.height)
-            {
-                None => return false,
-                s => s,
-            },
-            false => None,
+    /// Whether it asks for a size.
+    pub fn asks_size(&self) -> bool {
+        self.size
+    }
+
+    /// Whether a container with these names can answer.
+    pub fn is_for(&self, names: &ContainerNames, has_height: bool) -> bool {
+        self.name.as_ref().is_none_or(|n| names.has(n)) && (has_height || !self.height)
+    }
+
+    /// How many bytes an answer takes: one if it only depends on the
+    /// container, otherwise one for each part.
+    pub fn answer_len(&self) -> usize {
+        match self.custom {
+            false => 1,
+            true => self.condition.count(),
+        }
+    }
+
+    /// Appends the answer of a container.
+    pub fn ask(&self, size: Option<&QuerySize>, rem: f32, out: &mut Vec<u8>) {
+        let Some(s) = size else {
+            let len = out.len() + self.answer_len();
+            return out.resize(len, NOBODY);
         };
-        let leaf = |c: &Condition| {
-            if let Condition::Custom(name, want) = c {
-                let has = parent.custom.as_ref().and_then(|c| c.get(name));
-                return Some(match want {
-                    None => has.is_some(),
-                    Some(v) if v.eq_ignore_ascii_case("initial") => has.is_none(),
-                    Some(v) => has.is_some_and(|h| h.split_whitespace().eq(v.split_whitespace())),
-                });
+        let leaf = |c: &Condition| match c {
+            Condition::Length(f, op, v) => {
+                let actual = match f {
+                    Feature::Width => s.width,
+                    _ => s.height?,
+                };
+                Some(op.holds(actual, v.px + v.em * s.em + v.rem * rem))
             }
-            let s = scope?;
-            match c {
-                Condition::Length(f, op, v) => {
-                    let actual = match f {
-                        Feature::Width => s.width,
-                        _ => s.height?,
-                    };
-                    Some(op.holds(actual, v.px + v.em * s.em + v.rem * rem))
-                }
-                Condition::Range(Feature::AspectRatio, op, v) => {
-                    Some(op.holds(s.width / s.height?.max(f32::MIN_POSITIVE), *v))
-                }
-                Condition::Landscape(l) => Some((s.width > s.height?) == *l),
-                Condition::Fixed(b) => Some(*b),
-                _ => None,
+            Condition::Range(Feature::AspectRatio, op, v) => {
+                Some(op.holds(s.width / s.height?.max(f32::MIN_POSITIVE), *v))
             }
+            Condition::Landscape(l) => Some((s.width > s.height?) == *l),
+            Condition::Fixed(b) => Some(*b),
+            _ => None,
         };
-        self.condition.walk(&leaf) == Some(true)
-            && self
-                .outer
-                .as_ref()
-                .is_none_or(|o| o.matches(parent, containers, rem))
+        if !self.custom {
+            // Unlike the parts, all of it is just true or not.
+            return out.push(match self.condition.walk(&leaf) {
+                Some(true) => YES,
+                _ => NOBODY,
+            });
+        }
+        let parts = RefCell::new(out);
+        self.condition.walk(&|c| {
+            let answer = leaf(c);
+            parts.borrow_mut().push(match answer {
+                None => UNKNOWN,
+                Some(false) => NO,
+                Some(true) => YES,
+            });
+            answer
+        });
+    }
+
+    /// Whether the rule applies to children of an element with this style.
+    pub fn matches(
+        &self,
+        parent: &ComputedStyle,
+        containers: &Containers,
+        questions: &Questions,
+    ) -> bool {
+        let answer = match self.size {
+            true => containers.answer(questions, parent.text.container, self),
+            false => &[],
+        };
+        let own = if self.custom {
+            let part = Cell::new(0);
+            let leaf = |c: &Condition| {
+                let given = answer.get(part.replace(part.get() + 1));
+                if let Condition::Custom(name, want) = c {
+                    let has = parent.custom.as_ref().and_then(|c| c.get(name));
+                    return Some(match want {
+                        None => has.is_some(),
+                        Some(v) if v.eq_ignore_ascii_case("initial") => has.is_none(),
+                        Some(v) => {
+                            has.is_some_and(|h| h.split_whitespace().eq(v.split_whitespace()))
+                        }
+                    });
+                }
+                match *given? {
+                    YES => Some(true),
+                    NO => Some(false),
+                    _ => None,
+                }
+            };
+            !(self.size && matches!(answer.first(), None | Some(&NOBODY)))
+                && self.condition.walk(&leaf) == Some(true)
+        } else {
+            answer.first() == Some(&YES)
+        };
+        own && self
+            .outer
+            .as_ref()
+            .is_none_or(|o| o.matches(parent, containers, questions))
     }
 }
+
+/// Parts of an answer; the last one if there is no container to answer.
+const UNKNOWN: u8 = 0;
+const NO: u8 = 1;
+const YES: u8 = 2;
+const NOBODY: u8 = 3;
 
 /// What is in one pair of parentheses of a container query.
 fn container_feature(input: &mut Parser, function: Option<&str>) -> Condition {

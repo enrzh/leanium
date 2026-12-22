@@ -368,9 +368,7 @@ impl Builder<'_> {
             .split(|c| matches!(c, Component::Combinator(_)))
             .map(|compound| {
                 let mut keys = Vec::new();
-                compound
-                    .iter()
-                    .for_each(|c| compound_keys(c, 0, &mut keys));
+                compound.iter().for_each(|c| compound_keys(c, 0, &mut keys));
                 let own = match keys.as_slice() {
                     [one] => self.rules.bucket(one),
                     _ => 0,
@@ -433,8 +431,7 @@ impl Builder<'_> {
                     for c in parts {
                         compound_keys(c, 0, &mut keys);
                     }
-                    let mut anchors: Vec<u32> =
-                        keys.iter().map(|k| self.rules.bucket(k)).collect();
+                    let mut anchors: Vec<u32> = keys.iter().map(|k| self.rules.bucket(k)).collect();
                     if anchors.is_empty() && path.own != 0 {
                         // As for `:not(:has(x))` in a larger compound.
                         anchors.push(path.own);
@@ -784,8 +781,7 @@ impl<'a> Invalidator<'a> {
             Changed::One(node) => {
                 let mut own = take(&mut self.own);
                 own.clear();
-                self.atoms
-                    .buckets(self.rules, doc, node, |b| own.push(b));
+                self.atoms.buckets(self.rules, doc, node, |b| own.push(b));
                 let parent = doc.parent_element(node);
                 for d in deps {
                     if d.own != 0 && !own.contains(&d.own) || !self.is_inside(parent, d.outer) {

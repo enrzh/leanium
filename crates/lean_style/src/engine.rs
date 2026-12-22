@@ -16,7 +16,7 @@ use selectors::parser::AncestorHashes;
 use url::Url;
 
 use crate::collect::{collect_sheets, SheetSet};
-use crate::containers::Containers;
+use crate::containers::{Containers, Questions};
 use crate::declarations::{parse_style_attribute, Block, Decl};
 use crate::hints::{hint_key, HintContext};
 use crate::invalidate::Deps;
@@ -75,16 +75,17 @@ fn ua_sheets() -> [Rc<Stylesheet>; 2] {
 /// Large documents are matched on several threads (see
 /// [`StyleContext::threads`]); the result does not depend on that.
 pub fn compute_styles_with(doc: &Document, cx: &StyleContext, sheets: &SheetSet) -> StyleMap {
-    compute_in(doc, cx, sheets, Containers::default())
+    compute_in(doc, cx, sheets, Containers::default()).0
 }
 
-/// Computes styles with what is known about containers.
+/// Computes styles with what is known about containers. Also returns what the
+/// sheets ask them.
 pub(crate) fn compute_in(
     doc: &Document,
     cx: &StyleContext,
     sheets: &SheetSet,
     containers: Containers,
-) -> StyleMap {
+) -> (StyleMap, Questions) {
     let mut map = StyleMap {
         font_faces: sheets.font_faces(cx),
         basis: Basis::new(doc, cx, sheets),
@@ -95,7 +96,7 @@ pub(crate) fn compute_in(
     }
     let Some(root) = doc.document_element() else {
         map.containers = containers;
-        return map;
+        return (map, Questions::default());
     };
     let tree = Tree::new(doc, cx.states);
     let mut engine = Engine::new(&tree, cx, sheets, false);
@@ -110,7 +111,7 @@ pub(crate) fn compute_in(
     map.containers = take(&mut engine.styler.containers);
     map.pseudo.sort_unstable_by_key(|p| p.node);
     map.pseudo.shrink_to_fit();
-    map
+    (map, engine.styler.questions)
 }
 
 /// The inputs a map was computed from, apart from the document's content. If
@@ -167,6 +168,11 @@ impl Basis {
             base: sheets.base.clone(),
             settings: h.finish(),
         }
+    }
+
+    pub fn same_sheets(&self, other: &Self) -> bool {
+        let pairs = self.sheets.iter().zip(&other.sheets);
+        self.sheets.len() == other.sheets.len() && pairs.into_iter().all(|(a, b)| a.ptr_eq(b))
     }
 
     pub fn bytes(&self) -> usize {
@@ -259,6 +265,10 @@ impl Engine {
             if active[*condition as usize] {
                 self.styler.registry.insert(p.name.clone(), p.clone());
             }
+        }
+        // Also those that are not active, so that the numbers stay the same.
+        for q in sheet.rules.iter().filter_map(|r| r.block.query.as_ref()) {
+            self.styler.questions.add(q);
         }
         for rule in &sheet.rules {
             if !active[rule.condition as usize] {
@@ -489,6 +499,7 @@ pub(crate) struct Styler {
     /// The styles of containers, by those without a size and scopes.
     entered: FastMap<(u32, u16), u32>,
     pub containers: Containers,
+    pub questions: Questions,
     cache_bytes: usize,
     pub initial: ComputedStyle,
     pub root_font_size: f32,
@@ -530,6 +541,7 @@ impl Styler {
             results: FastMap::default(),
             entered: FastMap::default(),
             containers: Containers::default(),
+            questions: Questions::default(),
             cache_bytes: 0,
             initial,
             root_font_size: size,
@@ -667,9 +679,11 @@ impl Styler {
         }
         let parent = parent.unwrap_or(NONE);
         let mut element = self.style([parent, found.element, hint, inline], lists);
+        // Which container it is itself is not in what it asked.
+        let asking = element;
         if !self.containers.is_empty() {
             if let Some(size) = self.containers.size(id) {
-                element = self.enter(element, size);
+                element = self.enter(id, parent == NONE, element, size);
             }
         }
         if self.quirks && doc.tag(id) == Some(lean_dom::atoms::BODY) {
@@ -678,6 +692,8 @@ impl Styler {
                 self.body_color = Some(self.styles[element as usize].text.color);
             }
         }
+        // Also those without a box, which may get one from a container query.
+        let mut all = [NONE; 3];
         let mut pseudo = |which: usize| {
             let list = found.pseudo[which];
             if list == 0 {
@@ -688,16 +704,16 @@ impl Styler {
                 return NONE;
             }
             let i = self.style([element, list | PSEUDO, NONE, NONE], lists);
+            all[which] = i;
             match self.styles[i as usize].rare.content {
                 Content::Items(_) => i,
                 _ if is_marker => i,
                 _ => NONE,
             }
         };
-        Styled {
-            element,
-            pseudo: [pseudo(0), pseudo(1), pseudo(2)],
-        }
+        let pseudo = [pseudo(0), pseudo(1), pseudo(2)];
+        self.containers.user(id, asking, &all);
+        Styled { element, pseudo }
     }
 
     fn hint_block(&mut self, doc: &Document, id: NodeId) -> u32 {
@@ -748,17 +764,22 @@ impl Styler {
         }
         let [parent, list, hint, inline] = key;
         let list = &lists.lists[(list & !PSEUDO) as usize];
-        let (style, explicit) = self.compute(parent, list, hint, inline);
-        let i = self.add(style, explicit);
+        let c = self.compute(parent, list, hint, inline);
+        let i = self.add(c.style, c.explicit);
+        self.containers.style_asks(i, c.asks);
         self.cache_bytes += size_of::<(ResultKey, u32)>() + 8;
         self.results.insert(key, i);
         i
     }
 
     /// The style of a container of this size.
-    fn enter(&mut self, style: u32, size: (f32, f32)) -> u32 {
+    fn enter(&mut self, id: NodeId, is_root: bool, style: u32, size: (f32, f32)) -> u32 {
         let own = self.styles[style as usize].clone();
-        let scope = self.containers.enter(&own, size);
+        let rem = match is_root {
+            true => own.text.font_size,
+            false => self.root_font_size,
+        };
+        let scope = self.containers.enter(&self.questions, id, &own, size, rem);
         if scope == own.text.container {
             return style;
         }
@@ -791,6 +812,7 @@ impl Styler {
 
     fn bytes(&self) -> usize {
         self.cache_bytes
+            + self.questions.bytes()
             + self.blocks.capacity() * size_of::<(Origin, u32, Rc<Block>)>()
             + self.pools.text.bytes()
             + self.pools.layout.bytes()

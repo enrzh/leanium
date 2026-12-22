@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::containers::{Question, UNITS};
 use crate::declarations::{Block, Decl, Late, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
@@ -23,17 +24,19 @@ struct Matched<'s> {
     block: &'s Block,
 }
 
+/// What the cascade makes of matched blocks.
+pub(crate) struct Computed {
+    pub style: ComputedStyle,
+    /// A property that does not inherit by itself was taken from the parent.
+    pub explicit: bool,
+    /// What was asked about the containers around it.
+    pub asks: Vec<Question>,
+}
+
 impl Styler {
     /// Computes a style from the parent's style and the numbers of blocks;
-    /// each may be `NONE`. Also returns whether a property that does not
-    /// inherit by itself was taken from the parent.
-    pub(crate) fn compute(
-        &self,
-        parent: u32,
-        list: &[u32],
-        hint: u32,
-        inline: u32,
-    ) -> (ComputedStyle, bool) {
+    /// each may be `NONE`.
+    pub(crate) fn compute(&self, parent: u32, list: &[u32], hint: u32, inline: u32) -> Computed {
         let is_root = parent == NONE;
         let parent_style = match is_root {
             true => &self.initial,
@@ -58,11 +61,13 @@ impl Styler {
         // Rules in container queries ask the parent; it is not only its
         // inherited properties that count then.
         let explicit = Cell::new(false);
+        let mut asks = Vec::new();
         matched.retain(|m| match &m.block.query {
             None => true,
             Some(q) => {
                 explicit.set(true);
-                !is_root && q.matches(parent_style, &self.containers, self.root_font_size)
+                self.questions.list(q, &mut asks);
+                !is_root && q.matches(parent_style, &self.containers, &self.questions)
             }
         });
 
@@ -150,7 +155,14 @@ impl Styler {
             };
             style.set(&Value::QuirkyMargins(top | bottom));
         }
-        (style, explicit.get())
+        if font.values.measures.get() || rest.values.measures.get() {
+            asks.push(UNITS);
+        }
+        Computed {
+            explicit: explicit.get(),
+            asks,
+            style,
+        }
     }
 }
 
@@ -476,6 +488,9 @@ impl<'c, 's> Resolver<'c, 's> {
         };
         let mut values = Vec::new();
         let result = parse_property(late.property, text, &cx, &mut values);
+        if cx.measures.get() {
+            self.values.measures.set(true);
+        }
         // Remember how a font size was obtained.
         if cx.size_keyword.get() {
             self.values.size_keyword.set(true);

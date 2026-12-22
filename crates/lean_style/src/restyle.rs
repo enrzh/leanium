@@ -7,7 +7,7 @@ use std::rc::Rc;
 use lean_dom::{Document, NodeId, NodeKind};
 
 use crate::collect::SheetSet;
-use crate::containers::ContainerSize;
+use crate::containers::{ContainerSize, Questions};
 use crate::engine::{compute_in, Basis, Engine, Styled, Styler, IDLE_BUDGET};
 use crate::hints::HintContext;
 use crate::invalidate::{Invalidator, Marks};
@@ -117,7 +117,8 @@ pub enum Damage {
 pub struct RestyleResult {
     /// The elements whose style, or that of `::before` or `::after`, is
     /// different now. New elements are [`Damage::Relayout`]; removed ones are
-    /// not listed.
+    /// not listed. With units like `cqw`, a few may be listed that are as
+    /// before.
     pub changed: Vec<(NodeId, Damage)>,
     /// How many elements were matched again.
     pub restyled: usize,
@@ -141,6 +142,22 @@ impl RestyleResult {
     /// The elements that only need to be painted again.
     pub fn repaint(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.with(Damage::Repaint)
+    }
+
+    /// Adds what changed before.
+    fn merge(&mut self, before: Vec<(NodeId, Damage)>) {
+        let at: HashMap<NodeId, usize> = self
+            .changed
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.0, i))
+            .collect();
+        for (n, d) in before {
+            match at.get(&n) {
+                Some(&i) => self.changed[i].1 = self.changed[i].1.max(d),
+                None => self.changed.push((n, d)),
+            }
+        }
     }
 
     fn with(&self, d: Damage) -> impl Iterator<Item = NodeId> + '_ {
@@ -324,13 +341,22 @@ impl StyleMap {
             return RestyleResult::default();
         }
         if self.containers.is_crowded() {
-            self.containers = take(&mut self.containers).renewed();
             return self.restyle_all(doc, cx, sheets);
         }
         self.restyle_with(doc, cx, sheets, &[], &changed)
     }
 
-    /// `also` are elements that need a new style without a change.
+    /// Tells containers what elements ask them. Returns those for which that
+    /// was new.
+    fn introduce(&mut self, doc: &Document, questions: &Questions) -> Vec<NodeId> {
+        let mut containers = take(&mut self.containers);
+        let style = |n| self.get(n).map(|s| &**s);
+        let out = containers.introduce(doc, questions, style);
+        self.containers = containers;
+        out
+    }
+
+    /// `also` are containers of another size.
     fn restyle_with(
         &mut self,
         doc: &Document,
@@ -369,7 +395,9 @@ impl StyleMap {
         if !mark_changes(doc, &mut engine, &mut marks, root, changes) {
             return self.restyle_all(doc, cx, sheets);
         }
-        for &n in also {
+        let asked = self.introduce(doc, &engine.styler.questions);
+        let also = also.iter().filter(|n| self.containers.is_asked(**n));
+        for &n in also.chain(&asked) {
             if doc.is_alive(n) && self.style_index(n).is_some() {
                 marks.mark(doc, n);
             }
@@ -398,18 +426,21 @@ impl StyleMap {
             Ok(r) => r,
             Err(before) => {
                 let mut all = self.restyle_all(doc, cx, sheets);
-                for (n, d) in before {
-                    match all.changed.iter_mut().find(|c| c.0 == n) {
-                        Some(c) => c.1 = c.1.max(d),
-                        None => all.changed.push((n, d)),
-                    }
-                }
+                all.merge(before);
                 return all;
             }
         };
         self.drop_unused_styles(&mut engine.styler);
+        let asked = self.introduce(doc, &engine.styler.questions);
         self.engine = Some(engine);
-        result
+        if asked.is_empty() {
+            return result;
+        }
+        // Something asks a container what nothing asked before.
+        let mut all = self.restyle_with(doc, cx, sheets, &[], &asked);
+        all.restyled += result.restyled;
+        all.merge(result.changed);
+        all
     }
 
     /// Styles everything again and compares.
@@ -420,7 +451,17 @@ impl StyleMap {
         sheets: &SheetSet,
     ) -> RestyleResult {
         let mut old = take(self);
-        *self = compute_in(doc, cx, sheets, take(&mut old.containers));
+        let same = old.basis.same_sheets(&Basis::new(doc, cx, sheets));
+        let mut containers = take(&mut old.containers).renewed(same);
+        loop {
+            let (map, questions) = compute_in(doc, cx, sheets, containers);
+            *self = map;
+            if self.introduce(doc, &questions).is_empty() {
+                break;
+            }
+            // Now it is known what the containers are asked.
+            containers = take(&mut self.containers).renewed(true);
+        }
         let mut cache = DamageCache::default();
         let mut result = RestyleResult {
             changed: Vec::new(),
@@ -728,6 +769,7 @@ impl StyleMap {
         }
         self.styles = kept;
         self.explicit = explicit;
+        self.containers.renumber(&place);
         styler.adopt(&mut self.styles);
         styler.live_styles = self.styles.len();
     }
