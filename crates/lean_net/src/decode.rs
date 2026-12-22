@@ -1,0 +1,142 @@
+//! Content-Encoding decoding and size-limited body reading.
+
+use std::io::{self, BufRead, BufReader, Read};
+
+use crate::NetError;
+
+/// Read at most `limit` bytes from `r`. If more data exists, returns `TooLarge`.
+/// Memory never exceeds `limit + 1` bytes of payload plus a small buffer.
+pub(crate) fn read_limited(r: &mut dyn Read, limit: usize) -> Result<Vec<u8>, NetError> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(map_read_error(e)),
+        };
+        if out.len() + n > limit {
+            return Err(NetError::TooLarge { limit });
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+fn map_read_error(e: io::Error) -> NetError {
+    // ureq wraps its own errors inside io::Error.
+    if let Some(inner) = e.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()) {
+        return crate::client::map_ureq_error(inner);
+    }
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => NetError::Timeout,
+        _ => NetError::Protocol(format!("body read failed: {e}")),
+    }
+}
+
+/// Wrap `raw` in decoders for the given `Content-Encoding` header value
+/// (applied in reverse order of listing). Unknown encodings are an error;
+/// `identity` is a no-op.
+pub(crate) fn wrap_decoders<'a>(
+    raw: Box<dyn Read + 'a>,
+    content_encoding: &str,
+) -> Result<Box<dyn Read + 'a>, NetError> {
+    let mut reader = raw;
+    let encs: Vec<String> = content_encoding
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for enc in encs.iter().rev() {
+        reader = match enc.as_str() {
+            "identity" => reader,
+            "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(reader)),
+            "br" => Box::new(brotli_decompressor::Decompressor::new(reader, 8 * 1024)),
+            "deflate" => {
+                // HTTP "deflate" is zlib-wrapped, but some servers send raw deflate.
+                let mut br = BufReader::with_capacity(8 * 1024, reader);
+                let head = br.fill_buf().map_err(map_read_error)?;
+                let zlib = head.len() >= 2
+                    && head[0] & 0x0f == 8
+                    && (u16::from(head[0]) * 256 + u16::from(head[1])) % 31 == 0;
+                if zlib {
+                    Box::new(flate2::bufread::ZlibDecoder::new(br))
+                } else {
+                    Box::new(flate2::bufread::DeflateDecoder::new(br))
+                }
+            }
+            other => {
+                return Err(NetError::Protocol(format!(
+                    "unsupported content-encoding: {other}"
+                )))
+            }
+        };
+    }
+    Ok(reader)
+}
+
+/// Decode a fully buffered body (used for tests and cache-free paths).
+#[cfg(test)]
+pub(crate) fn decode_bytes(data: &[u8], enc: &str, limit: usize) -> Result<Vec<u8>, NetError> {
+    let mut r = wrap_decoders(Box::new(io::Cursor::new(data.to_vec())), enc)?;
+    read_limited(&mut r, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn gzip_zlib_raw_deflate() {
+        let text = b"hello hello hello hello".to_vec();
+        let mut g = GzEncoder::new(Vec::new(), Compression::default());
+        g.write_all(&text).unwrap();
+        assert_eq!(decode_bytes(&g.finish().unwrap(), "gzip", 1000).unwrap(), text);
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(&text).unwrap();
+        assert_eq!(decode_bytes(&z.finish().unwrap(), "deflate", 1000).unwrap(), text);
+        let mut d = DeflateEncoder::new(Vec::new(), Compression::default());
+        d.write_all(&text).unwrap();
+        assert_eq!(decode_bytes(&d.finish().unwrap(), "deflate", 1000).unwrap(), text);
+    }
+
+    #[test]
+    fn brotli_roundtrip() {
+        let text = b"brotli brotli brotli brotli brotli".to_vec();
+        let mut out = Vec::new();
+        {
+            let mut w = brotli::CompressorWriter::new(&mut out, 4096, 5, 20);
+            w.write_all(&text).unwrap();
+        }
+        assert_eq!(decode_bytes(&out, "br", 1000).unwrap(), text);
+    }
+
+    #[test]
+    fn stacked_encodings_and_identity() {
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(b"abc").unwrap();
+        let mut g = GzEncoder::new(Vec::new(), Compression::default());
+        g.write_all(&z.finish().unwrap()).unwrap();
+        // Applied: deflate first, then gzip -> header lists "deflate, gzip".
+        assert_eq!(decode_bytes(&g.finish().unwrap(), "deflate, gzip", 100).unwrap(), b"abc");
+        assert_eq!(decode_bytes(b"xyz", "identity", 100).unwrap(), b"xyz");
+    }
+
+    #[test]
+    fn bomb_is_limited_and_garbage_is_error() {
+        let mut g = GzEncoder::new(Vec::new(), Compression::best());
+        g.write_all(&vec![0u8; 10_000_000]).unwrap();
+        let comp = g.finish().unwrap();
+        assert!(comp.len() < 20_000);
+        assert_eq!(
+            decode_bytes(&comp, "gzip", 1000),
+            Err(NetError::TooLarge { limit: 1000 })
+        );
+        assert!(matches!(decode_bytes(b"not gzip", "gzip", 100), Err(NetError::Protocol(_))));
+        assert!(matches!(decode_bytes(b"x", "compress", 100), Err(NetError::Protocol(_))));
+    }
+}
