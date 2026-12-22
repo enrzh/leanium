@@ -175,16 +175,7 @@ impl Cache {
     /// recompute freshness and return the updated response.
     pub(crate) fn refresh(&mut self, key: &str, not_modified: &[(String, String)], now: SystemTime, now_i: Instant) -> Option<Response> {
         let e = self.map.get_mut(key)?;
-        for (k, v) in not_modified {
-            // Representation metadata and framing stay as stored.
-            if matches!(k.as_str(), "content-length" | "content-encoding" | "content-type" | "content-range" | "transfer-encoding") {
-                continue;
-            }
-            match e.response.headers.iter_mut().find(|(sk, _)| sk == k) {
-                Some(slot) => slot.1 = v.clone(),
-                None => e.response.headers.push((k.clone(), v.clone())),
-            }
-        }
+        merge_not_modified(&mut e.response.headers, not_modified);
         let fresh_for = policy(&e.response.headers, now).map_or(Duration::ZERO, |p| p.fresh_for);
         e.expires = now_i + fresh_for;
         e.validators = Validators::from_headers(&e.response.headers);
@@ -213,10 +204,43 @@ impl Cache {
         }
     }
 
+    /// Drops the entries of `site` (a registrable domain): those stored under that partition and
+    /// those whose URL belongs to it.
+    pub(crate) fn clear_site(&mut self, site: &str) {
+        use crate::profile::{site_of_key, site_of_url};
+        let want = site_of_key(site);
+        let victims: Vec<String> = self
+            .map
+            .iter()
+            .filter(|(k, e)| {
+                let (partition, url) = k.rsplit_once(' ').unwrap_or(("", k));
+                (!partition.is_empty() && site_of_key(partition) == want) || site_of_url(url) == want || site_of_url(&e.response.final_url) == want
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in victims {
+            self.remove(&k);
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.lru.clear();
         self.used = 0;
+    }
+}
+
+/// Merges the headers of a `304` into the stored ones (RFC 9111 3.2): representation metadata
+/// and framing stay as stored.
+pub(crate) fn merge_not_modified(stored: &mut Vec<(String, String)>, not_modified: &[(String, String)]) {
+    for (k, v) in not_modified {
+        if matches!(k.as_str(), "content-length" | "content-encoding" | "content-type" | "content-range" | "transfer-encoding") {
+            continue;
+        }
+        match stored.iter_mut().find(|(sk, _)| sk == k) {
+            Some(slot) => slot.1 = v.clone(),
+            None => stored.push((k.clone(), v.clone())),
+        }
     }
 }
 
