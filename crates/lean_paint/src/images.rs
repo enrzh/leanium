@@ -573,6 +573,24 @@ struct SharedState {
     busy: HashSet<u64>,
 }
 
+/// An image larger than this, in pixels, takes longer to decode than there is
+/// time for in a frame.
+const SLOW: u64 = 1_000_000;
+
+/// An image that is not decoded yet; see
+/// [`Rasterizer::render_draft`](crate::Rasterizer::render_draft).
+#[derive(Clone)]
+pub struct Undecoded {
+    entry: Entry,
+    factor: u32,
+}
+
+impl PartialEq for Undecoded {
+    fn eq(&self, other: &Self) -> bool {
+        self.entry.serial == other.entry.serial && self.factor == other.factor
+    }
+}
+
 /// Failures remembered before starting over; the images may be long gone.
 const MAX_FAILED: usize = 4096;
 
@@ -615,6 +633,23 @@ impl DecodedImages {
 
     pub(crate) fn drawing(&self, entry: &Entry, request: Request) -> Option<Arc<Pixels>> {
         self.form(entry, Form::Drawing(request))
+    }
+
+    /// An image that has to be decoded for a wanted size, if that takes long.
+    pub(crate) fn slow(&self, entry: &Entry, min: (f32, f32)) -> Option<Undecoded> {
+        if u64::from(entry.width) * u64::from(entry.height) <= SLOW || matches!(entry.source, Source::Raw(_)) {
+            return None;
+        }
+        let factor = reduction(entry.width, entry.height, min.0, min.1);
+        let state = self.lock();
+        let known = state.decodes.failed.contains(&entry.serial)
+            || state.decodes.find(entry, &Form::Reduced(factor)).is_some();
+        (!known).then(|| Undecoded { entry: entry.clone(), factor })
+    }
+
+    /// Decodes an image. Returns when it is there, or known to be damaged.
+    pub fn decode(&self, image: &Undecoded) {
+        self.form(&image.entry, Form::Reduced(image.factor));
     }
 
     fn form(&self, entry: &Entry, form: Form) -> Option<Arc<Pixels>> {

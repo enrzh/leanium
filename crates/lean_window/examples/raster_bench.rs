@@ -62,7 +62,7 @@ fn main() {
                     let jobs: Vec<_> = keys.filter_map(|k| scene.job(k, false)).collect();
                     let (count, mut done) = (jobs.len(), 0);
                     let t = Instant::now();
-                    raster.want(jobs);
+                    raster.want(jobs, &Default::default());
                     while done < count {
                         let _ = rx.recv();
                         done += raster.take().len();

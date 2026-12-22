@@ -711,7 +711,7 @@ impl Browser {
     fn leave_tab(&mut self) {
         // Nobody will paint its tiles now.
         self.adopt_layout(self.active);
-        self.shared.raster.want(Vec::new());
+        self.shared.raster.want(Vec::new(), &HashSet::new());
         self.tiles.clear();
         self.focused = false;
         self.pressed = None;
@@ -1298,7 +1298,9 @@ impl Browser {
             if !self.tiles.keep.contains(&key) {
                 continue;
             }
-            self.dirty |= self.gaps != Gaps::default();
+            // One that is here already was painted without its images.
+            let known = self.tiles.cache.contains(&key) || self.tiles.layers.contains_key(&key);
+            self.dirty |= known || self.gaps != Gaps::default();
             if key.is_layer() {
                 self.tiles.layers.insert(key, tile);
             } else {
@@ -1360,7 +1362,7 @@ impl Browser {
                 l.page.want_rows(i.layout, rows);
             }
         }
-        self.shared.raster.want(plan.jobs);
+        self.shared.raster.want(plan.jobs, &plan.keep);
         let keep = plan.keep;
         self.tiles.cache.retain(|k| keep.contains(k));
         self.tiles.layers.retain(|k, _| keep.contains(k));

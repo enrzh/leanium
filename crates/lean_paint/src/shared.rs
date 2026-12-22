@@ -9,7 +9,7 @@ use crate::display_list::DisplayList;
 use crate::fonts::{FontContext, FontId, SharedFont};
 use crate::geometry::{Color, DeviceRect};
 use crate::glyphs::{GlyphCache, SharedFonts};
-use crate::images::{DecodedImages, Entry, ImageId, ImageStore, Images, Pixels};
+use crate::images::{DecodedImages, Entry, ImageId, ImageStore, Images, Pixels, Undecoded};
 use crate::raster::{paint, RenderError};
 use crate::svg::Request;
 use std::cell::RefCell;
@@ -101,6 +101,8 @@ impl RasterAssets {
 struct SharedImages<'a> {
     entries: &'a [(ImageId, Entry)],
     decoded: &'a DecodedImages,
+    /// Large images that were left out, if they may be.
+    missing: Option<RefCell<Vec<Undecoded>>>,
 }
 
 impl SharedImages<'_> {
@@ -121,7 +123,17 @@ impl Images for SharedImages<'_> {
         self.decoded.budget()
     }
     fn pixels(&self, id: ImageId, min: (f32, f32)) -> Option<Arc<Pixels>> {
-        self.decoded.pixels(self.entry(id)?, min)
+        let entry = self.entry(id)?;
+        if let Some(missing) = &self.missing {
+            if let Some(image) = self.decoded.slow(entry, min) {
+                let mut missing = missing.borrow_mut();
+                if !missing.contains(&image) {
+                    missing.push(image);
+                }
+                return None;
+            }
+        }
+        self.decoded.pixels(entry, min)
     }
     fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>> {
         self.decoded.drawing(self.entry(id)?, request)
@@ -159,15 +171,43 @@ impl Rasterizer {
         background: Color,
         region: DeviceRect,
     ) -> Result<Pixmap, RenderError> {
+        self.render(list, assets, scale, background, region, None).map(|r| r.0)
+    }
+
+    /// The same, but leaves out large images that are not decoded yet, and
+    /// returns them. After [`DecodedImages::decode`], which any thread can
+    /// call, the region has to be painted again.
+    pub fn render_draft(
+        &self,
+        list: &DisplayList,
+        assets: &RasterAssets,
+        scale: f32,
+        background: Color,
+        region: DeviceRect,
+    ) -> Result<(Pixmap, Vec<Undecoded>), RenderError> {
+        self.render(list, assets, scale, background, region, Some(RefCell::default()))
+    }
+
+    fn render(
+        &self,
+        list: &DisplayList,
+        assets: &RasterAssets,
+        scale: f32,
+        background: Color,
+        region: DeviceRect,
+        missing: Option<RefCell<Vec<Undecoded>>>,
+    ) -> Result<(Pixmap, Vec<Undecoded>), RenderError> {
         let images = SharedImages {
             entries: &assets.images,
             decoded: &self.images,
+            missing,
         };
         let fonts = SharedFonts {
             fonts: &assets.fonts,
             glyphs: &self.glyphs,
         };
-        paint(list, &images, &fonts, scale, background, region)
+        let painted = paint(list, &images, &fonts, scale, background, region)?;
+        Ok((painted, images.missing.map(RefCell::into_inner).unwrap_or_default()))
     }
 
     /// Bytes in the glyph cache.

@@ -50,7 +50,7 @@ pub use fonts::{
     GenericFamily,
 };
 pub use geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
-pub use images::{DecodedImages, ImageError, ImageId, ImageMemory, ImageStore};
+pub use images::{DecodedImages, ImageError, ImageId, ImageMemory, ImageStore, Undecoded};
 pub use raster::{encode_png, render, render_region, RenderError};
 pub use reclaim::{FontReclaim, ImageReclaim};
 pub use shape::{visual_order, BaseDirection, Glyph, ShapeOptions, ShapedRun};
