@@ -353,11 +353,21 @@ impl Source for (&Matched, &Lists) {
 
 // ----- sharing -----
 
-/// Finds an equal value that already exists.
-struct Pool<T>(HashMap<u64, Vec<Rc<T>>>);
+/// Finds an equal value that already exists. The last answer is kept, because
+/// groups that nothing was set in come again and again.
+struct Pool<T>(HashMap<u64, Vec<Rc<T>>>, Option<Rc<T>>);
 
 impl<T: Field + PartialEq> Pool<T> {
     fn intern(&mut self, rc: Rc<T>) -> Rc<T> {
+        if self.1.as_ref().is_some_and(|last| Rc::ptr_eq(last, &rc)) {
+            return rc;
+        }
+        let rc = self.find(rc);
+        self.1 = Some(rc.clone());
+        rc
+    }
+
+    fn find(&mut self, rc: Rc<T>) -> Rc<T> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         rc.feed(&mut h);
         let same = self.0.entry(h.finish()).or_default();
@@ -386,11 +396,11 @@ struct Pools {
 impl Pools {
     fn new() -> Self {
         Pools {
-            text: Pool(HashMap::new()),
-            layout: Pool(HashMap::new()),
-            visual: Pool(HashMap::new()),
-            rare: Pool(HashMap::new()),
-            custom: Pool(HashMap::new()),
+            text: Pool(HashMap::new(), None),
+            layout: Pool(HashMap::new(), None),
+            visual: Pool(HashMap::new(), None),
+            rare: Pool(HashMap::new(), None),
+            custom: Pool(HashMap::new(), None),
             styles: HashMap::new(),
         }
     }
