@@ -56,5 +56,6 @@ pub use reclaim::{FontReclaim, ImageReclaim};
 pub use shape::{visual_order, BaseDirection, Glyph, ShapeOptions, ShapedRun};
 pub use shared::{RasterAssets, Rasterizer};
 pub use svg::{InlineSvg, IntrinsicSize};
+pub use canvas::recycle;
 pub use tiny_skia::Pixmap;
 pub use webfont::{parse_unicode_range, unpack_font, FontError, FontFace, FontFaceStyle};
