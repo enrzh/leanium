@@ -1465,6 +1465,50 @@ mod tests {
     }
 
     #[test]
+    fn dns_cache_is_bounded_and_drops_the_oldest_not_everything() {
+        let counters = Arc::new(Counters::default());
+        let r = CachingResolver::new(Duration::from_secs(60), counters.clone(), None);
+        let cfg = ureq::Agent::config_builder().build();
+        let uri = |i: u32| -> Uri { format!("http://10.{}.{}.1:80/", i / 250, i % 250).parse().unwrap() };
+        for i in 0..700 {
+            r.resolve(&uri(i), &cfg, background_timeout(None)).unwrap();
+            assert!(r.len() <= DNS_CACHE_MAX, "{} entries after {i} lookups", r.len());
+        }
+        // The recent hosts are still cached (a flush of everything would have lost them) ...
+        let before = counters.dns_cache_hits.load(Ordering::Relaxed);
+        for i in 690..700 {
+            r.resolve(&uri(i), &cfg, background_timeout(None)).unwrap();
+        }
+        assert_eq!(counters.dns_cache_hits.load(Ordering::Relaxed) - before, 10);
+        // ... the old ones are gone, and the cache can be emptied on demand.
+        let before = counters.dns_lookups.load(Ordering::Relaxed);
+        r.resolve(&uri(0), &cfg, background_timeout(None)).unwrap();
+        assert_eq!(counters.dns_lookups.load(Ordering::Relaxed) - before, 1);
+        r.clear();
+        assert_eq!(r.len(), 0);
+    }
+
+    #[test]
+    fn permits_enforce_both_limits_and_release_on_drop() {
+        let l = Limits::new(2, 3, Arc::new(Counters::default()));
+        let a1 = l.try_reserve("a").unwrap();
+        let _a2 = l.try_reserve("a").unwrap();
+        assert_eq!(l.try_reserve("a").err(), Some(Full::Host));
+        let _b1 = l.try_reserve("b").unwrap();
+        assert_eq!(l.try_reserve("b").err(), Some(Full::Total));
+        assert_eq!(l.live(), 3);
+        drop(a1);
+        let _b2 = l.try_reserve("b").unwrap();
+        assert!(l.reserve_wait("c", Duration::from_millis(30)).is_none());
+        // A waiter is woken by a release on another thread.
+        let l2 = l.clone();
+        let h = thread::spawn(move || l2.reserve_wait("c", Duration::from_secs(5)).is_some());
+        thread::sleep(Duration::from_millis(30));
+        drop(_a2);
+        assert!(h.join().unwrap());
+    }
+
+    #[test]
     fn tls_config_builds_with_resumption_and_alpn() {
         let tls = LeanTls::new(Arc::new(Counters::default()));
         let cfg = tls.config().unwrap();

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use lean_net::{Client, ClientConfig, NetError, NetProtocol, Request};
+use lean_mem as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -637,10 +638,64 @@ fn idle_connection_is_closed_and_reopened() {
     let srv = start(Config::h2(|s| Reply::ok(s.path.as_bytes())));
     let c = srv.client_with(ClientConfig { h2_idle_timeout: Duration::from_millis(200), ..ClientConfig::default() });
     c.fetch(&Request::get(srv.url("/a"))).unwrap();
+    // The HTTP/2 connection counts against the connection limits while it lives ...
+    assert_eq!(c.live_connections(), 1);
     std::thread::sleep(Duration::from_millis(700));
+    // ... and its permit is gone when it was closed.
+    assert_eq!(c.live_connections(), 0);
     c.fetch(&Request::get(srv.url("/b"))).unwrap();
     assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
     assert_eq!(c.stats().h2_connections, 2);
+    assert!(c.stats().peak_total_connections <= 1);
+}
+
+#[test]
+fn trimming_closes_an_idle_h2_connection_but_never_one_with_a_stream() {
+    let srv = start(Config::h2(|s| {
+        let mut r = Reply::ok(s.path.as_bytes());
+        if s.path == "/slow" {
+            r.delay = Duration::from_millis(600);
+        }
+        r
+    }));
+    let c = std::sync::Arc::new(srv.client());
+    c.fetch(&Request::get(srv.url("/a"))).unwrap();
+    let busy = {
+        let (c, u) = (c.clone(), srv.url("/slow"));
+        std::thread::spawn(move || c.fetch(&Request::get(u)).map(|r| r.body))
+    };
+    std::thread::sleep(Duration::from_millis(150));
+    // A stream is open: even Critical leaves the connection alone.
+    assert_eq!(c.trim_idle(lean_mem::MemoryPressure::Critical), 0);
+    assert_eq!(busy.join().unwrap().unwrap(), b"/slow");
+    assert_eq!(c.trim_idle(lean_mem::MemoryPressure::Critical), 1);
+    // The connection winds down on the runtime thread (GOAWAY, close); its permit goes with it.
+    let t = Instant::now();
+    while c.live_connections() > 0 {
+        assert!(t.elapsed() < Duration::from_secs(3), "connection still counted");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The next request opens a new connection.
+    c.fetch(&Request::get(srv.url("/b"))).unwrap();
+    assert_eq!(c.stats().h2_connections, 2);
+}
+
+#[test]
+fn an_http1_origin_found_by_the_probe_counts_as_one_connection() {
+    let srv = start(Config::h1_only(|s| Reply::ok(s.path.as_bytes())));
+    let c = srv.client_with(ClientConfig { max_connections_per_host: 1, ..ClientConfig::default() });
+    c.preconnect(&srv.url("/"));
+    let t = Instant::now();
+    while c.stats().alpn_http1 == 0 {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!((c.live_connections(), c.parked_connections()), (1, 1));
+    // The parked probe connection is the one the request takes: nothing else is opened.
+    let reqs: Vec<Request> = (0..4).map(|i| Request::get(srv.url(&format!("/m{i}")))).collect();
+    assert!(c.fetch_many(&reqs, 4).iter().all(|r| r.is_ok()));
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+    assert!(c.stats().peak_host_connections <= 1);
 }
 
 #[test]
