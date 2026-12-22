@@ -72,7 +72,17 @@ pub fn page(html: &str) -> Page {
 }
 
 pub fn raw(html: &str) -> Page {
-    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    lay_out(lean_dom::parse_html(html.as_bytes(), None))
+}
+
+/// Like [`page`], with shadow trees from `<template shadowrootmode>`.
+pub fn shadow_page(html: &str) -> Page {
+    lay_out(crate::random::with_shadow_trees(&format!(
+        "<!DOCTYPE html><style>body{{margin:0;font:16px/20px sans-serif}}</style><body>{html}"
+    )))
+}
+
+fn lay_out(doc: Document) -> Page {
     let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
     let size = Size::new(800.0, 600.0);
     let out = layout_document(&doc, &styles, &fonts(), &Pictures, size);
@@ -81,11 +91,15 @@ pub fn raw(html: &str) -> Page {
 
 impl Page {
     fn node(&self, id: &str) -> NodeId {
-        let root = self.doc.document_element().unwrap();
-        self.doc
-            .descendants(root)
-            .find(|n| self.doc.attr(*n, lean_dom::atoms::ID) == Some(id))
-            .unwrap_or_else(|| panic!("no element {id}"))
+        let named = |n: &NodeId| self.doc.attr(*n, lean_dom::atoms::ID) == Some(id);
+        let mut trees = vec![self.doc.root()];
+        while let Some(tree) = trees.pop() {
+            if let Some(n) = self.doc.descendants(tree).find(named) {
+                return n;
+            }
+            trees.extend(self.doc.descendants(tree).filter_map(|n| self.doc.shadow_root(n)));
+        }
+        panic!("no element {id}")
     }
     fn rect(&self, id: &str) -> Rect {
         self.out
@@ -900,6 +914,96 @@ fn fixed_boxes_stay_in_view() {
         _ => None,
     });
     assert_eq!(y, Some(0.0));
+}
+
+// ----- shadow trees -----
+
+#[test]
+fn boxes_follow_the_flat_tree() {
+    for mode in ["open", "closed"] {
+        let p = shadow_page(&format!(
+            "<div id=h><template shadowrootmode={mode}><style>p{{margin:0}} ::slotted(b){{display:block;height:30px}}</style>
+             <p id=top>top</p><slot name=n></slot><p id=mid>mid</p><slot><i id=none>fallback</i></slot><slot name=empty><i id=some>fallback</i></slot></template>
+             <u>light</u><b slot=n id=n>named</b><b slot=missing id=lost>lost</b></div>"
+        ));
+        assert_eq!(p.lines(), ["top", "named", "mid", "lightfallback"], "{mode}");
+        p.at("top", [0.0, 0.0, 800.0, 20.0]);
+        p.at("n", [0.0, 20.0, 800.0, 30.0]);
+        p.at("mid", [0.0, 50.0, 800.0, 20.0]);
+        assert!(p.out.node_rect(p.node("lost")).is_none());
+        assert!(p.out.node_rect(p.node("none")).is_none());
+        assert!(p.out.node_rect(p.node("some")).is_some());
+    }
+}
+
+#[test]
+fn hosts_and_slots_without_boxes() {
+    // The items of the flexible box come from three trees.
+    let p = shadow_page(
+        "<div style='display:flex'><x-a style='display:contents'><template shadowrootmode=open>
+         <div id=a style='width:10px'></div><slot></slot></template><x-b id=b style='width:20px'></x-b>
+         <x-c style='display:contents'><template shadowrootmode=open><div id=c style='width:30px'></div></template></x-c></x-a></div>
+         <x-d><template shadowrootmode=open><slot id=s style='display:block;padding:5px'></slot></template><div id=d></div></x-d>",
+    );
+    p.at("a", [0.0, 0.0, 10.0, 0.0]);
+    p.at("b", [10.0, 0.0, 20.0, 0.0]);
+    p.at("c", [30.0, 0.0, 30.0, 0.0]);
+    p.at("s", [0.0, 0.0, 800.0, 10.0]);
+    p.at("d", [5.0, 5.0, 790.0, 0.0]);
+}
+
+#[test]
+fn counters_and_list_numbers_follow_the_flat_tree() {
+    // The slot turns the light children around.
+    let p = shadow_page(
+        "<style>i{counter-increment:x} i::before{content:counter(x)}</style>
+         <div style='counter-reset:x'><template shadowrootmode=open><slot name=b></slot><slot></slot></template><i>a</i><i slot=b>b</i></div>",
+    );
+    assert_eq!(p.lines(), ["1b2a"]);
+    let p = shadow_page(
+        "<div><template shadowrootmode=open><ol style='list-style-position:inside'><li>x</li><slot name=b></slot><slot></slot></ol></template><li>a</li><li slot=b>b</li></div>",
+    );
+    assert_eq!(p.lines(), ["1. x", "2. b", "3. a"]);
+}
+
+/// Shadow roots in each other's trees: every flat answer is deep.
+#[test]
+fn hosts_nested_10000_deep() {
+    let mut doc = lean_dom::parse_html(b"<!DOCTYPE html><body>", None);
+    let mut at = doc.last_child(doc.document_element().unwrap()).unwrap();
+    let mut last = at;
+    for _ in 0..10_000 {
+        let host = doc.create_element("div");
+        doc.append_child(at, host).unwrap();
+        last = host;
+        at = doc.attach_shadow(host, Default::default()).unwrap();
+    }
+    doc.update_slots();
+    let cx = lean_style::StyleContext::new(800.0, 600.0);
+    let sheets = lean_style::collect_sheets(&doc, &cx);
+    let mut scoped = lean_style::ScopedSheets::new();
+    scoped.collect(&doc, &cx, None);
+    let mut styles = lean_style::compute_styles_with(&doc, &cx.clone().with_shadow(&scoped), &sheets);
+    let size = Size::new(800.0, 600.0);
+    let mut out = layout_document(&doc, &styles, &fonts(), &Pictures, size);
+    let all = Rect::new(0.0, 0.0, 800.0, 600.0);
+    out.display_list(&fonts(), all);
+    out.hit_test(&doc, &fonts(), all, lean_paint::Point::new(9.0, 9.0));
+
+    let text = doc.create_text("text");
+    doc.append_child(last, text).unwrap();
+    let inside = doc.shadow_root(last).unwrap();
+    let new = doc.create_element("slot");
+    doc.append_child(inside, new).unwrap();
+    doc.update_slots();
+    let changes = [
+        lean_style::StyleChange::Inserted { node: text },
+        lean_style::StyleChange::Inserted { node: new },
+    ];
+    scoped.update(&doc, &cx, &changes, None);
+    let result = styles.restyle(&doc, &cx.clone().with_shadow(&scoped), &sheets, &changes);
+    out.update(&doc, &styles, &fonts(), &Pictures, &Change::list(&changes, &result));
+    out.display_list(&fonts(), all);
 }
 
 // ----- robustness -----

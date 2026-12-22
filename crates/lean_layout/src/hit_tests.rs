@@ -4,7 +4,7 @@ use lean_dom::NodeId;
 use lean_paint::{Command, Point, Rect};
 use lean_style::Cursor;
 
-use crate::tests::{fonts, page, Page};
+use crate::tests::{fonts, page, shadow_page, Page};
 use crate::{HitResult, TextPosition, View};
 
 const VIEW: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
@@ -36,6 +36,39 @@ fn fills(p: &Page, view: Rect, red: u8) -> Vec<Rect> {
         _ => None,
     };
     list.commands().iter().filter_map(of).collect()
+}
+
+#[test]
+fn crosses_shadow_boundaries() {
+    let p = shadow_page(
+        "<a id=link href=x style='display:block'><div id=host><template shadowrootmode=closed>
+         <div id=box style='height:40px;overflow:auto'><p id=in style='margin:0;height:100px'>inside</p></div>
+         <div id=low style='height:40px'><slot></slot></div></template><b id=light>slotted</b></div></a><p style='margin:0'>after",
+    );
+    let trees = |id: &str| {
+        let host = find(&p, "host");
+        let root = p.doc.shadow_root(host).unwrap();
+        let mut all = p.doc.descendants(root).chain(p.doc.descendants(host));
+        all.find(|n| p.doc.attr_by_name(*n, "id") == Some(id)).unwrap()
+    };
+    // The innermost element, whatever tree it is in, and the link around it.
+    for (y, id) in [(10.0, "in"), (45.0, "light"), (75.0, "low")] {
+        let h = hit(&p, 5.0, y);
+        assert_eq!(h.node, trees(id));
+        assert_eq!(h.link_href_node, Some(find(&p, "link")), "{id}");
+    }
+    assert_eq!(hit(&p, 5.0, 10.0).scroll_node, Some(trees("box")));
+    assert_eq!(hit(&p, 5.0, 45.0).scroll_node, None);
+    let boxes: Vec<NodeId> = p.out.scroll_boxes().iter().map(|b| b.node).collect();
+    assert_eq!(boxes, [trees("box")]);
+    // From a shadow tree over a slotted child to the text behind the host.
+    let from = hit(&p, 1.0, 10.0).text_offset.unwrap();
+    let to = hit(&p, 30.0, 90.0).text_offset.unwrap();
+    assert_eq!(p.doc.text(from.node), Some("inside"));
+    let rects = p.out.selection_rects(&p.doc, &fonts(), from, to);
+    let lines: Vec<f32> = rects.iter().map(|r| r.y).collect();
+    assert_eq!(lines, [0.0, 40.0, 80.0]);
+    assert_eq!(p.out.selection_rects(&p.doc, &fonts(), to, from), rects);
 }
 
 #[test]
