@@ -1,0 +1,347 @@
+//! The `html5ever` tree sink: applies the tree builder's calls to a [`Document`].
+
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+
+use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode as ParserQuirks, TreeSink};
+use html5ever::tendril::StrTendril;
+use html5ever::{Attribute, ExpandedName, LocalName, QualName};
+
+use crate::atom::Atom;
+use crate::document::{Doctype, Document, Namespace, NodeId, QuirksMode};
+use crate::parse::ParseLimits;
+
+/// What the parser holds for each node it still refers to: the id, plus the
+/// element name in the parser's own types so that `elem_name` is free.
+#[derive(Clone)]
+pub(crate) struct Handle {
+    pub id: NodeId,
+    pub ns: html5ever::Namespace,
+    pub local: LocalName,
+}
+
+impl Handle {
+    fn unnamed(id: NodeId) -> Handle {
+        Handle {
+            id,
+            ns: html5ever::Namespace::default(),
+            local: LocalName::default(),
+        }
+    }
+}
+
+/// Units of work (see [`ParseLimits::max_work_per_byte`]) for making a node.
+const NODE_WORK: u64 = 64;
+/// The same for each attribute, besides one unit per byte of its value.
+const ATTRIBUTE_WORK: u64 = 16;
+
+/// Added to the work when there are too many nodes: more than any budget.
+pub(crate) const TOO_MANY_NODES: u64 = 1 << 62;
+
+pub(crate) struct Sink {
+    pub doc: RefCell<Document>,
+    /// The node the parser treats as the document: the document node, or a
+    /// scratch fragment when parsing a fragment.
+    pub root: NodeId,
+    /// The context element of a fragment.
+    pub context: Option<NodeId>,
+    /// Work done so far. The tree builder's walks over its lists show up here
+    /// because they ask for the name or identity of every entry.
+    pub work: Cell<u64>,
+    /// The element whose name was asked for last.
+    pub last_named: Cell<NodeId>,
+    /// Reused by the guard's checks.
+    pub scratch: RefCell<Vec<Handle>>,
+    nodes: Cell<usize>,
+    max_nodes: usize,
+    max_attributes: usize,
+    max_attribute_bytes: usize,
+    /// Attributes left out so far.
+    pub dropped: Cell<bool>,
+    names: NameCache,
+}
+
+/// Remembers the atoms of the names seen last, which are few in any document.
+struct NameCache(RefCell<[(LocalName, Atom); NameCache::SIZE]>);
+
+impl NameCache {
+    const SIZE: usize = 64;
+
+    /// The atom for a name of the parser.
+    #[inline]
+    fn atom(&self, doc: &mut Document, name: &LocalName) -> Atom {
+        let slot = &mut self.0.borrow_mut()[name.get_hash() as usize % Self::SIZE];
+        if slot.0 != *name {
+            *slot = (name.clone(), doc.intern(name));
+        }
+        slot.1
+    }
+}
+
+fn namespace(ns: &html5ever::Namespace) -> Namespace {
+    if *ns == html5ever::ns!(html) {
+        Namespace::Html
+    } else {
+        Namespace::from_url(ns).unwrap_or_default()
+    }
+}
+
+fn or_unlimited(limit: usize) -> usize {
+    if limit == 0 {
+        usize::MAX
+    } else {
+        limit
+    }
+}
+
+impl Sink {
+    pub fn new(doc: Document, root: NodeId, context: Option<NodeId>, limits: &ParseLimits) -> Sink {
+        Sink {
+            doc: RefCell::new(doc),
+            root,
+            context,
+            work: Cell::new(0),
+            last_named: Cell::new(root),
+            scratch: RefCell::default(),
+            nodes: Cell::new(0),
+            max_nodes: or_unlimited(limits.max_nodes),
+            max_attributes: or_unlimited(limits.max_attributes).min(u16::MAX as usize),
+            max_attribute_bytes: or_unlimited(limits.max_attribute_bytes),
+            dropped: Cell::new(false),
+            names: NameCache(RefCell::new(std::array::from_fn(|_| Default::default()))),
+        }
+    }
+
+    #[inline]
+    pub fn charge(&self, units: u64) {
+        self.work.set(self.work.get() + units);
+    }
+
+    pub fn too_many_nodes(&self) -> bool {
+        self.work.get() & TOO_MANY_NODES != 0
+    }
+
+    fn count_node(&self) {
+        let n = self.nodes.get() + 1;
+        self.nodes.set(n);
+        self.charge(NODE_WORK);
+        if n > self.max_nodes {
+            // The guard has only one number to look at.
+            self.work.set(self.work.get() | TOO_MANY_NODES);
+        }
+    }
+
+    /// Applies the limits to the attributes of a new element.
+    fn limit_attributes(&self, attrs: &mut Vec<Attribute>) {
+        let size = |a: &Attribute| a.name.local.len() + a.value.len();
+        let bytes: usize = attrs.iter().map(size).sum();
+        self.charge(attrs.len() as u64 * ATTRIBUTE_WORK + bytes as u64);
+        if attrs.len() > self.max_attributes || bytes > self.max_attribute_bytes {
+            self.dropped.set(true);
+            attrs.truncate(self.max_attributes);
+            let mut left = self.max_attribute_bytes;
+            attrs.retain(|a| match left.checked_sub(size(a)) {
+                Some(rest) => {
+                    left = rest;
+                    true
+                }
+                None => false,
+            });
+        }
+    }
+
+    /// Inserts before `reference`, or at the end, merging adjacent text.
+    fn insert(&self, parent: NodeId, child: NodeOrText<Handle>, reference: Option<NodeId>) {
+        let doc = &mut *self.doc.borrow_mut();
+        let child = match child {
+            NodeOrText::AppendNode(h) => {
+                // The parser may move nodes that already have a parent.
+                doc.unlink(h.id);
+                h.id
+            }
+            NodeOrText::AppendText(text) => {
+                let before = match reference {
+                    Some(r) => doc.prev_sibling(r),
+                    None => doc.last_child(parent),
+                };
+                if let Some(t) = before.filter(|&n| doc.is_text(n)) {
+                    // Cannot fail: `t` is a live text node.
+                    let _ = doc.append_text(t, &text);
+                    return;
+                }
+                self.count_node();
+                doc.create_text(&text)
+            }
+        };
+        doc.link(parent, child, reference);
+    }
+}
+
+impl TreeSink for Sink {
+    type Handle = Handle;
+    type Output = Document;
+    type ElemName<'a> = ExpandedName<'a>;
+
+    fn finish(self) -> Document {
+        self.doc.into_inner()
+    }
+
+    fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+    fn get_document(&self) -> Handle {
+        Handle::unnamed(self.root)
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Handle) -> ExpandedName<'a> {
+        self.work.set(self.work.get() + 1);
+        self.last_named.set(target.id);
+        ExpandedName {
+            ns: &target.ns,
+            local: &target.local,
+        }
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        mut attrs: Vec<Attribute>,
+        flags: ElementFlags,
+    ) -> Handle {
+        self.count_node();
+        if !attrs.is_empty() {
+            self.limit_attributes(&mut attrs);
+        }
+        let doc = &mut *self.doc.borrow_mut();
+        let tag = self.names.atom(doc, &name.local);
+        let id = doc.create_element_ns(namespace(&name.ns), tag);
+        doc.init_attrs(
+            id,
+            attrs
+                .iter()
+                .map(|a| (namespace(&a.name.ns), &a.name.local, &*a.value)),
+            |doc, name| self.names.atom(doc, name),
+        );
+        if flags.mathml_annotation_xml_integration_point {
+            doc.mark_integration_point(id);
+        }
+        Handle {
+            id,
+            ns: name.ns,
+            local: name.local,
+        }
+    }
+
+    fn create_comment(&self, text: StrTendril) -> Handle {
+        self.count_node();
+        Handle::unnamed(self.doc.borrow_mut().create_comment(&text))
+    }
+
+    /// The HTML parser never produces processing instructions; keep the data
+    /// as a comment, as HTML does for `<?...>`.
+    fn create_pi(&self, target: StrTendril, data: StrTendril) -> Handle {
+        Handle::unnamed(
+            self.doc
+                .borrow_mut()
+                .create_comment(&format!("?{target} {data}")),
+        )
+    }
+
+    fn append(&self, parent: &Handle, child: NodeOrText<Handle>) {
+        self.insert(parent.id, child, None);
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Handle,
+        prev_element: &Handle,
+        child: NodeOrText<Handle>,
+    ) {
+        let parent = self.doc.borrow().parent(element.id);
+        match parent {
+            Some(p) => self.insert(p, child, Some(element.id)),
+            None => self.insert(prev_element.id, child, None),
+        }
+    }
+
+    fn append_before_sibling(&self, sibling: &Handle, child: NodeOrText<Handle>) {
+        let parent = self.doc.borrow().parent(sibling.id);
+        if let Some(p) = parent {
+            self.insert(p, child, Some(sibling.id));
+        }
+    }
+
+    fn append_doctype_to_document(&self, name: StrTendril, public: StrTendril, system: StrTendril) {
+        if self.root != NodeId::DOCUMENT {
+            return;
+        }
+        let doc = &mut *self.doc.borrow_mut();
+        let id = doc.create_doctype(Doctype {
+            name: name.into(),
+            public_id: public.into(),
+            system_id: system.into(),
+        });
+        doc.link(NodeId::DOCUMENT, id, None);
+    }
+
+    fn get_template_contents(&self, target: &Handle) -> Handle {
+        Handle::unnamed(
+            self.doc
+                .borrow()
+                .template_contents(target.id)
+                .unwrap_or(target.id),
+        )
+    }
+
+    fn same_node(&self, x: &Handle, y: &Handle) -> bool {
+        self.work.set(self.work.get() + 1);
+        x.id == y.id
+    }
+
+    fn set_quirks_mode(&self, mode: ParserQuirks) {
+        if self.root != NodeId::DOCUMENT {
+            return;
+        }
+        self.doc.borrow_mut().set_quirks_mode(match mode {
+            ParserQuirks::Quirks => QuirksMode::Quirks,
+            ParserQuirks::LimitedQuirks => QuirksMode::LimitedQuirks,
+            ParserQuirks::NoQuirks => QuirksMode::NoQuirks,
+        });
+    }
+
+    fn add_attrs_if_missing(&self, target: &Handle, attrs: Vec<Attribute>) {
+        let doc = &mut *self.doc.borrow_mut();
+        for a in attrs {
+            // Each lookup walks the attributes there are, and so does storing.
+            let present = doc.attrs(target.id).len();
+            self.charge(present as u64 / 2 + ATTRIBUTE_WORK + a.value.len() as u64);
+            if present >= self.max_attributes || a.value.len() > self.max_attribute_bytes {
+                self.dropped.set(true);
+                continue;
+            }
+            let (ns, name) = (namespace(&a.name.ns), doc.intern(&a.name.local));
+            if doc.attr_ns(target.id, ns, name).is_none() {
+                // Cannot fail: the parser only passes live elements.
+                let _ = doc.set_attr_ns(target.id, ns, name, &a.value);
+            }
+        }
+    }
+
+    fn remove_from_parent(&self, target: &Handle) {
+        self.doc.borrow_mut().unlink(target.id);
+    }
+
+    fn reparent_children(&self, node: &Handle, new_parent: &Handle) {
+        self.doc
+            .borrow_mut()
+            .reparent_children(node.id, new_parent.id);
+    }
+
+    fn is_mathml_annotation_xml_integration_point(&self, target: &Handle) -> bool {
+        self.doc.borrow().is_integration_point(target.id)
+    }
+
+    /// Shadow roots are not supported yet; such templates stay templates.
+    fn allow_declarative_shadow_roots(&self, _intended_parent: &Handle) -> bool {
+        false
+    }
+}

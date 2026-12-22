@@ -221,7 +221,7 @@ fn depth_cap_reparents_without_losing_nodes() {
     let c = parse_html_limited(
         b"<div><div><div><p>1</p><p>2</p><span>3</span></div></div></div>",
         &ParseOptions::default(),
-        &ParseLimits { max_depth: 4 },
+        &ParseLimits { max_depth: 4, ..Default::default() },
     );
     assert_eq!(
         serialize(&c, c.root()),
@@ -231,7 +231,7 @@ fn depth_cap_reparents_without_losing_nodes() {
     let off = parse_html_limited(
         src.as_bytes(),
         &ParseOptions::default(),
-        &ParseLimits { max_depth: 0 },
+        &ParseLimits { max_depth: 0, ..Default::default() },
     );
     assert_eq!(off.descendants(off.root()).last().map(|n| off.ancestors(n).count()), Some(2002));
     // Fragments obey the limit too.

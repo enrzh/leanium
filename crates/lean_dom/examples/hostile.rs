@@ -30,7 +30,7 @@ fn main() {
         ("tags with 2k attributes", counted(&|_| format!("<a{}>", (0..2000).map(|i| format!(" a{i}")).collect::<String>()))),
         ("b with 200 attributes", counted(&|j| format!("<b x={j}{}>", (0..200).map(|i| format!(" a{i}")).collect::<String>()))),
         ("html attributes", counted(&|i| format!("<html a{i}>"))),
-        ("reconstructed big attribute", format!("<b title='{}'>{}", "x".repeat(N / 2), "<p>".repeat(N / 6))),
+        ("reconstructed big attribute", format!("<p><b title='{}'>{}", "x".repeat(N / 2), "<p>".repeat(N / 6))),
         ("big attribute value", format!("<a title='{}'>", "x y ".repeat(N / 4))),
         ("giant text", fill("lorem ipsum ")),
         ("giant comment", format!("<!--{}", fill("a b=c "))),

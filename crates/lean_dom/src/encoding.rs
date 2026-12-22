@@ -4,7 +4,7 @@
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252, X_USER_DEFINED};
 
 /// How far into the document a `<meta>` declaration may be, per the HTML spec.
-const PRESCAN_BYTES: usize = 1024;
+pub(crate) const PRESCAN_BYTES: usize = 1024;
 
 /// Returns the encoding and the length of the byte order mark to skip.
 pub(crate) fn detect(bytes: &[u8], hint: Option<&str>) -> (&'static Encoding, usize) {

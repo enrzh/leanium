@@ -4,11 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU32;
 
+use lean_sys::PageVec;
+
 use crate::atom::{atoms, Atom, Interner, MAX_ATOMS};
 use crate::iter::{Ancestors, Children, Descendants, SiblingIndexer};
 use crate::mutation::{Mutation, MutationKind};
+use crate::parse::ParseReport;
 use crate::storage::{SlicePool, Span, StrArena};
-use lean_sys::PageVec;
 
 /// Index of a node in its [`Document`].
 ///
@@ -323,6 +325,7 @@ pub struct Document {
     tracking: bool,
     mutations: Vec<Mutation>,
     max_depth: usize,
+    report: ParseReport,
 }
 
 /// Default for [`Document::max_depth`]: elements nested deeper than this are
@@ -361,6 +364,7 @@ impl Document {
             tracking: false,
             mutations: Vec::new(),
             max_depth: DEFAULT_MAX_DEPTH,
+            report: ParseReport::default(),
         }
     }
 
@@ -538,6 +542,16 @@ impl Document {
 
     pub(crate) fn set_scripting_enabled(&mut self, on: bool) {
         self.scripting = on;
+    }
+
+    /// What the limits did to the parse that made this document. See
+    /// [`ParseLimits`](crate::ParseLimits).
+    pub fn parse_report(&self) -> ParseReport {
+        self.report
+    }
+
+    pub(crate) fn set_parse_report(&mut self, report: ParseReport) {
+        self.report = report;
     }
 
     /// Number of live nodes, including the document node and nodes that are
@@ -1148,23 +1162,27 @@ impl Document {
     }
 
     /// Sets the attributes of a new element in one step, so the attribute
-    /// block is allocated once at its exact size. Names must be distinct.
-    pub(crate) fn init_attrs<'a>(
+    /// block is allocated once at its exact size. Names must be distinct;
+    /// `name_of` turns the parser's names into atoms.
+    pub(crate) fn init_attrs<'a, N>(
         &mut self,
         id: NodeId,
-        attrs: impl ExactSizeIterator<Item = (Namespace, &'a str, &'a str)>,
+        attrs: impl ExactSizeIterator<Item = (Namespace, N, &'a str)>,
+        mut name_of: impl FnMut(&mut Document, N) -> Atom,
     ) {
-        if attrs.len() == 0 {
+        let len = attrs.len().min(u16::MAX as usize);
+        if len == 0 {
             return;
         }
         let Ok(e) = self.element_slot(id) else { return };
-        let mut slots = Vec::with_capacity(attrs.len());
-        for (ns, name, value) in attrs.take(u16::MAX as usize) {
-            let name = self.interner.intern(name);
-            slots.push(self.store_attr(e, AttrSlot::key(ns, name), value));
+        let start = self.attrs.alloc(len);
+        for (i, (ns, name, value)) in attrs.take(len).enumerate() {
+            let name = name_of(self, name);
+            let slot = self.store_attr(e, AttrSlot::key(ns, name), value);
+            self.attrs.get_mut(start, len as u16)[i] = slot;
         }
-        self.elements[e].attrs = self.attrs.insert(&slots);
-        self.elements[e].attrs_len = slots.len() as u16;
+        self.elements[e].attrs = start;
+        self.elements[e].attrs_len = len as u16;
     }
 
     /// Removes an attribute without a namespace, with the same name rules as
@@ -1269,25 +1287,36 @@ impl Document {
     }
 
     fn set_classes(&mut self, e: usize, value: &str) {
-        let mut list: Vec<Atom> = Vec::new();
-        let mut seen = HashSet::new();
-        for token in value.split_ascii_whitespace() {
+        // Ordinary lists fit on the stack, and a linear check for duplicates
+        // is cheapest for them; long ones switch to a set so that hostile
+        // input stays linear.
+        const SHORT: usize = 16;
+        let mut short = [Atom::EMPTY; SHORT];
+        let mut n = 0;
+        let mut tokens = value.split_ascii_whitespace();
+        for token in &mut tokens {
             let c = self.interner.intern(token);
-            // A linear check is cheapest for ordinary lists; long ones switch
-            // to a set so hostile input stays linear.
-            let fresh = if list.len() < 16 {
-                !list.contains(&c)
-            } else {
-                if seen.is_empty() {
-                    seen.extend(list.iter().copied());
-                }
-                seen.insert(c)
-            };
-            if fresh && list.len() < u16::MAX as usize {
-                list.push(c);
+            if short[..n].contains(&c) {
+                continue;
             }
+            if n == SHORT {
+                let mut list = short.to_vec();
+                let mut seen: HashSet<Atom> = list.iter().copied().collect();
+                seen.insert(c);
+                list.push(c);
+                for token in tokens {
+                    let c = self.interner.intern(token);
+                    if seen.insert(c) && list.len() < u16::MAX as usize {
+                        list.push(c);
+                    }
+                }
+                self.replace_classes(e, &list);
+                return;
+            }
+            short[n] = c;
+            n += 1;
         }
-        self.replace_classes(e, &list);
+        self.replace_classes(e, &short[..n]);
     }
 
     fn replace_classes(&mut self, e: usize, list: &[Atom]) {

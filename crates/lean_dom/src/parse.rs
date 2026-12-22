@@ -1,20 +1,28 @@
 //! HTML parsing: feeds decoded text to `html5ever` and builds a [`Document`].
 
-use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::Ref;
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Instant;
 
-use encoding_rs::CoderResult;
-use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode as ParserQuirks, TreeSink};
-use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::tokenizer::TokenizerOpts;
-use html5ever::tree_builder::TreeBuilderOpts;
-use html5ever::{Attribute, ExpandedName, LocalName, ParseOpts, QualName};
+use encoding_rs::{CoderResult, Decoder};
+use html5ever::interface::{QuirksMode as ParserQuirks, TreeSink};
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::{BufferQueue, Tokenizer, TokenizerOpts};
+use html5ever::tree_builder::{TreeBuilder, TreeBuilderOpts};
+use html5ever::{LocalName, TokenizerResult};
+use lean_sys::PageVec;
 
-use crate::document::{Doctype, Document, Namespace, NodeId, NodeKind, QuirksMode, DEFAULT_MAX_DEPTH};
+use crate::document::{Document, NodeId, NodeKind, QuirksMode, DEFAULT_MAX_DEPTH};
 use crate::encoding;
+use crate::guard::{Guard, Step, TagScan};
+use crate::sink::{Handle, Sink};
 
-/// Bytes of decoded text handed to the parser at a time.
-const CHUNK: usize = 32 * 1024;
+/// Bytes of decoded text handed to the parser at a time. Limits and the
+/// caller's clock are looked at in between; 16 KB of ordinary markup take
+/// about 0.15 ms.
+const CHUNK: usize = 16 * 1024;
 
 /// Options for [`parse_html_with`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -27,22 +35,87 @@ pub struct ParseOptions<'a> {
     pub scripting: bool,
 }
 
-/// Limits that protect later stages from hostile input.
+/// Limits that protect the parser and later stages from hostile input. The
+/// defaults are far above what real pages need. In every field, 0 (or `None`)
+/// means no limit.
+///
+/// `max_depth`, `max_attributes` and `max_attribute_bytes` change what they
+/// apply to and the parse goes on. When any other limit is hit, the rest of
+/// the input is ignored: the document holds what was parsed up to there, with
+/// `<html>`, `<head>` and `<body>` as for any input, and
+/// [`Document::parse_report`] says which limit it was. Limits are checked
+/// between tokens, so they can be passed by what one token creates.
+///
+/// All limits but `deadline` are deterministic: the same input gives the same
+/// document on every machine.
 #[derive(Clone, Copy, Debug)]
 pub struct ParseLimits {
     /// Elements nested deeper than this are re-parented to the ancestor at
-    /// this depth (see [`Document::limit_depth`]); 0 means no limit. The
-    /// default is [`DEFAULT_MAX_DEPTH`] (512), which [`parse_html`] and
+    /// this depth (see [`Document::limit_depth`]). The default is
+    /// [`DEFAULT_MAX_DEPTH`] (512), which [`parse_html`] and
     /// [`parse_html_with`] use.
     pub max_depth: usize,
+    /// Nodes the parse may create, including those that the parser makes
+    /// itself. Default: 8 million (about 0.5 GB).
+    pub max_nodes: usize,
+    /// Input bytes to read. Default: 512 MB.
+    pub max_bytes: usize,
+    /// Attributes per element; further ones are dropped. At most 65535 are
+    /// stored even without a limit. Default: 4096.
+    pub max_attributes: usize,
+    /// Bytes of attribute names and values per element; attributes that do not
+    /// fit are dropped. Default: 64 MB, enough for images in `data:` URLs.
+    pub max_attribute_bytes: usize,
+    /// Units of work per input byte, on top of 60 million units that every
+    /// parse may use. A unit is about 1 ns: a step in one of the parser's
+    /// lists, or 1/64 of the cost of a node. Real pages use 2 to 6 units per
+    /// byte. This is what ends markup that is misnested so that each tag costs
+    /// thousands of steps or creates hundreds of nodes. Default: 24.
+    pub max_work_per_byte: usize,
+    /// When to give up. Default: `None`. To merely pause, use
+    /// [`HtmlParser::run`].
+    pub deadline: Option<Instant>,
 }
 
 impl Default for ParseLimits {
     fn default() -> Self {
         ParseLimits {
             max_depth: DEFAULT_MAX_DEPTH,
+            max_nodes: 8_000_000,
+            max_bytes: 512 << 20,
+            max_attributes: 4096,
+            max_attribute_bytes: 64 << 20,
+            max_work_per_byte: 24,
+            deadline: None,
         }
     }
+}
+
+/// Why a parse ended before the end of its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LimitHit {
+    /// [`ParseLimits::max_nodes`]
+    Nodes,
+    /// [`ParseLimits::max_bytes`]
+    Bytes,
+    /// [`ParseLimits::max_work_per_byte`]
+    Work,
+    /// [`ParseLimits::deadline`]
+    Deadline,
+    /// The flag given to [`HtmlParser::cancel_with`] was set.
+    Cancelled,
+}
+
+/// What the [`ParseLimits`] did during a parse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParseReport {
+    /// The limit that ended the parse early. `None` if all input was read.
+    pub stopped: Option<LimitHit>,
+    /// Whether an element had too many or too long attributes and lost some.
+    pub attributes_dropped: bool,
+    /// Work done; see [`ParseLimits::max_work_per_byte`]. May end up slightly
+    /// above the limit.
+    pub work: u64,
 }
 
 /// Parses an HTML document with scripting disabled. Never fails: any input
@@ -65,54 +138,461 @@ pub fn parse_html_with(bytes: &[u8], options: &ParseOptions<'_>) -> Document {
     parse_html_limited(bytes, options, &ParseLimits::default())
 }
 
-/// Parses an HTML document with explicit options and limits. Nodes below the
-/// depth limit are moved, not dropped, so the node count is unchanged.
+/// Parses an HTML document with explicit options and limits. See
+/// [`ParseLimits`] for the result when a limit is hit.
 pub fn parse_html_limited(
     bytes: &[u8],
     options: &ParseOptions<'_>,
     limits: &ParseLimits,
 ) -> Document {
-    let mut doc = Document::new();
-    doc.set_max_depth(limits.max_depth);
-    doc.set_scripting_enabled(options.scripting);
-    let opts = ParseOpts {
-        // The byte order mark is skipped here, before decoding.
-        tokenizer: TokenizerOpts {
+    let mut parser = HtmlParser::new(options, limits);
+    parser.feed(bytes);
+    parser.finish()
+}
+
+/// What [`HtmlParser`] is waiting for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    /// All input so far is parsed: feed more, or finish.
+    NeedInput,
+    /// The time given to [`HtmlParser::run`] is over; call it again.
+    Yielded,
+    /// This `<script>` element is complete and in the document (only after
+    /// [`HtmlParser::pause_at_scripts`]). Run it, then call
+    /// [`HtmlParser::run`].
+    Script(NodeId),
+    /// A limit ended the parse. Further input is ignored.
+    Stopped(LimitHit),
+}
+
+/// An HTML parser that takes its input in pieces and can stop between them.
+///
+/// ```
+/// use lean_dom::{HtmlParser, ParseLimits, ParseOptions, Progress};
+/// let mut parser = HtmlParser::new(&ParseOptions::default(), &ParseLimits::default());
+/// for chunk in [&b"<p>Hel"[..], b"lo</", b"p>"] {
+///     // To take turns with other work, use `push` and `run` instead.
+///     assert_eq!(parser.feed(chunk), Progress::NeedInput);
+/// }
+/// let doc = parser.finish();
+/// assert_eq!(doc.text_content(doc.root()), "Hello");
+/// ```
+///
+/// The result does not depend on how the input is cut (apart from which
+/// attributes are dropped if a tag has too many and repeats some). At most
+/// 16 KB are parsed without a look at the clock, which takes well under a
+/// millisecond for ordinary markup and some 10 ms for hostile markup.
+///
+/// The tokenizer can stop at any input position, also inside a tag, a comment
+/// or a character reference; only `html5ever`'s handling of one token cannot
+/// be interrupted.
+pub struct HtmlParser {
+    text: TextParser,
+    /// Known once 1024 bytes, or all of the input, have arrived.
+    decoder: Option<Decoder>,
+    hint: Option<String>,
+    /// Bytes not decoded yet: all until the encoding is known, afterwards
+    /// what was pushed or is left from a pause.
+    pending: PageVec<u8>,
+    /// How much of `pending` is done.
+    done: usize,
+    received: usize,
+    max_bytes: usize,
+    max_depth: usize,
+    pause_at_scripts: bool,
+    /// No more input will come.
+    closed: bool,
+    /// The decoder has seen the end of the input.
+    flushed: bool,
+}
+
+impl HtmlParser {
+    /// A parser for one document.
+    pub fn new(options: &ParseOptions<'_>, limits: &ParseLimits) -> HtmlParser {
+        let mut doc = Document::new();
+        doc.set_max_depth(limits.max_depth);
+        doc.set_scripting_enabled(options.scripting);
+        let sink = Sink::new(doc, NodeId::DOCUMENT, None, limits);
+        let builder = TreeBuilder::new(
+            sink,
+            TreeBuilderOpts {
+                scripting_enabled: options.scripting,
+                ..Default::default()
+            },
+        );
+        let tokenizer = TokenizerOpts {
+            // The byte order mark is skipped here, before decoding.
             discard_bom: false,
             ..Default::default()
-        },
-        tree_builder: TreeBuilderOpts {
-            scripting_enabled: options.scripting,
-            ..Default::default()
-        },
-    };
-    let mut parser = html5ever::parse_document(
-        Sink {
-            doc: RefCell::new(doc),
-            root: NodeId::DOCUMENT,
-        },
-        opts,
-    );
-
-    let (encoding, bom) = encoding::detect(bytes, options.encoding_hint);
-    let mut decoder = encoding.new_decoder_without_bom_handling();
-    let mut input = &bytes[bom..];
-    let mut chunk = String::with_capacity(CHUNK);
-    loop {
-        let (result, read, _) = decoder.decode_to_string(input, &mut chunk, true);
-        input = &input[read..];
-        if !chunk.is_empty() {
-            parser.process(StrTendril::from_slice(&chunk));
-            chunk.clear();
-        }
-        if result == CoderResult::InputEmpty {
-            break;
+        };
+        HtmlParser {
+            text: TextParser::new(builder, tokenizer, limits),
+            decoder: None,
+            hint: options.encoding_hint.map(str::to_owned),
+            pending: PageVec::new(),
+            done: 0,
+            received: 0,
+            max_bytes: match limits.max_bytes {
+                0 => usize::MAX,
+                n => n,
+            },
+            max_depth: limits.max_depth,
+            pause_at_scripts: false,
+            closed: false,
+            flushed: false,
         }
     }
-    let mut doc = parser.finish();
-    doc.limit_depth(NodeId::DOCUMENT, limits.max_depth);
-    doc.shrink_to_fit();
-    doc
+
+    /// Ends the parse with [`LimitHit::Cancelled`] soon after `flag` becomes
+    /// true. It is looked at every 16 KB and every 128 start tags.
+    pub fn cancel_with(&mut self, flag: Arc<AtomicBool>) {
+        self.text.guard_mut().set_cancel(flag);
+    }
+
+    /// Whether to return [`Progress::Script`] after each `</script>` that
+    /// blocks the parser. Off by default. [`HtmlParser::finish`] never pauses.
+    pub fn pause_at_scripts(&mut self, on: bool) {
+        self.pause_at_scripts = on;
+    }
+
+    /// The document as it is now. While the parser runs, elements that are
+    /// still open and the depth limit's re-parenting are not final.
+    pub fn document(&self) -> Ref<'_, Document> {
+        self.text.guard().builder.sink.doc.borrow()
+    }
+
+    /// Mutable access, for scripts that run during a pause.
+    ///
+    /// The parser refers to the elements that are still open by id. Take nodes
+    /// out with [`Document::detach`]; do not free them with
+    /// [`Document::remove`] and do not call [`Document::shrink_to_fit`] before
+    /// the parser is finished.
+    pub fn document_mut(&mut self) -> &mut Document {
+        self.text.guard_mut().builder.sink.doc.get_mut()
+    }
+
+    /// Parses `bytes` after all earlier input. Returns early, keeping a copy
+    /// of the rest, when a script is to be run; [`HtmlParser::run`] goes on.
+    pub fn feed(&mut self, bytes: &[u8]) -> Progress {
+        let idle = self.done == self.pending.len();
+        if !idle || (self.decoder.is_none() && bytes.len() < encoding::PRESCAN_BYTES) {
+            self.push(bytes);
+            return self.run(None);
+        }
+        // Parsed in place, without a copy.
+        let mut rest = self.admit(bytes);
+        if self.decoder.is_none() {
+            rest = &rest[self.choose_encoding(rest)..];
+        }
+        let progress = self.drive(&mut rest, None, self.closed);
+        self.pending.clear();
+        self.done = 0;
+        self.pending.extend_from_slice(rest);
+        progress
+    }
+
+    /// Says that no more input will come. Without this, [`HtmlParser::run`]
+    /// holds back up to 1024 bytes in which the encoding may be declared, so
+    /// the last scripts would only be seen by [`HtmlParser::finish`]. Input
+    /// after this is ignored.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// Queues `bytes` without parsing them.
+    pub fn push(&mut self, bytes: &[u8]) {
+        if self.done == self.pending.len() {
+            self.pending.clear();
+            self.done = 0;
+        }
+        let bytes = self.admit(bytes);
+        self.pending.extend_from_slice(bytes);
+    }
+
+    /// Parses queued input until it is used up, or until about the time
+    /// `until`.
+    pub fn run(&mut self, until: Option<Instant>) -> Progress {
+        self.run_pending(until, self.closed)
+    }
+
+    /// Inserts text right after the input parsed so far, before the rest, as
+    /// `document.write` does during a pause at a script.
+    pub fn insert(&mut self, text: &str) {
+        let grown = self.received.saturating_add(text.len());
+        if grown > self.max_bytes {
+            self.text.guard().stop(LimitHit::Bytes);
+            return;
+        }
+        self.received = grown;
+        self.text.guard().allow_bytes(grown);
+        self.text.insert(text);
+    }
+
+    /// Parses what is left, closes all elements and returns the document.
+    /// Also call it when a limit was hit or to give up on the rest of the
+    /// input; [`Document::parse_report`] then says why the parse stopped.
+    pub fn finish(mut self) -> Document {
+        self.pause_at_scripts = false;
+        self.run_pending(None, true);
+        // Before anything else is allocated.
+        self.pending = PageVec::new();
+        let (sink, report) = self.text.end();
+        let mut doc = sink.finish();
+        doc.set_parse_report(report);
+        doc.limit_depth(NodeId::DOCUMENT, self.max_depth);
+        doc.shrink_to_fit();
+        doc
+    }
+
+    /// Counts new input and cuts it at the byte limit.
+    fn admit<'b>(&mut self, bytes: &'b [u8]) -> &'b [u8] {
+        if self.closed {
+            return &[];
+        }
+        let n = bytes.len().min(self.max_bytes - self.received);
+        self.received += n;
+        self.text.guard().allow_bytes(self.received);
+        &bytes[..n]
+    }
+
+    /// Returns the length of the byte order mark to skip.
+    fn choose_encoding(&mut self, start: &[u8]) -> usize {
+        let (encoding, bom) = encoding::detect(start, self.hint.as_deref());
+        self.decoder = Some(encoding.new_decoder_without_bom_handling());
+        bom
+    }
+
+    fn run_pending(&mut self, until: Option<Instant>, last: bool) -> Progress {
+        if self.decoder.is_none() {
+            if self.pending.len() < encoding::PRESCAN_BYTES && !last {
+                return Progress::NeedInput;
+            }
+            let pending = std::mem::take(&mut self.pending);
+            self.done = self.choose_encoding(&pending);
+            self.pending = pending;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let mut rest = &pending[self.done..];
+        let progress = self.drive(&mut rest, until, last);
+        self.done = pending.len() - rest.len();
+        self.pending = pending;
+        progress
+    }
+
+    /// Decodes and parses from `input`, which it moves forward.
+    fn drive(&mut self, input: &mut &[u8], until: Option<Instant>, last: bool) -> Progress {
+        loop {
+            match self.text.run(until, self.pause_at_scripts) {
+                Progress::NeedInput => {}
+                Progress::Stopped(why) => {
+                    *input = &[];
+                    return Progress::Stopped(why);
+                }
+                other => return other,
+            }
+            if self.flushed || (input.is_empty() && !last) {
+                break;
+            }
+            let Some(decoder) = &mut self.decoder else { break };
+            let buffer = self.text.buffer(CHUNK);
+            let (result, read, _) = decoder.decode_to_string(input, buffer, last);
+            *input = &input[read..];
+            self.flushed = last && result == CoderResult::InputEmpty;
+        }
+        if self.received == self.max_bytes {
+            // Exactly at the limit there may be nothing left to ignore, but
+            // the caller cannot feed more either.
+            self.text.guard().stop(LimitHit::Bytes);
+            return Progress::Stopped(LimitHit::Bytes);
+        }
+        Progress::NeedInput
+    }
+}
+
+/// Feeds text to the tokenizer chunk by chunk. Shared by documents and
+/// fragments.
+struct TextParser {
+    tokenizer: Tokenizer<Guard>,
+    queue: Rc<BufferQueue>,
+    /// Decoded text; what is before `at` has been handed to the tokenizer.
+    text: String,
+    at: usize,
+    /// The part of `text` that the tokenizer works on ends at `at` and starts
+    /// here.
+    chunk: usize,
+    /// Tokens seen before that part.
+    tokens: u64,
+    /// Whether the tokenizer has a part that is not finished.
+    busy: bool,
+    /// Whether nothing was read since the start or since a pause, so that the
+    /// next chunk begins a new construct.
+    fresh: bool,
+    /// Follows a tag that began in an earlier chunk.
+    scan: Option<TagScan>,
+    skipped: bool,
+    max_attributes: usize,
+}
+
+impl TextParser {
+    fn new(
+        builder: TreeBuilder<Handle, Sink>,
+        options: TokenizerOpts,
+        limits: &ParseLimits,
+    ) -> TextParser {
+        let queue = Rc::new(BufferQueue::default());
+        let guard = Guard::new(builder, queue.clone(), *limits);
+        TextParser {
+            tokenizer: Tokenizer::new(guard, options),
+            queue,
+            text: String::new(),
+            at: 0,
+            chunk: 0,
+            tokens: 0,
+            busy: false,
+            fresh: true,
+            scan: None,
+            skipped: false,
+            max_attributes: limits.max_attributes,
+        }
+    }
+
+    fn guard(&self) -> &Guard {
+        &self.tokenizer.sink
+    }
+
+    fn guard_mut(&mut self) -> &mut Guard {
+        &mut self.tokenizer.sink
+    }
+
+    /// The text buffer, emptied, with room for `room` bytes. Only call this
+    /// after `run` returned `NeedInput`.
+    fn buffer(&mut self, room: usize) -> &mut String {
+        self.text.clear();
+        self.text.reserve(room);
+        (self.at, self.chunk) = (0, 0);
+        &mut self.text
+    }
+
+    /// Puts `text` in front of everything the tokenizer has not read yet.
+    fn insert(&mut self, text: &str) {
+        let mut all = String::with_capacity(text.len() + self.text.len());
+        all.push_str(text);
+        while let Some(part) = self.queue.pop_front() {
+            all.push_str(&part);
+        }
+        all.push_str(&self.text[self.at..]);
+        self.text = all;
+        (self.at, self.chunk, self.busy, self.fresh) = (0, 0, false, true);
+        self.scan = None;
+    }
+
+    /// Parses the text in the buffer.
+    fn run(&mut self, until: Option<Instant>, pause_at_scripts: bool) -> Progress {
+        loop {
+            if self.busy {
+                if let TokenizerResult::Script(script) = self.tokenizer.feed(&self.queue) {
+                    // The next call goes on with the rest of the chunk.
+                    if pause_at_scripts && self.guard().stopped().is_none() {
+                        return Progress::Script(script.id);
+                    }
+                    continue;
+                }
+                if !self.queue.is_empty() {
+                    // Stopped at a `<meta charset>`; the encoding stays.
+                    continue;
+                }
+                self.busy = false;
+                self.follow_tag();
+            }
+            self.guard().check_clock();
+            if let Some(why) = self.guard().stopped() {
+                return Progress::Stopped(why);
+            }
+            if self.at == self.text.len() {
+                return Progress::NeedInput;
+            }
+            if until.is_some_and(|t| Instant::now() >= t) {
+                return Progress::Yielded;
+            }
+            self.next_chunk();
+        }
+    }
+
+    /// Hands the next part of the text to the tokenizer.
+    fn next_chunk(&mut self) {
+        let end = floor_char_boundary(&self.text, self.at + CHUNK);
+        let part = &self.text[self.at..end];
+        let n = match self.scan.as_mut().map(|s| s.step(part)) {
+            Some(Step::Skip(n)) => {
+                self.skipped = true;
+                self.at += n;
+                return;
+            }
+            Some(Step::Feed(n)) => n,
+            None => part.len(),
+        };
+        self.chunk = self.at;
+        self.at += n;
+        self.tokens = self.guard().tokens();
+        if n > 0 {
+            self.queue.push_back(StrTendril::from_slice(&part[..n]));
+            self.busy = true;
+        }
+    }
+
+    /// Finds out whether the chunk ended inside a tag.
+    fn follow_tag(&mut self) {
+        let fresh = std::mem::take(&mut self.fresh);
+        let guard = self.guard();
+        let part = &self.text[self.chunk..self.at];
+        if guard.tokens() == self.tokens {
+            // Still the same construct as before the chunk.
+            if fresh {
+                self.scan = TagScan::begin(part, self.max_attributes);
+            }
+            return;
+        }
+        let tail = part
+            .len()
+            .checked_sub(guard.unread())
+            .and_then(|i| part.get(i..))
+            .unwrap_or("");
+        self.scan = TagScan::begin(tail, self.max_attributes);
+    }
+
+    /// Ends the input.
+    fn end(self) -> (Sink, ParseReport) {
+        self.tokenizer.end();
+        let guard = self.tokenizer.sink;
+        let stopped = guard.stopped();
+        let work = guard.work();
+        let sink = guard.builder.sink;
+        let report = ParseReport {
+            stopped,
+            attributes_dropped: self.skipped || sink.dropped.get(),
+            work,
+        };
+        (sink, report)
+    }
+}
+
+fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+    if i >= s.len() {
+        return s.len();
+    }
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The result of [`Document::parse_fragment_limited`].
+#[derive(Clone, Debug, Default)]
+pub struct Fragment {
+    /// The new top-level nodes, detached and in order.
+    pub nodes: Vec<NodeId>,
+    /// What the limits did.
+    pub report: ParseReport,
 }
 
 impl Document {
@@ -122,14 +602,29 @@ impl Document {
     /// [`Document::append_child`] or [`Document::insert_before`]. The nodes
     /// are created in this document, so its atoms are shared. A `context` that
     /// is not a live element yields an empty list. Nesting is capped at
-    /// [`Document::max_depth`]. The mutation log is not written during the
-    /// parse.
+    /// [`Document::max_depth`]; the other limits are the defaults of
+    /// [`ParseLimits`]. The mutation log is not written during the parse.
     pub fn parse_fragment(&mut self, context: NodeId, html: &str) -> Vec<NodeId> {
+        let limits = ParseLimits {
+            max_depth: self.max_depth(),
+            ..ParseLimits::default()
+        };
+        self.parse_fragment_limited(context, html, &limits).nodes
+    }
+
+    /// [`Document::parse_fragment`] with explicit limits. They apply to this
+    /// parse alone: `max_nodes` does not count the nodes the document has.
+    pub fn parse_fragment_limited(
+        &mut self,
+        context: NodeId,
+        html: &str,
+        limits: &ParseLimits,
+    ) -> Fragment {
         if self.kind(context) != Some(NodeKind::Element) {
-            return Vec::new();
+            return Fragment::default();
         }
         let (Some(tag), Some(ns)) = (self.tag(context), self.namespace(context)) else {
-            return Vec::new();
+            return Fragment::default();
         };
         let handle = Handle {
             id: context,
@@ -138,7 +633,6 @@ impl Document {
         };
         let tracking = self.mutation_tracking();
         let scripting = self.scripting_enabled();
-        let max_depth = self.max_depth();
         let quirks = match self.quirks_mode() {
             QuirksMode::Quirks => ParserQuirks::Quirks,
             QuirksMode::LimitedQuirks => ParserQuirks::LimitedQuirks,
@@ -149,254 +643,63 @@ impl Document {
         let scratch = self.create_fragment();
         let mut doc = std::mem::take(self);
         doc.suspend_tracking();
-        let opts = ParseOpts {
-            tokenizer: TokenizerOpts::default(),
-            tree_builder: TreeBuilderOpts {
+        let builder = TreeBuilder::new_for_fragment(
+            Sink::new(doc, scratch, Some(context), limits),
+            handle,
+            None,
+            TreeBuilderOpts {
                 scripting_enabled: scripting,
                 quirks_mode: quirks,
                 ..Default::default()
             },
-        };
-        let sink = Sink {
-            doc: RefCell::new(doc),
-            root: scratch,
-        };
-        let mut parser = html5ever::driver::parse_fragment_for_element(
-            sink, opts, handle, scripting, None,
         );
-        parser.process(StrTendril::from_slice(html));
-        let mut doc = parser.finish();
+        let options = TokenizerOpts {
+            initial_state: Some(builder.tokenizer_state_for_context_elem(scripting)),
+            ..Default::default()
+        };
+        let mut parser = TextParser::new(builder, options, limits);
+        let max_bytes = match limits.max_bytes {
+            0 => usize::MAX,
+            n => n,
+        };
+        let input = &html[..floor_char_boundary(html, max_bytes)];
+        parser.guard().allow_bytes(input.len());
+        let mut at = 0;
+        while at < input.len() {
+            let end = floor_char_boundary(input, at + CHUNK);
+            parser.buffer(end - at).push_str(&input[at..end]);
+            at = end;
+            if parser.run(None, false) != Progress::NeedInput {
+                break;
+            }
+        }
+        if input.len() < html.len() {
+            parser.guard().stop(LimitHit::Bytes);
+        }
+        let (sink, report) = parser.end();
+        let mut doc = sink.finish();
         let root = doc.first_child(scratch);
-        let mut out: Vec<NodeId> = root.map(|r| doc.children(r).collect()).unwrap_or_default();
-        for &n in &out {
+        let mut nodes: Vec<NodeId> = root.map(|r| doc.children(r).collect()).unwrap_or_default();
+        for &n in &nodes {
             doc.unlink(n);
         }
         // Frees the scratch fragment and the empty root element.
         let _ = doc.remove(scratch);
-        if max_depth != 0 {
+        if limits.max_depth != 0 {
             // Counted from the fragment: the results are level 1.
             let holder = doc.create_fragment();
-            for &n in &out {
+            for &n in &nodes {
                 doc.link(holder, n, None);
             }
-            doc.limit_depth(holder, max_depth);
-            out = doc.children(holder).collect();
-            for &n in &out {
+            doc.limit_depth(holder, limits.max_depth);
+            nodes = doc.children(holder).collect();
+            for &n in &nodes {
                 doc.unlink(n);
             }
             let _ = doc.remove(holder);
         }
         doc.resume_tracking(tracking);
         *self = doc;
-        out
-    }
-}
-
-/// What the parser holds for each node it still refers to: the id, plus the
-/// element name in the parser's own types so that `elem_name` is free.
-#[derive(Clone)]
-struct Handle {
-    id: NodeId,
-    ns: html5ever::Namespace,
-    local: LocalName,
-}
-
-impl Handle {
-    fn unnamed(id: NodeId) -> Handle {
-        Handle {
-            id,
-            ns: html5ever::Namespace::default(),
-            local: LocalName::default(),
-        }
-    }
-}
-
-struct Sink {
-    doc: RefCell<Document>,
-    /// The node the parser treats as the document: the document node, or a
-    /// scratch fragment when parsing a fragment.
-    root: NodeId,
-}
-
-fn namespace(ns: &html5ever::Namespace) -> Namespace {
-    if *ns == html5ever::ns!(html) {
-        Namespace::Html
-    } else {
-        Namespace::from_url(ns).unwrap_or_default()
-    }
-}
-
-impl Sink {
-    /// Inserts before `reference`, or at the end, merging adjacent text.
-    fn insert(&self, parent: NodeId, child: NodeOrText<Handle>, reference: Option<NodeId>) {
-        let doc = &mut *self.doc.borrow_mut();
-        let child = match child {
-            NodeOrText::AppendNode(h) => {
-                // The parser may move nodes that already have a parent.
-                doc.unlink(h.id);
-                h.id
-            }
-            NodeOrText::AppendText(text) => {
-                let before = match reference {
-                    Some(r) => doc.prev_sibling(r),
-                    None => doc.last_child(parent),
-                };
-                if let Some(t) = before.filter(|&n| doc.is_text(n)) {
-                    // Cannot fail: `t` is a live text node.
-                    let _ = doc.append_text(t, &text);
-                    return;
-                }
-                doc.create_text(&text)
-            }
-        };
-        doc.link(parent, child, reference);
-    }
-}
-
-impl TreeSink for Sink {
-    type Handle = Handle;
-    type Output = Document;
-    type ElemName<'a> = ExpandedName<'a>;
-
-    fn finish(self) -> Document {
-        self.doc.into_inner()
-    }
-
-    fn parse_error(&self, _msg: Cow<'static, str>) {}
-
-    fn get_document(&self) -> Handle {
-        Handle::unnamed(self.root)
-    }
-
-    fn elem_name<'a>(&'a self, target: &'a Handle) -> ExpandedName<'a> {
-        ExpandedName {
-            ns: &target.ns,
-            local: &target.local,
-        }
-    }
-
-    fn create_element(&self, name: QualName, attrs: Vec<Attribute>, flags: ElementFlags) -> Handle {
-        let doc = &mut *self.doc.borrow_mut();
-        let tag = doc.intern(&name.local);
-        let id = doc.create_element_ns(namespace(&name.ns), tag);
-        doc.init_attrs(
-            id,
-            attrs
-                .iter()
-                .map(|a| (namespace(&a.name.ns), &*a.name.local, &*a.value)),
-        );
-        if flags.mathml_annotation_xml_integration_point {
-            doc.mark_integration_point(id);
-        }
-        Handle {
-            id,
-            ns: name.ns,
-            local: name.local,
-        }
-    }
-
-    fn create_comment(&self, text: StrTendril) -> Handle {
-        Handle::unnamed(self.doc.borrow_mut().create_comment(&text))
-    }
-
-    /// The HTML parser never produces processing instructions; keep the data
-    /// as a comment, as HTML does for `<?...>`.
-    fn create_pi(&self, target: StrTendril, data: StrTendril) -> Handle {
-        Handle::unnamed(
-            self.doc
-                .borrow_mut()
-                .create_comment(&format!("?{target} {data}")),
-        )
-    }
-
-    fn append(&self, parent: &Handle, child: NodeOrText<Handle>) {
-        self.insert(parent.id, child, None);
-    }
-
-    fn append_based_on_parent_node(
-        &self,
-        element: &Handle,
-        prev_element: &Handle,
-        child: NodeOrText<Handle>,
-    ) {
-        let parent = self.doc.borrow().parent(element.id);
-        match parent {
-            Some(p) => self.insert(p, child, Some(element.id)),
-            None => self.insert(prev_element.id, child, None),
-        }
-    }
-
-    fn append_before_sibling(&self, sibling: &Handle, child: NodeOrText<Handle>) {
-        let parent = self.doc.borrow().parent(sibling.id);
-        if let Some(p) = parent {
-            self.insert(p, child, Some(sibling.id));
-        }
-    }
-
-    fn append_doctype_to_document(&self, name: StrTendril, public: StrTendril, system: StrTendril) {
-        if self.root != NodeId::DOCUMENT {
-            return;
-        }
-        let doc = &mut *self.doc.borrow_mut();
-        let id = doc.create_doctype(Doctype {
-            name: name.into(),
-            public_id: public.into(),
-            system_id: system.into(),
-        });
-        doc.link(NodeId::DOCUMENT, id, None);
-    }
-
-    fn get_template_contents(&self, target: &Handle) -> Handle {
-        Handle::unnamed(
-            self.doc
-                .borrow()
-                .template_contents(target.id)
-                .unwrap_or(target.id),
-        )
-    }
-
-    fn same_node(&self, x: &Handle, y: &Handle) -> bool {
-        x.id == y.id
-    }
-
-    fn set_quirks_mode(&self, mode: ParserQuirks) {
-        if self.root != NodeId::DOCUMENT {
-            return;
-        }
-        self.doc.borrow_mut().set_quirks_mode(match mode {
-            ParserQuirks::Quirks => QuirksMode::Quirks,
-            ParserQuirks::LimitedQuirks => QuirksMode::LimitedQuirks,
-            ParserQuirks::NoQuirks => QuirksMode::NoQuirks,
-        });
-    }
-
-    fn add_attrs_if_missing(&self, target: &Handle, attrs: Vec<Attribute>) {
-        let doc = &mut *self.doc.borrow_mut();
-        for a in attrs {
-            let (ns, name) = (namespace(&a.name.ns), doc.intern(&a.name.local));
-            if doc.attr_ns(target.id, ns, name).is_none() {
-                // Cannot fail: the parser only passes live elements.
-                let _ = doc.set_attr_ns(target.id, ns, name, &a.value);
-            }
-        }
-    }
-
-    fn remove_from_parent(&self, target: &Handle) {
-        self.doc.borrow_mut().unlink(target.id);
-    }
-
-    fn reparent_children(&self, node: &Handle, new_parent: &Handle) {
-        self.doc
-            .borrow_mut()
-            .reparent_children(node.id, new_parent.id);
-    }
-
-    fn is_mathml_annotation_xml_integration_point(&self, target: &Handle) -> bool {
-        self.doc.borrow().is_integration_point(target.id)
-    }
-
-    /// Shadow roots are not supported yet; such templates stay templates.
-    fn allow_declarative_shadow_roots(&self, _intended_parent: &Handle) -> bool {
-        false
+        Fragment { nodes, report }
     }
 }

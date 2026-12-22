@@ -197,7 +197,9 @@ impl<T: Copy + Default> SlicePool<T> {
         start
     }
 
-    fn alloc(&mut self, len: usize) -> u32 {
+    /// Reserves a slice of `len` items (at most `u16::MAX`) with unspecified
+    /// contents and returns its start.
+    pub fn alloc(&mut self, len: usize) -> u32 {
         let size = block(len);
         if size == 0 {
             return 0;
