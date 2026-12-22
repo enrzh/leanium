@@ -7,7 +7,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
-use lean_js::{DomView, FetchRequest, JsError, JsHost, LogLevel};
+use lean_js::{
+    ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo,
+};
 use lean_layout::{LayoutResult, Size};
 use lean_paint::FontContext;
 use lean_style::{compute_styles_with, MediaQueryList, SheetSet, StyleContext, StyleMap};
@@ -15,6 +17,7 @@ use lean_style::{compute_styles_with, MediaQueryList, SheetSet, StyleContext, St
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache};
 use crate::options::Viewport;
+use crate::security::ScriptContext;
 
 /// Different messages kept for the report.
 const MAX_MESSAGES: usize = 200;
@@ -76,6 +79,8 @@ pub(crate) struct ShellHost {
     /// Layout may take this long in total. After that, scripts get the last
     /// answers, however old: a page that measures in a loop must not hang.
     layout_budget: Duration,
+    /// Policies and cookies of the page, if it is loaded by a `PageLoader`.
+    page: Option<ScriptContext>,
 }
 
 impl ShellHost {
@@ -96,6 +101,7 @@ impl ShellHost {
             layout: None,
             fonts: None,
             layout_budget,
+            page: ScriptContext::current(),
         }
     }
 
@@ -204,6 +210,51 @@ impl JsHost for ShellHost {
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
         self.services.borrow_mut().requests.push(request);
         Ok(())
+    }
+
+    fn fetch_with(&mut self, mut request: FetchRequest, options: FetchOptions) -> Result<(), String> {
+        if let Some(page) = &self.page {
+            page.security.note_options(&mut request, options)?;
+        }
+        self.fetch(request)
+    }
+
+    fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {
+        self.page.as_ref()?.security.take_info(id)
+    }
+
+    fn has_content_policy(&mut self) -> bool {
+        self.page.as_ref().is_some_and(|p| p.security.has_policies())
+    }
+
+    fn allows(&mut self, check: &ContentCheck) -> bool {
+        self.page.as_ref().is_none_or(|p| p.security.allows_content(check))
+    }
+
+    fn element_nonce(&mut self, node: NodeId, nonce: &str) {
+        if let Some(page) = &self.page {
+            page.security.set_nonce(node, nonce);
+        }
+    }
+
+    fn document_cookie(&mut self, url: &str) -> Option<String> {
+        self.page.as_ref()?.cookie(url)
+    }
+
+    fn set_document_cookie(&mut self, url: &str, cookie: &str) {
+        if let Some(page) = &self.page {
+            page.set_cookie(url, cookie);
+        }
+    }
+
+    fn mutes_errors(&mut self, url: &str) -> bool {
+        self.page.as_ref().is_some_and(|p| p.security.mutes_errors(url))
+    }
+
+    fn module_integrity(&mut self, url: &str, integrity: &str) {
+        if let Some(page) = &self.page {
+            page.security.set_module_integrity(url, integrity);
+        }
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {
