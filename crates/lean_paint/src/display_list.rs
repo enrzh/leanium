@@ -732,6 +732,12 @@ impl DisplayList {
         push(&mut self.commands, Command::PopTransform);
     }
 
+    /// Drops the first `count` commands, for example the background of the
+    /// canvas. What they refer to stays in the side tables.
+    pub fn skip_commands(&mut self, count: usize) {
+        self.commands.drain(..count.min(self.commands.len()));
+    }
+
     /// The commands in paint order.
     pub fn commands(&self) -> &[Command] {
         &self.commands
