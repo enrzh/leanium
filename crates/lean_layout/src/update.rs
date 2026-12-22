@@ -1,10 +1,17 @@
 //! Laying out a page again after small changes.
 //!
-//! The unit of work is a block-level box in a block container. Its element is
-//! built again, laid out between its neighbours and put in place of the old
-//! box; what comes after it is moved. Whether that is enough shows on the way
-//! up: every ancestor must simply grow, keep its size, or not notice at all.
-//! If one does not, that ancestor becomes the unit, and in the end the page.
+//! The unit of work is a box that can be exchanged for another one: a block, a
+//! flex item, a float, a picture on a line. Its element is built again. A block
+//! in a block container is laid out between its neighbours and put in place of
+//! the old box; what comes after it is moved. Whether that is enough shows on
+//! the way up: every ancestor must simply grow, keep its size, or not notice
+//! at all.
+//!
+//! In all other cases the page is laid out again, but with what the layout
+//! before found out ([`Memory`]): only the boxes around a change forget it, so
+//! the others are done as soon as they are asked. If only the style of an
+//! element is different, and not in a way that leads to other boxes, its boxes
+//! get the new style and forget.
 //!
 //! Replaced boxes stay in the arena until they add up; then the page is laid
 //! out from scratch.
@@ -14,19 +21,19 @@ use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 use lean_paint::FontContext;
-use lean_sys::PageVec;
 use lean_style::{
-    ComputedStyle, Damage, Display, LengthOrAuto, Position, RestyleResult, Size as Dim,
-    StyleChange, StyleMap, WhiteSpace, ZIndex,
+    BorderCollapse, ComputedStyle, Damage, Display, LengthOrAuto, Position, RestyleResult,
+    Size as Dim, StyleChange, StyleMap, WhiteSpace,
 };
+use lean_sys::PageVec;
 
 use crate::boxes::*;
-use crate::build::{self, Part};
-use crate::engine::{Edges, Engine};
+use crate::build::{self, Class, Part};
+use crate::engine::{Edges, Engine, Key, Memory};
 use crate::finish::{self, Reach, SLACK};
 use crate::flow::{Flow, Strut};
 use crate::inline::plain;
-use crate::{layout_document, ImageResolver, LayoutResult};
+use crate::{lay_out, ImageResolver, LayoutResult};
 
 /// Something that happened to a laid out document, for
 /// [`LayoutResult::update`].
@@ -101,6 +108,8 @@ pub struct Index {
     nodes: PageVec<u32>,
     /// Positions of styles by address.
     styles: HashMap<usize, u32>,
+    /// What is known about the boxes.
+    memory: Memory,
     /// Boxes that are not part of the page any more.
     dead: usize,
     first_boxes: usize,
@@ -109,7 +118,15 @@ pub struct Index {
 
 impl Index {
     pub fn memory(&self) -> usize {
-        self.nodes.bytes() + self.styles.capacity() * 16
+        self.nodes.bytes() + self.styles.capacity() * 16 + self.memory.bytes()
+    }
+
+    /// Keeps what a layout found out, unless it is out of proportion.
+    fn keep(&mut self, memory: Memory, boxes: usize) {
+        self.memory = match memory.bytes() > boxes * MOST {
+            true => Memory::keeping(),
+            false => memory,
+        };
     }
 
     /// Makes the boxes from `from` on known.
@@ -149,6 +166,7 @@ impl Index {
         let mut out = Index {
             nodes,
             styles,
+            memory: Memory::keeping(),
             dead: 0,
             first_boxes: r.tree.boxes.len(),
             first_styles: r.styles.len(),
@@ -175,10 +193,20 @@ enum Stop {
 type Why = &'static str;
 
 /// In `Index::nodes`: no box, but there are boxes of nodes inside.
-const HOLLOW: u32 = NONE - 1;
+const HOLLOW: u32 = NONE - 2;
+/// In `Index::nodes`: what is known is about another node.
+const STALE: u32 = NONE - 1;
 
-/// More changes to the structure than this are not looked at one by one.
+/// More changes to the structure than this are not looked at one by one, unless
+/// they are few for the size of the page.
 const MANY: usize = 200;
+/// On pages with more boxes than this, going through all of them takes longer
+/// than looking for a way around it.
+const LONG: usize = 4000;
+/// What is known about boxes may take this many bytes for each of them.
+const MOST: usize = 200;
+/// The flags that come from the style of a box, but not its role.
+const STYLED: u16 = CLIP | BFC | LAYER;
 /// Changes in height below this are rounding.
 const TINY: f32 = 0.005;
 
@@ -202,13 +230,21 @@ pub fn update(
         out: Updated::Nothing,
         done: HashSet::new(),
         finish: false,
+        again: false,
+        counts: None,
+        last: None,
     };
     let why = match u.run(changes) {
         Ok(()) => return u.out,
         Err(why) => why,
     };
     let scrolled = std::mem::take(&mut r.scrolled);
-    *r = layout_document(doc, map, fonts, images, r.viewport);
+    // A page that changes once will change again.
+    let (page, memory) = lay_out(doc, map, fonts, images, r.viewport, true);
+    *r = page;
+    let mut index = Index::new(r, doc);
+    index.keep(memory, r.tree.boxes.len());
+    r.index = Some(Box::new(index));
     r.scrolled = scrolled;
     r.rebuilt = Some(why);
     Updated::Rebuilt
@@ -225,6 +261,30 @@ struct Update<'a> {
     done: HashSet<NodeId>,
     /// `finish` must run at the end.
     finish: bool,
+    /// The page must be laid out at the end, from memory where possible.
+    again: bool,
+    /// What numbers and counters show, if that may be different now.
+    counts: Option<Counts>,
+    /// The last node that was inserted, its container and its box.
+    last: Option<(NodeId, u32, u32)>,
+}
+
+/// See [`Part`].
+#[derive(Default)]
+struct Counts {
+    numbers: HashMap<u32, i32>,
+    texts: HashMap<u64, Vec<Box<str>>>,
+}
+
+impl Counts {
+    fn new(shown: &build::Shown) -> Self {
+        let mut out = Counts::default();
+        for (place, t) in &shown.texts {
+            out.texts.entry(*place).or_default().push(t.clone());
+        }
+        out.numbers.extend(shown.inside.iter().copied());
+        out
+    }
 }
 
 /// Lengths of the arenas, to go back to.
@@ -242,12 +302,11 @@ struct Mark {
     spans: usize,
     collapsed: usize,
     abs: usize,
-    counted: usize,
 }
 
 #[derive(Default)]
 struct Saved {
-    boxes: Vec<(u32, BoxRec)>,
+    boxes: Vec<(u32, BoxRec, Option<Key>)>,
     markers: Vec<(usize, Marker)>,
     tables: Vec<(usize, TableArea)>,
     /// Columns place their lines even on trial.
@@ -255,9 +314,10 @@ struct Saved {
 }
 
 impl Saved {
-    fn restore(self, t: &mut Tree) {
-        for (id, b) in self.boxes {
+    fn restore(self, t: &mut Tree, memory: &mut Memory) {
+        for (id, b, placed) in self.boxes {
             *t.m(id) = b;
+            memory.set_placed(id, placed);
         }
         for (i, m) in self.markers {
             t.markers[i] = m;
@@ -358,38 +418,59 @@ impl Update<'_> {
         // Nodes that are gone, or were moved, lose their boxes first: their
         // ids may be in use again.
         let mut work = Vec::new();
+        let mut hollow = false;
         for c in changes {
             if let Change::Removed { node, parent } = *c {
-                let id = self.box_of(node);
-                if id == NONE {
-                    let was = self.index().nodes.get(node.index());
-                    if was == Some(&HOLLOW) || first && !self.doc.is_text(node) {
-                        return Err("removed node without a box of its own");
-                    }
-                } else {
+                let mut id = self.box_of(node);
+                if id != NONE {
                     let own = self.subtree(id);
-                    for k in own {
-                        let n = self.b(k).node as usize;
-                        self.r.scrolled.remove(&(n as u32));
-                        if let Some(v) = self.index().nodes.get_mut(n).filter(|v| **v == k) {
-                            *v = NONE;
-                        }
-                    }
+                    self.release(own.into_iter());
+                } else if first && !self.doc.is_text(node)
+                    || self.index().nodes.get(node.index()) == Some(&HOLLOW)
+                {
+                    (id, hollow) = (HOLLOW, true);
                 }
                 work.push((0, Some((parent, id)), *c));
             }
         }
+        // Nothing is known yet about nodes that are new here.
+        for c in changes {
+            if let Change::Inserted(node) = *c {
+                for n in self.doc.descendants(node).chain([node]) {
+                    if let Some(v) = self.index().nodes.get_mut(n.index()) {
+                        *v = if *v < HOLLOW { STALE } else { NONE };
+                    }
+                }
+            }
+        }
+        if hollow {
+            for w in &mut work {
+                if let Some((parent, id @ HOLLOW)) = &mut w.1 {
+                    if !self.orphans(*parent) {
+                        *id = NONE;
+                    }
+                }
+            }
+        }
+        let live = self.r.tree.boxes.len() - self.index().dead;
+        let styled = changes.iter().filter(|c| matches!(c, Change::Style(..)));
+        let few = live > LONG && styled.take(9).count() < 9;
         let mut paint = Vec::new();
         for c in changes {
             match *c {
                 Change::Removed { .. } => {}
                 Change::Style(n, d) if d < Damage::Relayout => paint.push((n, d)),
+                Change::Style(n, d) if self.stays(n) && !(few && self.is_small_block(n)) => {
+                    paint.push((n, d));
+                    self.again = true;
+                }
                 c => work.push((0, None, c)),
             }
         }
-        if work.len() > MANY {
+        if work.len() > MANY.max(live / 16) {
             return Err("many changes");
         }
+        self.count_again(&mut work);
         // What is further out covers what is inside.
         for w in &mut work {
             let n = match w.2 {
@@ -416,6 +497,9 @@ impl Update<'_> {
         if self.out == Updated::Nothing {
             return Ok(());
         }
+        if self.again && self.out == Updated::Relaid {
+            self.lay_out()?;
+        }
         let r = &mut *self.r;
         if self.finish {
             r.content = finish::finish(&mut r.tree, &r.styles, r.viewport, true);
@@ -423,6 +507,176 @@ impl Update<'_> {
         r.canvas = finish::canvas(&mut r.tree, &r.styles, r.root.0, r.root.1);
         r.texts.get_mut().trim();
         Ok(())
+    }
+
+    /// Boxes lose their nodes.
+    fn release(&mut self, boxes: impl Iterator<Item = u32>) {
+        for k in boxes {
+            let n = self.b(k).node as usize;
+            self.r.scrolled.remove(&(n as u32));
+            if let Some(v) = self.index().nodes.get_mut(n).filter(|v| **v == k) {
+                *v = NONE;
+            }
+        }
+    }
+
+    /// Something was removed from `parent` that had no box itself. Finds the
+    /// boxes that were inside of it and returns whether there are any.
+    fn orphans(&mut self, parent: NodeId) -> bool {
+        let up = std::iter::once(parent).chain(self.doc.ancestors(parent));
+        let Some(top) = up.map(|n| self.box_of(n)).find(|b| *b != NONE) else {
+            return true;
+        };
+        let root = self.doc.root();
+        let lost: Vec<u32> = self
+            .subtree(top)
+            .into_iter()
+            .filter(|&k| {
+                let n = self.b(k).node as usize;
+                let known = self.r.index.as_ref().and_then(|i| i.nodes.get(n));
+                let gone = |n: NodeId| !self.doc.ancestors(n).any(|a| a == root);
+                n != 0 && (known >= Some(&STALE) || NodeId::from_index(n).is_none_or(gone))
+            })
+            .collect();
+        let loose = self.r.tree.loose.iter().any(|&n| {
+            NodeId::from_index(n as usize)
+                .is_none_or(|n| !self.doc.ancestors(n).any(|a| a == root))
+        });
+        let any = !lost.is_empty() || loose;
+        self.release(lost.into_iter());
+        any
+    }
+
+    /// Lays out the page with what is known about it.
+    fn lay_out(&mut self) -> Result<(), Why> {
+        let root = self.st(self.r.root.0);
+        if root.rare.aspect_ratio.ratio.is_some() {
+            // Clipping matters then, but the root element's is gone by now.
+            return Err("root element with a ratio");
+        }
+        // Boxes that do not move keep their static positions.
+        let t = &mut self.r.tree;
+        for i in 0..t.abs.len() {
+            let a = t.abs[i];
+            if !a.x.is_nan() {
+                let b = t.m(a.id);
+                (b.x, b.y) = (a.x, a.y);
+            }
+        }
+        self.with_engine(|en| en.run_again());
+        let boxes = self.r.tree.boxes.len();
+        let memory = std::mem::take(&mut self.index().memory);
+        self.index().keep(memory, boxes);
+        self.finish = true;
+        Ok(())
+    }
+
+    fn with_engine<R>(&mut self, f: impl FnOnce(&mut Engine) -> R) -> R {
+        let memory = std::mem::take(&mut self.index().memory);
+        let r = &mut *self.r;
+        let mut en = Engine::new(
+            &mut r.tree,
+            &r.styles,
+            r.texts.get_mut(),
+            self.fonts,
+            r.viewport,
+            self.doc.quirks_mode(),
+        );
+        en.memory = memory;
+        let out = f(&mut en);
+        let memory = std::mem::take(&mut en.memory);
+        self.index().memory = memory;
+        out
+    }
+
+    /// Something in a box is different: nothing is known about it and those
+    /// around it.
+    fn forget(&mut self, id: u32) {
+        let mut at = id;
+        while at != NONE {
+            self.index().memory.forget(at);
+            at = self.b(at).parent;
+        }
+    }
+
+    /// Whether numbers or counters can be different after a change.
+    fn may_count(&self, gone: &Option<(NodeId, u32)>, c: &Change) -> bool {
+        let counts = |s: &ComputedStyle| {
+            s.layout.display == Display::ListItem
+                || !s.rare.counter_reset.is_empty()
+                || !s.rare.counter_increment.is_empty()
+                || build::shows_counters(s)
+        };
+        let boxes = |id: u32| {
+            let all = self.subtree(id);
+            all.into_iter().any(|k| counts(self.st(k)))
+        };
+        let nodes = |n: NodeId| {
+            self.doc.descendants(n).chain([n]).any(|n| {
+                let own = [self.map.get(n), self.map.before(n), self.map.after(n)];
+                own.into_iter().flatten().any(|s| counts(s))
+            })
+        };
+        match (gone, c) {
+            (Some((_, NONE)), _) => false,
+            (Some((_, HOLLOW)), _) => true,
+            (Some((_, id)), _) => boxes(*id),
+            (_, Change::Content(n)) => !self.doc.is_text(*n),
+            (_, Change::Inserted(n)) => nodes(*n),
+            (_, Change::Style(n, _)) => {
+                let index = self.r.index.as_ref();
+                let hollow = index.and_then(|i| i.nodes.get(n.index())) == Some(&HOLLOW);
+                let id = self.box_of(*n);
+                hollow || id != NONE && boxes(id) || nodes(*n)
+            }
+            _ => true,
+        }
+    }
+
+    /// Finds the numbers and counters that are different after changes to the
+    /// structure, and adds their elements to the work.
+    #[allow(clippy::type_complexity)]
+    fn count_again(&mut self, work: &mut Vec<(usize, Option<(NodeId, u32)>, Change)>) {
+        if !work.iter().any(|(_, gone, c)| self.may_count(gone, c)) {
+            return;
+        }
+        let shows = |s: &Rc<ComputedStyle>| {
+            s.layout.display == Display::ListItem && build::numbered(&s.text)
+                || build::shows_counters(s)
+        };
+        let known = !self.r.shown.texts.is_empty();
+        if !known && !self.map.styles().iter().any(shows) {
+            return;
+        }
+        let new = build::build(self.doc, self.map, self.images);
+        let mut counts = Counts::new(&new.shown);
+        let old = Counts::new(&self.r.shown);
+        let mut changed = Vec::new();
+        for m in &new.tree.markers {
+            let n = new.tree.b(m.id).node;
+            counts.numbers.insert(n, m.value);
+            let t = &new.styles[new.tree.b(m.id).style as usize].text;
+            let id = NodeId::from_index(n as usize).map_or(NONE, |n| self.box_of(n));
+            let marks = &self.r.tree.markers;
+            let was = marks.binary_search_by_key(&id, |m| m.id);
+            if was.is_ok_and(|i| marks[i].value != m.value) && build::numbered(t) {
+                changed.push(NodeId::from_index(n as usize));
+            }
+        }
+        for &(n, v) in &new.shown.inside {
+            if old.numbers.get(&n).is_some_and(|w| *w != v) {
+                changed.push(NodeId::from_index(n as usize));
+            }
+        }
+        for (place, t) in &counts.texts {
+            if old.texts.get(place) != Some(t) {
+                changed.push(build::element_of(*place));
+            }
+        }
+        let changed = changed.into_iter().flatten();
+        work.extend(changed.map(|n| (0, None, Change::Content(n))));
+        self.r.shown = new.shown;
+        self.counts = Some(counts);
     }
 
     /// The node is in an element that was just built.
@@ -469,22 +723,34 @@ impl Update<'_> {
         if self.covered(parent) || !self.rendered(parent) {
             return Ok(());
         }
-        if id == NONE && self.holds_blocks(self.box_of(parent)) {
+        let around = self.box_of(parent);
+        if id == NONE && (self.holds_blocks(around) || self.holds_items(around)) {
             // White space between blocks, or something hidden.
             return Ok(());
         }
-        if id == NONE || self.b(id).extra & DEAD != 0 {
+        if id >= HOLLOW || self.b(id).extra & DEAD != 0 {
             return self.content(parent);
         }
-        if self.replaceable(id) {
-            let p = self.b(id).parent;
+        let b = *self.b(id);
+        let p = b.parent;
+        // An inline parent is in pieces around it, or there because of it.
+        // Parts of tables without rows are not placed at all.
+        let plain = matches!(
+            self.b(p).kind,
+            Kind::Block | Kind::Cell | Kind::Flex | Kind::Grid
+        );
+        let direct = around == p && plain && !b.has(ATOMIC);
+        if direct && self.exchangeable(id) && !self.is_fieldset(p) {
             let prev = self.prev(p, id, None);
-            let next = self.b(id).next;
+            let next = b.next;
             // Loose text around it may become one piece.
             let loose = |b: u32| b != NONE && self.b(b).node == 0;
-            // An inline parent is in pieces around it.
-            let direct = self.box_of(parent) == p;
-            if direct && !loose(prev) && !loose(next) {
+            let on_line = self.b(p).has(INLINE_KIDS);
+            let merge = match self.holds_items(p) {
+                true => loose(prev) || loose(next),
+                false => loose(prev) || loose(next) || self.leads(p, id),
+            };
+            if on_line || !merge {
                 match self.splice(p, prev, id, None) {
                     Ok(()) => return Ok(()),
                     Err(Stop::Page(why)) => return Err(why),
@@ -493,6 +759,14 @@ impl Update<'_> {
             }
         }
         self.content(parent)
+    }
+
+    /// Whether text follows as the first thing in `p` once `id` is gone. What
+    /// is out of the flow in front of it becomes a part of it then.
+    fn leads(&self, p: u32, id: u32) -> bool {
+        let mut kids = self.r.tree.children(p).filter(|k| *k != id);
+        kids.find(|k| self.b(*k).in_flow())
+            .is_some_and(|k| self.b(k).node == 0)
     }
 
     /// A node was inserted or has a very different style.
@@ -525,19 +799,32 @@ impl Update<'_> {
         }
         // Boxes inside: it was split, or had `display: contents`. In that case
         // it may also have had only generated text, which nobody knows of.
-        let lone = self.doc.descendants(node).any(|n| self.box_of(n) != NONE);
+        if self.doc.tag(node) == Some(lean_dom::atoms::BODY) && !hidden {
+            return Err("a new body");
+        }
+        let lone = !new && self.doc.descendants(node).any(|n| self.box_of(n) != NONE);
         if hidden && !lone && new {
             return Ok(());
         }
-        if !lone && st.is_some_and(|s| build::is_block(s)) {
+        let class = st.map(|s| build::class_of(s));
+        let boxed = !matches!(class, None | Some(Class::Inline | Class::Part(_) | Class::Caption));
+        let contents = st.is_some_and(|s| s.layout.display == Display::Contents);
+        if !lone && boxed && !contents && !hidden {
             if let Some((p, prev)) = self.gap(node) {
-                match self.splice(p, prev, NONE, Some(node)) {
-                    Ok(()) => {
-                        self.done.insert(node);
-                        return Ok(());
+                // Text in front of it would take it in.
+                let taken = class != Some(Class::Block)
+                    && self.holds_blocks(p)
+                    && (prev != NONE && self.b(prev).node == 0 || self.leads(p, NONE));
+                if !taken {
+                    match self.splice(p, prev, NONE, Some(node)) {
+                        Ok(()) => {
+                            self.done.insert(node);
+                            self.last = Some((node, p, self.box_of(node)));
+                            return Ok(());
+                        }
+                        Err(Stop::Page(why)) => return Err(why),
+                        Err(Stop::Climb(..)) => {}
                     }
-                    Err(Stop::Page(why)) => return Err(why),
-                    Err(Stop::Climb(..)) => {}
                 }
             }
         }
@@ -558,8 +845,7 @@ impl Update<'_> {
         let mut why = "nothing around it can be exchanged";
         loop {
             let id = self.box_of(n);
-            let block = self.map.get(n).is_some_and(|s| build::is_block(s));
-            if id != NONE && block && self.replaceable(id) {
+            if id != NONE && self.exchangeable(id) && self.same_role(id, n) {
                 let p = self.b(id).parent;
                 let prev = self.prev(p, id, Some(n));
                 match self.splice(p, prev, id, Some(n)) {
@@ -585,28 +871,79 @@ impl Update<'_> {
         }
     }
 
-    /// Whether a box can be exchanged without looking at its siblings: it is
-    /// block-level, in normal flow, and so are its siblings.
-    fn replaceable(&self, id: u32) -> bool {
+    /// Whether a box can be exchanged for one with the same role without
+    /// looking at its siblings.
+    fn exchangeable(&self, id: u32) -> bool {
         let b = self.b(id);
-        let part = matches!(
-            b.kind,
-            Kind::Inline
-                | Kind::Text
-                | Kind::Break
-                | Kind::RowGroup
-                | Kind::Row
-                | Kind::Cell
-                | Kind::Column
-                | Kind::ColumnGroup
-        );
-        if b.node == 0 || part || b.extra & LEGEND != 0 || b.has(FLOAT | ABS | ATOMIC | CAPTION) {
+        let special = b.extra & (LEGEND | DEAD) != 0 || b.has(CAPTION);
+        if b.node == 0 || special || id == self.r.root.0 || id == self.r.root.1 {
             return false;
         }
-        if id == self.r.root.0 || id == self.r.root.1 || b.extra & DEAD != 0 {
+        if b.parent == NONE || b.parent == 0 {
             return false;
         }
-        self.holds_blocks(b.parent)
+        let p = self.b(b.parent);
+        let collapse = || self.st(id).text.border_collapse == BorderCollapse::Collapse;
+        match b.kind {
+            Kind::Inline | Kind::Text | Kind::Break | Kind::Column | Kind::ColumnGroup => false,
+            Kind::Cell => p.kind == Kind::Row && !collapse(),
+            Kind::Row => matches!(p.kind, Kind::RowGroup | Kind::Table) && !collapse(),
+            Kind::RowGroup => p.kind == Kind::Table && !collapse(),
+            _ => match p.kind {
+                Kind::Flex | Kind::Grid => true,
+                Kind::Block | Kind::Cell | Kind::Inline => true,
+                _ => b.has(ABS),
+            },
+        }
+    }
+
+    /// Whether an element would get a box of the same role again.
+    fn same_role(&self, id: u32, node: NodeId) -> bool {
+        let Some(st) = self.map.get(node) else {
+            return false;
+        };
+        if matches!(st.layout.display, Display::None | Display::Contents) {
+            return false;
+        }
+        let new = build::class_of(st);
+        match self.holds_items(self.b(id).parent) {
+            true => matches!(new, Class::Block | Class::Float | Class::Oof),
+            false => new == build::class_of(self.st(id)),
+        }
+    }
+
+    /// Whether laying out a block between its neighbours is worth a try.
+    fn is_small_block(&self, node: NodeId) -> bool {
+        let id = self.box_of(node);
+        if !self.exchangeable(id) || !self.is_block_in_flow(id) {
+            return false;
+        }
+        let (mut stack, mut n) = (vec![id], 0);
+        while let Some(at) = stack.pop() {
+            n += 1;
+            if n > 500 {
+                return false;
+            }
+            if self.b(at).kind != Kind::Text {
+                stack.extend(self.r.tree.children(at).take(500));
+            }
+        }
+        true
+    }
+
+    fn is_block_in_flow(&self, id: u32) -> bool {
+        let b = self.b(id);
+        let part = matches!(b.kind, Kind::Cell | Kind::Row | Kind::RowGroup);
+        !part && !b.has(FLOAT | ABS | ATOMIC) && self.holds_blocks(b.parent)
+    }
+
+    fn holds_items(&self, p: u32) -> bool {
+        p != NONE && matches!(self.b(p).kind, Kind::Flex | Kind::Grid)
+    }
+
+    fn is_fieldset(&self, p: u32) -> bool {
+        let tag = self.node_of(p).and_then(|n| self.doc.tag(n));
+        tag == Some(lean_dom::atoms::FIELDSET)
     }
 
     fn holds_blocks(&self, p: u32) -> bool {
@@ -640,19 +977,37 @@ impl Update<'_> {
     }
 
     /// The container and the box before a node without a box, if there are
-    /// only blocks around it.
+    /// only blocks or items around it.
     fn gap(&self, node: NodeId) -> Option<(u32, u32)> {
         let parent = self.doc.parent(node)?;
         let p = self.box_of(parent);
-        if !self.holds_blocks(p) {
+        let items = self.holds_items(p);
+        if !self.holds_blocks(p) && !items || self.is_fieldset(p) {
             return None;
+        }
+        if crate::build::turned_content(self.b(p), &self.r.styles) {
+            return None;
+        }
+        let blank = |k: NodeId| match self.doc.text(k) {
+            Some(t) => t.bytes().all(|b| b.is_ascii_whitespace()) && self.box_of(k) == NONE,
+            None => false,
+        };
+        // Often many nodes are inserted one after the other.
+        if let Some((last, q, id)) = self.last.filter(|l| l.1 == p) {
+            let mut before = self.doc.prev_sibling(node);
+            while before.is_some_and(blank) {
+                before = before.and_then(|n| self.doc.prev_sibling(n));
+            }
+            if before == Some(last) && id != NONE && self.b(id).parent == q {
+                return Some((p, id));
+            }
         }
         let find = |step: &dyn Fn(NodeId) -> Option<NodeId>| {
             let mut n = step(node);
             while let Some(k) = n {
                 n = step(k);
-                if let Some(t) = self.doc.text(k) {
-                    if !t.bytes().all(|b| b.is_ascii_whitespace()) || self.box_of(k) != NONE {
+                if self.doc.text(k).is_some() {
+                    if !blank(k) {
                         return None;
                     }
                     continue;
@@ -666,21 +1021,34 @@ impl Update<'_> {
                     continue;
                 }
                 let b = self.b(id);
-                let block = b.parent == p && b.in_flow() && b.kind != Kind::Inline;
+                let block = b.parent == p && b.kind != Kind::Inline;
                 return (block && !b.has(ATOMIC)).then_some(id);
             }
             Some(NONE)
         };
-        if self.map.before(parent).is_some() || self.map.after(parent).is_some() {
-            return None;
-        }
-        let prev = find(&|n| self.doc.prev_sibling(n))?;
+        let mut prev = find(&|n| self.doc.prev_sibling(n))?;
         let next = find(&|n| self.doc.next_sibling(n))?;
-        let after = match prev {
+        let after = |prev: u32| match prev {
             NONE => self.b(p).first,
             prev => self.b(prev).next,
         };
-        (after == next).then_some((p, prev))
+        let generated = |id: u32| id != NONE && self.b(id).node == 0;
+        if prev == NONE && self.map.before(parent).is_some() {
+            let first = self.b(p).first;
+            if first != next && generated(first) {
+                // Without another box it could be the one after the node.
+                if next == NONE && self.b(first).next == NONE && self.map.after(parent).is_some() {
+                    return None;
+                }
+                prev = first;
+            }
+        }
+        let end = after(prev);
+        let last = next == NONE
+            && self.map.after(parent).is_some()
+            && generated(end)
+            && self.b(end).next == NONE;
+        (end == next || last).then_some((p, prev))
     }
 
     // ----- exchanging boxes -----
@@ -701,12 +1069,12 @@ impl Update<'_> {
             spans: t.spans.len(),
             collapsed: t.collapsed.len(),
             abs: t.abs.len(),
-            counted: self.r.counted.len(),
         }
     }
 
     fn go_back(&mut self, m: &Mark) {
         let t = &mut self.r.tree;
+        let boxes = t.boxes.len();
         t.boxes.truncate(m.boxes);
         t.text.truncate(m.text);
         t.ifcs.truncate(m.ifcs);
@@ -720,33 +1088,35 @@ impl Update<'_> {
         t.spans.truncate(m.spans);
         t.collapsed.truncate(m.collapsed);
         t.abs.truncate(m.abs);
-        self.r.counted.truncate(m.counted);
+        // Their numbers will be used again.
+        for id in m.boxes..boxes {
+            self.index().memory.forget(id as u32);
+        }
     }
 
     /// Puts the box of `node` into `p`, after `prev`, in place of `old`.
     fn splice(&mut self, p: u32, prev: u32, old: u32, node: Option<NodeId>) -> Result<(), Stop> {
-        let around = self.around(p)?;
+        let climb = |why| Err(Stop::Climb(p, why));
+        let legend = |n: NodeId| self.doc.tag(n) == Some(lean_dom::atoms::LEGEND);
+        if node.is_some_and(legend) && self.is_fieldset(p) {
+            return climb("a legend");
+        }
         let gone = if old == NONE {
             Vec::new()
         } else {
             self.subtree(old)
         };
-        let live = self.r.tree.boxes.len() - self.r.index.as_ref().map_or(0, |i| i.dead);
-        if gone.len() > 500 && gone.len() > live / 3 {
-            return Err(Stop::Page("a third of the page"));
-        }
-        self.check_numbers(p, old, &gone, node)?;
+        let counts = match self.counts.take() {
+            Some(c) => c,
+            None => self.known_counts(&gone),
+        };
+        let items = self.holds_items(p);
+        let atomic = old != NONE && self.b(old).has(ATOMIC);
 
         let mark = self.mark();
-        let first = self.b(p).first;
-        let flags = self.b(p).flags;
+        let (first, flags) = (self.b(p).first, self.b(p).flags);
         let mut new = NONE;
         if let Some(node) = node {
-            let t = &self.r.tree;
-            let number = (old != NONE)
-                .then(|| t.markers.binary_search_by_key(&old, |m| m.id).ok())
-                .flatten()
-                .map(|i| t.markers[i].value);
             let styles = self.r.styles.len();
             let r = &mut *self.r;
             let Some(index) = r.index.as_mut() else {
@@ -757,111 +1127,128 @@ impl Update<'_> {
                 styles: &mut r.styles,
                 derived: &mut r.derived,
                 known: &mut index.styles,
-                counted: &mut r.counted,
                 root: r.root.0,
                 body: r.root.1,
                 parent: p,
-                number,
+                atomic,
+                numbers: &counts.numbers,
+                texts: &counts.texts,
             };
             let ok = build::build_part(self.doc, self.map, self.images, part, node);
             build::style_images(&r.styles[styles..], self.images, &mut r.images);
             let b = r.tree.m(p);
             new = b.first;
-            let pct = b.has(PCT_H);
             (b.first, b.flags) = (first, flags);
-            if !ok || new == NONE || r.tree.b(new).next != NONE {
-                self.go_back(&mark);
-                return Err(Stop::Page("not one box"));
-            }
-            if pct {
-                self.go_back(&mark);
-                return Err(Stop::Climb(p, "height in percent"));
-            }
-        }
-        // More or fewer items inside count for the numbers of others.
-        let item = |b: &BoxRec| {
-            let st = &self.r.styles[b.style as usize];
-            b.node != 0 && st.layout.display == Display::ListItem
-        };
-        let fresh = &self.r.tree.boxes[mark.boxes..];
-        let was = gone.iter().filter(|&&id| item(self.b(id))).count();
-        if was != fresh.iter().filter(|b| item(b)).count() && self.numbers_near(p) {
-            self.go_back(&mark);
-            return Err(Stop::Page("items for numbers around"));
-        }
-        let result = self.fit(&around, prev, old, new, &gone, &mark);
-        if result.is_err() {
-            self.go_back(&mark);
-        }
-        result
-    }
-
-    /// Numbers of list items and counters may reach beyond the box.
-    fn check_numbers(
-        &self,
-        p: u32,
-        old: u32,
-        gone: &[u32],
-        node: Option<NodeId>,
-    ) -> Result<(), Stop> {
-        let item = |s: &ComputedStyle| s.layout.display == Display::ListItem;
-        if self.r.counted.iter().any(|n| {
-            let id = NodeId::from_index(*n as usize).map_or(NONE, |n| self.box_of(n));
-            id == NONE
-        }) {
-            // An element without a box, somewhere.
-            return Err(Stop::Page("a counted element without a box"));
-        }
-        for &id in gone {
-            let st = self.st(id);
-            if !st.rare.counter_reset.is_empty() || !st.rare.counter_increment.is_empty() {
-                return Err(Stop::Page("counters"));
-            }
-            let list = |n: NodeId| {
-                use lean_dom::atoms as a;
-                matches!(self.doc.tag(n), Some(a::OL | a::UL | a::MENU | a::DIR))
+            const ROLE: u16 = FLOAT | ABS | ATOMIC;
+            let fits = ok && new != NONE && {
+                let b = r.tree.b(new);
+                b.next == NONE
+                    && b.node as usize == node.index()
+                    && (old == NONE || items || (b.flags ^ r.tree.b(old).flags) & ROLE == 0)
             };
-            let inside = id != old && item(st) && build::numbered(&st.text);
-            if inside && !node.is_some_and(list) {
-                return Err(Stop::Page("numbered items"));
+            if !fits {
+                self.counts = Some(counts);
+                self.go_back(&mark);
+                return climb("not one box");
             }
         }
-        let was = old != NONE && item(self.st(old));
-        let new = node.and_then(|n| self.map.get(n));
-        let is = new.is_some_and(|s| item(s));
-        let value = node.is_some_and(|n| self.doc.attr(n, lean_dom::atoms::VALUE).is_some());
-        let shown = build::numbered(&self.st(p).text)
-            || was && build::numbered(&self.st(old).text)
-            || new.is_some_and(|s| is && build::numbered(&s.text));
-        // Items without a marker of their own still count.
-        let silent = was && !self.b(old).has(MARKER);
-        if (was != is || is && (value || silent)) && (shown || self.numbers_near(p)) {
-            return Err(Stop::Page("the number of an item"));
+        self.counts = Some(counts);
+        let Some(percent) = self.percent_inside(p, old, new) else {
+            self.go_back(&mark);
+            return climb("height in percent");
+        };
+
+        let block = |id: u32| id == NONE || self.is_block_in_flow(id);
+        let alone = !self.again && !percent && self.holds_blocks(p) && block(old) && block(new);
+        if alone {
+            if let Ok(around) = self.around(p) {
+                if self.fit(&around, prev, old, new, &gone, &mark).is_ok() {
+                    return Ok(());
+                }
+            }
         }
+        // Tables may have been looked at by then.
+        self.r.tree.collapsed.truncate(mark.collapsed);
+        self.with_engine(|en| en.collapse_borders(mark.boxes as u32));
+        let b = self.r.tree.m(p);
+        b.flags = b.flags & !PCT_H | if percent { PCT_H } else { 0 };
+        self.link(p, prev, old, new);
+        self.kill(&gone, mark.abs);
+        self.register(mark.boxes);
+        self.forget(p);
+        self.again = true;
+        self.out = self.out.max(Updated::Relaid);
         Ok(())
     }
 
-    /// Whether other items of the list around `p` have a visible number,
-    /// although those directly in `p` do not.
-    fn numbers_near(&self, p: u32) -> bool {
-        use lean_dom::atoms as a;
-        let shows =
-            |s: &ComputedStyle| s.layout.display == Display::ListItem && build::numbered(&s.text);
-        if !self.r.styles.iter().any(|s| shows(s)) {
-            return false;
+    /// Whether `p` has a child with a height in percent when `new` is there
+    /// instead of `old`. `None` if that is hard to tell.
+    fn percent_inside(&self, p: u32, old: u32, new: u32) -> Option<bool> {
+        let quirks = self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
+        let passes = |b: &BoxRec| {
+            quirks && b.has(PCT_H) && build::passes_height(b, &self.r.styles)
+        };
+        let percent = |id: u32| {
+            id != NONE && {
+                let b = self.b(id);
+                !b.has(ABS) && build::percent_height(self.st(id)) || passes(b)
+            }
+        };
+        let had = self.b(p).has(PCT_H);
+        let (was, is) = (percent(old), percent(new));
+        if was == is {
+            return Some(had);
         }
-        let mut at = p;
-        while at != NONE && self.b(at).node == 0 {
-            at = self.b(at).parent;
+        // It may concern boxes further out.
+        if quirks || self.b(p).kind == Kind::Inline {
+            return None;
         }
-        let list = |n: &NodeId| matches!(self.doc.tag(*n), Some(a::OL | a::UL | a::MENU | a::DIR));
-        let around = |n: NodeId| std::iter::successors(Some(n), |n| self.doc.parent(*n)).find(list);
-        let own = NodeId::from_index(self.b(at).node as usize).and_then(around);
-        let root = own.or(self.doc.document_element());
-        let mut all = root.into_iter().flat_map(|r| self.doc.descendants(r));
-        all.any(|n| {
-            self.map.get(n).is_some_and(|s| shows(s)) && self.doc.parent(n).and_then(around) == own
-        })
+        if is {
+            return Some(true);
+        }
+        let mut others = self.r.tree.children(p).filter(|k| *k != old);
+        let mut odd = false;
+        let any = others.any(|k| {
+            let b = self.b(k);
+            odd |= b.kind == Kind::Inline || b.node == 0 && b.has(PCT_H);
+            b.kind != Kind::Text && percent(k)
+        });
+        match (any, odd) {
+            (true, _) => Some(true),
+            (_, true) => None,
+            _ => Some(false),
+        }
+    }
+
+    /// Makes `new` the box after `prev` instead of `old`.
+    fn link(&mut self, p: u32, prev: u32, old: u32, new: u32) {
+        let next = if old != NONE {
+            self.b(old).next
+        } else if prev != NONE {
+            self.b(prev).next
+        } else {
+            self.b(p).first
+        };
+        if new != NONE {
+            self.r.tree.m(new).next = next;
+        }
+        let link = if new == NONE { next } else { new };
+        match prev {
+            NONE => self.r.tree.m(p).first = link,
+            prev => self.r.tree.m(prev).next = link,
+        }
+    }
+
+    /// The numbers and counters of boxes, while they are as they were.
+    fn known_counts(&self, boxes: &[u32]) -> Counts {
+        let mut out = Counts::new(&self.r.shown);
+        let marks = &self.r.tree.markers;
+        for &id in boxes.iter().filter(|id| self.b(**id).has(MARKER)) {
+            if let Ok(i) = marks.binary_search_by_key(&id, |m| m.id) {
+                out.numbers.insert(self.b(id).node, marks[i].value);
+            }
+        }
+        out
     }
 
     /// The inside of a container as its layout saw it.
@@ -918,7 +1305,9 @@ impl Update<'_> {
         let t = &self.r.tree;
         for id in ids.iter().flat_map(|&id| self.subtree(id)) {
             let b = *t.b(id);
-            out.boxes.push((id, b));
+            let index = self.r.index.as_ref();
+            let placed = index.and_then(|i| i.memory.placed(id));
+            out.boxes.push((id, b, placed));
             if b.has(MARKER) {
                 if let Ok(i) = t.markers.binary_search_by_key(&id, |m| m.id) {
                     out.markers.push((i, t.markers[i]));
@@ -1032,29 +1421,23 @@ impl Update<'_> {
             std::slice::from_ref(&old)
         });
 
-        let r = &mut *self.r;
-        let quirks = self.doc.quirks_mode();
-        let mut en = Engine::new(
-            &mut r.tree,
-            &r.styles,
-            r.texts.get_mut(),
-            self.fonts,
-            r.viewport,
-            quirks,
-        );
-        en.collapse_borders(mark.boxes as u32);
-        let mut widths = None;
-        if exact {
-            let size = |en: &mut Engine, id: u32| match id {
-                NONE => (0.0, 0.0),
-                id => en.contribution(id),
-            };
-            widths = Some((size(&mut en, old), size(&mut en, new)));
-        }
-        let o = exact.then(|| probe(&mut en, a, &was, NONE, head));
-        let n = probe(&mut en, a, &is, new, head);
-        saved.restore(&mut r.tree);
-        keep.restore(&mut r.tree);
+        let (widths, o, n) = self.with_engine(|en| {
+            en.collapse_borders(mark.boxes as u32);
+            let mut widths = None;
+            if exact {
+                let size = |en: &mut Engine, id: u32| match id {
+                    NONE => (0.0, 0.0),
+                    id => en.contribution(id),
+                };
+                widths = Some((size(en, old), size(en, new)));
+            }
+            let o = exact.then(|| probe(en, a, &was, NONE, head));
+            (widths, o, probe(en, a, &is, new, head))
+        });
+        let mut memory = std::mem::take(&mut self.index().memory);
+        saved.restore(&mut self.r.tree, &mut memory);
+        keep.restore(&mut self.r.tree, &mut memory);
+        self.index().memory = memory;
         // Measuring can differ from the real thing where baselines count.
         let true_to_life = |row: &[u32], p: &Probe| {
             row.iter()
@@ -1143,21 +1526,10 @@ impl Update<'_> {
         let moved = dy != 0.0 || (0..after.len()).any(nudged);
         let lists = !self.r.tree.abs.is_empty() || !self.r.tree.layers.is_empty();
         let fast = !(moved && lists) && self.simple(&chain, old, (new, place_y), dy, gone, mark);
-        let next = if old != NONE {
-            self.b(old).next
-        } else if prev != NONE {
-            self.b(prev).next
-        } else {
-            self.b(p).first
-        };
-        let link = if new == NONE { next } else { new };
+        self.link(p, prev, old, new);
+        self.forget(p);
         if new != NONE {
-            let b = self.r.tree.m(new);
-            (b.next, b.y) = (next, y(before.len()));
-        }
-        match prev {
-            NONE => self.r.tree.m(p).first = link,
-            prev => self.r.tree.m(prev).next = link,
+            self.r.tree.m(new).y = y(before.len());
         }
         for (i, &id) in after.iter().enumerate() {
             self.r.tree.m(id).y = y(place + i);
@@ -1477,15 +1849,7 @@ impl Update<'_> {
                 (b.x, b.y) = (a.x, a.y);
             }
         }
-        let mut en = Engine::new(
-            &mut r.tree,
-            &r.styles,
-            r.texts.get_mut(),
-            self.fonts,
-            r.viewport,
-            self.doc.quirks_mode(),
-        );
-        en.layout_absolute(from);
+        self.with_engine(|en| en.layout_absolute(from));
     }
 
     // ----- what painting needs -----
@@ -1748,7 +2112,84 @@ impl Update<'_> {
         true
     }
 
-    // ----- painting only -----
+    // ----- new styles for old boxes -----
+
+    /// Whether an element can keep its boxes and take on its new style.
+    fn stays(&self, node: NodeId) -> bool {
+        let id = self.box_of(node);
+        let Some(st) = self.map.get(node).filter(|_| id != NONE) else {
+            return false;
+        };
+        let b = self.b(id);
+        let old = self.st(id);
+        let auto = |s: &ComputedStyle| {
+            let l = &s.layout;
+            (l.width == Dim::Auto, l.height == Dim::Auto)
+        };
+        // Pictures that are missing depend on it, and in quirks mode what
+        // percentages refer to.
+        let sized = matches!(self.doc.tag(node), Some(lean_dom::atoms::IMG))
+            || self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
+        let part = matches!(
+            b.kind,
+            Kind::Table | Kind::RowGroup | Kind::Row | Kind::Cell | Kind::Column | Kind::ColumnGroup
+        );
+        build::same_boxes(old, st)
+            && (!sized || auto(old) == auto(st))
+            && !(part && st.text.border_collapse == BorderCollapse::Collapse)
+            && !self.differs(node, id, old, st)
+    }
+
+    /// Generated boxes do not know where they come from, and pieces of boxes
+    /// not of each other.
+    fn differs(&self, node: NodeId, id: u32, old: &ComputedStyle, st: &ComputedStyle) -> bool {
+        let b = self.b(id);
+        let item = st.layout.display == Display::ListItem;
+        let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some() || item;
+        let marks = &self.r.tree.markers;
+        let mark = marks.binary_search_by_key(&id, |m| m.id);
+        let mark = mark.map_or(NONE, |i| marks[i].style);
+        b.has(NO_START | NO_END | COLLAPSED)
+            || build::decorates(st) != build::decorates(old)
+            || matches!(b.kind, Kind::Text | Kind::Break)
+            || item && (mark != NONE || self.map.marker(node).is_some())
+            || pseudo && !self.same_pseudo(node, id)
+    }
+
+    /// The flags of a box that depend on its style.
+    fn flags_for(&self, id: u32, st: &ComputedStyle) -> u16 {
+        let b = self.b(id);
+        let mut flags = build::flags_of(b.kind, st) & STYLED;
+        if b.kind == Kind::Inline {
+            return flags;
+        }
+        if finish::is_item(&self.r.tree, id) {
+            flags |= BFC;
+            if st.layout.z_index != lean_style::ZIndex::Auto {
+                flags |= LAYER;
+            }
+        }
+        let (root, body) = self.r.root;
+        if b.has(ATOMIC | BUTTON)
+            || b.extra & LEGEND != 0
+            || matches!(b.kind, Kind::Replaced | Kind::Control)
+            || id == root
+            || self.is_fieldset(id)
+        {
+            flags |= BFC;
+        }
+        if id == root {
+            // The viewport scrolls instead.
+            flags &= !CLIP;
+        }
+        if id == body && root != NONE && !build::clips(self.st(root)) {
+            flags &= !CLIP;
+            if b.kind == Kind::Block && b.in_flow() {
+                flags &= !BFC;
+            }
+        }
+        flags
+    }
 
     fn repaint(&mut self, node: NodeId, damage: Damage) -> Result<(), Why> {
         let id = self.box_of(node);
@@ -1777,23 +2218,13 @@ impl Update<'_> {
             .or_insert_with(|| build::push_style(&mut r.styles, st.clone()));
         build::style_images(&r.styles[known_before..], self.images, &mut r.images);
 
-        // Generated boxes do not know where they come from, and pieces of
-        // boxes not of each other.
-        let item = st.layout.display == Display::ListItem;
-        let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some() || item;
-        let marks = &self.r.tree.markers;
-        let mark = marks.binary_search_by_key(&id, |m| m.id);
-        let mark = mark.map_or(NONE, |i| marks[i].style);
-        let lines = build::decorates(&st) || build::decorates(&old);
-        let odd = b.has(NO_START | NO_END | COLLAPSED)
-            || build::decorates(&st) != build::decorates(&old)
-            || b.kind == Kind::Inline && plain(&st) != plain(&old)
-            || matches!(b.kind, Kind::Text | Kind::Break)
-            || item && (mark != NONE || self.map.marker(node).is_some())
-            || pseudo && !self.same_pseudo(node, id);
-        if odd {
+        let relayout = damage >= Damage::Relayout;
+        if self.differs(node, id, &old, &st) || relayout && !self.stays(node) {
             return self.unit(node);
         }
+        // What is on the lines is another thing then.
+        let relayout = relayout || b.kind == Kind::Inline && plain(&st) != plain(&old);
+        let lines = build::decorates(&st) || build::decorates(&old);
         if lines {
             // The element's own line is the innermost one of its text.
             let t = &self.r.tree;
@@ -1809,18 +2240,31 @@ impl Update<'_> {
                 _ => return self.unit(node),
             }
         }
+        debug_assert_eq!(self.flags_for(id, &old), b.flags & STYLED, "{b:?}");
+        let clipped = id == self.r.root.0 && build::clips(&old) != build::clips(&st);
         self.restyle(id, b.style, new);
+        let flags = self.flags_for(id, &st);
+        let rec = self.r.tree.m(id);
+        rec.flags = rec.flags & !STYLED | flags;
+        let body = self.r.root.1;
+        if clipped && body != NONE {
+            let st = self.r.styles[self.b(body).style as usize].clone();
+            let flags = self.flags_for(body, &st);
+            let rec = self.r.tree.m(body);
+            rec.flags = rec.flags & !STYLED | flags;
+            self.forget(body);
+        }
+        if relayout {
+            self.forget(id);
+            self.again = true;
+            self.out = self.out.max(Updated::Relaid);
+            return Ok(());
+        }
 
         // Stacking contexts and the reach of what is painted.
         let (x, y) = (&old.rare, &st.rare);
-        let layer = |s: &ComputedStyle| {
-            s.layout.position != Position::Static
-                || s.is_isolated()
-                || s.layout.z_index != ZIndex::Auto && finish::is_item(&self.r.tree, id)
-        };
-        let is = b.kind != Kind::Inline && layer(&st);
         let stacks = |s: &ComputedStyle| finish::stacks(s, finish::is_item(&self.r.tree, id));
-        self.finish |= is != b.has(LAYER)
+        self.finish |= (flags ^ b.flags) & LAYER != 0
             || stacks(&old) != stacks(&st)
             || old.layout.z_index != st.layout.z_index
             || x.mix_blend_mode != y.mix_blend_mode
@@ -1834,11 +2278,6 @@ impl Update<'_> {
             || x.box_shadow != y.box_shadow
             || x.outline_width != y.outline_width
             || x.outline_offset != y.outline_offset;
-        let rec = self.r.tree.m(id);
-        rec.flags &= !LAYER;
-        if is {
-            rec.flags |= LAYER;
-        }
         if damage > Damage::Invisible {
             self.out = self.out.max(Updated::Repainted);
         }
@@ -1898,6 +2337,7 @@ impl Update<'_> {
                 }
                 if let Some(n) = next {
                     self.r.tree.m(k).style = n;
+                    self.index().memory.forget(k);
                     stack.push(k);
                 }
             }

@@ -890,6 +890,7 @@ impl<'a> Engine<'a> {
         let e = self.edges(id, 0.0);
         if crate::build::turned_content(self.t.b(id), self.styles) {
             let (h, min, max) = self.heights(id, None, &e);
+            self.tried += 1;
             let (_, w) = self.lay_turned(id, h, (min, max), &e, false);
             return (w + e.x(), w + e.x());
         }
@@ -903,6 +904,7 @@ impl<'a> Engine<'a> {
                 }
                 return (out.0 + e.x(), out.1 + e.x());
             }
+            self.tried += 1;
             let style = self.container_style(id, None, None, &e);
             let mut items = Items::default();
             for &c in &list {

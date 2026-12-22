@@ -9,7 +9,7 @@
 use lean_style::{Clear, Direction, Float, LengthOrAuto, Position, Size as Dim, TextAlign};
 
 use crate::boxes::*;
-use crate::engine::{finite, Cb, Engine};
+use crate::engine::{finite, Cb, Engine, Flowed};
 
 /// From `y` down to the next band, the space between floats is `l..r`.
 #[derive(Clone, Copy, Debug)]
@@ -27,11 +27,16 @@ pub struct Floats {
     left: Option<f32>,
     right: Option<f32>,
     last_top: f32,
+    count: u32,
 }
 
 impl Floats {
     pub fn is_empty(&self) -> bool {
         self.bands.is_empty()
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
     }
 
     fn index(&self, y: f32) -> usize {
@@ -76,6 +81,7 @@ impl Floats {
     }
 
     fn insert(&mut self, y: f32, h: f32, edge: f32, left: bool) {
+        self.count += 1;
         self.last_top = if self.is_empty() {
             y
         } else {
@@ -157,6 +163,10 @@ pub struct Flow {
     pub strut: Strut,
     /// The margins in front of the first solid thing.
     pub lead: Option<Strut>,
+    /// The same since someone reset it.
+    turned: Option<Strut>,
+    /// The highest place looked at since someone reset it.
+    least: f32,
     /// Border box tops of the open boxes; NaN while a margin may still move them.
     tops: Vec<f32>,
     pub floats: Floats,
@@ -173,6 +183,8 @@ impl Flow {
             y,
             strut: Strut::default(),
             lead: None,
+            turned: None,
+            least: f32::INFINITY,
             tops: vec![0.0],
             floats: Floats::default(),
             first: None,
@@ -190,7 +202,9 @@ impl Flow {
     pub fn settle(&mut self) {
         self.start = false;
         self.lead.get_or_insert(self.strut);
+        self.turned.get_or_insert(self.strut);
         self.y += self.strut.sum();
+        self.least = self.least.min(self.y);
         self.strut = Strut::default();
         for t in self.tops.iter_mut().rev() {
             if !t.is_nan() {
@@ -213,7 +227,7 @@ impl Flow {
         self.tops.last().copied().unwrap_or(0.0)
     }
 
-    fn here(&self) -> f32 {
+    pub fn here(&self) -> f32 {
         self.y + self.strut.sum()
     }
 
@@ -249,6 +263,72 @@ impl Engine<'_> {
         if self.t.b(id).has(INLINE_KIDS) {
             return self.layout_inline(id, fl, px, cx, cw, ch, full);
         }
+        if !self.memory.all {
+            return self.flow_blocks(id, fl, px, cx, cw, ch, full);
+        }
+        // Columns move the blocks afterwards, and in quirks mode more things
+        // count.
+        let alone = self.across.is_none() && !self.full_quirks;
+        let floats = !fl.floats.is_empty();
+        let (y, strut, loose) = (fl.y, fl.strut, fl.top().is_nan());
+        if alone {
+            let same = |f: &&Flowed| {
+                (f.w, f.left, f.ch, f.strut) == (cw, cx - px, ch, strut)
+                    && (f.loose, f.floats) == (loose, floats)
+                    && fl.floats.bottom() <= y + f.least
+            };
+            if let Some(f) = self.memory.flows.get(id).filter(same).copied() {
+                if let Some(lead) = f.lead {
+                    fl.strut = lead;
+                    fl.settle();
+                }
+                for b in [f.first, f.last].into_iter().flatten() {
+                    fl.baseline(y + b);
+                }
+                (fl.y, fl.strut) = (y + f.y, f.trail);
+                fl.least = fl.least.min(y + f.least);
+                return;
+            }
+        }
+        self.memory.forget_lines(id);
+        let around = (fl.first.take(), fl.last.take(), fl.turned.take());
+        let least = std::mem::replace(&mut fl.least, f32::INFINITY);
+        let count = fl.floats.count();
+        self.flow_blocks(id, fl, px, cx, cw, ch, full);
+        if alone && full && fl.floats.count() == count && fl.floats.bottom() <= fl.least {
+            let flowed = Flowed {
+                w: cw,
+                left: cx - px,
+                ch,
+                strut,
+                loose,
+                floats,
+                least: fl.least - y,
+                lead: fl.turned,
+                trail: fl.strut,
+                y: fl.y - y,
+                first: fl.first.map(|v| v - y),
+                last: fl.last.map(|v| v - y),
+            };
+            self.memory.flows.insert(id, flowed);
+        }
+        fl.first = around.0.or(fl.first);
+        fl.last = fl.last.or(around.1);
+        fl.turned = around.2.or(fl.turned);
+        fl.least = fl.least.min(least);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flow_blocks(
+        &mut self,
+        id: u32,
+        fl: &mut Flow,
+        px: f32,
+        cx: f32,
+        cw: f32,
+        ch: Option<f32>,
+        full: bool,
+    ) {
         let mut c = self.t.b(id).first;
         while c != NONE {
             let b = *self.t.b(c);
@@ -311,6 +391,7 @@ impl Engine<'_> {
             let bottom = fl.floats.clear(st.layout.clear);
             let mut s = fl.strut;
             s.add(mt);
+            fl.least = fl.least.min(fl.y + s.sum());
             if bottom > fl.y + s.sum() {
                 // Clearance: the margin above no longer collapses.
                 fl.settle();

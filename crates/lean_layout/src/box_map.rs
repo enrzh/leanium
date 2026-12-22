@@ -62,6 +62,10 @@ impl<V: Copy> BoxMap<V> {
         self.find(key).map(|i| &mut self.entries[i].1)
     }
 
+    pub fn bytes(&self) -> usize {
+        self.slots.bytes() + self.entries.bytes()
+    }
+
     /// Adds or replaces an entry.
     pub fn insert(&mut self, key: u32, value: V) {
         if let Some(v) = self.get_mut(key) {

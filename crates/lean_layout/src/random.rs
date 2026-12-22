@@ -10,6 +10,24 @@ use crate::boxes::{Kind, DEAD, NONE};
 use crate::tests::{fonts, raw, survives, Pictures};
 use crate::{layout_document, Change, LayoutResult, Size, StickyBox, Updated, View};
 
+/// All boxes, for reports.
+fn tree(p: &LayoutResult) -> String {
+    let mut out = String::new();
+    let mut stack = vec![(0, 0)];
+    while let Some((id, depth)) = stack.pop() {
+        let b = p.tree.b(id);
+        out.push_str(&format!(
+            "{:depth$}{id} {:?} n{} {:#b} {:#b} {} {} {} {}\n",
+            "", b.kind, b.node, b.flags, b.extra, b.x, b.y, b.w, b.h
+        ));
+        if b.kind != Kind::Text {
+            let kids: Vec<u32> = p.tree.children(id).collect();
+            stack.extend(kids.into_iter().rev().map(|k| (k, depth + 1)));
+        }
+    }
+    out
+}
+
 pub struct Random(pub u64);
 
 impl Random {
@@ -453,6 +471,10 @@ impl Live {
             }
         }
         let [got, want] = rects;
+        let trees = || match std::env::var_os("TREES") {
+            Some(_) => format!("\ngot\n{}want\n{}", tree(&self.page), tree(&fresh)),
+            None => String::new(),
+        };
         for (n, w) in &want {
             let near = |g: &Vec<[f32; 4]>| {
                 g.len() == w.len()
@@ -463,7 +485,11 @@ impl Live {
             };
             if !got.get(n).is_some_and(near) {
                 let tag = NodeId::from_index(*n as usize).and_then(|n| self.doc.tag_name(n));
-                return Some(format!("{tag:?} {n}: {:?}, want {w:?}", got.get(n)));
+                return Some(format!(
+                    "{tag:?} {n}: {:?}, want {w:?}{}",
+                    got.get(n),
+                    trees()
+                ));
             }
         }
         if got.len() != want.len() {

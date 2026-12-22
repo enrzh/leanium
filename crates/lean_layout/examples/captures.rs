@@ -57,6 +57,8 @@ struct Bench {
     fonts: FontContext,
     check: bool,
     list: bool,
+    /// Changes are the first to a page.
+    cold: bool,
 }
 
 impl Bench {
@@ -448,10 +450,12 @@ fn main() {
         args.len() < n
     };
     let (check, list) = (flag("check"), flag("all"));
+    let cold = flag("cold");
     let bench = Bench {
         fonts: FontContext::new(),
         check,
         list,
+        cold,
     };
     let mut pages: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for a in &args {
@@ -534,13 +538,15 @@ fn main() {
         for (i, name) in names.iter().enumerate() {
             let (mut page, _) = bench.load(&html[0]);
             let edit = local(&page, i + 1).pop().unwrap().1;
-            // The index of the page is made by the first change to it.
-            let t = page.doc.document_element().unwrap();
-            let first = set(t, "data-w10", "0".into())(&mut page.doc);
-            bench.apply(&mut page, &first);
-            let warm = Change::Style(t, lean_style::Damage::Repaint);
-            page.layout
-                .update(&page.doc, &page.styles, &bench.fonts, &NoImages, &[warm]);
+            // What is known about the page comes from the first change to it.
+            if !bench.cold {
+                let t = page.doc.document_element().unwrap();
+                let first = set(t, "data-w10", "0".into())(&mut page.doc);
+                bench.apply(&mut page, &first);
+                let warm = Change::Style(t, lean_style::Damage::Relayout);
+                page.layout
+                    .update(&page.doc, &page.styles, &bench.fonts, &NoImages, &[warm]);
+            }
             let changes = edit(&mut page.doc);
             let c = bench.apply(&mut page, &changes);
             if bench.list {

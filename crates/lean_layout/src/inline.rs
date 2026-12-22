@@ -12,7 +12,7 @@ use lean_style::{
 };
 
 use crate::boxes::*;
-use crate::engine::{finite, Cb, Engine};
+use crate::engine::{finite, Cb, Engine, Lined};
 use crate::flow::Flow;
 use crate::text::FontInfo;
 
@@ -817,6 +817,19 @@ impl Engine<'_> {
         ch: Option<f32>,
         full: bool,
     ) {
+        // Columns move the lines afterwards, and floats may be in their way.
+        let alone = self.memory.all && self.across.is_none();
+        if alone && fl.floats.bottom() <= fl.here() {
+            let same = |l: &&Lined| l.w == cw && l.left == cx - px && l.ch == ch;
+            if let Some(l) = self.memory.lines(id).filter(same).copied() {
+                fl.settle();
+                for b in [l.first, l.last].into_iter().flatten() {
+                    fl.baseline(fl.y + b);
+                }
+                fl.y += l.h;
+                return;
+            }
+        }
         let mut s = self.scratch.pop().unwrap_or_default();
         self.gather(id, &mut s, Some(Cb { w: cw, h: ch }), full);
         let solid = s.items.iter().any(|k| match k.is {
@@ -824,8 +837,28 @@ impl Engine<'_> {
             Is::Open | Is::Close => k.w != 0.0,
             _ => false,
         });
+        if self.memory.all {
+            self.memory.forget_lines(id);
+        }
         if solid {
+            let around = (fl.first.take(), fl.last.take());
+            fl.settle();
+            let (y, count) = (fl.y, fl.floats.count());
+            let free = fl.floats.bottom() <= y;
             self.fill_lines(id, &mut s, fl, px, cx, cw, ch, full);
+            if alone && full && free && fl.floats.count() == count {
+                let lines = Lined {
+                    w: cw,
+                    left: cx - px,
+                    ch,
+                    h: fl.y - y,
+                    first: fl.first.map(|v| v - y),
+                    last: fl.last.map(|v| v - y),
+                };
+                self.memory.set_lines(id, lines);
+            }
+            fl.first = around.0.or(fl.first);
+            fl.last = fl.last.or(around.1);
         } else {
             for k in &s.items {
                 match k.is {
@@ -1071,9 +1104,19 @@ impl Engine<'_> {
         }
         if lines == clamp {
             // What is cut off has no place, whatever it had before.
-            for k in s.items[s.next..].iter().filter(|k| k.is == Is::Atom) {
-                let b = self.t.m(k.id);
-                (b.x, b.y) = (0.0, 0.0);
+            for (i, k) in s.items.iter().enumerate().skip(s.next) {
+                match k.is {
+                    Is::Float if i >= float_at => self.unplace(k.id),
+                    Is::Atom | Is::Abs => {
+                        let b = self.t.m(k.id);
+                        (b.x, b.y) = (0.0, 0.0);
+                    }
+                    Is::Open => {
+                        let b = self.t.m(k.id);
+                        (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);
+                    }
+                    _ => {}
+                }
             }
         }
         if s.next < s.items.len() && lines < clamp {
@@ -1082,6 +1125,29 @@ impl Engine<'_> {
         }
         for f in late {
             self.place_float(f, fl, px, cx, cw, ch, Some(fl.y), full);
+        }
+    }
+
+    /// A box and everything inside is nowhere, as if it was new.
+    fn unplace(&mut self, id: u32) {
+        let b = *self.t.b(id);
+        if (b.x, b.y, b.w, b.h) == (0.0, 0.0, 0.0, 0.0) {
+            return;
+        }
+        let mut stack = vec![id];
+        while let Some(at) = stack.pop() {
+            self.memory.forget(at);
+            if self.t.b(at).kind != Kind::Text {
+                stack.extend(self.t.children(at));
+            }
+            let b = self.t.m(at);
+            (b.x, b.y, b.w, b.h) = (0.0, 0.0, 0.0, 0.0);
+            if b.has(INLINE_KIDS) {
+                let aux = b.aux as usize;
+                if let Some(i) = self.t.ifcs.get_mut(aux) {
+                    (i.line_start, i.line_end) = (0, 0);
+                }
+            }
         }
     }
 

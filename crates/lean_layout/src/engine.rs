@@ -12,7 +12,7 @@ use lean_sys::PageVec;
 
 use crate::box_map::BoxMap;
 use crate::boxes::*;
-use crate::flow::Flow;
+use crate::flow::{Flow, Strut};
 use crate::text::{FontInfo, TextCache};
 use crate::Size;
 
@@ -64,7 +64,7 @@ pub struct Laid {
 
 /// What the inside of a box depends on.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Key {
+pub struct Key {
     w: f32,
     h: Option<f32>,
     min_h: f32,
@@ -89,12 +89,128 @@ struct Memo {
 
 const MEMOS: u8 = 6;
 
+impl Memo {
+    const NONE: Memo = Memo {
+        placed: None,
+        first: NONE,
+        len: 0,
+        turn: 0,
+    };
+}
+
 /// A result and the number of the next one of the same box.
 #[derive(Clone, Copy)]
 struct Known {
     key: Key,
     laid: Laid,
     next: u32,
+}
+
+/// Lines that a box has, and what they depend on.
+#[derive(Clone, Copy)]
+pub struct Lined {
+    /// Width of the content box; NaN if the lines are not known.
+    pub w: f32,
+    /// Its left edge in the border box.
+    pub left: f32,
+    pub ch: Option<f32>,
+    pub h: f32,
+    /// Baselines relative to the first line.
+    pub first: Option<f32>,
+    pub last: Option<f32>,
+}
+
+/// Blocks that a box has, and what their places depend on. All positions are
+/// relative to where the flow was in front of them.
+#[derive(Clone, Copy)]
+pub struct Flowed {
+    /// Width of the content box; NaN if the rest is not known.
+    pub w: f32,
+    /// Its left edge in the border box.
+    pub left: f32,
+    pub ch: Option<f32>,
+    /// The margins in front, and whether they still move the box itself.
+    pub strut: Strut,
+    pub loose: bool,
+    /// There are floats further up.
+    pub floats: bool,
+    /// The highest place where floats would have been in the way.
+    pub least: f32,
+    /// All margins in front of the first solid thing, if there is one.
+    pub lead: Option<Strut>,
+    pub trail: Strut,
+    pub y: f32,
+    pub first: Option<f32>,
+    pub last: Option<f32>,
+}
+
+/// What layout found out about boxes. Updates keep it: only boxes with
+/// something new inside have to be looked at again.
+#[derive(Default)]
+pub struct Memory {
+    content: BoxMap<(f32, f32)>,
+    memo: BoxMap<Memo>,
+    memos: PageVec<Known>,
+    lines: BoxMap<Lined>,
+    pub flows: BoxMap<Flowed>,
+    /// Everything is remembered, not only what this run asks for again.
+    pub all: bool,
+}
+
+impl Memory {
+    pub fn keeping() -> Self {
+        Memory {
+            all: true,
+            ..Default::default()
+        }
+    }
+
+    /// Something in the box is different.
+    pub fn forget(&mut self, id: u32) {
+        if let Some(c) = self.content.get_mut(id) {
+            c.0 = f32::NAN;
+        }
+        if let Some(m) = self.memo.get_mut(id) {
+            *m = Memo::NONE;
+        }
+        self.forget_lines(id);
+    }
+
+    pub fn forget_lines(&mut self, id: u32) {
+        if let Some(l) = self.lines.get_mut(id) {
+            l.w = f32::NAN;
+        }
+        if let Some(f) = self.flows.get_mut(id) {
+            f.w = f32::NAN;
+        }
+    }
+
+    /// What the positions inside a box were computed for.
+    pub fn placed(&self, id: u32) -> Option<Key> {
+        self.memo.get(id).and_then(|m| m.placed)
+    }
+
+    pub fn set_placed(&mut self, id: u32, key: Option<Key>) {
+        if let Some(m) = self.memo.get_mut(id) {
+            m.placed = key;
+        }
+    }
+
+    pub fn lines(&self, id: u32) -> Option<&Lined> {
+        self.lines.get(id)
+    }
+
+    pub fn set_lines(&mut self, id: u32, lines: Lined) {
+        self.lines.insert(id, lines);
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.content.bytes()
+            + self.memo.bytes()
+            + self.memos.bytes()
+            + self.lines.bytes()
+            + self.flows.bytes()
+    }
 }
 
 pub struct Engine<'a> {
@@ -116,9 +232,9 @@ pub struct Engine<'a> {
     /// Left edge and width of the content box of the columns around, for
     /// `column-span`.
     pub across: Option<(f32, f32)>,
-    content: BoxMap<(f32, f32)>,
-    memo: BoxMap<Memo>,
-    memos: PageVec<Known>,
+    pub memory: Memory,
+    /// How often boxes were laid out only to measure what is around them.
+    pub tried: u32,
     pub scratch: Vec<crate::inline::Scratch>,
     pub grids: HashMap<u32, Rc<crate::table::Grid>>,
 }
@@ -158,9 +274,8 @@ impl<'a> Engine<'a> {
             natural: false,
             dry: false,
             across: None,
-            content: BoxMap::default(),
-            memo: BoxMap::default(),
-            memos: PageVec::new(),
+            memory: Memory::default(),
+            tried: 0,
             scratch: Vec::new(),
             grids: HashMap::new(),
         }
@@ -168,6 +283,11 @@ impl<'a> Engine<'a> {
 
     pub fn run(&mut self) {
         self.collapse_borders(0);
+        self.run_again();
+    }
+
+    /// Lays out what is not in the memory.
+    pub fn run_again(&mut self) {
         let v = self.viewport;
         let cb = Cb {
             w: v.width,
@@ -496,12 +616,17 @@ impl<'a> Engine<'a> {
     /// Min-content and max-content width of the border box, as if `width`,
     /// `min-width` and `max-width` were not set. Cached.
     pub fn content_sizes(&mut self, id: u32) -> (f32, f32) {
-        if let Some(v) = self.content.get(id) {
+        if let Some(v) = self.memory.content.get(id).filter(|v| !v.0.is_nan()) {
             return *v;
         }
+        let tried = self.tried;
         let v = deep(|| self.compute_content_sizes(id));
+        if self.tried != tried {
+            // Boxes inside are not where they were placed.
+            self.forget(id);
+        }
         let v = (finite(v.0), finite(v.1.max(v.0)));
-        self.content.insert(id, v);
+        self.memory.content.insert(id, v);
         v
     }
 
@@ -741,13 +866,14 @@ impl<'a> Engine<'a> {
                 _ => None,
             },
         };
-        let keep = self.probing > 0 || b.has(PCT_H);
+        let keep = self.probing > 0 || b.has(PCT_H) || self.memory.all;
         let known = self
+            .memory
             .memo
             .get(id)
             .filter(|m| !full || m.placed == Some(key))
             .and_then(|m| self.memo_of(m, |s| s.key == key))
-            .map(|i| self.memos[i as usize].laid);
+            .map(|i| self.memory.memos[i as usize].laid);
         let laid = match known {
             Some(laid) => laid,
             None => {
@@ -804,7 +930,7 @@ impl<'a> Engine<'a> {
     /// The first of a box's results that fits.
     fn memo_of(&self, m: &Memo, mut fits: impl FnMut(&Known) -> bool) -> Option<u32> {
         let mut at = m.first;
-        while let Some(s) = self.memos.get(at as usize) {
+        while let Some(s) = self.memory.memos.get(at as usize) {
             if fits(s) {
                 return Some(at);
             }
@@ -814,12 +940,7 @@ impl<'a> Engine<'a> {
     }
 
     fn remember(&mut self, id: u32, key: Key, laid: Laid, full: bool) {
-        let mut m = self.memo.get(id).copied().unwrap_or(Memo {
-            placed: None,
-            first: NONE,
-            len: 0,
-            turn: 0,
-        });
+        let mut m = self.memory.memo.get(id).copied().unwrap_or(Memo::NONE);
         m.placed = full.then_some(key);
         let mut old = self.memo_of(&m, |s| s.key == key);
         if old.is_none() && m.len == MEMOS {
@@ -833,23 +954,24 @@ impl<'a> Engine<'a> {
         }
         match old {
             Some(i) => {
-                let s = &mut self.memos[i as usize];
+                let s = &mut self.memory.memos[i as usize];
                 (s.key, s.laid) = (key, laid);
             }
             None => {
-                let next = std::mem::replace(&mut m.first, self.memos.len() as u32);
-                self.memos.push(Known { key, laid, next });
+                let next = std::mem::replace(&mut m.first, self.memory.memos.len() as u32);
+                self.memory.memos.push(Known { key, laid, next });
                 m.len += 1;
             }
         }
-        self.memo.insert(id, m);
+        self.memory.memo.insert(id, m);
     }
 
     /// Positions inside the box were changed from outside.
     pub fn forget(&mut self, id: u32) {
-        if let Some(m) = self.memo.get_mut(id) {
+        if let Some(m) = self.memory.memo.get_mut(id) {
             m.placed = None;
         }
+        self.memory.forget_lines(id);
     }
 
     pub fn set_size(&mut self, id: u32, w: f32, h: f32) {

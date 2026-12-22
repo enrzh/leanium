@@ -54,7 +54,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
-use lean_sys::PageVec;
 use lean_paint::{Color, DisplayList, FontContext, ImageId, IntrinsicSize};
 use lean_style::{ComputedStyle, ContainerSize, ContainerType, RestyleResult, StyleMap};
 
@@ -232,8 +231,7 @@ pub struct LayoutResult {
     /// Boxes of the root element and the body.
     pub(crate) root: (u32, u32),
     pub(crate) derived: build::Derived,
-    /// Elements that touch counters, by arena index.
-    pub(crate) counted: PageVec<u32>,
+    pub(crate) shown: build::Shown,
     /// Scroll offsets of elements, by arena index.
     pub(crate) scrolled: HashMap<u32, Point>,
     /// Built by the first update.
@@ -252,6 +250,19 @@ pub fn layout_document(
     images: &dyn ImageResolver,
     viewport: Size,
 ) -> LayoutResult {
+    lay_out(doc, styles, fonts, images, viewport, false).0
+}
+
+/// [`layout_document`]; if there will be updates, what it found out about the
+/// boxes is worth keeping.
+pub(crate) fn lay_out(
+    doc: &Document,
+    styles: &StyleMap,
+    fonts: &FontContext,
+    images: &dyn ImageResolver,
+    viewport: Size,
+    keep: bool,
+) -> (LayoutResult, engine::Memory) {
     let clean = |v: f32| {
         if v.is_finite() {
             v.clamp(0.0, 1e6)
@@ -267,7 +278,7 @@ pub fn layout_document(
     if doc.quirks_mode() == lean_dom::QuirksMode::Quirks {
         (tree.root, tree.body) = (built.root, built.body);
     }
-    let content = {
+    let (content, memory) = {
         let mut engine = engine::Engine::new(
             &mut tree,
             &styles,
@@ -276,13 +287,16 @@ pub fn layout_document(
             viewport,
             doc.quirks_mode(),
         );
+        engine.memory.all = keep;
         engine.run();
-        finish::finish(&mut tree, &styles, viewport, false)
+        let memory = std::mem::take(&mut engine.memory);
+        let content = finish::finish(&mut tree, &styles, viewport, false);
+        (content, memory)
     };
     let canvas = finish::canvas(&mut tree, &styles, built.root, built.body);
     tree.shrink();
     texts.trim();
-    LayoutResult {
+    let page = LayoutResult {
         images: built.images,
         tree,
         styles,
@@ -292,11 +306,12 @@ pub fn layout_document(
         canvas,
         root: (built.root, built.body),
         derived: built.derived,
-        counted: built.counted,
+        shown: built.shown,
         scrolled: HashMap::new(),
         index: None,
         rebuilt: None,
-    }
+    };
+    (page, memory)
 }
 
 impl LayoutResult {
@@ -406,7 +421,7 @@ impl LayoutResult {
     pub fn memory_usage(&self) -> usize {
         self.tree.memory()
             + self.styles.capacity() * size_of::<Rc<ComputedStyle>>()
-            + self.counted.bytes()
+            + self.shown.memory()
             + self.texts.borrow().memory()
             + self.index.as_ref().map_or(0, |i| i.memory())
     }

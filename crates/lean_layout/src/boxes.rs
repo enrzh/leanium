@@ -298,7 +298,8 @@ pub struct Layer {
     pub bottom: f32,
 }
 
-/// An absolutely positioned box and its static position.
+/// An absolutely positioned box and its static position, NaN before it was
+/// placed.
 #[derive(Clone, Copy, Debug)]
 pub struct Abs {
     pub id: u32,
