@@ -6,12 +6,13 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{Atom, Document, NodeId};
 
 use crate::bindings::Templates;
 use crate::codecache::CodeCaches;
 use crate::collections::Collections;
 use crate::event_loop::Queues;
+use crate::fastmap::FastSet;
 use crate::ffi::{self, Slot};
 use crate::host::JsHost;
 use crate::html::Interfaces;
@@ -25,6 +26,7 @@ use crate::parsing::Parsing;
 use crate::policy::Policy;
 use crate::scripts::ResourceRequest;
 use crate::selector::SelectorList;
+use crate::shadow::AdoptedSheets;
 use crate::strings::StringCaches;
 use crate::workers::{Inside, Workers};
 
@@ -136,6 +138,8 @@ pub(crate) struct State {
     pub collect_at: usize,
     /// What a content security policy needs to know about elements.
     pub policy: Policy,
+    /// Style sheets that shadow roots have adopted.
+    pub sheets: AdoptedSheets,
     pub limits: JsLimits,
     /// Nodes made by the running task.
     pub created: usize,
@@ -244,6 +248,7 @@ impl State {
             selectors: SelectorCache::default(),
             hooks: Hooks::default(),
             collect_at: MIN_COLLECT,
+            sheets: AdoptedSheets::default(),
             policy: Policy::default(),
             limits: JsLimits::default(),
             created: 0,
@@ -272,6 +277,8 @@ impl State {
         self.log.show(self.version);
         crate::host::DomView {
             document: &self.doc,
+            custom: &self.index.custom,
+            sheets: &self.sheets,
             version: self.version,
             log: &self.log,
         }
@@ -383,11 +390,16 @@ impl WrapperTable {
 pub(crate) struct SelectorCache(crate::fastmap::FastMap<Box<str>, Rc<SelectorList>>);
 
 impl SelectorCache {
-    pub fn get(&mut self, src: &str, doc: &mut Document) -> Result<Rc<SelectorList>, String> {
+    pub fn get(
+        &mut self,
+        src: &str,
+        doc: &mut Document,
+        custom: &FastSet<Atom>,
+    ) -> Result<Rc<SelectorList>, String> {
         if let Some(hit) = self.0.get(src) {
             return Ok(hit.clone());
         }
-        let list = Rc::new(crate::selector::parse(src, doc)?);
+        let list = Rc::new(crate::selector::parse(src, doc, custom)?);
         if self.0.len() >= 256 {
             self.0.clear();
         }
@@ -395,6 +407,11 @@ impl SelectorCache {
             self.0.insert(src.into(), list.clone());
         }
         Ok(list)
+    }
+
+    /// Forgets those that a new custom element makes a difference to.
+    pub fn element_defined(&mut self) {
+        self.0.retain(|src, _| !src.contains("defined"));
     }
 
     pub fn clear(&mut self) {

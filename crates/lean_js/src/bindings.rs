@@ -20,6 +20,7 @@ use crate::node::CloneError;
 use crate::policy;
 use crate::quick;
 use crate::scripts::settle;
+use crate::shadow;
 use crate::snapshot;
 use crate::state::State;
 use crate::strings::{js_name, js_str, to_js_string, to_text, with_str};
@@ -38,6 +39,7 @@ pub(crate) struct Templates {
     interfaces: Vec<(&'static str, v8::Global<v8::FunctionTemplate>)>,
     document: v8::Global<v8::ObjectTemplate>,
     fragment: v8::Global<v8::ObjectTemplate>,
+    shadow_root: v8::Global<v8::ObjectTemplate>,
     doctype: v8::Global<v8::ObjectTemplate>,
     text: v8::Global<v8::ObjectTemplate>,
     comment: v8::Global<v8::ObjectTemplate>,
@@ -49,7 +51,7 @@ pub(crate) struct Templates {
 }
 
 /// The interfaces exposed on `window`, in the order `Templates::new` makes them.
-const INTERFACE_NAMES: [&str; 14] = [
+const INTERFACE_NAMES: [&str; 15] = [
     "EventTarget",
     "Node",
     "Document",
@@ -64,6 +66,7 @@ const INTERFACE_NAMES: [&str; 14] = [
     "NodeList",
     "HTMLCollection",
     "HTMLDocument",
+    "ShadowRoot",
 ];
 
 // ----- building templates -----
@@ -358,7 +361,7 @@ impl Templates {
         node.pure().method(s, "contains", 1, contains);
         node.quick(quick::has_child_nodes)
             .method(s, "hasChildNodes", 0, has_child_nodes);
-        node.method(s, "getRootNode", 0, get_root_node);
+        node.method(s, "getRootNode", 0, shadow::get_root_node);
         node.method(s, "cloneNode", 0, clone_node);
 
         let document = Interface::new(s, "Document", Some(&node), 1);
@@ -388,6 +391,8 @@ impl Templates {
         let fragment = Interface::new(s, "DocumentFragment", Some(&node), 1);
         parent_node(s, &fragment);
         fragment.method(s, "getElementById", 1, get_element_by_id);
+        // The prelude adds the members, as most pages use none of them.
+        let shadow_root = Interface::new(s, "ShadowRoot", Some(&fragment), 1);
 
         let doctype = Interface::new(s, "DocumentType", Some(&node), 1);
         doctype.getter(s, "name", node_name);
@@ -470,6 +475,7 @@ impl Templates {
         let global = v8::ObjectTemplate::new(s);
         natives_into(s, natives);
         web::natives_into(s, natives);
+        shadow::natives_into(s, natives);
         crate::crypto::natives_into(s, natives);
         window_functions(s, global);
 
@@ -488,6 +494,7 @@ impl Templates {
             &node_list,
             &html_collection,
             &html_document,
+            &shadow_root,
         ]
         .iter()
         .zip(INTERFACE_NAMES)
@@ -499,6 +506,7 @@ impl Templates {
             interfaces,
             document: html_document.instance(s),
             fragment: fragment.instance(s),
+            shadow_root: shadow_root.instance(s),
             doctype: doctype.instance(s),
             text: text.instance(s),
             comment: comment.instance(s),
@@ -526,6 +534,7 @@ impl Templates {
         put!(
             &self.document,
             &self.fragment,
+            &self.shadow_root,
             &self.doctype,
             &self.text,
             &self.comment,
@@ -560,6 +569,7 @@ impl Templates {
             interfaces,
             document: get!(v8::ObjectTemplate),
             fragment: get!(v8::ObjectTemplate),
+            shadow_root: get!(v8::ObjectTemplate),
             doctype: get!(v8::ObjectTemplate),
             text: get!(v8::ObjectTemplate),
             comment: get!(v8::ObjectTemplate),
@@ -775,6 +785,7 @@ fn new_wrapper<'s>(
         NodeKind::Text => &t.text,
         NodeKind::Comment => &t.comment,
         NodeKind::Document => &t.document,
+        NodeKind::DocumentFragment if state.doc.is_shadow_root(node) => &t.shadow_root,
         NodeKind::DocumentFragment => &t.fragment,
         NodeKind::Doctype => &t.doctype,
     };
@@ -1092,13 +1103,6 @@ fn has_child_nodes(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(state.doc.first_child(node).is_some());
 }
 
-fn get_root_node(scope: Scope, args: Args, mut rv: Ret) {
-    let Some(node) = this(&args) else { return };
-    let state = &mut *ffi::shared(scope).state.borrow_mut();
-    let root = state.doc.ancestors(node).last().unwrap_or(node);
-    return_node(scope, &mut rv, state, Some(root));
-}
-
 fn append_child(scope: Scope, args: Args, mut rv: Ret) {
     let Some(parent) = this(&args) else { return };
     let Some(child) = require_node(scope, &args, 0) else {
@@ -1224,10 +1228,17 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
     match copy {
         Ok(_) => {}
         Err(CloneError::Document) => {
-            throw_dom(scope, "NotSupportedError", "documents cannot be cloned")
+            let root = ffi::shared(scope).state.borrow().doc.is_shadow_root(node);
+            let what = if root { "shadow roots" } else { "documents" };
+            throw_dom(
+                scope,
+                "NotSupportedError",
+                &format!("{what} cannot be cloned"),
+            )
         }
         Err(CloneError::TooManyNodes) => throw_too_many_nodes(scope),
     }
+    settle(scope);
 }
 
 // ----- Document -----
@@ -1694,8 +1705,14 @@ fn with_selector<R>(
     let source = to_js_string(scope, args.get(0))?;
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        let State { doc, selectors, .. } = state;
-        with_str(scope, source, |s| selectors.get(s, doc)).map(|list| f(state, &list))
+        let State {
+            doc,
+            selectors,
+            index,
+            ..
+        } = state;
+        with_str(scope, source, |s| selectors.get(s, doc, &index.custom))
+            .map(|list| f(state, &list))
     };
     match result {
         Ok(r) => Some(r),
@@ -2088,7 +2105,8 @@ fn cancel_animation_frame(scope: Scope, args: Args, _rv: Ret) {
 
 // ----- functions for the prelude -----
 
-/// `eventPath(target, handler)`: the target followed by those of its
+/// `eventPath(target, handler)`, `false` if there are shadow roots, for which
+/// there is `composedEvent`: the target followed by those of its
 /// ancestors that can have a listener: script has seen them, or they have the
 /// attribute `handler` (`onclick`). `undefined` if the target is not a node.
 fn event_path(scope: Scope, args: Args, mut rv: Ret) {
@@ -2102,6 +2120,9 @@ fn event_path(scope: Scope, args: Args, mut rv: Ret) {
         strings,
         ..
     } = &mut *state;
+    if doc.has_shadow_roots() {
+        return rv.set_bool(false);
+    }
     let handler = v8::Local::<v8::String>::try_from(args.get(1))
         .ok()
         .and_then(|name| strings.atom(scope, doc, name, false, false));

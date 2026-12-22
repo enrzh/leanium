@@ -51,6 +51,7 @@ mod quick;
 mod runtime;
 mod scripts;
 mod selector;
+mod shadow;
 mod snapshot;
 mod state;
 mod strings;

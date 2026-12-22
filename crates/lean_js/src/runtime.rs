@@ -791,6 +791,7 @@ impl JsRuntime {
             state.index.arrived.clear();
             state.index.reactions.clear();
             state.index.custom.clear();
+            state.sheets = Default::default();
             shared.caches.borrow_mut().clear();
             *shared.modules.borrow_mut() = Default::default();
             shared.interfaces.borrow_mut().new_context();
@@ -809,8 +810,9 @@ impl JsRuntime {
     }
 
     /// Hides what the shadow trees of the page do not show, to be called once
-    /// before [`JsRuntime::into_document`]. The document knows nothing of
+    /// before [`JsRuntime::into_document`], by an embedder that does not render
     /// shadow trees: without this, all children of their hosts are visible.
+    /// Does nothing if it [does](JsHost::styles_shadow_trees).
     pub fn hide_unslotted(&mut self) {
         let Some(function) = self.shared.state.borrow_mut().hooks.finish.take() else {
             return;
@@ -953,7 +955,7 @@ impl JsRuntime {
     pub fn unpin_node(&mut self, node: NodeId) {
         let state = &mut *self.shared.state.borrow_mut();
         if state.kept.remove(&node) {
-            let root = state.doc.ancestors(node).last().unwrap_or(node);
+            let root = state.doc.composed_root_node(node);
             state.discard_detached(root);
         }
     }

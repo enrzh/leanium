@@ -14,7 +14,7 @@
   const objectPrototype = Object.prototype;
   const {
     EventTarget, Node, Document, DocumentFragment, CharacterData, Text, Comment,
-    Element, HTMLElement, SVGElement, NodeList, HTMLCollection, DocumentType,
+    Element, HTMLElement, SVGElement, NodeList, HTMLCollection, DocumentType, ShadowRoot,
   } = window;
   const document = window.document;
   // `let`: a runtime made from a snapshot sets them again in `configure`.
@@ -122,7 +122,18 @@
     preventDefault() { if (this.#cancelable && !this.#passive) this.#prevented = true; }
     stopPropagation() { this.#stop = true; }
     stopImmediatePropagation() { this.#stop = this.#stopNow = true; }
-    composedPath() { return this.#path ? this.#path.slice() : []; }
+    composedPath() {
+      const path = this.#path;
+      if (path === null) return [];
+      // Around shadow trees, more is known than the nodes with listeners.
+      const plain = Array.isArray(path);
+      const nodes = plain ? path : path.nodes;
+      const list = native.composedPath(plain ? path[0] : path.origin, this.#composed,
+        plain ? null : path.related, this.#current === window ? document : this.#current);
+      if (list === undefined) return nodes.slice();
+      if (nodes[nodes.length - 1] === window) list[list.length] = window;
+      return list;
+    }
     initEvent(type, bubbles = false, cancelable = false) {
       if (this.#phase) return;
       this.#type = `${type}`;
@@ -142,6 +153,13 @@
           e.#trusted = trusted;
         },
         at(e, current, phase) { e.#current = current; e.#phase = phase; },
+        // Around shadow trees, each listener sees targets it may know about.
+        seen(e, target, related) {
+          e.#target = target;
+          if (e.#init?.relatedTarget && e.#init.relatedTarget !== related) {
+            e.#init = create(e.#init, { relatedTarget: { value: related } });
+          }
+        },
         passive(e, on) { e.#passive = on; },
         stopped: (e) => e.#stop,
         stoppedNow: (e) => e.#stopNow,
@@ -322,6 +340,11 @@
   const dispatch = (target, event, trusted) => {
     const type = event.type;
     const nodes = native.eventPath(target, 'on' + type);
+    if (nodes === false) return dispatchAround(target, event, trusted);
+    return dispatchAlong(nodes, target, event, trusted);
+  };
+  const dispatchAlong = (nodes, target, event, trusted) => {
+    const type = event.type;
     const path = nodes ?? [target];
     // The window sees every event of the document except `load`.
     if (nodes !== undefined && type !== 'load' && nodes[nodes.length - 1] === document) {
@@ -344,6 +367,39 @@
       invoke(event, path[i], type, false);
     }
     window.event = outer;
+    return internals.end(event);
+  };
+
+  // In a document with shadow roots.
+  const dispatchAround = (target, event, trusted) => {
+    const type = event.type;
+    const related = internals.field(event, 'relatedTarget') ?? null;
+    const found = native.composedEvent(target, 'on' + type, event.composed, related);
+    if (found === null) return !event.defaultPrevented;
+    if (found[0] === target) return dispatchAlong(found, target, event, trusted);
+    const [nodes, targets, relateds, atTarget, clear] = found;
+    let last = nodes.length - 1;
+    if (type !== 'load' && nodes[last] === document) {
+      nodes[last + 1] = window;
+      targets[last + 1] = targets[last];
+      relateds[last + 1] = relateds[last];
+      atTarget[last + 1] = false;
+      last++;
+    }
+    internals.begin(event, target, { nodes, origin: target, related }, trusted);
+    const outer = window.event;
+    window.event = event;
+    for (const capture of [true, false]) {
+      for (let n = 0; n <= last && !internals.stopped(event); n++) {
+        const i = capture ? last - n : n;
+        if (!capture && !atTarget[i] && !event.bubbles) continue;
+        internals.at(event, nodes[i], atTarget[i] ? 2 : capture ? 1 : 3);
+        internals.seen(event, targets[i], relateds[i]);
+        invoke(event, nodes[i], type, capture);
+      }
+    }
+    window.event = outer;
+    internals.seen(event, clear ? null : targets[last], clear ? null : relateds[last]);
     return internals.end(event);
   };
 
@@ -479,7 +535,7 @@
   // ----- additions to the node interfaces -----
 
   for (const cls of [EventTarget, Node, Document, DocumentFragment, DocumentType, CharacterData,
-    Text, Comment, Element, HTMLElement, SVGElement, NodeList, HTMLCollection]) tag(cls);
+    Text, Comment, Element, HTMLElement, SVGElement, NodeList, HTMLCollection, ShadowRoot]) tag(cls);
 
   const kinds = {
     ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4,

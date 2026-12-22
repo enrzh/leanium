@@ -375,7 +375,7 @@
   globals.HTMLDocument = () => HTMLDocument;
   tag(HTMLDocument);
   for (const cls of [Node, Document, HTMLDocument, DocumentFragment, DocumentType, CharacterData, Text,
-    Comment, Element, HTMLElement, SVGElement]) inheritStatics(cls.prototype);
+    Comment, Element, HTMLElement, SVGElement, ShadowRoot]) inheritStatics(cls.prototype);
   lazy('XMLDocument', () => illegal('XMLDocument', Document));
 
   // ----- crypto.subtle -----

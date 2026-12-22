@@ -303,6 +303,14 @@
     constructor(form, submitter) {
       if (form === undefined) return;
       for (const e of form.elements) {
+        if (e.localName.includes('-')) {
+          const value = internalsOf.has(e) ? internals.formValue(internalsOf.get(e)) : null;
+          const name = e.getAttribute('name');
+          if (value === null || e.hasAttribute('disabled')) continue;
+          if (value instanceof FormData) for (const [k, v] of value) this.append(k, v);
+          else if (name) this.append(name, value);
+          continue;
+        }
         if (!e.name || e.disabled || /^(button|fieldset|object|output)$/.test(e.localName)) continue;
         if (e.localName === 'select') for (const o of e.selectedOptions) this.append(e.name, o.value);
         else if (e.localName === 'input') {

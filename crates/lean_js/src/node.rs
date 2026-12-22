@@ -4,6 +4,7 @@
 
 use crate::fastmap::{FastMap, FastSet};
 use std::collections::hash_map::Entry;
+use std::collections::VecDeque;
 
 use lean_dom::{atoms, Atom, Document, DomError, Namespace, NodeId, NodeKind};
 
@@ -32,8 +33,10 @@ pub(crate) struct TreeIndex {
     pub arrived: Vec<NodeId>,
     /// Names of defined custom elements.
     pub custom: FastSet<Atom>,
-    /// What happened to custom elements since their callbacks last ran.
-    pub reactions: Vec<Reaction>,
+    /// What happened to custom elements since their callbacks last ran. A
+    /// callback that sets off more finds the rest here, so that each element
+    /// hears of everything in order.
+    pub reactions: VecDeque<Reaction>,
 }
 
 /// A change that may call a custom element callback.
@@ -42,12 +45,17 @@ pub(crate) enum Reaction {
     Connected(NodeId),
     Disconnected(NodeId),
     Attribute(NodeId, Atom, Option<String>),
+    /// Made by `cloneNode`.
+    Copied(NodeId),
 }
 
 impl Reaction {
     pub fn node(&self) -> NodeId {
         match self {
-            Reaction::Connected(n) | Reaction::Disconnected(n) | Reaction::Attribute(n, ..) => *n,
+            Reaction::Connected(n)
+            | Reaction::Disconnected(n)
+            | Reaction::Copied(n)
+            | Reaction::Attribute(n, ..) => *n,
         }
     }
 }
@@ -55,7 +63,7 @@ impl Reaction {
 /// Why a node cannot be cloned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CloneError {
-    /// Documents have no copies.
+    /// Documents and shadow roots have no copies.
     Document,
     /// See [`JsLimits`](crate::JsLimits).
     TooManyNodes,
@@ -121,8 +129,9 @@ impl TreeIndex {
         *word = *word & !(1 << (i % 64)) | (on as u64) << (i % 64);
     }
 
-    /// Marks a tree as part of the document. With `react`, notes elements that
-    /// act on insertion; with `policed`, also those a policy cares about.
+    /// Marks a tree as part of the document, with the shadow trees in it. With
+    /// `react`, notes elements that act on insertion; with `policed`, also
+    /// those a policy cares about.
     pub fn connect(
         &mut self,
         doc: &Document,
@@ -131,7 +140,8 @@ impl TreeIndex {
         react: bool,
         policed: bool,
     ) {
-        for n in std::iter::once(root).chain(doc.descendants(root)) {
+        let shadow = in_shadow_tree(doc, root);
+        each(doc, root, shadow, |n, shadow| {
             self.set_bit(n, true);
             if react {
                 if let Some(tag) = doc.tag(n) {
@@ -142,29 +152,70 @@ impl TreeIndex {
                     {
                         self.arrived.push(n);
                     } else if !self.custom.is_empty() && self.custom.contains(&tag) {
-                        self.reactions.push(Reaction::Connected(n));
+                        self.reactions.push_back(Reaction::Connected(n));
                     }
                 }
             }
             let known = wrappers.get(n).is_some() as usize;
             wrappers.detached = wrappers.detached.saturating_sub(known);
-            if let Some(id) = doc.id(n) {
+            if let Some(id) = doc.id(n).filter(|_| !shadow) {
                 self.add_id(id, n);
+            }
+        });
+    }
+
+    /// The opposite, for a tree that was in the tree of `parent`.
+    fn disconnect(
+        &mut self,
+        doc: &Document,
+        wrappers: &mut WrapperTable,
+        root: NodeId,
+        parent: NodeId,
+    ) {
+        let shadow = in_shadow_tree(doc, parent);
+        each(doc, root, shadow, |n, shadow| {
+            self.set_bit(n, false);
+            if self.is_custom(doc, n) {
+                self.reactions.push_back(Reaction::Disconnected(n));
+            }
+            wrappers.detached += wrappers.get(n).is_some() as usize;
+            if let Some(id) = doc.id(n).filter(|_| !shadow) {
+                self.remove_id(id, n);
+            }
+        });
+    }
+
+    /// For a tree that was moved from one connected parent to another.
+    fn moved(&mut self, doc: &Document, root: NodeId, old: NodeId, new: NodeId) {
+        if !self.custom.is_empty() {
+            for connected in [false, true] {
+                each(doc, root, false, |n, _| {
+                    if self.is_custom(doc, n) {
+                        self.reactions.push_back(match connected {
+                            false => Reaction::Disconnected(n),
+                            true => Reaction::Connected(n),
+                        });
+                    }
+                });
+            }
+        }
+        // Order may have changed, which only matters for duplicate ids, and
+        // those are looked up by a walk.
+        let (was, is) = (in_shadow_tree(doc, old), in_shadow_tree(doc, new));
+        if was != is {
+            for n in std::iter::once(root).chain(doc.descendants(root)) {
+                match doc.id(n) {
+                    Some(id) if is => self.remove_id(id, n),
+                    Some(id) => self.add_id(id, n),
+                    None => {}
+                }
             }
         }
     }
 
-    fn disconnect(&mut self, doc: &Document, wrappers: &mut WrapperTable, root: NodeId) {
-        for n in std::iter::once(root).chain(doc.descendants(root)) {
-            self.set_bit(n, false);
-            if !self.custom.is_empty() && doc.tag(n).is_some_and(|t| self.custom.contains(&t)) {
-                self.reactions.push(Reaction::Disconnected(n));
-            }
-            wrappers.detached += wrappers.get(n).is_some() as usize;
-            if let Some(id) = doc.id(n) {
-                self.remove_id(id, n);
-            }
-        }
+    #[inline]
+    fn is_custom(&self, doc: &Document, node: NodeId) -> bool {
+        !self.custom.is_empty() && doc.tag(node).is_some_and(|t| self.custom.contains(&t))
     }
 
     fn add_id(&mut self, id: Atom, node: NodeId) {
@@ -198,13 +249,55 @@ impl TreeIndex {
     }
 }
 
-/// Appends a node and everything below it, including template contents.
+/// Whether a node is in a shadow tree.
+#[inline]
+pub(crate) fn in_shadow_tree(doc: &Document, node: NodeId) -> bool {
+    doc.has_shadow_roots() && doc.containing_shadow_root(node).is_some()
+}
+
+/// Calls `f` for a node and everything below it in shadow-including tree order:
+/// an element comes before its shadow tree, and that before its children. `f`
+/// also hears whether the node is in a shadow tree, which `shadow` says of the
+/// first.
+#[inline]
+pub(crate) fn each(doc: &Document, root: NodeId, shadow: bool, mut f: impl FnMut(NodeId, bool)) {
+    if !doc.has_shadow_roots() {
+        std::iter::once(root)
+            .chain(doc.descendants(root))
+            .for_each(|n| f(n, shadow));
+        return;
+    }
+    f(root, shadow);
+    let mut todo = vec![(doc.descendants(root), shadow)];
+    if let Some(inner) = doc.shadow_root(root) {
+        f(inner, true);
+        todo.push((doc.descendants(inner), true));
+    }
+    while let Some((rest, shadow)) = todo.last_mut() {
+        let Some(n) = rest.next() else {
+            todo.pop();
+            continue;
+        };
+        f(n, *shadow);
+        if let Some(inner) = doc.shadow_root(n) {
+            f(inner, true);
+            todo.push((doc.descendants(inner), true));
+        }
+    }
+}
+
+/// Appends a node and everything below it, including template contents and
+/// shadow trees.
 pub(crate) fn subtree(doc: &Document, root: NodeId, out: &mut Vec<NodeId>) {
     let (mut next, mut roots) = (Some(root), Vec::new());
+    let shadows = doc.has_shadow_roots();
     while let Some(root) = next {
         for n in std::iter::once(root).chain(doc.descendants(root)) {
             out.push(n);
             roots.extend(doc.template_contents(n));
+            if shadows {
+                roots.extend(doc.shadow_root(n));
+            }
         }
         next = roots.pop();
     }
@@ -311,9 +404,15 @@ impl State {
                 self.index
                     .connect(&self.doc, &mut self.wrappers, child, true, policed);
             }
-            (true, false) => self.index.disconnect(&self.doc, &mut self.wrappers, child),
-            // Moved inside the document: order may have changed, which only
-            // matters for duplicate ids, and those are looked up by a walk.
+            (true, false) => {
+                let from = old.unwrap_or(parent);
+                self.index
+                    .disconnect(&self.doc, &mut self.wrappers, child, from);
+            }
+            (true, true) if !self.index.custom.is_empty() || self.doc.has_shadow_roots() => {
+                self.index
+                    .moved(&self.doc, child, old.unwrap_or(parent), parent);
+            }
             _ => {}
         }
         if self.policy.on {
@@ -360,7 +459,8 @@ impl State {
         self.index.tree_version += 1;
         self.record(MutationRecord::ChildRemoved { parent, child });
         if self.index.bit(child) {
-            self.index.disconnect(&self.doc, &mut self.wrappers, child);
+            self.index
+                .disconnect(&self.doc, &mut self.wrappers, child, parent);
         }
         if self.policy.on {
             policy::text_changed(self, parent);
@@ -408,6 +508,7 @@ impl State {
                 self.started_scripts.remove(&node);
             }
             self.policy.forget(node);
+            self.sheets.forget(node);
         }
         if self.observers.active()
             || !self.index.reactions.is_empty()
@@ -543,7 +644,7 @@ impl State {
         if custom {
             self.index
                 .reactions
-                .push(Reaction::Attribute(el, name, old.clone()));
+                .push_back(Reaction::Attribute(el, name, old.clone()));
         }
         self.observers.attribute(&self.doc, el, name, old);
     }
@@ -551,7 +652,7 @@ impl State {
     fn attribute_changed(&mut self, el: NodeId, name: Atom, old_id: Option<Atom>) {
         if name == atoms::CLASS {
             self.index.class_version += 1;
-        } else if name == atoms::ID && self.index.bit(el) {
+        } else if name == atoms::ID && self.index.bit(el) && !in_shadow_tree(&self.doc, el) {
             if let Some(old) = old_id {
                 self.index.remove_id(old, el);
             }
@@ -579,16 +680,30 @@ impl State {
     }
 
     /// Parses markup for `innerHTML` and friends. Scripts in it never run.
-    pub fn parse_markup(&mut self, context: NodeId, html: &str, scripts: bool) -> Vec<NodeId> {
+    /// With `shadows`, templates may declare shadow roots.
+    pub fn parse_markup(
+        &mut self,
+        context: NodeId,
+        html: &str,
+        scripts: bool,
+        shadows: bool,
+    ) -> Vec<NodeId> {
         // Text without markup is common and needs no parser.
-        let nodes = if self.doc.is_html_element(context)
+        let nodes = if shadows {
+            let limits = lean_dom::ParseLimits::default();
+            let made = self
+                .doc
+                .parse_fragment_with_shadow_roots(context, html, &limits);
+            made.nodes
+        } else if self.doc.is_html_element(context)
             && !html
                 .bytes()
                 .any(|b| matches!(b, b'<' | b'&' | b'\r' | b'\0'))
             && matches!(
                 self.doc.tag(context),
                 Some(atoms::DIV | atoms::SPAN | atoms::P | atoms::A | atoms::BUTTON | atoms::LI)
-            ) {
+            )
+        {
             if html.is_empty() {
                 Vec::new()
             } else {
@@ -600,11 +715,11 @@ impl State {
         if !scripts && crate::markup::may_have_script(html) {
             for &n in &nodes {
                 let doc = &self.doc;
-                for s in std::iter::once(n).chain(doc.descendants(n)) {
+                each(doc, n, false, |s, _| {
                     if doc.tag(s) == Some(atoms::SCRIPT) {
                         self.started_scripts.insert(s);
                     }
-                }
+                });
             }
         }
         nodes
@@ -652,21 +767,58 @@ impl State {
 
     /// `cloneNode`. Iterative, so depth is not limited by the stack.
     pub fn clone_node(&mut self, node: NodeId, deep: bool) -> Result<NodeId, CloneError> {
+        if self.doc.is_shadow_root(node) {
+            return Err(CloneError::Document);
+        }
         let root = self.clone_one(node)?;
-        self.clone_children(node, root, deep)
+        let mut todo = Vec::new();
+        self.clone_shadow(node, root, &mut todo);
+        self.clone_children(node, root, deep, todo)
             .inspect_err(|_| self.free_tree(root))?;
+        // The contents of templates belong to a document without definitions.
+        let from = self.doc.composed_root_node(node);
+        if !self.index.custom.is_empty() && self.doc.template_host(from).is_none() {
+            let (doc, index) = (&self.doc, &mut self.index);
+            each(doc, root, false, |n, _| {
+                if index.is_custom(doc, n) {
+                    index.reactions.push_back(Reaction::Copied(n));
+                }
+            });
+        }
         Ok(root)
     }
 
-    fn clone_children(&mut self, node: NodeId, root: NodeId, deep: bool) -> Result<(), CloneError> {
+    /// Gives the copy of a host a shadow root of its own, if it may be copied.
+    /// What is in it is still to be done.
+    fn clone_shadow(&mut self, from: NodeId, to: NodeId, todo: &mut Vec<(NodeId, NodeId)>) {
+        if !self.doc.has_shadow_roots() {
+            return;
+        }
+        let Some(root) = self.doc.shadow_root(from) else {
+            return;
+        };
+        let info = self.doc.shadow_root_info(root);
+        if let Some(info) = info.filter(|i| i.init.clonable) {
+            if let Ok(copy) = self.doc.attach_shadow(to, info.init) {
+                todo.push((root, copy));
+            }
+        }
+    }
+
+    fn clone_children(
+        &mut self,
+        node: NodeId,
+        root: NodeId,
+        deep: bool,
+        mut todo: Vec<(NodeId, NodeId)>,
+    ) -> Result<(), CloneError> {
         if self.started_scripts.contains(&node) {
             self.started_scripts.insert(root);
         }
-        if !deep {
-            return Ok(());
-        }
         // (original, copy) pairs whose children are still to be copied.
-        let mut todo = vec![(node, root)];
+        if deep {
+            todo.push((node, root));
+        }
         while let Some((from, to)) = todo.pop() {
             let mut child = self.doc.first_child(from);
             while let Some(c) = child {
@@ -676,6 +828,7 @@ impl State {
                 }
                 // Cannot fail: same parent/child kinds as the original.
                 let _ = self.doc.append_child(to, copy);
+                self.clone_shadow(c, copy, &mut todo);
                 if self.doc.first_child(c).is_some() || self.doc.template_contents(c).is_some() {
                     todo.push((c, copy));
                 }

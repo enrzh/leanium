@@ -46,7 +46,8 @@ const tags = ['div', 'p', 'template', 'table', 'select', 'script', 'style', 'lin
   'iframe', 'img', 'canvas', 'x-fuzz', 'a', 'slot', 'textarea', 'option', 'title', 'body', 'html', 'head', '\u{1F600}'];
 const html = ['<p>a<b>b<i>c</p>d', '<script>window.ran=1</script>', '<table><tr><td>', '<template><p>', '<!--', '</div>',
   '<style>p{}</style>', '<base href=/z/>', '<x-fuzz a=1>', '<svg><foreignObject><p>', '<select><option>', '\0<a\0>',
-  '<div style="x:y" onclick="1" nonce=n id=i class="a b">', '<slot name=s>', '<b><i><b><i>'.repeat(5)];
+  '<div style="x:y" onclick="1" nonce=n id=i class="a b">', '<slot name=s>', '<b><i><b><i>'.repeat(5),
+  '<div><template shadowrootmode=open shadowrootclonable shadowrootserializable><slot></slot><p><slot name=s></template><i slot=s>x'];
 const names = ['id', 'class', 'style', 'href', 'src', 'onclick', 'nonce', 'name', 'a:b', '\0', '', ' ', 'A', 'slot'];
 const urls = ['javascript:1', 'file:///', '#x', '//', 'http://[', 'blob:x', 'https://example.com:8080/x', 'data:,'];
 const selectors = ['*', 'p > a', ':not(', '[a^=b]', ':has(p)', '#i', 'x|y', ':nth-child(2n+1)', ','];
@@ -65,11 +66,19 @@ const any = () => {
 // Changes the tree under the feet of whoever asked. That may ask again: once
 // elements have a hostile prototype, each change causes several, without end.
 let nested = 0;
+const inShadow = (host) => {
+  const mode = pick(['open', 'closed']);
+  const root = host.shadowRoot ?? host.attachShadow({ mode, slotAssignment: pick(['named', 'manual']), clonable: random(2),
+    delegatesFocus: random(2), serializable: random(2) });
+  harvest(root);
+  for (const e of root.children) if (elements.length < 400) elements.push(e);
+  return root;
+};
 const disturb = () => {
   if (nested > 3) return;
   nested++;
   try {
-    switch (random(9)) {
+    switch (random(13)) {
       case 0: document.body?.replaceChildren(); break;
       case 1: any().remove(); break;
       case 2: any().append(any()); break;
@@ -78,6 +87,10 @@ const disturb = () => {
       case 5: any().setAttribute(pick(names), pick(names)); break;
       case 6: any().before(any(), 'text'); break;
       case 7: document.documentElement?.replaceWith(any()); break;
+      case 8: inShadow(any()).append(any(), document.createElement('slot')); break;
+      case 9: inShadow(any()).innerHTML = pick(html); break;
+      case 10: any().setHTMLUnsafe(pick(html)); break;
+      case 11: inShadow(any()).querySelector('slot')?.assign(any(), any()); break;
       default: any().textContent = '';
     }
   } catch {} finally { nested--; }
@@ -138,7 +151,7 @@ const value = () => {
     case 25: return bag;
     case 26: return new Uint8Array(random(9));
     case 27: return new MessageChannel().port1;
-    case 28: return pick([[new ArrayBuffer(8)], { transfer: [new MessageChannel().port2] }, [evil, evil], { transfer: evil }]);
+    case 28: return pick([{ mode: 'open', flatten: true, composed: true, shadowRoots: [evil, any()], relatedTarget: any() }, [new ArrayBuffer(8)], { transfer: [new MessageChannel().port2] }, [evil, evil], { transfer: evil }]);
     case 29: return pick([new Blob(['postMessage(1)']), new Map([[evil, bag]]), new Error('e', { cause: bag }), new Date(NaN)]);
     case 30: return pick([new Uint8Array(random(9)).buffer, new DataView(new ArrayBuffer(3)), new Float64Array(2)]);
     default: return any();
@@ -165,6 +178,11 @@ const rebuild = () => {
     document.append(root);
     root.append(document.createElement('head'), document.createElement('body'));
     for (const text of html) document.body.insertAdjacentHTML('beforeend', text);
+    const part = document.createElement('div');
+    document.body.append(part);
+    part.setHTMLUnsafe(html.at(-1));
+    for (const e of part.firstChild.shadowRoot.querySelectorAll('*')) harvest(e);
+    harvest(part.firstChild.shadowRoot);
     for (const e of document.querySelectorAll('*')) harvest(e);
   } catch {}
 };

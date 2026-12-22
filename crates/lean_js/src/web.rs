@@ -76,24 +76,27 @@ fn finish(scope: &mut v8::PinScope, outcome: Outcome) {
 }
 
 /// Parses markup by the rules for the content of `node`; for the document and
-/// for fragments, those of a `body`.
-fn parse(
+/// for fragments, those of a `body`. With `shadows`, templates in it may
+/// declare shadow roots.
+pub(crate) fn parse(
     shared: &Shared,
     state: &mut State,
     node: NodeId,
     html: &str,
-    scripts: bool,
+    (scripts, shadows): (bool, bool),
 ) -> Option<Vec<NodeId>> {
     let counted = state.may_parse(html)?;
     let doc = &state.doc;
     let known = if doc.is_element(node) {
         Some(node)
+    } else if let Some(host) = doc.shadow_host(node) {
+        Some(host)
     } else {
         doc.document_element()
             .and_then(|e| doc.last_element_child(e))
     };
     let context = known.unwrap_or_else(|| state.doc.create_element("body"));
-    let nodes = policy::parse_markup(shared, state, context, html, scripts, counted);
+    let nodes = policy::parse_markup(shared, state, context, html, (scripts, shadows), counted);
     if known.is_none() {
         // Cannot fail: it was made above and has no parent.
         let _ = state.doc.remove(context);
@@ -102,13 +105,19 @@ fn parse(
 }
 
 /// Replaces the children of a node by parsed markup.
-fn replace_children(shared: &Shared, state: &mut State, node: NodeId, html: &str) -> Outcome {
+fn replace_children(
+    shared: &Shared,
+    state: &mut State,
+    node: NodeId,
+    html: &str,
+    shadows: bool,
+) -> Outcome {
     let doc = &state.doc;
     if !doc.is_element(node) && doc.kind(node) != Some(NodeKind::DocumentFragment) {
         return Outcome::Done(Err(DomError::WrongKind));
     }
     let target = doc.template_contents(node).unwrap_or(node);
-    let Some(nodes) = parse(shared, state, node, html, false) else {
+    let Some(nodes) = parse(shared, state, node, html, (false, shadows)) else {
         return Outcome::TooManyNodes;
     };
     state.clear_children(target);
@@ -137,13 +146,14 @@ pub(crate) fn set_inner_html(scope: Scope, args: Args, _rv: Ret) {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
         with_str(scope, html, |html| {
-            replace_children(shared, state, node, html)
+            replace_children(shared, state, node, html, false)
         })
     };
     finish(scope, outcome);
 }
 
-/// `setMarkup(node, html)`: `innerHTML` for fragments and shadow roots.
+/// `setMarkup(node, html, shadows)`: `innerHTML` for fragments and shadow
+/// roots, and `setHTMLUnsafe`.
 fn set_markup(scope: Scope, args: Args, _rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;
@@ -151,11 +161,12 @@ fn set_markup(scope: Scope, args: Args, _rv: Ret) {
     let Some(html) = markup_arg(scope, args.get(1)) else {
         return;
     };
+    let shadows = args.get(2).boolean_value(scope);
     let outcome = {
         let shared = ffi::shared(scope);
         let state = &mut *shared.state.borrow_mut();
         with_str(scope, html, |html| {
-            replace_children(shared, state, node, html)
+            replace_children(shared, state, node, html, shadows)
         })
     };
     finish(scope, outcome);
@@ -175,7 +186,7 @@ pub(crate) fn set_outer_html(scope: Scope, args: Args, _rv: Ret) {
             None => Outcome::Done(Ok(())),
             Some(parent) if parent == state.doc.root() => Outcome::Done(Err(DomError::Hierarchy)),
             Some(parent) => with_str(scope, html, |html| {
-                let Some(nodes) = parse(shared, state, parent, html, false) else {
+                let Some(nodes) = parse(shared, state, parent, html, (false, false)) else {
                     return Outcome::TooManyNodes;
                 };
                 let next = state.doc.next_sibling(node);
@@ -219,7 +230,7 @@ fn insert_markup(scope: Scope, args: Args, _rv: Ret) {
         match parent.filter(fits) {
             None => Outcome::Done(Err(DomError::Hierarchy)),
             Some(parent) => with_str(scope, html, |html| {
-                match parse(shared, state, parent, html, false) {
+                match parse(shared, state, parent, html, (false, false)) {
                     Some(nodes) => Outcome::Done(state.insert_all(parent, nodes, reference)),
                     None => Outcome::TooManyNodes,
                 }
@@ -236,12 +247,13 @@ fn markup_fragment(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let context = node_arg(scope, args.get(1));
+    let shadows = args.get(2).boolean_value(scope);
     let shared = ffi::shared(scope);
     let fragment = {
         let state = &mut *shared.state.borrow_mut();
         let fragment = with_str(scope, html, |html| {
             let context = context.unwrap_or(state.doc.root());
-            let nodes = parse(shared, state, context, html, true)?;
+            let nodes = parse(shared, state, context, html, (true, shadows))?;
             let fragment = state.doc.create_fragment();
             for n in nodes {
                 // Cannot fail: fresh nodes in a fresh fragment.
@@ -342,7 +354,7 @@ fn document_write(scope: Scope, args: Args, mut rv: Ret) {
         match place {
             None => Outcome::Done(Ok(())),
             Some((parent, reference)) => with_str(scope, html, |html| {
-                let Some(nodes) = parse(shared, state, parent, html, true) else {
+                let Some(nodes) = parse(shared, state, parent, html, (true, false)) else {
                     return Outcome::TooManyNodes;
                 };
                 // To a policy, this is the parser's work, not the script's.
@@ -879,6 +891,7 @@ fn define_element(scope: Scope, args: Args, _rv: Ret) {
     let root = state.doc.root();
     state.is_connected(root);
     state.index.custom.insert(name);
+    state.selectors.element_defined();
 }
 
 /// `document.currentScript`

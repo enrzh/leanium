@@ -15,7 +15,7 @@ use lean_dom::{atoms, Atom, Document, Namespace, NodeId};
 
 use crate::fastmap::FastSet;
 use crate::mutation::MutationRecord;
-use crate::node::Reaction;
+use crate::node::{each, Reaction};
 use crate::policy;
 use crate::state::{Shared, State};
 
@@ -386,34 +386,62 @@ fn report_new(shared: &Shared, state: &mut State, before: &Before, new: &[NodeId
         }
     }
 
+    // Declarative shadow roots of elements that were there. Those of new ones
+    // are found along with them.
+    let mut roots = Vec::new();
+    if state.doc.has_shadow_roots() {
+        roots.extend(new.iter().copied().filter(|&n| {
+            let host = state.doc.shadow_host(n);
+            host.is_some_and(|h| !is_new(h))
+        }));
+        roots.retain(|&root| {
+            let host = state.doc.shadow_host(root);
+            host.is_some_and(|h| state.is_connected(h))
+        });
+        for &root in roots.iter().filter(|_| known) {
+            state
+                .index
+                .connect(&state.doc, &mut state.wrappers, root, false, false);
+        }
+    }
+
     // What has to happen to single elements, also in document order.
-    let custom = !state.index.custom.is_empty();
+    for root in roots {
+        look_at(shared, state, root, &is_new);
+    }
     for &(parent, first) in &runs {
         if !state.is_connected(parent) {
             continue;
         }
-        let mut nonces = Vec::new();
         let mut next = Some(first);
         while let Some(root) = next.filter(|&n| is_new(n)) {
-            let doc = &state.doc;
-            next = doc.next_sibling(root);
-            for n in std::iter::once(root).chain(doc.descendants(root)) {
-                let Some(tag) = doc.tag(n).filter(|_| is_new(n)) else {
-                    continue;
-                };
-                if tag == atoms::META {
-                    state.index.arrived.push(n);
-                } else if custom && state.index.custom.contains(&tag) {
-                    state.index.reactions.push(Reaction::Connected(n));
-                }
-                if state.policy.on && doc.attr(n, atoms::NONCE).is_some() {
-                    nonces.push(n);
-                }
-            }
+            next = state.doc.next_sibling(root);
+            look_at(shared, state, root, &is_new);
         }
-        for n in nonces {
-            policy::hide_arrived_nonce(shared, state, n);
+    }
+}
+
+/// Notes what a new, connected tree sets off.
+fn look_at(shared: &Shared, state: &mut State, root: NodeId, is_new: &impl Fn(NodeId) -> bool) {
+    let mut nonces = Vec::new();
+    let State {
+        doc, index, policy, ..
+    } = &mut *state;
+    each(doc, root, false, |n, _| {
+        let Some(tag) = doc.tag(n).filter(|_| is_new(n)) else {
+            return;
+        };
+        if tag == atoms::META {
+            index.arrived.push(n);
+        } else if index.custom.contains(&tag) {
+            index.reactions.push_back(Reaction::Connected(n));
         }
+        if policy.on && doc.attr(n, atoms::NONCE).is_some() {
+            nonces.push(n);
+        }
+    });
+    for n in nonces {
+        policy::hide_arrived_nonce(shared, state, n);
     }
 }
 
@@ -461,6 +489,7 @@ impl State {
             && doc.is_alive(root)
             && doc.parent(root).is_none()
             && doc.template_host(root).is_none()
+            && !doc.is_shadow_root(root)
         {
             self.discard(root);
         }

@@ -436,13 +436,15 @@ fn microtasks(scope: &mut v8::PinScope) {
         }
         let deliver = {
             let state = shared.state.borrow();
-            if !state.observers.has_records() {
-                break;
-            }
-            state.hooks.deliver.clone()
+            let waiting = state.observers.has_records();
+            waiting.then(|| state.hooks.deliver.clone()).flatten()
         };
-        let Some(function) = deliver else { break };
-        call(scope, &function, &[]);
+        if let Some(function) = &deliver {
+            call(scope, function, &[]);
+        }
+        if !crate::shadow::signal_slots(scope) && deliver.is_none() {
+            break;
+        }
     }
 }
 

@@ -371,11 +371,11 @@ pub(crate) fn parse_markup(
     state: &mut State,
     context: NodeId,
     html: &str,
-    scripts: bool,
+    (scripts, shadows): (bool, bool),
     counted: usize,
 ) -> Vec<NodeId> {
     let before = state.doc.node_count();
-    let nodes = state.parse_markup(context, html, scripts);
+    let nodes = state.parse_markup(context, html, scripts, shadows);
     // In case it was more than the estimate, which `counted` nodes are for.
     let made = state.doc.node_count().saturating_sub(before);
     state.created = state.created.saturating_add(made.saturating_sub(counted));

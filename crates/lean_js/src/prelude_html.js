@@ -17,7 +17,7 @@
   const formOf = {
     get form() {
       const id = this.getAttribute('form');
-      return id ? document.getElementById(id) : this.closest('form');
+      return id ? this.getRootNode().getElementById?.(id) ?? null : this.closest('form');
     },
     get labels() {
       const byId = this.id ? [...document.querySelectorAll(`label[for="${CSS.escape(this.id)}"]`)] : [];
@@ -127,10 +127,18 @@
     HTMLTemplateElement(p) {
       accessor(p, 'content', function get() { return native.templateContent(this); });
       string(p, 'shadowRootMode');
+      bool(p, 'shadowRootDelegatesFocus shadowRootClonable shadowRootSerializable');
     },
     HTMLSlotElement(p) {
       string(p, 'name');
-      define(p, { assignedNodes() { return []; }, assignedElements() { return []; }, assign() {} });
+      define(p, {
+        assignedNodes(options) { return native.assigned(this, !!options?.flatten); },
+        assignedElements(options) { return native.assigned(this, !!options?.flatten).filter((n) => n instanceof Element); },
+        assign(...nodes) {
+          if (!nodes.every((n) => n instanceof Element || n instanceof Text)) throw new TypeError('only elements and text have a slot');
+          native.assignSlot(this, nodes);
+        },
+      });
     },
     HTMLImageElement(p) {
       string(p, 'alt srcset sizes loading decoding useMap referrerPolicy fetchPriority name align');
@@ -228,7 +236,8 @@
         get enctype() { return this.getAttribute('enctype') ?? 'application/x-www-form-urlencoded'; },
         set enctype(v) { this.setAttribute('enctype', v); },
         get elements() {
-          const all = [...this.querySelectorAll('button, fieldset, input:not([type=image i]), object, output, select, textarea')];
+          const all = [...this.querySelectorAll(['button, fieldset, input:not([type=image i]), object, output, select, textarea',
+            ...formNames].join())];
           for (const e of all) for (const name of [e.name, e.id]) if (name && !(name in all)) all[name] = e;
           all.namedItem = (name) => all.find((e) => e.id === name || e.name === name) ?? null;
           return asList('HTMLFormControlsCollection', all);
@@ -239,7 +248,13 @@
           const event = new window.SubmitEvent('submit', { bubbles: true, cancelable: true, submitter });
           if (dispatch(this, event, true)) this.submit();
         },
-        reset() { dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true); },
+        reset() {
+          if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }), true) || formNames.length === 0) return;
+          for (const e of this.querySelectorAll(formNames.join())) {
+            const callback = upgraded.get(e)?.formReset;
+            if (callback) guarded(() => apply(callback, e, []));
+          }
+        },
         checkValidity() { return this.elements.every((e) => e.checkValidity?.() ?? true); },
         reportValidity() { return this.checkValidity(); },
       });

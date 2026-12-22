@@ -10,6 +10,10 @@
 //!
 //! They cannot reach the isolate, so they can neither allocate nor run
 //! script, and there are no interfaces to complete afterwards.
+//!
+//! Each is used in one place, [`ffi::quick`](crate::ffi::quick), and always
+//! inlined there: left to itself, the compiler decides anew with every change
+//! elsewhere in the crate, which made some a fifth slower.
 
 use lean_dom::{atoms, Atom, NodeId, NodeKind};
 
@@ -31,7 +35,7 @@ fn node_answer(q: Quick, state: &State, node: Option<NodeId>) -> Answer {
 
 macro_rules! nodes {
     ($($name:ident = |$doc:ident, $node:ident| $body:expr;)*) => {$(
-        #[inline]
+        #[inline(always)]
         pub(crate) fn $name(q: Quick) -> Answer {
             let $node = q.node()?;
             let state = &*q.shared().state.try_borrow().ok()?;
@@ -57,6 +61,7 @@ nodes! {
     body = |doc, _n| crate::bindings::section(doc, &[atoms::BODY, atoms::FRAMESET]);
 }
 
+#[inline(always)]
 pub(crate) fn node_type(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
@@ -64,6 +69,7 @@ pub(crate) fn node_type(q: Quick) -> Answer {
     Some(())
 }
 
+#[inline(always)]
 pub(crate) fn node_name(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
@@ -74,6 +80,7 @@ pub(crate) fn node_name(q: Quick) -> Answer {
     Some(())
 }
 
+#[inline(always)]
 pub(crate) fn local_name(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
@@ -92,6 +99,7 @@ fn text_answer(q: Quick, state: &State, text: &str) -> Answer {
     Some(())
 }
 
+#[inline(always)]
 pub(crate) fn data(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
@@ -104,6 +112,7 @@ pub(crate) fn data(q: Quick) -> Answer {
     }
 }
 
+#[inline(always)]
 pub(crate) fn text_content(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
@@ -123,6 +132,7 @@ pub(crate) fn text_content(q: Quick) -> Answer {
 }
 
 /// Setting the text that is there already, which user interfaces do a lot.
+#[inline(always)]
 pub(crate) fn set_text_content(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
@@ -135,6 +145,7 @@ pub(crate) fn set_text_content(q: Quick) -> Answer {
     (same.word(&q) == q.arg(0)?).then_some(())
 }
 
+#[inline(always)]
 pub(crate) fn is_connected(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
@@ -142,6 +153,7 @@ pub(crate) fn is_connected(q: Quick) -> Answer {
     Some(())
 }
 
+#[inline(always)]
 pub(crate) fn has_child_nodes(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
@@ -149,6 +161,7 @@ pub(crate) fn has_child_nodes(q: Quick) -> Answer {
     Some(())
 }
 
+#[inline(always)]
 pub(crate) fn has_attributes(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
@@ -163,10 +176,12 @@ fn reflect(q: Quick, name: Atom) -> Answer {
     text_answer(q, state, state.doc.attr(node, name).unwrap_or(""))
 }
 
+#[inline(always)]
 pub(crate) fn id(q: Quick) -> Answer {
     reflect(q, atoms::ID)
 }
 
+#[inline(always)]
 pub(crate) fn class_name(q: Quick) -> Answer {
     reflect(q, atoms::CLASS)
 }
@@ -181,6 +196,7 @@ fn attribute<'s>(q: Quick, state: &'s State) -> Option<Option<&'s str>> {
     (value.is_some() || state.doc.is_html_element(node)).then_some(value)
 }
 
+#[inline(always)]
 pub(crate) fn get_attribute(q: Quick) -> Answer {
     let state = &*q.shared().state.try_borrow().ok()?;
     match attribute(q, state)? {
@@ -192,12 +208,14 @@ pub(crate) fn get_attribute(q: Quick) -> Answer {
     }
 }
 
+#[inline(always)]
 pub(crate) fn has_attribute(q: Quick) -> Answer {
     let state = q.shared().state.try_borrow().ok()?;
     q.set_bool(attribute(q, &state)?.is_some());
     Some(())
 }
 
+#[inline(always)]
 pub(crate) fn get_element_by_id(q: Quick) -> Answer {
     let node = q.node()?;
     let state = &*q.shared().state.try_borrow().ok()?;
@@ -220,14 +238,17 @@ fn collection(q: Quick, kind: Kind) -> Answer {
     Some(())
 }
 
+#[inline(always)]
 pub(crate) fn child_nodes(q: Quick) -> Answer {
     collection(q, Kind::ChildNodes)
 }
 
+#[inline(always)]
 pub(crate) fn children(q: Quick) -> Answer {
     collection(q, Kind::Children)
 }
 
+#[inline(always)]
 pub(crate) fn length(q: Quick) -> Answer {
     let key = Key::from_fields(|i| q.field(i))?;
     let state = q.shared().state.try_borrow().ok()?;
@@ -240,6 +261,7 @@ pub(crate) fn length(q: Quick) -> Answer {
 }
 
 /// `classToken(element, token, 0)`: whether the element has the class.
+#[inline(always)]
 pub(crate) fn class_token(q: Quick) -> Answer {
     if q.arg(2)?.small_integer() != Some(0) {
         return None;

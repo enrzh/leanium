@@ -104,18 +104,20 @@ pub(crate) fn settle(scope: &mut v8::PinScope) {
 fn settle_now(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
     loop {
-        let (arrived, reactions) = {
-            let index = &mut shared.state.borrow_mut().index;
-            (
-                std::mem::take(&mut index.arrived),
-                std::mem::take(&mut index.reactions),
-            )
-        };
-        if arrived.is_empty() && reactions.is_empty() {
-            return;
-        }
-        for reaction in reactions {
+        let mut idle = true;
+        loop {
+            // Taken one by one: see `TreeIndex::reactions`.
+            let next = shared.state.borrow_mut().index.reactions.pop_front();
+            let Some(reaction) = next else { break };
+            idle = false;
             react(scope, reaction);
+            if scope.is_execution_terminating() {
+                return;
+            }
+        }
+        let arrived = std::mem::take(&mut shared.state.borrow_mut().index.arrived);
+        if idle && arrived.is_empty() {
+            return;
         }
         // Before anything that came with it. Once for all, as reading the
         // policies takes a walk through the document.
@@ -165,6 +167,12 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         }
         policy::hide_arrived_nonce(shared, state, node);
         let href = state.doc.attr(node, atoms::HREF)?.to_owned();
+        if crate::node::in_shadow_tree(&state.doc, node)
+            && !shared.host.borrow_mut().styles_shadow_trees()
+        {
+            queue_event(scope, state, node, "load");
+            return None;
+        }
         (ResourceKind::Stylesheet, href)
     } else {
         if state.doc.tag(node) == Some(atoms::SCRIPT) {
@@ -406,7 +414,9 @@ fn react(scope: &mut v8::PinScope, reaction: Reaction) {
         }
         // An element script never saw has no callbacks yet, unless it just
         // came in and needs its upgrade.
-        if state.wrappers.get(node).is_none() && !matches!(reaction, Reaction::Connected(_)) {
+        if state.wrappers.get(node).is_none()
+            && !matches!(reaction, Reaction::Connected(_) | Reaction::Copied(_))
+        {
             return;
         }
         let Some(element) = crate::bindings::wrap(scope, state, node) else {
@@ -417,6 +427,7 @@ fn react(scope: &mut v8::PinScope, reaction: Reaction) {
         match reaction {
             Reaction::Connected(_) => args.push(kind(0)),
             Reaction::Disconnected(_) => args.push(kind(1)),
+            Reaction::Copied(_) => args.push(kind(3)),
             Reaction::Attribute(_, name, old) => {
                 args.push(kind(2));
                 args.push(js_str(scope, state.doc.atom_str(name)).into());

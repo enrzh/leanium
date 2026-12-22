@@ -98,7 +98,9 @@ fn prepare(scope: &mut v8::PinScope, state: &mut State) -> Vec<Candidate> {
         let doc = &state.doc;
         let detached_root = doc.parent(root).is_none()
             && doc.kind(root).is_some_and(|k| k != NodeKind::Document)
-            && doc.template_host(root).is_none();
+            && doc.template_host(root).is_none()
+            // These are in the tree of their host.
+            && !doc.is_shadow_root(root);
         if !detached_root {
             continue;
         }

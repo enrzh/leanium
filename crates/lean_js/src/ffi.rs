@@ -625,8 +625,10 @@ where
             &**((isolate + layout::ISOLATE_DATA) as *const *const Shared)
         };
         if only::<Q>()(Quick { values, shared }).is_none() {
+            // Kept out of this function, whose own frame would be larger.
+            let full = std::hint::black_box(only::<F>().map_fn_to());
             // SAFETY: the same call, passed on.
-            unsafe { only::<F>().map_fn_to()(info) }
+            unsafe { full(info) }
         }
     }
     call::<Q, F>

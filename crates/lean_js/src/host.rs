@@ -3,12 +3,14 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use lean_dom::{Document, NodeId};
+use lean_dom::{Atom, Document, NodeId};
 
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::error::JsError;
+use crate::fastmap::FastSet;
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange};
+use crate::shadow::AdoptedSheets;
 use crate::workers::WorkerRequest;
 
 /// Severity of a console message.
@@ -232,9 +234,38 @@ pub struct DomView<'a> {
     /// stay valid until it changes.
     pub version: u64,
     pub(crate) log: &'a ChangeLog,
+    pub(crate) custom: &'a FastSet<Atom>,
+    pub(crate) sheets: &'a AdoptedSheets,
 }
 
 impl DomView<'_> {
+    /// Whether an element matches `:defined`: all do but those with the name of
+    /// a custom element that has no definition yet. A definition shows in no
+    /// record of a change; see [`definitions`](DomView::definitions).
+    pub fn is_defined(&self, element: NodeId) -> bool {
+        crate::selector::is_defined(self.document, element, self.custom)
+    }
+
+    /// The `adoptedStyleSheets` of a shadow root in order: a number that names
+    /// the sheet, which many roots may share, and its text. Those of the
+    /// document are `<style>` elements in it. Empty unless the host
+    /// [styles shadow trees](JsHost::styles_shadow_trees).
+    pub fn adopted_sheets(&self, root: NodeId) -> impl Iterator<Item = (u32, &str)> {
+        self.sheets.of(root)
+    }
+
+    /// Grows whenever some [`adopted_sheets`](DomView::adopted_sheets) change.
+    pub fn adopted_version(&self) -> u64 {
+        self.sheets.version
+    }
+
+    /// How many custom elements are defined. It only grows, and
+    /// [`is_defined`](DomView::is_defined) has changed for some elements if it
+    /// has.
+    pub fn definitions(&self) -> usize {
+        self.custom.len()
+    }
+
     /// What script changed after `version`, that of an earlier view, oldest
     /// first. `None` means that it is not known, because it was too much or
     /// too long ago: treat the whole document as new.
@@ -356,6 +387,18 @@ pub trait JsHost {
     /// because it came from another origin without CORS.
     fn mutes_errors(&mut self, url: &str) -> bool {
         let _ = url;
+        false
+    }
+
+    /// Whether the host renders shadow trees, with their own style sheets.
+    ///
+    /// While it does not, it is not asked with a
+    /// [`ResourceRequest`](crate::ResourceRequest) for style sheets of `<link>`
+    /// elements in them, and script hears that these are loaded;
+    /// [`DomView::adopted_sheets`] knows nothing; and
+    /// [`JsRuntime::hide_unslotted`](crate::JsRuntime::hide_unslotted) makes
+    /// do with the children of the hosts.
+    fn styles_shadow_trees(&mut self) -> bool {
         false
     }
 

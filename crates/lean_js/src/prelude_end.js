@@ -125,9 +125,12 @@
   expose('console', console);
   defineProperty(window, 'document', { value: document, enumerable: true, writable: false, configurable: true });
 
+  // Input of the user, which shadow trees do not keep to themselves.
+  const composedTypes = /^(?:(?:dbl|aux)?click|contextmenu|(?:mouse|pointer|touch|key|drag|composition|focus)\w*|(?:before)?input|blur|wheel|drop|copy|cut|paste)$/;
   native.hooks(
     (name, message) => new DOMException(message, name),
-    (target, type, bubbles, cancelable) => dispatch(target, new Event(type, { bubbles, cancelable }), true),
+    (target, type, bubbles, cancelable) => dispatch(target,
+      new Event(type, { bubbles, cancelable, composed: composedTypes.test(type) }), true),
     fetchDone,
     deliver,
     reactions,

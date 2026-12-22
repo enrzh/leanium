@@ -7,7 +7,11 @@
 //! attributes. States that need a user, such as `:hover`, never match. Anything
 //! else is a parse error, which script sees as a `SyntaxError`.
 
+use std::rc::Rc;
+
 use lean_dom::{Atom, Document, NodeId, QuirksMode};
+
+use crate::fastmap::FastSet;
 
 /// Nesting limit for `:not(:is(...))`.
 const MAX_DEPTH: usize = 16;
@@ -50,6 +54,8 @@ enum Simple {
     /// Relative selectors: the leading combinator and the rest.
     Has(Vec<(Combinator, SelectorList)>),
     State(State),
+    /// `:defined`, with the names of the custom elements at that time.
+    Defined(Rc<FastSet<Atom>>),
     /// Valid, but true of nothing here.
     Never,
 }
@@ -71,7 +77,6 @@ enum State {
     Required,
     Optional,
     Link,
-    Defined,
     PlaceholderShown,
 }
 
@@ -101,11 +106,23 @@ struct Parser<'a, 'd> {
     src: &'a str,
     pos: usize,
     doc: &'d mut Document,
+    custom: &'d FastSet<Atom>,
 }
 
-/// Parses a selector list, interning its names in `doc`.
-pub(crate) fn parse(src: &str, doc: &mut Document) -> Result<SelectorList, String> {
-    let mut p = Parser { src, pos: 0, doc };
+/// Parses a selector list, interning its names in `doc`. `custom` has the names
+/// of the defined custom elements; if one is added, a list with `:defined` in
+/// it has to be parsed again.
+pub(crate) fn parse(
+    src: &str,
+    doc: &mut Document,
+    custom: &FastSet<Atom>,
+) -> Result<SelectorList, String> {
+    let mut p = Parser {
+        src,
+        pos: 0,
+        doc,
+        custom,
+    };
     match p.list(0) {
         Some(list) if p.pos == src.len() => Ok(list),
         _ => Err(format!("'{src}' is not a valid or supported selector")),
@@ -291,7 +308,7 @@ impl Parser<'_, '_> {
             "required" => Simple::State(State::Required),
             "optional" => Simple::State(State::Optional),
             "link" | "any-link" => Simple::State(State::Link),
-            "defined" => Simple::State(State::Defined),
+            "defined" => Simple::Defined(Rc::new(self.custom.clone())),
             "placeholder-shown" => Simple::State(State::PlaceholderShown),
             "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited"
             | "target" | "indeterminate" | "invalid" | "user-invalid" | "autofill" | "modal"
@@ -500,7 +517,7 @@ impl State {
     fn matches(self, doc: &Document, el: NodeId) -> bool {
         use lean_dom::atoms as a;
         if !doc.is_html_element(el) {
-            return matches!(self, State::Defined);
+            return false;
         }
         let tag = doc.tag(el);
         let has = |name| doc.attr(el, name).is_some();
@@ -518,7 +535,6 @@ impl State {
             State::Required => field && has(a::REQUIRED),
             State::Optional => field && !has(a::REQUIRED),
             State::Link => matches!(tag, Some(a::A | a::AREA)) && has(a::HREF),
-            State::Defined => tag.is_none_or(|t| !doc.atom_str(t).contains('-')),
             State::PlaceholderShown => {
                 has(a::PLACEHOLDER) && doc.attr(el, a::VALUE).unwrap_or("").is_empty()
             }
@@ -731,11 +747,21 @@ fn matches_compound(simples: &[Simple], doc: &Document, el: NodeId, scope: NodeI
             .iter()
             .any(|(c, rest)| has_related(doc, el, scope, *c, rest)),
         Simple::State(state) => state.matches(doc, el),
+        Simple::Defined(custom) => is_defined(doc, el, custom),
         Simple::Never => false,
     })
 }
 
 /// Class test that follows the document's quirks mode.
+/// `:defined`: any element but one with the name of a custom element that has no
+/// definition yet.
+pub(crate) fn is_defined(doc: &Document, el: NodeId, custom: &FastSet<Atom>) -> bool {
+    let Some(tag) = doc.tag(el).filter(|_| doc.is_html_element(el)) else {
+        return true;
+    };
+    !doc.atom_str(tag).contains('-') || custom.contains(&tag)
+}
+
 pub(crate) fn has_class(doc: &Document, el: NodeId, class: Atom) -> bool {
     doc.has_class(el, class)
         || (doc.quirks_mode() == QuirksMode::Quirks
@@ -787,7 +813,7 @@ mod tests {
 
     fn count(html: &str, selector: &str) -> usize {
         let mut doc = lean_dom::parse_html(html.as_bytes(), None);
-        let list = parse(selector, &mut doc).unwrap();
+        let list = parse(selector, &mut doc, &FastSet::default()).unwrap();
         list.query(&doc, doc.root()).count()
     }
 
@@ -850,7 +876,7 @@ mod tests {
             ":nth-child(x)",
             "\\",
         ] {
-            assert!(parse(bad, &mut doc).is_err(), "{bad}");
+            assert!(parse(bad, &mut doc, &FastSet::default()).is_err(), "{bad}");
         }
     }
 
@@ -864,7 +890,12 @@ mod tests {
             doc.append_child(cur, next).unwrap();
             cur = next;
         }
-        let list = parse("p div div div div div div div div div div", &mut doc).unwrap();
+        let list = parse(
+            "p div div div div div div div div div div",
+            &mut doc,
+            &FastSet::default(),
+        )
+        .unwrap();
         assert_eq!(list.query(&doc, doc.root()).count(), 0);
     }
 }

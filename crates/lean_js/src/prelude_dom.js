@@ -306,6 +306,7 @@
         if (this.#owner) native.sheetText(this.#owner, text, false);
         else this.#text = text;
         for (const style of adopters.get(this) ?? []) native.sheetText(style, text, false);
+        if (sheetIds.has(this)) native.adoptSheets(null, [sheetIds.get(this)], [text]);
       }
       insertRule(text, index = 0) {
         text = `${text}`.trim();
@@ -350,7 +351,7 @@
   const adopters = new WeakMap();
   let adopted = [];
   const adopt = (list) => {
-    list = [...list];
+    if (list.length === adopted.length && list.every((sheet, i) => sheet === adopted[i].sheet)) return;
     for (const { style } of adopted) style.remove();
     adopted = list.map((sheet) => {
       const style = document.createElement('style');
@@ -361,6 +362,51 @@
       document.head?.appendChild(style);
       return { sheet, style };
     });
+  };
+
+  // The list of a document or a shadow root, which acts on every change to it.
+  const adoptedLists = new WeakMap();
+  const sheetIds = new WeakMap();
+  let lastSheet = 0;
+  const adoptedBy = (owner) => {
+    let entry = adoptedLists.get(owner);
+    if (entry !== undefined) return entry;
+    const list = [];
+    const changed = () => {
+      const sheets = list.filter(Boolean);
+      if (owner === document) return adopt(sheets);
+      // Only told if the embedder can do anything with it.
+      if (!native.stylesShadows()) return;
+      const ids = sheets.map((sheet) => {
+        if (!sheetIds.has(sheet)) sheetIds.set(sheet, ++lastSheet);
+        return sheetIds.get(sheet);
+      });
+      native.adoptSheets(owner, ids, sheets.map((sheet) => sheet.text));
+    };
+    const proxy = new Proxy(list, {
+      set(target, key, value) {
+        if (target[key] !== value) {
+          target[key] = value;
+          changed();
+        }
+        return true;
+      },
+      deleteProperty(target, key) {
+        delete target[key];
+        changed();
+        return true;
+      },
+    });
+    adoptedLists.set(owner, (entry = {
+      proxy,
+      replace(sheets) {
+        sheets = [...sheets];
+        list.length = 0;
+        sheets.forEach((sheet, i) => { list[i] = sheet; });
+        changed();
+      },
+    }));
+    return entry;
   };
 
   // ----- boxes -----
@@ -800,7 +846,6 @@
 
   // ----- elements -----
 
-  const shadows = new WeakMap();
   const places = { beforebegin: 0, afterbegin: 1, beforeend: 2, afterend: 3 };
   const placeOf = (where) => {
     const place = places[`${where}`.toLowerCase()];
@@ -844,8 +889,8 @@
     insertAdjacentHTML(where, html) { native.insertMarkup(this, placeOf(where), html); },
     insertAdjacentElement(where, element) { return insertAt(this, where, element); },
     insertAdjacentText(where, text) { insertAt(this, where, document.createTextNode(text)); },
-    setHTMLUnsafe(html) { this.innerHTML = html; },
-    getHTML() { return this.innerHTML; },
+    setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
+    getHTML(options) { return native.getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     getBoundingClientRect() { return boxOf(this); },
     getClientRects() {
       const r = native.rect(this);
@@ -864,12 +909,9 @@
     scroll() {}, scrollTo() {}, scrollBy() {}, scrollIntoView() {}, scrollIntoViewIfNeeded() {},
     checkVisibility() { return native.rect(this) !== undefined; },
     get prefix() { return null; },
-    get shadowRoot() {
-      const root = shadows.get(this);
-      return root?.mode === 'open' ? root : null;
-    },
+    get shadowRoot() { return native.shadowRoot(this, false); },
     attachShadow(init) { return attachShadow(this, init); },
-    get assignedSlot() { return null; },
+    get assignedSlot() { return native.assignedSlot(this); },
     animate() { return finishedAnimation(); },
     getAnimations() { return []; },
     async requestFullscreen() { throw new TypeError('fullscreen is not supported'); },
@@ -906,7 +948,8 @@
   let active = null;
   const focusEvents = (target, names, relatedTarget) => {
     for (const name of names) {
-      dispatch(target, new window.FocusEvent(name, { bubbles: name.startsWith('focus') && name !== 'focus', relatedTarget }), true);
+      const bubbles = name.startsWith('focus') && name !== 'focus';
+      dispatch(target, new (globals.FocusEvent())(name, { bubbles, composed: true, relatedTarget }), true);
     }
   };
   const focusable = (e) => e.hasAttribute('tabindex') || e.isContentEditable
@@ -915,6 +958,12 @@
     || /^(iframe|summary)$/.test(e.localName);
   const focusMembers = {
     focus() {
+      const root = native.shadowRoot(this, true);
+      if (root?.delegatesFocus) {
+        // Not if the focus is in there already.
+        if (!root.activeElement) [...root.querySelectorAll('*')].find(focusable)?.focus();
+        return;
+      }
       if (active === this || !this.isConnected || !focusable(this)) return;
       const old = active;
       if (old?.isConnected) old.blur();
@@ -1010,83 +1059,139 @@
       if (type === 'checkbox' || type === 'radio') {
         if (!kept) this.checked = old;
         else if (this.checked !== old) {
-          dispatch(this, new Event('input', { bubbles: true }), true);
+          dispatch(this, new Event('input', { bubbles: true, composed: true }), true);
           dispatch(this, new Event('change', { bubbles: true }), true);
         }
       }
     },
-    attachInternals() { return new ElementInternals(only, this); },
+    attachInternals() {
+      const definition = definitions.get(this.localName);
+      if (!definition || definition.disabled.has('internals') || internalsOf.has(this)) {
+        throw new DOMException('the element cannot have internals, or has them already', 'NotSupportedError');
+      }
+      return new ElementInternals(only, this);
+    },
   });
 
+  const internalsOf = new WeakMap();
+  // Names of the custom elements that take part in forms.
+  const formNames = [];
+  const formOwner = (element) => {
+    const id = element.getAttribute('form');
+    return id ? element.getRootNode().getElementById?.(id) ?? null : element.closest('form');
+  };
   class ElementInternals {
-    #element;
-    constructor(key, element) { guard(key); this.#element = element; }
+    #element; #value = null; #flags = {}; #message = '';
+    constructor(key, element) {
+      guard(key);
+      this.#element = element;
+      internalsOf.set(element, this);
+    }
+    static {
+      // What goes into a FormData.
+      internals.formValue = (i) => i.#value;
+    }
     states = new Set();
-    get shadowRoot() { return shadows.get(this.#element) ?? null; }
-    get form() { return this.#element.closest('form'); }
-    get labels() { return []; }
-    get willValidate() { return true; }
-    get validity() { return { valid: true }; }
-    get validationMessage() { return ''; }
-    setFormValue() {}
-    setValidity() {}
-    checkValidity() { return true; }
-    reportValidity() { return true; }
+    #inForm() {
+      if (definitions.get(this.#element.localName)?.formAssociated) return this.#element;
+      throw new DOMException('the element is not form-associated', 'NotSupportedError');
+    }
+    get shadowRoot() { return native.shadowRoot(this.#element, true); }
+    get form() { return formOwner(this.#inForm()); }
+    get labels() {
+      const { id } = this.#inForm();
+      const root = this.#element.getRootNode();
+      const byId = id && root.querySelectorAll ? [...root.querySelectorAll(`label[for="${CSS.escape(id)}"]`)] : [];
+      const around = this.#element.closest('label');
+      return asList('NodeList', around && !byId.includes(around) ? [around, ...byId] : byId);
+    }
+    get willValidate() { return !this.#inForm().hasAttribute('disabled'); }
+    get validity() {
+      this.#inForm();
+      const flags = this.#flags;
+      const state = {};
+      for (const name of ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort',
+        'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError']) state[name] = !!flags[name];
+      state.valid = !Object.values(state).includes(true);
+      return as('ValidityState', state);
+    }
+    get validationMessage() { this.#inForm(); return this.#message; }
+    setFormValue(value) {
+      this.#inForm();
+      this.#value = value ?? null;
+    }
+    setValidity(flags = {}, message = '') {
+      this.#inForm();
+      const bad = Object.values(flags).some(Boolean);
+      if (bad && !message) throw new TypeError('a message is required for a flag that is set');
+      this.#flags = { ...flags };
+      this.#message = bad ? `${message}` : '';
+    }
+    checkValidity() {
+      if (this.validity.valid) return true;
+      dispatch(this.#element, new Event('invalid', { cancelable: true }), true);
+      return false;
+    }
+    reportValidity() { return this.checkValidity(); }
   }
   tag(ElementInternals);
   expose('ElementInternals', ElementInternals);
 
-  // Shadow trees are fragments: script can build and query them, but they are
-  // not rendered yet. The children of the host are shown instead, as far as the
-  // shadow tree has a visible slot for them (`hideUnslotted`).
-  class ShadowRoot extends DocumentFragment { constructor() { guard(); super(); } }
-  tag(ShadowRoot);
-  expose('ShadowRoot', ShadowRoot);
-  const rootInfo = new WeakMap();
+  define(Text.prototype, { get assignedSlot() { return native.assignedSlot(this); } });
   define(ShadowRoot.prototype, {
-    get host() { return rootInfo.get(this).host; },
-    get mode() { return rootInfo.get(this).mode; },
-    get delegatesFocus() { return false; },
-    get innerHTML() {
-      const box = document.createElement('div');
-      box.appendChild(this.cloneNode(true));
-      return box.innerHTML;
-    },
+    get host() { return native.rootInfo(this)[0]; },
+    get mode() { return native.rootInfo(this)[1] ? 'closed' : 'open'; },
+    get delegatesFocus() { return native.rootInfo(this)[2]; },
+    get slotAssignment() { return native.rootInfo(this)[3] ? 'manual' : 'named'; },
+    get clonable() { return native.rootInfo(this)[4]; },
+    get serializable() { return native.rootInfo(this)[5]; },
+    get innerHTML() { return native.getHTML(this, false, []); },
     set innerHTML(html) { native.setMarkup(this, html); },
-    setHTMLUnsafe(html) { native.setMarkup(this, html); },
-    getHTML() { return this.innerHTML; },
-    get activeElement() { return null; },
-    get styleSheets() { return []; },
-    get adoptedStyleSheets() { return rootInfo.get(this).sheets; },
-    set adoptedStyleSheets(v) { rootInfo.get(this).sheets = [...v]; },
+    setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
+    getHTML(options) { return native.getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
+    get activeElement() {
+      if (!active?.isConnected) return null;
+      const seen = native.retarget(active, this);
+      return seen.getRootNode() === this ? seen : null;
+    },
+    get styleSheets() {
+      const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].map(sheetOf).filter(Boolean);
+      return asList('StyleSheetList', all);
+    },
+    get adoptedStyleSheets() { return adoptedBy(this).proxy; },
+    set adoptedStyleSheets(v) { adoptedBy(this).replace(v); },
+    get fullscreenElement() { return null; },
+    get pointerLockElement() { return null; },
     elementFromPoint() { return null; },
+    elementsFromPoint() { return []; },
     getSelection() { return null; },
     getAnimations() { return []; },
   });
+  defineHandlers([ShadowRoot.prototype], ['slotchange']);
   let shadowNoted = false;
   const attachShadow = (host, init) => {
-    if (shadows.has(host)) throw new DOMException('the element already has a shadow root', 'NotSupportedError');
-    if (!shadowNoted) {
+    const mode = `${init?.mode}`;
+    if (mode !== 'open' && mode !== 'closed') throw new TypeError(`'${mode}' is not a mode of a shadow root`);
+    if (definitions.get(host.localName)?.disabled.has('shadow')) {
+      throw new DOMException('the element does without a shadow root', 'NotSupportedError');
+    }
+    const root = native.attachShadow(host, mode === 'closed', !!init.delegatesFocus,
+      init.slotAssignment === 'manual', !!init.clonable, !!init.serializable);
+    if (!shadowNoted && !native.stylesShadows()) {
       shadowNoted = true;
       native.log(3, 'shadow DOM is not rendered yet');
     }
-    const root = document.createDocumentFragment();
-    setPrototypeOf(root, ShadowRoot.prototype);
-    rootInfo.set(root, { host, mode: init?.mode === 'closed' ? 'closed' : 'open', sheets: [] });
-    shadows.set(host, root);
-    hosts.push(new WeakRef(host));
     return root;
   };
-  const hosts = [];
-  // Runs once, when the page is finished, as it changes the light tree.
+  // Shadow trees are not rendered yet. The children of the host are shown
+  // instead, as far as the shadow tree has a visible slot for them. Runs once,
+  // when the page is finished, as it changes the light tree.
   const hideUnslotted = () => {
-    for (const ref of hosts) {
-      const host = ref.deref();
-      const root = host?.isConnected ? shadows.get(host) : null;
-      // An empty tree means that the component did not get to render.
-      if (!root?.firstChild) continue;
+    if (native.stylesShadows()) return;
+    // An empty tree means that the component did not get to render.
+    for (const host of native.shadowHosts()) {
       const visible = new Set();
-      for (const slot of root.querySelectorAll('slot')) {
+      for (const slot of native.shadowRoot(host, true).querySelectorAll('slot')) {
         if (!slot.closest('[hidden]')) visible.add(slot.getAttribute('name') ?? '');
       }
       for (const child of [...host.childNodes]) {
@@ -1278,20 +1383,37 @@
       guarded(() => attributeChanged(element, definition, name, null, element.getAttribute(name)));
     }
   };
-  // Called by native code: 0 connected, 1 disconnected, 2 attribute.
+  // Called by native code: 0 connected, 1 disconnected, 2 attribute, 3 made as
+  // a copy.
   const reactions = (element, kind, name, old) => {
     const definition = definitions.get(element.localName);
     if (definition === undefined) return;
     let state = upgraded.get(element);
     if (state === undefined) {
-      if (kind !== 0) return;
+      if (kind === 1 || kind === 2) return;
       upgrade(element, definition);
       state = upgraded.get(element);
+      if (kind === 0 && !element.isConnected) return;
     }
     if (!state) return;
-    if (kind === 0 && element.isConnected) apply(state.connected ?? Object, element, []);
-    else if (kind === 1 && !element.isConnected) apply(state.disconnected ?? Object, element, []);
-    else if (kind === 2) attributeChanged(element, state, name, old, element.getAttribute(name));
+    if (kind === 2) {
+      attributeChanged(element, state, name, old, element.getAttribute(name));
+      if (name === 'disabled' && state.formAssociated && (old === null) === element.hasAttribute(name)) {
+        apply(state.formDisabled ?? Object, element, [old === null]);
+      }
+      return;
+    }
+    if (kind === 3) return;
+    apply((kind === 0 ? state.connected : state.disconnected) ?? Object, element, []);
+    if (state.formAssociated) guarded(() => followForm(element, state));
+  };
+  // Tells an element of a new form owner.
+  const owners = new WeakMap();
+  const followForm = (element, { formAssociated }) => {
+    const form = formOwner(element);
+    if (form === (owners.get(element) ?? null)) return;
+    owners.set(element, form);
+    apply(formAssociated, element, [form]);
   };
   // `new.target` of an HTMLElement constructor call -> the element.
   const construct = (newTarget) => {
@@ -1307,24 +1429,24 @@
     upgraded.set(element, definition);
     return element;
   };
-  const upgradeTree = (root) => {
+  // Upgrades what is in and below a node, or only the elements with one name.
+  const upgradeTree = (root, name) => {
     if (definitions.size === 0) return;
-    const visit = (element) => {
+    for (const element of native.customElements(root, name)) {
       const definition = definitions.get(element.localName);
       if (definition && !upgraded.has(element)) {
         upgrade(element, definition);
-        if (element.isConnected && upgraded.get(element)) reactions(element, 0);
+        if (element.isConnected && upgraded.get(element)) guarded(() => reactions(element, 0));
       }
-    };
-    if (root instanceof Element) visit(root);
-    for (const element of root.querySelectorAll([...definitions.keys()].join())) visit(element);
+    }
   };
+  const validName = /^(?!(?:annotation-xml|color-profile|font-face(?:-(?:src|uri|format|name))?|missing-glyph)$)[a-z][^A-Z\s/>]*-[^A-Z\s/>]*$/;
   class CustomElementRegistry {
     constructor(key) { guard(key); }
     define(name, constructor, options) {
       name = `${name}`;
       if (typeof constructor !== 'function') throw new TypeError("parameter 2 is not of type 'Function'");
-      if (!/^[a-z][^A-Z\s/>]*-[^A-Z\s/>]*$/.test(name)) {
+      if (!validName.test(name)) {
         throw new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError');
       }
       if (definitions.has(name) || byConstructor.has(constructor)) {
@@ -1335,13 +1457,32 @@
         return;
       }
       const { prototype } = constructor;
+      if (typeof prototype !== 'object' || prototype === null) throw new TypeError('the constructor has no prototype');
+      const callback = (key) => {
+        const f = prototype[`${key}Callback`];
+        if (f !== undefined && typeof f !== 'function') throw new TypeError(`${key}Callback is not a function`);
+        return f;
+      };
       const definition = {
         name, constructor, prototype,
-        connected: prototype.connectedCallback,
-        disconnected: prototype.disconnectedCallback,
-        attributeChanged: prototype.attributeChangedCallback,
-        observed: new Set([...(prototype.attributeChangedCallback && constructor.observedAttributes) || []].map(String)),
+        connected: callback('connected'),
+        disconnected: callback('disconnected'),
+        adopted: callback('adopted'),
+        attributeChanged: callback('attributeChanged'),
+        observed: new Set(),
+        disabled: new Set([...constructor.disabledFeatures ?? []].map(String)),
+        formAssociated: constructor.formAssociated ? Object : undefined,
       };
+      if (definition.attributeChanged) {
+        definition.observed = new Set([...constructor.observedAttributes ?? []].map(String));
+      }
+      if (definition.formAssociated) {
+        definition.formAssociated = callback('formAssociated') ?? Object;
+        definition.formDisabled = callback('formDisabled');
+        definition.formReset = callback('formReset');
+        formNames.push(name);
+      }
+      if (definitions.has(name)) throw new DOMException(`"${name}" was defined meanwhile`, 'NotSupportedError');
       if (definitions.size === 0) {
         define(Document.prototype, {
           createElement(tagName, options) {
@@ -1361,7 +1502,7 @@
       definitions.set(name, definition);
       byConstructor.set(constructor, definition);
       native.defineElement(name);
-      upgradeTree(document);
+      upgradeTree(document, name);
       defined.get(name)?.resolve(constructor);
     }
     get(name) { return definitions.get(name)?.constructor; }
@@ -1370,6 +1511,9 @@
     whenDefined(name) {
       const definition = definitions.get(name);
       if (definition) return Promise.resolve(definition.constructor);
+      if (!validName.test(name)) {
+        return Promise.reject(new DOMException(`"${name}" is not a valid custom element name`, 'SyntaxError'));
+      }
       let d = defined.get(name);
       if (d === undefined) defined.set(name, (d = Promise.withResolvers()));
       return d.promise;
@@ -1662,13 +1806,15 @@
 
   // A document without a window, for `createHTMLDocument` and `DOMParser`: a
   // fragment dressed up as one. Its scripts never run.
-  const inertDocument = (html, type = 'text/html') => {
+  const inert = new WeakMap();
+  const inertDocument = (html, type = 'text/html', shadows = false) => {
     const doc = document.createDocumentFragment();
     if (type === 'text/html') {
       const root = apply(nativeCreate, document, ['html']);
-      root.innerHTML = html;
+      native.setMarkup(root, html, shadows);
       doc.appendChild(root);
     } else native.setMarkup(doc, `${html}`.replace(/^\s*<\?xml[^>]*\?>/, ''));
+    inert.set(doc, doc);
     const root = doc.firstElementChild;
     const part = (name) => ({ get: () => [...root?.children ?? []].find((c) => c.localName === name) ?? null, configurable: true });
     defineProperties(doc, {
@@ -1698,9 +1844,10 @@
     });
     for (const name of ['createElement', 'createElementNS', 'createTextNode', 'createComment',
       'createDocumentFragment', 'createRange', 'createTreeWalker', 'createNodeIterator', 'createEvent',
-      'createAttribute', 'importNode', 'adoptNode']) {
+      'createAttribute', 'importNode']) {
       defineProperty(doc, name, { value: (...args) => document[name](...args) });
     }
+    defineProperty(doc, 'adoptNode', { value: (node) => apply(Document.prototype.adoptNode, doc, [node]) });
     for (const name of ['getElementsByTagName', 'getElementsByClassName']) {
       defineProperty(doc, name, { value: (x) => doc.querySelectorAll(
         name === 'getElementsByTagName' ? x : `${x}`.trim().split(/\s+/).map((c) => '.' + CSS.escape(c)).join('')) });
@@ -1723,6 +1870,7 @@
   class DOMParser {
     parseFromString(text, type) { return inertDocument(`${text}`, `${type}`); }
   }
+  define(Document, { parseHTMLUnsafe(html) { return inertDocument(`${html}`, 'text/html', true); } });
   tag(DOMParser);
   expose('DOMParser', DOMParser);
   class XMLSerializer {
@@ -1802,7 +1950,7 @@
     get fullscreenElement() { return null; },
     get fullscreenEnabled() { return false; },
     get pointerLockElement() { return null; },
-    get activeElement() { return active?.isConnected ? active : this.body; },
+    get activeElement() { return active?.isConnected ? native.retarget(active, document) : this.body; },
     get scrollingElement() { return this.documentElement; },
     get dir() { return this.documentElement?.dir ?? ''; },
     set dir(v) { this.documentElement?.setAttribute('dir', v); },
@@ -1817,8 +1965,8 @@
       const all = [...this.querySelectorAll('style, link[rel~="stylesheet" i]')].map(sheetOf).filter(Boolean);
       return asList('StyleSheetList', all);
     },
-    get adoptedStyleSheets() { return adopted.map((a) => a.sheet); },
-    set adoptedStyleSheets(v) { adopt(v); },
+    get adoptedStyleSheets() { return adoptedBy(document).proxy; },
+    set adoptedStyleSheets(v) { adoptedBy(document).replace(v); },
     get fonts() { return fonts; },
     get timeline() { return { currentTime: native.now() }; },
     hasFocus() { return true; },
@@ -1838,7 +1986,15 @@
       return copy;
     },
     adoptNode(node) {
+      if (node instanceof ShadowRoot) throw new DOMException('a shadow root stays with its host', 'HierarchyRequestError');
+      const from = inert.get(node.getRootNode()) ?? document;
       node.parentNode?.removeChild(node);
+      if (from !== this && definitions.size > 0) {
+        for (const element of native.customElements(node)) {
+          const adopted = upgraded.get(element)?.adopted;
+          if (adopted) guarded(() => apply(adopted, element, [from, this]));
+        }
+      }
       return node;
     },
     getElementsByName(name) { return this.querySelectorAll(`[name="${CSS.escape(name)}"]`); },
