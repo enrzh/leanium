@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import zlib
+from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urljoin, urlparse
 from urllib.error import HTTPError
@@ -129,7 +130,7 @@ class Snapshotter:
 
     def rewrite_value(self, val, base_url, srcset=False):
         def one(u):
-            u = u.strip()
+            u = unescape(u.strip())  # attribute values are HTML-escaped (&amp; in query strings)
             if not u or u.startswith(("data:", "#", "javascript:", "about:", "mailto:")):
                 return u
             return self.local_for(urljoin(base_url, u)) or u
