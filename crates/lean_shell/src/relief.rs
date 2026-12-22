@@ -11,13 +11,15 @@ use crate::session::PageSession;
 /// What was asked to give memory back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reliever {
-    /// Idle connections and the DNS cache.
+    /// Idle connections, the DNS cache and, if memory is critical, responses
+    /// that are kept in memory.
     Network,
     /// Rasterised glyphs and font files.
     Fonts,
     /// Decoded pictures.
     Images,
-    /// Shaped text and what is kept for updating styles and layout.
+    /// Shaped text and what is kept for updating styles and layout. If memory
+    /// is critical or the page hidden, the style sheets too.
     Layout,
     /// The heap of the scripts.
     Scripts,
@@ -30,7 +32,8 @@ pub enum Reliever {
 pub struct Relief {
     /// Every step with the bytes that it freed by its own account. Font files
     /// are mapped, so they count here but not in the footprint. Connections
-    /// are counted, not measured, and the allocator does not say: both have 0.
+    /// are counted, not measured, and the allocator does not say. Parsed style
+    /// sheets are not measured either.
     pub steps: Vec<(Reliever, usize)>,
     /// Connections that were closed.
     pub connections: usize,
@@ -63,12 +66,20 @@ pub fn relieve_with(
     }
     relief.before = lean_sys::memory().footprint_bytes;
     let mut done = |step, freed| {
+        // Behind every step: what the next one needs is taken from the system
+        // again, instead of from pages that nobody else could use.
+        lean_sys::release_free_memory();
         relief.steps.push((step, freed));
         after(step);
     };
     if let Some(client) = client {
         relief.connections = client.trim_idle(pressure);
-        done(Reliever::Network, 0);
+        let held = client.memory_usage();
+        if pressure == MemoryPressure::Critical {
+            // Only what is kept in memory; the files of a profile stay.
+            client.clear_cache();
+        }
+        done(Reliever::Network, held - client.memory_usage().min(held));
     }
     if let Some(session) = session {
         for step in [Reliever::Fonts, Reliever::Images, Reliever::Layout, Reliever::Scripts] {
@@ -76,7 +87,6 @@ pub fn relieve_with(
             done(step, freed);
         }
     }
-    lean_sys::release_free_memory();
     done(Reliever::Allocator, 0);
     relief.after = lean_sys::memory().footprint_bytes;
     relief

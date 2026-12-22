@@ -163,8 +163,10 @@ pub(crate) fn decode_css(url: &str, res: Result<Response, String>) -> Result<Loa
     // `decode` honours a byte order mark over the label, as CSS asks.
     let (text, _, _) = encoding.decode(&resp.body);
     let final_url = (resp.final_url != url).then_some(resp.final_url);
+    let mut text = crate::svg::expose(text.into_owned());
+    text.shrink_to_fit();
     Ok(LoadedCss {
-        text: crate::svg::expose(text.into_owned()),
+        text,
         final_url,
     })
 }

@@ -1388,7 +1388,7 @@ impl<'a> PageSession<'a> {
         let dom = self.engine.doc(|d| d.memory_usage().total());
         let v = self.view.borrow();
         let images = v.images.store.memory_usage();
-        let css: usize = self.services.borrow().css.values().flatten().map(|c| c.text.len()).sum();
+        let css = self.services.borrow().sheet_texts();
         SessionMemory {
             dom,
             styles: v.styles.as_ref().map_or(0, |s| s.memory_usage().total()) + css + v.look.memory_usage(),
@@ -2314,8 +2314,9 @@ impl<'a> PageSession<'a> {
         }
         v.old = None;
         v.images.store.purge_decoded();
-        if let Some(l) = &v.layout {
+        if let Some(l) = &mut v.layout {
             l.purge_caches();
+            l.release_caches();
         }
         v.look.forget();
         if let Some(s) = &mut v.styles {
@@ -2352,6 +2353,9 @@ impl<'a> PageSession<'a> {
                 store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
             }
             Reliever::Layout => {
+                let live = matches!(self.engine, Engine::Live(_));
+                let mut services = self.services.borrow_mut();
+                let texts = services.sheet_texts();
                 let held = |v: &View| {
                     let layouts = [&v.layout, &v.old].into_iter().flatten().map(|l| l.memory_usage()).sum::<usize>();
                     let styles = v.styles.as_ref().map_or(0, |s| s.memory_usage().total());
@@ -2363,13 +2367,22 @@ impl<'a> PageSession<'a> {
                     v.edited = true;
                 }
                 v.look.forget();
-                if let Some(l) = &v.layout {
+                if let Some(l) = &mut v.layout {
                     l.purge_caches();
+                    if all {
+                        l.release_caches();
+                    }
                 }
                 if let Some(s) = v.styles.as_mut().filter(|_| all) {
                     s.release_caches();
                 }
-                before.saturating_sub(held(v))
+                if all && live {
+                    services.pack_sheets();
+                    // Before anything else is computed, the sheets have to be
+                    // made again.
+                    (v.style_version, v.layout_version) = (None, None);
+                }
+                before.saturating_sub(held(v)) + texts.saturating_sub(services.sheet_texts())
             }
             Reliever::Scripts | Reliever::Network | Reliever::Allocator => 0,
         }

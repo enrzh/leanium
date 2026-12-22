@@ -14,6 +14,7 @@ use lean_js::{
     WorkerScriptKind, WriteOutcome,
 };
 use lean_layout::{LayoutResult, Size, Updated};
+use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::FontContext;
 use lean_style::{MediaQueryList, SheetSet, StyleContext, StyleMap};
 
@@ -136,6 +137,8 @@ pub(crate) struct Services {
     /// Why whole pages were laid out, with counts.
     pub rebuilt: BTreeMap<&'static str, usize>,
     pub css: CssCache,
+    /// Texts that were taken out of `css` to save memory, by URL.
+    packed: Vec<(String, CompressedStr)>,
     /// Those in it that were sent for on a guess and that no element has asked
     /// for: nobody may use them without the checks of [`Loading`].
     ///
@@ -190,6 +193,7 @@ impl Services {
             boxes: Boxes::default(),
             rebuilt: BTreeMap::new(),
             css: CssCache::new(),
+            packed: Vec::new(),
             guessed: HashSet::new(),
             arrivals: 0,
             feed: None,
@@ -220,9 +224,40 @@ impl Services {
         if signature == self.signature {
             return false;
         }
+        self.unpack_sheets();
         (self.sheets, self.complete) = sheets_from_cache(doc, cx, &self.css, doc.scripting_enabled());
         self.signature = signature;
         true
+    }
+
+    /// Drops the style sheets and compresses their texts, from which
+    /// [`refresh_sheets`](Self::refresh_sheets) makes them again. Styles must
+    /// not be brought up to date without calling that before.
+    pub fn pack_sheets(&mut self) {
+        self.sheets = SheetSet::default();
+        self.signature = 0;
+        for (url, css) in &mut self.css {
+            if let Some(css) = css.as_mut().filter(|c| !c.text.is_empty()) {
+                let text = std::mem::take(&mut css.text);
+                self.packed.push((url.clone(), CompressedStr::new(Codec::Dense, &text)));
+            }
+        }
+        self.css.shrink_to_fit();
+    }
+
+    fn unpack_sheets(&mut self) {
+        let hot = HotBlocks::new(0);
+        for (url, text) in std::mem::take(&mut self.packed) {
+            // One with a text has been fetched again.
+            if let Some(css) = self.css.get_mut(&url).and_then(Option::as_mut).filter(|c| c.text.is_empty()) {
+                css.text = text.get(&hot, 0..text.len()).map(|t| t.to_string()).unwrap_or_default();
+            }
+        }
+    }
+
+    /// Bytes of the texts of style sheets.
+    pub fn sheet_texts(&self) -> usize {
+        self.css.values().flatten().map(|c| c.text.capacity()).sum::<usize>() + self.packed.iter().map(|p| p.1.compressed_bytes()).sum::<usize>()
     }
 
     fn sign(&self, doc: &Document) -> u64 {

@@ -744,3 +744,35 @@ fn memory_pressure_is_not_seen() {
         }
     });
 }
+
+/// Whatever happens first after the style sheets were dropped: the page looks
+/// like one that kept them.
+#[test]
+fn dropped_style_sheets_come_back() {
+    use lean_mem::MemoryPressure as P;
+    let html = "<link rel=stylesheet href='data:text/css,.a{width:50px}.b{width:270px}p:hover{height:90px}@container(min-width:200px){i{display:block;height:33px}}'>
+        <style>p{container-type:inline-size;margin:0}</style><p id=p class=b>text <i id=i>more</i></p><script>0</script>";
+    type Act = fn(&mut Page);
+    let acts: [Act; 5] = [
+        |p| drop(p.eval("p.className='a'")),
+        |p| assert_eq!(p.eval("p.className='a'; i.offsetHeight + ' ' + getComputedStyle(p).width"), p.eval("i.offsetHeight + ' 50px'")),
+        |p| p.mouse(MouseKind::Move, 5.0, 5.0),
+        |p| p.s.command(Command::Resize(lean_shell::Viewport { width: 150.0, ..options().load.viewport }), Instant::now()),
+        |p| drop(p.eval("p.append(document.createElement('i'))")),
+    ];
+    for (n, act) in acts.into_iter().enumerate() {
+        let look = |relieved: bool| {
+            let mut out = String::new();
+            with(html, |p| {
+                for level in [P::Critical, P::Critical].into_iter().filter(|_| relieved) {
+                    lean_shell::relieve(level, None, Some(&mut p.s));
+                }
+                act(p);
+                p.settle();
+                out = drawn(p);
+            });
+            out
+        };
+        assert_eq!(look(true), look(false), "{n}");
+    }
+}

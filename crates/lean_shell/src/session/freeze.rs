@@ -7,8 +7,6 @@
 //! That happens when the page is shown again.
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_mem::{Codec, CompressedStr, HotBlocks};
-use lean_style::SheetSet;
 
 use super::forms::{self, TextKind};
 use super::{Before, Engine, PageSession, Update};
@@ -49,8 +47,6 @@ enum ControlState {
 /// What a frozen page has put aside.
 #[derive(Default)]
 pub(super) struct Frost {
-    /// Texts of style sheets by URL.
-    sheets: Vec<(String, CompressedStr)>,
     /// Styles and layout are gone, and nothing makes new ones.
     pub(super) bare: bool,
 }
@@ -154,15 +150,7 @@ impl PageSession<'_> {
         }
         self.rects.take();
         if let Engine::Live(_) = self.engine {
-            let services = &mut *self.services.borrow_mut();
-            services.sheets = SheetSet::default();
-            services.signature = 0;
-            for (url, css) in &mut services.css {
-                if let Some(css) = css {
-                    let text = std::mem::take(&mut css.text);
-                    self.frost.sheets.push((url.clone(), CompressedStr::new(Codec::Dense, &text)));
-                }
-            }
+            self.services.borrow_mut().pack_sheets();
             self.before = self.before.is_some().then(Before::default);
         }
         self.frost.bare = true;
@@ -175,13 +163,6 @@ impl PageSession<'_> {
     pub(super) fn thaw(&mut self) {
         if !std::mem::take(&mut self.frost.bare) {
             return;
-        }
-        let services = &mut *self.services.borrow_mut();
-        let hot = HotBlocks::new(0);
-        for (url, text) in std::mem::take(&mut self.frost.sheets) {
-            if let Some(Some(css)) = services.css.get_mut(&url) {
-                css.text = text.get(&hot, 0..text.len()).map(|t| t.to_string()).unwrap_or_default();
-            }
         }
         if let Some(before) = &mut self.before {
             self.engine.doc(|d| before.put_tree(d, d.root()));
