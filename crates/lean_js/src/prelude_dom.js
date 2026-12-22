@@ -227,7 +227,7 @@
     if (style === undefined) {
       style = new (styleClass())(only, {
         read: () => element.getAttribute('style') ?? '',
-        write: (text) => element.setAttribute('style', text),
+        write: (text) => native.setStyle(element, text),
       });
       styles.set(element, style);
     }
@@ -293,9 +293,9 @@
       }
       get rules() { return this.cssRules; }
       #store(text) {
-        if (this.#owner) this.#owner.textContent = text;
+        if (this.#owner) native.sheetText(this.#owner, text, false);
         else this.#text = text;
-        for (const style of adopters.get(this) ?? []) style.textContent = text;
+        for (const style of adopters.get(this) ?? []) native.sheetText(style, text, false);
       }
       insertRule(text, index = 0) {
         text = `${text}`.trim();
@@ -304,7 +304,7 @@
         if (!text.includes('{') && !text.startsWith('@')) throw new DOMException('the rule cannot be parsed', 'SyntaxError');
         if (index === rules.length && this.#owner?.localName === 'style') {
           // The usual case for CSS-in-JS: grow without rewriting.
-          this.#owner.appendChild(document.createTextNode(`${text}\n`));
+          native.sheetText(this.#owner, `${text}\n`, true);
           rules.push(rule(text, this));
           this.#seen = this.#seen + text + '\n';
         } else {
@@ -342,7 +342,7 @@
     for (const { style } of adopted) style.remove();
     adopted = list.map((sheet) => {
       const style = document.createElement('style');
-      style.textContent = sheet.text;
+      native.sheetText(style, sheet.text, false);
       let all = adopters.get(sheet);
       if (!all) adopters.set(sheet, (all = []));
       all.push(style);
@@ -408,7 +408,7 @@
     });
     const parse = (text) => {
       let m = identity;
-      for (const [, name, list] of `${text}`.matchAll(/([a-z0-9]+)\(([^)]*)\)/gi)) {
+      for (const [, name, list] of `${text}`.matchAll(/\b([a-z0-9]+)\(([^()]*)\)/gi)) {
         const v = list.split(/[\s,]+/).filter(Boolean).map(parseFloat);
         if (v.some(Number.isNaN)) throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
         const step = new DOMMatrix();
@@ -902,8 +902,8 @@
       return Number.isNaN(n) ? (focusable(this) ? 0 : -1) : n;
     },
     set tabIndex(v) { this.setAttribute('tabindex', v | 0); },
-    get nonce() { return this.getAttribute('nonce') ?? ''; },
-    set nonce(v) { this.setAttribute('nonce', v); },
+    get nonce() { return native.nonce(this) ?? ''; },
+    set nonce(v) { native.nonce(this, `${v}`); },
   };
   define(HTMLElement.prototype, focusMembers);
   define(SVGElement.prototype, focusMembers);
@@ -1067,7 +1067,7 @@
       for (const child of [...host.childNodes]) {
         if (child instanceof Element) {
           if (visible.has(child.getAttribute('slot') ?? '')) continue;
-          child.setAttribute('style', `${child.getAttribute('style') ?? ''};display:none !important`);
+          native.setStyle(child, `${child.getAttribute('style') ?? ''};display:none !important`);
         } else if (child instanceof Text && !visible.has('')) {
           child.data = '';
         }
@@ -1741,10 +1741,15 @@
     links: list('a[href], area[href]'), anchors: list('a[name]'),
   });
   define(Document.prototype, {
-    // Kept for the lifetime of the page and never sent.
-    get cookie() { return [...cookies].map(([k, v]) => (k ? `${k}=${v}` : v)).join('; '); },
+    // If the embedder has no cookies, they are kept for the lifetime of the
+    // page and never sent.
+    get cookie() {
+      return native.cookie() ?? [...cookies].map(([k, v]) => (k ? `${k}=${v}` : v)).join('; ');
+    },
     set cookie(text) {
-      const [pair, ...attributes] = `${text}`.split(';');
+      text = `${text}`;
+      if (native.cookie(text)) return;
+      const [pair, ...attributes] = text.split(';');
       const at = pair.indexOf('=');
       const name = at < 0 ? '' : pair.slice(0, at).trim();
       const gone = attributes.some((a) => {

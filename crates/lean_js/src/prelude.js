@@ -244,13 +244,8 @@
     let f = null;
     if (source !== null) {
       try {
-        const args = type === 'error' && target === window
-          ? 'event, source, lineno, colno, error' : 'event';
-        f = Function('scope1', 'scope2', `with (scope1) with (scope2) with (this) {
-return function on${type}(${args}) {
-${source}
-}; }`);
-        f = apply(f, target === window ? {} : target, [document, target.form ?? {}]);
+        // Null if the content security policy forbids it.
+        f = native.handler(target, type, source, target === window ? null : target.form);
       } catch (e) {
         f = null;
         native.report(e);
@@ -486,9 +481,9 @@ ${source}
     append(...items) { this.appendChild(gather(items)); },
     prepend(...items) { this.insertBefore(gather(items), this.firstChild); },
     replaceChildren(...items) {
-      const node = gather(items);
+      const node = items.length ? gather(items) : null;
       while (this.firstChild) this.removeChild(this.firstChild);
-      this.appendChild(node);
+      if (node) this.appendChild(node);
     },
   };
   for (const cls of [Document, DocumentFragment, Element]) define(cls.prototype, parentNode);
@@ -618,13 +613,19 @@ ${source}
     URL_PARTS.forEach((name, i) => { parts[name] = values[i]; });
   };
   splitUrl();
+  // Returns whether the document may have that URL.
   const moveTo = (url) => {
+    if (!native.setUrl(url)) return false;
     href = url;
-    native.setUrl(url);
     splitUrl();
+    return true;
   };
   const navigate = (to) => {
     const url = native.resolve(`${to}`);
+    if (url !== null && url.startsWith('javascript:')) return native.runUrl(url);
+    if (url !== null && url.startsWith('file:') && !href.startsWith('file:')) {
+      return native.log(4, `Not allowed to load local resource: ${url}`);
+    }
     if (url !== null && url !== href && url.split('#')[0] === href.split('#')[0] && url.includes('#')) {
       const old = href;
       moveTo(url);
@@ -670,10 +671,9 @@ ${source}
     #change(state, url) {
       if (url !== undefined && url !== null) {
         const to = native.resolve(`${url}`);
-        if (to === null || native.url(to)[10] !== parts.origin) {
-          throw new DOMException('the URL is not of the same origin', 'SecurityError');
+        if (to === null || !moveTo(to)) {
+          throw new DOMException('the document cannot have this URL', 'SecurityError');
         }
-        moveTo(to);
       }
       this.#state = state;
     }

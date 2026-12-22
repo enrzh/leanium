@@ -32,7 +32,7 @@ pub(crate) fn document_base(doc: &Document, url: &Url) -> Url {
 
 /// What `collect_sheets` will ask for first: `<link rel=stylesheet>` hrefs and
 /// the `@import`s of inline `<style>`, with the same filters it applies.
-fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Vec<SubresourceRequest> {
+fn first_wave(page: &PageSecurity, doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Vec<SubresourceRequest> {
     let media_ok = |n| {
         doc.attr(n, a::MEDIA)
             .is_none_or(|m| MediaQueryList::parse(m).matches(cx))
@@ -75,7 +75,7 @@ fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Ve
                     .filter(|h| !h.is_empty())
                 {
                     if let Ok(u) = base.join(href) {
-                        urls.push(SubresourceRequest::of_element(u, Destination::Style, doc, id));
+                        urls.push(SubresourceRequest::of_element(u, Destination::Style, doc, id).with_nonce(page, doc, id));
                     }
                 }
             }
@@ -189,7 +189,7 @@ pub(crate) fn load_sheets(
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut frontier: Vec<SubresourceRequest> = Vec::new();
-    for request in first_wave(doc, base, cx, quirks) {
+    for request in first_wave(page, doc, base, cx, quirks) {
         // The result is shared by all links to the URL, so it has to satisfy each.
         match frontier.iter_mut().find(|f| f.url == request.url) {
             Some(first) => first.integrity.extend(request.integrity),
@@ -343,7 +343,7 @@ mod tests {
           <style>@import "f.css"; p{}</style><style>p{}</style></head>"#;
         let doc = lean_dom::parse_html(html, None);
         let base = Url::parse("https://a.test/x/").unwrap();
-        let wave = first_wave(&doc, &base, &cx(), false);
+        let wave = first_wave(&PageSecurity::new(&base, &[], None), &doc, &base, &cx(), false);
         let urls: Vec<_> = wave.iter().map(|r| r.url.as_str()).collect();
         assert_eq!(
             urls,

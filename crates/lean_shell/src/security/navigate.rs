@@ -70,6 +70,7 @@ pub(crate) fn fetch_document(
                 last.set_fragment(current.fragment());
                 response.final_url = last.into();
             }
+            check_markup(&response.body, response.charset.as_deref())?;
             return Ok(fetched);
         };
         let next = next?;
@@ -87,6 +88,29 @@ pub(crate) fn fetch_document(
     Err(NetError::TooManyRedirects.to_string())
 }
 
+/// Refuses a document that would keep the HTML parser busy without end or make
+/// it use up the memory, since nothing can stop the parser. The limits are those
+/// for the markup of scripts.
+fn check_markup(body: &[u8], charset: Option<&str>) -> Result<(), String> {
+    use encoding_rs::{Encoding, ISO_2022_JP, UTF_16BE, UTF_16LE};
+    // As `lean_dom` chooses it. In nearly all other encodings markup looks like
+    // ASCII; UTF-16 cannot be declared in the document itself.
+    let label = || charset.and_then(|l| Encoding::for_label(l.as_bytes()));
+    let encoding = Encoding::for_bom(body).map(|found| found.0).or_else(label);
+    let text = match encoding.filter(|e| *e == UTF_16LE || *e == UTF_16BE) {
+        Some(utf16) => utf16.decode(body).0,
+        None => String::from_utf8_lossy(body),
+    };
+    let most = lean_js::JsLimits::default().nodes_per_task;
+    let fits = |text: &str| lean_js::estimate_markup(text, most).is_some();
+    // The one where ASCII can be something else. It may be declared anywhere, so
+    // the document has to pass both ways.
+    if fits(&text) && (!body.contains(&0x1b) || fits(&ISO_2022_JP.decode_without_bom_handling(body).0)) {
+        return Ok(());
+    }
+    Err("the document is too large or too deeply nested to be shown".into())
+}
+
 /// Where a response redirects to, with the fragment carried over. `None` if it does not.
 pub(super) fn redirect_target(status: u16, location: Option<&str>, current: &Url) -> Option<Result<Url, String>> {
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -99,4 +123,29 @@ pub(super) fn redirect_target(status: u16, location: Option<&str>, current: &Url
         next
     });
     Some(target.map_err(|e| format!("invalid redirect target: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_markup;
+
+    #[test]
+    fn documents_the_parser_cannot_take() {
+        let open: String = (0..5000).map(|i| format!("<b id={i}>")).collect();
+        let bomb = format!("<!doctype html><p>{open}</p>{}", "<p>x</p>".repeat(20_000));
+        let wide: Vec<u8> = bomb.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(check_markup(bomb.as_bytes(), None).is_err());
+        assert!(check_markup(bomb.as_bytes(), Some("windows-1252")).is_err());
+        assert!(check_markup(&wide, Some("utf-16")).is_err());
+        assert!(check_markup(&[&[0xff, 0xfe], &wide[..]].concat(), Some("utf-8")).is_err());
+        assert!(check_markup("<div>".repeat(200_000).as_bytes(), None).is_err());
+        assert!(check_markup("<p>x".repeat(1_100_000).as_bytes(), None).is_err());
+        // In ISO-2022-JP the first tag is no tag, and hides nothing.
+        let hidden = format!("\x1b$B<i c='\x1b(B{bomb}'>");
+        assert!(check_markup(hidden.as_bytes(), Some("iso-2022-jp")).is_err());
+        assert!(check_markup(hidden.as_bytes(), None).is_err());
+        let large = "<li><a href=/x title='a > b'>one</a> two\n".repeat(100_000);
+        assert!(check_markup(large.as_bytes(), None).is_ok());
+        assert!(check_markup(b"", Some("nonsense")).is_ok());
+    }
 }

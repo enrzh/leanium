@@ -27,7 +27,7 @@ use ureq::unversioned::transport::{
 };
 use ureq::Error as UError;
 
-use crate::address::{permitted, use_peer, Spaces};
+use crate::address::{permitted, use_peer, AddressPolicy, PolicyGuard, Spaces};
 
 /// Counters of the connection layer. All values are totals since the client was created.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -620,6 +620,7 @@ pub(crate) struct Shared {
     pub(crate) resolver: Arc<CachingResolver>,
     config: Config,
     connect_timeout: Option<Duration>,
+    spaces: Spaces,
     /// The HTTP/2 transport, when enabled (`ClientConfig::http2`) and no proxy is configured.
     pub(crate) h2: Option<crate::h2conn::H2Manager>,
 }
@@ -709,7 +710,7 @@ impl Shared {
                 connect_timeout: o.connect_timeout,
                 happy_delay: o.happy_delay,
                 idle_timeout: o.h2_idle_timeout,
-                spaces: o.spaces,
+                spaces: o.spaces.clone(),
                 park,
             }))
         } else {
@@ -722,6 +723,7 @@ impl Shared {
             counters,
             config,
             connect_timeout: o.connect_timeout,
+            spaces: o.spaces,
             h2,
         })
     }
@@ -796,8 +798,9 @@ impl Shared {
         }
     }
 
-    /// Open up to `count` connections to `uri` in the background and park them.
-    pub(crate) fn preconnect(self: &Arc<Self>, uri: Uri, count: usize) {
+    /// Open up to `count` connections to `uri` in the background, to addresses `policy`
+    /// allows, and park them.
+    pub(crate) fn preconnect(self: &Arc<Self>, uri: Uri, count: usize, policy: AddressPolicy) {
         if self.config.proxy().is_some() {
             return;
         }
@@ -805,7 +808,7 @@ impl Shared {
         // connection is parked if the server turns out to speak HTTP/1.1 only.
         if let Some(t) = self.h2_target(&uri) {
             if let Some(h2) = &self.h2 {
-                h2.preconnect(t);
+                h2.preconnect(t, policy);
                 return;
             }
         }
@@ -833,7 +836,9 @@ impl Shared {
             for i in 0..n {
                 let (me, uri, key) = (me.clone(), uri.clone(), key.clone());
                 let job = move || {
+                    let guard = PolicyGuard::new(policy, &me.spaces);
                     let r = me.connect_in_background(&uri);
+                    drop(guard);
                     let mut st = lock(&me.stash.m);
                     if let Some(p) = st.pending.get_mut(&key) {
                         *p = p.saturating_sub(1);
@@ -878,7 +883,12 @@ impl Shared {
     fn connect_in_background(&self, uri: &Uri) -> Result<Boxed, UError> {
         use ureq::unversioned::transport::time::Instant as UInstant;
         let timeout = self.background_timeout();
-        let addrs = self.resolve_for(uri)?;
+        let all = self.resolve_for(uri)?;
+        let mut addrs = self.resolver.empty();
+        all.iter().filter(|a| permitted(**a)).for_each(|a| addrs.push(*a));
+        if addrs.is_empty() {
+            return Err(refused());
+        }
         let details = ConnectionDetails {
             uri,
             addrs,

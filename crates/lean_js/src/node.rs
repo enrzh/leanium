@@ -8,6 +8,7 @@ use crate::fastmap::{FastMap, FastSet};
 use lean_dom::{atoms, Atom, Document, DomError, Namespace, NodeId, NodeKind};
 
 use crate::mutation::MutationRecord;
+use crate::policy;
 use crate::state::{State, WrapperTable};
 
 /// Which nodes are in the document, and where ids are.
@@ -26,7 +27,8 @@ pub(crate) struct TreeIndex {
     /// Counts changes of class attributes.
     pub class_version: u64,
     /// `<script>` and `<link>` elements that entered the document and were
-    /// not looked at yet.
+    /// not looked at yet. With a content security policy, `<style>` and
+    /// `<base>` as well, also when they change.
     pub arrived: Vec<NodeId>,
     /// Names of defined custom elements.
     pub custom: FastSet<Atom>,
@@ -50,6 +52,15 @@ impl Reaction {
     }
 }
 
+/// Why a node cannot be cloned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloneError {
+    /// Documents have no copies.
+    Document,
+    /// See [`JsLimits`](crate::JsLimits).
+    TooManyNodes,
+}
+
 struct IdEntry {
     /// The element, if known; valid only when `count == 1`.
     node: Option<NodeId>,
@@ -71,7 +82,7 @@ impl TreeIndex {
         self.valid = true;
         self.connected.clear();
         wrappers.detached = wrappers.len();
-        self.connect(doc, wrappers, doc.root(), false);
+        self.connect(doc, wrappers, doc.root(), false, false);
     }
 
     fn bit(&self, node: NodeId) -> bool {
@@ -94,20 +105,32 @@ impl TreeIndex {
     }
 
     /// Marks a tree as part of the document. With `react`, notes elements that
-    /// act on insertion.
-    fn connect(&mut self, doc: &Document, wrappers: &mut WrapperTable, root: NodeId, react: bool) {
+    /// act on insertion; with `policed`, also those a policy cares about.
+    fn connect(
+        &mut self,
+        doc: &Document,
+        wrappers: &mut WrapperTable,
+        root: NodeId,
+        react: bool,
+        policed: bool,
+    ) {
         for n in std::iter::once(root).chain(doc.descendants(root)) {
             self.set_bit(n, true);
             if react {
                 if let Some(tag) = doc.tag(n) {
-                    if tag == atoms::SCRIPT || tag == atoms::LINK {
+                    if tag == atoms::SCRIPT
+                        || tag == atoms::LINK
+                        || tag == atoms::META
+                        || (policed && policy::is_watched(doc, n))
+                    {
                         self.arrived.push(n);
                     } else if !self.custom.is_empty() && self.custom.contains(&tag) {
                         self.reactions.push(Reaction::Connected(n));
                     }
                 }
             }
-            wrappers.detached -= wrappers.get(n).is_some() as usize;
+            let known = wrappers.get(n).is_some() as usize;
+            wrappers.detached = wrappers.detached.saturating_sub(known);
             if let Some(id) = doc.id(n) {
                 self.add_id(id, n);
             }
@@ -140,7 +163,7 @@ impl TreeIndex {
         let Some(ids) = &mut self.ids else { return };
         if let Entry::Occupied(mut e) = ids.entry(id) {
             let entry = e.get_mut();
-            entry.count -= 1;
+            entry.count = entry.count.saturating_sub(1);
             if entry.node == Some(node) {
                 entry.node = None;
             }
@@ -256,13 +279,18 @@ impl State {
         }
         self.record(MutationRecord::ChildInserted { parent, child });
         match (self.index.bit(child), self.index.bit(parent)) {
-            (false, true) => self
-                .index
-                .connect(&self.doc, &mut self.wrappers, child, true),
+            (false, true) => {
+                let policed = self.policy.on;
+                self.index
+                    .connect(&self.doc, &mut self.wrappers, child, true, policed);
+            }
             (true, false) => self.index.disconnect(&self.doc, &mut self.wrappers, child),
             // Moved inside the document: order may have changed, which only
             // matters for duplicate ids, and those are looked up by a walk.
             _ => {}
+        }
+        if self.policy.on {
+            policy::text_changed(self, parent);
         }
     }
 
@@ -301,6 +329,9 @@ impl State {
         if self.index.bit(child) {
             self.index.disconnect(&self.doc, &mut self.wrappers, child);
         }
+        if self.policy.on {
+            policy::text_changed(self, parent);
+        }
     }
 
     /// Frees a detached tree right away if script cannot reach any node of it.
@@ -311,7 +342,7 @@ impl State {
         }
         let mut nodes = Vec::new();
         subtree(&self.doc, root, &mut nodes);
-        let held = |n: &NodeId| self.wrappers.get(*n).is_some() || self.pinned.contains(n);
+        let held = |n: &NodeId| self.wrappers.get(*n).is_some() || self.pinned.contains(n) || self.running.contains(n);
         if !nodes.iter().any(held) {
             self.free(root, &nodes);
         }
@@ -324,12 +355,29 @@ impl State {
             if !self.started_scripts.is_empty() {
                 self.started_scripts.remove(&node);
             }
+            self.policy.forget(node);
         }
-        self.observers.forget(nodes);
+        // The usual tree is small, and looking through it costs less than
+        // hashing; a large one must not make this quadratic.
+        let set: FastSet<NodeId> = if nodes.len() > 32 {
+            nodes.iter().copied().collect()
+        } else {
+            FastSet::default()
+        };
+        let freed = |n: NodeId| {
+            if nodes.len() > 32 {
+                set.contains(&n)
+            } else {
+                nodes.contains(&n)
+            }
+        };
+        self.observers.forget(freed);
         if !self.index.reactions.is_empty() {
-            self.index.reactions.retain(|r| !nodes.contains(&r.node()));
+            self.index.reactions.retain(|r| !freed(r.node()));
         }
-        self.index.arrived.retain(|n| !nodes.contains(n));
+        if !self.index.arrived.is_empty() {
+            self.index.arrived.retain(|&n| !freed(n));
+        }
         // Cannot fail: `root` is a live, detached node.
         let _ = self.doc.remove(root);
     }
@@ -374,6 +422,11 @@ impl State {
         }
         self.doc.set_text(node, text)?;
         self.record(MutationRecord::Text { node });
+        if self.policy.on {
+            if let Some(parent) = self.doc.parent(node) {
+                policy::text_changed(self, parent);
+            }
+        }
         Ok(())
     }
 
@@ -438,6 +491,16 @@ impl State {
         {
             self.index.arrived.push(el);
         }
+        if name == atoms::HREF && self.doc.tag(el) == Some(atoms::BASE) {
+            self.base = None;
+            if self.policy.on && self.index.bit(el) {
+                self.index.arrived.push(el);
+            }
+        } else if name == atoms::NONCE {
+            policy::nonce_changed(self, el);
+        } else if self.doc.tag(el) == Some(atoms::META) && self.index.bit(el) {
+            self.index.arrived.push(el);
+        }
         self.record(MutationRecord::Attribute { element: el, name });
     }
 
@@ -481,7 +544,9 @@ impl State {
         reference: Option<NodeId>,
     ) -> Result<(), DomError> {
         if let [only] = nodes[..] {
-            return self.insert(parent, only, reference);
+            return self
+                .insert(parent, only, reference)
+                .inspect_err(|_| self.free_tree(only));
         }
         if nodes.is_empty() {
             return Ok(());
@@ -491,8 +556,16 @@ impl State {
             self.doc.append_child(fragment, n)?;
         }
         let result = self.insert(parent, fragment, reference);
-        self.free(fragment, &[fragment]);
+        // Empty now, unless the nodes do not belong there.
+        self.free_tree(fragment);
         result
+    }
+
+    /// Frees a detached tree that script never saw.
+    pub fn free_tree(&mut self, root: NodeId) {
+        let mut nodes = Vec::new();
+        subtree(&self.doc, root, &mut nodes);
+        self.free(root, &nodes);
     }
 
     /// Removes all children.
@@ -504,13 +577,18 @@ impl State {
     }
 
     /// `cloneNode`. Iterative, so depth is not limited by the stack.
-    pub fn clone_node(&mut self, node: NodeId, deep: bool) -> Option<NodeId> {
+    pub fn clone_node(&mut self, node: NodeId, deep: bool) -> Result<NodeId, CloneError> {
         let root = self.clone_one(node)?;
+        self.clone_children(node, root, deep).inspect_err(|_| self.free_tree(root))?;
+        Ok(root)
+    }
+
+    fn clone_children(&mut self, node: NodeId, root: NodeId, deep: bool) -> Result<(), CloneError> {
         if self.started_scripts.contains(&node) {
             self.started_scripts.insert(root);
         }
         if !deep {
-            return Some(root);
+            return Ok(());
         }
         // (original, copy) pairs whose children are still to be copied.
         let mut todo = vec![(node, root)];
@@ -535,14 +613,18 @@ impl State {
                 todo.push((a, b));
             }
         }
-        Some(root)
+        Ok(())
     }
 
-    /// Copies one node without children. `None` for documents.
-    fn clone_one(&mut self, node: NodeId) -> Option<NodeId> {
+    /// Copies one node without children.
+    fn clone_one(&mut self, node: NodeId) -> Result<NodeId, CloneError> {
+        if !self.may_create(1) {
+            return Err(CloneError::TooManyNodes);
+        }
+        let hidden = self.policy.on.then(|| policy::nonce(self, node).to_owned());
         let doc = &mut self.doc;
-        Some(match doc.kind(node)? {
-            NodeKind::Document => return None,
+        Ok(match doc.kind(node).ok_or(CloneError::Document)? {
+            NodeKind::Document => return Err(CloneError::Document),
             NodeKind::Doctype => {
                 let data = doc.doctype(node).cloned().unwrap_or_default();
                 doc.create_doctype(data)
@@ -557,12 +639,18 @@ impl State {
                 doc.create_comment(&text)
             }
             NodeKind::Element => {
-                let copy = doc.create_element_ns(doc.namespace(node)?, doc.tag(node)?);
+                let (Some(namespace), Some(tag)) = (doc.namespace(node), doc.tag(node)) else {
+                    return Err(CloneError::Document);
+                };
+                let copy = doc.create_element_ns(namespace, tag);
                 let attrs: Vec<(Namespace, Atom, String)> = doc
                     .attrs(node)
                     .map(|a| (a.namespace, a.name, a.value.to_owned()))
                     .collect();
-                for (ns, name, value) in attrs {
+                for (ns, name, mut value) in attrs {
+                    if let (atoms::NONCE, Some(nonce)) = (name, &hidden) {
+                        value.clone_from(nonce);
+                    }
                     // Cannot fail: `copy` is a live element.
                     let _ = doc.set_attr_ns(copy, ns, name, &value);
                 }

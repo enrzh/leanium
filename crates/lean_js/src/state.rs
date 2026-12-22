@@ -13,10 +13,12 @@ use crate::collections::Collections;
 use crate::event_loop::Queues;
 use crate::host::JsHost;
 use crate::html::Interfaces;
+use crate::limits::JsLimits;
 use crate::modules::ModuleMap;
 use crate::mutation::{MutationRecord, Mutations};
 use crate::node::TreeIndex;
 use crate::observer::Observers;
+use crate::policy::Policy;
 use crate::scripts::ResourceRequest;
 use crate::selector::SelectorList;
 use crate::strings::StringCaches;
@@ -44,6 +46,14 @@ pub(crate) struct Shared {
     /// Whether the isolate was made from a snapshot, so that contexts come
     /// from it too and the templates are the ones it holds.
     pub from_snapshot: Cell<bool>,
+    /// Whether an HTML interface waits for its members, see `html::complete`.
+    pub undecorated: Cell<bool>,
+    /// Whether the document has a content security policy.
+    pub policed: Cell<bool>,
+    /// Set while an `error` event is dispatched: what fails in its listeners
+    /// must not cause another one.
+    pub reporting: Cell<bool>,
+    pub limits: JsLimits,
 }
 
 pub(crate) struct State {
@@ -62,6 +72,8 @@ pub(crate) struct State {
     pub observers: Observers,
     /// The script element that runs, for `document.currentScript`.
     pub current_script: Option<NodeId>,
+    /// The elements of all scripts on the stack; they must not be freed.
+    pub running: Vec<NodeId>,
     /// Script elements that ran or never will ("already started").
     pub started_scripts: HashSet<NodeId>,
     /// Resources of inserted elements, for the embedder to load.
@@ -77,6 +89,13 @@ pub(crate) struct State {
     pub hooks: Hooks,
     /// Detached wrappers that trigger the next collection pass.
     pub collect_at: usize,
+    /// What a content security policy needs to know about elements.
+    pub policy: Policy,
+    pub limits: JsLimits,
+    /// Nodes made by the running task.
+    pub created: usize,
+    /// Bytes of source text compiled so far.
+    pub source_bytes: usize,
 }
 
 /// Detached wrappers tolerated before a collection pass is considered. A pass
@@ -92,14 +111,13 @@ pub(crate) struct Hooks {
     pub dom_exception: Option<v8::Global<v8::Function>>,
     /// `(target, type, bubbles, cancelable)`: dispatches a trusted event.
     pub fire: Option<v8::Global<v8::Function>>,
-    /// Settles a `fetch()` promise.
+    /// Settles a `fetch()` promise or an `XMLHttpRequest`.
     pub fetch_done: Option<v8::Global<v8::Function>>,
     /// Delivers queued mutation records.
     pub deliver: Option<v8::Global<v8::Function>>,
     /// `(node, kind, ...)`: runs custom element reactions.
     pub reactions: Option<v8::Global<v8::Function>>,
-    /// `(name, prototype)`: adds the members of an HTML interface. Runs while
-    /// the state is borrowed, so it must not call native functions.
+    /// `(name, prototype)`: adds the members of an HTML interface.
     pub decorate: Option<v8::Global<v8::Function>>,
     /// `(new.target) -> element`: the `HTMLElement` constructor.
     pub construct: Option<v8::Global<v8::Function>>,
@@ -108,6 +126,11 @@ pub(crate) struct Hooks {
     /// Applies the page's URL and the embedder's settings to a context that
     /// came from a snapshot.
     pub configure: Option<v8::Global<v8::Function>>,
+    /// `(message, url, line, column, error) -> handled`: fires `error` at the
+    /// window.
+    pub error: Option<v8::Global<v8::Function>>,
+    /// `(promise, reason) -> handled`: fires `unhandledrejection`.
+    pub rejection: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -131,6 +154,8 @@ impl Hooks {
             construct: function(6),
             finish: function(7),
             configure: function(8),
+            error: function(9),
+            rejection: function(10),
         }
     }
 }
@@ -151,6 +176,7 @@ impl State {
             version: 0,
             observers: Observers::default(),
             current_script: None,
+            running: Vec::new(),
             started_scripts: HashSet::new(),
             requests: Vec::new(),
             pinned: HashSet::new(),
@@ -160,6 +186,10 @@ impl State {
             selectors: SelectorCache::default(),
             hooks: Hooks::default(),
             collect_at: MIN_COLLECT,
+            policy: Policy::default(),
+            limits: JsLimits::default(),
+            created: 0,
+            source_bytes: 0,
         }
     }
 
@@ -231,7 +261,7 @@ impl WrapperTable {
     pub fn take(&mut self, node: NodeId) -> Option<v8::Global<v8::Object>> {
         let i = node.index();
         let taken = self.pages.get_mut(i / PAGE)?.as_mut()?[i % PAGE].take();
-        self.len -= taken.is_some() as usize;
+        self.len = self.len.saturating_sub(taken.is_some() as usize);
         taken
     }
 

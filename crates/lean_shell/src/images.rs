@@ -267,7 +267,7 @@ pub(crate) fn load_images(
     errors: &mut Vec<ResourceError>,
 ) -> LoadedImages {
     let started = Instant::now();
-    let mut images = LoadedImages::new(ImageStore::new(opts.image_decoded_budget));
+    let mut images = LoadedImages::new(ImageStore::new(opts.image_decoded_budget), page);
     let rules = styles.font_faces();
     let mut jobs: Vec<(Asset, Job)> = Vec::new();
     if opts.load_fonts {

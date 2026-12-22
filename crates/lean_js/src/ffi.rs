@@ -126,9 +126,13 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     if let Some(handle) = shared.interrupt.get() {
         handle.terminate_execution();
     }
-    // Room for the script to unwind. If it does not get there within several
-    // times the limit, V8 ends the process rather than eating all memory.
-    (current + current / 4 + (16 << 20)).min(most).max(current)
+    // Room for the script to unwind. V8 asks only once before it gives up on
+    // an allocation and ends the process, and the largest one possible, the
+    // table of a big `Map` or array, is just over 1 GB. The script stops right
+    // after it, so this is no licence to use that much for long; one that does
+    // not get there within it takes the process with it.
+    const LARGEST: usize = (1 << 30) + (64 << 20);
+    (current + current / 4 + LARGEST).min(most + LARGEST).max(current)
 }
 
 pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
@@ -160,6 +164,32 @@ pub(crate) unsafe extern "C" fn import_meta(
     v8::callback_scope!(unsafe scope, context);
     v8::scope!(let scope, scope);
     crate::modules::on_import_meta(scope, module, meta);
+}
+
+/// V8 asks whether a page may compile WebAssembly.
+pub(crate) unsafe extern "C" fn allow_wasm(context: v8::Local<v8::Context>, _source: v8::Local<v8::String>) -> bool {
+    // SAFETY: V8 passes the current context, valid for the whole callback.
+    v8::callback_scope!(unsafe scope, context);
+    crate::policy::allows(shared(scope), crate::ContentKind::Wasm, "")
+}
+
+/// Reads what [`ScriptMeta::to_options`] stored with a script. Scripts that
+/// were compiled without it (timers, handlers, `eval`) have an empty list.
+///
+/// [`ScriptMeta::to_options`]: crate::policy::ScriptMeta::to_options
+pub(crate) fn script_meta(scope: &mut v8::PinScope, options: v8::Local<v8::Data>) -> crate::policy::ScriptMeta {
+    // SAFETY: V8 hands the import callback the host-defined options of the
+    // referring script, which are always a `PrimitiveArray`: ours or its own
+    // empty one.
+    let options = unsafe { v8::Local::<v8::PrimitiveArray>::cast_unchecked(options) };
+    if options.length() < 2 {
+        return Default::default();
+    }
+    let nonce: v8::Local<v8::Value> = options.get(scope, 0).into();
+    crate::policy::ScriptMeta {
+        nonce: nonce.to_rust_string_lossy(scope),
+        parser_inserted: v8::Local::<v8::Value>::from(options.get(scope, 1)).is_true(),
+    }
 }
 
 /// Counts and limits the memory of array buffers, which V8's heap limit does

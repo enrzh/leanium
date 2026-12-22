@@ -9,10 +9,9 @@
 //! what scripts inserted; `load`; then the event loop until the page is quiet
 //! or the time is up.
 //!
-//! What scripts may load, read and run is decided in [`crate::security`]. Not
-//! covered, because it happens inside `lean_js` and the shell is not asked:
-//! inline scripts and `style` attributes that a script inserts, the mode and
-//! credentials options of `fetch`, and `document.cookie`.
+//! What scripts may load, read and run is decided in [`crate::security`]: here
+//! for what the shell fetches, in [`ShellHost`] for what happens inside
+//! `lean_js`. Both use the [`ScriptContext`] in [`Services`].
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -34,7 +33,7 @@ use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
 use crate::script_host::{Services, ShellHost};
 use crate::security::{
-    element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse,
+    element_nonce, CspUse, Destination, PageSecurity, ScriptContext, SubresourceRequest, SubresourceResponse,
 };
 
 /// The same driver for pages that stay alive.
@@ -310,7 +309,7 @@ impl Drop for Watchdog {
 pub(crate) struct ScriptInput<'a> {
     pub plan: Plan,
     pub page_url: &'a Url,
-    pub security: &'a Arc<PageSecurity>,
+    pub page: ScriptContext,
     pub cx: &'a StyleContext<'static>,
     pub opts: &'a LoadOptions,
     pub fetcher: Fetcher<Tag>,
@@ -320,6 +319,9 @@ pub(crate) struct ScriptInput<'a> {
 
 pub(crate) struct ScriptOutcome {
     pub document: Document,
+    /// The policies at the end, also those whose `<meta>` is gone again.
+    /// `None` if no script ran.
+    pub security: Option<Arc<PageSecurity>>,
     pub sheets: SheetSet,
     /// Signature of the document `sheets` belongs to; `None` if they are gone.
     pub signature: Option<u64>,
@@ -334,6 +336,7 @@ impl ScriptOutcome {
     pub fn without_scripts(document: Document) -> ScriptOutcome {
         ScriptOutcome {
             document,
+            security: None,
             sheets: SheetSet::default(),
             signature: None,
             css: CssCache::new(),
@@ -451,7 +454,6 @@ pub(crate) struct DriverInput<'a> {
     pub document: Document,
     pub plan: Plan,
     pub page_url: &'a Url,
-    pub security: Arc<PageSecurity>,
     pub opts: &'a LoadOptions,
     pub fetcher: Fetcher<Tag>,
     pub services: Rc<RefCell<Services>>,
@@ -469,14 +471,14 @@ pub(crate) fn run_scripts(
     let ScriptInput {
         plan,
         page_url,
-        security,
+        page,
         cx,
         opts,
         fetcher,
         sheets,
         css,
     } = input;
-    let services = Rc::new(RefCell::new(Services::new(sheets, css, &document)));
+    let services = Rc::new(RefCell::new(Services::new(page, sheets, css, &document)));
     let console = opts.scripts.console;
     let host = ShellHost::new(services.clone(), cx.clone(), opts.viewport, console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
@@ -484,7 +486,6 @@ pub(crate) fn run_scripts(
         document,
         plan,
         page_url,
-        security: security.clone(),
         opts,
         fetcher,
         services,
@@ -494,48 +495,6 @@ pub(crate) fn run_scripts(
     d.page();
     d.finish(max_depth)
 }
-
-/// Run before any script of a page whose policy forbids `eval` or event handler
-/// attributes. V8 has a switch for the former that `lean_js` does not expose;
-/// without it, every way to the compiler is replaced, and the originals are
-/// unreachable afterwards.
-///
-/// `lean_js` compiles handler attributes with `Function` and a recognisable
-/// text. That is how they are let through, or, if the policy forbids them,
-/// refused also when a script inserts them (`innerHTML`). A script that
-/// imitates the text gains nothing: where handlers are allowed, it can write
-/// one. Handlers allowed by hash (`'unsafe-hashes'`) are refused here.
-const NO_COMPILER: &str = r#"(evalAllowed, handlersAllowed) => {
-  const { apply, construct } = Reflect, RealFunction = Function;
-  const refuse = () => { throw new EvalError('refused by the content security policy (script-src)'); };
-  const define = (o, k, value) => Object.defineProperty(o, k, { value, writable: true, configurable: true, enumerable: false });
-  const isHandler = (args) => args.length === 3 && args[0] === 'scope1' && args[1] === 'scope2' &&
-    typeof args[2] === 'string' && args[2].startsWith('with (scope1) with (scope2) with (this) {\nreturn function on');
-  const constructorFor = (sample, name, compile) => {
-    const proto = Object.getPrototypeOf(sample);
-    const replacement = function (...args) { return compile(args); };
-    Object.defineProperty(replacement, 'name', { value: name, configurable: true });
-    Object.defineProperty(replacement, 'prototype', { value: proto, writable: false });
-    define(proto, 'constructor', replacement);
-    return replacement;
-  };
-  const NewFunction = constructorFor(function () {}, 'Function',
-    (args) => ((isHandler(args) ? handlersAllowed : evalAllowed) ? construct(RealFunction, args) : refuse()));
-  define(globalThis, 'Function', NewFunction);
-  if (evalAllowed) return;
-  define(globalThis, 'eval', { eval(code) { return typeof code === 'string' ? refuse() : code; } }.eval);
-  for (const [sample, name] of [[async function () {}, 'AsyncFunction'], [function* () {}, 'GeneratorFunction'],
-      [async function* () {}, 'AsyncGeneratorFunction']]) {
-    Object.setPrototypeOf(constructorFor(sample, name, refuse), NewFunction);
-  }
-  for (const name of ['setTimeout', 'setInterval']) {
-    const original = globalThis[name];
-    define(globalThis, name, { [name](f, ...rest) {
-      if (typeof f !== 'function') refuse();
-      return apply(original, globalThis, [f, ...rest]);
-    } }[name]);
-  }
-}"#;
 
 /// How far the scripts of a document have come.
 struct Course {
@@ -558,11 +517,11 @@ pub(crate) enum Step {
 }
 
 impl<'a> Driver<'a> {
-    /// Starts the engine and applies the policies that concern the compiler,
-    /// before anything of the page runs. A failure gives the document back.
+    /// Starts the engine. It asks the host for the policies before anything of
+    /// the page runs. A failure gives the document back.
     fn start(input: DriverInput<'a>) -> Result<Driver<'a>, Box<(String, Document)>> {
-        let DriverInput { document, plan, page_url, security, opts, fetcher, services, host, errors } = input;
-        let (eval, handlers) = (security.allows_eval(), security.allows_handlers());
+        let DriverInput { document, plan, page_url, opts, fetcher, services, host, errors } = input;
+        let security = services.borrow().page.security.clone();
         let vp = opts.viewport;
         let config = JsConfig {
             mode: if opts.scripts.jitless { JsMode::Jitless } else { JsMode::Jit },
@@ -604,10 +563,6 @@ impl<'a> Driver<'a> {
             mutations: Mutations::default(),
             errors,
         };
-        if !(eval && handlers) {
-            let source = format!("({NO_COMPILER})({eval}, {handlers})");
-            d.enter(|js| js.eval(&source, "leanium:policy").map(drop));
-        }
         for map in &plan.import_maps {
             d.enter(|js| js.set_import_map(map));
         }
@@ -655,6 +610,7 @@ impl<'a> Driver<'a> {
 
     /// Sends the requests that scripts have made.
     fn collect(&mut self) {
+        self.follow_policies();
         for request in self.js.take_resource_requests() {
             let url = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u));
             if request.kind == lean_js::ResourceKind::Module {
@@ -671,10 +627,10 @@ impl<'a> Driver<'a> {
                     self.js.add_module_script(request.node, &page, Some(&text))
                 } else {
                     if let Some(url) = url {
-                        let node = request.node;
+                        let (security, node) = (&self.security, request.node);
                         let mut wanted = self
                             .js
-                            .with_document(|doc| SubresourceRequest::of_element(url, Destination::Module, doc, node));
+                            .with_document(|doc| SubresourceRequest::of_element(url, Destination::Module, doc, node).with_nonce(security, doc, node));
                         wanted.parser_inserted = false;
                         self.module_requests.insert(request.url.clone(), wanted);
                     }
@@ -688,10 +644,11 @@ impl<'a> Driver<'a> {
                 continue;
             };
             let sheet = request.kind == lean_js::ResourceKind::Stylesheet;
+            let security = &self.security;
             let destination = if sheet { Destination::Style } else { Destination::Script };
             let mut wanted = self
                 .js
-                .with_document(|doc| SubresourceRequest::of_element(url, destination, doc, request.node));
+                .with_document(|doc| SubresourceRequest::of_element(url, destination, doc, request.node).with_nonce(security, doc, request.node));
             wanted.parser_inserted = false;
             let mut job = script_job(wanted, self.opts);
             if sheet {
@@ -739,8 +696,7 @@ impl<'a> Driver<'a> {
                 continue;
             };
             self.report.requests += 1;
-            // SEAM: `lean_js` does not pass on the `mode` and `credentials`
-            // options, so all requests have the defaults of `fetch`.
+            // The options of `fetch` are added in `fetch_subresource`.
             let mut wanted = SubresourceRequest::new(url, Destination::Connect);
             wanted.method = request.method;
             wanted.headers = request.headers;
@@ -749,6 +705,16 @@ impl<'a> Driver<'a> {
             self.submit(Tag::Fetch(id), job);
         }
         self.drain_mutations();
+    }
+
+    /// Has the requests from now on checked against the policies that scripts
+    /// have added.
+    fn follow_policies(&mut self) {
+        let services = self.services.borrow();
+        if !Arc::ptr_eq(&services.page.security, &self.security) {
+            self.security = services.page.security.clone();
+            self.fetcher.set_page(&self.security);
+        }
     }
 
     /// Delivers answers until there are none, also those that arise on the way.
@@ -1138,6 +1104,7 @@ impl<'a> Driver<'a> {
         report.errors.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
         Ok(ScriptOutcome {
             document,
+            security: Some(services.page.security),
             sheets: services.sheets,
             signature: Some(services.signature),
             css: services.css,

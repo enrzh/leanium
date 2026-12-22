@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_js::{FetchCache, FetchOptions, FetchRedirect};
 use lean_net::{
     AddressPolicy, Client, CookieContext, NetError, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS,
 };
@@ -126,7 +127,9 @@ impl SubresourceRequest {
     }
 
     /// The request of an element: heeds `crossorigin`, `integrity`, `nonce`
-    /// and `referrerpolicy`.
+    /// and `referrerpolicy`. Once scripts have run, use
+    /// [`with_nonce`](Self::with_nonce) too, as the document no longer shows
+    /// its nonces; without it, the request has none.
     pub(crate) fn of_element(url: Url, destination: Destination, doc: &Document, node: NodeId) -> SubresourceRequest {
         let mut request = SubresourceRequest::new(url, destination);
         if let Some(value) = doc.attr(node, a::CROSSORIGIN) {
@@ -216,6 +219,13 @@ fn is_safelisted_response_header(name: &str) -> bool {
     )
 }
 
+/// Opens a connection that the page will probably need. As for its requests,
+/// the address must not be less public than the page. Nothing is sent, so there
+/// are no cookies and nothing that a content security policy covers.
+pub(crate) fn preconnect(client: &Client, page: &PageSecurity, url: &Url) {
+    client.preconnect_within(url.as_str(), AddressPolicy::AtLeast(page.space));
+}
+
 enum Failure {
     /// A rule forbids it.
     Refused(String),
@@ -263,20 +273,42 @@ fn run(
 ) -> Result<SubresourceResponse, Failure> {
     let deadline = Instant::now() + timeout;
     let own = &page.origin;
+    let mut request = request.clone();
+    let (id, options) = page.complete_request(&mut request).unzip();
+    let options: FetchOptions = options.unwrap_or_default();
+    let request = &request;
+    if options.cache == FetchCache::OnlyIfCached {
+        // There is no telling what the cache holds without asking the server.
+        return refuse("nothing is known to be cached");
+    }
     let mut url = request.url.clone();
     let mut method = request.method.clone();
     if ["CONNECT", "TRACE", "TRACK"].iter().any(|m| method.eq_ignore_ascii_case(m)) {
         return refuse("the method is not allowed");
     }
+    let connect = request.destination == Destination::Connect;
+    if connect && request.mode == RequestMode::NoCors && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+        return refuse("the method needs CORS");
+    }
     let mut body = request.body.clone();
     let mut headers: Vec<(String, String)> =
         request.headers.iter().filter(|(k, v)| !is_forbidden(k, v)).cloned().collect();
+    if connect && request.mode == RequestMode::NoCors {
+        headers.retain(|(k, v)| !k.eq_ignore_ascii_case("range") && is_safelisted_header(k, v));
+    }
+    // `None` for no referrer at all.
+    let referrer = match options.referrer.as_deref() {
+        None => Some(page.url.clone()),
+        // Script can only name URLs of its own origin.
+        Some(url) => Url::parse(url).ok().filter(|u| own.is_origin_of(u)),
+    };
     let mut referrer_policy = request.referrer_policy.unwrap_or(page.referrer_policy);
     let mut tainting = Tainting::Basic;
     let mut tainted_origin = false;
     let mut cross_site = false;
     let mut redirects = 0;
 
+    let mut unfollowed = false;
     let (response, exposed) = loop {
         upgrade(page, &mut url, request.destination)?;
         let subject = CspSubject {
@@ -291,12 +323,12 @@ fn run(
             "data" => {}
             "file" => {
                 // A page in a file may show others next to it, but not read them.
-                if page.url.scheme() != "file" || request.mode != RequestMode::NoCors {
+                if page.url.scheme() != "file" || request.mode != RequestMode::NoCors || connect {
                     return refuse("files cannot be read from here");
                 }
             }
             "http" | "https" => {
-                if page.url.scheme() == "file" && request.destination == Destination::Connect {
+                if page.url.scheme() == "file" && connect {
                     return refuse("scripts of a local file may not use the network");
                 }
                 let same = own.is_origin_of(&url);
@@ -329,7 +361,7 @@ fn run(
             Credentials::Include => true,
         };
         cross_site |= !own.same_site(&Origin::of(&url));
-        let referer = referrer_policy.referer(&page.url, &url);
+        let referer = referrer.as_ref().and_then(|r| referrer_policy.referer(r, &url));
         let cors = tainting == Tainting::Cors;
         if cors {
             let call = Preflight { url: &url, origin: &origin, method: &method, headers: &headers, include };
@@ -355,7 +387,23 @@ fn run(
         req.addresses = AddressPolicy::AtLeast(page.space);
         // A copy fetched for one site, origin or credentials mode is not for another.
         let asker = if cors { origin.as_str() } else { "-" };
-        req.cache_partition = Some(format!("{}|{asker}|{include}", own.site()));
+        let mut partition = format!("{}|{asker}|{include}", own.site());
+        let revalidate = match options.cache {
+            FetchCache::NoStore | FetchCache::Reload => {
+                // A place in the cache of its own, where nothing is yet.
+                partition.push_str(&format!("|{id:?}"));
+                Some("no-cache")
+            }
+            FetchCache::NoCache => {
+                partition.push_str(&format!("|{id:?}"));
+                Some("max-age=0")
+            }
+            _ => None,
+        };
+        if let Some(value) = revalidate.filter(|_| !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cache-control"))) {
+            req.headers.push(("Cache-Control".into(), value.into()));
+        }
+        req.cache_partition = Some(partition);
         let response = client.fetch(&req)?;
 
         if cors {
@@ -374,6 +422,15 @@ fn run(
             }
             break (response, exposed);
         };
+        match options.redirect {
+            FetchRedirect::Follow => {}
+            FetchRedirect::Error => return refuse("redirected, which the request does not allow"),
+            FetchRedirect::Manual => {
+                unfollowed = true;
+                tainting = Tainting::Opaque;
+                break (response, Vec::new());
+            }
+        }
         let next = next.map_err(Failure::Network)?;
         redirects += 1;
         if redirects > MAX_REDIRECTS {
@@ -419,7 +476,9 @@ fn run(
             }
         }
     }
-    Ok(SubresourceResponse { response, tainting, redirected: redirects > 0, exposed })
+    let result = SubresourceResponse { response, tainting, redirected: redirects > 0, exposed };
+    page.note_response(request.destination, id, &result, &result.response.final_url, unfollowed);
+    Ok(result)
 }
 
 fn has_credentials(url: &Url) -> bool {

@@ -22,6 +22,8 @@ use lean_layout::{ResolvedImage, Size};
 use lean_paint::ImageStore;
 use lean_style::{ComputedStyle, Display, Rgba, StyleMap, Visibility};
 
+use crate::security::PageSecurity;
+
 /// Inherited paint properties and the custom properties that carry them.
 const PAINT: [(&str, &str); 9] = [
     ("fill", "--lean-fill"),
@@ -195,6 +197,8 @@ fn css_color(c: Rgba) -> String {
 struct Writer<'a> {
     doc: &'a Document,
     styles: &'a StyleMap,
+    /// Whether pictures may be embedded.
+    images: bool,
     out: String,
     /// Ids that others may refer to: written, and asked for.
     written: HashSet<String>,
@@ -294,7 +298,14 @@ impl Writer<'_> {
                 }
                 Namespace::None | Namespace::XLink => {
                     if name == "href" {
-                        self.wanted.extend(attr.value.trim().strip_prefix('#').map(str::to_owned));
+                        // Only what is part of the document is drawn: other
+                        // files would have to be asked for first.
+                        let value = attr.value.trim();
+                        let embedded = value.get(..5).is_some_and(|v| v.eq_ignore_ascii_case("data:"));
+                        if !(value.starts_with('#') || embedded && self.images) {
+                            continue;
+                        }
+                        self.wanted.extend(value.strip_prefix('#').map(str::to_owned));
                     }
                     let name = if attr.namespace == Namespace::XLink { &*format!("xlink:{name}") } else { name };
                     let value = substitute(attr.value, style);
@@ -371,11 +382,12 @@ fn serialize(
     doc: &Document,
     styles: &StyleMap,
     svg: NodeId,
+    images: bool,
     ids: &mut Option<Ids>,
 ) -> Option<(String, (f32, f32))> {
     let size = size_of(doc, styles.get(svg).map(|s| &**s), svg);
     let mut w =
-        Writer { doc, styles, out: String::new(), written: HashSet::new(), wanted: Vec::new(), failed: false };
+        Writer { doc, styles, images, out: String::new(), written: HashSet::new(), wanted: Vec::new(), failed: false };
     w.element(svg, Some(size), 0);
     let mut inlined = 0;
     while let Some(id) = w.wanted.pop() {
@@ -405,8 +417,9 @@ struct Drawing {
 }
 
 /// The inline drawings of a page. Equal ones share a picture.
-#[derive(Default)]
 pub(crate) struct Drawings {
+    /// Whether the page allows pictures inside them.
+    images: bool,
     known: HashMap<u64, Drawing>,
     ids: Option<Ids>,
     bytes: usize,
@@ -414,6 +427,15 @@ pub(crate) struct Drawings {
 }
 
 impl Drawings {
+    pub fn new(page: &PageSecurity) -> Drawings {
+        Drawings { images: page.allows_embedded_images(), known: HashMap::new(), ids: None, bytes: 0, pass: 0 }
+    }
+
+    /// The page has other policies now.
+    pub fn set_page(&mut self, page: &PageSecurity) {
+        self.images = page.allows_embedded_images();
+    }
+
     /// The picture of an `<svg>` element.
     pub fn picture(
         &mut self,
@@ -422,7 +444,7 @@ impl Drawings {
         store: &ImageStore,
         svg: NodeId,
     ) -> Option<ResolvedImage> {
-        let (text, (width, height)) = serialize(doc, styles, svg, &mut self.ids)?;
+        let (text, (width, height)) = serialize(doc, styles, svg, self.images, &mut self.ids)?;
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let (pass, total) = (self.pass, &mut self.bytes);
@@ -491,7 +513,7 @@ mod tests {
         let doc = lean_dom::parse_html(html.as_bytes(), None);
         let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
         let svg = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::SVG)).last().unwrap();
-        let out = serialize(&doc, &styles, svg, &mut None).unwrap();
+        let out = serialize(&doc, &styles, svg, true, &mut None).unwrap();
         assert!(add(&ImageStore::new(1 << 20), out.0.clone()).is_some(), "{}", out.0);
         out
     }
@@ -554,13 +576,13 @@ mod tests {
         let doc = lean_dom::parse_html(deep.as_bytes(), None);
         let styles = lean_style::compute_styles(&doc, &StyleContext::new(400.0, 300.0));
         let svg = doc.descendants(doc.root()).find(|&n| doc.tag(n) == Some(a::SVG)).unwrap();
-        assert!(serialize(&doc, &styles, svg, &mut None).is_none());
+        assert!(serialize(&doc, &styles, svg, true, &mut None).is_none());
     }
 
     #[test]
     fn unused_drawings_go_when_there_are_many() {
         let store = ImageStore::new(1 << 20);
-        let mut drawings = Drawings::default();
+        let mut drawings = Drawings::new(&PageSecurity::new(&lean_style::Url::parse("http://a.test/").unwrap(), &[], None));
         let big = "M0 0h1".repeat(1000);
         for i in 0..500 {
             let html = format!("<svg width=5 height=5><path id=i{i} d='{big}'/></svg>");

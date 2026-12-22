@@ -3,6 +3,12 @@
 //! A page meets a few dozen of them, so building all prototypes up front would
 //! only cost start time. The prelude adds the members of each interface when
 //! its prototype comes into being.
+//!
+//! That is JavaScript, and JavaScript the page may have tampered with (a
+//! patched `String.prototype.split` is enough), so it must not run while the
+//! document is borrowed. A wrapper made inside a native function therefore
+//! only notes that its interface lacks members; [`complete`] adds them when
+//! the function is about to return, before script sees the object.
 
 use lean_dom::{atoms as a, Atom};
 
@@ -100,6 +106,8 @@ pub(crate) struct Interfaces {
     made: Vec<Option<Made>>,
     /// Tag atom -> table row + 1, for the atoms known up front.
     by_tag: Vec<u8>,
+    /// Rows whose wrappers exist but whose members do not.
+    pending: Vec<usize>,
 }
 
 impl Interfaces {
@@ -113,6 +121,7 @@ impl Interfaces {
         for made in self.made.iter_mut().flatten() {
             made.decorated = false;
         }
+        self.pending.clear();
     }
 
     fn row(&mut self, tag: Atom) -> Option<usize> {
@@ -197,31 +206,55 @@ fn constructor<'s>(
 }
 
 /// The instance template for an HTML element, or `None` for plain
-/// `HTMLElement`s. Called with the state borrowed.
+/// `HTMLElement`s. Called with the state borrowed; the members of the
+/// interface may be missing until [`complete`] runs.
 pub(crate) fn instance_template<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     tag: Atom,
-    decorate: Option<&v8::Global<v8::Function>>,
 ) -> Option<v8::Local<'s, v8::ObjectTemplate>> {
     let shared = ffi::shared(scope);
     let row = shared.interfaces.borrow_mut().row(tag)?;
-    let ready = {
-        let interfaces = shared.interfaces.borrow();
-        interfaces
-            .made
-            .get(row)
-            .and_then(Option::as_ref)
-            .is_some_and(|m| m.decorated)
-    };
-    if !ready {
-        let decorate = decorate.map(|f| v8::Local::new(scope, f));
-        constructor(scope, row, decorate)?;
+    if ensure(scope, shared.templates.get()?, row) {
+        let pending = &mut shared.interfaces.borrow_mut().pending;
+        if !pending.contains(&row) {
+            pending.push(row);
+        }
+        shared.undecorated.set(true);
     }
     let interfaces = shared.interfaces.borrow();
     Some(v8::Local::new(
         scope,
         &interfaces.made[row].as_ref()?.instance,
     ))
+}
+
+/// Adds the members of interfaces that wrappers were made for. Called with
+/// nothing borrowed, before script gets to see the wrappers.
+#[inline(always)]
+pub(crate) fn complete(scope: &mut v8::PinScope) {
+    if ffi::shared(scope).undecorated.get() {
+        complete_now(scope);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn complete_now(scope: &mut v8::PinScope) {
+    let shared = ffi::shared(scope);
+    shared.undecorated.set(false);
+    let rows = std::mem::take(&mut shared.interfaces.borrow_mut().pending);
+    v8::scope!(let scope, scope);
+    let decorate = decorate_hook(scope);
+    for row in rows {
+        v8::tc_scope!(let tc, scope);
+        // Fails only if the page broke the built-ins it relies on.
+        constructor(tc, row, decorate);
+    }
+}
+
+fn decorate_hook<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
+    let state = ffi::shared(scope).state.borrow();
+    state.hooks.decorate.as_ref().map(|f| v8::Local::new(scope, f))
 }
 
 /// Notes the callbacks that [`install`] hands to V8, for snapshots.
@@ -256,14 +289,7 @@ fn lazy_interface(
     let Some(row) = args.data().uint32_value(scope) else {
         return;
     };
-    let decorate = {
-        let state = ffi::shared(scope).state.borrow();
-        state
-            .hooks
-            .decorate
-            .as_ref()
-            .map(|f| v8::Local::new(scope, f))
-    };
+    let decorate = decorate_hook(scope);
     if let Some(function) = constructor(scope, row as usize, decorate) {
         rv.set(function.into());
     }

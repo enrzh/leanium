@@ -50,6 +50,153 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
 }
 
+/// The `mode` of a request made by script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchMode {
+    /// Other origins have to allow it.
+    #[default]
+    Cors,
+    /// Any origin; script learns nothing about the answer of another one.
+    NoCors,
+    /// Only the page's own origin.
+    SameOrigin,
+}
+
+/// The `credentials` of a request made by script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchCredentials {
+    /// Cookies go to the page's own origin only.
+    #[default]
+    SameOrigin,
+    /// Never any cookies.
+    Omit,
+    /// Cookies go to all origins.
+    Include,
+}
+
+/// The `redirect` mode of a request made by script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchRedirect {
+    /// Redirects are followed.
+    #[default]
+    Follow,
+    /// A redirect is an error.
+    Error,
+    /// A redirect is the answer, as [`ResponseKind::OpaqueRedirect`].
+    Manual,
+}
+
+/// The `cache` mode of a request made by script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FetchCache {
+    /// The usual rules of HTTP.
+    #[default]
+    Default,
+    /// Neither read nor written.
+    NoStore,
+    /// Not read, but written.
+    Reload,
+    /// Stored answers are checked with the server first.
+    NoCache,
+    /// Stored answers are used even if stale.
+    ForceCache,
+    /// Only a stored answer will do.
+    OnlyIfCached,
+}
+
+/// What a page asked for beyond the fields of [`FetchRequest`]. The host has to
+/// enforce all of it: the runtime knows neither CORS nor cookies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FetchOptions {
+    /// Whether other origins may be asked.
+    pub mode: FetchMode,
+    /// When cookies are sent and stored.
+    pub credentials: FetchCredentials,
+    /// What happens on a redirect.
+    pub redirect: FetchRedirect,
+    /// How the HTTP cache is used.
+    pub cache: FetchCache,
+    /// Subresource integrity metadata the body has to match, or empty.
+    pub integrity: String,
+    /// An absolute URL, the empty string for no referrer, `None` for the page.
+    pub referrer: Option<String>,
+    /// A referrer policy, or empty for that of the page.
+    pub referrer_policy: String,
+    /// Whether the request may outlive the page.
+    pub keepalive: bool,
+    /// The body, if it is not UTF-8. [`FetchRequest::body`] is then only an
+    /// approximation of it.
+    pub body: Option<Vec<u8>>,
+}
+
+/// The `type` of a response, as `Response.type` shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseKind {
+    /// From the page's own origin.
+    Basic,
+    /// From another origin that allowed reading it.
+    Cors,
+    /// From another origin that did not. Script sees nothing of it.
+    Opaque,
+    /// A redirect that was not followed. Script sees nothing of it.
+    OpaqueRedirect,
+}
+
+/// What a host knows about a finished request beyond [`FetchResponse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResponseInfo {
+    /// How much script may see.
+    pub kind: ResponseKind,
+    /// Whether there was a redirect on the way.
+    pub redirected: bool,
+}
+
+/// Something a content security policy has a say in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentKind {
+    /// Source text for `eval`, `new Function` or a string timer.
+    Eval,
+    /// Compiling WebAssembly.
+    Wasm,
+    /// An inline `<script>` that script inserted.
+    Script,
+    /// An inline module that script inserted.
+    InlineModule,
+    /// A `<script src>` that `document.write` made. Those inserted in other
+    /// ways become [`ResourceRequest`](crate::ResourceRequest)s without a
+    /// question; the embedder checks them when it loads them.
+    ScriptUrl,
+    /// A module, before it is asked for with
+    /// [`JsRuntime::take_module_requests`](crate::JsRuntime::take_module_requests).
+    ModuleUrl,
+    /// The text of an event handler attribute, such as `onclick`.
+    Handler,
+    /// A `javascript:` URL. The text is the whole URL.
+    JavascriptUrl,
+    /// The text of a `<style>` element.
+    Style,
+    /// The text of a `style` attribute.
+    StyleAttribute,
+    /// The `href` of a `<base>` element.
+    BaseUrl,
+}
+
+/// The question [`JsHost::allows`] answers.
+#[derive(Clone, Copy, Debug)]
+pub struct ContentCheck<'a> {
+    /// What it is about.
+    pub kind: ContentKind,
+    /// The source text, or the absolute URL for the kinds that have one.
+    pub text: &'a str,
+    /// The nonce of the element, or empty.
+    pub nonce: &'a str,
+    /// The `integrity` attribute of the element, or empty.
+    pub integrity: &'a str,
+    /// Whether the parser made the element, which `'strict-dynamic'` does not
+    /// trust. `document.write` counts as the parser.
+    pub parser_inserted: bool,
+}
+
 /// The document as a host sees it when script asks about style or layout.
 pub struct DomView<'a> {
     /// The document.
@@ -70,6 +217,77 @@ pub trait JsHost {
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
         let _ = request;
         Err("networking is not available in this embedder".to_owned())
+    }
+
+    /// Starts a request with all that script asked for. This is what the
+    /// runtime calls; a host that overrides it need not implement
+    /// [`fetch`](JsHost::fetch). The default ignores the options.
+    fn fetch_with(&mut self, request: FetchRequest, options: FetchOptions) -> Result<(), String> {
+        let _ = options;
+        self.fetch(request)
+    }
+
+    /// How a request ended, asked during
+    /// [`JsRuntime::complete_fetch`](crate::JsRuntime::complete_fetch).
+    /// Without an answer, the runtime goes by the origins of the URLs.
+    fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {
+        let _ = id;
+        None
+    }
+
+    /// Whether the document has a content security policy. Asked at the start
+    /// of a document and after [`meta_changed`](JsHost::meta_changed); while
+    /// there is none, the runtime never calls [`allows`](JsHost::allows), and
+    /// nonces stay readable.
+    fn has_content_policy(&mut self) -> bool {
+        false
+    }
+
+    /// Script has put a `<meta>` into the document, or changed one there, that
+    /// may set a content security policy or a referrer policy. What it says
+    /// counts from now on, also for the rest of the running script.
+    fn meta_changed(&mut self, document: &Document) {
+        let _ = document;
+    }
+
+    /// Whether the policy allows some content. The host reports violations.
+    fn allows(&mut self, check: &ContentCheck) -> bool {
+        let _ = check;
+        true
+    }
+
+    /// Tells the nonce of an element that is about to be named in a
+    /// [`ResourceRequest`](crate::ResourceRequest). With a content policy, the
+    /// document no longer has it: nonces are hidden from style sheets. An
+    /// empty one replaces what was told about an earlier node with this id.
+    fn element_nonce(&mut self, node: NodeId, nonce: &str) {
+        let _ = (node, nonce);
+    }
+
+    /// The cookies script may see at `url`, as `document.cookie` shows them.
+    /// `None` means that the host has no cookies; the runtime then keeps those
+    /// of script to itself.
+    fn document_cookie(&mut self, url: &str) -> Option<String> {
+        let _ = url;
+        None
+    }
+
+    /// Takes a cookie that script set at `url`. Only called if
+    /// [`document_cookie`](JsHost::document_cookie) knows cookies.
+    fn set_document_cookie(&mut self, url: &str, cookie: &str) {
+        let _ = (url, cookie);
+    }
+
+    /// Whether errors in the script at `url` have to be hidden from the page,
+    /// because it came from another origin without CORS.
+    fn mutes_errors(&mut self, url: &str) -> bool {
+        let _ = url;
+        false
+    }
+
+    /// Tells the integrity metadata the import map has for a module.
+    fn module_integrity(&mut self, url: &str, integrity: &str) {
+        let _ = (url, integrity);
     }
 
     /// Receives `console` output.

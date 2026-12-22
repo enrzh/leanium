@@ -5,6 +5,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 use crate::error::{JsError, JsErrorKind};
 use crate::ffi;
+use crate::strings::js_str;
 
 /// What is left after [`JsRuntime::run_until_idle`](crate::JsRuntime::run_until_idle).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,9 +71,18 @@ pub(crate) struct Queues {
     running_frames: VecDeque<(u32, v8::Global<v8::Function>)>,
     next_frame: u32,
     next_fetch: u32,
-    /// Promises rejected without a handler since the last checkpoint.
-    rejections: Vec<(v8::Global<v8::Promise>, v8::Global<v8::Value>)>,
+    /// Requests in flight, by id, with their URLs.
+    pub fetches: HashMap<u32, String>,
+    /// Promises rejected without a handler since the last checkpoint, in
+    /// order. An entry becomes `None` when its promise gets a handler.
+    rejections: Vec<Option<Rejection>>,
+    /// Identity hash of a promise -> places in `rejections`.
+    rejected: HashMap<i32, Vec<usize>>,
 }
+
+/// The promise, why it was rejected, and whether the script that did it is one
+/// whose errors are hidden.
+type Rejection = (v8::Global<v8::Promise>, v8::Global<v8::Value>, bool);
 
 impl Queues {
     pub fn set_timer(&mut self, call: Call, delay: f64, repeat: bool, now: f64) -> u32 {
@@ -148,6 +158,11 @@ impl Queues {
         Some(call)
     }
 
+    /// How many timers are set.
+    pub fn timer_count(&self) -> usize {
+        self.timers.len()
+    }
+
     pub fn has_timers(&self) -> bool {
         !self.timers.is_empty()
     }
@@ -163,8 +178,11 @@ impl Queues {
         self.running_frames.retain(|f| f.0 != id);
     }
 
-    pub fn next_fetch_id(&mut self) -> u32 {
+    /// Starts a request; it counts as in flight until it is taken out of
+    /// `fetches`.
+    pub fn next_fetch_id(&mut self, url: &str) -> u32 {
         self.next_fetch = self.next_fetch.wrapping_add(1);
+        self.fetches.insert(self.next_fetch, url.to_owned());
         self.next_fetch
     }
 
@@ -188,6 +206,12 @@ pub(crate) fn now(scope: &v8::Isolate) -> f64 {
 pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
     let shared = ffi::shared(scope);
     let now = now(scope);
+    shared.state.borrow_mut().created = 0;
+    if shared.modules.borrow().dynamic_ready {
+        crate::modules::settle_dynamic(scope);
+        checkpoint(scope);
+        return true;
+    }
     let task = shared.queues.borrow_mut().tasks.pop_front();
     if let Some(call) = task {
         run_call(scope, &call);
@@ -254,6 +278,17 @@ pub(crate) fn run_call(scope: &mut v8::PinScope, call: &Call) {
 
 /// Runs microtasks, then reports promises that were left rejected.
 pub(crate) fn checkpoint(scope: &mut v8::PinScope) {
+    // Listeners for `unhandledrejection` may leave more promises rejected.
+    // The bound stops those that always do; the rest waits for the next time.
+    for _ in 0..10 {
+        microtasks(scope);
+        if !report_rejections(scope) {
+            break;
+        }
+    }
+}
+
+fn microtasks(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
     // Mutation observers run after the microtasks that are queued, and may
     // queue more. The bound stops observers that keep triggering themselves.
@@ -261,7 +296,7 @@ pub(crate) fn checkpoint(scope: &mut v8::PinScope) {
         scope.perform_microtask_checkpoint();
         if scope.is_execution_terminating() {
             let error = terminated(scope);
-            report(scope, error);
+            report(scope, error.into());
             break;
         }
         let deliver = {
@@ -274,32 +309,138 @@ pub(crate) fn checkpoint(scope: &mut v8::PinScope) {
         let Some(function) = deliver else { break };
         call(scope, &function, &[]);
     }
-    let rejections = std::mem::take(&mut shared.queues.borrow_mut().rejections);
-    for (_, value) in rejections {
+}
+
+/// Returns whether script heard of a rejection, and so may have done more.
+fn report_rejections(scope: &mut v8::PinScope) -> bool {
+    let shared = ffi::shared(scope);
+    let (rejections, hook) = {
+        let queues = &mut *shared.queues.borrow_mut();
+        queues.rejected.clear();
+        (
+            std::mem::take(&mut queues.rejections),
+            shared.state.borrow().hooks.rejection.clone(),
+        )
+    };
+    let mut heard = false;
+    for (promise, value, muted) in rejections.into_iter().flatten() {
         v8::scope!(let scope, scope);
         let value = v8::Local::new(scope, &value);
-        let error = describe(scope, value, "Uncaught (in promise)");
-        report(scope, error);
+        let thrown = describe(scope, value, "Uncaught (in promise)");
+        let handled = match &hook {
+            Some(hook) if !muted && !thrown.muted => {
+                heard = true;
+                let args = [v8::Local::new(scope, &promise).into(), value];
+                ask(scope, hook, &args)
+            }
+            _ => false,
+        };
+        if !handled {
+            shared.host.borrow_mut().uncaught(&thrown.error);
+        }
+    }
+    heard
+}
+
+/// Something script threw and did not catch.
+pub(crate) struct Thrown {
+    /// All there is to know, for the embedder.
+    pub error: JsError,
+    value: Option<v8::Global<v8::Value>>,
+    /// It comes from a script of another origin that did not allow reading it,
+    /// so the page is told only that there was an error.
+    muted: bool,
+}
+
+impl From<JsError> for Thrown {
+    fn from(error: JsError) -> Thrown {
+        Thrown {
+            error,
+            value: None,
+            muted: false,
+        }
     }
 }
 
-pub(crate) fn report(scope: &v8::Isolate, error: JsError) {
-    ffi::shared(scope).host.borrow_mut().uncaught(&error);
+/// Calls a hook of the prelude that answers whether script dealt with an
+/// error. What the hook throws counts as no.
+fn ask<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    hook: &v8::Global<v8::Function>,
+    args: &[v8::Local<'s, v8::Value>],
+) -> bool {
+    let shared = ffi::shared(scope);
+    if shared.reporting.replace(true) {
+        return false;
+    }
+    let handled = {
+        v8::tc_scope!(let tc, scope);
+        let hook = v8::Local::new(tc, hook);
+        let this = v8::undefined(tc).into();
+        let result = hook.call(tc, this, args);
+        let handled = result.is_some_and(|r| r.is_true());
+        if tc.has_terminated() {
+            let error = terminated(tc);
+            shared.host.borrow_mut().uncaught(&error);
+        }
+        handled
+    };
+    shared.reporting.set(false);
+    handled
 }
 
-/// Builds an error for a value that was thrown earlier.
+/// Fires `error` at the window. Returns whether a listener dealt with it, so
+/// that it need not be reported.
+pub(crate) fn fire_error(scope: &mut v8::PinScope, thrown: &Thrown) -> bool {
+    if !matches!(thrown.error.kind, JsErrorKind::Exception | JsErrorKind::Compile) {
+        return false;
+    }
+    let hook = ffi::shared(scope).state.borrow().hooks.error.clone();
+    let Some(hook) = hook else { return false };
+    v8::scope!(let scope, scope);
+    let null: v8::Local<v8::Value> = v8::null(scope).into();
+    let args = if thrown.muted {
+        let zero = v8::Integer::new(scope, 0).into();
+        let empty = v8::String::empty(scope).into();
+        [js_str(scope, "Script error.").into(), empty, zero, zero, null]
+    } else {
+        let e = &thrown.error;
+        [
+            js_str(scope, &e.message).into(),
+            js_str(scope, &e.url).into(),
+            v8::Integer::new_from_unsigned(scope, e.line).into(),
+            v8::Integer::new_from_unsigned(scope, e.column).into(),
+            thrown.value.as_ref().map_or(null, |v| v8::Local::new(scope, v)),
+        ]
+    };
+    ask(scope, &hook, &args)
+}
+
+/// Reports an exception: to the window, and unless that dealt with it, to the
+/// host. Called with nothing borrowed.
+pub(crate) fn report(scope: &mut v8::PinScope, thrown: Thrown) {
+    if !fire_error(scope, &thrown) {
+        ffi::shared(scope).host.borrow_mut().uncaught(&thrown.error);
+    }
+}
+
+/// What to know about a value that was thrown earlier.
 pub(crate) fn describe(
     scope: &mut v8::PinScope,
     value: v8::Local<v8::Value>,
     prefix: &str,
-) -> JsError {
+) -> Thrown {
     v8::tc_scope!(let tc, scope);
     let message = v8::Exception::create_message(tc, value);
     let mut error = JsError::from_exception(tc, JsErrorKind::Exception, value, message);
     if let Some(rest) = error.message.strip_prefix("Uncaught") {
         error.message = format!("{prefix}{rest}");
     }
-    error
+    Thrown {
+        error,
+        value: Some(v8::Global::new(tc, value)),
+        muted: message.is_opaque(),
+    }
 }
 
 /// Lifts a termination and says why it happened.
@@ -316,37 +457,60 @@ fn terminated(isolate: &v8::Isolate) -> JsError {
 /// isolate stays usable.
 pub(crate) fn caught<'s, 'o, 'i>(
     tc: &mut v8::PinnedRef<'s, v8::TryCatch<'_, 'o, v8::HandleScope<'i>>>,
-) -> JsError {
+) -> Thrown {
     if tc.has_terminated() {
-        return terminated(tc);
+        return terminated(tc).into();
     }
     let (exception, message) = (tc.exception(), tc.message());
     tc.reset();
     match (exception, message) {
-        (Some(e), Some(m)) => JsError::from_exception(tc, JsErrorKind::Exception, e, m),
-        _ => JsError::new(JsErrorKind::Exception, "unknown error"),
+        (Some(e), Some(m)) => Thrown {
+            error: JsError::from_exception(tc, JsErrorKind::Exception, e, m),
+            value: Some(v8::Global::new(tc, e)),
+            muted: m.is_opaque(),
+        },
+        _ => JsError::new(JsErrorKind::Exception, "unknown error").into(),
     }
 }
 
 pub(crate) fn on_promise_rejected(scope: &mut v8::PinScope, message: &v8::PromiseRejectMessage) {
     let shared = ffi::shared(scope);
     let promise = message.get_promise();
+    let hash = promise.get_identity_hash().get();
     match message.get_event() {
         v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
             let value = message
                 .get_value()
                 .unwrap_or_else(|| v8::undefined(scope).into());
+            // A value that is no error object does not know its script. When
+            // a rejection is only passed on, no script runs, and V8 does not
+            // check the index of the frame it is asked for.
+            let muted = v8::StackTrace::current_stack_trace(scope, 1)
+                .filter(|s| s.get_frame_count() > 0)
+                .and_then(|s| s.get_frame(scope, 0))
+                .and_then(|f| f.get_script_name(scope))
+                .map(|url| url.to_rust_string_lossy(scope))
+                .is_some_and(|url| shared.host.borrow_mut().mutes_errors(&url));
             let entry = (
                 v8::Global::new(scope, promise),
                 v8::Global::new(scope, value),
+                muted,
             );
-            shared.queues.borrow_mut().rejections.push(entry);
+            let queues = &mut *shared.queues.borrow_mut();
+            queues.rejected.entry(hash).or_default().push(queues.rejections.len());
+            queues.rejections.push(Some(entry));
         }
-        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => shared
-            .queues
-            .borrow_mut()
-            .rejections
-            .retain(|(p, _)| promise != *p),
+        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            let queues = &mut *shared.queues.borrow_mut();
+            let Queues { rejections, rejected, .. } = queues;
+            for &at in rejected.get(&hash).into_iter().flatten() {
+                if let Some(entry) = rejections.get_mut(at) {
+                    if entry.as_ref().is_some_and(|(p, ..)| promise == *p) {
+                        *entry = None;
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }

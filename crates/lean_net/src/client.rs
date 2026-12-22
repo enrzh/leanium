@@ -466,10 +466,20 @@ impl Client {
         self.preconnect_many(url, 1);
     }
 
+    /// Like [`preconnect`](Self::preconnect), but only to an address that `addresses`
+    /// allows. For connections that a page asks for: its host names can lead anywhere.
+    pub fn preconnect_within(&self, url: &str, addresses: AddressPolicy) {
+        self.warm(url, 1, addresses);
+    }
+
     /// Like [`preconnect`](Self::preconnect), but keep up to `connections` (at most
     /// [`ClientConfig::max_connections_per_host`]) connections warm, for a burst of
     /// parallel sub-resource requests to the same origin.
     pub fn preconnect_many(&self, url: &str, connections: usize) {
+        self.warm(url, connections, AddressPolicy::Any);
+    }
+
+    fn warm(&self, url: &str, connections: usize, addresses: AddressPolicy) {
         let Ok(u) = Url::parse(url.trim()) else { return };
         let u = self.profile.hsts_upgrade(&u).unwrap_or(u);
         if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
@@ -480,7 +490,7 @@ impl Client {
         origin.set_query(None);
         origin.set_fragment(None);
         let Ok(uri) = origin.as_str().parse::<ureq::http::Uri>() else { return };
-        self.net.preconnect(uri, connections.clamp(1, self.config.max_connections_per_host.max(1)));
+        self.net.preconnect(uri, connections.clamp(1, self.config.max_connections_per_host.max(1)), addresses);
     }
 
     /// Number of preconnected connections currently parked (diagnostics).

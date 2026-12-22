@@ -100,13 +100,9 @@ impl Observers {
 
     /// Observers with records, in order of their first record.
     pub fn waiting(&self) -> Vec<u32> {
-        let mut ids: Vec<u32> = Vec::new();
-        for (o, ..) in &self.queue {
-            if !ids.contains(o) {
-                ids.push(*o);
-            }
-        }
-        ids
+        let mut seen = HashSet::new();
+        let ids = self.queue.iter().map(|q| q.0);
+        ids.filter(|o| seen.insert(*o)).collect()
     }
 
     /// Nodes that queued records mention.
@@ -132,9 +128,9 @@ impl Observers {
     }
 
     /// Drops observations of freed nodes.
-    pub fn forget(&mut self, nodes: &[NodeId]) {
+    pub fn forget(&mut self, freed: impl Fn(NodeId) -> bool) {
         if self.active() {
-            self.registrations.retain(|r| !nodes.contains(&r.node));
+            self.registrations.retain(|r| !freed(r.node));
         }
     }
 

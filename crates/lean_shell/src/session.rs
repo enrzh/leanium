@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use lean_dom::{atoms as a, parse_html_with, Document, NodeId, ParseOptions};
 use lean_js::{InterruptHandle, MutationRecord, Mutations};
 use lean_layout::{Change, LayoutResult};
-use lean_net::{Client, Response};
+use lean_net::{Client, MemoryCookieJar, Response};
 use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
@@ -55,7 +55,10 @@ use crate::pool::Fetcher;
 use crate::script_host::{too_deep, Services, ShellHost};
 use crate::scripts::live::{no_scripts, Live};
 use crate::scripts::{plan, start_fetches, DriverInput, Step};
-use crate::security::{fetch_document, Initiator, PageSecurity, Policy, ReferrerPolicy, SubresourceRequest};
+use crate::security::{
+    fetch_document, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
+};
+use crate::svg::Drawings;
 use crate::urls::parse_input_url;
 use crate::warm::{self, EarlyFonts, Known};
 use view::{refresh_sheets, Images, LiveHost, View};
@@ -90,6 +93,10 @@ pub struct SessionOptions {
     pub freeze_after: Duration,
     /// The first frame waits this long for images and fonts.
     pub image_patience: Duration,
+    /// Lets `document.cookie` read and write this jar, which should be the one
+    /// the client was configured with. See
+    /// [`PageLoader::with_script_cookies`](crate::PageLoader::with_script_cookies).
+    pub script_cookies: Option<Arc<MemoryCookieJar>>,
 }
 
 impl Default for SessionOptions {
@@ -101,6 +108,7 @@ impl Default for SessionOptions {
             hidden_interval: Duration::from_secs(1),
             freeze_after: Duration::from_secs(300),
             image_patience: Duration::from_millis(100),
+            script_cookies: None,
         }
     }
 }
@@ -614,8 +622,6 @@ pub struct PageSession<'a> {
     client: Arc<Client>,
     /// What the document is and allows. A new document has another session.
     security: Arc<PageSecurity>,
-    /// `<meta>` elements have changed, which can set policies.
-    metas: bool,
     /// For requests after the load: no deadline and no total.
     budget: Arc<Budget>,
     /// The URL the document was loaded from.
@@ -709,7 +715,8 @@ impl<'a> PageSession<'a> {
             return None;
         }
 
-        let mut services = Services::new(css.sheets, cache, &document);
+        let page = ScriptContext { security: security.clone(), cookies: options.script_cookies.clone() };
+        let mut services = Services::new(page, css.sheets, cache, &document);
         services.signature = 0;
         let live = plan.is_some();
         if live {
@@ -745,7 +752,7 @@ impl<'a> PageSession<'a> {
                 store: ImageStore::new(opts.image_decoded_budget),
                 by_url,
                 by_node: HashMap::new(),
-                drawings: RefCell::default(),
+                drawings: RefCell::new(Drawings::new(&security)),
             },
             scroll: (0.0, 0.0),
             secret: random_name(),
@@ -765,7 +772,6 @@ impl<'a> PageSession<'a> {
                     document,
                     plan,
                     page_url,
-                    security: security.clone(),
                     opts,
                     fetcher,
                     services: services.clone(),
@@ -816,7 +822,14 @@ impl<'a> PageSession<'a> {
         if scripting {
             engine.edit(clear_noscript);
         }
-        read_policies(&mut engine, &mut security);
+        if let Engine::Live(live) = &engine {
+            security = live.security().clone();
+            // Requests sent ahead of the scripts were made under older ones.
+            if let Some(f) = &mut assets.fetcher {
+                f.set_page(&security);
+            }
+            view.borrow().images.drawings.borrow_mut().set_page(&security);
+        }
         base = engine.doc(|d| allowed_base(d, page_url, &security));
         let mut current = page_url.clone();
         if let Some(f) = fragment {
@@ -830,7 +843,6 @@ impl<'a> PageSession<'a> {
             options,
             client: client.clone(),
             security,
-            metas: false,
             budget: live_budget,
             page_url,
             base,
@@ -895,7 +907,7 @@ impl<'a> PageSession<'a> {
             // Fonts that the page before had too.
             if let (Some(fonts), Some(styles)) = (&v.fonts, &v.styles) {
                 let rules = styles.font_faces();
-                let here = fonts::reuse(fonts, &origin(self.page_url), rules);
+                let here = fonts::reuse(fonts, &self.security, &origin(self.page_url), rules);
                 self.assets.faces.extend(here.into_iter().map(|i| rules[i].clone()));
             }
         }
@@ -1104,6 +1116,11 @@ impl<'a> PageSession<'a> {
 
     /// Ends the page and gives the fonts back for the next one.
     pub fn close(self) -> Option<FontContext> {
+        if self.options.load.scripts.console {
+            for warning in self.security.warnings() {
+                eprintln!("leanium: security: {}: {warning}", self.page_url);
+            }
+        }
         let PageSession { engine, view, services, .. } = self;
         drop(engine);
         drop(services);
@@ -1170,7 +1187,7 @@ impl<'a> PageSession<'a> {
             arrived = l.in_flight() != before;
             if l.loaded() && l.in_flight() == 0 && !self.settled_pool {
                 self.settled_pool = true;
-                l.shrink_pool(|| Fetcher::new(&self.client, &self.security, &self.budget, IDLE_WORKERS));
+                l.shrink_pool(|security| Fetcher::new(&self.client, security, &self.budget, IDLE_WORKERS));
             }
             self.after_script();
         }
@@ -1199,12 +1216,8 @@ impl<'a> PageSession<'a> {
                 Engine::Live(l) => l.take_mutations(),
                 Engine::Still(_) => return,
             };
+            self.follow_security();
             self.absorb(mutations);
-            if std::mem::take(&mut self.metas) && read_policies(&mut self.engine, &mut self.security) {
-                if let Some(p) = &mut self.assets.fetcher {
-                    p.set_page(&self.security);
-                }
-            }
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();
                 (std::mem::take(&mut v.messages), std::mem::take(&mut v.console))
@@ -1219,6 +1232,19 @@ impl<'a> PageSession<'a> {
                 self.message(m);
             }
         }
+    }
+
+    /// Takes over the policies that scripts have added.
+    fn follow_security(&mut self) {
+        let Engine::Live(live) = &self.engine else { return };
+        if Arc::ptr_eq(live.security(), &self.security) {
+            return;
+        }
+        self.security = live.security().clone();
+        if let Some(f) = &mut self.assets.fetcher {
+            f.set_page(&self.security);
+        }
+        self.view.borrow().images.drawings.borrow_mut().set_page(&self.security);
     }
 
     /// Handles a message of the bridge.
@@ -1336,7 +1362,6 @@ impl<'a> PageSession<'a> {
             self.pending.layout = true;
             self.pending.images = true;
             self.pending.title = true;
-            self.metas = true;
             if let Some(b) = &mut self.before {
                 *b = Before::default();
                 self.engine.doc(|d| b.put_tree(d, d.root()));
@@ -1360,7 +1385,6 @@ impl<'a> PageSession<'a> {
                         let class = name == a::CLASS;
                         let old = if class || name == a::ID { before.get(element, class) } else { None };
                         before.put(doc, element);
-                        self.metas |= doc.tag(element) == Some(a::META);
                         if !connected(doc, element) {
                             continue;
                         }
@@ -1380,8 +1404,6 @@ impl<'a> PageSession<'a> {
                         if !connected(doc, child) {
                             continue;
                         }
-                        // Policies are read from children of the head only.
-                        self.metas |= matches!(doc.tag(child), Some(a::META | a::HEAD | a::HTML));
                         p.title |= matches!(doc.tag(parent), Some(a::TITLE | a::HEAD));
                         if inserted.insert(child) {
                             before.put_tree(doc, child);
@@ -1655,6 +1677,7 @@ impl<'a> PageSession<'a> {
     }
 
     fn fetch(&mut self, asset: Asset, job: crate::pool::Job) {
+        self.follow_security();
         let (client, security, budget) = (&self.client, &self.security, &self.budget);
         let pool = self
             .assets
@@ -2052,22 +2075,6 @@ impl<'a> PageSession<'a> {
         self.entry = state;
         self.mark_target();
     }
-}
-
-/// Takes in the policies that `<meta>` elements have set since. Scripts can add
-/// policies, but not take any away. Returns whether there are new ones.
-fn read_policies(engine: &mut Engine, security: &mut Arc<PageSecurity>) -> bool {
-    let mut new = PageSecurity::clone(security);
-    engine.doc(|d| new.add_meta(d));
-    let what = |s: &PageSecurity| (s.policies().len(), s.referrer_policy());
-    if what(&new) == what(security) {
-        return false;
-    }
-    *security = Arc::new(new);
-    if let Engine::Live(l) = engine {
-        l.set_security(security);
-    }
-    true
 }
 
 /// The element a URL fragment names: by id, or `<a name>`.

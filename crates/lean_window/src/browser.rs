@@ -368,14 +368,15 @@ impl Browser {
     /// A browser without tabs for a window of `size` device pixels. `waker` is
     /// called on other threads when [`update`](Self::update) should run.
     pub fn new(options: Options, size: (u32, u32), scale: f32, waker: Waker) -> Browser {
+        let cookies = Arc::new(MemoryCookieJar::new());
         let client = Client::new(ClientConfig {
             cache_budget_bytes: options.http_cache_bytes,
-            cookie_jar: Some(Arc::new(MemoryCookieJar::new())),
+            cookie_jar: Some(cookies.clone()),
             // Each idle connection holds 256 KB of buffers.
             max_idle_connections: 6,
             ..ClientConfig::default()
         });
-        let mut session = SessionOptions { freeze_after: options.freeze_after, ..SessionOptions::default() };
+        let mut session = SessionOptions { freeze_after: options.freeze_after, script_cookies: Some(cookies), ..SessionOptions::default() };
         session.load.load_images = options.load_images;
         session.load.scripts.console = options.console;
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());

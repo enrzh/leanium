@@ -1,0 +1,101 @@
+//! Bounds on what one page may use. Beyond them script gets an exception; the
+//! process never aborts for lack of a check here.
+
+use crate::bindings::throw_dom;
+use crate::ffi;
+use crate::state::State;
+
+/// Limits of a page. All are far above what real pages need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsLimits {
+    /// Timers waiting at a time, and as many animation frame callbacks.
+    pub timers: usize,
+    /// Requests of `fetch` and `XMLHttpRequest` in flight.
+    pub fetches: usize,
+    /// DOM nodes that one task may make.
+    pub nodes_per_task: usize,
+    /// DOM nodes in existence, in the document or not.
+    pub nodes: usize,
+    /// Length of one string that script hands to the engine, in UTF-16 units. Those
+    /// up to 1024 always pass.
+    pub string: usize,
+    /// Bytes of source text compiled for the page, all scripts together.
+    pub script_source: usize,
+}
+
+impl Default for JsLimits {
+    fn default() -> Self {
+        JsLimits {
+            timers: 50_000,
+            fetches: 1_000,
+            nodes_per_task: 2_000_000,
+            nodes: 8_000_000,
+            string: 64 << 20,
+            script_source: 256 << 20,
+        }
+    }
+}
+
+impl State {
+    /// Whether script may make this many more nodes; counts them if so.
+    #[inline]
+    pub fn may_create(&mut self, nodes: usize) -> bool {
+        let made = self.created.saturating_add(nodes);
+        let ok = made <= self.limits.nodes_per_task
+            && self.doc.node_count().saturating_add(nodes) <= self.limits.nodes;
+        if ok {
+            self.created = made;
+        }
+        ok
+    }
+
+    /// Whether markup may be parsed: not if that makes too many nodes, or
+    /// takes too long, as nothing can stop the parser.
+    pub fn may_parse(&mut self, html: &str) -> bool {
+        let most = self.limits.nodes_per_task;
+        crate::markup::estimate(html, most).is_some_and(|nodes| self.may_create(nodes))
+    }
+}
+
+/// Throws because [`State::may_create`] said no.
+#[cold]
+pub(crate) fn throw_too_many_nodes(scope: &mut v8::PinScope) {
+    throw_dom(scope, "QuotaExceededError", "too many DOM nodes");
+}
+
+/// Reserves nodes; throws and returns false if there are too many.
+#[inline]
+pub(crate) fn reserve_nodes(scope: &mut v8::PinScope, nodes: usize) -> bool {
+    let shared = ffi::shared(scope);
+    if shared.state.borrow_mut().may_create(nodes) {
+        return true;
+    }
+    // Many of them may be garbage. After a collection that did not help, the
+    // condition is false until new ones have piled up.
+    let worth_it = {
+        let state = shared.state.borrow();
+        state.wrappers.detached * 2 > state.collect_at
+    };
+    if worth_it {
+        crate::collect::collect(scope);
+        if shared.state.borrow_mut().may_create(nodes) {
+            return true;
+        }
+    }
+    throw_too_many_nodes(scope);
+    false
+}
+
+/// Counts source text about to be compiled; false if the page had its share.
+pub(crate) fn may_compile(isolate: &v8::Isolate, bytes: usize) -> bool {
+    let state = &mut *ffi::shared(isolate).state.borrow_mut();
+    let total = state.source_bytes.saturating_add(bytes);
+    let ok = total <= state.limits.script_source;
+    if ok {
+        state.source_bytes = total;
+    }
+    ok
+}
+
+/// The message for source text over the limit.
+pub(crate) const TOO_MUCH_SOURCE: &str = "the page has loaded too much script";

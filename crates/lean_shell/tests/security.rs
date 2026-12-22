@@ -505,7 +505,8 @@ fn cookies_of_documents_and_subresources() {
         reply(&format!("content-type: {mime}"), html)
     });
     let jar = Arc::new(MemoryCookieJar::new());
-    let loader = PageLoader::with_config(ClientConfig { cookie_jar: Some(jar.clone()), ..w.config() });
+    let loader = PageLoader::with_config(ClientConfig { cookie_jar: Some(jar.clone()), ..w.config() })
+        .with_script_cookies(jar);
     let mut opts = LoadOptions::default();
     loader.load("http://a.test/set", &opts).unwrap();
     loader.load("http://b.test/set", &opts).unwrap();
@@ -517,8 +518,7 @@ fn cookies_of_documents_and_subresources() {
     };
     let everything = "strict=1; plain=1; h=1".to_owned();
     let p = loader.load("http://a.test/", &opts).unwrap();
-    // Known gap: `document.cookie` does not see the jar (see scripts.rs), HttpOnly or not.
-    assert_eq!(title(&p), "cookies:");
+    assert_eq!(title(&p), "cookies: strict=1; plain=1", "all but the HttpOnly one");
     assert_eq!(cookies(&w), [
         ("http://a.test/".to_owned(), everything.clone()),
         ("http://a.test/api".into(), everything.clone()),
@@ -706,6 +706,8 @@ fn local_files() {
     std::fs::create_dir_all(&dir).unwrap();
     let html = format!(
         r#"<title></title><p id=p></p><script src="x.js"></script><script>
+        const base = location.href.slice(0, location.href.lastIndexOf('/') + 1);
+        fetch(base + 'other.txt', {{ mode: 'no-cors' }}).then(async (r) => {{ p.textContent += 'no-cors ' + r.type + await r.text() }}, () => {{ p.textContent += 'no;' }});
         for (const url of ['other.txt', 'http://a.test/', 'http://127.0.0.1:{}/', 'data:,ok'])
           fetch(url).then(() => {{ p.textContent += 'read ' + url + ';' }}, () => {{ p.textContent += 'no;' }})</script>"#,
         w.inside.addr.port()
@@ -717,7 +719,7 @@ fn local_files() {
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(title(&p), "ran");
     let text = by_id(&p, "p");
-    assert_eq!((text.matches("no;").count(), text.contains("read data:,ok;")), (3, true), "{text}");
+    assert_eq!((text.matches("no;").count(), text.contains("read data:,ok;")), (4, true), "{text}");
     assert!(w.outside.take().is_empty() && w.inside.take().is_empty());
     // And a page from the web cannot use files at all.
     let me = page("http://a.test/", &[]);
@@ -743,4 +745,258 @@ fn malformed_headers_do_no_harm() {
         }
         w.load(&url);
     }
+}
+
+/// Loads a page whose script puts words into `out`; gives them back.
+fn script(w: &World, headers: &'static str, body: &str) -> (Vec<String>, LoadedPage) {
+    let config = w.config();
+    let page = PageLoader::with_config(config).load(&page_url(headers, body), &LoadOptions::default()).unwrap();
+    (title(&page).split('|').map(|x| x.trim().to_owned()).collect(), page)
+}
+
+/// The test servers send this page back: headers and body travel in the URL.
+fn page_url(headers: &str, body: &str) -> String {
+    let mut url = u("http://a.test/page");
+    url.query_pairs_mut().append_pair("h", headers).append_pair("b", body);
+    url.to_string()
+}
+
+/// A server for `script`; other paths go to `rest`.
+fn echo(rest: impl Fn(&Seen) -> Reply + Clone + Send + Sync + 'static) -> World {
+    world(move |r| {
+        let url = u(&r.url);
+        if url.path() != "/page" {
+            return rest(r);
+        }
+        let get = |name: &str| url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned()).unwrap_or_default();
+        reply(&format!("content-type: text/html\n{}", get("h")), &get("b"))
+    })
+}
+
+const OUT: &str = "<title></title><script nonce=n>const out = [], put = (...x) => { out.push(x.join(' ')); document.title = out.join('|') };</script>";
+
+#[test]
+fn request_options_of_scripts_are_kept() {
+    let w = echo(|r| {
+        let path = u(&r.url).path().to_owned();
+        match path.as_str() {
+            "/go" => (302, "location: /end\naccess-control-allow-origin: *".into(), Vec::new()),
+            "/cred" => reply("access-control-allow-origin: http://a.test\naccess-control-allow-credentials: true\nx-hidden: 1\nx-shown: 2\naccess-control-expose-headers: x-shown", "cred"),
+            "/closed" => reply("x-secret: 1", "secret"),
+            _ => reply("access-control-allow-origin: *", "text"),
+        }
+    });
+    let body = format!(
+        "{OUT}<script>
+        const show = async (name, url, init) => {{
+          try {{
+            const r = await fetch(url, init);
+            put(name, r.type, r.status, r.url || '-', r.redirected, [...r.headers.keys()].filter((k) => k[0] === 'x').join() || '-', await r.text());
+          }} catch (e) {{ put(name, e.name) }}
+        }};
+        (async () => {{
+          await show('plain', '/end');
+          await show('cors', 'http://www.a.test/cred');
+          await show('include', 'http://www.a.test/cred', {{ credentials: 'include' }});
+          await show('omit', '/end?omit', {{ credentials: 'omit' }});
+          await show('closed', 'http://b.test/closed');
+          await show('opaque', 'http://b.test/closed', {{ mode: 'no-cors', headers: {{ 'x-a': 'b' }} }});
+          await show('same', 'http://b.test/end', {{ mode: 'same-origin' }});
+          await show('follow', '/go');
+          await show('error', '/go', {{ redirect: 'error' }});
+          await show('manual', '/go', {{ redirect: 'manual' }});
+          await show('integrity', '/end?i', {{ integrity: 'sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' }});
+          await show('none', '/end?none', {{ referrer: '' }});
+          await show('other', '/end?other', {{ referrer: '/elsewhere?x' }});
+          await show('policy', '/end?policy', {{ referrerPolicy: 'origin' }});
+          await show('fresh', '/end?fresh', {{ cache: 'no-store' }});
+          await show('cached', '/end?cached', {{ cache: 'only-if-cached', mode: 'same-origin' }});
+          await show('bytes', '/end?bytes', {{ method: 'POST', body: new Uint8Array([104, 105]) }});
+          const x = new XMLHttpRequest(); x.open('GET', 'http://www.a.test/cred?xhr'); x.withCredentials = true;
+          x.onloadend = () => put('xhr', x.status, x.responseText); x.send();
+        }})()</script>"
+    );
+    let jar = Arc::new(MemoryCookieJar::new());
+    jar.store(&u("http://a.test/"), &["c=1; Domain=a.test".into()]);
+    let loader = PageLoader::with_config(ClientConfig { cookie_jar: Some(jar), ..w.config() });
+    let page = loader.load(&page_url("", &body), &LoadOptions::default()).unwrap();
+    let title = title(&page);
+    let out: Vec<_> = title.split('|').map(str::trim).collect();
+    assert_eq!(
+        out,
+        [
+            "plain basic 200 http://a.test/end false - text",
+            "cors cors 200 http://www.a.test/cred false x-shown cred",
+            "include cors 200 http://www.a.test/cred false x-shown cred",
+            "omit basic 200 http://a.test/end?omit false - text",
+            "closed TypeError",
+            "opaque opaque 0 - false -",
+            "same TypeError",
+            "follow basic 200 http://a.test/end true - text",
+            "error TypeError",
+            "manual opaqueredirect 0 http://a.test/go false -",
+            "integrity TypeError",
+            "none basic 200 http://a.test/end?none false - text",
+            "other basic 200 http://a.test/end?other false - text",
+            "policy basic 200 http://a.test/end?policy false - text",
+            "fresh basic 200 http://a.test/end?fresh false - text",
+            "cached TypeError",
+            "bytes basic 200 http://a.test/end?bytes false - text",
+            "xhr 200 cred",
+        ]
+    );
+    let seen = w.outside.take();
+    let sent = |url: &str| -> Vec<&Seen> { seen.iter().filter(|r| r.url == url).collect() };
+    let header = |url: &str, name: &str| sent(url)[0].header(name).unwrap_or("-").to_owned();
+    let cookies: Vec<_> = sent("http://www.a.test/cred").iter().map(|r| r.header("cookie")).collect();
+    assert_eq!(cookies, [None, Some("c=1")]);
+    assert_eq!(header("http://www.a.test/cred?xhr", "cookie"), "c=1");
+    assert_eq!(header("http://a.test/end?omit", "cookie"), "-");
+    assert_eq!(header("http://a.test/end?none", "referer"), "-");
+    assert_eq!(header("http://a.test/end?other", "referer"), "http://a.test/elsewhere?x");
+    assert_eq!(header("http://a.test/end?policy", "referer"), "http://a.test/");
+    assert_eq!(header("http://a.test/end?fresh", "cache-control"), "no-cache");
+    assert_eq!(sent("http://a.test/end?bytes")[0].body, "hi");
+    let opaque = sent("http://b.test/closed")[1];
+    assert_eq!((opaque.header("origin"), opaque.header("x-a")), (None, None));
+    assert!(sent("http://b.test/end").is_empty());
+    assert!(seen.iter().all(|r| r.headers.iter().all(|(k, _)| !k.contains("leanium"))));
+}
+
+#[test]
+fn cookies_of_scripts_are_sent() {
+    let w = echo(|r| reply("content-type: text/plain", r.header("cookie").unwrap_or("-")));
+    let body = format!(
+        "{OUT}<script>
+        document.cookie = 'a=1'; document.cookie = 'b=2; Path=/api'; document.cookie = 'h=3; HttpOnly';
+        document.cookie = 's=4; Secure'; document.cookie = 'd=5; Domain=test'; document.cookie = 'e=6; Domain=b.test';
+        document.cookie = 'gone=7'; document.cookie = 'gone=; Max-Age=0'; document.cookie = 'wide=8; Domain=a.test';
+        document.cookie = 'big=' + 'x'.repeat(5000); document.cookie = 'inject=1\\r\\nx: y';
+        put(document.cookie);
+        for (let i = 0; i < 200; i++) document.cookie = `n${{i}}=1; Path=/many`;
+        fetch('/api').then((r) => r.text()).then(put)</script>"
+    );
+    let jar = Arc::new(MemoryCookieJar::new());
+    let loader = PageLoader::with_config(ClientConfig { cookie_jar: Some(jar.clone()), ..w.config() })
+        .with_script_cookies(jar.clone());
+    let page = loader.load(&page_url("", &body), &LoadOptions::default()).unwrap();
+    let title = title(&page);
+    let lines: Vec<_> = title.split('|').map(str::trim).collect();
+    assert_eq!(lines[0], "a=1; wide=8");
+    assert!(jar.len() <= 100, "{}", jar.len());
+    // Another page of the site, in a new load, sees what is there for it.
+    let sent = w.outside.take().iter().find(|r| r.url.ends_with("/api")).and_then(|r| r.header("cookie").map(str::to_owned));
+    assert_eq!(sent.as_deref(), Some(lines[1]));
+    // A sandboxed page has none.
+    let (out, _) = script(&w, "content-security-policy: sandbox allow-scripts", &format!("{OUT}<script>document.cookie = 'a=1'; put('[' + document.cookie + ']')</script>"));
+    assert_eq!(out, ["[]"]);
+}
+
+#[test]
+fn what_scripts_insert_is_checked() {
+    let w = echo(|r| {
+        let path = u(&r.url).path().to_owned();
+        let headers = "content-type: text/javascript\naccess-control-allow-origin: *";
+        reply(headers, &format!("put('{path}')"))
+    });
+    let body = |rest: &str| format!("{OUT}<script nonce=n>
+        const add = (props, text = '') => {{ const s = document.createElement('script'); Object.assign(s, props); s.textContent = text; document.body.append(s); return s }};
+        const style = (el) => getComputedStyle(el).width;
+        const d = document.createElement('div'); document.body.append(d);
+        {rest}</script>");
+    let strict = "content-security-policy: script-src 'nonce-n' 'strict-dynamic'; style-src 'nonce-n'";
+    let (out, page) = script(&w, strict, &body(
+        "add({}, 'put(\"inline\")'); add({ nonce: 'n' }, 'put(\"nonce\")'); put(document.querySelector('script').getAttribute('nonce') === '');
+         add({ src: '/dynamic.js' });
+         document.write('<script src=/written.js></' + 'script><script src=/written-nonce.js nonce=n></' + 'script>');
+         d.setAttribute('style', 'width: 10px'); put(d.hasAttribute('style'));
+         d.style.width = '20px'; put(style(d));
+         const s = document.createElement('style'); s.textContent = 'div { width: 30px !important }'; document.head.append(s); put(style(d));
+         const t = document.createElement('style'); t.nonce = 'n'; t.textContent = 'div { width: 40px !important }'; document.head.append(t); put(style(d));
+         d.innerHTML = '<i onclick=\"put(1)\">'; d.firstChild.click(); location.href = 'javascript:put(2)'; put('end')"));
+    let (now, mut later) = (out[..7].to_vec(), out[7..].to_vec());
+    later.sort();
+    assert_eq!(now, ["nonce", "true", "false", "20px", "20px", "40px", "end"]);
+    assert_eq!(later, ["/dynamic.js", "/written-nonce.js"]);
+    let warnings = page.security.warnings().join("\n");
+    for what in ["an inline script", "/written.js", "'style' attribute", "an inline style sheet", "event handler", "javascript: URL"] {
+        assert!(warnings.contains(what), "{what} in {warnings}");
+    }
+    // The nonce still counts after scripts: the final style sheets have it.
+    let nonce = "<link rel=stylesheet nonce=n href=/s.css>";
+    let (_, page) = script(&w, "content-security-policy: script-src 'nonce-n'; style-src 'nonce-n'",
+        &format!("{nonce}{}", body("const l = document.createElement('link'); l.rel = 'stylesheet'; l.nonce = 'n'; l.href = '/t.css'; document.head.append(l)")));
+    assert!(!page.security.warnings().iter().any(|w| w.contains(".css")), "{:?}", page.security.warnings());
+    let urls = w.outside.urls().join(" ");
+    assert!(urls.contains("/s.css") && urls.contains("/t.css") && !urls.contains("/written.js"), "{urls}");
+
+    // Hashes: for handlers they need 'unsafe-hashes'.
+    // sha256 of `put(1)`.
+    let hash = sha256("put(1)");
+    for (policy, want) in [
+        (format!("'nonce-n' 'sha256-{hash}'"), "no"),
+        (format!("'nonce-n' 'unsafe-hashes' 'sha256-{hash}'"), "1 no"),
+    ] {
+        let headers: &'static str = Box::leak(format!("content-security-policy: script-src {policy}").into_boxed_str());
+        let (out, _) = script(&w, headers, &body("d.innerHTML = '<i onclick=\"put(1)\">'; d.firstChild.click(); d.firstChild.setAttribute('onclick', 'put(3)'); d.firstChild.click(); put('no')"));
+        assert_eq!(out.join(" "), want, "{policy}");
+    }
+}
+
+/// Base64 of the SHA-256 of a text, from what the script engine's own policy
+/// check would accept.
+fn sha256(text: &str) -> &'static str {
+    assert_eq!(text, "put(1)");
+    "qPQkqIkhHYSYvrZwPPm/aFJx73iEoztPQIUVCrZtK8c="
+}
+
+#[test]
+fn modules_pass_on_what_the_script_had() {
+    let w = echo(|r| {
+        let path = u(&r.url).path().to_owned();
+        let source = match path.as_str() {
+            "/main.js" => "import '/dep.js'; import('/late.js').catch((e) => put('late refused'))".to_owned(),
+            _ => format!("put('{path}')"),
+        };
+        reply("content-type: text/javascript\naccess-control-allow-origin: *", &source)
+    });
+    // Neither URL is listed: only the nonce lets them in.
+    let policy = "content-security-policy: script-src 'nonce-n'";
+    let (mut out, _) = script(&w, policy, &format!("{OUT}<script type=module nonce=n src=/main.js></script>"));
+    out.sort();
+    assert_eq!(out, ["/dep.js", "/late.js"]);
+    // A script without one, allowed by its URL, cannot use that of another.
+    let policy = "content-security-policy: script-src 'nonce-n' http://a.test/main.js";
+    let (out, page) = script(&w, policy, &format!("{OUT}<script type=module src=/main.js></script>"));
+    assert_eq!(out, [""], "an import fails, so nothing runs");
+    assert!(page.security.warnings().iter().any(|w| w.contains("/dep.js")));
+    // Integrity from the import map.
+    let map = r#"<script type=importmap>{"integrity":{"/dep.js":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}</script>"#;
+    let (out, _) = script(&w, "", &format!("{OUT}{map}<script type=module>import '/ok.js'</script><script type=module>import '/dep.js'; put('ran')</script>"));
+    assert_eq!(out, ["/ok.js"]);
+    // An inline module that a script inserts may use its nonce.
+    let (out, _) = script(&w, "content-security-policy: script-src 'nonce-n'", &format!("{OUT}<script nonce=n>
+        for (const nonce of ['n', 'x']) {{ const s = document.createElement('script'); s.type = 'module'; s.nonce = nonce; s.textContent = `put('module ${{nonce}}')`; document.body.append(s) }}</script>"));
+    assert_eq!(out, ["module n"]);
+}
+
+#[test]
+fn errors_of_foreign_scripts_are_muted() {
+    let w = echo(|_| reply("content-type: text/javascript\naccess-control-allow-origin: *", "\n\nthrow new Error('secret')"));
+    let listen = "<script>onerror = (m, url, line, column, e) => { put(m, url || '-', line, e); return true }</script>";
+    let load = |tag: &str| script(&w, "", &format!("{OUT}{listen}{tag}")).0;
+    assert_eq!(load("<script src=http://b.test/x.js></script>"), ["Script error. - 0"]);
+    assert_eq!(load("<script crossorigin src=http://b.test/x.js></script>"), ["Uncaught Error: secret http://b.test/x.js 3 Error: secret"]);
+    assert_eq!(load("<script src=/x.js></script>"), ["Uncaught Error: secret http://a.test/x.js 3 Error: secret"]);
+}
+
+#[test]
+fn webassembly_needs_a_source() {
+    let w = echo(|_| reply("", ""));
+    let run = |policy: &str| {
+        let headers: &'static str = Box::leak(format!("content-security-policy: script-src 'nonce-n' {policy}").into_boxed_str());
+        script(&w, headers, &format!("{OUT}<script nonce=n>
+            try {{ new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])); put('ok') }} catch (e) {{ put(e.name) }}</script>")).0.join("")
+    };
+    assert_eq!((run("").as_str(), run("'wasm-unsafe-eval'").as_str(), run("'unsafe-eval'").as_str()), ("CompileError", "ok", "ok"));
 }

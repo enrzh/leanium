@@ -11,8 +11,10 @@ use super::origin::Origin;
 pub enum CspUse {
     /// Script elements and modules.
     Script,
-    /// Event handler attributes and `javascript:` URLs.
+    /// Event handler attributes.
     ScriptAttribute,
+    /// `javascript:` URLs.
+    JavascriptUrl,
     /// Style sheets and `<style>`.
     Style,
     /// `style` attributes.
@@ -33,7 +35,7 @@ impl CspUse {
     /// The directives that govern it; the first one present decides.
     fn directives(self) -> &'static [&'static str] {
         match self {
-            CspUse::Script => &["script-src-elem", "script-src", "default-src"],
+            CspUse::Script | CspUse::JavascriptUrl => &["script-src-elem", "script-src", "default-src"],
             CspUse::ScriptAttribute => &["script-src-attr", "script-src", "default-src"],
             CspUse::Style => &["style-src-elem", "style-src", "default-src"],
             CspUse::StyleAttribute => &["style-src-attr", "style-src", "default-src"],
@@ -56,6 +58,7 @@ enum Source {
     Hash(Hash),
     UnsafeInline,
     UnsafeEval,
+    WasmUnsafeEval,
     UnsafeHashes,
     StrictDynamic,
 }
@@ -161,7 +164,7 @@ impl Policy {
     /// Whether inline code, an event handler or inline style may be used.
     pub fn allows_inline(&self, kind: CspUse, nonce: &str, text: &str) -> Result<(), String> {
         let Some((name, sources)) = self.list(kind.directives()) else { return Ok(()) };
-        let script = matches!(kind, CspUse::Script | CspUse::ScriptAttribute);
+        let script = matches!(kind, CspUse::Script | CspUse::ScriptAttribute | CspUse::JavascriptUrl);
         let element = matches!(kind, CspUse::Script | CspUse::Style);
         // 'unsafe-inline' is for old browsers when something stricter is there too.
         let stricter = |s: &Source| {
@@ -180,6 +183,13 @@ impl Policy {
     pub fn allows_eval(&self) -> bool {
         self.list(&["script-src", "default-src"])
             .is_none_or(|(_, sources)| sources.contains(&Source::UnsafeEval))
+    }
+
+    /// Whether WebAssembly may be compiled.
+    pub fn allows_wasm(&self) -> bool {
+        self.list(&["script-src", "default-src"]).is_none_or(|(_, sources)| {
+            sources.iter().any(|s| matches!(s, Source::UnsafeEval | Source::WasmUnsafeEval))
+        })
     }
 
     /// Whether `<base href>` may name this URL.
@@ -211,6 +221,7 @@ fn parse_source(token: &str) -> Option<Source> {
             "self" => Source::SelfOrigin,
             "unsafe-inline" => Source::UnsafeInline,
             "unsafe-eval" => Source::UnsafeEval,
+            "wasm-unsafe-eval" => Source::WasmUnsafeEval,
             "unsafe-hashes" => Source::UnsafeHashes,
             "strict-dynamic" => Source::StrictDynamic,
             _ if lower.starts_with("nonce-") && quoted.len() > 6 => Source::Nonce(quoted.get(6..)?.to_owned()),

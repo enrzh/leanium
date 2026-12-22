@@ -17,7 +17,7 @@ use lean_style::{
     TextTransform, Url,
 };
 
-use crate::security::{Destination, SubresourceRequest};
+use crate::security::{Destination, PageSecurity, SubresourceRequest};
 
 pub(crate) const ACCEPT_FONT: &str = "font/woff2,font/woff;q=0.9,*/*;q=0.8";
 /// Unpacked fonts that stay registered from one page of a site to the next.
@@ -352,14 +352,15 @@ pub(crate) fn register(fonts: &FontContext, origin: &str, rule: &FontFace, url: 
 /// Before a page is drawn with a context that another page has used: keeps the
 /// faces registered if the rules of this page ask for all of them too, else
 /// drops them, so that they cannot stand in for other fonts. Returns the rules
-/// that have their font.
-pub(crate) fn reuse(fonts: &FontContext, origin: &str, rules: &[FontFace]) -> Vec<usize> {
+/// that have their font. A page whose policy would refuse to fetch one of them
+/// gets none.
+pub(crate) fn reuse(fonts: &FontContext, page: &PageSecurity, origin: &str, rules: &[FontFace]) -> Vec<usize> {
     let bytes = fonts.memory_usage().registered_font_bytes;
     if bytes == 0 {
         return Vec::new();
     }
     let found = REGISTRY.with_borrow(|r| {
-        if r.origin != origin || r.bytes != bytes || bytes > KEEP {
+        if r.origin != origin || r.bytes != bytes || bytes > KEEP || !r.faces.iter().all(|k| page.allows_kept_font(&k.url)) {
             return None;
         }
         let names = |rule: &FontFace, url: &str| {

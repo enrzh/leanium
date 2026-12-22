@@ -15,12 +15,14 @@ use crate::page::{
     LoadCounts, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
 };
 use crate::scripts::{plan, run_scripts, start_fetches, ScriptInput, ScriptOutcome};
-use crate::security::{fetch_document, PageSecurity};
+use crate::security::{fetch_document, PageSecurity, ScriptContext};
 use crate::urls::parse_input_url;
 
 /// Loads pages. Sub-resources are fetched on a bounded pool of threads.
 pub struct PageLoader {
     client: Arc<Client>,
+    /// The client's cookies, for `document.cookie`.
+    cookies: Option<Arc<MemoryCookieJar>>,
 }
 
 impl Default for PageLoader {
@@ -35,11 +37,13 @@ impl PageLoader {
     /// only duplicate the bytes the image store holds. Cookies are kept in
     /// memory for as long as the loader lives.
     pub fn new() -> Self {
+        let cookies = Arc::new(MemoryCookieJar::new());
         Self::with_config(ClientConfig {
             cache_budget_bytes: 0,
-            cookie_jar: Some(Arc::new(MemoryCookieJar::new())),
+            cookie_jar: Some(cookies.clone()),
             ..ClientConfig::default()
         })
+        .with_script_cookies(cookies)
     }
 
     /// A loader with its own client built from `config`.
@@ -49,7 +53,15 @@ impl PageLoader {
 
     /// A loader that shares a client (and so its connections and cache).
     pub fn with_client(client: Arc<Client>) -> Self {
-        PageLoader { client }
+        PageLoader { client, cookies: None }
+    }
+
+    /// Lets `document.cookie` read and write this jar, which should be the one
+    /// the client was configured with. Without it, cookies set by script stay
+    /// in the page and are never sent.
+    pub fn with_script_cookies(mut self, jar: Arc<MemoryCookieJar>) -> Self {
+        self.cookies = Some(jar);
+        self
     }
 
     /// The network client.
@@ -151,7 +163,7 @@ impl PageLoader {
             let input = ScriptInput {
                 plan,
                 page_url: &final_url,
-                security: &security,
+                page: ScriptContext { security: security.clone(), cookies: self.cookies.clone() },
                 cx: &cx,
                 opts,
                 fetcher,
@@ -171,7 +183,7 @@ impl PageLoader {
             document = outcome.document;
             css.sheets = outcome.sheets;
             // Scripts can add policies, but not take any away.
-            Arc::make_mut(&mut security).add_meta(&document);
+            security = outcome.security.unwrap_or(security);
             base_url = document_base(&document, &final_url);
             if base_url != final_url && !security.allows_base(&base_url) {
                 base_url = final_url.clone();

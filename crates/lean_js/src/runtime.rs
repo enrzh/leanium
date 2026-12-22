@@ -13,10 +13,12 @@ use crate::bindings::{wrap, Templates};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, IdleState, Queues};
 use crate::ffi::{self, Entered};
-use crate::host::{FetchResponse, JsHost};
+use crate::host::{FetchResponse, JsHost, ResponseInfo, ResponseKind};
+use crate::limits::{self, JsLimits};
 use crate::modules::{self, ModuleScript};
 use crate::mutation::Mutations;
 use crate::platform::{self, JsMode};
+use crate::policy::{self, ScriptMeta};
 use crate::scripts::{self, ResourceRequest};
 use crate::state::{Hooks, Shared, State, MIN_COLLECT};
 use crate::strings::js_str;
@@ -57,6 +59,8 @@ pub struct JsConfig {
     /// Bytes script may hold in array buffers. Allocations beyond it throw a
     /// `RangeError`.
     pub max_array_buffers: usize,
+    /// Bounds on timers, nodes, strings and the like.
+    pub limits: JsLimits,
 }
 
 impl Default for JsConfig {
@@ -72,6 +76,7 @@ impl Default for JsConfig {
             viewport: (1280, 720),
             device_pixel_ratio: 1.0,
             max_array_buffers: 512 << 20,
+            limits: JsLimits::default(),
         }
     }
 }
@@ -212,6 +217,10 @@ impl JsRuntime {
         let _ = shared.interrupt.set(isolate.thread_safe_handle());
         isolate.set_promise_reject_callback(ffi::promise_rejected);
         ffi::watch_heap_limit(&mut isolate, &shared);
+        isolate.set_modify_code_generation_from_strings_callback(policy::may_generate);
+        isolate.set_allow_wasm_code_generation_callback(ffi::allow_wasm);
+        // The only thread must not block, nor serve as a clock.
+        isolate.set_allow_atomics_wait(false);
         isolate.set_host_import_module_dynamically_callback(modules::on_dynamic_import);
         isolate.set_host_initialize_import_meta_object_callback(ffi::import_meta);
 
@@ -244,13 +253,20 @@ impl JsRuntime {
     /// Runs `f` inside the context, then restores the heap limit if the script
     /// had run into it.
     fn with_scope<R>(&mut self, f: impl FnOnce(&mut v8::PinScope) -> R) -> R {
+        self.shared.state.borrow_mut().created = 0;
         let entered = Entered::new(&mut self.isolate);
         let result = {
             v8::scope_with_context!(let scope, &mut *entered.0, &self.context);
             f(scope)
         };
         let raised = self.shared.limit_raised.take();
-        if let Some(limit) = self.shared.out_of_memory.take().or(raised) {
+        let out_of_memory = self.shared.out_of_memory.take();
+        if out_of_memory.is_some() {
+            // The script may have ended before it noticed; the next one has
+            // nothing to do with it.
+            entered.0.cancel_terminate_execution();
+        }
+        if let Some(limit) = out_of_memory.or(raised) {
             entered.0.low_memory_notification();
             ffi::reset_heap_limit(entered.0, &self.shared, limit);
         }
@@ -275,27 +291,12 @@ impl JsRuntime {
     /// Never sleeps, and only checks the time between tasks; use
     /// [`JsRuntime::interrupt_handle`] to stop a script that does not return.
     pub fn run_until_idle(&mut self, budget: Duration) -> IdleState {
-        self.with_scope(|scope| {
-            let end = event_loop::now(scope) + budget.as_secs_f64() * 1e3;
-            platform::pump(scope);
-            loop {
-                if !event_loop::run_one(scope) {
-                    let now = event_loop::now(scope);
-                    let next = ffi::shared(scope).queues.borrow_mut().next_due();
-                    return match next {
-                        None => IdleState::Idle,
-                        // Became due just now.
-                        Some(at) if at <= now && now < end => continue,
-                        Some(at) => IdleState::WaitingForTimer {
-                            due_in_ms: (at - now).max(0.0),
-                        },
-                    };
-                }
-                if event_loop::now(scope) >= end {
-                    return IdleState::DeadlineReached;
-                }
+        let end = event_loop::now(&self.isolate) + budget.as_secs_f64() * 1e3;
+        loop {
+            if let Some(state) = self.with_scope(|scope| run_tasks(scope, end)) {
+                return state;
             }
-        })
+        }
     }
 
     /// Whether this runtime was made from the embedded startup snapshot. It is
@@ -320,7 +321,7 @@ impl JsRuntime {
     pub fn run_animation_frame(&mut self) {
         let origin = self.shared.time_origin.get();
         self.with_scope(|scope| {
-            let time = event_loop::now(scope) - origin;
+            let time = crate::bindings::coarse(event_loop::now(scope) - origin);
             event_loop::run_frame(scope, time);
         });
     }
@@ -335,10 +336,27 @@ impl JsRuntime {
             let Some(function) = shared.state.borrow().hooks.fetch_done.clone() else {
                 return;
             };
+            // Unknown, or answered already.
+            let Some(url) = shared.queues.borrow_mut().fetches.remove(&id) else {
+                return;
+            };
+            let info = shared.host.borrow_mut().response_info(id);
             let id = v8::Integer::new_from_unsigned(scope, id).into();
             let args: Vec<v8::Local<v8::Value>> = match result {
                 Err(reason) => vec![id, js_str(scope, &reason).into()],
                 Ok(r) => {
+                    let info = info.unwrap_or_else(|| guess_info(&shared.state.borrow().url, &url, &r.url));
+                    let kind = match info.kind {
+                        ResponseKind::Basic => "basic",
+                        ResponseKind::Cors => "cors",
+                        ResponseKind::Opaque => "opaque",
+                        ResponseKind::OpaqueRedirect => "opaqueredirect",
+                    };
+                    // Whatever the host says of an opaque response stays here.
+                    let r = match info.kind {
+                        ResponseKind::Basic | ResponseKind::Cors => r,
+                        ResponseKind::Opaque | ResponseKind::OpaqueRedirect => FetchResponse::default(),
+                    };
                     let flat: Vec<v8::Local<v8::Value>> = r
                         .headers
                         .iter()
@@ -355,6 +373,8 @@ impl JsRuntime {
                             Some(bytes) => bytes.into(),
                             None => v8::null(scope).into(),
                         },
+                        crate::strings::js_name(scope, kind).into(),
+                        v8::Boolean::new(scope, info.redirected).into(),
                     ]
                 }
             };
@@ -396,6 +416,13 @@ impl JsRuntime {
     /// task. Inline classic scripts are not listed; they have already run.
     pub fn take_resource_requests(&mut self) -> Vec<ResourceRequest> {
         std::mem::take(&mut self.shared.state.borrow_mut().requests)
+    }
+
+    /// Runs the script of a `javascript:` URL, such as that of a link the user
+    /// clicked, as a task of its own. Returns whether the content security
+    /// policy allows it; its result is dropped.
+    pub fn run_javascript_url(&mut self, url: &str) -> bool {
+        self.with_scope(|scope| scripts::queue_javascript_url(scope, url))
     }
 
     /// Reports the end of a resource: fires `load`, or `error` if it
@@ -507,6 +534,7 @@ impl JsRuntime {
                     }
                 }
             };
+            crate::html::complete(scope);
             let fire = shared
                 .state
                 .borrow()
@@ -527,8 +555,8 @@ impl JsRuntime {
                 match fire.call(tc, this, &args) {
                     Some(result) => !result.is_false(),
                     None => {
-                        let error = event_loop::caught(tc);
-                        event_loop::report(tc, error);
+                        let thrown = event_loop::caught(tc);
+                        event_loop::report(tc, thrown);
                         true
                     }
                 }
@@ -559,6 +587,8 @@ impl JsRuntime {
             state.version += 1;
             state.observers = Default::default();
             state.current_script = None;
+            state.running.clear();
+            state.source_bytes = 0;
             state.started_scripts.clear();
             state.requests.clear();
             state.pinned.clear();
@@ -712,6 +742,7 @@ pub(crate) fn new_shared(
     buffer_refused: Arc<AtomicBool>,
 ) -> Rc<Shared> {
     let mut state = State::new(document, url);
+    state.limits = config.limits;
     state.user_agent.clone_from(&config.user_agent);
     state.language.clone_from(&config.language);
     state.viewport = config.viewport;
@@ -730,6 +761,10 @@ pub(crate) fn new_shared(
         limit_raised: Cell::new(None),
         time_origin,
         from_snapshot: Cell::new(false),
+        undecorated: Cell::new(false),
+        policed: Cell::new(false),
+        reporting: Cell::new(false),
+        limits: config.limits,
     })
 }
 
@@ -768,12 +803,13 @@ fn context_from_snapshot(
         object
     };
     let _ = document;
+    policy::start(scope, context);
     let configure = hooks.configure.clone().ok_or_else(failed)?;
     shared.state.borrow_mut().hooks = hooks;
     v8::tc_scope!(let tc, scope);
     let configure = v8::Local::new(tc, configure);
     if configure.call(tc, window.into(), &[]).is_none() {
-        return Err(event_loop::caught(tc));
+        return Err(event_loop::caught(tc).error);
     }
     Ok(v8::Global::new(tc, context))
 }
@@ -817,8 +853,9 @@ pub(crate) fn new_context(scope: &mut v8::PinScope<'_, '_, ()>) -> Result<v8::Gl
         .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
         .and_then(|f| f.call(tc, window.into(), &[native.into(), window.into()]));
     if run.is_none() {
-        return Err(event_loop::caught(tc));
+        return Err(event_loop::caught(tc).error);
     }
+    policy::start(tc, context);
     Ok(v8::Global::new(tc, context))
 }
 
@@ -835,18 +872,74 @@ pub(crate) fn compile<'s>(
     source: &str,
     url: &str,
 ) -> Option<v8::Local<'s, v8::Script>> {
+    compile_with(scope, source, url, false, &ScriptMeta::default())
+}
+
+/// Runs tasks until none is due or `end` has come. `None` if one used up the
+/// heap: that has to be cleaned up before the next one.
+fn run_tasks(scope: &mut v8::PinScope, end: f64) -> Option<IdleState> {
+    platform::pump(scope);
+    loop {
+        if !event_loop::run_one(scope) {
+            let now = event_loop::now(scope);
+            let next = ffi::shared(scope).queues.borrow_mut().next_due();
+            return Some(match next {
+                None => IdleState::Idle,
+                // Became due just now.
+                Some(at) if at <= now && now < end => continue,
+                Some(at) => IdleState::WaitingForTimer {
+                    due_in_ms: (at - now).max(0.0),
+                },
+            });
+        }
+        if event_loop::now(scope) >= end {
+            return Some(IdleState::DeadlineReached);
+        }
+        if ffi::shared(scope).out_of_memory.get().is_some() {
+            return None;
+        }
+    }
+}
+
+/// Compiles a classic script. The page is told nothing about the errors of a
+/// `muted` one; `meta` is for the modules it imports.
+pub(crate) fn compile_with<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: &str,
+    url: &str,
+    muted: bool,
+    meta: &ScriptMeta,
+) -> Option<v8::Local<'s, v8::Script>> {
+    if !limits::may_compile(scope, source.len()) {
+        let message = js_str(scope, limits::TOO_MUCH_SOURCE);
+        let error = v8::Exception::range_error(scope, message);
+        scope.throw_exception(error);
+        return None;
+    }
     let source = js_str(scope, source);
     let name = js_str(scope, url).into();
+    let options = (*meta != ScriptMeta::default()).then(|| meta.to_options(scope));
     let origin = v8::ScriptOrigin::new(
-        scope, name, 0, 0, false, -1, None, false, false, false, None,
+        scope, name, 0, 0, false, -1, None, muted, false, false, options,
     );
     v8::Script::compile(scope, source, Some(&origin))
+}
+
+/// How much script may see of a response when the host does not say: what the
+/// origins of page and response suggest.
+fn guess_info(page: &str, asked: &str, got: &str) -> ResponseInfo {
+    let origin = |u: &str| url::Url::parse(u).map(|u| u.origin()).ok();
+    let same = origin(page).is_some_and(|o| Some(o) == origin(got));
+    ResponseInfo {
+        kind: if same { ResponseKind::Basic } else { ResponseKind::Cors },
+        redirected: asked.split('#').next() != got.split('#').next(),
+    }
 }
 
 fn eval(scope: &mut v8::PinScope, source: &str, url: &str) -> Result<JsValue, JsError> {
     v8::tc_scope!(let tc, scope);
     let Some(script) = compile(tc, source, url) else {
-        let mut error = event_loop::caught(tc);
+        let mut error = event_loop::caught(tc).error;
         if error.kind == JsErrorKind::Exception {
             error.kind = JsErrorKind::Compile;
         }
@@ -854,7 +947,7 @@ fn eval(scope: &mut v8::PinScope, source: &str, url: &str) -> Result<JsValue, Js
     };
     match script.run(tc) {
         Some(value) => Ok(to_value(tc, value)),
-        None => Err(event_loop::caught(tc)),
+        None => Err(event_loop::caught(tc).error),
     }
 }
 

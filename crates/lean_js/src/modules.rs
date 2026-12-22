@@ -9,9 +9,11 @@ use std::collections::{HashMap, HashSet};
 use lean_dom::NodeId;
 use url::Url;
 
-use crate::error::{JsError, JsErrorKind};
+use crate::error::JsError;
 use crate::event_loop;
 use crate::ffi;
+use crate::policy::{self, ScriptMeta};
+use crate::state::Shared;
 use crate::strings::{js_name, js_str};
 
 enum Entry {
@@ -33,8 +35,14 @@ pub(crate) struct ModuleMap {
     urls: HashMap<i32, Vec<(v8::Global<v8::Module>, String)>>,
     requests: Vec<String>,
     dynamic: Vec<Dynamic>,
+    /// Set when one of those may not have to wait for the network.
+    pub dynamic_ready: bool,
     /// `imports` of the import map: specifier or prefix ending in `/`.
     imports: Vec<(String, String)>,
+    /// `integrity` of the import map, by URL.
+    integrity: HashMap<String, String>,
+    /// How each module was fetched, which is how its imports are.
+    meta: HashMap<String, ScriptMeta>,
     inline_count: u32,
 }
 
@@ -52,12 +60,27 @@ impl ModuleMap {
         std::mem::take(&mut self.requests)
     }
 
-    /// Asks for a module unless the map knows it.
-    fn want(&mut self, url: &str) {
-        if !self.entries.contains_key(url) {
-            self.entries.insert(url.to_owned(), Entry::Fetching);
-            self.requests.push(url.to_owned());
+    /// Asks for a module unless the map knows it. `meta` is that of the
+    /// importing script, and `checked` says that the embedder has already
+    /// decided to load it.
+    fn want(&mut self, shared: &Shared, url: &str, meta: &ScriptMeta, checked: bool) {
+        if self.entries.contains_key(url) {
+            return;
         }
+        let integrity = self.integrity.get(url).map_or("", String::as_str);
+        if !checked && !policy::admit_module(shared, url, integrity, meta) {
+            let why = "refused by the content security policy".to_owned();
+            self.entries.insert(url.to_owned(), Entry::Failed(why));
+            return;
+        }
+        if !integrity.is_empty() {
+            shared.host.borrow_mut().module_integrity(url, integrity);
+        }
+        if *meta != ScriptMeta::default() {
+            self.meta.insert(url.to_owned(), meta.clone());
+        }
+        self.entries.insert(url.to_owned(), Entry::Fetching);
+        self.requests.push(url.to_owned());
     }
 
     /// Resolves a module specifier.
@@ -109,17 +132,23 @@ fn specifiers(scope: &mut v8::PinScope, module: v8::Local<v8::Module>) -> Vec<St
 
 /// Compiles a module and asks for its dependencies.
 fn compile(scope: &mut v8::PinScope, key: &str, base: &str, source: &str) -> Result<(), String> {
+    if !crate::limits::may_compile(scope, source.len()) {
+        return Err(crate::limits::TOO_MUCH_SOURCE.to_owned());
+    }
     v8::scope!(let scope, scope);
     v8::tc_scope!(let tc, scope);
+    let shared = ffi::shared(tc);
+    let meta = shared.modules.borrow().meta.get(key).cloned().unwrap_or_default();
+    let options = shared.policed.get().then(|| meta.to_options(tc));
     let text = js_str(tc, source);
     let name = js_str(tc, base).into();
-    let origin = v8::ScriptOrigin::new(tc, name, 0, 0, false, -1, None, false, false, true, None);
+    let origin = v8::ScriptOrigin::new(tc, name, 0, 0, false, -1, None, false, false, true, options);
     let mut src = v8::script_compiler::Source::new(text, Some(&origin));
     let Some(module) = v8::script_compiler::compile_module(tc, &mut src) else {
-        return Err(event_loop::caught(tc).to_string());
+        return Err(event_loop::caught(tc).error.to_string());
     };
     let wanted = specifiers(tc, module);
-    let map = &mut *ffi::shared(tc).modules.borrow_mut();
+    let map = &mut *shared.modules.borrow_mut();
     let handle = v8::Global::new(tc, module);
     map.urls
         .entry(module.get_identity_hash().get())
@@ -129,7 +158,7 @@ fn compile(scope: &mut v8::PinScope, key: &str, base: &str, source: &str) -> Res
     for specifier in wanted {
         // One that does not resolve fails when the graph is linked.
         if let Ok(url) = map.resolve(&specifier, base) {
-            map.want(&url);
+            map.want(shared, &url, &meta, false);
         }
     }
     Ok(())
@@ -143,16 +172,25 @@ pub(crate) fn add_script(
     inline: Option<&str>,
 ) -> ModuleScript {
     let shared = ffi::shared(scope);
+    let (meta, scripted) = {
+        let state = shared.state.borrow();
+        (policy::script_meta(&state, node), policy::is_scripted(&state, node))
+    };
     let key = match inline {
         None => {
-            shared.modules.borrow_mut().want(url);
+            let map = &mut *shared.modules.borrow_mut();
+            map.want(shared, url, &meta, !scripted);
             url.to_owned()
         }
         Some(source) => {
             let key = {
                 let map = &mut *shared.modules.borrow_mut();
                 map.inline_count += 1;
-                format!("inline:{}", map.inline_count)
+                let key = format!("inline:{}", map.inline_count);
+                if meta != ScriptMeta::default() {
+                    map.meta.insert(key.clone(), meta);
+                }
+                key
             };
             if let Err(message) = compile(scope, &key, url, source) {
                 let mut map = shared.modules.borrow_mut();
@@ -241,8 +279,18 @@ fn throw(scope: &mut v8::PinScope, message: &str) {
 pub(crate) fn run(scope: &mut v8::PinScope, script: &ModuleScript) -> Result<(), JsError> {
     v8::scope!(let scope, scope);
     v8::tc_scope!(let tc, scope);
+    // A module that did not arrive is an `error` event at the script element,
+    // which is up to the embedder; what goes wrong later is an exception.
+    let arrived = matches!(
+        ffi::shared(tc).modules.borrow().entries.get(&script.key),
+        Some(Entry::Ready(_))
+    );
     let Some((_, promise)) = evaluate(tc, &script.key) else {
-        return Err(event_loop::caught(tc));
+        let thrown = event_loop::caught(tc);
+        if arrived && event_loop::fire_error(tc, &thrown) {
+            return Ok(());
+        }
+        return Err(thrown.error);
     };
     let Ok(promise) = v8::Local::<v8::Promise>::try_from(promise) else {
         return Ok(());
@@ -251,9 +299,10 @@ pub(crate) fn run(scope: &mut v8::PinScope, script: &ModuleScript) -> Result<(),
         // Reported here, not as an unhandled rejection.
         promise.mark_as_handled();
         let reason = promise.result(tc);
-        let mut error = event_loop::describe(tc, reason, "Uncaught");
-        error.kind = JsErrorKind::Exception;
-        return Err(error);
+        let thrown = event_loop::describe(tc, reason, "Uncaught");
+        if !event_loop::fire_error(tc, &thrown) {
+            return Err(thrown.error);
+        }
     }
     Ok(())
 }
@@ -288,7 +337,7 @@ pub(crate) fn on_resolve<'s>(
 /// The callback behind `import(specifier)`.
 pub(crate) fn on_dynamic_import<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
-    _options: v8::Local<'s, v8::Data>,
+    options: v8::Local<'s, v8::Data>,
     referrer: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,
     _attributes: v8::Local<'s, v8::FixedArray>,
@@ -311,7 +360,12 @@ pub(crate) fn on_dynamic_import<'s, 'i>(
         let map = &mut *shared.modules.borrow_mut();
         let key = map.resolve(&specifier, &base);
         if let Ok(key) = &key {
-            map.want(key);
+            let meta = if shared.policed.get() {
+                ffi::script_meta(scope, options)
+            } else {
+                ScriptMeta::default()
+            };
+            map.want(shared, key, &meta, false);
         }
         key
     };
@@ -319,6 +373,7 @@ pub(crate) fn on_dynamic_import<'s, 'i>(
         Ok(key) => {
             let resolver = v8::Global::new(scope, resolver);
             let map = &mut *shared.modules.borrow_mut();
+            map.dynamic_ready |= !matches!(map.entries.get(&key), Some(Entry::Fetching));
             map.dynamic.push(Dynamic { key, resolver });
         }
         Err(why) => {
@@ -333,7 +388,11 @@ pub(crate) fn on_dynamic_import<'s, 'i>(
 /// Settles the `import()` calls whose graphs are complete.
 pub(crate) fn settle_dynamic(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
-    let waiting = std::mem::take(&mut shared.modules.borrow_mut().dynamic);
+    let waiting = {
+        let map = &mut *shared.modules.borrow_mut();
+        map.dynamic_ready = false;
+        std::mem::take(&mut map.dynamic)
+    };
     let mut left = Vec::new();
     for d in waiting {
         if !is_complete(scope, &d.key) {
@@ -418,7 +477,8 @@ fn meta_resolve(
     }
 }
 
-/// Reads an import map. Only `imports` is supported, not `scopes`.
+/// Reads an import map. Only `imports` and `integrity` are supported, not
+/// `scopes`.
 pub(crate) fn set_import_map(
     scope: &mut v8::PinScope,
     json: &str,
@@ -428,19 +488,9 @@ pub(crate) fn set_import_map(
     v8::tc_scope!(let tc, scope);
     let text = js_str(tc, json);
     let Some(map) = v8::json::parse(tc, text) else {
-        return Err(event_loop::caught(tc));
+        return Err(event_loop::caught(tc).error);
     };
     let Ok(map) = v8::Local::<v8::Object>::try_from(map) else {
-        return Ok(());
-    };
-    let key = js_name(tc, "imports");
-    let imports = map
-        .get(tc, key.into())
-        .and_then(|i| v8::Local::<v8::Object>::try_from(i).ok());
-    let Some(imports) = imports else {
-        return Ok(());
-    };
-    let Some(names) = imports.get_own_property_names(tc, Default::default()) else {
         return Ok(());
     };
     let base = Url::parse(base).ok();
@@ -450,20 +500,40 @@ pub(crate) fn set_import_map(
         }
         _ => Url::parse(s).ok().map(String::from),
     };
-    for i in 0..names.length() {
-        let Some(name) = names.get_index(tc, i) else {
-            continue;
-        };
-        let Some(target) = imports.get(tc, name).filter(|t| t.is_string()) else {
-            continue;
-        };
-        let name = name.to_rust_string_lossy(tc);
-        let target = target.to_rust_string_lossy(tc);
+    for (from, target) in string_entries(tc, map, "imports") {
         if let Some(target) = absolute(&target) {
-            let from = absolute(&name).unwrap_or(name);
+            let from = absolute(&from).unwrap_or(from);
             let map = &mut *ffi::shared(tc).modules.borrow_mut();
             map.imports.push((from, target));
         }
     }
+    for (url, integrity) in string_entries(tc, map, "integrity") {
+        if let Some(url) = absolute(&url) {
+            let map = &mut *ffi::shared(tc).modules.borrow_mut();
+            // The first map that names a module counts.
+            map.integrity.entry(url).or_insert(integrity);
+        }
+    }
     Ok(())
+}
+
+/// The strings in the object `map[key]`, by name.
+fn string_entries(scope: &mut v8::PinScope, map: v8::Local<v8::Object>, key: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let key = js_name(scope, key);
+    let object = map
+        .get(scope, key.into())
+        .and_then(|i| v8::Local::<v8::Object>::try_from(i).ok());
+    let Some(object) = object else { return found };
+    let Some(names) = object.get_own_property_names(scope, Default::default()) else {
+        return found;
+    };
+    for i in 0..names.length() {
+        let Some(name) = names.get_index(scope, i) else { continue };
+        let Some(value) = object.get(scope, name).filter(|v| v.is_string()) else {
+            continue;
+        };
+        found.push((name.to_rust_string_lossy(scope), value.to_rust_string_lossy(scope)));
+    }
+    found
 }

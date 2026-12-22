@@ -709,7 +709,14 @@ fn strict_cookies_stay_behind_on_links_from_other_sites() {
     assert_eq!(last(), ("/link".into(), lax));
     t.b.reload(Instant::now());
     t.settle();
-    assert_eq!(last(), ("/link".into(), all));
+    assert_eq!(last(), ("/link".into(), all.clone()));
+    // Scripts share the cookies with the network.
+    assert_eq!(t.eval("document.cookie"), all);
+    t.eval("document.cookie = 'js=1'");
+    t.open(&format!("http://localhost:{port}/sent"));
+    assert_eq!(last(), ("/sent".into(), format!("{all}; js=1")));
+    t.open(&start);
+    assert_eq!(t.eval("document.cookie"), "", "another site");
 }
 
 /// A page of coloured rows of 100 px, so that every place has a known colour.

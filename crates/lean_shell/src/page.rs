@@ -145,12 +145,12 @@ pub(crate) struct PendingFont {
 }
 
 impl LoadedImages {
-    pub(crate) fn new(store: ImageStore) -> Self {
+    pub(crate) fn new(store: ImageStore, page: &PageSecurity) -> Self {
         LoadedImages {
             store,
             by_url: HashMap::new(),
             by_node: HashMap::new(),
-            drawings: RefCell::default(),
+            drawings: RefCell::new(Drawings::new(page)),
             fonts: RefCell::default(),
         }
     }

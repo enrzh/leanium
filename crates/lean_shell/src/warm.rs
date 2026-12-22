@@ -12,7 +12,7 @@ use crate::fonts;
 use crate::images::{asset_fetcher, image_job, pick_image_source, Asset, AssetFetcher};
 use crate::options::{Budget, LoadOptions};
 use crate::pool::Job;
-use crate::security::{Destination, PageSecurity, RequestMode, SubresourceRequest};
+use crate::security::{preconnect, Destination, PageSecurity, RequestMode, SubresourceRequest};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width};
 
 /// Most hosts that are connected to on suspicion.
@@ -82,9 +82,9 @@ impl EarlyFonts {
     }
 }
 
-/// Whether to connect to a host only because the page mentions it. The rules
-/// for private networks look at requests; this is for hosts that are public by
-/// their names, or the page's own.
+/// Whether to connect to a host only because the page mentions it: if it is
+/// public by its name, or the page's own. Its address is checked as well, see
+/// [`preconnect`].
 fn may_connect(page: &Url, to: &Url) -> bool {
     if to.origin() == page.origin() {
         return true;
@@ -196,7 +196,7 @@ pub(crate) fn start(
     }
     let fetched: HashSet<_> = jobs.iter().map(|j| j.1.request.url.origin()).collect();
     for host in hosts.iter().filter(|h| !fetched.contains(&h.origin())) {
-        client.preconnect(host.as_str());
+        preconnect(client, security, host);
     }
     if jobs.is_empty() {
         return None;

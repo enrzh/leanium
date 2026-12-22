@@ -390,9 +390,9 @@ impl H2Manager {
 
     /// Open (or keep) the origin's connection in the background. For an unknown origin this is
     /// the ALPN probe; if the origin turns out to be HTTP/1.1 only, the connection is parked.
-    pub(crate) fn preconnect(&self, target: Target) {
+    pub(crate) fn preconnect(&self, target: Target, policy: AddressPolicy) {
         if let Some(inner) = self.inner() {
-            inner.ensure_connecting(&target, AddressPolicy::Any);
+            inner.ensure_connecting(&target, policy);
         }
     }
 }

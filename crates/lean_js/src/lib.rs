@@ -35,11 +35,14 @@ mod fastmap;
 mod ffi;
 mod host;
 mod html;
+mod limits;
+mod markup;
 mod modules;
 mod mutation;
 mod node;
 mod observer;
 mod platform;
+mod policy;
 mod runtime;
 mod scripts;
 mod selector;
@@ -50,7 +53,12 @@ mod web;
 
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::IdleState;
-pub use host::{ConsoleHost, DomView, FetchRequest, FetchResponse, JsHost, LogLevel};
+pub use host::{
+    ConsoleHost, ContentCheck, ContentKind, DomView, FetchCache, FetchCredentials, FetchMode, FetchOptions,
+    FetchRedirect, FetchRequest, FetchResponse, JsHost, LogLevel, ResponseInfo, ResponseKind,
+};
+pub use limits::JsLimits;
+pub use markup::estimate as estimate_markup;
 pub use modules::ModuleScript;
 pub use mutation::{MutationRecord, Mutations};
 pub use platform::JsMode;

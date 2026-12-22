@@ -41,6 +41,21 @@ fn private_addresses_are_not_contacted() {
 }
 
 #[test]
+fn preconnects_keep_to_the_addresses_allowed() {
+    let s = plain();
+    let c = Client::new(ClientConfig::default());
+    let https = s.url("/").replace("http:", "https:");
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(150));
+    c.preconnect_within(&s.url("/"), PUBLIC_ONLY);
+    c.preconnect_within(&https, PUBLIC_ONLY);
+    wait();
+    assert_eq!(s.conns(), 0);
+    c.preconnect_within(&s.url("/"), AddressPolicy::AtLeast(AddressSpace::Loopback));
+    wait();
+    assert_eq!(s.conns(), 1);
+}
+
+#[test]
 fn pooled_connections_and_cached_responses_are_checked_again() {
     let s = plain();
     let c = Client::new(ClientConfig::default());

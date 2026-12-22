@@ -325,7 +325,7 @@ fn layout_on_demand() {
 }
 
 #[test]
-fn requests_carry_no_credentials() {
+fn requests_carry_only_cookies_that_were_set() {
     let html = r#"<!doctype html><p id=p></p><script>
         document.cookie = 'secret=1';
         fetch('/echo', { method: 'POST', body: 'x', headers: { Cookie: 'secret=2', 'X-Own': 'yes' }, credentials: 'include' })
@@ -338,7 +338,9 @@ fn requests_carry_no_credentials() {
         head.starts_with("post /echo") && head.contains("x-own: yes"),
         "{head}"
     );
-    assert!(!head.contains("secret"), "{head}");
+    // What `document.cookie` set is sent, what the `Cookie` header said is not.
+    assert_eq!(head.matches("secret").count(), 1, "{head}");
+    assert!(head.contains("cookie: secret=1"), "{head}");
     assert_eq!(
         page.document.attr(by_id(&page, "p"), atoms::TITLE),
         Some("TypeError")

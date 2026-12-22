@@ -9,6 +9,7 @@ use lean_style::Url;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::Preflights;
 use super::origin::{Origin, ReferrerPolicy};
+use super::script::ScriptTables;
 
 /// Warnings kept per page.
 const MAX_WARNINGS: usize = 200;
@@ -31,6 +32,7 @@ pub struct PageSecurity {
 struct Shared {
     warnings: Mutex<Vec<String>>,
     preflights: Mutex<Preflights>,
+    script: Mutex<ScriptTables>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,9 +96,9 @@ impl PageSecurity {
         self.enforced().all(Policy::allows_eval)
     }
 
-    /// Whether any event handler attribute may be compiled.
-    pub(crate) fn allows_handlers(&self) -> bool {
-        self.enforced().all(|p| p.allows_inline(CspUse::ScriptAttribute, "", "").is_ok())
+    /// Whether scripts may compile WebAssembly.
+    pub fn allows_wasm(&self) -> bool {
+        self.enforced().all(Policy::allows_wasm)
     }
 
     fn enforced(&self) -> impl Iterator<Item = &Policy> {
@@ -128,6 +130,10 @@ impl PageSecurity {
         lock(&self.shared.preflights)
     }
 
+    pub(super) fn script_tables(&self) -> MutexGuard<'_, ScriptTables> {
+        lock(&self.shared.script)
+    }
+
     /// Adds the policies that `<meta>` elements in the head set. They count
     /// for the whole document, also for what stands before them.
     pub(crate) fn add_meta(&mut self, doc: &Document) {
@@ -149,6 +155,15 @@ impl PageSecurity {
         }
     }
 
+    /// With what `<meta>` elements have set since, if there is anything. They
+    /// can add policies, but not take any away.
+    pub(crate) fn with_meta(&self, doc: &Document) -> Option<PageSecurity> {
+        let mut new = self.clone();
+        new.add_meta(doc);
+        let what = |s: &PageSecurity| (s.policies.len(), s.referrer_policy);
+        (what(&new) != what(self)).then_some(new)
+    }
+
     pub(super) fn check_url(&self, kind: CspUse, url: &Url, subject: CspSubject) -> Result<(), String> {
         let mut blocked = Ok(());
         for policy in &self.policies {
@@ -163,8 +178,29 @@ impl PageSecurity {
         blocked
     }
 
+    /// Whether the page may use a font that another page of its site has fetched.
+    pub(crate) fn allows_kept_font(&self, url: &str) -> bool {
+        !self.origin.is_opaque() && self.would_allow(CspUse::Font, url)
+    }
+
+    /// Whether drawings in the document may have pictures inside (`data:`).
+    pub(crate) fn allows_embedded_images(&self) -> bool {
+        self.would_allow(CspUse::Image, "data:image/png,")
+    }
+
+    /// The answer of the policies without a note about it.
+    fn would_allow(&self, kind: CspUse, url: &str) -> bool {
+        let allows = |u: Url| self.enforced().all(|p| p.allows_url(kind, &u, &self.origin, CspSubject::default()).is_ok());
+        Url::parse(url).is_ok_and(allows)
+    }
+
     /// Whether inline code or style may be used. `what` names it in warnings.
     pub(crate) fn allows_inline(&self, kind: CspUse, nonce: &str, text: &str, what: &str) -> bool {
+        if what == "an inline module" && nonce.is_empty() && self.was_admitted(text) {
+            // The engine has asked before, with the nonce that is no longer
+            // in the document.
+            return true;
+        }
         let mut allowed = true;
         for policy in &self.policies {
             if let Err(directive) = policy.allows_inline(kind, nonce, text) {
@@ -246,15 +282,28 @@ impl PageSecurity {
 /// The `nonce` of an element, unless injected markup may have swallowed it
 /// (CSP3, "is element nonceable").
 pub(crate) fn element_nonce(doc: &Document, node: NodeId) -> &str {
-    let Some(nonce) = doc.attr(node, a::NONCE) else { return "" };
+    let nonce = doc.attr(node, a::NONCE).unwrap_or("");
+    if nonce.is_empty() || !is_nonceable(doc, node) {
+        return "";
+    }
+    nonce
+}
+
+/// [`element_nonce`], also if the script engine has taken it out of the
+/// document.
+pub(super) fn request_nonce(page: &PageSecurity, doc: &Document, node: NodeId) -> String {
+    match doc.attr(node, a::NONCE) {
+        Some("") if is_nonceable(doc, node) => page.hidden_nonce(node).unwrap_or_default(),
+        _ => element_nonce(doc, node).to_owned(),
+    }
+}
+
+fn is_nonceable(doc: &Document, node: NodeId) -> bool {
     let suspicious = |s: &str| {
         let s = s.to_ascii_lowercase();
         s.contains("<script") || s.contains("<style")
     };
-    if doc.attrs(node).any(|x| suspicious(doc.atom_str(x.name)) || suspicious(x.value)) {
-        return "";
-    }
-    nonce
+    !doc.attrs(node).any(|x| suspicious(doc.atom_str(x.name)) || suspicious(x.value))
 }
 
 /// A URL for messages.

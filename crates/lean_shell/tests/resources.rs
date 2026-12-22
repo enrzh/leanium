@@ -404,3 +404,33 @@ fn time_to_the_first_frame() {
         println!("{url} (first frame, document, everything) in ms: {times:?}");
     }
 }
+
+/// Fonts that a page leaves behind are kept for the next one of its site,
+/// unless that one may not use them.
+#[test]
+fn a_font_left_by_another_page_obeys_the_policy() {
+    let Some((_, impact)) = fonts() else { return };
+    let page = "<!doctype html><style>@font-face{font-family:F;src:url(/f.ttf)} span{font:40px F,monospace}</style><span id=s>Wide web text</span><script nonce=n>0</script>";
+    let server = Server::start(vec![
+        route("/free", "text/html", page),
+        route("/none", "text/html", page).header("Content-Security-Policy: font-src 'none'"),
+        route("/sandbox", "text/html", page).header("Content-Security-Policy: sandbox allow-scripts"),
+        route("/f.ttf", "font/ttf", impact),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    let visit = |path: &str, fonts: Option<FontContext>, web: bool| {
+        let mut arrived = Arrived::fetch(&client, &Navigation::to(server.url(path)), options()).unwrap();
+        let s = PageSession::open(&mut arrived, None, fonts, true, &Cancel::default()).unwrap();
+        let mut p = Live { s };
+        let end = Instant::now() + Duration::from_millis(400);
+        p.until("the font", |p| {
+            let width: f32 = p.eval("s.getBoundingClientRect().width").parse().unwrap();
+            (width < 270.0) == web && (web || Instant::now() > end)
+        });
+        p.s.close()
+    };
+    let mut kept = visit("/free", None, true);
+    for (path, web) in [("/none", false), ("/free", true), ("/sandbox", false), ("/free", true), ("/free", true)] {
+        kept = visit(path, kept, web);
+    }
+}

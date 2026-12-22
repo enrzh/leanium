@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{DomView, FetchRequest, JsError, JsHost, LogLevel};
+use lean_js::{ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo};
 use lean_layout::{layout_document, Change, LayoutResult, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point};
 use lean_style::{
@@ -280,6 +280,48 @@ pub(crate) fn refresh_sheets(services: &mut Services, cx: &StyleContext<'static>
 impl JsHost for LiveHost {
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
         self.shell.fetch(request)
+    }
+
+    // Security decisions of live pages are those of the shell host, so a
+    // page that stays open is checked exactly like one rendered once.
+    fn fetch_with(&mut self, request: FetchRequest, options: FetchOptions) -> Result<(), String> {
+        self.shell.fetch_with(request, options)
+    }
+
+    fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {
+        self.shell.response_info(id)
+    }
+
+    fn has_content_policy(&mut self) -> bool {
+        self.shell.has_content_policy()
+    }
+
+    fn meta_changed(&mut self, document: &Document) {
+        self.shell.meta_changed(document)
+    }
+
+    fn allows(&mut self, check: &ContentCheck) -> bool {
+        self.shell.allows(check)
+    }
+
+    fn element_nonce(&mut self, node: NodeId, nonce: &str) {
+        self.shell.element_nonce(node, nonce)
+    }
+
+    fn document_cookie(&mut self, url: &str) -> Option<String> {
+        self.shell.document_cookie(url)
+    }
+
+    fn set_document_cookie(&mut self, url: &str, cookie: &str) {
+        self.shell.set_document_cookie(url, cookie)
+    }
+
+    fn mutes_errors(&mut self, url: &str) -> bool {
+        self.shell.mutes_errors(url)
+    }
+
+    fn module_integrity(&mut self, url: &str, integrity: &str) {
+        self.shell.module_integrity(url, integrity)
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {

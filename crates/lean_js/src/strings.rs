@@ -34,16 +34,34 @@ pub(crate) fn with_str<R>(
     }
 }
 
-/// `ToString(value)`; `None` if that threw.
+/// Strings up to this length are never too long, which saves the look at the
+/// limit.
+const SHORT: usize = 1 << 10;
+
+/// `ToString(value)`; `None` if that threw, or if the string is longer than
+/// script may hand over.
 #[inline]
 pub(crate) fn to_js_string<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
 ) -> Option<v8::Local<'s, v8::String>> {
-    match v8::Local::<v8::String>::try_from(value) {
-        Ok(s) => Some(s),
-        Err(_) => value.to_string(scope),
+    let s = match v8::Local::<v8::String>::try_from(value) {
+        Ok(s) => s,
+        Err(_) => value.to_string(scope)?,
+    };
+    if s.length() > SHORT && s.length() > crate::ffi::shared(scope).limits.string {
+        let message = js_str(scope, "the string is too long");
+        let error = v8::Exception::range_error(scope, message);
+        scope.throw_exception(error);
+        return None;
     }
+    Some(s)
+}
+
+/// [`to_js_string`], copied out of the heap. Lone surrogates become U+FFFD.
+pub(crate) fn to_text(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> Option<String> {
+    let s = to_js_string(scope, value)?;
+    Some(s.to_rust_string_lossy(scope))
 }
 
 const NAME_SLOTS: usize = 512;

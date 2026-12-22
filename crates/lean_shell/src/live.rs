@@ -34,10 +34,9 @@ impl<'a> Live<'a> {
         Ok(Live { d: Driver::start(input)?, course: None, waiting: false, loaded: false, stirred: true, timer: None })
     }
 
-    /// Requests from now on are checked against these policies.
-    pub fn set_security(&mut self, security: &Arc<PageSecurity>) {
-        self.d.security = security.clone();
-        self.d.fetcher.set_page(security);
+    /// The policies now: scripts can add some.
+    pub fn security(&self) -> &Arc<PageSecurity> {
+        &self.d.security
     }
 
     pub fn js(&self) -> &JsRuntime {
@@ -177,10 +176,11 @@ impl<'a> Live<'a> {
         std::mem::take(&mut self.d.mutations)
     }
 
-    /// Replaces the fetch threads by fewer. Only without requests under way.
-    pub fn shrink_pool(&mut self, make: impl FnOnce() -> Fetcher<Tag>) {
+    /// Replaces the fetch threads by fewer, bound to the policies of now. Only
+    /// without requests under way.
+    pub fn shrink_pool(&mut self, make: impl FnOnce(&Arc<PageSecurity>) -> Fetcher<Tag>) {
         if self.d.in_flight == 0 {
-            self.d.fetcher = make();
+            self.d.fetcher = make(&self.d.security);
         }
     }
 

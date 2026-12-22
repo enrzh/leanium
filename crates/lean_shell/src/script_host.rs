@@ -1,13 +1,16 @@
 //! What scripts can ask of the shell: requests, the console, and questions
 //! about style and layout.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
-use lean_js::{DomView, FetchRequest, JsError, JsHost, LogLevel};
+use lean_js::{
+    ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo,
+};
 use lean_layout::{LayoutResult, Size};
 use lean_paint::FontContext;
 use lean_style::{compute_styles_with, MediaQueryList, SheetSet, StyleContext, StyleMap};
@@ -15,12 +18,16 @@ use lean_style::{compute_styles_with, MediaQueryList, SheetSet, StyleContext, St
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache};
 use crate::options::Viewport;
+use crate::security::{PageSecurity, ScriptContext};
 
 /// Different messages kept for the report.
 const MAX_MESSAGES: usize = 200;
 
 /// Lives in both the host and the script driver.
 pub(crate) struct Services {
+    /// What the document allows. Every host asks here, whether the page is
+    /// rendered once or stays open; there is none without it.
+    pub page: ScriptContext,
     pub sheets: SheetSet,
     /// [`sheet_signature`] of the document `sheets` was made from.
     pub signature: u64,
@@ -36,8 +43,9 @@ pub(crate) struct Services {
 }
 
 impl Services {
-    pub fn new(sheets: SheetSet, css: CssCache, doc: &Document) -> Services {
+    pub fn new(page: ScriptContext, sheets: SheetSet, css: CssCache, doc: &Document) -> Services {
         Services {
+            page,
             sheets,
             signature: sheet_signature(doc),
             css,
@@ -97,6 +105,10 @@ impl ShellHost {
             fonts: None,
             layout_budget,
         }
+    }
+
+    fn security(&self) -> Ref<'_, PageSecurity> {
+        Ref::map(self.services.borrow(), |s| &*s.page.security)
     }
 
     fn exhausted(&self) -> bool {
@@ -204,6 +216,50 @@ impl JsHost for ShellHost {
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
         self.services.borrow_mut().requests.push(request);
         Ok(())
+    }
+
+    fn fetch_with(&mut self, mut request: FetchRequest, options: FetchOptions) -> Result<(), String> {
+        self.security().note_options(&mut request, options)?;
+        self.fetch(request)
+    }
+
+    fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {
+        self.security().take_info(id)
+    }
+
+    fn has_content_policy(&mut self) -> bool {
+        self.security().has_policies()
+    }
+
+    fn meta_changed(&mut self, document: &Document) {
+        let page = &mut self.services.borrow_mut().page;
+        if let Some(new) = page.security.with_meta(document) {
+            page.security = Arc::new(new);
+        }
+    }
+
+    fn allows(&mut self, check: &ContentCheck) -> bool {
+        self.security().allows_content(check)
+    }
+
+    fn element_nonce(&mut self, node: NodeId, nonce: &str) {
+        self.security().set_nonce(node, nonce);
+    }
+
+    fn document_cookie(&mut self, url: &str) -> Option<String> {
+        self.services.borrow().page.cookie(url)
+    }
+
+    fn set_document_cookie(&mut self, url: &str, cookie: &str) {
+        self.services.borrow().page.set_cookie(url, cookie);
+    }
+
+    fn mutes_errors(&mut self, url: &str) -> bool {
+        self.security().mutes_errors(url)
+    }
+
+    fn module_integrity(&mut self, url: &str, integrity: &str) {
+        self.security().set_module_integrity(url, integrity);
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {

@@ -7,6 +7,8 @@
 //! * `fetch`: the one way to the network for everything but the document
 //!   itself: mixed content, policies, CORS with preflights, tainting,
 //!   cookies, private networks, MIME type checks (Fetch, Mixed Content).
+//! * `script`: answers for the script engine, and what script says about its
+//!   requests.
 //! * `navigate`: fetching the document.
 //!
 //! There is no switch that turns any of this off. Tests that need a "public"
@@ -19,6 +21,7 @@ mod integrity;
 mod navigate;
 mod origin;
 mod page;
+mod script;
 
 pub use csp::{CspSubject, CspUse, Policy};
 pub use fetch::{
@@ -26,7 +29,9 @@ pub use fetch::{
 };
 pub use integrity::integrity_matches;
 pub use navigate::Initiator;
+pub(crate) use fetch::preconnect;
 pub(crate) use navigate::fetch_document;
 pub use origin::{Origin, ReferrerPolicy};
 pub(crate) use page::element_nonce;
 pub use page::PageSecurity;
+pub(crate) use script::ScriptContext;
