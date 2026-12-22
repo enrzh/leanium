@@ -6,14 +6,15 @@ use std::collections::{HashMap, HashSet};
 use lean_dom::{atoms as a, Document, NodeKind};
 use lean_net::{Client, Response};
 use lean_style::{
-    collect_sheets, LoadedCss, MediaQueryList, SheetOptions, SheetSet, StyleContext, Stylesheet, Url,
+    collect_sheets, LoadedCss, MediaQueryList, SheetOptions, SheetSet, StyleContext, Stylesheet,
+    Url,
 };
 
 use crate::options::{Budget, LoadOptions};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{fetch_all, fetch_one, Job};
 
-const ACCEPT_CSS: &str = "text/css,*/*;q=0.1";
+pub(crate) const ACCEPT_CSS: &str = "text/css,*/*;q=0.1";
 /// Longest chain of `@import`s that is prefetched wave by wave.
 const MAX_WAVES: usize = 8;
 
@@ -44,14 +45,20 @@ fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Ve
                     continue;
                 }
                 let mut css = String::new();
-                for c in doc.children(id).filter(|&c| doc.kind(c) == Some(NodeKind::Text)) {
+                for c in doc
+                    .children(id)
+                    .filter(|&c| doc.kind(c) == Some(NodeKind::Text))
+                {
                     css.push_str(doc.text(c).unwrap_or(""));
                 }
                 urls.extend(imports_of(&css, Some(base), quirks, cx));
             }
             Some(a::LINK) if doc.is_html_element(id) => {
                 let rel = doc.attr(id, a::REL).unwrap_or("");
-                let has = |k: &str| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case(k));
+                let has = |k: &str| {
+                    rel.split_ascii_whitespace()
+                        .any(|r| r.eq_ignore_ascii_case(k))
+                };
                 let kind = doc.attr(id, a::TYPE).unwrap_or("").trim();
                 if !has("stylesheet")
                     || has("alternate")
@@ -61,7 +68,11 @@ fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Ve
                 {
                     continue;
                 }
-                if let Some(href) = doc.attr(id, a::HREF).map(str::trim).filter(|h| !h.is_empty()) {
+                if let Some(href) = doc
+                    .attr(id, a::HREF)
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                {
                     if let Ok(u) = base.join(href) {
                         urls.push(String::from(u));
                     }
@@ -75,7 +86,11 @@ fn first_wave(doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Ve
 
 /// Absolute URLs of the `@import`s that apply, parsing only if the text has one.
 fn imports_of(css: &str, base: Option<&Url>, quirks: bool, cx: &StyleContext) -> Vec<String> {
-    if !css.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"@import")) {
+    if !css
+        .as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"@import"))
+    {
         return Vec::new();
     }
     let sheet = Stylesheet::parse(
@@ -94,7 +109,7 @@ fn imports_of(css: &str, base: Option<&Url>, quirks: bool, cx: &StyleContext) ->
 }
 
 /// Decodes a fetched sheet, or says why it is unusable.
-fn decode_css(url: &str, res: Result<Response, String>) -> Result<LoadedCss, String> {
+pub(crate) fn decode_css(url: &str, res: Result<Response, String>) -> Result<LoadedCss, String> {
     let resp = res?;
     if !(200..300).contains(&resp.status) {
         return Err(format!("HTTP {}", resp.status));
@@ -121,8 +136,13 @@ pub(crate) struct CssOutcome {
     pub late_fetches: usize,
 }
 
+/// Texts of fetched sheets by URL; `None` for those that failed.
+pub(crate) type CssCache = HashMap<String, Option<LoadedCss>>;
+
 /// Fetches the sheets of `doc` in parallel waves (links first, then the
 /// `@import`s found in what came back) and builds the cascade's sheet set.
+/// Sheets already in `cache` are not fetched again. With `keep`, the texts
+/// stay there for another call after scripts have run.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_sheets(
     client: &Client,
@@ -133,6 +153,8 @@ pub(crate) fn load_sheets(
     opts: &LoadOptions,
     budget: &Budget,
     errors: &mut Vec<ResourceError>,
+    cache: &mut CssCache,
+    keep: bool,
 ) -> CssOutcome {
     let quirks = doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
     let referrer = matches!(page_url.scheme(), "http" | "https").then(|| page_url.to_string());
@@ -142,9 +164,9 @@ pub(crate) fn load_sheets(
         max_bytes: opts.max_stylesheet_bytes,
         timeout: opts.request_timeout,
         referrer: referrer.clone(),
+        custom: None,
     };
 
-    let mut cache: HashMap<String, Option<LoadedCss>> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut frontier = first_wave(doc, base, cx, quirks);
     for _ in 0..MAX_WAVES {
@@ -152,14 +174,34 @@ pub(crate) fn load_sheets(
         if frontier.is_empty() {
             break;
         }
+        let mut next = Vec::new();
+        let import_base =
+            |url: &str, css: &LoadedCss| Url::parse(css.final_url.as_deref().unwrap_or(url)).ok();
+        frontier.retain(|url| match cache.get(url) {
+            Some(known) => {
+                if let Some(css) = known {
+                    next.extend(imports_of(
+                        &css.text,
+                        import_base(url, css).as_ref(),
+                        quirks,
+                        cx,
+                    ));
+                }
+                false
+            }
+            None => true,
+        });
         let jobs: Vec<Job> = frontier.iter().cloned().map(job).collect();
         let results = fetch_all(client, &jobs, opts.workers, budget);
-        let mut next = Vec::new();
         for (url, res) in frontier.iter().zip(results) {
             match decode_css(url, res) {
                 Ok(css) => {
-                    let sheet_base = Url::parse(css.final_url.as_deref().unwrap_or(url)).ok();
-                    next.extend(imports_of(&css.text, sheet_base.as_ref(), quirks, cx));
+                    next.extend(imports_of(
+                        &css.text,
+                        import_base(url, &css).as_ref(),
+                        quirks,
+                        cx,
+                    ));
                     cache.insert(url.clone(), Some(css));
                 }
                 Err(message) => {
@@ -181,7 +223,13 @@ pub(crate) fn load_sheets(
     let late = Cell::new(0usize);
     let late_errors = RefCell::new(Vec::new());
     let loader = |url: &str| -> Option<LoadedCss> {
-        if let Some(found) = cache.borrow_mut().remove(url) {
+        let mut cache = cache.borrow_mut();
+        let found = if keep {
+            cache.get(url).cloned()
+        } else {
+            cache.remove(url)
+        };
+        if let Some(found) = found {
             return found;
         }
         late.set(late.get() + 1);
@@ -203,6 +251,34 @@ pub(crate) fn load_sheets(
         sheets,
         late_fetches: late.get(),
     }
+}
+
+/// Collects the sheets of `doc` from texts that are already here. For layout
+/// questions of a running script, which must not wait for the network.
+pub(crate) fn sheets_from_cache(doc: &Document, cx: &StyleContext, cache: &CssCache) -> SheetSet {
+    let loader = |url: &str| -> Option<LoadedCss> { cache.get(url).cloned().flatten() };
+    collect_sheets(doc, &cx.clone().with_loader(&loader))
+}
+
+/// A hash over everything `collect_sheets` reads: if it stays the same, the
+/// sheet set does too.
+pub(crate) fn sheet_signature(doc: &Document) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for id in doc.descendants(doc.root()) {
+        let tag = doc.tag(id);
+        if tag != Some(a::STYLE) && tag != Some(a::LINK) && tag != Some(a::BASE) {
+            continue;
+        }
+        for name in [a::TYPE, a::MEDIA, a::REL, a::HREF, a::DISABLED] {
+            doc.attr(id, name).hash(&mut h);
+        }
+        for c in doc.children(id) {
+            doc.text(c).hash(&mut h);
+        }
+        u8::MAX.hash(&mut h);
+    }
+    h.finish()
 }
 
 #[cfg(test)]
@@ -236,14 +312,22 @@ mod tests {
         let doc = lean_dom::parse_html(html, None);
         let base = Url::parse("https://a.test/x/").unwrap();
         let urls = first_wave(&doc, &base, &cx(), false);
-        assert_eq!(urls, vec!["https://a.test/x/a.css", "https://a.test/x/f.css"]);
+        assert_eq!(
+            urls,
+            vec!["https://a.test/x/a.css", "https://a.test/x/f.css"]
+        );
     }
 
     #[test]
     fn imports_need_a_parse_only_when_present() {
         let base = Url::parse("https://a.test/s/main.css").unwrap();
         assert!(imports_of("p { color: red }", Some(&base), false, &cx()).is_empty());
-        let got = imports_of("@IMPORT url(x.css); @import 'y.css' print;", Some(&base), false, &cx());
+        let got = imports_of(
+            "@IMPORT url(x.css); @import 'y.css' print;",
+            Some(&base),
+            false,
+            &cx(),
+        );
         assert_eq!(got, vec!["https://a.test/s/x.css"]);
     }
 

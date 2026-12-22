@@ -51,6 +51,39 @@ pub struct LoadOptions {
     pub workers: usize,
     /// Bytes of decoded pixels the image store keeps at once.
     pub image_decoded_budget: usize,
+    /// Scripts.
+    pub scripts: ScriptOptions,
+}
+
+/// Whether and how scripts run.
+#[derive(Clone, Debug)]
+pub struct ScriptOptions {
+    /// Run scripts at all. Without, `<noscript>` content is shown.
+    pub enabled: bool,
+    /// Interpreter only: no machine code is generated.
+    pub jitless: bool,
+    /// Time for running scripts, timers and waiting for what they request.
+    /// Waiting for the scripts of the page itself does not count.
+    pub budget: Duration,
+    /// Print the console and uncaught errors to stderr.
+    pub console: bool,
+    /// Size limit of one script.
+    pub max_script_bytes: usize,
+    /// Limit of the script heap; array buffers have a limit of the same size.
+    pub max_heap: usize,
+}
+
+impl Default for ScriptOptions {
+    fn default() -> Self {
+        ScriptOptions {
+            enabled: true,
+            jitless: false,
+            budget: Duration::from_millis(3000),
+            console: false,
+            max_script_bytes: 16 << 20,
+            max_heap: 512 << 20,
+        }
+    }
 }
 
 impl Default for LoadOptions {
@@ -67,6 +100,7 @@ impl Default for LoadOptions {
             overall_deadline: Duration::from_secs(30),
             workers: 8,
             image_decoded_budget: 32 << 20,
+            scripts: ScriptOptions::default(),
         }
     }
 }
@@ -120,7 +154,11 @@ impl Budget {
 
     /// Reserves a request slot. The timeout is clamped to the deadline and the
     /// size to what is left of the byte budget.
-    pub fn grant(&self, per_request: Duration, per_resource_bytes: usize) -> Result<Grant, Refused> {
+    pub fn grant(
+        &self,
+        per_request: Duration,
+        per_resource_bytes: usize,
+    ) -> Result<Grant, Refused> {
         let now = Instant::now();
         if now >= self.deadline {
             return Err(Refused::Deadline);
@@ -215,6 +253,9 @@ mod tests {
         let g = b.grant(Duration::from_secs(60), 10).unwrap();
         assert!(g.timeout <= Duration::from_millis(500));
         let b = budget(|o| o.overall_deadline = Duration::ZERO);
-        assert_eq!(b.grant(Duration::from_secs(1), 10).err(), Some(Refused::Deadline));
+        assert_eq!(
+            b.grant(Duration::from_secs(1), 10).err(),
+            Some(Refused::Deadline)
+        );
     }
 }

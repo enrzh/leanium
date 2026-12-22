@@ -52,6 +52,7 @@ pub fn stats_json(s: &StatsInput) -> String {
         .float("fetch_document", ms(t.fetch_document))
         .float("parse", ms(t.parse))
         .float("fetch_css", ms(t.fetch_css))
+        .float("scripts", ms(t.scripts))
         .float("style", ms(t.style + s.style_call))
         .float("fetch_images", ms(t.fetch_images))
         .float("layout", ms(c.timings.layout))
@@ -65,7 +66,10 @@ pub fn stats_json(s: &StatsInput) -> String {
         .uint("rules", p.counts.rules as u64)
         .uint("images", p.counts.images as u64)
         .uint("distinct_styles", style_mem.distinct_styles as u64)
-        .uint("sub_resources_requested", p.counts.resources_requested as u64)
+        .uint(
+            "sub_resources_requested",
+            p.counts.resources_requested as u64,
+        )
         .uint("css_late_fetches", p.counts.css_late_fetches as u64)
         .uint("resource_errors", p.errors.len() as u64);
     let memory = JsonObject::new()
@@ -121,6 +125,30 @@ pub fn stats_json(s: &StatsInput) -> String {
         .object("time_ms", times)
         .object("counts", counts)
         .object("memory_bytes", memory);
+    if let Some(js) = &p.scripts {
+        let mut errors = JsonObject::new();
+        for (message, count) in js.errors.iter().take(20) {
+            errors = errors.uint(message, *count as u64);
+        }
+        out = out.object(
+            "scripts",
+            JsonObject::new()
+                .uint("fetched", js.fetched as u64)
+                .uint("executed", js.executed as u64)
+                .uint("requests", js.requests as u64)
+                .float("script_ms", ms(js.script_time))
+                .uint("exceptions", js.exceptions as u64)
+                .uint("heap_used", js.heap_used as u64)
+                .uint("heap_total", js.heap_total as u64)
+                .uint("mutations", js.mutations as u64)
+                .uint("layouts_for_script", js.layouts as u64)
+                .float("layout_for_script_ms", ms(js.layout_time))
+                .uint("restyles", js.restyles as u64)
+                .boolean("timed_out", js.timed_out)
+                .boolean("out_of_memory", js.out_of_memory)
+                .object("errors", errors),
+        );
+    }
     if !c.notes.is_empty() {
         out = out.string("notes", &c.notes.join("; "));
     }

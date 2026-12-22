@@ -8,10 +8,13 @@ use lean_dom::{parse_html_with, ParseOptions};
 use lean_net::{Client, ClientConfig, Request};
 use lean_style::{compute_styles_with, StyleContext, StyleMap};
 
-use crate::css::{document_base, load_sheets};
+use crate::css::{document_base, load_sheets, sheet_signature, CssCache};
 use crate::images::load_images;
 use crate::options::{Budget, LoadOptions, Viewport};
-use crate::page::{LoadCounts, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings};
+use crate::page::{
+    LoadCounts, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
+};
+use crate::scripts::{plan, run_scripts, start_fetches, ScriptInput, ScriptOutcome};
 use crate::urls::parse_input_url;
 
 /// Loads pages. Sub-resources are fetched on a bounded pool of threads.
@@ -54,14 +57,15 @@ impl PageLoader {
     /// Loads a page: `http(s):`, `file:` or `data:` URL, or a file path.
     ///
     /// Stages: fetch the document, parse it (the HTTP charset is the encoding
-    /// hint), fetch style sheets in parallel waves, compute styles for the
+    /// hint), fetch style sheets in parallel waves, run the scripts (see
+    /// `scripts.rs`; their files travel with the sheets), compute styles for the
     /// load viewport (kept for the first [`style`] call), then fetch images
     /// in parallel. Failures of sub-resources land in [`LoadedPage::errors`];
     /// only a failing document is an `Err`.
     pub fn load(&self, input: &str, opts: &LoadOptions) -> Result<LoadedPage, PageError> {
         let started = Instant::now();
         let url = parse_input_url(input).map_err(PageError::InvalidUrl)?;
-        let budget = Budget::new(opts, started);
+        let budget = Arc::new(Budget::new(opts, started));
         let mut errors: Vec<ResourceError> = Vec::new();
         let mut timings = Timings::default();
 
@@ -88,23 +92,32 @@ impl PageLoader {
 
         // Parse.
         let t = Instant::now();
-        let document = parse_html_with(
+        let mut document = parse_html_with(
             &resp.body,
             &ParseOptions {
                 encoding_hint: resp.charset.as_deref(),
-                scripting: false,
+                scripting: opts.scripts.enabled,
             },
         );
         drop(resp);
         timings.parse = t.elapsed();
-        let base_url = document_base(&document, &final_url);
+        let mut base_url = document_base(&document, &final_url);
 
         // Style sheets.
         let vp = opts.viewport;
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(final_url.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
+        let plan = opts
+            .scripts
+            .enabled
+            .then(|| plan(&document, &base_url))
+            .flatten();
+        let fetcher = plan
+            .as_ref()
+            .map(|p| start_fetches(p, &self.client, &budget, &final_url, opts));
         let t = Instant::now();
-        let css = load_sheets(
+        let mut cache = CssCache::new();
+        let mut css = load_sheets(
             &self.client,
             &document,
             &final_url,
@@ -113,8 +126,64 @@ impl PageLoader {
             opts,
             &budget,
             &mut errors,
+            &mut cache,
+            plan.is_some(),
         );
         timings.fetch_css = t.elapsed();
+
+        // Scripts.
+        let mut scripts = None;
+        if let (Some(plan), Some(fetcher)) = (plan, fetcher) {
+            let t = Instant::now();
+            let input = ScriptInput {
+                plan,
+                page_url: &final_url,
+                cx: &cx,
+                opts,
+                fetcher,
+                sheets: css.sheets,
+                css: std::mem::take(&mut cache),
+            };
+            let result = run_scripts(document, input, &mut errors);
+            let mut outcome = result.unwrap_or_else(|failed| {
+                let (message, document) = *failed;
+                errors.push(ResourceError {
+                    url: final_url.to_string(),
+                    kind: ResourceKind::Script,
+                    message: format!("scripts did not run: {message}"),
+                });
+                ScriptOutcome::without_scripts(document)
+            });
+            document = outcome.document;
+            css.sheets = outcome.sheets;
+            base_url = document_base(&document, &final_url);
+            if outcome.signature != Some(sheet_signature(&document)) {
+                cache = outcome.css;
+                css = load_sheets(
+                    &self.client,
+                    &document,
+                    &final_url,
+                    &base_url,
+                    &cx,
+                    opts,
+                    &budget,
+                    &mut errors,
+                    &mut cache,
+                    false,
+                );
+            }
+            // SEAM: incremental restyling. `outcome.mutations` lists what the
+            // scripts changed. The styles below are computed from scratch, as
+            // none exist yet; once they are computed before the scripts (to
+            // start image requests early), pass both to `lean_style` here.
+            drop(outcome.mutations);
+            outcome.report.restyles = 1;
+            scripts = Some(outcome.report);
+            timings.scripts = t.elapsed();
+        }
+        if opts.scripts.enabled {
+            clear_noscript(&mut document);
+        }
 
         // Styles, needed here to find `background-image` URLs.
         let t = Instant::now();
@@ -154,8 +223,25 @@ impl PageLoader {
             timings,
             counts,
             errors,
+            scripts,
             styles: RefCell::new(Some((vp, styles))),
         })
+    }
+}
+
+/// Empties `<noscript>`. With scripting on, its content is one piece of text
+/// that must not show.
+fn clear_noscript(doc: &mut lean_dom::Document) {
+    let all: Vec<_> = doc
+        .descendants(doc.root())
+        .filter(|&n| doc.tag(n) == Some(lean_dom::atoms::NOSCRIPT) && doc.is_html_element(n))
+        .collect();
+    for node in all {
+        while let Some(child) = doc.first_child(node) {
+            if doc.remove(child).is_err() {
+                break;
+            }
+        }
     }
 }
 
@@ -171,7 +257,8 @@ pub fn style(page: &LoadedPage, viewport: Viewport) -> StyleMap {
             return map;
         }
     }
-    let mut cx = StyleContext::new(viewport.width, viewport.height).with_base_url(page.url.as_str());
+    let mut cx =
+        StyleContext::new(viewport.width, viewport.height).with_base_url(page.url.as_str());
     cx.device_pixel_ratio = viewport.device_pixel_ratio;
     compute_styles_with(&page.document, &cx, &page.sheets)
 }

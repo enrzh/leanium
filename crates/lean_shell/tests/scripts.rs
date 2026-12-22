@@ -1,0 +1,366 @@
+//! Pages with scripts, loaded from a local HTTP server on 127.0.0.1.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lean_dom::{atoms, NodeId};
+use lean_paint::{encode_png, FontContext, Pixmap};
+use lean_shell::{
+    capture, default_renderer, style, CaptureOptions, LoadOptions, LoadedPage, PageLoader,
+    ResourceKind, ScriptOptions, ScriptReport, Viewport,
+};
+
+/// Path, MIME type, body, delay in ms.
+type Route = (&'static str, &'static str, Vec<u8>, u64);
+type Hits = Arc<Mutex<HashMap<String, usize>>>;
+
+const JS: &str = "text/javascript";
+
+fn route(path: &'static str, mime: &'static str, body: &str) -> Route {
+    (path, mime, body.as_bytes().to_vec(), 0)
+}
+
+fn slow(path: &'static str, body: &str, delay: u64) -> Route {
+    (path, JS, body.as_bytes().to_vec(), delay)
+}
+
+fn serve(routes: Vec<Route>) -> (String, Hits) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let hits = Hits::default();
+    let (routes, counter) = (Arc::new(routes), hits.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (routes, hits) = (routes.clone(), counter.clone());
+            std::thread::spawn(move || answer(stream, &routes, &hits));
+        }
+    });
+    (origin, hits)
+}
+
+fn answer(mut stream: TcpStream, routes: &[Route], hits: &Hits) {
+    let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let head = String::from_utf8_lossy(&buf).into_owned();
+    let path = head.split_whitespace().nth(1).unwrap_or("/").to_owned();
+    *hits.lock().unwrap().entry(path.clone()).or_default() += 1;
+    let (status, mime, body) = match routes.iter().find(|r| r.0 == path) {
+        Some((_, mime, body, delay)) => {
+            std::thread::sleep(Duration::from_millis(*delay));
+            ("200 OK", *mime, body.clone())
+        }
+        None if path == "/echo" => ("200 OK", "text/plain", head.into_bytes()),
+        None => ("404 Not Found", "text/plain", b"nope".to_vec()),
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(&body);
+}
+
+fn options() -> LoadOptions {
+    LoadOptions {
+        viewport: Viewport {
+            width: 640.0,
+            height: 480.0,
+            device_pixel_ratio: 1.0,
+        },
+        ..LoadOptions::default()
+    }
+}
+
+/// Serves `html` as `/` and loads it.
+fn load_with(html: &str, mut routes: Vec<Route>, opts: &LoadOptions) -> (LoadedPage, Hits) {
+    routes.push(route("/", "text/html; charset=utf-8", html));
+    let (origin, hits) = serve(routes);
+    let page = PageLoader::new().load(&format!("{origin}/"), opts).unwrap();
+    (page, hits)
+}
+
+fn load(html: &str, routes: Vec<Route>) -> LoadedPage {
+    load_with(html, routes, &options()).0
+}
+
+fn report(page: &LoadedPage) -> &ScriptReport {
+    page.scripts.as_ref().expect("scripts ran")
+}
+
+fn by_id(page: &LoadedPage, id: &str) -> NodeId {
+    let doc = &page.document;
+    doc.descendants(doc.root())
+        .find(|&n| doc.attr(n, atoms::ID) == Some(id))
+        .unwrap_or_else(|| panic!("no #{id}"))
+}
+
+fn text(page: &LoadedPage, id: &str) -> String {
+    page.document.text_content(by_id(page, id))
+}
+
+#[test]
+fn page_built_by_scripts() {
+    let html = r#"<!doctype html><head><script src="/app.js"></script></head><body>
+        <noscript>needs scripts</noscript><div id=root></div>
+        <script>
+          mount(document.getElementById('root'));
+          setTimeout(() => add('timer'), 30);
+          fetch('/data.json').then(r => r.json()).then(d => d.items.forEach(add));
+          const xhr = new XMLHttpRequest();
+          xhr.onload = () => add('xhr ' + JSON.parse(xhr.responseText).items.length);
+          xhr.open('GET', '/data.json'); xhr.send();
+        </script></body>"#;
+    let app = r#"function mount(root) { root.innerHTML = '<h1>Built</h1><ul id=list></ul>'; }
+        function add(text) { const li = document.createElement('li'); li.textContent = text; list.append(li); }"#;
+    let routes = vec![
+        route("/app.js", JS, app),
+        route(
+            "/data.json",
+            "application/json",
+            r#"{"items":["one","two"]}"#,
+        ),
+    ];
+    let page = load(html, routes);
+    assert!(page.errors.is_empty(), "{:?}", page.errors);
+    let r = report(&page);
+    assert_eq!(r.errors, []);
+    assert_eq!((r.fetched, r.executed, r.requests), (1, 2, 2));
+    assert!(r.heap_used > 0 && r.mutations > 0 && r.script_time > Duration::ZERO);
+    let built = text(&page, "root");
+    assert!(built.starts_with("Built"), "{built}");
+    for part in ["timer", "one", "two", "xhr 2"] {
+        assert!(built.contains(part), "{built}");
+    }
+
+    let opts = options();
+    let styles = style(&page, opts.viewport);
+    let mut fonts = FontContext::new();
+    let shot = capture(
+        &page,
+        &styles,
+        default_renderer(),
+        &mut fonts,
+        &CaptureOptions {
+            viewport: opts.viewport,
+            full_page: false,
+            background: lean_paint::Color::WHITE,
+        },
+    )
+    .unwrap();
+    assert_eq!(&shot.png[1..4], b"PNG");
+    assert!(shot.png.len() > 500);
+}
+
+#[test]
+fn inserted_resources() {
+    let html = r#"<!doctype html><body><p id=p>x</p><p id=log></p><script>
+        const note = (t) => { document.getElementById('log').textContent += t + ';' };
+        const link = document.createElement('link');
+        link.rel = 'stylesheet'; link.href = '/late.css';
+        link.onload = () => note('css ' + getComputedStyle(p).color);
+        document.head.append(link);
+        const img = new Image(); img.src = '/late.png'; document.body.append(img);
+        const script = document.createElement('script');
+        script.src = '/late.js'; script.onload = () => note('js');
+        document.head.append(script);
+        const bad = document.createElement('script');
+        bad.src = '/missing.js'; bad.onerror = () => note('error');
+        document.head.append(bad);
+        addEventListener('load', () => note('load'));
+        </script></body>"#;
+    let png = encode_png(&Pixmap::new(9, 7).unwrap());
+    let routes = vec![
+        route("/late.css", "text/css", "#p { color: rgb(1, 2, 3) }"),
+        slow("/late.js", "note('ran');", 40),
+        ("/late.png", "image/png", png, 0),
+    ];
+    let (page, hits) = load_with(html, routes, &options());
+    let log = text(&page, "log");
+    assert!(log.contains("ran;js;") && log.contains("error;"), "{log}");
+    assert!(log.contains("css rgb(1, 2, 3);"), "{log}");
+    assert!(log.ends_with("load;"), "{log}");
+    assert_eq!(page.images.len(), 1);
+    let styles = style(&page, options().viewport);
+    let color = styles.get(by_id(&page, "p")).unwrap().text.color;
+    assert_eq!((color.r, color.g, color.b), (1, 2, 3));
+    for path in ["/late.css", "/late.png", "/late.js"] {
+        assert_eq!(hits.lock().unwrap().get(path), Some(&1), "{path}");
+    }
+    assert_eq!(page.errors.len(), 1, "{:?}", page.errors);
+    assert_eq!(page.errors[0].kind, ResourceKind::Script);
+}
+
+#[test]
+fn order_of_execution() {
+    let html = r#"<!doctype html><head>
+        <script>log = []; addEventListener('DOMContentLoaded', () => log.push('dcl:' + document.readyState));
+          addEventListener('load', () => { log.push('load'); document.body.id = 'b'; b.title = log.join(' ') });</script>
+        <script type=module>log.push('module')</script>
+        <script defer src="/defer1.js"></script>
+        <script defer src="/defer2.js"></script>
+        <script async src="/async.js"></script>
+        <script src="/slow.js"></script>
+        <script src="/fast.js"></script>
+        <script nomodule>log.push('nomodule')</script>
+        <script type="application/json">{"not": "script"}</script>
+        <script type="text/template"><p></script>
+        </head><body><script>log.push('inline')</script></body>"#;
+    let routes = vec![
+        slow("/defer1.js", "log.push('defer1')", 120),
+        slow("/defer2.js", "log.push('defer2')", 0),
+        slow("/async.js", "log.push('async')", 300),
+        slow("/slow.js", "log.push('slow')", 80),
+        slow("/fast.js", "log.push('fast')", 0),
+    ];
+    let page = load(html, routes);
+    let body = by_id(&page, "b");
+    assert_eq!(
+        page.document.attr(body, atoms::TITLE),
+        Some("slow fast inline module defer1 defer2 dcl:interactive async load")
+    );
+}
+
+#[test]
+fn modules() {
+    let html = r#"<!doctype html><script type=importmap>{"imports": {"lib": "/lib.js"}}</script>
+        <script type=module src="/main.js"></script><p id=out></p>"#;
+    let routes = vec![
+        route("/main.js", JS, "import { a } from './a.js'; import lib from 'lib';\
+            const { late } = await import('./late.js'); out.textContent = [a, lib, late, import.meta.url.slice(-8)].join();"),
+        route("/a.js", JS, "import lib from '/lib.js'; export const a = 'a+' + lib;"),
+        route("/lib.js", JS, "export default 'lib';"),
+        route("/late.js", JS, "export const late = 'late';"),
+    ];
+    let (page, hits) = load_with(html, routes, &options());
+    assert_eq!(report(&page).errors, []);
+    assert_eq!(text(&page, "out"), "a+lib,lib,late,/main.js");
+    assert_eq!(hits.lock().unwrap().get("/lib.js"), Some(&1));
+}
+
+#[test]
+fn errors_stay_with_their_script() {
+    let html = r#"<!doctype html><p id=p></p>
+        <script>p.textContent += 'a'; missing();</script>
+        <script>this is no script</script>
+        <script src="/missing.js"></script>
+        <script>
+          setTimeout(() => { null.x }, 0);
+          setTimeout(() => { p.textContent += 'c' }, 5);
+          p.addEventListener('click', () => { throw new TypeError('in handler') });
+          p.click(); Promise.reject(new Error('rejected'));
+          p.textContent += 'b';
+        </script>"#;
+    let page = load(html, vec![]);
+    assert_eq!(text(&page, "p"), "abc");
+    let r = report(&page);
+    assert_eq!(r.exceptions, 5, "{:?}", r.errors);
+    let all = format!("{:?}", r.errors);
+    for part in [
+        "missing is not defined",
+        "SyntaxError",
+        "in handler",
+        "rejected",
+        "of null",
+    ] {
+        assert!(all.contains(part), "{all}");
+    }
+}
+
+#[test]
+fn runaway_scripts() {
+    let html = r#"<!doctype html><p id=p>0</p>
+        <script>for (;;);</script>
+        <script>p.textContent = 'after loop'; (function f() { f() })()</script>
+        <script>try { new ArrayBuffer(1e12) } catch (e) { p.textContent += ', ' + e.name }</script>
+        <script>const all = []; for (;;) all.push(new Array(1e5).fill({}));</script>
+        <script>p.textContent += ', after heap'; setInterval(() => { p.title = Math.random() }, 1)</script>"#;
+    let mut opts = options();
+    opts.scripts = ScriptOptions {
+        budget: Duration::from_millis(2500),
+        max_heap: 48 << 20,
+        ..ScriptOptions::default()
+    };
+    let t = Instant::now();
+    let (page, _) = load_with(html, vec![], &opts);
+    assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
+    assert_eq!(text(&page, "p"), "after loop, RangeError, after heap");
+    let r = report(&page);
+    assert!(r.out_of_memory, "{r:?}");
+    assert!(r.timed_out, "{r:?}");
+}
+
+#[test]
+fn deep_trees_from_scripts() {
+    let html = r#"<!doctype html><body><p id=p></p><script>
+        let at = document.body;
+        for (let i = 0; i < 20000; i++) at = at.appendChild(document.createElement('div'));
+        at.textContent = 'deep'; p.textContent = at.offsetWidth + getComputedStyle(at).display;
+        </script>"#;
+    let page = load(html, vec![]);
+    let styles = style(&page, options().viewport);
+    assert!(styles.element_count() > 20000);
+    let doc = &page.document;
+    assert!(doc.text_content(doc.root()).contains("deep"));
+}
+
+#[test]
+fn layout_on_demand() {
+    let html = r#"<!doctype html><style>body { margin: 0 } #a { width: 50%; height: 30px }</style>
+        <div id=a></div><p id=p></p><script>
+        const r = a.getBoundingClientRect(); const first = [r.width, r.height, innerWidth];
+        a.style.width = '100px';
+        p.textContent = [...first, a.offsetWidth, getComputedStyle(a).width, matchMedia('(min-width: 600px)').matches].join();
+        </script>"#;
+    let page = load(html, vec![]);
+    assert_eq!(text(&page, "p"), "320,30,640,100,100px,true");
+    assert_eq!(report(&page).layouts, 2);
+}
+
+#[test]
+fn requests_carry_no_credentials() {
+    let html = r#"<!doctype html><p id=p></p><script>
+        document.cookie = 'secret=1';
+        fetch('/echo', { method: 'POST', body: 'x', headers: { Cookie: 'secret=2', 'X-Own': 'yes' }, credentials: 'include' })
+          .then(r => r.text()).then(t => { p.textContent = t.toLowerCase() });
+        fetch('file:///etc/hosts').catch(e => { p.title = e.name });
+        </script>"#;
+    let page = load(html, vec![]);
+    let head = text(&page, "p");
+    assert!(
+        head.starts_with("post /echo") && head.contains("x-own: yes"),
+        "{head}"
+    );
+    assert!(!head.contains("secret"), "{head}");
+    assert_eq!(
+        page.document.attr(by_id(&page, "p"), atoms::TITLE),
+        Some("TypeError")
+    );
+}
+
+#[test]
+fn without_scripts() {
+    let html = "<!doctype html><p id=p>x</p><noscript><b id=n>shown</b></noscript><script>p.textContent = 'y'</script>";
+    let mut opts = options();
+    opts.scripts.enabled = false;
+    let (page, _) = load_with(html, vec![], &opts);
+    assert!(page.scripts.is_none());
+    assert_eq!(
+        (text(&page, "p"), text(&page, "n")),
+        ("x".into(), "shown".into())
+    );
+    // V8 does not start for a page without scripts.
+    let page = load(
+        "<!doctype html><p id=p>x</p><noscript id=n>hidden</noscript>",
+        vec![],
+    );
+    assert!(page.scripts.is_none());
+    assert_eq!(text(&page, "n"), "");
+}

@@ -1,12 +1,14 @@
 //! `lean_shell`: loads a page and drives the Leanium pipeline.
 //!
 //! ```text
-//! PageLoader::load  ->  style  ->  Renderer (layout seam)  ->  capture (PNG)
+//! PageLoader::load (with scripts)  ->  style  ->  Renderer (layout seam)  ->  capture (PNG)
 //! ```
 //!
 //! * [`PageLoader::load`] fetches the document, style sheets (with `@import`s)
 //!   and images, the sub-resources in parallel on a bounded thread pool, and
 //!   returns a [`LoadedPage`].
+//!   Scripts run in between, after the whole document is parsed and the style
+//!   sheets are there (`scripts.rs`).
 //! * [`style`] gives the [`StyleMap`](lean_style::StyleMap).
 //! * [`default_renderer`] is the seam where `lean_layout` plugs in; until then
 //!   a placeholder renderer draws the title and the body text.
@@ -17,6 +19,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod computed;
 mod css;
 mod images;
 mod json;
@@ -26,6 +29,8 @@ mod page;
 mod pipeline;
 mod pool;
 mod render;
+mod script_host;
+mod scripts;
 mod stats;
 pub mod sys;
 mod urls;
@@ -33,12 +38,14 @@ mod urls;
 pub use images::pick_image_source;
 pub use json::JsonObject;
 pub use loader::{style, PageLoader};
-pub use options::{LoadOptions, Viewport};
+pub use options::{LoadOptions, ScriptOptions, Viewport};
 pub use page::{
-    LoadCounts, LoadedImage, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
+    LoadCounts, LoadedImage, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind,
+    Timings,
 };
 pub use pipeline::{capture, Capture, CaptureError, CaptureOptions, CaptureTimings, MemoryUsage};
 pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer};
+pub use scripts::ScriptReport;
 pub use stats::{stats_json, ProcessMemory, StatsInput};
 pub use urls::{
     parse_input_url, parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor,

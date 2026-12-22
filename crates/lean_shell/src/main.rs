@@ -6,12 +6,18 @@ use std::time::{Duration, Instant};
 use lean_paint::{Color, FontContext};
 use lean_shell::{
     capture, default_renderer, stats_json, style, sys, CaptureOptions, LoadOptions, PageLoader,
-    ProcessMemory, StatsInput, Viewport,
+    ProcessMemory, ScriptOptions, StatsInput, Viewport,
 };
 
-const USAGE: &str = "usage: leanium --headless --screenshot OUT.png [--width N] [--height N] [--scale F]
-               [--full-page] [--stats] [--timeout SECONDS] [--no-images] <url>
-  <url> is an http(s) URL, a file path, or a file: or data: URL.";
+const USAGE: &str =
+    "usage: leanium --headless --screenshot OUT.png [--width N] [--height N] [--scale F]
+               [--full-page] [--stats] [--timeout SECONDS] [--no-images]
+               [--no-js] [--jitless] [--js-budget-ms N] [--js-console] <url>
+  <url> is an http(s) URL, a file path, or a file: or data: URL.
+  --no-js         do not run scripts
+  --jitless       run scripts without generating machine code
+  --js-budget-ms  time for scripts and what they wait for (default 3000)
+  --js-console    print the console and script errors to stderr";
 
 struct Args {
     screenshot: Option<String>,
@@ -22,6 +28,7 @@ struct Args {
     stats: bool,
     timeout: Option<f64>,
     no_images: bool,
+    scripts: ScriptOptions,
     url: String,
 }
 
@@ -35,6 +42,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
         stats: false,
         timeout: None,
         no_images: false,
+        scripts: ScriptOptions::default(),
         url: String::new(),
     };
     let mut args = args;
@@ -57,6 +65,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--full-page" => a.full_page = true,
             "--stats" => a.stats = true,
             "--no-images" => a.no_images = true,
+            "--no-js" => a.scripts.enabled = false,
+            "--jitless" => a.scripts.jitless = true,
+            "--js-console" => a.scripts.console = true,
+            "--js-budget-ms" => {
+                let ms = number("--js-budget-ms", value("--js-budget-ms")?)?;
+                a.scripts.budget = Duration::from_secs_f64(ms.min(86_400_000.0) / 1000.0);
+            }
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => {
@@ -94,6 +109,7 @@ fn run(args: &Args) -> ExitCode {
     let mut opts = LoadOptions {
         viewport,
         load_images: !args.no_images,
+        scripts: args.scripts.clone(),
         ..LoadOptions::default()
     };
     if let Some(secs) = args.timeout {
@@ -114,7 +130,10 @@ fn run(args: &Args) -> ExitCode {
         eprintln!("leanium: warning: {e}");
     }
     if page.errors.len() > 20 {
-        eprintln!("leanium: warning: and {} more resource errors", page.errors.len() - 20);
+        eprintln!(
+            "leanium: warning: and {} more resource errors",
+            page.errors.len() - 20
+        );
     }
 
     let t = Instant::now();

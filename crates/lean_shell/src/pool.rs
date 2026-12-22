@@ -1,7 +1,7 @@
 //! A bounded pool of fetch threads.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use lean_net::{Client, NetError, Request, Response};
@@ -15,6 +15,61 @@ pub(crate) struct Job {
     pub max_bytes: usize,
     pub timeout: Duration,
     pub referrer: Option<String>,
+    /// What script chose for a request of its own; `None` is a plain GET.
+    pub custom: Option<Custom>,
+}
+
+/// Method, headers and body of a request made by script.
+pub(crate) struct Custom {
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Fetch threads that outlive a single batch: results come back one by one,
+/// tagged, while the caller does other work.
+pub(crate) struct Fetcher<T> {
+    jobs: mpsc::Sender<(T, Job)>,
+    results: mpsc::Receiver<(T, Result<Response, String>)>,
+}
+
+impl<T: Send + 'static> Fetcher<T> {
+    /// Starts `workers` threads. They end when the fetcher is dropped; a
+    /// request in flight finishes in the background and is thrown away.
+    pub fn new(client: &Arc<Client>, budget: &Arc<Budget>, workers: usize) -> Fetcher<T> {
+        let (jobs, queue) = mpsc::channel::<(T, Job)>();
+        let (tx, results) = mpsc::channel();
+        let queue = Arc::new(Mutex::new(queue));
+        for _ in 0..workers.max(1) {
+            let (client, budget, queue, tx) =
+                (client.clone(), budget.clone(), queue.clone(), tx.clone());
+            std::thread::spawn(move || loop {
+                // The lock is held while waiting, which is fine: the others
+                // wait for the same thing.
+                let next = queue.lock().map(|q| q.recv());
+                let Ok(Ok((tag, job))) = next else { break };
+                if tx.send((tag, fetch_one(&client, &job, &budget))).is_err() {
+                    break;
+                }
+            });
+        }
+        Fetcher { jobs, results }
+    }
+
+    /// Queues a request.
+    pub fn submit(&self, tag: T, job: Job) {
+        // Cannot fail while the threads wait on the queue.
+        let _ = self.jobs.send((tag, job));
+    }
+
+    /// The next result, waiting at most `wait`.
+    pub fn next(&self, wait: Duration) -> Option<(T, Result<Response, String>)> {
+        if wait.is_zero() {
+            self.results.try_recv().ok()
+        } else {
+            self.results.recv_timeout(wait).ok()
+        }
+    }
 }
 
 /// Fetches all jobs on up to `workers` threads and returns the outcomes in
@@ -65,7 +120,18 @@ pub(crate) fn fetch_one(client: &Client, job: &Job, budget: &Budget) -> Result<R
         .grant(job.timeout, job.max_bytes)
         .map_err(|r| r.message().to_owned())?;
     let mut req = Request::get(job.url.clone());
-    req.headers.push(("Accept".into(), job.accept.into()));
+    if let Some(custom) = &job.custom {
+        req.method.clone_from(&custom.method);
+        req.headers.clone_from(&custom.headers);
+        req.body.clone_from(&custom.body);
+    }
+    if !req
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+    {
+        req.headers.push(("Accept".into(), job.accept.into()));
+    }
     req.timeout = Some(grant.timeout);
     req.max_response_bytes = Some(grant.max_bytes);
     req.referrer = job.referrer.clone();

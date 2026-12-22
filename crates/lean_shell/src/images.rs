@@ -161,6 +161,7 @@ pub(crate) fn load_images(
             max_bytes: opts.max_image_bytes,
             timeout: opts.request_timeout,
             referrer: referrer.clone(),
+            custom: None,
         })
         .collect();
     let results = fetch_all(client, &jobs, opts.workers, budget);

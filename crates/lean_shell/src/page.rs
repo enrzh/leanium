@@ -10,6 +10,7 @@ use lean_paint::{ImageId, ImageStore};
 use lean_style::{SheetSet, StyleMap, Url};
 
 use crate::options::Viewport;
+use crate::scripts::ScriptReport;
 
 /// What kind of resource an error is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub enum ResourceKind {
     Stylesheet,
     /// An image.
     Image,
+    /// A script or module.
+    Script,
 }
 
 /// A sub-resource that could not be used. The page still renders.
@@ -73,6 +76,8 @@ pub struct Timings {
     pub parse: Duration,
     /// Fetching and parsing style sheets (all waves of `@import`s).
     pub fetch_css: Duration,
+    /// Running scripts, with the waits for them and what they request.
+    pub scripts: Duration,
     /// Computing styles during the load (needed to find background images).
     pub style: Duration,
     /// Fetching images and registering them.
@@ -181,6 +186,8 @@ pub struct LoadedPage {
     pub counts: LoadCounts,
     /// Sub-resources that failed.
     pub errors: Vec<ResourceError>,
+    /// What scripts did; `None` if none ran.
+    pub scripts: Option<ScriptReport>,
     /// Styles computed during the load, kept for the first [`style`](crate::style) call.
     pub(crate) styles: RefCell<Option<(Viewport, StyleMap)>>,
 }

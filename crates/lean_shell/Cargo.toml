@@ -20,6 +20,8 @@ lean_net = { path = "../lean_net" }
 lean_style = { path = "../lean_style" }
 lean_paint = { path = "../lean_paint" }
 lean_layout = { path = "../lean_layout" }
+# V8 heap with compressed pointers (a default feature of the crate).
+lean_js = { path = "../lean_js" }
 # Character encoding of style sheets (already in the tree through lean_dom).
 encoding_rs = "0.8.44"
 # Safe wrapper around getrusage for the peak-memory figure in `--stats`.
