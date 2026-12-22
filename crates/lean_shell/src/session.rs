@@ -73,7 +73,7 @@ use crate::security::{
 use crate::svg::Drawings;
 use crate::urls::parse_input_url;
 use crate::warm::{EarlyFonts, Known};
-use view::{Images, LiveHost, View};
+use view::{Images, LiveHost, Probe, View};
 
 /// The script that connects a page to its session.
 const BRIDGE: &str = include_str!("session/bridge.js");
@@ -97,9 +97,6 @@ const PLACE_PATIENCE: Duration = Duration::from_millis(2000);
 /// from one to the other, so their number is bounded; and layout takes no more
 /// than a tenth of the time.
 const PACE: (Duration, Duration) = (Duration::from_millis(100), Duration::from_millis(1000));
-/// Frames without a script that measures, until the page stops being ready for
-/// one.
-const CALM: u32 = 30;
 
 /// How a live page behaves.
 #[derive(Clone, Debug)]
@@ -786,7 +783,6 @@ impl<'a> PageSession<'a> {
             touched: None,
             states_changed: Vec::new(),
             arrived: Vec::new(),
-            calm: 0,
             fonts,
             images: Images {
                 store: ImageStore::new(opts.image_decoded_budget),
@@ -797,7 +793,7 @@ impl<'a> PageSession<'a> {
             scroll: (0.0, 0.0),
             secret: random_name(),
             messages: Vec::new(),
-            probing: false,
+            probing: None,
             probed: None,
             measuring: None,
             console: Vec::new(),
@@ -1077,13 +1073,14 @@ impl<'a> PageSession<'a> {
 
     /// Styles the page, waits a little for its images and lays it out.
     fn first_frame(&mut self, cancel: &Cancel) -> bool {
+        let followed = self.view.borrow().look.is_kept() && self.version(Probe::Gather).is_some();
         {
             let services = &mut *self.services.borrow_mut();
             let v = &mut *self.view.borrow_mut();
             self.engine.doc(|doc| {
                 if !too_deep(doc) {
                     services.refresh_sheets(&v.cx, doc);
-                    if v.look.is_kept() {
+                    if followed {
                         v.follow(doc, &services.sheets);
                     } else {
                         v.style_all(doc, &services.sheets);
@@ -1678,18 +1675,36 @@ impl<'a> PageSession<'a> {
         if same {
             return;
         }
-        self.pending.changes.push(self.engine.doc(|d| StyleChange::attribute(d, node, name)));
+        let change = self.engine.doc(|d| StyleChange::attribute(d, node, name));
+        self.before_edit();
         self.engine.edit(|d| {
             let _ = match value {
                 Some(v) => d.set_attr(node, name, v),
                 None => d.remove_attr(node, name).map(drop),
             };
         });
-        self.touched();
+        self.touched(change);
+    }
+
+    /// The document will be changed behind the back of script.
+    fn before_edit(&mut self) {
+        // The records of what script did end there.
+        if self.view.borrow().look.is_kept() {
+            self.version(Probe::Gather);
+        }
     }
 
     /// The document was changed behind the back of script.
-    fn touched(&mut self) {
+    fn touched(&mut self, change: StyleChange) {
+        let kept = {
+            let look = &mut self.view.borrow_mut().look;
+            look.tell(change.clone());
+            look.is_kept()
+        };
+        if kept {
+            self.version(Probe::Edited);
+        }
+        self.pending.changes.push(change);
         self.restate();
     }
 
@@ -1701,12 +1716,12 @@ impl<'a> PageSession<'a> {
     }
 
     /// The version of the document, as the host of the scripts sees it.
-    fn version(&mut self) -> Option<u64> {
+    fn version(&mut self, why: Probe) -> Option<u64> {
         let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) else { return None };
-        self.view.borrow_mut().probing = true;
+        self.view.borrow_mut().probing = Some(why);
         let _ = l.eval(&format!("{}.version()", b.name));
         let mut v = self.view.borrow_mut();
-        v.probing = false;
+        v.probing = None;
         v.probed.take()
     }
 
@@ -1732,9 +1747,10 @@ impl<'a> PageSession<'a> {
     }
 
     fn update(&mut self) -> bool {
-        let version = if self.view.borrow().computed { self.version() } else { None };
+        let version = if self.view.borrow().computed { self.version(Probe::Gather) } else { None };
         let pending = std::mem::take(&mut self.pending);
-        if !self.engine.doc(too_deep) {
+        let possible = !self.engine.doc(too_deep);
+        if possible {
             let scripted = self.view.borrow().computed;
             let changes = self.restyle(&pending, version);
             // New styles can bring backgrounds or show pictures that were
@@ -1761,13 +1777,6 @@ impl<'a> PageSession<'a> {
                 }
                 _ => v.lay_out(doc, sheets),
             });
-            // A page that measures every frame gets answers from the last one.
-            v.calm = if scripted { 0 } else { v.calm + 1 };
-            if v.calm > CALM {
-                v.look.forget();
-            } else if !scripted && v.look.is_kept() {
-                self.engine.doc(|doc| v.look.note(doc));
-            }
         }
         if pending.title {
             self.update_title();
@@ -1779,7 +1788,7 @@ impl<'a> PageSession<'a> {
             self.base = self.engine.doc(|d| allowed_base(d, self.page_url, &self.security));
         }
         if self.has_scripts() {
-            if let Some(current) = self.version() {
+            if let Some(current) = self.version(if possible { Probe::Fresh } else { Probe::Gather }) {
                 let mut v = self.view.borrow_mut();
                 v.style_version = Some(current);
                 v.layout_version = Some(current);

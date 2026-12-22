@@ -1,19 +1,16 @@
 //! Bringing styles and layout up to date instead of making them again.
 //!
 //! `lean_style` and `lean_layout` can do that if they are told what happened
-//! to the document. For a frame of a live page `lean_js` tells. While a script
-//! runs it does not, but that is when scripts ask for sizes, so [`Snapshot`]
-//! finds out: it notes the shape of a document, and two of them give the
-//! changes in between. That takes one walk over the document, a small part of
-//! what styling and laying it out takes.
-//!
-//! SEAM: once `DomView` lists the changes since an earlier version (with the
-//! class and id from before), [`Look::restyle`] can turn that list into
-//! `changes` and needs no [`Snapshot`]. Nothing outside of it knows.
+//! to the document. For a frame of a live page the session tells, from the
+//! mutations of `lean_js`. While a script runs and asks for sizes,
+//! [`DomView::changes_since`] does: [`Look`] remembers the version of the
+//! document that styles belong to and turns the changes since then into those
+//! that `lean_style` understands.
 
 use std::collections::{HashMap, HashSet};
 
-use lean_dom::{atoms as a, Atom, Document, NodeId, NodeKind};
+use lean_dom::{atoms as a, Atom, Document, NodeId};
+use lean_js::{DomChange, DomView};
 use lean_layout::Change;
 use lean_style::{compute_styles_with, Damage, RestyleResult, SheetSet, StyleChange, StyleContext, StyleMap};
 
@@ -22,194 +19,103 @@ pub(crate) const MANY_CHANGES: usize = 500;
 /// More changes than this are not worth looking at one by one.
 const TOO_MANY: usize = 4000;
 
-/// A fingerprint of a text. Whoever finds two texts with the same one only
-/// gets a wrong picture of the page that contains both.
-fn print_of(text: &str, seed: u64) -> u64 {
-    const K: u64 = 0x9e37_79b9_7f4a_7c15;
-    let mix = |h: u64, v: u64| {
-        let wide = u128::from(h ^ v) * u128::from(K);
-        (wide as u64) ^ (wide >> 64) as u64
-    };
-    let mut h = mix(seed ^ K, text.len() as u64 + 1);
-    let mut chunks = text.as_bytes().chunks_exact(8);
-    for c in &mut chunks {
-        h = mix(h.rotate_left(23), u64::from_le_bytes(c.try_into().unwrap_or_default()));
-    }
-    let mut last = [0; 8];
-    let rest = chunks.remainder();
-    last[..rest.len()].copy_from_slice(rest);
-    mix(h.rotate_left(23), u64::from_le_bytes(last))
+/// Where a node is now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Not in the document.
+    Gone,
+    /// In something that was inserted.
+    Fresh,
+    /// Where it was before.
+    Old,
 }
 
-/// A node as it was.
-struct Seen {
-    node: NodeId,
-    /// Position of the parent in [`Snapshot::nodes`].
-    parent: u32,
-    /// Position after the last node below this one.
-    end: u32,
-    /// Where its attributes start.
-    attrs: u32,
-    /// What sort of node: elements have their name in it.
-    what: u64,
-    /// Fingerprint of the content of a text node.
-    text: u64,
-}
-
-/// The shape of a document at some time.
-#[derive(Default)]
-pub(crate) struct Snapshot {
-    /// All nodes in the tree, in document order.
-    nodes: Vec<Seen>,
-    /// Position in `nodes` plus one, by node.
-    index: Vec<u32>,
-    attrs: Vec<(Atom, u64)>,
-    /// Classes and ids by fingerprint. `lean_style` asks for the old ones.
-    names: HashMap<u64, Box<str>>,
-}
-
-const NOWHERE: u32 = u32::MAX;
-
-impl Snapshot {
-    pub fn of(doc: &Document) -> Snapshot {
-        let mut s = Snapshot { index: vec![0; doc.node_capacity() + 1], ..Snapshot::default() };
-        s.push(doc, doc.root(), NOWHERE);
-        let mut open = vec![(doc.root(), 0u32)];
-        for node in doc.descendants(doc.root()) {
-            let parent = doc.parent(node);
-            while open.len() > 1 && open.last().map(|o| o.0) != parent {
-                s.close(&mut open);
-            }
-            let at = s.nodes.len() as u32;
-            let above = open.last().map_or(NOWHERE, |o| o.1);
-            s.push(doc, node, above);
-            if doc.first_child(node).is_some() {
-                open.push((node, at));
-            }
-        }
-        while !open.is_empty() {
-            s.close(&mut open);
-        }
-        s
-    }
-
-    fn close(&mut self, open: &mut Vec<(NodeId, u32)>) {
-        let end = self.nodes.len() as u32;
-        if let Some(n) = open.pop().and_then(|o| self.nodes.get_mut(o.1 as usize)) {
-            n.end = end;
-        }
-    }
-
-    fn push(&mut self, doc: &Document, node: NodeId, parent: u32) {
-        let (attrs, end) = (self.attrs.len() as u32, self.nodes.len() as u32 + 1);
-        let mut text = 0;
-        let what = match (doc.kind(node), doc.tag(node), doc.namespace(node)) {
-            (_, Some(tag), Some(space)) => {
-                for attr in doc.attrs(node) {
-                    let print = print_of(attr.value, attr.namespace as u64);
-                    if attr.name == a::CLASS || attr.name == a::ID {
-                        self.names.entry(print).or_insert_with(|| attr.value.into());
-                    }
-                    self.attrs.push((attr.name, print));
+/// Turns what script did into what it means for styles. The changes describe
+/// steps, the document their result: nodes can have moved on or be freed.
+/// `None` if there is too much of it, or if the root was exchanged.
+fn style_changes<'c>(doc: &Document, all: impl Iterator<Item = &'c DomChange>) -> Option<Vec<StyleChange>> {
+    let all: Vec<&DomChange> = all.collect();
+    let connected = |n: NodeId| doc.is_alive(n) && (n == doc.root() || doc.ancestors(n).last() == Some(doc.root()));
+    let mut fresh: HashSet<NodeId> = HashSet::new();
+    let mut known: HashMap<NodeId, Place> = HashMap::new();
+    for change in &all {
+        if let DomChange::Inserted { child, .. } = change {
+            if !fresh.contains(child) && connected(*child) {
+                if doc.parent(*child) == Some(doc.root()) {
+                    return None;
                 }
-                u64::from(tag.index()) << 8 | (space as u64) << 1 | 1
-            }
-            (Some(NodeKind::Text), ..) => {
-                text = print_of(doc.text(node).unwrap_or(""), 0);
-                0
-            }
-            _ => 2,
-        };
-        if let Some(slot) = self.index.get_mut(node.index()) {
-            *slot = end;
-        }
-        self.nodes.push(Seen { node, parent, end, attrs, what, text });
-    }
-
-    fn at(&self, node: NodeId) -> Option<usize> {
-        (*self.index.get(node.index())? as usize).checked_sub(1)
-    }
-
-    /// Whether the node was in the document.
-    pub fn has(&self, node: NodeId) -> bool {
-        self.at(node).is_some()
-    }
-
-    fn attrs_of(&self, i: usize) -> &[(Atom, u64)] {
-        let end = self.nodes.get(i + 1).map_or(self.attrs.len(), |n| n.attrs as usize);
-        &self.attrs[self.nodes[i].attrs as usize..end]
-    }
-
-    /// What happened between this snapshot and a later one of `doc`.
-    pub fn changes(&self, new: &Snapshot, doc: &Document) -> Vec<StyleChange> {
-        let mut out = Vec::new();
-        // By position: the nodes that are where they were, or below a node
-        // that is.
-        let (mut stayed, mut stays) = (vec![false; self.nodes.len()], vec![false; new.nodes.len()]);
-        // By position of the parent: how far its old children have been met.
-        let mut met = vec![0usize; new.nodes.len()];
-        for (i, n) in new.nodes.iter().enumerate() {
-            let above = n.parent as usize;
-            if i > 0 && !stays[above] {
-                continue;
-            }
-            let same = self.at(n.node).filter(|&o| {
-                let old = &self.nodes[o];
-                let parent = self.nodes.get(old.parent as usize).map(|p| p.node);
-                old.what == n.what && (i == 0 || parent == Some(new.nodes[above].node) && o > met[above])
-            });
-            let Some(o) = same else {
-                out.push(StyleChange::Inserted { node: n.node });
-                continue;
-            };
-            (stayed[o], stays[i]) = (true, true);
-            if i > 0 {
-                met[above] = o;
-            }
-            if self.nodes[o].text != n.text {
-                out.push(StyleChange::Text { node: n.node });
-            }
-            self.compare(new, (o, i), doc, &mut out);
-        }
-        // By position of the parent: the first child behind that stayed.
-        let mut next: Vec<Option<NodeId>> = vec![None; self.nodes.len()];
-        for (o, n) in self.nodes.iter().enumerate().skip(1).rev() {
-            let above = n.parent as usize;
-            if stayed[o] {
-                next[above] = Some(n.node);
-            } else if stayed[above] {
-                let nodes = self.nodes[o..n.end as usize].iter().map(|n| n.node).collect();
-                out.push(StyleChange::Removed { parent: self.nodes[above].node, next: next[above], nodes });
+                fresh.insert(*child);
             }
         }
-        out
     }
-
-    fn compare(&self, new: &Snapshot, (o, i): (usize, usize), doc: &Document, out: &mut Vec<StyleChange>) {
-        let (before, now) = (self.attrs_of(o), new.attrs_of(i));
-        if before == now {
-            return;
+    let mut place = |n: NodeId| {
+        *known.entry(n).or_insert_with(|| {
+            if !doc.is_alive(n) {
+                return Place::Gone;
+            }
+            let (mut top, mut new) = (n, fresh.contains(&n));
+            for up in doc.ancestors(n) {
+                new |= fresh.contains(&up);
+                top = up;
+            }
+            match () {
+                _ if top != doc.root() => Place::Gone,
+                _ if new => Place::Fresh,
+                _ => Place::Old,
+            }
+        })
+    };
+    let (mut out, mut gone) = (Vec::new(), Vec::new());
+    let mut attributes: HashSet<(NodeId, Atom)> = HashSet::new();
+    let (mut texts, mut taken) = (HashSet::new(), HashSet::new());
+    for change in all {
+        match change {
+            // Those in something new come with it.
+            DomChange::Inserted { child, .. } => {
+                let outermost = place(*child) == Place::Fresh && doc.parent(*child).is_some_and(|p| place(p) == Place::Old);
+                if outermost && taken.insert((*child, true)) {
+                    out.push(StyleChange::Inserted { node: *child });
+                }
+            }
+            DomChange::Removed { parent, child, next } => {
+                if *parent == doc.root() {
+                    return None;
+                }
+                let mut nodes = vec![*child];
+                if place(*child) == Place::Gone && doc.is_alive(*child) && taken.insert((*child, false)) {
+                    // What has left it since has a change of its own.
+                    nodes.extend(doc.descendants(*child));
+                }
+                if place(*parent) == Place::Old {
+                    out.push(StyleChange::Removed { parent: *parent, next: *next, nodes: nodes.into() });
+                } else {
+                    gone.append(&mut nodes);
+                }
+            }
+            // The first of several has the value that the styles know.
+            DomChange::Attribute { element, name, old } => {
+                if place(*element) == Place::Old && attributes.insert((*element, *name)) {
+                    let known = *name == a::CLASS || *name == a::ID;
+                    let old = old.clone().filter(|_| known);
+                    out.push(StyleChange::Attribute { node: *element, name: doc.atom_str(*name).into(), old });
+                }
+            }
+            DomChange::Text { node, .. } => {
+                if place(*node) == Place::Old && texts.insert(*node) {
+                    out.push(StyleChange::Text { node: *node });
+                }
+            }
+            DomChange::Freed { node } => gone.push(*node),
         }
-        let differs = |x: &&(Atom, u64), others: &[(Atom, u64)]| !others.contains(x);
-        let mut names: Vec<Atom> = before.iter().filter(|x| differs(x, now)).map(|x| x.0).collect();
-        names.extend(now.iter().filter(|x| differs(x, before)).map(|x| x.0));
-        names.sort_unstable_by_key(|n| n.index());
-        names.dedup();
-        for name in names {
-            let old = before.iter().find(|x| x.0 == name).and_then(|x| self.names.get(&x.1));
-            let old = old.filter(|_| name == a::CLASS || name == a::ID).cloned();
-            out.push(StyleChange::Attribute { node: new.nodes[i].node, name: doc.atom_str(name).into(), old });
+        if out.len() > TOO_MANY {
+            return None;
         }
     }
-
-    /// Bytes held.
-    pub fn memory_usage(&self) -> usize {
-        let names: usize = self.names.values().map(|t| t.len() + 32).sum();
-        self.nodes.capacity() * size_of::<Seen>()
-            + self.index.capacity() * size_of::<u32>()
-            + self.attrs.capacity() * size_of::<(Atom, u64)>()
-            + names
+    if !gone.is_empty() {
+        // Only for forgetting their styles: nothing is around them any more.
+        out.push(StyleChange::Removed { parent: doc.root(), next: None, nodes: gone.into() });
     }
+    Some(out)
 }
 
 /// What changes to a document and its styles mean for its layout. `None` if
@@ -224,6 +130,8 @@ pub(crate) fn for_layout(
         return None;
     }
     let mut changes = Change::list(changes, result);
+    // Those that `style_changes` adds for nodes that nothing is around.
+    changes.retain(|c| !matches!(c, Change::Removed { parent, .. } if *parent == doc.root()));
     changes.extend(arrived.iter().map(|n| Change::Content(*n)));
     // A drawing is one picture: whatever happens inside changes it.
     let mut drawings = HashSet::new();
@@ -252,15 +160,51 @@ pub(crate) fn for_layout(
 /// What is known about the document that styles and layout belong to.
 #[derive(Default)]
 pub(crate) struct Look {
-    /// The document that the styles belong to, if someone took a picture.
-    seen: Option<Snapshot>,
+    /// The version of the document that `told` leads to. `None` if nobody
+    /// follows it.
+    at: Option<u64>,
+    /// What happened to the document since it was styled; `None` if that is not
+    /// known.
+    told: Option<Vec<StyleChange>>,
     /// What the layout does not know yet; `None` if it needs to be made anew.
     behind: Option<Vec<Change>>,
 }
 
 impl Look {
-    /// Brings styles up to date with a document that has changed in unknown
-    /// ways. `also` are changes that do not show in the document: states.
+    /// Notes what script did since the last time.
+    pub fn gather(&mut self, view: &DomView) {
+        let Some(at) = self.at.replace(view.version) else {
+            self.told = None;
+            return;
+        };
+        if at == view.version {
+            return;
+        }
+        let new = view.changes_since(at).and_then(|all| style_changes(view.document, all));
+        self.told = match (self.told.take(), new) {
+            (Some(mut all), Some(new)) if all.len() + new.len() <= TOO_MANY => {
+                all.extend(new);
+                Some(all)
+            }
+            _ => None,
+        };
+    }
+
+    /// Notes a change that script did not make. Before it, [`gather`](Self::gather) has to be called, and after it [`goes_to`](Self::goes_to).
+    pub fn tell(&mut self, change: StyleChange) {
+        if let Some(told) = &mut self.told {
+            told.push(change);
+        }
+    }
+
+    /// The document has this version after the changes that were told.
+    pub fn goes_to(&mut self, version: u64) {
+        self.at = self.at.map(|_| version);
+    }
+
+    /// Brings styles up to date with the document as last
+    /// [gathered](Self::gather). `also` are changes that do not show in the
+    /// document: states.
     pub fn restyle(
         &mut self,
         styles: &mut Option<StyleMap>,
@@ -269,38 +213,32 @@ impl Look {
         sheets: &SheetSet,
         also: Vec<StyleChange>,
     ) {
-        let now = Snapshot::of(doc);
-        let old = self.seen.replace(now);
-        let Some(now) = &self.seen else { return };
-        if let (Some(styles), Some(old)) = (styles.as_mut(), old) {
-            let mut changes = old.changes(now, doc);
+        if let (Some(styles), Some(mut changes)) = (styles.as_mut(), self.told.replace(Vec::new())) {
             changes.extend(also);
-            if changes.len() <= TOO_MANY {
-                let result = styles.restyle(doc, cx, sheets, &changes);
-                let new = for_layout(doc, &changes, &result, &[]);
-                self.behind = match (self.behind.take(), new) {
-                    (Some(mut all), Some(new)) => {
-                        // Those from before may be about nodes that are gone.
-                        all.retain(|c| match *c {
-                            Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => now.has(n),
-                            Change::Removed { parent, .. } => now.has(parent),
-                            _ => true,
-                        });
-                        all.extend(new);
-                        Some(all).filter(|a| a.len() <= TOO_MANY)
-                    }
-                    _ => None,
-                };
-                return;
-            }
+            let result = styles.restyle(doc, cx, sheets, &changes);
+            let new = for_layout(doc, &changes, &result, &[]);
+            self.behind = match (self.behind.take(), new) {
+                (Some(mut all), Some(new)) => {
+                    // Those from before may be about nodes that are gone.
+                    all.retain(|c| match *c {
+                        Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) => is_connected(doc, n),
+                        Change::Removed { parent, .. } => is_connected(doc, parent),
+                        _ => true,
+                    });
+                    all.extend(new);
+                    Some(all).filter(|a| a.len() <= TOO_MANY)
+                }
+                _ => None,
+            };
+            return;
         }
         *styles = Some(compute_styles_with(doc, cx, sheets));
         self.behind = None;
     }
 
-    /// Whether a document was noted down.
+    /// Whether the document is followed.
     pub fn is_kept(&self) -> bool {
-        self.seen.is_some()
+        self.at.is_some()
     }
 
     /// Takes the changes the layout has to be told, as it will be up to date
@@ -319,10 +257,10 @@ impl Look {
         self.behind = None;
     }
 
-    /// The styles were brought up to date with `doc` by someone else, and so
-    /// was the layout.
-    pub fn note(&mut self, doc: &Document) {
-        *self = Look { seen: Some(Snapshot::of(doc)), behind: Some(Vec::new()) };
+    /// Styles and layout were brought up to date with this version of the
+    /// document by someone else.
+    pub fn note(&mut self, version: u64) {
+        *self = Look { at: Some(version), told: Some(Vec::new()), behind: Some(Vec::new()) };
     }
 
     /// The styles were changed by someone else.
@@ -332,82 +270,78 @@ impl Look {
 
     /// Bytes held.
     pub fn memory_usage(&self) -> usize {
-        self.seen.as_ref().map_or(0, |s| s.memory_usage())
+        let told = self.told.as_ref().map_or(0, |t| t.capacity() * size_of::<StyleChange>());
+        told + self.behind.as_ref().map_or(0, |b| b.capacity() * size_of::<Change>())
     }
+}
+
+fn is_connected(doc: &Document, node: NodeId) -> bool {
+    doc.is_alive(node) && doc.ancestors(node).last() == Some(doc.root())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lean_js::{JsConfig, JsHost, JsRuntime, LogLevel};
     use lean_layout::{layout_document, LayoutResult, NoImages, Size};
     use lean_paint::FontContext;
     use lean_style::collect_sheets;
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     const PAGE: &str = "<style>
         .a{color:red;padding:3px} .b{display:flex} .c>i{font-weight:700;margin:4px} #x~p{height:30px}
         li:nth-child(2n){height:9px} .a .b{width:50%} [title]{border:2px solid} p:empty{height:5px}
         .box{container-type:inline-size;width:300px} .c .box{width:120px} @container (max-width:200px){.a{height:44px}}
         .d{display:none} .e{float:left;width:40px} p+p{margin-top:7px} .f{position:absolute;top:3px}
+        li:last-child{padding-left:5px} i:first-child{padding-top:2px}
         </style><main id=m><p class=a>one</p><p>two <i>three</i></p><ul><li>1<li>2<li>3</ul><div class=box><p>q</p></div></main>";
 
-    struct Dice(u64);
-    impl Dice {
-        fn roll(&mut self, n: usize) -> usize {
-            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-            ((self.0 >> 33) as usize) % n.max(1)
+    /// Changes at random, through everything that script has for it; now and
+    /// then it asks for a style or a size.
+    const SCRIPT: &str = r"(seed => {
+        let state = BigInt(seed);
+        const roll = n => {
+            state = (state * 6364136223846793005n + 1442695040888963407n) & 0xffffffffffffffffn;
+            return Number(state >> 33n) % Math.max(n, 1);
+        };
+        const root = document.querySelector('main');
+        const all = () => [...root.querySelectorAll('*')];
+        const element = () => { const e = [root, ...all()]; return e[roll(e.length)]; };
+        const any = () => { const e = element(); return e.childNodes[roll(e.childNodes.length)] ?? e; };
+        const kept = [];
+        const make = () => {
+            const e = document.createElement(['p', 'div', 'i', 'li', 'span'][roll(5)]);
+            e.append('new');
+            return e;
+        };
+        const change = () => {
+            switch (roll(13)) {
+                case 0: case 1: element().className = ['a', 'b', 'c', 'd', 'e', 'f', 'box', 'a b', 'c box', ''][roll(10)]; break;
+                case 2: {
+                    const [e, name] = [element(), ['id', 'title', 'style'][roll(3)]];
+                    if (e === root) break;
+                    if (roll(2)) e.removeAttribute(name); else e.setAttribute(name, name === 'style' ? 'height:21px' : 'x');
+                    break;
+                }
+                case 3: { const n = any(); if (n !== root) { n.remove(); if (roll(2)) kept.push(n); } break; }
+                case 4: { const [n, to] = [any(), element()]; if (n !== root && !n.contains(to)) to.insertBefore(n, to.childNodes[roll(3)] ?? null); break; }
+                case 5: { const n = any(); if (n.nodeType === 3) n.data = ['', 'x', 'some longer words here'][roll(3)]; break; }
+                case 6: { const e = element(); if (e !== root) e.innerHTML = '<p class=a>in <i>it</i></p><p>two</p>'; break; }
+                case 7: { const f = document.createDocumentFragment(); f.append(make(), 'text', make()); element().append(f); break; }
+                case 8: { const e = kept.pop(); if (e) element().prepend(e); break; }
+                // Built up in the document, and changed while out of it.
+                case 9: { const e = make(); element().append(e); e.append(make()); e.className = 'c'; e.firstChild.remove(); break; }
+                case 10: { const e = kept[0]; if (e?.nodeType === 1) { e.append(make()); e.className = 'a'; e.firstChild?.remove(); } break; }
+                case 11: { const e = element(); if (e !== root) e.replaceWith(make()); break; }
+                default: element().appendChild(make());
+            }
+        };
+        for (let step = 0; step < 40; step++) {
+            if (roll(3)) root.offsetWidth; else getComputedStyle(root).color;
+            for (let i = roll(5); i >= 0; i--) change();
         }
-    }
-
-    fn change(doc: &mut Document, d: &mut Dice) {
-        let root = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("main")).unwrap();
-        let all: Vec<NodeId> = doc.descendants(root).collect();
-        let any = |d: &mut Dice| if all.is_empty() { root } else { all[d.roll(all.len())] };
-        let elements: Vec<NodeId> =
-            std::iter::once(root).chain(all.iter().copied().filter(|&n| doc.is_element(n))).collect();
-        let element = |d: &mut Dice| elements[d.roll(elements.len())];
-        match d.roll(8) {
-            0 | 1 => {
-                let classes = ["a", "b", "c", "d", "e", "f", "box", "a b", "c box", ""];
-                let _ = doc.set_attr(element(d), "class", classes[d.roll(classes.len())]);
-            }
-            2 => {
-                let (names, e) = (["id", "title", "style"], element(d));
-                let name = names[d.roll(3)];
-                if d.roll(2) == 0 {
-                    let _ = doc.remove_attr(e, name);
-                } else {
-                    let _ = doc.set_attr(e, name, if name == "style" { "height:21px" } else { "x" });
-                }
-            }
-            3 => {
-                let n = any(d);
-                if n != root {
-                    let _ = if d.roll(2) == 0 { doc.remove(n) } else { doc.detach(n) };
-                }
-            }
-            4 => {
-                // Moves something.
-                let (n, to) = (any(d), element(d));
-                if n != root && n != to && !doc.ancestors(to).any(|a| a == n) {
-                    let _ = doc.detach(n);
-                    let _ = doc.append_child(to, n);
-                }
-            }
-            5 => {
-                let n = any(d);
-                if doc.is_text(n) {
-                    let _ = doc.set_text(n, ["", "x", "some longer words here"][d.roll(3)]);
-                }
-            }
-            _ => {
-                let tag = ["p", "div", "i", "li", "span"][d.roll(5)];
-                let (new, to) = (doc.create_element(tag), element(d));
-                let text = doc.create_text("new");
-                let _ = doc.append_child(new, text);
-                let _ = doc.append_child(to, new);
-            }
-        }
-    }
+    })";
 
     /// A style without the number of its container, which has no meaning.
     fn plain(styles: &StyleMap, node: NodeId) -> Option<String> {
@@ -416,86 +350,110 @@ mod tests {
         Some(format!("{a}{}", b.trim_start_matches(|c: char| c.is_ascii_digit())))
     }
 
-    #[test]
-    fn following_equals_starting_over() {
-        let fonts = FontContext::new();
-        let size = Size::new(500.0, 400.0);
-        for seed in 0..60 {
-            let mut d = Dice(seed * 7919 + 1);
-            let mut doc = lean_dom::parse_html(PAGE.as_bytes(), None);
+    /// Follows the document like the hosts of the shell, and starts over each
+    /// time to compare.
+    struct Check {
+        look: Look,
+        styles: Option<StyleMap>,
+        layout: Option<LayoutResult>,
+        fonts: FontContext,
+        seed: usize,
+        /// Questions, and those that were answered by an update.
+        counts: Rc<RefCell<(usize, usize)>>,
+        /// A panic would not get through the engine.
+        wrong: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Check {
+        fn check(&mut self, view: &DomView, with_layout: bool) {
+            let (doc, fonts) = (view.document, &self.fonts);
+            let size = Size::new(500.0, 400.0);
             let cx = StyleContext::new(500.0, 400.0);
-            let sheets = collect_sheets(&doc, &cx);
-            let (mut look, mut styles, mut layout) = (Look::default(), None, None::<LayoutResult>);
-            let settle = |doc: &Document, styles: &mut StyleMap, layout: &mut LayoutResult| {
+            let sheets = collect_sheets(doc, &cx);
+            let settle = |styles: &mut StyleMap, layout: &mut LayoutResult| {
                 lean_layout::settle_containers(
                     layout,
                     styles,
-                    &fonts,
+                    fonts,
                     |s, sizes| s.resize_containers(doc, &cx, &sheets, sizes),
                     |l, s, c| {
-                        l.update(doc, s, &fonts, &NoImages, c);
+                        l.update(doc, s, fonts, &NoImages, c);
                     },
                 );
             };
-            for step in 0..40 {
-                look.restyle(&mut styles, &doc, &cx, &sheets, Vec::new());
-                let map = styles.as_mut().unwrap();
-                // Now and then only styles are asked for, unless they need
-                // the layout.
-                if step == 0 || d.roll(3) > 0 || map.has_containers() {
-                    match (look.for_layout(), &mut layout) {
-                        (Some(changes), Some(l)) => {
-                            l.update(&doc, map, &fonts, &NoImages, &changes);
-                        }
-                        (_, l) => *l = Some(layout_document(&doc, map, &fonts, &NoImages, size)),
-                    }
-                    let l = layout.as_mut().unwrap();
-                    settle(&doc, map, l);
-                    let mut new = compute_styles_with(&doc, &cx, &sheets);
-                    let mut page = layout_document(&doc, &new, &fonts, &NoImages, size);
-                    settle(&doc, &mut new, &mut page);
-                    for n in doc.descendants(doc.root()).filter(|&n| doc.is_element(n)) {
-                        assert!(plain(map, n) == plain(&new, n), "style of {n:?}, seed {seed}, step {step}");
-                        let (a, b) = (l.node_rect(n), page.node_rect(n));
-                        let near = match (a, b) {
-                            (Some(a), Some(b)) => [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
-                                .iter()
-                                .all(|v| v.abs() < 0.02),
-                            (a, b) => a.is_none() && b.is_none(),
-                        };
-                        assert!(near, "{a:?} is not {b:?}: {:?}, seed {seed}, step {step}", doc.tag_name(n));
-                    }
+            self.look.gather(view);
+            let mut counts = self.counts.borrow_mut();
+            counts.0 += 1;
+            counts.1 += usize::from(self.look.told.is_some());
+            self.look.restyle(&mut self.styles, doc, &cx, &sheets, Vec::new());
+            let map = self.styles.as_mut().unwrap();
+            if !with_layout && !map.has_containers() {
+                return;
+            }
+            match (self.look.for_layout(), &mut self.layout) {
+                (Some(changes), Some(l)) => {
+                    l.update(doc, map, fonts, &NoImages, &changes);
                 }
-                for _ in 0..=d.roll(5) {
-                    change(&mut doc, &mut d);
+                (_, l) => *l = Some(layout_document(doc, map, fonts, &NoImages, size)),
+            }
+            let l = self.layout.as_mut().unwrap();
+            settle(map, l);
+            let mut new = compute_styles_with(doc, &cx, &sheets);
+            let mut page = layout_document(doc, &new, fonts, &NoImages, size);
+            settle(&mut new, &mut page);
+            for n in doc.descendants(doc.root()).filter(|&n| doc.is_element(n)) {
+                let at = format!("{:?} {n:?}, seed {}, question {}", doc.tag_name(n), self.seed, counts.0);
+                let mut wrong = self.wrong.borrow_mut();
+                if plain(map, n) != plain(&new, n) {
+                    wrong.push(format!("style of {at}"));
+                }
+                let (a, b) = (l.node_rect(n), page.node_rect(n));
+                let near = match (a, b) {
+                    (Some(a), Some(b)) => [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+                        .iter()
+                        .all(|v| v.abs() < 0.02),
+                    (a, b) => a.is_none() && b.is_none(),
+                };
+                if !near {
+                    wrong.push(format!("{a:?} is not {b:?}: {at}"));
                 }
             }
         }
     }
 
+    impl JsHost for Check {
+        fn log(&mut self, _: LogLevel, _: &str) {}
+
+        fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+            self.check(view, true);
+            let r = self.layout.as_ref()?.node_rect(node)?;
+            Some([r.x, r.y, r.width, r.height].map(f64::from))
+        }
+        fn computed_style(&mut self, view: &DomView, _: NodeId, _: &str) -> Option<String> {
+            self.check(view, false);
+            Some(String::new())
+        }
+    }
+
     #[test]
-    fn differences_are_found() {
-        let doc = lean_dom::parse_html(b"<p id=a class='x y'>1</p><b>2</b><i>3</i><u>4</u>", None);
-        let first = Snapshot::of(&doc);
-        assert!(first.changes(&Snapshot::of(&doc), &doc).is_empty());
-        let mut doc = doc;
-        let find = |doc: &Document, tag: &str| doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some(tag)).unwrap();
-        let (p, b, i, u) = (find(&doc, "p"), find(&doc, "b"), find(&doc, "i"), find(&doc, "u"));
-        doc.set_attr(p, "class", "z").unwrap();
-        doc.set_attr(p, "title", "t").unwrap();
-        doc.remove(b).unwrap();
-        let _ = i;
-        let changes = first.changes(&Snapshot::of(&doc), &doc);
-        let class = |c: &StyleChange| matches!(c, StyleChange::Attribute { name, old, .. } if &**name == "class" && old.as_deref() == Some("x y"));
-        assert_eq!(changes.len(), 3, "{changes:?}");
-        assert!(changes.iter().any(class), "{changes:?}");
-        assert!(changes.iter().any(|c| matches!(c, StyleChange::Removed { next, nodes, .. } if *next == Some(i) && nodes.len() == 2)));
-        // The last one to the front.
-        let before = Snapshot::of(&doc);
-        let body = doc.parent(p).unwrap();
-        doc.detach(u).unwrap();
-        doc.insert_before(body, u, Some(p)).unwrap();
-        let changes = before.changes(&Snapshot::of(&doc), &doc);
-        assert!(changes.iter().any(|c| matches!(c, StyleChange::Inserted { .. })), "{changes:?}");
+    fn following_equals_starting_over() {
+        let (counts, wrong) = (Rc::new(RefCell::new((0, 0))), Rc::new(RefCell::new(Vec::new())));
+        for seed in 0..60 {
+            let doc = lean_dom::parse_html(PAGE.as_bytes(), None);
+            let host = Check {
+                look: Look::default(),
+                styles: None,
+                layout: None,
+                fonts: FontContext::new(),
+                seed,
+                counts: counts.clone(),
+                wrong: wrong.clone(),
+            };
+            let mut js = JsRuntime::new(JsConfig::default(), Box::new(host), doc, "https://a.test/").unwrap();
+            js.eval(&format!("({SCRIPT})({})", seed * 7919 + 1), "test").unwrap();
+            assert!(wrong.borrow().is_empty(), "{:#?}", wrong.borrow());
+        }
+        let (all, followed) = *counts.borrow();
+        assert!(all >= 60 * 30 && followed >= all - 60, "{followed} of {all}");
     }
 }

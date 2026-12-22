@@ -998,6 +998,7 @@ impl PageSession<'_> {
         }
         // Keep the text node: script may hold on to it.
         let first = self.engine.doc(|d| d.children(node).find(|&c| d.is_text(c)));
+        self.before_edit();
         let text = self.engine.edit(|d| match first {
             Some(t) => d.set_text(t, value).ok().map(|()| t),
             None => {
@@ -1006,9 +1007,8 @@ impl PageSession<'_> {
             }
         });
         if let Some(t) = text {
-            self.pending.changes.push(lean_style::StyleChange::Text { node: t });
+            self.touched(lean_style::StyleChange::Text { node: t });
         }
-        self.touched();
     }
 
     /// Moves the caret or the selection and tells script.

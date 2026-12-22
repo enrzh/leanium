@@ -188,6 +188,7 @@ impl ShellHost {
         let services = &mut *self.services.borrow_mut();
         if !styled {
             services.refresh_sheets(&self.cx, doc);
+            self.look.gather(view);
             self.look.restyle(&mut self.styles, doc, &self.cx, &services.sheets, Vec::new());
             self.style_version = view.version;
         }

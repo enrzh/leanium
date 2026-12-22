@@ -72,6 +72,17 @@ pub(crate) struct Message {
     missing: usize,
 }
 
+/// Why the session asks for the version of the document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// To take over what script did until now.
+    Gather,
+    /// The document was changed by the session, which has told so.
+    Edited,
+    /// Styles and layout are up to date.
+    Fresh,
+}
+
 pub(crate) struct View {
     pub cx: StyleContext<'static>,
     pub states: ElementStates,
@@ -100,8 +111,6 @@ pub(crate) struct View {
     pub states_changed: Vec<StyleChange>,
     /// Elements whose picture has arrived since the last layout.
     pub arrived: Vec<NodeId>,
-    /// Frames since a script had anything computed.
-    pub calm: u32,
     pub fonts: Option<FontContext>,
     pub images: Images,
     pub scroll: (f32, f32),
@@ -109,7 +118,7 @@ pub(crate) struct View {
     pub secret: String,
     pub messages: Vec<Message>,
     /// The next question for a rectangle only names a node and a version.
-    pub probing: bool,
+    pub probing: Option<Probe>,
     pub probed: Option<u64>,
     /// The next question for a rectangle asks for scroll offset and size of
     /// the content, after scrolling there.
@@ -130,8 +139,8 @@ impl View {
         self.states_changed.clear();
     }
 
-    /// Brings the styles up to date with a document that has changed in ways
-    /// nobody told, as while a script runs.
+    /// Brings the styles up to date with a document as `look` has followed it,
+    /// as while a script runs.
     pub fn follow(&mut self, doc: &Document, sheets: &SheetSet) {
         let cx = self.cx.clone();
         let states = std::mem::take(&mut self.states_changed);
@@ -304,6 +313,7 @@ impl LiveHost {
         let t = Instant::now();
         if !styled {
             services.refresh_sheets(&v.cx, dom.document);
+            v.look.gather(dom);
             v.follow(dom.document, &services.sheets);
             v.style_version = version;
         }
@@ -419,7 +429,12 @@ impl JsHost for LiveHost {
     fn layout_rect(&mut self, dom: &DomView, node: NodeId) -> Option<[f64; 4]> {
         {
             let mut v = self.view.borrow_mut();
-            if std::mem::take(&mut v.probing) {
+            if let Some(why) = v.probing.take() {
+                match why {
+                    Probe::Gather => v.look.gather(dom),
+                    Probe::Edited => v.look.goes_to(dom.version),
+                    Probe::Fresh => v.look.note(dom.version),
+                }
                 v.probed = Some(dom.version);
                 return None;
             }
