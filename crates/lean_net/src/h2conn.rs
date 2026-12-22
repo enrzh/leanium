@@ -261,11 +261,15 @@ impl Read for H2Body {
 // ---------------------------------------------------------------- protocol table
 
 #[derive(Default)]
-struct Protos(Mutex<HashMap<String, (Proto, Instant)>>);
+struct Protos {
+    map: Mutex<HashMap<String, (Proto, Instant)>>,
+    /// Told about every verdict (the profile remembers them across restarts).
+    hook: OnceLock<Box<dyn Fn(&str, Proto) + Send + Sync>>,
+}
 
 impl Protos {
     fn get(&self, key: &str) -> Option<Proto> {
-        let mut m = lock(&self.0);
+        let mut m = lock(&self.map);
         match m.get(key) {
             Some((Proto::H1, at)) if at.elapsed() > H1_VERDICT_TTL => {
                 m.remove(key);
@@ -276,12 +280,20 @@ impl Protos {
         }
     }
 
-    fn set(&self, key: &str, p: Proto) {
-        let mut m = lock(&self.0);
+    fn insert(&self, key: &str, p: Proto, age: Duration) {
+        let mut m = lock(&self.map);
         if m.len() >= PROTO_TABLE_MAX && !m.contains_key(key) {
             m.clear();
         }
-        m.insert(key.to_string(), (p, Instant::now()));
+        let now = Instant::now();
+        m.insert(key.to_string(), (p, now.checked_sub(age).unwrap_or(now)));
+    }
+
+    fn set(&self, key: &str, p: Proto) {
+        self.insert(key, p, Duration::ZERO);
+        if let Some(h) = self.hook.get() {
+            h(key, p);
+        }
     }
 }
 
@@ -308,6 +320,21 @@ impl H2Manager {
 
     pub(crate) fn proto(&self, key: &str) -> Option<Proto> {
         self.protos.get(key)
+    }
+
+    /// Calls `f` with every protocol verdict from now on. Set once; later calls are ignored.
+    pub(crate) fn on_verdict(&self, f: Box<dyn Fn(&str, Proto) + Send + Sync>) {
+        let _ = self.protos.hook.set(f);
+    }
+
+    /// Takes over a verdict remembered by an earlier run. An HTTP/1.1 verdict keeps its own
+    /// clock: `secs_left` of the usual 30 minutes remain.
+    pub(crate) fn import(&self, key: &str, p: Proto, secs_left: u64) {
+        let age = match p {
+            Proto::H1 => H1_VERDICT_TTL.saturating_sub(Duration::from_secs(secs_left)),
+            Proto::H2 => Duration::ZERO,
+        };
+        self.protos.insert(key, p, age);
     }
 
     fn inner(&self) -> Option<&Arc<Inner>> {

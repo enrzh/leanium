@@ -10,7 +10,8 @@ use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 use crate::address::{AddressPolicy, AddressSpace, PolicyGuard, Spaces};
-use crate::cache::{policy, vary_names, Cache, Lookup, Validators};
+use crate::cache::{policy, vary_names, Cache, Lookup, Policy, Validators};
+use crate::profile::{ClearWhat, Profile, ProfileError};
 use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
 use crate::cookies::CookieContext;
 use crate::h2conn::{H2Body, H2Outcome, H2Request};
@@ -93,8 +94,13 @@ pub struct ClientConfig {
     pub default_max_response_bytes: usize,
     /// Idle connections kept for reuse (total). Default 16.
     pub max_idle_connections: usize,
-    /// Optional cookie jar hook (none by default).
+    /// Optional cookie jar hook (none by default). With a persistent profile use
+    /// `Some(profile.cookie_jar())`.
     pub cookie_jar: Option<Arc<dyn CookieJar>>,
+    /// Persistent state: disk tier of the cache, HSTS, remembered protocols. `None` (default)
+    /// gives the client a private in-memory profile, so HSTS still works within its lifetime
+    /// and nothing touches the disk.
+    pub profile: Option<Profile>,
     /// Limit for establishing a TCP connection (and the TLS handshake). Default 10 s.
     pub connect_timeout: Option<Duration>,
     /// Limit for a single read from a connection (a stalled server). Default 20 s.
@@ -133,6 +139,7 @@ impl Default for ClientConfig {
             default_max_response_bytes: 256 * 1024 * 1024,
             max_idle_connections: 16,
             cookie_jar: None,
+            profile: None,
             connect_timeout: Some(Duration::from_secs(10)),
             read_timeout: Some(Duration::from_secs(20)),
             dns_ttl: Duration::from_secs(30),
@@ -355,6 +362,7 @@ pub struct Client {
     agent: ureq::Agent,
     config: ClientConfig,
     cache: Mutex<Cache>,
+    profile: Profile,
     net: Arc<Shared>,
     gate: HostGate,
     spaces: Spaces,
@@ -392,7 +400,36 @@ impl Client {
         let agent = ureq::Agent::with_parts(ucfg, LeanConnector(net.clone()), crate::conn::SharedResolver(net.resolver.clone()));
         let cache = Mutex::new(Cache::new(config.cache_budget_bytes));
         let gate = HostGate { limit: config.max_connections_per_host, state: Mutex::new(HashMap::new()), freed: Condvar::new() };
-        Client { agent, config, cache, net, gate, spaces }
+        let profile = config.profile.clone().unwrap_or_else(Profile::ephemeral);
+        if let Some(h2) = &net.h2 {
+            use crate::h2conn::Proto;
+            use crate::profile::ProtocolKind;
+            for (origin, kind, left) in profile.protocols() {
+                h2.import(&origin, if kind == ProtocolKind::H2 { Proto::H2 } else { Proto::H1 }, left);
+            }
+            let p = profile.clone();
+            h2.on_verdict(Box::new(move |origin, proto| p.protocol_note(origin, if proto == Proto::H2 { ProtocolKind::H2 } else { ProtocolKind::H1 })));
+        }
+        Client { agent, config, cache, profile, net, gate, spaces }
+    }
+
+    /// The profile this client uses (a private in-memory one unless
+    /// [`ClientConfig::profile`] was set).
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    /// Removes data of one site or everything, from both the in-memory response cache and the
+    /// profile ([`Profile::clear`]). Fails with [`ProfileError::ReadOnly`] if another process
+    /// holds the profile (the memory cache is cleared anyway).
+    pub fn clear_data(&self, what: ClearWhat, site: Option<&str>) -> Result<(), ProfileError> {
+        if matches!(what, ClearWhat::Cache | ClearWhat::All) {
+            match site {
+                Some(s) => self.cache().clear_site(s),
+                None => self.cache().clear(),
+            }
+        }
+        self.profile.clear(what, site)
     }
 
     /// Bytes currently held by the response cache.
@@ -424,6 +461,7 @@ impl Client {
     /// parallel sub-resource requests to the same origin.
     pub fn preconnect_many(&self, url: &str, connections: usize) {
         let Ok(u) = Url::parse(url.trim()) else { return };
+        let u = self.profile.hsts_upgrade(&u).unwrap_or(u);
         if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
             return;
         }
@@ -652,6 +690,8 @@ impl Client {
     }
 
     fn fetch_http(&self, req: &Request, start: Url, limit: usize) -> Result<Fetched, NetError> {
+        // HSTS: a known host is never contacted over plain http (also the cache key is the https one).
+        let start = self.profile.hsts_upgrade(&start).unwrap_or(start);
         let method = req.method.to_ascii_uppercase();
         let cacheable_req = method == "GET"
             && req.body.is_empty()
@@ -674,11 +714,27 @@ impl Client {
         if cacheable_req {
             let cur = |n: &str| self.request_value(n, req, &start);
             let mut cache = self.cache();
-            let space = cache.space(&cache_key);
+            let mut space = cache.space(&cache_key);
             // A response from an address this request may not contact is not there for it.
             let usable = space.map_or(req.addresses == AddressPolicy::Any, |s| req.addresses.allows(s));
-            let found = if usable { cache.lookup(&cache_key, &cur, Instant::now()) } else { Lookup::Miss };
+            let mut found = if usable { cache.lookup(&cache_key, &cur, Instant::now()) } else { Lookup::Miss };
             drop(cache);
+            // Second tier: the profile's disk cache. No lock is held while it reads.
+            if matches!(found, Lookup::Miss) {
+                if let Some(d) = self.profile.disk_lookup(req.cache_partition.as_deref(), &plain_url, &cur) {
+                    let allowed = d.space.map_or(req.addresses == AddressPolicy::Any, |s| req.addresses.allows(s));
+                    let validators = Validators::from_headers(&d.response.headers);
+                    if allowed && (!d.fresh_for.is_zero() || !validators.is_empty()) {
+                        space = d.space;
+                        if self.config.cache_budget_bytes > 0 {
+                            let mut cache = self.cache();
+                            cache.insert(&cache_key, d.response.clone(), Policy { fresh_for: d.fresh_for }, d.vary.clone(), Instant::now());
+                            cache.set_space(&cache_key, d.space);
+                        }
+                        found = if d.fresh_for.is_zero() { Lookup::Stale { response: d.response, validators } } else { Lookup::Fresh(d.response) };
+                    }
+                }
+            }
             match found {
                 Lookup::Fresh(mut r) if r.body.len() <= limit => {
                     r.final_url = with_fragment_of(&r.final_url, &start);
@@ -728,9 +784,21 @@ impl Client {
                 }
             }
             let resp = hop.response;
+            if url.scheme() == "https" {
+                if let Some(v) = resp.header("strict-transport-security") {
+                    self.profile.hsts_note(&url, v);
+                }
+            }
             let status = resp.status;
             if conditional && status == 304 {
                 let merged = self.cache().refresh(&cache_key, &resp.headers, SystemTime::now(), Instant::now());
+                let merged = match merged {
+                    Some(m) => {
+                        self.profile.disk_refresh_async(req.cache_partition.as_deref(), &plain_url, &resp.headers);
+                        Some(m)
+                    }
+                    None => self.profile.disk_refresh_now(req.cache_partition.as_deref(), &plain_url, &resp.headers),
+                };
                 if let Some(mut r) = merged {
                     if r.body.len() > limit {
                         return Err(NetError::TooLarge { limit });
@@ -776,7 +844,7 @@ impl Client {
                                 || k.eq_ignore_ascii_case("proxy-authorization"))
                         });
                     }
-                    url = next;
+                    url = self.profile.hsts_upgrade(&next).unwrap_or(next);
                     continue;
                 }
             }
@@ -791,6 +859,7 @@ impl Client {
                             (n, v)
                         })
                         .collect();
+                    self.profile.disk_store(req.cache_partition.as_deref(), &plain_url, &resp, p.fresh_for, &vary, hop.space);
                     let mut cache = self.cache();
                     cache.insert(&cache_key, resp.clone(), p, vary, Instant::now());
                     cache.set_space(&cache_key, hop.space);
