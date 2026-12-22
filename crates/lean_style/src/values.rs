@@ -253,6 +253,26 @@ keywords! {
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
     /// `appearance`: whether form controls keep their native look.
     Appearance { Auto = "auto", None = "none", }
+    /// `image-rendering`.
+    ImageRendering {
+        Auto = "auto" | "smooth" | "high-quality" | "optimizequality" | "-webkit-optimize-contrast",
+        Pixelated = "pixelated" | "crisp-edges" | "-moz-crisp-edges" | "optimizespeed",
+    }
+    /// `pointer-events`; the values for SVG content count as `auto`.
+    PointerEvents {
+        Auto = "auto" | "visiblepainted" | "visiblefill" | "visiblestroke" | "visible" | "painted" | "fill"
+            | "stroke" | "all" | "bounding-box",
+        None = "none",
+    }
+    /// `user-select`.
+    UserSelect { Auto = "auto" | "text", None = "none", All = "all" | "contain", }
+    /// `unicode-bidi`.
+    UnicodeBidi {
+        Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate",
+        BidiOverride = "bidi-override", IsolateOverride = "isolate-override", Plaintext = "plaintext",
+    }
+    /// `column-span`.
+    ColumnSpan { None = "none", All = "all", }
 }
 
 impl Display {
@@ -635,9 +655,67 @@ pub enum BackgroundImage {
     Url(Rc<str>),
     /// `linear-gradient()` and `repeating-linear-gradient()`.
     LinearGradient(Rc<LinearGradient>),
-    /// A valid image type that is not implemented yet (radial and conic
-    /// gradients); paint nothing.
+    /// `radial-gradient()` and `repeating-radial-gradient()`.
+    RadialGradient(Rc<RadialGradient>),
+    /// `conic-gradient()` and `repeating-conic-gradient()`.
+    ConicGradient(Rc<ConicGradient>),
+    /// A valid image type that is not implemented; paint nothing.
     Unsupported,
+}
+
+/// The size of a radial gradient's ending shape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RadialSize {
+    /// `closest-side`.
+    ClosestSide,
+    /// `closest-corner`.
+    ClosestCorner,
+    /// `farthest-side`.
+    FarthestSide,
+    /// `farthest-corner`, the default.
+    FarthestCorner,
+    /// Radii; percentages refer to the width and height of the box.
+    Radii(LengthPercentage, LengthPercentage),
+}
+
+/// `radial-gradient()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadialGradient {
+    /// A circle instead of an ellipse.
+    pub circle: bool,
+    /// Size of the ending shape.
+    pub size: RadialSize,
+    /// The centre.
+    pub position: Position2D,
+    /// At least two stops; positions along the horizontal ray.
+    pub stops: Vec<ColorStop>,
+    /// `repeating-radial-gradient()`.
+    pub repeating: bool,
+}
+
+/// `conic-gradient()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConicGradient {
+    /// Where the gradient starts, clockwise from the top, in degrees.
+    pub from: f32,
+    /// The centre.
+    pub position: Position2D,
+    /// At least two stops; positions are fractions of a turn, given as
+    /// percentages.
+    pub stops: Vec<ColorStop>,
+    /// `repeating-conic-gradient()`.
+    pub repeating: bool,
+}
+
+/// `quotes`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Quotes {
+    /// Typographic quotes.
+    Auto,
+    /// `none`: no marks.
+    None,
+    /// Opening and closing marks, outermost first; never empty.
+    Pairs(Rc<[(Rc<str>, Rc<str>)]>),
 }
 
 /// Direction of a linear gradient.
@@ -873,6 +951,7 @@ summary_fields!(
     TrackBreadth,
     TrackSize,
     GridTrack,
+    Quotes,
 );
 hash_fields!(
     ZIndex,
@@ -914,6 +993,12 @@ impl Field for BackgroundImage {
             BackgroundImage::Url(u) => u.heap(),
             BackgroundImage::LinearGradient(g) => {
                 16 + size_of::<LinearGradient>() + g.stops.len() * size_of::<ColorStop>()
+            }
+            BackgroundImage::RadialGradient(g) => {
+                16 + size_of::<RadialGradient>() + g.stops.len() * size_of::<ColorStop>()
+            }
+            BackgroundImage::ConicGradient(g) => {
+                16 + size_of::<ConicGradient>() + g.stops.len() * size_of::<ColorStop>()
             }
             _ => 0,
         }

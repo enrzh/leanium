@@ -160,6 +160,16 @@ longhands! {
         "cursor" cursor: Cursor = Cursor::Auto, Cursor, p::cursor;
         /// Base direction.
         "direction" direction: Direction = Direction::Ltr, Direction, p::direction;
+        /// Marks for `open-quote` and `close-quote`.
+        "quotes" quotes: Quotes = Quotes::Auto, Quotes, p::quotes;
+        /// How images are scaled.
+        "image-rendering" image_rendering: ImageRendering = ImageRendering::Auto, ImageRendering, p::image_rendering;
+        /// Colour of checked and filled form controls; `None` is `auto`.
+        "accent-color" accent_color: Option<Color> = None, AccentColor, p::auto_color;
+        /// Whether the element can be hit by the pointer.
+        "pointer-events" pointer_events: PointerEvents = PointerEvents::Auto, PointerEvents, p::pointer_events;
+        /// Whether its text can be selected.
+        "user-select" user_select: UserSelect = UserSelect::Auto, UserSelect, p::user_select;
         /// The font size came from a keyword (possibly scaled by `em`), so it
         /// follows the smaller default of monospace fonts.
         "-lean-size-from-keyword" size_from_keyword: bool = true, SizeFromKeyword, internal;
@@ -346,6 +356,29 @@ longhands! {
         "column-count" column_count: Option<u32> = None, ColumnCount, p::optional_count;
         /// Multi-column width in px.
         "column-width" column_width: Option<f32> = None, ColumnWidth, p::column_width;
+        /// Line between columns; used width in px, 0 when the style is `none`.
+        "column-rule-width" column_rule_width: f32 = 0.0, ColumnRuleWidth, p::line_width;
+        /// Line between columns.
+        "column-rule-style" column_rule_style: BorderStyle = BorderStyle::None, ColumnRuleStyle, p::border_style;
+        /// Colour of the line between columns.
+        "column-rule-color" column_rule_color: Color = Color::Current, ColumnRuleColor, p::color;
+        /// Whether the box interrupts the columns.
+        "column-span" column_span: ColumnSpan = ColumnSpan::None, ColumnSpan, p::column_span;
+        /// Bidirectional embedding.
+        "unicode-bidi" unicode_bidi: UnicodeBidi = UnicodeBidi::Normal, UnicodeBidi, p::unicode_bidi;
+        /// Mask layers. Empty means `none`; the other mask lists work like
+        /// the background lists.
+        "mask-image" mask_image: List<BackgroundImage> = List::EMPTY, MaskImage, p::background_image;
+        /// Initially `repeat`.
+        "mask-repeat" mask_repeat: List<BackgroundRepeat> = List::EMPTY, MaskRepeat, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_repeat);
+        /// Initially `0% 0%`.
+        "mask-position" mask_position: List<Position2D> = List::EMPTY, MaskPosition, |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_2d);
+        /// Initially `auto auto`.
+        "mask-size" mask_size: List<BackgroundSize> = List::EMPTY, MaskSize, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_size);
+        /// Initially `border-box`.
+        "mask-origin" mask_origin: List<BackgroundBox> = List::EMPTY, MaskOrigin, |i: &mut Parser, c: &Cx| p::layers(i, c, p::mask_box);
+        /// Initially `border-box`.
+        "mask-clip" mask_clip: List<BackgroundBox> = List::EMPTY, MaskClip, |i: &mut Parser, c: &Cx| p::layers(i, c, p::mask_box);
         /// Applied left to right; empty is `none`.
         "transform" transform: List<TransformOp> = List::EMPTY, Transform, p::transform;
         /// Relative to the border box.

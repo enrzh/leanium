@@ -103,6 +103,8 @@ shorthands! {
     Grid "grid" => [
         GridTemplateRows, GridTemplateColumns, GridTemplateAreas, GridAutoRows, GridAutoColumns, GridAutoFlow,
     ];
+    ColumnRule "column-rule" | "-webkit-column-rule" => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor];
+    Mask "mask" | "-webkit-mask" => [MaskImage, MaskRepeat, MaskPosition, MaskSize, MaskOrigin, MaskClip];
     Columns "columns" | "-webkit-columns" => [ColumnWidth, ColumnCount];
 }
 
@@ -214,6 +216,17 @@ const PREFIXED: &[PropertyId] = &[
     P::BorderTopRightRadius,
     P::BorderBottomLeftRadius,
     P::BorderBottomRightRadius,
+    P::MaskImage,
+    P::MaskRepeat,
+    P::MaskPosition,
+    P::MaskSize,
+    P::MaskOrigin,
+    P::MaskClip,
+    P::ColumnRuleWidth,
+    P::ColumnRuleStyle,
+    P::ColumnRuleColor,
+    P::ColumnSpan,
+    P::UserSelect,
 ];
 
 impl Property {
@@ -421,6 +434,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         | S::BorderRight
         | S::BorderBottom
         | S::BorderLeft
+        | S::ColumnRule
         | S::Outline => {
             let (width, style, color) = line(i, cx)?;
             for id in ids {
@@ -430,6 +444,7 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         }
         S::BorderRadius => border_radius(i, cx, out),
         S::Background => background(i, cx, out),
+        S::Mask => mask(i, cx, out),
         S::Font => font(i, cx, out),
         S::FontVariant => {
             let mut caps = FontVariantCaps::Normal;
@@ -601,6 +616,9 @@ fn line_value(id: PropertyId, w: f32, s: BorderStyle, c: Color) -> Value {
         P::BorderLeftColor => Value::BorderLeftColor(c),
         P::OutlineWidth => Value::OutlineWidth(w),
         P::OutlineStyle => Value::OutlineStyle(s),
+        P::ColumnRuleWidth => Value::ColumnRuleWidth(w),
+        P::ColumnRuleStyle => Value::ColumnRuleStyle(s),
+        P::ColumnRuleColor => Value::ColumnRuleColor(c),
         _ => Value::OutlineColor(c),
     }
 }
@@ -701,6 +719,74 @@ fn background(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
         Value::BackgroundAttachment(attachments.into()),
         Value::BackgroundOrigin(origins.into()),
         Value::BackgroundClip(clips.into()),
+    ]);
+    Ok(())
+}
+
+fn mask(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    // Compositing and masking modes are accepted and ignored.
+    const MODES: [&str; 7] = [
+        "add",
+        "subtract",
+        "intersect",
+        "exclude",
+        "alpha",
+        "luminance",
+        "match-source",
+    ];
+    let (mut images, mut repeats, mut positions, mut sizes) = (vec![], vec![], vec![], vec![]);
+    let (mut origins, mut clips) = (vec![], vec![]);
+    i.parse_comma_separated(|i| -> Res<()> {
+        let (mut image, mut repeat, mut position, mut size) = (None, None, None, None);
+        let (mut origin, mut clip) = (None, None);
+        let mut any = false;
+        while !i.is_exhausted() {
+            if set(&mut position, i, |i| p::position_2d(i, cx)) {
+                if slash(i) {
+                    size = Some(p::background_size(i, cx)?);
+                }
+            } else if !(set(&mut image, i, |i| p::image(i, cx))
+                || set(&mut repeat, i, |i| p::background_repeat(i, cx))
+                || set(&mut origin, i, |i| p::mask_box(i, cx))
+                || set(&mut clip, i, |i| p::mask_box(i, cx))
+                || MODES.iter().any(|m| try_word(i, m)))
+            {
+                return err();
+            }
+            any = true;
+        }
+        if !any {
+            return err();
+        }
+        images.push(image.unwrap_or(BackgroundImage::None));
+        repeats.push(repeat.unwrap_or(BackgroundRepeat {
+            x: RepeatMode::Repeat,
+            y: RepeatMode::Repeat,
+        }));
+        positions.push(position.unwrap_or(Position2D {
+            x: LengthPercentage::Percent(0.0),
+            y: LengthPercentage::Percent(0.0),
+        }));
+        sizes.push(size.unwrap_or(BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto)));
+        clips.push(clip.or(origin).unwrap_or(BackgroundBox::BorderBox));
+        origins.push(origin.unwrap_or(BackgroundBox::BorderBox));
+        Ok(())
+    })?;
+    if images.iter().all(|i| *i == BackgroundImage::None) {
+        images.clear();
+        repeats.clear();
+        positions.clear();
+        sizes.clear();
+        origins.clear();
+        clips.clear();
+    }
+    out.extend([
+        Value::MaskImage(images.into()),
+        Value::MaskRepeat(repeats.into()),
+        Value::MaskPosition(positions.into()),
+        Value::MaskSize(sizes.into()),
+        Value::MaskOrigin(origins.into()),
+        Value::MaskClip(clips.into()),
     ]);
     Ok(())
 }

@@ -153,7 +153,7 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
     let collapsed = |s: &ComputedStyle| s.text.border_collapse == BorderCollapse::Collapse;
     old.for_each_difference(new, |id| {
         let d = match id {
-            P::Cursor | P::SizeFromKeyword => Damage::Invisible,
+            P::Cursor | P::SizeFromKeyword | P::PointerEvents | P::UserSelect => Damage::Invisible,
             P::Color
             | P::TextShadow
             | P::EmptyCells
@@ -182,6 +182,17 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
             | P::BorderBottomLeftRadius
             | P::BackgroundColor
             | P::BackgroundImage
+            | P::MaskImage
+            | P::MaskRepeat
+            | P::MaskPosition
+            | P::MaskSize
+            | P::MaskOrigin
+            | P::MaskClip
+            | P::AccentColor
+            | P::ImageRendering
+            | P::ColumnRuleWidth
+            | P::ColumnRuleStyle
+            | P::ColumnRuleColor
             | P::BackgroundRepeat
             | P::BackgroundPosition
             | P::BackgroundSize

@@ -83,7 +83,7 @@ fn style_record_is_small() {
     );
     // Groups: a regression here costs memory on every page.
     assert!(
-        std::mem::size_of::<TextStyle>() <= 176,
+        std::mem::size_of::<TextStyle>() <= 184,
         "{}",
         std::mem::size_of::<TextStyle>()
     );
@@ -98,7 +98,7 @@ fn style_record_is_small() {
         std::mem::size_of::<VisualStyle>()
     );
     assert!(
-        std::mem::size_of::<RareStyle>() <= 560,
+        std::mem::size_of::<RareStyle>() <= 640,
         "{}",
         std::mem::size_of::<RareStyle>()
     );
@@ -912,12 +912,6 @@ fn backgrounds() {
             position: Some(LengthPercentage::Percent(0.5))
         }
     );
-    assert_eq!(
-        inline("background-image: radial-gradient(red, blue)")
-            .visual
-            .background_image[0],
-        BackgroundImage::Unsupported
-    );
     let pos = |v: &str| {
         inline(&format!("object-position: {v}"))
             .rare
@@ -954,6 +948,81 @@ fn backgrounds() {
         }
     );
     assert_eq!(pos("center bottom 5px").y.resolve(100.0), 95.0);
+}
+
+#[test]
+fn radial_and_conic_gradients() {
+    let layer = |v: &str| {
+        let s = inline(&format!("background-image: {v}"));
+        s.visual.background_image.first().cloned()
+    };
+    let radial = |v: &str| match layer(v) {
+        Some(BackgroundImage::RadialGradient(g)) => (*g).clone(),
+        other => panic!("{v}: {other:?}"),
+    };
+    let conic = |v: &str| match layer(v) {
+        Some(BackgroundImage::ConicGradient(g)) => (*g).clone(),
+        other => panic!("{v}: {other:?}"),
+    };
+    let pct = LengthPercentage::Percent;
+    let g = radial("radial-gradient(red, blue)");
+    assert_eq!((g.circle, g.repeating, g.stops.len()), (false, false, 2));
+    assert_eq!(g.size, RadialSize::FarthestCorner);
+    assert_eq!(g.position.x, pct(0.5));
+    let g = radial("repeating-radial-gradient(circle closest-side at 10px 20%, red 0 5px, blue)");
+    assert_eq!((g.circle, g.repeating, g.stops.len()), (true, true, 3));
+    assert_eq!(g.size, RadialSize::ClosestSide);
+    assert_eq!((g.position.x, g.position.y), (PX(10.0), pct(0.2)));
+    let g = radial("radial-gradient(40px at top, red, blue)");
+    assert_eq!(
+        (g.circle, g.size),
+        (true, RadialSize::Radii(PX(40.0), PX(40.0)))
+    );
+    let g = radial("radial-gradient(10% 2em ellipse, red, blue)");
+    assert_eq!(
+        (g.circle, g.size),
+        (false, RadialSize::Radii(pct(0.1), PX(32.0)))
+    );
+    let g = conic("conic-gradient(from .25turn at 0 0, red 90deg, blue 50%)");
+    assert_eq!((g.from, &g.position.x), (90.0, &PX(0.0)));
+    assert_eq!(g.stops[0].position, Some(pct(0.25)));
+    assert_eq!(g.stops[1].position, Some(pct(0.5)));
+    assert!(conic("repeating-conic-gradient(red, blue 10deg)").repeating);
+    for bad in [
+        "radial-gradient(red)",
+        "radial-gradient(circle 10%, red, blue)",
+        "radial-gradient(circle 1px 2px, red, blue)",
+        "radial-gradient(ellipse 3px, red, blue)",
+        "conic-gradient(red 3px, blue)",
+        "conic-gradient(from 3px, red, blue)",
+    ] {
+        assert_eq!(layer(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn masks_and_other_late_additions() {
+    let s = inline("-webkit-mask: url(a.svg) center / contain no-repeat content-box");
+    let r = &s.rare;
+    assert!(matches!(&r.mask_image[0], BackgroundImage::Url(u) if u.ends_with("a.svg")));
+    assert_eq!(r.mask_repeat[0].x, RepeatMode::NoRepeat);
+    assert_eq!(r.mask_position[0].y, LengthPercentage::Percent(0.5));
+    assert_eq!(r.mask_size[0], BackgroundSize::Contain);
+    assert_eq!(r.mask_origin[0], BackgroundBox::ContentBox);
+    assert_eq!(r.mask_clip[0], BackgroundBox::ContentBox);
+    let s = inline("mask-image: url(a.svg), linear-gradient(red, blue); -webkit-mask-size: 2px");
+    assert_eq!((s.rare.mask_image.len(), s.rare.mask_size.len()), (2, 1));
+    assert!(inline("mask: none").rare.mask_image.is_empty());
+    let s = inline("quotes: '<' '>' '(' ')'; accent-color: red; column-rule: 2px solid blue");
+    assert!(matches!(&s.text.quotes, Quotes::Pairs(p) if p.len() == 2 && &*p[1].0 == "("));
+    assert_eq!(s.text.accent_color, Some(Color::Rgba(RED)));
+    assert_eq!(s.rare.column_rule_width, 2.0);
+    assert_eq!(inline("column-rule-width: 9px").rare.column_rule_width, 0.0);
+    assert_eq!(inline("quotes: 'a'").text.quotes, Quotes::Auto);
+    let s = inline("unicode-bidi: bidi-override; pointer-events: none; image-rendering: pixelated");
+    assert_eq!(s.rare.unicode_bidi, UnicodeBidi::BidiOverride);
+    assert_eq!(s.text.pointer_events, PointerEvents::None);
+    assert_eq!(s.text.image_rendering, ImageRendering::Pixelated);
 }
 
 #[test]
@@ -1369,7 +1438,7 @@ fn mutated_css_does_not_panic() {
            @font-face{font-family:x;src:url(a) format(b),local(c);unicode-range:U+1-2} @keyframes k{from{top:0}to{top:1px}}\
            #x:nth-child(2n+1 of .a):has(> p)::before{content:'a' counter(b,upper-roman) attr(c);background:url(x) left 1px top/cover,\
            linear-gradient(to top left,red 1px 2px,blue)fixed;grid:'a b' 1fr 'c d' [x] 2fr/repeat(auto-fill,minmax(1px,1fr));\
-           transform:matrix(1,2,3,4,5,6);font:italic 1em/2 a,b;--v:var(--w,1px);width:calc(var(--v)*2 + 1%);box-shadow:0 0 1px red,inset 1em 2px}";
+           transform:matrix(1,2,3,4,5,6);mask:url(m) 1px/2px;background:radial-gradient(circle at 1px,red,blue 3px),conic-gradient(from 1deg,red,blue);quotes:'a' 'b';font:italic 1em/2 a,b;--v:var(--w,1px);width:calc(var(--v)*2 + 1%);box-shadow:0 0 1px red,inset 1em 2px}";
     let bytes = seed.as_bytes();
     let mut rng = 0x1234_5678_9abc_def1_u64;
     let mut next = |n: usize| {

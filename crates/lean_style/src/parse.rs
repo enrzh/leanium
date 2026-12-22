@@ -210,6 +210,8 @@ keyword_parsers! {
     table_layout: TableLayout, border_style: BorderStyle, font_variant_caps: FontVariantCaps,
     text_transform: TextTransform, white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
+    image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
+    unicode_bidi: UnicodeBidi, column_span: ColumnSpan,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
     text_overflow: TextOverflow, flex_direction: FlexDirection, flex_wrap: FlexWrap,
@@ -1583,10 +1585,17 @@ pub(crate) fn image(input: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
             g.repeating = bare.starts_with('r');
             Ok(BackgroundImage::LinearGradient(Rc::new(g)))
         }
-        "radial-gradient"
-        | "repeating-radial-gradient"
-        | "conic-gradient"
-        | "repeating-conic-gradient" => {
+        "radial-gradient" | "repeating-radial-gradient" if !name.starts_with('-') => {
+            let mut g = radial_gradient(i, cx)?;
+            g.repeating = bare.starts_with("rep");
+            Ok(BackgroundImage::RadialGradient(Rc::new(g)))
+        }
+        "conic-gradient" | "repeating-conic-gradient" if !name.starts_with('-') => {
+            let mut g = conic_gradient(i, cx)?;
+            g.repeating = bare.starts_with('r');
+            Ok(BackgroundImage::ConicGradient(Rc::new(g)))
+        }
+        "radial-gradient" | "repeating-radial-gradient" => {
             while i.next().is_ok() {}
             Ok(BackgroundImage::Unsupported)
         }
@@ -1636,11 +1645,155 @@ fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
         i.expect_comma()?;
         Ok(d)
     });
+    Ok(LinearGradient {
+        direction: direction.unwrap_or(GradientDirection::Angle(180.0)),
+        stops: color_stops(input, cx, length_percentage)?,
+        repeating: false,
+    })
+}
+
+/// `in <color space> [<hue method> hue]`: accepted and ignored.
+fn color_space(input: &mut Parser) -> bool {
+    let found = try_word(input, "in");
+    if found {
+        while try_ident(input, |s| (!s.eq_ignore_ascii_case("at")).then_some(())).is_some() {}
+    }
+    found
+}
+
+fn radial_gradient(input: &mut Parser, cx: &Cx) -> Res<RadialGradient> {
+    let mut shape: Option<bool> = None;
+    let mut size = None;
+    let mut position = None;
+    let mut lone = false;
+    let head = input.try_parse(|i| -> Res<()> {
+        let mut any = false;
+        loop {
+            if shape.is_none() {
+                shape = try_ident(i, |s| match () {
+                    _ if s.eq_ignore_ascii_case("circle") => Some(true),
+                    _ if s.eq_ignore_ascii_case("ellipse") => Some(false),
+                    _ => None,
+                });
+                if shape.is_some() {
+                    any = true;
+                    continue;
+                }
+            }
+            if size.is_none() {
+                size = try_ident(i, |s| match () {
+                    _ if s.eq_ignore_ascii_case("closest-side") => Some(RadialSize::ClosestSide),
+                    _ if s.eq_ignore_ascii_case("closest-corner") => {
+                        Some(RadialSize::ClosestCorner)
+                    }
+                    _ if s.eq_ignore_ascii_case("farthest-side") => Some(RadialSize::FarthestSide),
+                    _ if s.eq_ignore_ascii_case("farthest-corner") => {
+                        Some(RadialSize::FarthestCorner)
+                    }
+                    _ => None,
+                });
+                if size.is_none() {
+                    if let Ok(x) = i.try_parse(|i| positive(i, cx)) {
+                        let y = i.try_parse(|i| positive(i, cx)).ok();
+                        if y.is_none() {
+                            // One radius makes a circle.
+                            if x.has_percent() || shape == Some(false) {
+                                return err();
+                            }
+                            lone = true;
+                        }
+                        size = Some(RadialSize::Radii(x.clone(), y.unwrap_or(x)));
+                    }
+                }
+                if size.is_some() {
+                    any = true;
+                    continue;
+                }
+            }
+            if color_space(i) {
+                any = true;
+                continue;
+            }
+            break;
+        }
+        if try_word(i, "at") {
+            position = Some(position_2d(i, cx)?);
+            any = true;
+            color_space(i);
+        }
+        if !any {
+            return err();
+        }
+        Ok(i.expect_comma()?)
+    });
+    if head.is_err() {
+        (shape, size, position, lone) = (None, None, None, false);
+    }
+    if lone && shape == Some(false) {
+        return err();
+    }
+    if !lone && shape == Some(true) && matches!(size, Some(RadialSize::Radii(..))) {
+        return err();
+    }
+    Ok(RadialGradient {
+        circle: lone || shape == Some(true),
+        size: size.unwrap_or(RadialSize::FarthestCorner),
+        position: position.unwrap_or(CENTER),
+        stops: color_stops(input, cx, length_percentage)?,
+        repeating: false,
+    })
+}
+
+const CENTER: Position2D = Position2D {
+    x: LengthPercentage::Percent(0.5),
+    y: LengthPercentage::Percent(0.5),
+};
+
+fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
+    let (mut from, mut position) = (0.0, None);
+    let head = input.try_parse(|i| -> Res<()> {
+        let mut any = color_space(i);
+        if try_word(i, "from") {
+            from = angle(i)?;
+            any = true;
+        }
+        if try_word(i, "at") {
+            position = Some(position_2d(i, cx)?);
+            any = true;
+        }
+        if !(color_space(i) || any) {
+            return err();
+        }
+        Ok(i.expect_comma()?)
+    });
+    if head.is_err() {
+        (from, position) = (0.0, None);
+    }
+    let turn = |i: &mut Parser, _: &Cx| -> Res<LengthPercentage> {
+        if let Ok(a) = i.try_parse(angle) {
+            return Ok(LengthPercentage::Percent(a / 360.0));
+        }
+        Ok(LengthPercentage::Percent(finite(i.expect_percentage()?)))
+    };
+    Ok(ConicGradient {
+        from,
+        position: position.unwrap_or(CENTER),
+        stops: color_stops(input, cx, turn)?,
+        repeating: false,
+    })
+}
+
+/// The rest of a gradient: colours with positions read by `place`.
+fn color_stops(
+    input: &mut Parser,
+    cx: &Cx,
+    place: impl Fn(&mut Parser, &Cx) -> Res<LengthPercentage>,
+) -> Res<Vec<ColorStop>> {
     let mut stops = Vec::new();
     loop {
         if let Ok(color) = input.try_parse(|i| color(i, cx)) {
-            let position = input.try_parse(|i| length_percentage(i, cx)).ok();
-            let second = input.try_parse(|i| length_percentage(i, cx)).ok();
+            let position = input.try_parse(|i| place(i, cx)).ok();
+            let second = input.try_parse(|i| place(i, cx)).ok();
             stops.push(ColorStop { color, position });
             if second.is_some() {
                 stops.push(ColorStop {
@@ -1650,7 +1803,7 @@ fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
             }
         } else {
             // A midpoint hint: ignored, the transition stays linear.
-            length_percentage(input, cx)?;
+            place(input, cx)?;
         }
         if input.is_exhausted() {
             break;
@@ -1660,11 +1813,45 @@ fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
     if stops.len() < 2 {
         return err();
     }
-    Ok(LinearGradient {
-        direction: direction.unwrap_or(GradientDirection::Angle(180.0)),
-        stops,
-        repeating: false,
+    Ok(stops)
+}
+
+/// `mask-origin` and `mask-clip`; the boxes of SVG content count as the
+/// border box.
+pub(crate) fn mask_box(input: &mut Parser, _: &Cx) -> Res<BackgroundBox> {
+    ident(input, |s| {
+        const SVG: [&str; 4] = ["fill-box", "stroke-box", "view-box", "no-clip"];
+        if SVG.iter().any(|k| s.eq_ignore_ascii_case(k)) {
+            return Some(BackgroundBox::BorderBox);
+        }
+        BackgroundBox::from_keyword(s).filter(|b| *b != BackgroundBox::Text)
     })
+}
+
+pub(crate) fn auto_color(input: &mut Parser, cx: &Cx) -> Res<Option<Color>> {
+    if try_word(input, "auto") {
+        return Ok(None);
+    }
+    color(input, cx).map(Some)
+}
+
+pub(crate) fn quotes(input: &mut Parser, _: &Cx) -> Res<Quotes> {
+    if try_word(input, "auto") {
+        return Ok(Quotes::Auto);
+    }
+    if try_word(input, "none") {
+        return Ok(Quotes::None);
+    }
+    let mut pairs: Vec<(Rc<str>, Rc<str>)> = Vec::new();
+    while !input.is_exhausted() {
+        let open = input.expect_string_cloned()?;
+        let close = input.expect_string_cloned()?;
+        pairs.push(((&*open).into(), (&*close).into()));
+    }
+    match pairs.is_empty() {
+        true => err(),
+        false => Ok(Quotes::Pairs(pairs.into())),
+    }
 }
 
 /// A comma-separated list with one value per background layer.

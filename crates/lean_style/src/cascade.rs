@@ -265,6 +265,11 @@ impl<'s> Cascade<'s> {
             ),
             (P::BorderLeftWidth, v.border_left_width, v.border_left_style),
             (P::OutlineWidth, s.rare.outline_width, s.rare.outline_style),
+            (
+                P::ColumnRuleWidth,
+                s.rare.column_rule_width,
+                s.rare.column_rule_style,
+            ),
         ];
         for (id, width, line) in sides {
             let unset = match self.winners[id as usize] {
@@ -283,6 +288,7 @@ impl<'s> Cascade<'s> {
                     P::BorderRightWidth => Value::BorderRightWidth(used),
                     P::BorderBottomWidth => Value::BorderBottomWidth(used),
                     P::BorderLeftWidth => Value::BorderLeftWidth(used),
+                    P::ColumnRuleWidth => Value::ColumnRuleWidth(used),
                     _ => Value::OutlineWidth(used),
                 });
             }
