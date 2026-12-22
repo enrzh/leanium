@@ -503,6 +503,8 @@ impl ApplicationHandler<Wake> for App {
     /// On some systems the process ends right after this.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(o) = &self.open {
+            // The disk may be slow; that need not be seen.
+            o.window.set_visible(false);
             o.browser.flush();
         }
     }
