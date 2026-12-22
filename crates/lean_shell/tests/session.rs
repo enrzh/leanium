@@ -233,10 +233,11 @@ fn text_goes_into_fields() {
 
 #[test]
 fn the_caret_follows_the_pointer() {
-    with("<input id=i value='WWWWWWWWWW' style='width:300px'>", |p| {
+    with("<h1 style='position:absolute;top:60px'>other text</h1><input id=i value='WWWWWWWWWW' style='width:300px'>", |p| {
         let caret = |p: &mut Page| p.s.overlay().caret.map(|r| r.x);
         p.click(200.0, 10.0);
         let end = caret(p).unwrap();
+        assert!(p.s.overlay().caret.unwrap().y < 10.0);
         p.click(4.0, 10.0);
         let start = caret(p).unwrap();
         p.click((start + end) / 2.0, 10.0);

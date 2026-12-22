@@ -1166,7 +1166,11 @@ impl PageSession<'_> {
         // The lines as painted: baseline, and the left end of every glyph.
         let list = v.layout.as_ref()?.display_list(v.fonts.as_ref()?, rect);
         let mut rows: Vec<(f32, Vec<f32>, f32)> = Vec::new();
-        for run in list.text_runs() {
+        // The list may have more than the area it was made for.
+        let within = |r: &&lean_paint::TextRun| {
+            r.origin.x >= 0.0 && r.origin.x < rect.width && r.origin.y >= 0.0 && r.origin.y < rect.height + size
+        };
+        for run in list.text_runs().iter().filter(within) {
             let (x, y) = (rect.x + run.origin.x, rect.y + run.origin.y);
             let glyphs = list.glyphs(run).iter().map(|g| x + g.x);
             match rows.last_mut().filter(|r| (r.0 - y).abs() < 1.0) {
