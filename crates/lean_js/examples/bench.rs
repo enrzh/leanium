@@ -218,6 +218,45 @@ fn startup(config: JsConfig) {
     );
 }
 
+
+/// Memory held by nodes and their wrappers: 100k elements made, touched and
+/// dropped in three ways, with the wrapper count and heap after each step.
+fn memory(config: JsConfig) {
+    let scenarios: [(&str, &str); 3] = [
+        (
+            "100k detached elements, no reference kept",
+            "for (let i = 0; i < 100000; i++) { const e = document.createElement('div'); e.id = 'n' + i; } 0",
+        ),
+        (
+            "100k elements in the document, wrapper dropped",
+            "{ const f = document.createElement('div'); document.body.append(f); for (let i = 0; i < 100000; i++) f.append(document.createElement('div')); } 0",
+        ),
+        (
+            "100k attached elements each touched once",
+            "{ const f = document.createElement('div'); f.id = 'f'; document.body.append(f); for (let i = 0; i < 100000; i++) f.append(document.createElement('div')); } for (const c of document.getElementById('f').children) c.nodeType; 0",
+        ),
+    ];
+    for (name, source) in scenarios {
+        let mut js = new_runtime(config.clone());
+        let base = footprint();
+        let base_heap = js.memory_usage().heap_used;
+        let t = Instant::now();
+        js.eval(source, "memory").unwrap();
+        let run = ms(t);
+        let m = js.memory_usage();
+        let nodes = js.with_document(|d| d.node_count());
+        let before = footprint();
+        println!("  {name}\n    run {run:.1} ms; nodes {nodes}, wrappers {}, footprint +{:.1} MB, heap +{:.1} MB, wrapper table {:.2} MB",
+            m.wrappers, before - base, (m.heap_used - base_heap.min(m.heap_used)) as f64 / 1048576.0, m.wrapper_table as f64 / 1048576.0);
+        let t = Instant::now();
+        js.collect_garbage();
+        let c = js.memory_usage();
+        let nodes = js.with_document(|d| d.node_count());
+        println!("    after collect_garbage ({:.1} ms): nodes {nodes}, wrappers {}, footprint +{:.1} MB, heap +{:.1} MB",
+            ms(t), c.wrappers, footprint() - base, (c.heap_used.saturating_sub(base_heap)) as f64 / 1048576.0);
+    }
+}
+
 /// Runs each script `rounds` times in fresh runtimes and prints the best.
 fn suite(config: JsConfig, cases: &[(&str, &str)], rounds: usize) {
     // `BENCH_ONLY=a,b` keeps the cases whose name contains one of the texts, for
@@ -325,6 +364,7 @@ fn main() {
             "micro" => suite(config, MICRO, rounds),
             "frameworks" => suite(config, FRAMEWORK, rounds),
             "natives" => suite(config, NATIVES, rounds),
+            "memory" => memory(config),
             _ => suite(config, DOM, rounds),
         }
         return;
