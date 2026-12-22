@@ -1,15 +1,21 @@
 //! The display list: a flat list of small paint commands.
 //!
-//! [`Command`] stays at 24 bytes. Anything larger (text runs, borders,
-//! gradients, ...) sits in a side table of its kind, and all glyphs share one
-//! buffer.
+//! Commands, text and boxes are packed into one byte stream (see `pack.rs`);
+//! rarer things (images, gradients, ...) sit in a side table of their kind.
+//! All of it is on page-backed memory, which goes back to the system when the
+//! list is dropped. The accessors for commands, text runs, glyphs, borders and
+//! rounded boxes unpack the whole list once and keep the result, so they are
+//! for tools, tests and small lists. Painting does not use them.
 
 use crate::effects::{BlendMode, Filter};
 use crate::fonts::FontId;
 use crate::geometry::{Affine, Color, CornerRadii, Point, Rect};
 use crate::images::ImageId;
+use crate::pack::{intern, BorderStyle, Chunk, Commands, Glyphs, NewRun, Stream, TextStyle};
 use crate::shape::ShapedRun;
+use lean_mem::PageVec;
 use std::ops::BitOr;
+use std::sync::OnceLock;
 
 /// One paint command. Numbers in tuple variants index the side table that the
 /// matching accessor of [`DisplayList`] reads.
@@ -195,12 +201,13 @@ pub struct TextRun {
     pub origin: Point,
     /// Total advance; the length of decoration lines.
     pub width: f32,
+    /// Where the run is in the stream, or the first of the unpacked glyphs.
     pub(crate) glyph_start: u32,
     pub(crate) glyph_len: u32,
     /// Smallest and largest glyph offset, for culling.
     pub(crate) min: Point,
     pub(crate) max: Point,
-    /// Index into the decoration table, or `u32::MAX`.
+    /// Index into the text styles.
     pub(crate) decoration: u32,
 }
 
@@ -422,37 +429,43 @@ pub struct BoxShadow {
 /// are closed at the end of the list.
 #[derive(Clone, Debug, Default)]
 pub struct DisplayList {
+    stream: Stream,
+    /// Something was put into a group.
+    groups: bool,
+    text_styles: PageVec<TextStyle>,
+    border_styles: PageVec<BorderStyle>,
+    radii: PageVec<CornerRadii>,
+    images: PageVec<ImageDraw>,
+    gradients: PageVec<LinearGradient>,
+    stops: PageVec<GradientStop>,
+    shadows: PageVec<BoxShadow>,
+    transforms: PageVec<Affine>,
+    inset_shadows: PageVec<BoxShadow>,
+    any_gradients: PageVec<Gradient>,
+    tiled_images: PageVec<TiledImage>,
+    /// Ranges in `mask_parts`.
+    masks: PageVec<(u32, u32)>,
+    mask_parts: PageVec<MaskPart>,
+    backdrops: PageVec<Backdrop>,
+    /// Ranges in `filter_steps`.
+    filters: PageVec<(u32, u32)>,
+    filter_steps: PageVec<Filter>,
+    /// Made by the accessors that need it.
+    unpacked: OnceLock<Box<Unpacked>>,
+}
+
+/// The commands with everything they refer to in tables.
+#[derive(Clone, Debug, Default)]
+struct Unpacked {
     commands: Vec<Command>,
     rounded: Vec<RoundedRect>,
     borders: Vec<Border>,
     texts: Vec<TextRun>,
     glyphs: Vec<PositionedGlyph>,
-    decorations: Vec<Decoration>,
-    images: Vec<ImageDraw>,
-    gradients: Vec<LinearGradient>,
-    stops: Vec<GradientStop>,
-    shadows: Vec<BoxShadow>,
-    transforms: Vec<Affine>,
-    inset_shadows: Vec<BoxShadow>,
-    any_gradients: Vec<Gradient>,
-    tiled_images: Vec<TiledImage>,
-    /// Ranges in `mask_parts`.
-    masks: Vec<(u32, u32)>,
-    mask_parts: Vec<MaskPart>,
-    backdrops: Vec<Backdrop>,
-    /// Ranges in `filter_steps`.
-    filters: Vec<(u32, u32)>,
-    filter_steps: Vec<Filter>,
 }
 
-/// Appends and returns the index. Beyond 1 MB the vector grows by 1 MB at a
-/// time instead of doubling.
-fn push<T>(vec: &mut Vec<T>, item: T) -> u32 {
-    const CHUNK: usize = 1 << 20;
-    let size = size_of::<T>();
-    if vec.len() == vec.capacity() && vec.len() * size >= CHUNK {
-        vec.reserve_exact(CHUNK / size);
-    }
+/// Appends and returns the index.
+fn push<T: Copy>(vec: &mut PageVec<T>, item: T) -> u32 {
     vec.push(item);
     (vec.len() - 1) as u32
 }
@@ -465,7 +478,7 @@ impl DisplayList {
 
     /// Fills a rectangle.
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
-        push(&mut self.commands, Command::FillRect(rect, color));
+        self.stream_mut().fill(&rect, color);
     }
 
     /// Fills a rounded rectangle; becomes a plain one if no corner is rounded.
@@ -473,14 +486,15 @@ impl DisplayList {
         if radii.is_zero() {
             return self.fill_rect(rect, color);
         }
-        let i = push(&mut self.rounded, RoundedRect { rect, radii });
-        push(&mut self.commands, Command::FillRoundedRect(i, color));
+        let i = intern(&mut self.radii, &radii);
+        self.stream_mut().round(&rect, i, color);
     }
 
     /// Draws a border.
     pub fn border(&mut self, border: Border) {
-        let i = push(&mut self.borders, border);
-        push(&mut self.commands, Command::Border(i));
+        let Border { rect, radii, sides } = border;
+        let i = intern(&mut self.border_styles, &BorderStyle { radii, sides });
+        self.stream_mut().border(&rect, i);
     }
 
     /// Draws a shaped run with its baseline starting at `origin`.
@@ -527,30 +541,18 @@ impl DisplayList {
         glyphs: impl IntoIterator<Item = PositionedGlyph>,
         decoration: Option<Decoration>,
     ) {
-        let glyph_start = self.glyphs.len() as u32;
-        let (mut min, mut max) = (Point::default(), Point::default());
-        for g in glyphs {
-            min = Point::new(min.x.min(g.x), min.y.min(g.y));
-            max = Point::new(max.x.max(g.x), max.y.max(g.y));
-            push(&mut self.glyphs, g);
-        }
-        let decoration = decoration.map_or(u32::MAX, |d| push(&mut self.decorations, d));
-        let i = push(
-            &mut self.texts,
-            TextRun {
-                font,
-                size,
-                color,
-                origin,
-                width,
-                glyph_start,
-                glyph_len: self.glyphs.len() as u32 - glyph_start,
-                min,
-                max,
-                decoration,
-            },
-        );
-        push(&mut self.commands, Command::TextRun(i));
+        let style = TextStyle {
+            font,
+            size,
+            color,
+            decoration,
+        };
+        let run = NewRun {
+            style: intern(&mut self.text_styles, &style),
+            origin,
+            width,
+        };
+        self.stream_mut().text(&run, size, glyphs);
     }
 
     /// Draws an image, or the part `src` of it, scaled to `dest`.
@@ -564,7 +566,7 @@ impl DisplayList {
                 sampling,
             },
         );
-        push(&mut self.commands, Command::Image(i));
+        self.drawing(Command::Image(i));
     }
 
     /// Fills `rect` with a gradient from `start` to `end`. See
@@ -587,7 +589,7 @@ impl DisplayList {
                 stop_len,
             },
         );
-        push(&mut self.commands, Command::LinearGradient(i));
+        self.drawing(Command::LinearGradient(i));
     }
 
     fn push_stops(&mut self, stops: &[GradientStop]) -> (u32, u32) {
@@ -608,7 +610,7 @@ impl DisplayList {
         stops: &[GradientStop],
     ) {
         let i = self.push_gradient(area, kind, repeating, None, stops);
-        push(&mut self.commands, Command::Gradient(i));
+        self.drawing(Command::Gradient(i));
     }
 
     /// Fills `area` with tiles that each show a gradient. The points in `kind`
@@ -622,7 +624,7 @@ impl DisplayList {
         stops: &[GradientStop],
     ) {
         let i = self.push_gradient(area, kind, repeating, Some(tiling), stops);
-        push(&mut self.commands, Command::Gradient(i));
+        self.drawing(Command::Gradient(i));
     }
 
     fn push_gradient(
@@ -658,7 +660,7 @@ impl DisplayList {
                 sampling,
             },
         );
-        push(&mut self.commands, Command::TiledImage(i));
+        self.drawing(Command::TiledImage(i));
     }
 
     /// Draws an inset box shadow. `rect` and `radii` are the padding box and
@@ -666,18 +668,18 @@ impl DisplayList {
     /// inwards and `offset` moves it.
     pub fn inset_box_shadow(&mut self, shadow: BoxShadow) {
         let i = push(&mut self.inset_shadows, shadow);
-        push(&mut self.commands, Command::InsetShadow(i));
+        self.drawing(Command::InsetShadow(i));
     }
 
     /// Draws an outer box shadow.
     pub fn box_shadow(&mut self, shadow: BoxShadow) {
         let i = push(&mut self.shadows, shadow);
-        push(&mut self.commands, Command::BoxShadow(i));
+        self.drawing(Command::BoxShadow(i));
     }
 
     /// Clips to a rectangle until [`pop_clip`](Self::pop_clip).
     pub fn push_clip_rect(&mut self, rect: Rect) {
-        push(&mut self.commands, Command::PushClipRect(rect));
+        self.stream_mut().clip(&rect);
     }
 
     /// Clips to a rounded rectangle until [`pop_clip`](Self::pop_clip).
@@ -685,18 +687,20 @@ impl DisplayList {
         if radii.is_zero() {
             return self.push_clip_rect(rect);
         }
-        let i = push(&mut self.rounded, RoundedRect { rect, radii });
-        push(&mut self.commands, Command::PushClipRoundedRect(i));
+        let i = intern(&mut self.radii, &radii);
+        self.stream_mut().round_clip(&rect, i);
     }
 
     /// Undoes the last clip.
     pub fn pop_clip(&mut self) {
-        push(&mut self.commands, Command::PopClip);
+        self.stream_mut().plain(Command::PopClip);
     }
 
     /// Starts a group with this opacity until [`pop_layer`](Self::pop_layer).
     pub fn push_opacity(&mut self, opacity: f32) {
-        push(&mut self.commands, Command::PushOpacity(opacity));
+        // Opaque ones, and those with a wrong value, need no surface.
+        self.groups |= opacity < 1.0;
+        self.stream_mut().plain(Command::PushOpacity(opacity));
     }
 
     /// Shows what follows, until [`pop_mask`](Self::pop_mask), only as far as
@@ -752,7 +756,8 @@ impl DisplayList {
             );
         }
         let i = push(&mut self.masks, (start, layers.len() as u32));
-        push(&mut self.commands, Command::PushMask(i));
+        self.groups = true;
+        self.stream_mut().plain(Command::PushMask(i));
     }
 
     /// Ends the last mask. The same as [`pop_layer`](Self::pop_layer).
@@ -772,14 +777,16 @@ impl DisplayList {
     /// filters, the first one first.
     pub fn push_filter(&mut self, filters: &[Filter]) {
         let i = self.add_filters(filters);
-        push(&mut self.commands, Command::PushFilter(i));
+        self.groups = true;
+        self.stream_mut().plain(Command::PushFilter(i));
     }
 
     /// Mixes what follows, until [`pop_layer`](Self::pop_layer), with what is
     /// below. With [`BlendMode::Normal`] it is painted as usual, but blending
     /// inside of it does not see anything below (CSS `isolation: isolate`).
     pub fn push_blend(&mut self, mode: BlendMode) {
-        push(&mut self.commands, Command::PushBlend(mode));
+        self.groups = true;
+        self.stream_mut().plain(Command::PushBlend(mode));
     }
 
     /// Filters what is painted so far inside of a box. With an `opacity`
@@ -791,68 +798,170 @@ impl DisplayList {
             filters: self.add_filters(filters),
         };
         let i = push(&mut self.backdrops, backdrop);
-        push(&mut self.commands, Command::Backdrop(i));
+        self.stream_mut().plain(Command::Backdrop(i));
     }
 
     /// Ends the last group: opacity, mask, filter or blending.
     pub fn pop_layer(&mut self) {
-        push(&mut self.commands, Command::PopLayer);
+        self.stream_mut().plain(Command::PopLayer);
     }
 
     /// Applies a transform until [`pop_transform`](Self::pop_transform). It
     /// maps the coordinates of the enclosed commands to the current ones.
     pub fn push_transform(&mut self, transform: Affine) {
         let i = push(&mut self.transforms, transform);
-        push(&mut self.commands, Command::PushTransform(i));
+        self.stream_mut().plain(Command::PushTransform(i));
     }
 
     /// Undoes the last transform.
     pub fn pop_transform(&mut self) {
-        push(&mut self.commands, Command::PopTransform);
+        self.stream_mut().plain(Command::PopTransform);
+    }
+
+    /// Adds a drawing command that is only a number.
+    fn drawing(&mut self, command: Command) {
+        let area = self.bounds(&command).unwrap_or_default();
+        let image = matches!(command, Command::Image(_) | Command::TiledImage(_));
+        self.stream_mut().plain(command);
+        self.stream.drew(&area, image);
+    }
+
+    /// The stream, for adding a command.
+    #[inline]
+    fn stream_mut(&mut self) -> &mut Stream {
+        if self.unpacked.get().is_some() {
+            self.unpacked = OnceLock::new();
+        }
+        &mut self.stream
     }
 
     /// Drops the first `count` commands, for example the background of the
     /// canvas. What they refer to stays in the side tables.
     pub fn skip_commands(&mut self, count: usize) {
-        self.commands.drain(..count.min(self.commands.len()));
+        self.stream_mut().skip(count);
+    }
+
+    /// The commands as painting wants them: the numbers of text runs, borders
+    /// and rounded boxes are for [`text_at`](Self::text_at),
+    /// [`border_at`](Self::border_at) and [`rounded_at`](Self::rounded_at).
+    pub(crate) fn packed(&self) -> Commands<'_> {
+        self.stream.commands()
+    }
+
+    /// Like [`packed`](Self::packed), from a place on.
+    pub(crate) fn packed_at(&self, place: u32) -> Commands<'_> {
+        self.stream.commands_at(place)
+    }
+
+    /// Parts of the list that can be skipped, from a place on.
+    pub(crate) fn chunks_from(&self, place: u32) -> &[Chunk] {
+        self.stream.chunks_from(place)
+    }
+
+    /// Whether there are groups: opacity, masks, filters or blending.
+    pub(crate) fn has_groups(&self) -> bool {
+        self.groups
+    }
+
+    #[inline]
+    pub(crate) fn text_at(&self, place: u32) -> Option<(TextRun, Glyphs<'_>)> {
+        let (head, glyphs) = self.stream.run(place);
+        let style = self.text_styles.get(head.style as usize)?;
+        let count = glyphs.size_hint().0 as u32;
+        Some((TextRun::join(&head, style, place, count), glyphs))
+    }
+
+    #[inline]
+    pub(crate) fn border_at(&self, place: u32) -> Option<Border> {
+        let (rect, i) = self.stream.rect_and_index(place);
+        let BorderStyle { radii, sides } = *self.border_styles.get(i)?;
+        Some(Border { rect, radii, sides })
+    }
+
+    #[inline]
+    pub(crate) fn rounded_at(&self, place: u32) -> Option<RoundedRect> {
+        let (rect, i) = self.stream.rect_and_index(place);
+        let radii = *self.radii.get(i)?;
+        Some(RoundedRect { rect, radii })
+    }
+
+    fn unpacked(&self) -> &Unpacked {
+        self.unpacked.get_or_init(|| {
+            let mut out = Unpacked::default();
+            for command in self.packed() {
+                let command = match command {
+                    Command::TextRun(at) => {
+                        let Some((mut run, glyphs)) = self.text_at(at) else {
+                            continue;
+                        };
+                        run.glyph_start = out.glyphs.len() as u32;
+                        out.glyphs.extend(glyphs);
+                        out.texts.push(run);
+                        Command::TextRun(out.texts.len() as u32 - 1)
+                    }
+                    Command::Border(at) => {
+                        out.borders.extend(self.border_at(at));
+                        Command::Border(out.borders.len() as u32 - 1)
+                    }
+                    Command::FillRoundedRect(at, color) => {
+                        out.rounded.extend(self.rounded_at(at));
+                        Command::FillRoundedRect(out.rounded.len() as u32 - 1, color)
+                    }
+                    Command::PushClipRoundedRect(at) => {
+                        out.rounded.extend(self.rounded_at(at));
+                        Command::PushClipRoundedRect(out.rounded.len() as u32 - 1)
+                    }
+                    other => other,
+                };
+                out.commands.push(command);
+            }
+            Box::new(out)
+        })
     }
 
     /// The commands in paint order.
     pub fn commands(&self) -> &[Command] {
-        &self.commands
+        &self.unpacked().commands
     }
 
     /// True if nothing was recorded.
     pub fn is_empty(&self) -> bool {
-        self.commands.is_empty()
+        self.stream.is_empty()
     }
 
     /// Side table for rounded fills and clips.
     pub fn rounded_rects(&self) -> &[RoundedRect] {
-        &self.rounded
+        &self.unpacked().rounded
     }
 
     /// Side table for borders.
     pub fn borders(&self) -> &[Border] {
-        &self.borders
+        &self.unpacked().borders
     }
 
     /// Side table for text runs.
     pub fn text_runs(&self) -> &[TextRun] {
-        &self.texts
+        &self.unpacked().texts
     }
 
     /// The glyphs of a run from [`text_runs`](Self::text_runs).
     pub fn glyphs(&self, run: &TextRun) -> &[PositionedGlyph] {
         let start = run.glyph_start as usize;
-        self.glyphs
+        self.unpacked()
+            .glyphs
             .get(start..start + run.glyph_len as usize)
             .unwrap_or_default()
     }
 
     /// The decoration of a run, if it has one.
     pub fn decoration(&self, run: &TextRun) -> Option<&Decoration> {
-        self.decorations.get(run.decoration as usize)
+        let style = self.text_styles.get(run.decoration as usize)?;
+        style.decoration.as_ref()
+    }
+
+    /// The fonts of the text, each at least once.
+    pub(crate) fn fonts(&self) -> impl Iterator<Item = FontId> + '_ {
+        self.text_styles.iter().map(|s| s.font)
     }
 
     /// Side table for images.
@@ -945,12 +1054,10 @@ impl DisplayList {
 
     /// Releases spare capacity. Call it once the list is complete.
     pub fn shrink_to_fit(&mut self) {
-        self.commands.shrink_to_fit();
-        self.rounded.shrink_to_fit();
-        self.borders.shrink_to_fit();
-        self.texts.shrink_to_fit();
-        self.glyphs.shrink_to_fit();
-        self.decorations.shrink_to_fit();
+        self.stream_mut().shrink_to_fit();
+        self.text_styles.shrink_to_fit();
+        self.border_styles.shrink_to_fit();
+        self.radii.shrink_to_fit();
         self.images.shrink_to_fit();
         self.gradients.shrink_to_fit();
         self.stops.shrink_to_fit();
@@ -966,30 +1073,33 @@ impl DisplayList {
         self.filter_steps.shrink_to_fit();
     }
 
-    /// Heap bytes held by the list.
+    /// Bytes held by the list.
     pub fn memory_usage(&self) -> usize {
-        fn bytes<T>(v: &Vec<T>) -> usize {
-            v.capacity() * size_of::<T>()
-        }
-        bytes(&self.commands)
-            + bytes(&self.rounded)
-            + bytes(&self.borders)
-            + bytes(&self.texts)
-            + bytes(&self.glyphs)
-            + bytes(&self.decorations)
-            + bytes(&self.images)
-            + bytes(&self.gradients)
-            + bytes(&self.stops)
-            + bytes(&self.shadows)
-            + bytes(&self.transforms)
-            + bytes(&self.inset_shadows)
-            + bytes(&self.any_gradients)
-            + bytes(&self.tiled_images)
-            + bytes(&self.masks)
-            + bytes(&self.mask_parts)
-            + bytes(&self.backdrops)
-            + bytes(&self.filters)
-            + bytes(&self.filter_steps)
+        let unpacked = self.unpacked.get().map_or(0, |u| {
+            size_of_val(&*u.commands)
+                + size_of_val(&*u.rounded)
+                + size_of_val(&*u.borders)
+                + size_of_val(&*u.texts)
+                + size_of_val(&*u.glyphs)
+        });
+        unpacked
+            + self.stream.memory()
+            + self.text_styles.bytes()
+            + self.border_styles.bytes()
+            + self.radii.bytes()
+            + self.images.bytes()
+            + self.gradients.bytes()
+            + self.stops.bytes()
+            + self.shadows.bytes()
+            + self.transforms.bytes()
+            + self.inset_shadows.bytes()
+            + self.any_gradients.bytes()
+            + self.tiled_images.bytes()
+            + self.masks.bytes()
+            + self.mask_parts.bytes()
+            + self.backdrops.bytes()
+            + self.filters.bytes()
+            + self.filter_steps.bytes()
     }
 
     /// The area in which this list and `other` may paint different pixels, or
@@ -999,20 +1109,19 @@ impl DisplayList {
     /// Compares the commands at the start and at the end and takes the bounds
     /// of what is left in between, so it needs one pass over both lists.
     pub fn changed_area(&self, other: &Self) -> Option<Rect> {
-        let (a, b) = (&self.commands, &other.commands);
         let same = |(x, y): (&Command, &Command)| self.same_command(x, other, y);
-        let head = a.iter().zip(b).take_while(|p| same(*p)).count();
-        if head == a.len() && head == b.len() {
-            return None;
-        }
-        let (a, b) = (&a[head..], &b[head..]);
-        let tail = a.iter().rev().zip(b.iter().rev());
-        let tail = tail.take_while(|p| same(*p)).count();
         let mut ts = Affine::IDENTITY;
         let mut stack = Vec::new();
-        for command in &self.commands[..head] {
-            self.follow(command, &mut ts, &mut stack);
-        }
+        let (mut a, mut b) = (self.packed(), other.packed());
+        let (a, b): (Vec<_>, Vec<_>) = loop {
+            match (a.next(), b.next()) {
+                (None, None) => return None,
+                (Some(x), Some(y)) if same((&x, &y)) => self.follow(&x, &mut ts, &mut stack),
+                (x, y) => break (x.into_iter().chain(a).collect(), y.into_iter().chain(b).collect()),
+            }
+        };
+        let tail = a.iter().rev().zip(b.iter().rev());
+        let tail = tail.take_while(|p| same(*p)).count();
         let everything = Rect::new(-1e9, -1e9, 2e9, 2e9);
         let mut area: Option<Rect> = None;
         for (list, middle) in [(self, &a[..a.len() - tail]), (other, &b[..b.len() - tail])] {
@@ -1082,12 +1191,12 @@ impl DisplayList {
         }
         match (*a, *b) {
             (Command::FillRoundedRect(i, c), Command::FillRoundedRect(j, d)) => {
-                c == d && entry(&self.rounded, i, &other.rounded, j)
+                c == d && self.rounded_at(i) == other.rounded_at(j)
             }
             (Command::PushClipRoundedRect(i), Command::PushClipRoundedRect(j)) => {
-                entry(&self.rounded, i, &other.rounded, j)
+                self.rounded_at(i) == other.rounded_at(j)
             }
-            (Command::Border(i), Command::Border(j)) => entry(&self.borders, i, &other.borders, j),
+            (Command::Border(i), Command::Border(j)) => self.border_at(i) == other.border_at(j),
             (Command::Image(i), Command::Image(j)) => entry(&self.images, i, &other.images, j),
             (Command::BoxShadow(i), Command::BoxShadow(j)) => {
                 entry(&self.shadows, i, &other.shadows, j)
@@ -1102,19 +1211,14 @@ impl DisplayList {
                 entry(&self.tiled_images, i, &other.tiled_images, j)
             }
             (Command::TextRun(i), Command::TextRun(j)) => {
-                let (Some(s), Some(t)) = (self.texts.get(i as usize), other.texts.get(j as usize))
-                else {
-                    return false;
+                let run = |l: &Self, place: u32| {
+                    let (head, glyphs) = l.stream.run(place);
+                    let style = l.text_styles.get(head.style as usize).copied();
+                    let count = glyphs.size_hint().0;
+                    (style, head.origin, head.width, head.min, head.max, count)
                 };
-                // Where the glyphs and decorations are stored does not matter.
-                let place = |r: &TextRun| TextRun {
-                    glyph_start: 0,
-                    decoration: 0,
-                    ..*r
-                };
-                place(s) == place(t)
-                    && self.decoration(s) == other.decoration(t)
-                    && self.glyphs(s) == other.glyphs(t)
+                run(self, i) == run(other, j)
+                    && self.stream.glyph_bytes(i) == other.stream.glyph_bytes(j)
             }
             (Command::LinearGradient(i), Command::LinearGradient(j)) => {
                 let (Some(s), Some(t)) = (
@@ -1175,18 +1279,10 @@ impl DisplayList {
     pub(crate) fn bounds(&self, command: &Command) -> Option<Rect> {
         Some(match *command {
             Command::FillRect(rect, _) => rect,
-            Command::FillRoundedRect(i, _) => self.rounded.get(i as usize)?.rect,
-            Command::Border(i) => self.borders.get(i as usize)?.rect,
-            Command::TextRun(i) => {
-                let t = self.texts.get(i as usize)?;
-                // Glyph ink rarely leaves two ems around its origin.
-                let pad = t.size * 2.0;
-                Rect::from_edges(
-                    t.origin.x + t.min.x - pad,
-                    t.origin.y + t.min.y - pad,
-                    t.origin.x + t.max.x.max(t.width) + pad,
-                    t.origin.y + t.max.y + pad,
-                )
+            Command::FillRoundedRect(at, _) | Command::Border(at) => self.stream.rect(at),
+            Command::TextRun(at) => {
+                let (t, _) = self.stream.run(at);
+                t.reach(self.text_styles.get(t.style as usize)?.size)
             }
             Command::Image(i) => self.images.get(i as usize)?.dest,
             Command::LinearGradient(i) => self.gradients.get(i as usize)?.rect,
@@ -1324,15 +1420,70 @@ mod tests {
     }
 
     #[test]
-    fn growth_is_linear_past_one_megabyte() {
+    fn memory_is_what_the_commands_need() {
         let mut list = DisplayList::new();
         for i in 0..200_000 {
-            list.fill_rect(Rect::new(i as f32, 0.0, 1.0, 1.0), Color::BLACK);
+            list.fill_rect(Rect::new(0.0, i as f32, 1.0, 1.0), Color::BLACK);
         }
-        let used = 200_000 * size_of::<Command>();
-        assert!(list.memory_usage() - used <= 1 << 20);
+        // Kind, box in the short form and color, rounded up to a page.
+        let used = 200_000 * 15;
         list.shrink_to_fit();
-        assert_eq!(list.memory_usage(), used);
+        // Every 24 of them make a chunk.
+        assert!(list.memory_usage() - used <= 200_000 / 24 * 28 + (64 << 10));
+        // Reading it all back is for tools, and counts.
+        assert_eq!(list.commands().len(), 200_000);
+        assert!(list.memory_usage() >= used + 200_000 * size_of::<Command>());
+        list.pop_clip();
+        assert!(list.memory_usage() < used * 2);
+    }
+
+    #[test]
+    fn unpacked_tables_match_the_commands() {
+        let mut list = DisplayList::new();
+        let (r, radii) = (Rect::new(1.0, 2.0, 3.3, 4.0), CornerRadii::uniform(2.0));
+        let side = BorderSide::new(1.0, Color::BLACK, LineStyle::Dashed);
+        let border = Border {
+            rect: r,
+            radii,
+            sides: [side; 4],
+        };
+        let line = Decoration {
+            lines: DecorationLines::UNDERLINE,
+            color: Color::BLACK,
+            style: LineStyle::Solid,
+            thickness: None,
+        };
+        let glyph = |i: u16| PositionedGlyph {
+            x: f32::from(i) * 7.3,
+            y: 0.0,
+            id: i,
+        };
+        list.push_clip_rounded_rect(r, radii);
+        list.fill_rounded_rect(r, radii, Color::WHITE);
+        for i in 0..3u16 {
+            list.border(border);
+            let at = Point::new(5.0, f32::from(i));
+            let line = (i == 1).then_some(line);
+            let glyphs = (0..i + 1).map(glyph);
+            list.text_run(FontId(4), 12.5, Color::BLACK, at, 9.0, glyphs, line);
+        }
+        let c = list.commands();
+        assert_eq!(c[0], Command::PushClipRoundedRect(0));
+        assert_eq!(c[1], Command::FillRoundedRect(1, Color::WHITE));
+        assert_eq!(c[6..], [Command::Border(2), Command::TextRun(2)]);
+        assert_eq!(list.rounded_rects(), [RoundedRect { rect: r, radii }; 2]);
+        assert_eq!(list.borders(), [border; 3]);
+        for (i, t) in list.text_runs().iter().enumerate() {
+            assert_eq!((t.font, t.size, t.origin.y), (FontId(4), 12.5, i as f32));
+            assert_eq!(list.decoration(t), (i == 1).then_some(&line));
+            let want: Vec<_> = (0..=i as u16).map(glyph).collect();
+            assert_eq!(list.glyphs(t), want);
+        }
+        let mut other = list.clone();
+        assert_eq!(list.changed_area(&other), None);
+        other.skip_commands(1);
+        assert_eq!(other.commands().len(), 7);
+        assert!(list.changed_area(&other).is_some());
     }
 
     #[test]

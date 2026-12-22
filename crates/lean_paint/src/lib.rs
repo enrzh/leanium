@@ -26,6 +26,7 @@ mod fonts;
 mod geometry;
 mod glyphs;
 mod images;
+mod pack;
 mod progressive;
 mod raster;
 mod reclaim;

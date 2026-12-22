@@ -19,6 +19,7 @@ use crate::fonts::FontContext;
 use crate::geometry::{div255, Affine, Color, CornerRadii, DeviceRect, IRect, Point, Rect};
 use crate::glyphs::{Fonts, GlyphImage, GlyphKey, QuickState, MAX_CACHED_PPEM, SUBPIXELS};
 use crate::images::{ImageId, ImageStore, Images, Pixels};
+use crate::pack::{Chunk, Commands, Glyphs};
 use crate::scan::{add_box, add_polygon, box_arcs, Arc, Outline, Rule, Scanner, SpanMask};
 use crate::shade::{Axis, GradientShade, ImageShade, Map, Period};
 use crate::svg::{Request, PIECE};
@@ -131,12 +132,7 @@ pub(crate) fn paint(
     };
     // Groups are as large as what is visible of them, so a tall picture is
     // painted in strips. Backdrops may need what is in other strips.
-    let groups = list.commands().iter().any(|c| match c {
-        Command::PushOpacity(o) => *o < 1.0,
-        Command::PushMask(_) | Command::PushFilter(_) | Command::PushBlend(_) => true,
-        _ => false,
-    });
-    let strip = match groups && list.backdrops().is_empty() && whole.height() > 2 * STRIP as u32 {
+    let strip = match list.has_groups() && list.backdrops().is_empty() && whole.height() > 2 * STRIP as u32 {
         true => STRIP,
         false => i32::MAX,
     };
@@ -240,8 +236,9 @@ fn with_backdrops(list: &DisplayList, scale: f32, region: IRect) -> IRect {
     }
     let mut ts = Affine::scale(scale, scale);
     let mut stack = Vec::new();
-    for command in list.commands() {
-        match *command {
+    let mut commands = Skipping::new(list, list.packed());
+    while let Some(command) = commands.next(|_| true) {
+        match command {
             Command::PushTransform(n) => {
                 stack.push(ts);
                 if let Some(t) = list.transforms().get(n as usize) {
@@ -317,8 +314,9 @@ fn image_needs(
             *known = (known.0.max(w), known.1.max(h));
         }
     };
-    for command in list.commands() {
-        match *command {
+    let mut commands = Skipping::new(list, list.packed());
+    while let Some(command) = commands.next(|c| !c.images) {
+        match command {
             Command::PushTransform(n) => {
                 stack.push(ts);
                 if let Some(t) = list.transforms().get(n as usize) {
@@ -331,7 +329,7 @@ fn image_needs(
                     add(&ts, &part.content);
                 }
             }
-            _ => add(&ts, command),
+            _ => add(&ts, &command),
         }
     }
     needs
@@ -406,16 +404,50 @@ fn device_box(ts: &Affine, rect: Rect, radii: CornerRadii) -> (Rect, CornerRadii
     }
 }
 
+/// The commands of a list without the chunks that a test picks.
+struct Skipping<'a> {
+    list: &'a DisplayList,
+    commands: Commands<'a>,
+    chunks: &'a [Chunk],
+}
+
+impl<'a> Skipping<'a> {
+    fn new(list: &'a DisplayList, commands: Commands<'a>) -> Self {
+        let chunks = list.chunks_from(commands.place());
+        Self {
+            list,
+            commands,
+            chunks,
+        }
+    }
+
+    fn place(&self) -> u32 {
+        self.commands.place()
+    }
+
+    #[inline]
+    fn next(&mut self, mut skip: impl FnMut(&Chunk) -> bool) -> Option<Command> {
+        while let Some((chunk, rest)) = self.chunks.split_first() {
+            if chunk.start != self.commands.place() {
+                break;
+            }
+            self.chunks = rest;
+            if skip(chunk) {
+                self.commands = self.list.packed_at(chunk.end);
+            }
+        }
+        self.commands.next()
+    }
+}
+
 impl Painter<'_> {
     fn run(&mut self) {
         let list = self.list;
-        let commands = list.commands();
-        let mut i = 0;
-        while let Some(command) = commands.get(i) {
-            i += 1;
-            match *command {
+        let mut commands = Skipping::new(list, list.packed());
+        while let Some(command) = commands.next(|chunk| self.misses(chunk)) {
+            match command {
                 Command::PushClipRect(rect) => self.push_clip(rect, CornerRadii::ZERO),
-                Command::PushClipRoundedRect(n) => match list.rounded_rects().get(n as usize) {
+                Command::PushClipRoundedRect(n) => match list.rounded_at(n) {
                     Some(r) => self.push_clip(r.rect, r.radii),
                     None => self.clips.push(self.clip.clone()),
                 },
@@ -431,16 +463,38 @@ impl Painter<'_> {
                         self.ts = ts;
                     }
                 }
-                Command::PushOpacity(opacity) => i = self.push_opacity(i, opacity),
-                Command::PushMask(n) => i = self.push_mask(i, n),
-                Command::PushFilter(n) => i = self.push_filter(i, n),
-                Command::PushBlend(mode) => i = self.push_blend(i, mode),
                 Command::PopLayer => self.pop_layer(),
-                _ => self.draw(command),
+                Command::PushOpacity(_)
+                | Command::PushMask(_)
+                | Command::PushFilter(_)
+                | Command::PushBlend(_) => {
+                    let start = commands.place();
+                    let next = match command {
+                        Command::PushOpacity(opacity) => self.push_opacity(start, opacity),
+                        Command::PushMask(n) => self.push_mask(start, n),
+                        Command::PushFilter(n) => self.push_filter(start, n),
+                        Command::PushBlend(mode) => self.push_blend(start, mode),
+                        _ => start,
+                    };
+                    if next != start {
+                        commands = Skipping::new(list, list.packed_at(next));
+                    }
+                }
+                _ => self.draw(&command),
             }
         }
         while !self.layers.is_empty() {
             self.pop_layer();
+        }
+    }
+
+    /// Whether nothing of a chunk can be visible.
+    fn misses(&self, chunk: &Chunk) -> bool {
+        let area = chunk.area();
+        chunk.draws == 0 || !self.ts.is_finite() || {
+            // One pixel more than for a single command makes up for rounding.
+            let area = self.ts.map_rect(&area).round_out().inflate(2);
+            area.intersect(&self.clip.rect).is_empty()
         }
     }
 
@@ -463,18 +517,18 @@ impl Painter<'_> {
                 self.fill_box(rect, CornerRadii::ZERO, color.fade(self.alpha));
             }
             Command::FillRoundedRect(n, color) => {
-                if let Some(r) = list.rounded_rects().get(n as usize) {
+                if let Some(r) = list.rounded_at(n) {
                     self.fill_box(r.rect, r.radii, color.fade(self.alpha));
                 }
             }
             Command::Border(n) => {
-                if let Some(b) = list.borders().get(n as usize) {
-                    self.border(b);
+                if let Some(b) = list.border_at(n) {
+                    self.border(&b);
                 }
             }
             Command::TextRun(n) => {
-                if let Some(t) = list.text_runs().get(n as usize) {
-                    self.text(t);
+                if let Some((run, glyphs)) = list.text_at(n) {
+                    self.text(&run, glyphs);
                 }
             }
             Command::Image(n) => {
@@ -558,9 +612,9 @@ impl Painter<'_> {
         }
     }
 
-    /// Starts the group whose content begins at command `start`. Returns the
-    /// index of the next command to run.
-    fn push_opacity(&mut self, start: usize, opacity: f32) -> usize {
+    /// Starts the group whose content begins at `start`. Returns the place of
+    /// the next command to run.
+    fn push_opacity(&mut self, start: u32, opacity: f32) -> u32 {
         let opacity = if opacity.is_nan() {
             1.0
         } else {
@@ -579,7 +633,7 @@ impl Painter<'_> {
         let (end, bounds, draws) = self.measure_group(start);
         let area = bounds.intersect(&self.clip.rect);
         if opacity == 0.0 || area.is_empty() {
-            return end + 1;
+            return end;
         }
         // A single command cannot overlap itself visibly, so it needs no surface.
         if draws <= 1 {
@@ -593,7 +647,7 @@ impl Painter<'_> {
 
     /// Like [`push_opacity`](Self::push_opacity), for a mask. What cannot be
     /// masked is not painted at all.
-    fn push_mask(&mut self, start: usize, mask: u32) -> usize {
+    fn push_mask(&mut self, start: u32, mask: u32) -> u32 {
         let (end, bounds, _) = self.measure_group(start);
         let mut covered = IRect::EMPTY;
         for part in self.list.mask_parts(mask) {
@@ -604,13 +658,13 @@ impl Painter<'_> {
         let area = bounds.intersect(&covered).intersect(&self.clip.rect);
         let skip = area.is_empty() || !self.ts.is_finite() || self.layers.len() >= MAX_LAYERS;
         if skip || !self.begin_group(area, Effect::Mask(mask, self.ts)) {
-            return end + 1;
+            return end;
         }
         start
     }
 
     /// Like [`push_opacity`](Self::push_opacity), for filters.
-    fn push_filter(&mut self, start: usize, filters: u32) -> usize {
+    fn push_filter(&mut self, start: u32, filters: u32) -> u32 {
         let steps = self.list.filters(filters);
         let (end, bounds, _) = self.measure_group(start);
         let k = self.ts.mean_scale();
@@ -624,7 +678,7 @@ impl Painter<'_> {
             reach += r;
         }
         if bounds.is_empty() || all.intersect(&self.clip.rect).is_empty() || !self.ts.is_finite() {
-            return end + 1;
+            return end;
         }
         let area = all.intersect(&self.clip.rect.inflate(reach));
         if self.layers.len() >= MAX_LAYERS
@@ -636,11 +690,11 @@ impl Painter<'_> {
     }
 
     /// Like [`push_opacity`](Self::push_opacity), for blending.
-    fn push_blend(&mut self, start: usize, mode: BlendMode) -> usize {
+    fn push_blend(&mut self, start: u32, mode: BlendMode) -> u32 {
         let (end, bounds, _) = self.measure_group(start);
         let area = bounds.intersect(&self.clip.rect);
         if area.is_empty() {
-            return end + 1;
+            return end;
         }
         if self.layers.len() >= MAX_LAYERS || !self.begin_group(area, Effect::Blend(mode)) {
             return self.push_opacity(start, 1.0);
@@ -790,21 +844,31 @@ impl Painter<'_> {
         }
     }
 
-    /// Finds the end of a group (the index of its `PopLayer`), the device
+    /// Finds the end of a group (the place after its `PopLayer`), the device
     /// area it can touch, and how many drawing commands it has.
-    fn measure_group(&self, start: usize) -> (usize, IRect, usize) {
+    fn measure_group(&self, start: u32) -> (u32, IRect, usize) {
         let mut area = IRect::EMPTY;
         let (mut depth, mut draws) = (0usize, 0);
         let mut ts = self.ts;
         let mut stack = Vec::new();
-        let commands = self.list.commands();
-        for (i, command) in commands.iter().enumerate().skip(start) {
-            match *command {
+        let mut commands = Skipping::new(self.list, self.list.packed_at(start));
+        loop {
+            // Upright boxes have the same bounds together as one by one.
+            let command = commands.next(|chunk| {
+                let known = ts.is_scale_translate() && ts.is_finite();
+                if known && chunk.draws > 0 {
+                    draws += usize::from(chunk.draws);
+                    area = area.union(&ts.map_rect(&chunk.area()).round_out().inflate(1));
+                }
+                known
+            });
+            let Some(command) = command else { break };
+            match command {
                 Command::PushOpacity(_)
                 | Command::PushMask(_)
                 | Command::PushFilter(_)
                 | Command::PushBlend(_) => depth += 1,
-                Command::PopLayer if depth == 0 => return (i, area, draws),
+                Command::PopLayer if depth == 0 => return (commands.place(), area, draws),
                 Command::PopLayer => depth -= 1,
                 Command::PushTransform(n) => {
                     stack.push(ts);
@@ -814,7 +878,7 @@ impl Painter<'_> {
                 }
                 Command::PopTransform => ts = stack.pop().unwrap_or(ts),
                 _ => {
-                    let Some(b) = self.list.bounds(command) else {
+                    let Some(b) = self.list.bounds(&command) else {
                         continue;
                     };
                     draws += 1;
@@ -824,7 +888,7 @@ impl Painter<'_> {
                 }
             }
         }
-        (commands.len(), area, draws)
+        (commands.place(), area, draws)
     }
 
     fn pop_layer(&mut self) {
@@ -1569,7 +1633,7 @@ impl Painter<'_> {
 
     // --- Text ---
 
-    fn text(&mut self, run: &TextRun) {
+    fn text(&mut self, run: &TextRun, glyphs: Glyphs) {
         if !(run.size > 0.0 && run.size.is_finite()) {
             return;
         }
@@ -1584,7 +1648,7 @@ impl Painter<'_> {
             let ts = self.ts;
             let upright = ts.is_scale_translate() && ts.a == ts.d;
             let ppem = run.size * ts.a;
-            for g in list.glyphs(run) {
+            for g in glyphs {
                 let at = Point::new(run.origin.x + g.x, run.origin.y + g.y);
                 if !(at.x.is_finite() && at.y.is_finite()) {
                     continue;

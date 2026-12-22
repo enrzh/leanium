@@ -53,9 +53,9 @@ impl RasterAssets {
         images: &ImageStore,
     ) -> Self {
         let mut ids: Vec<FontId> = Vec::new();
-        for run in list.text_runs() {
-            if !ids.contains(&run.font) {
-                ids.push(run.font);
+        for font in list.fonts() {
+            if !ids.contains(&font) {
+                ids.push(font);
             }
         }
         // The same id can mean another face in another context.
