@@ -301,6 +301,7 @@ impl LiveHost {
         }
         let t = Instant::now();
         if !styled {
+            services.note_adopted(dom);
             services.refresh_sheets(&v.cx, dom.document);
             v.look.gather(dom);
             v.follow(dom.document, &services.sheets);
@@ -341,6 +342,10 @@ impl LiveHost {
 }
 
 impl JsHost for LiveHost {
+    fn styles_shadow_trees(&mut self) -> bool {
+        self.shell.styles_shadow_trees()
+    }
+
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
         self.shell.fetch(request)
     }

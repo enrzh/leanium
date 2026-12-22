@@ -611,7 +611,7 @@ impl<'a> Loading<'a> {
         let relevant = |n: &NodeId| {
             let tag = doc.tag(*n);
             let known = matches!(tag, Some(a::BASE | a::LINK | a::STYLE | a::SCRIPT | a::IMG | a::BODY));
-            known && doc.is_alive(*n) && doc.ancestors(*n).last() == Some(doc.root())
+            known && crate::shadow::is_connected(doc, *n)
         };
         if self.interactive && self.scripting && !self.handlers {
             let is_handler = |n: &NodeId| doc.attrs(*n).any(|a| doc.atom_str(a.name).starts_with("on"));

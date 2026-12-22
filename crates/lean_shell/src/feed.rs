@@ -14,6 +14,7 @@ use lean_js::{script_kind, ScriptKind, WriteOutcome};
 
 use crate::scan::Cutter;
 use crate::security::PageSecurity;
+use crate::shadow::SHADOW_RENDERING;
 
 /// Text goes to the parser in pieces of about this size.
 const PIECE: usize = 64 << 10;
@@ -79,7 +80,8 @@ struct Before {
     vacant: Vec<NodeId>,
     /// The nodes on the way to the last one, with parent and attributes.
     path: Vec<(NodeId, Option<NodeId>, usize)>,
-    text: Option<usize>,
+    /// Those of them that are texts, with their lengths.
+    texts: Vec<(NodeId, usize)>,
 }
 
 impl Before {
@@ -90,14 +92,21 @@ impl Before {
         let ids = (0..if gaps { capacity } else { 0 }).filter_map(NodeId::from_index);
         let vacant = ids.filter(|n| !doc.is_alive(*n)).collect();
         let path = if scripted { Vec::new() } else { way(doc).map(|n| (n, doc.parent(n), doc.attrs(n).len())).collect() };
-        let text = path.last().and_then(|l: &(NodeId, _, _)| doc.text(l.0)).map(str::len);
-        Before { capacity, vacant, path, text }
+        let texts = path.iter().filter_map(|p: &(NodeId, _, _)| Some((p.0, doc.text(p.0)?.len()))).collect();
+        Before { capacity, vacant, path, texts }
     }
 }
 
-/// The nodes on the way from the root to the last node.
+/// The nodes on the way from the root to the last node, and to the last ones of
+/// shadow trees on it.
 fn way(doc: &Document) -> impl Iterator<Item = NodeId> + '_ {
-    std::iter::successors(Some(doc.root()), |n| doc.last_child(*n))
+    let mut next = vec![doc.root()];
+    std::iter::from_fn(move || {
+        let node = next.pop()?;
+        next.extend(doc.shadow_root(node).filter(|_| SHADOW_RENDERING));
+        next.extend(doc.last_child(node));
+        Some(node)
+    })
 }
 
 impl Feed {
@@ -107,6 +116,7 @@ impl Feed {
         let limits = ParseLimits { max_nodes: most, ..ParseLimits::default() };
         let mut parser = HtmlParser::new(&ParseOptions { encoding_hint: None, scripting }, &limits);
         parser.pause_at_scripts(scripting);
+        parser.allow_shadow_roots(true);
         // All input is inserted as text from here on.
         parser.close();
         parser.run(None);
@@ -333,11 +343,8 @@ impl Tail {
         for (node, parent, attributes) in &before.path {
             self.edits.other |= doc.parent(*node) != *parent || doc.attrs(*node).len() != *attributes;
         }
-        if let (Some(last), Some(length)) = (before.path.last(), before.text) {
-            if doc.text(last.0).is_some_and(|t| t.len() != length) {
-                self.edits.text.push(last.0);
-            }
-        }
+        let grown = before.texts.iter().filter(|(n, length)| doc.text(*n).is_some_and(|t| t.len() != *length));
+        self.edits.text.extend(grown.map(|t| t.0));
         for n in new {
             // Elements that were not closed properly take their content along.
             self.edits.other |= doc.children(*n).any(|c| !is_new(c));

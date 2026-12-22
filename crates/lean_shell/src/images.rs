@@ -20,6 +20,7 @@ use crate::options::{Budget, LoadOptions};
 use crate::page::{LoadedImage, LoadedImages, PendingFont, ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job, Wake};
 use crate::security::{Destination, PageSecurity, SubresourceRequest};
+use crate::shadow::{around, below};
 use crate::urls::{parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor};
 use crate::warm::Known;
 
@@ -246,7 +247,7 @@ pub(crate) fn find(doc: &Document, styles: &StyleMap, base: &Url, cx: &StyleCont
 
 /// Whether there are pictures that depend on the layout.
 pub(crate) fn has_lazy(doc: &Document) -> bool {
-    doc.descendants(doc.root()).any(|n| {
+    below(doc, doc.root()).any(|n| {
         doc.tag(n) == Some(a::IMG) && doc.attr(n, a::LOADING).is_some_and(|l| l.trim().eq_ignore_ascii_case("lazy"))
     })
 }
@@ -286,7 +287,7 @@ pub(crate) fn ahead(
 /// above `bottom`. Without any, it could appear anywhere.
 pub(crate) fn is_above(doc: &Document, layout: &LayoutResult, node: NodeId, bottom: f32) -> bool {
     std::iter::once(node)
-        .chain(doc.ancestors(node))
+        .chain(around(doc, node))
         .find_map(|n| layout.node_rect(n))
         .is_none_or(|r| r.y <= bottom)
 }

@@ -44,6 +44,7 @@ mod script_host;
 mod scripts;
 pub mod security;
 pub mod session;
+mod shadow;
 mod stats;
 mod svg;
 pub mod sys;

@@ -28,6 +28,7 @@ use crate::page::ResourceError;
 use crate::pool::Wake;
 use crate::scripts::{Patience, SocketOrder};
 use crate::security::{PageSecurity, ScriptContext};
+use crate::shadow::SHADOW_RENDERING;
 
 /// A page is not finished while it waits for the answer to a request, but no
 /// longer than this for one made by `fetch` or `XMLHttpRequest`: some are
@@ -146,6 +147,8 @@ pub(crate) struct Services {
     pub guessed: HashSet<String>,
     /// Counts style sheets that have arrived for elements of the document.
     pub arrivals: u64,
+    /// See [`Services::note_adopted`].
+    adopted: u64,
     /// The parser, while the document is not complete.
     pub feed: Option<Box<Feed>>,
     /// Sub-resources that failed.
@@ -196,6 +199,7 @@ impl Services {
             packed: Vec::new(),
             guessed: HashSet::new(),
             arrivals: 0,
+            adopted: 0,
             feed: None,
             errors: Vec::new(),
             failure: None,
@@ -260,8 +264,15 @@ impl Services {
         self.css.values().flatten().map(|c| c.text.capacity()).sum::<usize>() + self.packed.iter().map(|p| p.1.compressed_bytes()).sum::<usize>()
     }
 
+    /// Notes the version of the sheets that shadow roots have adopted. Call it
+    /// before [`refresh_sheets`](Self::refresh_sheets).
+    pub fn note_adopted(&mut self, view: &DomView) {
+        self.adopted = if SHADOW_RENDERING { view.adopted_version() } else { 0 };
+    }
+
     fn sign(&self, doc: &Document) -> u64 {
-        sheet_signature(doc) ^ (self.arrivals + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        let news = [self.arrivals + 1, self.adopted].map(|n| n.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        sheet_signature(doc) ^ news[0] ^ news[1].rotate_left(32)
     }
 
     /// Whether `sheets` are those of the document as it is, and complete.
@@ -274,6 +285,7 @@ impl Services {
     pub fn bring_up(&mut self, view: &DomView, cx: &StyleContext<'static>, need: Need) {
         let (t, doc) = (Instant::now(), view.document);
         let (is_styled, is_laid) = self.boxes.are_of(view.version);
+        self.note_adopted(view);
         if !is_styled && self.refresh_sheets(cx, doc) && need == Need::Bare {
             // Nobody asks what is different, and this is faster then.
             self.boxes = Boxes::default();
@@ -458,6 +470,10 @@ fn is_prefetch(request: &FetchRequest) -> bool {
 }
 
 impl JsHost for ShellHost {
+    fn styles_shadow_trees(&mut self) -> bool {
+        SHADOW_RENDERING
+    }
+
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
         self.services.borrow_mut().requests.push((request, FETCH_PATIENCE, false));
         Ok(())

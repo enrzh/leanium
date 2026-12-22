@@ -71,6 +71,7 @@ use crate::scripts::{DriverInput, Step};
 use crate::security::{
     Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
 };
+use crate::shadow::{above, around, below, is_connected as connected, SHADOW_RENDERING};
 use crate::svg::Drawings;
 use crate::urls::parse_input_url;
 use crate::warm::{EarlyFonts, Known};
@@ -474,7 +475,7 @@ impl Before {
 
     fn put_tree(&mut self, doc: &Document, root: NodeId) {
         self.put(doc, root);
-        for n in doc.descendants(root) {
+        for n in below(doc, root) {
             self.put(doc, n);
         }
     }
@@ -533,14 +534,10 @@ fn shows_itself(name: &str) -> bool {
     )
 }
 
-fn connected(doc: &Document, node: NodeId) -> bool {
-    doc.is_alive(node) && doc.ancestors(node).last() == Some(doc.root())
-}
-
 /// Whether an element and all around it are displayed.
 fn displayed(doc: &Document, styles: &StyleMap, node: NodeId) -> bool {
     std::iter::once(node)
-        .chain(doc.ancestors(node))
+        .chain(around(doc, node))
         .filter(|&n| doc.is_element(n))
         .all(|n| styles.get(n).is_some_and(|s| s.layout.display != Display::None))
 }
@@ -726,6 +723,8 @@ pub struct PageSession<'a> {
     bridge: Option<Bridge>,
     before: Option<Before>,
     pending: Pending,
+    /// Version of the sheets of shadow roots that the frames know.
+    adopted: u64,
     /// The layout that was reported last.
     seen: u64,
     /// Boxes of elements in the current layout, as looked up.
@@ -849,6 +848,7 @@ impl<'a> PageSession<'a> {
             bridge: None,
             before: None,
             pending: Pending { all: true, title: true, ..Pending::default() },
+            adopted: 0,
             seen: 0,
             rects: RefCell::default(),
             assets: Assets::default(),
@@ -1664,6 +1664,14 @@ impl<'a> PageSession<'a> {
 
     /// Turns what `lean_js` recorded into what `lean_style` wants to know.
     fn absorb(&mut self, m: Mutations) {
+        if let (true, Engine::Live(l)) = (SHADOW_RENDERING, &mut self.engine) {
+            // No record tells of these.
+            let version = l.js_mut().with_view(|dom| {
+                self.services.borrow_mut().note_adopted(dom);
+                dom.adopted_version()
+            });
+            self.pending.sheets |= std::mem::replace(&mut self.adopted, version) != version;
+        }
         if m.overflowed {
             self.pending.all = true;
             self.pending.layout = true;
@@ -1724,7 +1732,7 @@ impl<'a> PageSession<'a> {
                         p.title |= matches!(doc.tag(parent), Some(a::TITLE | a::HEAD));
                         let mut nodes = vec![child];
                         if doc.is_alive(child) && !connected(doc, child) {
-                            nodes.extend(doc.descendants(child));
+                            nodes.extend(below(doc, child));
                         }
                         // A `next` that is no child of the parent stands for
                         // an unknown position.
@@ -1958,7 +1966,7 @@ impl<'a> PageSession<'a> {
             // A `<source>` decides about its neighbour.
             .map(|n| if doc.tag(n) == Some(a::SOURCE) { doc.parent(n).unwrap_or(n) } else { n })
             .collect();
-        let outermost = |n: &NodeId| !doc.ancestors(*n).any(|a| nodes.contains(&a));
+        let outermost = |n: &NodeId| !above(doc, *n).any(|a| nodes.contains(&a));
         nodes.iter().copied().filter(outermost).filter(|n| displayed(doc, styles, *n)).collect()
     }
 

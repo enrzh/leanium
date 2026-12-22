@@ -14,6 +14,8 @@ use lean_js::{DomChange, DomView};
 use lean_layout::Change;
 use lean_style::{compute_styles_with, Damage, RestyleResult, SheetSet, StyleChange, StyleContext, StyleMap};
 
+use crate::shadow::{above, below, is_connected};
+
 /// More new or changed boxes than this are laid out faster together.
 pub(crate) const MANY_CHANGES: usize = 500;
 /// More changes than this are not worth looking at one by one.
@@ -35,12 +37,11 @@ enum Place {
 /// `None` if there is too much of it, or if the root was exchanged.
 fn style_changes<'c>(doc: &Document, all: impl Iterator<Item = &'c DomChange>) -> Option<Vec<StyleChange>> {
     let all: Vec<&DomChange> = all.collect();
-    let connected = |n: NodeId| doc.is_alive(n) && (n == doc.root() || doc.ancestors(n).last() == Some(doc.root()));
     let mut fresh: HashSet<NodeId> = HashSet::new();
     let mut known: HashMap<NodeId, Place> = HashMap::new();
     for change in &all {
         if let DomChange::Inserted { child, .. } = change {
-            if !fresh.contains(child) && connected(*child) {
+            if !fresh.contains(child) && is_connected(doc, *child) {
                 if doc.parent(*child) == Some(doc.root()) {
                     return None;
                 }
@@ -54,7 +55,7 @@ fn style_changes<'c>(doc: &Document, all: impl Iterator<Item = &'c DomChange>) -
                 return Place::Gone;
             }
             let (mut top, mut new) = (n, fresh.contains(&n));
-            for up in doc.ancestors(n) {
+            for up in above(doc, n) {
                 new |= fresh.contains(&up);
                 top = up;
             }
@@ -84,7 +85,7 @@ fn style_changes<'c>(doc: &Document, all: impl Iterator<Item = &'c DomChange>) -
                 let mut nodes = vec![*child];
                 if place(*child) == Place::Gone && doc.is_alive(*child) && taken.insert((*child, false)) {
                     // What has left it since has a change of its own.
-                    nodes.extend(doc.descendants(*child));
+                    nodes.extend(below(doc, *child));
                 }
                 if place(*parent) == Place::Old {
                     out.push(StyleChange::Removed { parent: *parent, next: *next, nodes: nodes.into() });
@@ -273,10 +274,6 @@ impl Look {
         let told = self.told.as_ref().map_or(0, |t| t.capacity() * size_of::<StyleChange>());
         told + self.behind.as_ref().map_or(0, |b| b.capacity() * size_of::<Change>())
     }
-}
-
-fn is_connected(doc: &Document, node: NodeId) -> bool {
-    doc.is_alive(node) && doc.ancestors(node).last() == Some(doc.root())
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use lean_style::{
 use crate::options::{Budget, LoadOptions};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{fetch_all, fetch_one, Job};
+use crate::shadow::{below, SHADOW_RENDERING};
 use crate::security::{Destination, PageSecurity, SubresourceRequest, SubresourceResponse, Tainting};
 
 pub(crate) const ACCEPT_CSS: &str = "text/css,*/*;q=0.1";
@@ -33,7 +34,7 @@ pub(crate) fn document_base(doc: &Document, url: &Url) -> Url {
 /// What `collect_sheets` will ask for first: `<link rel=stylesheet>` hrefs and
 /// the `@import`s of inline `<style>`, with the same filters it applies.
 fn first_wave(page: &PageSecurity, doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Vec<SubresourceRequest> {
-    doc.descendants(doc.root()).flat_map(|id| sheets_of(Some(page), doc, id, base, cx, quirks)).collect()
+    below(doc, doc.root()).flat_map(|id| sheets_of(Some(page), doc, id, base, cx, quirks)).collect()
 }
 
 /// The part of [`first_wave`] that one element gives. Without `page` it is an
@@ -376,8 +377,11 @@ fn collect(doc: &Document, cx: &StyleContext, hide: bool) -> SheetSet {
 pub(crate) fn sheet_signature(doc: &Document) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for id in doc.descendants(doc.root()) {
+    for id in below(doc, doc.root()) {
         let tag = doc.tag(id);
+        if SHADOW_RENDERING && doc.is_shadow_root(id) {
+            id.hash(&mut h);
+        }
         if tag != Some(a::STYLE) && tag != Some(a::LINK) && tag != Some(a::BASE) {
             continue;
         }
