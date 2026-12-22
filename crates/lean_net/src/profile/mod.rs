@@ -42,7 +42,7 @@
 //! |---|---|---|
 //! | `layout` | format version and the per-profile secret salt | once |
 //! | `lock` | the exclusive lock (`flock`) | never |
-//! | `cache/` | disk tier of the HTTP cache (see `diskcache.rs`) | by a background thread, no fsync |
+//! | `cache/` | disk tier of the HTTP cache: entry files, `index` snapshot and `journal` (see `diskcache.rs`) | by a background thread, no fsync |
 //! | `blobs/` | blob store for other layers (V8 code caches): size-capped, LRU, see `blobs.rs` | on `blob_put`, no fsync |
 //! | `cookies` | cookies **with an expiry**; session cookies are never written | 2 s after a change, fsync |
 //! | `hsts` | HSTS hosts | 2 s after a change, fsync |
@@ -95,7 +95,7 @@ use lean_mem::Compressor;
 use url::Url;
 
 use bin::unix_now;
-use diskcache::{DiskHit, DiskTier, StoreJob};
+use diskcache::{DiskHit, DiskTier, Persist, StoreJob};
 use fsutil::{atomic_write_mkdir, create_private_dir, open_private_rw, read_capped, tighten_dir, TMP_PREFIX};
 use hsts::HstsStore;
 use small::{ProtoKind, ProtoStore};
@@ -292,7 +292,8 @@ enum Job {
     Store(Box<StoreJob>),
     Refresh { partition: Option<String>, url: String, not_modified: Vec<(String, String)> },
     Dirty(Kind),
-    Flush(Sender<()>),
+    /// Everything pending is written (the cache index too); `true`: and made durable (fsync).
+    Flush(Sender<()>, bool),
     Shutdown,
 }
 
@@ -311,6 +312,9 @@ struct State {
     dropped: AtomicU64,
     upgrades: AtomicU64,
     seal: Option<std::sync::Arc<seal::Seal>>,
+    /// While a bounded flush is under way: cache writes that the writer thread has not started by
+    /// then are dropped instead of written.
+    store_deadline: Mutex<Option<Instant>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -495,6 +499,7 @@ impl Profile {
             dropped: AtomicU64::new(0),
             upgrades: AtomicU64::new(0),
             seal,
+            store_deadline: Mutex::new(None),
         });
         let th = if writable {
             let st2 = st.clone();
@@ -528,6 +533,7 @@ impl Profile {
             dropped: AtomicU64::new(0),
             upgrades: AtomicU64::new(0),
             seal: None,
+            store_deadline: Mutex::new(None),
         });
         Profile { h: Arc::new(Handle { st, th: Mutex::new(None) }) }
     }
@@ -567,16 +573,56 @@ impl Profile {
         self.st().jar.clone()
     }
 
-    /// Writes everything pending (queued cache entries, cookies, HSTS, protocols, cache index)
-    /// and returns when it is on disk. Call it before the process exits.
+    /// Writes everything pending (queued cache entries, cookies, HSTS, protocols, the cache index)
+    /// to the files and returns when that is done. Call it before the process exits.
+    ///
+    /// The files are complete and in place when this returns, so they survive the end of the
+    /// process, but they are not forced to the device (no `fsync`): that is what made a flush cost
+    /// tens of milliseconds, and seconds when the disk was busy. A power failure within the next
+    /// seconds can lose what this call wrote; every file carries a checksum, so what is lost is lost
+    /// whole and the profile stays valid. The background writer, which writes a cookie or HSTS
+    /// change two seconds after it happened, does `fsync`. Use [`flush_durable`](Self::flush_durable)
+    /// to wait for the device as well.
+    ///
+    /// Cost: the cache writes still queued, then the files that changed (the cache index only as
+    /// a few bytes appended to its journal). For an upper bound, use [`flush_within`](Self::flush_within).
     pub fn flush(&self) {
-        let tx = lock(&self.st().tx).clone();
-        if let Some(tx) = tx {
-            let (ack_tx, ack_rx) = mpsc::channel();
-            if tx.send(Job::Flush(ack_tx)).is_ok() {
-                let _ = ack_rx.recv_timeout(Duration::from_secs(30));
-            }
+        self.flush_inner(None, false);
+    }
+
+    /// Like [`flush`](Self::flush) and forces the files to the device (`fsync` of cookies, HSTS and
+    /// their directory), whatever that costs.
+    pub fn flush_durable(&self) {
+        self.flush_inner(None, true);
+    }
+
+    /// [`flush`](Self::flush) with an upper bound for the exit path: cache writes that the writer
+    /// has not started after `budget` are dropped (the cache is only a cache; they are counted in
+    /// [`ProfileStats::dropped_writes`]), the small files and the index journal are always written.
+    /// Returns whether everything pending was written (`false`: some cache writes were dropped, or
+    /// the writer did not answer within `budget` plus 250 ms). Typical cost with nothing queued is
+    /// about a millisecond.
+    pub fn flush_within(&self, budget: Duration) -> bool {
+        self.flush_inner(Some(budget), false)
+    }
+
+    fn flush_inner(&self, budget: Option<Duration>, durable: bool) -> bool {
+        let st = self.st();
+        let tx = lock(&st.tx).clone();
+        let Some(tx) = tx else { return true };
+        let dropped_before = st.dropped.load(Ordering::Relaxed);
+        if let Some(b) = budget {
+            *lock(&st.store_deadline) = Some(Instant::now() + b);
         }
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let sent = tx.send(Job::Flush(ack_tx, durable)).is_ok();
+        let wait = budget.map_or(Duration::from_secs(30), |b| b + Duration::from_millis(250));
+        let answered = sent && ack_rx.recv_timeout(wait).is_ok();
+        if budget.is_some() && !answered {
+            // The writer is stuck behind something slow; it must not keep dropping stores later.
+            *lock(&st.store_deadline) = None;
+        }
+        answered && st.dropped.load(Ordering::Relaxed) == dropped_before
     }
 
     /// Removes data, for one site (a registrable domain such as `example.com`; a URL or a
@@ -890,17 +936,17 @@ impl State {
         }
     }
 
-    fn persist(&self, k: Kind) {
+    fn persist(&self, k: Kind, sync: bool) {
         let now = unix_now();
         match k {
-            Kind::Cookies => self.write_small(COOKIES_FILE, &small::encode_cookies(&self.jar.persistent_cookies()), true),
+            Kind::Cookies => self.write_small(COOKIES_FILE, &small::encode_cookies(&self.jar.persistent_cookies()), sync),
             Kind::Hsts => {
                 let bytes = {
                     let mut h = lock(&self.hsts);
                     h.dirty = false;
                     h.encode(now)
                 };
-                self.write_small(HSTS_FILE, &bytes, true);
+                self.write_small(HSTS_FILE, &bytes, sync);
             }
             Kind::Protos => {
                 let bytes = {
@@ -942,12 +988,16 @@ fn writer(st: Arc<State>, rx: Receiver<Job>) {
         };
         let now = Instant::now();
         let mut flush_all = false;
+        let mut durable = false;
         let mut stop = false;
         let mut ack = None;
         match job {
             None => {}
             Some(Job::Store(j)) => {
-                if let Some(d) = &st.disk {
+                let late = lock(&st.store_deadline).is_some_and(|t| t <= now);
+                if late {
+                    st.dropped.fetch_add(1, Ordering::Relaxed);
+                } else if let Some(d) = &st.disk {
                     d.put(&j, comp.get_or_insert_with(Compressor::new), unix_now());
                     index_due.get_or_insert(now + index_every);
                 }
@@ -962,9 +1012,11 @@ fn writer(st: Arc<State>, rx: Receiver<Job>) {
             Some(Job::Dirty(k)) => {
                 due[slot(k)].get_or_insert(now + debounce);
             }
-            Some(Job::Flush(a)) => {
+            Some(Job::Flush(a, d)) => {
                 flush_all = true;
+                durable = d;
                 ack = Some(a);
+                *lock(&st.store_deadline) = None;
             }
             Some(Job::Shutdown) => {
                 flush_all = true;
@@ -973,7 +1025,9 @@ fn writer(st: Arc<State>, rx: Receiver<Job>) {
         }
         for (i, k) in kinds.iter().enumerate() {
             if due[i].is_some_and(|t| flush_all || t <= now) {
-                st.persist(*k);
+                // The background writer waits for the device; a flush (the exit path) does not,
+                // unless it was asked to.
+                st.persist(*k, !flush_all || durable);
                 due[i] = None;
             }
         }
@@ -981,7 +1035,7 @@ fn writer(st: Arc<State>, rx: Receiver<Job>) {
             if flush_all || index_due.is_some_and(|t| t <= now) {
                 // A flush or shutdown writes the index and removes the open marker: a process
                 // that exits right after `flush()` leaves a cache that needs no repair.
-                d.persist(flush_all);
+                d.persist(if flush_all { Persist::Exit } else { Persist::Periodic });
                 index_due = None;
             }
         }

@@ -88,22 +88,33 @@ fn main() {
             std::thread::sleep(Duration::from_millis(300));
         }
         let mut ms = Vec::new();
-        for r in 0..rounds {
+        let mut ms_within = Vec::new();
+        let mut ms_durable = Vec::new();
+        for r in 0..rounds * 3 {
             for i in 0..20 {
                 get(entries + r * 20 + i + if load { 1_000_000 } else { 0 });
             }
             profile.hsts_note(&url::Url::parse(&format!("https://h{r}{load}.example/")).unwrap(), "max-age=3600");
             let t = Instant::now();
-            profile.flush();
-            ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            match r % 3 {
+                0 => profile.flush(),
+                1 => {
+                    profile.flush_within(Duration::from_millis(50));
+                }
+                _ => profile.flush_durable(),
+            }
+            let m = t.elapsed().as_secs_f64() * 1000.0;
+            [&mut ms, &mut ms_within, &mut ms_durable][r % 3].push(m);
         }
         stop.store(true, Ordering::Relaxed);
         for h in hammer {
             let _ = h.join();
         }
         stop.store(false, Ordering::Relaxed);
-        ms.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        println!("flush under {} (entries {}): min {:.1} median {:.1} max {:.1} ms (all {:?})", if load { "disk load" } else { "no load   " }, profile.disk_entries(), ms[0], ms[ms.len() / 2], ms[ms.len() - 1], ms.iter().map(|m| m.round()).collect::<Vec<_>>());
+        for (name, ms) in [("flush()         ", &mut ms), ("flush_within(50)", &mut ms_within), ("flush_durable() ", &mut ms_durable)] {
+            ms.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            println!("{name} under {} (entries {}): min {:.1} median {:.1} max {:.1} ms", if load { "disk load" } else { "no load  " }, profile.disk_entries(), ms[0], ms[ms.len() / 2], ms[ms.len() - 1]);
+        }
     }
     let t = Instant::now();
     drop(client);

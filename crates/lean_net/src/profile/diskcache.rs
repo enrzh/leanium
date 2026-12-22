@@ -21,9 +21,19 @@
 //! the checksums find what a power failure left behind.
 //!
 //! The index lives in memory as one 40-byte record per entry (hash, last use, size, expiry,
-//! partition and site ids); it is written atomically, at most every few seconds and on flush.
-//! If it is missing or damaged, or the process did not close cleanly (`dirty` exists), the entry
-//! files are scanned: heads only, never bodies.
+//! partition and site ids). On disk it is a snapshot (`cache/index`, written atomically) plus a
+//! journal (`cache/journal`): after the snapshot every change to the set of entries (an insert with
+//! its record, a removal) is appended as one checksummed record per write, about 100 bytes per
+//! entry, so a flush costs what changed and not the size of the cache (measured: a 520 KB snapshot
+//! of 14,000 entries rewritten at every exit before). Uses of an entry (the LRU order) are not
+//! journaled; they reach the disk with the next snapshot (when the journal has grown past half the
+//! snapshot, every five minutes if only the order changed, and at exit for small indexes). The
+//! journal names the clock of the snapshot it follows, so one left over from before a newer
+//! snapshot is recognised and ignored. Replay stops at the first record that fails its length or
+//! checksum; the entry files are then looked at, as after a crash. With a profile key every record
+//! is sealed.
+//! If the snapshot is missing or damaged, the journal is damaged, or the process did not close
+//! cleanly (`dirty` exists), the entry files are scanned: heads only, never bodies.
 //!
 //! # Keys and privacy
 //!
@@ -128,6 +138,16 @@ struct Rec {
     site: u32,
 }
 
+/// A change to the set of entries, kept until the journal takes it.
+#[derive(Clone, Copy)]
+enum Op {
+    Insert(u64, Rec),
+    Remove(u64),
+}
+
+/// Most operations kept for the journal; more and the next write is a whole snapshot.
+const MAX_LOG: usize = 50_000;
+
 #[derive(Default)]
 struct Index {
     map: HashMap<u64, Rec>,
@@ -137,7 +157,15 @@ struct Index {
     tick: u64,
     sites: Vec<String>,
     site_ids: HashMap<String, u32>,
+    /// Anything changed since the snapshot, a use of an entry (which moves it in the LRU order
+    /// and is not journaled) included.
     dirty: bool,
+    /// Inserts and removals since the last journal write or snapshot.
+    log: Vec<Op>,
+    /// The log overflowed: only a snapshot can bring the disk up to date.
+    need_snapshot: bool,
+    /// An entry was used since the snapshot (LRU order only; not journaled).
+    touched: bool,
 }
 
 impl Index {
@@ -151,7 +179,16 @@ impl Index {
         i
     }
 
-    fn remove(&mut self, hash: u64) -> Option<Rec> {
+    fn note(&mut self, op: Op) {
+        if self.log.len() >= MAX_LOG {
+            self.log.clear();
+            self.need_snapshot = true;
+        } else {
+            self.log.push(op);
+        }
+    }
+
+    fn remove_quiet(&mut self, hash: u64) -> Option<Rec> {
         let r = self.map.remove(&hash)?;
         self.lru.remove(&r.tick);
         self.bytes -= alloc(u64::from(r.len));
@@ -160,8 +197,16 @@ impl Index {
         Some(r)
     }
 
+    fn remove(&mut self, hash: u64) -> Option<Rec> {
+        let r = self.remove_quiet(hash)?;
+        // Removals move the clock too, so that a journal can tell which snapshot it belongs to.
+        self.tick += 1;
+        self.note(Op::Remove(hash));
+        Some(r)
+    }
+
     fn insert(&mut self, hash: u64, mut r: Rec) {
-        self.remove(hash);
+        self.remove_quiet(hash);
         self.tick += 1;
         r.tick = self.tick;
         self.lru.insert(r.tick, hash);
@@ -169,6 +214,7 @@ impl Index {
         self.logical += u64::from(r.len);
         self.map.insert(hash, r);
         self.dirty = true;
+        self.note(Op::Insert(hash, r));
     }
 
     fn touch(&mut self, hash: u64) {
@@ -178,6 +224,7 @@ impl Index {
             r.tick = self.tick;
             self.lru.insert(self.tick, hash);
             self.dirty = true;
+            self.touched = true;
         }
     }
 
@@ -219,9 +266,40 @@ pub(crate) struct DiskTier {
     /// together with each clean index write (`flush`, shutdown).
     marker: AtomicBool,
     pub counters: DiskCounters,
-    /// With a key, every file of the tier (entries and index) is sealed.
+    /// With a key, every file of the tier (entries, index and journal) is sealed.
     seal: Option<std::sync::Arc<super::seal::Seal>>,
+    /// State of `cache/journal`; taken after `wlock`, before `idx`.
+    journal: Mutex<Journal>,
 }
+
+/// What this process knows about the journal file.
+struct Journal {
+    /// Bytes of the file that are valid (header and whole records); 0: there is no usable
+    /// journal, the next write is a snapshot.
+    len: u64,
+    /// When the last snapshot was written (or the tier opened).
+    snapshot_at: std::time::Instant,
+}
+
+/// How much of the in-memory state [`DiskTier::persist`] writes and how hard it tries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Persist {
+    /// Background writer: append to the journal, snapshot when it has grown or every few minutes
+    /// if only the LRU order changed.
+    Periodic,
+    /// Flush and shutdown: append to the journal, which costs what changed; a snapshot only when
+    /// there is no valid journal or the index is small.
+    Exit,
+    /// Always a full snapshot (after recovery).
+    Snapshot,
+}
+
+/// A journal is compacted into a snapshot when it is longer than this and half the snapshot.
+const JOURNAL_FLOOR: u64 = 256 * 1024;
+/// Touches alone (LRU order) are snapshotted at most this often by the background writer.
+const TOUCH_SNAPSHOT_EVERY: Duration = Duration::from_secs(300);
+/// An exit snapshots a touched index without other changes when it has at most this many entries.
+const EXIT_SNAPSHOT_ENTRIES: usize = 4096;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -247,6 +325,7 @@ impl DiskTier {
             marker: AtomicBool::new(false),
             counters: DiskCounters::default(),
             seal,
+            journal: Mutex::new(Journal { len: 0, snapshot_at: std::time::Instant::now() }),
         };
         let marker = t.root.join("dirty");
         let was_dirty = marker.exists();
@@ -254,10 +333,13 @@ impl DiskTier {
         let loaded = read_capped_pages(&t.root.join("index"), INDEX_FILE_MAX).and_then(|d| t.unwrap_file("index", d)).and_then(|d| decode_index(&d, salt));
         let have_dir = t.root.is_dir();
         match loaded {
-            Some(idx) => {
+            Some(mut idx) => {
+                // Changes made after the snapshot: a damaged tail is worked around by looking at the files.
+                let replayed = t.replay_journal(&mut idx);
                 *lock(&t.idx) = idx;
-                if was_dirty && have_dir {
+                if (was_dirty || replayed == Replayed::Damaged) && have_dir {
                     t.reconcile();
+                    recovered |= replayed == Replayed::Damaged;
                 }
             }
             None if have_dir => {
@@ -277,7 +359,7 @@ impl DiskTier {
             }
             // After a crash or a lost index: write the repaired index now, so that the next start is fast.
             if recovered || evicted_any {
-                t.persist(true);
+                t.persist(Persist::Snapshot);
             }
         }
         t
@@ -586,25 +668,142 @@ impl DiskTier {
         }
     }
 
-    /// Writes the index if it changed. `clean` writes it in any case and removes the open marker:
-    /// afterwards a process that exits without further ado leaves a cache that needs no repair.
-    /// Snapshot, write and marker removal happen under `wlock`, so no entry can be written in between.
-    pub(crate) fn persist(&self, clean: bool) {
+    /// Brings the index on disk up to date: what changed since goes to `cache/journal` (a few
+    /// bytes per entry, appended, no fsync) or, when that is not possible or not worth it, into a
+    /// new `cache/index`. Afterwards the open marker is removed: a process that ends now leaves a
+    /// cache that needs no repair. Snapshot, journal and marker are handled under `wlock`, so no
+    /// entry can be written in between.
+    pub(crate) fn persist(&self, mode: Persist) {
         if !self.writable {
             return;
         }
         let _w = lock(&self.wlock);
-        let bytes = {
-            let mut idx = lock(&self.idx);
-            if !idx.dirty && !clean {
-                return;
+        let mut jr = lock(&self.journal);
+        let mut idx = lock(&self.idx);
+        let ops = std::mem::take(&mut idx.log);
+        let snapshot_len = idx.map.len() as u64 * 36;
+        let touch_due = idx.touched
+            && match mode {
+                Persist::Periodic => jr.snapshot_at.elapsed() >= TOUCH_SNAPSHOT_EVERY,
+                Persist::Exit => idx.map.len() <= EXIT_SNAPSHOT_ENTRIES,
+                Persist::Snapshot => true,
+            };
+        let grown = mode == Persist::Periodic && jr.len > JOURNAL_FLOOR.max(snapshot_len / 2);
+        let snapshot = mode == Persist::Snapshot || idx.need_snapshot || jr.len == 0 || grown || touch_due;
+        let mut ok = true;
+        if snapshot {
+            let bytes = self.wrap_file("index", PageVec::from(&encode_index(&idx, self.salt)[..]));
+            ok = atomic_write_mkdir(&self.root.join("index"), &bytes, false).is_ok();
+            if ok {
+                // The journal restarts empty, tied to this snapshot's clock.
+                let head = journal_header(self.salt, idx.tick);
+                ok = atomic_write_mkdir(&self.root.join("journal"), &head, false).is_ok();
+                jr.len = if ok { head.len() as u64 } else { 0 };
+                jr.snapshot_at = std::time::Instant::now();
+                idx.dirty = false;
+                idx.touched = false;
+                idx.need_snapshot = false;
             }
-            idx.dirty = false;
-            self.wrap_file("index", PageVec::from(&encode_index(&idx, self.salt)[..]))
-        };
-        if atomic_write_mkdir(&self.root.join("index"), &bytes, false).is_ok() && clean {
+        } else if !ops.is_empty() {
+            let rec = self.journal_record(&idx, &ops);
+            match append_journal(&self.root.join("journal"), jr.len, &rec) {
+                Ok(()) => jr.len += rec.len() as u64,
+                Err(_) => {
+                    jr.len = 0;
+                    ok = false;
+                }
+            }
+        }
+        if !ok {
+            // Keep what was not written for the next try.
+            idx.need_snapshot = true;
+            return;
+        }
+        drop(idx);
+        drop(jr);
+        if self.marker.swap(false, Ordering::Relaxed) {
             let _ = fs::remove_file(self.root.join("dirty"));
-            self.marker.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// One journal record for `ops`: `len u32 | stored payload | CRC-32 of len and payload`.
+    fn journal_record(&self, idx: &Index, ops: &[Op]) -> Vec<u8> {
+        let mut w = Wr::new();
+        w.varint(ops.len() as u64);
+        for op in ops {
+            match op {
+                Op::Insert(h, r) => {
+                    w.u8(1);
+                    w.u64(*h);
+                    w.u64(r.tick);
+                    w.u32(r.len);
+                    w.u64(r.expires);
+                    w.str(&idx.sites[r.partition as usize]);
+                    w.str(&idx.sites[r.site as usize]);
+                }
+                Op::Remove(h) => {
+                    w.u8(2);
+                    w.u64(*h);
+                }
+            }
+        }
+        let stored = match &self.seal {
+            Some(s) => s.seal("journal", &w.0),
+            None => w.0,
+        };
+        let mut rec = Vec::with_capacity(stored.len() + 8);
+        rec.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&stored);
+        let crc = crc32fast::hash(&rec);
+        rec.extend_from_slice(&crc.to_le_bytes());
+        rec
+    }
+
+    /// Applies `cache/journal` to an index loaded from the snapshot. Records are applied up to
+    /// the first one that fails its checks (a torn append after a crash); everything after it is
+    /// lost and the caller repairs from the files.
+    fn replay_journal(&self, idx: &mut Index) -> Replayed {
+        let mut jr = lock(&self.journal);
+        jr.len = 0;
+        let Some(data) = read_capped_pages(&self.root.join("journal"), INDEX_FILE_MAX) else { return Replayed::None };
+        let head = journal_header(self.salt, idx.tick);
+        if data.len() < head.len() || data[..head.len()] != head[..] {
+            // A complete header of another snapshot (written before a crash between snapshot and
+            // reset) says that the snapshot already has everything that matters. Anything else (an
+            // empty or short file, junk) is damage: changes may be missing, so the files are looked at.
+            let whole = data.len() >= head.len() && data[..8] == head[..8] && data[8..16] == head[8..16] && {
+                let crc = crc32fast::hash(&data[..24]);
+                data[24..28] == crc.to_le_bytes()
+            };
+            return if whole { Replayed::Stale } else { Replayed::Damaged };
+        }
+        let mut at = head.len();
+        let mut applied = 0usize;
+        while at < data.len() {
+            let Some(n) = data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize) else { return Replayed::Damaged };
+            let Some(end) = at.checked_add(4).and_then(|v| v.checked_add(n)).and_then(|v| v.checked_add(4)).filter(|e| *e <= data.len()) else { return Replayed::Damaged };
+            let crc = u32::from_le_bytes([data[end - 4], data[end - 3], data[end - 2], data[end - 1]]);
+            if crc32fast::hash(&data[at..end - 4]) != crc {
+                return Replayed::Damaged;
+            }
+            let stored = &data[at + 4..end - 4];
+            let payload = match &self.seal {
+                Some(s) => s.open("journal", stored),
+                None => Some(stored.to_vec()),
+            };
+            let Some(payload) = payload else { return Replayed::Damaged };
+            if !apply_ops(idx, &payload) {
+                return Replayed::Damaged;
+            }
+            applied += 1;
+            at = end;
+        }
+        jr.len = data.len() as u64;
+        if applied > 0 {
+            idx.dirty = true;
+            Replayed::Applied
+        } else {
+            Replayed::None
         }
     }
 
@@ -985,6 +1184,98 @@ fn decode_index(data: &[u8], salt: u64) -> Option<Index> {
         idx.map.insert(h, Rec { tick, len, expires, partition, site });
     }
     (r.remaining() == 0).then_some(idx)
+}
+
+// ------------------------------------------------------------------------- journal file
+
+const JOURNAL_MAGIC: &[u8; 4] = b"LNCJ";
+const JOURNAL_VERSION: u32 = 1;
+
+/// What replaying the journal found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replayed {
+    /// No journal, or an empty one.
+    None,
+    /// Records were applied.
+    Applied,
+    /// A journal of another snapshot: ignored.
+    Stale,
+    /// A record failed its checks; the ones before it were applied.
+    Damaged,
+}
+
+/// `magic | version u32 | salt u64 | clock of the snapshot u64 | CRC-32`: 28 bytes.
+fn journal_header(salt: u64, base_tick: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(28);
+    v.extend_from_slice(JOURNAL_MAGIC);
+    v.extend_from_slice(&JOURNAL_VERSION.to_le_bytes());
+    v.extend_from_slice(&salt.to_le_bytes());
+    v.extend_from_slice(&base_tick.to_le_bytes());
+    let crc = crc32fast::hash(&v);
+    v.extend_from_slice(&crc.to_le_bytes());
+    v
+}
+
+/// Appends `rec` at `at` (the end of the valid part; anything after it is cut off first).
+fn append_journal(path: &Path, at: u64, rec: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.set_len(at)?;
+    f.seek(SeekFrom::Start(at))?;
+    f.write_all(rec)
+}
+
+/// Applies the operations of one record; `false` if it is malformed (nothing is trusted then).
+fn apply_ops(idx: &mut Index, payload: &[u8]) -> bool {
+    let mut r = Rd::new(payload);
+    let Some(n) = r.varint() else { return false };
+    if n > payload.len() as u64 {
+        return false;
+    }
+    // Check everything before changing anything, so that a bad record applies not at all.
+    let mut ops: Vec<(u8, u64, Option<(u64, u32, u64, String, String)>)> = Vec::new();
+    for _ in 0..n {
+        match r.u8() {
+            Some(1) => {
+                let (Some(h), Some(tick), Some(len), Some(expires), Some(part), Some(site)) = (r.u64(), r.u64(), r.u32(), r.u64(), r.str(MAX_STR), r.str(MAX_STR)) else { return false };
+                if tick >= 1 << 62 {
+                    return false;
+                }
+                ops.push((1, h, Some((tick, len, expires, part, site))));
+            }
+            Some(2) => {
+                let Some(h) = r.u64() else { return false };
+                ops.push((2, h, None));
+            }
+            _ => return false,
+        }
+    }
+    if r.remaining() != 0 {
+        return false;
+    }
+    for (kind, h, ins) in ops {
+        match (kind, ins) {
+            (1, Some((tick, len, expires, part, site))) => {
+                idx.remove_quiet(h);
+                if idx.lru.contains_key(&tick) {
+                    // A clock value used twice cannot happen in a journal this process wrote.
+                    idx.need_snapshot = true;
+                    continue;
+                }
+                let (partition, site) = (idx.intern(&part), idx.intern(&site));
+                idx.tick = idx.tick.max(tick);
+                idx.lru.insert(tick, h);
+                idx.bytes += alloc(u64::from(len));
+                idx.logical += u64::from(len);
+                idx.map.insert(h, Rec { tick, len, expires, partition, site });
+            }
+            _ => {
+                idx.remove_quiet(h);
+                idx.tick += 1;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
