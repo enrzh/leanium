@@ -478,6 +478,41 @@ impl<In: Transport> Connector<In> for HappyTcp {
     }
 }
 
+/// What [`dial`] needs: the permits, the resolver and the timeouts of the connection layer.
+pub(crate) struct DialEnv<'a> {
+    pub limits: &'a Arc<Limits>,
+    pub resolver: &'a CachingResolver,
+    pub ucfg: &'a Config,
+    pub spaces: &'a Spaces,
+    pub counters: &'a Counters,
+    pub connect_timeout: Option<Duration>,
+    pub happy_delay: Duration,
+}
+
+/// Opens a TCP connection to the host of `uri` for the permit key `key`: takes a permit (waiting
+/// for one up to the connect timeout), resolves the name through the shared cache, drops the
+/// addresses `policy` does not allow, and connects (happy eyeballs). The permit comes first and
+/// lives as long as the returned socket should. Blocking: call it off the async threads.
+pub(crate) fn dial(env: &DialEnv<'_>, key: &str, uri: &Uri, policy: AddressPolicy) -> Result<(TcpStream, ConnPermit), crate::NetError> {
+    use crate::NetError;
+    let permit = env.limits.reserve_wait(key, env.connect_timeout.unwrap_or(Duration::from_secs(30))).ok_or(NetError::Timeout)?;
+    let addrs = env.resolver.resolve(uri, env.ucfg, background_timeout(env.connect_timeout)).map_err(|e| crate::client::map_ureq_error(&e))?;
+    let allowed: Vec<SocketAddr> = addrs.iter().copied().filter(|a| policy.allows(env.spaces.of(*a))).collect();
+    if allowed.is_empty() && !addrs.is_empty() {
+        return Err(NetError::Blocked(crate::client::ADDRESS_BLOCKED.into()));
+    }
+    let started = Instant::now();
+    let s = connect_happy(&allowed, env.connect_timeout, env.happy_delay, true).map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            NetError::Timeout
+        } else {
+            NetError::Connect(e.to_string())
+        }
+    })?;
+    add(&env.counters.tcp_micros, micros(started.elapsed()));
+    Ok((s, permit))
+}
+
 // ---------------------------------------------------------------- TLS
 
 /// The rustls configurations of the whole client: webpki roots (plus optional extra roots
@@ -523,7 +558,7 @@ impl LeanTls {
         Ok(cfg)
     }
 
-    fn config(&self) -> Result<Arc<ClientConfig>, UError> {
+    pub(crate) fn config(&self) -> Result<Arc<ClientConfig>, UError> {
         match self.inner.config.get_or_init(|| self.build().map(Arc::new)) {
             Ok(c) => Ok(c.clone()),
             Err(_) => Err(UError::Tls("TLS configuration failed")),
@@ -937,7 +972,9 @@ pub(crate) struct Shared {
     pub(crate) resolver: Arc<CachingResolver>,
     config: Config,
     connect_timeout: Option<Duration>,
-    spaces: Spaces,
+    pub(crate) happy_delay: Duration,
+    pub(crate) tls: LeanTls,
+    pub(crate) spaces: Spaces,
     /// The HTTP/2 transport, when enabled (`ClientConfig::http2`) and no proxy is configured.
     pub(crate) h2: Option<crate::h2conn::H2Manager>,
 }
@@ -1037,7 +1074,7 @@ impl Shared {
                 resolver: resolver.clone(),
                 ucfg: config.clone(),
                 counters: counters.clone(),
-                tls,
+                tls: tls.clone(),
                 connect_timeout: o.connect_timeout,
                 happy_delay: o.happy_delay,
                 idle_timeout: o.h2_idle_timeout,
@@ -1056,6 +1093,8 @@ impl Shared {
             counters,
             config,
             connect_timeout: o.connect_timeout,
+            happy_delay: o.happy_delay,
+            tls,
             spaces: o.spaces,
             h2,
         })
@@ -1076,6 +1115,11 @@ impl Shared {
         let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host).to_string();
         let uri: Uri = format!("{key}/").parse().ok()?;
         Some(crate::h2conn::Target { key, uri, host })
+    }
+
+    /// The environment for [`dial`].
+    pub(crate) fn dial_env(&self) -> DialEnv<'_> {
+        DialEnv { limits: &self.limits, resolver: &self.resolver, ucfg: &self.config, spaces: &self.spaces, counters: &self.counters, connect_timeout: self.connect_timeout, happy_delay: self.happy_delay }
     }
 
     /// Whether requests go through an HTTP proxy, which then resolves names and connects.

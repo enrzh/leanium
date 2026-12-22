@@ -50,10 +50,9 @@ use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use ureq::config::Config;
 use ureq::http::Uri;
-use ureq::unversioned::resolver::Resolver;
 
 use crate::address::{AddressPolicy, AddressSpace, Spaces};
-use crate::conn::{add, background_timeout, connect_happy, lock, micros, CachingResolver, ConnPermit, Counters, LeanTls, Limits};
+use crate::conn::{add, lock, micros, CachingResolver, ConnPermit, Counters, LeanTls, Limits};
 use crate::NetError;
 
 /// How long an `http/1.1` verdict about an origin is trusted before probing for h2 again.
@@ -673,29 +672,16 @@ impl Inner {
     /// DNS (shared cache) and TCP (happy eyeballs) on the connecting thread.
     fn dial(&self, t: &Target, policy: AddressPolicy) -> Result<(StdTcp, ConnPermit), NetError> {
         let env = &self.env;
-        // The permit comes before the socket and lives as long as the connection.
-        let permit = env
-            .limits
-            .reserve_wait(&t.key, env.connect_timeout.unwrap_or(Duration::from_secs(30)))
-            .ok_or(NetError::Timeout)?;
-        let addrs = env
-            .resolver
-            .resolve(&t.uri, &env.ucfg, background_timeout(env.connect_timeout))
-            .map_err(|e| crate::client::map_ureq_error(&e))?;
-        let allowed: Vec<SocketAddr> = addrs.iter().copied().filter(|a| policy.allows(env.spaces.of(*a))).collect();
-        if allowed.is_empty() && !addrs.is_empty() {
-            return Err(blocked());
-        }
-        let started = Instant::now();
-        let s = connect_happy(&allowed, env.connect_timeout, env.happy_delay, true).map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
-                NetError::Timeout
-            } else {
-                NetError::Connect(e.to_string())
-            }
-        })?;
-        add(&env.counters.tcp_micros, micros(started.elapsed()));
-        Ok((s, permit))
+        let d = crate::conn::DialEnv {
+            limits: &env.limits,
+            resolver: &env.resolver,
+            ucfg: &env.ucfg,
+            spaces: &env.spaces,
+            counters: &env.counters,
+            connect_timeout: env.connect_timeout,
+            happy_delay: env.happy_delay,
+        };
+        crate::conn::dial(&d, &t.key, &t.uri, policy)
     }
 
     fn connection_failed(self: &Arc<Self>, key: &str, err: NetError) {
