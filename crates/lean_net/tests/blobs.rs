@@ -331,8 +331,12 @@ fn clear_removes_blobs_and_the_legacy_code_directory() {
     assert!(p.blob_get("code", "https://www.a.test", "k").is_none());
     assert_eq!(p.blob_get("code", "https://b.test", "k").unwrap(), b"b");
     assert_eq!(p.blob_get("code", "", "k").unwrap(), b"nosite");
-    // The legacy directory cannot be matched to a site and goes at any cache clear.
+    // The legacy directory cannot be matched to a site: a clear of one site leaves it to the shell,
+    // a clear of everything removes it.
+    assert!(legacy.exists());
+    p.clear(ClearWhat::Cache, None).unwrap();
     assert!(!t.0.join("code").exists());
+    p.blob_put("code", "https://b.test", "k", b"b").unwrap();
 
     fs::create_dir_all(&legacy).unwrap();
     p.clear(ClearWhat::All, None).unwrap();

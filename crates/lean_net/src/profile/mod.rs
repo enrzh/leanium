@@ -656,8 +656,9 @@ impl Profile {
             }
             // Code caches that an earlier build of the shell wrote straight into the profile
             // directory (`code/<hash of site>/...`): their names cannot be matched to a site, so a
-            // cache clear removes them all. They are only caches.
-            if let Some(dir) = &st.dir {
+            // cache clear without a site removes them all (they are only caches); a clear of one
+            // site leaves them to the shell, which knows its own hash of the site.
+            if let (None, Some(dir)) = (site, &st.dir) {
                 let _ = fs::remove_dir_all(dir.join("code"));
             }
         }
