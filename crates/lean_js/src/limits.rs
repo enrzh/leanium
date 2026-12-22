@@ -48,17 +48,11 @@ impl State {
         ok
     }
 
-    /// Whether markup may be parsed. No tag makes more than an element and the
-    /// text after it, so this counts the tags; what misnested formatting
-    /// elements add is counted afterwards.
+    /// Whether markup may be parsed: not if that makes too many nodes, or
+    /// takes too long, as nothing can stop the parser.
     pub fn may_parse(&mut self, html: &str) -> bool {
-        // Short markup, by far the most common, is not worth counting twice.
-        let tags = if html.len() < 256 {
-            html.len() / 4
-        } else {
-            html.bytes().filter(|&b| b == b'<').count()
-        };
-        self.may_create(tags * 2 + 1)
+        let most = self.limits.nodes_per_task;
+        crate::markup::estimate(html, most).is_some_and(|nodes| self.may_create(nodes))
     }
 }
 
@@ -71,11 +65,24 @@ pub(crate) fn throw_too_many_nodes(scope: &mut v8::PinScope) {
 /// Reserves nodes; throws and returns false if there are too many.
 #[inline]
 pub(crate) fn reserve_nodes(scope: &mut v8::PinScope, nodes: usize) -> bool {
-    let ok = ffi::shared(scope).state.borrow_mut().may_create(nodes);
-    if !ok {
-        throw_too_many_nodes(scope);
+    let shared = ffi::shared(scope);
+    if shared.state.borrow_mut().may_create(nodes) {
+        return true;
     }
-    ok
+    // Many of them may be garbage. After a collection that did not help, the
+    // condition is false until new ones have piled up.
+    let worth_it = {
+        let state = shared.state.borrow();
+        state.wrappers.detached * 2 > state.collect_at
+    };
+    if worth_it {
+        crate::collect::collect(scope);
+        if shared.state.borrow_mut().may_create(nodes) {
+            return true;
+        }
+    }
+    throw_too_many_nodes(scope);
+    false
 }
 
 /// Counts source text about to be compiled; false if the page had its share.

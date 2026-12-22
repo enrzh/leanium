@@ -408,7 +408,7 @@
     });
     const parse = (text) => {
       let m = identity;
-      for (const [, name, list] of `${text}`.matchAll(/([a-z0-9]+)\(([^)]*)\)/gi)) {
+      for (const [, name, list] of `${text}`.matchAll(/\b([a-z0-9]+)\(([^()]*)\)/gi)) {
         const v = list.split(/[\s,]+/).filter(Boolean).map(parseFloat);
         if (v.some(Number.isNaN)) throw new DOMException(`cannot parse '${text}'`, 'SyntaxError');
         const step = new DOMMatrix();

@@ -1,0 +1,293 @@
+//! A page that asks for too much gets errors; the process and the runtime
+//! live on.
+mod common;
+use std::time::{Duration, Instant};
+
+use common::{check, page, page_with, run, TestHost};
+use lean_js::{JsConfig, JsErrorKind, JsLimits, JsRuntime};
+
+const LONG: Duration = Duration::from_secs(5);
+
+fn limited(limits: JsLimits, html: &str) -> (JsRuntime, TestHost) {
+    page_with(JsConfig { limits, ..JsConfig::default() }, html)
+}
+
+/// Stops the runtime from another thread after a moment.
+fn stop_soon(js: &JsRuntime) -> std::thread::JoinHandle<()> {
+    let handle = js.interrupt_handle();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        handle.interrupt();
+    })
+}
+
+#[test]
+fn endless_scripts_can_be_stopped() {
+    let sources = [
+        "for (;;) {}",
+        // Microtasks that make microtasks.
+        "(function f() { Promise.resolve().then(f) })()",
+        // Inside native functions that call back.
+        "document.body.onclick = () => { for (;;) {} }; document.body.click()",
+        "for (;;) document.createElement('p').innerHTML = '<b>x'",
+        "for (;;) try { throw 1 } catch {} finally { continue }",
+        "new Proxy({}, { get() { for (;;) {} } }).x",
+        "new MutationObserver(() => { document.body.append('x') }).observe(document.body, { childList: true });
+         document.body.append('y'); for (;;) {}",
+        "eval('for (;;) {}')",
+        "onerror = () => { for (;;) {} }; setTimeout(() => { throw 1 })",
+        "addEventListener('unhandledrejection', () => { for (;;) {} }); Promise.reject(1)",
+    ];
+    for source in sources {
+        let (mut js, host) = page("<body>");
+        assert!(js.uses_snapshot());
+        let thread = stop_soon(&js);
+        let start = Instant::now();
+        let result = js.eval(source, "loop.js");
+        js.run_until_idle(LONG);
+        thread.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(4), "{source}");
+        let kinds: Vec<_> = host.0.borrow().errors.iter().map(|e| e.kind).collect();
+        let stopped = matches!(&result, Err(e) if e.kind == JsErrorKind::Terminated)
+            || kinds.contains(&JsErrorKind::Terminated);
+        assert!(stopped, "{source}: {result:?} {kinds:?}");
+        js.clear_interrupt();
+        check(&mut js, &[("1 + 1", "2")]);
+    }
+}
+
+#[test]
+fn memory_bombs_hit_the_limit() {
+    let sources = [
+        "const a = []; for (;;) a.push(new Array(1000).fill(1.5))",
+        "let s = 'x'; const keep = []; for (;;) { s += s + Math.random(); keep.push(s.slice(1) + 'y') }",
+        "const m = new Map(); for (let i = 0; ; i++) m.set(i, { i })",
+        "function f() { Promise.resolve().then(f); Promise.resolve(new Array(1000).fill(0.5)).then((x) => keep.push(x)) }
+         var keep = []; f()",
+        "const b = []; for (;;) b.push(new Uint8Array(1 << 24))",
+        "const s = new Set(); for (let i = 0; ; i++) s.add(i)",
+        "var kept = []; const a = new Array(4e6).fill(1.5); for (;;) kept.push(a.slice())",
+        "const o = {}; for (let i = 0; ; i++) o['k' + i] = i",
+        "[...'x'.repeat(1 << 23)].map((x) => [x])",
+        "JSON.parse('[' + '[],'.repeat(1 << 22) + '[]]')",
+    ];
+    for source in sources {
+        let (mut js, _) = page_with(JsConfig { max_old_space: Some(64 << 20), ..JsConfig::default() }, "");
+        assert!(js.uses_snapshot());
+        // The last resort, should one of these end in an exception the source
+        // does not stop at.
+        let result = js.eval(source, "bomb.js");
+        js.run_until_idle(LONG);
+        println!("{result:?}");
+        check(&mut js, &[("1 + 1", "2")]);
+    }
+}
+
+#[test]
+fn every_task_may_run_into_the_limit() {
+    let (mut js, host) = page_with(JsConfig { max_old_space: Some(32 << 20), ..JsConfig::default() }, "");
+    js.eval(
+        "for (let i = 0; i < 12; i++) setTimeout(() => { const m = new Map(); for (let i = 0; ; i++) m.set(i, i) })",
+        "a",
+    )
+    .unwrap();
+    js.run_until_idle(Duration::from_secs(60));
+    assert_eq!(host.0.borrow().errors.len(), 12);
+    check(&mut js, &[("1 + 1", "2")]);
+}
+
+#[test]
+fn deep_recursion_is_an_exception() {
+    let (mut js, _) = page("<body><div id=d></div>");
+    assert!(js.uses_snapshot());
+    for source in [
+        "(function f() { f() })()",
+        "(function f(x) { return JSON.stringify({ toJSON: () => f(x) }) })()",
+        "document.body.onclick = () => document.body.click(); document.body.click(); throw 1",
+        "class X extends HTMLElement { connectedCallback() { document.body.append(new X()) } }
+         customElements.define('x-deep', X); document.body.append(new X()); throw 1",
+        // Inline scripts run inside the call that inserts them.
+        "window.nest = () => { const s = document.createElement('script'); s.textContent = 'nest()';
+           document.body.append(s) }; nest(); throw 1",
+        "window.write = () => { document.write('<script>write()</' + 'script>') }; write(); throw 1",
+        "let o = {}; for (let i = 0; i < 1e5; i++) o = { o }; structuredClone(o)",
+        "let a = []; for (let i = 0; i < 1e5; i++) a = [a]; a.flat(Infinity)",
+        "(function f() { setAttribute = 1; document.getElementById('d').innerHTML = '<p>'; [1].forEach(f) })()",
+        "const e = {}; e.toString = () => document.createElement(e); document.createElement(e)",
+    ] {
+        let result = js.eval(source, "deep.js");
+        assert!(result.is_err(), "{source}: {result:?}");
+        js.run_until_idle(LONG);
+        js.replace_document(lean_dom::parse_html(b"<body><div id=d></div>", None), "https://example.com/")
+            .unwrap();
+    }
+    check(&mut js, &[("1 + 1", "2")]);
+}
+
+#[test]
+fn deep_trees_do_not_use_the_stack() {
+    let (mut js, _) = page("<body><div id=d></div>");
+    check(
+        &mut js,
+        &[
+            (
+                "var d = document.getElementById('d'), n = d;
+                 for (let i = 0; i < 50000; i++) n = n.appendChild(document.createElement('i'));
+                 d.cloneNode(true).getElementsByTagName('i').length",
+                "50000",
+            ),
+            ("d.textContent.length + d.innerHTML.length", "350000"),
+            ("d.innerHTML = '<b>'.repeat(5000); d.textContent", ""),
+            ("d.querySelectorAll('b').length > 0", "true"),
+            ("d.innerHTML = '<div>'.repeat(5000); d.remove(); 1", "1"),
+            ("d.innerHTML = '<template>'.repeat(2000); 1", "1"),
+        ],
+    );
+    js.collect_garbage();
+}
+
+#[test]
+fn timers_and_requests_are_counted() {
+    let limits = JsLimits { timers: 10, fetches: 3, ..JsLimits::default() };
+    let (mut js, host) = limited(limits, "");
+    host.0.borrow_mut().online = true;
+    let flood = |f: &str| format!("{{ let n = 0; try {{ for (; n < 100; n++) {f} }} catch (e) {{ n += e.name }} n }}");
+    check(
+        &mut js,
+        &[
+            (&flood("setTimeout(() => {}, 1000)"), "10QuotaExceededError"),
+            (&flood("requestAnimationFrame(() => {})"), "10QuotaExceededError"),
+            // Those that are gone do not count.
+            ("for (let i = 0; i < 1000; i++) clearTimeout(i); 0", "0"),
+            (&flood("clearTimeout(setTimeout(() => {}, 1000))"), "100"),
+            (&flood("setInterval(() => {}, 1000)"), "10QuotaExceededError"),
+        ],
+    );
+    js.eval(
+        "var why = []; for (let i = 0; i < 5; i++) fetch('/' + i).catch((e) => why.push(e.message))",
+        "a",
+    )
+    .unwrap();
+    js.run_until_idle(LONG);
+    check(&mut js, &[("why.length + why[0]", "2Failed to fetch: too many requests at a time")]);
+    let id = host.0.borrow().fetches[0].id;
+    js.complete_fetch(id, Err("gone".into()));
+    js.eval("fetch('/again')", "a").unwrap();
+    js.run_until_idle(LONG);
+    assert_eq!(host.0.borrow().fetches.len(), 4);
+}
+
+#[test]
+fn a_timer_flood_is_over_soon() {
+    let (mut js, _) = page("");
+    let start = Instant::now();
+    let source = "var n = 0; try { for (;;) { setTimeout(() => {}); n++ } } catch (e) { e.name + n }";
+    check(&mut js, &[(source, "QuotaExceededError50000")]);
+    js.run_until_idle(LONG);
+    assert!(!js.has_pending_timers());
+    // A promise that nobody handles costs the same, however many there are.
+    js.eval("for (let i = 0; i < 100000; i++) { const p = Promise.reject(i); p.catch(() => {}) }", "a").unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+}
+
+#[test]
+fn nodes_are_counted() {
+    let limits = JsLimits { nodes_per_task: 1000, nodes: 3000, ..JsLimits::default() };
+    let (mut js, _) = limited(limits, "<body><div id=d></div>");
+    let flood = |f: &str| format!("{{ let n = 0; try {{ for (; n < 5000; n++) {f} }} catch (e) {{ n = e.name }} n }}");
+    for f in [
+        "document.createElement('p')",
+        "document.createElementNS('a', 'p')",
+        "document.createTextNode('p')",
+        "document.createComment('p')",
+        "document.createDocumentFragment()",
+        "document.body.append('x')",
+        "document.body.cloneNode(true)",
+        "document.getElementById('d').textContent = n",
+        "document.getElementById('d').innerHTML = '<p>x'",
+        "document.getElementById('d').insertAdjacentHTML('beforeend', '<p>x')",
+        "document.write('<p>x')",
+        "document.createRange().createContextualFragment('<p>x')",
+        "new DOMParser().parseFromString('<p>x', 'text/html')",
+    ] {
+        check(&mut js, &[(&flood(f), "QuotaExceededError")]);
+        js.collect_garbage();
+        js.run_until_idle(LONG);
+    }
+    // One long piece of markup is refused before it is parsed.
+    js.eval("document.body.innerHTML = '<div id=d></div>'", "a").unwrap();
+    check(
+        &mut js,
+        &[("try { d.innerHTML = '<p>x'.repeat(2000) } catch (e) { e.name + d.childNodes.length }", "QuotaExceededError0")],
+    );
+    // Small tasks add up to the other limit.
+    let mut last = String::new();
+    for _ in 0..10 {
+        last = run(&mut js, "try { for (let i = 0; i < 500; i++) document.body.append(document.createElement('p')); 'ok' } catch (e) { e.name }");
+    }
+    assert_eq!(last, "QuotaExceededError");
+    assert!(js.with_document(|d| d.node_count()) <= 3000);
+    check(&mut js, &[("document.body.replaceChildren(); 1", "1")]);
+    js.collect_garbage();
+    check(&mut js, &[("document.createElement('p').tagName", "P")]);
+}
+
+#[test]
+fn misnested_formatting_does_not_explode() {
+    let (mut js, _) = page("<body><div id=d></div>");
+    let start = Instant::now();
+    js.eval(
+        "document.getElementById('d').innerHTML = '<b><i><u><s><em>'.repeat(200) + '<p>x</b></i>'.repeat(2000)",
+        "a",
+    )
+    .unwrap();
+    let nodes = js.with_document(|d| d.node_count());
+    println!("{nodes} nodes in {:?}", start.elapsed());
+    assert!(nodes < 2_000_000);
+    // A few hundred kilobytes that would become a hundred million nodes, and
+    // some that would keep the parser busy for minutes.
+    check(
+        &mut js,
+        &[
+            (
+                "var d = document.getElementById('d'), open = ''; for (let i = 0; i < 10000; i++) open += `<b id=${i}>`;
+                 try { d.innerHTML = `<p>${open}</p>` + '<p>x</p>'.repeat(10000) } catch (e) { e.name }",
+                "QuotaExceededError",
+            ),
+            ("try { d.innerHTML = '<div>'.repeat(1e6) } catch (e) { e.name }", "QuotaExceededError"),
+        ],
+    );
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn strings_and_source_text_are_counted() {
+    let limits = JsLimits { string: 1000, script_source: 10_000, ..JsLimits::default() };
+    let (mut js, _) = limited(limits, "<body>");
+    check(
+        &mut js,
+        &[
+            ("var long = 'x'.repeat(1001), t = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; 0", "0"),
+            ("t(() => { document.body.title = 'x'.repeat(1000) })", "ok"),
+            ("t(() => { document.body.title = long })", "RangeError"),
+            ("t(() => document.createTextNode(long))", "RangeError"),
+            ("t(() => { document.body.textContent = long })", "RangeError"),
+            ("t(() => { document.body.innerHTML = long })", "RangeError"),
+            ("t(() => document.querySelector(long))", "RangeError"),
+            ("t(() => atob(long))", "RangeError"),
+            ("t(() => new URL(long, location.href))", "RangeError"),
+            ("t(() => { location.hash = long })", "RangeError"),
+        ],
+    );
+    js.eval(
+        "var n = 0, why; function add() { const s = document.createElement('script'); s.textContent = 'n++;' + ' '.repeat(900);
+           document.body.append(s) } onerror = (m) => { why = m; return true }",
+        "a",
+    )
+    .unwrap();
+    js.eval("for (let i = 0; i < 20; i++) add()", "a").unwrap();
+    // The embedder's evaluation has had its share as well.
+    let n: u32 = run(&mut js, "n").replace('!', "").parse().unwrap_or(0);
+    println!("{n}");
+    assert!(js.eval("1", "a").is_err() || (1..12).contains(&n));
+}

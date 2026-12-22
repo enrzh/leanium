@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use lean_js::{FetchRequest, JsConfig, JsError, JsHost, JsRuntime, LogLevel};
+use lean_js::{ContentCheck, FetchRequest, JsConfig, JsError, JsHost, JsRuntime, LogLevel};
 
 #[derive(Default)]
 pub struct Record {
@@ -13,6 +13,8 @@ pub struct Record {
     pub errors: Vec<JsError>,
     pub fetches: Vec<FetchRequest>,
     pub online: bool,
+    /// Whether new documents have a content policy: one without any sense.
+    pub policy: bool,
 }
 
 #[derive(Clone, Default)]
@@ -27,6 +29,12 @@ impl JsHost for TestHost {
     }
     fn now(&mut self) -> f64 {
         self.0.borrow().now
+    }
+    fn has_content_policy(&mut self) -> bool {
+        self.0.borrow().policy
+    }
+    fn allows(&mut self, check: &ContentCheck) -> bool {
+        check.text.len() % 2 == 0
     }
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
         let mut r = self.0.borrow_mut();

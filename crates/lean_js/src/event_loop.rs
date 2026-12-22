@@ -80,7 +80,9 @@ pub(crate) struct Queues {
     rejected: HashMap<i32, Vec<usize>>,
 }
 
-type Rejection = (v8::Global<v8::Promise>, v8::Global<v8::Value>);
+/// The promise, why it was rejected, and whether the script that did it is one
+/// whose errors are hidden.
+type Rejection = (v8::Global<v8::Promise>, v8::Global<v8::Value>, bool);
 
 impl Queues {
     pub fn set_timer(&mut self, call: Call, delay: f64, repeat: bool, now: f64) -> u32 {
@@ -205,6 +207,11 @@ pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
     let shared = ffi::shared(scope);
     let now = now(scope);
     shared.state.borrow_mut().created = 0;
+    if shared.modules.borrow().dynamic_ready {
+        crate::modules::settle_dynamic(scope);
+        checkpoint(scope);
+        return true;
+    }
     let task = shared.queues.borrow_mut().tasks.pop_front();
     if let Some(call) = task {
         run_call(scope, &call);
@@ -316,12 +323,12 @@ fn report_rejections(scope: &mut v8::PinScope) -> bool {
         )
     };
     let mut heard = false;
-    for (promise, value) in rejections.into_iter().flatten() {
+    for (promise, value, muted) in rejections.into_iter().flatten() {
         v8::scope!(let scope, scope);
         let value = v8::Local::new(scope, &value);
         let thrown = describe(scope, value, "Uncaught (in promise)");
         let handled = match &hook {
-            Some(hook) if !thrown.muted => {
+            Some(hook) if !muted && !thrown.muted => {
                 heard = true;
                 let args = [v8::Local::new(scope, &promise).into(), value];
                 ask(scope, hook, &args)
@@ -475,9 +482,16 @@ pub(crate) fn on_promise_rejected(scope: &mut v8::PinScope, message: &v8::Promis
             let value = message
                 .get_value()
                 .unwrap_or_else(|| v8::undefined(scope).into());
+            // A value that is no error object does not know its script.
+            let muted = v8::StackTrace::current_stack_trace(scope, 1)
+                .and_then(|s| s.get_frame(scope, 0))
+                .and_then(|f| f.get_script_name(scope))
+                .map(|url| url.to_rust_string_lossy(scope))
+                .is_some_and(|url| shared.host.borrow_mut().mutes_errors(&url));
             let entry = (
                 v8::Global::new(scope, promise),
                 v8::Global::new(scope, value),
+                muted,
             );
             let queues = &mut *shared.queues.borrow_mut();
             queues.rejected.entry(hash).or_default().push(queues.rejections.len());
@@ -488,7 +502,7 @@ pub(crate) fn on_promise_rejected(scope: &mut v8::PinScope, message: &v8::Promis
             let Queues { rejections, rejected, .. } = queues;
             for &at in rejected.get(&hash).into_iter().flatten() {
                 if let Some(entry) = rejections.get_mut(at) {
-                    if entry.as_ref().is_some_and(|(p, _)| promise == *p) {
+                    if entry.as_ref().is_some_and(|(p, ..)| promise == *p) {
                         *entry = None;
                     }
                 }

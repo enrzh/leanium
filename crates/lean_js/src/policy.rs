@@ -109,7 +109,8 @@ pub(crate) fn may_generate<'s>(
     source: v8::Local<'s, v8::Value>,
     _is_code_like: bool,
 ) -> v8::ModifyCodeGenerationFromStringsResult<'s> {
-    let codegen_allowed = v8::Local::<v8::String>::try_from(source).is_ok_and(|s| {
+    // `eval` of something else than a string returns it.
+    let codegen_allowed = v8::Local::<v8::String>::try_from(source).map_or(true, |s| {
         s.length() <= ffi::shared(scope).limits.string && {
             let text = s.to_rust_string_lossy(scope);
             crate::limits::may_compile(scope, text.len())
@@ -315,9 +316,9 @@ pub(crate) fn parse_markup(
 ) -> Vec<NodeId> {
     let before = state.doc.node_count();
     let nodes = state.parse_markup(context, html, scripts);
-    // The estimate was made from the number of tags; misnested formatting
-    // elements are copied and can come to more.
-    state.created = state.created.max(state.doc.node_count().saturating_sub(before));
+    // In case it was more than the estimate.
+    let made = state.doc.node_count().saturating_sub(before);
+    state.created = state.created.max(made);
     if state.policy.on {
         let mut styled = Vec::new();
         let mut all = Vec::new();

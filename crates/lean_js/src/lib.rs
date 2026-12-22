@@ -36,6 +36,7 @@ mod ffi;
 mod host;
 mod html;
 mod limits;
+mod markup;
 mod modules;
 mod mutation;
 mod node;

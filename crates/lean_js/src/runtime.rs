@@ -260,7 +260,13 @@ impl JsRuntime {
             f(scope)
         };
         let raised = self.shared.limit_raised.take();
-        if let Some(limit) = self.shared.out_of_memory.take().or(raised) {
+        let out_of_memory = self.shared.out_of_memory.take();
+        if out_of_memory.is_some() {
+            // The script may have ended before it noticed; the next one has
+            // nothing to do with it.
+            entered.0.cancel_terminate_execution();
+        }
+        if let Some(limit) = out_of_memory.or(raised) {
             entered.0.low_memory_notification();
             ffi::reset_heap_limit(entered.0, &self.shared, limit);
         }
@@ -285,27 +291,12 @@ impl JsRuntime {
     /// Never sleeps, and only checks the time between tasks; use
     /// [`JsRuntime::interrupt_handle`] to stop a script that does not return.
     pub fn run_until_idle(&mut self, budget: Duration) -> IdleState {
-        self.with_scope(|scope| {
-            let end = event_loop::now(scope) + budget.as_secs_f64() * 1e3;
-            platform::pump(scope);
-            loop {
-                if !event_loop::run_one(scope) {
-                    let now = event_loop::now(scope);
-                    let next = ffi::shared(scope).queues.borrow_mut().next_due();
-                    return match next {
-                        None => IdleState::Idle,
-                        // Became due just now.
-                        Some(at) if at <= now && now < end => continue,
-                        Some(at) => IdleState::WaitingForTimer {
-                            due_in_ms: (at - now).max(0.0),
-                        },
-                    };
-                }
-                if event_loop::now(scope) >= end {
-                    return IdleState::DeadlineReached;
-                }
+        let end = event_loop::now(&self.isolate) + budget.as_secs_f64() * 1e3;
+        loop {
+            if let Some(state) = self.with_scope(|scope| run_tasks(scope, end)) {
+                return state;
             }
-        })
+        }
     }
 
     /// Whether this runtime was made from the embedded startup snapshot. It is
@@ -882,6 +873,32 @@ pub(crate) fn compile<'s>(
     url: &str,
 ) -> Option<v8::Local<'s, v8::Script>> {
     compile_with(scope, source, url, false, &ScriptMeta::default())
+}
+
+/// Runs tasks until none is due or `end` has come. `None` if one used up the
+/// heap: that has to be cleaned up before the next one.
+fn run_tasks(scope: &mut v8::PinScope, end: f64) -> Option<IdleState> {
+    platform::pump(scope);
+    loop {
+        if !event_loop::run_one(scope) {
+            let now = event_loop::now(scope);
+            let next = ffi::shared(scope).queues.borrow_mut().next_due();
+            return Some(match next {
+                None => IdleState::Idle,
+                // Became due just now.
+                Some(at) if at <= now && now < end => continue,
+                Some(at) => IdleState::WaitingForTimer {
+                    due_in_ms: (at - now).max(0.0),
+                },
+            });
+        }
+        if event_loop::now(scope) >= end {
+            return Some(IdleState::DeadlineReached);
+        }
+        if ffi::shared(scope).out_of_memory.get().is_some() {
+            return None;
+        }
+    }
 }
 
 /// Compiles a classic script. The page is told nothing about the errors of a

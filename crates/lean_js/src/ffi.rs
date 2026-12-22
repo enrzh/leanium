@@ -126,9 +126,13 @@ unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial:
     if let Some(handle) = shared.interrupt.get() {
         handle.terminate_execution();
     }
-    // Room for the script to unwind. If it does not get there within several
-    // times the limit, V8 ends the process rather than eating all memory.
-    (current + current / 4 + (16 << 20)).min(most).max(current)
+    // Room for the script to unwind. V8 asks only once before it gives up on
+    // an allocation and ends the process, and the largest one possible, the
+    // table of a big `Map` or array, is just over 1 GB. The script stops right
+    // after it, so this is no licence to use that much for long; one that does
+    // not get there within it takes the process with it.
+    const LARGEST: usize = (1 << 30) + (64 << 20);
+    (current + current / 4 + LARGEST).min(most + LARGEST).max(current)
 }
 
 pub(crate) unsafe extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {

@@ -35,6 +35,8 @@ pub(crate) struct ModuleMap {
     urls: HashMap<i32, Vec<(v8::Global<v8::Module>, String)>>,
     requests: Vec<String>,
     dynamic: Vec<Dynamic>,
+    /// Set when one of those may not have to wait for the network.
+    pub dynamic_ready: bool,
     /// `imports` of the import map: specifier or prefix ending in `/`.
     imports: Vec<(String, String)>,
     /// `integrity` of the import map, by URL.
@@ -371,6 +373,7 @@ pub(crate) fn on_dynamic_import<'s, 'i>(
         Ok(key) => {
             let resolver = v8::Global::new(scope, resolver);
             let map = &mut *shared.modules.borrow_mut();
+            map.dynamic_ready |= !matches!(map.entries.get(&key), Some(Entry::Fetching));
             map.dynamic.push(Dynamic { key, resolver });
         }
         Err(why) => {
@@ -385,7 +388,11 @@ pub(crate) fn on_dynamic_import<'s, 'i>(
 /// Settles the `import()` calls whose graphs are complete.
 pub(crate) fn settle_dynamic(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
-    let waiting = std::mem::take(&mut shared.modules.borrow_mut().dynamic);
+    let waiting = {
+        let map = &mut *shared.modules.borrow_mut();
+        map.dynamic_ready = false;
+        std::mem::take(&mut map.dynamic)
+    };
     let mut left = Vec::new();
     for d in waiting {
         if !is_complete(scope, &d.key) {

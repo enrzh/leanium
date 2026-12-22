@@ -92,7 +92,17 @@
     origin: parts.origin, isSecureContext: parts.protocol !== 'http:',
   });
   applyEnvironment();
+  // Threads that share memory make a clock of any precision. Without
+  // cross-origin isolation, which there is not, the constructor is hidden. V8
+  // adds it to every new context, also to one from a snapshot.
+  const hideSharedMemory = () => {
+    if (!window.SharedArrayBuffer) return;
+    delete window.SharedArrayBuffer.prototype.constructor;
+    delete window.SharedArrayBuffer;
+  };
+  hideSharedMemory();
   const configure = () => {
+    hideSharedMemory();
     [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
     href = startUrl;
     splitUrl();

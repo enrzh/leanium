@@ -15,12 +15,6 @@
     Element, HTMLElement, SVGElement, NodeList, HTMLCollection, DocumentType,
   } = window;
   const document = window.document;
-  // Threads that share memory make a clock of any precision. Without
-  // cross-origin isolation, which there is not, the constructor is hidden.
-  if (window.SharedArrayBuffer) {
-    delete window.SharedArrayBuffer.prototype.constructor;
-    delete window.SharedArrayBuffer;
-  }
   // `let`: a runtime made from a snapshot sets them again in `configure`.
   let [userAgent, language, startUrl, innerWidth, innerHeight, pixelRatio] = native.environment();
 
@@ -487,9 +481,9 @@
     append(...items) { this.appendChild(gather(items)); },
     prepend(...items) { this.insertBefore(gather(items), this.firstChild); },
     replaceChildren(...items) {
-      const node = gather(items);
+      const node = items.length ? gather(items) : null;
       while (this.firstChild) this.removeChild(this.firstChild);
-      this.appendChild(node);
+      if (node) this.appendChild(node);
     },
   };
   for (const cls of [Document, DocumentFragment, Element]) define(cls.prototype, parentNode);
