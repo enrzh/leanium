@@ -1579,12 +1579,17 @@ impl Update<'_> {
 
         // Generated boxes do not know where they come from, and pieces of
         // boxes not of each other.
-        let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some();
+        let item = st.layout.display == Display::ListItem;
+        let pseudo = self.map.before(node).is_some() || self.map.after(node).is_some() || item;
+        let marks = &self.r.tree.markers;
+        let mark = marks.binary_search_by_key(&id, |m| m.id);
+        let mark = mark.map_or(NONE, |i| marks[i].style);
         let lines = build::decorates(&st) || build::decorates(&old);
         let odd = b.has(NO_START | NO_END | COLLAPSED)
             || build::decorates(&st) != build::decorates(&old)
             || b.kind == Kind::Inline && plain(&st) != plain(&old)
             || matches!(b.kind, Kind::Text | Kind::Break)
+            || item && (mark != NONE || self.map.marker(node).is_some())
             || pseudo && !self.same_pseudo(node, id);
         if odd {
             return self.unit(node);

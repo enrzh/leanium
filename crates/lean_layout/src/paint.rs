@@ -958,8 +958,9 @@ impl<'a> Painter<'a> {
         let b = *t.b(id);
         let rtl = st.text.direction == lean_style::Direction::Rtl;
         let base = (y + m.baseline).round();
-        let font = self.font(b.style);
-        let ink = color(lean_style::Color::Current, st);
+        let style = if m.style == NONE { b.style } else { m.style };
+        let font = self.font(style);
+        let ink = color(lean_style::Color::Current, &self.r.styles[style as usize]);
         // Shapes are a third of an em wide and half an em from the text.
         let d = (font.size * 0.35).round().max(3.0);
         let gap = font.size * 0.5;
@@ -986,11 +987,11 @@ impl<'a> Painter<'a> {
                 let Some(text) = t.text.get(a as usize..(a + n) as usize) else {
                     return;
                 };
-                let info = self.texts.index(b.style, &self.r.styles, self.fonts);
+                let info = self.texts.index(style, &self.r.styles, self.fonts);
                 let runs = self.texts.shape(info, false, text, self.fonts);
                 let w: f32 = runs.iter().map(|r| r.advance).sum();
                 let gap = if rtl { 4.0 } else { 0.0 };
-                self.plain_text(b.style, text, Point::new(beside(w, gap), base));
+                self.plain_text(style, text, Point::new(beside(w, gap), base));
             }
             MarkerKind::Image(image, w, h) => {
                 let r = Rect::new(beside(w, 7.0), base - h, w, h);

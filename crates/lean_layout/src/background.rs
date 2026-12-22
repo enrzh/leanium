@@ -3,7 +3,8 @@
 
 use lean_paint::{
     background_tiling, linear_gradient_line, radial_gradient_radii, BackgroundRepeat as Fit, Color,
-    CornerRadii, GradientKind, GradientStop, Point, RadialExtent, Rect, Sampling, Tiling,
+    CornerRadii, GradientKind, GradientStop, IntrinsicSize, Point, RadialExtent, Rect, Sampling,
+    Tiling,
 };
 use lean_style::{
     BackgroundBox, BackgroundImage, BackgroundRepeat, BackgroundSize, ColorStop, ComputedStyle,
@@ -156,7 +157,8 @@ impl Painter<'_> {
             | BackgroundImage::ConicGradient(_) => None,
             _ => return,
         };
-        let natural = picture.map(|p| (p.size.width, p.size.height));
+        let natural = picture.map(|p| p.1);
+        let picture = picture.map(|p| p.0);
         let Some(t) = tiling(l, natural, area) else {
             return;
         };
@@ -219,7 +221,7 @@ impl Painter<'_> {
 }
 
 /// Size, place and repetition of a layer; `None` if there is nothing to see.
-fn tiling(l: &Layer, natural: Option<(f32, f32)>, area: Rect) -> Option<Tiling> {
+fn tiling(l: &Layer, natural: Option<IntrinsicSize>, area: Rect) -> Option<Tiling> {
     let auto = BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto);
     let size = l.size.unwrap_or(&auto);
     let (mut w, mut h) = tile_size(size, natural, area);
@@ -276,32 +278,45 @@ fn tiling(l: &Layer, natural: Option<(f32, f32)>, area: Rect) -> Option<Tiling> 
     ))
 }
 
-fn tile_size(size: &BackgroundSize, natural: Option<(f32, f32)>, area: Rect) -> (f32, f32) {
-    let ratio = natural
-        .filter(|n| n.0 > 0.0 && n.1 > 0.0)
-        .map(|n| n.0 / n.1);
+/// The size of a tile, from the natural dimensions of a picture (gradients
+/// have none), by the "default sizing algorithm" of CSS Images 3.
+fn tile_size(size: &BackgroundSize, natural: Option<IntrinsicSize>, area: Rect) -> (f32, f32) {
+    let natural = natural.unwrap_or_default();
+    let ratio = natural.ratio.filter(|q| q.is_finite() && *q > 0.0);
     let (fit_w, fit_h) = (area.width, area.height);
-    match (size, ratio) {
-        (BackgroundSize::Cover | BackgroundSize::Contain, None) => (fit_w, fit_h),
-        (BackgroundSize::Cover, Some(q)) => {
-            let w = fit_w.max(fit_h * q);
+    let within = |cover: bool| match ratio {
+        None => (fit_w, fit_h),
+        Some(q) => {
+            let w = if cover {
+                fit_w.max(fit_h * q)
+            } else {
+                fit_w.min(fit_h * q)
+            };
             (w, w / q)
         }
-        (BackgroundSize::Contain, Some(q)) => {
-            let w = fit_w.min(fit_h * q);
-            (w, w / q)
-        }
-        (BackgroundSize::Size(w, h), _) => {
+    };
+    let (w, h) = match size {
+        BackgroundSize::Cover => return within(true),
+        BackgroundSize::Contain => return within(false),
+        BackgroundSize::Size(w, h) => {
             let w = w.resolve(fit_w).map(|v| finite(v).max(0.0));
             let h = h.resolve(fit_h).map(|v| finite(v).max(0.0));
-            match (w, h, ratio) {
-                (Some(w), Some(h), _) => (w, h),
-                (Some(w), None, Some(q)) => (w, w / q),
-                (None, Some(h), Some(q)) => (h * q, h),
-                (None, None, Some(_)) => natural.unwrap_or((fit_w, fit_h)),
-                (w, h, None) => (w.unwrap_or(fit_w), h.unwrap_or(fit_h)),
+            match (w, h) {
+                (None, None) => (natural.width, natural.height),
+                (Some(_), Some(_)) => (w, h),
+                // One side is given: the other follows the ratio, then the
+                // natural size.
+                (Some(_), None) => (w, natural.height.filter(|_| ratio.is_none())),
+                (None, Some(_)) => (natural.width.filter(|_| ratio.is_none()), h),
             }
         }
+    };
+    match (w, h, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(q)) => (w, w / q),
+        (None, Some(h), Some(q)) => (h * q, h),
+        (None, None, Some(_)) => within(false),
+        (w, h, None) => (w.unwrap_or(fit_w), h.unwrap_or(fit_h)),
     }
 }
 

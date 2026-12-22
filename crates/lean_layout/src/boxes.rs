@@ -251,6 +251,8 @@ pub struct Marker {
     /// The number of the item.
     pub value: i32,
     pub kind: MarkerKind,
+    /// The style of `::marker`; `NONE` for that of the item.
+    pub style: u32,
     /// Relative to the list item.
     pub baseline: f32,
 }

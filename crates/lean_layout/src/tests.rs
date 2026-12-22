@@ -24,7 +24,15 @@ pub struct Page {
 
 pub struct Pictures;
 
+thread_local! {
+    /// What `NAME-WxHr.png` (only a ratio) and `NAME-WxHn.png` (nothing) lack.
+    static PARTIAL: std::cell::RefCell<Vec<(ImageId, IntrinsicSize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl ImageResolver for Pictures {
+    fn intrinsic_size(&self, id: ImageId) -> Option<IntrinsicSize> {
+        PARTIAL.with_borrow(|p| p.iter().rfind(|p| p.0 == id).map(|p| p.1))
+    }
     fn element_image(&self, doc: &Document, node: NodeId) -> Option<ResolvedImage> {
         let img = doc.tag(node) == Some(lean_dom::atoms::IMG);
         let store = lean_paint::ImageStore::new(1024);
@@ -37,11 +45,21 @@ impl ImageResolver for Pictures {
     /// `NAME-30x20.png` is a picture of that size.
     fn url_image(&self, url: &str) -> Option<ResolvedImage> {
         let size = url.rsplit_once('-')?.1.strip_suffix(".png")?;
-        let (w, h) = size.split_once('x')?;
+        let known = size.trim_end_matches(['r', 'n']);
+        let (w, h) = known.split_once('x')?;
         let store = lean_paint::ImageStore::new(1024);
+        let id = store.add_rgba(1, 1, vec![0; 4]).ok()?;
+        let (w, h) = (w.parse::<f32>().ok()?, h.parse::<f32>().ok()?);
+        let part = IntrinsicSize {
+            width: (known == size).then_some(w),
+            height: (known == size).then_some(h),
+            ratio: (!size.ends_with('n')).then_some(w / h),
+        };
+        // Every store counts from one.
+        PARTIAL.with_borrow_mut(|p| p.push((id, part)));
         Some(ResolvedImage {
-            id: store.add_rgba(1, 1, vec![0; 4]).ok()?,
-            size: Size::new(w.parse().ok()?, h.parse().ok()?),
+            id,
+            size: Size::new(w, h),
         })
     }
 }
@@ -1307,4 +1325,60 @@ fn column_span_all() {
     // Outside of columns the property does nothing.
     let p = page("<h2 id=s style='column-span:all;margin:10px 0;font:inherit;width:50px'>x</h2>");
     p.at("s", [0.0, 10.0, 50.0, 20.0]);
+}
+
+#[test]
+fn backgrounds_without_a_size_fit_the_box() {
+    let dest = |css: &str| {
+        let list = page(&format!(
+            "<div style='width:200px;height:50px;background:no-repeat {css}'></div>"
+        ))
+        .paint();
+        let r = list.images()[0].dest;
+        [r.x, r.y, r.width, r.height]
+    };
+    assert_eq!(dest("url(a-24x24r.png)"), [0.0, 0.0, 50.0, 50.0]);
+    assert_eq!(dest("url(a-24x24r.png) center"), [75.0, 0.0, 50.0, 50.0]);
+    assert_eq!(dest("url(a-24x24r.png) 0 0/20px"), [0.0, 0.0, 20.0, 20.0]);
+    assert_eq!(
+        dest("url(a-24x24r.png) 0 0/cover"),
+        [0.0, 0.0, 200.0, 200.0]
+    );
+    assert_eq!(dest("url(a-24x24n.png)"), [0.0, 0.0, 200.0, 50.0]);
+    assert_eq!(dest("url(a-24x24n.png) 0 0/20px"), [0.0, 0.0, 20.0, 50.0]);
+    assert_eq!(dest("url(a-24x12.png)"), [0.0, 0.0, 24.0, 12.0]);
+    assert_eq!(dest("url(a-24x12.png) 0 0/auto 6px"), [0.0, 0.0, 12.0, 6.0]);
+}
+
+#[test]
+fn styled_markers() {
+    let ink = |html: &str| {
+        let list = page(html).paint();
+        let run = &list.text_runs()[0];
+        (
+            (run.color.r, run.color.b),
+            list.text_runs().len(),
+            list.glyphs(run).len(),
+        )
+    };
+    let sheet = "<style>li{color:blue}li::marker{color:red}.c::marker{content:'>> '}.n::marker{content:none}</style>";
+    let red = (255, 0);
+    assert_eq!(ink(&format!("{sheet}<ol><li>x")).0, red);
+    assert_eq!(ink(&format!("{sheet}<ul><li class=c>x")).2, 3);
+    assert_eq!(ink(&format!("{sheet}<ul><li class=n>x")).1, 1);
+    let p = page(&format!(
+        "{sheet}<ul style='list-style-position:inside'><li class=c>x"
+    ));
+    assert_eq!(p.lines()[0], ">> x");
+}
+
+#[test]
+fn details_and_summary() {
+    let p = page("<details id=d><summary id=s>more</summary>text<p id=p>x</details>");
+    assert_eq!(p.rect("d").height, 20.0);
+    assert!(p.out.node_rect(p.node("p")).is_none());
+    assert!(p.lines()[0].starts_with('\u{25B8}'), "{:?}", p.lines());
+    let p = page("<details open id=d><summary id=s>more</summary>text<p id=p>x</details>");
+    assert_eq!(p.rect("p").y, 56.0);
+    assert!(p.lines()[0].starts_with('\u{25BE}'), "{:?}", p.lines());
 }

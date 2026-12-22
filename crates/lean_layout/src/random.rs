@@ -494,7 +494,12 @@ fn updates_equal_full_layout() {
             let mut rng = Random(start ^ 0xABCD);
             // Every fourth one in quirks mode.
             let doctype = if seed % 4 == 3 { "" } else { "<!DOCTYPE html>" };
-            let mut live = Live::new(&format!("{doctype}<body>{html}"));
+            let sheet = if seed % 5 == 4 {
+                "<style>li::marker{color:red} [style*=green]::marker{color:blue;content:'> '}</style>"
+            } else {
+                ""
+            };
+            let mut live = Live::new(&format!("{doctype}{sheet}<body>{html}"));
             for step in 0..8 {
                 let mut log = String::new();
                 let before = lean_dom::serialize(&live.doc, live.doc.root());

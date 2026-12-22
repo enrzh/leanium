@@ -53,7 +53,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
-use lean_paint::{Color, DisplayList, FontContext, ImageId};
+use lean_paint::{Color, DisplayList, FontContext, ImageId, IntrinsicSize};
 use lean_style::{ComputedStyle, StyleMap};
 
 pub use hit::{HitResult, ScrollBox, TextPosition};
@@ -97,6 +97,14 @@ pub trait ImageResolver {
     /// The picture for a URL in a style (`background-image`, `mask-image`,
     /// `list-style-image`, `content`), already absolute.
     fn url_image(&self, url: &str) -> Option<ResolvedImage>;
+
+    /// Which dimensions an image really has. SVG documents may have only a
+    /// ratio, or nothing at all, and backgrounds then fit the box. The caller
+    /// answers with [`ImageStore::intrinsic_size`](lean_paint::ImageStore);
+    /// without an answer [`ResolvedImage::size`] is all there is to know.
+    fn intrinsic_size(&self, _id: ImageId) -> Option<IntrinsicSize> {
+        None
+    }
 }
 
 /// An [`ImageResolver`] without any images.
@@ -127,7 +135,7 @@ pub struct LayoutStats {
 pub struct LayoutResult {
     pub(crate) tree: boxes::Tree,
     pub(crate) styles: Vec<Rc<ComputedStyle>>,
-    pub(crate) images: HashMap<Rc<str>, ResolvedImage>,
+    pub(crate) images: HashMap<Rc<str>, (ResolvedImage, IntrinsicSize)>,
     pub(crate) texts: RefCell<text::TextCache>,
     pub(crate) viewport: Size,
     pub(crate) content: Size,

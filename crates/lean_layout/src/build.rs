@@ -15,6 +15,8 @@ use lean_style::{
     StyleMap, TextStyle, TextTransform, WhiteSpace, ZIndex,
 };
 
+use lean_paint::IntrinsicSize;
+
 use crate::boxes::*;
 use crate::{ImageResolver, ResolvedImage};
 
@@ -28,7 +30,7 @@ const OBJECT: &str = "\u{FFFC}";
 pub struct Built {
     pub tree: Tree,
     pub styles: Vec<Rc<ComputedStyle>>,
-    pub images: HashMap<Rc<str>, ResolvedImage>,
+    pub images: HashMap<Rc<str>, (ResolvedImage, IntrinsicSize)>,
     pub root: u32,
     pub body: u32,
     pub derived: Derived,
@@ -528,7 +530,8 @@ impl<'a> Builder<'a> {
             }
         }
         if display == Display::ListItem {
-            self.marker(node, style, deco);
+            let map = self.map;
+            self.marker(node, map.marker(node), style, deco);
         }
         self.enter(node, style, deco, true, list);
     }
@@ -1374,74 +1377,75 @@ impl<'a> Builder<'a> {
         if boxed {
             self.open(box_kind(st.layout.display), class_of(st), style, None, 0);
             if st.layout.display == Display::ListItem {
-                self.marker(node, style, deco);
+                self.marker(node, None, style, deco);
             }
         }
-        let items = items.clone();
-        for item in items.iter() {
-            match item {
-                ContentItem::String(s) => self.text(s, style, deco, None),
-                ContentItem::Attr(name) => {
-                    if let Some(v) = self.doc.attr_by_name(node, name) {
-                        self.text(v, style, deco, None);
-                    }
-                }
-                ContentItem::Url(url) => {
-                    if let Some(i) = self.images.url_image(url) {
-                        let r = Replaced {
-                            image: Some(i.id),
-                            w: Some(i.size.width),
-                            h: Some(i.size.height),
-                            ratio: (i.size.height > 0.0).then(|| i.size.width / i.size.height),
-                            broken: false,
-                            video: false,
-                            alt: (0, 0),
-                        };
-                        let aux = push(&mut self.tree.replaced, r);
-                        let inline = self.derive(style, INLINE);
-                        let mut rec = BoxRec::new(Kind::Replaced, inline, None);
-                        rec.aux = aux;
-                        self.add(rec, Class::Inline);
-                    }
-                }
-                ContentItem::Counter(name, kind) => {
-                    self.entangled |= self.part;
-                    let v = self.counter(name).unwrap_or(0);
-                    let t = ordinal(v, kind);
-                    self.text(&t, style, deco, None);
-                }
-                ContentItem::Counters(name, sep, kind) => {
-                    self.entangled |= self.part;
-                    let t: Vec<String> = self
-                        .counters
-                        .iter()
-                        .filter(|c| c.name == *name)
-                        .map(|c| ordinal(c.value, kind))
-                        .collect();
-                    let t = if t.is_empty() {
-                        ordinal(0, kind)
-                    } else {
-                        t.join(sep)
+        for item in items.clone().iter() {
+            if let ContentItem::Url(url) = item {
+                if let Some(i) = self.images.url_image(url) {
+                    let r = Replaced {
+                        image: Some(i.id),
+                        w: Some(i.size.width),
+                        h: Some(i.size.height),
+                        ratio: (i.size.height > 0.0).then(|| i.size.width / i.size.height),
+                        broken: false,
+                        video: false,
+                        alt: (0, 0),
                     };
-                    self.text(&t, style, deco, None);
+                    let aux = push(&mut self.tree.replaced, r);
+                    let inline = self.derive(style, INLINE);
+                    let mut rec = BoxRec::new(Kind::Replaced, inline, None);
+                    rec.aux = aux;
+                    self.add(rec, Class::Inline);
                 }
-                ContentItem::OpenQuote => {
-                    let q = self.quote(node, style, 0);
-                    self.quotes += 1;
-                    self.text(&q, style, deco, None);
-                }
-                ContentItem::CloseQuote => {
-                    self.entangled |= self.part && self.quotes == 0;
-                    self.quotes = self.quotes.saturating_sub(1);
-                    let q = self.quote(node, style, 1);
-                    self.text(&q, style, deco, None);
-                }
-                ContentItem::NoOpenQuote => self.quotes += 1,
-                ContentItem::NoCloseQuote => self.quotes = self.quotes.saturating_sub(1),
+            } else {
+                let t = self.content_text(node, style, item);
+                self.text(&t, style, deco, None);
             }
         }
         if boxed {
             self.close_ctx();
+        }
+    }
+
+    /// The text of an item of `content`.
+    fn content_text(&mut self, node: NodeId, style: u32, item: &ContentItem) -> Rc<str> {
+        match item {
+            ContentItem::String(s) => s.clone(),
+            ContentItem::Attr(name) => self.doc.attr_by_name(node, name).unwrap_or("").into(),
+            ContentItem::Url(_) => "".into(),
+            ContentItem::Counter(name, kind) => {
+                self.entangled |= self.part;
+                ordinal(self.counter(name).unwrap_or(0), kind).into()
+            }
+            ContentItem::Counters(name, sep, kind) => {
+                self.entangled |= self.part;
+                let all = self.counters.iter().filter(|c| c.name == *name);
+                let t: Vec<String> = all.map(|c| ordinal(c.value, kind)).collect();
+                if t.is_empty() {
+                    ordinal(0, kind).into()
+                } else {
+                    t.join(sep).into()
+                }
+            }
+            ContentItem::OpenQuote => {
+                let q = self.quote(node, style, 0);
+                self.quotes += 1;
+                q
+            }
+            ContentItem::CloseQuote => {
+                self.entangled |= self.part && self.quotes == 0;
+                self.quotes = self.quotes.saturating_sub(1);
+                self.quote(node, style, 1)
+            }
+            ContentItem::NoOpenQuote => {
+                self.quotes += 1;
+                "".into()
+            }
+            ContentItem::NoCloseQuote => {
+                self.quotes = self.quotes.saturating_sub(1);
+                "".into()
+            }
         }
     }
 
@@ -1535,7 +1539,8 @@ impl<'a> Builder<'a> {
         (start.unwrap_or(1), 1)
     }
 
-    fn marker(&mut self, node: NodeId, style: u32, deco: u32) {
+    /// The marker of a list item; `own` is the style of its `::marker`.
+    fn marker(&mut self, node: NodeId, own: Option<&Rc<ComputedStyle>>, style: u32, deco: u32) {
         let n = self.frames.len();
         let owner = (n.saturating_sub(8)..n)
             .rev()
@@ -1565,7 +1570,19 @@ impl<'a> Builder<'a> {
             .list_style_image
             .as_ref()
             .and_then(|u| self.images.url_image(u));
-        let kind = if let (Some(i), false) = (image, inside) {
+        let content = own.map(|st| st.rare.content.clone());
+        let ink = own.map_or(style, |st| self.intern(st));
+        let mut text = None;
+        let kind = if let Some(Content::None) = content {
+            return;
+        } else if let Some(Content::Items(items)) = content {
+            let mut s = String::new();
+            for item in items.iter() {
+                s.push_str(&self.content_text(node, ink, item));
+            }
+            text = Some(s);
+            MarkerKind::Disc
+        } else if let (Some(i), false) = (image, inside) {
             MarkerKind::Image(i.id, i.size.width, i.size.height)
         } else {
             match &t.list_style_type {
@@ -1584,22 +1601,28 @@ impl<'a> Builder<'a> {
                         ListStyleType::String(_) => {}
                         _ => s.push_str(". "),
                     }
-                    if inside {
-                        let before = self.top().kind;
-                        self.text(&s, style, deco, None);
-                        debug_assert_eq!(before, self.ctx[self.base()].kind);
-                        return;
-                    }
-                    let (start, len) = self.keep_text(&s);
-                    MarkerKind::Text(start, len)
+                    text = Some(s);
+                    MarkerKind::Disc
                 }
             }
+        };
+        let kind = match text {
+            Some(s) if inside => {
+                self.text(&s, ink, deco, None);
+                return;
+            }
+            Some(s) => {
+                let (start, len) = self.keep_text(&s);
+                MarkerKind::Text(start, len)
+            }
+            None => kind,
         };
         self.tree.m(id).flags |= MARKER;
         self.tree.markers.push(Marker {
             id,
             value,
             kind,
+            style: if own.is_some() { ink } else { NONE },
             baseline: 0.0,
         });
     }
@@ -1609,7 +1632,7 @@ impl<'a> Builder<'a> {
 pub fn style_images(
     styles: &[Rc<ComputedStyle>],
     images: &dyn ImageResolver,
-    out: &mut HashMap<Rc<str>, ResolvedImage>,
+    out: &mut HashMap<Rc<str>, (ResolvedImage, IntrinsicSize)>,
 ) {
     for st in styles {
         let layers = st.visual.background_image.iter();
@@ -1617,7 +1640,13 @@ pub fn style_images(
             if let BackgroundImage::Url(u) = layer {
                 if !out.contains_key(u) {
                     if let Some(i) = images.url_image(u) {
-                        out.insert(u.clone(), i);
+                        let (w, h) = (i.size.width, i.size.height);
+                        let known = images.intrinsic_size(i.id).unwrap_or(IntrinsicSize {
+                            width: Some(w),
+                            height: Some(h),
+                            ratio: Some(w / h),
+                        });
+                        out.insert(u.clone(), (i, known));
                     }
                 }
             }
