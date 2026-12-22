@@ -460,7 +460,8 @@ impl Engine<'_> {
                 VerticalAlign::Bottom => ch - l.content,
                 _ => bases[r] - l.first.unwrap_or(l.h),
             };
-            if self.t.b(c.id).has(PCT_H) && ch > l.h {
+            // Less is rounding, which must not decide about percentages.
+            if self.t.b(c.id).has(PCT_H) && ch > l.h + 0.01 {
                 let l = self.layout_root(c.id, cw, Some(ch), Cb { w: cw, h: Some(ch) }, full);
                 let dy = match self.st(c.id).layout.vertical_align {
                     VerticalAlign::Middle => (ch - l.content) / 2.0,

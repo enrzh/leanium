@@ -626,8 +626,10 @@ impl Update<'_> {
                 || build::shows_counters(s)
         };
         let boxes = |id: u32| {
+            // Blocks inside of an inline box are next to its pieces.
+            let split = self.b(id).kind == Kind::Inline && self.b(id).has(NO_END);
             let all = self.subtree(id);
-            all.into_iter().any(|k| counts(self.st(k)))
+            split || all.into_iter().any(|k| counts(self.st(k)))
         };
         let nodes = |n: NodeId| {
             self.doc.descendants(n).chain([n]).any(|n| {
@@ -1163,10 +1165,9 @@ impl Update<'_> {
         } else {
             self.subtree(old)
         };
-        let counts = match self.counts.take() {
-            Some(c) => c,
-            None => self.known_counts(&gone),
-        };
+        let known = self.counts.take();
+        let mut counts = known.unwrap_or_else(|| Counts::new(&self.r.shown));
+        self.add_numbers(&gone, &mut counts);
         let items = self.holds_items(p);
         let atomic = old != NONE && self.b(old).has(ATOMIC);
 
@@ -1294,16 +1295,15 @@ impl Update<'_> {
         }
     }
 
-    /// The numbers and counters of boxes, while they are as they were.
-    fn known_counts(&self, boxes: &[u32]) -> Counts {
-        let mut out = Counts::new(&self.r.shown);
+    /// Adds the numbers of boxes that nobody counted again.
+    fn add_numbers(&self, boxes: &[u32], out: &mut Counts) {
         let marks = &self.r.tree.markers;
         for &id in boxes.iter().filter(|id| self.b(**id).has(MARKER)) {
             if let Ok(i) = marks.binary_search_by_key(&id, |m| m.id) {
-                out.numbers.insert(self.b(id).node, marks[i].value);
+                let n = self.b(id).node;
+                out.numbers.entry(n).or_insert(marks[i].value);
             }
         }
-        out
     }
 
     /// The inside of a container as its layout saw it.
@@ -1314,6 +1314,8 @@ impl Update<'_> {
         let tag = self.node_of(p).and_then(|n| self.doc.tag(n));
         if tag == Some(lean_dom::atoms::FIELDSET)
             || b.has(PCT_H | MARKER)
+            // It may not be anywhere, behind lines that were cut off.
+            || b.w == 0.0 && b.h == 0.0
             || has_percent_padding(st)
             || st.rare.aspect_ratio.ratio.is_some()
         {
