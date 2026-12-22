@@ -1701,7 +1701,7 @@ pub fn numbered(t: &TextStyle) -> bool {
 
 /// Whether the element gets one block-level box in normal flow.
 pub fn is_block(st: &ComputedStyle) -> bool {
-    class_of(st) == Class::Block && st.layout.display != Display::None
+    class_of(st) == Class::Block && !matches!(st.layout.display, Display::None | Display::Contents)
 }
 
 const BLOCK: u8 = 0;

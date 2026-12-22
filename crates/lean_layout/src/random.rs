@@ -569,6 +569,19 @@ fn mutate(doc: &mut Document, rng: &mut Random) -> Vec<StyleChange> {
     }
 }
 
+/// Found earlier: line breaks moved twice, floats in what is not a box any
+/// more, removed inline boxes that had been split, widths of columns, a page
+/// that got lower, empty boxes that moved.
+const FOUND: [u64; 7] = [
+    808_104,
+    128_025,
+    20_021_938,
+    20_088_954,
+    20_099_536,
+    777_028_854,
+    777_052_904,
+];
+
 /// Updates give the same page as laying it out again.
 #[test]
 fn updates_equal_full_layout() {
@@ -576,7 +589,9 @@ fn updates_equal_full_layout() {
     let first = std::env::var("SEED").ok().and_then(|v| v.parse().ok());
     let first: u64 = first.unwrap_or(1);
     let mut kinds = [0; 4];
-    for seed in first..first + rounds.unwrap_or(150) {
+    let mut failed = Vec::new();
+    let known = FOUND.into_iter().filter(|_| rounds.is_none());
+    for seed in known.chain(first..first + rounds.unwrap_or(150)) {
         let start = seed * 0x9E37_79B9;
         // The same document again, with parts left out for a smaller report.
         let mut rng = Random(start);
@@ -621,11 +636,59 @@ fn updates_equal_full_layout() {
         };
         if run(&parts.concat(), true).is_some() {
             let html = smallest(parts, |h| run(h, false).is_some());
-            panic!("seed {seed}: {}", run(&html, false).unwrap_or_default());
+            failed.push(format!(
+                "seed {seed}: {}",
+                run(&html, false).unwrap_or_default()
+            ));
+            if failed.len() == 8 {
+                break;
+            }
         }
     }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
     println!("nothing, repainted, relaid, rebuilt: {kinds:?}");
     assert!(kinds[1] > 0 && kinds[2] > kinds[3] / 4, "{kinds:?}");
+}
+
+/// Line breaks in a button whose content is centred, laid out twice.
+#[test]
+fn updates_of_absolute_buttons() {
+    let mut l = Live::new(
+        "<!DOCTYPE html><div><button style='position:absolute;columns:2;height:60px'><br>x</button></div>\
+         <p id=p><a>some words</a></p>",
+    );
+    let root = l.doc.document_element().unwrap();
+    let mut all = l.doc.descendants(root);
+    let a = all
+        .find(|n| l.doc.tag(*n) == Some(lean_dom::atoms::A))
+        .unwrap();
+    l.change(|doc| {
+        let c = StyleChange::removed(doc, a).unwrap();
+        doc.remove(a).unwrap();
+        vec![c]
+    });
+    assert_eq!(l.difference(), None);
+}
+
+/// In quirks mode the body fills the window, and more with negative margins.
+#[test]
+fn updates_of_a_quirky_body() {
+    let mut l =
+        Live::new("<body style='margin-bottom:-9px'><div style='height:550px'></div><p id=p></p>");
+    let root = l.doc.document_element().unwrap();
+    let mut all = l.doc.descendants(root);
+    let p = all
+        .find(|n| l.doc.tag(*n) == Some(lean_dom::atoms::P))
+        .unwrap();
+    for h in ["20px", "45px", "80px", "10px"] {
+        l.change(|doc| {
+            let c = StyleChange::attribute(doc, p, "style");
+            doc.set_attr(p, "style", &format!("margin:0;height:{h}"))
+                .unwrap();
+            vec![c]
+        });
+        assert_eq!(l.difference(), None, "{h}");
+    }
 }
 
 /// Legends are special only as the first child of their fieldset.

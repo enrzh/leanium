@@ -120,11 +120,12 @@ impl Index {
                 continue;
             };
             *n = i as u32;
-            // Usually the parent was here just before.
+            // Usually the parent was here just before. One without a box may
+            // be known from earlier, but the one around it had a box then.
             let mut up = NodeId::from_index(b.node as usize).and_then(|n| doc.parent(n));
             while let Some(p) = up {
                 match self.nodes.get_mut(p.index()) {
-                    Some(n) if *n == NONE => *n = HOLLOW,
+                    Some(n) if *n >= HOLLOW => *n = HOLLOW,
                     _ => break,
                 }
                 up = doc.parent(p);
@@ -1075,7 +1076,11 @@ impl Update<'_> {
         // ----- everything fits -----
         let y = |i: usize| n.ys[i] + base;
         let place_y = if new == NONE { 0.0 } else { y(before.len()) };
-        let fast = self.simple(&chain, old, (new, place_y), dy, gone, mark);
+        // Empty boxes can move although nothing after them does.
+        let nudged = |i: usize| (y(place + i) - self.b(after[i]).y).abs() > TINY;
+        let moved = dy != 0.0 || (0..after.len()).any(nudged);
+        let lists = !self.r.tree.abs.is_empty() || !self.r.tree.layers.is_empty();
+        let fast = !(moved && lists) && self.simple(&chain, old, (new, place_y), dy, gone, mark);
         let next = if old != NONE {
             self.b(old).next
         } else if prev != NONE {
@@ -1114,8 +1119,8 @@ impl Update<'_> {
             .iter()
             .rposition(|a| (a.id as usize) < mark.boxes);
         let fresh = fresh.map_or(0, |i| i + 1);
-        if dy != 0.0 && abs > 0 || chain.replace || fresh < abs {
-            self.place_absolute(if dy != 0.0 || chain.replace { 0 } else { fresh }, mark);
+        if moved && abs > 0 || chain.replace || fresh < abs {
+            self.place_absolute(if moved || chain.replace { 0 } else { fresh }, mark);
         }
         self.out = self.out.max(Updated::Relaid);
         if !self.finish {
@@ -1187,7 +1192,17 @@ impl Update<'_> {
             if d != 0.0 {
                 let t = &self.r.tree;
                 if x == t.root || x == t.body {
-                    let view = self.r.viewport.height;
+                    // In quirks mode they fill the window, and more than that
+                    // if they have negative margins.
+                    let below = |id: u32| {
+                        if id == NONE {
+                            return 0.0;
+                        }
+                        let l = &self.st(id).layout;
+                        let m = [&l.margin_top, &l.margin_bottom].map(|m| m.resolve(0.0));
+                        m.into_iter().flatten().fold(0.0, |s, m| s - m.min(0.0))
+                    };
+                    let view = self.r.viewport.height + below(t.root) + below(t.body);
                     if b.h <= view || b.h + d <= view {
                         return climb;
                     }
@@ -1429,7 +1444,9 @@ impl Update<'_> {
                 r[0] >= -0.5 && r[1] >= -0.5 && r[2] <= b.w + 0.5 && r[3] <= b.h + 0.5
             };
             let around = r.tree.b(b.parent).w;
-            let sticks = b.x < 0.0 || b.x + b.w > around + 0.5;
+            // Without something that stuck out, the page may be smaller.
+            let below = id == old && b.y + b.h > r.tree.b(b.parent).h + 0.5;
+            let sticks = b.x < 0.0 || b.x + b.w > around + 0.5 || below;
             if !inside(scroll) || sticks || b.has(FLOATS_IN) {
                 return false;
             }

@@ -1607,3 +1607,18 @@ fn containers_settle() {
         [(30.0, 75.0, 50.0, 200.0), (90.0, 47.5, 50.0, 125.0)]
     );
 }
+
+#[test]
+fn columns_count_for_the_width_of_their_box() {
+    let p = page(
+        "<style>.f{float:left;clear:both} b{display:block;width:40px;height:9px}</style>
+         <div id=a class=f style='columns:2;column-gap:10px'><b></b></div>
+         <div id=b class=f style='columns:100px'><b></b></div>
+         <div id=c class=f style='columns:3 100px;column-gap:0'><b></b></div>
+         <div id=d class=f style='columns:2;column-gap:0'><b></b><p style='column-span:all;width:200px'></p></div>
+         <div id=e class=f style='columns:100px;width:min-content'><b></b></div>",
+    );
+    let w = |id: &str| p.rect(id).width;
+    let all = ["a", "b", "c", "d", "e"].map(w);
+    assert_eq!(all, [90.0, 100.0, 300.0, 200.0, 40.0]);
+}

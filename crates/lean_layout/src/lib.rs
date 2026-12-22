@@ -15,7 +15,7 @@
 //! let doc = lean_dom::parse_html(b"<body style='margin:0'><p>Hello</p>", None);
 //! let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
 //! let fonts = lean_paint::FontContext::new();
-//! let page = layout_document(&doc, &styles, &fonts, &NoImages, lean_layout::Size::new(800.0, 600.0));
+//! let page = layout_document(&doc, &styles, &fonts, &NoImages, Size::new(800.0, 600.0));
 //! let list = page.display_list(&fonts, Rect::new(0.0, 0.0, 800.0, 600.0));
 //! assert_eq!(page.content_size().width, 800.0);
 //! # let _ = list;

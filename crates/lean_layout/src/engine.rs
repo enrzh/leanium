@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use lean_dom::QuirksMode;
 use lean_paint::FontContext;
-use lean_style::{Appearance, BoxSizing, ComputedStyle, Contain, LengthPercentage, Size as Dim};
+use lean_style::{
+    Appearance, BoxSizing, ColumnSpan, ComputedStyle, Contain, LengthPercentage, Size as Dim,
+};
 
 use crate::boxes::*;
 use crate::flow::Flow;
@@ -501,9 +503,13 @@ impl<'a> Engine<'a> {
             }
             Kind::Table => return self.table_content_sizes(id),
             Kind::Flex | Kind::Grid => return self.flex_content_sizes(id),
-            _ if b.has(INLINE_KIDS) => self.measure_inline(id),
+            _ if b.has(INLINE_KIDS) => {
+                let sizes = self.measure_inline(id);
+                self.column_sizes(id, sizes)
+            }
             _ => {
                 let (mut min, mut max) = (0.0f32, 0.0f32);
+                let (mut across, columns) = ((0.0f32, 0.0f32), !b.has(BUTTON));
                 // Neighbouring floats may share a line.
                 let mut floats = 0.0;
                 let mut c = b.first;
@@ -511,6 +517,11 @@ impl<'a> Engine<'a> {
                     let k = *self.t.b(c);
                     if !k.has(ABS) {
                         let (a, z) = self.contribution(c);
+                        if columns && self.st(c).rare.column_span == ColumnSpan::All {
+                            across = (across.0.max(a), across.1.max(z));
+                            c = k.next;
+                            continue;
+                        }
                         min = min.max(a);
                         if k.has(FLOAT) {
                             floats += z;
@@ -522,10 +533,28 @@ impl<'a> Engine<'a> {
                     }
                     c = k.next;
                 }
-                (min, max)
+                let own = self.column_sizes(id, (min, max));
+                (own.0.max(across.0), own.1.max(across.1))
             }
         };
         (min + e, max + e)
+    }
+
+    /// The content sizes of a multi-column box from those of one column.
+    fn column_sizes(&self, id: u32, (min, max): (f32, f32)) -> (f32, f32) {
+        let r = &self.st(id).rare;
+        if self.t.b(id).has(BUTTON) || !crate::update::has_columns(self.st(id)) {
+            return (min, max);
+        }
+        let gap = crate::columns::columns(self.st(id), 0.0).2;
+        let n = r.column_count.unwrap_or(1).clamp(1, 1000) as f32;
+        let all = |v: f32| v * n + gap * (n - 1.0);
+        match r.column_width {
+            // There can be fewer columns than asked for.
+            Some(w) if r.column_count.is_none() => (min.min(w), w),
+            Some(w) => (min.min(w), all(max.max(w))),
+            None => (all(min), all(max)),
+        }
     }
 
     /// What a box adds to its container's min-content and max-content width,
@@ -911,7 +940,9 @@ impl<'a> Engine<'a> {
         let mut c = b.first;
         while c != NONE {
             let k = *self.t.b(c);
-            if k.kind != Kind::Text {
+            // Line breaks are only a part of the text; layout does not place
+            // them, so they would move once more each time.
+            if !matches!(k.kind, Kind::Text | Kind::Break) {
                 self.t.m(c).y += dy;
             }
             if k.kind == Kind::Inline && k.first != NONE {
