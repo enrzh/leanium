@@ -71,7 +71,7 @@ pub enum RequestCookies {
 }
 
 impl RequestCookies {
-    fn context(self) -> Option<CookieContext> {
+    pub(crate) fn context(self) -> Option<CookieContext> {
         match self {
             RequestCookies::Omit => None,
             RequestCookies::Send(ctx) => Some(ctx),
@@ -508,12 +508,14 @@ enum WireBody {
 pub struct Client {
     _reaper: Reaper,
     agent: ureq::Agent,
-    config: ClientConfig,
+    pub(crate) config: ClientConfig,
     cache: Mutex<Cache>,
-    profile: Profile,
-    net: Arc<Shared>,
+    pub(crate) profile: Profile,
+    pub(crate) net: Arc<Shared>,
     gate: HostGate,
     spaces: Spaces,
+    /// The thread of the WebSockets, started with the first one.
+    pub(crate) ws_runtime: crate::ws::WsRuntimeCell,
 }
 
 impl Client {
@@ -582,7 +584,7 @@ impl Client {
             }));
         }
         let reaper = Reaper::start(&net, config.idle_connection_timeout);
-        Client { _reaper: reaper, agent, config, cache, profile, net, gate, spaces }
+        Client { _reaper: reaper, agent, config, cache, profile, net, gate, spaces, ws_runtime: crate::ws::WsRuntimeCell::new() }
     }
 
     /// The profile this client uses (a private in-memory one unless
@@ -1393,7 +1395,7 @@ impl Client {
 /// Whether a response from `url` is first-party for the request partition `partition` (the
 /// top-level site, see [`Request::cache_partition`]). No partition: the caller did not say, so
 /// the request counts as first-party (as before partitions existed).
-fn first_party(partition: Option<&str>, url: &Url) -> bool {
+pub(crate) fn first_party(partition: Option<&str>, url: &Url) -> bool {
     partition.is_none_or(|p| crate::profile::site_of_key(p) == crate::profile::site_of_url(url.as_str()))
 }
 

@@ -194,6 +194,7 @@ mod error;
 mod h2conn;
 mod mime;
 mod profile;
+mod ws;
 
 pub use address::{AddressPolicy, AddressSpace};
 pub use client::{CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
@@ -201,4 +202,5 @@ pub use conn::{NetStats, TestResolver};
 pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, MemoryCookieJar, SameSite};
 pub use error::NetError;
 pub use mime::{parse_content_type, sniff_mime};
+pub use ws::{WebSocket, WsCloseError, WsEvent, WsLimits, WsRequest, WsSendError, WsState, WsWake};
 pub use profile::{BlobLimits, BlobUsage, ClearWhat, DiskUsage, OnLocked, Profile, ProfileError, ProfileMode, ProfileOptions, ProfileStats};
