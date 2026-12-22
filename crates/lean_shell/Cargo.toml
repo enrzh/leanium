@@ -30,3 +30,9 @@ ring = "0.17"
 base64 = "0.22"
 # Safe wrapper around getrusage for the peak-memory figure in `--stats`.
 nix = { version = "0.30", default-features = false, features = ["resource"] }
+
+[dev-dependencies]
+# A local https server for the tests of mixed content; the versions that
+# lean_net uses.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

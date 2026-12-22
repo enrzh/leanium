@@ -638,3 +638,76 @@ fn random_input() {
     t.until("a page", Browser::complete);
     assert_eq!(t.eval("1+1"), "2");
 }
+
+/// `127.0.0.1` and `localhost` are different sites, on the same server.
+#[test]
+fn strict_cookies_stay_behind_on_links_from_other_sites() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, seen) = channel();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut head, mut chunk) = (Vec::new(), [0u8; 2048]);
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+            let cookie = head.lines().find_map(|l| l.strip_prefix("cookie: ")).unwrap_or("-").to_owned();
+            let _ = tx.send((path.clone(), cookie));
+            let extra = if path == "/set" {
+                "Set-Cookie: strict=1; SameSite=Strict\r\nSet-Cookie: lax=1; SameSite=Lax\r\n"
+            } else {
+                "Cache-Control: no-store\r\n"
+            };
+            let link = |to: &str, more: &str| {
+                format!("<a href=http://localhost:{port}/{to} {more} style='display:block;height:100px'>{to}</a>")
+            };
+            let body = format!(
+                "<!doctype html><title>{path}</title><body style='margin:0'>{}{}<div style='height:100px' onclick=\"location='http://localhost:{port}/script'\">s</div>",
+                link("link", ""), link("tab", "target=_blank")
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let mut t = Bench::new(1.0);
+    let last = || seen.try_iter().last().unwrap();
+    let (all, lax) = ("strict=1; lax=1".to_owned(), "lax=1".to_owned());
+    t.open(&format!("http://localhost:{port}/set"));
+    t.open(&format!("http://localhost:{port}/link"));
+    assert_eq!(last(), ("/link".into(), all.clone()), "typed");
+    let start = format!("http://127.0.0.1:{port}/start");
+    for (path, y) in [("/link", 50.0), ("/script", 250.0), ("/tab", 150.0)] {
+        t.open(&start);
+        t.click(20.0, HEIGHT + y);
+        if path == "/tab" {
+            t.until("the tab", |b| b.tab_count().0 == 2);
+            t.b.select_tab(1);
+        }
+        t.until(path, |b| b.title() == path);
+        t.settle();
+        assert_eq!(last(), (path.into(), lax.clone()));
+    }
+    t.b.close_tab(1, Instant::now());
+    // Going back to it is not asking for it, loading it again is.
+    t.open(&start);
+    t.click(20.0, HEIGHT + 50.0);
+    t.until("the link", |b| b.title() == "/link");
+    t.settle();
+    for (step, title) in [(-1, "/start"), (1, "/link")] {
+        t.b.traverse(step, Instant::now());
+        t.until(title, |b| b.title() == title);
+        t.settle();
+    }
+    assert_eq!(last(), ("/link".into(), lax));
+    t.b.reload(Instant::now());
+    t.settle();
+    assert_eq!(last(), ("/link".into(), all));
+}

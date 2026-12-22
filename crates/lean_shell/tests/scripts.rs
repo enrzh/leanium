@@ -364,3 +364,15 @@ fn without_scripts() {
     assert!(page.scripts.is_none());
     assert_eq!(text(&page, "n"), "");
 }
+
+/// Even when the network was faster than the start of the engine.
+#[test]
+fn async_scripts_run_after_the_ones_in_front() {
+    let html = "<title></title><script>log = []</script><script>var first = 1</script>\
+        <script async src='data:text/javascript,log.push(typeof first)'></script>\
+        <script async type=module>log.push('module ' + typeof first)</script>\
+        <script>var second = 1</script><script>addEventListener('load', () => { document.title = log.sort().join() })</script>";
+    let (origin, _) = serve(vec![route("/", "text/html", html)]);
+    let page = PageLoader::new().load(&origin, &options()).unwrap();
+    assert_eq!(page.title().as_deref(), Some("module number,number"));
+}
