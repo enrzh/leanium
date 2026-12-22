@@ -594,3 +594,117 @@ fn random_changes_with_hidden_elements_skipped() {
         run(seed + 10_000, 25, seed % 5 == 0, true);
     }
 }
+
+/// The page as a script left it, and what each change made the engine do.
+struct Counted {
+    doc: Document,
+    sheets: SheetSet,
+    map: StyleMap,
+}
+
+impl Counted {
+    fn new(css: &str, body: &str) -> Counted {
+        let html = format!("<!doctype html><style>{css}</style><body>{body}</body>");
+        let doc = parse_html(html.as_bytes(), None);
+        let sheets = collect_sheets(&doc, &context());
+        let map = compute_styles_with(&doc, &context(), &sheets);
+        Counted { doc, sheets, map }
+    }
+    fn id(&self, id: &str) -> NodeId {
+        let mut all = self.doc.descendants(self.doc.root());
+        all.find(|n| self.doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
+    }
+    fn set(&mut self, node: NodeId, name: &str, value: &str) -> RestyleResult {
+        let change = StyleChange::attribute(&self.doc, node, name);
+        self.doc.set_attr(node, name, value).unwrap();
+        let r = self
+            .map
+            .restyle(&self.doc, &context(), &self.sheets, &[change]);
+        self.compare();
+        r
+    }
+    fn resize(&mut self, sizes: &[(&str, f32)]) -> RestyleResult {
+        let size = |&(id, width): &(&str, f32)| ContainerSize {
+            node: self.id(id),
+            width,
+            height: 10.0,
+        };
+        let sizes: Vec<_> = sizes.iter().map(size).collect();
+        self.map
+            .resize_containers(&self.doc, &context(), &self.sheets, &sizes)
+    }
+    fn compare(&self) {
+        let fresh = compute_styles_with(&self.doc, &context(), &self.sheets);
+        for n in self.doc.descendants(self.doc.root()) {
+            assert_eq!(self.map.get(n), fresh.get(n), "{n:?}");
+        }
+    }
+}
+
+fn context() -> StyleContext<'static> {
+    StyleContext::new(1000.0, 800.0)
+}
+
+#[test]
+fn variables_only_reach_those_that_use_them() {
+    let list = "<p class=plain><b></b></p>".repeat(300);
+    let css = "
+        @property --local { syntax: '*'; inherits: false; initial-value: 1px }
+        :root { --used: 1px; --other: 1px }
+        .plain { color: red; --own: 2px; --local: 3px; margin-left: var(--own) }
+        #user { width: var(--used) } #user::before { content: 'x'; top: var(--before) }
+        .on { color: blue }";
+    let mut p = Counted::new(css, &format!("{list}<p id=user></p>"));
+    let html = p.doc.document_element().unwrap();
+    // Nothing asks for the class: only the element itself.
+    assert_eq!(p.set(html, "class", "unknown").restyled, 1);
+    // The same value again.
+    let r = p.set(html, "class", "unknown");
+    assert!(r.restyled <= 1 && r.changed.is_empty());
+    // Everything inherits the new set, but only the element is matched.
+    assert_eq!(p.set(html, "style", "--nobody: 1px").restyled, 1);
+    assert_eq!(p.set(html, "style", "--other: 5px").restyled, 1);
+    // Both the element and one that uses it, by itself or in `::before`.
+    assert_eq!(p.set(html, "style", "--used: 5px").restyled, 2);
+    let user = p.id("user");
+    let width = p.map.get(user).unwrap().layout.width.clone();
+    assert_eq!(width, Size::Length(LengthPercentage::Px(5.0)));
+    p.set(html, "style", "--used: 5px; --before: 1px");
+    assert_eq!(
+        p.set(html, "style", "--used: 5px; --before: 2px").restyled,
+        2
+    );
+    // Those that declare it themselves.
+    assert_eq!(p.set(html, "style", "--own: 5px").restyled, 302);
+}
+
+#[test]
+fn containers_only_reach_those_that_ask_them() {
+    let list = "<p class=plain><b></b></p>".repeat(300);
+    let css = "
+        #a, #b { container-type: inline-size }
+        @container (min-width: 300px) { .asks { color: red } }
+        .unit { width: 10cqw }";
+    let body = format!("<div id=a>{list}<p class=asks></p></div><div id=b>{list}</div>");
+    let mut p = Counted::new(css, &body);
+    // The answer is as without a container.
+    let r = p.resize(&[("a", 200.0), ("b", 900.0)]);
+    assert!(r.restyled <= 2 && r.changed.is_empty(), "{}", r.restyled);
+    // Now it is not, but nobody asks the other one.
+    let r = p.resize(&[("a", 400.0), ("b", 100.0)]);
+    assert!(r.restyled <= 3, "{}", r.restyled);
+    let r = p.resize(&[("a", 500.0), ("b", 200.0)]);
+    assert!(r.restyled <= 2 && r.changed.is_empty(), "{}", r.restyled);
+    // Units ask for the size itself.
+    let b = p.id("b");
+    let user = p.doc.first_element_child(b).unwrap();
+    let change = StyleChange::attribute(&p.doc, user, "class");
+    p.doc.set_attr(user, "class", "unit").unwrap();
+    p.map.restyle(&p.doc, &context(), &p.sheets, &[change]);
+    let width = |p: &Counted| p.map.get(user).unwrap().layout.width.clone();
+    assert_eq!(width(&p), Size::Length(LengthPercentage::Px(20.0)));
+    let r = p.resize(&[("a", 500.0), ("b", 300.0)]);
+    assert!(r.restyled <= 3, "{}", r.restyled);
+    assert_eq!(width(&p), Size::Length(LengthPercentage::Px(30.0)));
+}

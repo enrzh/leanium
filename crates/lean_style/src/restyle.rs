@@ -14,10 +14,11 @@ use crate::invalidate::{Invalidator, Marks};
 use crate::map::{Bits, PseudoStyles, StyleMap, NONE};
 use crate::matching::{Lists, Matcher, MIN_NODES, SAFE_HAS_DEPTH};
 use crate::properties::{ComputedStyle, PropertyId as P};
+use crate::rules::FastMap;
 use crate::selector::Tree;
 use crate::state::ElementState;
 use crate::values::*;
-use crate::vars::{CustomProperties, Names};
+use crate::vars::Differences;
 use crate::StyleContext;
 
 /// Bytes of match lists kept between restyles.
@@ -252,7 +253,7 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
 
 /// Damage by pairs of style indices, since many elements change alike.
 #[derive(Default)]
-struct DamageCache(HashMap<(u32, u32), Option<Damage>>);
+struct DamageCache(FastMap<(u32, u32), Option<Damage>>);
 
 impl DamageCache {
     fn between(
@@ -594,7 +595,7 @@ impl StyleMap {
         let mut result = RestyleResult::default();
         let mut pseudo = Vec::new();
         let mut complete = true;
-        let mut differences: HashMap<[Option<_>; 2], Names> = HashMap::new();
+        let mut differences = Differences::default();
         styler.shifted.clear();
 
         let mut open: Vec<Frame> = Vec::new();
@@ -617,37 +618,36 @@ impl StyleMap {
             let mut now = None;
             if why == Children::Shift && !visit && old != NONE {
                 // Most elements do not ask for what changed around them.
-                if let Some(to) = parent.filter(|_| !styler.containers.involves(cur)) {
+                let scope = |i: u32| {
+                    let s = styler.styles.get(i as usize);
+                    s.map_or(0, |s| s.text.container)
+                };
+                let is_same = |to: &u32| {
+                    let (a, b) = (scope(was), scope(*to));
+                    let containers = &styler.containers;
+                    containers.is_same_for(&styler.questions, cur, a, b)
+                };
+                if let Some(to) = parent.filter(is_same) {
                     let set = |i: u32| {
                         let s = styler.styles.get(i as usize);
                         s.and_then(|s| s.custom.as_ref())
                     };
-                    let (a, b) = (set(was), set(to));
-                    let key = [a, b].map(|c| c.map(Rc::as_ptr));
-                    let names = differences
-                        .entry(key)
-                        .or_insert_with(|| CustomProperties::difference(a, b));
+                    let names = differences.between(set(was), set(to));
                     let own = Styled {
                         element: old,
                         pseudo: self.pseudo(cur).map_or([NONE; 3], |p| p.styles),
                     };
-                    now = styler.shift(own, was, to, names);
+                    now = styler.shift(own, was, to, &names);
                 }
             }
             if visit || why == Children::Shift || old == NONE {
-                let body = styler.body_color;
+                let (body, rem) = (styler.body_color, styler.root_font_size);
                 let now = now.unwrap_or_else(|| {
                     let found = matcher.find(cur);
                     result.restyled += 1;
                     styler.element(doc, cur, parent, &found, &matcher.lists)
                 });
-                if body != styler.body_color {
-                    complete = false;
-                    break;
-                }
-                if parent.is_none()
-                    && styler.styles[now.element as usize].text.font_size != styler.root_font_size
-                {
+                if body != styler.body_color || rem != styler.root_font_size {
                     complete = false;
                     break;
                 }
@@ -804,7 +804,6 @@ impl StyleMap {
         self.styles = kept;
         self.explicit = explicit;
         self.names.renumber(&place);
-        self.containers.renumber(&place);
         styler.adopt(&mut self.styles);
         styler.live_styles = self.styles.len();
     }

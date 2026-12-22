@@ -2050,3 +2050,11 @@ fn data_urls_keep_their_white_space() {
     let want = BackgroundImage::Url("data:image/svg+xml,<svg %09width=\"1\">".into());
     assert_eq!(p.style("x").visual.background_image[..], [want]);
 }
+
+#[test]
+fn pseudo_elements_of_the_root_use_its_font_size() {
+    let p = Page::new("<style>html { font-size: 30px } html::before { content: ''; width: 2rem }");
+    let root = p.doc.document_element().unwrap();
+    let width = p.map.before(root).unwrap().layout.width.clone();
+    assert_eq!(width, Size::Length(PX(60.0)));
+}

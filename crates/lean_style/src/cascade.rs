@@ -60,15 +60,12 @@ impl Styler {
         if inline != NONE {
             matched.push(get(&inline));
         }
-        // Rules in container queries ask the parent; it is not only its
-        // inherited properties that count then.
         let explicit = Cell::new(false);
         let mut asks = Vec::new();
         let mut names = Names::default();
         matched.retain(|m| match &m.block.query {
             None => true,
             Some(q) => {
-                explicit.set(true);
                 self.questions.list(q, &mut asks);
                 q.names(&mut |n| names.add(n));
                 !is_root && q.matches(parent_style, &self.containers, &self.questions)
@@ -186,7 +183,8 @@ struct Cascade<'s> {
     /// By property: which match won, and its declaration.
     winners: [Option<(Matched<'s>, &'s Decl)>; PROPERTY_COUNT],
     touched: Vec<PropertyId>,
-    custom: HashMap<&'s str, &'s vars::CustomValue>,
+    /// Declarations with custom properties among them, weakest first.
+    custom: Vec<&'s [Decl]>,
     /// See [`Computed::names`].
     names: Cell<Names>,
 }
@@ -219,7 +217,7 @@ impl<'s> Cascade<'s> {
             has_flow: false,
             winners: [None; PROPERTY_COUNT],
             touched: Vec::new(),
-            custom: HashMap::new(),
+            custom: Vec::new(),
             names: Cell::default(),
         };
         for m in matched {
@@ -246,6 +244,7 @@ impl<'s> Cascade<'s> {
     }
 
     fn take(&mut self, m: &Matched<'s>, decls: &'s [Decl]) {
+        let mut custom = false;
         for d in decls {
             self.has_flow |= matches!(d, Decl::Flow(_));
             let d = directed(d, self.direction);
@@ -256,11 +255,12 @@ impl<'s> Cascade<'s> {
                     }
                 }
                 None => {
-                    if let Decl::Custom(c) = d {
-                        self.custom.insert(&c.0, &c.1);
-                    }
+                    custom = true;
                 }
             }
+        }
+        if custom {
+            self.custom.push(decls);
         }
     }
 
@@ -269,11 +269,31 @@ impl<'s> Cascade<'s> {
         if self.custom.is_empty() {
             CustomProperties::inherited(parent.custom.as_ref()).cloned()
         } else {
-            let mut names = self.names.get();
-            let (inherited, registry) = (parent.custom.as_ref(), &self.styler.registry);
-            let set = vars::resolve(inherited, &self.custom, registry, &mut names);
-            self.names.set(names);
-            set
+            // Many elements have the same rules for them, and little else in
+            // common.
+            let inherited = parent.custom.as_ref();
+            let from = self.custom.iter().map(|d| d.as_ptr() as usize);
+            let key: Box<[usize]> =
+                std::iter::once(inherited.map_or(0, |c| Rc::as_ptr(c) as usize))
+                    .chain(from)
+                    .collect();
+            let mut known = self.styler.variables.borrow_mut();
+            let (_, set, names) = known.entry(key).or_insert_with(|| {
+                let mut declared = HashMap::new();
+                for d in self.custom.iter().flat_map(|d| d.iter()) {
+                    if let Decl::Custom(c) = d {
+                        declared.insert(&*c.0, &c.1);
+                    }
+                }
+                let mut names = Names::default();
+                let registry = &self.styler.registry;
+                let set = vars::resolve(inherited, &declared, registry, &mut names);
+                (inherited.cloned(), set, names)
+            });
+            let mut all = self.names.get();
+            all.add_all(names);
+            self.names.set(all);
+            set.clone()
         }
     }
 

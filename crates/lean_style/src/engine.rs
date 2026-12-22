@@ -109,6 +109,7 @@ pub(crate) fn compute_in(
     map.styles.shrink_to_fit();
     map.explicit = take(&mut engine.styler.explicit);
     map.names = take(&mut engine.styler.names);
+    map.names.shrink_to_fit();
     map.containers = take(&mut engine.styler.containers);
     map.pseudo.sort_unstable_by_key(|p| p.node);
     map.pseudo.shrink_to_fit();
@@ -460,6 +461,17 @@ impl Pools {
         let key = groups(&s);
         (s, key)
     }
+
+    /// Like `intern` for one whose other groups are in the pools already.
+    fn intern_inherited(&mut self, s: ComputedStyle) -> (ComputedStyle, [usize; 5]) {
+        let s = ComputedStyle {
+            text: self.text.intern(s.text),
+            custom: s.custom.map(|c| self.custom.intern(c)),
+            ..s
+        };
+        let key = groups(&s);
+        (s, key)
+    }
 }
 
 /// The addresses of a style's groups.
@@ -486,6 +498,17 @@ type ResultKey = [u32; 4];
 /// Set in the list number for pseudo-elements.
 const PSEUDO: u32 = 1 << 31;
 
+/// Custom properties by the address of the inherited ones and those of the
+/// declarations. Keeps what is inherited, and the names that were looked at.
+type VariablesCache = FastMap<
+    Box<[usize]>,
+    (
+        Option<Rc<CustomProperties>>,
+        Option<Rc<CustomProperties>>,
+        Names,
+    ),
+>;
+
 /// Turns matched blocks into shared styles.
 pub(crate) struct Styler {
     /// With their origin and layer.
@@ -496,7 +519,9 @@ pub(crate) struct Styler {
     hints: HashMap<Box<str>, u32>,
     pub hint_cx: HintContext,
     pub attr_env: Rc<Env>,
-    results: FastMap<ResultKey, u32>,
+    /// The style and the set of what is asked of containers.
+    results: FastMap<ResultKey, (u32, u32)>,
+    pub variables: RefCell<VariablesCache>,
     /// The styles of containers, by those without a size and scopes.
     entered: FastMap<(u32, u16), u32>,
     /// What [`Styler::shift`] made, by the style before and the parent's
@@ -545,6 +570,7 @@ impl Styler {
             hint_cx: HintContext::new(tree.doc, attr_env.clone()),
             attr_env,
             results: FastMap::default(),
+            variables: RefCell::default(),
             entered: FastMap::default(),
             shifted: FastMap::default(),
             containers: Containers::default(),
@@ -583,6 +609,7 @@ impl Styler {
     /// forgets everything that refers to others.
     pub fn adopt(&mut self, styles: &mut [Rc<ComputedStyle>]) {
         self.results.clear();
+        self.variables.get_mut().clear();
         self.entered.clear();
         self.pools = Pools::default();
         for i in 0..styles.len() {
@@ -617,9 +644,6 @@ impl Styler {
             let found = source.find(cur);
             let parent = open.last().map(|o| o.1);
             let s = self.element(doc, cur, parent, &found, source.lists());
-            if parent.is_none() {
-                self.root_font_size = self.styles[s.element as usize].text.font_size;
-            }
             map.index[cur.index()] = s.element;
             map.elements += 1;
             if s.pseudo != [NONE; 3] {
@@ -664,6 +688,7 @@ impl Styler {
     pub fn trim_caches(&mut self, budget: usize) {
         if self.cache_bytes > budget {
             self.results = FastMap::default();
+            self.variables = RefCell::default();
             self.inline = HashMap::new();
             self.hints = HashMap::new();
             self.blocks.truncate(self.rule_blocks);
@@ -686,13 +711,15 @@ impl Styler {
             inline = self.inline_block(doc, id);
         }
         let parent = parent.unwrap_or(NONE);
-        let mut element = self.style([parent, found.element, hint, inline], lists);
-        // Which container it is itself is not in what it asked.
-        let asking = element;
+        let (mut element, asked) = self.style([parent, found.element, hint, inline], lists);
         if !self.containers.is_empty() {
             if let Some(size) = self.containers.size(id) {
                 element = self.enter(id, parent == NONE, element, size);
             }
+        }
+        if parent == NONE {
+            // Its pseudo-elements refer to it, too.
+            self.root_font_size = self.styles[element as usize].text.font_size;
         }
         if self.quirks && doc.tag(id) == Some(lean_dom::atoms::BODY) {
             let root = doc.document_element();
@@ -700,8 +727,8 @@ impl Styler {
                 self.body_color = Some(self.styles[element as usize].text.color);
             }
         }
-        // Also those without a box, which may get one from a container query.
-        let mut all = [NONE; 3];
+        // Also of those without a box, which may get one from a container query.
+        let mut inside = [0; 3];
         let mut pseudo = |which: usize| {
             let list = found.pseudo[which];
             if list == 0 {
@@ -711,8 +738,8 @@ impl Styler {
             if is_marker && self.styles[element as usize].layout.display != Display::ListItem {
                 return NONE;
             }
-            let i = self.style([element, list | PSEUDO, NONE, NONE], lists);
-            all[which] = i;
+            let (i, asked) = self.style([element, list | PSEUDO, NONE, NONE], lists);
+            inside[which] = asked;
             self.names.copy(element, i);
             match self.styles[i as usize].rare.content {
                 Content::Items(_) => i,
@@ -721,7 +748,7 @@ impl Styler {
             }
         };
         let pseudo = [pseudo(0), pseudo(1), pseudo(2)];
-        self.containers.user(id, asking, &all);
+        self.containers.user(id, asked, inside);
         Styled { element, pseudo }
     }
 
@@ -766,20 +793,21 @@ impl Styler {
         self.blocks.len() as u32 - 1
     }
 
-    /// The style for a parent style and matched blocks.
-    fn style(&mut self, key: ResultKey, lists: &Lists) -> u32 {
-        if let Some(&i) = self.results.get(&key) {
-            return i;
+    /// The style for a parent style and matched blocks, and the set of what is
+    /// asked of containers.
+    fn style(&mut self, key: ResultKey, lists: &Lists) -> (u32, u32) {
+        if let Some(&found) = self.results.get(&key) {
+            return found;
         }
         let [parent, list, hint, inline] = key;
         let list = &lists.lists[(list & !PSEUDO) as usize];
         let c = self.compute(parent, list, hint, inline);
         let i = self.add(c.style, c.explicit);
-        self.containers.style_asks(i, c.asks);
+        let asked = self.containers.set(c.asks);
         self.names.add(i, &c.names);
-        self.cache_bytes += size_of::<(ResultKey, u32)>() + 8;
-        self.results.insert(key, i);
-        i
+        self.cache_bytes += size_of::<(ResultKey, (u32, u32))>() + 8;
+        self.results.insert(key, (i, asked));
+        (i, asked)
     }
 
     /// The style of a container of this size.
@@ -803,9 +831,10 @@ impl Styler {
         i
     }
 
-    /// Adds a style that came about like another one.
+    /// Adds a style that came about like another one and inherited other things.
     fn add_like(&mut self, other: u32, style: ComputedStyle) -> u32 {
-        let i = self.add(style, self.explicit.get(other as usize));
+        let (style, key) = self.pools.intern_inherited(style);
+        let i = self.add_shared(style, key, self.explicit.get(other as usize));
         self.names.copy(i, other);
         i
     }
@@ -854,6 +883,10 @@ impl Styler {
     /// The number of a style, which is new or like an earlier one.
     fn add(&mut self, style: ComputedStyle, explicit: bool) -> u32 {
         let (style, key) = self.pools.intern(style);
+        self.add_shared(style, key, explicit)
+    }
+
+    fn add_shared(&mut self, style: ComputedStyle, key: [usize; 5], explicit: bool) -> u32 {
         let (styles, h) = (&mut self.styles, hash_groups(&key));
         let same = |n: u32| groups(&styles[n as usize]) == key;
         let i = self.pools.styles.find(h, same).unwrap_or_else(|| {
@@ -871,6 +904,7 @@ impl Styler {
     fn bytes(&self) -> usize {
         self.cache_bytes
             + self.questions.bytes()
+            + self.variables.borrow().capacity() * 97
             + self.blocks.capacity() * size_of::<(Origin, u32, Rc<Block>)>()
             + self.pools.text.bytes()
             + self.pools.layout.bytes()

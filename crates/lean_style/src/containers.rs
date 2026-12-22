@@ -18,7 +18,6 @@ use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 
-use crate::map::NONE;
 use crate::media::StyleQuery;
 use crate::properties::ComputedStyle;
 use crate::rules::FastMap;
@@ -105,8 +104,6 @@ pub(crate) struct Containers {
     known: HashMap<Scope, u16>,
     /// Different sets of questions; the first one is empty.
     sets: Vec<Rc<[Question]>>,
-    /// By style index: the set of what an element with it asked.
-    by_style: FastMap<u32, u32>,
     /// By node index: the sets of an element and its pseudo-elements. Some
     /// may not ask any more.
     users: FastMap<u32, [u32; 2]>,
@@ -152,10 +149,31 @@ impl Containers {
         self.asked.contains_key(&(node.index() as u32))
     }
 
-    /// Whether an element depends on a container or is one.
-    pub fn involves(&self, node: NodeId) -> bool {
+    /// Whether it makes no difference to an element whether the container with
+    /// the number `a` or `b` is around it.
+    pub fn is_same_for(&self, questions: &Questions, node: NodeId, a: u16, b: u16) -> bool {
         let i = node.index() as u32;
-        self.users.contains_key(&i) || self.sizes.contains_key(&i)
+        if self.sizes.contains_key(&i) {
+            return false;
+        }
+        let Some(sets) = self.users.get(&i).filter(|_| a != b) else {
+            return true;
+        };
+        let (a, b) = (self.scope(a), self.scope(b));
+        let mut all = sets.iter().flat_map(|s| self.sets[*s as usize].iter());
+        all.all(|&q| {
+            if q == UNITS {
+                return a.map_or((None, None), |a| a.units) == b.map_or((None, None), |b| b.units);
+            }
+            let Some((query, place)) = questions.get(q) else {
+                return false;
+            };
+            let of = |s: Option<&'_ Scope>, i: usize| match s {
+                Some(s) => s.answers.get(i).copied(),
+                None => questions.none.get(i).copied(),
+            };
+            (*place..place + query.answer_len()).all(|i| of(a, i) == of(b, i))
+        })
     }
 
     pub fn forget(&mut self, node: NodeId) {
@@ -165,14 +183,10 @@ impl Containers {
         self.asked.remove(&i);
     }
 
-    /// Notes what elements with a style ask.
-    pub fn style_asks(&mut self, style: u32, mut questions: Vec<Question>) {
+    /// The number of a set of questions.
+    pub fn set(&mut self, mut questions: Vec<Question>) -> u32 {
         if questions.is_empty() {
-            return;
-        }
-        if let Some(set) = self.by_style.get(&style) {
-            // The same style by way of other rules.
-            questions.extend_from_slice(&self.sets[*set as usize]);
+            return 0;
         }
         questions.sort_unstable();
         questions.dedup();
@@ -184,42 +198,30 @@ impl Containers {
             self.sets.push(questions.into());
             self.sets.len() - 1
         });
-        self.by_style.insert(style, set as u32);
+        set as u32
     }
 
-    /// Gives styles other numbers; [`NONE`] for those that are gone.
-    pub fn renumber(&mut self, place: &[u32]) {
-        let old = std::mem::take(&mut self.by_style);
-        let new = |(style, set): (u32, u32)| {
-            let to = place.get(style as usize).filter(|p| **p != NONE)?;
-            Some((*to, set))
-        };
-        self.by_style = old.into_iter().filter_map(new).collect();
-    }
-
-    /// Notes the styles of an element.
+    /// Notes the sets of what an element and its pseudo-elements asked.
     #[inline]
-    pub fn user(&mut self, node: NodeId, element: u32, pseudo: &[u32]) {
-        if !self.by_style.is_empty() {
+    pub fn user(&mut self, node: NodeId, element: u32, pseudo: [u32; 3]) {
+        if element != 0 || pseudo != [0; 3] {
             self.add_user(node, element, pseudo);
         }
     }
 
-    fn add_user(&mut self, node: NodeId, element: u32, pseudo: &[u32]) {
-        let set = |s: &u32| self.by_style.get(s).copied();
-        let mut inside = pseudo.iter().filter_map(set);
-        let mut sets = [set(&element).unwrap_or(0), inside.next().unwrap_or(0)];
-        let more: Vec<u32> = inside.collect();
-        if !more.is_empty() {
-            let all = more.iter().chain([&sets[1]]);
-            let all: Vec<Question> = all.flat_map(|s| self.sets[*s as usize].to_vec()).collect();
-            // As if there were a style like that.
-            self.by_style.remove(&NONE);
-            self.style_asks(NONE, all);
-            sets[1] = self.by_style.remove(&NONE).unwrap_or(0);
-        }
-        let i = node.index() as u32;
-        if sets != [0; 2] && self.users.insert(i, sets) != Some(sets) {
+    fn add_user(&mut self, node: NodeId, element: u32, pseudo: [u32; 3]) {
+        let mut some = pseudo.into_iter().filter(|s| *s != 0);
+        let first = some.next().unwrap_or(0);
+        let inside = match some.any(|s| s != first) {
+            false => first,
+            true => {
+                let all = pseudo.into_iter().filter(|s| *s != 0);
+                let all = all.flat_map(|s| self.sets[s as usize].to_vec()).collect();
+                self.set(all)
+            }
+        };
+        let (i, sets) = (node.index() as u32, [element, inside]);
+        if self.users.insert(i, sets) != Some(sets) {
             self.new_users.push(i);
         }
     }
@@ -424,7 +426,6 @@ impl Containers {
             + self.known.capacity() * (size_of::<(Scope, u16)>() + 1)
             + answers
             + sets.sum::<usize>()
-            + self.by_style.capacity() * 9
             + self.users.capacity() * 13
             + self.new_users.capacity() * 4
             + self.asked.capacity() * 33

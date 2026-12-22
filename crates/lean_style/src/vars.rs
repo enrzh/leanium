@@ -66,14 +66,18 @@ impl Names {
 /// its pseudo-elements declared or looked at.
 #[derive(Default)]
 pub(crate) struct NamesUsed {
+    /// The different ones. The first is empty, the second for when there are
+    /// too many.
     sets: Vec<Names>,
-    known: FastMap<Names, u32>,
-    by_style: FastMap<u32, u32>,
+    /// Their positions; can be found out again.
+    known: FastMap<Names, u16>,
+    by_style: Vec<u16>,
 }
 
 impl NamesUsed {
     pub fn get(&self, style: u32) -> Option<&Names> {
-        self.sets.get(*self.by_style.get(&style)? as usize)
+        let set = *self.by_style.get(style as usize)?;
+        self.sets.get(set as usize).filter(|_| set != 0)
     }
 
     pub fn add(&mut self, style: u32, names: &Names) {
@@ -87,11 +91,25 @@ impl NamesUsed {
                 return;
             }
         }
+        if self.sets.is_empty() {
+            self.sets = vec![Names::default(), Names([u64::MAX; 8])];
+        }
+        if self.known.is_empty() {
+            let numbers = self.sets.iter().zip(0..);
+            self.known = numbers.map(|(s, i)| (*s, i)).collect();
+        }
         let set = *self.known.entry(all).or_insert_with(|| {
+            let Ok(number) = u16::try_from(self.sets.len()) else {
+                return 1;
+            };
             self.sets.push(all);
-            self.sets.len() as u32 - 1
+            number
         });
-        self.by_style.insert(style, set);
+        let style = style as usize;
+        if self.by_style.len() <= style {
+            self.by_style.resize(style + 1, 0);
+        }
+        self.by_style[style] = set;
     }
 
     /// What is known about one style also goes for the other.
@@ -104,15 +122,22 @@ impl NamesUsed {
     /// Gives styles other numbers; [`NONE`] for those that are gone.
     pub fn renumber(&mut self, place: &[u32]) {
         let old = std::mem::take(self);
-        for (style, set) in old.by_style {
-            if let Some(to) = place.get(style as usize).filter(|p| **p != NONE) {
-                self.add(*to, &old.sets[set as usize]);
+        for (set, to) in old.by_style.iter().zip(place) {
+            if *set != 0 && *to != NONE {
+                self.add(*to, &old.sets[*set as usize]);
             }
         }
     }
 
+    /// Keeps only what is needed.
+    pub fn shrink_to_fit(&mut self) {
+        self.known = FastMap::default();
+        self.sets.shrink_to_fit();
+        self.by_style.shrink_to_fit();
+    }
+
     pub fn bytes(&self) -> usize {
-        self.sets.capacity() * 64 + self.known.capacity() * 69 + self.by_style.capacity() * 9
+        self.sets.capacity() * 64 + self.known.capacity() * 67 + self.by_style.capacity() * 2
     }
 }
 
@@ -184,33 +209,6 @@ impl CustomProperties {
         })
     }
 
-    /// All names that have different values for the children of an element, be
-    /// it that they ask for them with `inherit`.
-    pub fn difference(a: Option<&Rc<Self>>, b: Option<&Rc<Self>>) -> Names {
-        let mut names = Names::default();
-        Self::add_difference(a, b, &mut names);
-        if [a, b].iter().any(|c| c.is_some_and(|c| c.local)) {
-            Self::add_difference(Self::inherited(a), Self::inherited(b), &mut names);
-        }
-        names
-    }
-
-    fn add_difference(a: Option<&Rc<Self>>, b: Option<&Rc<Self>>, names: &mut Names) {
-        let chain = |c| std::iter::successors(c, |c: &&Rc<Self>| c.parent.as_ref());
-        let is_in = |c: &Rc<Self>, other| chain(other).any(|o| Rc::ptr_eq(o, c));
-        let value = |c: Option<&Rc<Self>>, name: &str| c.and_then(|c| c.get(name)).cloned();
-        for (set, other) in [(a, b), (b, a)] {
-            // What both have further out only shows if neither has it again.
-            for c in chain(set).take_while(|c| !is_in(c, other)) {
-                for (name, _) in &c.own {
-                    if value(a, name) != value(b, name) {
-                        names.add(name);
-                    }
-                }
-            }
-        }
-    }
-
     /// This set with another one in the place of the inherited `from`, for an
     /// element that has nothing to do with the names that are different in
     /// them. `None` if it is not made that way: equal sets are shared, so this
@@ -226,6 +224,9 @@ impl CustomProperties {
             (None, None) => true,
             _ => false,
         };
+        if same(from, to) {
+            return Some(this.cloned());
+        }
         if same(this, from) || this == from {
             return Some(to.cloned());
         }
@@ -313,6 +314,91 @@ impl CustomProperties {
             depth: 0,
             local: false,
         })
+    }
+}
+
+/// Which names have different values in two sets, for one restyle, during which
+/// no set goes away.
+#[derive(Default)]
+pub(crate) struct Differences {
+    known: FastMap<(usize, usize), Names>,
+}
+
+impl Differences {
+    /// At least all names that have different values for the children of an
+    /// element, be it that they ask for them with `inherit`.
+    pub fn between(
+        &mut self,
+        a: Option<&Rc<CustomProperties>>,
+        b: Option<&Rc<CustomProperties>>,
+    ) -> Names {
+        let mut names = self.find(a, b);
+        if [a, b].iter().any(|c| c.is_some_and(|c| c.local)) {
+            let inherited = CustomProperties::inherited;
+            names.add_all(&self.find(inherited(a), inherited(b)));
+        }
+        names
+    }
+
+    fn find(
+        &mut self,
+        a: Option<&Rc<CustomProperties>>,
+        b: Option<&Rc<CustomProperties>>,
+    ) -> Names {
+        let address = |c: Option<&Rc<CustomProperties>>| c.map_or(0, |c| Rc::as_ptr(c) as usize);
+        let key = (address(a), address(b));
+        if key.0 == key.1 {
+            return Names::default();
+        }
+        if let Some(names) = self.known.get(&key) {
+            return *names;
+        }
+        // Many elements are different only because one far out is, so go up a
+        // step at a time.
+        let depth = |c: Option<&Rc<CustomProperties>>| c.map_or(0, |c| c.depth + 1);
+        let (up_a, up_b) = (depth(a) >= depth(b), depth(b) >= depth(a));
+        let outer = |c: Option<&Rc<CustomProperties>>, up: bool| match up {
+            true => c.and_then(|c| c.parent.clone()),
+            false => c.cloned(),
+        };
+        let mut names = self.find(outer(a, up_a).as_ref(), outer(b, up_b).as_ref());
+        fn entries(c: Option<&Rc<CustomProperties>>, up: bool) -> &[Entry] {
+            c.filter(|_| up).map_or(&[], |c| &c.own[..])
+        }
+        let mut check = |name: &str| {
+            let value = |c: Option<&Rc<CustomProperties>>| c.and_then(|c| c.get(name)).cloned();
+            if !names.may_have(name) && value(a) != value(b) {
+                names.add(name);
+            }
+        };
+        let (mut x, mut y) = (entries(a, up_a), entries(b, up_b));
+        loop {
+            match (x.split_first(), y.split_first()) {
+                (Some((p, rest_x)), Some((q, rest_y))) => {
+                    let order = p.0.cmp(&q.0);
+                    if order.is_eq() && p.1 != q.1 {
+                        check(&p.0);
+                    } else if order.is_lt() {
+                        check(&p.0);
+                    } else if order.is_gt() {
+                        check(&q.0);
+                    }
+                    if order.is_le() {
+                        x = rest_x;
+                    }
+                    if order.is_ge() {
+                        y = rest_y;
+                    }
+                }
+                (None, None) => break,
+                _ => {
+                    x.iter().chain(y).for_each(|(name, _)| check(name));
+                    break;
+                }
+            }
+        }
+        self.known.insert(key, names);
+        names
     }
 }
 
