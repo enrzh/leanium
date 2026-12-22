@@ -40,7 +40,43 @@ pub type Renderer = fn(&LoadedPage, &StyleMap, &mut FontContext, Viewport) -> Re
 /// The renderer the shell uses. THIS IS THE ONE LINE TO CHANGE when
 /// `lean_layout` lands; see the module documentation.
 pub fn default_renderer() -> Renderer {
-    placeholder_renderer
+    layout_renderer
+}
+
+/// Resolves images of the loaded page for `lean_layout`.
+struct PageImages<'a>(&'a LoadedPage);
+
+impl lean_layout::ImageResolver for PageImages<'_> {
+    fn element_image(&self, _doc: &Document, element: NodeId) -> Option<lean_layout::ResolvedImage> {
+        self.0.images.for_node(element).map(resolved)
+    }
+
+    fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {
+        self.0.images.get(url).map(resolved)
+    }
+}
+
+fn resolved(image: &crate::page::LoadedImage) -> lean_layout::ResolvedImage {
+    lean_layout::ResolvedImage {
+        id: image.id,
+        size: lean_layout::Size { width: image.width as f32, height: image.height as f32 },
+    }
+}
+
+/// The real renderer: `lean_layout` lays the page out and records it.
+pub fn layout_renderer(
+    page: &LoadedPage,
+    styles: &StyleMap,
+    fonts: &mut FontContext,
+    viewport: Viewport,
+) -> RenderOutput {
+    let size = lean_layout::Size { width: viewport.width, height: viewport.height };
+    let result = lean_layout::layout_document(&page.document, styles, fonts, &PageImages(page), size);
+    let content = result.content_size();
+    let width = content.width.max(viewport.width);
+    let height = content.height.max(viewport.height);
+    let list = result.display_list(fonts, Rect::new(0.0, 0.0, width, height));
+    RenderOutput { list, content_height: content.height, content_width: content.width }
 }
 
 const MARGIN: f32 = 24.0;
