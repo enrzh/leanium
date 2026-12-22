@@ -70,6 +70,8 @@ pub(crate) struct Shared {
     /// Set while an `error` event is dispatched: what fails in its listeners
     /// must not cause another one.
     pub reporting: Cell<bool>,
+    /// Whether the document is `interactive` and script has not heard of it.
+    pub unannounced: Cell<bool>,
     /// How many scripts of `document.write` are on the stack.
     pub writing: Cell<u32>,
     pub limits: JsLimits,
@@ -179,6 +181,9 @@ pub(crate) struct Hooks {
     /// `(event, id, ...)`: what came for a port, a channel or a worker, see
     /// `messages::Event`.
     pub receive: Option<v8::Global<v8::Function>>,
+    /// The `blob:` URLs of the page and its workers: `(url) -> [type, bytes]`,
+    /// `(url, worker, type, bytes)` to add one, `(url, worker)` to remove it.
+    pub blob: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -205,6 +210,7 @@ impl Hooks {
             error: function(9),
             rejection: function(10),
             receive: function(11),
+            blob: function(12),
         }
     }
 }

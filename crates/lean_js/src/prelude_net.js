@@ -72,6 +72,9 @@
   expose('URLSearchParams', URLSearchParams);
 
   const objectUrls = new Map();
+  // The workers that made some of them.
+  const blobOwners = new Map();
+  const forgetBlob = (url) => blobOwners.delete(url) && objectUrls.delete(url);
   class URL {
     #parts; #params = null;
     constructor(url, base) {
@@ -84,9 +87,14 @@
     static createObjectURL(blob) {
       const url = `blob:${parts.origin}/${crypto.randomUUID()}`;
       objectUrls.set(url, blob);
+      // The page has to know it too, and forgets it when the worker ends.
+      if (inWorker && blob instanceof Blob) native.shareBlob(url, blob.type, internals.blobBytes(blob));
       return url;
     }
-    static revokeObjectURL(url) { objectUrls.delete(`${url}`); }
+    static revokeObjectURL(url) {
+      url = `${url}`;
+      if (objectUrls.delete(url) && inWorker) native.shareBlob(url);
+    }
     static {
       internals.urlPart = (url, i) => url.#parts[i];
       internals.setUrlPart = (url, name, value) => {

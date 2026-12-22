@@ -140,6 +140,19 @@
     (promise, reason) => !dispatch(window,
       new window.PromiseRejectionEvent('unhandledrejection', { cancelable: true, promise, reason }), true),
     (...args) => work().receive(...args),
+    (url, worker, type, bytes) => {
+      if (worker === undefined) {
+        const blob = objectUrls.get(withoutFragment(url));
+        return blob instanceof Blob ? [blob.type, internals.blobBytes(blob)] : undefined;
+      }
+      if (bytes !== undefined) {
+        const blob = new Blob(only, { bytes, type });
+        blobOwners.set(url, worker);
+        objectUrls.set(url, blob);
+        return;
+      }
+      if (blobOwners.get(url) === worker) forgetBlob(url);
+    },
   );
   if (startUrl !== 'about:blank') finish();
 })

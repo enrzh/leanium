@@ -381,6 +381,7 @@
         static { internals.endWorker = (worker) => worker.#end(); }
         #end() {
           workers.delete(this.#id);
+          for (const [url, owner] of blobOwners) if (owner === this.#id) forgetBlob(url);
           closePipe(this.#pipe);
         }
         postMessage(data, options) {

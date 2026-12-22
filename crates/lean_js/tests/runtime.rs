@@ -7,6 +7,40 @@ use lean_js::{FetchResponse, IdleState, JsConfig, JsErrorKind, JsValue, LogLevel
 
 const LONG: Duration = Duration::from_secs(5);
 
+/// `interactive` comes with the end of parsing, before deferred scripts, and is
+/// told once.
+#[test]
+fn ready_state_follows_the_parser() {
+    let watch = "var seen = [document.readyState]; document.onreadystatechange = () => seen.push(document.readyState); document.addEventListener('DOMContentLoaded', () => seen.push('content')); onload = () => seen.push('load')";
+    for parser in [true, false] {
+        let (mut js, _) = page("<script></script>");
+        if parser {
+            js.begin_parsing();
+        }
+        run(&mut js, watch);
+        assert_eq!(run(&mut js, "seen.join()"), "loading");
+        if parser {
+            js.end_parsing();
+        } else {
+            js.fire_interactive();
+        }
+        // A deferred script.
+        run(&mut js, "seen.push('script')");
+        js.fire_interactive();
+        js.fire_dom_content_loaded();
+        js.fire_load();
+        assert_eq!(
+            run(&mut js, "seen.join()"),
+            "loading,interactive,script,content,complete,load"
+        );
+    }
+    // The old way.
+    let (mut js, _) = page("");
+    run(&mut js, watch);
+    js.fire_dom_content_loaded();
+    assert_eq!(run(&mut js, "seen.join()"), "loading,interactive,content");
+}
+
 #[test]
 fn values_and_errors() {
     let (mut js, _) = page("");

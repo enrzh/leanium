@@ -39,6 +39,29 @@ pub struct FetchRequest {
     pub headers: Vec<(String, String)>,
     /// The body, if there is one.
     pub body: Option<String>,
+    /// The worker that asks, or `None` if it is the page itself.
+    pub worker: Option<FetchWorker>,
+}
+
+/// On whose behalf a [`FetchRequest`] is made that comes from a worker. The
+/// content policy that came with the worker's script applies to it, not that of
+/// the page (`blob:` and `data:` workers have the page's).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchWorker {
+    /// The worker, as in [`WorkerHandle::id`](crate::WorkerHandle::id).
+    pub id: u32,
+    /// The URL of its script after redirects.
+    pub url: String,
+    /// Its origin, serialized: that of the page for a worker from the network
+    /// or from a `blob:` URL, `null` for one from a `data:` URL.
+    pub origin: String,
+}
+
+impl FetchWorker {
+    /// Whether its origin is the same as no other, not even that of the page.
+    pub fn is_opaque(&self) -> bool {
+        self.origin == "null"
+    }
 }
 
 /// The answer to a [`FetchRequest`].
@@ -275,6 +298,17 @@ pub trait JsHost {
         None
     }
 
+    /// Whether the host goes by [`FetchRequest::worker`]: that it sends the
+    /// requests of a worker with an opaque origin as `Origin: null` and lets no
+    /// answer pass that is not for that origin.
+    ///
+    /// Without this, the runtime makes up for it. Such a worker then has only
+    /// plain `GET` and `HEAD` requests without cookies, and gets an answer from
+    /// the page's origin only if `Access-Control-Allow-Origin` has it for all.
+    fn knows_worker_origins(&mut self) -> bool {
+        false
+    }
+
     /// Whether the document has a content security policy. Asked at the start
     /// of a document and after [`meta_changed`](JsHost::meta_changed); while
     /// there is none, the runtime never calls [`allows`](JsHost::allows), and
@@ -378,8 +412,10 @@ pub trait JsHost {
 
     /// Takes a code cache to be kept under `key`, in place of an earlier one,
     /// which was no good. Called from
-    /// [`JsRuntime::store_code_caches`](crate::JsRuntime::store_code_caches)
-    /// only. A cache is usually about as large as the source it is for.
+    /// [`JsRuntime::store_code_caches`](crate::JsRuntime::store_code_caches),
+    /// and with those of workers, which make them when they have come to rest,
+    /// from [`JsRuntime::run_until_idle`](crate::JsRuntime::run_until_idle).
+    /// A cache is usually about as large as the source it is for.
     fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
         let _ = (key, bytes);
     }

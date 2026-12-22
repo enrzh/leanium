@@ -62,7 +62,7 @@ pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};
 pub use host::{
     ConsoleHost, ContentCheck, ContentKind, DomView, FetchCache, FetchCredentials, FetchMode,
-    FetchOptions, FetchRedirect, FetchRequest, FetchResponse, JsHost, LogLevel, ResponseInfo,
+    FetchOptions, FetchRedirect, FetchRequest, FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo,
     ResponseKind, WriteOutcome,
 };
 pub use limits::JsLimits;

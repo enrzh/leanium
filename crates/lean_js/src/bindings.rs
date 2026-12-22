@@ -690,6 +690,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "worker", create_worker);
     add(s, natives, "terminate", terminate_worker);
     add(s, natives, "import", import_script);
+    add(s, natives, "shareBlob", share_blob);
     add(s, natives, "close", close_worker);
 }
 
@@ -2239,6 +2240,7 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
         method,
         headers,
         body,
+        worker: None,
     };
     let result = shared.host.borrow_mut().fetch_with(request, options);
     match result {
@@ -2438,7 +2440,7 @@ fn environment(scope: Scope, _args: Args, mut rv: Ret) {
 }
 
 /// `hooks(domException, fire, fetchDone, deliver, reactions, decorate, construct, finish, configure,
-/// error, rejection, receive)`
+/// error, rejection, receive, blob)`
 fn set_hooks(scope: Scope, args: Args, _rv: Ret) {
     let hooks = crate::state::Hooks::from_values(scope, |i| args.get(i as i32));
     ffi::shared(scope).state.borrow_mut().hooks = hooks;
@@ -2620,6 +2622,27 @@ fn import_script(scope: Scope, args: Args, _rv: Ret) {
         _ => None,
     };
     workers::import_script(scope, &url, known);
+}
+
+/// `shareBlob(url, type, bytes)` in a worker: lets the page know a `blob:` URL
+/// as well; without bytes, it is gone.
+fn share_blob(scope: Scope, args: Args, _rv: Ret) {
+    let Some(inside) = &ffi::shared(scope).inside else {
+        return;
+    };
+    let Some(url) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(args.get(2)).ok();
+    if view.is_some_and(|view| !inside.may_share(&url, view.byte_length())) {
+        return;
+    }
+    let data = view.map(|view| {
+        let mut bytes = vec![0; view.byte_length()];
+        view.copy_contents(&mut bytes);
+        (args.get(1).to_rust_string_lossy(scope), bytes)
+    });
+    inside.share(url, data);
 }
 
 /// `close()` in a worker: what runs goes on, nothing else begins.

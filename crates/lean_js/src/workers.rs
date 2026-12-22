@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 
 use lean_dom::Document;
 
+use crate::codecache::{self, CodeCache, CodeCacheKey};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop::{self, Activity, IdleState};
 use crate::ffi;
 use crate::host::{
-    ContentCheck, ContentKind, FetchCredentials, FetchOptions, FetchRequest, FetchResponse, JsHost,
-    LogLevel, ResponseInfo,
+    ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest,
+    FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind,
 };
 use crate::messages::{self, BroadcastGroup, Endpoint, Event, Mail, Mailbox};
 use crate::runtime::{JsConfig, JsRuntime, MemoryPressure};
@@ -89,19 +90,28 @@ pub(crate) enum Report {
         kind: WorkerScriptKind,
         url: String,
     },
+    /// A code cache for the host to keep.
+    Cache(CodeCacheKey, Vec<u8>),
+    /// A `blob:` URL the worker has made, with type and content, or taken back.
+    Blob(String, Option<(String, Vec<u8>)>),
     /// The last thing it says.
     Ended,
 }
+
+/// What the host said about the code cache of a script, sent along with it.
+type Cached = Option<(CodeCacheKey, CodeCache)>;
 
 /// What the page tells a worker.
 pub(crate) enum Order {
     Imported {
         url: String,
         result: Result<WorkerSource, String>,
+        cache: Cached,
     },
     Module {
         url: String,
         result: Result<WorkerSource, String>,
+        cache: Cached,
     },
     Fetched(Box<(u32, Result<FetchResponse, String>, Option<ResponseInfo>)>),
 }
@@ -117,7 +127,10 @@ struct Common {
     /// Since when it runs script, in ms after [`epoch`] plus 1; 0 if it does
     /// not.
     busy_since: AtomicU64,
+    /// When its next timer is due while it waits for that, like `busy_since`.
+    timer_at: AtomicU64,
     heap: AtomicUsize,
+    cache_hits: AtomicUsize,
 }
 
 fn epoch() -> Instant {
@@ -156,6 +169,17 @@ impl WorkerHandle {
         self.0.heap.load(Ordering::Relaxed)
     }
 
+    /// How many of its scripts were compiled from a code cache.
+    pub fn code_cache_hits(&self) -> usize {
+        self.0.cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Whether it waits for a timer that is due within a time.
+    fn has_timer(&self, within: Duration) -> bool {
+        let at = self.0.timer_at.load(Ordering::Relaxed);
+        at != 0 && Duration::from_millis(at - 1) <= epoch().elapsed().saturating_add(within)
+    }
+
     /// Ends it, also in the middle of a script. The page hears of an error.
     pub fn terminate(&self) {
         // In this order: the worker shows its isolate first and then looks
@@ -178,6 +202,12 @@ impl WorkerHandle {
             0
         };
         self.0.busy_since.store(since, Ordering::Relaxed);
+    }
+
+    /// Says when the next timer is due, before it waits.
+    fn waits_for(&self, timer: Option<Duration>) {
+        let at = timer.map_or(0, |time| (epoch().elapsed() + time).as_millis() as u64 + 1);
+        self.0.timer_at.store(at, Ordering::Relaxed);
     }
 }
 
@@ -210,14 +240,23 @@ struct Asked {
     url: String,
 }
 
+/// A request of a worker that the host works on.
+struct Passed {
+    worker: u32,
+    /// The worker's number for it.
+    own: u32,
+    /// Set if the worker's origin is opaque and the host does not know that.
+    guarded: Option<FetchMode>,
+}
+
 /// The workers of a page.
 pub(crate) struct Workers {
     running: HashMap<u32, Worker>,
     /// Threads of workers that were told to end.
     leaving: Vec<JoinHandle<()>>,
     requests: HashMap<u32, Asked>,
-    /// Requests of workers in flight: the page's number -> worker and its own.
-    fetches: HashMap<u32, (u32, u32)>,
+    /// Requests of workers in flight, by the page's number.
+    fetches: HashMap<u32, Passed>,
     last: u32,
     last_request: u32,
     /// What workers are made with.
@@ -249,6 +288,12 @@ impl Workers {
         self.running.values().filter(busy).count()
     }
 
+    /// Those that rest until a timer that is due within a time.
+    pub fn timers(&self, within: Duration) -> usize {
+        let waiting = |w: &&Worker| w.handle.busy_for().is_none() && w.handle.has_timer(within);
+        self.running.values().filter(waiting).count()
+    }
+
     /// How many requests of theirs are in flight.
     pub fn fetches(&self) -> usize {
         self.fetches.len()
@@ -272,7 +317,7 @@ impl Workers {
             self.leaving.extend(worker.thread.take());
         }
         self.requests.retain(|_, asked| asked.worker != id);
-        self.fetches.retain(|_, (worker, _)| *worker != id);
+        self.fetches.retain(|_, passed| passed.worker != id);
         self.leaving.retain(|thread| !thread.is_finished());
     }
 
@@ -376,7 +421,9 @@ pub(crate) fn create(
         mail: Arc::default(),
         isolate: Mutex::new(None),
         busy_since: AtomicU64::new(0),
+        timer_at: AtomicU64::new(0),
         heap: AtomicUsize::new(0),
+        cache_hits: AtomicUsize::new(0),
     }));
     handle.0.mail.set_activity(shared.queues.borrow().activity);
     let worker = Worker {
@@ -414,13 +461,28 @@ pub(crate) fn complete(shared: &Shared, request: u32, result: Result<WorkerSourc
     let Some(Asked { worker, kind, url }) = workers.requests.remove(&request) else {
         return;
     };
+    let module = matches!(
+        kind,
+        WorkerScriptKind::Module | WorkerScriptKind::ModuleImport
+    );
+    // The page is asked now: a worker could not wait for the answer.
+    let cache = match &result {
+        Ok(script) => codecache::ask_for_worker(shared, &script.source, module),
+        Err(_) => None,
+    };
     match kind {
-        WorkerScriptKind::Import => workers.send(worker, Order::Imported { url, result }),
-        WorkerScriptKind::ModuleImport => workers.send(worker, Order::Module { url, result }),
+        WorkerScriptKind::Import => {
+            let order = Order::Imported { url, result, cache };
+            workers.send(worker, order);
+        }
+        WorkerScriptKind::ModuleImport => {
+            let order = Order::Module { url, result, cache };
+            workers.send(worker, order);
+        }
         WorkerScriptKind::Classic | WorkerScriptKind::Module => {
             let started = result.and_then(|source| {
                 let group = shared.ports.borrow().group.clone();
-                start(shared, workers, worker, source, group)
+                start(shared, workers, worker, (source, cache), group)
             });
             if let Err(why) = started {
                 // As a task, like all news of a worker.
@@ -439,6 +501,7 @@ struct Luggage {
     name: String,
     module: bool,
     source: WorkerSource,
+    cache: Cached,
     group: Option<BroadcastGroup>,
     /// The page's clock, and when it showed that.
     now: f64,
@@ -451,7 +514,7 @@ fn start(
     shared: &Shared,
     workers: &mut Workers,
     id: u32,
-    source: WorkerSource,
+    (source, cache): (WorkerSource, Cached),
     group: Option<BroadcastGroup>,
 ) -> Result<(), String> {
     let mut config = workers.config.clone();
@@ -478,6 +541,7 @@ fn start(
         name: std::mem::take(&mut worker.name),
         module: worker.module,
         source,
+        cache,
         group: Some(group),
         now: shared.now(),
         at: Instant::now(),
@@ -520,27 +584,24 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
             messages::tell(scope, Event::WorkerEnded, id, &[]);
         }
         Report::Fetch(what) => {
-            let (mut request, options) = *what;
-            let own = request.id;
-            let too_many = shared.workers.borrow().fetches.len() >= shared.limits.fetches;
-            let answer = if too_many {
-                Err("too many requests at a time".to_owned())
+            let own = what.0.id;
+            let answer = if what.0.url.starts_with("blob:") {
+                fetch_blob(scope, id, &what.0).map(Some)
             } else {
-                request.id = shared.queues.borrow_mut().reserve_fetch_id();
-                let page_id = request.id;
-                let fetches = &mut shared.workers.borrow_mut().fetches;
-                fetches.insert(page_id, (id, own));
-                let answer = shared.host.borrow_mut().fetch_with(request, options);
-                answer.inspect_err(|_| {
-                    fetches.remove(&page_id);
-                })
+                pass_on(shared, id, *what).map(|()| None)
             };
-            if let Err(why) = answer {
-                let order = Order::Fetched(Box::new((own, Err(why), None)));
-                shared.workers.borrow().send(id, order);
-            }
+            let answer = match answer {
+                Ok(None) => return,
+                Ok(Some((response, info))) => (own, Ok(response), Some(info)),
+                Err(why) => (own, Err(why), None),
+            };
+            let order = Order::Fetched(Box::new(answer));
+            shared.workers.borrow().send(id, order);
         }
+        Report::Cache(key, bytes) => shared.host.borrow_mut().store_code_cache(&key, bytes),
+        Report::Blob(url, data) => tell_blob(scope, &url, id, data),
         Report::Need { kind, url } => {
+            let blob = url.starts_with("blob:").then(|| find_blob(scope, &url));
             let request = {
                 let workers = &mut *shared.workers.borrow_mut();
                 let Some(worker) = workers.running.get(&id) else {
@@ -554,12 +615,24 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
                     url,
                     referrer,
                     credentials,
-                    known: false,
+                    known: blob.is_some(),
                 }
             };
             let answer = shared.host.borrow_mut().worker_script(&request);
-            if let Err(why) = answer {
-                complete(shared, request.id, Err(why));
+            match (answer, blob) {
+                (Ok(()), None) => {}
+                (Ok(()), Some(blob)) => {
+                    let source = blob.ok_or_else(|| NO_BLOB.to_owned()).map(|(_, bytes)| {
+                        let text = String::from_utf8_lossy(&bytes);
+                        WorkerSource {
+                            url: request.url.clone(),
+                            source: text.trim_start_matches('\u{feff}').to_owned(),
+                            allow_eval: false,
+                        }
+                    });
+                    complete(shared, request.id, source);
+                }
+                (Err(why), _) => complete(shared, request.id, Err(why)),
             }
         }
         Report::Ended => {
@@ -582,6 +655,146 @@ pub(crate) fn on_report(scope: &mut v8::PinScope, id: u32, report: Report) {
     }
 }
 
+const NO_BLOB: &str = "there is no such blob";
+
+/// Hands a request of a worker to the host.
+fn pass_on(
+    shared: &Shared,
+    id: u32,
+    (mut request, mut options): (FetchRequest, FetchOptions),
+) -> Result<(), String> {
+    if shared.workers.borrow().fetches.len() >= shared.limits.fetches {
+        return Err("too many requests at a time".to_owned());
+    }
+    let mut guarded = None;
+    let opaque = request.worker.as_ref().is_some_and(FetchWorker::is_opaque);
+    if opaque && !request.url.starts_with("data:") {
+        if options.mode == FetchMode::SameOrigin {
+            return Err("nothing has the origin of this worker".to_owned());
+        }
+        if !shared.host.borrow_mut().knows_worker_origins() {
+            // The host takes it for a request of the page, which a server that
+            // trusts the page would obey.
+            let plain = matches!(request.method.as_str(), "GET" | "HEAD")
+                && request.headers.iter().all(|(name, _)| {
+                    ["accept", "accept-language", "content-language"]
+                        .contains(&name.to_ascii_lowercase().as_str())
+                });
+            if !plain {
+                return Err("not allowed for a worker without an origin".to_owned());
+            }
+            options.credentials = FetchCredentials::Omit;
+            guarded = Some(options.mode);
+        }
+    }
+    let passed = Passed {
+        worker: id,
+        own: request.id,
+        guarded,
+    };
+    request.id = shared.queues.borrow_mut().reserve_fetch_id();
+    let page_id = request.id;
+    shared.workers.borrow_mut().fetches.insert(page_id, passed);
+    let answer = shared.host.borrow_mut().fetch_with(request, options);
+    answer.inspect_err(|_| {
+        shared.workers.borrow_mut().fetches.remove(&page_id);
+    })
+}
+
+/// Withholds an answer from the page's origin from a worker that does not
+/// belong to it. Those from others are fit for any page, as the host has seen
+/// to that.
+fn guard(
+    mode: FetchMode,
+    response: FetchResponse,
+    info: &mut ResponseInfo,
+) -> Result<FetchResponse, String> {
+    if info.kind != ResponseKind::Basic || response.url.starts_with("data:") {
+        return Ok(response);
+    }
+    if mode == FetchMode::NoCors {
+        info.kind = ResponseKind::Opaque;
+        return Ok(FetchResponse::default());
+    }
+    let allowed = response.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("access-control-allow-origin")
+            && matches!(value.trim(), "*" | "null")
+    });
+    if !allowed {
+        return Err("the server does not allow it for a worker without an origin".to_owned());
+    }
+    info.kind = ResponseKind::Cors;
+    Ok(response)
+}
+
+/// Asks the prelude for a blob of the page.
+fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<(String, Vec<u8>)> {
+    let hook = ffi::shared(scope).state.borrow().hooks.blob.clone()?;
+    v8::tc_scope!(let tc, scope);
+    let hook = v8::Local::new(tc, hook);
+    let this = v8::undefined(tc).into();
+    let url = crate::strings::js_str(tc, url).into();
+    let found = hook.call(tc, this, &[url])?;
+    let found = v8::Local::<v8::Array>::try_from(found).ok()?;
+    let mime = found.get_index(tc, 0)?.to_rust_string_lossy(tc);
+    let view = found.get_index(tc, 1)?;
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(view).ok()?;
+    let mut bytes = vec![0; view.byte_length()];
+    view.copy_contents(&mut bytes);
+    Some((mime, bytes))
+}
+
+/// Tells the prelude of a blob of a worker, see
+/// [`Hooks::blob`](crate::state::Hooks::blob).
+fn tell_blob(scope: &mut v8::PinScope, url: &str, worker: u32, data: Option<(String, Vec<u8>)>) {
+    let Some(hook) = ffi::shared(scope).state.borrow().hooks.blob.clone() else {
+        return;
+    };
+    let mut args: Vec<v8::Local<v8::Value>> = vec![
+        crate::strings::js_str(scope, url).into(),
+        v8::Integer::new_from_unsigned(scope, worker).into(),
+    ];
+    if let Some((mime, bytes)) = data {
+        args.push(crate::strings::js_str(scope, &mime).into());
+        let Some(bytes) = crate::web::byte_array(scope, bytes) else {
+            return;
+        };
+        args.push(bytes.into());
+    }
+    event_loop::call(scope, &hook, &args);
+}
+
+/// Answers a worker's request for a `blob:` URL of the page.
+fn fetch_blob(
+    scope: &mut v8::PinScope,
+    worker: u32,
+    request: &FetchRequest,
+) -> Result<(FetchResponse, ResponseInfo), String> {
+    let opaque = request.worker.as_ref().is_some_and(FetchWorker::is_opaque);
+    if opaque || request.method != "GET" {
+        return Err(NO_BLOB.to_owned());
+    }
+    let shared = ffi::shared(scope);
+    if shared.workers.borrow().running.get(&worker).is_none() {
+        return Err(NO_BLOB.to_owned());
+    }
+    let (mime, body) = find_blob(scope, &request.url).ok_or(NO_BLOB)?;
+    let response = FetchResponse {
+        status: 200,
+        url: request.url.clone(),
+        headers: vec![
+            ("content-type".to_owned(), mime),
+            ("content-length".to_owned(), body.len().to_string()),
+        ],
+        body,
+    };
+    let info = ResponseInfo {
+        kind: ResponseKind::Basic,
+        redirected: false,
+    };
+    Ok((response, info))
+}
+
 /// Passes on the answer to a request that a worker made. Gives it back if the
 /// request was not one of those.
 pub(crate) fn on_fetched(
@@ -589,12 +802,22 @@ pub(crate) fn on_fetched(
     id: u32,
     result: Result<FetchResponse, String>,
 ) -> Option<Result<FetchResponse, String>> {
-    let Some((worker, own)) = shared.workers.borrow_mut().fetches.remove(&id) else {
+    let Some(passed) = shared.workers.borrow_mut().fetches.remove(&id) else {
         return Some(result);
     };
-    let info = shared.host.borrow_mut().response_info(id);
-    let order = Order::Fetched(Box::new((own, result, info)));
-    shared.workers.borrow().send(worker, order);
+    let mut info = shared.host.borrow_mut().response_info(id);
+    let result = match (passed.guarded, result) {
+        (Some(mode), Ok(response)) => {
+            let info = info.get_or_insert_with(|| {
+                let page = &shared.state.borrow().url;
+                crate::runtime::guess_info(page, &response.url, &response.url)
+            });
+            guard(mode, response, info)
+        }
+        (_, result) => result,
+    };
+    let order = Order::Fetched(Box::new((passed.own, result, info)));
+    shared.workers.borrow().send(passed.worker, order);
     None
 }
 
@@ -614,9 +837,39 @@ pub(crate) struct Inside {
     /// Its end of the implicit port.
     port: RefCell<Option<Endpoint>>,
     pub port_id: Cell<u32>,
+    /// What the host said about the code caches of scripts to come.
+    caches: RefCell<HashMap<CodeCacheKey, CodeCache>>,
+    /// The size of the blobs that the page knows.
+    blobs: RefCell<HashMap<String, usize>>,
 }
 
+/// Bytes of blobs that a worker may leave with the page, and how many. More
+/// have URLs only the worker itself knows.
+const SHARED_BLOBS: (usize, usize) = (64 << 20, 1000);
+
 impl Inside {
+    fn expect(&self, cache: Cached) {
+        self.caches.borrow_mut().extend(cache);
+    }
+
+    /// Whether the page takes one more blob.
+    pub fn may_share(&self, url: &str, bytes: usize) -> bool {
+        let blobs = &mut *self.blobs.borrow_mut();
+        let ok = blobs.len() < SHARED_BLOBS.1
+            && blobs.values().sum::<usize>().saturating_add(bytes) <= SHARED_BLOBS.0;
+        if ok {
+            blobs.insert(url.to_owned(), bytes);
+        }
+        ok
+    }
+
+    /// Tells the page of a blob, or that it is gone.
+    pub fn share(&self, url: String, data: Option<(String, Vec<u8>)>) {
+        if data.is_some() || self.blobs.borrow_mut().remove(&url).is_some() {
+            self.report(Report::Blob(url, data));
+        }
+    }
+
     fn report(&self, report: Report) {
         self.page.push(Mail::Report(self.handle.id(), report));
     }
@@ -634,19 +887,44 @@ struct WorkerHost {
     group: Option<BroadcastGroup>,
 }
 
+impl WorkerHost {
+    fn worker(&self) -> FetchWorker {
+        let origin = url::Url::parse(&self.url).map(|url| url.origin().ascii_serialization());
+        FetchWorker {
+            id: self.inside.handle.id(),
+            url: self.url.clone(),
+            origin: origin.unwrap_or_else(|_| "null".to_owned()),
+        }
+    }
+}
+
 impl JsHost for WorkerHost {
     fn fetch_with(
         &mut self,
-        request: FetchRequest,
+        mut request: FetchRequest,
         mut options: FetchOptions,
     ) -> Result<(), String> {
         // A blob is no referrer; that of its page is the default.
         if self.url.starts_with("http") {
             options.referrer.get_or_insert_with(|| self.url.clone());
+        } else if self.url.starts_with("data:") {
+            options.referrer.get_or_insert_default();
         }
+        request.worker = Some(self.worker());
         self.inside
             .report(Report::Fetch(Box::new((request, options))));
         Ok(())
+    }
+    fn keeps_code_cache(&mut self) -> bool {
+        // Nothing is hashed for scripts the page's host is not interested in.
+        !self.inside.caches.borrow().is_empty()
+    }
+    fn code_cache(&mut self, key: &CodeCacheKey) -> CodeCache {
+        let known = self.inside.caches.borrow_mut().remove(key);
+        known.unwrap_or_default()
+    }
+    fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
+        self.inside.report(Report::Cache(*key, bytes));
     }
     fn has_content_policy(&mut self) -> bool {
         !self.allow_eval
@@ -715,7 +993,10 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         closing: Cell::new(false),
         port: RefCell::new(Some(luggage.port)),
         port_id: Cell::new(0),
+        caches: RefCell::default(),
+        blobs: RefCell::default(),
     });
+    inside.expect(luggage.cache);
     let WorkerSource {
         url,
         source,
@@ -764,6 +1045,7 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
     let mut frozen = false;
     // Whether it has cleaned up since it last did something.
     let mut tidy = false;
+    let began = Instant::now();
     while !ended() {
         for url in js.take_module_requests() {
             let kind = WorkerScriptKind::ModuleImport;
@@ -795,10 +1077,16 @@ fn live(luggage: Luggage) -> Result<(), JsError> {
         if js.has_module_requests() || module.as_ref().is_some_and(|m| js.is_module_ready(m)) {
             continue;
         }
-        handle
-            .0
-            .heap
-            .store(js.memory_usage().heap_total, Ordering::Relaxed);
+        // The functions a script needs have been compiled by now.
+        if began.elapsed() >= TIDY_AFTER && js.store_code_caches(Duration::from_millis(50)) {
+            continue;
+        }
+        let common = &handle.0;
+        let hits = js.code_cache_stats().hits;
+        common.cache_hits.store(hits, Ordering::Relaxed);
+        let heap = js.memory_usage().heap_total;
+        common.heap.store(heap, Ordering::Relaxed);
+        handle.waits_for(time);
         handle.busy(false);
         let rest = if tidy { time } else { Some(TIDY_AFTER) };
         mail.wait(!frozen, time.min(rest).or(rest));
@@ -846,7 +1134,12 @@ pub(crate) fn import_script(scope: &mut v8::PinScope, url: &str, known: Option<S
             });
             inside.handle.busy(false);
             let answer = shared.mail.wait_for(|mail| match mail {
-                Mail::Order(Order::Imported { url: got, result }) if got == url => {
+                Mail::Order(Order::Imported {
+                    url: got,
+                    result,
+                    cache,
+                }) if got == url => {
+                    inside.expect(cache.take());
                     Some(std::mem::replace(result, Err(String::new())))
                 }
                 _ => None,
@@ -883,7 +1176,10 @@ pub(crate) fn on_order(scope: &mut v8::PinScope, order: Order) {
     match order {
         // Nobody waits for it any more.
         Order::Imported { .. } => {}
-        Order::Module { url, result } => {
+        Order::Module { url, result, cache } => {
+            if let Some(inside) = &ffi::shared(scope).inside {
+                inside.expect(cache);
+            }
             let result = result.map(|s| (s.url, s.source));
             crate::modules::complete(scope, &url, result);
             event_loop::checkpoint(scope);

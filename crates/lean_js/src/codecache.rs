@@ -135,6 +135,22 @@ fn unwrap<'a>(key: &CodeCacheKey, bytes: &'a [u8]) -> Option<&'a [u8]> {
     intact.then_some(data)
 }
 
+/// Asks the host on behalf of a worker, which gets `source`. `None` if it has
+/// nothing and wants nothing.
+pub(crate) fn ask_for_worker(
+    shared: &crate::state::Shared,
+    source: &str,
+    module: bool,
+) -> Option<(CodeCacheKey, CodeCache)> {
+    let host = &mut **shared.host.borrow_mut();
+    if source.len() < MIN_SOURCE || !host.keeps_code_cache() {
+        return None;
+    }
+    let key = CodeCacheKey::new(source, module);
+    let cache = host.code_cache(&key);
+    (cache != CodeCache::Skip).then_some((key, cache))
+}
+
 /// Compiles with the cache of the host, if there is one. `compile` gets the
 /// source and the options for it.
 fn compile_cached<'s, T>(

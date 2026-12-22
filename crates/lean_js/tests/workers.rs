@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_js::{
-    Activity, BroadcastGroup, FetchRequest, FetchResponse, JsConfig, JsError, JsHost, JsRuntime,
-    LogLevel, MemoryPressure, Waker, WorkerRequest, WorkerScriptKind, WorkerSource,
+    Activity, BroadcastGroup, CodeCache, CodeCacheKey, FetchCredentials, FetchOptions,
+    FetchRequest, FetchResponse, JsConfig, JsError, JsHost, JsRuntime, LogLevel, MemoryPressure,
+    Waker, WorkerRequest, WorkerScriptKind, WorkerSource,
 };
 
 const PAGE: &str = "https://example.com/dir/page.html";
@@ -19,6 +20,12 @@ struct Record {
     files: HashMap<String, String>,
     asked: Vec<WorkerRequest>,
     fetches: Vec<FetchRequest>,
+    options: Vec<FetchOptions>,
+    /// Headers of all answers.
+    headers: Vec<(String, String)>,
+    knows_origins: bool,
+    /// Code caches, if they are kept.
+    caches: Option<HashMap<CodeCacheKey, Arc<[u8]>>>,
     log: Vec<(LogLevel, String)>,
     errors: Vec<JsError>,
     group: Option<BroadcastGroup>,
@@ -38,9 +45,26 @@ impl JsHost for Host {
         self.0.borrow_mut().asked.push(request.clone());
         Ok(())
     }
-    fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
+    fn fetch_with(&mut self, request: FetchRequest, options: FetchOptions) -> Result<(), String> {
         self.0.borrow_mut().fetches.push(request);
+        self.0.borrow_mut().options.push(options);
         Ok(())
+    }
+    fn knows_worker_origins(&mut self) -> bool {
+        self.0.borrow().knows_origins
+    }
+    fn keeps_code_cache(&mut self) -> bool {
+        self.0.borrow().caches.is_some()
+    }
+    fn code_cache(&mut self, key: &CodeCacheKey) -> CodeCache {
+        match self.0.borrow().caches.as_ref().and_then(|c| c.get(key)) {
+            Some(bytes) => CodeCache::Bytes(bytes.clone()),
+            None => CodeCache::Wanted,
+        }
+    }
+    fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
+        let caches = &mut self.0.borrow_mut().caches;
+        caches.as_mut().unwrap().insert(*key, bytes.into());
     }
     fn log(&mut self, level: LogLevel, message: &str) {
         self.0.borrow_mut().log.push((level, message.to_owned()));
@@ -112,7 +136,7 @@ impl Page {
                 status: 200,
                 body: request.url.clone().into_bytes(),
                 url: request.url,
-                headers: Vec::new(),
+                headers: self.host.0.borrow().headers.clone(),
             };
             self.js.complete_fetch(request.id, Ok(response));
         }
@@ -589,6 +613,180 @@ fn requests_and_logs_go_through_the_page() {
         .borrow()
         .log
         .contains(&(LogLevel::Warn, "hey 1".to_owned())));
+}
+
+#[test]
+fn requests_name_their_worker() {
+    let mut page = Page::new(&[("w.js", "fetch('data.json').then(() => postMessage(1))")]);
+    page.worker("{}");
+    page.run("fetch('own'); const u = URL.createObjectURL(new Blob([\"fetch('https://example.com/b').then(() => postMessage(2))\"])); const b = new Worker(u); b.onmessage = w.onmessage");
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        page.js.run_until_idle(Duration::from_millis(50));
+        page.js.wait_for_messages(Duration::from_millis(2));
+        seen.append(&mut page.host.0.borrow_mut().fetches.clone());
+        page.turn();
+    }
+    seen.sort_by(|a, b| a.url.cmp(&b.url));
+    let who = |i: usize| seen[i].worker.as_ref();
+    let blob = who(0).unwrap();
+    assert!(blob.url.starts_with("blob:https://example.com/"));
+    assert_eq!((blob.id, &*blob.origin), (2, "https://example.com"));
+    let script = who(1).unwrap();
+    assert_eq!(script.url, "https://example.com/dir/w.js");
+    assert_eq!((script.id, &*script.origin), (1, "https://example.com"));
+    assert_eq!(who(2), None);
+    page.until("seen.length === 2");
+}
+
+/// A worker from a `data:` URL is not the page: it must not read what only the
+/// page may.
+#[test]
+fn a_worker_without_an_origin_gets_nothing_of_the_page() {
+    let code = "const go = (...a) => fetch(...a).then(async (r) => postMessage([r.type, r.status, (await r.text()).length > 0]), (e) => postMessage(e.name)); onmessage = (e) => go(...e.data); postMessage(self.origin)";
+    let start = format!(
+        "var seen = []; var w = new Worker('data:text/javascript,{}'); w.onmessage = (e) => seen.push(e.data); var n = 0; var go = (...a) => {{ seen = []; w.postMessage(a) }}",
+        code.replace('\'', "\\'").replace(' ', "%20")
+    );
+    let mut page = Page::new(&[]);
+    page.host.0.borrow_mut().files.insert(
+        format!("data:text/javascript,{}", code.replace(' ', "%20")),
+        code.to_owned(),
+    );
+    page.run(&start);
+    page.until("seen.length === 1");
+    assert_eq!(page.run("seen[0]"), "null");
+    let ask = |page: &mut Page, args: &str| {
+        page.run(&format!("go({args})"));
+        page.until("seen.length === 1");
+        page.run("JSON.stringify(seen[0])")
+    };
+    let secret = "'https://example.com/secret'";
+    assert_eq!(ask(&mut page, secret), r#""TypeError""#);
+    assert_eq!(
+        page.host.0.borrow().options.last().unwrap().credentials,
+        FetchCredentials::Omit
+    );
+    let refused = page.host.0.borrow().options.len();
+    for init in [
+        "{ method: 'POST', body: 'x' }",
+        "{ headers: { 'x-own': '1' } }",
+        "{ mode: 'same-origin' }",
+    ] {
+        let args = format!("{secret}, {init}");
+        assert_eq!(ask(&mut page, &args), r#""TypeError""#, "{init}");
+    }
+    assert_eq!(page.host.0.borrow().options.len(), refused);
+    assert_eq!(
+        ask(&mut page, &format!("{secret}, {{ mode: 'no-cors' }}")),
+        r#"["opaque",0,false]"#
+    );
+    assert_eq!(
+        ask(
+            &mut page,
+            "'https://other.org/x', { credentials: 'include' }"
+        ),
+        r#"["cors",200,true]"#
+    );
+    assert_eq!(
+        ask(&mut page, "URL.createObjectURL(new Blob(['x']))"),
+        r#""TypeError""#
+    );
+    page.host
+        .0
+        .borrow_mut()
+        .headers
+        .push(("Access-Control-Allow-Origin".to_owned(), "*".to_owned()));
+    assert_eq!(ask(&mut page, secret), r#"["cors",200,true]"#);
+    // A host that knows what an origin is decides by itself.
+    page.host.0.borrow_mut().headers.clear();
+    page.host.0.borrow_mut().knows_origins = true;
+    ask(
+        &mut page,
+        &format!("{secret}, {{ method: 'POST', body: 'x' }}"),
+    );
+    assert_eq!(page.host.0.borrow().options.len(), refused + 4);
+}
+
+#[test]
+fn blobs_are_known_on_both_sides() {
+    let mut page = Page::new(&[("w.js", "onmessage = async ({ data: [what, url] }) => { try { if (what === 'import') { importScripts(url); postMessage(self.brought); } else if (what === 'module') postMessage((await import(url)).default); else if (what === 'make') postMessage(URL.createObjectURL(new Blob(['from the worker'], { type: 'a/b' }))); else if (what === 'revoke') { URL.revokeObjectURL(url); postMessage('ok'); } else { const r = await fetch(url); postMessage([r.status, r.headers.get('content-type'), r.type, await r.text()].join()); } } catch (e) { postMessage(e.name) } }")]);
+    page.worker("{}");
+    page.run("var ask = (...a) => { seen = []; w.postMessage(a) }; var url = (s) => URL.createObjectURL(new Blob([s], { type: 'text/x' })); var b = url('some text')");
+    let ask = |page: &mut Page, args: &str| {
+        page.run(&format!("ask({args})"));
+        page.until("seen.length === 1");
+        page.run("seen[0]")
+    };
+    assert_eq!(ask(&mut page, "'fetch', b"), "200,text/x,basic,some text");
+    assert_eq!(
+        ask(&mut page, "'fetch', b + '#x'"),
+        "200,text/x,basic,some text"
+    );
+    assert_eq!(ask(&mut page, "'import', url('self.brought = 7')"), "7");
+    assert_eq!(ask(&mut page, "'module', url('export default 8')"), "8");
+    page.run("URL.revokeObjectURL(b)");
+    assert_eq!(ask(&mut page, "'fetch', b"), "TypeError");
+    assert_eq!(ask(&mut page, "'import', b"), "NetworkError");
+    // No host hears of any of it, except for the policy.
+    assert!(page.host.0.borrow().fetches.is_empty());
+
+    ask(&mut page, "'make'");
+    page.run("var text = '', made = seen[0]; var look = () => { text = ''; fetch(made).then((r) => r.text()).then((t) => { text = t }, () => { text = 'gone' }) }; look()");
+    page.until("text !== ''");
+    assert_eq!(page.run("text"), "from the worker");
+    assert_eq!(ask(&mut page, "'revoke', made"), "ok");
+    page.host.0.borrow_mut().refuse = true;
+    page.run("var known = (u) => { let k = ''; const x = new Worker(u); x.onerror = (e) => { text = e.message; e.preventDefault(); } }; text = ''; known(made)");
+    page.until("text !== ''");
+    assert_eq!(page.run("text"), "there is no such blob");
+}
+
+#[test]
+fn code_caches_of_workers() {
+    let filler: String = (0..80)
+        .map(|i| format!("function unused{i}() {{ return [1, 2, 3].map((x) => x * 2); }}\n"))
+        .collect();
+    let main = format!("{filler} importScripts('i.js'); postMessage(used(1))");
+    let import = format!("{filler} function used(a) {{ return a + 1 }}");
+    let caches = {
+        let mut page = Page::new(&[("w.js", &main), ("i.js", &import)]);
+        page.host.0.borrow_mut().caches = Some(HashMap::new());
+        page.worker("{}");
+        page.until("seen.length === 1");
+        assert_eq!(page.js.workers()[0].code_cache_hits(), 0);
+        let start = Instant::now();
+        while page.host.0.borrow().caches.as_ref().unwrap().len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            page.turn();
+        }
+        let caches = page.host.0.borrow().caches.clone();
+        caches
+    };
+    let mut page = Page::new(&[("w.js", &main), ("i.js", &import)]);
+    page.host.0.borrow_mut().caches = caches;
+    page.worker("{}");
+    page.until("seen.length === 1");
+    let start = Instant::now();
+    while page.js.workers()[0].code_cache_hits() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        page.turn();
+    }
+}
+
+#[test]
+fn timers_of_workers_count() {
+    let mut page = Page::new(&[("w.js", "setTimeout(() => {}, 60000); postMessage(1)")]);
+    page.worker("{}");
+    page.until("seen.length === 1");
+    while page.js.pending(Duration::ZERO).workers > 0 {
+        page.turn();
+    }
+    let timers = |page: &Page, s| page.js.pending(Duration::from_secs(s)).timers;
+    assert_eq!(timers(&page, 1), 0);
+    assert_eq!(timers(&page, 100), 1);
+    page.run("w.terminate()");
+    assert_eq!(timers(&page, 100), 0);
 }
 
 #[test]

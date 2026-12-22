@@ -329,6 +329,7 @@ impl JsRuntime {
     ///
     /// `url` names the script in errors.
     pub fn eval(&mut self, source: &str, url: &str) -> Result<JsValue, JsError> {
+        self.announce();
         self.with_scope(|scope| {
             let result = eval(scope, source, url);
             event_loop::checkpoint(scope);
@@ -348,6 +349,7 @@ impl JsRuntime {
     }
 
     fn run_while(&mut self, go_on: impl Fn(&v8::Isolate) -> bool) -> IdleState {
+        self.announce();
         loop {
             if let Some(state) = self.with_scope(|scope| run_tasks(scope, &go_on)) {
                 return state;
@@ -452,8 +454,8 @@ impl JsRuntime {
     /// in that time, and intervals that are shorter.
     /// [`Pending::can_freeze`] tells whether a background tab may be stopped.
     pub fn pending(&self, within: Duration) -> Pending {
-        let within = within.as_secs_f64() * 1e3;
-        let end = self.shared.now() + within;
+        let within_ms = within.as_secs_f64() * 1e3;
+        let end = self.shared.now() + within_ms;
         let state = self.shared.state.borrow();
         let modules = self.shared.modules.borrow();
         let queues = self.shared.queues.borrow();
@@ -462,7 +464,7 @@ impl JsRuntime {
             tasks: queues.tasks.len() + usize::from(modules.dynamic_ready) + self.shared.mail.len(),
             fetches: queues.fetches.len() + workers.fetches(),
             resources: state.requests.len() + modules.loading(),
-            timers: queues.timers_within(end, within),
+            timers: queues.timers_within(end, within_ms) + workers.timers(within),
             frames: queues.frames.len(),
             workers: workers.busy(),
         }
@@ -547,6 +549,7 @@ impl JsRuntime {
     /// Runs the source of a classic script element, with
     /// `document.currentScript` set, and then the microtasks it queued.
     pub fn run_script(&mut self, node: NodeId, source: &str, url: &str) -> Result<(), JsError> {
+        self.announce();
         self.with_scope(|scope| scripts::run(scope, node, source, url, true))
     }
 
@@ -626,6 +629,7 @@ impl JsRuntime {
 
     /// Runs a module script that is ready.
     pub fn run_module(&mut self, script: &ModuleScript) -> Result<(), JsError> {
+        self.announce();
         self.with_scope(|scope| {
             let result = modules::run(scope, script);
             event_loop::checkpoint(scope);
@@ -654,17 +658,41 @@ impl JsRuntime {
 
     // ----- document lifecycle -----
 
-    /// Sets `readyState` to `interactive` and fires `DOMContentLoaded`. Call
-    /// it when parsing and deferred scripts are done.
+    /// Sets `readyState` to `interactive` and fires `readystatechange`, unless
+    /// that has happened. After [`JsRuntime::end_parsing`] there is no need for
+    /// it; an embedder that does not use that calls it when the document is
+    /// parsed, before the deferred scripts run.
+    pub fn fire_interactive(&mut self) {
+        self.become_interactive();
+        self.announce();
+    }
+
+    fn become_interactive(&mut self) {
+        let ready_state = &mut self.shared.state.borrow_mut().ready_state;
+        if *ready_state == "loading" {
+            *ready_state = "interactive";
+            self.shared.unannounced.set(true);
+        }
+    }
+
+    /// Fires the `readystatechange` that [`JsRuntime::end_parsing`] owes.
+    fn announce(&mut self) {
+        if self.shared.unannounced.take() {
+            self.fire(Target::Document, "readystatechange", false, false);
+        }
+    }
+
+    /// Fires `DOMContentLoaded`, after [`JsRuntime::fire_interactive`] if that
+    /// has not been called. Call it when parsing and deferred scripts are done.
     pub fn fire_dom_content_loaded(&mut self) {
-        self.shared.state.borrow_mut().ready_state = "interactive";
-        self.fire(Target::Document, "readystatechange", false, false);
+        self.fire_interactive();
         self.fire(Target::Document, "DOMContentLoaded", true, false);
     }
 
     /// Sets `readyState` to `complete` and fires `load` on the window. Call it
     /// when all sub-resources are there.
     pub fn fire_load(&mut self) {
+        self.announce();
         self.shared.state.borrow_mut().ready_state = "complete";
         self.fire(Target::Document, "readystatechange", false, false);
         self.fire(Target::Window, "load", false, false);
@@ -673,6 +701,7 @@ impl JsRuntime {
     /// Dispatches a trusted, cancelable event at a node, e.g. `click`. Returns false if a
     /// listener prevented the default action.
     pub fn dispatch_event(&mut self, node: NodeId, name: &str, bubbles: bool) -> bool {
+        self.announce();
         self.fire(Target::Node(node), name, bubbles, true)
     }
 
@@ -767,6 +796,7 @@ impl JsRuntime {
             shared.interfaces.borrow_mut().new_context();
             state.hooks = Default::default();
             state.ready_state = "loading";
+            shared.unannounced.set(false);
             state.collect_at = MIN_COLLECT;
             state.url = url.to_owned();
             std::mem::replace(&mut state.doc, document)
@@ -900,9 +930,12 @@ impl JsRuntime {
     }
 
     /// Says that the parser is done and refers to no node any more. What script
-    /// has removed meanwhile is freed.
+    /// has removed meanwhile is freed. `document.readyState` becomes
+    /// `interactive`. Nothing runs yet: the event for that is fired before the
+    /// next script, task or event.
     pub fn end_parsing(&mut self) {
         self.shared.state.borrow_mut().end_parsing();
+        self.become_interactive();
     }
 
     /// Keeps a node from being freed, whatever script does with it, until
@@ -1096,6 +1129,7 @@ pub(crate) fn new_shared(
         policed: Cell::new(false),
         roots: Cell::default(),
         reporting: Cell::new(false),
+        unannounced: Cell::new(false),
         writing: Cell::new(0),
         limits: config.limits,
     })
@@ -1277,7 +1311,7 @@ pub(crate) fn compile_with<'s>(
 
 /// How much script may see of a response when the host does not say: what the
 /// origins of page and response suggest.
-fn guess_info(page: &str, asked: &str, got: &str) -> ResponseInfo {
+pub(crate) fn guess_info(page: &str, asked: &str, got: &str) -> ResponseInfo {
     let origin = |u: &str| url::Url::parse(u).map(|u| u.origin()).ok();
     let same = origin(page).is_some_and(|o| Some(o) == origin(got));
     ResponseInfo {
