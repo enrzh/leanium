@@ -589,8 +589,9 @@ fn mutate(doc: &mut Document, rng: &mut Random, effects: bool) -> Vec<StyleChang
 
 /// Found earlier: line breaks moved twice, floats in what is not a box any
 /// more, removed inline boxes that had been split, widths of columns, a page
-/// that got lower, empty boxes that moved, pictures on lines that are cut off.
-const FOUND: [u64; 13] = [
+/// that got lower, empty boxes that moved, pictures on lines that are cut off, ratios.
+const FOUND: [u64; 14] = [
+    2_800_056_602,
     1_300_046_883,
     100_113_798,
     300_026_166,

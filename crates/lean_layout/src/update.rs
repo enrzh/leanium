@@ -1082,8 +1082,16 @@ impl Update<'_> {
                 };
                 same(o.first, n.first) && same(o.last, n.last)
             });
+        // With a ratio the height at other widths, which containers further
+        // out may ask for, is another one.
+        let ratio = |b: &&BoxRec| {
+            let st = &self.r.styles[b.style as usize];
+            st.rare.aspect_ratio.ratio.is_some()
+        };
+        let ratios = gone.iter().map(|&id| self.b(id)).filter(ratio).count();
         let same_widths = widths
-            .is_some_and(|(a, b)| old != NONE && new != NONE && close(a.0, b.0) && close(a.1, b.1));
+            .is_some_and(|(a, b)| old != NONE && new != NONE && close(a.0, b.0) && close(a.1, b.1))
+            && self.r.tree.boxes[mark.boxes..].iter().filter(ratio).count() == ratios;
         let lines_before = before.iter().any(|&b| self.has_line(b));
         let fresh = &self.r.tree.boxes[mark.boxes..];
         let floats = fresh.iter().chain(gone.iter().map(|&id| self.b(id)));
