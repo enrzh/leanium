@@ -31,6 +31,7 @@ mod collect;
 mod collections;
 mod error;
 mod event_loop;
+mod fastmap;
 mod ffi;
 mod host;
 mod html;

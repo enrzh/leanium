@@ -575,30 +575,43 @@
 
   // ----- data-* -----
 
-  const dataName = (key) => 'data-' + key.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
-  class DOMStringMap {}
+  const UPPER = /[A-Z]/g;
+  const dashed = new Map();
+  const dataName = (key) => {
+    let name = dashed.get(key);
+    if (name === undefined) {
+      name = 'data-' + key.replace(UPPER, (c) => '-' + c.toLowerCase());
+      if (dashed.size < 512) dashed.set(key, name);
+    }
+    return name;
+  };
+  class DOMStringMap {
+    #element = null;
+    static bind(map, element) { map.#element = element; }
+    static owner(map) { return map.#element; }
+  }
   tag(DOMStringMap);
   expose('DOMStringMap', DOMStringMap);
-  const owners = new WeakMap();
+  const owner = DOMStringMap.owner;
   const datasetTraps = {
     get(t, k) {
-      return (typeof k === 'string' ? owners.get(t).getAttribute(dataName(k)) : null) ?? Reflect.get(t, k);
+      return (typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null) ?? Reflect.get(t, k);
     },
-    has: (t, k) => (typeof k === 'string' && owners.get(t).hasAttribute(dataName(k))) || Reflect.has(t, k),
+    has: (t, k) => (typeof k === 'string' && owner(t).hasAttribute(dataName(k))) || Reflect.has(t, k),
     set(t, k, v) {
       if (/-[a-z]/.test(k)) throw new DOMException(`'${k}' is not a valid property name`, 'SyntaxError');
-      owners.get(t).setAttribute(dataName(k), v);
+      owner(t).setAttribute(dataName(k), v);
       return true;
     },
     deleteProperty(t, k) {
-      if (typeof k === 'string') owners.get(t).removeAttribute(dataName(k));
+      if (typeof k === 'string') owner(t).removeAttribute(dataName(k));
       return true;
     },
-    ownKeys: (t) => owners.get(t).getAttributeNames()
+    ownKeys: (t) => owner(t).getAttributeNames()
       .filter((n) => n.startsWith('data-') && !/[A-Z]/.test(n))
       .map((n) => n.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())),
     getOwnPropertyDescriptor(t, k) {
-      const value = typeof k === 'string' ? owners.get(t).getAttribute(dataName(k)) : null;
+      const value = typeof k === 'string' ? owner(t).getAttribute(dataName(k)) : null;
       return value === null ? undefined : { value, writable: true, enumerable: true, configurable: true };
     },
     defineProperty(t, k, d) { return datasetTraps.set(t, k, d.value); },
@@ -608,7 +621,7 @@
     let set = datasets.get(element);
     if (set === undefined) {
       const target = new DOMStringMap();
-      owners.set(target, element);
+      DOMStringMap.bind(target, element);
       datasets.set(element, (set = new Proxy(target, datasetTraps)));
     }
     return set;

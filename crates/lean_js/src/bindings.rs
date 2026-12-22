@@ -1323,8 +1323,9 @@ fn outer_html(scope: Scope, args: Args, mut rv: Ret) {
     rv.set(js_str(scope, &lean_dom::serialize(&state.doc, node)).into());
 }
 
-/// `classToken(element, token, op)`: 0 tests, 1 adds, 2 removes a class.
-/// Returns whether the element had it.
+/// `classToken(element, token, op)`: 0 tests, 1 adds, 2 removes a class and
+/// returns whether the element had it; 3 flips it and returns whether the
+/// element has it now.
 fn class_token(scope: Scope, args: Args, rv: Ret) {
     change_class(scope, args, rv);
     settle(scope);
@@ -1340,9 +1341,10 @@ fn change_class(scope: Scope, args: Args, mut rv: Ret) {
     let op = args.get(2).uint32_value(scope).unwrap_or(0);
     let state = &mut *ffi::shared(scope).state.borrow_mut();
     let State { doc, strings, .. } = state;
-    let atom = strings.atom(scope, doc, token, false, op == 1);
+    let atom = strings.atom(scope, doc, token, false, op == 1 || op == 3);
     let had = atom.is_some_and(|a| doc.has_class(node, a));
-    rv.set_bool(had);
+    rv.set_bool(if op == 3 { !had } else { had });
+    let op = if op == 3 { 1 + had as u32 } else { op };
     let Some(atom) = atom.filter(|_| (op == 1 && !had) || (op == 2 && had)) else {
         return;
     };
@@ -1542,7 +1544,7 @@ fn collection_length(scope: Scope, args: Args, mut rv: Ret) {
         return;
     };
     let state = &mut *ffi::shared(scope).state.borrow_mut();
-    rv.set_uint32(collections::with_nodes(state, key, |n| n.len()) as u32);
+    rv.set_uint32(collections::length(state, key) as u32);
 }
 
 fn collection_item(scope: Scope, args: Args, mut rv: Ret) {
@@ -1623,7 +1625,7 @@ fn indexed_enumerator(
     };
     let len = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        collections::with_nodes(state, key, |n| n.len()) as u32
+        collections::length(state, key) as u32
     };
     let keys: Vec<v8::Local<v8::Value>> = (0..len)
         .map(|i| v8::Integer::new_from_unsigned(scope, i).into())

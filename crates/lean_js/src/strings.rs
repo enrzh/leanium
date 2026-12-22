@@ -84,7 +84,7 @@ pub(crate) struct StringCaches {
     /// Attribute values by content, so that no DOM change invalidates them.
     values: Vec<ValueEntry>,
     /// Atom -> `tagName` spelling.
-    tags: std::collections::HashMap<Atom, v8::Global<v8::String>>,
+    tags: crate::fastmap::FastMap<Atom, v8::Global<v8::String>>,
 }
 
 impl StringCaches {
@@ -120,7 +120,15 @@ impl StringCaches {
                 return Some(*atom);
             }
         }
+        let cached_atom = self.names[slot].as_ref().map(|(_, atom)| *atom);
         let (atom, cacheable) = with_str(scope, name, |s| {
+            // The same name as a different string object, such as one made
+            // by concatenation: the slot's atom answers without hashing.
+            if let Some(known) = cached_atom {
+                if doc.atom_str(known) == s {
+                    return (Some(known), false);
+                }
+            }
             let upper = s.bytes().any(|b| b.is_ascii_uppercase());
             let folded;
             let s = if upper && lower {

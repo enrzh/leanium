@@ -3,7 +3,7 @@
 //! Nothing here touches V8 beyond dropping cached handles.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use crate::fastmap::{FastMap, FastSet};
 
 use lean_dom::{atoms, Atom, Document, DomError, Namespace, NodeId, NodeKind};
 
@@ -20,7 +20,7 @@ pub(crate) struct TreeIndex {
     /// One bit per node index.
     connected: Vec<u64>,
     /// Elements with an id. Built on the first lookup.
-    ids: Option<HashMap<Atom, IdEntry>>,
+    ids: Option<FastMap<Atom, IdEntry>>,
     /// Counts child list changes; validates cached collections.
     pub tree_version: u64,
     /// Counts changes of class attributes.
@@ -29,7 +29,7 @@ pub(crate) struct TreeIndex {
     /// not looked at yet.
     pub arrived: Vec<NodeId>,
     /// Names of defined custom elements.
-    pub custom: HashSet<Atom>,
+    pub custom: FastSet<Atom>,
     /// What happened to custom elements since their callbacks last ran.
     pub reactions: Vec<Reaction>,
 }
@@ -180,7 +180,7 @@ impl State {
         self.index.ensure(&self.doc, &mut self.wrappers);
         let State { doc, index, .. } = self;
         let ids = index.ids.get_or_insert_with(|| {
-            let mut ids: HashMap<Atom, IdEntry> = HashMap::new();
+            let mut ids: FastMap<Atom, IdEntry> = FastMap::default();
             for n in doc.descendants(doc.root()) {
                 if let Some(id) = doc.id(n) {
                     ids.entry(id)

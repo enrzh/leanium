@@ -522,10 +522,11 @@ ${source}
   };
   for (const cls of [CharacterData, Element, DocumentType]) define(cls.prototype, childNode);
 
+  const SPACE = /[\t\n\f\r ]/;
   const token = (t) => {
     t = `${t}`;
     if (t === '') throw new DOMException('the token must not be empty', 'SyntaxError');
-    if (/[\t\n\f\r ]/.test(t)) {
+    if (SPACE.test(t)) {
       throw new DOMException('the token must not contain whitespace', 'InvalidCharacterError');
     }
     return t;
@@ -543,14 +544,15 @@ ${source}
     #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
     get length() { return this.#tokens().length; }
     item(i) { return this.#tokens()[i] ?? null; }
-    contains(t) { return native.classToken(this.#element, `${t}`, 0); }
+    contains(t) { return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
     add(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 1); }
     remove(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 2); }
     toggle(t, force) {
       t = token(t);
-      const had = native.classToken(this.#element, t, 0);
-      const want = force === undefined ? !had : !!force;
-      if (want !== had) native.classToken(this.#element, t, want ? 1 : 2);
+      // 3 flips the token and tells which way it went.
+      if (force === undefined) return native.classToken(this.#element, t, 3);
+      const want = !!force;
+      if (native.classToken(this.#element, t, 0) !== want) native.classToken(this.#element, t, want ? 1 : 2);
       return want;
     }
     replace(a, b) {
