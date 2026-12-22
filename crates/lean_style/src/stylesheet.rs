@@ -1,0 +1,614 @@
+//! Style sheet parsing.
+
+use std::fmt;
+use std::rc::Rc;
+
+use cssparser::{
+    AtRuleParser, CowRcStr, DeclarationParser, Parser, ParserState, QualifiedRuleParser,
+    RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token, UnicodeRange,
+};
+use selectors::SelectorList;
+use url::Url;
+
+use crate::declarations::{parse_body, Block, BlockBuilder};
+use crate::media::{parse_list, supports_condition, MediaQueryList};
+use crate::parse::{self as p, err, Env, Res};
+use crate::selector::{clear_name_pool, parse_selectors, Selectors};
+use crate::values::FontStyle;
+
+/// Where and how a sheet was written.
+#[derive(Clone, Debug, Default)]
+pub struct SheetOptions {
+    /// Base for relative URLs; normally the sheet's own URL.
+    pub base_url: Option<Url>,
+    /// Parse with quirks mode rules (unitless lengths, hashless colours).
+    pub quirks: bool,
+}
+
+/// A parsed style sheet. Independent of any document, so it can be reused.
+#[derive(Default)]
+pub struct Stylesheet {
+    pub(crate) rules: Vec<StyleRule>,
+    /// `@media` conditions; `parent` links nested ones. Index 0 is "always".
+    pub(crate) conditions: Vec<MediaCondition>,
+    /// Full layer names in order of appearance. Index 0 is "no layer".
+    pub(crate) layers: Vec<LayerPath>,
+    pub(crate) imports: Vec<ImportRule>,
+    pub(crate) font_faces: Vec<(u32, FontFace)>,
+    pub(crate) keyframes: Vec<(u32, Keyframes)>,
+}
+
+/// First character of the made-up names of anonymous layers.
+pub(crate) const ANONYMOUS: char = '\u{1}';
+const MAX_LAYERS: usize = 4096;
+
+/// Layer names from the outermost to the innermost.
+pub(crate) type LayerPath = Rc<[Rc<str>]>;
+
+pub(crate) struct StyleRule {
+    pub selectors: SelectorList<Selectors>,
+    pub block: Rc<Block>,
+    pub condition: u32,
+    pub layer: u32,
+}
+
+pub(crate) struct MediaCondition {
+    pub parent: u32,
+    pub query: MediaQueryList,
+}
+
+/// An `@import` rule. This crate asks the caller's loader for the sheet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportRule {
+    /// Absolute if the importing sheet has a base URL.
+    pub url: Rc<str>,
+    /// Condition for the import.
+    pub media: MediaQueryList,
+    pub(crate) layer: Option<LayerPath>,
+    /// How many of the sheet's layers were declared up to this rule.
+    pub(crate) layers_before: usize,
+}
+
+/// An `@font-face` rule.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FontFace {
+    /// Family name.
+    pub family: Rc<str>,
+    /// Sources in order of preference.
+    pub sources: Vec<FontSource>,
+    /// Range of weights; 400 to 400 by default.
+    pub weight: (u16, u16),
+    /// Slant.
+    pub style: Option<FontStyle>,
+    /// Range of widths as fractions; 1.0 to 1.0 by default.
+    pub stretch: (f32, f32),
+    /// Inclusive code point ranges; empty means everything.
+    pub unicode_range: Vec<(u32, u32)>,
+    /// `font-display`, lower case; empty if absent.
+    pub display: Rc<str>,
+}
+
+/// A source of an `@font-face`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FontSource {
+    /// A font file and its `format()`, if given.
+    Url {
+        /// Absolute URL.
+        url: Rc<str>,
+        /// Lower-case format such as `woff2`.
+        format: Option<Rc<str>>,
+    },
+    /// `local(name)`.
+    Local(Rc<str>),
+}
+
+/// A `@keyframes` rule. Stored for later; animations do not run yet.
+#[derive(Clone, Debug)]
+pub struct Keyframes {
+    /// Animation name.
+    pub name: Rc<str>,
+    /// Frames in source order.
+    pub frames: Vec<Keyframe>,
+}
+
+/// One frame of a [`Keyframes`] rule.
+#[derive(Clone, Debug)]
+pub struct Keyframe {
+    /// Offsets, 0.0 to 1.0.
+    pub offsets: Vec<f32>,
+    #[allow(dead_code)] // for animations
+    pub(crate) block: Rc<Block>,
+}
+
+impl fmt::Debug for Stylesheet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stylesheet")
+            .field("rules", &self.rules.len())
+            .field("imports", &self.imports)
+            .field("font_faces", &self.font_faces.len())
+            .field("keyframes", &self.keyframes.len())
+            .finish()
+    }
+}
+
+impl Stylesheet {
+    /// Parses a sheet. Invalid rules and declarations are dropped.
+    pub fn parse(css: &str, options: &SheetOptions) -> Stylesheet {
+        let env = Env {
+            base: options.base_url.clone().map(Rc::new),
+            quirks: options.quirks,
+            ua: false,
+        };
+        Self::parse_env(css, env)
+    }
+
+    pub(crate) fn parse_env(css: &str, env: Env) -> Stylesheet {
+        let mut sheet = Stylesheet::default();
+        sheet.conditions.push(MediaCondition {
+            parent: 0,
+            query: MediaQueryList::default(),
+        });
+        sheet.layers.push(Rc::new([]));
+        let mut parser = SheetParser {
+            sheet: &mut sheet,
+            builder: BlockBuilder::new(Rc::new(env)),
+            condition: 0,
+            layer: 0,
+            nested: false,
+        };
+        let mut input = Parser::new(css);
+        for _ in StyleSheetParser::new(&mut input, &mut parser) {}
+        clear_name_pool();
+        sheet.rules.shrink_to_fit();
+        sheet
+    }
+
+    /// Number of style rules.
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// The `@import` rules in order.
+    pub fn imports(&self) -> &[ImportRule] {
+        &self.imports
+    }
+
+    /// The `@font-face` rules, whether or not their `@media` matches.
+    pub fn font_faces(&self) -> impl Iterator<Item = &FontFace> {
+        self.font_faces.iter().map(|f| &f.1)
+    }
+
+    /// The `@keyframes` rules.
+    pub fn keyframes(&self) -> impl Iterator<Item = &Keyframes> {
+        self.keyframes.iter().map(|k| &k.1)
+    }
+
+    /// Evaluates every `@media` condition for a context.
+    pub(crate) fn active_conditions(&self, cx: &crate::StyleContext) -> Vec<bool> {
+        let mut active: Vec<bool> = Vec::with_capacity(self.conditions.len());
+        for c in &self.conditions {
+            // Parents come before their children.
+            let parent = active.get(c.parent as usize).copied().unwrap_or(true);
+            active.push(parent && c.query.matches(cx));
+        }
+        active
+    }
+}
+
+struct SheetParser<'s> {
+    sheet: &'s mut Stylesheet,
+    builder: BlockBuilder,
+    condition: u32,
+    layer: u32,
+    nested: bool,
+}
+
+enum AtRule {
+    Media(MediaQueryList),
+    Supports(bool),
+    Layers(Vec<LayerPath>),
+    Import(ImportRule, bool),
+    FontFace,
+    Keyframes(Rc<str>),
+}
+
+impl SheetParser<'_> {
+    /// Parses a nested rule list under another condition or layer.
+    fn rules(&mut self, input: &mut Parser, condition: u32, layer: u32) {
+        let saved = (self.condition, self.layer, self.nested);
+        (self.condition, self.layer, self.nested) = (condition, layer, true);
+        for _ in StyleSheetParser::new(input, self) {}
+        (self.condition, self.layer, self.nested) = saved;
+    }
+
+    /// The id of a layer below the current one; creates it and its parents.
+    fn layer(&mut self, path: &[Rc<str>]) -> u32 {
+        let mut id = self.layer;
+        for name in path {
+            let mut full = self.sheet.layers[id as usize].to_vec();
+            full.push(name.clone());
+            id = match self.sheet.layers.iter().position(|l| **l == full[..]) {
+                Some(i) => i as u32,
+                // Far beyond real use; keeps the search above cheap.
+                None if self.sheet.layers.len() >= MAX_LAYERS => return id,
+                None => {
+                    self.sheet.layers.push(full.into());
+                    self.sheet.layers.len() as u32 - 1
+                }
+            };
+        }
+        id
+    }
+
+    fn anonymous_layer(&self) -> LayerPath {
+        // Numbered here, made unique across sheets by `collect`. An escaped
+        // author name could start with this byte too, but not usefully.
+        Rc::new([format!("{ANONYMOUS}{}", self.sheet.layers.len()).into()])
+    }
+}
+
+fn layer_name(input: &mut Parser) -> Res<LayerPath> {
+    let mut path = vec![p::custom_ident(input)?];
+    while input
+        .try_parse(|i| match i.next_including_whitespace() {
+            Ok(Token::Delim('.')) => Ok(()),
+            _ => Err(()),
+        })
+        .is_ok()
+    {
+        path.push(p::custom_ident(input)?);
+        if path.len() > 32 {
+            return err();
+        }
+    }
+    Ok(path.into())
+}
+
+impl<'i> AtRuleParser<'i> for SheetParser<'_> {
+    type Prelude = AtRule;
+    type AtRule = ();
+    type Error = ();
+
+    fn parse_prelude(&mut self, name: CowRcStr<'i>, input: &mut Parser<'i>) -> Res<AtRule> {
+        let is = |s: &str| name.eq_ignore_ascii_case(s);
+        if is("media") {
+            return Ok(AtRule::Media(parse_list(input)));
+        }
+        if is("supports") {
+            return Ok(AtRule::Supports(supports_condition(input)?));
+        }
+        if is("layer") {
+            if input.is_exhausted() {
+                return Ok(AtRule::Layers(vec![]));
+            }
+            return Ok(AtRule::Layers(input.parse_comma_separated(layer_name)?));
+        }
+        if is("font-face") {
+            return Ok(AtRule::FontFace);
+        }
+        if is("keyframes") || is("-webkit-keyframes") {
+            if let Ok(s) = input.try_parse(|i| i.expect_string_cloned()) {
+                return Ok(AtRule::Keyframes((&*s).into()));
+            }
+            return Ok(AtRule::Keyframes(p::custom_ident(input)?));
+        }
+        if is("import") {
+            // Only valid before all other rules except `@layer` statements.
+            let first = self.sheet.rules.is_empty()
+                && self.sheet.font_faces.is_empty()
+                && self.sheet.keyframes.is_empty()
+                && self.sheet.conditions.len() == 1
+                && !self.nested;
+            if !first {
+                return err();
+            }
+            let raw = input.expect_url_or_string()?;
+            let url = p::Cx::probe(&self.builder.env, &Default::default()).url(&raw);
+            let layer = if p::try_word(input, "layer") {
+                Some(self.anonymous_layer())
+            } else {
+                input
+                    .try_parse(|i| -> Res<LayerPath> {
+                        i.expect_function_matching("layer")?;
+                        i.parse_nested_block(layer_name)
+                    })
+                    .ok()
+            };
+            let supported = match input.try_parse(|i| i.expect_function_matching("supports")) {
+                Ok(()) => input.parse_nested_block(|i| -> Res<bool> {
+                    if let Ok(b) = i.try_parse(supports_condition) {
+                        return Ok(b);
+                    }
+                    let start = i.position();
+                    while i.next().is_ok() {}
+                    let (n, v) = i.slice_from(start).split_once(':').unwrap_or(("", ""));
+                    Ok(crate::declarations::supports(n.trim(), v))
+                })?,
+                Err(_) => true,
+            };
+            let media = parse_list(input);
+            return Ok(AtRule::Import(
+                ImportRule {
+                    url,
+                    media,
+                    layer,
+                    layers_before: 0,
+                },
+                supported,
+            ));
+        }
+        err()
+    }
+
+    fn rule_without_block(&mut self, prelude: AtRule, _: &ParserState) -> Result<(), ()> {
+        match prelude {
+            AtRule::Import(mut rule, supported) => {
+                if let Some(l) = &rule.layer {
+                    self.layer(l);
+                }
+                rule.layers_before = self.sheet.layers.len();
+                if supported {
+                    self.sheet.imports.push(rule);
+                }
+                Ok(())
+            }
+            AtRule::Layers(names) if !names.is_empty() => {
+                for n in &names {
+                    self.layer(n);
+                }
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn parse_block(&mut self, prelude: AtRule, _: &ParserState, input: &mut Parser<'i>) -> Res<()> {
+        match prelude {
+            AtRule::Media(query) => {
+                self.sheet.conditions.push(MediaCondition {
+                    parent: self.condition,
+                    query,
+                });
+                let id = self.sheet.conditions.len() as u32 - 1;
+                self.rules(input, id, self.layer);
+            }
+            AtRule::Supports(true) => self.rules(input, self.condition, self.layer),
+            AtRule::Layers(names) => {
+                let path = match &names[..] {
+                    [] => self.anonymous_layer(),
+                    [one] => one.clone(),
+                    _ => return err(),
+                };
+                let id = self.layer(&path);
+                self.rules(input, self.condition, id);
+            }
+            AtRule::FontFace => {
+                let mut face = FontFace {
+                    weight: (400, 400),
+                    stretch: (1.0, 1.0),
+                    ..Default::default()
+                };
+                let env = self.builder.env.clone();
+                for _ in RuleBodyParser::new(
+                    input,
+                    &mut FontFaceParser {
+                        face: &mut face,
+                        env: &env,
+                    },
+                ) {}
+                if face.family.is_empty() || face.sources.is_empty() {
+                    return err();
+                }
+                self.sheet.font_faces.push((self.condition, face));
+            }
+            AtRule::Keyframes(name) => {
+                let mut frames = KeyframesParser {
+                    frames: vec![],
+                    builder: &mut self.builder,
+                };
+                for _ in RuleBodyParser::new(input, &mut frames) {}
+                let frames = frames.frames;
+                self.sheet
+                    .keyframes
+                    .push((self.condition, Keyframes { name, frames }));
+            }
+            AtRule::Supports(false) | AtRule::Import(..) => return err(),
+        }
+        Ok(())
+    }
+}
+
+impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
+    type Prelude = SelectorList<Selectors>;
+    type QualifiedRule = ();
+    type Error = ();
+
+    fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Res<Self::Prelude> {
+        parse_selectors(input)
+    }
+
+    fn parse_block(
+        &mut self,
+        selectors: Self::Prelude,
+        _: &ParserState,
+        input: &mut Parser<'i>,
+    ) -> Res<()> {
+        let block = parse_body(input, &mut self.builder);
+        if !block.is_empty() {
+            self.sheet.rules.push(StyleRule {
+                selectors,
+                block: Rc::new(block),
+                condition: self.condition,
+                layer: self.layer,
+            });
+        }
+        Ok(())
+    }
+}
+
+struct FontFaceParser<'a> {
+    face: &'a mut FontFace,
+    env: &'a Env,
+}
+
+impl<'i> DeclarationParser<'i> for FontFaceParser<'_> {
+    type Declaration = ();
+    type Error = ();
+
+    fn parse_value(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i>,
+        _: &ParserState,
+    ) -> Res<()> {
+        let text = Default::default();
+        let cx = p::Cx::probe(self.env, &text);
+        let is = |s: &str| name.eq_ignore_ascii_case(s);
+        let face = &mut *self.face;
+        if is("font-family") {
+            face.family = match input.try_parse(|i| i.expect_string_cloned()) {
+                Ok(s) => (&*s).into(),
+                Err(_) => {
+                    let mut s = input.expect_ident()?.to_string();
+                    while let Ok(more) = input.try_parse(|i| i.expect_ident_cloned()) {
+                        s.push(' ');
+                        s.push_str(&more);
+                    }
+                    s.into()
+                }
+            };
+        } else if is("src") {
+            // Skip sources that are not understood, keep the others.
+            face.sources = input.parse_comma_separated_ignoring_errors(|i| font_source(i, &cx));
+        } else if is("font-weight") {
+            if p::try_word(input, "auto") {
+                return Ok(());
+            }
+            let a = p::font_weight(input, &cx)?;
+            let b = input.try_parse(|i| p::font_weight(i, &cx)).unwrap_or(a);
+            face.weight = (a.min(b), a.max(b));
+        } else if is("font-stretch") || is("font-width") {
+            if p::try_word(input, "auto") {
+                return Ok(());
+            }
+            let a = p::font_stretch(input, &cx)?;
+            let b = input.try_parse(|i| p::font_stretch(i, &cx)).unwrap_or(a);
+            face.stretch = (a.min(b), a.max(b));
+        } else if is("font-style") {
+            face.style = Some(p::font_style(input, &cx)?);
+            while input.next().is_ok() {}
+        } else if is("font-display") {
+            face.display = input.expect_ident()?.to_ascii_lowercase().into();
+        } else if is("unicode-range") {
+            face.unicode_range = input.parse_comma_separated(|i| -> Res<(u32, u32)> {
+                let r = UnicodeRange::parse(i)?;
+                Ok((r.start, r.end))
+            })?;
+        } else {
+            return err();
+        }
+        Ok(())
+    }
+}
+
+fn font_source(input: &mut Parser, cx: &p::Cx) -> Res<FontSource> {
+    if let Ok(url) = input.try_parse(|i| i.expect_url()) {
+        let mut format = None;
+        while let Ok(name) = input.try_parse(|i| i.expect_function().cloned()) {
+            let value = input.parse_nested_block(|i| -> Res<Rc<str>> {
+                let v = i.expect_ident_or_string()?.to_ascii_lowercase().into();
+                while i.next().is_ok() {}
+                Ok(v)
+            })?;
+            if name.eq_ignore_ascii_case("format") {
+                format = Some(value);
+            }
+        }
+        return Ok(FontSource::Url {
+            url: cx.url(&url),
+            format,
+        });
+    }
+    input.expect_function_matching("local")?;
+    input.parse_nested_block(|i| {
+        let mut name = i.expect_ident_or_string()?.to_string();
+        while let Ok(more) = i.try_parse(|i| i.expect_ident_cloned()) {
+            name.push(' ');
+            name.push_str(&more);
+        }
+        Ok(FontSource::Local(name.into()))
+    })
+}
+
+impl<'i> AtRuleParser<'i> for FontFaceParser<'_> {
+    type Prelude = ();
+    type AtRule = ();
+    type Error = ();
+}
+impl<'i> QualifiedRuleParser<'i> for FontFaceParser<'_> {
+    type Prelude = ();
+    type QualifiedRule = ();
+    type Error = ();
+}
+impl RuleBodyItemParser<'_, (), ()> for FontFaceParser<'_> {
+    fn parse_declarations(&self) -> bool {
+        true
+    }
+    fn parse_qualified(&self) -> bool {
+        false
+    }
+}
+
+struct KeyframesParser<'a> {
+    frames: Vec<Keyframe>,
+    builder: &'a mut BlockBuilder,
+}
+
+impl<'i> QualifiedRuleParser<'i> for KeyframesParser<'_> {
+    type Prelude = Vec<f32>;
+    type QualifiedRule = ();
+    type Error = ();
+
+    fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Res<Vec<f32>> {
+        input.parse_comma_separated(|i| {
+            if p::try_word(i, "from") {
+                return Ok(0.0);
+            }
+            if p::try_word(i, "to") {
+                return Ok(1.0);
+            }
+            match i.expect_percentage()? {
+                v if (0.0..=1.0).contains(&v) => Ok(v),
+                _ => err(),
+            }
+        })
+    }
+
+    fn parse_block(
+        &mut self,
+        offsets: Vec<f32>,
+        _: &ParserState,
+        input: &mut Parser<'i>,
+    ) -> Res<()> {
+        let block = Rc::new(parse_body(input, self.builder));
+        self.frames.push(Keyframe { offsets, block });
+        Ok(())
+    }
+}
+impl<'i> AtRuleParser<'i> for KeyframesParser<'_> {
+    type Prelude = ();
+    type AtRule = ();
+    type Error = ();
+}
+impl<'i> DeclarationParser<'i> for KeyframesParser<'_> {
+    type Declaration = ();
+    type Error = ();
+}
+impl RuleBodyItemParser<'_, (), ()> for KeyframesParser<'_> {
+    fn parse_declarations(&self) -> bool {
+        false
+    }
+    fn parse_qualified(&self) -> bool {
+        true
+    }
+}

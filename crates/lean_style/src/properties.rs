@@ -1,0 +1,504 @@
+//! The property table: one row per longhand, from which the style groups,
+//! property ids and the typed declaration values are generated.
+
+use std::hash::Hasher;
+use std::rc::Rc;
+
+use cssparser::Parser;
+
+use crate::parse::{self as p, Cx, Res};
+use crate::values::*;
+use crate::vars::CustomProperties;
+
+macro_rules! longhands {
+    ($(
+        $(#[$gm:meta])*
+        $group:ident: $Group:ident, inherited = $inherited:literal {
+            $( $(#[$fm:meta])* $css:literal $field:ident: $ty:ty = $init:expr, $Id:ident, $parse:expr; )*
+        }
+    )*) => {
+        $(
+            $(#[$gm])*
+            #[derive(Clone, Debug, PartialEq)]
+            pub struct $Group { $( $(#[$fm])* #[doc = concat!("\n\nCSS: `", $css, "`.")] pub $field: $ty, )* }
+
+            impl Default for $Group {
+                fn default() -> Self { $Group { $($field: $init,)* } }
+            }
+
+            impl Field for $Group {
+                fn feed<H: Hasher>(&self, h: &mut H) { $(self.$field.feed(h);)* }
+                fn heap(&self) -> usize { 0 $(+ self.$field.heap())* }
+            }
+        )*
+
+        /// A longhand property.
+        #[allow(missing_docs)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum PropertyId { $($($Id,)*)* }
+
+        impl PropertyId {
+            /// Every longhand.
+            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)*];
+
+            /// The CSS name.
+            pub fn name(self) -> &'static str {
+                match self { $($(PropertyId::$Id => $css,)*)* }
+            }
+
+            /// Whether the property inherits by default.
+            pub fn inherited(self) -> bool {
+                match self { $($(PropertyId::$Id => $inherited,)*)* }
+            }
+        }
+
+        /// A computed value of one longhand.
+        #[derive(Clone, Debug, PartialEq)]
+        pub(crate) enum Value { $($($Id($ty),)*)* }
+
+        impl Value {
+            pub fn id(&self) -> PropertyId {
+                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* }
+            }
+        }
+
+        pub(crate) fn parse_longhand(id: PropertyId, input: &mut Parser, cx: &Cx) -> Res<Value> {
+            match id { $($(PropertyId::$Id => $parse(input, cx).map(Value::$Id),)*)* }
+        }
+
+        impl ComputedStyle {
+            /// Sets a longhand; leaves a group shared if nothing changes.
+            pub(crate) fn set(&mut self, value: &Value) {
+                match value { $($(Value::$Id(v) => {
+                    if self.$group.$field != *v { Rc::make_mut(&mut self.$group).$field = v.clone(); }
+                })*)* }
+            }
+
+            /// Copies a longhand from another style.
+            pub(crate) fn copy(&mut self, id: PropertyId, from: &ComputedStyle) {
+                match id { $($(PropertyId::$Id => {
+                    if self.$group.$field != from.$group.$field {
+                        Rc::make_mut(&mut self.$group).$field = from.$group.$field.clone();
+                    }
+                })*)* }
+            }
+        }
+    };
+}
+
+/// Fields without a CSS property use a name that no author can write.
+fn internal<T>(_: &mut Parser, _: &Cx) -> Res<T> {
+    p::err()
+}
+
+longhands! {
+    /// Inherited properties: font, text, list and table text settings.
+    text: TextStyle, inherited = true {
+        /// Text colour; also what `Color::Current` means.
+        "color" color: Rgba = Rgba::BLACK, Color, p::text_color;
+        /// Families in order of preference. Empty means the default font.
+        "font-family" font_family: List<FontFamily> = List::EMPTY, FontFamily, p::font_family;
+        /// In px.
+        "font-size" font_size: f32 = 16.0, FontSize, p::font_size;
+        /// 1 to 1000.
+        "font-weight" font_weight: u16 = 400, FontWeight, p::font_weight;
+        /// Slant.
+        "font-style" font_style: FontStyle = FontStyle::Normal, FontStyle, p::font_style;
+        /// Width as a fraction; 1.0 is normal.
+        "font-stretch" font_stretch: f32 = 1.0, FontStretch, p::font_stretch;
+        /// Small capitals.
+        "font-variant-caps" font_variant_caps: FontVariantCaps = FontVariantCaps::Normal, FontVariantCaps, p::font_variant_caps;
+        /// Line height.
+        "line-height" line_height: LineHeight = LineHeight::Normal, LineHeight, p::line_height;
+        /// Inline alignment.
+        "text-align" text_align: TextAlign = TextAlign::Start, TextAlign, p::text_align;
+        /// First-line indent; percentages refer to the containing block width.
+        "text-indent" text_indent: LengthPercentage = LengthPercentage::ZERO, TextIndent, p::text_indent;
+        /// Case conversion.
+        "text-transform" text_transform: TextTransform = TextTransform::None, TextTransform, p::text_transform;
+        /// Shadows, front to back.
+        "text-shadow" text_shadow: List<Shadow> = List::EMPTY, TextShadow, p::text_shadow;
+        /// White space handling and wrapping.
+        "white-space" white_space: WhiteSpace = WhiteSpace::Normal, WhiteSpace, p::white_space;
+        /// Break opportunities inside words.
+        "word-break" word_break: WordBreak = WordBreak::Normal, WordBreak, p::word_break;
+        /// Emergency breaks inside words.
+        "overflow-wrap" overflow_wrap: OverflowWrap = OverflowWrap::Normal, OverflowWrap, p::overflow_wrap;
+        /// Hyphenation.
+        "hyphens" hyphens: Hyphens = Hyphens::Manual, Hyphens, p::hyphens;
+        /// Extra px after each character.
+        "letter-spacing" letter_spacing: f32 = 0.0, LetterSpacing, p::spacing;
+        /// Extra px at each space.
+        "word-spacing" word_spacing: f32 = 0.0, WordSpacing, p::spacing;
+        /// Tab stops, in spaces.
+        "tab-size" tab_size: f32 = 8.0, TabSize, p::tab_size;
+        /// Marker style.
+        "list-style-type" list_style_type: ListStyleType = ListStyleType::Disc, ListStyleType, p::list_style_type;
+        /// Marker position.
+        "list-style-position" list_style_position: ListStylePosition = ListStylePosition::Outside, ListStylePosition, p::list_style_position;
+        /// Marker image URL.
+        "list-style-image" list_style_image: Option<Rc<str>> = None, ListStyleImage, p::url_or_none;
+        /// Table border model.
+        "border-collapse" border_collapse: BorderCollapse = BorderCollapse::Separate, BorderCollapse, p::border_collapse;
+        /// Gaps between table cells in the separate model.
+        "border-spacing" border_spacing: BorderSpacing = BorderSpacing { x: 0.0, y: 0.0 }, BorderSpacing, p::border_spacing;
+        /// Table caption position.
+        "caption-side" caption_side: CaptionSide = CaptionSide::Top, CaptionSide, p::caption_side;
+        /// Whether empty cells are painted.
+        "empty-cells" empty_cells: EmptyCells = EmptyCells::Show, EmptyCells, p::empty_cells;
+        /// Visibility.
+        "visibility" visibility: Visibility = Visibility::Visible, Visibility, p::visibility;
+        /// Mouse cursor.
+        "cursor" cursor: Cursor = Cursor::Auto, Cursor, p::cursor;
+        /// Base direction.
+        "direction" direction: Direction = Direction::Ltr, Direction, p::direction;
+        /// The font size came from a keyword (possibly scaled by `em`), so it
+        /// follows the smaller default of monospace fonts.
+        "-lean-size-from-keyword" size_from_keyword: bool = true, SizeFromKeyword, internal;
+    }
+
+    /// Box generation, size and position.
+    layout: BoxStyle, inherited = false {
+        /// Box type.
+        "display" display: Display = Display::Inline, Display, p::display;
+        /// Positioning scheme.
+        "position" position: Position = Position::Static, Position, p::position;
+        /// Float side.
+        "float" float: Float = Float::None, Float, p::float;
+        /// Clearance.
+        "clear" clear: Clear = Clear::None, Clear, p::clear;
+        /// What `width` and `height` measure.
+        "box-sizing" box_sizing: BoxSizing = BoxSizing::ContentBox, BoxSizing, p::box_sizing;
+        /// Width.
+        "width" width: Size = Size::Auto, Width, p::size;
+        /// Height.
+        "height" height: Size = Size::Auto, Height, p::size;
+        /// Minimum width.
+        "min-width" min_width: Size = Size::Auto, MinWidth, p::size;
+        /// Minimum height.
+        "min-height" min_height: Size = Size::Auto, MinHeight, p::size;
+        /// Maximum width; `Size::None` for no limit.
+        "max-width" max_width: Size = Size::None, MaxWidth, p::max_size;
+        /// Maximum height; `Size::None` for no limit.
+        "max-height" max_height: Size = Size::None, MaxHeight, p::max_size;
+        /// Margin.
+        "margin-top" margin_top: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginTop, p::length_or_auto;
+        /// Margin.
+        "margin-right" margin_right: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginRight, p::length_or_auto;
+        /// Margin.
+        "margin-bottom" margin_bottom: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginBottom, p::length_or_auto;
+        /// Margin.
+        "margin-left" margin_left: LengthOrAuto = LengthOrAuto::Length(LengthPercentage::ZERO), MarginLeft, p::length_or_auto;
+        /// Padding.
+        "padding-top" padding_top: LengthPercentage = LengthPercentage::ZERO, PaddingTop, p::positive;
+        /// Padding.
+        "padding-right" padding_right: LengthPercentage = LengthPercentage::ZERO, PaddingRight, p::positive;
+        /// Padding.
+        "padding-bottom" padding_bottom: LengthPercentage = LengthPercentage::ZERO, PaddingBottom, p::positive;
+        /// Padding.
+        "padding-left" padding_left: LengthPercentage = LengthPercentage::ZERO, PaddingLeft, p::positive;
+        /// Inset.
+        "top" top: LengthOrAuto = LengthOrAuto::Auto, Top, p::length_or_auto;
+        /// Inset.
+        "right" right: LengthOrAuto = LengthOrAuto::Auto, Right, p::length_or_auto;
+        /// Inset.
+        "bottom" bottom: LengthOrAuto = LengthOrAuto::Auto, Bottom, p::length_or_auto;
+        /// Inset.
+        "left" left: LengthOrAuto = LengthOrAuto::Auto, Left, p::length_or_auto;
+        /// Horizontal overflow. `Visible`/`Clip` never pair with a scrolling value.
+        "overflow-x" overflow_x: Overflow = Overflow::Visible, OverflowX, p::overflow;
+        /// Vertical overflow.
+        "overflow-y" overflow_y: Overflow = Overflow::Visible, OverflowY, p::overflow;
+        /// Stack level.
+        "z-index" z_index: ZIndex = ZIndex::Auto, ZIndex, p::z_index;
+        /// Alignment in the line or table cell.
+        "vertical-align" vertical_align: VerticalAlign = VerticalAlign::Baseline, VerticalAlign, p::vertical_align;
+        /// Table layout algorithm.
+        "table-layout" table_layout: TableLayout = TableLayout::Auto, TableLayout, p::table_layout;
+    }
+
+    /// Borders and backgrounds.
+    visual: VisualStyle, inherited = false {
+        /// Used width in px: 0 when the style is `none` or `hidden`.
+        "border-top-width" border_top_width: f32 = 0.0, BorderTopWidth, p::line_width;
+        /// Used width in px.
+        "border-right-width" border_right_width: f32 = 0.0, BorderRightWidth, p::line_width;
+        /// Used width in px.
+        "border-bottom-width" border_bottom_width: f32 = 0.0, BorderBottomWidth, p::line_width;
+        /// Used width in px.
+        "border-left-width" border_left_width: f32 = 0.0, BorderLeftWidth, p::line_width;
+        /// Border line.
+        "border-top-style" border_top_style: BorderStyle = BorderStyle::None, BorderTopStyle, p::border_style;
+        /// Border line.
+        "border-right-style" border_right_style: BorderStyle = BorderStyle::None, BorderRightStyle, p::border_style;
+        /// Border line.
+        "border-bottom-style" border_bottom_style: BorderStyle = BorderStyle::None, BorderBottomStyle, p::border_style;
+        /// Border line.
+        "border-left-style" border_left_style: BorderStyle = BorderStyle::None, BorderLeftStyle, p::border_style;
+        /// Border colour.
+        "border-top-color" border_top_color: Color = Color::Current, BorderTopColor, p::color;
+        /// Border colour.
+        "border-right-color" border_right_color: Color = Color::Current, BorderRightColor, p::color;
+        /// Border colour.
+        "border-bottom-color" border_bottom_color: Color = Color::Current, BorderBottomColor, p::color;
+        /// Border colour.
+        "border-left-color" border_left_color: Color = Color::Current, BorderLeftColor, p::color;
+        /// Corner.
+        "border-top-left-radius" border_top_left_radius: CornerRadius = SQUARE, BorderTopLeftRadius, p::corner_radius;
+        /// Corner.
+        "border-top-right-radius" border_top_right_radius: CornerRadius = SQUARE, BorderTopRightRadius, p::corner_radius;
+        /// Corner.
+        "border-bottom-right-radius" border_bottom_right_radius: CornerRadius = SQUARE, BorderBottomRightRadius, p::corner_radius;
+        /// Corner.
+        "border-bottom-left-radius" border_bottom_left_radius: CornerRadius = SQUARE, BorderBottomLeftRadius, p::corner_radius;
+        /// Background colour.
+        "background-color" background_color: Color = Color::TRANSPARENT, BackgroundColor, p::color;
+        /// Layers, top first. Empty means `none`. The other background lists
+        /// repeat to match its length; when empty they have the initial value.
+        "background-image" background_image: List<BackgroundImage> = List::EMPTY, BackgroundImage, p::background_image;
+        /// Initially `repeat`.
+        "background-repeat" background_repeat: List<BackgroundRepeat> = List::EMPTY, BackgroundRepeat, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_repeat);
+        /// Initially `0% 0%`.
+        "background-position" background_position: List<Position2D> = List::EMPTY, BackgroundPosition, |i: &mut Parser, c: &Cx| p::layers(i, c, p::position_2d);
+        /// Initially `auto auto`.
+        "background-size" background_size: List<BackgroundSize> = List::EMPTY, BackgroundSize, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_size);
+        /// Initially `scroll`.
+        "background-attachment" background_attachment: List<BackgroundAttachment> = List::EMPTY, BackgroundAttachment, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_attachment);
+        /// Initially `padding-box`.
+        "background-origin" background_origin: List<BackgroundBox> = List::EMPTY, BackgroundOrigin, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_box);
+        /// Initially `border-box`.
+        "background-clip" background_clip: List<BackgroundBox> = List::EMPTY, BackgroundClip, |i: &mut Parser, c: &Cx| p::layers(i, c, p::background_box);
+    }
+
+    /// Everything most elements leave at its initial value.
+    rare: RareStyle, inherited = false {
+        /// 0.0 to 1.0.
+        "opacity" opacity: f32 = 1.0, Opacity, p::opacity;
+        /// Lines drawn on this box's text; layout propagates them to descendants.
+        "text-decoration-line" text_decoration_line: TextDecorationLine = TextDecorationLine::default(), TextDecorationLine, p::text_decoration_line;
+        /// Line style.
+        "text-decoration-style" text_decoration_style: TextDecorationStyle = TextDecorationStyle::Solid, TextDecorationStyle, p::text_decoration_style;
+        /// Line colour.
+        "text-decoration-color" text_decoration_color: Color = Color::Current, TextDecorationColor, p::color;
+        /// Line thickness in px; `None` is automatic.
+        "text-decoration-thickness" text_decoration_thickness: Option<f32> = None, TextDecorationThickness, p::thickness;
+        /// Overflowing line ends.
+        "text-overflow" text_overflow: TextOverflow = TextOverflow::Clip, TextOverflow, p::text_overflow;
+        /// Lines shown before clamping.
+        "-webkit-line-clamp" line_clamp: Option<u32> = None, LineClamp, p::optional_count;
+        /// Main axis.
+        "flex-direction" flex_direction: FlexDirection = FlexDirection::Row, FlexDirection, p::flex_direction;
+        /// Wrapping.
+        "flex-wrap" flex_wrap: FlexWrap = FlexWrap::Nowrap, FlexWrap, p::flex_wrap;
+        /// Grow factor.
+        "flex-grow" flex_grow: f32 = 0.0, FlexGrow, p::positive_number;
+        /// Shrink factor.
+        "flex-shrink" flex_shrink: f32 = 1.0, FlexShrink, p::positive_number;
+        /// Base size.
+        "flex-basis" flex_basis: FlexBasis = FlexBasis::Auto, FlexBasis, p::flex_basis;
+        /// Main-axis distribution.
+        "justify-content" justify_content: Align = Align::Normal, JustifyContent, p::align_content;
+        /// Default `justify-self` of the children.
+        "justify-items" justify_items: Align = Align::Normal, JustifyItems, p::align_items;
+        /// Inline-axis alignment in the grid area.
+        "justify-self" justify_self: Align = Align::Auto, JustifySelf, p::align_self;
+        /// Cross-axis distribution of lines.
+        "align-content" align_content: Align = Align::Normal, AlignContent, p::align_content;
+        /// Default `align-self` of the children.
+        "align-items" align_items: Align = Align::Normal, AlignItems, p::align_items;
+        /// Cross-axis alignment.
+        "align-self" align_self: Align = Align::Auto, AlignSelf, p::align_self;
+        /// Order among siblings.
+        "order" order: i32 = 0, Order, p::integer;
+        /// Gap between rows.
+        "row-gap" row_gap: LengthPercentage = LengthPercentage::ZERO, RowGap, p::gap;
+        /// Gap between columns.
+        "column-gap" column_gap: LengthPercentage = LengthPercentage::ZERO, ColumnGap, p::gap;
+        /// Column tracks; empty is `none`.
+        "grid-template-columns" grid_template_columns: List<GridTrack> = List::EMPTY, GridTemplateColumns, p::grid_template;
+        /// Row tracks; empty is `none`.
+        "grid-template-rows" grid_template_rows: List<GridTrack> = List::EMPTY, GridTemplateRows, p::grid_template;
+        /// Named areas.
+        "grid-template-areas" grid_template_areas: Option<Rc<GridAreas>> = None, GridTemplateAreas, p::grid_areas;
+        /// Implicit columns; empty is `auto`.
+        "grid-auto-columns" grid_auto_columns: List<TrackSize> = List::EMPTY, GridAutoColumns, p::grid_auto_tracks;
+        /// Implicit rows; empty is `auto`.
+        "grid-auto-rows" grid_auto_rows: List<TrackSize> = List::EMPTY, GridAutoRows, p::grid_auto_tracks;
+        /// Auto-placement.
+        "grid-auto-flow" grid_auto_flow: GridAutoFlow = GridAutoFlow { column: false, dense: false }, GridAutoFlow, p::grid_auto_flow;
+        /// Placement.
+        "grid-row-start" grid_row_start: GridLine = GridLine::Auto, GridRowStart, p::grid_line;
+        /// Placement.
+        "grid-row-end" grid_row_end: GridLine = GridLine::Auto, GridRowEnd, p::grid_line;
+        /// Placement.
+        "grid-column-start" grid_column_start: GridLine = GridLine::Auto, GridColumnStart, p::grid_line;
+        /// Placement.
+        "grid-column-end" grid_column_end: GridLine = GridLine::Auto, GridColumnEnd, p::grid_line;
+        /// Multi-column count.
+        "column-count" column_count: Option<u32> = None, ColumnCount, p::optional_count;
+        /// Multi-column width in px.
+        "column-width" column_width: Option<f32> = None, ColumnWidth, p::column_width;
+        /// Applied left to right; empty is `none`.
+        "transform" transform: List<TransformOp> = List::EMPTY, Transform, p::transform;
+        /// Relative to the border box.
+        "transform-origin" transform_origin: Position2D = CENTER, TransformOrigin, p::transform_origin;
+        /// Shadows, front to back.
+        "box-shadow" box_shadow: List<Shadow> = List::EMPTY, BoxShadow, p::box_shadow;
+        /// Used width in px: 0 when the style is `none`.
+        "outline-width" outline_width: f32 = 0.0, OutlineWidth, p::line_width;
+        /// Outline line.
+        "outline-style" outline_style: BorderStyle = BorderStyle::None, OutlineStyle, p::border_style;
+        /// Outline colour.
+        "outline-color" outline_color: Color = Color::Current, OutlineColor, p::color;
+        /// Gap between border and outline.
+        "outline-offset" outline_offset: f32 = 0.0, OutlineOffset, p::length;
+        /// Generated content of `::before` and `::after`.
+        "content" content: Content = Content::Normal, Content, p::content;
+        /// Counters to create.
+        "counter-reset" counter_reset: List<CounterChange> = List::EMPTY, CounterReset, p::counter_reset;
+        /// Counters to change.
+        "counter-increment" counter_increment: List<CounterChange> = List::EMPTY, CounterIncrement, p::counter_increment;
+        /// Preferred ratio.
+        "aspect-ratio" aspect_ratio: AspectRatio = AspectRatio { auto: true, ratio: None }, AspectRatio, p::aspect_ratio;
+        /// How replaced content fills its box.
+        "object-fit" object_fit: ObjectFit = ObjectFit::Fill, ObjectFit, p::object_fit;
+        /// Where replaced content sits in its box.
+        "object-position" object_position: Position2D = CENTER, ObjectPosition, p::position_2d;
+        /// Clip rectangle of absolutely positioned boxes.
+        "clip" clip: Option<ClipRect> = None, Clip, p::clip_rect;
+        /// Native look of form controls.
+        "appearance" appearance: Appearance = Appearance::None, Appearance, p::appearance;
+    }
+}
+
+const SQUARE: CornerRadius = CornerRadius {
+    x: LengthPercentage::ZERO,
+    y: LengthPercentage::ZERO,
+};
+const CENTER: Position2D = Position2D {
+    x: LengthPercentage::Percent(0.5),
+    y: LengthPercentage::Percent(0.5),
+};
+
+/// The computed values of an element, in four shared groups.
+///
+/// Read values as `style.layout.display` or `style.text.font_size`. Groups with
+/// equal content are the same allocation within one [`StyleMap`](crate::StyleMap).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputedStyle {
+    /// Inherited properties.
+    pub text: Rc<TextStyle>,
+    /// Box generation, size and position.
+    pub layout: Rc<BoxStyle>,
+    /// Borders and backgrounds.
+    pub visual: Rc<VisualStyle>,
+    /// Flex, grid, effects and other rarely set properties.
+    pub rare: Rc<RareStyle>,
+    pub(crate) custom: Option<Rc<CustomProperties>>,
+}
+
+impl Default for ComputedStyle {
+    /// Initial values for every property.
+    fn default() -> Self {
+        ComputedStyle {
+            text: Default::default(),
+            layout: Default::default(),
+            visual: Default::default(),
+            rare: Default::default(),
+            custom: None,
+        }
+    }
+}
+
+impl ComputedStyle {
+    /// The value of a custom property (`--name`, with the dashes).
+    pub fn custom_property(&self, name: &str) -> Option<&str> {
+        self.custom.as_ref()?.get(name).map(|v| &**v)
+    }
+
+    /// Style for an anonymous box inside this one: inherited values from
+    /// here, initial values otherwise, with the given `display`.
+    pub fn anonymous_child(&self, display: Display) -> ComputedStyle {
+        ComputedStyle {
+            text: self.text.clone(),
+            layout: Rc::new(BoxStyle {
+                display,
+                ..Default::default()
+            }),
+            custom: self.custom.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The four margins.
+    pub fn margin(&self) -> Sides<&LengthOrAuto> {
+        let l = &*self.layout;
+        Sides {
+            top: &l.margin_top,
+            right: &l.margin_right,
+            bottom: &l.margin_bottom,
+            left: &l.margin_left,
+        }
+    }
+
+    /// The four paddings.
+    pub fn padding(&self) -> Sides<&LengthPercentage> {
+        let l = &*self.layout;
+        Sides {
+            top: &l.padding_top,
+            right: &l.padding_right,
+            bottom: &l.padding_bottom,
+            left: &l.padding_left,
+        }
+    }
+
+    /// `top`, `right`, `bottom`, `left`.
+    pub fn inset(&self) -> Sides<&LengthOrAuto> {
+        let l = &*self.layout;
+        Sides {
+            top: &l.top,
+            right: &l.right,
+            bottom: &l.bottom,
+            left: &l.left,
+        }
+    }
+
+    /// Used border widths in px.
+    pub fn border_width(&self) -> Sides<f32> {
+        let v = &*self.visual;
+        Sides {
+            top: v.border_top_width,
+            right: v.border_right_width,
+            bottom: v.border_bottom_width,
+            left: v.border_left_width,
+        }
+    }
+
+    /// Border line styles.
+    pub fn border_style(&self) -> Sides<BorderStyle> {
+        let v = &*self.visual;
+        Sides {
+            top: v.border_top_style,
+            right: v.border_right_style,
+            bottom: v.border_bottom_style,
+            left: v.border_left_style,
+        }
+    }
+
+    /// Border colours with `currentcolor` resolved.
+    pub fn border_color(&self) -> Sides<Rgba> {
+        let (v, c) = (&*self.visual, self.text.color);
+        Sides {
+            top: v.border_top_color.resolve(c),
+            right: v.border_right_color.resolve(c),
+            bottom: v.border_bottom_color.resolve(c),
+            left: v.border_left_color.resolve(c),
+        }
+    }
+
+    /// The background colour with `currentcolor` resolved.
+    pub fn background_color(&self) -> Rgba {
+        self.visual.background_color.resolve(self.text.color)
+    }
+}

@@ -1,0 +1,930 @@
+//! Computed value types. Lengths are CSS px; percentages are fractions
+//! (`50%` is `0.5`) and stay unresolved until layout knows the basis.
+
+use std::hash::{Hash, Hasher};
+use std::mem::{discriminant, size_of};
+use std::ops::Deref;
+use std::rc::Rc;
+
+/// What a style field needs so that equal groups can be shared: a hash that
+/// agrees with `==`, and the heap bytes it holds.
+///
+/// Rare compound values hash only a summary; equality still decides.
+pub(crate) trait Field {
+    fn feed<H: Hasher>(&self, h: &mut H);
+    fn heap(&self) -> usize {
+        0
+    }
+}
+
+impl Field for f32 {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        // `+ 0.0` turns -0.0 into 0.0, which compares equal to it.
+        (self + 0.0).to_bits().hash(h)
+    }
+}
+
+macro_rules! hash_fields {
+    ($($t:ty),*) => {$(impl Field for $t {
+        fn feed<H: Hasher>(&self, h: &mut H) { self.hash(h) }
+    })*};
+}
+hash_fields!(bool, u16, u32, i32);
+
+macro_rules! summary_fields {
+    ($($t:ty),* $(,)?) => {$(impl Field for $t {
+        fn feed<H: Hasher>(&self, h: &mut H) { discriminant(self).hash(h) }
+    })*};
+}
+
+impl Field for Rc<str> {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.hash(h)
+    }
+    fn heap(&self) -> usize {
+        self.len() + 16
+    }
+}
+
+impl<T: Field> Field for Option<T> {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.is_some().hash(h);
+        if let Some(v) = self {
+            v.feed(h)
+        }
+    }
+    fn heap(&self) -> usize {
+        self.as_ref().map_or(0, Field::heap)
+    }
+}
+
+/// An immutable shared list. Cloning copies a pointer. Dereferences to a slice.
+#[derive(Debug, PartialEq)]
+pub struct List<T>(Option<Rc<[T]>>);
+
+impl<T> Clone for List<T> {
+    fn clone(&self) -> Self {
+        List(self.0.clone())
+    }
+}
+
+impl<T> List<T> {
+    /// The empty list; does not allocate.
+    pub const EMPTY: List<T> = List(None);
+}
+
+impl<T> From<Vec<T>> for List<T> {
+    fn from(v: Vec<T>) -> Self {
+        List((!v.is_empty()).then(|| v.into()))
+    }
+}
+
+impl<T> Deref for List<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+}
+
+impl<T: Field> Field for List<T> {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.len().hash(h);
+        self.iter().for_each(|v| v.feed(h))
+    }
+    fn heap(&self) -> usize {
+        match &self.0 {
+            None => 0,
+            Some(v) => 16 + v.len() * size_of::<T>() + v.iter().map(Field::heap).sum::<usize>(),
+        }
+    }
+}
+
+macro_rules! keywords {
+    ($($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident = $s:literal $(| $alias:literal)*,)+ })*) => {$(
+        $(#[$m])*
+        #[allow(missing_docs)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum $name { $($(#[$vm])* $v,)+ }
+
+        impl $name {
+            pub(crate) fn from_keyword(s: &str) -> Option<Self> {
+                $(if s.eq_ignore_ascii_case($s) $(|| s.eq_ignore_ascii_case($alias))* {
+                    return Some($name::$v);
+                })+
+                None
+            }
+            /// The CSS keyword.
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$v => $s,)+ }
+            }
+        }
+        impl Field for $name {
+            fn feed<H: Hasher>(&self, h: &mut H) { self.hash(h) }
+        }
+    )*};
+}
+
+keywords! {
+    /// `display`. Values are already blockified for the root, floats,
+    /// absolutely positioned boxes and flex/grid items.
+    Display {
+        None = "none",
+        Contents = "contents",
+        Block = "block" | "-webkit-box",
+        FlowRoot = "flow-root",
+        Inline = "inline" | "ruby" | "math",
+        InlineBlock = "inline-block" | "-webkit-inline-box",
+        ListItem = "list-item",
+        Flex = "flex" | "-webkit-flex",
+        InlineFlex = "inline-flex" | "-webkit-inline-flex",
+        Grid = "grid",
+        InlineGrid = "inline-grid",
+        Table = "table",
+        InlineTable = "inline-table",
+        TableRowGroup = "table-row-group",
+        TableHeaderGroup = "table-header-group",
+        TableFooterGroup = "table-footer-group",
+        TableRow = "table-row",
+        TableCell = "table-cell",
+        TableColumnGroup = "table-column-group",
+        TableColumn = "table-column",
+        TableCaption = "table-caption",
+    }
+    /// `position`.
+    Position {
+        Static = "static",
+        Relative = "relative",
+        Absolute = "absolute",
+        Fixed = "fixed",
+        Sticky = "sticky" | "-webkit-sticky",
+    }
+    /// `float`. `None` when the box is absolutely positioned.
+    Float { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end", }
+    /// `clear`.
+    Clear { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end", Both = "both", }
+    /// `box-sizing`.
+    BoxSizing { ContentBox = "content-box", BorderBox = "border-box", }
+    /// `overflow-x`, `overflow-y`.
+    Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" | "overlay", }
+    /// `table-layout`.
+    TableLayout { Auto = "auto", Fixed = "fixed", }
+    /// `border-*-style` and `outline-style`.
+    BorderStyle {
+        None = "none", Hidden = "hidden", Dotted = "dotted", Dashed = "dashed", Solid = "solid" | "auto",
+        Double = "double", Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset",
+    }
+    /// One axis of `background-repeat`.
+    RepeatMode { Repeat = "repeat", NoRepeat = "no-repeat", Space = "space", Round = "round", }
+    /// `background-attachment`.
+    BackgroundAttachment { Scroll = "scroll", Fixed = "fixed", Local = "local", }
+    /// `background-origin` and `background-clip`.
+    BackgroundBox { BorderBox = "border-box", PaddingBox = "padding-box", ContentBox = "content-box", Text = "text", }
+    /// `font-style`.
+    FontStyle { Normal = "normal", Italic = "italic", Oblique = "oblique", }
+    /// `font-variant-caps` (only small capitals are distinguished).
+    FontVariantCaps { Normal = "normal", SmallCaps = "small-caps" | "all-small-caps", }
+    /// `text-align`. The `Legacy*` values come from `<center>` and the `align`
+    /// attribute of block elements: like `Left`/`Center`/`Right` for lines,
+    /// and they also align block-level children (such as tables) in the
+    /// containing block.
+    TextAlign {
+        Start = "start", End = "end", Left = "left", Right = "right", Center = "center",
+        Justify = "justify" | "justify-all",
+        LegacyLeft = "-webkit-left" | "-moz-left",
+        LegacyCenter = "-webkit-center" | "-moz-center",
+        LegacyRight = "-webkit-right" | "-moz-right",
+    }
+    /// `text-transform`.
+    TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize", }
+    /// `white-space`.
+    WhiteSpace {
+        Normal = "normal", Nowrap = "nowrap", Pre = "pre",
+        PreWrap = "pre-wrap" | "-moz-pre-wrap", PreLine = "pre-line", BreakSpaces = "break-spaces",
+    }
+    /// `word-break`.
+    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word", }
+    /// `overflow-wrap`.
+    OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere", }
+    /// `hyphens`.
+    Hyphens { None = "none", Manual = "manual", Auto = "auto", }
+    /// `list-style-position`.
+    ListStylePosition { Outside = "outside", Inside = "inside", }
+    /// `border-collapse`.
+    BorderCollapse { Separate = "separate", Collapse = "collapse", }
+    /// `caption-side`.
+    CaptionSide { Top = "top", Bottom = "bottom", }
+    /// `empty-cells`.
+    EmptyCells { Show = "show", Hide = "hide", }
+    /// `visibility`.
+    Visibility { Visible = "visible", Hidden = "hidden", Collapse = "collapse", }
+    /// `direction`.
+    Direction { Ltr = "ltr", Rtl = "rtl", }
+    /// `cursor` (images are dropped; the fallback keyword is kept).
+    Cursor {
+        Auto = "auto", Default = "default", None = "none", ContextMenu = "context-menu", Help = "help",
+        Pointer = "pointer" | "hand", Progress = "progress", Wait = "wait", Cell = "cell", Crosshair = "crosshair",
+        Text = "text", VerticalText = "vertical-text", Alias = "alias", Copy = "copy", Move = "move",
+        NoDrop = "no-drop", NotAllowed = "not-allowed", Grab = "grab" | "-webkit-grab",
+        Grabbing = "grabbing" | "-webkit-grabbing",
+        EResize = "e-resize", NResize = "n-resize", NeResize = "ne-resize", NwResize = "nw-resize",
+        SResize = "s-resize", SeResize = "se-resize", SwResize = "sw-resize", WResize = "w-resize",
+        EwResize = "ew-resize", NsResize = "ns-resize", NeswResize = "nesw-resize", NwseResize = "nwse-resize",
+        ColResize = "col-resize", RowResize = "row-resize", AllScroll = "all-scroll",
+        ZoomIn = "zoom-in", ZoomOut = "zoom-out",
+    }
+    /// `text-decoration-style`.
+    TextDecorationStyle { Solid = "solid", Double = "double", Dotted = "dotted", Dashed = "dashed", Wavy = "wavy", }
+    /// `text-overflow`.
+    TextOverflow { Clip = "clip", Ellipsis = "ellipsis", }
+    /// `flex-direction`.
+    FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse", }
+    /// `flex-wrap`.
+    FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse", }
+    /// Values of the `align-*` and `justify-*` properties. `Auto` occurs only
+    /// for `*-self`, the `Space*` values only for `*-content`.
+    Align {
+        Auto = "auto", Normal = "normal", Stretch = "stretch", Start = "start", End = "end",
+        FlexStart = "flex-start", FlexEnd = "flex-end", SelfStart = "self-start", SelfEnd = "self-end",
+        Center = "center", Left = "left", Right = "right", Baseline = "baseline", LastBaseline = "last baseline",
+        SpaceBetween = "space-between", SpaceAround = "space-around", SpaceEvenly = "space-evenly",
+    }
+    /// `object-fit`.
+    ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
+    /// `appearance`: whether form controls keep their native look.
+    Appearance { Auto = "auto", None = "none", }
+}
+
+impl Display {
+    /// True for boxes that sit in a line: `inline` and the `inline-*` values.
+    pub fn is_inline_level(self) -> bool {
+        use Display::*;
+        matches!(
+            self,
+            Inline | InlineBlock | InlineFlex | InlineGrid | InlineTable
+        )
+    }
+
+    /// The block-level equivalent (CSS Display 3, "blockification").
+    pub(crate) fn blockified(self) -> Display {
+        use Display::*;
+        match self {
+            Inline | InlineBlock | TableRowGroup | TableHeaderGroup | TableFooterGroup
+            | TableRow | TableCell | TableColumnGroup | TableColumn | TableCaption => Block,
+            InlineFlex => Flex,
+            InlineGrid => Grid,
+            InlineTable => Table,
+            other => other,
+        }
+    }
+
+    pub(crate) fn blockifies_children(self) -> bool {
+        use Display::*;
+        matches!(self, Flex | InlineFlex | Grid | InlineGrid)
+    }
+}
+
+/// A calculation that still needs a percentage basis.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalcNode {
+    /// `px + percent * basis`.
+    Linear {
+        /// Absolute part.
+        px: f32,
+        /// Percentage part, as a fraction.
+        percent: f32,
+    },
+    /// Sum of the terms.
+    Sum(Vec<CalcNode>),
+    /// A term times a factor.
+    Scale(f32, Box<CalcNode>),
+    /// `min()`.
+    Min(Vec<CalcNode>),
+    /// `max()`.
+    Max(Vec<CalcNode>),
+}
+
+impl CalcNode {
+    /// The value for a percentage basis in px.
+    pub fn resolve(&self, basis: f32) -> f32 {
+        match self {
+            CalcNode::Linear { px, percent } => px + percent * basis,
+            CalcNode::Sum(v) => v.iter().map(|n| n.resolve(basis)).sum(),
+            CalcNode::Scale(f, n) => f * n.resolve(basis),
+            CalcNode::Min(v) => v
+                .iter()
+                .map(|n| n.resolve(basis))
+                .fold(f32::INFINITY, f32::min),
+            CalcNode::Max(v) => v
+                .iter()
+                .map(|n| n.resolve(basis))
+                .fold(f32::NEG_INFINITY, f32::max),
+        }
+    }
+}
+
+/// A length, a percentage, or a calculation mixing both.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LengthPercentage {
+    /// CSS px.
+    Px(f32),
+    /// A fraction of the property's basis: `50%` is `0.5`.
+    Percent(f32),
+    /// Anything that mixes the two.
+    Calc(Rc<CalcNode>),
+}
+
+impl LengthPercentage {
+    /// Zero px.
+    pub const ZERO: LengthPercentage = LengthPercentage::Px(0.0);
+
+    /// The value in px for a percentage basis in px. `calc()` results are not
+    /// clamped; clamp at zero where the property does not allow negatives.
+    pub fn resolve(&self, basis: f32) -> f32 {
+        match self {
+            LengthPercentage::Px(v) => *v,
+            LengthPercentage::Percent(p) => p * basis,
+            LengthPercentage::Calc(n) => n.resolve(basis),
+        }
+    }
+
+    /// The px value, if it does not depend on a basis.
+    pub fn to_px(&self) -> Option<f32> {
+        match self {
+            LengthPercentage::Px(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// True if a percentage is involved.
+    pub fn has_percent(&self) -> bool {
+        !matches!(self, LengthPercentage::Px(_))
+    }
+}
+
+impl Field for LengthPercentage {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        discriminant(self).hash(h);
+        match self {
+            LengthPercentage::Px(v) | LengthPercentage::Percent(v) => v.feed(h),
+            LengthPercentage::Calc(_) => {}
+        }
+    }
+    fn heap(&self) -> usize {
+        match self {
+            LengthPercentage::Calc(_) => 16 + size_of::<CalcNode>(),
+            _ => 0,
+        }
+    }
+}
+
+/// `auto` or a length: margins and insets.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LengthOrAuto {
+    /// `auto`.
+    Auto,
+    /// A length or percentage.
+    Length(LengthPercentage),
+}
+
+impl LengthOrAuto {
+    /// The px value for a basis, or `None` for `auto`.
+    pub fn resolve(&self, basis: f32) -> Option<f32> {
+        match self {
+            LengthOrAuto::Auto => None,
+            LengthOrAuto::Length(l) => Some(l.resolve(basis)),
+        }
+    }
+}
+
+impl Field for LengthOrAuto {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        discriminant(self).hash(h);
+        if let LengthOrAuto::Length(l) = self {
+            l.feed(h)
+        }
+    }
+}
+
+/// `width`, `height` and their `min-`/`max-` forms.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Size {
+    /// `auto` (never for `max-*`).
+    Auto,
+    /// `none` (only for `max-*`).
+    None,
+    /// A length or percentage.
+    Length(LengthPercentage),
+    /// `min-content`.
+    MinContent,
+    /// `max-content`.
+    MaxContent,
+    /// `fit-content`.
+    FitContent,
+    /// `stretch`, `-webkit-fill-available`.
+    Stretch,
+}
+
+impl Size {
+    /// The px value for a basis, if this is a length or percentage.
+    pub fn resolve(&self, basis: f32) -> Option<f32> {
+        match self {
+            Size::Length(l) => Some(l.resolve(basis)),
+            _ => None,
+        }
+    }
+}
+
+impl Field for Size {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        discriminant(self).hash(h);
+        if let Size::Length(l) = self {
+            l.feed(h)
+        }
+    }
+}
+
+/// `flex-basis`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlexBasis {
+    /// `auto`: use `width`/`height`.
+    Auto,
+    /// `content` and the intrinsic size keywords.
+    Content,
+    /// A length or percentage.
+    Length(LengthPercentage),
+}
+
+/// `z-index`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ZIndex {
+    /// `auto`.
+    Auto,
+    /// A stack level.
+    Index(i32),
+}
+
+/// `vertical-align`.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub enum VerticalAlign {
+    Baseline,
+    Sub,
+    Super,
+    Top,
+    TextTop,
+    Middle,
+    Bottom,
+    TextBottom,
+    /// Raised by a length; percentages refer to the line height.
+    Length(LengthPercentage),
+}
+
+/// `line-height`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineHeight {
+    /// Use the font's metrics.
+    Normal,
+    /// A multiple of the font size.
+    Number(f32),
+    /// Absolute.
+    Px(f32),
+}
+
+/// An sRGB colour, 8 bits per channel, not premultiplied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    /// Opaque black.
+    pub const BLACK: Rgba = Rgba::rgb(0, 0, 0);
+    /// Fully transparent.
+    pub const TRANSPARENT: Rgba = Rgba {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+
+    /// An opaque colour.
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+        Rgba { r, g, b, a: 255 }
+    }
+}
+
+/// A colour that may refer to the element's `color`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Color {
+    /// `currentcolor`.
+    Current,
+    /// A fixed colour.
+    Rgba(Rgba),
+}
+
+impl Color {
+    /// `transparent`.
+    pub const TRANSPARENT: Color = Color::Rgba(Rgba::TRANSPARENT);
+
+    /// The colour to paint, given the element's `text.color`.
+    pub fn resolve(self, current: Rgba) -> Rgba {
+        match self {
+            Color::Current => current,
+            Color::Rgba(c) => c,
+        }
+    }
+}
+
+/// One `font-family` entry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum FontFamily {
+    /// A family name, as written.
+    Named(Rc<str>),
+    Serif,
+    SansSerif,
+    Monospace,
+    Cursive,
+    Fantasy,
+    SystemUi,
+    Emoji,
+    Math,
+}
+
+/// `list-style-type`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub enum ListStyleType {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    DecimalLeadingZero,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+    LowerGreek,
+    DisclosureOpen,
+    DisclosureClosed,
+    /// A literal marker string.
+    String(Rc<str>),
+    /// Another counter style name; render it as decimal.
+    Named(Rc<str>),
+}
+
+/// `border-spacing`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorderSpacing {
+    /// Between columns.
+    pub x: f32,
+    /// Between rows.
+    pub y: f32,
+}
+
+/// A corner of `border-*-radius`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CornerRadius {
+    /// Horizontal radius; percentages refer to the border box width.
+    pub x: LengthPercentage,
+    /// Vertical radius; percentages refer to the border box height.
+    pub y: LengthPercentage,
+}
+
+/// A 2D position: `background-position`, `object-position`, `transform-origin`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Position2D {
+    /// From the left.
+    pub x: LengthPercentage,
+    /// From the top.
+    pub y: LengthPercentage,
+}
+
+/// `background-size`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackgroundSize {
+    /// `cover`.
+    Cover,
+    /// `contain`.
+    Contain,
+    /// Width and height.
+    Size(LengthOrAuto, LengthOrAuto),
+}
+
+/// `background-repeat`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BackgroundRepeat {
+    /// Horizontal.
+    pub x: RepeatMode,
+    /// Vertical.
+    pub y: RepeatMode,
+}
+
+/// A layer of `background-image`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BackgroundImage {
+    /// `none`.
+    None,
+    /// An absolute URL.
+    Url(Rc<str>),
+    /// `linear-gradient()` and `repeating-linear-gradient()`.
+    LinearGradient(Rc<LinearGradient>),
+    /// A valid image type that is not implemented yet (radial and conic
+    /// gradients); paint nothing.
+    Unsupported,
+}
+
+/// Direction of a linear gradient.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientDirection {
+    /// Clockwise from "to top", in degrees.
+    Angle(f32),
+    /// Towards a corner: `(right, bottom)`.
+    Corner(bool, bool),
+}
+
+/// A colour stop.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorStop {
+    /// The colour.
+    pub color: Color,
+    /// Position on the gradient line, if given.
+    pub position: Option<LengthPercentage>,
+}
+
+/// `linear-gradient()`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearGradient {
+    /// Direction.
+    pub direction: GradientDirection,
+    /// At least two stops.
+    pub stops: Vec<ColorStop>,
+    /// `repeating-linear-gradient()`.
+    pub repeating: bool,
+}
+
+/// A `box-shadow` or `text-shadow` (which has no spread and is never inset).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub struct Shadow {
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub spread: f32,
+    pub color: Color,
+    pub inset: bool,
+}
+
+/// `text-decoration-line`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct TextDecorationLine {
+    pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
+}
+
+/// A 2D transform function; 3D functions are reduced to their 2D part.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransformOp {
+    /// `matrix(a, b, c, d, e, f)`.
+    Matrix([f32; 6]),
+    /// Percentages refer to the reference box.
+    Translate(LengthPercentage, LengthPercentage),
+    /// Factors for x and y.
+    Scale(f32, f32),
+    /// Degrees, clockwise.
+    Rotate(f32),
+    /// Degrees for x and y.
+    Skew(f32, f32),
+}
+
+/// `aspect-ratio`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AspectRatio {
+    /// `auto` is present: replaced elements prefer their natural ratio.
+    pub auto: bool,
+    /// Width divided by height.
+    pub ratio: Option<f32>,
+}
+
+/// `clip: rect(top, right, bottom, left)`, offsets from the border box's
+/// top-left corner; `Auto` is the matching edge.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub struct ClipRect {
+    pub top: LengthOrAuto,
+    pub right: LengthOrAuto,
+    pub bottom: LengthOrAuto,
+    pub left: LengthOrAuto,
+}
+
+/// `content`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    /// `normal`: no box for `::before`/`::after`.
+    Normal,
+    /// `none`.
+    None,
+    /// The parts to concatenate; may be a single empty string.
+    Items(Rc<[ContentItem]>),
+}
+
+/// A part of `content`.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub enum ContentItem {
+    String(Rc<str>),
+    /// An image URL.
+    Url(Rc<str>),
+    /// The value of this attribute of the originating element.
+    Attr(Rc<str>),
+    Counter(Rc<str>, ListStyleType),
+    /// Name, separator, style.
+    Counters(Rc<str>, Rc<str>, ListStyleType),
+    OpenQuote,
+    CloseQuote,
+    NoOpenQuote,
+    NoCloseQuote,
+}
+
+/// An entry of `counter-reset` or `counter-increment`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CounterChange {
+    /// Counter name.
+    pub name: Rc<str>,
+    /// Value to set or add.
+    pub value: i32,
+}
+
+/// One side of a track size.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub enum TrackBreadth {
+    Length(LengthPercentage),
+    /// Flexible fraction; never a minimum.
+    Fr(f32),
+    Auto,
+    MinContent,
+    MaxContent,
+}
+
+/// A grid track size.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TrackSize {
+    /// A single breadth.
+    Breadth(TrackBreadth),
+    /// `minmax(min, max)`.
+    MinMax(TrackBreadth, TrackBreadth),
+    /// `fit-content(limit)`.
+    FitContent(LengthPercentage),
+}
+
+/// An item of `grid-template-columns` / `grid-template-rows`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridTrack {
+    /// A track.
+    Size(TrackSize),
+    /// `[name ...]`: names of the line at this point.
+    LineNames(Rc<[Rc<str>]>),
+    /// `repeat(count, ...)`; the inner list has no nested repeats.
+    Repeat(GridRepeat, List<GridTrack>),
+}
+
+/// The count of a `repeat()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GridRepeat {
+    /// A fixed number, at most 10000.
+    Count(u16),
+    /// `auto-fill`.
+    AutoFill,
+    /// `auto-fit`.
+    AutoFit,
+}
+
+/// A named area of `grid-template-areas`; line numbers start at 1, ends are
+/// exclusive (the line after the last track).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct GridArea {
+    pub name: Rc<str>,
+    pub row_start: u32,
+    pub row_end: u32,
+    pub column_start: u32,
+    pub column_end: u32,
+}
+
+/// `grid-template-areas`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+pub struct GridAreas {
+    pub rows: u32,
+    pub columns: u32,
+    pub areas: Vec<GridArea>,
+}
+
+/// `grid-auto-flow`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GridAutoFlow {
+    /// `column` instead of `row`.
+    pub column: bool,
+    /// `dense`.
+    pub dense: bool,
+}
+
+/// `grid-row-start` and friends.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GridLine {
+    /// `auto`.
+    Auto,
+    /// A line number; negative counts from the end. Never 0.
+    Line(i32),
+    /// `span n`.
+    Span(u32),
+    /// A named line or area edge, and which occurrence.
+    Named(Rc<str>, i32),
+    /// `span n name`.
+    SpanNamed(Rc<str>, u32),
+}
+
+/// Four sides, in CSS order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(missing_docs)]
+pub struct Sides<T> {
+    pub top: T,
+    pub right: T,
+    pub bottom: T,
+    pub left: T,
+}
+
+summary_fields!(
+    FlexBasis,
+    VerticalAlign,
+    LineHeight,
+    BackgroundSize,
+    TransformOp,
+    Content,
+    TrackBreadth,
+    TrackSize,
+    GridTrack,
+);
+hash_fields!(
+    ZIndex,
+    Rgba,
+    Color,
+    FontFamily,
+    ListStyleType,
+    BackgroundRepeat,
+    TextDecorationLine,
+    CounterChange,
+    GridAutoFlow,
+    GridLine
+);
+
+macro_rules! struct_fields {
+    ($($t:ty { $($f:ident),* })*) => {$(impl Field for $t {
+        fn feed<H: Hasher>(&self, h: &mut H) { $(self.$f.feed(h);)* }
+        fn heap(&self) -> usize { 0 $(+ self.$f.heap())* }
+    })*};
+}
+struct_fields! {
+    BorderSpacing { x, y }
+    CornerRadius { x, y }
+    Position2D { x, y }
+    Shadow { x, y, blur, spread, color, inset }
+    AspectRatio { auto, ratio }
+    ClipRect { top, right, bottom, left }
+}
+
+impl Field for BackgroundImage {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        discriminant(self).hash(h);
+        if let BackgroundImage::Url(u) = self {
+            u.feed(h)
+        }
+    }
+    fn heap(&self) -> usize {
+        match self {
+            BackgroundImage::Url(u) => u.heap(),
+            BackgroundImage::LinearGradient(g) => {
+                16 + size_of::<LinearGradient>() + g.stops.len() * size_of::<ColorStop>()
+            }
+            _ => 0,
+        }
+    }
+}
+
+impl Field for Rc<GridAreas> {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.hash(h)
+    }
+    fn heap(&self) -> usize {
+        16 + size_of::<GridAreas>() + self.areas.len() * size_of::<GridArea>()
+    }
+}

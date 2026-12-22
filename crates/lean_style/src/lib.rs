@@ -1,1 +1,129 @@
-//! lean_style: see ARCHITECTURE.md.
+//! `lean_style`: CSS parsing, selector matching and the cascade for Leanium.
+//!
+//! [`compute_styles`] turns a [`Document`](lean_dom::Document) into a
+//! [`StyleMap`]: one [`ComputedStyle`] per element, plus styles for
+//! `::before` and `::after`. Equal styles are the same allocation, and each
+//! style consists of four groups that are shared on their own.
+//!
+//! Networking is up to the caller, through [`StylesheetLoader`].
+//!
+//! ```
+//! use lean_style::{compute_styles, Display, StyleContext};
+//! let doc = lean_dom::parse_html(b"<style>p { color: red }</style><p>Hi</p>", None);
+//! let styles = compute_styles(&doc, &StyleContext::new(1280.0, 720.0));
+//! let p = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("p")).unwrap();
+//! let style = styles.get(p).unwrap();
+//! assert_eq!(style.layout.display, Display::Block);
+//! assert_eq!(style.text.color.r, 255);
+//! ```
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod cascade;
+mod collect;
+mod declarations;
+mod hints;
+mod media;
+mod parse;
+mod properties;
+mod selector;
+mod shorthands;
+mod stylesheet;
+mod values;
+mod vars;
+
+pub use cascade::{compute_styles, compute_styles_with, StyleMap, StyleMemory};
+pub use collect::{collect_sheets, SheetSet};
+pub use media::MediaQueryList;
+pub use properties::{BoxStyle, ComputedStyle, PropertyId, RareStyle, TextStyle, VisualStyle};
+pub use stylesheet::{
+    FontFace, FontSource, ImportRule, Keyframe, Keyframes, SheetOptions, Stylesheet,
+};
+pub use url::Url;
+pub use values::*;
+
+/// Value of `prefers-color-scheme`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum ColorScheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+/// The medium being rendered to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum MediaType {
+    #[default]
+    Screen,
+    Print,
+}
+
+/// A fetched style sheet.
+#[derive(Clone, Debug, Default)]
+pub struct LoadedCss {
+    /// The decoded text.
+    pub text: String,
+    /// The URL after redirects, if it differs from the requested one.
+    pub final_url: Option<String>,
+}
+
+/// Fetches external style sheets.
+pub trait StylesheetLoader {
+    /// Returns the sheet at an absolute URL, or `None` if it cannot be had
+    /// (network error, wrong content type).
+    fn load(&self, url: &str) -> Option<LoadedCss>;
+}
+
+impl<F: Fn(&str) -> Option<LoadedCss>> StylesheetLoader for F {
+    fn load(&self, url: &str) -> Option<LoadedCss> {
+        self(url)
+    }
+}
+
+/// The environment styles are computed for.
+#[derive(Clone)]
+pub struct StyleContext<'a> {
+    /// Width and height in CSS px.
+    pub viewport: (f32, f32),
+    /// Device pixels per CSS px.
+    pub device_pixel_ratio: f32,
+    /// The document's URL.
+    pub base_url: Option<Url>,
+    /// Source of external sheets; without one they are skipped.
+    pub loader: Option<&'a dyn StylesheetLoader>,
+    /// Preferred colour scheme.
+    pub color_scheme: ColorScheme,
+    /// Medium.
+    pub media: MediaType,
+    /// The `medium` font size in px.
+    pub default_font_size: f32,
+}
+
+impl<'a> StyleContext<'a> {
+    /// A light screen of the given size with a 16px default font.
+    pub fn new(width: f32, height: f32) -> Self {
+        StyleContext {
+            viewport: (width, height),
+            device_pixel_ratio: 1.0,
+            base_url: None,
+            loader: None,
+            color_scheme: ColorScheme::Light,
+            media: MediaType::Screen,
+            default_font_size: 16.0,
+        }
+    }
+
+    /// Sets the document URL. An invalid one is ignored.
+    pub fn with_base_url(mut self, url: &str) -> Self {
+        self.base_url = Url::parse(url).ok();
+        self
+    }
+
+    /// Sets the loader.
+    pub fn with_loader(mut self, loader: &'a dyn StylesheetLoader) -> Self {
+        self.loader = Some(loader);
+        self
+    }
+}

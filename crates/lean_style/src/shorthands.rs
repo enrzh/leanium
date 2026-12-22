@@ -1,0 +1,904 @@
+//! Shorthand properties and the property name table.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use cssparser::{ParseError, Parser, Token};
+
+use crate::parse::{self as p, err, try_word, Cx, Res};
+use crate::properties::{parse_longhand, PropertyId, Value};
+use crate::values::*;
+use PropertyId as P;
+
+/// A property an author can write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Property {
+    Long(PropertyId),
+    Short(Shorthand),
+}
+
+macro_rules! shorthands {
+    ($($Id:ident $name:literal $(| $alias:literal)* => [$($long:ident),* $(,)?];)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Shorthand { All, $($Id,)* }
+
+        impl Shorthand {
+            const NAMES: &'static [(&'static str, Shorthand)] =
+                &[("all", Shorthand::All), $(($name, Shorthand::$Id), $(($alias, Shorthand::$Id),)*)*];
+
+            fn longhands(self) -> &'static [PropertyId] {
+                match self {
+                    Shorthand::All => PropertyId::ALL,
+                    $(Shorthand::$Id => &[$(P::$long),*],)*
+                }
+            }
+        }
+    };
+}
+
+shorthands! {
+    Margin "margin" => [MarginTop, MarginRight, MarginBottom, MarginLeft];
+    MarginInline "margin-inline" => [MarginLeft, MarginRight];
+    MarginBlock "margin-block" => [MarginTop, MarginBottom];
+    Padding "padding" => [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft];
+    PaddingInline "padding-inline" => [PaddingLeft, PaddingRight];
+    PaddingBlock "padding-block" => [PaddingTop, PaddingBottom];
+    Inset "inset" => [Top, Right, Bottom, Left];
+    InsetInline "inset-inline" => [Left, Right];
+    InsetBlock "inset-block" => [Top, Bottom];
+    BorderWidth "border-width" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth];
+    BorderStyle "border-style" => [BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle];
+    BorderColor "border-color" => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
+    BorderInlineWidth "border-inline-width" => [BorderLeftWidth, BorderRightWidth];
+    BorderInlineStyle "border-inline-style" => [BorderLeftStyle, BorderRightStyle];
+    BorderInlineColor "border-inline-color" => [BorderLeftColor, BorderRightColor];
+    BorderBlockWidth "border-block-width" => [BorderTopWidth, BorderBottomWidth];
+    BorderBlockStyle "border-block-style" => [BorderTopStyle, BorderBottomStyle];
+    BorderBlockColor "border-block-color" => [BorderTopColor, BorderBottomColor];
+    Border "border" => [
+        BorderTopWidth, BorderTopStyle, BorderTopColor, BorderRightWidth, BorderRightStyle, BorderRightColor,
+        BorderBottomWidth, BorderBottomStyle, BorderBottomColor, BorderLeftWidth, BorderLeftStyle, BorderLeftColor,
+    ];
+    BorderInline "border-inline" => [
+        BorderLeftWidth, BorderLeftStyle, BorderLeftColor, BorderRightWidth, BorderRightStyle, BorderRightColor,
+    ];
+    BorderBlock "border-block" => [
+        BorderTopWidth, BorderTopStyle, BorderTopColor, BorderBottomWidth, BorderBottomStyle, BorderBottomColor,
+    ];
+    BorderTop "border-top" | "border-block-start" => [BorderTopWidth, BorderTopStyle, BorderTopColor];
+    BorderRight "border-right" | "border-inline-end" => [BorderRightWidth, BorderRightStyle, BorderRightColor];
+    BorderBottom "border-bottom" | "border-block-end" => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor];
+    BorderLeft "border-left" | "border-inline-start" => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor];
+    Outline "outline" => [OutlineWidth, OutlineStyle, OutlineColor];
+    BorderRadius "border-radius" | "-webkit-border-radius" | "-moz-border-radius" => [
+        BorderTopLeftRadius, BorderTopRightRadius, BorderBottomRightRadius, BorderBottomLeftRadius,
+    ];
+    Background "background" => [
+        BackgroundColor, BackgroundImage, BackgroundRepeat, BackgroundPosition, BackgroundSize,
+        BackgroundAttachment, BackgroundOrigin, BackgroundClip,
+    ];
+    Font "font" => [FontStyle, FontVariantCaps, FontWeight, FontStretch, FontSize, LineHeight, FontFamily];
+    FontVariant "font-variant" => [FontVariantCaps];
+    ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
+    Overflow "overflow" => [OverflowX, OverflowY];
+    TextDecoration "text-decoration" | "-webkit-text-decoration" => [
+        TextDecorationLine, TextDecorationStyle, TextDecorationColor, TextDecorationThickness,
+    ];
+    Flex "flex" | "-webkit-flex" => [FlexGrow, FlexShrink, FlexBasis];
+    FlexFlow "flex-flow" | "-webkit-flex-flow" => [FlexDirection, FlexWrap];
+    Gap "gap" | "grid-gap" => [RowGap, ColumnGap];
+    PlaceContent "place-content" => [AlignContent, JustifyContent];
+    PlaceItems "place-items" => [AlignItems, JustifyItems];
+    PlaceSelf "place-self" => [AlignSelf, JustifySelf];
+    GridRow "grid-row" => [GridRowStart, GridRowEnd];
+    GridColumn "grid-column" => [GridColumnStart, GridColumnEnd];
+    GridArea "grid-area" => [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd];
+    GridTemplate "grid-template" => [GridTemplateRows, GridTemplateColumns, GridTemplateAreas];
+    Grid "grid" => [
+        GridTemplateRows, GridTemplateColumns, GridTemplateAreas, GridAutoRows, GridAutoColumns, GridAutoFlow,
+    ];
+    Columns "columns" | "-webkit-columns" => [ColumnWidth, ColumnCount];
+}
+
+/// Other names for longhands. Logical properties map to their physical
+/// counterparts in horizontal left-to-right text.
+const ALIASES: &[(&str, PropertyId)] = &[
+    ("word-wrap", P::OverflowWrap),
+    ("grid-row-gap", P::RowGap),
+    ("grid-column-gap", P::ColumnGap),
+    ("line-clamp", P::LineClamp),
+    ("inline-size", P::Width),
+    ("block-size", P::Height),
+    ("min-inline-size", P::MinWidth),
+    ("min-block-size", P::MinHeight),
+    ("max-inline-size", P::MaxWidth),
+    ("max-block-size", P::MaxHeight),
+    ("margin-inline-start", P::MarginLeft),
+    ("margin-inline-end", P::MarginRight),
+    ("margin-block-start", P::MarginTop),
+    ("margin-block-end", P::MarginBottom),
+    ("padding-inline-start", P::PaddingLeft),
+    ("padding-inline-end", P::PaddingRight),
+    ("padding-block-start", P::PaddingTop),
+    ("padding-block-end", P::PaddingBottom),
+    ("inset-inline-start", P::Left),
+    ("inset-inline-end", P::Right),
+    ("inset-block-start", P::Top),
+    ("inset-block-end", P::Bottom),
+    ("border-inline-start-width", P::BorderLeftWidth),
+    ("border-inline-end-width", P::BorderRightWidth),
+    ("border-block-start-width", P::BorderTopWidth),
+    ("border-block-end-width", P::BorderBottomWidth),
+    ("border-inline-start-style", P::BorderLeftStyle),
+    ("border-inline-end-style", P::BorderRightStyle),
+    ("border-block-start-style", P::BorderTopStyle),
+    ("border-block-end-style", P::BorderBottomStyle),
+    ("border-inline-start-color", P::BorderLeftColor),
+    ("border-inline-end-color", P::BorderRightColor),
+    ("border-block-start-color", P::BorderTopColor),
+    ("border-block-end-color", P::BorderBottomColor),
+    ("border-start-start-radius", P::BorderTopLeftRadius),
+    ("border-start-end-radius", P::BorderTopRightRadius),
+    ("border-end-end-radius", P::BorderBottomRightRadius),
+    ("border-end-start-radius", P::BorderBottomLeftRadius),
+    ("font-width", P::FontStretch),
+    ("-moz-tab-size", P::TabSize),
+    ("-moz-appearance", P::Appearance),
+];
+
+/// Longhands that also exist with a `-webkit-` prefix.
+const PREFIXED: &[PropertyId] = &[
+    P::Transform,
+    P::TransformOrigin,
+    P::BoxSizing,
+    P::BoxShadow,
+    P::Appearance,
+    P::Hyphens,
+    P::FlexDirection,
+    P::FlexWrap,
+    P::FlexGrow,
+    P::FlexShrink,
+    P::FlexBasis,
+    P::JustifyContent,
+    P::AlignContent,
+    P::AlignItems,
+    P::AlignSelf,
+    P::Order,
+    P::BackgroundSize,
+    P::BackgroundClip,
+    P::BackgroundOrigin,
+    P::ColumnCount,
+    P::ColumnWidth,
+    P::ColumnGap,
+    P::Opacity,
+    P::BorderTopLeftRadius,
+    P::BorderTopRightRadius,
+    P::BorderBottomLeftRadius,
+    P::BorderBottomRightRadius,
+];
+
+impl Property {
+    /// Looks a name up, ASCII case-insensitively.
+    pub fn from_name(name: &str) -> Option<Property> {
+        static TABLE: OnceLock<HashMap<String, Property>> = OnceLock::new();
+        let table = TABLE.get_or_init(|| {
+            let long = P::ALL.iter().filter(|id| !id.name().starts_with("-lean-"));
+            let mut t: HashMap<String, Property> = long
+                .map(|&id| (id.name().to_owned(), Property::Long(id)))
+                .collect();
+            t.extend(
+                ALIASES
+                    .iter()
+                    .map(|&(n, id)| (n.to_owned(), Property::Long(id))),
+            );
+            t.extend(
+                PREFIXED
+                    .iter()
+                    .map(|&id| (format!("-webkit-{}", id.name()), Property::Long(id))),
+            );
+            t.extend(
+                Shorthand::NAMES
+                    .iter()
+                    .map(|&(n, s)| (n.to_owned(), Property::Short(s))),
+            );
+            t
+        });
+        match table.get(name) {
+            Some(p) => Some(*p),
+            None if name.bytes().any(|b| b.is_ascii_uppercase()) => {
+                table.get(&name.to_ascii_lowercase()).copied()
+            }
+            None => None,
+        }
+    }
+
+    /// The longhands this property sets.
+    pub fn for_each_longhand(self, mut f: impl FnMut(PropertyId)) {
+        match self {
+            Property::Long(id) => f(id),
+            Property::Short(Shorthand::All) => P::ALL
+                .iter()
+                .copied()
+                .filter(|&id| id != P::Direction)
+                .for_each(f),
+            Property::Short(s) => s.longhands().iter().copied().for_each(f),
+        }
+    }
+
+    /// Properties that take unitless lengths and hashless colours in quirks mode.
+    fn is_quirky(self) -> bool {
+        use Property::{Long, Short};
+        matches!(
+            self,
+            Short(
+                Shorthand::Margin
+                    | Shorthand::Padding
+                    | Shorthand::BorderWidth
+                    | Shorthand::BorderColor
+            ) | Long(
+                P::MarginTop
+                    | P::MarginRight
+                    | P::MarginBottom
+                    | P::MarginLeft
+                    | P::PaddingTop
+                    | P::PaddingRight
+                    | P::PaddingBottom
+                    | P::PaddingLeft
+                    | P::Width
+                    | P::Height
+                    | P::MinWidth
+                    | P::MinHeight
+                    | P::MaxWidth
+                    | P::MaxHeight
+                    | P::Top
+                    | P::Right
+                    | P::Bottom
+                    | P::Left
+                    | P::FontSize
+                    | P::LetterSpacing
+                    | P::WordSpacing
+                    | P::TextIndent
+                    | P::VerticalAlign
+                    | P::BorderSpacing
+                    | P::BorderTopWidth
+                    | P::BorderRightWidth
+                    | P::BorderBottomWidth
+                    | P::BorderLeftWidth
+                    | P::Color
+                    | P::BackgroundColor
+                    | P::BorderTopColor
+                    | P::BorderRightColor
+                    | P::BorderBottomColor
+                    | P::BorderLeftColor
+            )
+        )
+    }
+}
+
+/// Parses a complete value and appends the longhand values it sets.
+pub(crate) fn parse_property(
+    property: Property,
+    text: &str,
+    cx: &Cx,
+    out: &mut Vec<Value>,
+) -> Res<()> {
+    let start = out.len();
+    cx.unitless.set(cx.env.quirks && property.is_quirky());
+    let mut input = Parser::new(text);
+    let result = match property {
+        Property::Long(id) => parse_longhand(id, &mut input, cx).map(|v| out.push(v)),
+        Property::Short(s) => parse_shorthand(s, &mut input, cx, out),
+    };
+    let result = result.and_then(|()| input.expect_exhausted().map_err(ParseError::from));
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
+}
+
+fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    use Shorthand as S;
+    let ids = s.longhands();
+    match s {
+        S::All => err(),
+        // One to four values: top, right, bottom, left.
+        S::Margin | S::Padding | S::Inset | S::BorderWidth | S::BorderStyle | S::BorderColor => {
+            // Each side has its own `Value` variant, so parse per side,
+            // rereading the source for the values that are repeated.
+            let state = i.state();
+            let mut count = 0;
+            while count < 4 && !i.is_exhausted() {
+                parse_longhand(ids[0], i, cx)?;
+                count += 1;
+            }
+            if count == 0 {
+                return err();
+            }
+            let end = i.state();
+            for (side, id) in ids.iter().enumerate() {
+                let source = match (count, side) {
+                    (1, _) => 0,
+                    (2, _) => side % 2,
+                    (3, 3) => 1,
+                    _ => side,
+                };
+                i.reset(&state);
+                for _ in 0..source {
+                    parse_longhand(ids[0], i, cx)?;
+                }
+                out.push(parse_longhand(*id, i, cx)?);
+            }
+            i.reset(&end);
+            Ok(())
+        }
+        // One or two values.
+        S::MarginInline
+        | S::MarginBlock
+        | S::PaddingInline
+        | S::PaddingBlock
+        | S::InsetInline
+        | S::InsetBlock
+        | S::BorderInlineWidth
+        | S::BorderInlineStyle
+        | S::BorderInlineColor
+        | S::BorderBlockWidth
+        | S::BorderBlockStyle
+        | S::BorderBlockColor
+        | S::Overflow
+        | S::Gap
+        | S::PlaceContent
+        | S::PlaceItems
+        | S::PlaceSelf => {
+            let state = i.state();
+            out.push(parse_longhand(ids[0], i, cx)?);
+            if i.is_exhausted() {
+                i.reset(&state);
+            }
+            out.push(parse_longhand(ids[1], i, cx)?);
+            Ok(())
+        }
+        S::Border
+        | S::BorderInline
+        | S::BorderBlock
+        | S::BorderTop
+        | S::BorderRight
+        | S::BorderBottom
+        | S::BorderLeft
+        | S::Outline => {
+            let (width, style, color) = line(i, cx)?;
+            for id in ids {
+                out.push(line_value(*id, width, style, color));
+            }
+            Ok(())
+        }
+        S::BorderRadius => border_radius(i, cx, out),
+        S::Background => background(i, cx, out),
+        S::Font => font(i, cx, out),
+        S::FontVariant => {
+            let mut caps = FontVariantCaps::Normal;
+            while let Ok(word) = i.expect_ident_cloned() {
+                if let Some(c) = FontVariantCaps::from_keyword(&word) {
+                    caps = c;
+                }
+            }
+            out.push(Value::FontVariantCaps(caps));
+            Ok(())
+        }
+        S::ListStyle => list_style(i, cx, out),
+        S::TextDecoration => {
+            let mut line = None;
+            let mut style = None;
+            let mut color = None;
+            let mut thick = None;
+            while !i.is_exhausted() {
+                if set(&mut line, i, |i| p::text_decoration_line(i, cx))
+                    || set(&mut style, i, |i| p::text_decoration_style(i, cx))
+                    || set(&mut thick, i, |i| p::thickness(i, cx))
+                    || set(&mut color, i, |i| p::color(i, cx))
+                {
+                    continue;
+                }
+                return err();
+            }
+            if line.is_none() && style.is_none() && color.is_none() && thick.is_none() {
+                return err();
+            }
+            out.push(Value::TextDecorationLine(line.unwrap_or_default()));
+            out.push(Value::TextDecorationStyle(
+                style.unwrap_or(TextDecorationStyle::Solid),
+            ));
+            out.push(Value::TextDecorationColor(color.unwrap_or(Color::Current)));
+            out.push(Value::TextDecorationThickness(thick.flatten()));
+            Ok(())
+        }
+        S::Flex => flex(i, cx, out),
+        S::FlexFlow => {
+            let mut dir = None;
+            let mut wrap = None;
+            while set(&mut dir, i, |i| p::flex_direction(i, cx))
+                || set(&mut wrap, i, |i| p::flex_wrap(i, cx))
+            {}
+            if dir.is_none() && wrap.is_none() {
+                return err();
+            }
+            out.push(Value::FlexDirection(dir.unwrap_or(FlexDirection::Row)));
+            out.push(Value::FlexWrap(wrap.unwrap_or(FlexWrap::Nowrap)));
+            Ok(())
+        }
+        S::GridRow | S::GridColumn => {
+            let (start, end) = {
+                let start = p::grid_line(i, cx)?;
+                let end = if slash(i) {
+                    p::grid_line(i, cx)?
+                } else {
+                    implied_line(&start)
+                };
+                (start, end)
+            };
+            if s == S::GridRow {
+                out.extend([Value::GridRowStart(start), Value::GridRowEnd(end)]);
+            } else {
+                out.extend([Value::GridColumnStart(start), Value::GridColumnEnd(end)]);
+            }
+            Ok(())
+        }
+        S::GridArea => {
+            let row_start = p::grid_line(i, cx)?;
+            let mut next = |or: &GridLine| {
+                if slash(i) {
+                    p::grid_line(i, cx)
+                } else {
+                    Ok(implied_line(or))
+                }
+            };
+            let column_start = next(&row_start)?;
+            let row_end = next(&row_start)?;
+            let column_end = next(&column_start)?;
+            out.extend([
+                Value::GridRowStart(row_start),
+                Value::GridColumnStart(column_start),
+                Value::GridRowEnd(row_end),
+                Value::GridColumnEnd(column_end),
+            ]);
+            Ok(())
+        }
+        S::GridTemplate => grid_template(i, cx, out),
+        S::Grid => grid(i, cx, out),
+        S::Columns => {
+            let mut width = None;
+            let mut count = None;
+            while !i.is_exhausted() {
+                if try_word(i, "auto")
+                    || set(&mut count, i, |i| p::optional_count(i, cx))
+                    || set(&mut width, i, |i| p::column_width(i, cx))
+                {
+                    continue;
+                }
+                return err();
+            }
+            out.push(Value::ColumnWidth(width.flatten()));
+            out.push(Value::ColumnCount(count.flatten()));
+            Ok(())
+        }
+    }
+}
+
+/// Fills an empty slot if the input continues with such a value.
+fn set<T>(slot: &mut Option<T>, input: &mut Parser, f: impl FnOnce(&mut Parser) -> Res<T>) -> bool {
+    if slot.is_none() {
+        *slot = input.try_parse(f).ok();
+        return slot.is_some();
+    }
+    false
+}
+
+fn slash(input: &mut Parser) -> bool {
+    input.try_parse(|i| i.expect_delim('/')).is_ok()
+}
+
+/// An omitted end line repeats a name and is `auto` otherwise.
+fn implied_line(start: &GridLine) -> GridLine {
+    match start {
+        GridLine::Named(name, 1) => GridLine::Named(name.clone(), 1),
+        _ => GridLine::Auto,
+    }
+}
+
+/// `<width> || <style> || <color>`, for borders and outlines.
+fn line(i: &mut Parser, cx: &Cx) -> Res<(f32, BorderStyle, Color)> {
+    let (mut width, mut style, mut color) = (None, None, None);
+    let mut any = false;
+    while !i.is_exhausted() {
+        if set(&mut width, i, |i| p::line_width(i, cx))
+            || set(&mut style, i, |i| p::border_style(i, cx))
+            || set(&mut color, i, |i| p::color(i, cx))
+        {
+            any = true;
+            continue;
+        }
+        return err();
+    }
+    if !any {
+        return err();
+    }
+    Ok((
+        width.unwrap_or(3.0),
+        style.unwrap_or(BorderStyle::None),
+        color.unwrap_or(Color::Current),
+    ))
+}
+
+fn line_value(id: PropertyId, w: f32, s: BorderStyle, c: Color) -> Value {
+    match id {
+        P::BorderTopWidth => Value::BorderTopWidth(w),
+        P::BorderRightWidth => Value::BorderRightWidth(w),
+        P::BorderBottomWidth => Value::BorderBottomWidth(w),
+        P::BorderLeftWidth => Value::BorderLeftWidth(w),
+        P::BorderTopStyle => Value::BorderTopStyle(s),
+        P::BorderRightStyle => Value::BorderRightStyle(s),
+        P::BorderBottomStyle => Value::BorderBottomStyle(s),
+        P::BorderLeftStyle => Value::BorderLeftStyle(s),
+        P::BorderTopColor => Value::BorderTopColor(c),
+        P::BorderRightColor => Value::BorderRightColor(c),
+        P::BorderBottomColor => Value::BorderBottomColor(c),
+        P::BorderLeftColor => Value::BorderLeftColor(c),
+        P::OutlineWidth => Value::OutlineWidth(w),
+        P::OutlineStyle => Value::OutlineStyle(s),
+        _ => Value::OutlineColor(c),
+    }
+}
+
+fn border_radius(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    let four = |i: &mut Parser| -> Res<[LengthPercentage; 4]> {
+        let a = p::positive(i, cx)?;
+        let b = i
+            .try_parse(|i| p::positive(i, cx))
+            .unwrap_or_else(|_| a.clone());
+        let c = i
+            .try_parse(|i| p::positive(i, cx))
+            .unwrap_or_else(|_| a.clone());
+        let d = i
+            .try_parse(|i| p::positive(i, cx))
+            .unwrap_or_else(|_| b.clone());
+        Ok([a, b, c, d])
+    };
+    let x = four(i)?;
+    let y = if slash(i) { four(i)? } else { x.clone() };
+    let [x0, x1, x2, x3] = x;
+    let [y0, y1, y2, y3] = y;
+    out.extend([
+        Value::BorderTopLeftRadius(CornerRadius { x: x0, y: y0 }),
+        Value::BorderTopRightRadius(CornerRadius { x: x1, y: y1 }),
+        Value::BorderBottomRightRadius(CornerRadius { x: x2, y: y2 }),
+        Value::BorderBottomLeftRadius(CornerRadius { x: x3, y: y3 }),
+    ]);
+    Ok(())
+}
+
+fn background(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    let mut color = None;
+    let (mut images, mut repeats, mut positions, mut sizes) = (vec![], vec![], vec![], vec![]);
+    let (mut attachments, mut origins, mut clips) = (vec![], vec![], vec![]);
+    i.parse_comma_separated(|i| -> Res<()> {
+        if color.is_some() {
+            // Only the last layer may have a colour.
+            return err();
+        }
+        let (mut image, mut repeat, mut position, mut size) = (None, None, None, None);
+        let (mut attachment, mut origin, mut clip) = (None, None, None);
+        let mut any = false;
+        while !i.is_exhausted() {
+            if set(&mut position, i, |i| p::position_2d(i, cx)) {
+                if slash(i) {
+                    size = Some(p::background_size(i, cx)?);
+                }
+            } else if !(set(&mut image, i, |i| p::image(i, cx))
+                || set(&mut repeat, i, |i| p::background_repeat(i, cx))
+                || set(&mut attachment, i, |i| p::background_attachment(i, cx))
+                || set(&mut origin, i, |i| p::background_box(i, cx))
+                || set(&mut clip, i, |i| p::background_box(i, cx))
+                || set(&mut color, i, |i| p::color(i, cx)))
+            {
+                return err();
+            }
+            any = true;
+        }
+        if !any {
+            return err();
+        }
+        images.push(image.unwrap_or(BackgroundImage::None));
+        repeats.push(repeat.unwrap_or(BackgroundRepeat {
+            x: RepeatMode::Repeat,
+            y: RepeatMode::Repeat,
+        }));
+        positions.push(position.unwrap_or(Position2D {
+            x: LengthPercentage::Percent(0.0),
+            y: LengthPercentage::Percent(0.0),
+        }));
+        sizes.push(size.unwrap_or(BackgroundSize::Size(LengthOrAuto::Auto, LengthOrAuto::Auto)));
+        attachments.push(attachment.unwrap_or(BackgroundAttachment::Scroll));
+        clips.push(clip.or(origin).unwrap_or(BackgroundBox::BorderBox));
+        origins.push(origin.unwrap_or(BackgroundBox::PaddingBox));
+        Ok(())
+    })?;
+    // Without an image the other lists do nothing; keep the initial, empty ones.
+    let plain = images.iter().all(|i| *i == BackgroundImage::None);
+    let clip_matters = clips.iter().any(|c| *c != BackgroundBox::BorderBox);
+    if plain {
+        images.clear();
+        repeats.clear();
+        positions.clear();
+        sizes.clear();
+        attachments.clear();
+        origins.clear();
+        if !clip_matters {
+            clips.clear();
+        }
+    }
+    out.extend([
+        Value::BackgroundColor(color.unwrap_or(Color::TRANSPARENT)),
+        Value::BackgroundImage(images.into()),
+        Value::BackgroundRepeat(repeats.into()),
+        Value::BackgroundPosition(positions.into()),
+        Value::BackgroundSize(sizes.into()),
+        Value::BackgroundAttachment(attachments.into()),
+        Value::BackgroundOrigin(origins.into()),
+        Value::BackgroundClip(clips.into()),
+    ]);
+    Ok(())
+}
+
+fn font(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    const SYSTEM: [&str; 6] = [
+        "caption",
+        "icon",
+        "menu",
+        "message-box",
+        "small-caption",
+        "status-bar",
+    ];
+    let system = i.try_parse(|i| {
+        p::ident(i, |s| {
+            SYSTEM
+                .iter()
+                .any(|k| s.eq_ignore_ascii_case(k))
+                .then_some(())
+        })
+    });
+    if system.is_ok() {
+        out.extend([
+            Value::FontStyle(FontStyle::Normal),
+            Value::FontVariantCaps(FontVariantCaps::Normal),
+            Value::FontWeight(400),
+            Value::FontStretch(1.0),
+            Value::FontSize(40.0 / 3.0),
+            Value::LineHeight(LineHeight::Normal),
+            Value::FontFamily(vec![FontFamily::SystemUi].into()),
+        ]);
+        return Ok(());
+    }
+    let (mut style, mut caps, mut weight, mut stretch) = (None, None, None, None);
+    for _ in 0..4 {
+        if try_word(i, "normal") {
+            continue;
+        }
+        let _ = set(&mut style, i, |i| p::font_style(i, cx))
+            || set(&mut caps, i, |i| p::font_variant_caps(i, cx))
+            || set(&mut weight, i, |i| p::font_weight(i, cx))
+            || set(&mut stretch, i, |i| p::ident(i, p::font_stretch_keyword));
+    }
+    let size = p::font_size(i, cx)?;
+    let line_height = if slash(i) {
+        // Relative line heights refer to the new font size.
+        let own = cx.with_em(size);
+        let l = p::line_height(i, &own)?;
+        cx.dependent.set(cx.dependent.get() || own.dependent.get());
+        l
+    } else {
+        LineHeight::Normal
+    };
+    let family = p::font_family(i, cx)?;
+    out.extend([
+        Value::FontStyle(style.unwrap_or(FontStyle::Normal)),
+        Value::FontVariantCaps(caps.unwrap_or(FontVariantCaps::Normal)),
+        Value::FontWeight(weight.unwrap_or(400)),
+        Value::FontStretch(stretch.unwrap_or(1.0)),
+        Value::FontSize(size),
+        Value::LineHeight(line_height),
+        Value::FontFamily(family),
+    ]);
+    Ok(())
+}
+
+fn list_style(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    let (mut kind, mut position, mut image) = (None, None, None);
+    let mut nones = 0;
+    let mut any = false;
+    while !i.is_exhausted() {
+        any = true;
+        if try_word(i, "none") {
+            nones += 1;
+        } else if !(set(&mut position, i, |i| p::list_style_position(i, cx))
+            || set(&mut image, i, |i| p::url_or_none(i, cx))
+            || set(&mut kind, i, |i| p::list_style_type(i, cx)))
+        {
+            return err();
+        }
+    }
+    let free = kind.is_none() as u32 + image.is_none() as u32;
+    if !any || nones > free {
+        return err();
+    }
+    let default = if nones > 0 {
+        ListStyleType::None
+    } else {
+        ListStyleType::Disc
+    };
+    out.extend([
+        Value::ListStyleType(kind.unwrap_or(default)),
+        Value::ListStylePosition(position.unwrap_or(ListStylePosition::Outside)),
+        Value::ListStyleImage(image.flatten()),
+    ]);
+    Ok(())
+}
+
+fn flex(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    let (grow, shrink, basis) = if try_word(i, "none") {
+        (0.0, 0.0, FlexBasis::Auto)
+    } else if try_word(i, "initial") {
+        (0.0, 1.0, FlexBasis::Auto)
+    } else {
+        let mut factors = None;
+        let mut basis = None;
+        while !i.is_exhausted() {
+            let numbers = |i: &mut Parser| -> Res<(f32, f32)> {
+                let g = p::positive_number(i, cx)?;
+                Ok((g, i.try_parse(|i| p::positive_number(i, cx)).unwrap_or(1.0)))
+            };
+            if !(set(&mut factors, i, numbers) || set(&mut basis, i, |i| p::flex_basis(i, cx))) {
+                return err();
+            }
+        }
+        if factors.is_none() && basis.is_none() {
+            return err();
+        }
+        let (g, s) = factors.unwrap_or((1.0, 1.0));
+        // An omitted basis is 0; a percentage so that it behaves as `content`
+        // in containers of indefinite size, like browsers do.
+        (
+            g,
+            s,
+            basis.unwrap_or(FlexBasis::Length(LengthPercentage::Percent(0.0))),
+        )
+    };
+    out.extend([
+        Value::FlexGrow(grow),
+        Value::FlexShrink(shrink),
+        Value::FlexBasis(basis),
+    ]);
+    Ok(())
+}
+
+fn grid_template(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    let plain = i.try_parse(|i| -> Res<_> {
+        let rows = p::grid_template(i, cx)?;
+        if try_word(i, "none") {
+            return err();
+        }
+        let columns = if slash(i) {
+            p::grid_template(i, cx)?
+        } else if rows.is_empty() {
+            List::EMPTY
+        } else {
+            return err();
+        };
+        i.expect_exhausted()?;
+        Ok((rows, columns))
+    });
+    if let Ok((rows, columns)) = plain {
+        out.extend([
+            Value::GridTemplateRows(rows),
+            Value::GridTemplateColumns(columns),
+            Value::GridTemplateAreas(None),
+        ]);
+        return Ok(());
+    }
+    // [names]? "a b" <size>? [names]? ... / <columns>
+    let mut rows = Vec::new();
+    let mut strings = Vec::new();
+    loop {
+        while let Ok(n) = i.try_parse(p::line_names) {
+            rows.push(GridTrack::LineNames(n));
+        }
+        let Ok(s) = i.try_parse(|i| i.expect_string_cloned()) else {
+            break;
+        };
+        strings.push(s.to_string());
+        if strings.len() > 1000 {
+            return err();
+        }
+        let size = i.try_parse(|i| p::track_size(i, cx));
+        rows.push(GridTrack::Size(
+            size.unwrap_or(TrackSize::Breadth(TrackBreadth::Auto)),
+        ));
+    }
+    let areas = p::areas_from_rows(&strings)?;
+    let columns = if slash(i) {
+        p::grid_template(i, cx)?
+    } else {
+        List::EMPTY
+    };
+    out.extend([
+        Value::GridTemplateRows(rows.into()),
+        Value::GridTemplateColumns(columns),
+        Value::GridTemplateAreas(Some(areas)),
+    ]);
+    Ok(())
+}
+
+fn grid(i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Res<()> {
+    // `auto-flow` on one side of the slash, explicit tracks on the other.
+    let auto_flow = |i: &mut Parser| -> Res<bool> {
+        let mut dense = try_word(i, "dense");
+        i.expect_ident_matching("auto-flow")?;
+        dense |= try_word(i, "dense");
+        Ok(dense)
+    };
+    let tracks = |i: &mut Parser| -> Res<List<TrackSize>> {
+        match i.next() {
+            Ok(Token::Delim('/')) | Err(_) => return Ok(List::EMPTY),
+            Ok(_) => {}
+        }
+        err()
+    };
+    let (mut rows, mut columns) = (List::EMPTY, List::EMPTY);
+    let (mut auto_rows, mut auto_columns) = (List::EMPTY, List::EMPTY);
+    let mut flow = GridAutoFlow::default();
+    if let Ok(dense) = i.try_parse(auto_flow) {
+        flow.dense = dense;
+        match i.try_parse(tracks) {
+            Ok(_) => {}
+            Err(_) => {
+                auto_rows = p::grid_auto_tracks(i, cx)?;
+                i.expect_delim('/')?;
+            }
+        }
+        columns = p::grid_template(i, cx)?;
+    } else {
+        let column_flow = i.try_parse(|i| -> Res<_> {
+            let rows = p::grid_template(i, cx)?;
+            i.expect_delim('/')?;
+            Ok((rows, auto_flow(i)?))
+        });
+        match column_flow {
+            Ok((r, dense)) => {
+                rows = r;
+                flow = GridAutoFlow {
+                    column: true,
+                    dense,
+                };
+                if !i.is_exhausted() {
+                    auto_columns = p::grid_auto_tracks(i, cx)?;
+                }
+            }
+            Err(_) => {
+                grid_template(i, cx, out)?;
+                out.extend([
+                    Value::GridAutoRows(auto_rows),
+                    Value::GridAutoColumns(auto_columns),
+                    Value::GridAutoFlow(flow),
+                ]);
+                return Ok(());
+            }
+        }
+    }
+    out.extend([
+        Value::GridTemplateRows(rows),
+        Value::GridTemplateColumns(columns),
+        Value::GridTemplateAreas(None),
+        Value::GridAutoRows(auto_rows),
+        Value::GridAutoColumns(auto_columns),
+        Value::GridAutoFlow(flow),
+    ]);
+    Ok(())
+}

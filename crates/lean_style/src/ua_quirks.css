@@ -1,0 +1,9 @@
+/* Extra rules for quirks mode documents. */
+table {
+  font-weight: initial; font-style: initial; font-variant: initial; font-size: initial;
+  line-height: initial; white-space: initial; text-align: initial
+}
+form { margin-bottom: 1em }
+input, input[type=image i] { box-sizing: border-box }
+img[align=left i] { margin-right: 3px }
+img[align=right i] { margin-left: 3px }
