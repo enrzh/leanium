@@ -1,24 +1,79 @@
 //! HTML serialization, for tests and debugging.
 
+use std::collections::HashSet;
+
 use crate::atom::atoms;
 use crate::document::{Document, Namespace, NodeId, NodeKind};
+use crate::shadow::{ShadowRootInit, ShadowRootMode};
 
 /// Serializes a node and its subtree (outer HTML), following the HTML
 /// fragment serialization algorithm. For the document or a fragment this is
-/// its children. Does not recurse, so depth is not limited by the stack.
+/// its children. Shadow roots are left out; see [`Document::get_html`]. Does
+/// not recurse, so depth is not limited by the stack.
 pub fn serialize(doc: &Document, id: NodeId) -> String {
+    write(doc, id, !doc.is_shadow_root(id), &|_| None)
+}
+
+/// What [`Document::get_html`] includes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HtmlOptions<'a> {
+    /// All shadow roots that are serializable.
+    pub serializable_shadow_roots: bool,
+    /// These shadow roots in any case.
+    pub shadow_roots: &'a [NodeId],
+}
+
+impl Document {
+    /// `node.getHTML(options)` for an element or a shadow root: the markup of
+    /// what is in it, with shadow roots as `<template shadowrootmode>`.
+    /// Without options, this is `innerHTML`.
+    pub fn get_html(&self, node: NodeId, options: &HtmlOptions<'_>) -> String {
+        let listed: HashSet<NodeId> = options.shadow_roots.iter().copied().collect();
+        write(self, node, false, &|host| {
+            let root = self.shadow_root(host)?;
+            let info = self.shadow_root_info(root)?;
+            let wanted = options.serializable_shadow_roots && info.init.serializable;
+            (wanted || listed.contains(&root)).then_some(root)
+        })
+    }
+}
+
+/// `shadow_of` returns the shadow root to print for an element.
+fn write(
+    doc: &Document,
+    id: NodeId,
+    outer: bool,
+    shadow_of: &dyn Fn(NodeId) -> Option<NodeId>,
+) -> String {
     let mut out = String::new();
     let mut cur = id;
     'open: loop {
-        open(doc, cur, &mut out);
-        if let Some(child) = first_inside(doc, cur) {
+        if outer || cur != id {
+            open(doc, cur, &mut out);
+        }
+        if let Some(child) = shadow_of(cur).or_else(|| first_inside(doc, cur)) {
             cur = child;
             continue;
         }
         loop {
-            close(doc, cur, &mut out);
+            if outer || cur != id {
+                close(doc, cur, &mut out);
+            }
             if cur == id {
                 return out;
+            }
+            if let Some(host) = doc.shadow_host(cur) {
+                // The shadow root comes before the children.
+                match first_inside(doc, host) {
+                    Some(child) => {
+                        cur = child;
+                        continue 'open;
+                    }
+                    None => {
+                        cur = host;
+                        continue;
+                    }
+                }
             }
             if let Some(next) = doc.next_sibling(cur) {
                 cur = next;
@@ -103,8 +158,33 @@ fn open(doc: &Document, id: NodeId, out: &mut String) {
             out.push_str(doc.doctype(id).map_or("", |d| &d.name));
             out.push('>');
         }
-        Some(NodeKind::Document | NodeKind::DocumentFragment) | None => {}
+        Some(NodeKind::Document | NodeKind::DocumentFragment) | None => {
+            if let Some(info) = doc.shadow_root_info(id) {
+                open_shadow(&info.init, out);
+            }
+        }
     }
+}
+
+fn open_shadow(init: &ShadowRootInit, out: &mut String) {
+    out.push_str("<template shadowrootmode=\"");
+    out.push_str(match init.mode {
+        ShadowRootMode::Open => "open",
+        ShadowRootMode::Closed => "closed",
+    });
+    out.push('"');
+    for (on, name) in [
+        (init.delegates_focus, "delegatesfocus"),
+        (init.serializable, "serializable"),
+        (init.clonable, "clonable"),
+    ] {
+        if on {
+            out.push_str(" shadowroot");
+            out.push_str(name);
+            out.push_str("=\"\"");
+        }
+    }
+    out.push('>');
 }
 
 fn close(doc: &Document, id: NodeId, out: &mut String) {
@@ -112,6 +192,8 @@ fn close(doc: &Document, id: NodeId, out: &mut String) {
         out.push_str("</");
         out.push_str(tag);
         out.push('>');
+    } else if doc.is_shadow_root(id) {
+        out.push_str("</template>");
     }
 }
 

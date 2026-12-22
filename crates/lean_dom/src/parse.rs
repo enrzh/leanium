@@ -261,6 +261,14 @@ impl HtmlParser {
         self.pause_at_scripts = on;
     }
 
+    /// Whether `<template shadowrootmode>` attaches a shadow root to the element
+    /// it is in, as when a page is loaded or for `Document.parseHTMLUnsafe`.
+    /// Off by default, as for `DOMParser`: then such a template is an ordinary
+    /// one.
+    pub fn allow_shadow_roots(&mut self, on: bool) {
+        self.text.guard_mut().builder.sink.shadow_roots = on;
+    }
+
     /// The document as it is now. While the parser runs, elements that are
     /// still open and the depth limit's re-parenting are not final.
     pub fn document(&self) -> Ref<'_, Document> {
@@ -852,7 +860,7 @@ impl Document {
                     max_nodes: limits.max_nodes.saturating_sub(simple.made),
                     ..*limits
                 };
-                let (rest, flattened) = self.run_fragment(context, &html[simple.read..], &left);
+                let (rest, flattened) = self.run_fragment(context, &html[simple.read..], &left, false);
                 report.work += rest.report.work;
                 if rest.report.stopped.is_none() && !flattened && report.work <= budget {
                     simple.nodes.extend(rest.nodes);
@@ -879,7 +887,20 @@ impl Document {
         html: &str,
         limits: &ParseLimits,
     ) -> Fragment {
-        self.run_fragment(context, html, limits).0
+        self.run_fragment(context, html, limits, false).0
+    }
+
+    /// [`Document::parse_fragment_limited`] for `setHTMLUnsafe`: a
+    /// `<template shadowrootmode>` in another element attaches a shadow root to
+    /// that. At the top level it stays a template. Slower, as it always uses
+    /// the full parser.
+    pub fn parse_fragment_with_shadow_roots(
+        &mut self,
+        context: NodeId,
+        html: &str,
+        limits: &ParseLimits,
+    ) -> Fragment {
+        self.run_fragment(context, html, limits, true).0
     }
 
     /// Also returns whether the parser closed elements because of the depth
@@ -889,6 +910,7 @@ impl Document {
         context: NodeId,
         html: &str,
         limits: &ParseLimits,
+        shadow_roots: bool,
     ) -> (Fragment, bool) {
         let (Some(tag), Some(ns)) = (self.tag(context), self.namespace(context)) else {
             return Default::default();
@@ -920,8 +942,10 @@ impl Document {
         let mut doc = std::mem::take(self);
         doc.suspend_tracking();
         doc.share_repeated_values(html.len() > SHARE_FROM);
+        let mut sink = Sink::new(doc, scratch, Some(context), limits);
+        sink.shadow_roots = shadow_roots;
         let builder = TreeBuilder::new_for_fragment(
-            Sink::new(doc, scratch, Some(context), limits),
+            sink,
             handle,
             form,
             TreeBuilderOpts {

@@ -17,6 +17,13 @@ pub enum MutationKind {
     AttributeChanged,
     /// The data of the text or comment node `target` changed.
     TextChanged,
+    /// The element `target` got the shadow root `node`: its children are no
+    /// longer in the flat tree unless a slot shows them.
+    ShadowAttached,
+    /// The slot `target` shows other nodes than before, or the same in another
+    /// order. May be logged more than once, and comes after the changes that
+    /// caused it.
+    SlotChanged,
 }
 
 /// One logged change; 16 bytes. See
@@ -27,7 +34,8 @@ pub struct Mutation {
     pub kind: MutationKind,
     /// The parent for child changes, else the changed element or text node.
     pub target: NodeId,
-    /// The child for child changes, else `None`.
+    /// The child for child changes, the shadow root for
+    /// [`MutationKind::ShadowAttached`], else `None`.
     pub node: Option<NodeId>,
     /// The attribute name for attribute changes, else [`Atom::EMPTY`].
     pub attr: Atom,

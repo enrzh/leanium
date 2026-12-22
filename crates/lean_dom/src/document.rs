@@ -10,6 +10,7 @@ use crate::atom::{atoms, Atom, Interner, MAX_ATOMS};
 use crate::iter::{Ancestors, Children, Descendants, SiblingIndexer};
 use crate::mutation::{Mutation, MutationKind};
 use crate::parse::ParseReport;
+use crate::shadow::ShadowStore;
 use crate::storage::{SlicePool, Span, StrArena, ValueArena};
 
 /// Index of a node in its [`Document`].
@@ -182,7 +183,7 @@ pub struct MemoryReport {
     pub text: usize,
     /// Interned names.
     pub interner: usize,
-    /// Rare side tables (doctypes, template contents). Estimated.
+    /// Rare side tables (doctypes, template contents, shadow roots). Estimated.
     pub rare: usize,
 }
 
@@ -199,6 +200,13 @@ const PADDED: u16 = 1;
 const INTEGRATION_POINT: u16 = 2;
 /// Element has an entry in `templates`.
 const TEMPLATE: u16 = 4;
+/// Element has a shadow root.
+pub(crate) const HOST: u16 = 8;
+/// Fragment is a shadow root.
+pub(crate) const SHADOW_ROOT: u16 = 16;
+/// The node is a `<slot>` or there is, or was, one below it. If a node has
+/// this, all its ancestors do.
+pub(crate) const MAY_SLOT: u16 = 32;
 
 /// The fixed part of a node.
 ///
@@ -217,11 +225,11 @@ pub struct Node {
     last: Option<NodeId>,
     prev: Option<NodeId>,
     next: Option<NodeId>,
-    kind: Option<NodeKind>,
-    ns: Namespace,
-    flags: u16,
+    pub(crate) kind: Option<NodeKind>,
+    pub(crate) ns: Namespace,
+    pub(crate) flags: u16,
     a: u32,
-    b: u32,
+    pub(crate) b: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<Node>() == 32);
@@ -337,6 +345,8 @@ pub struct Document {
     interner: Interner,
     doctypes: HashMap<NodeId, Doctype>,
     templates: HashMap<NodeId, NodeId>,
+    /// Made with the first shadow root.
+    pub(crate) shadow: Option<Box<ShadowStore>>,
     quirks: QuirksMode,
     html: bool,
     scripting: bool,
@@ -377,6 +387,7 @@ impl Document {
             interner: Interner::default(),
             doctypes: HashMap::new(),
             templates: HashMap::new(),
+            shadow: None,
             quirks: QuirksMode::NoQuirks,
             html: true,
             scripting: false,
@@ -406,8 +417,10 @@ impl Document {
         self.tracking
     }
 
-    /// Drains the mutation log, oldest first.
+    /// Drains the mutation log, oldest first. Calls
+    /// [`Document::update_slots`].
     pub fn take_mutations(&mut self) -> Vec<Mutation> {
+        self.update_slots();
         std::mem::take(&mut self.mutations)
     }
 
@@ -420,7 +433,7 @@ impl Document {
     }
 
     #[inline]
-    fn log(&mut self, kind: MutationKind, target: NodeId, node: Option<NodeId>, attr: Atom) {
+    pub(crate) fn log(&mut self, kind: MutationKind, target: NodeId, node: Option<NodeId>, attr: Atom) {
         if self.tracking {
             self.mutations.push(Mutation {
                 kind,
@@ -460,13 +473,34 @@ impl Document {
     /// ancestor at the last allowed level, as HTML parsers in browsers do. No
     /// node is dropped. Returns how many nodes were moved. O(subtree);
     /// iterative, so hostile depth cannot overflow the stack. 0 means no limit.
+    ///
+    /// A shadow tree is capped at the levels that are left at its host, but at
+    /// least one.
     pub fn limit_depth(&mut self, root: NodeId, max_depth: usize) -> usize {
         if max_depth == 0 || !self.is_alive(root) {
             return 0;
         }
+        let mut trees = vec![(root, max_depth)];
+        let mut moved = 0;
+        while let Some((root, max_depth)) = trees.pop() {
+            moved += self.limit_tree_depth(root, max_depth, &mut trees);
+        }
+        moved
+    }
+
+    /// Adds the shadow roots in the tree to `shadows`.
+    fn limit_tree_depth(
+        &mut self,
+        root: NodeId,
+        max_depth: usize,
+        shadows: &mut Vec<(NodeId, usize)>,
+    ) -> usize {
         let mut at_limit = Vec::new();
         let (mut cur, mut depth) = (root, 0usize);
         'walk: loop {
+            if let Some(s) = self.shadow_root(cur) {
+                shadows.push((s, max_depth.saturating_sub(depth).max(1)));
+            }
             if depth < max_depth {
                 if let Some(c) = self.first_inside(cur) {
                     (cur, depth) = (c, depth + 1);
@@ -495,6 +529,7 @@ impl Document {
             stack.extend(self.children_inside(top).rev());
             while let Some(n) = stack.pop() {
                 order.push(n);
+                shadows.extend(self.shadow_root(n).map(|s| (s, 1)));
                 stack.extend(self.children_inside(n).rev());
             }
             for &n in &order {
@@ -629,7 +664,7 @@ impl Document {
         self.nodes.get(id.index()).unwrap_or(&DEAD)
     }
 
-    fn node_mut(&mut self, id: NodeId) -> &mut Node {
+    pub(crate) fn node_mut(&mut self, id: NodeId) -> &mut Node {
         &mut self.nodes[id.index()]
     }
 
@@ -670,6 +705,7 @@ impl Document {
         let id = self.alloc(Node {
             kind: Some(NodeKind::Element),
             ns: namespace,
+            flags: Self::new_element_flags(namespace, tag),
             b: tag.0,
             ..DEAD
         });
@@ -684,6 +720,29 @@ impl Document {
             self.node_mut(id).flags |= TEMPLATE;
         }
         id
+    }
+
+    #[inline]
+    fn new_element_flags(namespace: Namespace, tag: Atom) -> u16 {
+        if tag == atoms::SLOT && namespace == Namespace::Html {
+            MAY_SLOT
+        } else {
+            0
+        }
+    }
+
+    /// Marks the ancestors of a node with `MAY_SLOT`, from its parent on.
+    /// Amortised O(1): each node is marked once.
+    fn mark_may_slot(&mut self, parent: NodeId) {
+        let mut next = Some(parent);
+        while let Some(n) = next {
+            let n = self.node_mut(n);
+            if n.flags & MAY_SLOT != 0 {
+                break;
+            }
+            n.flags |= MAY_SLOT;
+            next = n.parent;
+        }
     }
 
     /// Creates a detached text node.
@@ -706,8 +765,9 @@ impl Document {
         })
     }
 
-    /// Creates a node as the last child of `parent`, which must be live, or
-    /// detached. `node` says what it is and has no links.
+    /// Creates a node as the last child of `parent`, which must be live and in
+    /// no shadow tree and no shadow host, or detached. `node` says what it is
+    /// and has no links.
     #[inline]
     fn append_new(&mut self, parent: Option<NodeId>, node: Node) -> NodeId {
         let Some(parent) = parent else {
@@ -735,11 +795,16 @@ impl Document {
         namespace: Namespace,
         tag: Atom,
     ) -> NodeId {
+        let flags = Self::new_element_flags(namespace, tag);
+        if let Some(parent) = parent.filter(|_| flags != 0) {
+            self.mark_may_slot(parent);
+        }
         self.append_new(
             parent,
             Node {
                 kind: Some(NodeKind::Element),
                 ns: namespace,
+                flags,
                 b: tag.0,
                 ..DEAD
             },
@@ -798,18 +863,41 @@ impl Document {
     /// it the copy has no children. Copying the document node or a fragment
     /// yields a fragment, and an id that is not alive yields an empty
     /// fragment. Iterative, so depth cannot overflow the stack. Not logged.
+    ///
+    /// A clonable shadow root is copied with all that is in it, also without
+    /// `deep`.
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let tracking = std::mem::replace(&mut self.tracking, false);
+        let mut stack = Vec::new();
         let top = self.clone_one(id);
+        self.push_shadow_clone_work(id, top, &mut stack);
         if deep {
-            let mut stack = Vec::new();
             self.push_clone_work(id, top, &mut stack);
-            while let Some((src, dst_parent)) = stack.pop() {
-                let c = self.clone_one(src);
-                self.link(dst_parent, c, None);
-                self.push_clone_work(src, c, &mut stack);
-            }
         }
+        while let Some((src, dst_parent)) = stack.pop() {
+            let c = self.clone_one(src);
+            self.link(dst_parent, c, None);
+            self.push_shadow_clone_work(src, c, &mut stack);
+            self.push_clone_work(src, c, &mut stack);
+        }
+        self.tracking = tracking;
         top
+    }
+
+    /// Gives `dst` a copy of the shadow root of `src` if that is clonable, and
+    /// queues what is in it.
+    fn push_shadow_clone_work(
+        &mut self,
+        src: NodeId,
+        dst: NodeId,
+        stack: &mut Vec<(NodeId, NodeId)>,
+    ) {
+        let Some(root) = self.shadow_root(src) else { return };
+        let Some(info) = self.shadow_root_info(root).filter(|i| i.init.clonable) else {
+            return;
+        };
+        let copy = self.new_shadow_root(dst, info.init, info.declarative);
+        stack.extend(self.children(root).rev().map(|c| (c, copy)));
     }
 
     /// Queues the children of `src` (and template contents) to be copied
@@ -1083,6 +1171,7 @@ impl Document {
         if n.kind != Some(NodeKind::DocumentFragment) {
             return None;
         }
+        // 0 for a shadow root.
         NonZeroU32::new(n.a).map(NodeId)
     }
 
@@ -1229,7 +1318,7 @@ impl Document {
     }
 
     /// `set_attr_ns` without logging.
-    fn put_attr(
+    pub(crate) fn put_attr(
         &mut self,
         id: NodeId,
         namespace: Namespace,
@@ -1238,6 +1327,12 @@ impl Document {
     ) -> Result<(), DomError> {
         let e = self.element_slot(id)?;
         let key = AttrSlot::key(namespace, name);
+        let noted = self.shadow.is_some()
+            && [atoms::SLOT.0, atoms::NAME.0].contains(&key)
+            && self.attr(id, name).unwrap_or("") != value;
+        if noted {
+            self.note_attr(id, name);
+        }
         let slot = self.store_attr(e, key, value);
         let data = self.elements[e];
         let slots = self.attrs.get_mut(data.attrs, data.attrs_len);
@@ -1251,6 +1346,9 @@ impl Document {
             self.release_value(slot);
         }
         self.compact_values_if_worthwhile();
+        if noted {
+            self.note_attr(id, name);
+        }
         Ok(())
     }
 
@@ -1311,6 +1409,12 @@ impl Document {
         let e = n.a as usize;
         let data = self.elements[e];
         let old = self.slots(id)[index];
+        let noted = self.shadow.is_some()
+            && [atoms::SLOT.0, atoms::NAME.0].contains(&key)
+            && !self.value(old).is_empty();
+        if noted {
+            self.note_attr(id, name);
+        }
         self.elements[e].attrs = self.attrs.remove(data.attrs, data.attrs_len, index);
         self.elements[e].attrs_len -= 1;
         if key == AttrSlot::key(Namespace::None, atoms::ID) {
@@ -1320,6 +1424,9 @@ impl Document {
         }
         self.release_value(old);
         self.compact_values_if_worthwhile();
+        if noted {
+            self.note_attr(id, name);
+        }
         self.log(MutationKind::AttributeChanged, id, None, name);
         Ok(true)
     }
@@ -1515,16 +1622,19 @@ impl Document {
     }
 
     /// Whether `node` is `root` or below it, counting template contents as
-    /// being below their `<template>`.
+    /// being below their `<template>` and shadow trees as below their host.
     fn contains_inclusive(&self, root: NodeId, node: NodeId) -> bool {
         if root == node {
             return true;
         }
         let r = self.node(root);
-        if r.first.is_none() && r.flags & TEMPLATE == 0 {
+        if r.first.is_none() && r.flags & (TEMPLATE | HOST) == 0 {
             return false;
         }
-        let up = |&n: &NodeId| self.parent(n).or_else(|| self.template_host(n));
+        let up = |&n: &NodeId| {
+            let host = || self.template_host(n).or_else(|| self.shadow_host(n));
+            self.parent(n).or_else(host)
+        };
         std::iter::successors(up(&node), up).any(|n| n == root)
     }
 
@@ -1541,12 +1651,21 @@ impl Document {
         }
         let c = self.node_mut(child);
         (c.parent, c.prev, c.next) = (Some(parent), prev, reference);
+        if c.flags & MAY_SLOT != 0 {
+            self.mark_may_slot(parent);
+        }
+        if self.shadow.is_some() {
+            self.note_child(parent, child);
+        }
     }
 
     /// Takes a node out of its parent's child list, if it has a parent.
     pub(crate) fn unlink(&mut self, id: NodeId) {
         let n = *self.node(id);
         let Some(parent) = n.parent else { return };
+        if self.shadow.is_some() {
+            self.note_child(parent, id);
+        }
         match n.prev {
             Some(p) => self.node_mut(p).next = n.next,
             None => self.node_mut(parent).first = n.next,
@@ -1569,13 +1688,14 @@ impl Document {
     }
 
     /// Takes a node out of the tree and frees it with its whole subtree,
-    /// including template contents. Their ids become invalid and may be reused
-    /// by later creations. O(size of the subtree).
+    /// including template contents and shadow trees. Their ids become invalid
+    /// and may be reused by later creations. O(size of the subtree).
     ///
-    /// The document node and template contents fragments cannot be removed.
+    /// The document node, template contents fragments and shadow roots cannot
+    /// be removed.
     pub fn remove(&mut self, id: NodeId) -> Result<(), DomError> {
         self.live_node(id)?;
-        if id == self.root() || self.template_host(id).is_some() {
+        if id == self.root() || self.template_host(id).is_some() || self.is_shadow_root(id) {
             return Err(DomError::Hierarchy);
         }
         self.log_removal(id);
@@ -1593,6 +1713,7 @@ impl Document {
                 if n.flags & TEMPLATE != 0 {
                     roots.extend(self.templates.remove(&cur));
                 }
+                roots.extend(self.shadow_root(cur));
                 self.free_node(cur);
                 if cur == root {
                     break;
@@ -1634,6 +1755,9 @@ impl Document {
             }
             _ => {}
         }
+        if let Some(shadow) = &mut self.shadow {
+            shadow.forget(id, n.flags);
+        }
         *self.node_mut(id) = Node {
             next: self.free,
             ..DEAD
@@ -1665,7 +1789,8 @@ impl Document {
             text: self.text.capacity(),
             interner: self.interner.bytes(),
             rare: entry(self.doctypes.capacity(), size_of::<(NodeId, Doctype)>())
-                + entry(self.templates.capacity(), size_of::<(NodeId, NodeId)>()),
+                + entry(self.templates.capacity(), size_of::<(NodeId, NodeId)>())
+                + self.shadow.as_ref().map_or(0, |s| s.bytes()),
         }
     }
 
@@ -1699,6 +1824,9 @@ impl Document {
         self.interner.shrink();
         self.doctypes.shrink_to_fit();
         self.templates.shrink_to_fit();
+        if let Some(shadow) = &mut self.shadow {
+            shadow.shrink();
+        }
     }
 }
 

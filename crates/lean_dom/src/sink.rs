@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode as ParserQuirks, TreeSink};
 use html5ever::tendril::StrTendril;
@@ -10,6 +11,7 @@ use html5ever::{Attribute, ExpandedName, LocalName, QualName};
 use crate::atom::Atom;
 use crate::document::{Doctype, Document, Namespace, NodeId, QuirksMode};
 use crate::parse::ParseLimits;
+use crate::shadow::{ShadowRootInit, ShadowRootMode, SlotAssignment};
 
 /// What the parser holds for each node it still refers to: the id, plus the
 /// element name in the parser's own types so that `elem_name` is free.
@@ -60,6 +62,11 @@ pub(crate) struct Sink {
     pub dropped: Cell<bool>,
     /// The `<body>` that a `<frameset>` replaced.
     pub replaced: Cell<Option<NodeId>>,
+    /// Whether `<template shadowrootmode>` makes a shadow root.
+    pub shadow_roots: bool,
+    /// The shadow root for each template that stands for one while it is
+    /// open. Such templates are not in the tree.
+    declared: RefCell<HashMap<NodeId, Option<NodeId>>>,
     names: NameCache,
 }
 
@@ -111,6 +118,8 @@ impl Sink {
             max_attribute_bytes: or_unlimited(limits.max_attribute_bytes),
             dropped: Cell::new(false),
             replaced: Cell::new(None),
+            shadow_roots: false,
+            declared: RefCell::default(),
             names: NameCache(RefCell::new(std::array::from_fn(|_| Default::default()))),
         }
     }
@@ -186,7 +195,12 @@ impl TreeSink for Sink {
     type ElemName<'a> = ExpandedName<'a>;
 
     fn finish(self) -> Document {
-        self.doc.into_inner()
+        let mut doc = self.doc.into_inner();
+        for template in self.declared.into_inner().into_keys() {
+            // Cannot fail: nobody else knows these.
+            let _ = doc.remove(template);
+        }
+        doc
     }
 
     fn parse_error(&self, _msg: Cow<'static, str>) {}
@@ -287,6 +301,9 @@ impl TreeSink for Sink {
     }
 
     fn get_template_contents(&self, target: &Handle) -> Handle {
+        if let Some(&Some(root)) = self.declared.borrow().get(&target.id) {
+            return Handle::unnamed(root);
+        }
         Handle::unnamed(
             self.doc
                 .borrow()
@@ -346,8 +363,34 @@ impl TreeSink for Sink {
         self.doc.borrow().is_integration_point(target.id)
     }
 
-    /// Shadow roots are not supported yet; such templates stay templates.
     fn allow_declarative_shadow_roots(&self, _intended_parent: &Handle) -> bool {
-        false
+        self.shadow_roots
+    }
+
+    fn attach_declarative_shadow(
+        &self,
+        location: &Handle,
+        template: &Handle,
+        attrs: &[Attribute],
+    ) -> bool {
+        let get = |name: &str| attrs.iter().find(|a| &*a.name.local == name).map(|a| &*a.value);
+        let has = |name| get(name).is_some();
+        let init = ShadowRootInit {
+            mode: match get("shadowrootmode") {
+                Some("closed") => ShadowRootMode::Closed,
+                _ => ShadowRootMode::Open,
+            },
+            delegates_focus: has("shadowrootdelegatesfocus"),
+            slot_assignment: SlotAssignment::Named,
+            clonable: has("shadowrootclonable"),
+            serializable: has("shadowrootserializable"),
+        };
+        let root = self.doc.borrow_mut().attach_declared_shadow(location.id, init);
+        if root.is_some() {
+            self.count_node();
+        }
+        // If there is none, the parser makes another template and inserts it.
+        self.declared.borrow_mut().insert(template.id, root);
+        root.is_some()
     }
 }
