@@ -262,13 +262,13 @@ fn misnested_formatting_does_not_explode() {
 
 #[test]
 fn strings_and_source_text_are_counted() {
-    let limits = JsLimits { string: 1000, script_source: 10_000, ..JsLimits::default() };
+    let limits = JsLimits { string: 2000, script_source: 10_000, ..JsLimits::default() };
     let (mut js, _) = limited(limits, "<body>");
     check(
         &mut js,
         &[
-            ("var long = 'x'.repeat(1001), t = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; 0", "0"),
-            ("t(() => { document.body.title = 'x'.repeat(1000) })", "ok"),
+            ("var long = 'x'.repeat(2001), t = (f) => { try { f(); return 'ok' } catch (e) { return e.name } }; 0", "0"),
+            ("t(() => { document.body.title = 'x'.repeat(2000) })", "ok"),
             ("t(() => { document.body.title = long })", "RangeError"),
             ("t(() => document.createTextNode(long))", "RangeError"),
             ("t(() => { document.body.textContent = long })", "RangeError"),

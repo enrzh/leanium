@@ -17,77 +17,118 @@ const SMALL: usize = 8 << 10;
 /// 10^9.
 const MAX_STEPS: usize = 2_000_000_000;
 
-/// Elements that leave implied end tags to the parser: a new one closes the
-/// one before.
-const IMPLIED: [&[u8]; 9] = [b"li", b"p", b"td", b"th", b"tr", b"option", b"dt", b"dd", b"a"];
+/// An element name without regard to case. Exact up to 15 bytes; longer ones
+/// are hashed.
+type Name = u128;
 
-const FORMATTING: [&[u8]; 14] = [
-    b"a", b"b", b"big", b"code", b"em", b"font", b"i", b"nobr", b"s", b"small", b"strike", b"strong", b"tt", b"u",
-];
-
-/// End tags inside these do not close what is outside.
-const BARRIER: [&[u8]; 13] = [
-    b"applet", b"caption", b"html", b"table", b"td", b"th", b"marquee", b"object", b"template", b"select", b"svg",
-    b"math", b"foreignobject",
-];
-
-const VOID: [&[u8]; 14] = [
-    b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta", b"param", b"source",
-    b"track", b"wbr",
-];
-
-/// Elements whose content may be plain text, so that tags in it may not count.
-const RAW: [&[u8]; 9] = [
-    b"script", b"style", b"textarea", b"title", b"xmp", b"iframe", b"noembed", b"noframes", b"noscript",
-];
-
-struct Open<'a> {
-    name: &'a [u8],
-    /// Identifies a formatting element with its attributes.
-    formatting: Option<u64>,
+const fn short_name(name: &[u8]) -> Name {
+    let (mut key, mut i) = (name.len() as Name, 0);
+    while i < name.len() {
+        key = key << 8 | name[i].to_ascii_lowercase() as Name;
+        i += 1;
+    }
+    key
 }
 
+fn name_of(name: &[u8], hasher: &RandomState) -> Name {
+    if name.len() <= 15 {
+        short_name(name)
+    } else {
+        // Larger than any short one: their first byte is their length.
+        1 << 127 | Name::from(hasher.hash_one(name.to_ascii_lowercase()))
+    }
+}
+
+/// Leaves its end tag to the parser: a new one closes the one before.
+const IMPLIED: u8 = 1;
+const FORMATTING: u8 = 2;
+/// End tags inside do not close what is outside.
+const BARRIER: u8 = 4;
+const VOID: u8 = 8;
+/// The content may be plain text, so that tags in it may not count.
+const RAW: u8 = 16;
+/// There is only one at a time, whatever its attributes.
+const SINGLE: u8 = 32;
+
+macro_rules! table {
+    ($name:expr; $($class:expr => $($tag:literal)*;)*) => {
+        $($(if const { short_name($tag) } == $name { return $class; })*)*
+    };
+}
+
+fn class_of(name: Name) -> u8 {
+    // The common ones first.
+    table! { name;
+        0 => b"div" b"span";
+        IMPLIED => b"li" b"p" b"tr" b"option" b"dt" b"dd";
+        IMPLIED | BARRIER => b"td" b"th";
+        IMPLIED | FORMATTING | SINGLE => b"a";
+        FORMATTING | SINGLE => b"nobr";
+        FORMATTING => b"b" b"i" b"em" b"strong" b"small" b"code" b"u" b"s" b"font" b"big" b"strike" b"tt";
+        VOID => b"img" b"br" b"input" b"area" b"base" b"col" b"embed" b"hr" b"link" b"meta" b"param" b"source"
+            b"track" b"wbr";
+        BARRIER => b"svg" b"table" b"select" b"applet" b"caption" b"html" b"marquee" b"object" b"template" b"math"
+            b"foreignobject";
+        RAW => b"script" b"style" b"textarea" b"title" b"xmp" b"iframe" b"noembed" b"noframes" b"noscript";
+    }
+    0
+}
+
+struct Open {
+    name: Name,
+    class: u8,
+    /// Identifies a formatting element with its attributes.
+    formatting: u64,
+}
+
+const SLOTS: usize = 256;
+
 /// The open elements, as far as one can tell.
-#[derive(Default)]
-struct Stack<'a> {
-    elements: Vec<Open<'a>>,
-    /// How many of each name there are.
-    names: HashMap<Vec<u8>, usize>,
+struct Stack {
+    elements: Vec<Open>,
+    /// How many there are of the names that share a slot. Zero means that
+    /// there is no need to look for one.
+    names: [u32; SLOTS],
     /// Formatting elements closed by something else than their end tag. The
     /// parser keeps at most three that are alike.
     leaked: HashMap<u64, usize>,
     leaked_count: usize,
 }
 
-impl<'a> Stack<'a> {
-    fn push(&mut self, element: Open<'a>) {
-        *self.names.entry(element.name.to_ascii_lowercase()).or_insert(0) += 1;
+fn slot(name: Name) -> usize {
+    let mixed = ((name ^ name >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> 56) as usize % SLOTS
+}
+
+impl Stack {
+    fn push(&mut self, element: Open) {
+        self.names[slot(element.name)] += 1;
         self.elements.push(element);
     }
 
     /// Closes the innermost element of a name and what is in it, if all of
     /// that is `passable`. Returns how many elements it looked at.
-    fn close(&mut self, name: &[u8], passable: impl Fn(&[u8]) -> bool) -> usize {
-        if self.names.get(&name.to_ascii_lowercase()).is_none_or(|&n| n == 0) {
+    fn close(&mut self, name: Name, passable: impl Fn(u8) -> bool) -> usize {
+        if self.names[slot(name)] == 0 {
             return 0;
         }
         let mut above = 0;
-        for o in self.elements.iter().rev() {
-            if o.name.eq_ignore_ascii_case(name) {
+        loop {
+            let Some(o) = self.elements.iter().rev().nth(above) else { return above };
+            if o.name == name {
                 break;
             }
             above += 1;
-            if !passable(o.name) {
+            if !passable(o.class) {
                 return above;
             }
         }
-        let keep = self.elements.len().saturating_sub(above + 1);
-        for (i, o) in self.elements.drain(keep..).enumerate() {
-            if let Some(n) = self.names.get_mut(&o.name.to_ascii_lowercase()) {
-                *n -= 1;
-            }
-            if let Some(key) = o.formatting.filter(|_| i > 0) {
-                let count = self.leaked.entry(key).or_insert(0);
+        for left in (0..=above).rev() {
+            let Some(o) = self.elements.pop() else { break };
+            let count = &mut self.names[slot(o.name)];
+            *count = count.saturating_sub(1);
+            if left > 0 && o.class & FORMATTING != 0 {
+                let count = self.leaked.entry(o.formatting).or_insert(0);
                 if *count < 3 {
                     *count += 1;
                     self.leaked_count += 1;
@@ -96,10 +137,6 @@ impl<'a> Stack<'a> {
         }
         above
     }
-}
-
-fn is(list: &[&[u8]], name: &[u8]) -> bool {
-    list.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// Finds text from places further and further on, reading none of it twice.
@@ -149,14 +186,20 @@ pub(crate) fn estimate(html: &str, most: usize) -> Option<usize> {
         return Some(tags * 2 + 1).filter(|&n| n <= most);
     }
     let hasher = RandomState::new();
-    let mut open = Stack::default();
+    let mut open = Stack {
+        elements: Vec::with_capacity(64),
+        names: [0; SLOTS],
+        leaked: HashMap::new(),
+        leaked_count: 0,
+    };
     let (mut nodes, mut steps) = (1usize, 0usize);
     // Up to here, end tags may be just text.
     let mut doubtful = 0;
     let (mut comment, mut bang) = (Finder::new(b"-->"), Finder::new(b"--!>"));
     let mut tag_end = Finder::new(b">");
-    let mut quotes = [(b'"', Finder::new(b"\"")), (b'\'', Finder::new(b"'"))];
-    let mut raw = RAW.map(|name| (name, 0));
+    let mut quotes = [Finder::new(b"\""), Finder::new(b"'")];
+    // Where the content of raw elements ends, by name.
+    let mut raw: Vec<(Name, usize)> = Vec::new();
     let mut at = 0;
     loop {
         at = find(text, at, b"<");
@@ -180,14 +223,15 @@ pub(crate) fn estimate(html: &str, most: usize) -> Option<usize> {
             .iter()
             .position(|b| matches!(b, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' | b'/' | b'>' | b'<'))
             .unwrap_or(text.len() - start);
-        let name = &text[start..start + length];
-        if !name.first().is_some_and(u8::is_ascii_alphabetic) {
+        let written = &text[start..start + length];
+        if !written.first().is_some_and(u8::is_ascii_alphabetic) {
             at += 1;
             continue;
         }
+        let name = name_of(written, &hasher);
         if closing {
             if at >= doubtful {
-                let walked = open.close(name, |o| !is(&BARRIER, o));
+                let walked = open.close(name, |o| o & BARRIER == 0);
                 steps = steps.saturating_add(walked);
             }
             at = start + length;
@@ -201,30 +245,37 @@ pub(crate) fn estimate(html: &str, most: usize) -> Option<usize> {
             end = start + length + other;
         }
         let attributes = &text[start + length..end];
-        for (quote, finder) in &mut quotes {
-            // A `>` in quotes is not the end of the tag.
-            if attributes.iter().filter(|&b| b == quote).count() % 2 == 1 {
-                doubtful = doubtful.max(finder.next(text, end));
-            }
+        // A `>` in quotes is not the end of the tag.
+        let odd = attributes.iter().fold([false; 2], |[a, b], &c| [a ^ (c == b'"'), b ^ (c == b'\'')]);
+        for (finder, _) in quotes.iter_mut().zip(odd).filter(|x| x.1) {
+            doubtful = doubtful.max(finder.next(text, end));
         }
-        if let Some((name, until)) = raw.iter_mut().find(|r| r.0.eq_ignore_ascii_case(name)) {
+        let class = class_of(name);
+        if class & RAW != 0 {
+            let known = raw.iter().position(|r| r.0 == name).unwrap_or_else(|| {
+                raw.push((name, 0));
+                raw.len() - 1
+            });
+            let until = &mut raw[known].1;
             if *until < end {
                 let closes = |w: &[u8]| {
-                    w.starts_with(b"</") && w.get(2..2 + name.len()).is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    w.starts_with(b"</") && w.get(2..2 + length).is_some_and(|n| n.eq_ignore_ascii_case(written))
                 };
                 *until = (end..text.len()).find(|&i| closes(&text[i..])).unwrap_or(text.len());
             }
             doubtful = doubtful.max(*until);
         }
-        if !is(&VOID, name) {
-            if is(&IMPLIED, name) {
-                open.close(name, |o| is(&IMPLIED, o));
+        if class & VOID == 0 {
+            if class & IMPLIED != 0 {
+                open.close(name, |o| o & IMPLIED != 0);
             }
-            // A new link ends the one before, whatever it looks like.
-            let single = is(&[b"a", b"nobr"], name);
-            let like = if single { name } else { &text[start..end] };
-            let formatting = is(&FORMATTING, name).then(|| hasher.hash_one(like));
-            open.push(Open { name, formatting });
+            let formatting = match class & (FORMATTING | SINGLE) {
+                0 => 0,
+                FORMATTING => hasher.hash_one(&text[start..end]),
+                // A new link ends the one before, whatever it looks like.
+                _ => name as u64,
+            };
+            open.push(Open { name, class, formatting });
         }
         // Not to `end`: that may be in quotes, and what follows it a tag.
         at = start + length;

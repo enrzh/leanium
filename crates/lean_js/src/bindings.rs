@@ -87,7 +87,35 @@ struct Interface<'s> {
     signature: v8::Local<'s, v8::Signature>,
 }
 
+/// Registers functions without [`guarded`]; see [`Interface::pure`].
+struct Pure<'a, 's>(&'a Interface<'s>);
+
+impl<'s> Pure<'_, 's> {
+    fn getter(&self, scope: &v8::PinScope<'s, '_, ()>, name: &str, get: impl Native) {
+        let get = self.0.unguarded(scope, get, 0);
+        self.0.define(scope, name, get, None);
+    }
+
+    /// Of an accessor, only the getter is pure.
+    fn accessor(&self, scope: &v8::PinScope<'s, '_, ()>, name: &str, get: impl Native, set: impl Native) {
+        let get = self.0.unguarded(scope, get, 0);
+        let set = self.0.function(scope, set, 1);
+        self.0.define(scope, name, get, Some(set));
+    }
+
+    fn method(&self, scope: &v8::PinScope<'s, '_, ()>, name: &str, length: i32, callback: impl Native) {
+        let function = self.0.unguarded(scope, callback, length);
+        self.0.proto.set(js_name(scope, name).into(), function.into());
+    }
+}
+
 impl<'s> Interface<'s> {
+    /// For functions that never make a wrapper, and so leave nothing to do
+    /// once they are done.
+    fn pure(&self) -> Pure<'_, 's> {
+        Pure(self)
+    }
+
     fn new(
         scope: &v8::PinScope<'s, '_, ()>,
         name: &str,
@@ -124,7 +152,15 @@ impl<'s> Interface<'s> {
         callback: impl Native,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
-        let callback = guarded(callback);
+        self.unguarded(scope, guarded(callback), length)
+    }
+
+    fn unguarded(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        callback: impl Native,
+        length: i32,
+    ) -> v8::Local<'s, v8::FunctionTemplate> {
         snapshot::record_function(callback);
         v8::FunctionTemplate::builder(callback)
             .signature(self.signature)
@@ -151,12 +187,7 @@ impl<'s> Interface<'s> {
         get: impl Native,
     ) {
         let get = self.function(scope, get, 0);
-        self.proto.set_accessor_property(
-            js_name(scope, name).into(),
-            Some(get),
-            None,
-            v8::PropertyAttribute::NONE,
-        );
+        self.define(scope, name, get, None);
     }
 
     fn accessor(
@@ -168,12 +199,19 @@ impl<'s> Interface<'s> {
     ) {
         let get = self.function(scope, get, 0);
         let set = self.function(scope, set, 1);
-        self.proto.set_accessor_property(
-            js_name(scope, name).into(),
-            Some(get),
-            Some(set),
-            v8::PropertyAttribute::NONE,
-        );
+        self.define(scope, name, get, Some(set));
+    }
+
+    fn define(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        name: &str,
+        get: v8::Local<'s, v8::FunctionTemplate>,
+        set: Option<v8::Local<'s, v8::FunctionTemplate>>,
+    ) {
+        let name = js_name(scope, name).into();
+        self.proto
+            .set_accessor_property(name, Some(get), set, v8::PropertyAttribute::NONE);
     }
 
     fn instance(&self, scope: &v8::PinScope<'s, '_, ()>) -> v8::Global<v8::ObjectTemplate> {
@@ -197,10 +235,10 @@ impl Templates {
         let event_target = Interface::new(s, "EventTarget", None, 0);
 
         let node = Interface::new(s, "Node", Some(&event_target), 1);
-        node.getter(s, "nodeType", node_type);
-        node.getter(s, "nodeName", node_name);
-        node.accessor(s, "nodeValue", data, set_data);
-        node.accessor(s, "textContent", text_content, set_text_content);
+        node.pure().getter(s, "nodeType", node_type);
+        node.pure().getter(s, "nodeName", node_name);
+        node.pure().accessor(s, "nodeValue", data, set_data);
+        node.pure().accessor(s, "textContent", text_content, set_text_content);
         node.getter(s, "parentNode", parent_node_getter);
         node.getter(s, "parentElement", parent_element);
         node.getter(s, "childNodes", child_nodes);
@@ -209,13 +247,13 @@ impl Templates {
         node.getter(s, "previousSibling", previous_sibling);
         node.getter(s, "nextSibling", next_sibling);
         node.getter(s, "ownerDocument", owner_document);
-        node.getter(s, "isConnected", is_connected);
+        node.pure().getter(s, "isConnected", is_connected);
         node.method(s, "appendChild", 1, append_child);
         node.method(s, "insertBefore", 2, insert_before);
         node.method(s, "removeChild", 1, remove_child);
         node.method(s, "replaceChild", 2, replace_child);
-        node.method(s, "contains", 1, contains);
-        node.method(s, "hasChildNodes", 0, has_child_nodes);
+        node.pure().method(s, "contains", 1, contains);
+        node.pure().method(s, "hasChildNodes", 0, has_child_nodes);
         node.method(s, "getRootNode", 0, get_root_node);
         node.method(s, "cloneNode", 0, clone_node);
 
@@ -248,8 +286,8 @@ impl Templates {
         doctype.method(s, "remove", 0, remove);
 
         let chardata = Interface::new(s, "CharacterData", Some(&node), 1);
-        chardata.accessor(s, "data", data, set_data);
-        chardata.getter(s, "length", data_length);
+        chardata.pure().accessor(s, "data", data, set_data);
+        chardata.pure().getter(s, "length", data_length);
         chardata.getter(s, "nextElementSibling", next_element_sibling);
         chardata.getter(s, "previousElementSibling", previous_element_sibling);
         chardata.method(s, "remove", 0, remove);
@@ -258,16 +296,16 @@ impl Templates {
 
         let element = Interface::new(s, "Element", Some(&node), 1);
         parent_node(s, &element);
-        element.getter(s, "tagName", node_name);
-        element.getter(s, "localName", local_name);
-        element.getter(s, "namespaceURI", namespace_uri);
-        element.accessor(s, "id", id, set_id);
-        element.accessor(s, "className", class_name, set_class_name);
-        element.method(s, "getAttribute", 1, get_attribute);
+        element.pure().getter(s, "tagName", node_name);
+        element.pure().getter(s, "localName", local_name);
+        element.pure().getter(s, "namespaceURI", namespace_uri);
+        element.pure().accessor(s, "id", id, set_id);
+        element.pure().accessor(s, "className", class_name, set_class_name);
+        element.pure().method(s, "getAttribute", 1, get_attribute);
         element.method(s, "setAttribute", 2, set_attribute);
         element.method(s, "removeAttribute", 1, remove_attribute);
-        element.method(s, "hasAttribute", 1, has_attribute);
-        element.method(s, "hasAttributes", 0, has_attributes);
+        element.pure().method(s, "hasAttribute", 1, has_attribute);
+        element.pure().method(s, "hasAttributes", 0, has_attributes);
         element.method(s, "getAttributeNames", 0, get_attribute_names);
         element.getter(s, "nextElementSibling", next_element_sibling);
         element.getter(s, "previousElementSibling", previous_element_sibling);
@@ -1023,6 +1061,12 @@ fn set_title(scope: Scope, args: Args, _rv: Ret) {
 /// due, and throws if there are too many nodes.
 #[inline]
 fn may_make_node(scope: &mut v8::PinScope) -> bool {
+    {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        if state.wrappers.detached < state.collect_at && state.may_create(1) {
+            return true;
+        }
+    }
     maybe_collect(scope);
     reserve_nodes(scope, 1)
 }

@@ -34,6 +34,10 @@ pub(crate) fn with_str<R>(
     }
 }
 
+/// Strings up to this length are never too long, which saves the look at the
+/// limit.
+const SHORT: usize = 1 << 10;
+
 /// `ToString(value)`; `None` if that threw, or if the string is longer than
 /// script may hand over.
 #[inline]
@@ -45,7 +49,7 @@ pub(crate) fn to_js_string<'s>(
         Ok(s) => s,
         Err(_) => value.to_string(scope)?,
     };
-    if s.length() > crate::ffi::shared(scope).limits.string {
+    if s.length() > SHORT && s.length() > crate::ffi::shared(scope).limits.string {
         let message = js_str(scope, "the string is too long");
         let error = v8::Exception::range_error(scope, message);
         scope.throw_exception(error);

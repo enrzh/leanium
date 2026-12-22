@@ -16,7 +16,8 @@ pub struct JsLimits {
     pub nodes_per_task: usize,
     /// DOM nodes in existence, in the document or not.
     pub nodes: usize,
-    /// Length of one string that script hands to the engine, in UTF-16 units.
+    /// Length of one string that script hands to the engine, in UTF-16 units. Those
+    /// up to 1024 always pass.
     pub string: usize,
     /// Bytes of source text compiled for the page, all scripts together.
     pub script_source: usize,

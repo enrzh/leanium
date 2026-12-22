@@ -160,6 +160,8 @@ pub enum ContentKind {
     Wasm,
     /// An inline `<script>` that script inserted.
     Script,
+    /// An inline module that script inserted.
+    InlineModule,
     /// A `<script src>` that `document.write` made. Those inserted in other
     /// ways become [`ResourceRequest`](crate::ResourceRequest)s without a
     /// question; the embedder checks them when it loads them.
@@ -248,7 +250,8 @@ pub trait JsHost {
 
     /// Tells the nonce of an element that is about to be named in a
     /// [`ResourceRequest`](crate::ResourceRequest). With a content policy, the
-    /// document no longer has it: nonces are hidden from style sheets.
+    /// document no longer has it: nonces are hidden from style sheets. An
+    /// empty one replaces what was told about an earlier node with this id.
     fn element_nonce(&mut self, node: NodeId, nonce: &str) {
         let _ = (node, nonce);
     }

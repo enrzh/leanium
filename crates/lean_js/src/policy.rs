@@ -126,6 +126,11 @@ pub(crate) fn may_generate<'s>(
 /// Moves the nonce of an element out of reach of selectors.
 fn hide_nonce(shared: &Shared, state: &mut State, node: NodeId) {
     let Some(nonce) = state.doc.attr(node, atoms::NONCE).filter(|n| !n.is_empty()) else {
+        // The host may remember one of an earlier node with this id, or one
+        // that was since removed.
+        if !state.policy.nonces.contains_key(&node) {
+            shared.host.borrow_mut().element_nonce(node, "");
+        }
         return;
     };
     let nonce: Box<str> = nonce.into();
@@ -212,6 +217,7 @@ pub(crate) fn admit_script(
     shared: &Shared,
     state: &mut State,
     node: NodeId,
+    module: bool,
     inline: Option<&str>,
     url: Option<&str>,
 ) -> bool {
@@ -224,6 +230,7 @@ pub(crate) fn admit_script(
         state.policy.scripted.insert(node);
     }
     let (kind, text) = match (inline, url) {
+        (Some(text), _) if module => (ContentKind::InlineModule, text),
         (Some(text), _) => (ContentKind::Script, text),
         // The embedder checks what script inserted, but it cannot know that
         // this one is not to be trusted.

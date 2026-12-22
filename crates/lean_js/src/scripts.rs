@@ -172,9 +172,9 @@ fn prepare(scope: &mut v8::PinScope, node: NodeId) -> Option<String> {
         state.started_scripts.insert(node);
         if matches!(kind, ScriptKind::Classic | ScriptKind::Module) {
             let url = src.as_deref().and_then(|s| state.resolve(s)).map(String::from);
-            // The embedder decides about inline modules: it is asked anyway.
-            let inline = (src.is_none() && kind == ScriptKind::Classic).then_some(text.as_str());
-            if !policy::admit_script(shared, state, node, inline, url.as_deref()) {
+            let inline = src.is_none().then_some(text.as_str());
+            let module = kind == ScriptKind::Module;
+            if !policy::admit_script(shared, state, node, module, inline, url.as_deref()) {
                 if src.is_some() {
                     queue_event(scope, state, node, "error");
                 }
