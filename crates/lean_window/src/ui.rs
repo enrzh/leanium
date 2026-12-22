@@ -1,0 +1,400 @@
+//! The tab strip, the toolbar and the debug panel, drawn by the engine.
+//!
+//! Lengths are CSS px. The result is kept as pixels and drawn again only when
+//! something on it changes.
+
+use lean_paint::{
+    render, Color, CornerRadii, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily,
+    ImageStore, Point, Rect,
+};
+
+use crate::tiles::to_argb;
+use crate::urlbar::LineEdit;
+
+/// Height of the tab strip.
+const TABS: f32 = 34.0;
+/// Height of the toolbar below it.
+const TOOLBAR: f32 = 40.0;
+/// Height of both.
+pub const HEIGHT: f32 = TABS + TOOLBAR;
+
+const TEXT: f32 = 13.0;
+const TAB_MAX: f32 = 220.0;
+const NEW_TAB: f32 = 34.0;
+const BUTTON: f32 = 32.0;
+const URL_X: f32 = 8.0 + 3.0 * BUTTON + 8.0;
+
+const STRIP: Color = Color::rgb(222, 225, 230);
+const SURFACE: Color = Color::rgb(255, 255, 255);
+const FIELD: Color = Color::rgb(241, 243, 244);
+const INK: Color = Color::rgb(32, 33, 36);
+const FAINT: Color = Color::rgb(150, 153, 158);
+const ACCENT: Color = Color::rgb(26, 115, 232);
+const HOVER: Color = Color::rgba(0, 0, 0, 20);
+
+/// Something that can be clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    /// A tab.
+    Tab(usize),
+    /// The cross on a tab.
+    CloseTab(usize),
+    /// The plus after the last tab.
+    NewTab,
+    /// Back.
+    Back,
+    /// Forward.
+    Forward,
+    /// Reload, or stop while loading.
+    Reload,
+    /// The address field.
+    UrlBar,
+}
+
+/// What the toolbar shows.
+pub struct State<'a> {
+    /// Tab titles.
+    pub tabs: &'a [String],
+    /// Index of the active tab.
+    pub active: usize,
+    /// There is a page to go back to.
+    pub back: bool,
+    /// There is a page to go forward to.
+    pub forward: bool,
+    /// The active tab is loading.
+    pub loading: bool,
+    /// The address field.
+    pub edit: &'a LineEdit,
+    /// It has the keyboard focus.
+    pub focused: bool,
+    /// What the pointer is over.
+    pub hover: Option<Zone>,
+}
+
+fn tab_width(width: f32, count: usize) -> f32 {
+    ((width - NEW_TAB - 8.0) / count.max(1) as f32).clamp(24.0, TAB_MAX)
+}
+
+/// What lies at a point of a toolbar `width` wide with `tabs` tabs.
+pub fn zone_at(width: f32, tabs: usize, x: f32, y: f32) -> Option<Zone> {
+    if y < 0.0 || x < 0.0 {
+        return None;
+    }
+    if y < TABS {
+        let w = tab_width(width, tabs);
+        let i = ((x - 4.0) / w).floor();
+        if i < 0.0 {
+            return None;
+        }
+        let i = i as usize;
+        if i < tabs {
+            let close = w >= 60.0 && x - 4.0 - i as f32 * w > w - 24.0;
+            return Some(if close {
+                Zone::CloseTab(i)
+            } else {
+                Zone::Tab(i)
+            });
+        }
+        return (x < 4.0 + tabs as f32 * w + NEW_TAB).then_some(Zone::NewTab);
+    }
+    if y >= HEIGHT {
+        return None;
+    }
+    match (x - 8.0) / BUTTON {
+        b if b < 0.0 => None,
+        b if b < 1.0 => Some(Zone::Back),
+        b if b < 2.0 => Some(Zone::Forward),
+        b if b < 3.0 => Some(Zone::Reload),
+        _ => (x >= URL_X && x < width - 8.0).then_some(Zone::UrlBar),
+    }
+}
+
+/// Draws the toolbar and keeps its pixels.
+pub struct Toolbar {
+    fonts: FontContext,
+    images: ImageStore,
+    request: FontRequest,
+    pixels: Box<[u32]>,
+    size: (u32, u32),
+    /// How far the address is scrolled to the left.
+    shift: f32,
+}
+
+impl Default for Toolbar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Toolbar {
+    /// Nothing is drawn yet.
+    pub fn new() -> Self {
+        Toolbar {
+            fonts: FontContext::new(),
+            images: ImageStore::new(0),
+            request: FontRequest::new([FontFamily::Generic(GenericFamily::SystemUi)]),
+            pixels: Box::default(),
+            size: (0, 0),
+            shift: 0.0,
+        }
+    }
+
+    /// The pixels drawn last, and their size.
+    pub fn pixels(&self) -> (&[u32], (u32, u32)) {
+        (&self.pixels, self.size)
+    }
+
+    fn width_of(&self, text: &str) -> f32 {
+        self.fonts
+            .shape(text, &self.request, TEXT)
+            .iter()
+            .map(|r| r.advance)
+            .sum()
+    }
+
+    fn text(
+        &self,
+        list: &mut DisplayList,
+        text: &str,
+        size: f32,
+        x: f32,
+        middle: f32,
+        color: Color,
+    ) {
+        let m = self.fonts.primary_metrics(&self.request, size);
+        let baseline = (middle + (m.ascent - m.descent) / 2.0).round();
+        let mut pen = x;
+        for run in self.fonts.shape(text, &self.request, size) {
+            list.shaped_run(&run, Point::new(pen, baseline), color, None);
+            pen += run.advance;
+        }
+    }
+
+    fn centered(&self, list: &mut DisplayList, text: &str, size: f32, r: Rect, color: Color) {
+        let w: f32 = self
+            .fonts
+            .shape(text, &self.request, size)
+            .iter()
+            .map(|r| r.advance)
+            .sum();
+        self.text(
+            list,
+            text,
+            size,
+            r.x + (r.width - w) / 2.0,
+            r.y + r.height / 2.0,
+            color,
+        );
+    }
+
+    /// Draws everything for a window `width` device pixels wide.
+    pub fn draw(&mut self, s: &State, width: u32, scale: f32) {
+        let w = width as f32 / scale;
+        let mut l = DisplayList::new();
+        l.fill_rect(Rect::new(0.0, 0.0, w, TABS), STRIP);
+        l.fill_rect(Rect::new(0.0, TABS, w, TOOLBAR), SURFACE);
+
+        let tw = tab_width(w, s.tabs.len());
+        for (i, title) in s.tabs.iter().enumerate() {
+            let r = Rect::new(4.0 + i as f32 * tw, 5.0, tw, TABS - 5.0);
+            let over = matches!(s.hover, Some(Zone::Tab(h) | Zone::CloseTab(h)) if h == i);
+            let radii = CornerRadii {
+                bottom_left: (0.0, 0.0),
+                bottom_right: (0.0, 0.0),
+                ..CornerRadii::uniform(8.0)
+            };
+            if i == s.active {
+                l.fill_rounded_rect(r, radii, SURFACE);
+            } else if over {
+                l.fill_rounded_rect(r, radii, HOVER);
+            }
+            let close = tw >= 60.0;
+            let room = tw - if close { 36.0 } else { 14.0 };
+            l.push_clip_rect(Rect::new(r.x + 10.0, r.y, room.max(0.0), r.height));
+            self.text(&mut l, title, 12.0, r.x + 10.0, r.y + r.height / 2.0, INK);
+            l.pop_clip();
+            if close {
+                let c = Rect::new(r.x + tw - 24.0, r.y + 6.0, 18.0, 18.0);
+                if s.hover == Some(Zone::CloseTab(i)) {
+                    l.fill_rounded_rect(c, CornerRadii::uniform(9.0), HOVER);
+                }
+                self.centered(&mut l, "×", 15.0, c, INK);
+            }
+        }
+        let plus = Rect::new(4.0 + s.tabs.len() as f32 * tw + 3.0, 5.0, 26.0, 26.0);
+        if s.hover == Some(Zone::NewTab) {
+            l.fill_rounded_rect(plus, CornerRadii::uniform(13.0), HOVER);
+        }
+        self.centered(&mut l, "+", 18.0, plus, INK);
+
+        let buttons = [
+            ("←", s.back, Zone::Back),
+            ("→", s.forward, Zone::Forward),
+            (if s.loading { "×" } else { "↻" }, true, Zone::Reload),
+        ];
+        for (i, (icon, on, zone)) in buttons.into_iter().enumerate() {
+            let r = Rect::new(8.0 + i as f32 * BUTTON + 1.0, TABS + 5.0, 30.0, 30.0);
+            if on && s.hover == Some(zone) {
+                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), HOVER);
+            }
+            self.centered(&mut l, icon, 18.0, r, if on { INK } else { FAINT });
+        }
+
+        let field = Rect::new(URL_X, TABS + 5.0, (w - URL_X - 8.0).max(0.0), 30.0);
+        if s.focused {
+            l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
+            let inner = Rect::new(
+                field.x + 2.0,
+                field.y + 2.0,
+                (field.width - 4.0).max(0.0),
+                26.0,
+            );
+            l.fill_rounded_rect(inner, CornerRadii::uniform(13.0), SURFACE);
+        } else {
+            l.fill_rounded_rect(field, CornerRadii::uniform(15.0), FIELD);
+        }
+        let text = s.edit.text();
+        let room = (field.width - 28.0).max(0.0);
+        let caret = self.width_of(&text[..s.edit.caret()]);
+        self.shift = if s.focused {
+            self.shift.clamp(caret - room, caret).max(0.0)
+        } else {
+            0.0
+        };
+        let x = field.x + 14.0 - self.shift;
+        l.push_clip_rect(Rect::new(field.x + 13.0, field.y, room + 2.0, field.height));
+        if s.focused && !s.edit.selection().is_empty() {
+            let sel = s.edit.selection();
+            let (from, to) = (
+                self.width_of(&text[..sel.start]),
+                self.width_of(&text[..sel.end]),
+            );
+            l.fill_rect(
+                Rect::new(x + from, field.y + 6.0, to - from, 18.0),
+                Color::rgb(180, 213, 254),
+            );
+        }
+        if text.is_empty() {
+            self.text(
+                &mut l,
+                "Search or type an address",
+                TEXT,
+                x,
+                field.y + 15.0,
+                FAINT,
+            );
+        } else {
+            self.text(&mut l, text, TEXT, x, field.y + 15.0, INK);
+        }
+        if s.focused {
+            l.fill_rect(Rect::new(x + caret, field.y + 6.0, 1.0, 18.0), INK);
+        }
+        l.pop_clip();
+        l.fill_rect(Rect::new(0.0, HEIGHT - 1.0, w, 1.0), STRIP);
+
+        let height = (HEIGHT * scale).round() as u32;
+        if let Ok(p) = render(&l, &self.images, &self.fonts, width, height, scale, SURFACE) {
+            self.pixels = to_argb(&p);
+            self.size = (width, height);
+        }
+    }
+
+    /// The text offset of the address field at a horizontal position.
+    pub fn offset_at(&self, edit: &LineEdit, x: f32) -> usize {
+        let x = x - URL_X - 14.0 + self.shift;
+        let text = edit.text();
+        let mut best = (x.abs(), 0);
+        for (i, c) in text.char_indices() {
+            let end = i + c.len_utf8();
+            let d = (self.width_of(&text[..end]) - x).abs();
+            if d < best.0 {
+                best = (d, end);
+            }
+        }
+        best.1
+    }
+
+    /// Draws lines of text on a dark panel. Returns the pixels and their size.
+    pub fn panel(&self, lines: &[String], scale: f32) -> (Box<[u32]>, (u32, u32)) {
+        let width = lines.iter().map(|l| self.width_of(l)).fold(0.0, f32::max) + 20.0;
+        let height = lines.len() as f32 * 17.0 + 12.0;
+        let mut l = DisplayList::new();
+        l.fill_rounded_rect(
+            Rect::new(0.0, 0.0, width, height),
+            CornerRadii::uniform(6.0),
+            Color::rgba(20, 22, 26, 215),
+        );
+        for (i, line) in lines.iter().enumerate() {
+            self.text(
+                &mut l,
+                line,
+                TEXT,
+                10.0,
+                6.0 + 17.0 * i as f32 + 8.5,
+                Color::WHITE,
+            );
+        }
+        let px = |v: f32| (v * scale).ceil().max(1.0) as u32;
+        let size = (px(width), px(height));
+        match render(
+            &l,
+            &self.images,
+            &self.fonts,
+            size.0,
+            size.1,
+            scale,
+            Color::TRANSPARENT,
+        ) {
+            Ok(p) => (to_argb(&p), size),
+            Err(_) => (Box::default(), (0, 0)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zones() {
+        let at = |x, y| zone_at(1000.0, 2, x, y);
+        assert_eq!(at(20.0, 10.0), Some(Zone::Tab(0)));
+        assert_eq!(at(4.0 + TAB_MAX - 10.0, 10.0), Some(Zone::CloseTab(0)));
+        assert_eq!(at(4.0 + TAB_MAX + 30.0, 10.0), Some(Zone::Tab(1)));
+        assert_eq!(at(4.0 + 2.0 * TAB_MAX + 10.0, 10.0), Some(Zone::NewTab));
+        assert_eq!(at(900.0, 10.0), None);
+        assert_eq!(at(20.0, 50.0), Some(Zone::Back));
+        assert_eq!(at(60.0, 50.0), Some(Zone::Forward));
+        assert_eq!(at(90.0, 50.0), Some(Zone::Reload));
+        assert_eq!(at(500.0, 50.0), Some(Zone::UrlBar));
+        assert_eq!(at(500.0, HEIGHT), None);
+        // Many tabs shrink and lose their cross.
+        assert_eq!(zone_at(400.0, 10, 4.0 + 35.0, 10.0), Some(Zone::Tab(0)));
+    }
+
+    #[test]
+    fn drawing_and_caret_positions() {
+        let mut t = Toolbar::new();
+        let mut edit = LineEdit::default();
+        edit.set("example.org");
+        let state = State {
+            tabs: &["One".into(), "Two".into()],
+            active: 1,
+            back: true,
+            forward: false,
+            loading: false,
+            edit: &edit,
+            focused: true,
+            hover: None,
+        };
+        t.draw(&state, 1600, 2.0);
+        let (pixels, size) = t.pixels();
+        assert_eq!(size, (1600, 148));
+        assert_eq!(pixels.len(), 1600 * 148);
+        assert!(pixels.contains(&0xff1a_73e8), "focus ring");
+        assert_eq!(t.offset_at(&edit, 0.0), 0);
+        assert_eq!(t.offset_at(&edit, 700.0), edit.text().len());
+        let x = URL_X + 14.0 + t.width_of("exam") + 1.0;
+        assert_eq!(t.offset_at(&edit, x), 4);
+    }
+}
