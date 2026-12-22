@@ -58,6 +58,10 @@ impl lean_layout::ImageResolver for PageImages<'_> {
     fn url_image(&self, url: &str) -> Option<lean_layout::ResolvedImage> {
         self.0.images.get(url).map(|i| resolved(i, 1.0))
     }
+
+    fn intrinsic_size(&self, id: lean_paint::ImageId) -> Option<lean_paint::IntrinsicSize> {
+        self.0.images.store.intrinsic_size(id)
+    }
 }
 
 pub(crate) fn resolved(image: &crate::page::LoadedImage, density: f32) -> lean_layout::ResolvedImage {

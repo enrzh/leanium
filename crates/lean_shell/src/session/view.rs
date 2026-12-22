@@ -57,6 +57,9 @@ impl lean_layout::ImageResolver for Resolver<'_> {
     fn url_image(&self, url: &str) -> Option<ResolvedImage> {
         self.0.at(url).map(|i| resolved(i, 1.0))
     }
+    fn intrinsic_size(&self, id: lean_paint::ImageId) -> Option<lean_paint::IntrinsicSize> {
+        self.0.store.intrinsic_size(id)
+    }
 }
 
 /// A message of the bridge script, with the nodes that belong to it.
