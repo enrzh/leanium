@@ -38,9 +38,14 @@ pub(super) struct Orders {
     budget: Arc<Budget>,
     workers: usize,
     pub wake: Wake,
-    fetcher: Option<Fetcher<Tag>>,
+    fetcher: Option<Fetcher<(u64, Tag)>>,
     /// Requests that were not answered yet.
     pub in_flight: usize,
+    /// The same, by number.
+    flights: HashMap<u64, Flight>,
+    last: u64,
+    /// What has landed since [`watch`](Self::watch).
+    landed: Option<Vec<(Flight, Instant)>>,
     /// Answers that were here before anybody wanted them.
     ready: VecDeque<(Tag, Result<SubresourceResponse, String>)>,
     /// Scripts sent for because of markup that the parser has not reached, by
@@ -48,7 +53,43 @@ pub(super) struct Orders {
     ahead: HashMap<(String, bool), Ahead>,
 }
 
+/// A request under way.
+struct Flight {
+    url: Url,
+    what: &'static str,
+    sent: Instant,
+    patience: Patience,
+}
+
+impl Flight {
+    fn is_awaited(&self) -> bool {
+        match self.patience {
+            Patience::None => false,
+            Patience::Until(most) => self.sent.elapsed() < most,
+            Patience::Endless => true,
+        }
+    }
+
+    fn tell(&self, loaded: Instant, landed: Option<Instant>) -> SettleRequest {
+        let mut url = self.url.clone();
+        if url.scheme() == "data" {
+            url.set_path("...");
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        SettleRequest {
+            url: url.into(),
+            what: self.what,
+            sent: self.sent.saturating_duration_since(loaded),
+            answered: landed.map(|at| at.saturating_duration_since(loaded)),
+            awaited: self.patience != Patience::None,
+        }
+    }
+}
+
 struct Ahead {
+    /// Of the request.
+    number: u64,
     request: SubresourceRequest,
     page: Arc<PageSecurity>,
     state: AheadState,
@@ -70,16 +111,34 @@ impl Orders {
             wake: wake.clone(),
             fetcher: None,
             in_flight: 0,
+            flights: HashMap::new(),
+            last: 0,
+            landed: None,
             ready: VecDeque::new(),
             ahead: HashMap::new(),
         }
     }
 
     pub fn send(&mut self, tag: Tag, job: Job, page: &Arc<PageSecurity>) {
+        self.send_with(tag, job, page, Patience::Endless);
+    }
+
+    /// Sends a request that the page is not finished without for that long.
+    pub fn send_with(&mut self, tag: Tag, job: Job, page: &Arc<PageSecurity>, patience: Patience) {
+        self.last += 1;
+        let what = match &tag {
+            Tag::Script(_) => "script",
+            Tag::Module(_) => "module",
+            Tag::Inserted(_) => "resource",
+            Tag::Fetch(_) => "fetch",
+            Tag::Ahead(..) => "guess",
+        };
+        let flight = Flight { url: job.request.url.clone(), what, sent: Instant::now(), patience };
+        self.flights.insert(self.last, flight);
         let (client, budget) = (&self.client, &self.budget);
         let fetcher = self.fetcher.get_or_insert_with(|| Fetcher::new(client, page, budget, self.workers, &self.wake));
         fetcher.set_page(page);
-        fetcher.submit(tag, job);
+        fetcher.submit((self.last, tag), job);
         self.in_flight += 1;
     }
 
@@ -94,6 +153,9 @@ impl Orders {
                     return;
                 }
                 AheadState::Flying => {
+                    if let Some(flight) = self.flights.get_mut(&a.number) {
+                        flight.patience = Patience::Endless;
+                    }
                     self.ahead.insert(key, Ahead { state: AheadState::Wanted(tag), ..a });
                     return;
                 }
@@ -110,16 +172,24 @@ impl Orders {
         if self.ahead.contains_key(&key) {
             return;
         }
-        self.send(Tag::Ahead(key.0.clone(), module), script_job(request.clone(), opts), page);
-        self.ahead.insert(key, Ahead { request, page: page.clone(), state: AheadState::Flying });
+        self.send_with(Tag::Ahead(key.0.clone(), module), script_job(request.clone(), opts), page, Patience::None);
+        self.ahead.insert(key, Ahead { number: self.last, request, page: page.clone(), state: AheadState::Flying });
     }
 
     /// The next answer that somebody waits for, waiting at most `wait` for it.
     pub fn next(&mut self, wait: Duration) -> Option<(Tag, Result<SubresourceResponse, String>)> {
         let mut wait = wait;
         loop {
-            let next = self.ready.pop_front();
-            let (tag, result) = next.or_else(|| self.fetcher.as_ref()?.next(wait))?;
+            let (tag, result) = match self.ready.pop_front() {
+                Some(next) => next,
+                None => {
+                    let ((number, tag), result) = self.fetcher.as_ref()?.next(wait)?;
+                    if let (Some(flight), Some(landed)) = (self.flights.remove(&number), &mut self.landed) {
+                        landed.push((flight, Instant::now()));
+                    }
+                    (tag, result)
+                }
+            };
             wait = Duration::ZERO;
             self.in_flight -= 1;
             let Tag::Ahead(url, module) = tag else { return Some((tag, result)) };
@@ -137,7 +207,28 @@ impl Orders {
     pub fn rest(&mut self, workers: usize) {
         self.workers = workers;
         self.fetcher = None;
+        self.flights.clear();
         self.ahead.clear();
+    }
+
+    /// How many requests the page is not finished without.
+    pub fn awaited(&self) -> usize {
+        self.ready.len() + self.flights.values().filter(|f| f.is_awaited()).count()
+    }
+
+    /// Has the requests from now on listed.
+    pub fn watch(&mut self) {
+        self.landed = Some(Vec::new());
+    }
+
+    /// The requests since [`watch`](Self::watch), in the order they were sent.
+    pub fn watched(&mut self, loaded: Instant) -> Vec<SettleRequest> {
+        let landed = self.landed.take().unwrap_or_default();
+        let mut all: Vec<(Instant, SettleRequest)> = landed.iter().map(|(f, at)| (f.sent, f.tell(loaded, Some(*at)))).collect();
+        all.extend(self.flights.values().map(|f| (f.sent, f.tell(loaded, None))));
+        all.sort_by_key(|r| r.0);
+        all.truncate(MAX_LISTED);
+        all.into_iter().map(|r| r.1).collect()
     }
 }
 

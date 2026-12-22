@@ -513,3 +513,33 @@ fn pictures_at_load_or_settled() {
     let all = text(&page, "p");
     assert!(all.starts_with("load;soon;frame;second;") && all.ends_with("late;"), "{all}");
 }
+
+#[test]
+fn what_holds_up_the_end() {
+    let page = |js: &str| format!("<!doctype html><p id=a>-</p><script>onload = () => {{ {js} }}</script>");
+    let routes = || vec![slow("/late", "document.getElementById('a').textContent = 'late'", 700), slow("/never", "", 8000)];
+    let shown = ".then(() => { document.getElementById('a').textContent = 'answered' })";
+    // Script, whether its end is seen, and the least and most time it takes.
+    let cases = [
+        (format!("fetch('/late'){shown}"), "answered", (650, 1400)),
+        ("document.head.append(Object.assign(document.createElement('script'), {src: '/late'}))".into(), "late", (650, 1400)),
+        // Nobody can tell a request that is answered when there is news from a
+        // slow one.
+        (format!("fetch('/never'){shown}"), "-", (1300, 2500)),
+        // These say that they do not matter.
+        (format!("fetch('/late', {{keepalive: true}}){shown}"), "-", (0, 400)),
+        (format!("fetch('/late', {{mode: 'no-cors'}}){shown}"), "-", (0, 400)),
+        (format!("fetch('/late', {{headers: {{Purpose: 'prefetch'}}}}){shown}"), "-", (0, 400)),
+        (format!("fetch('/late', {{headers: {{'Next-Router-Prefetch': '1'}}}}){shown}"), "-", (0, 400)),
+    ];
+    for (js, text_of_a, (least, most)) in cases {
+        let (page, _) = load_with(&page(&js), routes(), &options());
+        let r = report(&page);
+        assert_eq!(text(&page, "a"), text_of_a, "{js}");
+        let took = r.settle_time.as_millis();
+        assert!((least..most).contains(&took), "{js}: {took} ms");
+        let [request] = &r.settle.requests[..] else { panic!("{:?}", r.settle.requests) };
+        assert!(request.awaited == (most > 400) && request.answered.is_some() == (text_of_a != "-"), "{request:?}");
+        assert!(!r.timed_out);
+    }
+}

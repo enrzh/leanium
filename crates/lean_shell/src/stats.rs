@@ -155,6 +155,27 @@ pub fn stats_json(s: &StatsInput) -> String {
         .object("network", network)
         .object("memory_bytes", memory);
     if let Some(js) = &p.scripts {
+        let s = &js.settle;
+        let settle = JsonObject::new()
+            .float("script_ms", ms(s.script))
+            .float("restyle_ms", ms(s.cost.restyle))
+            .float("layout_ms", ms(s.cost.layout))
+            .float("containers_ms", ms(s.cost.containers))
+            .uint("layouts", s.layouts as u64)
+            .float("fetch_wait_ms", ms(s.fetch_wait))
+            .float("timer_wait_ms", ms(s.timer_wait))
+            .float("frame_wait_ms", ms(s.frame_wait));
+        let mut requests = JsonObject::new();
+        for (i, r) in s.requests.iter().enumerate() {
+            let one = JsonObject::new()
+                .string("url", &r.url)
+                .string("what", r.what)
+                .float("sent_ms", ms(r.sent))
+                .float("answered_ms", r.answered.map_or(f64::NAN, ms))
+                .boolean("awaited", r.awaited);
+            requests = requests.object(&i.to_string(), one);
+        }
+        let settle = settle.object("requests", requests);
         let mut errors = JsonObject::new();
         for (message, count) in js.errors.iter().take(20) {
             errors = errors.uint(message, *count as u64);
@@ -179,6 +200,9 @@ pub fn stats_json(s: &StatsInput) -> String {
                 .uint("mutations", js.mutations as u64)
                 .uint("layouts_for_script", js.layouts as u64)
                 .float("layout_for_script_ms", ms(js.layout_time))
+                .float("restyle_for_script_ms", ms(js.layout_cost.restyle))
+                .float("containers_for_script_ms", ms(js.layout_cost.containers))
+                .object("settle", settle)
                 .uint("restyles", js.restyles as u64)
                 .boolean("timed_out", js.timed_out)
                 .boolean("out_of_memory", js.out_of_memory)

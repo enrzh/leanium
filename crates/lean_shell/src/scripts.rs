@@ -34,7 +34,7 @@ use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions, Until};
 use crate::page::{ResourceError, ResourceKind};
 use crate::pool::{Fetcher, Job};
-use crate::script_host::{Services, ShellHost};
+use crate::script_host::{LayoutCost, Services, ShellHost};
 use crate::security::{
     element_nonce, CspUse, Destination, PageSecurity, SubresourceRequest, SubresourceResponse,
 };
@@ -59,6 +59,47 @@ const FRAME: Duration = Duration::from_millis(16);
 /// One round of the event loop ends after the task that reaches this.
 const SLICE: Duration = Duration::from_millis(100);
 
+/// A page is not finished while it waits for the answer to a request, but no
+/// longer than this for one made by `fetch` or `XMLHttpRequest`: some are
+/// answered when something happens. See [`Patience`].
+const FETCH_PATIENCE: Duration = Duration::from_millis(1500);
+/// Requests listed in a [`SettleReport`].
+const MAX_LISTED: usize = 100;
+
+/// Where the time between `load` and the end went.
+#[derive(Clone, Debug, Default)]
+pub struct SettleReport {
+    /// Script, without what it had computed.
+    pub script: Duration,
+    /// Styles and layouts that scripts asked for.
+    pub cost: LayoutCost,
+    /// How many of those.
+    pub layouts: usize,
+    /// Waits for the network, timers and animation frames.
+    pub fetch_wait: Duration,
+    /// See `fetch_wait`.
+    pub timer_wait: Duration,
+    /// See `fetch_wait`.
+    pub frame_wait: Duration,
+    /// The requests that were under way at some time.
+    pub requests: Vec<SettleRequest>,
+}
+
+/// A request that was under way after `load`.
+#[derive(Clone, Debug)]
+pub struct SettleRequest {
+    /// The URL, without query and fragment.
+    pub url: String,
+    /// What for: `script`, `module`, `resource`, `fetch`, `guess`.
+    pub what: &'static str,
+    /// When it was sent, after `load`; zero if before that.
+    pub sent: Duration,
+    /// When it was answered, after `load`; `None` if nobody waited that long.
+    pub answered: Option<Duration>,
+    /// Whether the page was not finished without it.
+    pub awaited: bool,
+}
+
 /// What the scripts of a page did.
 #[derive(Clone, Debug, Default)]
 pub struct ScriptReport {
@@ -79,6 +120,10 @@ pub struct ScriptReport {
     pub frame_wait: Duration,
     /// Time between the `load` event and the end of the scripts.
     pub settle_time: Duration,
+    /// What happened in that time.
+    pub settle: SettleReport,
+    /// What `layout_time` went to.
+    pub layout_cost: LayoutCost,
     /// How far the clock of the page was put forward instead of waiting.
     pub skipped: Duration,
     /// Animation frames run.
@@ -103,6 +148,43 @@ pub struct ScriptReport {
     pub timed_out: bool,
     /// Whether a script used up the heap limit.
     pub out_of_memory: bool,
+}
+
+impl SettleReport {
+    fn since(self, before: &SettleReport) -> SettleReport {
+        SettleReport {
+            script: self.script.saturating_sub(before.script),
+            cost: LayoutCost {
+                restyle: self.cost.restyle - before.cost.restyle,
+                layout: self.cost.layout - before.cost.layout,
+                containers: self.cost.containers - before.cost.containers,
+            },
+            layouts: self.layouts - before.layouts,
+            fetch_wait: self.fetch_wait - before.fetch_wait,
+            timer_wait: self.timer_wait - before.timer_wait,
+            frame_wait: self.frame_wait - before.frame_wait,
+            requests: self.requests,
+        }
+    }
+}
+
+/// How long a page is not finished because of a request.
+///
+/// Scripts, modules, style sheets and the scripts of workers are part of the
+/// page, so it waits for them until they are answered or have failed. The
+/// answer to a `fetch` or `XMLHttpRequest` may change the page as well, but
+/// some only come when there is news, so there is a limit. Not waited for at
+/// all are requests whose answers nobody can read (`no-cors`), those that may
+/// outlive the page (`keepalive`): they report something; those that call
+/// themselves a prefetch; and scripts that were sent for on a guess. The budget of the scripts limits all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Patience {
+    /// Not at all.
+    None,
+    /// This long after it was sent.
+    Until(Duration),
+    /// Until it is answered.
+    Endless,
 }
 
 /// Who a finished request is for.
@@ -330,6 +412,8 @@ struct Driver<'a> {
     answers: VecDeque<Answer>,
     /// Requests under way that the `load` event waits for.
     blocking: usize,
+    /// How many were answered.
+    received: usize,
     /// What is left of the time budget.
     left: Duration,
     report: ScriptReport,
@@ -441,6 +525,7 @@ impl<'a> Driver<'a> {
             inserted_modules: Vec::new(),
             answers: VecDeque::new(),
             blocking: 0,
+            received: 0,
             left: opts.scripts.budget,
             report: ScriptReport::default(),
             mutations: Mutations::default(),
@@ -570,7 +655,7 @@ impl<'a> Driver<'a> {
             }
         }
         let requests = std::mem::take(&mut self.services.borrow_mut().requests);
-        for request in requests {
+        for (request, seen) in requests {
             let id = request.id;
             let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u)) else {
                 self.answers.push_back(Answer::Fetch(id, Err(NETWORK_ERROR.into())));
@@ -583,7 +668,8 @@ impl<'a> Driver<'a> {
             wanted.headers = request.headers;
             wanted.body = request.body.map(String::into_bytes).unwrap_or_default();
             let job = script_job(wanted, self.opts);
-            self.submit(Tag::Fetch(id), job);
+            let patience = if seen { Patience::Until(FETCH_PATIENCE) } else { Patience::None };
+            self.orders.send_with(Tag::Fetch(id), job, &self.security, patience);
         }
         self.drain_mutations();
     }
@@ -637,6 +723,7 @@ impl<'a> Driver<'a> {
         let Some((tag, result)) = self.orders.next(wait) else {
             return false;
         };
+        self.received += 1;
         match tag {
             Tag::Script(i) => {
                 self.report.fetched += 1;
@@ -818,8 +905,26 @@ impl<'a> Driver<'a> {
 
         let loaded = Instant::now();
         self.loaded = Some(loaded);
+        self.orders.watch();
+        let before = self.spent();
         self.settle();
         self.report.settle_time = loaded.elapsed();
+        self.report.settle = self.spent().since(&before);
+        self.report.settle.requests = self.orders.watched(loaded);
+    }
+
+    /// What was spent so far.
+    fn spent(&self) -> SettleReport {
+        let (r, s) = (&self.report, self.services.borrow());
+        SettleReport {
+            script: r.script_time.saturating_sub(s.layout_time),
+            cost: s.cost,
+            layouts: s.layouts,
+            fetch_wait: r.fetch_wait,
+            timer_wait: r.timer_wait,
+            frame_wait: r.frame_wait,
+            requests: Vec::new(),
+        }
     }
 
     /// Runs the event loop after `load`.
@@ -843,7 +948,7 @@ impl<'a> Driver<'a> {
                 self.report.timed_out = true;
                 break;
             }
-            let before = self.report.mutations;
+            let before = (self.report.mutations, self.received);
             if self.wants_frame() {
                 frame_due.get_or_insert(self.now() + FRAME);
             } else {
@@ -854,9 +959,11 @@ impl<'a> Driver<'a> {
                 frame_due = None;
                 self.frame();
             }
-            if self.report.mutations != before {
+            if self.report.mutations != before.0 {
                 last_change = self.now();
-            } else if self.orders.in_flight == 0 && (idle || self.now() - last_change >= QUIET) {
+            } else if self.received != before.1 {
+                // Script has not had its turn with the answer yet.
+            } else if self.orders.awaited() == 0 && (idle || self.now() - last_change >= QUIET) {
                 break;
             }
         }
@@ -893,12 +1000,12 @@ impl<'a> Driver<'a> {
     }
 
     /// Lets time pass, or handles a result that comes in; charged to the
-    /// budget. While requests are under way time is real, as nobody knows how
-    /// long they take.
+    /// budget. While requests are under way that matter, time is real, as nobody
+    /// knows how long they take.
     fn wait(&mut self, time: Duration, why: For) {
         let time = time.min(self.left);
         let from = (Instant::now(), self.report.script_time);
-        let waited = if self.orders.in_flight > 0 {
+        let waited = if self.orders.awaited() > 0 {
             self.receive(time);
             // Script time inside is already charged.
             self.waited_since(from)
@@ -951,7 +1058,7 @@ impl<'a> Driver<'a> {
             (_, Some(frame)) => self.wait(frame, For::Frame),
             (None, None) => {
                 let waiting = self.orders.in_flight;
-                if waiting > 0 {
+                if self.orders.awaited() > 0 {
                     self.wait(Duration::from_millis(50), For::Network);
                 }
                 // What came in may have queued tasks.
@@ -982,6 +1089,7 @@ impl<'a> Driver<'a> {
         report.exceptions = services.exceptions;
         report.layouts = services.layouts;
         report.layout_time = services.layout_time;
+        report.layout_cost = services.cost;
         report.errors = std::mem::take(&mut services.messages).into_iter().collect();
         report.errors.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
         let fresh = services.is_fresh(&document);

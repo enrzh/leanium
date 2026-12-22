@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, WriteOutcome,
+    ContentCheck, DomView, FetchMode, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, WriteOutcome,
 };
 use lean_layout::{LayoutResult, Size};
 use lean_paint::FontContext;
@@ -26,6 +26,17 @@ use crate::security::{PageSecurity, ScriptContext};
 
 /// Different messages kept for the report.
 const MAX_MESSAGES: usize = 200;
+
+/// Time spent on answering what scripts ask about style and layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutCost {
+    /// Style, or restyling what changed.
+    pub restyle: Duration,
+    /// Layout, or updating it.
+    pub layout: Duration,
+    /// Styling and laying out again what is in size containers.
+    pub containers: Duration,
+}
 
 /// Lives in both the host and the script driver.
 pub(crate) struct Services {
@@ -46,14 +57,16 @@ pub(crate) struct Services {
     pub failure: Option<String>,
     /// For the console.
     pub notes: Vec<String>,
-    /// Requests of `fetch` and `XMLHttpRequest`, to be sent by the driver.
-    pub requests: Vec<FetchRequest>,
+    /// Requests of `fetch` and `XMLHttpRequest`, to be sent by the driver, and
+    /// whether the page may look different after the answer.
+    pub requests: Vec<(FetchRequest, bool)>,
     pub exceptions: usize,
     /// Uncaught errors by message, with counts.
     pub messages: HashMap<String, usize>,
     /// How often layout ran for a script, and for how long.
     pub layouts: usize,
     pub layout_time: Duration,
+    pub cost: LayoutCost,
     /// What layout for scripts has loaded. The page itself uses it afterwards:
     /// finding the first font of a process takes longer than most layouts.
     pub fonts: Option<FontContext>,
@@ -76,6 +89,7 @@ impl Services {
             messages: HashMap::new(),
             layouts: 0,
             layout_time: Duration::ZERO,
+            cost: LayoutCost::default(),
             fonts: None,
         }
     }
@@ -192,6 +206,8 @@ impl ShellHost {
             self.look.restyle(&mut self.styles, doc, &self.cx, &services.sheets, Vec::new());
             self.style_version = view.version;
         }
+        let styled = Instant::now();
+        services.cost.restyle += styled - t;
         let Some(styles) = &mut self.styles else { return };
         // `@container` rules are part of the styles.
         if layout || styles.has_containers() {
@@ -205,6 +221,8 @@ impl ShellHost {
                     *layout = Some(lean_layout::layout_document(doc, styles, fonts, &NoImages, size));
                 }
             }
+            let laid = Instant::now();
+            services.cost.layout += laid - styled;
             if let Some(layout) = &mut self.layout {
                 lean_layout::settle_containers(
                     layout,
@@ -216,6 +234,7 @@ impl ShellHost {
                     },
                 );
             }
+            services.cost.containers += laid.elapsed();
             self.layout_version = view.version;
             services.layouts += 1;
         }
@@ -273,15 +292,29 @@ pub(crate) fn too_deep(doc: &Document) -> bool {
     }
 }
 
+/// Whether a request says of itself that it is made ahead of time: by the
+/// `Purpose` header that browsers use for this, or that of a framework.
+fn is_prefetch(request: &FetchRequest) -> bool {
+    request.headers.iter().any(|(name, value)| {
+        let name = name.to_ascii_lowercase();
+        let named = matches!(name.as_str(), "purpose" | "sec-purpose" | "x-purpose" | "x-moz");
+        named && value.to_ascii_lowercase().contains("prefetch") || name.ends_with("-prefetch")
+    })
+}
+
 impl JsHost for ShellHost {
     fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
-        self.services.borrow_mut().requests.push(request);
+        self.services.borrow_mut().requests.push((request, true));
         Ok(())
     }
 
     fn fetch_with(&mut self, mut request: FetchRequest, options: FetchOptions) -> Result<(), String> {
+        // Those report something, and nobody reads the answer; or they are for a
+        // page that may come next.
+        let seen = !options.keepalive && options.mode != FetchMode::NoCors && !is_prefetch(&request);
         self.security().note_options(&mut request, options)?;
-        self.fetch(request)
+        self.services.borrow_mut().requests.push((request, seen));
+        Ok(())
     }
 
     fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {
