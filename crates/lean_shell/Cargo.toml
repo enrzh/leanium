@@ -4,5 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "Leanium shell: page loading, pipeline driver and the `leanium` headless binary"
+
+[lib]
+name = "lean_shell"
+path = "src/lib.rs"
+
+[[bin]]
+name = "leanium"
+path = "src/main.rs"
 
 [dependencies]
+lean_dom = { path = "../lean_dom" }
+lean_net = { path = "../lean_net" }
+lean_style = { path = "../lean_style" }
+lean_paint = { path = "../lean_paint" }
+# Character encoding of style sheets (already in the tree through lean_dom).
+encoding_rs = "0.8.44"
+# Safe wrapper around getrusage for the peak-memory figure in `--stats`.
+nix = { version = "0.30", default-features = false, features = ["resource"] }

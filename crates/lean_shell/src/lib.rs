@@ -1,1 +1,45 @@
-//! lean_shell: see ARCHITECTURE.md.
+//! `lean_shell`: loads a page and drives the Leanium pipeline.
+//!
+//! ```text
+//! PageLoader::load  ->  style  ->  Renderer (layout seam)  ->  capture (PNG)
+//! ```
+//!
+//! * [`PageLoader::load`] fetches the document, style sheets (with `@import`s)
+//!   and images, the sub-resources in parallel on a bounded thread pool, and
+//!   returns a [`LoadedPage`].
+//! * [`style`] gives the [`StyleMap`](lean_style::StyleMap).
+//! * [`default_renderer`] is the seam where `lean_layout` plugs in; until then
+//!   a placeholder renderer draws the title and the body text.
+//! * [`capture`] rasterises and encodes the PNG; [`stats_json`] builds the
+//!   `--stats` report.
+//!
+//! The `leanium` binary in this crate wraps these steps.
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod css;
+mod images;
+mod json;
+mod loader;
+mod options;
+mod page;
+mod pipeline;
+mod pool;
+mod render;
+mod stats;
+pub mod sys;
+mod urls;
+
+pub use images::pick_image_source;
+pub use json::JsonObject;
+pub use loader::{style, PageLoader};
+pub use options::{LoadOptions, Viewport};
+pub use page::{
+    LoadCounts, LoadedImage, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
+};
+pub use pipeline::{capture, Capture, CaptureError, CaptureOptions, CaptureTimings, MemoryUsage};
+pub use render::{default_renderer, placeholder_renderer, RenderOutput, Renderer};
+pub use stats::{stats_json, ProcessMemory, StatsInput};
+pub use urls::{
+    parse_input_url, parse_srcset, resolve_url, select_candidate, slot_width, Candidate, Descriptor,
+};

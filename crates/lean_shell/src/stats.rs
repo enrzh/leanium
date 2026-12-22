@@ -1,0 +1,128 @@
+//! The `--stats` report.
+
+use std::time::Duration;
+
+use lean_style::StyleMap;
+
+use crate::json::JsonObject;
+use crate::page::LoadedPage;
+use crate::pipeline::Capture;
+
+/// Process-level memory figures.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessMemory {
+    /// Peak resident set size, if the OS reports it.
+    pub peak_rss_bytes: Option<u64>,
+    /// Resident set size when the report was made.
+    pub rss_bytes: Option<u64>,
+    /// Whether freed heap pages were handed back to the OS first.
+    pub released_to_os: bool,
+}
+
+/// What the report is made from.
+pub struct StatsInput<'a> {
+    /// The loaded page.
+    pub page: &'a LoadedPage,
+    /// Its styles.
+    pub styles: &'a StyleMap,
+    /// The rendering.
+    pub capture: &'a Capture,
+    /// Time spent in the `style` call (near zero when the load's styles were reused).
+    pub style_call: Duration,
+    /// Bytes in the network client's cache.
+    pub net_cache_bytes: usize,
+    /// Process memory.
+    pub process: ProcessMemory,
+    /// Wall time of the whole run.
+    pub total: Duration,
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// One JSON object with per-stage times (ms), counts and memory (bytes).
+pub fn stats_json(s: &StatsInput) -> String {
+    let p = s.page;
+    let c = s.capture;
+    let t = &p.timings;
+    let mem = &c.memory;
+    let style_mem = s.styles.memory_usage();
+    let times = JsonObject::new()
+        .float("fetch_document", ms(t.fetch_document))
+        .float("parse", ms(t.parse))
+        .float("fetch_css", ms(t.fetch_css))
+        .float("style", ms(t.style + s.style_call))
+        .float("fetch_images", ms(t.fetch_images))
+        .float("layout", ms(c.timings.layout))
+        .float("paint", ms(c.timings.paint))
+        .float("encode", ms(c.timings.encode))
+        .float("total", ms(s.total));
+    let counts = JsonObject::new()
+        .uint("nodes", p.document.node_count() as u64)
+        .uint("elements", style_mem.elements as u64)
+        .uint("stylesheets", p.counts.stylesheets as u64)
+        .uint("rules", p.counts.rules as u64)
+        .uint("images", p.counts.images as u64)
+        .uint("distinct_styles", style_mem.distinct_styles as u64)
+        .uint("sub_resources_requested", p.counts.resources_requested as u64)
+        .uint("css_late_fetches", p.counts.css_late_fetches as u64)
+        .uint("resource_errors", p.errors.len() as u64);
+    let memory = JsonObject::new()
+        .object(
+            "dom",
+            JsonObject::new()
+                .uint("nodes", mem.dom.nodes as u64)
+                .uint("elements", mem.dom.elements as u64)
+                .uint("attributes", mem.dom.attributes as u64)
+                .uint("text", mem.dom.text as u64)
+                .uint("interner", mem.dom.interner as u64)
+                .uint("rare", mem.dom.rare as u64)
+                .uint("total", mem.dom.total() as u64),
+        )
+        .object(
+            "style",
+            JsonObject::new()
+                .uint("index", style_mem.index_bytes as u64)
+                .uint("styles", style_mem.style_bytes as u64)
+                .uint("groups", style_mem.group_bytes as u64)
+                .uint("custom", style_mem.custom_bytes as u64)
+                .uint("other", style_mem.other_bytes as u64)
+                .uint("total", style_mem.total() as u64),
+        )
+        .object(
+            "images",
+            JsonObject::new()
+                .uint("encoded", mem.images.encoded_bytes as u64)
+                .uint("decoded", mem.images.decoded_bytes as u64)
+                .uint("raw", mem.images.raw_bytes as u64),
+        )
+        .object(
+            "fonts",
+            JsonObject::new()
+                .uint("mapped_files", mem.fonts.mapped_font_bytes as u64)
+                .uint("registered", mem.fonts.registered_font_bytes as u64)
+                .uint("glyph_cache", mem.fonts.glyph_cache_bytes as u64)
+                .uint("lookup", mem.fonts.lookup_bytes as u64),
+        )
+        .uint("display_list", mem.display_list as u64)
+        .uint("net_cache", s.net_cache_bytes as u64)
+        .opt_uint("rss", s.process.rss_bytes)
+        .opt_uint("peak_rss", s.process.peak_rss_bytes)
+        .boolean("released_to_os", s.process.released_to_os);
+    let mut out = JsonObject::new()
+        .string("url", p.url.as_str())
+        .uint("http_status", u64::from(p.status))
+        .uint("bytes_downloaded", p.counts.bytes_downloaded)
+        .uint("png_bytes", c.png.len() as u64)
+        .uint("width", u64::from(c.width))
+        .uint("height", u64::from(c.height))
+        .float("content_height", f64::from(c.content_height))
+        .object("time_ms", times)
+        .object("counts", counts)
+        .object("memory_bytes", memory);
+    if !c.notes.is_empty() {
+        out = out.string("notes", &c.notes.join("; "));
+    }
+    out.finish()
+}

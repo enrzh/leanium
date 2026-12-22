@@ -1,0 +1,192 @@
+//! The layout seam and the temporary placeholder renderer.
+//!
+//! # Wiring in `lean_layout`
+//!
+//! The only place that names a renderer is [`default_renderer`] below. To
+//! switch to the real layout engine:
+//!
+//! 1. add `lean_layout = { path = "../lean_layout" }` to
+//!    `crates/lean_shell/Cargo.toml`;
+//! 2. write a function with the [`Renderer`] signature that calls layout and
+//!    returns a [`RenderOutput`] (display list, content size), for example
+//!    `fn layout_renderer(page, styles, fonts, viewport) -> RenderOutput`;
+//! 3. change the body of [`default_renderer`] to `layout_renderer`.
+//!
+//! Nothing else changes: the binary, `capture` and the tests only call
+//! `default_renderer()`. For images, layout resolves `<img>` through
+//! `page.images.for_node(node)` and CSS `url(...)` through
+//! `page.images.get(url)`; both give an `ImageId` for `page.images.store`.
+
+use lean_dom::{atoms as a, Document, NodeId, NodeKind};
+use lean_paint::{Color, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily, Point, Rect};
+use lean_style::{Display, StyleMap};
+
+use crate::options::Viewport;
+use crate::page::LoadedPage;
+
+/// What a renderer produces.
+pub struct RenderOutput {
+    /// The page in CSS px, y down.
+    pub list: DisplayList,
+    /// Height of the whole document in CSS px (for `--full-page`).
+    pub content_height: f32,
+    /// Width of the whole document in CSS px.
+    pub content_width: f32,
+}
+
+/// Turns a styled page into a display list: layout plus recording.
+pub type Renderer = fn(&LoadedPage, &StyleMap, &mut FontContext, Viewport) -> RenderOutput;
+
+/// The renderer the shell uses. THIS IS THE ONE LINE TO CHANGE when
+/// `lean_layout` lands; see the module documentation.
+pub fn default_renderer() -> Renderer {
+    placeholder_renderer
+}
+
+const MARGIN: f32 = 24.0;
+const MAX_LINES: usize = 20_000;
+
+/// A stand-in for layout: a white page with the title and the body text,
+/// shaped and wrapped word by word. No boxes, colours or images.
+pub fn placeholder_renderer(
+    page: &LoadedPage,
+    styles: &StyleMap,
+    fonts: &mut FontContext,
+    viewport: Viewport,
+) -> RenderOutput {
+    let mut list = DisplayList::new();
+    let width = viewport.width.max(64.0);
+    let text_width = (width - 2.0 * MARGIN).max(32.0);
+    let regular = FontRequest::new([FontFamily::Generic(GenericFamily::SansSerif)]);
+    let bold = regular.clone().with_weight(700);
+    let mut y = MARGIN;
+    let mut lines = 0;
+
+    if let Some(title) = page.title() {
+        y = flow(&mut list, fonts, &bold, 24.0, &title, MARGIN, y, text_width, &mut lines);
+        list.fill_rect(Rect::new(MARGIN, y + 4.0, text_width, 1.0), Color::rgb(200, 200, 200));
+        y += 20.0;
+    }
+    for paragraph in body_paragraphs(&page.document, styles) {
+        y = flow(&mut list, fonts, &regular, 14.0, &paragraph, MARGIN, y, text_width, &mut lines);
+        y += 8.0;
+        if lines >= MAX_LINES {
+            break;
+        }
+    }
+    list.shrink_to_fit();
+    RenderOutput {
+        list,
+        content_height: y + MARGIN,
+        content_width: width,
+    }
+}
+
+/// Lays `text` out in lines at `(x, y)`; returns the y below the last line.
+#[allow(clippy::too_many_arguments)]
+fn flow(
+    list: &mut DisplayList,
+    fonts: &FontContext,
+    request: &FontRequest,
+    size: f32,
+    text: &str,
+    x: f32,
+    mut y: f32,
+    max_width: f32,
+    lines: &mut usize,
+) -> f32 {
+    let metrics = fonts.primary_metrics(request, size);
+    let line_height = ((metrics.ascent + metrics.descent + metrics.line_gap) * 1.15).max(size * 1.2);
+    let space = fonts
+        .shape(" ", request, size)
+        .iter()
+        .map(|r| r.advance)
+        .sum::<f32>()
+        .max(size * 0.25);
+    let mut pen = 0.0f32;
+    let mut started = false;
+    for word in text.split_whitespace() {
+        let runs = fonts.shape(word, request, size);
+        let advance: f32 = runs.iter().map(|r| r.advance).sum();
+        if started && pen + space + advance > max_width {
+            pen = 0.0;
+            y += line_height;
+            *lines += 1;
+            if *lines >= MAX_LINES {
+                return y + line_height;
+            }
+            started = false;
+        }
+        if started {
+            pen += space;
+        }
+        let mut at = pen;
+        for run in &runs {
+            list.shaped_run(run, Point::new(x + at, y + metrics.ascent), Color::BLACK, None);
+            at += run.advance;
+        }
+        pen += advance;
+        started = true;
+    }
+    if started {
+        *lines += 1;
+        y += line_height;
+    }
+    y
+}
+
+/// Visible text of `<body>`, one string per block.
+fn body_paragraphs(doc: &Document, styles: &StyleMap) -> Vec<String> {
+    let Some(body) = doc
+        .descendants(doc.root())
+        .find(|&n| doc.tag(n) == Some(a::BODY) && doc.is_html_element(n))
+    else {
+        return Vec::new();
+    };
+    let mut paragraphs = Vec::new();
+    let mut current = String::new();
+    let mut current_block: Option<NodeId> = None;
+    for node in doc.descendants(body) {
+        if doc.kind(node) != Some(NodeKind::Text) {
+            continue;
+        }
+        let Some(text) = doc.text(node).filter(|t| !t.trim().is_empty()) else { continue };
+        let mut block = None;
+        let mut skip = false;
+        for anc in doc.ancestors(node) {
+            if !doc.is_element(anc) {
+                continue;
+            }
+            if matches!(
+                doc.tag(anc),
+                Some(a::SCRIPT | a::STYLE | a::NOSCRIPT | a::TEMPLATE | a::HEAD | a::TITLE)
+            ) {
+                skip = true;
+                break;
+            }
+            let display = styles.get(anc).map(|s| s.layout.display);
+            if display == Some(Display::None) {
+                skip = true;
+                break;
+            }
+            if block.is_none() && !matches!(display, Some(Display::Inline | Display::Contents) | None) {
+                block = Some(anc);
+            }
+        }
+        if skip {
+            continue;
+        }
+        if block != current_block && !current.is_empty() {
+            paragraphs.push(std::mem::take(&mut current));
+        }
+        current_block = block;
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(text.trim());
+    }
+    if !current.is_empty() {
+        paragraphs.push(current);
+    }
+    paragraphs
+}

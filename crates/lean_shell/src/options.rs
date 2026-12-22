@@ -1,0 +1,220 @@
+//! Load options and the shared limit accounting.
+
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// The size of the window a page is laid out for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    /// Width in CSS px.
+    pub width: f32,
+    /// Height in CSS px.
+    pub height: f32,
+    /// Device pixels per CSS px.
+    pub device_pixel_ratio: f32,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Viewport {
+            width: 1280.0,
+            height: 720.0,
+            device_pixel_ratio: 1.0,
+        }
+    }
+}
+
+/// How a page is loaded, and its limits.
+#[derive(Clone, Debug)]
+pub struct LoadOptions {
+    /// The viewport media queries and `srcset` are evaluated for. Sheets
+    /// whose `media` does not match are not fetched, so styling for a very
+    /// different viewport later needs a new load.
+    pub viewport: Viewport,
+    /// Fetch images (`<img>`, `<picture>`, CSS `background-image`).
+    pub load_images: bool,
+    /// Most sub-resources (sheets and images together) requested per page.
+    pub max_resources: usize,
+    /// Size limit of the document itself.
+    pub max_document_bytes: usize,
+    /// Size limit of one style sheet.
+    pub max_stylesheet_bytes: usize,
+    /// Size limit of one image.
+    pub max_image_bytes: usize,
+    /// Total body bytes of all sub-resources.
+    pub total_byte_budget: usize,
+    /// Timeout of one request, including redirects and the body.
+    pub request_timeout: Duration,
+    /// Time allowed for the whole load; later requests are not started.
+    pub overall_deadline: Duration,
+    /// Parallel fetches.
+    pub workers: usize,
+    /// Bytes of decoded pixels the image store keeps at once.
+    pub image_decoded_budget: usize,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        LoadOptions {
+            viewport: Viewport::default(),
+            load_images: true,
+            max_resources: 300,
+            max_document_bytes: 32 << 20,
+            max_stylesheet_bytes: 4 << 20,
+            max_image_bytes: 16 << 20,
+            total_byte_budget: 96 << 20,
+            request_timeout: Duration::from_secs(15),
+            overall_deadline: Duration::from_secs(30),
+            workers: 8,
+            image_decoded_budget: 32 << 20,
+        }
+    }
+}
+
+/// Counters shared by the fetch stages and their worker threads.
+pub(crate) struct Budget {
+    pub deadline: Instant,
+    total_bytes: u64,
+    used_bytes: AtomicU64,
+    max_resources: usize,
+    requested: AtomicUsize,
+    /// Bytes received over http(s), decoded.
+    downloaded: AtomicU64,
+}
+
+/// Why a request was not made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    ResourceLimit,
+    ByteBudget,
+    Deadline,
+}
+
+impl Refused {
+    pub fn message(self) -> &'static str {
+        match self {
+            Refused::ResourceLimit => "skipped: resource limit reached",
+            Refused::ByteBudget => "skipped: byte budget used up",
+            Refused::Deadline => "skipped: load deadline passed",
+        }
+    }
+}
+
+/// Permission for one request.
+pub(crate) struct Grant {
+    pub timeout: Duration,
+    pub max_bytes: usize,
+}
+
+impl Budget {
+    pub fn new(opts: &LoadOptions, started: Instant) -> Budget {
+        Budget {
+            deadline: started + opts.overall_deadline,
+            total_bytes: opts.total_byte_budget as u64,
+            used_bytes: AtomicU64::new(0),
+            max_resources: opts.max_resources,
+            requested: AtomicUsize::new(0),
+            downloaded: AtomicU64::new(0),
+        }
+    }
+
+    /// Reserves a request slot. The timeout is clamped to the deadline and the
+    /// size to what is left of the byte budget.
+    pub fn grant(&self, per_request: Duration, per_resource_bytes: usize) -> Result<Grant, Refused> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(Refused::Deadline);
+        }
+        let left = self
+            .total_bytes
+            .saturating_sub(self.used_bytes.load(Ordering::Relaxed));
+        if left == 0 {
+            return Err(Refused::ByteBudget);
+        }
+        let n = self.requested.fetch_add(1, Ordering::Relaxed);
+        if n >= self.max_resources {
+            self.requested.fetch_sub(1, Ordering::Relaxed);
+            return Err(Refused::ResourceLimit);
+        }
+        Ok(Grant {
+            timeout: per_request.min(self.deadline - now),
+            max_bytes: per_resource_bytes.min(left.min(usize::MAX as u64) as usize),
+        })
+    }
+
+    /// Records a received body.
+    pub fn record(&self, bytes: usize, over_network: bool) {
+        self.used_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        if over_network {
+            self.downloaded.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a received document body; it is not charged to the sub-resource budget.
+    pub fn record_document(&self, bytes: usize, over_network: bool) {
+        if over_network {
+            self.downloaded.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub fn requested(&self) -> usize {
+        self.requested.load(Ordering::Relaxed)
+    }
+
+    pub fn downloaded(&self) -> u64 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn budget(f: impl FnOnce(&mut LoadOptions)) -> Budget {
+        let mut o = LoadOptions::default();
+        f(&mut o);
+        Budget::new(&o, Instant::now())
+    }
+
+    #[test]
+    fn defaults_are_sensible() {
+        let o = LoadOptions::default();
+        assert!(o.max_resources >= 100);
+        assert!(o.max_image_bytes <= o.total_byte_budget);
+        assert!(o.workers >= 2);
+        assert!(o.request_timeout <= o.overall_deadline);
+        assert_eq!(o.viewport, Viewport::default());
+    }
+
+    #[test]
+    fn resource_limit() {
+        let b = budget(|o| o.max_resources = 2);
+        let t = Duration::from_secs(1);
+        assert!(b.grant(t, 10).is_ok());
+        assert!(b.grant(t, 10).is_ok());
+        assert_eq!(b.grant(t, 10).err(), Some(Refused::ResourceLimit));
+        assert_eq!(b.requested(), 2);
+    }
+
+    #[test]
+    fn byte_budget_clamps_requests() {
+        let b = budget(|o| o.total_byte_budget = 100);
+        let t = Duration::from_secs(1);
+        assert_eq!(b.grant(t, 1000).unwrap().max_bytes, 100);
+        b.record(60, true);
+        assert_eq!(b.grant(t, 1000).unwrap().max_bytes, 40);
+        assert_eq!(b.grant(t, 10).unwrap().max_bytes, 10);
+        b.record(40, false);
+        assert_eq!(b.grant(t, 10).err(), Some(Refused::ByteBudget));
+        assert_eq!(b.downloaded(), 60);
+    }
+
+    #[test]
+    fn deadline_clamps_timeout() {
+        let b = budget(|o| o.overall_deadline = Duration::from_millis(500));
+        let g = b.grant(Duration::from_secs(60), 10).unwrap();
+        assert!(g.timeout <= Duration::from_millis(500));
+        let b = budget(|o| o.overall_deadline = Duration::ZERO);
+        assert_eq!(b.grant(Duration::from_secs(1), 10).err(), Some(Refused::Deadline));
+    }
+}
