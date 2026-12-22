@@ -28,6 +28,8 @@
 //! * [`Client::fetch_detailed`]: the response plus bytes on the wire versus decoded bytes
 //!   and whether the cache answered. (`Response` itself has no such field because
 //!   `lean_shell` builds `Response` values with struct literals.)
+//! * [`Client::fetch_streaming`]: hands the decoded body over while it arrives and keeps it
+//!   only if the cache wants it, in pages that go back to the system when the entry goes.
 //! * [`MemoryCookieJar`]: RFC 6265bis cookies; plug it in with
 //!   [`ClientConfig::cookie_jar`]. The cache works with a jar (`Vary: Cookie` is honoured).
 //! * Cache: `max-age`/`Expires`, heuristic freshness (10 % of age, at most a day),
@@ -181,6 +183,7 @@
 //! at the URL, because the proxy resolves the name.
 
 mod address;
+mod body;
 mod cache;
 mod client;
 mod conn;

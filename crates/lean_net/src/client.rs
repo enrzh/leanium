@@ -1,6 +1,6 @@
 //! The blocking [`Client`].
 
-use lean_mem::MemoryPressure;
+use lean_mem::{MemoryPressure, PageVec};
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -16,7 +16,8 @@ use crate::profile::{ClearWhat, Profile, ProfileError};
 use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
 use crate::cookies::CookieContext;
 use crate::h2conn::{H2Body, H2Outcome, H2Request};
-use crate::decode::{read_limited_ratio, wrap_decoders};
+use crate::body::{Stored, CHUNK};
+use crate::decode::{read_chunks, wrap_decoders, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
 use crate::NetError;
 
@@ -279,7 +280,7 @@ pub struct Fetched {
     /// before content decoding. Zero for cache hits and local schemes. TLS and TCP
     /// framing overhead is not counted.
     pub wire_bytes: u64,
-    /// Body size after content decoding (`response.body.len()`).
+    /// Body size after content decoding.
     pub decoded_bytes: u64,
     /// Whether the cache was involved.
     pub cache: CacheOutcome,
@@ -401,12 +402,52 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
-struct Hop {
-    response: Response,
+/// A response whose body has not been read.
+struct Hop<'a> {
+    /// Without a body. `mime` is empty if the server did not say; see [`Hop::sniffed`].
+    head: Response,
     set_cookies: Vec<String>,
     wire_bytes: u64,
     protocol: NetProtocol,
     space: Option<AddressSpace>,
+    /// The decoded body; `None` if there is none to read.
+    body: Option<Box<dyn Read>>,
+    /// Encoded body bytes read so far.
+    counted: Arc<AtomicU64>,
+    /// Size of the body as announced, 0 if unknown.
+    announced: usize,
+    /// The per-origin slot is held until the response body has been read to its end (and the
+    /// connection is back in the idle pool) or dropped. Last, so that it is released after
+    /// everything that owns the connection.
+    slot: Option<GateGuard<'a>>,
+}
+
+impl Hop<'_> {
+    /// Settles the MIME type from the first bytes of the body.
+    fn sniffed(&mut self, first: &[u8], path: &str) {
+        if self.head.mime.is_empty() {
+            self.head.mime = resolve_mime(None, first, path).0;
+        }
+    }
+}
+
+/// Where a response goes: the head once, then the body in pieces. `false` ends the request.
+struct Sink<'a> {
+    /// Gets the size of the body too, 0 if unknown.
+    head: &'a mut dyn FnMut(&Response, Option<AddressSpace>, usize) -> bool,
+    data: &'a mut dyn FnMut(&[u8]) -> bool,
+}
+
+fn go_on(wanted: bool) -> Result<(), NetError> {
+    if wanted { Ok(()) } else { Err(NetError::Cancelled) }
+}
+
+impl Sink<'_> {
+    /// Hands over a response that is there in full.
+    fn whole(&mut self, head: &Response, space: Option<AddressSpace>, body: &[u8]) -> Result<(), NetError> {
+        go_on((self.head)(head, space, body.len()))?;
+        body.chunks(CHUNK).try_for_each(|d| go_on((self.data)(d)))
+    }
 }
 
 /// Status, headers, body and protocol of a response, from either transport.
@@ -615,11 +656,52 @@ impl Client {
     /// Fetch a resource and report how it was obtained: bytes on the wire versus decoded
     /// bytes, and whether the cache answered.
     pub fn fetch_detailed(&self, req: &Request) -> Result<Fetched, NetError> {
+        let body = std::cell::RefCell::new(Vec::new());
+        let mut fetched = self.fetch_into(req, &mut Sink {
+            head: &mut |_, _, size| {
+                body.borrow_mut().reserve_exact(size);
+                true
+            },
+            data: &mut |d| {
+                body.borrow_mut().extend_from_slice(d);
+                true
+            },
+        })?;
+        fetched.response.body = body.into_inner();
+        Ok(fetched)
+    }
+
+    /// Fetch a resource and hand its decoded body over while it arrives.
+    ///
+    /// `on_head` is called once, with the final response (redirects are followed as `req` says)
+    /// without its body, and with where it came from ([`Fetched::address_space`]); its cookies are
+    /// in the jar by then. `on_data` follows with every piece of the body. Both run on the calling
+    /// thread. The result is that of [`fetch_detailed`](Self::fetch_detailed), except that
+    /// `response.body` stays empty: only the cache may keep a copy.
+    ///
+    /// If either callback returns `false`, the request ends with [`NetError::Cancelled`]: the
+    /// transfer stops, the connection and its place in the limits are free again, and nothing is
+    /// cached. Other errors can also come after `on_data` was called: the body was cut off, took
+    /// too long, or is larger than allowed.
+    ///
+    /// A response without a `Content-Type` is announced after its first 512 bytes, which its
+    /// type is taken from. The connection waits while a callback runs, and that time counts
+    /// towards the timeout of the request.
+    pub fn fetch_streaming(
+        &self,
+        req: &Request,
+        mut on_head: impl FnMut(&Response, Option<AddressSpace>) -> bool,
+        mut on_data: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Fetched, NetError> {
+        self.fetch_into(req, &mut Sink { head: &mut |r, space, _| on_head(r, space), data: &mut on_data })
+    }
+
+    fn fetch_into(&self, req: &Request, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {
         let url = Url::parse(req.url.trim())
             .map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let limit = req.max_response_bytes.unwrap_or(self.config.default_max_response_bytes);
-        let local = |response: Response| Fetched {
-            decoded_bytes: response.body.len() as u64,
+        let local = |(response, size): (Response, usize)| Fetched {
+            decoded_bytes: size as u64,
             response,
             wire_bytes: 0,
             cache: CacheOutcome::Network,
@@ -627,23 +709,30 @@ impl Client {
             address_space: None,
         };
         match url.scheme() {
-            "http" | "https" => self.fetch_http(req, url, limit),
-            "data" => self.fetch_data(&url, limit).map(local),
+            "http" | "https" => self.fetch_http(req, url, limit, sink),
+            "data" => {
+                let mut r = self.fetch_data(&url, limit)?;
+                let body = std::mem::take(&mut r.body);
+                sink.whole(&r, None, &body)?;
+                Ok(local((r, body.len())))
+            }
             "about" => {
                 if url.path() == "blank" {
-                    Ok(local(Response {
+                    let r = Response {
                         status: 200,
                         headers: vec![("content-type".into(), "text/html;charset=utf-8".into())],
                         body: Vec::new(),
                         final_url: "about:blank".into(),
                         mime: "text/html".into(),
                         charset: Some("utf-8".into()),
-                    }))
+                    };
+                    sink.whole(&r, None, &[])?;
+                    Ok(local((r, 0)))
                 } else {
                     Err(NetError::UnsupportedScheme(format!("about:{}", url.path())))
                 }
             }
-            "file" => self.fetch_file(&url, limit).map(local),
+            "file" => self.fetch_file(&url, limit, sink).map(local),
             other => Err(NetError::UnsupportedScheme(other.to_string())),
         }
     }
@@ -761,7 +850,7 @@ impl Client {
         }
     }
 
-    fn fetch_file(&self, url: &Url, limit: usize) -> Result<Response, NetError> {
+    fn fetch_file(&self, url: &Url, limit: usize, sink: &mut Sink<'_>) -> Result<(Response, usize), NetError> {
         if !self.config.allow_file {
             return Err(NetError::UnsupportedScheme("file (disabled)".into()));
         }
@@ -776,23 +865,24 @@ impl Client {
         if meta.len() > limit as u64 {
             return Err(NetError::TooLarge { limit });
         }
-        let mut body = Vec::new();
-        (&mut f)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut body)
-            .map_err(|e| NetError::Io(e.to_string()))?;
-        if body.len() > limit {
-            return Err(NetError::TooLarge { limit });
-        }
-        let (mime, charset) = resolve_mime(None, &body, url.path());
-        Ok(Response {
-            status: 200,
-            headers: Vec::new(),
-            body,
-            final_url: url.to_string(),
-            mime,
-            charset,
+        let mut head = None;
+        let mut begin = |first: &[u8], sink: &mut Sink<'_>| {
+            let (mime, charset) = resolve_mime(None, first, url.path());
+            let r = head.insert(Response { status: 200, headers: Vec::new(), body: Vec::new(), final_url: url.to_string(), mime, charset });
+            go_on((sink.head)(r, None, meta.len() as usize))
+        };
+        let mut begun = false;
+        let size = read_chunks(&mut f, limit, None, SNIFF, &mut |d| {
+            if !std::mem::replace(&mut begun, true) {
+                begin(d, sink)?;
+            }
+            go_on((sink.data)(d))
         })
+        .map_err(|e| if let NetError::Protocol(m) = e { NetError::Io(m) } else { e })?;
+        if !begun {
+            begin(&[], sink)?;
+        }
+        head.map(|r| (r, size)).ok_or_else(|| NetError::Io("no response".into()))
     }
 
     /// Value of request header `name` as this client would send it (for `Vary` matching).
@@ -814,7 +904,7 @@ impl Client {
         self.config.cookie_jar.as_ref()?.cookies_in(url, req.cookies.context()?)
     }
 
-    fn fetch_http(&self, req: &Request, start: Url, limit: usize) -> Result<Fetched, NetError> {
+    fn fetch_http(&self, req: &Request, start: Url, limit: usize, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {
         // HSTS: a known host is never contacted over plain http (also the cache key is the https one).
         let start = self.profile.hsts_upgrade(&start).unwrap_or(start);
         let method = req.method.to_ascii_uppercase();
@@ -848,7 +938,7 @@ impl Client {
             if matches!(found, Lookup::Miss) {
                 if let Some(d) = self.profile.disk_lookup(req.cache_partition.as_deref(), &plain_url, &cur) {
                     let allowed = d.space.map_or(req.addresses == AddressPolicy::Any, |s| req.addresses.allows(s));
-                    let validators = Validators::from_headers(&d.response.headers);
+                    let validators = Validators::from_headers(&d.response.head.headers);
                     if allowed && (!d.fresh_for.is_zero() || !validators.is_empty()) {
                         space = d.space;
                         if self.config.cache_budget_bytes > 0 {
@@ -862,13 +952,14 @@ impl Client {
             }
             match found {
                 Lookup::Fresh(mut r) if r.body.len() <= limit => {
-                    r.final_url = with_fragment_of(&r.final_url, &start);
+                    r.head.final_url = with_fragment_of(&r.head.final_url, &start);
                     add(&self.net.counters.cache_hits, 1);
-                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None, address_space: space });
+                    sink.whole(&r.head, space, &r.body)?;
+                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r.head, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None, address_space: space });
                 }
                 // Only an entry stored for exactly this URL can be revalidated here: validators
                 // belong to the final URL of a redirect chain, not to its first hop.
-                Lookup::Stale { response, validators } if response.final_url == plain_url => stale = Some(validators),
+                Lookup::Stale { response, validators } if response.head.final_url == plain_url => stale = Some(validators),
                 _ => {}
             }
         }
@@ -903,7 +994,7 @@ impl Client {
             if let (true, Some(v)) = (conditional, &stale) {
                 hop_headers.extend(v.request_headers());
             }
-            let hop = self.one_hop(req, &url, &method, &hop_headers, &body, hop_timeout, deadline, limit)?;
+            let mut hop = self.open_hop(req, &url, &method, &hop_headers, &body, hop_timeout, deadline, limit)?;
             wire_bytes += hop.wire_bytes;
             protocol = hop.protocol;
             if let (Some(jar), Some(ctx)) = (&self.config.cookie_jar, req.cookies.context()) {
@@ -911,41 +1002,43 @@ impl Client {
                     jar.store_in(&url, &hop.set_cookies, ctx);
                 }
             }
-            let resp = hop.response;
             // HSTS is recorded (and deleted) by first-party responses only: a response whose host
             // is not the site of the request's partition (a third party embedded in a page) may not
             // plant state that another site can later read back by watching which `http://` hosts
             // get upgraded (the HSTS super-cookie). The state itself is global: upgrading is a
             // security feature that must also apply to the user's later top-level visits.
             if url.scheme() == "https" && first_party(req.cache_partition.as_deref(), &url) {
-                if let Some(v) = resp.header("strict-transport-security") {
+                if let Some(v) = hop.head.header("strict-transport-security") {
                     self.profile.hsts_note(&url, v);
                 }
             }
-            let status = resp.status;
+            let status = hop.head.status;
             if conditional && status == 304 {
-                let merged = self.cache().refresh(&cache_key, &resp.headers, SystemTime::now(), Instant::now());
+                let merged = self.cache().refresh(&cache_key, &hop.head.headers, SystemTime::now(), Instant::now());
                 let merged = match merged {
                     Some(m) => {
-                        self.profile.disk_refresh_async(req.cache_partition.as_deref(), &plain_url, &resp.headers);
+                        self.profile.disk_refresh_async(req.cache_partition.as_deref(), &plain_url, &hop.head.headers);
                         Some(m)
                     }
-                    None => self.profile.disk_refresh_now(req.cache_partition.as_deref(), &plain_url, &resp.headers),
+                    None => self.profile.disk_refresh_now(req.cache_partition.as_deref(), &plain_url, &hop.head.headers),
                 };
                 if let Some(mut r) = merged {
                     if r.body.len() > limit {
                         return Err(NetError::TooLarge { limit });
                     }
-                    r.final_url = with_fragment_of(&r.final_url, &start);
+                    r.head.final_url = with_fragment_of(&r.head.final_url, &start);
                     add(&self.net.counters.cache_revalidated, 1);
-                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r, wire_bytes, cache: CacheOutcome::Revalidated, protocol, address_space: hop.space });
+                    let space = hop.space;
+                    drop(hop);
+                    sink.whole(&r.head, space, &r.body)?;
+                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r.head, wire_bytes, cache: CacheOutcome::Revalidated, protocol, address_space: space });
                 }
                 // The entry vanished meanwhile (evicted): fetch again without validators.
                 stale = None;
                 continue;
             }
             if matches!(status, 301 | 302 | 303 | 307 | 308) && req.redirects == RedirectMode::Follow {
-                if let Some(loc) = resp.header("location").map(str::to_owned) {
+                if let Some(loc) = hop.head.header("location").map(str::to_owned) {
                     redirects += 1;
                     if redirects > MAX_REDIRECTS {
                         return Err(NetError::TooManyRedirects);
@@ -986,37 +1079,68 @@ impl Client {
                     continue;
                 }
             }
-            // Final response.
-            if cacheable_req && status == 200 {
-                let allow_sc = self.config.cache_set_cookie_responses;
-                if let Some(p) = policy_with(&resp.headers, SystemTime::now(), allow_sc) {
-                    // What is stored never carries `Set-Cookie`.
-                    let stripped = (allow_sc && resp.headers.iter().any(|(k, _)| k == "set-cookie")).then(|| {
-                        let mut r = resp.clone();
-                        r.headers.retain(|(k, _)| k != "set-cookie");
-                        r
-                    });
-                    let stored = stripped.as_ref().unwrap_or(&resp);
-                    let vary: Vec<(String, Option<String>)> = vary_names(&resp.headers)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|n| {
-                            let v = self.request_value(&n, req, &start);
-                            (n, v)
-                        })
-                        .collect();
-                    self.profile.disk_store(req.cache_partition.as_deref(), &plain_url, stored, p.fresh_for, &vary, hop.space);
-                    let mut cache = self.cache();
-                    cache.insert(&cache_key, stored.clone(), p, vary, Instant::now());
-                    cache.set_space(&cache_key, hop.space);
-                }
+            // Final response. What the caches may take is decided by its head.
+            let allow_sc = self.config.cache_set_cookie_responses;
+            let policy = if cacheable_req && status == 200 { policy_with(&hop.head.headers, SystemTime::now(), allow_sc) } else { None };
+            let room = policy.map_or(0, |_| self.profile.disk_limit(hop.space).max(self.config.cache_budget_bytes / 2));
+            let mut kept = (room > 0).then(PageVec::<u8>::new);
+
+            let mut begun = !hop.head.mime.is_empty();
+            if begun {
+                go_on((sink.head)(&hop.head, hop.space, hop.announced))?;
             }
-            return Ok(Fetched { decoded_bytes: resp.body.len() as u64, response: resp, wire_bytes, cache: CacheOutcome::Network, protocol, address_space: hop.space });
+            let mut size = 0;
+            if let Some(mut body) = hop.body.take() {
+                let counted = hop.counted.clone();
+                let first = if begun { 0 } else { SNIFF };
+                let read = read_chunks(&mut *body, limit, Some(&counted), first, &mut |d| {
+                    if !std::mem::replace(&mut begun, true) {
+                        hop.sniffed(d, url.path());
+                        go_on((sink.head)(&hop.head, hop.space, hop.announced))?;
+                    }
+                    match &mut kept {
+                        Some(k) if d.len() <= room - k.len() => k.extend_from_slice(d),
+                        k => *k = None,
+                    }
+                    go_on((sink.data)(d))
+                });
+                let encoded = counted.load(Ordering::Relaxed);
+                wire_bytes += encoded;
+                add(&self.net.counters.wire_bytes, encoded);
+                size = read?;
+                add(&self.net.counters.decoded_bytes, size as u64);
+            }
+            drop(hop.slot.take());
+            if !begun {
+                hop.sniffed(&[], url.path());
+                go_on((sink.head)(&hop.head, hop.space, 0))?;
+            }
+            let (resp, space) = (hop.head, hop.space);
+            if let (Some(p), Some(mut body)) = (policy, kept) {
+                body.shrink_to_fit();
+                let mut stored = Stored { head: resp.clone(), body: Arc::new(body) };
+                // What is stored never carries `Set-Cookie`.
+                stored.head.headers.retain(|(k, _)| k != "set-cookie");
+                let vary: Vec<(String, Option<String>)> = vary_names(&resp.headers)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|n| {
+                        let v = self.request_value(&n, req, &start);
+                        (n, v)
+                    })
+                    .collect();
+                self.profile.disk_store(req.cache_partition.as_deref(), &plain_url, &stored, p.fresh_for, &vary, space);
+                let mut cache = self.cache();
+                cache.insert(&cache_key, stored, p, vary, Instant::now());
+                cache.set_space(&cache_key, space);
+            }
+            return Ok(Fetched { decoded_bytes: size as u64, response: resp, wire_bytes, cache: CacheOutcome::Network, protocol, address_space: space });
         }
     }
 
+    /// Sends one request and returns once the head of the response is there.
     #[allow(clippy::too_many_arguments)]
-    fn one_hop(
+    fn open_hop(
         &self,
         fetch: &Request,
         url: &Url,
@@ -1026,7 +1150,7 @@ impl Client {
         timeout: Option<Duration>,
         deadline: Option<Instant>,
         limit: usize,
-    ) -> Result<Hop, NetError> {
+    ) -> Result<Hop<'_>, NetError> {
         let uri = url.as_str().parse::<ureq::http::Uri>().ok();
         let origin = uri.as_ref().map(origin_key).unwrap_or_else(|| url.origin().ascii_serialization());
 
@@ -1061,9 +1185,8 @@ impl Client {
         // peer's stream limit applies. `Fallback` means the server chose HTTP/1.1.
         let mut wire: Option<WireHead> = None;
         let mut space = None;
-        // The per-origin slot is held until the response body has been read to its end (and the
-        // connection is back in the idle pool) or dropped: declared before everything that owns
-        // the connection, so it is released after all of them on every path, errors included.
+        // Declared before everything that owns the connection, so that on every path it is
+        // released after all of them.
         let mut slot: Option<GateGuard<'_>> = None;
         if let Some(target) = uri.as_ref().and_then(|u| self.net.h2_target(u)) {
             let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
@@ -1141,26 +1264,25 @@ impl Client {
         let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
         let encoding = get("content-encoding").unwrap_or_default();
         let identity = encoding.trim().is_empty() || encoding.trim().eq_ignore_ascii_case("identity");
+        let mut announced = 0;
         if identity {
             if let Some(len) = get("content-length").and_then(|l| l.trim().parse::<u64>().ok()) {
                 if len > limit as u64 {
                     return Err(NetError::TooLarge { limit });
                 }
+                announced = len as usize;
             }
         }
         let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308) && get("location").is_some();
-        let mut data = Vec::new();
+        let counted = Arc::new(AtomicU64::new(0));
+        let mut decoded = None;
         if method != "HEAD" && !is_redirect && status != 204 && status != 304 {
-            let counted = Arc::new(AtomicU64::new(0));
             let raw: Box<dyn Read> = match wire_body {
                 WireBody::Ureq(b) => Box::new(b.into_with_config().limit(u64::MAX).reader()),
                 WireBody::H2(b) => Box::new(b),
             };
             let raw = CountingReader { inner: raw, count: counted.clone() };
-            let mut r = wrap_decoders(Box::new(raw), &encoding)?;
-            let read = read_limited_ratio(&mut r, limit, Some(&counted));
-            wire_bytes += counted.load(Ordering::Relaxed);
-            data = read?;
+            decoded = Some(wrap_decoders(Box::new(raw), &encoding)?);
         } else if is_redirect && method != "HEAD" {
             // A small redirect body is read (and thrown away) so the connection can be reused for
             // the next hop; a large one is not worth it, the connection is closed with it.
@@ -1171,16 +1293,18 @@ impl Client {
         }
         let content_type = get("content-type");
         headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
-        let (mime, charset) = resolve_mime(content_type.as_deref(), &data, url.path());
+        let (mime, charset) = content_type.as_deref().map(parse_content_type).unwrap_or((None, None));
         add(&self.net.counters.wire_bytes, wire_bytes);
-        add(&self.net.counters.decoded_bytes, data.len() as u64);
-        drop(slot);
         Ok(Hop {
-            response: Response { status, headers, body: data, final_url: url.to_string(), mime, charset },
+            head: Response { status, headers, body: Vec::new(), final_url: url.to_string(), mime: mime.unwrap_or_default(), charset },
             set_cookies,
             wire_bytes,
             protocol,
             space,
+            announced: if decoded.is_some() { announced } else { 0 },
+            body: decoded,
+            counted,
+            slot,
         })
     }
 }

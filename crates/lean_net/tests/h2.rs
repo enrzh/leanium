@@ -217,7 +217,13 @@ async fn serve_h2(
             let end = reply.body.is_empty();
             if let Ok(mut send) = respond.send_response(resp, end) {
                 if !end {
-                    send_all(&mut send, &reply.body).await;
+                    // `/trickle`: half of the body, a pause, the rest.
+                    let half = if seen.path == "/trickle" { reply.body.len() / 2 } else { 0 };
+                    send_all(&mut send, &reply.body[..half], false).await;
+                    if half > 0 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                    send_all(&mut send, &reply.body[half..], true).await;
                 }
             }
             inflight.fetch_sub(1, Ordering::SeqCst);
@@ -230,7 +236,7 @@ async fn serve_h2(
     }
 }
 
-async fn send_all(send: &mut h2::SendStream<Bytes>, body: &[u8]) {
+async fn send_all(send: &mut h2::SendStream<Bytes>, body: &[u8], end: bool) {
     let mut sent = 0;
     while sent < body.len() {
         send.reserve_capacity(body.len() - sent);
@@ -242,7 +248,7 @@ async fn send_all(send: &mut h2::SendStream<Bytes>, body: &[u8]) {
         if n == 0 {
             continue;
         }
-        if send.send_data(Bytes::copy_from_slice(&body[sent..sent + n]), sent + n == body.len()).is_err() {
+        if send.send_data(Bytes::copy_from_slice(&body[sent..sent + n]), end && sent + n == body.len()).is_err() {
             return;
         }
         sent += n;
@@ -814,4 +820,30 @@ fn oversized_h2_response_headers_are_an_error_and_the_connection_survives() {
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     // A fresh request works (on the same or a new connection).
     assert_eq!(c.fetch(&Request::get(srv.url("/fine"))).unwrap().body, b"ok");
+}
+
+#[test]
+fn h2_streams_a_body_and_cancels_it() {
+    let srv = start(Config::h2(|_| Reply::ok(&pattern(400_000))));
+    let c = srv.client();
+    let began = Instant::now();
+    let (mut first, mut got) = (None, Vec::new());
+    let f = c
+        .fetch_streaming(&Request::get(srv.url("/trickle")), |r, _| r.status == 200, |d| {
+            first.get_or_insert(began.elapsed());
+            got.extend_from_slice(d);
+            true
+        })
+        .unwrap();
+    assert_eq!((f.protocol, f.decoded_bytes, f.response.body.len()), (NetProtocol::Http2, 400_000, 0));
+    assert_eq!(got, pattern(400_000));
+    assert!(began.elapsed() - first.unwrap() > Duration::from_millis(300));
+
+    let began = Instant::now();
+    let e = c.fetch_streaming(&Request::get(srv.url("/trickle")), |_, _| true, |_| false).unwrap_err();
+    assert_eq!(e, NetError::Cancelled);
+    assert!(began.elapsed() < Duration::from_millis(300));
+    // Only the stream ended; its connection serves the next request.
+    assert_eq!(c.fetch(&Request::get(srv.url("/x"))).unwrap().body.len(), 400_000);
+    assert_eq!(c.stats().h2_connections, 1);
 }

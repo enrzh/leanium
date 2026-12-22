@@ -99,7 +99,8 @@ use small::{ProtoKind, ProtoStore};
 pub(crate) use diskcache::{site_of_key, site_of_url};
 pub(crate) use small::ProtoKind as ProtocolKind;
 
-use crate::{AddressSpace, MemoryCookieJar, Response};
+use crate::body::Stored;
+use crate::{AddressSpace, MemoryCookieJar};
 
 const LAYOUT_VERSION: u32 = 1;
 const COOKIES_FILE: &str = "cookies";
@@ -723,19 +724,21 @@ impl Profile {
             }
     }
 
+    /// The largest body the disk tier takes from `space`; 0 if it takes none.
+    pub(crate) fn disk_limit(&self, space: Option<AddressSpace>) -> usize {
+        if self.may_store(space) { self.st().opts.max_entry_bytes } else { 0 }
+    }
+
     pub(crate) fn disk_lookup(&self, partition: Option<&str>, url: &str, cur: &dyn Fn(&str) -> Option<String>) -> Option<DiskHit> {
         self.st().disk.as_ref()?.get(partition, url, cur, unix_now())
     }
 
-    pub(crate) fn disk_store(&self, partition: Option<&str>, url: &str, resp: &Response, fresh_for: Duration, vary: &[(String, Option<String>)], space: Option<AddressSpace>) {
-        if !self.may_store(space) {
+    pub(crate) fn disk_store(&self, partition: Option<&str>, url: &str, resp: &Stored, fresh_for: Duration, vary: &[(String, Option<String>)], space: Option<AddressSpace>) {
+        if !self.may_store(space) || resp.body.len() > self.disk_limit(space) {
             return;
         }
         let st = self.st();
         let Some(disk) = &st.disk else { return };
-        if resp.body.len() > st.opts.max_entry_bytes {
-            return;
-        }
         let vary = vary.iter().map(|(n, v)| (n.clone(), disk.vary_hash(v.as_deref()))).collect();
         let job = Box::new(StoreJob { partition: partition.map(str::to_string), url: url.to_string(), response: resp.clone(), fresh_for, vary, space });
         let cost = job.cost();
@@ -757,7 +760,7 @@ impl Profile {
     }
 
     /// Like [`disk_refresh_async`](Self::disk_refresh_async) but at once, returning the updated response.
-    pub(crate) fn disk_refresh_now(&self, partition: Option<&str>, url: &str, not_modified: &[(String, String)]) -> Option<Response> {
+    pub(crate) fn disk_refresh_now(&self, partition: Option<&str>, url: &str, not_modified: &[(String, String)]) -> Option<Stored> {
         self.st().disk.as_ref()?.refresh(partition, url, not_modified, unix_now(), true)
     }
 

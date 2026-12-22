@@ -39,14 +39,15 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use lean_mem::{decompress, Codec, Compressor};
+use lean_mem::{decompress, Codec, Compressor, PageVec};
 use url::Url;
 
 use super::bin::{hash64, seal, unseal, Rd, Wr};
 use super::fsutil::{atomic_write_mkdir, create_private_dir, open_private_rw, read_capped, TMP_PREFIX};
+use crate::body::Stored;
 use crate::{registrable_domain, AddressSpace, Response};
 
 const ENTRY_MAGIC: &[u8; 4] = b"LNE1";
@@ -95,7 +96,7 @@ pub(crate) fn site_of_key(key: &str) -> String {
 pub(crate) struct StoreJob {
     pub partition: Option<String>,
     pub url: String,
-    pub response: Response,
+    pub response: Stored,
     pub fresh_for: Duration,
     /// `Vary` header names with a salted hash of the request's value (`None`: header absent).
     pub vary: Vec<(String, Option<u64>)>,
@@ -104,13 +105,13 @@ pub(crate) struct StoreJob {
 
 impl StoreJob {
     pub(crate) fn cost(&self) -> usize {
-        self.response.body.len() + 512 + self.url.len() + self.response.headers.iter().map(|(k, v)| k.len() + v.len() + 16).sum::<usize>()
+        self.response.body.len() + 512 + self.url.len() + self.response.head.headers.iter().map(|(k, v)| k.len() + v.len() + 16).sum::<usize>()
     }
 }
 
 /// A response found on disk.
 pub(crate) struct DiskHit {
-    pub response: Response,
+    pub response: Stored,
     /// Remaining freshness; zero when the entry must be revalidated.
     pub fresh_for: Duration,
     /// Request header values the entry varies on (they matched the present request).
@@ -439,14 +440,7 @@ impl DiskTier {
         };
         let fresh_for = if head.stored_at > now.saturating_add(300) { 0 } else { head.expires.saturating_sub(now).min(MAX_FRESH_SECS) };
         let vary = head.vary.iter().map(|(n, _)| (n.clone(), cur(n))).collect();
-        let response = Response {
-            status: head.status,
-            headers: head.headers.clone(),
-            body,
-            final_url: head.final_url.clone(),
-            mime: head.mime.clone(),
-            charset: head.charset.clone(),
-        };
+        let response = stored(head, body);
         let space = head.space;
         if self.writable {
             lock(&self.idx).touch(hash);
@@ -500,7 +494,7 @@ impl DiskTier {
     /// A `304` arrived for the entry: merge its headers, recompute freshness, and rewrite the
     /// head (the body bytes are copied as they are). With `want` the updated response is
     /// returned. `None` if there is no usable entry.
-    pub(crate) fn refresh(&self, partition: Option<&str>, url: &str, not_modified: &[(String, String)], now: u64, want: bool) -> Option<Response> {
+    pub(crate) fn refresh(&self, partition: Option<&str>, url: &str, not_modified: &[(String, String)], now: u64, want: bool) -> Option<Stored> {
         if !self.writable {
             return None;
         }
@@ -526,15 +520,7 @@ impl DiskTier {
         parsed.head.expires = now + fresh.as_secs();
         parsed.head.stored_at = now;
         let response = if want {
-            let body = decode_body(&parsed)?;
-            Some(Response {
-                status: parsed.head.status,
-                headers: parsed.head.headers.clone(),
-                body,
-                final_url: parsed.head.final_url.clone(),
-                mime: parsed.head.mime.clone(),
-                charset: parsed.head.charset.clone(),
-            })
+            Some(stored(&parsed.head, decode_body(&parsed)?))
         } else {
             None
         };
@@ -656,6 +642,18 @@ pub(crate) struct Head {
     body_crc: u32,
     headers: Vec<(String, String)>,
     vary: Vec<(String, Option<u64>)>,
+}
+
+fn stored(head: &Head, body: PageVec<u8>) -> Stored {
+    let head = Response {
+        status: head.status,
+        headers: head.headers.clone(),
+        body: Vec::new(),
+        final_url: head.final_url.clone(),
+        mime: head.mime.clone(),
+        charset: head.charset.clone(),
+    };
+    Stored { head, body: Arc::new(body) }
 }
 
 struct Parsed<'a> {
@@ -823,7 +821,7 @@ fn write_entry(head: &Head, stored_body: &[u8]) -> Vec<u8> {
 fn encode_entry(job: &StoreJob, comp: &mut Compressor, now: u64) -> Vec<u8> {
     let body = &job.response.body;
     let mut packed = Vec::new();
-    let codec = if body.len() >= 128 && compressible(&job.response.mime) {
+    let codec = if body.len() >= 128 && compressible(&job.response.head.mime) {
         comp.compress(Codec::Dense, body, &mut packed)
     } else {
         Codec::Stored
@@ -832,10 +830,10 @@ fn encode_entry(job: &StoreJob, comp: &mut Compressor, now: u64) -> Vec<u8> {
     let head = Head {
         partition: job.partition.clone(),
         url: job.url.clone(),
-        final_url: job.response.final_url.clone(),
-        mime: job.response.mime.clone(),
-        charset: job.response.charset.clone(),
-        status: job.response.status,
+        final_url: job.response.head.final_url.clone(),
+        mime: job.response.head.mime.clone(),
+        charset: job.response.head.charset.clone(),
+        status: job.response.head.status,
         space: job.space,
         codec,
         expires: now + job.fresh_for.as_secs(),
@@ -843,7 +841,7 @@ fn encode_entry(job: &StoreJob, comp: &mut Compressor, now: u64) -> Vec<u8> {
         raw_len: body.len() as u64,
         stored_len: stored.len() as u64,
         body_crc: crc32fast::hash(stored),
-        headers: job.response.headers.clone(),
+        headers: job.response.head.headers.clone(),
         vary: job.vary.clone(),
     };
     write_entry(&head, stored)
@@ -872,15 +870,16 @@ fn parse_entry(data: &[u8]) -> Option<Parsed<'_>> {
     Some(Parsed { head, body_at, body: &data[body_at..] })
 }
 
-fn decode_body(p: &Parsed<'_>) -> Option<Vec<u8>> {
+fn decode_body(p: &Parsed<'_>) -> Option<PageVec<u8>> {
     if crc32fast::hash(p.body) != p.head.body_crc {
         return None;
     }
     let raw = usize::try_from(p.head.raw_len).ok()?;
     if p.head.codec == Codec::Stored {
-        return (raw == p.body.len()).then(|| p.body.to_vec());
+        return (raw == p.body.len()).then(|| PageVec::from(p.body));
     }
-    let mut out = vec![0u8; raw];
+    let mut out = PageVec::new();
+    out.resize(raw, 0);
     decompress(p.head.codec, p.body, &mut out).ok()?;
     Some(out)
 }
@@ -987,7 +986,7 @@ mod tests {
         StoreJob {
             partition: partition.map(str::to_string),
             url: url.into(),
-            response: resp(body, mime),
+            response: resp(body, mime).into(),
             fresh_for: Duration::from_secs(60),
             vary: vec![],
             space: Some(AddressSpace::Public),
@@ -1001,7 +1000,7 @@ mod tests {
         for (body, mime, small) in [(text.as_bytes(), "text/html", true), (&[7u8; 5000][..], "image/png", false), (b"tiny", "text/plain", false)] {
             let bytes = encode_entry(&job(Some("https://p.example"), "https://a.example/x", body, mime), &mut c, 1000);
             let p = parse_entry(&bytes).unwrap();
-            assert_eq!(decode_body(&p).unwrap(), body);
+            assert_eq!(&*decode_body(&p).unwrap(), body);
             assert_eq!(p.head.partition.as_deref(), Some("https://p.example"));
             assert_eq!(p.head.expires, 1060);
             assert_eq!(p.head.codec != Codec::Stored, small, "{mime}");
@@ -1019,7 +1018,7 @@ mod tests {
         for i in 0..bytes.len() {
             let mut b = bytes.clone();
             b[i] ^= 0x10;
-            let ok = parse_entry(&b).is_some_and(|p| decode_body(&p).is_some_and(|x| x == body.as_bytes()));
+            let ok = parse_entry(&b).is_some_and(|p| decode_body(&p).is_some_and(|x| *x == *body.as_bytes()));
             assert!(!ok, "flip at {i} went unnoticed");
         }
         let mut longer = bytes.clone();

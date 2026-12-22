@@ -13,7 +13,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::{AddressSpace, Response};
+use crate::body::Stored;
+use crate::AddressSpace;
 
 /// Validators of a stored response, sent back in a conditional request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -51,7 +52,7 @@ impl Validators {
 pub(crate) type VaryValues = Vec<(String, Option<String>)>;
 
 struct Entry {
-    response: Response,
+    response: Stored,
     expires: Instant,
     validators: Validators,
     vary: VaryValues,
@@ -64,9 +65,9 @@ struct Entry {
 /// Result of a cache lookup.
 pub(crate) enum Lookup {
     Miss,
-    Fresh(Response),
+    Fresh(Stored),
     /// Stored but stale: revalidate with these validators.
-    Stale { response: Response, validators: Validators },
+    Stale { response: Stored, validators: Validators },
 }
 
 /// LRU cache keyed by URL string. Not thread-safe by itself; `Client` wraps it in a `Mutex`.
@@ -79,10 +80,10 @@ pub(crate) struct Cache {
 }
 
 /// Approximate heap cost of keeping a response.
-fn cost_of(key: &str, r: &Response, vary: &VaryValues) -> usize {
-    let headers: usize = r.headers.iter().map(|(k, v)| k.len() + v.len() + 48).sum();
+fn cost_of(key: &str, r: &Stored, vary: &VaryValues) -> usize {
+    let headers: usize = r.head.headers.iter().map(|(k, v)| k.len() + v.len() + 48).sum();
     let vary: usize = vary.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + 48).sum();
-    r.body.len() + headers + vary + key.len() + r.final_url.len() + r.mime.len() + 160
+    r.body.len() + headers + vary + key.len() + r.head.final_url.len() + r.head.mime.len() + 160
 }
 
 impl Cache {
@@ -136,21 +137,22 @@ impl Cache {
 
     /// Plain fresh lookup ignoring `Vary` (tests).
     #[cfg(test)]
-    pub(crate) fn get(&mut self, key: &str, now: Instant) -> Option<Response> {
+    pub(crate) fn get(&mut self, key: &str, now: Instant) -> Option<Stored> {
         match self.lookup(key, &|_| None, now) {
             Lookup::Fresh(r) => Some(r),
             _ => None,
         }
     }
 
-    pub(crate) fn insert(&mut self, key: &str, response: Response, policy: Policy, vary: VaryValues, now: Instant) {
+    pub(crate) fn insert(&mut self, key: &str, response: impl Into<Stored>, policy: Policy, vary: VaryValues, now: Instant) {
         self.remove(key);
+        let response = response.into();
         let cost = cost_of(key, &response, &vary);
         // Do not let one entry take over the whole cache.
         if self.budget == 0 || cost > self.budget / 2 {
             return;
         }
-        let validators = Validators::from_headers(&response.headers);
+        let validators = Validators::from_headers(&response.head.headers);
         if policy.fresh_for.is_zero() && validators.is_empty() {
             return;
         }
@@ -173,12 +175,12 @@ impl Cache {
 
     /// A `304` arrived for `key`: merge its headers into the stored response (RFC 9111 3.2),
     /// recompute freshness and return the updated response.
-    pub(crate) fn refresh(&mut self, key: &str, not_modified: &[(String, String)], now: SystemTime, now_i: Instant) -> Option<Response> {
+    pub(crate) fn refresh(&mut self, key: &str, not_modified: &[(String, String)], now: SystemTime, now_i: Instant) -> Option<Stored> {
         let e = self.map.get_mut(key)?;
-        merge_not_modified(&mut e.response.headers, not_modified);
-        let fresh_for = policy(&e.response.headers, now).map_or(Duration::ZERO, |p| p.fresh_for);
+        merge_not_modified(&mut e.response.head.headers, not_modified);
+        let fresh_for = policy(&e.response.head.headers, now).map_or(Duration::ZERO, |p| p.fresh_for);
         e.expires = now_i + fresh_for;
-        e.validators = Validators::from_headers(&e.response.headers);
+        e.validators = Validators::from_headers(&e.response.head.headers);
         let r = e.response.clone();
         let (cost_old, tick_old) = (e.cost, e.tick);
         // Re-cost: header values may have changed length.
@@ -214,7 +216,7 @@ impl Cache {
             .iter()
             .filter(|(k, e)| {
                 let (partition, url) = k.rsplit_once(' ').unwrap_or(("", k));
-                (!partition.is_empty() && site_of_key(partition) == want) || site_of_url(url) == want || site_of_url(&e.response.final_url) == want
+                (!partition.is_empty() && site_of_key(partition) == want) || site_of_url(url) == want || site_of_url(&e.response.head.final_url) == want
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -380,6 +382,7 @@ pub(crate) fn parse_http_date(s: &str) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Response;
 
     fn resp(n: usize) -> Response {
         Response {
@@ -407,7 +410,7 @@ mod tests {
     #[test]
     fn lru_eviction_within_budget() {
         let now = Instant::now();
-        let one = cost_of("k0", &resp(1000), &vec![]);
+        let one = cost_of("k0", &resp(1000).into(), &vec![]);
         let mut c = Cache::new(one * 3 + one / 2);
         // budget/2 rule: each entry (one) must be <= budget/2.
         c.insert("k0", resp(1000), pol(60), vec![], now);
@@ -495,9 +498,9 @@ mod tests {
             .refresh("a", &h(&[("cache-control", "max-age=100"), ("content-type", "ignored"), ("x-new", "1")]), sys, later)
             .unwrap();
         assert_eq!(merged.body.len(), 10);
-        assert_eq!(merged.header("cache-control"), Some("max-age=100"));
-        assert_eq!(merged.header("content-type"), Some("text/plain"));
-        assert_eq!(merged.header("x-new"), Some("1"));
+        assert_eq!(merged.head.header("cache-control"), Some("max-age=100"));
+        assert_eq!(merged.head.header("content-type"), Some("text/plain"));
+        assert_eq!(merged.head.header("x-new"), Some("1"));
         assert!(matches!(c.lookup("a", &|_| None, later + Duration::from_secs(50)), Lookup::Fresh(_)));
     }
 

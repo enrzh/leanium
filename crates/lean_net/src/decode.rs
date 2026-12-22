@@ -13,37 +13,61 @@ const MAX_EXPANSION: u64 = 1000;
 /// `Content-Encoding` lists longer than this are refused (each layer is a decoder with buffers).
 const MAX_ENCODINGS: usize = 4;
 
+/// Bytes that [`crate::sniff_mime`] looks at.
+pub(crate) const SNIFF: usize = 512;
+
 /// Read at most `limit` bytes from `r`. If more data exists, returns `TooLarge`.
-/// Memory never exceeds `limit + 1` bytes of payload plus a small buffer.
 #[cfg(test)]
 pub(crate) fn read_limited(r: &mut dyn Read, limit: usize) -> Result<Vec<u8>, NetError> {
-    read_limited_ratio(r, limit, None)
+    let mut out = Vec::new();
+    read_chunks(r, limit, None, 0, &mut |d| {
+        out.extend_from_slice(d);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
-/// Like [`read_limited`], and with `raw` (a counter of the encoded bytes consumed so far) also
-/// stops a body that expands by more than [`MAX_EXPANSION`] once it passes [`RATIO_FREE`]:
-/// the output is a `Vec`, so a bomb inside the size limit would still be allocated in full.
-pub(crate) fn read_limited_ratio(r: &mut dyn Read, limit: usize, raw: Option<&std::sync::atomic::AtomicU64>) -> Result<Vec<u8>, NetError> {
-    let mut out = Vec::new();
+/// Hands what `r` yields to `sink` as it arrives and returns the number of bytes. The first chunk
+/// has at least `first` bytes unless the body is shorter. An empty body yields no chunk.
+///
+/// More than `limit` bytes are `TooLarge`; nothing past the limit is handed on. With `raw` (a
+/// counter of the encoded bytes consumed so far) a body that expands by more than
+/// [`MAX_EXPANSION`] is stopped too, once it passes [`RATIO_FREE`].
+pub(crate) fn read_chunks(
+    r: &mut dyn Read,
+    limit: usize,
+    raw: Option<&std::sync::atomic::AtomicU64>,
+    first: usize,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), NetError>,
+) -> Result<usize, NetError> {
     let mut buf = [0u8; 16 * 1024];
+    let (mut total, mut held) = (0usize, 0usize);
     loop {
-        let n = match r.read(&mut buf) {
+        let n = match r.read(&mut buf[held..]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(map_read_error(e)),
         };
-        if out.len() + n > limit {
+        if n > limit - total {
             return Err(NetError::TooLarge { limit });
         }
-        out.extend_from_slice(&buf[..n]);
+        total += n;
+        held += n;
         if let Some(raw) = raw {
-            if out.len() > RATIO_FREE && out.len() as u64 / MAX_EXPANSION > raw.load(std::sync::atomic::Ordering::Relaxed).max(1) {
-                return Err(NetError::TooLarge { limit: out.len() });
+            if total > RATIO_FREE && total as u64 / MAX_EXPANSION > raw.load(std::sync::atomic::Ordering::Relaxed).max(1) {
+                return Err(NetError::TooLarge { limit: total });
             }
         }
+        if total >= first {
+            sink(&buf[..held])?;
+            held = 0;
+        }
     }
-    Ok(out)
+    if held > 0 {
+        sink(&buf[..held])?;
+    }
+    Ok(total)
 }
 
 fn map_read_error(e: io::Error) -> NetError {
@@ -179,7 +203,7 @@ mod tests {
         }
         let counter = Arc::new(AtomicU64::new(0));
         let mut r = wrap_decoders(Box::new(Counting(io::Cursor::new(out), counter.clone())), "br").unwrap();
-        let e = read_limited_ratio(&mut r, 1 << 30, Some(&counter)).unwrap_err();
+        let e = read_chunks(&mut r, 1 << 30, Some(&counter), 0, &mut |_| Ok(())).unwrap_err();
         assert!(matches!(e, NetError::TooLarge { .. }), "{e:?}");
         // Without the ratio guard (no counter) the same body is read in full up to the limit.
         let mut r = wrap_decoders(Box::new(io::Cursor::new({

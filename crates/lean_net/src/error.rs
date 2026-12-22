@@ -30,6 +30,8 @@ pub enum NetError {
     Io(String),
     /// The request may not contact the address it leads to ([`crate::AddressPolicy`]).
     Blocked(String),
+    /// A callback of [`crate::Client::fetch_streaming`] ended the request.
+    Cancelled,
 }
 
 impl fmt::Display for NetError {
@@ -46,6 +48,7 @@ impl fmt::Display for NetError {
             NetError::Protocol(s) => write!(f, "HTTP protocol error: {s}"),
             NetError::Blocked(s) => write!(f, "blocked: {s}"),
             NetError::Io(s) => write!(f, "I/O error: {s}"),
+            NetError::Cancelled => write!(f, "cancelled"),
         }
     }
 }
