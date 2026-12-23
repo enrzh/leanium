@@ -17,31 +17,16 @@ pub(crate) struct Scale {
 impl Scale {
     pub const FULL: Scale = Scale { num: 1, den: 1 };
 
-    /// The smallest one from a fixed set that still gives the wanted size.
+    /// The smallest one of the form `1/n` that still gives the wanted size.
     ///
-    /// The set has the fractions `1/n`, which are what thumbnails mostly are,
-    /// and seven steps for each halving. So a picture takes at most a third
-    /// more memory than it needs, and one that grows slowly on the screen is
-    /// not decoded for every frame.
+    /// Each pixel is then the average of whole pixels. Sizes in between would
+    /// take less memory, but pixels that are averaged with unequal parts and
+    /// then sampled once more on the screen look blurred.
     pub fn fit((width, height): (u32, u32), (min_width, min_height): (f32, f32)) -> Scale {
         let need = |min: f32, of: u32| f64::from(min.max(1.0)) / f64::from(of.max(1));
         // Rounding must not cost a step.
         let need = need(min_width, width).max(need(min_height, height)) * (1.0 - 1e-6);
-        if need > 7.0 / 8.0 {
-            return Scale::FULL;
-        }
-        let whole = (1.0 / need).floor().min(f64::from(u32::MAX >> 5)) as u32;
-        let mut den = 16;
-        while need * f64::from(den) <= 8.0 && den < 1 << 20 {
-            den *= 2;
-        }
-        let num = (need * f64::from(den)).ceil() as u32;
-        // 15 sixteenths would save little.
-        let num = if num == 15 { 16 } else { num };
-        match u64::from(num) * u64::from(whole) < u64::from(den) {
-            true => Scale { num, den },
-            false => Scale { num: 1, den: whole },
-        }
+        Scale { num: 1, den: (1.0 / need).floor().clamp(1.0, 65536.0) as u32 }
     }
 
     pub fn is_full(&self) -> bool {
@@ -281,7 +266,7 @@ mod tests {
             (s.num, s.den)
         };
         assert_eq!(fit((1000, 1000), (500.0, 500.0)), (1, 2));
-        assert_eq!(fit((1000, 1000), (501.0, 501.0)), (9, 16));
+        assert_eq!(fit((1000, 1000), (501.0, 501.0)), (1, 1));
         assert_eq!(fit((1200, 900), (400.0, 300.0)), (1, 3));
         assert_eq!(fit((1000, 100), (100.0, 100.0)), (1, 1));
         assert_eq!(fit((10, 10), (f32::NAN, f32::NAN)), (1, 10));
@@ -292,7 +277,7 @@ mod tests {
                 let got = s.of(width);
                 assert!(got >= want && got <= width, "{width} to {want}: {got}");
                 let excess = f64::from(s.num) / f64::from(s.den) * f64::from(width) / f64::from(want);
-                assert!(excess < 1.15, "{width} to {want}: {excess}");
+                assert!(excess < 2.0, "{width} to {want}: {excess}");
             }
         }
     }

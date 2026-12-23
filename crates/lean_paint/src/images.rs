@@ -165,7 +165,7 @@ const MAX_SIZES_BYTES: usize = 1 << 20;
 /// So a page that is scrolled keeps those around the viewport, and one that
 /// needs many at once does not decode them over and over.
 const SETTLED: usize = 4 << 20;
-const RECENT: u64 = 1000;
+const RECENT: u64 = 400;
 
 impl Decoded {
     fn bytes(&self) -> usize {
