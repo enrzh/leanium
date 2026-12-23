@@ -161,6 +161,7 @@ impl Engine<'_> {
         let cw = (w - e.x()).max(0.0);
         let (n, col, gap) = columns(self.st(id), cw);
         let mut fl = Flow::new(0.0);
+        fl.lines = Some(Vec::new());
         // Pieces are cut from finished lines, so this is never a dry run.
         let outer = self.across.replace((e.left(), cw));
         self.flow_inside(id, &mut fl, 0.0, e.left(), col, None, true);
@@ -216,11 +217,20 @@ impl Engine<'_> {
         };
         let cut = Cut { pieces, parts };
         self.move_pieces(id, &cut, &mut (0, 0), (0.0, 0.0));
-        let first = fl.first.map(|v| v + e.top());
+        // The highest line and the lowest one of all columns.
+        let mut lines = fl.lines.iter().flatten().map(|v| {
+            // One at the very top of a piece stands on the end of the last.
+            let at = cut.pieces.iter().rposition(|p| p.top + 0.01 < *v);
+            v + cut.pieces.get(at.unwrap_or(0)).map_or(e.top(), |p| p.dy)
+        });
+        let first = lines.next();
+        let (first, last) = lines.fold((first, first), |(a, z), v| {
+            (a.map(|a| a.min(v)), z.map(|z| z.max(v)))
+        });
         Laid {
             h: high + e.y(),
             first,
-            last: first,
+            last,
             ..Default::default()
         }
     }

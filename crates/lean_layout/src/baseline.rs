@@ -84,22 +84,65 @@ impl Engine<'_> {
             self.measure_flex(id, style.clone(), items.clone(), input);
         }
         self.align_baselines(axis, |_| Some((0, 1)), items);
-        let list: Vec<u32> = items.iter().map(|i| i.0).collect();
-        let shared = |c: &&u32| axis == 1 && self.to_baseline(**c, 1) == Some(false);
-        let c = *list.iter().find(shared).or(list.first())?;
-        let (v, start) = self.baseline_of(c, 1, false);
+        let (c, last) = self.lead_of_flex(id, false)?;
+        let (v, start) = self.baseline_of(c, 1, last);
         Some((c, if start { v } else { self.t.b(c).h - v }))
     }
 
     /// The last baseline of a flex container that is laid out.
     fn last_in_flex(&mut self, id: u32) -> Option<f32> {
-        let axis = self.flex_cross_axis(id)?;
-        let list = self.flex_items(id);
-        let shared = |c: &&u32| axis == 1 && self.to_baseline(**c, 1) == Some(true);
-        let c = *list.iter().rev().find(shared).or(list.last())?;
+        let (c, last) = self.lead_of_flex(id, true)?;
         let b = *self.t.b(c);
-        let (v, start) = self.baseline_of(c, 1, true);
+        let (v, start) = self.baseline_of(c, 1, last);
         Some(b.y + if start { v } else { b.h - v })
+    }
+
+    /// The item of a flex container that is laid out which has the container's
+    /// first or last baseline, and which one of its own that is: one that
+    /// shares a baseline in the line at that end, or the one at the end.
+    pub fn lead_of_flex(&self, id: u32, last: bool) -> Option<(u32, bool)> {
+        let r = &self.st(id).rare;
+        let row = matches!(r.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let back = matches!(
+            r.flex_direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        let up = matches!(r.flex_wrap, FlexWrap::WrapReverse | FlexWrap::BalanceReverse);
+        let rtl = row && self.st(id).text.direction == Direction::Rtl;
+        let mut list = self.flex_items(id);
+        if r.flex_wrap != FlexWrap::Nowrap {
+            // A line ends where the next item is further back.
+            let at = |c: u32| {
+                let b = self.t.b(c);
+                if row { (b.x, b.y) } else { (b.y, b.x) }
+            };
+            let ends = |a: u32, b: u32| {
+                let (a, b) = (at(a), at(b));
+                let on = if back != rtl { a.0 - b.0 } else { b.0 - a.0 };
+                on < 0.0 || on == 0.0 && a.1 != b.1
+            };
+            let cuts = 1..list.len();
+            let mut cuts = cuts.filter(|&i| ends(list[i - 1], list[i]));
+            list = match last != up {
+                false => list[..cuts.next().unwrap_or(list.len())].to_vec(),
+                true => list[cuts.next_back().unwrap_or(0)..].to_vec(),
+            };
+        }
+        if back != last {
+            list.reverse();
+        }
+        self.lead_of(&list, last, row)
+    }
+
+    /// The box among those at one end that has the baseline there; the first
+    /// one is at the very end.
+    fn lead_of(&self, list: &[u32], last: bool, shared: bool) -> Option<(u32, bool)> {
+        let on = |last: bool| {
+            let mut found = list.iter().filter(|_| shared);
+            let c = found.find(|c| self.to_baseline(**c, 1) == Some(last));
+            c.map(|c| (*c, last))
+        };
+        on(last).or_else(|| on(!last)).or(list.first().map(|c| (*c, last)))
     }
 
     fn holds_turned(&self, id: u32) -> bool {
@@ -154,7 +197,9 @@ impl Engine<'_> {
                 return (v + if start { e.top() } else { e.bottom() }, start);
             }
         } else if axis == 1 && !crossing {
-            let laid = self.layout_root(id, b.w, Some(b.h), Cb { w: b.w, h: None }, false);
+            // The height of a table is that without its captions.
+            let h = (b.kind != Kind::Table).then_some(b.h);
+            let laid = self.layout_root(id, b.w, h, Cb { w: b.w, h: None }, false);
             let line = match last {
                 true if b.kind == Kind::Grid => self.last_in_grid(id).or(laid.last),
                 true if b.kind == Kind::Flex => self.last_in_flex(id).or(laid.last),
@@ -208,11 +253,10 @@ impl Engine<'_> {
         let found = self.find_slots(id, &style, &items, input, shared.as_deref());
         let end = found.slots.iter().map(|s| s.rows.1).max()?;
         let row = list.iter().zip(&found.slots).filter(|(_, s)| s.rows.1 == end);
-        let row: Vec<u32> = row.map(|(c, _)| *c).collect();
-        let on_line = row.iter().rev().find(|c| self.to_baseline(**c, 1) == Some(true));
-        let c = *on_line.or(row.last())?;
+        let row: Vec<u32> = row.rev().map(|(c, _)| *c).collect();
+        let (c, last) = self.lead_of(&row, true, true)?;
         let b = *self.t.b(c);
-        let (v, start) = self.baseline_of(c, 1, true);
+        let (v, start) = self.baseline_of(c, 1, last);
         Some(b.y + if start { v } else { b.h - v })
     }
 
@@ -325,12 +369,11 @@ impl Engine<'_> {
         self.align_baselines(1, |i| found.slots.get(i).map(|s| s.rows), items);
         let first = found.slots.iter().map(|s| s.rows.0).min()?;
         let list: Vec<u32> = items.iter().map(|i| i.0).collect();
-        let mut row = (list.iter().zip(&found.slots))
-            .filter(|(c, s)| s.rows.0 == first && **c < GHOSTS)
-            .map(|(c, _)| *c);
-        let any = row.clone().next();
-        let c = row.find(|c| self.to_baseline(*c, 1) == Some(false)).or(any)?;
-        let (v, start) = self.baseline_of(c, 1, false);
+        let row = (list.iter().zip(&found.slots))
+            .filter(|(c, s)| s.rows.0 == first && **c < GHOSTS);
+        let row: Vec<u32> = row.map(|(c, _)| *c).collect();
+        let (c, last) = self.lead_of(&row, false, true)?;
+        let (v, start) = self.baseline_of(c, 1, last);
         Some((c, if start { v } else { self.t.b(c).h - v }))
     }
 }

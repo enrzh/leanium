@@ -211,6 +211,8 @@ pub struct Flow {
     pub floats: Floats,
     pub first: Option<f32>,
     pub last: Option<f32>,
+    /// All baselines, if someone asks for them.
+    pub lines: Option<Vec<f32>>,
     /// Quirks mode: only margins since the start of the body or a cell.
     pub start: bool,
     /// The pending margins are those of a box with clearance, so they do not
@@ -266,6 +268,7 @@ impl Flow {
             flow: Flow {
                 tops: Vec::new(),
                 floats: self.floats.clone(),
+                lines: self.lines.clone(),
                 ..*self
             },
             known: self.tops.iter().take_while(|t| !t.is_nan()).count(),
@@ -291,6 +294,7 @@ impl Flow {
             floats: Floats::default(),
             first: None,
             last: None,
+            lines: None,
             start: false,
             cleared: false,
             near: (false, false),
@@ -361,6 +365,9 @@ impl Flow {
     pub fn baseline(&mut self, y: f32) {
         self.first = self.first.or(Some(y));
         self.last = Some(y);
+        if let Some(l) = &mut self.lines {
+            l.push(y);
+        }
     }
 }
 
@@ -629,11 +636,8 @@ impl Engine<'_> {
             let top = fl.top();
             let k = self.t.m(id);
             (k.x, k.y) = (x - px, y - top);
-            if let Some(v) = laid.first {
-                fl.first = fl.first.or(Some(y + v));
-            }
-            if let Some(v) = laid.last {
-                fl.last = Some(y + v);
+            for v in [laid.first, laid.last].into_iter().flatten() {
+                fl.baseline(y + v);
             }
             if b.has(MARKER) {
                 self.set_marker(id, laid.first);

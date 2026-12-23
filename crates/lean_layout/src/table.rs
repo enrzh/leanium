@@ -580,27 +580,27 @@ impl Engine<'_> {
                 self.t.m(id).aux = i;
             }
         }
-        let first = match (ys.first(), bases.first()) {
-            (Some(y), Some(b)) if *b > 0.0 => Some(y + b),
-            (Some(y), Some(_)) => {
-                // No cell aligns to the baseline: use the first cell's line,
-                // or the lower edge of cells without any.
-                let mut row = g.cells.iter().zip(&laid).filter(|(c, _)| c.row == 0);
-                let line = row.clone().next().and_then(|(_, l)| l.first);
-                let lowest = || {
-                    let aligned = |id: u32| aligns_baseline(&self.st(id).layout.vertical_align);
-                    row.any(|(c, _)| aligned(c.id)).then(|| heights[0])
-                };
-                line.or_else(lowest).map(|v| y + v)
+        let baseline = |r: usize, table: &Self| {
+            let (y, base) = (*ys.get(r)?, *bases.get(r)?);
+            if base > 0.0 {
+                return Some(y + base);
             }
-            _ => None,
+            // No cell aligns to the baseline: use the first cell's line, or the
+            // lowest content edge of cells without any.
+            let row = || g.cells.iter().zip(&laid).filter(|(c, _)| c.row as usize == r);
+            let (_, first) = row().next()?;
+            let edge = |id: u32| table.t.b(id).h - table.edges(id, w).bottom();
+            let lowest = || row().map(|(c, _)| edge(c.id)).fold(0.0, f32::max);
+            Some(y + first.first.unwrap_or_else(lowest))
         };
+        let first = baseline(0, self);
+        let last = heights.len().checked_sub(1).and_then(|r| baseline(r, self));
         let mut y = bottom;
         caption(CaptionSide::Bottom, &mut y, self);
         Laid {
             h: y,
             first,
-            last: first,
+            last,
             ..Default::default()
         }
     }

@@ -306,6 +306,12 @@ pub struct Engine<'a> {
     pub dry: bool,
     /// The items of the next grid have the heights they have by themselves.
     pub loose: bool,
+    /// The height of the next grid is not known yet, not even for its rows.
+    pub open: bool,
+    /// A flex container that has to know the first baselines of its items, and
+    /// what it has seen of them.
+    pub watched: u32,
+    pub seen: Vec<(u32, Option<f32>)>,
     /// Left edge and width of the content box of the columns around, for
     /// `column-span`.
     pub across: Option<(f32, f32)>,
@@ -357,6 +363,9 @@ impl<'a> Engine<'a> {
             natural: false,
             dry: false,
             loose: false,
+            open: false,
+            watched: NONE,
+            seen: Vec::new(),
             across: None,
             memory: Memory::default(),
             tried: 0,
@@ -492,10 +501,10 @@ impl<'a> Engine<'a> {
                 let edges = e.x() + halves[1] + halves[3];
                 Self::border_box(self.st(id), v, edges, bars[1] + bars[3])
             }),
-            Dim::MinContent => Some(self.content_sizes(id).0),
-            Dim::MaxContent => Some(self.content_sizes(id).1),
+            Dim::MinContent => Some(self.content_sizes_in(id, e).0),
+            Dim::MaxContent => Some(self.content_sizes_in(id, e).1),
             Dim::FitContent => {
-                let (min, max) = self.content_sizes(id);
+                let (min, max) = self.content_sizes_in(id, e);
                 Some(max.min(avail.max(min)))
             }
             Dim::Stretch => Some(avail.max(e.x())),
@@ -549,7 +558,7 @@ impl<'a> Engine<'a> {
                 return self.table_width(id, basis, avail, e);
             }
             None if self.shrinks(id) => {
-                let (min, max) = self.content_sizes(id);
+                let (min, max) = self.content_sizes_in(id, e);
                 max.min(avail.max(min))
             }
             None => avail,
@@ -786,6 +795,19 @@ impl<'a> Engine<'a> {
         let v = (finite(v.0), finite(v.1.max(v.0)));
         self.memory.content.insert(id, v);
         v
+    }
+
+    /// The same with these edges: paddings may be parts of a width that the
+    /// content sizes do not know.
+    #[inline]
+    pub fn content_sizes_in(&mut self, id: u32, e: &Edges) -> (f32, f32) {
+        let (min, max) = self.content_sizes(id);
+        let p = self.st(id).padding();
+        if !(p.left.has_percent() || p.right.has_percent()) {
+            return (min, max);
+        }
+        let more = e.x() - self.edges(id, 0.0).x();
+        (min + more, max + more)
     }
 
     fn compute_content_sizes(&mut self, id: u32) -> (f32, f32) {
