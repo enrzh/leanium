@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
+    EventData, EventTarget, TrustedEvent,
     script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, JsValue, Listening, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
@@ -1475,13 +1476,25 @@ impl Driver {
 
     fn frame(&mut self) {
         self.report.frames += 1;
+        if !self.services.borrow().scrolls.is_empty() {
+            // What is scrolled may reach less far by now, which is to be told.
+            let (services, cx) = (&self.services, &self.cx);
+            self.js.with_view(|view| {
+                let services = &mut *services.borrow_mut();
+                if !services.boxes.are_of(view.version).1 && !too_deep(view.document) {
+                    services.bring_up(view, cx, Need::Layout);
+                }
+            });
+        }
         let scrolled = std::mem::take(&mut self.services.borrow_mut().scrolled);
         self.enter(|js| {
             for node in scrolled {
-                match node {
-                    Some(node) => js.dispatch_event(node, "scroll", false),
-                    None => js.dispatch_event(js.with_document(|d| d.root()), "scroll", true),
-                };
+                let target = node.unwrap_or_else(|| js.with_document(|d| d.root()));
+                // All scrolling is done at once here.
+                for name in ["scroll", "scrollend"] {
+                    let event = TrustedEvent { bubbles: node.is_none(), ..TrustedEvent::new(name, EventData::Plain) };
+                    js.dispatch(EventTarget::Node(target), &event);
+                }
             }
             js.run_animation_frame();
             js.deliver_layout();
@@ -1512,7 +1525,7 @@ impl Driver {
     fn wait(&mut self, time: Duration, why: For) {
         let time = time.min(self.left);
         let from = (Instant::now(), self.report.script_time);
-        let waited = if self.awaits() {
+        let waited = if self.awaits() || self.services.borrow().frames.is_loading() {
             // Workers are looked after in between.
             let most = self.pictures_due.unwrap_or(Duration::from_millis(50));
             self.receive(time.min(most));
@@ -1568,6 +1581,10 @@ impl Driver {
             Ok(())
         });
         self.run_ready_modules();
+        if self.loaded.is_none() && !self.pending_before_load() {
+            // It is time for `load`, whatever timers there are.
+            return false;
+        }
         let timer = match state {
             IdleState::DeadlineReached => return false,
             IdleState::WaitingForTimer { due_in_ms } if due_in_ms <= TIMER_CAP_MS || matches!(self.opts.scripts.until, Until::Console(_)) => {

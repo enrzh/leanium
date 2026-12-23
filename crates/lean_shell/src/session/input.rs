@@ -11,11 +11,12 @@ use lean_js::{
 };
 use lean_layout::HitResult;
 use lean_paint::Rect;
-use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign, Url};
+use lean_style::{Appearance, ComputedStyle, Cursor, Display, LengthPercentage, StyleMap, TextAlign, Url};
 
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, Submission, TextKind};
-use super::hit::{Gesture, Selection};
+use super::hit::{Gesture, Selection, GESTURE};
+use super::order::{tab_order, Rules};
 use super::{connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
 use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
@@ -147,6 +148,8 @@ pub(super) struct Input {
     /// Its rectangles in a layout.
     pub(super) marks: Option<(Selection, u64, Vec<Rect>)>,
     pub(super) gesture: Gesture,
+    /// What the wheel was last told to, where the pointer was, and when.
+    wheeled: Option<Wheeled>,
     /// The pointer is over an element that can be scrolled.
     pub(super) over_scroller: bool,
     /// Bytes of the edited text that an input method is still working on.
@@ -210,10 +213,37 @@ fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
     None
 }
 
-/// Whether a modal dialog keeps the user from an element: it is in none of
-/// those that are `usable`.
+/// Whether the user is kept from an element: by `inert`, or by a modal dialog
+/// when it is in none of those that are `usable`, which are free of both.
 fn is_blocked(doc: &Document, usable: Option<&[NodeId]>, node: NodeId) -> bool {
-    usable.is_some_and(|free| !std::iter::once(node).chain(around(doc, node)).any(|n| free.contains(&n)))
+    for n in std::iter::once(node).chain(around(doc, node)) {
+        if usable.is_some_and(|free| free.contains(&n)) {
+            return false;
+        }
+        if doc.attr(n, a::INERT).is_some() {
+            return true;
+        }
+    }
+    usable.is_some()
+}
+
+/// What the wheel turns over. When it has left its place in the document or its
+/// box, that is over.
+#[derive(Clone, Copy)]
+struct Wheeled {
+    node: NodeId,
+    place: [Option<NodeId>; 2],
+    point: (f32, f32),
+    at: Instant,
+}
+
+fn place_of(doc: &Document, node: NodeId) -> [Option<NodeId>; 2] {
+    [doc.parent(node), doc.prev_sibling(node)]
+}
+
+/// Whether an element is not just there for its children.
+fn has_box(styles: &StyleMap, node: NodeId) -> bool {
+    styles.get(node).is_some_and(|s| !matches!(s.layout.display, Display::None | Display::Contents))
 }
 
 /// The innermost element that contains both.
@@ -284,7 +314,8 @@ impl PageSession<'_> {
         if self.bridge.is_none() || !self.engine.doc(|d| d.is_alive(node)) {
             return true;
         }
-        self.stir(|js| js.dispatch_event(node, name, bubbles)).unwrap_or(true)
+        let event = TrustedEvent { bubbles, ..TrustedEvent::new(name, EventData::Plain) };
+        !self.stir(|js| js.dispatch(EventTarget::Node(node), &event)).unwrap_or_default().default_prevented
     }
 
     fn mouse_fields(&self, button: i16, detail: u32, mods: Mods) -> MouseFields {
@@ -361,7 +392,9 @@ impl PageSession<'_> {
         let usable = self.usable();
         if let Some(h) = hit.filter(|h| self.engine.doc(|d| is_blocked(d, usable.as_deref(), h.node))) {
             // What is beside a modal dialog is its backdrop.
-            hit = self.modal().map(|node| {
+            // Without one, what is inert is as if it were not there.
+            let free = |d: &Document| around(d, h.node).find(|&n| !is_blocked(d, None, n));
+            hit = self.modal().or_else(|| self.engine.doc(free)).map(|node| {
                 let mut backdrop = h;
                 backdrop.node = node;
                 (backdrop.link_href_node, backdrop.text_offset, backdrop.scroll_node) = (None, None, None);
@@ -454,14 +487,16 @@ impl PageSession<'_> {
         let had_popup = self.input.popup;
         let go = !self.point(PointerAction::Down, Some(target), button.into(), mods).default_prevented;
         if go && button == 0 {
-            let to = self.engine.doc(|d| {
-                let mut all = std::iter::once(target).chain(around(d, target));
-                all.find(|&n| forms::is_focusable(d, n))
-            });
+            let to = {
+                let v = self.view.borrow();
+                let boxed = |n| v.styles.as_ref().is_none_or(|s| has_box(s, n));
+                self.engine.doc(|d| forms::focus_at(d, target, self.input.focus, &boxed))
+            };
             // A press on a label moves the focus when the click arrives.
             let label = self.engine.doc(|d| matches!(action_of(d, target), Some(Action::Label(_))));
             if !label || to.is_some() {
                 self.input.by_key = false;
+                self.view.borrow_mut().shows_focus = to.is_none();
                 self.set_focus(to);
             }
             if let Some(edit) = self.input.edit.as_ref().filter(|e| Some(e.node) == to) {
@@ -537,7 +572,17 @@ impl PageSession<'_> {
 
     pub(super) fn wheel(&mut self, point: (f32, f32), delta: (f32, f32), mods: Mods, notched: bool, now: Instant) {
         self.input.point = point;
-        let target = self.hit(point).map(|h| h.node);
+        if !self.is_laid() {
+            self.refresh_now();
+        }
+        // One movement of the wheel is told to where it began, whatever comes
+        // under the pointer meanwhile.
+        let held = self.input.wheeled.filter(|w| {
+            let recent = w.point == point && now.saturating_duration_since(w.at) < GESTURE;
+            recent && self.engine.doc(|d| connected(d, w.node) && place_of(d, w.node) == w.place) && self.is_shown(w.node)
+        });
+        let target = held.map(|w| w.node).or_else(|| self.hit(point).map(|h| h.node));
+        self.input.wheeled = target.map(|node| Wheeled { node, place: self.engine.doc(|d| place_of(d, node)), point, at: now });
         if target.is_some_and(|t| self.wheel_in_frame(t, delta, mods, notched, now)) {
             return;
         }
@@ -648,6 +693,8 @@ impl PageSession<'_> {
                 let inside = self.engine.doc(|d| target == control || around(d, target).any(|n| n == control));
                 if !inside && !self.engine.doc(|d| forms::is_disabled(d, control)) {
                     self.input.by_key = false;
+                    // A click of script or of a key leaves this as it is.
+                    self.view.borrow_mut().shows_focus &= detail == 0;
                     self.set_focus(Some(control));
                     self.click(control, mods, detail);
                 }
@@ -924,6 +971,7 @@ impl PageSession<'_> {
     /// A frame was pressed.
     pub(super) fn focus_frame(&mut self, node: NodeId) {
         self.input.by_key = false;
+        self.view.borrow_mut().shows_focus = false;
         self.set_focus(Some(node));
     }
 
@@ -937,9 +985,7 @@ impl PageSession<'_> {
         }
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
         self.input.ring = to.is_some() && self.input.by_key;
-        let visible = self.input.ring || kind.is_some();
-        let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_focused(d, to, visible));
-        self.restated(changes);
+        self.show_focus();
         self.input.edit = to.zip(kind).map(|(node, kind)| {
             let value = self.engine.doc(|d| forms::value(d, node));
             let mut text = if kind == TextKind::Area { TextEdit::multiline() } else { TextEdit::default() };
@@ -957,6 +1003,17 @@ impl PageSession<'_> {
         self.update_listens();
     }
 
+    /// Tells the styles where the focus is, and whether it is to be seen.
+    fn show_focus(&mut self) {
+        let to = self.input.focus;
+        let told = {
+            let v = &mut *self.view.borrow_mut();
+            self.engine.doc(|d| v.focus(d, to));
+            std::mem::take(&mut v.states_told)
+        };
+        self.pending.changes.extend(told);
+    }
+
     /// Moves the focus to the next element in the order of the Tab key.
     pub(super) fn focus_next(&mut self, back: bool) {
         let usable = self.usable();
@@ -964,14 +1021,13 @@ impl PageSession<'_> {
             let v = self.view.borrow();
             let Some(styles) = &v.styles else { return };
             self.engine.doc(|d| {
-                let mut all: Vec<(bool, i32, NodeId)> = below(d, d.root())
-                    .filter_map(|n| forms::tab_index(d, n).map(|i| (i == 0, i, n)))
-                    .filter(|&(_, _, n)| displayed(d, styles, n) && !is_blocked(d, usable.as_deref(), n))
-                    .filter(|&(_, _, n)| d.tag(n) != Some(a::IFRAME) || self.frame(n).is_some())
-                    .collect();
-                // Stable, so elements with the same index stay in order.
-                all.sort_by_key(|&(zero, i, _)| (zero, i));
-                all.into_iter().map(|(_, _, n)| n).collect()
+                let frame = |n| d.tag(n) != Some(a::IFRAME) || self.frame(n).is_some();
+                tab_order(d, Rules {
+                    reachable: &|n| displayed(d, styles, n) && !is_blocked(d, usable.as_deref(), n) && frame(n),
+                    boxed: &|n| has_box(styles, n),
+                    from: self.input.focus,
+                    back,
+                })
             })
         };
         let at = self.input.focus.and_then(|f| order.iter().position(|&n| n == f));
@@ -1015,12 +1071,18 @@ impl PageSession<'_> {
         if self.key_in_frame(&key, mods, down, &paste) {
             return;
         }
+        let mods = key.mods_with(mods, down);
         let Some(target) = self.key_target() else {
             if down {
                 self.updates.push(Update::KeyDefault(key, mods));
             }
             return;
         };
+        if down && !key.is_modifier() && !mods.ctrl && !mods.alt && !mods.meta && !self.view.borrow().shows_focus {
+            // Whoever uses the keyboard wants to see where he is.
+            self.view.borrow_mut().shows_focus = true;
+            self.show_focus();
+        }
         let (name, code, number) = key.names();
         let fields = |key_code: u32, char_code: u32| {
             let (key, code) = (name.clone(), code.clone());
@@ -1049,7 +1111,7 @@ impl PageSession<'_> {
                 return;
             }
         }
-        if !self.key_default(&key, mods, paste) {
+        if !self.key_default(&key, mods, paste) && !self.key_inside(target, &key, mods, Instant::now()) {
             self.updates.push(Update::KeyDefault(key, mods));
         }
     }
@@ -1066,6 +1128,26 @@ impl PageSession<'_> {
         })
     }
 
+    fn is_shown(&self, node: NodeId) -> bool {
+        self.view.borrow().styles.as_ref().is_some_and(|s| has_box(s, node))
+    }
+
+    /// The key of `accesskey` leads to an element and does what it is there for.
+    fn use_access_key(&mut self, node: NodeId, mods: Mods) {
+        let usable = self.usable();
+        let blocked = self.engine.doc(|d| is_blocked(d, usable.as_deref(), node));
+        if blocked || self.view.borrow().layout.as_ref().is_none_or(|l| l.node_rect(node).is_none()) {
+            return;
+        }
+        if self.engine.doc(|d| forms::is_focusable(d, node)) {
+            self.set_focus(Some(node));
+        }
+        if self.engine.doc(|d| connected(d, node) && forms::text_kind(d, node).is_none()) {
+            // The keys that lead here say nothing about how to follow a link.
+            self.click(node, Mods { shift: mods.shift, ..Mods::default() }, 0);
+        }
+    }
+
     /// What the browser does with a key. Returns whether it did anything.
     fn key_default(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
         if *key == Key::Escape && self.input.popup.is_none() && self.modal_or_popover() {
@@ -1074,6 +1156,12 @@ impl PageSession<'_> {
         if *key == Key::Tab && !mods.ctrl && !mods.alt && !mods.meta {
             self.focus_next(mods.shift);
             return true;
+        }
+        if let (Key::Text(t), true) = (key, mods.ctrl && mods.alt && !mods.meta) {
+            if let Some(node) = self.engine.doc(|d| named_by_key(d, t)) {
+                self.use_access_key(node, mods);
+                return true;
+            }
         }
         if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c")) {
             if let Some(text) = self.selected_text() {
@@ -1565,4 +1653,12 @@ impl PageSession<'_> {
             t.place(offset, extend);
         });
     }
+}
+
+/// The first element whose `accesskey` names the key.
+fn named_by_key(doc: &Document, key: &str) -> Option<NodeId> {
+    let is = |k: &str| k.chars().count() == 1 && k.to_lowercase() == key.to_lowercase();
+    doc.descendants(doc.root()).find(|&n| {
+        doc.attr_by_name(n, "accesskey").is_some_and(|v| v.split_ascii_whitespace().any(is))
+    })
 }

@@ -235,7 +235,7 @@ impl PageSession<'_> {
         // One movement stays with what it began to scroll.
         let inside = match going {
             Some(target) => target == Some(node),
-            None => able || status.wheel,
+            None => able || status.wheel || !status.laid,
         };
         if !inside {
             if !self.wheel_inside(node, delta, now) {
@@ -323,6 +323,10 @@ impl PageSession<'_> {
         }
     }
 
+    pub(crate) fn is_laid(&self) -> bool {
+        self.view.borrow().layout.is_some()
+    }
+
     pub(super) fn is_framed(&self) -> bool {
         self.services.borrow().frames.seat.me != TOP
     }
@@ -343,7 +347,9 @@ impl PageSession<'_> {
 
     /// The user has just done something in it.
     pub(crate) fn touch(&mut self, now: Instant) {
-        self.services.borrow_mut().touched = Some(now);
+        let mut services = self.services.borrow_mut();
+        services.touched = Some(now);
+        services.acted = true;
     }
 
     /// The frame is far from what the user sees: no animations, and timers now

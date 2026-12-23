@@ -10,14 +10,16 @@ use lean_dom::{atoms, Document, NodeId};
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
     compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
 
+use super::forms::takes_text;
 use super::glide::Glides;
+use super::play::Plays;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::{computed_value, tracks};
 use crate::frames::{Whom, TOP};
@@ -25,7 +27,7 @@ use crate::incremental::Look;
 use crate::page::LoadedImage;
 use crate::places::{shift, Places, Scrolls};
 use crate::render::resolved;
-use crate::script_host::{too_deep, Services, ShellHost};
+use crate::script_host::{raised, too_deep, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
 
@@ -128,6 +130,13 @@ pub(crate) struct View {
     pub shown: (bool, bool),
     /// States that the styles do not know yet.
     pub states_changed: Vec<StyleChange>,
+    /// Those that scripts have changed, until the session has taken them over.
+    pub states_told: Vec<StyleChange>,
+    /// Whether something that gets the focus shows it (`:focus-visible`). Not
+    /// after the pointer has given it to something, until a key is pressed.
+    pub shows_focus: bool,
+    /// Pictures that move.
+    pub(super) plays: Plays,
     /// Elements whose picture has arrived since the last layout.
     pub arrived: Vec<NodeId>,
     pub fonts: Option<FontContext>,
@@ -140,6 +149,9 @@ pub(crate) struct View {
     /// What was scrolled by script since the last frame, which fires `scroll`:
     /// elements, or `None` for the page.
     pub scrolled: Vec<Option<NodeId>>,
+    /// While that is of interest: what has been scrolled, where it was before,
+    /// and whether it was among `scrolled` by then.
+    pub(super) journal: Option<Vec<(Option<NodeId>, Point, bool)>>,
     /// Where the page begins: at the right for `vertical-rl`.
     pub start: Point,
     /// Finds boxes in the layout.
@@ -225,12 +237,9 @@ impl View {
         let mut new = layout_near(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size, near, &relevant);
         settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
-        self.scrolls.retain(|node, at| {
-            *at = new.scroll_to(*node, *at);
-            *at != Point::new(0.0, 0.0)
-        });
         self.index.get_mut().clear();
         let old = self.layout.replace(new);
+        self.keep_offsets();
         let why = if old.is_none() { "first layout" } else { "size, fonts, style sheets or too many changes" };
         *self.rebuilt.entry(why).or_default() += 1;
         if self.old.is_none() && !self.edited {
@@ -251,9 +260,17 @@ impl View {
             let old = std::mem::replace(&mut self.start, start);
             self.scroll_page((self.scroll.0 + start.x - old.x, self.scroll.1 + start.y - old.y));
         }
+        let Some(styles) = &self.styles else { return };
+        let mut snaps = false;
+        self.leaves_out = false;
+        for s in styles.styles() {
+            self.leaves_out |= s.rare.content_visibility == ContentVisibility::Auto;
+            snaps |= s.scroll().scroll_snap_type.axis != lean_style::SnapAxis::None;
+        }
+        if snaps {
+            self.snap_again();
+        }
         let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else { return };
-        let auto = |s: &std::rc::Rc<lean_style::ComputedStyle>| s.rare.content_visibility == ContentVisibility::Auto;
-        self.leaves_out = styles.styles().iter().any(auto);
         if !self.leaves_out || layout.pending_viewport().is_some() {
             return;
         }
@@ -338,18 +355,36 @@ impl View {
             *self.rebuilt.entry(why).or_default() += 1;
         }
         let settled = settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
-        if resized {
-            self.scrolls.retain(|node, at| {
-                *at = layout.scroll_to(*node, *at);
-                *at != Point::new(0.0, 0.0)
-            });
-        }
+        self.keep_offsets();
         if updated > Updated::Repainted || settled {
             self.moved();
         } else if updated == Updated::Repainted {
             self.repainted();
         }
         self.show_near(doc, sheets);
+    }
+
+    /// Elements stay scrolled in another layout, as far as they reach. Those
+    /// without a box now have their place again when they come back.
+    fn keep_offsets(&mut self) {
+        let Some(layout) = self.layout.as_mut().filter(|_| !self.scrolls.is_empty()) else { return };
+        let mut less = Vec::new();
+        let mut index = BoxIndex::default();
+        for (node, at) in &mut self.scrolls {
+            if layout.node_rect_with(*node, &mut index).is_none() {
+                continue;
+            }
+            let old = std::mem::replace(at, layout.scroll_to(*node, *at));
+            if old != *at {
+                less.push((*node, old));
+            }
+        }
+        for (node, old) in less {
+            if !self.scrolled.contains(&Some(node)) {
+                self.scrolled.push(Some(node));
+            }
+            self.glides.moved(Some(node), old, Instant::now());
+        }
     }
 
     /// The layout looks different now, without being a new one.
@@ -365,16 +400,41 @@ impl View {
         self.generation += 1;
     }
 
+    fn note_scroll(&mut self, node: Option<NodeId>, from: Point) {
+        let known = |j: &Vec<(Option<NodeId>, Point, bool)>| j.iter().any(|e| e.0 == node);
+        if self.journal.as_ref().is_some_and(|j| !known(j)) {
+            let told = self.scrolled.contains(&node);
+            self.journal.get_or_insert_default().push((node, from, told));
+        }
+    }
+
     /// Scrolls the content of an element. Returns the offset it has now.
     pub fn scroll_box(&mut self, node: NodeId, to: Point) -> Point {
         let Some(layout) = &mut self.layout else { return Point::new(0.0, 0.0) };
         let old = self.scrolls.get(&node).copied().unwrap_or_default();
         let now = layout.scroll_to(node, to);
         if now != old {
+            self.note_scroll(Some(node), old);
             self.scrolls.insert(node, now);
             self.moved();
         }
         now
+    }
+
+    /// The focus has moved. Scripts that hear of it see the new styles already.
+    pub fn focus(&mut self, doc: &Document, to: Option<NodeId>) {
+        let visible = to.is_some_and(|n| self.shows_focus || takes_text(doc, n));
+        let changes = self.states.set_focused(doc, to, visible);
+        self.tell_states(changes);
+    }
+
+    /// The states of elements have changed while a script runs.
+    pub fn tell_states(&mut self, changes: Vec<StyleChange>) {
+        if !changes.is_empty() {
+            self.states_changed.extend(changes.iter().cloned());
+            self.states_told.extend(changes);
+            (self.style_version, self.layout_version) = (None, None);
+        }
     }
 
     fn note(&mut self, kind: &str, args: Vec<String>, nodes: Vec<NodeId>) {
@@ -506,6 +566,7 @@ impl Scrolls for View {
 
     fn scroll_page(&mut self, to: (f32, f32)) {
         if self.scroll != to {
+            self.note_scroll(None, Point::new(self.scroll.0, self.scroll.1));
             self.scroll = to;
             self.page_moved = true;
             if !self.scrolled.contains(&None) {
@@ -689,12 +750,20 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.bounds(node))
     }
 
-    fn focus_changed(&mut self, _: &DomView, element: Option<NodeId>) {
-        self.view.borrow_mut().messages.push(Message {
+    fn focus_changed(&mut self, dom: &DomView, element: Option<NodeId>) {
+        let v = &mut *self.view.borrow_mut();
+        v.focus(dom.document, element);
+        v.messages.push(Message {
             kind: "focus".into(),
             args: Vec::new(),
             nodes: element.into_iter().collect(),
         });
+    }
+
+    fn top_layer_changed(&mut self, _: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        let v = &mut *self.view.borrow_mut();
+        let changes = v.states.set_top_layer(&raised(top));
+        v.tell_states(changes);
     }
 
     fn observes_layout(&mut self) -> bool {
@@ -718,18 +787,15 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.scroll_box(node))
     }
 
-    // `scroll-behavior` is not among the styles, so `Auto` means at once.
     fn scroll_to(&mut self, dom: &DomView, node: Option<NodeId>, to: [f64; 2], how: ScrollBehavior) {
         self.update(dom, true);
-        let smooth = how == ScrollBehavior::Smooth;
-        self.view.borrow_mut().scroll_how(smooth, |v| v.scroll(dom.document, node, to));
+        self.view.borrow_mut().scroll_how(dom.document, how, |v| v.scroll(dom.document, node, to));
     }
 
     fn scroll_into_view(&mut self, dom: &DomView, node: NodeId, how: ScrollIntoView) {
         self.update(dom, true);
         self.reveal(dom, node);
-        let smooth = how.behavior == ScrollBehavior::Smooth;
-        self.view.borrow_mut().scroll_how(smooth, |v| v.show(dom.document, node, how));
+        self.view.borrow_mut().scroll_how(dom.document, how.behavior, |v| v.show(dom.document, node, how));
     }
 
     fn idle_time(&mut self) -> f64 {

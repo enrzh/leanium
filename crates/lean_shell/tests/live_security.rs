@@ -2013,3 +2013,64 @@ fn times_of_requests() {
         assert_eq!(p.eval("performance.timing.responseStart >= performance.timing.navigationStart"), "true");
     });
 }
+
+/// `<meta http-equiv=refresh>` leads a document elsewhere without a script:
+/// where any other navigation of it may lead, and not out of a sandbox that has
+/// no scripts.
+#[test]
+fn pages_that_lead_elsewhere_by_themselves() {
+    let to = |url: &str| format!("<meta http-equiv=Refresh content=\"0; url='{url}'\">");
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html("", &to("/next")),
+        "http://a.test/boxed" => html("content-security-policy: sandbox", &to("/next")),
+        "http://a.test/script" => html("", &to("javascript:alert(1)")),
+        "http://a.test/file" => html("", &to("file:///etc/hosts")),
+        "http://a.test/data" => html("", &to("data:text/html,x")),
+        "http://a.test/hidden" => html("", &format!("<noscript>{}</noscript>", to("/next"))),
+        "http://a.test/self" => html("", "<meta http-equiv=refresh content=0>"),
+        _ => html("", "there"),
+    });
+    let leads = |url: &str| {
+        visit(&w.client, &Navigation::to(url), |p| {
+            p.linger();
+            p.updates.iter().find_map(|u| match u {
+                Update::Navigate { to, new_tab, replace } => {
+                    assert!(*replace && !*new_tab && to.touched.is_none() && to.initiator.is_some());
+                    Some(to.url.to_string())
+                }
+                _ => None,
+            })
+        })
+    };
+    assert_eq!(leads("http://a.test/").as_deref(), Some("http://a.test/next"));
+    for refused in ["boxed", "script", "file", "data", "hidden"] {
+        assert_eq!(leads(&format!("http://a.test/{refused}")), None, "{refused}");
+    }
+    // Not at once, or it would never stop.
+    assert_eq!(leads("http://a.test/self"), None);
+}
+
+#[test]
+fn frames_that_lead_elsewhere_by_themselves() {
+    let policy = "content-security-policy: frame-src http://a.test http://b.test";
+    let body = "<iframe src=http://b.test/go></iframe><iframe sandbox src=http://b.test/boxed></iframe>
+        <iframe sandbox=allow-scripts src=http://b.test/scripts></iframe><iframe src=http://b.test/out></iframe>";
+    let w = framing(policy, body, |r| {
+        let lead = |to: &str| html("", &format!("<meta http-equiv=refresh content='0;url={to}'>"));
+        match r.url.as_str() {
+            "http://b.test/go" => lead("/one"),
+            "http://b.test/boxed" => lead("/two"),
+            "http://b.test/scripts" => lead("/three"),
+            "http://b.test/out" => lead("http://c.test/four"),
+            _ => html("", "there"),
+        }
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.linger();
+        let seen = w.outside.urls();
+        let asked = |url: &str| seen.iter().any(|u| u.strip_prefix("GET ") == Some(url));
+        assert!(asked("http://b.test/one") && asked("http://b.test/three"), "{seen:?}");
+        assert!(!asked("http://b.test/two") && !asked("http://c.test/four"), "{seen:?}");
+        assert!(p.leaves().is_none(), "the page itself stays");
+    });
+}
