@@ -637,10 +637,11 @@ impl<'a> Engine<'a> {
             if let Some(axis) = back {
                 let list = if axis == 0 { &mut columns } else { &mut rows };
                 if !may_stretch(list) {
-                    // Tracks that do not stretch are at the start.
+                    // Tracks that do not stretch are at the start, unless there
+                    // are too many: then the first ones are what is seen.
                     let to = if axis == 0 { &mut s.justify_content } else { &mut s.align_content };
                     if *to == AlignContent::NORMAL {
-                        *to = AlignContent::END;
+                        *to = AlignContent::END.with_safety(AlignmentSafety::Safe);
                     }
                 }
                 turned = reverse_tracks(list);
