@@ -33,28 +33,38 @@ pub(crate) struct BorderStyle {
 }
 
 impl TextStyle {
-    /// Everything but the decoration in one number.
+    /// Whether all bits are the same.
     #[inline]
-    fn key(&self) -> u128 {
-        u128::from(self.font.0)
-            | u128::from(self.size.to_bits()) << 32
-            | u128::from(color_bits(self.color)) << 64
-            | u128::from(self.decoration.is_some()) << 96
+    fn same(&self, other: &Self) -> bool {
+        let differ = (self.font.0 ^ other.font.0)
+            | (self.size.to_bits() ^ other.size.to_bits())
+            | (color_bits(self.color) ^ color_bits(other.color))
+            | u32::from(self.decoration.is_some() ^ other.decoration.is_some());
+        differ == 0 && (self.decoration.is_none() || self.decoration == other.decoration)
     }
 }
 
-/// [`intern`] for text styles, which come with every run.
-#[inline]
-pub(crate) fn intern_style(table: &mut PageVec<TextStyle>, style: &TextStyle) -> u32 {
-    let key = style.key();
-    let recent = table.iter().enumerate().rev().take(RECENT);
-    for (i, t) in recent {
-        if t.key() == key && (style.decoration.is_none() || t.decoration == style.decoration) {
-            return i as u32;
+/// Where in the table the last text style with some hash is. Text styles come
+/// with every run, and a page switches between several of them.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct KnownStyles([u32; 16]);
+
+impl KnownStyles {
+    /// [`intern`] for text styles.
+    #[inline]
+    pub fn intern(&mut self, table: &mut PageVec<TextStyle>, style: &TextStyle) -> u32 {
+        let mix = style.font.0
+            ^ style.size.to_bits().rotate_left(11)
+            ^ color_bits(style.color).rotate_left(5)
+            ^ u32::from(style.decoration.is_some());
+        let slot = &mut self.0[(mix.wrapping_mul(0x9E37_79B1) >> 28) as usize];
+        if table.get(*slot as usize).is_some_and(|s| s.same(style)) {
+            return *slot;
         }
+        *slot = table.len() as u32;
+        table.push(*style);
+        *slot
     }
-    table.push(*style);
-    (table.len() - 1) as u32
 }
 
 impl BorderStyle {
@@ -246,9 +256,10 @@ struct Scratch {
 #[derive(Clone, Copy, Default)]
 struct Seen {
     count: usize,
-    /// Not zero if an offset is no multiple of the finest step, or too far
-    /// from the one before.
-    inexact: u32,
+    /// An offset is no multiple of the finest step.
+    inexact: bool,
+    /// Not zero if an offset is too far from the one before.
+    far: u32,
     /// All bits of the ids.
     ids: u16,
     /// Not zero if there are vertical offsets.
@@ -268,7 +279,11 @@ impl Scratch {
     }
 
     #[inline]
-    fn fill_exactly(&mut self, count: usize, glyphs: impl Iterator<Item = PositionedGlyph>) -> Seen {
+    fn fill_exactly(
+        &mut self,
+        count: usize,
+        glyphs: impl Iterator<Item = PositionedGlyph>,
+    ) -> Seen {
         if self.x.len() < count {
             self.grow(count);
         }
@@ -285,7 +300,8 @@ impl Scratch {
             let d = now.wrapping_sub(before) as u32;
             before = now;
             *fine = (d as u16).to_le_bytes();
-            seen.inexact |= u32::from(now as f32 != v) | d >> 16;
+            seen.inexact |= now as f32 != v;
+            seen.far |= d >> 16;
             seen.ids |= g.id;
             // Minus zero is zero, too.
             seen.raised |= g.y.to_bits() << 1;
@@ -421,9 +437,7 @@ impl Stream {
     }
 
     pub fn memory(&self) -> usize {
-        self.bytes.bytes()
-            + self.chunks.bytes()
-            + self.scratch.memory()
+        self.bytes.bytes() + self.chunks.bytes() + self.scratch.memory()
     }
 
     pub fn shrink_to_fit(&mut self) {
@@ -624,31 +638,43 @@ impl Stream {
     ) {
         let seen = self.scratch.fill(glyphs);
         let narrow = if seen.ids < 256 { NARROW } else { 0 };
-        let last = match seen.count {
-            0 => 0.0,
-            n => f32::from_le_bytes(self.scratch.x.get(n - 1).copied().unwrap_or_default()),
-        };
         let (n, glyphs) = (seen.count, &self.scratch);
         // The offsets never fall if they are exact, so the last one is the
-        // largest. The width covers the glyphs in most runs, and then it will
-        // do as their bounds.
-        let simple = (seen.inexact | seen.raised) == 0 && 0.0 <= run.width && last <= run.width;
+        // largest.
+        let (first, last) = match (seen.inexact, n) {
+            (true, _) => extent(glyphs.x.get(..n).unwrap_or_default()),
+            (_, 0) => (0.0, 0.0),
+            _ => (
+                0.0,
+                f32::from_le_bytes(glyphs.x.get(n - 1).copied().unwrap_or_default()),
+            ),
+        };
+        // The width covers the glyphs in most runs, and then it will do as
+        // their bounds.
+        let simple = (seen.far == 0 || seen.inexact)
+            && seen.raised == 0
+            && 0.0 <= first
+            && last <= run.width;
         if !simple || n > 0xff || run.style > 0xffff {
             let head = self.put_text(run, seen);
             return self.drew(&head.reach(size), false);
         }
         let bits = |v: f32| u128::from(v.to_bits());
         let head = u128::from(TEXT)
-            | u128::from(FINE | narrow) << 8
+            | u128::from(narrow | if seen.inexact { 0 } else { FINE }) << 8
             | u128::from(run.style) << 16
             | (n as u128) << 32
             | bits(run.origin.x) << 40
             | bits(run.origin.y) << 72;
-        self.bytes.reserve(HEAD + n * 4 + 32);
+        self.bytes.reserve(HEAD + n * 6 + 32);
         self.bytes.extend_from_slice(&head.to_le_bytes());
         self.bytes.truncate(self.bytes.len() - 3);
         self.bytes.extend_from_slice(&run.width.to_le_bytes());
-        append(&mut self.bytes, glyphs.fine.as_flattened(), n * 2);
+        if seen.inexact {
+            append(&mut self.bytes, glyphs.x.as_flattened(), n * 4);
+        } else {
+            append(&mut self.bytes, glyphs.fine.as_flattened(), n * 2);
+        }
         if narrow != 0 {
             append(&mut self.bytes, &glyphs.narrow, n);
         } else {
@@ -670,13 +696,16 @@ impl Stream {
         let glyphs = &mut self.scratch;
         let (xs, ys) = (&glyphs.x[..n], &glyphs.y[..n]);
         let (codes, fine) = (&glyphs.id[..n], &mut glyphs.fine[..n]);
-        let (exact, raised) = (seen.inexact == 0, seen.raised != 0);
+        let raised = seen.raised != 0;
         let (mut min, mut max) = (Point::default(), Point::default());
         (min.x, max.x) = extent(xs);
         if raised {
             (min.y, max.y) = extent(ys);
         }
-        let mut flags = if exact {
+        let mut flags = if seen.inexact {
+            // Then it is none of the coarser ones either.
+            0
+        } else if seen.far == 0 {
             FINE
         } else if pack_offsets(xs, COARSE_STEPS, fine) {
             COARSE
@@ -703,7 +732,8 @@ impl Stream {
         let [x, y, w] = [run.origin.x, run.origin.y, run.width].map(f32::to_le_bytes);
         self.bytes.extend_from_slice(&[op, flags]);
         let style = run.style.to_le_bytes();
-        self.bytes.extend_from_slice(&style[..index_size(run.style)]);
+        self.bytes
+            .extend_from_slice(&style[..index_size(run.style)]);
         match u8::try_from(count) {
             Ok(n) => self.bytes.push(n),
             Err(_) => self.bytes.extend_from_slice(&count.to_le_bytes()),
@@ -813,7 +843,10 @@ impl Stream {
     /// have the same glyphs if these bytes are the same.
     pub fn glyph_bytes(&self, place: u32) -> (u8, &[u8]) {
         let (_, g) = self.run(place);
-        (g.flags, self.bytes.get(g.start..g.end()).unwrap_or_default())
+        (
+            g.flags,
+            self.bytes.get(g.start..g.end()).unwrap_or_default(),
+        )
     }
 }
 
@@ -1151,9 +1184,15 @@ mod tests {
         s.text(&run, 10.0, glyphs.iter().copied());
         s.plain(Command::PopLayer);
         let all: Vec<_> = s.commands().collect();
-        assert_eq!(all, [Command::PopClip, Command::TextRun(1), Command::PopLayer]);
+        assert_eq!(
+            all,
+            [Command::PopClip, Command::TextRun(1), Command::PopLayer]
+        );
         let (head, back) = s.run(1);
-        assert_eq!((head.style, head.origin, head.width), (3, run.origin, width));
+        assert_eq!(
+            (head.style, head.origin, head.width),
+            (3, run.origin, width)
+        );
         assert_eq!(back.collect::<Vec<_>>(), glyphs);
         let far = glyphs.iter().map(|g| g.x).fold(width.max(0.0), f32::max);
         assert_eq!(head.max.x.max(head.width), far.max(width));
@@ -1190,7 +1229,12 @@ mod tests {
         let mut depth = 0;
         for i in 0..5000u32 {
             rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let r = Rect::new((rng >> 9 & 511) as f32, i as f32, 3.0, (rng >> 20 & 7) as f32);
+            let r = Rect::new(
+                (rng >> 9 & 511) as f32,
+                i as f32,
+                3.0,
+                (rng >> 20 & 7) as f32,
+            );
             match rng >> 26 {
                 0..4 => {
                     s.clip(&r);

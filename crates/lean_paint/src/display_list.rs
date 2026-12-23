@@ -12,7 +12,7 @@ use crate::effects::{BlendMode, Filter};
 use crate::fonts::FontId;
 use crate::geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
 use crate::images::ImageId;
-use crate::pack::{intern, intern_border, intern_style, BorderStyle, Chunk, Commands, Glyphs, NewRun, Stream, TextStyle};
+use crate::pack::{intern, intern_border, KnownStyles, BorderStyle, Chunk, Commands, Glyphs, NewRun, Stream, TextStyle};
 use crate::shape::ShapedRun;
 use lean_mem::PageVec;
 use std::ops::BitOr;
@@ -436,6 +436,7 @@ pub struct DisplayList {
     /// Something was put into a group.
     groups: bool,
     text_styles: PageVec<TextStyle>,
+    known_styles: KnownStyles,
     border_styles: PageVec<BorderStyle>,
     radii: PageVec<CornerRadii>,
     images: PageVec<ImageDraw>,
@@ -577,7 +578,7 @@ impl DisplayList {
             decoration,
         };
         let run = NewRun {
-            style: intern_style(&mut self.text_styles, &style),
+            style: self.known_styles.intern(&mut self.text_styles, &style),
             origin,
             width,
         };
