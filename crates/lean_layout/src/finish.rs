@@ -151,6 +151,17 @@ impl Open {
 /// Fills `Tree::layers`, sets the flags for painting and returns the size of
 /// the page. `again` if the tree has been through this before.
 pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size, again: bool) -> Size {
+    let mut walk = start(t, styles, again);
+    loop {
+        if let Some((_, scroll)) = walk.step(t, styles, u32::MAX) {
+            return end(t, viewport, &scroll);
+        }
+    }
+}
+
+/// The first part of [`finish`]; next is the walk that this returns, and then
+/// [`end`].
+pub fn start(t: &mut Tree, styles: &[Rc<ComputedStyle>], again: bool) -> Walk {
     compact(t);
     if again {
         clear(t);
@@ -160,7 +171,11 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size, again:
     if root != NONE {
         t.m(root).flags &= !CLIP;
     }
-    let scroll = walk(t, styles, 0, true).1;
+    Walk::new(t, styles, 0, true)
+}
+
+/// The last part of [`finish`]: what can be scrolled to is known.
+pub fn end(t: &mut Tree, viewport: Size, scroll: &Reach) -> Size {
     t.layers.sort_by_key(|l| (l.owner, l.z));
     t.indexes.sort_unstable_by_key(|i| i.0);
     t.scrollers.sort_unstable_by_key(|s| s.id);
@@ -193,152 +208,188 @@ fn clear(t: &mut Tree) {
 /// Visits everything in a box and returns the reach of what is painted with
 /// it and of what can be scrolled to. `record` stores what painting needs.
 pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool) -> (Reach, Reach) {
-    let mut stack = vec![open(t, styles, root, root)];
-    let mut chunks = PageVec::new();
-    while let Some(top) = stack.last_mut() {
-        if top.child != NONE {
-            let id = top.child;
-            let context = top.context;
-            let b = *t.b(id);
-            top.child = b.next;
-            if b.kind == Kind::Text {
-                top.count(id, None, &mut chunks);
+    let mut walk = Walk::new(t, styles, root, record);
+    loop {
+        if let Some(out) = walk.step(t, styles, u32::MAX) {
+            return out;
+        }
+    }
+}
+
+/// A visit to everything in a box that can be left and continued.
+pub struct Walk {
+    stack: Vec<Open>,
+    chunks: PageVec<Chunk>,
+    record: bool,
+}
+
+impl Walk {
+    fn new(t: &Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool) -> Self {
+        Walk {
+            stack: vec![open(t, styles, root, root)],
+            chunks: PageVec::new(),
+            record,
+        }
+    }
+
+    /// Goes on for some boxes. Returns the result of [`walk`] at the end.
+    pub fn step(
+        &mut self,
+        t: &mut Tree,
+        styles: &[Rc<ComputedStyle>],
+        mut boxes: u32,
+    ) -> Option<(Reach, Reach)> {
+        let record = self.record;
+        let Walk { stack, chunks, .. } = self;
+        while let Some(top) = stack.last_mut() {
+            if boxes == 0 {
+                return None;
+            }
+            boxes -= 1;
+            if top.child != NONE {
+                let id = top.child;
+                let context = top.context;
+                let b = *t.b(id);
+                top.child = b.next;
+                if b.kind == Kind::Text {
+                    top.count(id, None, chunks);
+                    continue;
+                }
+                let st = &styles[b.style as usize];
+                let mut inner = context;
+                let mut layer = NONE;
+                if b.has(LAYER) && record {
+                    t.blends |= st.rare.mix_blend_mode != BlendMode::Normal;
+                    t.sticky |= st.layout.position == Position::Sticky;
+                    t.backdrop = t.backdrop.max(reach(&st.rare.backdrop_filter));
+                    let z = match st.layout.z_index {
+                        ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,
+                        _ => 0,
+                    };
+                    layer = push(
+                        &mut t.layers,
+                        Layer {
+                            owner: context,
+                            z,
+                            id,
+                            top: f32::NEG_INFINITY,
+                            bottom: f32::INFINITY,
+                        },
+                    );
+                    if stacks(st, is_item(t, id)) {
+                        inner = id;
+                    }
+                }
+                let mut next = open(t, styles, id, inner);
+                (next.layer, next.chunks) = (layer, chunks.len());
+                stack.push(next);
                 continue;
             }
+            let done = stack.pop()?;
+            if record && done.kids > CHUNK && !t.b(done.id).has(INLINE_KIDS) {
+                let start = t.chunks.len() as u32;
+                t.chunks.extend_from_slice(&chunks[done.chunks..]);
+                push(&mut t.chunks, done.current());
+                let end = t.chunks.len() as u32;
+                t.indexes.push((done.id, start, end));
+                t.m(done.id).extra |= INDEXED;
+            }
+            chunks.truncate(done.chunks);
+            let b = *t.b(done.id);
             let st = &styles[b.style as usize];
-            let mut inner = context;
-            let mut layer = NONE;
-            if b.has(LAYER) && record {
-                t.blends |= st.rare.mix_blend_mode != BlendMode::Normal;
-                t.sticky |= st.layout.position == Position::Sticky;
-                t.backdrop = t.backdrop.max(reach(&st.rare.backdrop_filter));
-                let z = match st.layout.z_index {
-                    ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,
-                    _ => 0,
-                };
-                layer = push(
-                    &mut t.layers,
-                    Layer {
-                        owner: context,
-                        z,
-                        id,
-                        top: f32::NEG_INFINITY,
-                        bottom: f32::INFINITY,
-                    },
-                );
-                if stacks(st, is_item(t, id)) {
-                    inner = id;
+            let (mut ink, mut scroll, mut escaped) = (done.ink, done.scroll, done.escaped);
+            let holds = st.layout.position != Position::Static || st.holds_fixed();
+            if holds || stack.is_empty() {
+                scroll.merge(std::mem::replace(&mut escaped, Reach::NONE), 0.0, 0.0);
+            }
+            // The text in fields is always cut off.
+            if b.has(CLIP) || b.kind == Kind::Control {
+                if record && scrolls(st) && b.kind != Kind::Control {
+                    let (w, h) = content_size(&b, st, &scroll);
+                    t.scrollers.push(Scroller { id: done.id, w, h });
+                }
+                ink = own_reach(&b, st, true);
+                scroll = own_reach(&b, st, false);
+            }
+            let i = ink.0;
+            if !record {
+                // Only looking.
+            } else if i[0] < -0.5 || i[1] < -0.5 || i[2] > b.w + 0.5 || i[3] > b.h + 0.5 {
+                t.m(done.id).flags |= OVERFLOWS;
+            }
+            let s = scroll.0;
+            if record && (s[0] < -0.5 || s[1] < -0.5 || s[2] > b.w + 0.5 || s[3] > b.h + 0.5) {
+                t.m(done.id).extra |= SPILLS;
+            }
+            if done.floats && record {
+                t.m(done.id).flags |= FLOATS_IN;
+            }
+            let mut layers = done.layers;
+            if b.has(LAYER) && done.layer != NONE {
+                let context = done.context == done.id;
+                let mut all = ink;
+                if context {
+                    if !b.has(CLIP) {
+                        all.merge(layers, 0.0, 0.0);
+                    }
+                    layers = Reach::NONE;
+                }
+                if !st.rare.filter.is_empty() && all.0[0] <= all.0[2] {
+                    let by = reach(&st.rare.filter);
+                    let Reach(r) = all;
+                    all.add(r[0] - by, r[1] - by, r[2] + by, r[3] + by);
+                }
+                if st.is_transformed() {
+                    all = turned(all, st, &b);
+                }
+                if st.layout.position == Position::Fixed {
+                    all = Reach::ALL;
+                }
+                let owner = t.layers[done.layer as usize].owner;
+                let (_, y) = t.offset_to(done.id, owner);
+                let l = &mut t.layers[done.layer as usize];
+                (l.top, l.bottom) = (all.0[1] + y - SLACK, all.0[3] + y + SLACK);
+                if st.layout.position == Position::Sticky {
+                    // Moves with the viewport.
+                    all = Reach::ALL;
+                }
+                layers.merge(all, 0.0, 0.0);
+            }
+            if record && b.has(ATOMIC) && !b.has(LAYER) && t.b(done.id).has(OVERFLOWS | FLOATS_IN) {
+                let block = t.frame_of(done.id);
+                if block != NONE {
+                    t.m(block).extra |= TALL_LINES;
                 }
             }
-            let mut next = open(t, styles, id, inner);
-            (next.layer, next.chunks) = (layer, chunks.len());
-            stack.push(next);
-            continue;
-        }
-        let Some(done) = stack.pop() else { break };
-        if record && done.kids > CHUNK && !t.b(done.id).has(INLINE_KIDS) {
-            let start = t.chunks.len() as u32;
-            t.chunks.extend_from_slice(&chunks[done.chunks..]);
-            push(&mut t.chunks, done.current());
-            let end = t.chunks.len() as u32;
-            t.indexes.push((done.id, start, end));
-            t.m(done.id).extra |= INDEXED;
-        }
-        chunks.truncate(done.chunks);
-        let b = *t.b(done.id);
-        let st = &styles[b.style as usize];
-        let (mut ink, mut scroll, mut escaped) = (done.ink, done.scroll, done.escaped);
-        let holds = st.layout.position != Position::Static || st.holds_fixed();
-        if holds || stack.is_empty() {
-            scroll.merge(std::mem::replace(&mut escaped, Reach::NONE), 0.0, 0.0);
-        }
-        // The text in fields is always cut off.
-        if b.has(CLIP) || b.kind == Kind::Control {
-            if record && scrolls(st) && b.kind != Kind::Control {
-                let (w, h) = content_size(&b, st, &scroll);
-                t.scrollers.push(Scroller { id: done.id, w, h });
+            let Some(parent) = stack.last_mut() else {
+                return Some((ink, scroll));
+            };
+            let alone = b.has(FLOAT | ATOMIC | CLIP | LAYER);
+            parent.floats |= b.has(FLOAT) && !b.has(LAYER) || done.floats && !alone;
+            let (x, y) = if b.kind == Kind::Inline {
+                (0.0, 0.0)
+            } else {
+                (b.x, b.y)
+            };
+            parent.layers.merge(layers, x, y);
+            let mut own = Reach::NONE;
+            if !b.has(LAYER) {
+                own.merge(ink, x, y);
+                parent.ink.merge(own, 0.0, 0.0);
             }
-            ink = own_reach(&b, st, true);
-            scroll = own_reach(&b, st, false);
-        }
-        let i = ink.0;
-        if !record {
-            // Only looking.
-        } else if i[0] < -0.5 || i[1] < -0.5 || i[2] > b.w + 0.5 || i[3] > b.h + 0.5 {
-            t.m(done.id).flags |= OVERFLOWS;
-        }
-        let s = scroll.0;
-        if record && (s[0] < -0.5 || s[1] < -0.5 || s[2] > b.w + 0.5 || s[3] > b.h + 0.5) {
-            t.m(done.id).extra |= SPILLS;
-        }
-        if done.floats && record {
-            t.m(done.id).flags |= FLOATS_IN;
-        }
-        let mut layers = done.layers;
-        if b.has(LAYER) && done.layer != NONE {
-            let context = done.context == done.id;
-            let mut all = ink;
-            if context {
-                if !b.has(CLIP) {
-                    all.merge(layers, 0.0, 0.0);
-                }
-                layers = Reach::NONE;
+            parent.count(done.id, Some(own), chunks);
+            if st.is_transformed() && scroll.0[0] <= scroll.0[2] {
+                scroll = turned(scroll, st, &b);
             }
-            if !st.rare.filter.is_empty() && all.0[0] <= all.0[2] {
-                let by = reach(&st.rare.filter);
-                let Reach(r) = all;
-                all.add(r[0] - by, r[1] - by, r[2] + by, r[3] + by);
+            match st.layout.position {
+                Position::Fixed => {}
+                Position::Absolute => parent.escaped.merge(scroll, x, y),
+                _ => parent.scroll.merge(scroll, x, y),
             }
-            if st.is_transformed() {
-                all = turned(all, st, &b);
-            }
-            if st.layout.position == Position::Fixed {
-                all = Reach::ALL;
-            }
-            let owner = t.layers[done.layer as usize].owner;
-            let (_, y) = t.offset_to(done.id, owner);
-            let l = &mut t.layers[done.layer as usize];
-            (l.top, l.bottom) = (all.0[1] + y - SLACK, all.0[3] + y + SLACK);
-            if st.layout.position == Position::Sticky {
-                // Moves with the viewport.
-                all = Reach::ALL;
-            }
-            layers.merge(all, 0.0, 0.0);
+            parent.escaped.merge(escaped, x, y);
         }
-        if record && b.has(ATOMIC) && !b.has(LAYER) && t.b(done.id).has(OVERFLOWS | FLOATS_IN) {
-            let block = t.frame_of(done.id);
-            if block != NONE {
-                t.m(block).extra |= TALL_LINES;
-            }
-        }
-        let Some(parent) = stack.last_mut() else {
-            return (ink, scroll);
-        };
-        let alone = b.has(FLOAT | ATOMIC | CLIP | LAYER);
-        parent.floats |= b.has(FLOAT) && !b.has(LAYER) || done.floats && !alone;
-        let (x, y) = if b.kind == Kind::Inline {
-            (0.0, 0.0)
-        } else {
-            (b.x, b.y)
-        };
-        parent.layers.merge(layers, x, y);
-        let mut own = Reach::NONE;
-        if !b.has(LAYER) {
-            own.merge(ink, x, y);
-            parent.ink.merge(own, 0.0, 0.0);
-        }
-        parent.count(done.id, Some(own), &mut chunks);
-        if st.is_transformed() && scroll.0[0] <= scroll.0[2] {
-            scroll = turned(scroll, st, &b);
-        }
-        match st.layout.position {
-            Position::Fixed => {}
-            Position::Absolute => parent.escaped.merge(scroll, x, y),
-            _ => parent.scroll.merge(scroll, x, y),
-        }
-        parent.escaped.merge(escaped, x, y);
+        Some((Reach::NONE, Reach::NONE))
     }
-    (Reach::NONE, Reach::NONE)
 }
 
 /// How far filters spread paint, in all directions.
@@ -399,7 +450,7 @@ fn turned(r: Reach, st: &ComputedStyle, b: &BoxRec) -> Reach {
 
 /// Drops the lines of earlier attempts: flex and grid items and some table
 /// cells are laid out more than once.
-fn compact(t: &mut Tree) {
+pub fn compact(t: &mut Tree) {
     let used: usize = t
         .ifcs
         .iter()

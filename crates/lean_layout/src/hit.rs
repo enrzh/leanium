@@ -543,6 +543,10 @@ impl LayoutResult {
         } else {
             self.scrolled.insert(index, now);
         }
+        if let Some(p) = &mut self.pending {
+            // The next version of the page keeps those that both know.
+            p.scrolled().insert(index, now);
+        }
         now
     }
 }

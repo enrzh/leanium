@@ -4,12 +4,12 @@
 use std::cell::RefMut;
 
 use lean_paint::{
-    BlendMode, Color, CornerRadii, Decoration, DecorationLines, DisplayList, Filter, FontContext, LineStyle,
-    Point, PositionedGlyph, Rect, Sampling,
+    BlendMode, Color, CornerRadii, Decoration, DecorationLines, DisplayList, Filter, FontContext,
+    LineStyle, Point, PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
-    BackgroundBox, ClipPath, ComputedStyle, FilterFunction, LengthOrAuto, LengthPercentage, Position,
-    ShapeRadius, TextDecorationStyle, Visibility,
+    BackgroundBox, ClipPath, ComputedStyle, FilterFunction, LengthOrAuto, LengthPercentage,
+    Position, ShapeRadius, TextDecorationStyle, Visibility,
 };
 
 use crate::background::average;
@@ -281,7 +281,9 @@ impl<'a> Painter<'a> {
     /// Clips to the `clip-path`, if there is one.
     fn clip_path(&mut self, id: u32, r: Rect) -> bool {
         let st = self.st(id);
-        let Some(shape) = st.rare.clip_path.as_deref() else { return false };
+        let Some(shape) = st.rare.clip_path.as_deref() else {
+            return false;
+        };
         let (area, round) = match shape {
             ClipPath::Inset(by, corners) => {
                 let across = |i: usize| finite(by[i].resolve(r.width));
@@ -295,7 +297,10 @@ impl<'a> Painter<'a> {
                 (area, crate::paint_box::fitting(corners.each_ref(), r, area))
             }
             ClipPath::Circle(radius, at) => {
-                let (x, y) = (finite(at.x.resolve(r.width)), finite(at.y.resolve(r.height)));
+                let (x, y) = (
+                    finite(at.x.resolve(r.width)),
+                    finite(at.y.resolve(r.height)),
+                );
                 let sides = [x.abs(), (r.width - x).abs(), y.abs(), (r.height - y).abs()];
                 let radius = match radius {
                     ShapeRadius::ClosestSide => sides.into_iter().fold(f32::INFINITY, f32::min),
@@ -310,12 +315,25 @@ impl<'a> Painter<'a> {
                     ShapeRadius::FarthestSide => at.abs().max((size - at).abs()),
                     ShapeRadius::Length(l) => l.resolve(size),
                 };
-                let (x, y) = (finite(at.x.resolve(r.width)), finite(at.y.resolve(r.height)));
-                oval(r, (x, y), (radius(&radii[0], x, r.width), radius(&radii[1], y, r.height)))
+                let (x, y) = (
+                    finite(at.x.resolve(r.width)),
+                    finite(at.y.resolve(r.height)),
+                );
+                oval(
+                    r,
+                    (x, y),
+                    (
+                        radius(&radii[0], x, r.width),
+                        radius(&radii[1], y, r.height),
+                    ),
+                )
             }
             ClipPath::Polygon(points, even_odd) => {
                 let place = |(x, y): &(LengthPercentage, LengthPercentage)| {
-                    Point::new(r.x + finite(x.resolve(r.width)), r.y + finite(y.resolve(r.height)))
+                    Point::new(
+                        r.x + finite(x.resolve(r.width)),
+                        r.y + finite(y.resolve(r.height)),
+                    )
                 };
                 let points: Vec<Point> = points.iter().map(place).collect();
                 let path = lean_paint::ClipPath::polygon(&points, *even_odd);
@@ -1339,7 +1357,17 @@ fn beside(t: &Tree, ifc: &Ifc, f: &Frag) -> (f32, f32) {
 /// A box around an ellipse in `r`, and the corners that make it one.
 fn oval(r: Rect, at: (f32, f32), radii: (f32, f32)) -> (Rect, CornerRadii) {
     let radii = (finite(radii.0).max(0.0), finite(radii.1).max(0.0));
-    let area = Rect::new(r.x + at.0 - radii.0, r.y + at.1 - radii.1, 2.0 * radii.0, 2.0 * radii.1);
-    let round = CornerRadii { top_left: radii, top_right: radii, bottom_right: radii, bottom_left: radii };
+    let area = Rect::new(
+        r.x + at.0 - radii.0,
+        r.y + at.1 - radii.1,
+        2.0 * radii.0,
+        2.0 * radii.1,
+    );
+    let round = CornerRadii {
+        top_left: radii,
+        top_right: radii,
+        bottom_right: radii,
+        bottom_left: radii,
+    };
     (area, round)
 }

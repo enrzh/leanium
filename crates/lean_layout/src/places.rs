@@ -53,17 +53,28 @@ impl LayoutResult {
     fn boxes_of(&self, node: NodeId, index: &mut BoxIndex) -> Vec<u32> {
         let key = node.index() as u32;
         let all = self.tree.boxes.iter().enumerate();
-        let counts = |b: &boxes::BoxRec| b.node != 0 && b.extra & boxes::DEAD == 0 && b.kind != Kind::Text;
+        let counts =
+            |b: &boxes::BoxRec| b.node != 0 && b.extra & boxes::DEAD == 0 && b.kind != Kind::Text;
         if index.asked < SCANS {
             index.asked += 1;
-            return all.filter(|(_, b)| b.node == key && counts(b)).map(|(i, _)| i as u32).collect();
+            return all
+                .filter(|(_, b)| b.node == key && counts(b))
+                .map(|(i, _)| i as u32)
+                .collect();
         }
         if index.list.is_empty() {
-            index.list = all.filter(|(_, b)| counts(b)).map(|(i, b)| (b.node, i as u32)).collect();
+            index.list = all
+                .filter(|(_, b)| counts(b))
+                .map(|(i, b)| (b.node, i as u32))
+                .collect();
             index.list.sort_unstable();
         }
         let from = index.list.partition_point(|e| e.0 < key);
-        index.list[from..].iter().take_while(|e| e.0 == key).map(|e| e.1).collect()
+        index.list[from..]
+            .iter()
+            .take_while(|e| e.0 == key)
+            .map(|e| e.1)
+            .collect()
     }
 
     fn around(&self, boxes: impl Iterator<Item = u32>) -> Option<Rect> {
@@ -98,7 +109,11 @@ impl LayoutResult {
         index: &mut BoxIndex,
     ) -> Option<Rect> {
         let own = self.around(self.boxes_of(node, index).into_iter());
-        let is_inline = |n: NodeId| styles.get(n).is_some_and(|s| s.layout.display == Display::Inline);
+        let is_inline = |n: NodeId| {
+            styles
+                .get(n)
+                .is_some_and(|s| s.layout.display == Display::Inline)
+        };
         if !is_inline(node) {
             return own;
         }
@@ -106,12 +121,15 @@ impl LayoutResult {
         let mut open = vec![node];
         while let Some(n) = open.pop() {
             for child in doc.flat_children(n) {
-                let Some(l) = styles.get(child).map(|s| &s.layout) else { continue };
+                let Some(l) = styles.get(child).map(|s| &s.layout) else {
+                    continue;
+                };
                 match l.display {
                     Display::None => {}
                     Display::Inline | Display::Contents => open.push(child),
                     d if d.is_inline_level() => {}
-                    _ if l.float != Float::None || matches!(l.position, Position::Absolute | Position::Fixed) => {}
+                    _ if l.float != Float::None
+                        || matches!(l.position, Position::Absolute | Position::Fixed) => {}
                     _ => blocks.push(child),
                 }
             }
@@ -139,19 +157,31 @@ impl LayoutResult {
 
     /// The size and the edges of the first box of an element. `None` if it has
     /// none.
-    pub fn element_box(&self, fonts: &FontContext, node: NodeId, index: &mut BoxIndex) -> Option<ElementBox> {
+    pub fn element_box(
+        &self,
+        fonts: &FontContext,
+        node: NodeId,
+        index: &mut BoxIndex,
+    ) -> Option<ElementBox> {
         let id = *self.boxes_of(node, index).first()?;
         let view = View::of(Rect::new(0.0, 0.0, 0.0, 0.0));
         let e = paint::painter(self, fonts, &view, None).edges(id);
         let b = self.tree.b(id);
-        Some(ElementBox { size: Size::new(b.w, b.h), border: e.border, padding: e.padding, is_inline: b.kind == Kind::Inline })
+        Some(ElementBox {
+            size: Size::new(b.w, b.h),
+            border: e.border,
+            padding: e.padding,
+            is_inline: b.kind == Kind::Inline,
+        })
     }
 
     /// Where `rect`, which belongs to `node` and is in page coordinates, is seen
     /// with the transforms of the node and of everything around it: the box
     /// around the result.
     pub fn transformed(&self, node: NodeId, rect: Rect, index: &mut BoxIndex) -> Rect {
-        let Some(mut at) = self.boxes_of(node, index).first().copied() else { return rect };
+        let Some(mut at) = self.boxes_of(node, index).first().copied() else {
+            return rect;
+        };
         let mut all = Affine::IDENTITY;
         let mut turned = false;
         while at != NONE {
@@ -168,13 +198,24 @@ impl LayoutResult {
             return rect;
         }
         let out = all.map_rect(&rect);
-        let finite = [out.x, out.y, out.width, out.height].iter().all(|v| v.is_finite());
-        if finite { out } else { rect }
+        let finite = [out.x, out.y, out.width, out.height]
+            .iter()
+            .all(|v| v.is_finite());
+        if finite {
+            out
+        } else {
+            rect
+        }
     }
 }
 
 /// The box around two others.
 fn join(a: Rect, b: Rect) -> Rect {
     let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+    Rect::new(
+        x,
+        y,
+        a.right().max(b.right()) - x,
+        a.bottom().max(b.bottom()) - y,
+    )
 }

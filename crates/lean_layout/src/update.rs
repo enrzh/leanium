@@ -29,11 +29,12 @@ use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::build::{self, Class, Part};
-use crate::engine::{Edges, Engine, Inside, Memory};
+use crate::engine::{Edges, Engine, Inside, Memory, Pace};
 use crate::finish::{self, Reach, SLACK};
 use crate::flow::{Flow, Strut};
 use crate::inline::plain;
 use crate::nodes::Nodes;
+use crate::slices::Inputs;
 use crate::{lay_out, ImageResolver, LayoutResult, Size};
 
 /// Something that happened to a laid out document, for
@@ -184,7 +185,7 @@ impl Index {
         }
     }
 
-    fn new(r: &LayoutResult, doc: &Document) -> Self {
+    pub fn new(r: &LayoutResult, doc: &Document) -> Self {
         let mut styles = HashMap::with_capacity(r.styles.len());
         for (i, st) in r.styles.iter().enumerate() {
             styles.entry(Rc::as_ptr(st) as usize).or_insert(i as u32);
@@ -219,7 +220,7 @@ enum Stop {
 }
 
 /// A few words for whoever wonders why updates are slow.
-type Why = &'static str;
+pub type Why = &'static str;
 
 /// In `Index::nodes`: no box, but there are boxes of nodes inside.
 const HOLLOW: u32 = NONE - 2;
@@ -239,44 +240,24 @@ const STYLED: u16 = CLIP | BFC | LAYER;
 /// Changes in height below this are rounding.
 const TINY: f32 = 0.005;
 
-pub fn update(
-    r: &mut LayoutResult,
-    doc: &Document,
-    map: &StyleMap,
-    fonts: &FontContext,
-    images: &dyn ImageResolver,
-    changes: &[Change],
-    viewport: Size,
-) -> Updated {
+pub fn update(r: &mut LayoutResult, all: &Inputs, changes: &[Change], viewport: Size) -> Updated {
     let resized = r.viewport != viewport;
     if changes.is_empty() && !resized {
         return Updated::Nothing;
     }
-    let old = std::mem::replace(&mut r.viewport, viewport);
-    let mut u = Update {
-        nodes: Nodes { doc, flat: r.flat },
-        r,
-        doc,
-        map,
-        fonts,
-        images,
-        out: if resized { Updated::Relaid } else { Updated::Nothing },
-        done: HashSet::new(),
-        finish: false,
-        // What does not depend on the size is remembered.
-        again: resized,
-        counts: None,
-        last: None,
-    };
-    let why = match u.run(changes, old) {
-        Ok(()) => return u.out,
+    let mut u = Update::new(r, all, viewport, false);
+    let why = match u.apply(changes) {
+        Ok(()) => {
+            u.run();
+            return u.out;
+        }
         Err(why) => why,
     };
     let scrolled = std::mem::take(&mut r.scrolled);
     // A page that changes once will change again.
-    let (page, memory) = lay_out(doc, map, fonts, images, r.viewport, true);
+    let (page, memory) = lay_out(all.doc, all.map, all.fonts, all.images, r.viewport, true);
     *r = page;
-    let mut index = Index::new(r, doc);
+    let mut index = Index::new(r, all.doc);
     index.keep(memory, r.tree.boxes.len());
     r.index = Some(Box::new(index));
     r.scrolled = scrolled;
@@ -284,20 +265,24 @@ pub fn update(
     Updated::Rebuilt
 }
 
-struct Update<'a> {
+pub struct Update<'a> {
     r: &'a mut LayoutResult,
     doc: &'a Document,
     nodes: Nodes<'a>,
     map: &'a StyleMap,
     fonts: &'a FontContext,
     images: &'a dyn ImageResolver,
-    out: Updated,
+    pub out: Updated,
+    /// The window had this size before.
+    old: Size,
+    /// The positions of the boxes mean nothing: they were being computed.
+    unfinished: bool,
     /// Elements that were built again, with all their content.
     done: HashSet<NodeId>,
     /// `finish` must run at the end.
-    finish: bool,
+    pub finish: bool,
     /// The page must be laid out at the end, from memory where possible.
-    again: bool,
+    pub again: bool,
     /// What numbers and counters show, if that may be different now.
     counts: Option<Counts>,
     /// The last node that was inserted, its container and its box.
@@ -407,7 +392,42 @@ fn keyword_width(st: &ComputedStyle) -> bool {
     key(&l.width) || key(&l.min_width) || key(&l.max_width)
 }
 
-impl Update<'_> {
+impl<'a> Update<'a> {
+    /// Changes will be made to `r`, whose size becomes `viewport`.
+    pub fn new(
+        r: &'a mut LayoutResult,
+        all: &Inputs<'a>,
+        viewport: Size,
+        unfinished: bool,
+    ) -> Self {
+        let old = std::mem::replace(&mut r.viewport, viewport);
+        let resized = old != viewport || unfinished;
+        Update {
+            nodes: Nodes {
+                doc: all.doc,
+                flat: r.flat,
+            },
+            r,
+            doc: all.doc,
+            map: all.map,
+            fonts: all.fonts,
+            images: all.images,
+            out: if resized {
+                Updated::Relaid
+            } else {
+                Updated::Nothing
+            },
+            old,
+            unfinished,
+            done: HashSet::new(),
+            finish: false,
+            // What does not depend on the size is remembered.
+            again: resized,
+            counts: None,
+            last: None,
+        }
+    }
+
     fn b(&self, id: u32) -> &BoxRec {
         self.r.tree.b(id)
     }
@@ -431,8 +451,9 @@ impl Update<'_> {
         NodeId::from_index(n as usize).filter(|_| n != 0)
     }
 
-    /// Fails if the whole page must be laid out.
-    fn run(&mut self, changes: &[Change], old: Size) -> Result<(), Why> {
+    /// Puts the changes into the tree. Fails if the whole page must be laid
+    /// out.
+    pub fn apply(&mut self, changes: &[Change]) -> Result<(), Why> {
         if self.r.tree.boxes.len() < 2 {
             return Err("empty page");
         }
@@ -453,7 +474,12 @@ impl Update<'_> {
         if boxes > i.first_boxes * 2 + 2000 || styles > i.first_styles * 2 + 500 {
             return Err("many replaced boxes");
         }
-        if self.r.tree.lines.len() + self.r.tree.frags.len() > lines * 2 + 4000 {
+        let many = |t: &Tree| t.lines.len() + t.frags.len() > lines * 2 + 4000;
+        if self.unfinished && many(&self.r.tree) {
+            // Usually `finish` does that after every update.
+            finish::compact(&mut self.r.tree);
+        }
+        if many(&self.r.tree) {
             return Err("many replaced lines");
         }
 
@@ -547,7 +573,9 @@ impl Update<'_> {
         for (_, gone, c) in work {
             match (gone, c) {
                 (Some((parent, id)), _) => self.removed(parent, id)?,
-                (_, Change::Content(n) | Change::Children(n) | Change::Named(n)) => self.content(n)?,
+                (_, Change::Content(n) | Change::Children(n) | Change::Named(n)) => {
+                    self.content(n)?
+                }
                 (_, Change::Inserted(n)) => self.element(n, true)?,
                 (_, Change::Style(n, _)) => self.element(n, false)?,
                 _ => {}
@@ -561,20 +589,30 @@ impl Update<'_> {
         if self.out == Updated::Nothing {
             return Ok(());
         }
-        let resized = old != self.r.viewport;
-        if resized {
-            self.forget_viewport(old);
+        if self.old != self.r.viewport {
+            self.forget_viewport(self.old);
         }
-        if self.again && self.out == Updated::Relaid {
-            self.lay_out()?;
+        self.again &= self.out == Updated::Relaid;
+        if self.again && self.st(self.r.root.0).rare.aspect_ratio.ratio.is_some() {
+            // Clipping matters then, but the root element's is gone by now.
+            return Err("root element with a ratio");
+        }
+        Ok(())
+    }
+
+    /// Does what is left to do after [`apply`](Self::apply).
+    fn run(&mut self) {
+        if self.out == Updated::Nothing {
+            return;
+        }
+        if self.again {
+            self.lay_out();
         }
         let r = &mut *self.r;
         if self.finish {
             r.content = finish::finish(&mut r.tree, &r.styles, r.viewport, true);
         }
-        r.canvas = finish::canvas(&mut r.tree, &r.styles, r.root.0, r.root.1);
-        r.texts.get_mut().trim(resized);
-        Ok(())
+        r.complete(self.old != r.viewport);
     }
 
     /// Whether an element has a box, if its id is why it should.
@@ -668,45 +706,15 @@ impl Update<'_> {
     }
 
     /// Lays out the page with what is known about it.
-    fn lay_out(&mut self) -> Result<(), Why> {
-        let root = self.st(self.r.root.0);
-        if root.rare.aspect_ratio.ratio.is_some() {
-            // Clipping matters then, but the root element's is gone by now.
-            return Err("root element with a ratio");
-        }
-        // Boxes that do not move keep their static positions.
-        let t = &mut self.r.tree;
-        for i in 0..t.abs.len() {
-            let a = t.abs[i];
-            if !a.x.is_nan() {
-                let b = t.m(a.id);
-                (b.x, b.y) = (a.x, a.y);
-            }
-        }
+    fn lay_out(&mut self) {
+        reset_absolute(&mut self.r.tree);
         self.with_engine(|en| en.run_again());
-        let boxes = self.r.tree.boxes.len();
-        let memory = std::mem::take(&mut self.index().memory);
-        self.index().keep(memory, boxes);
+        self.r.settle_memory();
         self.finish = true;
-        Ok(())
     }
 
     fn with_engine<R>(&mut self, f: impl FnOnce(&mut Engine) -> R) -> R {
-        let memory = std::mem::take(&mut self.index().memory);
-        let r = &mut *self.r;
-        let mut en = Engine::new(
-            &mut r.tree,
-            &r.styles,
-            r.texts.get_mut(),
-            self.fonts,
-            r.viewport,
-            self.doc.quirks_mode(),
-        );
-        en.memory = memory;
-        let out = f(&mut en);
-        let memory = std::mem::take(&mut en.memory);
-        self.index().memory = memory;
-        out
+        self.r.with_engine(self.doc, self.fonts, None, f)
     }
 
     /// Something in a box is different: nothing is known about it and those
@@ -1056,7 +1064,7 @@ impl Update<'_> {
         let Some(was) = was.filter(|c| b.kind == Kind::Control && fixed(c)) else {
             return false;
         };
-        let nowhere = b.w == 0.0 && b.h == 0.0;
+        let nowhere = b.w == 0.0 && b.h == 0.0 || self.unfinished;
         if nowhere || b.has(MARKER) || has_percent_padding(self.st(id)) || self.r.shown.odd_quotes {
             return false;
         }
@@ -2305,7 +2313,14 @@ impl Update<'_> {
 
     /// The same for a row of its children; `most` of them are looked at
     /// closely.
-    fn kids_stick_out(&mut self, x: u32, (from, stop): (u32, u32), paint: f32, fine: u32, most: usize) -> bool {
+    fn kids_stick_out(
+        &mut self,
+        x: u32,
+        (from, stop): (u32, u32),
+        paint: f32,
+        fine: u32,
+        most: usize,
+    ) -> bool {
         let r = &mut *self.r;
         let h = r.tree.b(x).h + 0.5;
         let (mut k, mut looked) = (from, 0);
@@ -2673,6 +2688,64 @@ impl Update<'_> {
                     stack.push(k);
                 }
             }
+        }
+    }
+}
+
+/// Boxes that do not move keep their static positions: before the page is laid
+/// out again, those that are out of the flow go back to them.
+pub fn reset_absolute(t: &mut Tree) {
+    for i in 0..t.abs.len() {
+        let a = t.abs[i];
+        if !a.x.is_nan() {
+            let b = t.m(a.id);
+            (b.x, b.y) = (a.x, a.y);
+        }
+    }
+}
+
+/// The other way round, when layout is interrupted before it has placed them.
+pub fn keep_absolute(t: &mut Tree, from: usize) {
+    for i in from..t.abs.len() {
+        let id = t.abs[i].id;
+        let b = *t.b(id);
+        t.abs[i] = Abs { id, x: b.x, y: b.y };
+    }
+}
+
+impl LayoutResult {
+    /// Runs layout with what is known about the page. Only for pages with an
+    /// index.
+    pub(crate) fn with_engine<R>(
+        &mut self,
+        doc: &Document,
+        fonts: &FontContext,
+        pace: Option<Pace<'_>>,
+        f: impl FnOnce(&mut Engine) -> R,
+    ) -> R {
+        let index = self.index.get_or_insert_with(Default::default);
+        let mut en = Engine::new(
+            &mut self.tree,
+            &self.styles,
+            self.texts.get_mut(),
+            fonts,
+            self.viewport,
+            doc.quirks_mode(),
+        );
+        en.pace = pace.map(|p| Pace::new(p.ask, p.least));
+        en.memory = std::mem::take(&mut index.memory);
+        let out = f(&mut en);
+        index.memory = std::mem::take(&mut en.memory);
+        out
+    }
+
+    /// Layout is done; what it found out stays, within limits.
+    pub(crate) fn settle_memory(&mut self) {
+        let boxes = self.tree.boxes.len();
+        if let Some(i) = &mut self.index {
+            let memory = std::mem::take(&mut i.memory);
+            i.keep(memory, boxes);
+            i.memory.partial = Vec::new();
         }
     }
 }

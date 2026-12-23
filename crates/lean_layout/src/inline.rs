@@ -8,8 +8,8 @@
 use lean_paint::visual_order;
 use lean_style::{
     BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto, OverflowWrap,
-    Position, TextAlign,
-    TextOverflow, TextWrapStyle, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
+    Position, TextAlign, TextOverflow, TextWrapStyle, UnicodeBidi, VerticalAlign, WhiteSpace,
+    WordBreak,
 };
 
 use crate::boxes::*;
@@ -835,8 +835,17 @@ impl Engine<'_> {
                 return;
             }
         }
+        if self.pause() {
+            return;
+        }
         let mut s = self.scratch.pop().unwrap_or_default();
         self.gather(id, &mut s, Some(Cb { w: cw, h: ch }), full);
+        if self.stopped {
+            // The boxes on its lines may have another size already.
+            self.memory.forget_lines(id);
+            self.scratch.push(s);
+            return;
+        }
         let solid = s.items.iter().any(|k| match k.is {
             Is::Text | Is::Break | Is::Atom => true,
             Is::Open | Is::Close => k.w != 0.0,
@@ -850,6 +859,10 @@ impl Engine<'_> {
             fl.settle();
             let (y, count) = (fl.y, fl.floats.count());
             let range = self.fill_lines(id, &mut s, fl, px, cx, cw, ch, full);
+            if self.stopped {
+                self.scratch.push(s);
+                return;
+            }
             if alone && full && fl.floats.count() == count {
                 let floats = fl.floats.shape(cx, y, fl.y - y);
                 let lines = Lined {
@@ -885,6 +898,11 @@ impl Engine<'_> {
                 }
             }
         }
+        if self.stopped {
+            self.scratch.push(s);
+            return;
+        }
+        self.worked(1 + s.sums.len() as u32 / 128);
         if full {
             let frags = self.t.frags.len() as u32;
             let start = self.t.lines.len() as u32;
@@ -924,9 +942,12 @@ impl Engine<'_> {
             Is::Open => {
                 let (st, p) = (self.st(k.id), self.st(k.id).padding());
                 let m = st.margin();
-                let wide = |l: &LengthOrAuto| matches!(l, LengthOrAuto::Length(l) if l.has_percent());
+                let wide =
+                    |l: &LengthOrAuto| matches!(l, LengthOrAuto::Length(l) if l.has_percent());
                 st.layout.position == Position::Static
-                    && ![p.top, p.right, p.bottom, p.left].iter().any(|v| v.has_percent())
+                    && ![p.top, p.right, p.bottom, p.left]
+                        .iter()
+                        .any(|v| v.has_percent())
                     && ![m.right, m.left].into_iter().any(wide)
             }
         };

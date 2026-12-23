@@ -218,6 +218,9 @@ impl Engine<'_> {
             k.max = k.max.max(k.min);
         }
         let g = Rc::new(g);
+        if self.stopped {
+            return g;
+        }
         self.grids.insert(id, g.clone());
         g
     }

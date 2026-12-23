@@ -106,6 +106,8 @@ pub struct TextCache {
     pub words: Words,
     /// By font info.
     pub joins: Vec<Option<Box<Joins>>>,
+    /// The number of `infos` it started with.
+    forked: usize,
 }
 
 pub fn hash(info: u32, rtl: bool, text: &str) -> u64 {
@@ -138,6 +140,33 @@ impl TextCache {
             old_bytes: 0,
             words: Words::default(),
             joins: Vec::new(),
+            forked: usize::MAX,
+        }
+    }
+
+    /// A cache for another version of the page, while this one is still
+    /// painted. It gets what only layout needs.
+    pub fn fork(&mut self) -> TextCache {
+        TextCache {
+            by_style: self.by_style.clone(),
+            by_text: self.by_text.clone(),
+            by_info: self.by_info.clone(),
+            infos: self.infos.clone(),
+            requests: self.requests.clone(),
+            words: std::mem::take(&mut self.words),
+            joins: std::mem::take(&mut self.joins),
+            forked: self.infos.len(),
+            ..TextCache::new(0)
+        }
+    }
+
+    /// Takes over the shaped text of the cache that this one was
+    /// [forked](Self::fork) from.
+    pub fn inherit(&mut self, from: &mut TextCache) {
+        // Otherwise the numbers of fonts may mean something else.
+        if self.forked == from.infos.len() {
+            self.young.extend(from.young.drain());
+            self.young_bytes += from.young_bytes;
         }
     }
 

@@ -271,7 +271,16 @@ fn inline_elements_reach_around_their_blocks() {
     let p = page(html);
     let styles = lean_style::compute_styles(&p.doc, &lean_style::StyleContext::new(800.0, 600.0));
     let rect = |id| {
-        let r = p.out.element_rect(&p.doc, &styles, &fonts(), p.node(id), &mut BoxIndex::default()).unwrap();
+        let r = p
+            .out
+            .element_rect(
+                &p.doc,
+                &styles,
+                &fonts(),
+                p.node(id),
+                &mut BoxIndex::default(),
+            )
+            .unwrap();
         [r.x, r.y, r.width, r.height]
     };
     // Text is 18px high in lines of 20px.
@@ -1713,7 +1722,9 @@ fn clip_path_inset_cuts_painting_and_hits() {
 #[test]
 fn clip_path_shapes() {
     let clip = |shape: &str| {
-        let p = page(&format!("<div id=a style='width:40px;height:20px;background:red;clip-path:{shape}'></div>"));
+        let p = page(&format!(
+            "<div id=a style='width:40px;height:20px;background:red;clip-path:{shape}'></div>"
+        ));
         let list = p.paint();
         let clip = list.commands().iter().find_map(|c| match c {
             Command::PushClipRoundedRect(i) => {
@@ -1726,11 +1737,26 @@ fn clip_path_shapes() {
         });
         clip.map(|(r, c)| ([r.x, r.y, r.width, r.height], c))
     };
-    assert_eq!(clip("circle()"), Some(([10.0, 0.0, 20.0, 20.0], (10.0, 10.0))));
-    assert_eq!(clip("circle(5px at 0 100%)"), Some(([-5.0, 15.0, 10.0, 10.0], (5.0, 5.0))));
-    assert_eq!(clip("circle(farthest-side at left)"), Some(([-40.0, -30.0, 80.0, 80.0], (40.0, 40.0))));
-    assert_eq!(clip("ellipse(50% 25%)"), Some(([0.0, 5.0, 40.0, 10.0], (20.0, 5.0))));
-    assert_eq!(clip("ellipse(at 10px 5px)"), Some(([0.0, 0.0, 20.0, 10.0], (10.0, 5.0))));
+    assert_eq!(
+        clip("circle()"),
+        Some(([10.0, 0.0, 20.0, 20.0], (10.0, 10.0)))
+    );
+    assert_eq!(
+        clip("circle(5px at 0 100%)"),
+        Some(([-5.0, 15.0, 10.0, 10.0], (5.0, 5.0)))
+    );
+    assert_eq!(
+        clip("circle(farthest-side at left)"),
+        Some(([-40.0, -30.0, 80.0, 80.0], (40.0, 40.0)))
+    );
+    assert_eq!(
+        clip("ellipse(50% 25%)"),
+        Some(([0.0, 5.0, 40.0, 10.0], (20.0, 5.0)))
+    );
+    assert_eq!(
+        clip("ellipse(at 10px 5px)"),
+        Some(([0.0, 0.0, 20.0, 10.0], (10.0, 5.0)))
+    );
     assert_eq!(clip("path('M0 0h1')"), None);
 }
 
@@ -1739,10 +1765,25 @@ fn clip_path_polygons() {
     let html = "<body style='margin:0'><div id=a style='width:40px;height:20px;background:red;clip-path:polygon(evenodd, 0 0, 100% 0, 0 20px)'></div>";
     let p = page(html);
     let list = p.paint();
-    assert!(list.commands().iter().any(|c| matches!(c, Command::PushClipPath(0))));
+    assert!(list
+        .commands()
+        .iter()
+        .any(|c| matches!(c, Command::PushClipPath(0))));
     let part = &list.clip_paths()[0].parts[0];
-    assert_eq!((part.path.points.as_slice(), part.even_odd), (&[[0.0, 0.0], [40.0, 0.0], [0.0, 20.0]][..], true));
-    let hit = |x, y| p.out.hit_test(&p.doc, &fonts(), Rect::new(0.0, 0.0, 800.0, 600.0), Point::new(x, y)).map(|h| h.node);
+    assert_eq!(
+        (part.path.points.as_slice(), part.even_odd),
+        (&[[0.0, 0.0], [40.0, 0.0], [0.0, 20.0]][..], true)
+    );
+    let hit = |x, y| {
+        p.out
+            .hit_test(
+                &p.doc,
+                &fonts(),
+                Rect::new(0.0, 0.0, 800.0, 600.0),
+                Point::new(x, y),
+            )
+            .map(|h| h.node)
+    };
     assert_eq!(hit(5.0, 5.0), Some(p.node("a")));
     assert_ne!(hit(35.0, 15.0), Some(p.node("a")));
 }
@@ -1936,9 +1977,18 @@ fn places_of_elements() {
     );
     let mut index = BoxIndex::default();
     for _ in 0..8 {
-        assert!(p.out.element_box(&fonts(), p.node("c"), &mut index).is_none());
-        let b = p.out.element_box(&fonts(), p.node("b"), &mut index).unwrap();
-        assert_eq!((b.size, b.border, b.padding), (Size::new(30.0, 18.0), [3.0; 4], [1.0, 2.0, 1.0, 2.0]));
+        assert!(p
+            .out
+            .element_box(&fonts(), p.node("c"), &mut index)
+            .is_none());
+        let b = p
+            .out
+            .element_box(&fonts(), p.node("b"), &mut index)
+            .unwrap();
+        assert_eq!(
+            (b.size, b.border, b.padding),
+            (Size::new(30.0, 18.0), [3.0; 4], [1.0, 2.0, 1.0, 2.0])
+        );
         let at = |id: &str, index: &mut BoxIndex| {
             let own = p.out.node_rect(p.node(id)).unwrap();
             let r = p.out.transformed(p.node(id), own, index);

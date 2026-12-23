@@ -40,8 +40,9 @@ impl Random {
 }
 
 const TAGS: [&str; 26] = [
-    "div", "span", "p", "table", "tr", "td", "ul", "li", "a", "img", "button", "input", "textarea", "input", "b",
-    "center", "br", "tbody", "caption", "select", "h1", "pre", "fieldset", "legend", "bdo", "q",
+    "div", "span", "p", "table", "tr", "td", "ul", "li", "a", "img", "button", "input", "textarea",
+    "input", "b", "center", "br", "tbody", "caption", "select", "h1", "pre", "fieldset", "legend",
+    "bdo", "q",
 ];
 pub const PROPS: &[&str] = &[
     "display:flex",
@@ -410,6 +411,8 @@ struct Live {
     styles: lean_style::StyleMap,
     page: LayoutResult,
     size: Size,
+    /// Interrupts the layout, if there is one.
+    stops: Option<Random>,
 }
 
 /// Effects on whole boxes. Only some seeds have them, so that the documents
@@ -466,6 +469,7 @@ impl Live {
             styles,
             page,
             size: Size::new(800.0, 600.0),
+            stops: None,
         }
     }
 
@@ -491,12 +495,49 @@ impl Live {
         let done = self.styles.restyle(&self.doc, &cx, &self.sheets, &changes);
         let list = Change::list(&changes, &done);
         let (doc, styles) = (&self.doc, &self.styles);
-        self.page
-            .resize(doc, styles, &fonts(), &Pictures, self.size, &list)
+        let Some(rng) = &mut self.stops else {
+            return self
+                .page
+                .resize(doc, styles, &fonts(), &Pictures, self.size, &list);
+        };
+        let all = crate::slices::Inputs {
+            doc,
+            map: styles,
+            fonts: &fonts(),
+            images: &Pictures,
+        };
+        // From every chance to only a few of them, and sometimes something
+        // else happens before the layout is finished.
+        let often = 1 + rng.below(12);
+        let most = [3, 1000][rng.below(2)];
+        let mut list = &list[..];
+        for _ in 0..most {
+            let mut stop = || rng.below(often) == 0;
+            let old = self.page.viewport();
+            match crate::slices::advance(&mut self.page, &all, list, self.size, 0, &mut stop) {
+                crate::Progress::Done(u) => return u,
+                crate::Progress::Pending => {
+                    assert_eq!(self.page.viewport(), old);
+                    assert_eq!(self.page.pending_viewport(), Some(self.size));
+                }
+            }
+            list = &[];
+        }
+        Updated::Nothing
+    }
+
+    /// Finishes a layout that was interrupted.
+    fn finish(&mut self) {
+        let (doc, styles) = (&self.doc, &self.styles);
+        self.page.update(doc, styles, &fonts(), &Pictures, &[]);
+        assert!(self.page.pending_viewport().is_none());
     }
 
     /// How the page differs from one that is laid out from scratch.
     fn difference(&self) -> Option<String> {
+        if self.page.pending_viewport().is_some() {
+            return None;
+        }
         let size = self.size;
         let fresh = layout_document(&self.doc, &self.styles, &fonts(), &Pictures, size);
         let (a, b) = (self.page.content_size(), fresh.content_size());
@@ -781,6 +822,16 @@ fn window(rng: &mut Random, old: Size, seed: u64) -> Size {
 /// Updates give the same page as laying it out again.
 #[test]
 fn updates_equal_full_layout() {
+    random_updates(false);
+}
+
+/// Also if they are interrupted all the time, and changed meanwhile.
+#[test]
+fn interrupted_updates_equal_full_layout() {
+    random_updates(true);
+}
+
+fn random_updates(interrupted: bool) {
     let rounds = std::env::var("ROUNDS").ok().and_then(|v| v.parse().ok());
     let first = std::env::var("SEED").ok().and_then(|v| v.parse().ok());
     let first: u64 = first.unwrap_or(1);
@@ -817,7 +868,11 @@ fn updates_equal_full_layout() {
             } else {
                 ""
             };
-            let mut live = Live::new(&format!("{doctype}{sheet}{counters}{}<body>{html}", sized(seed)));
+            let mut live = Live::new(&format!(
+                "{doctype}{sheet}{counters}{}<body>{html}",
+                sized(seed)
+            ));
+            live.stops = interrupted.then_some(Random(start ^ 0x5709));
             for step in 0..8 {
                 let mut log = String::new();
                 let before = lean_dom::serialize(&live.doc, live.doc.root());
@@ -840,6 +895,9 @@ fn updates_equal_full_layout() {
                 });
                 if count {
                     kinds[did as usize] += 1;
+                }
+                if step == 7 {
+                    live.finish();
                 }
                 if let Some(d) = live.difference() {
                     let after = lean_dom::serialize(&live.doc, live.doc.root());
@@ -1041,7 +1099,13 @@ fn shadow_updates_equal_full_layout() {
         let mut run = |html: &str, count: bool| {
             let mut rng = Random(start ^ 0xABCD);
             let mut sizer = Random(start ^ 0x1234);
-            let mut live = Live::new(&format!("<!DOCTYPE html>{counters}{}<body>{html}", sized(seed)));
+            let mut live = Live::new(&format!(
+                "<!DOCTYPE html>{counters}{}<body>{html}",
+                sized(seed)
+            ));
+            if seed % 2 == 0 {
+                live.stops = Some(Random(start ^ 0x5709));
+            }
             for step in 0..8 {
                 let mut log = String::new();
                 let before = show(&live.doc, live.doc.root());

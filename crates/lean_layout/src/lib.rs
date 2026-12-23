@@ -44,6 +44,7 @@ mod paint_box;
 mod places;
 #[cfg(test)]
 mod random;
+mod slices;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -62,6 +63,7 @@ use lean_style::{ComputedStyle, ContainerSize, ContainerType, RestyleResult, Sty
 pub use hit::{HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
 pub use places::{BoxIndex, ElementBox};
+pub use slices::Progress;
 pub use update::{Change, Updated};
 
 /// A width and height in CSS px.
@@ -242,6 +244,8 @@ pub struct LayoutResult {
     pub(crate) rebuilt: Option<&'static str>,
     /// The boxes are those of the flat tree.
     pub(crate) flat: bool,
+    /// The next version of the page, if it is not finished.
+    pub(crate) pending: Option<Box<slices::Pending>>,
 }
 
 /// Builds the box tree and lays it out for a viewport.
@@ -277,53 +281,67 @@ pub(crate) fn lay_out(
     viewport: Size,
     keep: bool,
 ) -> (LayoutResult, engine::Memory) {
-    let viewport = clean(viewport);
-    let flat = styles.is_flat();
-    let built = build::build(doc, styles, images);
-    let mut tree = built.tree;
-    let styles = built.styles;
-    let mut texts = text::TextCache::new(styles.len());
-    if doc.quirks_mode() == lean_dom::QuirksMode::Quirks {
-        (tree.root, tree.body) = (built.root, built.body);
-    }
-    let (content, memory) = {
+    let mut page = build_boxes(doc, styles, images, clean(viewport));
+    let memory = {
         let mut engine = engine::Engine::new(
-            &mut tree,
-            &styles,
-            &mut texts,
+            &mut page.tree,
+            &page.styles,
+            page.texts.get_mut(),
             fonts,
-            viewport,
+            page.viewport,
             doc.quirks_mode(),
         );
         engine.memory.all = keep;
         engine.run();
-        let memory = std::mem::take(&mut engine.memory);
-        let content = finish::finish(&mut tree, &styles, viewport, false);
-        (content, memory)
+        std::mem::take(&mut engine.memory)
     };
-    let canvas = finish::canvas(&mut tree, &styles, built.root, built.body);
-    tree.shrink();
-    texts.trim(false);
-    let page = LayoutResult {
+    page.content = finish::finish(&mut page.tree, &page.styles, page.viewport, false);
+    page.complete(false);
+    page.tree.shrink();
+    (page, memory)
+}
+
+/// A page whose boxes have no places yet.
+pub(crate) fn build_boxes(
+    doc: &Document,
+    styles: &StyleMap,
+    images: &dyn ImageResolver,
+    viewport: Size,
+) -> LayoutResult {
+    let built = build::build(doc, styles, images);
+    let mut tree = built.tree;
+    if doc.quirks_mode() == lean_dom::QuirksMode::Quirks {
+        (tree.root, tree.body) = (built.root, built.body);
+    }
+    LayoutResult {
         images: built.images,
         tree,
-        styles,
-        texts: RefCell::new(texts),
+        texts: RefCell::new(text::TextCache::new(built.styles.len())),
+        styles: built.styles,
         viewport,
-        content,
-        canvas,
+        content: viewport,
+        canvas: finish::Canvas {
+            color: Color::WHITE,
+            source: boxes::NONE,
+        },
         root: (built.root, built.body),
         derived: built.derived,
         shown: built.shown,
         scrolled: HashMap::new(),
         index: None,
         rebuilt: None,
-        flat,
-    };
-    (page, memory)
+        flat: styles.is_flat(),
+        pending: None,
+    }
 }
 
 impl LayoutResult {
+    /// The last steps of every layout.
+    pub(crate) fn complete(&mut self, resized: bool) {
+        self.canvas = finish::canvas(&mut self.tree, &self.styles, self.root.0, self.root.1);
+        self.texts.get_mut().trim(resized);
+    }
+
     /// The viewport it was laid out for.
     pub fn viewport(&self) -> Size {
         self.viewport
@@ -414,6 +432,7 @@ impl LayoutResult {
             + self.shown.memory()
             + self.texts.borrow().memory()
             + self.index.as_ref().map_or(0, |i| i.memory())
+            + self.pending.as_ref().map_or(0, |p| p.memory())
     }
 
     /// Drops the cache of shaped text, for pages in the background.
@@ -438,7 +457,9 @@ impl LayoutResult {
         images: &dyn ImageResolver,
         changes: &[Change],
     ) -> Updated {
-        update::update(self, doc, styles, fonts, images, changes, self.viewport)
+        // One that is pending has the newest size.
+        let viewport = self.pending_viewport().unwrap_or(self.viewport);
+        self.resize(doc, styles, fonts, images, viewport, changes)
     }
 
     /// [`update`](Self::update) for a viewport of another size: `changes` then
@@ -455,7 +476,90 @@ impl LayoutResult {
         viewport: Size,
         changes: &[Change],
     ) -> Updated {
-        update::update(self, doc, styles, fonts, images, changes, clean(viewport))
+        let all = slices::Inputs {
+            doc,
+            map: styles,
+            fonts,
+            images,
+        };
+        let viewport = clean(viewport);
+        while self.pending.is_some() {
+            let never = &mut || false;
+            if let Progress::Done(u) = slices::advance(self, &all, changes, viewport, 0, never) {
+                return u;
+            }
+        }
+        update::update(self, &all, changes, viewport)
+    }
+
+    /// [`resize`](Self::resize) in slices, for pages that take longer than a
+    /// frame: when `should_yield` says so, this stops and returns
+    /// [`Progress::Pending`]. Until the layout is finished, this is the page
+    /// as it was before, for its old [`viewport`](Self::viewport), and can be
+    /// painted, scrolled and asked like that.
+    ///
+    /// To go on, call it again with whatever happened since: with no changes
+    /// and the same viewport, or with new `changes`, or for a newer viewport.
+    /// What was found out for an older one is used where it still fits, and
+    /// the page never shows a size that is out of date. `changes` must not be
+    /// given twice. After [`Progress::Done`] everything is as `resize` would
+    /// have left it.
+    ///
+    /// `should_yield` is asked about every ten microseconds; comparing the
+    /// time with a deadline is all it should do. Each call gets a little
+    /// further even if the answer is always yes. Small pages and changes are
+    /// done at once and not interrupted. [`update`](Self::update) and
+    /// [`resize`](Self::resize) also finish what is pending.
+    ///
+    /// ```
+    /// use lean_layout::*;
+    /// use std::time::{Duration, Instant};
+    /// # let doc = lean_dom::parse_html(b"<p>Hello</p>", None);
+    /// # let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+    /// # let fonts = lean_paint::FontContext::new();
+    /// # let mut page = layout_document(&doc, &styles, &fonts, &NoImages, Size::new(800.0, 600.0));
+    /// let size = Size::new(700.0, 600.0);
+    /// loop {
+    ///     let deadline = Instant::now() + Duration::from_millis(6);
+    ///     let mut late = || Instant::now() >= deadline;
+    ///     match page.resize_until(&doc, &styles, &fonts, &NoImages, size, &[], &mut late) {
+    ///         Progress::Done(_) => break,
+    ///         Progress::Pending => { /* paint the old page, handle input, take a newer size */ }
+    ///     }
+    /// }
+    /// assert_eq!(page.viewport(), size);
+    /// ```
+    #[allow(clippy::too_many_arguments)]
+    pub fn resize_until(
+        &mut self,
+        doc: &Document,
+        styles: &StyleMap,
+        fonts: &FontContext,
+        images: &dyn ImageResolver,
+        viewport: Size,
+        changes: &[Change],
+        should_yield: &mut dyn FnMut() -> bool,
+    ) -> Progress {
+        let all = slices::Inputs {
+            doc,
+            map: styles,
+            fonts,
+            images,
+        };
+        slices::advance(
+            self,
+            &all,
+            changes,
+            clean(viewport),
+            slices::LONG,
+            should_yield,
+        )
+    }
+
+    /// The viewport of the layout that [`resize_until`](Self::resize_until)
+    /// has not finished, if there is one.
+    pub fn pending_viewport(&self) -> Option<Size> {
+        self.pending.as_ref().map(|p| p.viewport())
     }
 
     /// Drops what makes the next [`update`](Self::update) fast; the one after

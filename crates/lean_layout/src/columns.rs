@@ -165,6 +165,9 @@ impl Engine<'_> {
         let outer = self.across.replace((e.left(), cw));
         self.flow_inside(id, &mut fl, 0.0, e.left(), col, None, true);
         self.across = outer;
+        if self.stopped {
+            return Laid::default();
+        }
         fl.settle();
         let mut c = Cutter::default();
         self.cut_up(id, 0.0, false, &mut c);

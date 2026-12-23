@@ -21,7 +21,7 @@ struct Band {
 
 /// The floats of a formatting context as a step function of `y`. A new float
 /// never starts above an earlier one, so changes happen near the end.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Floats {
     bands: Vec<Band>,
     left: Option<f32>,
@@ -201,9 +201,63 @@ pub struct Flow {
     pub last: Option<f32>,
     /// Quirks mode: only margins since the start of the body or a cell.
     pub start: bool,
+    /// The next box was interrupted here and is entered as it was then.
+    resumed: bool,
 }
 
+/// What an interrupted flow of blocks depends on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scene {
+    full: bool,
+    px: f32,
+    cx: f32,
+    cw: f32,
+    ch: Option<f32>,
+    y: f32,
+    strut: Strut,
+    start: bool,
+    across: Option<(f32, f32)>,
+}
+
+/// Where layout was interrupted in a box. What it needs to go on there.
+pub struct Partial {
+    pub id: u32,
+    scene: Scene,
+    /// The next child, and the flow in front of it.
+    child: u32,
+    flow: Flow,
+}
+
+/// What is needed to undo what a block did to a flow.
+struct Before {
+    flow: Flow,
+    /// The boxes whose tops are known.
+    known: usize,
+}
+
+/// With more steps than this between floats, copies of them take too long.
+const MOST_BANDS: usize = 64;
+
 impl Flow {
+    /// A copy without the tops of the open boxes.
+    fn before(&self) -> Before {
+        Before {
+            flow: Flow {
+                tops: Vec::new(),
+                floats: self.floats.clone(),
+                ..*self
+            },
+            known: self.tops.iter().take_while(|t| !t.is_nan()).count(),
+        }
+    }
+
+    fn go_back(&mut self, b: Before, open: usize) {
+        let mut tops = std::mem::take(&mut self.tops);
+        tops.truncate(open);
+        tops.iter_mut().skip(b.known).for_each(|t| *t = f32::NAN);
+        *self = Flow { tops, ..b.flow };
+    }
+
     /// A flow inside a box whose content starts at `y`.
     pub fn new(y: f32) -> Self {
         Flow {
@@ -217,6 +271,7 @@ impl Flow {
             first: None,
             last: None,
             start: false,
+            resumed: false,
         }
     }
 
@@ -324,6 +379,9 @@ impl Engine<'_> {
         let least = std::mem::replace(&mut fl.least, f32::INFINITY);
         let count = fl.floats.count();
         self.flow_blocks(id, fl, px, cx, cw, ch, full);
+        if self.stopped {
+            return;
+        }
         if alone && full && fl.floats.count() == count && fl.floats.bottom() <= fl.least {
             let least = fl.least - y;
             let y = y + fl.turned.map_or(0.0, |s| s.sum());
@@ -361,8 +419,40 @@ impl Engine<'_> {
         full: bool,
     ) {
         let mut c = self.t.b(id).first;
+        let resumed = std::mem::take(&mut fl.resumed);
+        let scene = Scene {
+            full,
+            px,
+            cx,
+            cw,
+            ch,
+            y: fl.y,
+            strut: fl.strut,
+            start: fl.start,
+            across: self.across,
+        };
+        if !self.memory.partial.is_empty() {
+            // Around it everything must be as it was, too.
+            let known = resumed || fl.tops.len() == 1 && fl.floats.count() == 0;
+            let at = self.memory.partial.iter().position(|p| p.id == id);
+            if let Some(p) = at.map(|i| self.memory.partial.remove(i)) {
+                if known && p.scene == scene {
+                    (*fl, c) = (p.flow, p.child);
+                    fl.resumed = true;
+                }
+            }
+        }
         while c != NONE {
             let b = *self.t.b(c);
+            let open = fl.tops.len();
+            let before = match &mut self.pace {
+                Some(p) if fl.floats.bands.len() > MOST_BANDS => {
+                    p.hold += 1;
+                    None
+                }
+                Some(_) => Some(fl.before()),
+                None => None,
+            };
             if b.has(ABS) {
                 let y = fl.inner_y();
                 let k = self.t.m(c);
@@ -371,6 +461,28 @@ impl Engine<'_> {
                 self.place_float(c, fl, px, cx, cw, ch, None, full);
             } else if b.extra & LEGEND == 0 {
                 crate::engine::deep(|| self.flow_block(c, id, fl, px, cx, cw, ch, full));
+            }
+            fl.resumed = false;
+            match before {
+                Some(b) if self.stopped => {
+                    fl.go_back(b, open);
+                    let flow = std::mem::replace(fl, Flow::new(0.0));
+                    fl.tops.clone_from(&flow.tops);
+                    let child = c;
+                    self.memory.partial.push(Partial {
+                        id,
+                        scene,
+                        child,
+                        flow,
+                    });
+                    return;
+                }
+                None => {
+                    if let Some(p) = &mut self.pace {
+                        p.hold -= 1;
+                    }
+                }
+                _ => {}
             }
             c = b.next;
         }

@@ -17,8 +17,9 @@ pub struct Area {
 impl Engine<'_> {
     /// Places all absolutely positioned boxes. Ancestors come first, so the
     /// containing blocks and static positions are known by then. The first
-    /// `from` boxes are left out.
-    pub fn layout_absolute(&mut self, from: usize) {
+    /// `from` boxes are left out. Returns how many are placed then, which are
+    /// all unless this was interrupted.
+    pub fn layout_absolute(&mut self, from: usize) -> usize {
         for i in from..self.t.abs.len() {
             let id = self.t.abs[i].id;
             let b = *self.t.b(id);
@@ -29,7 +30,14 @@ impl Engine<'_> {
             }
             let area = self.containing_area(id);
             self.place_absolute(id, &area);
+            if self.stopped {
+                // Back to where it was before.
+                let k = self.t.m(id);
+                (k.x, k.y) = (b.x, b.y);
+                return i;
+            }
         }
+        self.t.abs.len()
     }
 
     pub fn containing_area(&self, id: u32) -> Area {

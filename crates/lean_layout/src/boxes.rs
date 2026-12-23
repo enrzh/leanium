@@ -326,7 +326,7 @@ pub struct Chunk {
 
 /// Everything layout produces, in flat vectors of plain records. The long ones
 /// own their pages, so that dropping a page gives its memory back.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Tree {
     pub boxes: PageVec<BoxRec>,
     /// White-space processed text of all inline formatting contexts, markers, ...

@@ -1,11 +1,12 @@
 //! What dragging the edge of the window costs on saved pages:
 //! `cargo run --release -p lean_layout --example resize -- PAGE...`
 //!
-//! A page is an HTML file with its style sheets inside.
+//! A page is an HTML file with its style sheets inside. `SLICE=4` interrupts
+//! the layout after so many milliseconds and also prints the longest stretch.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use lean_layout::{layout_document, settle_containers, Change, NoImages, Size};
+use lean_layout::{layout_document, settle_containers, Change, NoImages, Progress, Size};
 use lean_paint::FontContext;
 use lean_style::{collect_sheets, compute_styles_with, StyleContext};
 
@@ -15,12 +16,21 @@ fn ms(t: Instant) -> f64 {
 
 fn quantile(v: &mut [f64], q: f64) -> f64 {
     v.sort_by(f64::total_cmp);
-    v.get(((v.len() - 1) as f64 * q) as usize).copied().unwrap_or(f64::NAN)
+    v.get(((v.len() - 1) as f64 * q) as usize)
+        .copied()
+        .unwrap_or(f64::NAN)
 }
 
 fn main() {
     let fonts = FontContext::new();
-    let rounds = std::env::var("ROUNDS").ok().and_then(|r| r.parse().ok()).unwrap_or(1);
+    let rounds = std::env::var("ROUNDS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(1);
+    let slice = std::env::var("SLICE")
+        .ok()
+        .and_then(|r| r.parse::<f64>().ok());
+    let slice = slice.map(|s| Duration::from_secs_f64(s / 1e3));
     for file in std::env::args().skip(1) {
         let html = std::fs::read(&file).expect("a file");
         let doc = lean_dom::parse_html(&html, None);
@@ -36,6 +46,7 @@ fn main() {
         let t = Instant::now();
         layout_document(&doc, &styles, &fonts, &NoImages, size(0));
         let full = ms(t);
+        let mut stretches = Vec::new();
         let (mut style, mut layout) = (Vec::new(), Vec::new());
         for i in 1..=60 * rounds {
             let cx = cx(size(i));
@@ -43,9 +54,33 @@ fn main() {
             let done = styles.restyle(&doc, &cx, &sheets, &[]);
             let mut a = ms(t);
             let changes = Change::list(&[], &done);
-            let t = Instant::now();
-            page.resize(&doc, &styles, &fonts, &NoImages, size(i), &changes);
-            let mut b = ms(t);
+            let mut b = 0.0;
+            if let Some(slice) = slice {
+                let mut changes = &changes[..];
+                loop {
+                    let t = Instant::now();
+                    let mut late = || t.elapsed() >= slice;
+                    let done = page.resize_until(
+                        &doc,
+                        &styles,
+                        &fonts,
+                        &NoImages,
+                        size(i),
+                        changes,
+                        &mut late,
+                    );
+                    stretches.push(ms(t));
+                    b += ms(t);
+                    if let Progress::Done(_) = done {
+                        break;
+                    }
+                    changes = &[];
+                }
+            } else {
+                let t = Instant::now();
+                page.resize(&doc, &styles, &fonts, &NoImages, size(i), &changes);
+                b = ms(t);
+            }
             settle_containers(
                 &mut page,
                 &mut styles,
@@ -78,5 +113,13 @@ fn main() {
             quantile(&mut layout, 0.95),
             quantile(&mut layout, 1.0),
         );
+        if slice.is_some() {
+            println!(
+                "  {:.1} slices a step, 99% {:.2} ms, most {:.2} ms",
+                stretches.len() as f64 / (60 * rounds) as f64,
+                quantile(&mut stretches, 0.99),
+                quantile(&mut stretches, 1.0),
+            );
+        }
     }
 }

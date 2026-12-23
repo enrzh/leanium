@@ -12,7 +12,7 @@ use lean_sys::PageVec;
 
 use crate::box_map::BoxMap;
 use crate::boxes::*;
-use crate::flow::{Flow, Strut};
+use crate::flow::{Flow, Partial, Strut};
 use crate::text::{FontInfo, TextCache};
 use crate::Size;
 
@@ -168,6 +168,8 @@ pub struct Memory {
     unused: u32,
     lines: BoxMap<Lined>,
     pub flows: BoxMap<Flowed>,
+    /// Boxes in which layout was interrupted, from the inside out.
+    pub partial: Vec<Partial>,
     /// Everything is remembered, not only what this run asks for again.
     pub all: bool,
 }
@@ -182,6 +184,7 @@ impl Memory {
 
     /// Something in the box is different.
     pub fn forget(&mut self, id: u32) {
+        self.forget_partial(id);
         if let Some(c) = self.content.get_mut(id) {
             c.0 = f32::NAN;
         }
@@ -194,6 +197,12 @@ impl Memory {
             }
         }
         self.forget_lines(id);
+    }
+
+    pub fn forget_partial(&mut self, id: u32) {
+        if !self.partial.is_empty() {
+            self.partial.retain(|p| p.id != id);
+        }
     }
 
     pub fn forget_lines(&mut self, id: u32) {
@@ -253,6 +262,32 @@ impl Memory {
     }
 }
 
+/// When to stop. Layout asks between two boxes, but only after it has got
+/// somewhere, so that it ends however impatient the answers are.
+pub struct Pace<'a> {
+    pub ask: &'a mut dyn FnMut() -> bool,
+    /// Boxes to lay out before the next question.
+    pub least: u32,
+    /// Those laid out since the last one.
+    pub done: u32,
+    /// Greater than zero where layout could not go on later.
+    pub hold: u32,
+}
+
+impl<'a> Pace<'a> {
+    pub fn new(ask: &'a mut dyn FnMut() -> bool, least: u32) -> Self {
+        Pace {
+            ask,
+            least,
+            done: 0,
+            hold: 0,
+        }
+    }
+}
+
+/// Boxes between two questions.
+const STRETCH: u32 = 8;
+
 pub struct Engine<'a> {
     pub t: &'a mut Tree,
     pub styles: &'a [Rc<ComputedStyle>],
@@ -277,6 +312,10 @@ pub struct Engine<'a> {
     pub tried: u32,
     pub scratch: Vec<crate::inline::Scratch>,
     pub grids: HashMap<u32, Rc<crate::table::Grid>>,
+    pub pace: Option<Pace<'a>>,
+    /// Time is up: everything returns as fast as it can, and nothing that is
+    /// computed on the way counts.
+    pub stopped: bool,
 }
 
 /// Runs `f` with enough stack. Nesting is capped at build time, so this only
@@ -318,6 +357,26 @@ impl<'a> Engine<'a> {
             tried: 0,
             scratch: Vec::new(),
             grids: HashMap::new(),
+            pace: None,
+            stopped: false,
+        }
+    }
+
+    /// Whether to stop here.
+    pub fn pause(&mut self) -> bool {
+        if let Some(p) = self.pace.as_mut().filter(|p| !self.stopped && p.hold == 0) {
+            if p.done >= p.least {
+                (p.done, p.least) = (0, STRETCH);
+                self.stopped = (p.ask)();
+            }
+        }
+        self.stopped
+    }
+
+    /// Something was laid out that will not have to be again.
+    pub fn worked(&mut self, boxes: u32) {
+        if let Some(p) = &mut self.pace {
+            p.done += boxes;
         }
     }
 
@@ -328,13 +387,18 @@ impl<'a> Engine<'a> {
 
     /// Lays out what is not in the memory.
     pub fn run_again(&mut self) {
+        self.run_flow();
+        self.layout_absolute(0);
+    }
+
+    /// The same without absolutely positioned boxes.
+    pub fn run_flow(&mut self) {
         let v = self.viewport;
         let cb = Cb {
             w: v.width,
             h: Some(v.height),
         };
         self.layout_root(0, v.width, Some(v.height), cb, true);
-        self.layout_absolute(0);
     }
 
     pub fn st(&self, id: u32) -> &'a ComputedStyle {
@@ -659,12 +723,19 @@ impl<'a> Engine<'a> {
         if let Some(v) = self.memory.content.get(id).filter(|v| !v.0.is_nan()) {
             return *v;
         }
+        if self.pause() {
+            return (0.0, 0.0);
+        }
         let tried = self.tried;
         let v = deep(|| self.compute_content_sizes(id));
         if self.tried != tried {
             // Boxes inside are not where they were placed.
             self.forget(id);
         }
+        if self.stopped {
+            return (0.0, 0.0);
+        }
+        self.worked(1);
         let v = (finite(v.0), finite(v.1.max(v.0)));
         self.memory.content.insert(id, v);
         v
@@ -917,9 +988,19 @@ impl<'a> Engine<'a> {
         let laid = match known {
             Some(laid) => laid,
             None => {
+                if self.pause() {
+                    return Laid::default();
+                }
                 let outer = self.across.take();
                 let laid = deep(|| self.layout_inside(id, key, &e, full));
                 self.across = outer;
+                if self.stopped {
+                    // Some of what is inside has moved.
+                    let partial = std::mem::take(&mut self.memory.partial);
+                    self.forget(id);
+                    self.memory.partial = partial;
+                    return Laid::default();
+                }
                 if keep {
                     self.remember(id, key, laid, full);
                 }
@@ -980,6 +1061,7 @@ impl<'a> Engine<'a> {
     }
 
     fn remember(&mut self, id: u32, key: Key, laid: Laid, full: bool) {
+        self.worked(1);
         let mut m = self.memory.memo.get(id).copied().unwrap_or(Memo::NONE);
         m.placed = full.then_some(key);
         let mut old = self.memo_of(&m, |s| s.key == key);
@@ -1024,6 +1106,7 @@ impl<'a> Engine<'a> {
         if let Some(m) = self.memory.memo.get_mut(id) {
             m.placed = None;
         }
+        self.memory.forget_partial(id);
         self.memory.forget_lines(id);
     }
 
@@ -1156,7 +1239,8 @@ impl<'a> Engine<'a> {
         }
         let b = *self.t.b(id);
         let e = self.edges(id, 0.0);
-        let area = self.t.controls.get(b.aux as usize).map(|c| c.kind) == Some(ControlKind::TextArea);
+        let area =
+            self.t.controls.get(b.aux as usize).map(|c| c.kind) == Some(ControlKind::TextArea);
         // One line is in the middle, wherever that is.
         let middle = match (area, old) {
             (true, _) => 0.0,

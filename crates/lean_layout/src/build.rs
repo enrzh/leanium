@@ -42,7 +42,7 @@ pub struct Built {
 
 /// What the page shows of counters and of the numbers of list items, except
 /// for those in `Tree::markers`. Empty on most pages.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Shown {
     /// The texts of `counter()` and `counters()`, see [`place_of`].
     pub texts: Vec<(u64, Box<str>)>,
