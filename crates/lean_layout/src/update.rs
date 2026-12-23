@@ -2426,7 +2426,10 @@ impl<'a> Update<'a> {
             b.extra |= DEAD;
             let b = *b;
             match b.kind {
-                Kind::Grid => drop(self.r.tree.grids.remove(&id)),
+                Kind::Grid => {
+                    self.r.tree.grids.remove(&id);
+                    self.r.tree.shared.remove(&id);
+                }
                 Kind::Text => drop(self.r.tree.pieces.remove(&id)),
                 _ => {}
             }

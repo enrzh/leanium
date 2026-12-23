@@ -12,7 +12,7 @@ lean_sys = { path = "../lean_sys" }
 lean_style = { path = "../lean_style" }
 lean_paint = { path = "../lean_paint" }
 # Flexbox and grid algorithms, driven through their low-level tree traits.
-taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "grid"] }
+taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "flexbox_balance", "grid", "grid_lanes"] }
 # Break opportunities (UAX #14).
 unicode-linebreak = "0.1.5"
 # Bidi levels across inline boxes (UAX #9); lean_paint already uses it.

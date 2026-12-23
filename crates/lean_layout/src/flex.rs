@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use lean_style::{
-    Align, BoxSizing, ComputedStyle, Direction, FlexBasis, FlexDirection, FlexWrap, GridLine,
+    Align, BoxSizing, ComputedStyle, Direction, Display, FitTolerance, FlexBasis, FlexDirection,
+    FlexWrap, GridLanesPack, GridLine,
     GridRepeat, GridTrack, LengthOrAuto, LengthPercentage, Overflow, Size as Dim, TrackBreadth,
     TrackSize,
 };
@@ -20,9 +21,12 @@ use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Laid};
+use crate::subgrid::{
+    may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found, Ghost, Shared,
+};
 
-type Name = Rc<str>;
-type Style = taffy::Style<Name>;
+pub type Name = Rc<str>;
+pub type Style = taffy::Style<Name>;
 type Lp = taffy::LengthPercentage;
 type Lpa = taffy::LengthPercentageAuto;
 
@@ -123,24 +127,48 @@ fn settle_rows(style: &Style, items: &mut Items) {
     }
 }
 
+/// Boxes from here on are [`Ghost`]s.
+pub const GHOSTS: u32 = NONE - (1 << 20);
+
 /// Items with their styles. Neighbours are mostly alike, and a style takes
 /// half a kilobyte, so equal ones in a row are stored once.
 #[derive(Clone, Default)]
-struct Items {
-    /// Box, or `NONE`, and index into `styles`.
+pub struct Items {
+    /// Box, `NONE`, or `GHOSTS` and more, and index into `styles`.
     list: PageVec<(u32, u32)>,
     styles: Vec<Style>,
+    ghosts: Vec<Ghost>,
 }
 
 impl Items {
-    fn push(&mut self, id: u32, style: Style) {
+    pub fn push_ghost(&mut self, ghost: Ghost, style: Style) {
+        if self.ghosts.len() < (NONE - GHOSTS) as usize {
+            let id = GHOSTS + self.ghosts.len() as u32;
+            self.ghosts.push(ghost);
+            self.push(id, style);
+        }
+    }
+
+    /// Changes the styles of single items.
+    pub fn pin(&mut self, mut f: impl FnMut(usize, &mut Style)) {
+        let mut new = Items::default();
+        for (i, (id, s)) in self.iter().enumerate() {
+            let mut s = s.clone();
+            f(i, &mut s);
+            new.push(id, s);
+        }
+        new.ghosts = std::mem::take(&mut self.ghosts);
+        *self = new;
+    }
+
+    pub fn push(&mut self, id: u32, style: Style) {
         if self.styles.last() != Some(&style) {
             self.styles.push(style);
         }
         self.list.push((id, self.styles.len() as u32 - 1));
     }
 
-    fn iter(&self) -> impl Iterator<Item = (u32, &Style)> {
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &Style)> {
         self.list
             .iter()
             .map(|&(id, s)| (id, &self.styles[s as usize]))
@@ -163,6 +191,8 @@ struct Container<'e, 'a> {
     id: u32,
     style: Style,
     items: Items,
+    /// Where the tracks go if somebody wants to know.
+    found: Option<Found>,
 }
 
 fn node(i: usize) -> NodeId {
@@ -210,7 +240,7 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
         let Some(id) = usize::from(id)
             .checked_sub(1)
             .and_then(|i| self.items.id(i))
-            .filter(|i| *i != NONE)
+            .filter(|i| *i < GHOSTS)
         else {
             return;
         };
@@ -226,8 +256,32 @@ impl taffy::LayoutPartialTree for Container<'_, '_> {
             .and_then(|i| self.items.id(i));
         match item {
             Some(NONE) => output(0.0, SPECK, None, None),
+            Some(id) if id >= GHOSTS => {
+                let g = self.items.ghosts[(id - GHOSTS) as usize];
+                let w = match input.available_space.width {
+                    AvailableSpace::MinContent => g.min,
+                    AvailableSpace::MaxContent => g.max,
+                    AvailableSpace::Definite(v) => finite(v).clamp(g.min, g.max.max(g.min)),
+                };
+                let known = input.known_dimensions;
+                let (w, h) = (known.width.unwrap_or(w), known.height.unwrap_or(g.height));
+                output(w, h, None, None)
+            }
             Some(id) if input.run_mode != RunMode::PerformHiddenLayout => {
-                self.engine.layout_item(id, &input)
+                let takes = self.engine.takes(id);
+                if takes == [false; 2] {
+                    return self.engine.layout_item(id, &input);
+                }
+                // The items of a subgrid ask for room themselves.
+                let known = input.known_dimensions;
+                let mut out = match (takes[0], known.width) {
+                    (true, None) => output(0.0, 0.0, None, None),
+                    _ => self.engine.layout_item(id, &input),
+                };
+                if takes[1] && known.height.is_none() {
+                    out.size.height = 0.0;
+                }
+                out
             }
             _ => LayoutOutput::HIDDEN,
         }
@@ -260,12 +314,34 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
         = &'a Style
     where
         Self: 'a;
-    fn set_detailed_grid_info(&mut self, _: NodeId, mut info: Tracks) {
+    fn set_detailed_grid_info(&mut self, _: NodeId, mut info: taffy::DetailedGridInfo<Name>) {
+        if let Some(found) = &mut self.found {
+            *found = Found::grid(&info);
+            return;
+        }
         if !self.engine.dry {
             info.items = Vec::new();
             info.rows.positions.shrink_to_fit();
             info.columns.positions.shrink_to_fit();
-            self.engine.t.grids.insert(self.id, Rc::new(info));
+            let tracks = Rc::new(Tracks::Grid(info));
+            self.engine.t.grids.insert(self.id, tracks);
+        }
+    }
+
+    fn set_detailed_grid_lanes_info(
+        &mut self,
+        _: NodeId,
+        mut info: taffy::DetailedGridLanesInfo<Name>,
+    ) {
+        if let Some(found) = &mut self.found {
+            *found = Found::lanes(&info);
+            return;
+        }
+        if !self.engine.dry {
+            info.items = Vec::new();
+            info.tracks.positions.shrink_to_fit();
+            let tracks = Rc::new(Tracks::Lanes(info));
+            self.engine.t.grids.insert(self.id, tracks);
         }
     }
 
@@ -274,6 +350,16 @@ impl taffy::LayoutGridContainer for Container<'_, '_> {
     }
     fn get_grid_child_style(&self, id: NodeId) -> &Style {
         self.style_of(id)
+    }
+}
+
+/// Swaps left and right, and top and bottom.
+fn swap_sides(v: &mut [f32; 4], [x, y]: [bool; 2]) {
+    if x {
+        v.swap(1, 3);
+    }
+    if y {
+        v.swap(0, 2);
     }
 }
 
@@ -303,7 +389,7 @@ fn lpa(l: &LengthOrAuto, basis: Option<f32>) -> Lpa {
     }
 }
 
-fn items(a: Align) -> AlignItems {
+pub fn items(a: Align) -> AlignItems {
     let (a, safe) = a.safety();
     let to = match a {
         Align::Start | Align::SelfStart | Align::Left => AlignItems::START,
@@ -398,6 +484,8 @@ fn template(
                 }
                 continue;
             }
+            // Of a box whose parent is no grid; it is like `none`.
+            GridTrack::Subgrid => return (Vec::new(), Vec::new()),
             GridTrack::Size(s) => tracks.push(GridTemplateComponent::Single(track(s, basis))),
             GridTrack::Repeat(count, list) => {
                 let mut sizes = Vec::new();
@@ -413,7 +501,7 @@ fn template(
                                 last.extend(n.iter().cloned());
                             }
                         }
-                        GridTrack::Repeat(..) => {}
+                        GridTrack::Repeat(..) | GridTrack::Subgrid => {}
                     }
                 }
                 if sizes.is_empty() {
@@ -440,6 +528,24 @@ fn template(
     (tracks, names)
 }
 
+fn any_size() -> GridTemplateComponent<Name> {
+    GridTemplateComponent::Single(MinMax {
+        min: MinTrackSizingFunction::auto(),
+        max: MaxTrackSizingFunction::auto(),
+    })
+}
+
+/// Tracks of known sizes.
+pub fn template_of(sizes: &[f32]) -> Vec<GridTemplateComponent<Name>> {
+    let fixed = |v: &f32| {
+        GridTemplateComponent::Single(MinMax {
+            min: MinTrackSizingFunction::length(*v),
+            max: MaxTrackSizingFunction::length(*v),
+        })
+    };
+    sizes.iter().map(fixed).collect()
+}
+
 pub fn placement(l: &GridLine) -> GridPlacement<Name> {
     let line = |n: i32| n.clamp(-MAX_LINE, MAX_LINE) as i16;
     let span = |n: u32| n.clamp(1, MAX_LINE as u32) as u16;
@@ -456,7 +562,7 @@ pub fn placement(l: &GridLine) -> GridPlacement<Name> {
 
 impl<'a> Engine<'a> {
     /// In-flow children in `order`-modified order.
-    fn flex_items(&self, id: u32) -> Vec<u32> {
+    pub fn flex_items(&self, id: u32) -> Vec<u32> {
         let mut v: Vec<u32> = self
             .t
             .children(id)
@@ -469,13 +575,29 @@ impl<'a> Engine<'a> {
     }
 
     fn container_style(&self, id: u32, w: Option<f32>, h: Option<f32>, e: &Edges) -> Style {
+        self.container_with(id, w, h, e, self.shared(id).map(|s| &**s))
+    }
+
+    /// The style of a container with tracks from outside.
+    pub fn container_with(
+        &self,
+        id: u32,
+        w: Option<f32>,
+        h: Option<f32>,
+        e: &Edges,
+        shared: Option<&Shared>,
+    ) -> Style {
         let st = self.st(id);
         let r = &st.rare;
-        let px = |v: [f32; 4]| taffy::Rect {
+        let [mx, my] = mirrored(st);
+        let px = |mut v: [f32; 4]| {
+            swap_sides(&mut v, [mx, my]);
+            taffy::Rect {
             top: Lp::length(v[0]),
             right: Lp::length(v[1]),
             bottom: Lp::length(v[2]),
             left: Lp::length(v[3]),
+            }
         };
         let mut s = Style {
             padding: px(e.padding),
@@ -484,10 +606,10 @@ impl<'a> Engine<'a> {
                 Direction::Ltr => taffy::Direction::Ltr,
                 Direction::Rtl => taffy::Direction::Rtl,
             },
-            align_items: items(r.align_items),
-            justify_items: items(r.justify_items),
-            align_content: content(r.align_content),
-            justify_content: content(r.justify_content),
+            align_items: items(mirror_align(r.align_items, my)),
+            justify_items: items(mirror_align(r.justify_items, mx)),
+            align_content: content(mirror_align(r.align_content, my)),
+            justify_content: content(mirror_align(r.justify_content, mx)),
             gap: taffy::Size {
                 width: lp(&r.column_gap, w),
                 height: lp(&r.row_gap, h),
@@ -502,14 +624,32 @@ impl<'a> Engine<'a> {
                 FlexWrap::Nowrap => taffy::FlexWrap::NoWrap,
                 FlexWrap::Wrap => taffy::FlexWrap::Wrap,
                 FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
+                FlexWrap::Balance => taffy::FlexWrap::Balance,
+                FlexWrap::BalanceReverse => taffy::FlexWrap::BalanceReverse,
             },
             ..Style::DEFAULT
         };
         if self.t.b(id).kind == Kind::Grid {
             s.display = taffy::Display::Grid;
-            let (columns, names) = template(&r.grid_template_columns, w);
+            let back = reversed_tracks(st);
+            let (mut columns, mut rows) = (&*r.grid_template_columns, &*r.grid_template_rows);
+            let turned;
+            if let Some(axis) = back {
+                let list = if axis == 0 { &mut columns } else { &mut rows };
+                if !may_stretch(list) {
+                    // Tracks that do not stretch are at the start, unless there
+                    // are too many: then the first ones are what is seen.
+                    let to = if axis == 0 { &mut s.justify_content } else { &mut s.align_content };
+                    if *to == AlignContent::NORMAL {
+                        *to = AlignContent::END.with_safety(AlignmentSafety::Safe);
+                    }
+                }
+                turned = reverse_tracks(list);
+                *list = &turned;
+            }
+            let (columns, names) = template(columns, w);
             (s.grid_template_columns, s.grid_template_column_names) = (columns, names);
-            let (rows, names) = template(&r.grid_template_rows, h);
+            let (rows, names) = template(rows, h);
             (s.grid_template_rows, s.grid_template_row_names) = (rows, names);
             s.grid_auto_columns = r.grid_auto_columns.iter().map(|t| track(t, w)).collect();
             s.grid_auto_rows = r.grid_auto_rows.iter().map(|t| track(t, h)).collect();
@@ -519,6 +659,22 @@ impl<'a> Engine<'a> {
                 (true, false) => taffy::GridAutoFlow::Column,
                 (true, true) => taffy::GridAutoFlow::ColumnDense,
             };
+            if st.layout.display == Display::GridLanes || st.layout.display == Display::InlineGridLanes {
+                s.display = taffy::Display::GridLanes;
+                s.grid_lanes_direction = match crate::subgrid::lanes_are_rows(st) {
+                    true => taffy::GridLanesDirection::Row,
+                    false => taffy::GridLanesDirection::Column,
+                };
+                s.grid_auto_flow = match r.grid_lanes_pack {
+                    GridLanesPack::Normal => taffy::GridAutoFlow::Row,
+                    GridLanesPack::Dense => taffy::GridAutoFlow::RowDense,
+                };
+                s.fit_tolerance = match &r.fit_tolerance {
+                    FitTolerance::Normal => taffy::FitTolerance::length(st.text.font_size),
+                    FitTolerance::Infinite => taffy::FitTolerance::INFINITE,
+                    FitTolerance::Length(v) => taffy::FitTolerance(lp(v, w)),
+                };
+            }
             let cut = |v: u32| v.min(MAX_LINE as u32) as u16;
             s.grid_template_areas = r.grid_template_areas.as_ref().map(|a| GridTemplateAreas {
                 areas: a
@@ -535,13 +691,58 @@ impl<'a> Engine<'a> {
                 row_count: cut(a.rows),
                 column_count: cut(a.columns),
             });
+            if let (Some(axis), Some(a)) = (back, &mut s.grid_template_areas) {
+                let last = 2 + if axis == 0 { a.column_count } else { a.row_count };
+                for k in &mut a.areas {
+                    if axis == 0 {
+                        (k.column_start, k.column_end) = (last - k.column_end, last - k.column_start);
+                    } else {
+                        (k.row_start, k.row_end) = (last - k.row_end, last - k.row_start);
+                    }
+                }
+            }
+            if let Some(shared) = shared {
+                if let Some(a) = &mut s.grid_template_areas {
+                    // No more than there are tracks.
+                    let count = |l: &Option<crate::subgrid::Lines>| {
+                        l.as_ref().map_or(u16::MAX - 1, |l| l.sizes.len() as u16)
+                    };
+                    let (columns, rows) = (count(&shared.columns), count(&shared.rows));
+                    a.column_count = a.column_count.min(columns);
+                    a.row_count = a.row_count.min(rows);
+                    for a in &mut a.areas {
+                        a.column_start = a.column_start.min(columns + 1);
+                        a.column_end = a.column_end.min(columns + 1);
+                        a.row_start = a.row_start.min(rows + 1);
+                        a.row_end = a.row_end.min(rows + 1);
+                    }
+                }
+                if let Some(l) = &shared.columns {
+                    s.grid_template_columns = template_of(&l.sizes);
+                    s.grid_template_column_names = l.names.clone();
+                    s.grid_auto_columns = Vec::new();
+                    s.gap.width = Lp::length(l.gap);
+                    s.justify_content = AlignContent::START;
+                }
+                if let Some(l) = &shared.rows {
+                    s.grid_template_rows = match self.loose {
+                        // As high as its items.
+                        true => l.sizes.iter().map(|_| any_size()).collect(),
+                        false => template_of(&l.sizes),
+                    };
+                    s.grid_template_row_names = l.names.clone();
+                    s.grid_auto_rows = Vec::new();
+                    s.gap.height = Lp::length(l.gap);
+                    s.align_content = AlignContent::START;
+                }
+            }
         } else {
             s.display = taffy::Display::Flex;
         }
         s
     }
 
-    fn item_style(&mut self, id: u32, grid: bool, w: Option<f32>, h: Option<f32>) -> Style {
+    pub fn item_style(&mut self, id: u32, grid: bool, w: Option<f32>, h: Option<f32>) -> Style {
         let st = self.st(id);
         let b = *self.t.b(id);
         let (l, r) = (&*st.layout, &*st.rare);
@@ -678,6 +879,18 @@ impl<'a> Engine<'a> {
             ..Style::DEFAULT
         };
         if grid {
+            let [mx, my] = match b.parent {
+                NONE => [false; 2],
+                p => mirrored(self.st(p)),
+            };
+            if mx {
+                std::mem::swap(&mut s.margin.left, &mut s.margin.right);
+                s.justify_self = align(mirror_align(r.justify_self, true));
+            }
+            if my {
+                std::mem::swap(&mut s.margin.top, &mut s.margin.bottom);
+                s.align_self = align(mirror_align(r.align_self, true));
+            }
             s.grid_row = Line {
                 start: placement(&r.grid_row_start),
                 end: placement(&r.grid_row_end),
@@ -686,6 +899,13 @@ impl<'a> Engine<'a> {
                 start: placement(&r.grid_column_start),
                 end: placement(&r.grid_column_end),
             };
+            if mx || my {
+                match reversed_tracks(self.st(b.parent)) {
+                    Some(0) => s.grid_column = reverse_lines(s.grid_column),
+                    Some(_) => s.grid_row = reverse_lines(s.grid_row),
+                    None => {}
+                }
+            }
         } else {
             s.flex_basis = match &r.flex_basis {
                 FlexBasis::Auto => Dimension::auto(),
@@ -754,11 +974,23 @@ impl<'a> Engine<'a> {
             }
         }
         let mut items = Items::default();
+        let loose = std::mem::take(&mut self.loose);
+        let mut odd = false;
+        let cross = if grid { None } else { self.flex_cross_axis(id) };
         for &c in &list {
-            items.push(c, self.item_style(c, grid, Some(cw), ch));
-        }
-        if grid {
-            settle_rows(&style, &mut items);
+            odd |= !loose
+                && match cross {
+                    None => grid && self.odd_baseline(c),
+                    Some(axis) => self.odd_flex_baseline(c, axis),
+                };
+            let mut s = self.item_style(c, grid, Some(cw), ch);
+            if loose {
+                s.align_self = Some(AlignItems::START);
+            }
+            if grid && self.takes(c) != [false; 2] {
+                self.subgrid_span(c, &mut s);
+            }
+            items.push(c, s);
         }
         let input = LayoutInput {
             // Only this gives baselines.
@@ -786,18 +1018,39 @@ impl<'a> Engine<'a> {
                 end: false,
             },
         };
+        let mut lead = None;
+        if grid {
+            if odd {
+                lead = self.align_odd(id, &style, &mut items, input, false);
+            }
+            let _ = self.prepare_subgrids(id, &mut style, &mut items, input, false);
+            settle_rows(&style, &mut items);
+        } else if let Some(axis) = cross.filter(|_| odd) {
+            lead = self.align_odd_flex(id, axis, &style, &mut items, input);
+        }
         let dry = std::mem::replace(&mut self.dry, !full);
         let out = self.run_taffy(id, style, items, grid, input);
         self.dry = dry;
+        let mut first = out.baselines.first.map(finite);
+        if let Some((c, distance)) = lead {
+            first = Some(self.t.b(c).y + distance);
+        }
+        let [mx, my] = mirrored(self.st(id));
         if full {
             let cb = Cb { w: cw, h: ch };
+            let high = finite(out.size.height);
+            for &c in list.iter().filter(|_| mx || my) {
+                let b = self.t.m(c);
+                b.x = if mx { w - b.x - b.w } else { b.x };
+                b.y = if my { high - b.y - b.h } else { b.y };
+            }
             for c in list {
                 self.offset_relative(c, cb);
             }
         }
         Laid {
             h: finite(out.size.height),
-            first: out.baselines.first.map(finite),
+            first,
             last: out.baselines.last.or(out.baselines.first).map(finite),
             ..Default::default()
         }
@@ -811,20 +1064,52 @@ impl<'a> Engine<'a> {
         grid: bool,
         input: LayoutInput,
     ) -> LayoutOutput {
+        self.compute(id, style, items, grid, input, None).0
+    }
+
+    /// Computes a grid only to find out where its items and tracks are.
+    pub fn capture(&mut self, id: u32, style: Style, items: Items, input: LayoutInput) -> Found {
+        let dry = std::mem::replace(&mut self.dry, true);
+        let found = Some(Found::default());
+        let out = self.compute(id, style, items, true, input, found).1;
+        self.dry = dry;
+        out.unwrap_or_default()
+    }
+
+    /// Runs `taffy` on a flex container for the sizes of its items.
+    pub fn measure_flex(&mut self, id: u32, style: Style, items: Items, input: LayoutInput) {
+        let dry = std::mem::replace(&mut self.dry, true);
+        self.compute(id, style, items, false, input, None);
+        self.dry = dry;
+    }
+
+    fn compute(
+        &mut self,
+        id: u32,
+        style: Style,
+        items: Items,
+        grid: bool,
+        input: LayoutInput,
+        found: Option<Found>,
+    ) -> (LayoutOutput, Option<Found>) {
         self.probing += 1;
         let mut c = Container {
             engine: self,
             id,
             style,
             items,
+            found,
         };
-        let out = if grid {
+        let out = if grid && c.style.display == taffy::Display::GridLanes {
+            taffy::compute_grid_lanes_layout(&mut c, node(0), input)
+        } else if grid {
             taffy::compute_grid_layout(&mut c, node(0), input)
         } else {
             taffy::compute_flexbox_layout(&mut c, node(0), input)
         };
+        let found = c.found;
         self.probing -= 1;
-        out
+        (out, found)
     }
 
     /// Sizes an item, and with `PerformLayout` places what is inside.
@@ -908,8 +1193,30 @@ impl<'a> Engine<'a> {
             self.tried += 1;
             let style = self.container_style(id, None, None, &e);
             let mut items = Items::default();
+            let mut odd = false;
             for &c in &list {
-                items.push(c, self.item_style(c, true, None, None));
+                odd |= self.odd_baseline(c);
+                let mut s = self.item_style(c, true, None, None);
+                if self.takes(c) != [false; 2] {
+                    self.subgrid_span(c, &mut s);
+                }
+                items.push(c, s);
+            }
+            let mut style = style;
+            let input = LayoutInput {
+                axis: RequestedAxis::Both,
+                available_space: taffy::Size {
+                    width: AvailableSpace::MaxContent,
+                    height: AvailableSpace::MaxContent,
+                },
+                ..LayoutInput::HIDDEN
+            };
+            if odd {
+                self.align_odd(id, &style, &mut items, input, true);
+            }
+            if self.prepare_subgrids(id, &mut style, &mut items, input, true) {
+                // Its boxes have moved.
+                self.forget(id);
             }
             let mut size = |space: AvailableSpace| {
                 let input = LayoutInput {

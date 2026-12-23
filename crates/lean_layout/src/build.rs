@@ -648,14 +648,20 @@ pub fn percent_height(st: &ComputedStyle) -> bool {
 }
 
 fn has_side_edges(st: &ComputedStyle) -> bool {
+    has_edge(st, true) || has_edge(st, false)
+}
+
+/// Whether the beginning or end of an inline box takes space.
+fn has_edge(st: &ComputedStyle, start: bool) -> bool {
     let zero = LengthOrAuto::Length(LengthPercentage::ZERO);
     let (l, v) = (&*st.layout, &*st.visual);
-    v.border_left_width > 0.0
-        || v.border_right_width > 0.0
-        || l.padding_left != LengthPercentage::ZERO
-        || l.padding_right != LengthPercentage::ZERO
-        || l.margin_left != zero
-        || l.margin_right != zero
+    if start == (st.text.direction == lean_style::Direction::Ltr) {
+        v.border_left_width > 0.0 || l.padding_left != LengthPercentage::ZERO || l.margin_left != zero
+    } else {
+        v.border_right_width > 0.0
+            || l.padding_right != LengthPercentage::ZERO
+            || l.margin_right != zero
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -1752,11 +1758,7 @@ impl<'a> Builder<'a> {
     /// Whether a box below context `b`, reached through anonymous ones only,
     /// takes a table part.
     fn outer_takes(&self, b: usize, class: Class) -> bool {
-        for c in self.ctx[..b]
-            .iter()
-            .rev()
-            .filter(|c| c.kind != Kind::Inline)
-        {
+        for c in self.ctx[..b].iter().rev() {
             if accepts(c.kind, class) {
                 return true;
             }
@@ -1781,6 +1783,11 @@ impl<'a> Builder<'a> {
             if part {
                 if accepts(kind, class) {
                     return b;
+                }
+                if anon && kind == Kind::Table && self.outer_takes(b, class) {
+                    // A cell after other content of a row is a cell of that row.
+                    self.close_at(b);
+                    continue;
                 }
                 if tableish && (!anon || kind == Kind::Table) {
                     let wrap = match (kind, class) {
@@ -1855,6 +1862,27 @@ impl<'a> Builder<'a> {
                 }
                 self.start_inline(b);
                 return b;
+            }
+            if part && b + 1 < self.ctx.len() {
+                // The table around parts in an inline box is an inline one.
+                self.materialize(b);
+                self.no_letter();
+                let top = self.ctx.len() - 1;
+                self.push_anon(top, Kind::Table);
+                let b = self.base();
+                let table = self.ctx[b].id;
+                self.tree.m(table).flags |= ATOMIC;
+                if let Some(text) = self.ctx[..b].iter_mut().rev().find_map(|c| c.buf.as_mut()) {
+                    text.text.push_str(OBJECT);
+                    text.space = false;
+                }
+                continue;
+            }
+            // The beginning of an inline box stays in front of the block.
+            let begins = |c: &Ctx| c.id == NONE && !c.split && has_edge(&self.styles[c.style as usize], true);
+            if self.ctx[b + 1..].iter().any(begins) {
+                self.materialize(b);
+                continue;
             }
             self.suspend(b);
             // Anonymous blocks hold only lines, anonymous cells also blocks.
@@ -1988,10 +2016,14 @@ impl<'a> Builder<'a> {
         }
         let i = self.ctx.len() - 1;
         let c = &self.ctx[i];
-        if c.kind == Kind::Inline && c.id == NONE && !c.split {
+        if c.kind == Kind::Inline && c.id == NONE {
             // Nothing inside, but its edges may take space.
             let st = self.st(c.style);
-            if has_side_edges(&st) || c.node.is_some_and(|n| self.doc.id(n).is_some()) {
+            if c.split {
+                if has_edge(&st, false) {
+                    self.place(Class::Inline);
+                }
+            } else if has_side_edges(&st) || c.node.is_some_and(|n| self.doc.id(n).is_some()) {
                 self.place(Class::Inline);
                 // `place` may have opened an anonymous block below.
             }
@@ -2538,7 +2570,9 @@ pub fn box_kind(st: &ComputedStyle) -> Kind {
     match st.layout.display {
         Display::Inline => Kind::Inline,
         Display::Flex | Display::InlineFlex => Kind::Flex,
-        Display::Grid | Display::InlineGrid => Kind::Grid,
+        Display::Grid | Display::InlineGrid | Display::GridLanes | Display::InlineGridLanes => {
+            Kind::Grid
+        }
         Display::Table | Display::InlineTable => Kind::Table,
         Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => {
             Kind::RowGroup

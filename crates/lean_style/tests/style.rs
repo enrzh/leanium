@@ -536,11 +536,13 @@ fn headings() {
 fn what_is_supported() {
     for (name, value, yes) in [
         ("display", "grid", true),
-        ("display", "grid-lanes", false),
-        ("display", "inline grid-lanes", false),
+        ("display", "grid-lanes", true),
+        ("display", "inline grid-lanes", true),
         ("flex-wrap", "wrap", true),
-        ("flex-wrap", "balance", false),
-        ("flex-flow", "row balance", false),
+        ("flex-wrap", "balance", true),
+        ("flex-wrap", "balance wrap-reverse", true),
+        ("flex-wrap", "balance nowrap", false),
+        ("flex-flow", "row balance", true),
         ("color", "", false),
         ("--x", "", true),
         ("colour", "red", false),
@@ -548,13 +550,14 @@ fn what_is_supported() {
         assert_eq!(supports_property(name, value), yes, "{name}: {value}");
     }
     assert!(supports_condition(
-        "(display: grid) and (not (display: grid-lanes))"
+        "(display: grid) and (not (display: grid-rows))"
     ));
     assert!(supports_condition("display: grid"));
     assert!(supports_condition("selector(:has(a))"));
     assert!(!supports_condition("selector(:frob)"));
     assert!(!supports_condition("("));
     assert!(supports_selector(":heading(1), a:lang('de') > b"));
+    assert!(supports_selector("video:playing") && supports_selector("video:paused"));
     assert!(!supports_selector("a::frob") && !supports_selector("a,") && !supports_selector(""));
     assert!(is_style_rule("a > b { color: red }") && is_style_rule("a{"));
     for bad in [

@@ -272,7 +272,7 @@ keyword_parsers! {
     content_visibility: ContentVisibility, text_orientation: TextOrientation, text_combine_upright: TextCombineUpright, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
-    text_overflow: TextOverflow, flex_direction: FlexDirection, flex_wrap: FlexWrap,
+    text_overflow: TextOverflow, flex_direction: FlexDirection, grid_lanes_pack: GridLanesPack,
     object_fit: ObjectFit, repeat_mode: RepeatMode,
     background_attachment: BackgroundAttachment, background_box: BackgroundBox,
 }
@@ -304,6 +304,9 @@ pub(crate) fn display(input: &mut Parser, _: &Cx) -> Res<Display> {
         _ if has("flow") => [Display::Block, Display::Inline][inline as usize],
         _ if has("flow-root") => [Display::FlowRoot, Display::InlineBlock][inline as usize],
         _ if has("flex") => [Display::Flex, Display::InlineFlex][inline as usize],
+        _ if has("grid-lanes") => {
+            [Display::GridLanes, Display::InlineGridLanes][inline as usize]
+        }
         _ if has("grid") => [Display::Grid, Display::InlineGrid][inline as usize],
         _ if has("table") => [Display::Table, Display::InlineTable][inline as usize],
         _ => return err(),
@@ -3268,12 +3271,46 @@ fn track_items(input: &mut Parser, cx: &Cx, nested: bool) -> Res<List<GridTrack>
     }
 }
 
+/// What follows `subgrid`: `[ <line-names> | repeat(n | auto-fill, <line-names>+) ]*`.
+fn subgrid_lines(input: &mut Parser, cx: &Cx) -> Res<List<GridTrack>> {
+    let mut v = vec![GridTrack::Subgrid];
+    let mut filled = false;
+    loop {
+        if let Ok(names) = input.try_parse(line_names) {
+            v.push(GridTrack::LineNames(names));
+        } else if input
+            .try_parse(|i| i.expect_function_matching("repeat"))
+            .is_ok()
+        {
+            v.push(input.parse_nested_block(|i| {
+                let count = if !filled && try_word(i, "auto-fill") {
+                    filled = true;
+                    GridRepeat::AutoFill
+                } else {
+                    match integer(i, cx)? {
+                        n if n > 0 => GridRepeat::Count(n.min(10_000) as u16),
+                        _ => return err(),
+                    }
+                };
+                i.expect_comma()?;
+                let mut names = vec![GridTrack::LineNames(line_names(i)?)];
+                while let Ok(n) = i.try_parse(line_names) {
+                    names.push(GridTrack::LineNames(n));
+                }
+                Ok(GridTrack::Repeat(count, names.into()))
+            })?);
+        } else {
+            return Ok(v.into());
+        }
+    }
+}
+
 pub(crate) fn grid_template(input: &mut Parser, cx: &Cx) -> Res<List<GridTrack>> {
     if try_word(input, "none") {
         return Ok(List::EMPTY);
     }
     if try_word(input, "subgrid") {
-        return Ok(List::EMPTY);
+        return subgrid_lines(input, cx);
     }
     track_items(input, cx, false)
 }
@@ -3312,6 +3349,66 @@ pub(crate) fn grid_auto_flow(input: &mut Parser, _: &Cx) -> Res<GridAutoFlow> {
     } else {
         err()
     }
+}
+
+/// `nowrap | [ wrap | wrap-reverse ] || balance`.
+pub(crate) fn flex_wrap(input: &mut Parser, _: &Cx) -> Res<FlexWrap> {
+    let word = |i: &mut Parser| {
+        try_ident(i, |s| match FlexWrap::from_keyword(s) {
+            Some(FlexWrap::BalanceReverse) => None,
+            v => v,
+        })
+    };
+    let Some(first) = word(input) else {
+        return err();
+    };
+    if first == FlexWrap::Nowrap {
+        return Ok(first);
+    }
+    let state = input.state();
+    Ok(match (first, word(input)) {
+        (FlexWrap::Balance, Some(FlexWrap::Wrap)) | (FlexWrap::Wrap, Some(FlexWrap::Balance)) => {
+            FlexWrap::Balance
+        }
+        (FlexWrap::Balance, Some(FlexWrap::WrapReverse))
+        | (FlexWrap::WrapReverse, Some(FlexWrap::Balance)) => FlexWrap::BalanceReverse,
+        _ => {
+            input.reset(&state);
+            first
+        }
+    })
+}
+
+/// `normal | [ row | column ] [ fill-reverse || track-reverse ]?`.
+pub(crate) fn grid_lanes_direction(input: &mut Parser, _: &Cx) -> Res<GridLanesDirection> {
+    let mut out = GridLanesDirection::default();
+    if try_word(input, "normal") {
+        return Ok(out);
+    }
+    out.rows = match () {
+        _ if try_word(input, "row") => Some(true),
+        _ if try_word(input, "column") => Some(false),
+        _ => return err(),
+    };
+    loop {
+        if !out.fill_reverse && try_word(input, "fill-reverse") {
+            out.fill_reverse = true;
+        } else if !out.track_reverse && try_word(input, "track-reverse") {
+            out.track_reverse = true;
+        } else {
+            return Ok(out);
+        }
+    }
+}
+
+pub(crate) fn fit_tolerance(input: &mut Parser, cx: &Cx) -> Res<FitTolerance> {
+    if try_word(input, "normal") {
+        return Ok(FitTolerance::Normal);
+    }
+    if try_word(input, "infinite") {
+        return Ok(FitTolerance::Infinite);
+    }
+    positive(input, cx).map(FitTolerance::Length)
 }
 
 /// Builds the areas from one string per row.

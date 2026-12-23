@@ -155,6 +155,8 @@ keywords! {
         InlineFlex = "inline-flex" | "-webkit-inline-flex",
         Grid = "grid",
         InlineGrid = "inline-grid",
+        GridLanes = "grid-lanes",
+        InlineGridLanes = "inline-grid-lanes",
         Table = "table",
         InlineTable = "inline-table",
         TableRowGroup = "table-row-group",
@@ -255,12 +257,15 @@ keywords! {
     /// `flex-direction`.
     FlexDirection { Row = "row", RowReverse = "row-reverse", Column = "column", ColumnReverse = "column-reverse", }
     /// `flex-wrap`.
-    FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse", }
+    FlexWrap { Nowrap = "nowrap", Wrap = "wrap", WrapReverse = "wrap-reverse",
+        Balance = "balance", BalanceReverse = "wrap-reverse balance", }
+    /// `grid-lanes-pack`.
+    GridLanesPack { Normal = "normal", Dense = "dense", }
     /// Values of the `align-*` and `justify-*` properties. `Auto` occurs only
     /// for `*-self`, the `Space*` values only for `*-content`.
     Align {
         Auto = "auto", Normal = "normal", Stretch = "stretch", Start = "start", End = "end",
-        FlexStart = "flex-start", FlexEnd = "flex-end", SelfStart = "self-start", SelfEnd = "self-end",
+        FlexStart = "flex-start" | "flow-start", FlexEnd = "flex-end" | "flow-end", SelfStart = "self-start", SelfEnd = "self-end",
         Center = "center", Left = "left", Right = "right", Baseline = "baseline", LastBaseline = "last baseline",
         SpaceBetween = "space-between", SpaceAround = "space-around", SpaceEvenly = "space-evenly",
         SafeStart = "safe start", SafeEnd = "safe end", SafeFlexStart = "safe flex-start",
@@ -366,7 +371,7 @@ impl Display {
         use Display::*;
         matches!(
             self,
-            Inline | InlineBlock | InlineFlex | InlineGrid | InlineTable
+            Inline | InlineBlock | InlineFlex | InlineGrid | InlineGridLanes | InlineTable
         )
     }
 
@@ -378,6 +383,7 @@ impl Display {
             | TableRow | TableCell | TableColumnGroup | TableColumn | TableCaption => Block,
             InlineFlex => Flex,
             InlineGrid => Grid,
+            InlineGridLanes => GridLanes,
             InlineTable => Table,
             other => other,
         }
@@ -385,7 +391,10 @@ impl Display {
 
     pub(crate) fn blockifies_children(self) -> bool {
         use Display::*;
-        matches!(self, Flex | InlineFlex | Grid | InlineGrid)
+        matches!(
+            self,
+            Flex | InlineFlex | Grid | InlineGrid | GridLanes | InlineGridLanes
+        )
     }
 }
 
@@ -1167,6 +1176,9 @@ pub enum GridTrack {
     LineNames(Rc<[Rc<str>]>),
     /// `repeat(count, ...)`; the inner list has no nested repeats.
     Repeat(GridRepeat, List<GridTrack>),
+    /// `subgrid`: the tracks of the grid around this one. Only at the start
+    /// of a list; names of lines may follow, also inside of a `repeat()`.
+    Subgrid,
 }
 
 /// The count of a `repeat()`.
@@ -1210,6 +1222,29 @@ pub struct GridAutoFlow {
     pub dense: bool,
 }
 
+/// `grid-lanes-direction` (CSS Grid 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GridLanesDirection {
+    /// `row` or `column`: the axis that has tracks. `None` is `normal`.
+    pub rows: Option<bool>,
+    /// `fill-reverse`: items stack up from the end.
+    pub fill_reverse: bool,
+    /// `track-reverse`: the first track is at the end.
+    pub track_reverse: bool,
+}
+
+/// `fit-tolerance`: how much further along than the shortest track others may
+/// be and still take the next item.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FitTolerance {
+    /// `normal`: 1em.
+    Normal,
+    /// Items go to the tracks in their order.
+    Infinite,
+    /// A length or a percentage of the container in the axis of the tracks.
+    Length(LengthPercentage),
+}
+
 /// `grid-row-start` and friends.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum GridLine {
@@ -1238,6 +1273,7 @@ pub struct Sides<T> {
 
 summary_fields!(
     FlexBasis,
+    FitTolerance,
     VerticalAlign,
     LineHeight,
     BackgroundSize,
@@ -1260,6 +1296,7 @@ hash_fields!(
     TextDecorationLine,
     CounterChange,
     GridAutoFlow,
+    GridLanesDirection,
     GridLine,
     SnapType,
     SnapAlign

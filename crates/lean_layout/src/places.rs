@@ -4,6 +4,7 @@ use lean_dom::{Document, NodeId};
 use lean_paint::{Affine, FontContext, Rect};
 use lean_style::{Display, Float, Position, StyleMap};
 
+use crate::boxes::Tracks;
 use crate::boxes::{self, Kind, NONE};
 use crate::finish::page_transform;
 use crate::turn::{is_inner, Turn};
@@ -92,11 +93,33 @@ impl LayoutResult {
                 return None;
             }
         }
+        if let Some(shared) = self.tree.shared.get(&id) {
+            let st = &self.styles[self.tree.b(id).style as usize];
+            if let Some(text) = crate::subgrid::template_text(shared, st, rows) {
+                return Some(text);
+            }
+        }
         let tracks = self.tree.grids.get(&id)?;
-        Some(match rows {
-            true => tracks.grid_template_rows(1.0),
-            false => tracks.grid_template_columns(1.0),
-        })
+        let text = match (&**tracks, rows) {
+            (Tracks::Grid(t), true) => t.grid_template_rows(1.0),
+            (Tracks::Grid(t), false) => t.grid_template_columns(1.0),
+            (Tracks::Lanes(t), true) => t.grid_template_rows(1.0),
+            (Tracks::Lanes(t), false) => t.grid_template_columns(1.0),
+        };
+        let st = &self.styles[self.tree.b(id).style as usize];
+        if crate::subgrid::reversed_tracks(st) != Some(rows as usize) {
+            return Some(text);
+        }
+        // Names of one line stay together.
+        let mut inside = false;
+        let mut parts: Vec<&str> = text
+            .split(|c| {
+                inside = c == '[' || inside && c != ']';
+                c == ' ' && !inside
+            })
+            .collect();
+        parts.reverse();
+        Some(parts.join(" "))
     }
 
     fn around(&self, boxes: impl Iterator<Item = u32>) -> Option<Rect> {

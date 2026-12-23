@@ -99,11 +99,19 @@ struct Open {
 enum Part {
     Text,
     Space,
+    /// Margin, border and padding at one end of an inline box.
+    Edge,
     Atom,
     Box,
     Abs,
     Skip,
 }
+
+/// In `Entry::b` of a box: it begins on this line. Once the line is in visual
+/// order: its left edge is here.
+const STARTS: u32 = 2;
+/// In `Entry::b` of a box: it ends on this line, or its right edge is here.
+const ENDS: u32 = 1;
 
 /// Something placed on the current line.
 #[derive(Clone, Copy, Debug)]
@@ -116,8 +124,8 @@ struct Entry {
     fresh: bool,
     group: u16,
     id: u32,
-    /// Text range. For boxes the entry after their last one, and 1 if the
-    /// box ends on this line.
+    /// Text range. For boxes the entry after their last one, and [`STARTS`]
+    /// and [`ENDS`].
     a: u32,
     b: u32,
     x: f32,
@@ -400,7 +408,7 @@ impl Engine<'_> {
                 let w = if p.has(NO_END) {
                     0.0
                 } else {
-                    self.edge(parent, basis, s.rtl)
+                    self.edge(parent, basis, self.is_rtl(parent))
                 };
                 s.items.push(Item {
                     is: Is::Close,
@@ -450,11 +458,12 @@ impl Engine<'_> {
             }
             match k.kind {
                 Kind::Inline => {
+                    s.bidi |= self.is_rtl(at);
                     item.is = Is::Open;
                     item.w = if k.has(NO_START) {
                         0.0
                     } else {
-                        self.edge(at, basis, !s.rtl)
+                        self.edge(at, basis, !self.is_rtl(at))
                     };
                     s.items.push(item);
                     if item.w != 0.0 {
@@ -617,6 +626,11 @@ impl Engine<'_> {
             s.breaks.sort_unstable_by_key(|b| (b.0, !b.1));
             s.breaks.dedup_by_key(|b| b.0);
         }
+    }
+
+    /// Whether an inline box begins on its right side.
+    fn is_rtl(&self, id: u32) -> bool {
+        self.st(id).text.direction == Direction::Rtl
     }
 
     /// Margin, border and padding on one side of an inline box.
@@ -1529,14 +1543,14 @@ impl Engine<'_> {
                     s.open.push(n);
                     if k.w != 0.0 {
                         solid = true;
-                        s.entries.push(space_entry(k.level, pen, k.w));
+                        s.entries.push(edge_entry(k.level, pen, k.w));
                         pen += k.w;
                     }
                 }
                 Is::Close => {
                     if k.w != 0.0 {
                         solid = true;
-                        s.entries.push(space_entry(k.level, pen, k.w));
+                        s.entries.push(edge_entry(k.level, pen, k.w));
                         pen += k.w;
                     }
                     s.open.pop();
@@ -1545,7 +1559,7 @@ impl Engine<'_> {
                     if let Some(e) = s.entries.get_mut(o.entry as usize) {
                         e.w = pen - e.x;
                         e.a = n;
-                        e.b = 1;
+                        e.b |= ENDS;
                     }
                 }
                 Is::Abs => s.entries.push(Entry {
@@ -1611,7 +1625,8 @@ impl Engine<'_> {
         // Horizontal placement.
         let room = r - l;
         if s.bidi {
-            reorder(&mut s.entries);
+            let rtl = |id: u32| self.st(id).text.direction == Direction::Rtl;
+            reorder(&mut s.entries, rtl);
         } else if (cx.ellipsis && pen > room + 0.5) || how == End::Clamped {
             self.cut(cx, s, base, room, &mut pen);
         }
@@ -1687,7 +1702,7 @@ impl Engine<'_> {
                     let b = self.t.m(e.id);
                     (b.x, b.y) = (x, fl.y - cx.top);
                 }
-                Part::Space | Part::Skip => {}
+                Part::Space | Part::Edge | Part::Skip => {}
             }
         }
         s.lines.push(Line {
@@ -1708,8 +1723,13 @@ impl Engine<'_> {
         let edges = self.edges(e.id, cw);
         let m = self.margins(e.id, cw);
         let b = *self.t.b(e.id);
-        let starts = e.fresh && !b.has(NO_START);
-        let ends = e.b == 1 && !b.has(NO_END);
+        // Pieces of a split box have no edges between them.
+        let (no_left, no_right) = match self.is_rtl(e.id) {
+            false => (NO_START, NO_END),
+            true => (NO_END, NO_START),
+        };
+        let starts = e.b & STARTS != 0 && !b.has(no_left);
+        let ends = e.b & ENDS != 0 && !b.has(no_right);
         let (mut x, mut w) = (x, e.w);
         if starts {
             x += m[3];
@@ -1934,12 +1954,20 @@ fn box_entry(o: &Open, x: f32, fresh: bool) -> Entry {
         fresh,
         group: o.group,
         id: o.id,
+        b: if fresh { STARTS } else { 0 },
         x,
         y: o.shift - o.font.ascent,
         h: o.font.ascent + o.font.descent,
         dx: o.dx,
         dy: o.dy,
         ..Entry::NEW
+    }
+}
+
+fn edge_entry(level: u8, x: f32, w: f32) -> Entry {
+    Entry {
+        part: Part::Edge,
+        ..space_entry(level, x, w)
     }
 }
 
@@ -2003,35 +2031,176 @@ fn vertical(
     (shift, parent.group)
 }
 
-/// Puts the pieces of a line into visual order.
-fn reorder(entries: &mut [Entry]) {
-    let moves = |e: &Entry| matches!(e.part, Part::Text | Part::Space | Part::Atom);
-    let placed = |e: &Entry| moves(e) || e.part == Part::Abs;
-    let at: Vec<usize> = (0..entries.len())
-        .filter(|&i| placed(&entries[i]))
+/// Puts the pieces of a line into visual order. Boxes whose content is not
+/// together any more become several pieces, and their edges are at the outer
+/// ends of those (CSS 2.2 section 8.6).
+fn reorder(entries: &mut Vec<Entry>, rtl: impl Fn(u32) -> bool) {
+    let count = entries.len();
+    // The box around each entry, and the edges of boxes: left and right.
+    let mut around = vec![NONE; count];
+    let mut edges = vec![(0.0f32, 0.0f32); count];
+    let mut empty = vec![false; count];
+    let mut open: Vec<usize> = Vec::new();
+    let mut boxes = false;
+    for i in 0..count {
+        while open.last().is_some_and(|b| entries[*b].a as usize <= i) {
+            open.pop();
+        }
+        around[i] = open.last().map_or(NONE, |b| *b as u32);
+        match entries[i].part {
+            Part::Box => {
+                boxes = true;
+                empty[i] = true;
+                open.push(i);
+            }
+            Part::Edge => {
+                if let Some(&b) = open.last() {
+                    let first = i == b + 1 && entries[b].b & STARTS != 0 && edges[b] == (0.0, 0.0);
+                    match first != rtl(entries[b].id) {
+                        true => edges[b].0 = entries[i].w,
+                        false => edges[b].1 = entries[i].w,
+                    }
+                }
+            }
+            Part::Text | Part::Space | Part::Atom => {
+                open.iter().for_each(|b| empty[*b] = false);
+            }
+            _ => {}
+        }
+    }
+    // A box without content stands for itself.
+    let inside_empty = |i: usize| around[i] != NONE && empty[around[i] as usize];
+    let at: Vec<usize> = (0..count)
+        .filter(|&i| match entries[i].part {
+            Part::Text | Part::Space | Part::Atom | Part::Abs => true,
+            Part::Box => empty[i] && !inside_empty(i),
+            _ => false,
+        })
         .collect();
     let levels: Vec<u8> = at.iter().map(|&i| entries[i].level).collect();
+    let order = visual_order(&levels);
     let mut x = 0.0;
-    for v in visual_order(&levels) {
-        let e = &mut entries[at[v]];
-        e.x = x;
-        x += e.w;
+    if !boxes {
+        for v in order {
+            let e = &mut entries[at[v]];
+            e.x = x;
+            x += e.w;
+        }
+        return;
     }
-    for i in 0..entries.len() {
-        let e = entries[i];
-        if e.part != Part::Box {
+    let chain = |i: usize, out: &mut Vec<u32>| {
+        out.clear();
+        let mut b = around[i];
+        while b != NONE {
+            out.push(b);
+            b = around[b as usize];
+        }
+        out.reverse();
+    };
+    // How many pieces each box has.
+    let (mut now, mut next): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    let mut pieces = vec![0u32; count];
+    let shared = |a: &[u32], b: &[u32]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    for v in &order {
+        if entries[at[*v]].part == Part::Abs {
             continue;
         }
-        let (mut l, mut r) = (f32::INFINITY, f32::NEG_INFINITY);
-        for k in &entries[i + 1..(e.a as usize).max(i + 1)] {
-            if moves(k) {
-                l = l.min(k.x);
-                r = r.max(k.x + k.w);
+        chain(at[*v], &mut next);
+        let same = shared(&now, &next);
+        next[same..].iter().for_each(|b| pieces[*b as usize] += 1);
+        std::mem::swap(&mut now, &mut next);
+    }
+    // Pieces: the box, left and right end, and the edges they have.
+    let mut done: Vec<(u32, f32, f32, u32)> = Vec::new();
+    // Indices in `done` of those that are open.
+    let mut open: Vec<usize> = Vec::new();
+    let mut seen = vec![0u32; count];
+    let flags = |b: usize| match rtl(entries[b].id) {
+        false => entries[b].b,
+        true => (entries[b].b & STARTS) / 2 | (entries[b].b & ENDS) * 2,
+    };
+    let mut close = |done: &mut Vec<(u32, f32, f32, u32)>, k: usize, x: &mut f32| {
+        let p = &mut done[k];
+        let b = p.0 as usize;
+        seen[b] += 1;
+        if seen[b] == pieces[b] {
+            *x += edges[b].1;
+            p.3 |= flags(b) & ENDS;
+        }
+        p.2 = *x;
+    };
+    let mut begun = vec![false; count];
+    let mut placed = vec![0.0f32; count];
+    now.clear();
+    for v in order {
+        let i = at[v];
+        if entries[i].part == Part::Abs {
+            placed[i] = x;
+            continue;
+        }
+        chain(i, &mut next);
+        let same = shared(&now, &next);
+        while open.len() > same {
+            if let Some(k) = open.pop() {
+                close(&mut done, k, &mut x);
             }
         }
-        if l <= r {
-            entries[i].x = l;
-            entries[i].w = r - l;
+        for &b in &next[same..] {
+            let b = b as usize;
+            let mut p = (b as u32, x, x, 0);
+            if !std::mem::replace(&mut begun[b], true) {
+                x += edges[b].0;
+                p.3 = flags(b) & STARTS;
+            }
+            open.push(done.len());
+            done.push(p);
+        }
+        std::mem::swap(&mut now, &mut next);
+        placed[i] = x;
+        if entries[i].part == Part::Box {
+            // It and the boxes inside have nothing but edges.
+            let end = (entries[i].a as usize).max(i + 1).min(count);
+            let inner = (i..end).filter(|k| entries[*k].part == Part::Box);
+            for k in inner {
+                placed[k] = x;
+                x += edges[k].0;
+            }
+            let inner = (i..end).rev().filter(|k| entries[*k].part == Part::Box);
+            for k in inner {
+                x += edges[k].1;
+                done.push((k as u32, placed[k], x, flags(k)));
+            }
+        } else {
+            x += entries[i].w;
         }
     }
+    while let Some(k) = open.pop() {
+        close(&mut done, k, &mut x);
+    }
+    done.sort_by_key(|p| p.0);
+    let mut out = Vec::with_capacity(count + 4);
+    let mut p = 0;
+    for (i, e) in entries.iter().enumerate() {
+        if e.part != Part::Box {
+            out.push(Entry { x: placed[i], ..*e });
+            continue;
+        }
+        let mut fresh = e.fresh;
+        while let Some(&(b, l, r, edges)) = done.get(p).filter(|d| d.0 as usize <= i) {
+            p += 1;
+            if b as usize == i {
+                let (a, b) = (0, edges);
+                out.push(Entry {
+                    fresh,
+                    a,
+                    b,
+                    x: l,
+                    w: r - l,
+                    ..*e
+                });
+                fresh = false;
+            }
+        }
+    }
+    *entries = out;
 }

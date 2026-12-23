@@ -266,7 +266,11 @@ impl TextCache {
             drop = ascent - above;
             (ascent, descent) = (above, content - above);
         }
-        let above = ascent + ((line - content) / 2.0).floor();
+        let above = match letters {
+            Letters::Along => ascent + ((line - content) / 2.0).floor(),
+            // The middle of the letters is that of the line, rounded once.
+            _ => (line / 2.0).floor(),
+        };
         let options = ShapeOptions {
             orientation: match letters {
                 Letters::Upright => Orientation::Upright,

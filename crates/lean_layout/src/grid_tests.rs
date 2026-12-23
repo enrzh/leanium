@@ -168,3 +168,154 @@ fn percentages_of_heights_look_through_anonymous_boxes() {
         assert_eq!(h(outer, "<span>", "display:block"), 200.0, "{outer}");
     }
 }
+
+/// The box `x` in a page with this in its body.
+fn at(html: &str) -> [f32; 4] {
+    page(html, 0.0).at("x")
+}
+
+#[test]
+fn subgrids_take_tracks() {
+    let sub = |css: &str, items: &str| {
+        at(&format!(
+            "<div style='display:grid;grid:30px 40px/50px 60px 70px;gap:10px;width:300px'>\
+             <div style='display:grid;grid:subgrid/subgrid;grid-area:1/2/3/4;{css}'>{items}</div></div>"
+        ))
+    };
+    let last = "<div id=x style='grid-area:2/2'></div>";
+    assert_eq!(sub("", last), [130.0, 40.0, 70.0, 40.0]);
+    // Its edges are in the first and last track.
+    assert_eq!(sub("padding:3px;border:1px solid", last), [130.0, 40.0, 66.0, 36.0]);
+    // A gap of its own has its middle where that of the other grid is.
+    assert_eq!(sub("gap:20px", last), [135.0, 45.0, 65.0, 35.0]);
+    assert_eq!(sub("direction:rtl", last), [60.0, 40.0, 60.0, 40.0]);
+    // There are no tracks beyond these.
+    let far = "<div id=x style='grid-column:7'></div>";
+    assert_eq!(sub("", far), [130.0, 0.0, 70.0, 30.0]);
+}
+
+#[test]
+fn items_of_subgrids_size_the_tracks() {
+    let item = "<div style='width:80px;height:25px'></div>";
+    let html = format!(
+        "<div style='display:grid;grid:auto auto/auto auto;justify-content:start;align-content:start'>\
+         <div style='display:grid;grid:subgrid/subgrid;grid-area:1/1/3/3;padding:4px'>{item}</div>\
+         <div id=x style='grid-area:2/2;width:5px;height:5px'></div></div>"
+    );
+    assert_eq!(at(&html), [84.0, 29.0, 5.0, 5.0]);
+}
+
+#[test]
+fn names_of_lines_from_both_grids() {
+    let html = |line: &str| {
+        format!(
+            "<div style='display:grid;grid-template-columns:10px [a] 20px [b] 30px [c] 40px'>\
+             <div style='display:grid;grid-column:2/5;grid-template-columns:subgrid [] [d]'>\
+             <div id=x style='grid-column:{line}'></div></div></div>"
+        )
+    };
+    for (line, x) in [("a", 10.0), ("b", 30.0), ("d", 30.0), ("c", 60.0)] {
+        assert_eq!(at(&html(line))[0], x, "{line}");
+    }
+}
+
+#[test]
+fn lanes_put_items_where_there_is_room() {
+    let html = "<div style='display:grid-lanes;grid-template-columns:50px 60px;gap:5px'>\
+                <div style='height:40px'></div><div style='height:10px'></div><div id=x style='height:7px'></div></div>";
+    assert_eq!(at(html), [55.0, 15.0, 60.0, 7.0]);
+}
+
+/// Whether there are vertical lines elsewhere makes no difference.
+#[test]
+fn areas_of_boxes_deeper_in_a_grid() {
+    let html = "<div style='display:grid;position:relative;grid:20px 30px/40px 50px;width:200px'>\
+         <div style='padding:3px'><b id=x style='position:absolute;grid-area:2/2/3/3;inset:0'></b></div></div>";
+    let plain = at(html);
+    assert_eq!(plain, [40.0, 20.0, 50.0, 30.0]);
+    assert_eq!(at(&format!("{html}<p style='writing-mode:vertical-rl'>")), plain);
+}
+
+#[test]
+fn lanes_run_backwards() {
+    let of = |more: &str, item: &str| {
+        at(&format!(
+            "<div style='display:grid-lanes;grid-template-columns:50px 60px;width:200px;height:100px;\
+             padding:1px 2px 3px 4px;grid-lanes-direction:column {more}'>\
+             <div id=x style='height:20px;margin:5px 6px 7px 8px;{item}'></div></div>"
+        ))
+    };
+    assert_eq!(of("", ""), [12.0, 6.0, 36.0, 20.0]);
+    // From the lower edge up.
+    assert_eq!(of("fill-reverse", ""), [12.0, 74.0, 36.0, 20.0]);
+    // The last track comes first. All are where they were, and so is `start`.
+    assert_eq!(of("track-reverse", ""), [62.0, 6.0, 46.0, 20.0]);
+    assert_eq!(of("track-reverse", "width:10px;justify-self:start"), [62.0, 6.0, 10.0, 20.0]);
+    assert_eq!(of("track-reverse", "width:10px;justify-self:flow-start"), [98.0, 6.0, 10.0, 20.0]);
+    assert_eq!(of("track-reverse", "grid-column:1"), [12.0, 6.0, 36.0, 20.0]);
+}
+
+#[test]
+fn last_baselines_and_those_along_rows() {
+    let line = "<i style='display:inline-block;width:10px;height:10px'></i>";
+    let two = format!("{line}<br>{line}");
+    let html = format!(
+        "<div style='display:grid;line-height:0;grid:100px/100px 100px;align-items:last baseline'>\
+         <div id=x>{line}</div><div style='padding-bottom:20px'>{two}</div></div>"
+    );
+    assert_eq!(at(&html)[1], 70.0);
+    // The item with vertical lines has room before its first one.
+    let html = format!(
+        "<div style='display:grid;grid:20px 100px/100px;justify-items:baseline'>\
+         <div id=x style='width:10px'></div>\
+         <div style='writing-mode:vertical-lr;text-orientation:sideways;line-height:0;padding-left:20px'>\
+         {line}</div></div>"
+    );
+    assert_eq!(at(&html)[0], 20.0);
+}
+
+#[test]
+fn baselines_in_flex_containers() {
+    let line = "<i style='display:inline-block;width:10px;height:10px'></i>";
+    let of = |align: &str, x: &str, other: &str| {
+        at(&format!(
+            "<div style='display:flex;line-height:0;height:100px;align-items:{align}'>\
+             <div id=x>{x}</div><div style='{other}</div></div>"
+        ))[1]
+    };
+    // The last lines are on one line, which is as low as it can be.
+    let padded = format!("padding-bottom:20px'>{line}<br>{line}");
+    assert_eq!(of("last baseline", line, &padded), 70.0);
+    // The baseline of an item without any is its lower edge, also if its own
+    // lines are vertical.
+    let empty = "writing-mode:vertical-rl;width:40px;height:40px'>";
+    assert_eq!(of("baseline", line, empty), 30.0);
+}
+
+/// The middle of vertical lines is that of their height, whatever the font.
+#[test]
+fn baselines_in_the_middle_of_vertical_lines() {
+    let html = "<div style='display:flex;align-items:last baseline;width:200px;writing-mode:vertical-rl'>\
+         <div style='margin-left:20px;padding-left:20px;font-size:20px;line-height:20px;\
+         align-self:first baseline;writing-mode:vertical-lr'>a<br>b</div>\
+         <div id=x style='font-size:30px;line-height:30px'>a<br>b</div></div>";
+    assert_eq!(at(html)[0], 35.0);
+}
+
+/// Gaps of a subgrid that are wider than the tracks take no room from outside.
+#[test]
+fn a_subgrid_with_wide_gaps_is_as_wide_as_its_tracks() {
+    let html = "<div style='display:grid;width:400px;grid-template-columns:repeat(10,1fr)'>\
+         <div style='display:grid;grid-column:1/-1;grid-template-columns:subgrid;gap:100px'>\
+         <p id=x style='margin:0;height:50px;grid-column:1/-1'></p></div></div>";
+    assert_eq!(at(html), [0.0, 0.0, 400.0, 50.0]);
+    let one = html.replace("1/-1'></p>", "2/6'></p>");
+    assert_eq!(at(&one)[0], 90.0);
+}
+
+#[test]
+fn table_parts_in_a_line_get_a_table() {
+    let html = "<span><b style='display:table-cell;width:30px;height:10px'></b>\
+                <b id=x style='display:table-cell;width:30px;height:10px'></b></span>";
+    assert_eq!(at(html), [30.0, 4.0, 30.0, 10.0]);
+}
