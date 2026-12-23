@@ -773,6 +773,8 @@ impl<'a> Update<'a> {
                 let gone = Change::Removed { node, parent };
                 work.push((0, Some((parent, id)), gone));
             } else if self.index().nodes.get(node.index()) == Some(&HOLLOW)
+                // Its former children are not known as such any more.
+                || fresh.contains(&node)
                 || work.iter().filter_map(|w| w.1).any(|(p, id)| {
                     let up = nodes.ancestors(p).chain([p]);
                     id != NONE && up.into_iter().any(|n| n == node)
