@@ -410,7 +410,7 @@ pub(crate) fn load_images(
     page: &Arc<PageSecurity>,
     doc: &Document,
     styles: &StyleMap,
-    known: Option<LayoutResult>,
+    known: Option<&LayoutResult>,
     base: &Url,
     cx: &StyleContext,
     opts: &LoadOptions,
@@ -515,13 +515,14 @@ pub(crate) fn load_images(
         // The other images have no size yet, so this page is rather too short
         // and lets in some more than needed.
         let size = Size::new(cx.viewport.0, cx.viewport.1);
+        let mut own = None;
         let layout = known.unwrap_or_else(|| {
             let context = context.get_or_insert_with(FontContext::new);
-            layout_document(doc, styles, context, &NoImages, size)
+            own.insert(layout_document(doc, styles, context, &NoImages, size))
         });
         let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
         for (node, request) in later {
-            if is_above(doc, &layout, node, bottom) && seen.insert(request.url.to_string()) {
+            if is_above(doc, layout, node, bottom) && seen.insert(request.url.to_string()) {
                 let (asset, job) = image_job(request, opts);
                 submit(&fetcher, asset, job, &mut in_flight, &mut early_in_flight);
             }

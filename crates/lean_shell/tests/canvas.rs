@@ -374,3 +374,30 @@ fn script_measures_what_is_shown() {
         assert_eq!(s.page.errors.len(), 2, "{:?}", s.page.errors);
     }
 }
+
+/// What arrives after script has asked for a layout does not have it made from
+/// scratch, unless it is a font.
+#[test]
+fn script_has_one_full_layout() {
+    let Ok(impact) = std::fs::read("/System/Library/Fonts/Supplemental/Impact.ttf") else { return };
+    let head = "<!doctype html><style>@font-face{font-family:Web;src:url(web.ttf)}.w{font:20px Web}#r{width:60px;height:auto}</style>
+        <div>text</div><div>more text</div><div><img id=i src=a.png></div><img id=r src=b.png width=30 height=20><p id=p>-</p>
+        <script>const out = [], look = () => out.push(i.offsetWidth, r.offsetHeight), say = () => p.textContent = out;";
+    for (class, script, want, full) in [
+        ("", "look(); onload = () => { look(); say() }", "0,40,30,40", 1),
+        ("w", "look(); say()", "0,40", 1),
+        // It changes every line.
+        ("w", "look(); onload = () => { look(); look(); say() }", "0,40,30,40,30,40", 2),
+    ] {
+        let routes = vec![
+            ("/web.ttf", "Content-Type: font/ttf", impact.clone()),
+            ("/a.png", PNG, png(30, 20, [255, 0, 0])),
+            ("/b.png", PNG, png(30, 20, [255, 0, 0])),
+        ];
+        let s = shot(&format!("{}{script}</script>", head.replace("<div>text", &format!("<div class='{class}'>text"))), routes);
+        assert_eq!(s.text(), want, "{script}");
+        let rebuilt = &s.page.scripts.as_ref().unwrap().rebuilt;
+        assert_eq!(rebuilt.iter().map(|r| r.1).sum::<usize>(), full, "{class} {script}: {rebuilt:?}");
+        assert_eq!((s.hits("/a.png"), s.hits("/b.png")), (1, 1));
+    }
+}

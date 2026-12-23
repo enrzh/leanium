@@ -133,6 +133,12 @@ impl Boxes {
         let styled = self.styles.is_some() && self.style_version == version;
         (styled, self.layout.is_some() && self.layout_version == version)
     }
+
+    /// An element has another picture, which the layout has to know.
+    fn arrived(&mut self, node: NodeId) {
+        self.look.arrived(node);
+        self.layout_version = u64::MAX;
+    }
 }
 
 /// Lives in both the host and the script driver.
@@ -696,7 +702,7 @@ impl Services {
             && crate::fonts::needed(doc, styles, &[doc.root()]).into_iter().any(|i| is_new(&faces[i]));
         let base = self.page.security.base(doc);
         if opts.load_images {
-            let mut without = self.without.take();
+            let mut without = self.without.borrow().clone();
             if self.boxes.layout.is_none() {
                 without.extend(crate::shadow::below(doc, doc.root()).filter(|n| doc.tag(*n) == Some(lean_dom::atoms::IMG)));
             }
@@ -705,7 +711,11 @@ impl Services {
                 let is_px = |s: &lean_style::Size| matches!(s, lean_style::Size::Length(lean_style::LengthPercentage::Px(_)));
                 let l = &style.layout;
                 let lazy = doc.attr(node, lean_dom::atoms::LOADING).is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
-                if l.display == lean_style::Display::None || is_px(&l.width) && is_px(&l.height) || lazy {
+                // What the attributes say is what most pictures are. Test suites
+                // look at the others.
+                let sides = usize::from(is_px(&l.width)) + usize::from(is_px(&l.height));
+                let has_ratio = style.rare.aspect_ratio.ratio.is_some() && !self.asks_for_fonts;
+                if l.display == lean_style::Display::None || sides + usize::from(has_ratio && sides > 0) >= 2 || lazy {
                     return false;
                 }
                 images::shown(doc, node, &base, cx).is_some_and(|(url, _)| {
@@ -724,7 +734,7 @@ impl Services {
             &page,
             doc,
             styles,
-            self.boxes.layout.take(),
+            self.boxes.layout.as_ref(),
             &base,
             cx,
             &opts,
@@ -734,15 +744,30 @@ impl Services {
             (self.canvases.clone(), std::mem::take(&mut self.pictures.by_url)),
             &mut self.tried,
         );
+        let has_fonts = !loaded.fonts.borrow().is_empty();
         loaded.register_fonts(&origin, self.fonts.get_or_insert_with(FontContext::new));
         self.pictures.by_url = loaded.by_url;
-        true
+        if has_fonts {
+            // They change every line.
+            self.boxes.layout = None;
+        }
+        if self.boxes.layout.is_none() {
+            return true;
+        }
+        let without = std::mem::take(&mut *self.without.borrow_mut());
+        let (here, still): (HashSet<_>, HashSet<_>) = without.into_iter().partition(|&node| {
+            let shown = images::shown(doc, node, &base, cx).filter(|_| crate::shadow::is_connected(doc, node));
+            shown.is_some_and(|(url, _)| self.pictures.by_url.contains_key(url.as_str()) || self.pictures.by_url.contains_key(&canvas::key(url.as_str(), true)))
+        });
+        *self.without.borrow_mut() = still;
+        here.iter().for_each(|node| self.boxes.arrived(*node));
+        !here.is_empty()
     }
 
     /// The picture of an element has arrived otherwise.
     pub fn show_picture(&mut self, node: NodeId) {
         if self.without.borrow_mut().remove(&node) {
-            self.boxes.layout = None;
+            self.boxes.arrived(node);
         }
     }
 
