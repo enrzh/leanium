@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
@@ -26,7 +26,7 @@ use crate::downloads::Downloads;
 use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
 use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
-use crate::page::{Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
+use crate::page::{PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::scene::Scene;
 use crate::scroll::Scroll;
@@ -59,6 +59,41 @@ const ACTIVATION: Duration = Duration::from_secs(5);
 /// Vertical distance of an arrow key press or wheel notch in CSS px.
 pub const LINE: f32 = 40.0;
 
+/// Asks the user for files, one or several, and waits for the answer. Nothing
+/// comes back if there is none.
+#[derive(Clone)]
+pub struct Chooser(pub Arc<dyn Fn(bool) -> Vec<PathBuf> + Send + Sync>);
+
+impl std::fmt::Debug for Chooser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Chooser")
+    }
+}
+
+impl Chooser {
+    /// The dialog of the system.
+    pub fn of_system() -> Option<Chooser> {
+        // The names end with a character that none can contain.
+        const ONE: &str = "POSIX path of (choose file) & character id 0";
+        const MANY: &str = "set out to \"\"
+repeat with f in (choose file with multiple selections allowed)
+set out to out & POSIX path of f & character id 0
+end repeat
+out";
+        cfg!(target_os = "macos").then(|| {
+            Chooser(Arc::new(|multiple| {
+                let script = if multiple { MANY } else { ONE };
+                let out = std::process::Command::new("/usr/bin/osascript").args(["-e", script]).output();
+                let text = out.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok());
+                let text = text.unwrap_or_default();
+                // The last piece is the end of the line of output.
+                let names = text.rsplit_once('\0').map_or("", |(names, _)| names);
+                names.split('\0').filter(|n| n.starts_with('/')).map(PathBuf::from).collect()
+            }))
+        })
+    }
+}
+
 /// Settings.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -86,6 +121,8 @@ pub struct Options {
     pub profile: Option<Profile>,
     /// Where files are saved. Without a folder there are no downloads.
     pub downloads: Option<PathBuf>,
+    /// Asks the user for files that a form is to send.
+    pub chooser: Option<Chooser>,
 }
 
 impl Default for Options {
@@ -102,6 +139,7 @@ impl Default for Options {
             raster_threads: raster::DEFAULT_THREADS,
             profile: None,
             downloads: None,
+            chooser: None,
         }
     }
 }
@@ -445,6 +483,8 @@ pub struct Browser {
     size: (u32, u32),
     scale: f32,
     tiles: Tiles,
+    /// What the user chooses at the moment.
+    choosing: Option<Arc<Mutex<Option<(PageId, u64, Vec<PathBuf>)>>>>,
     downloads: Downloads,
     /// The list of them is open.
     listing: bool,
@@ -564,6 +604,7 @@ impl Browser {
         let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, pages: Arc::default() };
         let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut b = Browser {
+            choosing: None,
             downloads,
             listing: false,
             options,
@@ -1177,6 +1218,34 @@ impl Browser {
         });
     }
 
+    /// Asks the user for files, if no other page does at the moment. That takes
+    /// time, so it is not done here.
+    fn choose_files(&mut self, page: Option<PageId>, ask: u64, multiple: bool) {
+        let (Some(page), Some(chooser)) = (page, self.options.chooser.clone()) else { return };
+        if self.choosing.as_ref().is_some_and(|c| Arc::strong_count(c) > 1) {
+            return;
+        }
+        let answer = Arc::new(Mutex::new(None));
+        self.choosing = Some(answer.clone());
+        let waker = self.waker.clone();
+        let _ = std::thread::Builder::new().name("chooser".into()).spawn(move || {
+            let paths = (chooser.0)(multiple);
+            *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some((page, ask, paths));
+            drop(answer);
+            waker();
+        });
+    }
+
+    /// Hands over what the user has chosen, to the page that has asked only.
+    fn hand_files(&mut self) {
+        let Some(c) = &self.choosing else { return };
+        let Some((page, ask, paths)) = c.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        self.choosing = None;
+        if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == page) {
+            s.page.send(Command::Files { ask, paths });
+        }
+    }
+
     /// The files that are being saved.
     pub fn downloads(&mut self) -> &mut Downloads {
         &mut self.downloads
@@ -1247,6 +1316,7 @@ impl Browser {
 
     /// Handles what pages reported and every timer that is due.
     pub fn update(&mut self, now: Instant) {
+        self.hand_files();
         // Before the inbox, so that all events of these commands are in it.
         let done = self.shown().map(|s| (s.page.id, s.page.done()));
         let events: VecDeque<_> =
@@ -1535,6 +1605,10 @@ impl Browser {
                 live.marked = p.as_ref().and_then(|p| p.selected).map_or((0, 0), |i| (i, i.saturating_sub(5)));
                 live.popup = p;
                 self.show_update(active);
+            }
+            Update::Files { ask, multiple } => {
+                let page = t.shown.as_ref().filter(|_| !from_loading && active).map(|s| s.page.id);
+                self.choose_files(page, ask, multiple);
             }
             Update::Save(what) => self.save(what),
             Update::Navigate { to, new_tab: true, .. } => {

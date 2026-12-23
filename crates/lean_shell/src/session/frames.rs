@@ -35,7 +35,7 @@ impl PageSession<'_> {
         self.services.borrow().frames.bars()
     }
 
-    fn order(&self, node: NodeId, order: Order) {
+    pub(super) fn order(&self, node: NodeId, order: Order) {
         self.services.borrow().frames.order(node, order);
     }
 
@@ -175,6 +175,10 @@ impl PageSession<'_> {
                 popup.fixed = fixed;
                 self.input.popup_frame = Some(node);
                 self.updates.push(Update::Popup(Some(popup)));
+            }
+            News::Files(ask, multiple) => {
+                self.input.files_frame = Some((ask, node));
+                self.updates.push(Update::Files { ask, multiple });
             }
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
             News::Key(key, mods) => self.updates.push(Update::KeyDefault(key, mods)),

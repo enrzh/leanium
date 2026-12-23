@@ -1403,6 +1403,7 @@ impl Driver {
             }
             return;
         }
+        let waits = matches!(self.opts.scripts.until, Until::Console(_));
         let mut last_change = self.now();
         // When the next animation frame is due, if the page wants one.
         let mut frame_due = None;
@@ -1426,7 +1427,14 @@ impl Driver {
                 last_change = self.now();
             } else if self.received != before.1 {
                 // Script has not had its turn with the answer yet.
-            } else if !self.awaits() && (idle || self.now() - last_change >= QUIET) {
+            } else if self.services.borrow().last_words.is_some() {
+                if idle {
+                    // Somebody else may still have something to say, in real time.
+                    let from = Instant::now();
+                    self.receive(Duration::from_millis(20).min(self.left));
+                    self.left = self.left.saturating_sub(from.elapsed());
+                }
+            } else if waits || !self.awaits() && (idle || self.now() - last_change >= QUIET) {
                 break;
             }
         }
@@ -1542,7 +1550,7 @@ impl Driver {
         self.run_ready_modules();
         let timer = match state {
             IdleState::DeadlineReached => return false,
-            IdleState::WaitingForTimer { due_in_ms } if due_in_ms <= TIMER_CAP_MS => {
+            IdleState::WaitingForTimer { due_in_ms } if due_in_ms <= TIMER_CAP_MS || matches!(self.opts.scripts.until, Until::Console(_)) => {
                 Some(Duration::from_secs_f64(due_in_ms / 1000.0).max(Duration::from_micros(200)))
             }
             IdleState::Idle | IdleState::WaitingForTimer { .. } => None,

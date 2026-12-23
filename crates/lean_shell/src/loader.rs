@@ -15,7 +15,7 @@ use crate::css::load_sheets;
 use crate::engine::Js;
 use crate::frames::{end_guests, step_guests, Launch};
 use crate::images::load_images;
-use crate::options::{Budget, LoadOptions, Viewport};
+use crate::options::{Budget, LoadOptions, Until, Viewport};
 use crate::page::{
     LoadCounts, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
 };
@@ -155,6 +155,9 @@ impl PageLoader {
             services: &services,
         };
         services.borrow_mut().canvas_fonts.waits = true;
+        if let Until::Console(text) = &opts.scripts.until {
+            services.borrow_mut().last_words = Some(text.clone());
+        }
         let (mut loading, mut document) = Loading::new(start, incoming, head.charset, false);
         let patience = Duration::from_millis(50);
         let engine = loop {
@@ -255,7 +258,8 @@ impl PageLoader {
         let t = Instant::now();
         let defined = |n| undefined.as_ref().is_some_and(|u| !u.contains(&n));
         let all = Sheets { document: &sheets, scoped: &scoped, defined: &defined };
-        let dressed = all.dress(&cx, None);
+        let states = std::mem::take(&mut services.borrow_mut().states);
+        let dressed = all.dress(&cx, Some(&states));
         let styles = match styled {
             Some(mut styles) => {
                 if !changes.is_empty() {
@@ -311,6 +315,7 @@ impl PageLoader {
             counts,
             errors,
             scripts,
+            states,
             security: Arc::unwrap_or_clone(security),
             styles: RefCell::new(Some((vp, styles))),
             fonts: RefCell::new(fonts),
@@ -395,7 +400,7 @@ pub fn style(page: &LoadedPage, viewport: Viewport) -> StyleMap {
         }
     }
     let defined = |n| page.is_defined(n);
-    let cx = page.sheets_of_trees(&defined).dress(&context(&page.url, viewport), None);
+    let cx = page.sheets_of_trees(&defined).dress(&context(&page.url, viewport), Some(&page.states));
     compute_styles_with(&page.document, &cx, &page.sheets)
 }
 

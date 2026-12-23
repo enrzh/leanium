@@ -572,6 +572,7 @@ impl Page {
                             p
                         })));
                     }
+                    Update::Files { ask, multiple } => self.mail.news(News::Files(ask, multiple)),
                     Update::Save(what) => self.mail.news(News::Save(what)),
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),
                     Update::Console(text) => self.mail.news(News::Console(text)),

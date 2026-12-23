@@ -162,7 +162,13 @@ pub(crate) fn fetch_document(
         if let Some(body) = post {
             request.method = "POST".into();
             request.headers.push(("Content-Type".into(), body.kind.clone()));
-            request.body = body.bytes.clone();
+            if body.files.is_empty() {
+                request.body = body.bytes.clone();
+            } else {
+                request.body_stream = Some(body.upload()?);
+                // As long as it takes; silence still ends it.
+                request.timeout = None;
+            }
             if let Some((origin, _)) = &from {
                 // Told to nobody who may not have the referrer either.
                 let hide = tainted_origin || referer.is_none();

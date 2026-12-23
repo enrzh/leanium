@@ -158,6 +158,9 @@ fn parse_args() -> Result<Args, String> {
     if a.options.downloads.is_none() && a.script.is_none() {
         a.options.downloads = lean_window::downloads::default_dir();
     }
+    if a.script.is_none() {
+        a.options.chooser = lean_window::Chooser::of_system();
+    }
     if a.offscreen && a.script.is_none() {
         return Err("--offscreen needs --script".into());
     }

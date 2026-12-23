@@ -86,6 +86,9 @@ pub(crate) enum News {
     Hover(Cursor, Option<String>),
     /// In coordinates of its viewport.
     Popup(Option<Popup>),
+    /// It wants files from the user: the number of the question, and whether it
+    /// may be several.
+    Files(u64, bool),
     Clipboard(String),
     /// A key that nobody wanted.
     Key(Key, Mods),

@@ -568,3 +568,19 @@ fn scrolling_and_observers_of_a_capture() {
     let below = out.content_height - options().viewport.height;
     assert!(log.contains(&format!("scroll {}", below.min(2900.0))), "{below}: {log}");
 }
+
+#[test]
+fn what_script_focuses_looks_like_it() {
+    let page = load(
+        "<style>#a:focus{width:50px} div:focus-within{height:70px} #b:focus{width:1px}</style>
+         <div id=d><input id=a style='width:'><input id=b></div><p id=p></p>
+         <script>const h = () => d.getBoundingClientRect().height; const before = h(); b.focus(); a.focus();
+         p.textContent = [before === 70, h() === 70, a.getBoundingClientRect().width < 70, a.matches(':focus')].join();</script>",
+        vec![],
+    );
+    assert_eq!(text(&page, "p"), "false,true,true,true");
+    // The picture is of the same state.
+    let styles = lean_shell::style(&page, options().viewport);
+    let height = |id: &str| format!("{:?}", styles.get(by_id(&page, id)).unwrap().layout.height);
+    assert!(height("d").contains("70"), "{}", height("d"));
+}

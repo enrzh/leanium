@@ -37,6 +37,7 @@ pub(crate) mod view;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -261,6 +262,13 @@ pub enum Command {
     /// An entry of the list in [`Update::Popup`] was chosen, or the list was
     /// closed.
     Choose(Option<usize>),
+    /// The user has chosen files for [`Update::Files`], or none.
+    Files {
+        /// Its number.
+        ask: u64,
+        /// Where they are.
+        paths: Vec<PathBuf>,
+    },
     /// The page was scrolled to this offset.
     Scroll(f32, f32),
     /// The window has another size.
@@ -324,6 +332,13 @@ pub enum Update {
     },
     /// Show or close the list of a `<select>`.
     Popup(Option<Popup>),
+    /// Ask the user for files. The answer is [`Command::Files`].
+    Files {
+        /// To tell questions apart; no two in the process have the same.
+        ask: u64,
+        /// Whether it may be more than one.
+        multiple: bool,
+    },
     /// The clipboard gets this text.
     Clipboard(String),
     /// The page did nothing with a key, so the browser may scroll.
@@ -1848,6 +1863,7 @@ impl<'a> PageSession<'a> {
                 self.compose(text, caret, done);
             }
             Command::Choose(option) => self.choose(option),
+            Command::Files { ask, paths } => self.take_files(ask, paths),
             Command::Scroll(x, y) => self.scrolled(x, y),
             Command::Resize(v) => self.resize(v),
             Command::Visible(on) => self.set_visible(on, now),
@@ -1987,6 +2003,9 @@ impl<'a> PageSession<'a> {
         }
         if self.listens_now() != self.listens {
             self.update_listens();
+        }
+        if self.services.borrow().canvas_fonts.is_new && self.view.borrow().styles.is_some() {
+            self.find_assets(&[]);
         }
         self.page_moved();
     }
@@ -2634,13 +2653,17 @@ impl<'a> PageSession<'a> {
         {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
-            let pictures = &self.services.borrow().pictures;
+            let services = &mut *self.services.borrow_mut();
+            let (pictures, asked) = (&services.pictures, &services.canvas_fonts.asked);
+            services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
             self.engine.doc(|doc| {
                 let rules = styles.font_faces();
                 if opts.load_fonts && rules.iter().any(|r| !assets.faces.contains(r)) {
-                    for i in fonts::needed(doc, styles, roots) {
+                    let mut needed = fonts::needed(doc, styles, roots);
+                    needed.extend(asked.iter().flat_map(|(font, text)| fonts::needed_by(rules, font, text)));
+                    for i in needed {
                         if !assets.faces.contains(&rules[i]) {
                             assets.faces.push(rules[i].clone());
                             jobs.extend(font_job(&assets.faces, assets.faces.len() - 1, 0, opts));

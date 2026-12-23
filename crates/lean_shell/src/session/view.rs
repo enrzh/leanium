@@ -833,7 +833,10 @@ impl JsHost for LiveHost {
     }
 
     fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
-        let services = self.services.borrow();
+        let services = &mut *self.services.borrow_mut();
+        for (font, text) in services.canvas_fonts.texts(id, &commands) {
+            services.canvas_fonts.ask(&font, &text);
+        }
         let v = &mut *self.view.borrow_mut();
         let (fonts, images) = (v.fonts.get_or_insert_with(FontContext::new), &v.images);
         let picture = |n| images.shown(n).copied().or_else(|| services.pictures.here(n)).map(|i| i.id);
@@ -861,6 +864,7 @@ impl JsHost for LiveHost {
     }
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
+        self.services.borrow_mut().canvas_fonts.ask(font, text);
         let v = &mut *self.view.borrow_mut();
         Some(canvas::measure(v.fonts.get_or_insert_with(FontContext::new), text, font))
     }

@@ -1,4 +1,4 @@
-//! Files that are saved instead of shown. Every test has a folder of its own.
+//! Files that are saved instead of shown, and those that forms send. Every test has a folder of its own.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use lean_window::downloads::{Act, Row};
 use lean_window::input::Mods;
 use lean_window::ui::HEIGHT;
-use lean_window::{Browser, Options};
+use lean_window::{Browser, Chooser, Options};
 
 const SIZE: (u32, u32) = (600, 400);
 const BIG: usize = 3_000_000;
@@ -30,13 +30,17 @@ impl Drop for Bench {
 
 impl Bench {
     fn new(name: &str) -> Bench {
+        Bench::with(name, None)
+    }
+
+    fn with(name: &str, chooser: Option<Chooser>) -> Bench {
         let dir = std::env::temp_dir().join(format!("lean_window-downloads-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (tx, wake) = channel();
         let waker = Arc::new(move || {
             let _ = tx.send(());
         });
-        let options = Options { downloads: Some(dir.clone()), ..Options::default() };
+        let options = Options { downloads: Some(dir.clone()), chooser, ..Options::default() };
         Bench { b: Browser::new(options, SIZE, 1.0, waker), pixels: vec![0; (SIZE.0 * SIZE.1) as usize], wake, dir }
     }
 
@@ -51,7 +55,7 @@ impl Bench {
     fn until(&mut self, what: &str, done: impl Fn(&mut Browser) -> bool) {
         let start = Instant::now();
         while !done(&mut self.b) {
-            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?}", self.b.downloads().rows());
+            assert!(start.elapsed() < Duration::from_secs(20), "waiting for: {what}; {:?} at {:?}, {:?}", self.b.downloads().rows(), self.b.address(), self.b.title());
             self.step();
         }
     }
@@ -148,6 +152,12 @@ fn answer(s: &mut TcpStream, path: &str, head: &str, body: &[u8]) {
             send("200 OK", web, &html(format!("<a download='b.txt' {LINK}>file</a>{script}")));
         }
         "/form" => send("200 OK", web, &html("<form method=post action=/post><input type=hidden name=q value=1><button style='width:200px;height:60px'>go</button></form>".into())),
+        "/upload" => send("200 OK", web, &html(format!(
+            "<form method=post enctype=multipart/form-data action=/post><label {LINK}>choose<input type=file name='f' multiple style='display:none' \
+             onchange=\"document.title = 'chosen'\"></label><input name=t value=x type=hidden><button style='width:200px;height:60px'>go</button></form>\
+             <script>document.querySelector('input').click()</script>"
+        ))),
+        "/uploads" => send("200 OK", web, &html("<iframe src=/upload style='border:0;width:500px;height:300px;display:block'></iframe>".into())),
         "/alone" => send("200 OK", web, &html("<script>location = '/a'</script>".into())),
         "/two" => send("200 OK", web, &html(format!(
             "<div {LINK} onclick=\"document.querySelectorAll('a').forEach(a => a.click())\">two</div><a href=/page.html download=1.html></a><a href=/page.html download=2.html></a>"
@@ -355,4 +365,69 @@ fn the_page_and_the_list() {
     t.click(SIZE.0 as f32 - 8.0 - 40.0, HEIGHT + 4.0 + 20.0);
     assert!(t.rows().is_empty());
     assert_eq!(t.files(), ["page.html"], "the file stays");
+}
+
+/// Two files that somebody chooses, and how often that was asked for.
+fn chooser(name: &str) -> (Chooser, PathBuf, Arc<Mutex<Vec<bool>>>) {
+    let dir = std::env::temp_dir().join(format!("lean_window-uploads-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = vec![dir.join("a \"1\".txt"), dir.join("big.bin")];
+    std::fs::write(&paths[0], "first").unwrap();
+    std::fs::write(&paths[1], big()).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let choose = move |multiple| {
+        log.lock().unwrap().push(multiple);
+        paths.clone()
+    };
+    (Chooser(Arc::new(choose)), dir, asked)
+}
+
+/// Whether `body` holds both files.
+fn holds_both(body: &[u8]) {
+    let head = String::from_utf8_lossy(&body[..400]).into_owned();
+    assert!(head.contains("name=\"f\"; filename=\"a %221%22.txt\"\r\nContent-Type: text/plain\r\n\r\nfirst\r\n--"), "{head}");
+    assert!(head.contains("filename=\"big.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"), "{head}");
+    let start = body.windows(4).enumerate().filter(|w| w.1 == b"\r\n\r\n").nth(1).unwrap().0 + 4;
+    assert!(body[start..start + BIG] == big()[..]);
+    let end = String::from_utf8_lossy(&body[start + BIG..]).into_owned();
+    assert!(end.contains("name=\"t\"\r\n\r\nx\r\n") && end.ends_with("--\r\n"), "{end}");
+}
+
+#[test]
+fn forms_send_the_files_that_the_user_chooses() {
+    let (base, _) = serve();
+    let (chooser, files, asked) = chooser("form");
+    let mut t = Bench::with("upload", Some(chooser));
+    t.open(&format!("{base}/upload"));
+    assert!(asked.lock().unwrap().is_empty(), "a script alone asks for nothing");
+    t.click(20.0, HEIGHT + 20.0);
+    t.until("files", |b| b.title() == "chosen");
+    assert_eq!(*asked.lock().unwrap(), [true]);
+    t.click(20.0, HEIGHT + 80.0);
+    t.saved(1);
+    holds_both(&t.read("a.bin"));
+    std::fs::remove_dir_all(files).unwrap();
+}
+
+#[test]
+fn forms_in_frames_send_files_too() {
+    let (base, asked_for) = serve();
+    let (chooser, files, asked) = chooser("frame");
+    let mut t = Bench::with("upload-frame", Some(chooser));
+    t.open(&format!("{base}/uploads"));
+    t.until("the frame", move |_| asked_for.lock().unwrap().iter().any(|p| p == "/upload"));
+    t.until("settled", |b| b.settled());
+    t.click(20.0, HEIGHT + 20.0);
+    let log = asked.clone();
+    t.until("a question", move |_| log.lock().unwrap().len() == 1);
+    // The answer is there before the next click, in the same mailbox.
+    for _ in 0..20 {
+        t.step();
+    }
+    t.click(20.0, HEIGHT + 80.0);
+    t.until("the file", |b| !b.downloads().is_empty() && b.downloads().running() == 0);
+    t.saved(1);
+    holds_both(&t.read("a.bin"));
+    std::fs::remove_dir_all(files).unwrap();
 }
