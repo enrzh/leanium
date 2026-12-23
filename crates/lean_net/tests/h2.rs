@@ -921,3 +921,24 @@ fn h2_cancel_returns_quickly_while_waiting_for_the_head_and_in_a_quiet_body() {
     // The connection and the client are fine afterwards.
     assert_eq!(c.fetch(&Request::get(srv.url("/after"))).unwrap().body.len(), 2000);
 }
+
+#[test]
+fn a_preconnected_tls_http1_connection_survives_the_session_tickets_that_follow_the_handshake() {
+    // Used to be discarded as "closed by the server" because tickets were waiting on the socket,
+    // so every preconnect to an https HTTP/1.1 origin opened a second connection.
+    let srv = start(Config::h1_only(|_| Reply::ok(b"hello")));
+    let c = srv.client_with(ClientConfig { http2: false, ..ClientConfig::default() });
+    c.preconnect_many(&srv.url("/"), 2);
+    let t = Instant::now();
+    while c.parked_connections() < 2 && t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(c.parked_connections(), 2);
+    std::thread::sleep(Duration::from_millis(50)); // the tickets are certainly there
+    assert_eq!(c.fetch(&Request::get(srv.url("/"))).unwrap().body, b"hello");
+    assert_eq!(c.stats().preconnect_hits, 1, "{:?}", c.stats());
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 2, "no third connection");
+    // A used connection that the server closed is still found out.
+    assert_eq!(c.fetch(&Request::get(srv.url("/"))).unwrap().body, b"hello");
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
+}

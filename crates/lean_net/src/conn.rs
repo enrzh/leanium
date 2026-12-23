@@ -463,7 +463,9 @@ impl Transport for LeanTcpTransport {
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UError> {
         let timeout = check_timeout(timeout.for_write())?;
         set_timeout(&self.stream, &mut self.timeout_write, timeout.not_zero().map(|d| *d), TcpStream::set_write_timeout)?;
-        self.used = true;
+        // On a TLS connection the handshake writes too; whether a request was sent is known to
+        // the TLS layer (`LeanTlsTransport::used`), which says so through `strict_idle`.
+        self.used |= !self.tls_inside;
         let output = &self.buffers.output()[..amount];
         match (&self.stream).write_all(output) {
             Ok(()) => Ok(()),
@@ -511,7 +513,7 @@ impl Transport for LeanTcpTransport {
         let open = match self.stream.peek(&mut b) {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
             Ok(0) => false,
-            Ok(_) => self.tls_inside && !self.used,
+            Ok(_) => self.tls_inside && !self.used && !strict_idle(),
         };
         let open = open && self.stream.set_nonblocking(false).is_ok();
         if open && release_requested() {
@@ -658,6 +660,8 @@ impl LeanTls {
 }
 
 pub(crate) struct LeanTlsTransport {
+    /// A request was written (not only the handshake).
+    used: bool,
     buffers: SlimBuffers,
     stream: StreamOwned<ClientConnection, TransportAdapter>,
 }
@@ -674,6 +678,7 @@ impl Transport for LeanTlsTransport {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UError> {
+        self.used = true;
         self.stream.sock.set_timeout(timeout);
         let output = &self.buffers.output()[..amount];
         self.stream.write_all(output)?;
@@ -693,7 +698,10 @@ impl Transport for LeanTlsTransport {
         if release_requested() {
             self.buffers.release();
         }
-        self.stream.sock.get_mut().is_open()
+        STRICT.with(|r| r.set(self.used));
+        let open = self.stream.sock.get_mut().is_open();
+        STRICT.with(|r| r.set(false));
+        open
     }
 
     fn is_tls(&self) -> bool {
@@ -726,7 +734,7 @@ impl<In: Transport> Connector<In> for LeanTls {
             add(&self.counters().tls_resumed, 1);
         }
         let buffers = SlimBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-        Ok(Some(Either::B(LeanTlsTransport { buffers, stream: StreamOwned { conn, sock } })))
+        Ok(Some(Either::B(LeanTlsTransport { used: false, buffers, stream: StreamOwned { conn, sock } })))
     }
 }
 
@@ -886,6 +894,16 @@ thread_local! {
 /// call; a thread-local carries the extra argument).
 fn release_requested() -> bool {
     RELEASE.with(|r| r.get())
+}
+
+thread_local! {
+    static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A TLS connection that has carried a request is being checked: bytes waiting on its socket are
+/// a closing `close_notify` or garbage, no longer the session tickets that follow a handshake.
+fn strict_idle() -> bool {
+    STRICT.with(|r| r.get())
 }
 
 /// Idle connections that have been parked this long give their buffers back.
@@ -1285,7 +1303,7 @@ pub(crate) fn tls_h1_transport(stream: TcpStream, conn: ClientConnection, config
         watched_by: 0,
     };
     let sock = TransportAdapter::new(Box::new(tcp) as Boxed, Arc::new(UInstant::now));
-    Box::new(LeanTlsTransport { buffers, stream: StreamOwned { conn, sock } })
+    Box::new(LeanTlsTransport { used: false, buffers, stream: StreamOwned { conn, sock } })
 }
 
 /// Options of [`Shared::new`] beyond the `ureq` configuration.
@@ -1802,7 +1820,7 @@ mod tests {
     #[test]
     fn dns_cache_is_bounded_and_drops_the_oldest_not_everything() {
         let counters = Arc::new(Counters::default());
-        let r = CachingResolver::new(Duration::from_secs(60), counters.clone(), None);
+        let r = CachingResolver::new(Duration::from_secs(60), Duration::from_secs(3), counters.clone(), None);
         let cfg = ureq::Agent::config_builder().build();
         let uri = |i: u32| -> Uri { format!("http://10.{}.{}.1:80/", i / 250, i % 250).parse().unwrap() };
         for i in 0..700 {
