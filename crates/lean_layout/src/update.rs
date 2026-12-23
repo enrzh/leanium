@@ -733,7 +733,7 @@ impl Update<'_> {
         };
         let boxes = |id: u32| {
             // Blocks inside of an inline box are next to its pieces.
-            let split = self.b(id).kind == Kind::Inline && self.b(id).has(NO_END);
+            let split = self.b(id).kind == Kind::Inline && self.b(id).has(NO_START | NO_END);
             let all = self.subtree(id);
             split || all.into_iter().any(|k| counts(self.st(k)))
         };
