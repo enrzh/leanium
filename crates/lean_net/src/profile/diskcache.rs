@@ -56,7 +56,7 @@ use lean_mem::{decompress, Codec, Compressor, PageVec};
 use url::Url;
 
 use super::bin::{hash64, seal, unseal, Rd, Wr};
-use super::fsutil::{atomic_write_mkdir, create_private_dir, open_private_rw, read_capped_pages, TMP_PREFIX};
+use super::fsutil::{atomic_write_mkdir, atomic_write_parts_mkdir, create_private_dir, open_private_rw, read_capped_pages, TMP_PREFIX};
 use crate::body::Stored;
 use crate::{registrable_domain, AddressSpace, Response};
 
@@ -552,14 +552,27 @@ impl DiskTier {
             return false;
         }
         let hash = self.key_hash(job.partition.as_deref(), &job.url);
-        let bytes = self.wrap_file("entry", encode_entry(job, comp, now));
-        if alloc(bytes.len() as u64) > self.budget / 2 || bytes.len() > u32::MAX as usize {
+        let (prefix, packed) = encode_parts(job, comp, now);
+        let body: &[u8] = packed.as_deref().unwrap_or(&job.response.body);
+        // A sealed file is one encrypted buffer; a plain one is written as it lies, head then body.
+        let sealed = self.seal.as_ref().map(|s| {
+            let mut whole = PageVec::with_capacity(prefix.len() + body.len());
+            whole.extend_from_slice(&prefix);
+            whole.extend_from_slice(body);
+            s.seal_pages("entry", &whole)
+        });
+        let size = sealed.as_ref().map_or(prefix.len() + body.len(), |s| s.len());
+        if alloc(size as u64) > self.budget / 2 || size > u32::MAX as usize {
             self.counters.rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         let _w = lock(&self.wlock);
         self.ensure_marker();
-        if atomic_write_mkdir(&self.path(hash), &bytes, false).is_err() {
+        let written = match &sealed {
+            Some(bytes) => atomic_write_mkdir(&self.path(hash), bytes, false),
+            None => atomic_write_parts_mkdir(&self.path(hash), &[&prefix, body], false),
+        };
+        if written.is_err() {
             self.counters.rejected.fetch_add(1, Ordering::Relaxed);
             return false;
         }
@@ -567,7 +580,7 @@ impl DiskTier {
             let mut idx = lock(&self.idx);
             let partition = idx.intern(&job.partition.as_deref().map(site_of_key).unwrap_or_default());
             let site = idx.intern(&site_of_url(&job.url));
-            let rec = Rec { tick: 0, len: bytes.len() as u32, expires: now + job.fresh_for.as_secs(), partition, site };
+            let rec = Rec { tick: 0, len: size as u32, expires: now + job.fresh_for.as_secs(), partition, site };
             idx.insert(hash, rec);
             idx.evict_to(self.budget)
         };
@@ -1012,18 +1025,41 @@ fn read_head(d: &[u8]) -> Option<Head> {
     Some(Head { partition, url, final_url, mime, charset, status, space, codec, expires, stored_at, raw_len, stored_len, body_crc, headers, vary })
 }
 
-fn write_entry(head: &Head, stored_body: &[u8]) -> PageVec<u8> {
+/// The bytes of an entry file before its body: magic, head length, head checksum, head.
+fn entry_prefix(head: &Head) -> Vec<u8> {
     let h = write_head(head);
-    let mut out = PageVec::with_capacity(PREFIX + h.len() + stored_body.len());
+    let mut out = Vec::with_capacity(PREFIX + h.len());
     out.extend_from_slice(ENTRY_MAGIC);
     out.extend_from_slice(&(h.len() as u32).to_le_bytes());
     out.extend_from_slice(&crc32fast::hash(&h).to_le_bytes());
     out.extend_from_slice(&h);
+    out
+}
+
+fn write_entry(head: &Head, stored_body: &[u8]) -> PageVec<u8> {
+    let prefix = entry_prefix(head);
+    let mut out = PageVec::with_capacity(prefix.len() + stored_body.len());
+    out.extend_from_slice(&prefix);
     out.extend_from_slice(stored_body);
     out
 }
 
+/// An entry file in two parts: what comes before the body, and the body when it was packed
+/// (`None`: the body is the response's own, written from where it lies without a copy).
+type EntryParts = (Vec<u8>, Option<PageVec<u8>>);
+
+/// The whole entry file in one buffer (for sealing, and the tests).
+#[cfg(test)]
 fn encode_entry(job: &StoreJob, comp: &mut Compressor, now: u64) -> PageVec<u8> {
+    let (prefix, packed) = encode_parts(job, comp, now);
+    let body: &[u8] = packed.as_deref().unwrap_or(&job.response.body);
+    let mut out = PageVec::with_capacity(prefix.len() + body.len());
+    out.extend_from_slice(&prefix);
+    out.extend_from_slice(body);
+    out
+}
+
+fn encode_parts(job: &StoreJob, comp: &mut Compressor, now: u64) -> EntryParts {
     let body = &job.response.body;
     let mut packed = PageVec::new();
     let mut codec = Codec::Stored;
@@ -1053,7 +1089,7 @@ fn encode_entry(job: &StoreJob, comp: &mut Compressor, now: u64) -> PageVec<u8> 
         headers: job.response.head.headers.clone(),
         vary: job.vary.clone(),
     };
-    write_entry(&head, stored)
+    (entry_prefix(&head), (codec != Codec::Stored).then_some(packed))
 }
 
 /// Checks the prefix, the head checksum and the exact length; the body checksum is checked by

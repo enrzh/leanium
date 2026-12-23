@@ -124,6 +124,11 @@ fn pick<'a>(v: &'a Variants, path: &str) -> (&'a [u8], Option<&'static str>) {
     }
 }
 
+/// `/bin` is the plain body as `application/octet-stream`: the disk cache stores it as it is.
+fn ctype(path: &str) -> &'static str {
+    if path.starts_with("/bin") { "application/octet-stream" } else { "text/plain" }
+}
+
 fn serve() {
     let v = Arc::new(variants());
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -144,7 +149,7 @@ fn serve() {
                     let path = head.split(' ').nth(1).unwrap_or("/").to_string();
                     let (body, enc) = pick(&v, &path);
                     let enc = enc.map(|e| format!("Content-Encoding: {e}\r\n")).unwrap_or_default();
-                    let h = format!("HTTP/1.1 200 OK\r\nCache-Control: max-age=9999\r\nContent-Type: text/plain\r\n{enc}Content-Length: {}\r\n\r\n", body.len());
+                    let h = format!("HTTP/1.1 200 OK\r\nCache-Control: max-age=9999\r\nContent-Type: {}\r\n{enc}Content-Length: {}\r\n\r\n", ctype(&path), body.len());
                     if s.write_all(h.as_bytes()).is_err() || s.write_all(body).is_err() {
                         return;
                     }
@@ -182,7 +187,7 @@ fn serve() {
                     let v = v.clone();
                     tokio::spawn(async move {
                         let (body, enc) = pick(&v, req.uri().path());
-                        let mut r = http::Response::builder().status(200).header("content-type", "text/plain").header("cache-control", "max-age=9999").header("content-length", body.len());
+                        let mut r = http::Response::builder().status(200).header("content-type", ctype(req.uri().path())).header("cache-control", "max-age=9999").header("content-length", body.len());
                         if let Some(e) = enc {
                             r = r.header("content-encoding", e);
                         }
@@ -249,7 +254,11 @@ fn row(scenario: &str, p: &Ports, dir: &str, rounds: usize) {
     let mut it = scenario.split('-');
     let (kind, proto, enc) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
     let r = request(url(p, proto, enc));
+    let rounds = if kind == "store" { 1 } else { rounds };
+    let store = (kind == "store").then(|| Profile::open_with(format!("{dir}-store"), options()).unwrap());
     let (c, fill) = match kind {
+        // The body also goes to the disk cache (written on its own thread; the row waits for it).
+        "store" => (client(p, store.clone(), 64 << 20), false),
         // A new client, nothing cached: the body comes off the socket.
         "net" => (client(p, None, 64 << 20), false),
         // The cache has it.
@@ -270,6 +279,10 @@ fn row(scenario: &str, p: &Ports, dir: &str, rounds: usize) {
     let t = Instant::now();
     fetch_body(&c, &r);
     let first = t.elapsed();
+    if let Some(profile) = &store {
+        profile.flush();
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let heap = TOTAL.load(Ordering::Relaxed) - t0;
     let heap_peak = PEAK.load(Ordering::Relaxed).saturating_sub(l0);
     let peak1 = lean_sys::peak_footprint_bytes().unwrap_or(0);
@@ -277,7 +290,7 @@ fn row(scenario: &str, p: &Ports, dir: &str, rounds: usize) {
     let mut times = vec![first.as_secs_f64() * 1e3];
     for _ in 1..rounds {
         let fresh;
-        let c = if kind == "net" {
+        let c = if kind == "net" || kind == "store" {
             fresh = client(p, None, 64 << 20);
             &fresh
         } else {
@@ -296,7 +309,7 @@ fn row(scenario: &str, p: &Ports, dir: &str, rounds: usize) {
 fn fill_disk(p: &Ports, dir: &str) {
     let profile = Profile::open_with(dir, options()).unwrap();
     let c = client(p, Some(profile.clone()), 0);
-    for enc in ["plain", "gzip"] {
+    for enc in ["plain", "gzip", "bin"] {
         c.fetch_streaming(&request(url(p, "h1", enc)), |_, _| true, |_| true).unwrap();
     }
     profile.flush();
@@ -335,12 +348,17 @@ fn main() {
             run_row(&format!("net-{proto}-{enc}"));
         }
     }
+    run_row("store-h1-plain");
+    run_row("store-h1-gzip");
+    run_row("store-h1-bin");
     run_row("mem-h1-plain");
     run_row("mem-h1-gzip");
     Command::new(&exe).args(["fill", &dir, &ports[0], &ports[1], &ports[2]]).status().unwrap();
     run_row("disk-h1-plain");
     run_row("disk-h1-gzip");
+    run_row("disk-h1-bin");
     let _ = srv.kill();
     let _ = srv.wait();
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(format!("{dir}-store"));
 }

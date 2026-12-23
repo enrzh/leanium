@@ -52,7 +52,14 @@ pub(crate) const TMP_PREFIX: &str = ".tmp-";
 /// rename and the directory entry afterwards (use it for files whose loss hurts: cookies,
 /// HSTS); without it the file may be empty or short after a power failure, which every reader
 /// of these files detects through its checksum.
+#[cfg(test)]
 pub(crate) fn atomic_write(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
+    atomic_write_parts(path, &[data], sync)
+}
+
+/// [`atomic_write`] of several slices one after the other (a head and a body that live apart),
+/// so that nobody has to copy them into one buffer first.
+pub(crate) fn atomic_write_parts(path: &Path, parts: &[&[u8]], sync: bool) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("no parent directory"))?;
     let name = format!("{TMP_PREFIX}{}-{}", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed));
     let tmp = dir.join(name);
@@ -62,7 +69,9 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8], sync: bool) -> io::Result<(
     o.mode(0o600);
     let mut f = o.open(&tmp)?;
     let res = (|| {
-        f.write_all(data)?;
+        for data in parts {
+            f.write_all(data)?;
+        }
         if sync {
             f.sync_all()?;
         }
@@ -88,12 +97,17 @@ pub(crate) fn sync_dir(dir: &Path) {
 
 /// Like [`atomic_write`] but the target's directory is created (private) if it is missing.
 pub(crate) fn atomic_write_mkdir(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
-    match atomic_write(path, data, sync) {
+    atomic_write_parts_mkdir(path, &[data], sync)
+}
+
+/// [`atomic_write_mkdir`] of several slices.
+pub(crate) fn atomic_write_parts_mkdir(path: &Path, parts: &[&[u8]], sync: bool) -> io::Result<()> {
+    match atomic_write_parts(path, parts, sync) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(p) = path.parent() {
                 create_private_dir(p)?;
             }
-            atomic_write(path, data, sync)
+            atomic_write_parts(path, parts, sync)
         }
         r => r,
     }
