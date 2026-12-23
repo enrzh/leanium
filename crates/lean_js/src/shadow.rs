@@ -10,6 +10,7 @@ use crate::bindings::{
 use crate::event_loop;
 use crate::fastmap::FastMap;
 use crate::ffi;
+use crate::mutation::ShadowChange;
 use crate::node::each;
 use crate::scripts::settle;
 use crate::state::State;
@@ -177,6 +178,8 @@ fn assign_slot(scope: Scope, args: Args, _rv: Ret) {
     }
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
+        // The host asks again; what is different, it hears from the slots.
+        state.version += 1;
         state.doc.assign_slot_nodes(slot, &nodes)
     };
     check(scope, result);
@@ -377,21 +380,23 @@ fn adopt_sheets(scope: Scope, args: Args, _rv: Ret) {
             return;
         };
         let id = id.uint32_value(scope).unwrap_or(0);
-        let sheets = &mut ffi::shared(scope).state.borrow_mut().sheets;
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let sheets = &mut state.sheets;
         // Most roots adopt what others have already.
         if root.is_none() || !sheets.texts.contains_key(&id) {
             if let Some(text) = to_text(scope, text) {
-                sheets.set_text(id, &text, root.is_some());
+                let news = sheets.set_text(id, &text, root.is_some());
+                if news && root.is_none() {
+                    state.record_shadow(ShadowChange::SheetText { sheet: id });
+                }
             }
         }
         list.push(id);
     }
     if let Some(root) = root {
-        ffi::shared(scope)
-            .state
-            .borrow_mut()
-            .sheets
-            .adopt(root, list);
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        state.sheets.adopt(root, list);
+        state.record_shadow(ShadowChange::Adopted { root });
     }
 }
 
@@ -405,16 +410,18 @@ pub(crate) struct AdoptedSheets {
 }
 
 impl AdoptedSheets {
-    fn set_text(&mut self, id: u32, text: &str, new: bool) {
+    /// Returns whether anybody has the sheet.
+    fn set_text(&mut self, id: u32, text: &str, new: bool) -> bool {
         match self.texts.get_mut(&id) {
             Some(sheet) => sheet.0 = text.into(),
             None if new => {
                 self.texts.insert(id, (text.into(), 0));
             }
             // Nobody has it any more.
-            None => return,
+            None => return false,
         }
         self.version += 1;
+        true
     }
 
     fn adopt(&mut self, root: NodeId, ids: Vec<u32>) {
@@ -490,7 +497,7 @@ impl State {
             }
         }
         let root = self.doc.attach_shadow(host, init)?;
-        self.version += 1;
+        self.record_shadow(ShadowChange::Attached { host, root });
         if self.is_connected(host) && !self.is_connected(root) {
             let policed = self.policy.on;
             let State {
@@ -514,7 +521,9 @@ pub(crate) fn signal_slots(scope: &mut v8::PinScope) -> bool {
         if !state.doc.has_shadow_roots() {
             return false;
         }
-        (state.doc.take_slot_changes(), state.hooks.fire.clone())
+        state.note_slots();
+        let slots = std::mem::take(&mut state.slot_signals);
+        (slots, state.hooks.fire.clone())
     };
     let (false, Some(fire)) = (slots.is_empty(), fire) else {
         return false;

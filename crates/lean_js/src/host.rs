@@ -9,7 +9,7 @@ use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::error::JsError;
 use crate::fastmap::FastSet;
 use crate::messages::{BroadcastGroup, Waker};
-use crate::mutation::{ChangeLog, DomChange};
+use crate::mutation::{ChangeLog, DomChange, ShadowChange};
 use crate::shadow::AdoptedSheets;
 use crate::sockets::{SocketMessage, SocketRequest};
 use crate::workers::WorkerRequest;
@@ -241,8 +241,8 @@ pub struct DomView<'a> {
 
 impl DomView<'_> {
     /// Whether an element matches `:defined`: all do but those with the name of
-    /// a custom element that has no definition yet. A definition shows in no
-    /// record of a change; see [`definitions`](DomView::definitions).
+    /// a custom element that has no definition yet. See
+    /// [`ShadowChange::Defined`] and [`definitions`](DomView::definitions).
     pub fn is_defined(&self, element: NodeId) -> bool {
         crate::selector::is_defined(self.document, element, self.custom)
     }
@@ -281,6 +281,18 @@ impl DomView<'_> {
     /// pay for it, and is bounded to 16,384 changes and 1 MB of old values.
     pub fn changes_since(&self, version: u64) -> Option<impl ExactSizeIterator<Item = &DomChange>> {
         self.log.since(version)
+    }
+
+    /// The other half of [`changes_since`](DomView::changes_since), for hosts
+    /// that render shadow trees: shadow roots, slots, definitions and adopted
+    /// sheets, under the same conditions and in an order of their own. Changes
+    /// of `part`, `exportparts`, `slot` and `name` are attributes, and listed
+    /// there.
+    pub fn shadow_changes_since(
+        &self,
+        version: u64,
+    ) -> Option<impl ExactSizeIterator<Item = &ShadowChange>> {
+        self.log.shadow_since(version)
     }
 }
 

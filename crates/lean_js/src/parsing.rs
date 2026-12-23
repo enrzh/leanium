@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use lean_dom::{atoms, Atom, Document, Namespace, NodeId};
 
 use crate::fastmap::FastSet;
-use crate::mutation::MutationRecord;
+use crate::mutation::{MutationRecord, ShadowChange};
 use crate::node::{each, Reaction};
 use crate::policy;
 use crate::state::{Shared, State};
@@ -398,6 +398,11 @@ fn report_new(shared: &Shared, state: &mut State, before: &Before, new: &[NodeId
             let host = state.doc.shadow_host(root);
             host.is_some_and(|h| state.is_connected(h))
         });
+        for &root in &roots {
+            if let Some(host) = state.doc.shadow_host(root) {
+                state.record_shadow(ShadowChange::Attached { host, root });
+            }
+        }
         for &root in roots.iter().filter(|_| known) {
             state
                 .index

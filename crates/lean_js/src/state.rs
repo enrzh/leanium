@@ -19,7 +19,7 @@ use crate::html::Interfaces;
 use crate::limits::JsLimits;
 use crate::messages::{Mailbox, Ports};
 use crate::modules::ModuleMap;
-use crate::mutation::{ChangeLog, MutationRecord, Mutations};
+use crate::mutation::{ChangeLog, MutationRecord, Mutations, ShadowChange};
 use crate::node::TreeIndex;
 use crate::observer::Observers;
 use crate::parsing::Parsing;
@@ -115,6 +115,8 @@ pub(crate) struct State {
     /// The latest changes with old values, for hosts that ask during a script.
     pub log: ChangeLog,
     pub observers: Observers,
+    /// Slots with other nodes that script has to hear of still.
+    pub slot_signals: Vec<NodeId>,
     /// The script element that runs, for `document.currentScript`.
     pub current_script: Option<NodeId>,
     /// The elements of all scripts on the stack; they must not be freed.
@@ -243,6 +245,7 @@ impl State {
             version: 0,
             log: ChangeLog::default(),
             observers: Observers::default(),
+            slot_signals: Vec::new(),
             current_script: None,
             running: Vec::new(),
             started_scripts: HashSet::new(),
@@ -274,14 +277,41 @@ impl State {
         }
     }
 
+    /// Logs a change that shows in no record.
+    pub fn record_shadow(&mut self, change: ShadowChange) {
+        self.version += 1;
+        if self.log.is_on() {
+            self.log.push_shadow(self.version, change);
+        }
+    }
+
     /// The document changed in ways nobody has listed.
     pub fn changed_unseen(&mut self) {
         self.version += 1;
         self.log.reset();
     }
 
+    /// Finds slots with other nodes: for the host now, for script at the next
+    /// checkpoint. `lean_dom` names a slot once until it is asked, so the host
+    /// would miss the next change of the same one if script were asked first.
+    pub fn note_slots(&mut self) {
+        if !self.doc.has_shadow_roots() {
+            return;
+        }
+        let mut seen: Option<HashSet<NodeId>> = None;
+        for slot in self.doc.take_slot_changes() {
+            self.record_shadow(ShadowChange::SlotChanged { slot });
+            let signals = &mut self.slot_signals;
+            let seen = seen.get_or_insert_with(|| signals.iter().copied().collect());
+            if seen.insert(slot) {
+                signals.push(slot);
+            }
+        }
+    }
+
     /// The document for a host that answers a question about it.
     pub fn view(&mut self) -> crate::host::DomView<'_> {
+        self.note_slots();
         self.log.show(self.version);
         crate::host::DomView {
             document: &self.doc,

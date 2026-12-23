@@ -510,6 +510,9 @@ impl State {
             self.policy.forget(node);
             self.sheets.forget(node);
         }
+        if !self.slot_signals.is_empty() {
+            self.slot_signals.retain(|slot| !nodes.contains(slot));
+        }
         if self.observers.active()
             || !self.index.reactions.is_empty()
             || !self.index.arrived.is_empty()

@@ -120,6 +120,45 @@ pub enum DomChange {
     },
 }
 
+/// A change that shows in no attribute or child list but matters for the
+/// styles of shadow trees, see
+/// [`DomView::shadow_changes_since`](crate::DomView::shadow_changes_since).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ShadowChange {
+    /// An element got a shadow root: its children are no longer in the flat
+    /// tree unless a slot shows them. Not reported for elements that came with
+    /// one, such as clones; a [`DomChange::Inserted`] names those.
+    Attached {
+        /// The element.
+        host: NodeId,
+        /// The shadow root.
+        root: NodeId,
+    },
+    /// A slot shows other nodes than before, or the same in another order. It
+    /// may have been taken out of its tree or been freed since.
+    SlotChanged {
+        /// The `<slot>`.
+        slot: NodeId,
+    },
+    /// Elements with this name are defined now, which `:defined` matches.
+    Defined {
+        /// The local name.
+        name: Atom,
+    },
+    /// The [`adopted_sheets`](crate::DomView::adopted_sheets) of a shadow root
+    /// are others, or in another order.
+    Adopted {
+        /// The shadow root.
+        root: NodeId,
+    },
+    /// An adopted sheet has another text, in all roots that have it.
+    SheetText {
+        /// Its number, as in [`adopted_sheets`](crate::DomView::adopted_sheets).
+        sheet: u32,
+    },
+}
+
 /// Changes kept in the log: about 700 KB.
 const MAX_LOGGED: usize = 1 << 14;
 /// Bytes of old attribute values kept in the log.
@@ -134,6 +173,8 @@ pub(crate) struct ChangeLog {
     on: bool,
     /// With the version each change led to, in ascending order.
     entries: VecDeque<(u64, DomChange)>,
+    /// The same for these.
+    shadow: VecDeque<(u64, ShadowChange)>,
     /// All changes after this version are in `entries`.
     base: u64,
     /// The version of the last view that was handed out.
@@ -226,6 +267,33 @@ impl ChangeLog {
         }
     }
 
+    /// As [`push`](ChangeLog::push).
+    pub fn push_shadow(&mut self, version: u64, change: ShadowChange) {
+        if self.shadow.back().is_some_and(|last| last.1 == change && last.0 > self.seen) {
+            return;
+        }
+        self.shadow.push_back((version, change));
+        if self.shadow.len() > MAX_LOGGED {
+            // What the host has seen may go; is it more than that, all does.
+            let old = self.shadow.partition_point(|e| e.0 <= self.seen);
+            self.shadow.drain(..old);
+            self.base = self.base.max(self.seen);
+            if old == 0 {
+                self.reset();
+            }
+        }
+    }
+
+    pub fn shadow_since(
+        &self,
+        version: u64,
+    ) -> Option<impl ExactSizeIterator<Item = &ShadowChange>> {
+        (self.on && version >= self.base).then(|| {
+            let start = self.shadow.partition_point(|e| e.0 <= version);
+            self.shadow.range(start..).map(|e| &e.1)
+        })
+    }
+
     pub fn since(&self, version: u64) -> Option<impl ExactSizeIterator<Item = &DomChange>> {
         (self.on && version >= self.base).then(|| {
             let start = self.entries.partition_point(|e| e.0 <= version);
@@ -234,6 +302,8 @@ impl ChangeLog {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.entries.capacity() * std::mem::size_of::<(u64, DomChange)>() + self.bytes
+        self.entries.capacity() * std::mem::size_of::<(u64, DomChange)>()
+            + self.shadow.capacity() * std::mem::size_of::<(u64, ShadowChange)>()
+            + self.bytes
     }
 }

@@ -10,6 +10,7 @@ use crate::bindings::{
 use crate::ffi;
 use crate::host::WriteOutcome;
 use crate::limits::throw_too_many_nodes;
+use crate::mutation::ShadowChange;
 use crate::observer::Change;
 use crate::parsing::MAX_WRITE_DEPTH;
 use crate::policy;
@@ -890,7 +891,9 @@ fn define_element(scope: Scope, args: Args, _rv: Ret) {
     // Connectedness must be known before changes are judged by it.
     let root = state.doc.root();
     state.is_connected(root);
-    state.index.custom.insert(name);
+    if state.index.custom.insert(name) {
+        state.record_shadow(ShadowChange::Defined { name });
+    }
     state.selectors.element_defined();
 }
 

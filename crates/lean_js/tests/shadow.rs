@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::*;
-use lean_js::{DomView, JsConfig, JsHost, JsRuntime, LogLevel};
+use lean_js::{DomView, JsConfig, JsHost, JsRuntime, LogLevel, ShadowChange};
 
 /// An open shadow root on `#h`, with two slots.
 const PAGE: &str = "<div id=h><p id=a>A</p><b id=b slot=x>B</b>text</div><i id=out></i>";
@@ -402,4 +402,56 @@ fn a_host_that_styles_shadow_trees() {
     // The light children stay as they are.
     js.hide_unslotted();
     assert_eq!(run(&mut js, "h.innerHTML.includes('display')"), "false");
+}
+
+#[test]
+fn changes_that_restyle_shadow_trees() {
+    let doc = lean_dom::parse_html(PAGE.as_bytes(), None);
+    let mut js = JsRuntime::new(
+        JsConfig::default(),
+        Box::new(Styler::default()),
+        doc,
+        "https://a.b/",
+    )
+    .unwrap();
+    let mut at = js.with_view(|v| v.version);
+    let mut news = |source: &str| {
+        run(&mut js, source);
+        js.with_view(|v| {
+            let name = |n| v.document.id(n).map_or("?", |id| v.document.atom_str(id));
+            let all = v.shadow_changes_since(at).unwrap();
+            let list: Vec<String> = all
+                .map(|c| match c {
+                    ShadowChange::Attached { host, .. } => format!("root of {}", name(*host)),
+                    ShadowChange::SlotChanged { slot } => format!("slot {}", name(*slot)),
+                    ShadowChange::Defined { name } => v.document.atom_str(*name).to_owned(),
+                    ShadowChange::Adopted { root } => {
+                        format!("sheets {}", v.adopted_sheets(*root).count())
+                    }
+                    ShadowChange::SheetText { sheet } => format!("text {sheet}"),
+                    _ => unreachable!(),
+                })
+                .collect();
+            assert_eq!(v.shadow_changes_since(v.version).unwrap().len(), 0);
+            at = v.version;
+            list.join(", ")
+        })
+    };
+    assert_eq!(news("var slots = 0; 0"), "");
+    assert_eq!(news(SETUP), "root of h, slot s1, slot s2");
+    assert_eq!(news("$('a').slot = 'x'"), "slot s1, slot s2");
+    // The same slots again, though script has not heard of them yet.
+    assert_eq!(
+        news("r.addEventListener('slotchange', () => slots++); $('a').slot = ''; h.offsetWidth; $('a').slot = 'x'"),
+        "slot s2, slot s1, slot s1, slot s2"
+    );
+    assert_eq!(news("if (slots !== 2) throw slots"), "");
+    assert_eq!(
+        news("customElements.define('x-y', class extends HTMLElement {})"),
+        "x-y"
+    );
+    assert_eq!(news("var s = new CSSStyleSheet(); s.replaceSync('a{}')"), "");
+    assert_eq!(news("r.adoptedStyleSheets = [s]"), "sheets 1");
+    assert_eq!(news("s.replaceSync('b{}')"), "text 1");
+    assert_eq!(news("h.title = 'x'"), "");
 }

@@ -875,6 +875,7 @@ impl JsRuntime {
             state.mutations = Mutations::default();
             state.changed_unseen();
             state.observers = Default::default();
+            state.slot_signals = Vec::new();
             state.current_script = None;
             state.running.clear();
             state.source_bytes = 0;
