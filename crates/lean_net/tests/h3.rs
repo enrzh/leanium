@@ -2,6 +2,7 @@
 #![cfg(feature = "http3")]
 
 mod h3_support;
+mod proxy_support;
 
 use h3_support::*;
 use lean_net::*;
@@ -286,4 +287,20 @@ fn uploads_are_streamed_and_fall_back_only_when_repeatable() {
     assert!(c.fetch(&post("/reject", once)).is_err());
     let e = c.fetch(&post("/echo", lean_net::UploadBody::from_reader(Some(500_000), &b"short"[..]))).unwrap_err();
     assert!(matches!(e, lean_net::NetError::Io(_)), "{e:?}");
+}
+
+#[test]
+fn a_proxy_is_never_gone_around_over_udp() {
+    let (o, p) = (start(Opts::default()), proxy_support::start(None));
+    let profile = lean_net::Profile::ephemeral();
+    let url = format!("https://a.test:{}/x", o.port);
+    let visit = |proxy| {
+        let config = lean_net::ClientConfig { profile: Some(profile.clone()), proxy, ..o.config() };
+        Client::new(config).fetch_detailed(&Request::get(&url)).unwrap().protocol
+    };
+    for _ in 0..3 {
+        assert_eq!(visit(Some(p.config("http", ""))), NetProtocol::Http2);
+    }
+    assert_eq!((o.counts.quic.load(std::sync::atomic::Ordering::SeqCst), p.log().len()), (0, 3));
+    assert_eq!(visit(None), NetProtocol::Http3, "it was known all along");
 }

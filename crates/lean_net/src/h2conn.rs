@@ -103,6 +103,7 @@ pub(crate) struct Env {
     pub park: ParkFn,
     /// Connection permits: a connection attempt holds one from before the socket is opened.
     pub limits: Arc<Limits>,
+    pub proxy: Arc<crate::proxy::ProxyConfig>,
 }
 
 /// A request to send over HTTP/2. Header names are lower-cased here; connection-specific headers
@@ -803,6 +804,7 @@ impl Inner {
             counters: &env.counters,
             connect_timeout: env.connect_timeout,
             happy_delay: env.happy_delay,
+            proxy: &env.proxy,
         };
         crate::conn::dial(&d, &t.key, &t.uri, policy)
     }

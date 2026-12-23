@@ -54,8 +54,8 @@
 //!   origin need, plus the global limit), `wss` uses the client's TLS configuration (HTTP/1.1 only
 //!   ALPN) and trust roots. Cookies of the jar are sent as for the equivalent `http(s)` URL and
 //!   `Set-Cookie` of the handshake response is stored; a `ws://` URL whose host is an HSTS host is
-//!   upgraded to `wss://`. With an HTTP proxy configured, connecting fails (no direct connection is
-//!   made, and CONNECT tunnelling is not implemented).
+//!   upgraded to `wss://`. Through a proxy, a tunnel is opened first
+//!   (`proxy.rs`), for `ws://` too.
 //! * Frames: client frames are masked with a fresh key from the OS random source each; server frames
 //!   must not be masked; RSV bits only for `permessage-deflate` on the first frame of a data message;
 //!   control frames at most 125 bytes and never fragmented; non-minimal length encodings, reserved
@@ -625,7 +625,6 @@ impl Client {
             jar: self.config.cookie_jar.clone(),
             profile: self.profile.clone(),
             connect_timeout: self.config.connect_timeout.unwrap_or(Duration::from_secs(30)),
-            proxied: self.net.proxied(),
         };
         let i2 = inner.clone();
         let task = rt.handle.spawn(async move {
@@ -753,7 +752,6 @@ struct WsEnv {
     jar: Option<Arc<dyn crate::client::CookieJar>>,
     profile: crate::Profile,
     connect_timeout: Duration,
-    proxied: bool,
 }
 
 pub(crate) type WsRuntimeCell = OnceLock<Arc<WsRuntime>>;
@@ -938,9 +936,6 @@ struct Finish {
 /// The whole life of a socket on the runtime thread.
 async fn serve(inner: &Arc<Inner>, plan: Plan, env: WsEnv) -> Result<Finish, NetError> {
     use tokio::time::{timeout_at, Instant as TInstant};
-    if env.proxied {
-        return Err(NetError::Connect("WebSocket through an HTTP proxy is not supported (no direct connection is made)".into()));
-    }
     let deadline = TInstant::now() + env.connect_timeout;
     // Connection: blocking work (permit, DNS, TCP) off the runtime thread.
     let uri: ureq::http::Uri = format!("{}://{}:{}/", if plan.secure { "https" } else { "http" }, bracket(&plan.host), plan.http_url.port_or_known_default().unwrap_or(if plan.secure { 443 } else { 80 }))

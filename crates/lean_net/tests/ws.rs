@@ -1,6 +1,8 @@
 //! WebSocket client against local servers written here, including hostile ones.
 //! Everything is on 127.0.0.1 with ephemeral ports.
 
+mod proxy_support;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1259,4 +1261,33 @@ fn idle_ping_is_sent_and_a_silent_server_is_cut_off() {
     expect_open(&ws);
     srv.join().unwrap();
     drop(ws);
+}
+
+#[test]
+fn sockets_go_through_proxies() {
+    for scheme in ["http", "socks5"] {
+        let p = proxy_support::start(Some("me:secret"));
+        let (addr, t) = serve1(|mut s| {
+            let head = accept(&mut s, "");
+            assert!(header(&head, "proxy-authorization").is_none());
+            let f = read_cframe(&mut s).unwrap();
+            send(&mut s, 1, &f.payload);
+            let _ = read_cframe(&mut s);
+        });
+        let c = Client::new(p.client_config(scheme, "me:secret@"));
+        let url = format!("ws://a.test:{}/s", addr.port());
+        let ws = c.websocket(WsRequest::new(url.clone()), None).unwrap();
+        expect_open(&ws);
+        ws.send_text("through").unwrap();
+        assert!(matches!(next(&ws), WsEvent::Text(t) if t == "through"));
+        ws.close(Some(1000), "").unwrap();
+        t.join().unwrap();
+        assert_eq!(p.log().len(), 1);
+
+        let c = Client::new(p.client_config(scheme, ""));
+        assert!(assert_failed(&c.websocket(WsRequest::new(url.clone()), None).unwrap()).is_proxy_auth());
+        let mut r = WsRequest::new("ws://10.0.0.1/");
+        r.addresses = AddressPolicy::AtLeast(AddressSpace::Public);
+        assert!(matches!(assert_failed(&c.websocket(r, None).unwrap()), NetError::Blocked(_)));
+    }
 }

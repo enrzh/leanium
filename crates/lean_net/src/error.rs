@@ -56,4 +56,13 @@ impl fmt::Display for NetError {
     }
 }
 
+impl NetError {
+    /// Whether a proxy refused because it wants (other) credentials: ask the user, then make a client
+    /// with [`ProxyServer::with_auth`](crate::ProxyServer::with_auth). Plain `http:` through an HTTP
+    /// proxy has no tunnel; there the response itself has status 407.
+    pub fn is_proxy_auth(&self) -> bool {
+        matches!(self, NetError::Connect(m) if m.starts_with("proxy ") && m.ends_with(crate::proxy::AUTH_NEEDED))
+    }
+}
+
 impl std::error::Error for NetError {}

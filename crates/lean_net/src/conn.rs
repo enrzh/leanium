@@ -22,12 +22,14 @@ use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{
-    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
+    Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
     TransportAdapter,
 };
 use ureq::Error as UError;
 
-use crate::address::{permitted, use_peer, AddressPolicy, PolicyGuard, Spaces};
+use crate::address::{permitted, use_peer, AddressPolicy, AddressSpace, PolicyGuard, Spaces};
+use crate::doh::{Answer, Doh};
+use crate::proxy::{ProxyConfig, ProxyServer};
 use crate::timing::{note, Span};
 
 /// Counters of the connection layer. All values are totals since the client was created.
@@ -197,9 +199,11 @@ const DNS_CACHE_MAX: usize = 256;
 pub(crate) struct CachingResolver {
     inner: DefaultResolver,
     test: Option<TestResolver>,
+    doh: Option<Doh>,
     ttl: Duration,
     /// How long a name that does not exist is remembered (zero: not at all).
     negative_ttl: Duration,
+    /// The answers and how long they hold.
     map: Mutex<HashMap<String, (Instant, ResolvedSocketAddrs)>>,
     /// Names the system said do not exist, and when.
     missing: Mutex<HashMap<String, Instant>>,
@@ -225,6 +229,9 @@ impl CachingResolver {
     pub(crate) fn clear(&self) {
         lock(&self.map).clear();
         lock(&self.missing).clear();
+        if let Some(d) = &self.doh {
+            d.trim();
+        }
     }
 
     /// Entries held (tests and diagnostics).
@@ -233,10 +240,11 @@ impl CachingResolver {
         lock(&self.map).len()
     }
 
-    pub(crate) fn new(ttl: Duration, negative_ttl: Duration, counters: Arc<Counters>, test: Option<TestResolver>) -> Self {
+    pub(crate) fn new(ttl: Duration, negative_ttl: Duration, counters: Arc<Counters>, test: Option<TestResolver>, doh: Option<Doh>) -> Self {
         CachingResolver {
             inner: DefaultResolver::default(),
             test,
+            doh,
             ttl: ttl.min(DNS_TTL_MAX),
             negative_ttl: negative_ttl.min(DNS_NEGATIVE_TTL_MAX),
             map: Mutex::new(HashMap::new()),
@@ -248,6 +256,32 @@ impl CachingResolver {
 
 impl Resolver for CachingResolver {
     fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, UError> {
+        self.resolve_by(uri, config, timeout, self.doh.as_ref())
+    }
+}
+
+impl CachingResolver {
+    /// The answer of the DNS server configured, or `None` to ask the system.
+    fn ask(&self, doh: &Doh, uri: &Uri) -> Option<Result<(ResolvedSocketAddrs, Duration), UError>> {
+        let host = uri.host()?;
+        if !doh.covers(host) {
+            return None;
+        }
+        let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+        Some(match doh.lookup(host) {
+            Answer::Addresses(found, ttl) if !found.is_empty() => {
+                let mut addrs = self.empty();
+                found.into_iter().take(16).for_each(|a| addrs.push(SocketAddr::new(a, port)));
+                Ok((addrs, ttl.clamp(self.ttl, DNS_TTL_MAX)))
+            }
+            // The name exists, but not with an address.
+            Answer::Addresses(..) | Answer::NoSuchName => Err(UError::HostNotFound),
+            Answer::Failed(_) if doh.config.fallback_to_system => return None,
+            Answer::Failed(e) => Err(UError::Io(io::Error::other(format!("could not resolve {host} over HTTPS: {e}")))),
+        })
+    }
+
+    fn resolve_by(&self, uri: &Uri, config: &Config, timeout: NextTimeout, doh: Option<&Doh>) -> Result<ResolvedSocketAddrs, UError> {
         let key = format!("{}://{}", uri.scheme_str().unwrap_or(""), uri.authority().map(|a| a.as_str()).unwrap_or(""));
         if let Some(test) = &self.test {
             let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
@@ -259,8 +293,8 @@ impl Resolver for CachingResolver {
         }
         let now = Instant::now();
         if !self.ttl.is_zero() {
-            if let Some((at, addrs)) = lock(&self.map).get(&key) {
-                if now.duration_since(*at) < self.ttl {
+            if let Some((until, addrs)) = lock(&self.map).get(&key) {
+                if now < *until {
                     add(&self.counters.dns_cache_hits, 1);
                     return Ok(addrs.clone());
                 }
@@ -277,7 +311,10 @@ impl Resolver for CachingResolver {
             }
         }
         add(&self.counters.dns_lookups, 1);
-        let r = self.inner.resolve(uri, config, timeout);
+        let r = match doh.and_then(|d| self.ask(d, uri)) {
+            Some(r) => r,
+            None => self.inner.resolve(uri, config, timeout).map(|a| (a, self.ttl)),
+        };
         add(&self.counters.dns_micros, micros(now.elapsed()));
         if matches!(&r, Err(e) if name_does_not_exist(e)) && !self.negative_ttl.is_zero() {
             let mut missing = lock(&self.missing);
@@ -289,23 +326,22 @@ impl Resolver for CachingResolver {
             }
             missing.insert(key.clone(), now);
         }
-        if let (Ok(addrs), false) = (&r, self.ttl.is_zero()) {
+        if let (Ok((addrs, ttl)), false) = (&r, self.ttl.is_zero()) {
             let mut map = lock(&self.map);
             if map.len() >= DNS_CACHE_MAX && !map.contains_key(&key) {
-                // Full: first drop what expired, then the oldest quarter. Never everything at once,
+                // Full: first drop what expired, then the quarter that ends first. Never everything at once,
                 // so a page with many hosts does not lose the entries of the hosts it still uses.
-                let ttl = self.ttl;
-                map.retain(|_, (at, _)| now.duration_since(*at) < ttl);
+                map.retain(|_, (until, _)| now < *until);
                 if map.len() >= DNS_CACHE_MAX {
-                    let mut ages: Vec<Instant> = map.values().map(|(at, _)| *at).collect();
-                    ages.sort_unstable();
-                    let cut = ages[DNS_CACHE_MAX / 4];
-                    map.retain(|_, (at, _)| *at > cut);
+                    let mut ends: Vec<Instant> = map.values().map(|(until, _)| *until).collect();
+                    ends.sort_unstable();
+                    let cut = ends[DNS_CACHE_MAX / 4];
+                    map.retain(|_, (until, _)| *until > cut);
                 }
             }
-            map.insert(key, (now, addrs.clone()));
+            map.insert(key, (now + *ttl, addrs.clone()));
         }
-        r
+        r.map(|(addrs, _)| addrs)
     }
 }
 
@@ -425,6 +461,10 @@ pub(crate) struct LeanTcpTransport {
     used: bool,
     /// The fetch (see `ctl.rs`) that can cancel by shutting this socket down.
     watched_by: u64,
+    /// `http://host:port`, put before the path of every request: the other end is an HTTP proxy.
+    absolute: Option<Box<str>>,
+    /// The request line of the current request is out.
+    begun: bool,
 }
 
 impl std::fmt::Debug for LeanTcpTransport {
@@ -487,7 +527,12 @@ impl Transport for LeanTcpTransport {
             }
         }
         let output = &self.buffers.output()[..amount];
-        match (&self.stream).write_all(output) {
+        let begins = !std::mem::replace(&mut self.begun, true);
+        let sent = match (&self.absolute, output.iter().position(|b| *b == b' ')) {
+            (Some(origin), Some(method)) if begins => (&self.stream).write_all(&[&output[..=method], origin.as_bytes(), &output[method + 1..]].concat()),
+            _ => (&self.stream).write_all(output),
+        };
+        match sent {
             Ok(()) => Ok(()),
             Err(e) if timed_out(&e) => Err(UError::Timeout(timeout.reason)),
             Err(e) => Err(e.into()),
@@ -525,6 +570,7 @@ impl Transport for LeanTcpTransport {
         if !use_peer(self.peer) {
             return false;
         }
+        self.begun = false;
         if self.stream.set_nonblocking(true).is_err() {
             return false;
         }
@@ -547,6 +593,15 @@ impl Transport for LeanTcpTransport {
 pub(crate) struct HappyTcp {
     delay: Duration,
     counters: Arc<Counters>,
+    proxy: Arc<ProxyConfig>,
+}
+
+/// A failure of `dial` or a proxy on the way through `ureq`; `client::map_ureq_error` takes it out.
+fn through_ureq(e: crate::NetError) -> UError {
+    match e {
+        crate::NetError::Timeout => UError::Timeout(ureq::Timeout::Connect),
+        e => UError::Io(io::Error::other(e)),
+    }
 }
 
 impl<In: Transport> Connector<In> for HappyTcp {
@@ -554,7 +609,6 @@ impl<In: Transport> Connector<In> for HappyTcp {
 
     fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, UError> {
         if chained.is_some() {
-            // A proxy tunnel was already opened by an earlier connector.
             return Ok(chained.map(Either::A));
         }
         let t = Instant::now();
@@ -571,8 +625,17 @@ impl<In: Transport> Connector<In> for HappyTcp {
         if !use_peer(peer) {
             return Err(refused());
         }
+        let mut absolute = None;
+        if let Some(p) = self.proxy.route(details.uri).map_err(through_ureq)? {
+            if p.forwards(details.uri) {
+                let host = details.uri.authority().map_or("", |a| a.as_str());
+                absolute = Some(format!("http://{}", host.rsplit('@').next().unwrap_or(host)).into());
+            } else {
+                p.tunnel(&stream, details.uri, budget.map(|b| b.saturating_sub(t.elapsed()))).map_err(through_ureq)?;
+            }
+        }
         let buffers = SlimBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-        Ok(Some(Either::B(LeanTcpTransport { stream, peer, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls(), used: false, watched_by: 0 })))
+        Ok(Some(Either::B(LeanTcpTransport { stream, peer, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls(), used: false, watched_by: 0, absolute, begun: false })))
     }
 }
 
@@ -585,6 +648,7 @@ pub(crate) struct DialEnv<'a> {
     pub counters: &'a Counters,
     pub connect_timeout: Option<Duration>,
     pub happy_delay: Duration,
+    pub proxy: &'a ProxyConfig,
 }
 
 /// A TCP connection from [`dial`], with when it was made.
@@ -598,13 +662,18 @@ pub(crate) struct Dialed {
 /// Opens a TCP connection to the host of `uri` for the permit key `key`: takes a permit (waiting
 /// for one up to the connect timeout), resolves the name through the shared cache, drops the
 /// addresses `policy` does not allow, and connects (happy eyeballs). The permit comes first and
-/// lives as long as the returned socket should. Blocking: call it off the async threads.
+/// lives as long as the returned socket should. Through a proxy, `policy` can only look at a host
+/// that is an address, and the socket is an open tunnel to the host. Blocking: call it off the async threads.
 pub(crate) fn dial(env: &DialEnv<'_>, key: &str, uri: &Uri, policy: AddressPolicy) -> Result<Dialed, crate::NetError> {
     use crate::NetError;
+    let via = env.proxy.route(uri)?;
+    if via.is_some() && !literal_space(uri.host().unwrap_or("")).is_none_or(|s| policy.allows(s)) {
+        return Err(NetError::Blocked(crate::client::ADDRESS_BLOCKED.into()));
+    }
     let permit = env.limits.reserve_wait(key, env.connect_timeout.unwrap_or(Duration::from_secs(30))).ok_or(NetError::Timeout)?;
     let looked_up = Instant::now();
-    let addrs = env.resolver.resolve(uri, env.ucfg, background_timeout(env.connect_timeout)).map_err(|e| crate::client::map_ureq_error(&e))?;
-    let allowed: Vec<SocketAddr> = addrs.iter().copied().filter(|a| policy.allows(env.spaces.of(*a))).collect();
+    let addrs = resolve_route(env.resolver, uri, via.map(|p| &**p), env.ucfg, background_timeout(env.connect_timeout)).map_err(|e| crate::client::map_ureq_error(&e))?;
+    let allowed: Vec<SocketAddr> = addrs.iter().copied().filter(|a| via.is_some() || policy.allows(env.spaces.of(*a))).collect();
     if allowed.is_empty() && !addrs.is_empty() {
         return Err(NetError::Blocked(crate::client::ADDRESS_BLOCKED.into()));
     }
@@ -616,9 +685,33 @@ pub(crate) fn dial(env: &DialEnv<'_>, key: &str, uri: &Uri, policy: AddressPolic
             NetError::Connect(e.to_string())
         }
     })?;
+    if let Some(p) = via {
+        p.tunnel(&stream, uri, env.connect_timeout.map(|b| b.saturating_sub(started.elapsed())))?;
+    }
     let done = Instant::now();
     add(&env.counters.tcp_micros, micros(done - started));
     Ok(Dialed { stream, permit, dns: (looked_up, started), tcp: (started, done) })
+}
+
+/// The addresses to connect to for `uri`: those of the proxy, if one is in between. Its name is a
+/// matter of this network and always asked of the system.
+fn resolve_route(resolver: &CachingResolver, uri: &Uri, via: Option<&ProxyServer>, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, UError> {
+    match via {
+        None => resolver.resolve(uri, config, timeout),
+        Some(p) => {
+            let uri = p.uri().ok_or_else(|| UError::BadUri("proxy address".into()))?;
+            resolver.resolve_by(&uri, config, timeout, None)
+        }
+    }
+}
+
+/// The space of a host that is an address (or `localhost`), without a lookup.
+pub(crate) fn literal_space(host: &str) -> Option<AddressSpace> {
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return Some(AddressSpace::Loopback);
+    }
+    host.parse().ok().map(AddressSpace::of)
 }
 
 // ---------------------------------------------------------------- TLS
@@ -1330,7 +1423,8 @@ pub(crate) struct Shared {
     pub(crate) happy_delay: Duration,
     pub(crate) tls: LeanTls,
     pub(crate) spaces: Spaces,
-    /// The HTTP/2 transport, when enabled (`ClientConfig::http2`) and no proxy is configured.
+    proxy: Arc<ProxyConfig>,
+    /// The HTTP/2 transport, when enabled (`ClientConfig::http2`).
     pub(crate) h2: Option<crate::h2conn::H2Manager>,
     /// The HTTP/3 transport; it runs on the thread of the HTTP/2 one.
     #[cfg(feature = "http3")]
@@ -1361,6 +1455,8 @@ pub(crate) fn tls_h1_transport(stream: TcpStream, conn: ClientConnection, config
         tls_inside: true,
         used: false,
         watched_by: 0,
+        absolute: None,
+        begun: false,
     };
     let sock = TransportAdapter::new(Box::new(tcp) as Boxed, Arc::new(UInstant::now));
     Box::new(LeanTlsTransport { used: false, buffers, stream: StreamOwned { conn, sock } })
@@ -1379,6 +1475,8 @@ pub(crate) struct SharedOpts {
     pub extra_roots: Vec<Vec<u8>>,
     pub spaces: Spaces,
     pub test_resolver: Option<TestResolver>,
+    pub proxy: Arc<ProxyConfig>,
+    pub doh: Option<Doh>,
     pub max_per_host: usize,
     pub max_total: usize,
     pub max_idle: usize,
@@ -1410,10 +1508,10 @@ pub(crate) fn origin_key(uri: &Uri) -> String {
 
 impl Shared {
     pub(crate) fn new(config: Config, counters: Arc<Counters>, o: SharedOpts) -> Arc<Shared> {
-        let tcp = HappyTcp { delay: o.happy_delay, counters: counters.clone() };
+        let tcp = HappyTcp { delay: o.happy_delay, counters: counters.clone(), proxy: o.proxy.clone() };
         let tls = LeanTls::with_roots(counters.clone(), o.extra_roots);
-        let chain = ().chain(ConnectProxyConnector::default()).chain(tcp).chain(tls.clone());
-        let resolver = Arc::new(CachingResolver::new(o.dns_ttl, o.dns_negative_ttl, counters.clone(), o.test_resolver));
+        let chain = ().chain(tcp).chain(tls.clone());
+        let resolver = Arc::new(CachingResolver::new(o.dns_ttl, o.dns_negative_ttl, counters.clone(), o.test_resolver, o.doh));
         let limits = Limits::new(o.max_per_host, o.max_total, counters.clone());
         let stash = Arc::new(StashCell {
             m: Mutex::new(Stash::default()),
@@ -1427,7 +1525,7 @@ impl Shared {
         });
         let weak = Arc::downgrade(&stash);
         let _ = limits.evict.set(Box::new(move || weak.upgrade().and_then(|s| s.evict_oldest()).is_some()));
-        let h2 = if o.http2 && config.proxy().is_none() {
+        let h2 = if o.http2 {
             let (park_stash, park_config) = (stash.clone(), config.clone());
             let park: crate::h2conn::ParkFn = Box::new(move |key, stream, conn, permit| {
                 let transport = tls_h1_transport(stream, conn, &park_config);
@@ -1445,6 +1543,7 @@ impl Shared {
                 spaces: o.spaces.clone(),
                 park,
                 limits: limits.clone(),
+                proxy: o.proxy.clone(),
             }))
         } else {
             None
@@ -1460,6 +1559,7 @@ impl Shared {
             happy_delay: o.happy_delay,
             tls,
             spaces: o.spaces,
+            proxy: o.proxy,
             // With one connection per host there is none to spare for a race.
             #[cfg(feature = "http3")]
             h3: h2.as_ref().filter(|_| o.http3 && o.max_per_host > 1).map(|h| crate::h3conn::H3Manager::new(h.env())),
@@ -1488,12 +1588,12 @@ impl Shared {
 
     /// The environment for [`dial`].
     pub(crate) fn dial_env(&self) -> DialEnv<'_> {
-        DialEnv { limits: &self.limits, resolver: &self.resolver, ucfg: &self.config, spaces: &self.spaces, counters: &self.counters, connect_timeout: self.connect_timeout, happy_delay: self.happy_delay }
+        DialEnv { limits: &self.limits, resolver: &self.resolver, ucfg: &self.config, spaces: &self.spaces, counters: &self.counters, connect_timeout: self.connect_timeout, happy_delay: self.happy_delay, proxy: &self.proxy }
     }
 
-    /// Whether requests go through an HTTP proxy, which then resolves names and connects.
-    pub(crate) fn proxied(&self) -> bool {
-        self.config.proxy().is_some()
+    /// The proxy requests to `uri` go through; it then resolves names and connects.
+    pub(crate) fn route(&self, uri: &Uri) -> Result<Option<&Arc<ProxyServer>>, crate::NetError> {
+        self.proxy.route(uri)
     }
 
     /// Whether the origin is known to speak HTTP/2 (then the per-host connection limit does
@@ -1592,9 +1692,13 @@ impl Shared {
     /// Open up to `count` connections to `uri` in the background, to addresses `policy`
     /// allows, and park them. Connections that the limits do not allow are not opened.
     pub(crate) fn preconnect(self: &Arc<Self>, uri: Uri, count: usize, policy: AddressPolicy) {
-        if self.config.proxy().is_some() {
-            return;
-        }
+        let policy = match self.route(&uri) {
+            Err(_) => return,
+            Ok(None) => policy,
+            // The address contacted is the proxy's; `dial` and requests look at the host themselves.
+            Ok(Some(_)) if literal_space(uri.host().unwrap_or("")).is_none_or(|s| policy.allows(s)) => AddressPolicy::Any,
+            Ok(Some(_)) => return,
+        };
         // One HTTP/2 connection serves every stream; an unknown origin gets one ALPN probe, whose
         // connection is parked if the server turns out to speak HTTP/1.1 only.
         if let Some(t) = self.h2_target(&uri) {
@@ -1685,7 +1789,8 @@ impl Shared {
     }
 
     fn resolve_for(&self, uri: &Uri) -> Result<ResolvedSocketAddrs, UError> {
-        self.resolver.resolve(uri, &self.config, self.background_timeout())
+        let via = self.route(uri).map_err(through_ureq)?;
+        resolve_route(&self.resolver, uri, via.map(|p| &**p), &self.config, self.background_timeout())
     }
 
     fn connect_in_background(&self, uri: &Uri) -> Result<Boxed, UError> {
@@ -1760,12 +1865,13 @@ impl std::fmt::Debug for Shared {
 
 /// Resolver handed to `ureq`; shares the cache with `preconnect`.
 #[derive(Debug)]
-pub(crate) struct SharedResolver(pub(crate) Arc<CachingResolver>);
+pub(crate) struct SharedResolver(pub(crate) Arc<Shared>);
 
 impl Resolver for SharedResolver {
     fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, UError> {
         let started = Instant::now();
-        let all = self.0.resolve(uri, config, timeout)?;
+        let via = self.0.route(uri).map_err(through_ureq)?;
+        let all = resolve_route(&self.0.resolver, uri, via.map(|p| &**p), config, timeout)?;
         note(|m| m.dns = Some((started, Instant::now())));
         let mut allowed = self.empty();
         all.iter().filter(|a| permitted(**a)).for_each(|a| allowed.push(*a));
@@ -1866,6 +1972,8 @@ mod tests {
             tls_inside,
             used: false,
             watched_by: 0,
+            absolute: None,
+            begun: false,
         };
         (t, server)
     }
@@ -1899,7 +2007,7 @@ mod tests {
     #[test]
     fn dns_cache_is_bounded_and_drops_the_oldest_not_everything() {
         let counters = Arc::new(Counters::default());
-        let r = CachingResolver::new(Duration::from_secs(60), Duration::from_secs(3), counters.clone(), None);
+        let r = CachingResolver::new(Duration::from_secs(60), Duration::from_secs(3), counters.clone(), None, None);
         let cfg = ureq::Agent::config_builder().build();
         let uri = |i: u32| -> Uri { format!("http://10.{}.{}.1:80/", i / 250, i % 250).parse().unwrap() };
         for i in 0..700 {

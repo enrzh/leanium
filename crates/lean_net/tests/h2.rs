@@ -2,6 +2,8 @@
 //! using a self-signed certificate generated at test time (trusted through
 //! `ClientConfig::test_root_certs` only).
 
+mod proxy_support;
+
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -89,7 +91,7 @@ impl Server {
 }
 
 fn start(cfg: Config) -> Server {
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let ck = rcgen::generate_simple_self_signed(["localhost", "a.test", "b.test", "direct.test"].map(String::from).to_vec()).unwrap();
     let cert_der = ck.cert.der().to_vec();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
     #[allow(deprecated)]
@@ -1057,4 +1059,108 @@ fn h2_downloads_notice_a_short_body_and_resume() {
     assert!(done.resumed && done.bytes == 300_000);
     assert_eq!(std::fs::read(&path).unwrap(), pattern(300_000));
     std::fs::remove_file(path).unwrap();
+}
+
+// ------------------------------------------------------------------ proxies, DNS over HTTPS
+
+#[test]
+fn https_goes_through_proxies_as_h2_and_as_http1() {
+    for scheme in ["http", "socks5"] {
+        let p = proxy_support::start(Some("me:secret"));
+        let (two, one) = (start(Config::h2(|_| Reply::ok(b"two"))), start(Config::h1_only(|_| Reply::ok(b"one"))));
+        let c = two.client_with(p.client_config(scheme, "me:secret@"));
+        let url = |s: &Server, host: &str| format!("https://{host}:{}/", s.port);
+        for _ in 0..3 {
+            let f = c.fetch_detailed(&Request::get(url(&two, "a.test"))).unwrap();
+            assert_eq!((f.protocol, f.response.body.as_slice(), f.address_space), (NetProtocol::Http2, &b"two"[..], None));
+        }
+        let word = if scheme == "http" { "CONNECT" } else { "SOCKS" };
+        assert_eq!(p.log(), [format!("{word} a.test:{}", two.port)], "one tunnel for all");
+        // A page may not go to private addresses, but the proxy itself may be on one.
+        let mut r = Request::get(url(&two, "a.test"));
+        r.addresses = lean_net::AddressPolicy::AtLeast(lean_net::AddressSpace::Public);
+        assert_eq!(c.fetch(&r).unwrap().status, 200);
+        c.fetch(&Request::get(url(&two, "direct.test"))).unwrap();
+        assert_eq!(p.log().len(), 1);
+        let e = c.fetch(&Request::get(url(&two, "refused.test"))).unwrap_err();
+        assert!(matches!(&e, NetError::Connect(m) if m.starts_with("proxy ")), "{e:?}");
+
+        let c = one.client_with(p.client_config(scheme, "me:secret@"));
+        for _ in 0..2 {
+            assert_eq!(c.fetch_detailed(&Request::get(url(&one, "b.test"))).unwrap().protocol, NetProtocol::Http1);
+        }
+        assert_eq!((c.stats().alpn_http1, p.log().len()), (1, 3));
+        // Without HTTP/2 the tunnel is made by the other path.
+        let c = one.client_with(ClientConfig { http2: false, ..p.client_config(scheme, "me:secret@") });
+        assert_eq!(c.fetch(&Request::get(url(&one, "b.test"))).unwrap().body, b"one");
+        for http2 in [true, false] {
+            let c = one.client_with(ClientConfig { http2, ..p.client_config(scheme, "me:wrong@") });
+            assert!(c.fetch(&Request::get(url(&one, "b.test"))).unwrap_err().is_proxy_auth());
+            assert_eq!(c.live_connections(), 0);
+        }
+    }
+}
+
+/// Answers `<name>.test` with 127.0.0.1 (A) and nothing (AAAA); `none.test` does not exist,
+/// `broken.test` fails.
+fn dns(s: &Seen) -> Reply {
+    assert_eq!((s.method.as_str(), header(s, "content-type"), header(s, "cookie")), ("POST", Some("application/dns-message"), None));
+    let q = &s.body;
+    assert_eq!(q.len() % 128, 0);
+    let end = 12 + q[12..].iter().position(|b| *b == 0).unwrap() + 5;
+    let is_a = q[end - 3] == 1;
+    let has = |n: &[u8]| q.windows(n.len()).any(|w| w == n);
+    let mut m = q[..end].to_vec();
+    m[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+    if has(b"none") {
+        m[3] = 0x83;
+    } else if has(b"broken") {
+        m[3] = 0x82;
+    } else if is_a {
+        m[7] = 1;
+        m.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 0, 0, 4, 127, 0, 0, 1]);
+    }
+    Reply { headers: vec![("content-type".into(), "application/dns-message".into())], ..Reply::ok(&m) }
+}
+
+#[test]
+fn names_are_resolved_over_https_when_asked_to() {
+    use lean_net::{AddressPolicy, AddressSpace, DohConfig};
+    let (web, server) = (start(Config::h2(|_| Reply::ok(b"hi"))), start(Config::h2(dns)));
+    let doh = |url: String, fallback_to_system| {
+        Some(DohConfig { bootstrap: vec!["127.0.0.1".parse().unwrap()], fallback_to_system, timeout: Duration::from_secs(2), ..DohConfig::new(url) })
+    };
+    let config = |doh| ClientConfig { test_root_certs: vec![web.cert_der.clone(), server.cert_der.clone()], cache_budget_bytes: 0, doh, ..ClientConfig::default() };
+    let c = Client::new(config(doh(server.url("/dns-query"), false)));
+    let get = |c: &Client, host: &str| c.fetch(&Request::get(format!("https://{host}:{}/", web.port)));
+    for _ in 0..2 {
+        assert_eq!(get(&c, "a.test").unwrap().body, b"hi");
+    }
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2, "A and AAAA, once");
+    get(&c, "b.test").unwrap();
+    assert_eq!((server.requests.load(Ordering::SeqCst), server.accepted.load(Ordering::SeqCst)), (4, 1));
+
+    // The address it names is subject to the same rules as any other.
+    let mut r = Request::get(format!("https://direct.test:{}/", web.port));
+    r.addresses = AddressPolicy::AtLeast(AddressSpace::Public);
+    assert!(matches!(c.fetch(&r), Err(NetError::Blocked(_))));
+
+    let asked = server.requests.load(Ordering::SeqCst);
+    for _ in 0..3 {
+        assert!(matches!(get(&c, "none.test"), Err(NetError::Dns(_))));
+    }
+    assert!(server.requests.load(Ordering::SeqCst) <= asked + 2, "a missing name is remembered");
+    let e = get(&c, "broken.test").unwrap_err();
+    assert!(matches!(&e, NetError::Dns(m) if m.contains("DNS error 2")), "{e:?}");
+    // Not for the DNS server: this machine.
+    let asked = server.requests.load(Ordering::SeqCst);
+    get(&c, "localhost").unwrap();
+    assert_eq!(server.requests.load(Ordering::SeqCst), asked);
+
+    // A server that is not there: an error, or the system if allowed (which knows that `.invalid` does not exist).
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let e = get(&Client::new(config(doh(format!("https://localhost:{dead}/"), false))), "a.test").unwrap_err();
+    assert!(matches!(&e, NetError::Dns(m) if m.contains("over HTTPS")), "{e:?}");
+    let e = get(&Client::new(config(doh(format!("https://localhost:{dead}/"), true))), "a.invalid").unwrap_err();
+    assert!(matches!(&e, NetError::Dns(m) if !m.contains("over HTTPS")), "{e:?}");
 }

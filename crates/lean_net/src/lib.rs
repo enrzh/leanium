@@ -162,7 +162,6 @@
 //! after [`ClientConfig::h2_idle_timeout`] instead; a connection that dies silently is found out on
 //! the next request and retried), h2c (prior knowledge over plain http),
 //! server push (disabled), trailers (ignored), 0-RTT.
-//! With an HTTP proxy configured HTTP/2 is off.
 //!
 //! ## What it costs and gains (live, 2026-12-22; `examples/h2.txt`, `netprobe pages`)
 //!
@@ -218,6 +217,18 @@
 //! the window. [`MultipartForm`] encodes `multipart/form-data` the same way. A body that can be
 //! opened again is sent again after 307, 308 and safe retries.
 //!
+//! # Proxies and DNS
+//!
+//! [`ClientConfig::proxy`]: HTTP and SOCKS5 proxies with user name and password, per scheme, with a
+//! list of exceptions ([`ProxyConfig`]); by default those of the environment. HTTP/2 and WebSockets
+//! run through a tunnel (`CONNECT` or SOCKS5), plain `http:` through an HTTP proxy names the whole
+//! URL. The proxy resolves the names. A proxy that cannot be used is an error, never a reason to
+//! connect directly. Not done: proxies reached over TLS, SOCKS4, configuration scripts (PAC), Digest
+//! and NTLM. HTTP/3 is not used through a proxy.
+//!
+//! [`ClientConfig::doh`]: names are resolved over HTTPS (RFC 8484) by one server ([`DohConfig`]).
+//! Such answers are kept for the lifetime of the record, but at least [`ClientConfig::dns_ttl`].
+//!
 //! # Persistent profile ([`Profile`])
 //!
 //! [`Profile::open`] (or [`Profile::ephemeral`]) gives a client state that survives restarts:
@@ -235,9 +246,6 @@
 //!
 //! # Limits
 //!
-//!
-//! Proxies other than environment CONNECT proxies (a WebSocket refuses to connect when one is
-//! configured) are out of scope here.
 //! Partitioned by the top-level site: the response cache (both tiers), cookies, the blob store, HTTP/3 alternatives and HSTS
 //! recording (first-party responses only). Not partitioned: HTTP/1.1 and HTTP/2 connections, TLS
 //! session tickets and the DNS cache are shared by all partitions, because the connection carries
@@ -256,6 +264,7 @@ mod ctl;
 mod cookies;
 mod data;
 mod decode;
+mod doh;
 mod download;
 mod error;
 mod filename;
@@ -267,6 +276,7 @@ mod h3conn;
 mod h3guard;
 mod mime;
 mod profile;
+mod proxy;
 mod sniff;
 mod timing;
 mod upload;
@@ -277,10 +287,12 @@ pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientC
 pub use conn::{NetStats, TestResolver};
 pub use ctl::{CancelHandle, EarlyHints};
 pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, CookiePartition, MemoryCookieJar, SameSite};
+pub use doh::DohConfig;
 pub use download::{Download, DownloadFailed, DownloadFile, DownloadProgress, Downloaded, ResumePoint};
 pub use error::NetError;
 pub use filename::{create_unique, parse_content_disposition, safe_file_name, suggested_file_name, ContentDisposition};
 pub use mime::{parse_content_type, sniff_mime};
+pub use proxy::{ProxyConfig, ProxyServer};
 pub use sniff::{compute_mime, is_download, SNIFF_LENGTH};
 pub use timing::{ResourceTiming, Span};
 pub use upload::{MultipartForm, UploadBody};

@@ -85,7 +85,7 @@ fn answer(via: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>, Duration) {
 }
 
 pub fn start(opts: Opts) -> Origin {
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let ck = rcgen::generate_simple_self_signed(["localhost", "a.test"].map(String::from).to_vec()).unwrap();
     let cert = ck.cert.der().to_vec();
     let key = PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der());
     let tls = |alpn: &[&[u8]]| {

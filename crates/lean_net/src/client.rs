@@ -20,6 +20,9 @@ use crate::h2conn::{H2Body, H2Outcome, H2Request, H2Response};
 use crate::body::{Stored, CHUNK};
 use crate::decode::{read_chunks, wrap_decoders, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
+use crate::conn::literal_space;
+use crate::doh::{Doh, DohConfig};
+use crate::proxy::ProxyConfig;
 use crate::upload::UploadBody;
 use crate::timing::{Marks, Recorder, ResourceTiming, Timer};
 use crate::NetError;
@@ -231,8 +234,14 @@ pub struct ClientConfig {
     pub h2_idle_timeout: Duration,
     /// Use HTTP/3 for origins that announced it with `Alt-Svc`. Default `true`, but it only has an
     /// effect in builds with the `http3` feature, with [`http2`](Self::http2) on (the two share
-    /// their thread), no proxy, and more than one connection allowed per host.
+    /// their thread), without a proxy in between, and more than one connection allowed per host.
     pub http3: bool,
+    /// The proxies to use. `None` (default): those of the environment (`http_proxy`, `https_proxy`,
+    /// `all_proxy`, `no_proxy`); [`ProxyConfig::direct`]: none. They serve HTTP/1.1, HTTP/2 and
+    /// WebSockets. System settings are read by the caller; when they change, make a new client.
+    pub proxy: Option<ProxyConfig>,
+    /// Resolve names over HTTPS instead of asking the system. Default `None`.
+    pub doh: Option<DohConfig>,
     /// Extra trusted root certificates (DER), added to the built-in web roots. For tests that
     /// run their own TLS server; production code leaves this empty.
     pub test_root_certs: Vec<Vec<u8>>,
@@ -269,6 +278,8 @@ impl Default for ClientConfig {
             http2: true,
             h2_idle_timeout: Duration::from_secs(60),
             http3: true,
+            proxy: None,
+            doh: None,
             test_root_certs: Vec::new(),
             test_address_spaces: Vec::new(),
             test_resolver: None,
@@ -734,6 +745,8 @@ impl Client {
             // `connect_timeout`; sending the request, the wait for the response head and every read
             // in between are bounded by `read_timeout`; the whole request, redirects and body
             // included, by `Request::timeout` / `default_timeout` (`timeout_global`, per request).
+            // Proxies are the connection layer's business (`proxy.rs`).
+            .proxy(None)
             .timeout_resolve(config.connect_timeout)
             .timeout_connect(config.connect_timeout)
             .timeout_send_request(config.read_timeout)
@@ -752,6 +765,7 @@ impl Client {
             .input_buffer_size(INPUT_BUFFER)
             .output_buffer_size(OUTPUT_BUFFER)
             .build();
+        let proxy = Arc::new(config.proxy.clone().unwrap_or_else(|| ProxyConfig::from_vars(|n| std::env::var(n).ok())));
         let spaces = Spaces(config.test_address_spaces.clone());
         let net = Shared::new(
             ucfg.clone(),
@@ -767,13 +781,15 @@ impl Client {
                 extra_roots: config.test_root_certs.clone(),
                 spaces: spaces.clone(),
                 test_resolver: config.test_resolver.clone(),
+                doh: config.doh.clone().map(|d| Doh::new(d, &config, &proxy)),
+                proxy,
                 max_per_host: config.max_connections_per_host.max(1),
                 max_total: config.max_connections_total.max(1),
                 max_idle: config.max_idle_connections,
                 idle_timeout: config.idle_connection_timeout,
             },
         );
-        let agent = ureq::Agent::with_parts(ucfg, LeanConnector(net.clone()), crate::conn::SharedResolver(net.resolver.clone()));
+        let agent = ureq::Agent::with_parts(ucfg, LeanConnector(net.clone()), crate::conn::SharedResolver(net.clone()));
         let cache = Arc::new(Mutex::new(Cache::new(config.cache_budget_bytes)));
         let gate = Arc::new(HostGate { limit: config.max_connections_per_host, state: Mutex::new(HashMap::new()), freed: Condvar::new() });
         let profile = config.profile.clone().unwrap_or_else(Profile::ephemeral);
@@ -832,7 +848,7 @@ impl Client {
     /// Start opening a connection to the origin of `url` (DNS, TCP and, for `https`, TLS)
     /// on a background thread and park it for the next request to that origin. Returns
     /// at once. Meant for hosts the shell finds while parsing, before it needs them.
-    /// Ignored for other schemes, invalid URLs, and when an HTTP proxy is configured.
+    /// Ignored for other schemes and invalid URLs.
     pub fn preconnect(&self, url: &str) {
         self.preconnect_many(url, 1);
     }
@@ -901,7 +917,11 @@ impl Client {
     #[cfg(feature = "http3")]
     fn h3_route(&self, uri: Option<&ureq::http::Uri>, partition: Option<&str>) -> Option<H3Route<'_>> {
         let (h3, rt) = (self.net.h3.as_ref()?, self.net.h2.as_ref()?);
-        let target = self.net.https_target(uri?)?;
+        let uri = uri?;
+        if !matches!(self.net.route(uri), Ok(None)) {
+            return None;
+        }
+        let target = self.net.https_target(uri)?;
         let port = self.profile.alt_port(partition, &target.key)?;
         Some(H3Route { h3, h2: rt, rt: rt.runtime()?, target, port })
     }
@@ -1630,9 +1650,22 @@ impl Client {
                 all.push(("Cookie".into(), c));
             }
         }
-        let proxied = self.net.proxied();
-        if proxied && !literal_space(url).is_none_or(|s| fetch.addresses.allows(s)) {
+        let via = match &uri {
+            Some(u) => self.net.route(u)?,
+            None => None,
+        };
+        // Behind a proxy the address is unknown unless the URL names it.
+        let proxied = via.is_some();
+        let named = literal_space(url.host_str().unwrap_or(""));
+        if proxied && !named.is_none_or(|s| fetch.addresses.allows(s)) {
             return Err(NetError::Blocked(ADDRESS_BLOCKED.into()));
+        }
+        // The proxy is where the user put it; only its targets are restricted, above.
+        let policy = if proxied { AddressPolicy::Any } else { fetch.addresses };
+        // Never for the site: a tunnel gets its own, plain requests carry it here.
+        all.retain(|(k, _)| !k.eq_ignore_ascii_case("proxy-authorization"));
+        if let (Some(a), "http") = (via.and_then(|p| p.authorization()), url.scheme()) {
+            all.push(("Proxy-Authorization".into(), a));
         }
 
         // HTTP/2 first when the origin may speak it: no per-host connection limit there, the
@@ -1664,7 +1697,7 @@ impl Client {
                 },
                 deadline: deadline.or_else(|| timeout.map(|t| Instant::now() + t)),
                 read_timeout: self.config.read_timeout,
-                policy: fetch.addresses,
+                policy,
             }
         };
         let mut accept = |mut r: H2Response, protocol: NetProtocol| {
@@ -1675,7 +1708,7 @@ impl Client {
                     _ => None,
                 });
             }
-            space = Some(r.peer.1);
+            space = if proxied { named } else { Some(r.peer.1) };
             marks = r.marks;
             (r.status, r.headers, WireBody::H2(r.body), protocol)
         };
@@ -1707,8 +1740,6 @@ impl Client {
                     None => timeout,
                 };
                 add(&self.net.counters.requests, 1);
-                // The proxy is where the user put it; only its targets are restricted, above.
-                let policy = if proxied { AddressPolicy::Any } else { fetch.addresses };
                 let guard = PolicyGuard::new(policy, &self.spaces);
                 let recorder = Recorder::start();
                 let mut b = ureq::http::Request::builder().method(method).uri(url.as_str());
@@ -1756,8 +1787,7 @@ impl Client {
                     }
                 }
                 .map_err(|e| if guard.blocked() { NetError::Blocked(ADDRESS_BLOCKED.into()) } else { map_ureq_error(&e) })?;
-                // Behind a proxy the address is unknown unless the URL names it.
-                space = if proxied { literal_space(url) } else { guard.peer().map(|p| self.spaces.of(p)) };
+                space = if proxied { named } else { guard.peer().map(|p| self.spaces.of(p)) };
                 marks = recorder.marks();
                 let (parts, ubody) = response.into_parts();
                 let hs = parts
@@ -1838,17 +1868,6 @@ pub(crate) fn first_party(partition: Option<&str>, url: &Url) -> bool {
 }
 
 /// The space of a URL that names an address directly.
-fn literal_space(url: &Url) -> Option<AddressSpace> {
-    match url.host()? {
-        url::Host::Domain(d) => {
-            let d = d.trim_end_matches('.');
-            (d == "localhost" || d.ends_with(".localhost")).then_some(AddressSpace::Loopback)
-        }
-        url::Host::Ipv4(a) => Some(AddressSpace::of(a.into())),
-        url::Host::Ipv6(a) => Some(AddressSpace::of(a.into())),
-    }
-}
-
 fn with_fragment_of(final_url: &str, start: &Url) -> String {
     match (start.fragment(), Url::parse(final_url)) {
         (Some(f), Ok(mut u)) if u.fragment().is_none() => {
@@ -1897,6 +1916,10 @@ pub(crate) fn map_ureq_error(e: &ureq::Error) -> NetError {
         E::Tls(_) => NetError::Tls(e.to_string()),
         E::Io(io) => {
             use std::io::ErrorKind as K;
+            // One of ours that only passed through (a proxy that refuses).
+            if let Some(e) = io.get_ref().and_then(|e| e.downcast_ref::<NetError>()) {
+                return e.clone();
+            }
             let lower = io.to_string().to_ascii_lowercase();
             match io.kind() {
                 K::TimedOut | K::WouldBlock => NetError::Timeout,
