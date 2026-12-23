@@ -14,6 +14,7 @@ use crate::geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
 use crate::glyphs::QuickState;
 use crate::images::ImageId;
 use crate::nested::{around, NestedList, MAX_NESTED};
+use crate::raster::Skipping;
 use crate::pack::{intern, intern_border, KnownStyles, BorderStyle, Chunk, Commands, Glyphs, NewRun, Stream, TextStyle};
 use crate::shape::ShapedRun;
 use lean_mem::PageVec;
@@ -295,6 +296,37 @@ pub struct ImageDraw {
     pub src: Option<Rect>,
     /// The filter.
     pub sampling: Sampling,
+}
+
+impl ImageDraw {
+    /// What the size to decode depends on besides that of the image: the size
+    /// of all of it, or else the scale. Not where it is, although boxes are
+    /// rounded to whole pixels there: other places of the same image would
+    /// change with it.
+    fn asks(&self, ts: &Affine) -> [f32; 4] {
+        let size = match self.src {
+            None => [self.dest.width, self.dest.height, 0.0, 0.0],
+            Some(s) => [0.0, 0.0, self.dest.width / s.width, self.dest.height / s.height],
+        };
+        let ((w, h), (x, y)) = (ts.stretch((size[0], size[1])), ts.stretch((size[2], size[3])));
+        [w, h, x, y]
+    }
+
+    /// The size to decode for an image of size `size`, in device pixels.
+    pub(crate) fn need(&self, ts: &Affine, (w, h): (u32, u32)) -> (f32, f32) {
+        let (width, height) = (w as f32, h as f32);
+        match (self.sampling, self.src) {
+            (Sampling::Pixelated, _) => (width, height),
+            (_, None) => {
+                let [w, h, ..] = self.asks(ts);
+                (w.round(), h.round())
+            }
+            _ => {
+                let [.., x, y] = self.asks(ts);
+                (width * x, height * y)
+            }
+        }
+    }
 }
 
 /// A gradient colour stop.
@@ -1271,9 +1303,9 @@ impl DisplayList {
     /// An image that is drawn more than once has one decoded size for all of
     /// them, so all places count if the largest of them is another one.
     pub fn changed_area(&self, other: &Self) -> Option<Rect> {
-        let area = self.changed_commands(other)?;
         let reach = self.filter_reach().max(other.filter_reach());
-        Some(match self.changed_images(other) {
+        let (area, images) = self.changed_commands(other, reach)?;
+        Some(match images.then(|| self.changed_images(other)).flatten() {
             Some(images) => around(Some(area), images.inflate(reach)),
             None => area,
         })
@@ -1301,34 +1333,30 @@ impl DisplayList {
         let mut uses: HashMap<ImageId, ([f32; 4], Rect), QuickState> = HashMap::default();
         let (mut ts, mut stack) = (Affine::IDENTITY, Vec::new());
         let mut add = |command: &Command, ts: &Affine| {
-            // The size of the whole image if it is known, else its scale.
-            let (id, sampling, [w, h, x, y]) = match *command {
+            let (id, sampling, need) = match *command {
                 Command::Image(n) => {
                     let Some(d) = self.images.get(n as usize) else { return };
-                    let size = match d.src {
-                        None => [d.dest.width, d.dest.height, 0.0, 0.0],
-                        Some(s) => [0.0, 0.0, d.dest.width / s.width, d.dest.height / s.height],
-                    };
-                    (d.image, d.sampling, size)
+                    (d.image, d.sampling, d.asks(ts))
                 }
                 Command::TiledImage(n) => {
                     let Some(d) = self.tiled_images.get(n as usize) else { return };
-                    (d.image, d.sampling, [d.tiling.tile.width, d.tiling.tile.height, 0.0, 0.0])
+                    let (w, h) = ts.stretch((d.tiling.tile.width, d.tiling.tile.height));
+                    (d.image, d.sampling, [w, h, 0.0, 0.0])
                 }
                 _ => return,
             };
-            let (kx, ky) = match sampling {
-                Sampling::Smooth => (ts.a.hypot(ts.b), ts.c.hypot(ts.d)),
-                Sampling::Pixelated => (f32::INFINITY, f32::INFINITY),
+            let need = match sampling {
+                Sampling::Smooth => need,
+                Sampling::Pixelated => [f32::INFINITY; 4],
             };
-            let need = [w * kx, h * ky, x * kx, y * ky];
             let Some(place) = self.bounds(command) else { return };
             let place = ts.map_rect(&place);
             let known = uses.entry(id).or_insert(([0.0; 4], place));
             known.0.iter_mut().zip(need).for_each(|(k, n)| *k = k.max(n));
             known.1 = around(Some(known.1), place);
         };
-        for command in self.packed() {
+        let mut commands = Skipping::new(self, self.packed());
+        while let Some(command) = commands.next(|c| !c.images) {
             self.follow(&command, &mut ts, &mut stack);
             match command {
                 Command::PushMask(n) => self.mask_parts(n).iter().for_each(|p| add(&p.content, &ts)),
@@ -1338,7 +1366,9 @@ impl DisplayList {
         uses
     }
 
-    fn changed_commands(&self, other: &Self) -> Option<Rect> {
+    /// Also tells whether images are drawn in what differs, or transforms are
+    /// set. The others are drawn in the same size.
+    fn changed_commands(&self, other: &Self, reach: f32) -> Option<(Rect, bool)> {
         let same = |(x, y): (&Command, &Command)| self.same_command(x, other, y);
         let mut ts = Affine::IDENTITY;
         let mut stack = Vec::new();
@@ -1353,14 +1383,13 @@ impl DisplayList {
                 *area = Some(around(*area, ts.map_rect(&r)));
             }
         };
-        let reach = self.filter_reach().max(other.filter_reach());
         let reached = |a: Rect| if reach > 0.0 { a.inflate(reach) } else { a };
         let (mut a, mut b) = (self.packed(), other.packed());
         let mut start = 0;
         let mut nesting = Nesting::default();
         let (mut a, mut b): (Vec<_>, Vec<_>) = loop {
             match (a.next(), b.next()) {
-                (None, None) => return area.map(reached),
+                (None, None) => return area.map(|a| (reached(a), false)),
                 (Some(x), Some(y)) if same((&x, &y)) => {
                     start += 1;
                     nesting.see(&x);
@@ -1376,7 +1405,7 @@ impl DisplayList {
         // What the painter leaves out of a list that is wrong depends on the
         // region, so that no part of its picture can be kept.
         if !nesting.clone().follow(&a).is_whole() || !nesting.follow(&b).is_whole() {
-            return Some(everything);
+            return Some((everything, false));
         }
         // What is open after the commands in between, and how many of those
         // that were open before are closed by then.
@@ -1388,7 +1417,7 @@ impl DisplayList {
         };
         let (x, y) = (depth(&a[..a.len() - tail]), depth(&b[..b.len() - tail]));
         if x.0 != y.0 {
-            return Some(everything);
+            return Some((everything, false));
         }
         let (mut open, closed) = (x.0, x.1.max(y.1));
         if closed > 0 {
@@ -1400,7 +1429,7 @@ impl DisplayList {
                 level == closed
             });
             let Some(at) = opened else {
-                return Some(everything);
+                return Some((everything, false));
             };
             // The numbers in commands are those of their own list.
             a.splice(..0, before[at..].iter().copied());
@@ -1411,21 +1440,26 @@ impl DisplayList {
         }
         while open > 0 {
             if tail == 0 {
-                return Some(everything);
+                return Some((everything, false));
             }
             open += a[a.len() - tail].nesting();
             tail -= 1;
         }
+        let mut images = false;
         for (list, middle) in [(self, &a[..a.len() - tail]), (other, &b[..b.len() - tail])] {
             let (mut ts, mut stack) = (ts, Vec::new());
             for command in middle {
                 list.follow(command, &mut ts, &mut stack);
+                images |= matches!(
+                    command,
+                    Command::Image(_) | Command::TiledImage(_) | Command::PushMask(_) | Command::PushTransform(_)
+                );
                 let Some(b) = list.bounds(command).filter(|b| !b.is_empty()) else {
                     continue;
                 };
                 let b = ts.map_rect(&b);
                 if !(b.x + b.y + b.width + b.height).is_finite() {
-                    return Some(everything);
+                    return Some((everything, false));
                 }
                 area = Some(around(area, b));
             }
@@ -1438,7 +1472,7 @@ impl DisplayList {
                 look(x, y, &ts, &mut area);
             }
         }
-        area.map(reached)
+        area.map(|a| (reached(a), images))
     }
 
     /// Where a part of an image shows, in the coordinates of the list. `None`

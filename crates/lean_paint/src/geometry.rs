@@ -351,15 +351,22 @@ impl Affine {
         self.a.hypot(self.b).max(self.c.hypot(self.d))
     }
 
+    /// A size along the axes.
+    pub(crate) fn stretch(&self, (w, h): (f32, f32)) -> (f32, f32) {
+        (w * self.a.hypot(self.b), h * self.c.hypot(self.d))
+    }
+
     /// How far a blur spreads across and down in the result, for one that
     /// spreads by one in all directions.
     pub(crate) fn spreads(&self) -> (f32, f32) {
         let (x, y) = (self.a.hypot(self.c), self.b.hypot(self.d));
-        // Turning changes nothing but the last bits.
-        if (x - y).abs() <= x.max(y) * 1e-3 {
-            return (self.mean_scale(), self.mean_scale());
+        // For one that only turns and scales evenly all three are the same but
+        // for the last bits. Others can have equal rows as well.
+        let mean = self.mean_scale();
+        match (x - mean).abs().max((y - mean).abs()) <= mean * 1e-3 {
+            true => (mean, mean),
+            false => (x, y),
         }
-        (x, y)
     }
 
     /// The square root of the area scale.
@@ -486,5 +493,20 @@ mod tests {
         assert!(Rect::new(f32::NAN, 0.0, 1.0, 1.0).is_empty());
         assert!(Rect::new(0.0, 0.0, f32::INFINITY, 1.0).is_empty());
         assert!(Rect::new(0.0, 0.0, -1.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn a_blur_spreads_by_the_rows() {
+        let of = |a, b, c, d| Affine { a, b, c, d, e: 0.0, f: 0.0 }.spreads();
+        let (s, c) = 0.7f32.sin_cos();
+        assert_eq!(of(2.0, 0.0, 0.0, 2.0), (2.0, 2.0));
+        let turned = of(2.0 * c, 2.0 * s, -2.0 * s, 2.0 * c);
+        assert!(turned.0 == turned.1 && (turned.0 - 2.0).abs() < 1e-3);
+        // Equal rows, but another area: skewed, and scaled unevenly and then
+        // turned by an eighth.
+        for (m, want) in [((1.0, 0.9, 0.9, 1.0), 1.81f32.sqrt()), ((2.0, 2.0, -0.5, 0.5), 4.25f32.sqrt())] {
+            let (x, y) = of(m.0, m.1, m.2, m.3);
+            assert!((x - want).abs() < 1e-3 && (y - want).abs() < 1e-3, "{x} {y} {want}");
+        }
     }
 }
