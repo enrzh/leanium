@@ -68,6 +68,28 @@
 //! * [`Profile::blob_put`] and friends: a size-capped, LRU, optionally sealed blob store for the
 //!   shell (code caches and the like).
 //!
+//! # Response bodies: one buffer (`fetch_shared`)
+//!
+//! [`Client::fetch_shared`] (and [`Client::fetch_many_shared`]) return the body as a [`SharedBody`]: a
+//! read-only, reference-counted `PageVec` that derefs to `[u8]`, with [`SharedBody::as_str`] (borrowed
+//! text), [`SharedBody::into_page_vec`] (ownership, no copy when nobody else holds it) and
+//! [`SharedBody::to_vec`]. It is the buffer the decoder wrote into; when the memory cache takes the
+//! response it keeps that very buffer (and the disk writer reads from it), a cache hit hands it out
+//! again, and a body read from the disk cache is the buffer the file was read into. The only copy
+//! left between the socket and the caller is the decoder's own (its 16 KiB read buffer into the
+//! pages), and HTTP/2's frame into that buffer. The pages are sized from `Content-Length` for an
+//! uncompressed body (at most the size limit and 64 MiB; reserved, not used) and grow without copying
+//! otherwise. [`Client::fetch_detailed`] and [`Client::fetch`] keep their `Vec` body (one copy more,
+//! and its growth); [`Client::fetch_streaming`] copies nothing and keeps nothing.
+//!
+//! Measured on 12 MiB bodies (`examples/bodycopies.rs`; heap = bytes the allocator handed out,
+//! peak = process footprint above what it held before, both per MiB of body): network, HTTP/1.1,
+//! plain: heap 1.01 -> 0.01, peak 2.01 -> 1.00 (the one copy is the cache's); gzip: 2.68 -> 0.02, peak
+//! 2.19 -> 1.02; memory-cache hit: 1.00 -> 0.00 (a reference count, 0.19 ms -> 0.00 ms); disk-cache
+//! hit of a stored body: peak 2.01 -> 1.01, 3.7 -> 1.6 ms (it was moved up past its head in the
+//! buffer). A cache entry takes 785 bytes beyond its body (a seven-header response; 1568 before;
+//! `examples/cacheentries.rs`).
+//!
 //! # Where the time went (measured on Hacker News, round trip about 160 ms)
 //!
 //! A cold HTTPS document costs DNS + TCP (1 RTT) + TLS 1.3 (1 RTT) + request (1 RTT) = about

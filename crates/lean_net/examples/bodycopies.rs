@@ -4,7 +4,7 @@
 //! server runs in another one. A counting allocator sees the heap; pages (`PageVec`) are seen
 //! through the process footprint, so both are listed.
 //!
-//!   cargo run --release -p lean_net --example bodycopies [-- rounds]
+//!   cargo run --release -p lean_net --example bodycopies [-- rounds [only rows containing this]]
 //!
 //! Columns, all per MiB of body: `heap` = bytes the heap allocator handed out during the one
 //! measured fetch; `heap-peak` = most heap live at once above what was live before; `peak` =
@@ -335,7 +335,11 @@ fn main() {
     let dir = std::env::temp_dir().join(format!("lean-net-bodycopies-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let dir = dir.to_string_lossy().into_owned();
+    let only = args.get(2).cloned().unwrap_or_default();
     let run_row = |scenario: &str| {
+        if !scenario.contains(&only) {
+            return;
+        }
         let out = Command::new(&exe).args(["row", scenario, &dir, &rounds, &ports[0], &ports[1], &ports[2]]).output().unwrap();
         print!("{}", String::from_utf8_lossy(&out.stdout));
         if !out.status.success() {
