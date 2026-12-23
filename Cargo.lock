@@ -1919,6 +1919,7 @@ dependencies = [
  "fontique",
  "harfrust",
  "image",
+ "image-webp",
  "jpeg-decoder",
  "lean_mem",
  "lean_sys",
@@ -1931,6 +1932,7 @@ dependencies = [
  "ttf2woff2",
  "unicode-bidi",
  "unicode-segmentation",
+ "unicode-vo",
  "usvg",
  "wuff",
 ]
