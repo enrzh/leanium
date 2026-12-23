@@ -1054,9 +1054,10 @@ fn tabs_come_back_from_every_state() {
     t.b.open_tab(&format!("{origin}/x"), false, Instant::now());
     t.settle();
     assert_eq!(states(&t.b), ["hidden", "active"]);
-    t.until("the picture", |b| b.tab_memory()[0].tiles > 0);
 
     for (state, n) in [(TabState::Hidden, "7"), (TabState::Frozen, "7"), (TabState::Discarded, "1")] {
+        // The picture of a tab is packed on another thread after it is hidden.
+        t.until("the picture", |b| b.tab_memory()[0].tiles > 0);
         t.b.retire(state);
         t.until(state.name(), |b| states(b)[0] == state.name());
         t.b.select_tab(0, Instant::now());
