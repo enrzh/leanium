@@ -395,6 +395,7 @@ impl<'a> Decoder<'a> {
     fn row(&mut self, row: usize) -> Option<()> {
         let part = row % self.parts.len();
         let mut left = Neighbour::default();
+        let mut coefficients = Coefficients { values: [0; 384], used: [0; 24] };
         for x in 0..self.columns {
             let above = &mut self.above[x];
             let bits = &mut self.bits;
@@ -417,8 +418,8 @@ impl<'a> Decoder<'a> {
                 return None;
             }
 
-            let mut coefficients = Coefficients { values: [0; 384], used: [0; 24] };
             let whole = luma != EACH;
+            let mut filled = false;
             if empty {
                 // Whether the constant parts are filled says the last block
                 // that has them on their own.
@@ -429,30 +430,33 @@ impl<'a> Decoder<'a> {
                 }
             } else {
                 let bits = &mut self.parts[part];
+                coefficients.values.fill(0);
                 coefficients.read(bits, &self.chances, &self.segments[segment], whole, above, &mut left);
                 if bits.is_over() {
                     return None;
                 }
+                filled = coefficients.used.iter().any(|u| *u > 0);
             }
-            let filled = coefficients.used.iter().any(|u| *u > 0);
             self.heads[x] = Head { segment: segment as u8, luma: luma as u8, inner: !whole || filled };
 
             let mut room = self.planes[0].room(x, row == 0);
             if whole {
                 predict(&mut room, 16, luma, row > 0, x > 0);
             }
-            for (i, mode) in modes.iter().enumerate() {
+            for (i, mode) in modes.iter().enumerate().filter(|_| filled || !whole) {
                 let at = (1 + i / 4 * 4) * ROOM + 1 + i % 4 * 4;
                 if !whole {
                     predict_small(&mut room, at, *mode);
                 }
-                coefficients.add(i, &mut room, at);
+                if filled {
+                    coefficients.add(i, &mut room, at);
+                }
             }
             self.planes[0].put(x, &room);
             for (plane, first) in self.planes[1..].iter_mut().zip([16, 20]) {
                 let mut room = plane.room(x, row == 0);
                 predict(&mut room, 8, chroma, row > 0, x > 0);
-                for i in 0..4 {
+                for i in (0..4).filter(|_| filled) {
                     coefficients.add(first + i, &mut room, (1 + i / 2 * 4) * ROOM + 1 + i % 2 * 4);
                 }
                 plane.put(x, &room);

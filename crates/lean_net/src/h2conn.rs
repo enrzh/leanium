@@ -12,17 +12,24 @@
 //! * The first request of an unknown origin opens a connection whose TLS handshake offers ALPN
 //!   `h2, http/1.1` (the *probe*). If the server picks `h2`, the connection becomes the origin's
 //!   one shared HTTP/2 connection. If it picks `http/1.1`, the origin is remembered as such
-//!   (for 30 minutes), the finished TLS connection is parked in the HTTP/1.1 stash, and the
+//!   (for a day), the finished TLS connection is parked in the HTTP/1.1 stash, and the
 //!   request is told to fall back to the `ureq` path, which picks the parked connection up.
 //! * Requests that arrive while the connection is being set up wait for it (one connection
 //!   attempt per origin at a time).
 //! * Streams beyond the peer's `MAX_CONCURRENT_STREAMS` wait inside `h2` (`SendRequest::ready`).
 //! * A connection that has no stream for `idle_timeout` is closed (the handle is dropped, `h2`
-//!   sends GOAWAY and ends). A connection that fails or receives GOAWAY is dropped from the
-//!   table; the next request opens a new one.
+//!   sends GOAWAY and ends). The [`SITES_KEPT`] last ones that carried a document stay for
+//!   `site_idle_timeout`: that is how long people read before they follow a link.
+//! * A connection may have died in silence while nothing was sent: a router forgot it, or the
+//!   machine slept. The first request after half of `idle_timeout` goes out together with a `PING`.
+//!   One that must not be sent twice, or has a body, waits for the answer to it. If nothing comes
+//!   within [`PONG_TIMEOUT`], the connection ends with all its streams.
+//! * A connection that fails or receives GOAWAY is dropped from the table; the next request opens
+//!   a new one.
 //! * A request that fails before any response byte arrived is sent again (at most twice)
-//!   when that is safe: the server refused the stream or sent GOAWAY (never processed), or the
-//!   connection broke and the method is idempotent.
+//!   when that is safe: nothing of it was sent, the server says that it did not process it (it
+//!   refused the stream or sent a GOAWAY that leaves it out), or the connection broke and the
+//!   method is idempotent.
 //! * Dropping the reader of a response cancels its stream (`RST_STREAM(CANCEL)`).
 //!
 //! Flow control: windows are 2 MiB per stream and 8 MiB per connection, so that a high
@@ -36,12 +43,12 @@ use std::collections::HashMap;
 use std::future::{poll_fn, Future};
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream as StdTcp};
-use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use rustls::pki_types::ServerName;
@@ -59,7 +66,11 @@ use crate::upload::UploadBody;
 use crate::NetError;
 
 /// How long an `http/1.1` verdict about an origin is trusted before probing for h2 again.
-const H1_VERDICT_TTL: Duration = Duration::from_secs(30 * 60);
+const H1_VERDICT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Connections of documents that are kept longer than others.
+const SITES_KEPT: usize = 4;
+/// How long a connection that was idle may take for any answer.
+const PONG_TIMEOUT: Duration = Duration::from_secs(3);
 const PROTO_TABLE_MAX: usize = 512;
 /// A request is tried at most this many times (first attempt included).
 const MAX_TRIES: u8 = 3;
@@ -100,6 +111,8 @@ pub(crate) struct Env {
     pub connect_timeout: Option<Duration>,
     pub happy_delay: Duration,
     pub idle_timeout: Duration,
+    /// The same for a connection that carried a document.
+    pub site_idle_timeout: Duration,
     pub spaces: Spaces,
     pub park: ParkFn,
     /// Connection permits: a connection attempt holds one from before the socket is opened.
@@ -425,7 +438,7 @@ impl H2Manager {
     }
 
     /// Takes over a verdict remembered by an earlier run. An HTTP/1.1 verdict keeps its own
-    /// clock: `secs_left` of the usual 30 minutes remain.
+    /// clock: `secs_left` of the usual day remain.
     pub(crate) fn import(&self, key: &str, p: Proto, secs_left: u64) {
         let age = match p {
             Proto::H1 => H1_VERDICT_TTL.saturating_sub(Duration::from_secs(secs_left)),
@@ -585,7 +598,50 @@ struct Session {
     peer: SocketAddr,
     setup: Setup,
     active: usize,
-    idle_since: Option<Instant>,
+    idle_since: Option<Moment>,
+    /// It carried a document.
+    site: bool,
+    ping: Option<Arc<tokio::sync::Mutex<h2::PingPong>>>,
+    life: Arc<Life>,
+    /// The last time it was asked whether it still works.
+    check: Option<Arc<Check>>,
+}
+
+/// A point in time that also counts while the machine sleeps, unlike [`Instant`].
+#[derive(Clone, Copy)]
+struct Moment(Instant, SystemTime);
+
+impl Moment {
+    fn now() -> Moment {
+        Moment(Instant::now(), SystemTime::now())
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed().max(self.1.elapsed().unwrap_or_default())
+    }
+}
+
+/// What is known about a connection besides its streams.
+struct Life {
+    /// Counts reads that brought something.
+    heard: Arc<AtomicU64>,
+    /// Closed to end the connection with all its streams.
+    dead: tokio::sync::Semaphore,
+}
+
+/// Whether a connection that was idle still works.
+struct Check {
+    /// Closed once that is known.
+    over: tokio::sync::Semaphore,
+    dead: AtomicBool,
+}
+
+impl Check {
+    /// Waits for the result. `false`: the connection is dead.
+    async fn passed(&self) -> bool {
+        let _ = self.over.acquire().await;
+        !self.dead.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Default)]
@@ -609,7 +665,8 @@ struct Inner {
 }
 
 enum Connected {
-    H2(SendReq, Box<h2::client::Connection<crate::h2guard::Guard<tokio_rustls::client::TlsStream<TcpStream>>, Bytes>>),
+    /// The last part counts the reads that brought something.
+    H2(SendReq, Pin<Box<h2::client::Connection<crate::h2guard::Guard<tokio_rustls::client::TlsStream<TcpStream>>, Bytes>>>, Arc<AtomicU64>),
     H1(tokio_rustls::client::TlsStream<TcpStream>),
 }
 
@@ -672,11 +729,13 @@ impl Fail {
 
     /// An error after the request went out and before the response head.
     fn after_send(e: &h2::Error) -> Fail {
-        let refused = e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM);
-        let lost = e.is_io() || (e.is_reset() && e.is_remote() && e.reason() == Some(h2::Reason::NO_ERROR));
+        // The server says that it did nothing: a GOAWAY only ends streams above the last one it
+        // took. One that `h2` makes itself, when the server breaks the protocol, says nothing.
+        let unprocessed = e.is_remote() && (e.is_go_away() || (e.is_reset() && e.reason() == Some(h2::Reason::REFUSED_STREAM)));
+        let lost = e.is_io() || e.is_go_away() || (e.is_reset() && e.is_remote() && e.reason() == Some(h2::Reason::NO_ERROR));
         Fail {
             err: map_h2_error(e),
-            retry_always: e.is_go_away() || refused,
+            retry_always: unprocessed,
             retry_idempotent: lost,
             kill: e.is_go_away() || e.is_io(),
             goaway: e.is_go_away(),
@@ -738,7 +797,17 @@ impl Inner {
                 return;
             }
             s.active += 1;
-            s.idle_since = None;
+            s.site |= cmd.req.urgency == 0;
+            let quiet = s.idle_since.take().map_or(Duration::ZERO, |t| t.elapsed());
+            if let Some(ping) = s.ping.as_ref().filter(|_| quiet >= self.env.idle_timeout / 2) {
+                let check = Arc::new(Check { over: tokio::sync::Semaphore::new(0), dead: AtomicBool::new(false) });
+                s.check = Some(check.clone());
+                self.handle.spawn(self.clone().ask(cmd.target.key.clone(), s.id, ping.clone(), s.life.clone(), check));
+            }
+            // What must not be sent twice waits for the result, so that nothing of it is lost with
+            // the connection. A body could also keep the line busy, and the ping would come late.
+            let simple = idempotent(&cmd.req.method) && cmd.req.body.is_empty() && cmd.req.upload.is_none();
+            let check = s.check.clone().filter(|c| !simple && !c.over.is_closed());
             self.env.counters.h2_peak_streams.fetch_max(s.active as u64, Ordering::Relaxed);
             let mut marks = Marks { reused: !cmd.waited, ..Marks::default() };
             if cmd.waited {
@@ -746,7 +815,7 @@ impl Inner {
             }
             let (id, send, peer) = (s.id, s.send.clone(), s.peer);
             drop(st);
-            self.spawn_stream(id, send, peer, marks, cmd);
+            self.spawn_stream(id, send, peer, (marks, check), cmd);
             return;
         }
         if o.queue.len() >= MAX_QUEUED {
@@ -760,7 +829,27 @@ impl Inner {
         self.ensure_connecting(&target, policy);
     }
 
-    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, marks: Marks, cmd: ReqCmd) {
+    /// Finds out whether a connection still works, and ends it with all its streams if not.
+    async fn ask(self: Arc<Self>, key: String, id: u64, ping: Arc<tokio::sync::Mutex<h2::PingPong>>, life: Arc<Life>, check: Arc<Check>) {
+        let limit = self.env.connect_timeout.map_or(PONG_TIMEOUT, |t| t.min(PONG_TIMEOUT));
+        let before = life.heard.load(Ordering::SeqCst);
+        let mut pong = pin!(async { ping.lock().await.ping(h2::Ping::opaque()).await });
+        let answered = tokio::time::timeout(limit, pong.as_mut()).await;
+        // The answer to a ping can be far behind that to a request.
+        let alive = matches!(answered, Ok(Ok(_))) || (answered.is_err() && life.heard.load(Ordering::SeqCst) != before);
+        if !alive {
+            self.kill_session(&key, id, false);
+            check.dead.store(true, Ordering::SeqCst);
+            life.dead.close();
+        }
+        check.over.close();
+        if alive && answered.is_err() {
+            // `h2` takes no other ping before this one is answered.
+            let _ = pong.await;
+        }
+    }
+
+    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, marks: (Marks, Option<Arc<Check>>), cmd: ReqCmd) {
         let me = self.clone();
         self.handle.spawn(async move { me.run_stream(id, send, peer, marks, cmd).await });
     }
@@ -862,21 +951,32 @@ impl Inner {
                     let _ = c.tx.send(Msg::Fallback);
                 }
             }
-            Ok((Connected::H2(send, conn), peer, permit, setup)) => {
+            Ok((Connected::H2(send, mut conn, heard), peer, permit, setup)) => {
+                let life = Arc::new(Life { heard, dead: tokio::sync::Semaphore::new(0) });
                 self.protos.set(&t.key, Proto::H2);
                 add(&self.env.counters.h2_connections, 1);
+                let ping = conn.ping_pong().map(|p| Arc::new(tokio::sync::Mutex::new(p)));
                 let (id, queue) = {
                     let mut st = lock(&self.state);
                     st.next_id += 1;
                     let id = st.next_id;
                     let o = st.origins.entry(t.key.clone()).or_default();
-                    o.session = Some(Session { id, send, peer, setup, active: 0, idle_since: Some(Instant::now()) });
+                    o.session = Some(Session { id, send, peer, setup, active: 0, idle_since: Some(Moment::now()), site: false, ping, life: life.clone(), check: None });
                     o.connecting = false;
                     (id, std::mem::take(&mut o.queue))
                 };
                 let (me, key) = (self.clone(), t.key.clone());
                 tokio::spawn(async move {
-                    let _ = conn.await;
+                    {
+                        let mut dead = pin!(life.dead.acquire());
+                        poll_fn(|cx| match dead.as_mut().poll(cx) {
+                            Poll::Ready(_) => Poll::Ready(()),
+                            Poll::Pending => conn.as_mut().poll(cx).map(drop),
+                        })
+                        .await;
+                    }
+                    // Its streams end with it.
+                    drop(conn);
                     // The socket is closed now; the permit goes with it.
                     drop(permit);
                     me.kill_session(&key, id, false);
@@ -926,16 +1026,18 @@ impl Inner {
             if conn.alpn_protocol() != Some(b"h2".as_slice()) {
                 return Ok(Connected::H1(tls));
             }
+            let guard = crate::h2guard::Guard::new(tls);
+            let heard = guard.heard.clone();
             let (send, connection) = h2::client::Builder::new()
                 .initial_window_size(STREAM_WINDOW)
                 .initial_connection_window_size(CONN_WINDOW)
                 .max_frame_size(MAX_FRAME)
                 .max_header_list_size(MAX_HEADER_LIST)
                 .enable_push(false)
-                .handshake::<_, Bytes>(crate::h2guard::Guard::new(tls))
+                .handshake::<_, Bytes>(guard)
                 .await
                 .map_err(|e| map_h2_error(&e))?;
-            Ok(Connected::H2(send, Box::new(connection)))
+            Ok(Connected::H2(send, Box::pin(connection), heard))
         };
         match self.env.connect_timeout {
             Some(d) => tokio::time::timeout(d, work).await.map_err(|_| NetError::Timeout)?,
@@ -943,23 +1045,29 @@ impl Inner {
         }
     }
 
-    /// Drop the session when nothing used it for `idle_timeout`; the connection then ends.
+    /// Drop the session when nothing used it for `idle_timeout`, or `site_idle_timeout` if it is one
+    /// of the last that carried a document; the connection then ends.
     async fn reap_when_idle(self: Arc<Self>, key: String, id: u64) {
-        let idle = self.env.idle_timeout;
+        let (idle, site_idle) = (self.env.idle_timeout, self.env.site_idle_timeout.max(self.env.idle_timeout));
+        let mut wait = idle;
         loop {
-            tokio::time::sleep((idle / 2).max(Duration::from_millis(50))).await;
+            // Not for all of a long time: a sleep of the machine does not count for the timer.
+            tokio::time::sleep(wait.clamp(Duration::from_millis(50), idle.max(Duration::from_millis(50)))).await;
             let mut st = lock(&self.state);
-            let Some(o) = st.origins.get_mut(&key) else { return };
-            match &o.session {
-                Some(s) if s.id == id => {
-                    if s.active == 0 && s.idle_since.is_some_and(|t| t.elapsed() >= idle) {
-                        o.session = None;
-                        prune(&mut st, &key);
-                        return;
-                    }
+            let Some(s) = st.origins.get(&key).and_then(|o| o.session.as_ref()).filter(|s| s.id == id) else { return };
+            wait = idle;
+            let Some(quiet) = s.idle_since.filter(|_| s.active == 0).map(|t| t.elapsed()) else { continue };
+            let sites = st.origins.values().filter_map(|o| o.session.as_ref()).filter(|o| o.site);
+            let later = sites.filter(|o| o.id != id && o.idle_since.is_none_or(|t| t.elapsed() < quiet)).count();
+            let limit = if s.site && later < SITES_KEPT { site_idle } else { idle };
+            if quiet >= limit {
+                if let Some(o) = st.origins.get_mut(&key) {
+                    o.session = None;
                 }
-                _ => return,
+                prune(&mut st, &key);
+                return;
             }
+            wait = limit - quiet;
         }
     }
 
@@ -1001,16 +1109,28 @@ impl Inner {
             if s.id == id {
                 s.active = s.active.saturating_sub(1);
                 if s.active == 0 {
-                    s.idle_since = Some(Instant::now());
+                    s.idle_since = Some(Moment::now());
                 }
             }
         }
     }
 
-    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, marks: Marks, mut cmd: ReqCmd) {
+    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, (marks, check): (Marks, Option<Arc<Check>>), mut cmd: ReqCmd) {
         add(&self.env.counters.h2_streams, 1);
         let cancel = cmd.cancel.clone();
-        let outcome = unless_cancelled(&cancel, self.stream_inner(id, send, peer, marks, &cmd)).await;
+        let outcome = {
+            let work = async {
+                if let Some(c) = &check {
+                    if !c.passed().await {
+                        // Nothing of it was sent.
+                        let err = NetError::Connect("the connection no longer answers".into());
+                        return Err(Fail { err, retry_always: true, retry_idempotent: true, kill: true, goaway: false });
+                    }
+                }
+                self.stream_inner(id, send, peer, marks, &cmd).await
+            };
+            unless_cancelled(&cancel, work).await
+        };
         self.stream_done(&cmd.target.key, id);
         let Some(Err(f)) = outcome else { return };
         if f.kill {

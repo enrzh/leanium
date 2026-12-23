@@ -49,15 +49,18 @@ struct Config {
     drop_on: Option<usize>,
     /// Refuse (RST_STREAM REFUSED_STREAM) this many requests, server wide, before serving.
     refuse_first: AtomicUsize,
+    /// Answers each request that is complete with these bytes, made from its stream id, and closes
+    /// unless they are HEADERS. Pings are answered after 400 ms.
+    raw: Option<fn(u32) -> Vec<u8>>,
     handler: Handler,
 }
 
 impl Config {
     fn h2(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Config {
-        Config { alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), handler: Arc::new(handler) }
+        Config { alpn: vec![b"h2".to_vec(), b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), raw: None, handler: Arc::new(handler) }
     }
     fn h1_only(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Config {
-        Config { alpn: vec![b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), handler: Arc::new(handler) }
+        Config { alpn: vec![b"http/1.1".to_vec()], max_streams: None, goaway_after: None, abort_after: None, drop_on: None, refuse_first: AtomicUsize::new(0), raw: None, handler: Arc::new(handler) }
     }
 }
 
@@ -127,7 +130,9 @@ fn start(cfg: Config) -> Server {
                     tokio::spawn(async move {
                         let Ok(tls) = acceptor.accept(sock).await else { return };
                         let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-                        if is_h2 {
+                        if let (true, Some(raw)) = (is_h2, cfg.raw) {
+                            serve_raw(tls, raw, r).await;
+                        } else if is_h2 {
                             serve_h2(tls, cfg, r, i, p).await;
                         } else {
                             serve_h1(tls, cfg, r, i, p).await;
@@ -253,6 +258,54 @@ async fn serve_h2(
             // Keep driving the connection so the response goes out, then drop it abruptly.
             let _ = tokio::time::timeout(Duration::from_millis(60), async { while conn.accept().await.is_some() {} }).await;
             return;
+        }
+    }
+}
+
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut f = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+    f.extend([kind, flags]);
+    f.extend(stream.to_be_bytes());
+    f.extend(payload);
+    f
+}
+
+/// HTTP/2 by hand, for what the `h2` server does not do.
+async fn serve_raw(tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>, answer: fn(u32) -> Vec<u8>, requests: Arc<AtomicUsize>) {
+    let (mut from, to) = tokio::io::split(tls);
+    let to = Arc::new(tokio::sync::Mutex::new(to));
+    let send = |bytes: Vec<u8>, wait: u64| {
+        let to = to.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let _ = to.lock().await.write_all(&bytes).await;
+        })
+    };
+    let _ = from.read_exact(&mut [0; 24]).await;
+    let _ = send(frame(4, 0, 0, &[]), 0).await;
+    let mut head = [0; 9];
+    while from.read_exact(&mut head).await.is_ok() {
+        let mut payload = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        if from.read_exact(&mut payload).await.is_err() {
+            return;
+        }
+        match (head[3], head[4]) {
+            (4, 0) => drop(send(frame(4, 1, 0, &[]), 0).await),
+            (6, 0) => drop(send(frame(6, 1, 0, &payload), 400)),
+            // HEADERS or DATA with END_STREAM.
+            (0 | 1, flags) if flags & 1 != 0 => {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let bytes = answer(u32::from_be_bytes([head[5], head[6], head[7], head[8]]));
+                let goes_on = bytes.get(3) == Some(&1);
+                let _ = send(bytes, 0).await;
+                if !goes_on {
+                    let _ = to.lock().await.shutdown().await;
+                    // Not at once, or the reset of the socket overtakes the bytes.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    return;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -681,6 +734,170 @@ fn idle_connection_is_closed_and_reopened() {
     assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
     assert_eq!(c.stats().h2_connections, 2);
     assert!(c.stats().peak_total_connections <= 1);
+}
+
+/// Passes connections on to `port`. Those that were open when `frozen` was counted up go silent, as
+/// if a router had forgotten them.
+fn relay(port: u16) -> (u16, Arc<AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (own, frozen) = (l.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)));
+    let f = frozen.clone();
+    std::thread::spawn(move || {
+        for near in l.incoming().flatten() {
+            let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let age = f.load(Ordering::SeqCst);
+            for (mut from, mut to) in [(near.try_clone().unwrap(), far.try_clone().unwrap()), (far, near)] {
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    let mut b = [0; 4096];
+                    while let Ok(n) = from.read(&mut b) {
+                        if n == 0 {
+                            break;
+                        }
+                        if f.load(Ordering::SeqCst) == age && to.write_all(&b[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    if f.load(Ordering::SeqCst) == age {
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                    }
+                });
+            }
+        }
+    });
+    (own, frozen)
+}
+
+#[test]
+fn a_connection_that_died_in_silence_is_replaced() {
+    let s = start(Config::h2(|r| Reply { delay: Duration::from_millis(if r.path == "/slow" { 900 } else { 0 }), ..Reply::ok(b"x") }));
+    let (port, frozen) = relay(s.port);
+    let c = s.client_with(ClientConfig { h2_idle_timeout: Duration::from_millis(400), h2_site_idle_timeout: Duration::from_secs(60), connect_timeout: Some(Duration::from_millis(500)), ..ClientConfig::default() });
+    let get = |path: &str| {
+        let mut r = Request::get(format!("https://localhost:{port}{path}"));
+        r.priority = lean_net::Priority::Document;
+        let start = Instant::now();
+        (c.fetch(&r).map(|r| r.status), start.elapsed())
+    };
+    assert_eq!(get("/").0.unwrap(), 200);
+    std::thread::sleep(Duration::from_millis(300));
+    // Slower than the limit for an answer, but the connection works.
+    assert_eq!(get("/slow").0.unwrap(), 200);
+    assert_eq!(s.accepted.load(Ordering::SeqCst), 1);
+    std::thread::sleep(Duration::from_millis(300));
+    frozen.fetch_add(1, Ordering::SeqCst);
+    let (status, took) = get("/");
+    assert_eq!(status.unwrap(), 200);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(s.accepted.load(Ordering::SeqCst), 2);
+    // What may have an effect waits until the connection has shown that it works, so it is not
+    // lost with a dead one, and does not go out twice.
+    std::thread::sleep(Duration::from_millis(300));
+    frozen.fetch_add(1, Ordering::SeqCst);
+    let post = |body| {
+        let mut r = upload(format!("https://localhost:{port}/"), body);
+        r.timeout = Some(Duration::from_secs(5));
+        r
+    };
+    let big = || lean_net::UploadBody::from_opener(Some(300_000), || Ok(Box::new(std::io::Cursor::new(pattern(300_000)))));
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        for r in [post(big()), post(lean_net::UploadBody::from_reader(None, &b"a=1"[..])), Request::get(format!("https://localhost:{port}/"))] {
+            let c = &c;
+            scope.spawn(move || assert_eq!(c.fetch(&r).unwrap().status, 200));
+        }
+    });
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert_eq!((s.requests.load(Ordering::SeqCst), s.accepted.load(Ordering::SeqCst)), (6, 3));
+    // The dead ones are gone, with their place in the limits.
+    assert_eq!(c.live_connections(), 1);
+}
+
+#[test]
+fn a_late_answer_to_a_ping_does_not_cost_the_connection() {
+    // HEADERS with `:status: 200` and END_STREAM.
+    let s = start(Config { raw: Some(|id| frame(1, 5, id, &[0x88])), ..Config::h2(|_| Reply::ok(b"")) });
+    let c = s.client_with(ClientConfig { h2_idle_timeout: Duration::from_millis(400), h2_site_idle_timeout: Duration::from_secs(60), connect_timeout: Some(Duration::from_millis(250)), ..ClientConfig::default() });
+    let mut r = Request::get(s.url("/"));
+    r.priority = lean_net::Priority::Document;
+    for _ in 0..5 {
+        assert_eq!(c.fetch(&r).unwrap().status, 200);
+        std::thread::sleep(Duration::from_millis(270));
+    }
+    assert_eq!((s.accepted.load(Ordering::SeqCst), c.stats().h2_retries), (1, 0));
+}
+
+#[test]
+fn only_what_the_server_did_not_process_is_sent_again() {
+    // A frame on stream 0 that must not be there, a GOAWAY that counts the request in, one that
+    // leaves it out, and just the end.
+    let cases: [(fn(u32) -> Vec<u8>, usize); 4] = [
+        (|_| frame(0, 0, 0, b"x"), 1),
+        (|id| frame(7, 0, 0, &[id.to_be_bytes(), [0; 4]].concat()), 1),
+        (|_| frame(7, 0, 0, &[0; 8]), 3),
+        (|_| Vec::new(), 1),
+    ];
+    for (i, (raw, times)) in cases.into_iter().enumerate() {
+        let s = start(Config { raw: Some(raw), ..Config::h2(|_| Reply::ok(b"")) });
+        let c = s.client();
+        let mut post = Request::get(s.url("/"));
+        (post.method, post.body) = ("POST".into(), b"a=1".to_vec());
+        assert!(c.fetch(&post).is_err());
+        assert_eq!(s.requests.load(Ordering::SeqCst), times, "case {i}");
+        // Without an effect, one may try again.
+        assert!(c.fetch(&Request::get(s.url("/"))).is_err());
+        assert_eq!(s.requests.load(Ordering::SeqCst), times + 3, "case {i}");
+    }
+}
+
+#[test]
+fn http1_never_repeats_what_may_have_been_processed() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (port, posts) = (l.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)));
+    let p = posts.clone();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let mut b = [0; 4096];
+                while let Ok(n @ 1..) = s.read(&mut b) {
+                    if b[..n].starts_with(b"POST") {
+                        // Processed, and then the connection breaks.
+                        p.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx").unwrap();
+                }
+            });
+        }
+    });
+    let c = Client::new(ClientConfig { cache_budget_bytes: 0, ..ClientConfig::default() });
+    let url = format!("http://127.0.0.1:{port}/");
+    assert_eq!(c.fetch(&Request::get(url.clone())).unwrap().body, b"x");
+    let mut post = Request::get(url);
+    (post.method, post.body) = ("POST".into(), b"a=1".to_vec());
+    assert!(c.fetch(&post).is_err());
+    assert_eq!((posts.load(Ordering::SeqCst), c.stats().connections_opened), (1, 1));
+}
+
+#[test]
+fn connections_of_documents_stay_longer() {
+    let s = start(Config::h2(|_| Reply::ok(b"x")));
+    let cfg = ClientConfig { h2_idle_timeout: Duration::from_millis(100), h2_site_idle_timeout: Duration::from_millis(1500), ..ClientConfig::default() };
+    let (page, file) = (s.client_with(cfg.clone()), s.client_with(cfg));
+    let mut r = Request::get(s.url("/"));
+    file.fetch(&r).unwrap();
+    r.priority = lean_net::Priority::Document;
+    page.fetch(&r).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!((page.live_connections(), file.live_connections()), (1, 0));
+    page.fetch(&r).unwrap();
+    assert_eq!(page.stats().h2_connections, 1);
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(page.live_connections(), 0);
 }
 
 #[test]

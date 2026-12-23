@@ -131,8 +131,8 @@
 //! `h2, http/1.1`. If the server picks `h2`, that connection becomes the origin's single shared
 //! connection and every later request is a stream on it, concurrently, up to the server's
 //! `MAX_CONCURRENT_STREAMS` (more wait). If it picks `http/1.1`, the finished TLS connection is
-//! parked for the `ureq` path (no second handshake), the origin is remembered as HTTP/1.1 for 30
-//! minutes, and nothing changes from before. [`Fetched::protocol`] says which one carried a
+//! parked for the `ureq` path (no second handshake), the origin is remembered as HTTP/1.1 for
+//! a day, and nothing changes from before. [`Fetched::protocol`] says which one carried a
 //! response; [`NetStats`] counts `h2_connections`, `h2_streams`, `h2_peak_streams`, `h2_retries`,
 //! `h2_goaways` and `alpn_http1`. `fetch_many` lets all requests to an HTTP/2 origin go at once
 //! (as streams of its one connection, up to the server's stream limit).
@@ -181,8 +181,9 @@
 //! [`Client::preconnect`] on an HTTP/2 origin opens one connection (more would be wasted).
 //!
 //! Not done: connection coalescing across hosts, PING keep-alive (idle connections are closed
-//! after [`ClientConfig::h2_idle_timeout`] instead; a connection that dies silently is found out on
-//! the next request and retried), h2c (prior knowledge over plain http),
+//! after [`ClientConfig::h2_idle_timeout`] or, if they carried a document,
+//! [`ClientConfig::h2_site_idle_timeout`]; one that died silently is found out by a `PING` next to the
+//! next request, which then goes to a new one), h2c (prior knowledge over plain http),
 //! server push (disabled), trailers (ignored), 0-RTT.
 //!
 //! ## What it costs and gains (live, 2026-12-22; `examples/h2.txt`, `netprobe pages`)
