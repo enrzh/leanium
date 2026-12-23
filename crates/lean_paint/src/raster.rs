@@ -115,7 +115,7 @@ pub(crate) fn paint(
         b: region.y.saturating_add_unsigned(region.height),
     };
     let ts = Affine::scale(scale, scale);
-    let whole = with_backdrops(list, ts, rect, 0);
+    let whole = with_backdrops(list, ts, rect);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
         surface.pixmap.fill(background.to_skia());
@@ -252,15 +252,44 @@ fn beyond(list: &DisplayList, ts: &Affine) -> i32 {
 
 /// The region with what gets into it through blurred backdrops: boxes that
 /// go on outside of it need the pixels there.
-fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usize) -> IRect {
-    let mut out = region;
+fn with_backdrops(list: &DisplayList, ts: Affine, region: IRect) -> IRect {
+    if !list.has_backdrops() {
+        return region;
+    }
+    let mut boxes = Vec::new();
+    backdrop_boxes(list, ts, 0, 0, &mut boxes);
+    // From the last one, as each may take pixels from those before it. One
+    // by one, or boxes that only are close to each other would add up.
+    let mut wanted = vec![region];
+    for b in boxes.iter().rev() {
+        let parts = wanted.iter().map(|w| w.inflate(b.spread).intersect(&b.place));
+        let hit = parts.filter(|p| !p.is_empty()).fold(IRect::EMPTY, |a, p| if a.is_empty() { p } else { a.union(&p) });
+        if !hit.is_empty() {
+            let more = hit.inflate(b.reach).intersect(&b.place);
+            match wanted.len() < 32 {
+                true => wanted.push(more),
+                false => wanted[31] = wanted[31].union(&more),
+            }
+        }
+    }
+    wanted.iter().fold(region, |all, w| all.union(w))
+}
+
+/// A box that blurs what is below it.
+struct BackdropBox {
+    place: IRect,
+    reach: i32,
+    /// How far the filters of the groups around it carry its pixels.
+    spread: i32,
+}
+
+/// Those of a list and of the lists in it, in the order of painting.
+fn backdrop_boxes(list: &DisplayList, mut ts: Affine, mut spread: i32, depth: usize, out: &mut Vec<BackdropBox>) {
     if !list.has_backdrops() || depth > MAX_NESTED {
-        return out;
+        return;
     }
     let nested = !list.nested_lists().is_empty();
-    let mut stack = Vec::new();
-    // What the region sees of a group that is filtered: more than itself.
-    let (mut seen, mut groups) = (region, Vec::new());
+    let (mut stack, mut groups, outer) = (Vec::new(), Vec::new(), spread);
     let mut commands = Skipping::new(list, list.packed());
     while let Some(command) = commands.next(|c| !(nested && c.images)) {
         match command {
@@ -274,7 +303,7 @@ fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usiz
             Command::List(n) => {
                 if let Some(n) = list.nested_lists().get(n as usize) {
                     let ts = ts.concat(&Affine::translate(n.origin.x, n.origin.y));
-                    out = out.union(&with_backdrops(&n.list, ts, seen, depth + 1));
+                    backdrop_boxes(&n.list, ts, spread, depth + 1, out);
                 }
             }
             Command::Backdrop(n) => {
@@ -282,25 +311,22 @@ fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usiz
                     continue;
                 };
                 let reach: f32 = list.filters(b.filters).iter().map(Filter::reach).sum();
-                let reach = (reach * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil();
-                if reach > 0.0 && ts.is_finite() {
-                    let r = ts.map_rect(&b.shape.rect).round_out();
-                    if !r.intersect(&seen).is_empty() {
-                        out = out.union(&r.intersect(&seen.inflate(reach as i32)));
-                    }
+                let reach = (reach * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil() as i32;
+                if reach > 0 && ts.is_finite() {
+                    let place = ts.map_rect(&b.shape.rect).round_out();
+                    out.push(BackdropBox { place, reach, spread });
                 }
             }
             Command::PushFilter(n) => {
-                groups.push(seen);
+                groups.push(spread);
                 let steps = list.filters(n).iter();
-                seen = seen.inflate(steps.map(|f| filter_reach(f, ts.max_scale())).sum());
+                spread += steps.map(|f| filter_reach(f, ts.max_scale())).sum::<i32>();
             }
-            Command::PushOpacity(_) | Command::PushMask(_) | Command::PushBlend(_) => groups.push(seen),
-            Command::PopLayer => seen = groups.pop().unwrap_or(region),
+            Command::PushOpacity(_) | Command::PushMask(_) | Command::PushBlend(_) => groups.push(spread),
+            Command::PopLayer => spread = groups.pop().unwrap_or(outer),
             _ => {}
         }
     }
-    out
 }
 
 /// Finds the decoding size for each image. Going by the whole list, and not
@@ -329,7 +355,7 @@ fn image_needs(
                 let need = images.natural(d.image).and_then(|size| {
                     let place = Placement::new(ts, d, size)?;
                     let across = place.across(size.0, seen);
-                    Some(Need { size: place.need(size, d.sampling), across })
+                    Some(Need { size: d.need(ts, size), across })
                 });
                 (d.image, need)
             }
@@ -339,13 +365,7 @@ fn image_needs(
                 };
                 let tile = d.tiling.tile;
                 let need = match d.sampling {
-                    Sampling::Smooth => Some(
-                        (
-                            tile.width * ts.a.hypot(ts.b),
-                            tile.height * ts.c.hypot(ts.d),
-                        )
-                            .into(),
-                    ),
+                    Sampling::Smooth => Some(ts.stretch((tile.width, tile.height)).into()),
                     Sampling::Pixelated => {
                         images.natural(d.image).map(|(w, h)| (w as f32, h as f32).into())
                     }
@@ -457,16 +477,9 @@ impl Placement {
         (from / width as f32, to / width as f32)
     }
 
-    /// Device pixels that the whole image covers.
-    fn need(&self, (w, h): (u32, u32), sampling: Sampling) -> (f32, f32) {
-        let (w, h) = (w as f32, h as f32);
-        match sampling {
-            Sampling::Pixelated => (w, h),
-            Sampling::Smooth => (
-                w * self.scale.0 * self.ts.a.hypot(self.ts.b),
-                h * self.scale.1 * self.ts.c.hypot(self.ts.d),
-            ),
-        }
+    /// Device pixels that the whole of a drawing covers.
+    fn covers(&self, (w, h): (u32, u32)) -> (f32, f32) {
+        self.ts.stretch((w as f32 * self.scale.0, h as f32 * self.scale.1))
     }
 }
 
@@ -482,14 +495,14 @@ fn device_box(ts: &Affine, rect: Rect, radii: CornerRadii) -> (Rect, CornerRadii
 }
 
 /// The commands of a list without the chunks that a test picks.
-struct Skipping<'a> {
+pub(crate) struct Skipping<'a> {
     list: &'a DisplayList,
     commands: Commands<'a>,
     chunks: &'a [Chunk],
 }
 
 impl<'a> Skipping<'a> {
-    fn new(list: &'a DisplayList, commands: Commands<'a>) -> Self {
+    pub(crate) fn new(list: &'a DisplayList, commands: Commands<'a>) -> Self {
         let chunks = list.chunks_from(commands.place());
         Self {
             list,
@@ -503,7 +516,7 @@ impl<'a> Skipping<'a> {
     }
 
     #[inline]
-    fn next(&mut self, mut skip: impl FnMut(&Chunk) -> bool) -> Option<Command> {
+    pub(crate) fn next(&mut self, mut skip: impl FnMut(&Chunk) -> bool) -> Option<Command> {
         while let Some((chunk, rest)) = self.chunks.split_first() {
             if chunk.start != self.commands.place() {
                 break;
@@ -1177,15 +1190,14 @@ impl Painter<'_> {
             if place.ts == Affine::IDENTITY {
                 return self.drawing(d.image, &place, size);
             }
-            let need = place.need(size, Sampling::Smooth);
+            let need = place.covers(size);
             let request = Self::bounded_drawing(images, need);
             if let Some(p) = images.drawing(d.image, request) {
                 self.placed(&p, &place, size, Sampling::Smooth);
             }
             return;
         }
-        let own = place.need(size, d.sampling);
-        let need = self.needs.get(&d.image).copied().unwrap_or(own.into());
+        let need = self.needs.get(&d.image).copied().unwrap_or_else(|| d.need(&self.ts, size).into());
         if let Some(p) = images.pixels(d.image, need) {
             self.placed(&p, &place, size, d.sampling);
         }
