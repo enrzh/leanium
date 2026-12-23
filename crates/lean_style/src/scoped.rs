@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{atoms as a, Document, NodeId};
 
-use crate::collect::{Collector, Parsed, SheetSet};
+use crate::collect::{Asked, Collector, Parsed, SheetSet};
 use crate::restyle::StyleChange;
 use crate::scope::{RootScope, Roots, NO_SCOPE};
 use crate::stylesheet::{FontFace, Keyframes, Stylesheet};
@@ -48,6 +48,7 @@ pub struct ScopedSheets {
     /// The elements with sheets, with their shadow roots.
     elements: HashMap<NodeId, NodeId>,
     adopted: u64,
+    asked: Asked,
     version: u64,
     /// Nodes removed since `roots` was last searched for shadow roots that
     /// are gone. Those do no harm.
@@ -84,6 +85,7 @@ impl ScopedSheets {
             find_roots(doc, doc.root(), &mut roots);
         }
         self.elements.clear();
+        self.asked = Asked::default();
         self.look_at(doc, cx, adopted, &roots, true);
         self.adopted = adopted.map_or(0, |a| a.version);
     }
@@ -122,7 +124,9 @@ impl ScopedSheets {
                         roots.extend(doc.containing_shadow_root(*node));
                     }
                 }
-                StyleChange::Removed { nodes, .. } => {
+                StyleChange::Removed { parent, nodes, .. } => {
+                    // Text of a `<style>` that stays.
+                    roots.extend(self.elements.get(parent));
                     self.removed += nodes.len();
                     for n in nodes.iter() {
                         roots.extend(self.elements.remove(n));
@@ -165,6 +169,17 @@ impl ScopedSheets {
         self.look_at(doc, cx, adopted, &roots, false)
     }
 
+    /// Whether [`collect`](Self::collect) would find the same sheets for this
+    /// context, if the document is as it was.
+    pub fn fits(&self, cx: &StyleContext) -> bool {
+        self.asked.holds(cx)
+    }
+
+    /// Whether [`fits`](Self::fits) can say no.
+    pub fn depends_on_media(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
     /// Changes whenever a shadow root has other sheets than before, or there
     /// is another shadow root.
     pub fn version(&self) -> u64 {
@@ -196,6 +211,12 @@ impl ScopedSheets {
         let all = self.scopes().flat_map(|(_, s)| &s.set.entries);
         all.map(|e| &*e.sheet)
             .filter(move |s| seen.insert(std::ptr::from_ref(*s)))
+    }
+
+    /// Approximate bytes held, with the sheets. Those that several scopes have
+    /// count once.
+    pub fn total_memory(&self) -> usize {
+        self.memory_usage() + self.sheets().map(Stylesheet::memory_usage).sum::<usize>()
     }
 
     /// Bytes held, without the sheets.
@@ -235,6 +256,7 @@ impl ScopedSheets {
             known: HashMap::new(),
             scopes: HashMap::new(),
         };
+        run.collector.set.asked = std::mem::take(&mut self.asked);
         let mut new: Vec<RootScope> = Vec::with_capacity(which.len());
         for &root in which {
             let slot = self.scope_of(doc, adopted, root, &mut run);
@@ -244,6 +266,8 @@ impl ScopedSheets {
                 serial: self.serial(slot as usize).unwrap_or(0),
             });
         }
+        // Those of sheets that are not in use, too.
+        self.asked = std::mem::take(&mut run.collector.set.asked);
         drop(run);
         new.sort_unstable_by_key(|r| r.root);
         new.dedup_by_key(|r| r.root);

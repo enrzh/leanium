@@ -1009,3 +1009,79 @@ fn random_changes_match_a_full_run() {
         rounds * 20
     );
 }
+
+#[test]
+fn sheets_follow_what_happens_to_style_elements() {
+    let mut doc = parse(
+        "<x-a id=host><template shadowrootmode=open><style id=s>p { color: rgb(2 0 0) }</style>\
+         <p id=in>x</p></template></x-a>",
+    );
+    let mut scoped = ScopedSheets::new();
+    scoped.collect(&doc, &cx(), None);
+    let color = |doc: &Document, scoped: &ScopedSheets| {
+        let map = compute_styles_with(doc, &cx().with_shadow(scoped), &collect_sheets(doc, &cx()));
+        map.get(id(doc, "in")).unwrap().text.color.r
+    };
+    assert_eq!(color(&doc, &scoped), 2);
+    // Only its text goes, the element stays.
+    let style = id(&doc, "s");
+    let text = doc.first_child(style).unwrap();
+    let gone = StyleChange::removed(&doc, text).unwrap();
+    doc.remove(text).unwrap();
+    assert!(scoped.update(&doc, &cx(), &[gone], None));
+    assert_eq!(color(&doc, &scoped), 0);
+    assert!(!scoped.update(&doc, &cx(), &[], None));
+}
+
+#[test]
+fn sheets_fit_until_a_media_query_answers_otherwise() {
+    let doc = parse(
+        "<style media='(max-width: 500px)'>p { color: red }</style><style>p { top: 0 }</style>\
+         <x-a><template shadowrootmode=open><style media='(max-width: 300px)'>p { left: 0 }</style></template></x-a>",
+    );
+    let sized = |w| StyleContext::new(w, 600.0);
+    let sheets = collect_sheets(&doc, &sized(800.0));
+    assert!(sheets.depends_on_media());
+    assert!(sheets.fits(&sized(800.0)) && sheets.fits(&sized(501.0)) && !sheets.fits(&sized(400.0)));
+    let mut scoped = ScopedSheets::new();
+    scoped.collect(&doc, &sized(800.0), None);
+    assert!(scoped.fits(&sized(400.0)) && !scoped.fits(&sized(200.0)));
+}
+
+#[test]
+fn a_cache_gives_the_same_sheets_again() {
+    let mut doc = parse("<style>p { color: rgb(1 0 0) }</style><style>i { color: rgb(2 0 0) }</style><p id=p>x</p>");
+    let mut cache = SheetCache::default();
+    let first = cache.collect(&doc, &cx(), None);
+    let again = cache.collect(&doc, &cx(), None);
+    let at = |s: &SheetSet| s.sheets().map(|s| std::ptr::from_ref(s) as usize).collect::<Vec<_>>();
+    assert_eq!(at(&first), at(&again));
+    assert!(first.memory_usage() > 0);
+    // One more, and one behind all others.
+    let head = doc.parent(id(&doc, "p")).unwrap();
+    let style = doc.create_element("style");
+    let text = doc.create_text("p { top: 1px }");
+    doc.append_child(style, text).unwrap();
+    doc.append_child(head, style).unwrap();
+    let more = cache.collect(&doc, &cx(), Some("p { color: rgb(9 0 0) }"));
+    assert_eq!(at(&more)[..2], at(&first)[..]);
+    assert_eq!(at(&more).len(), 4);
+    let map = compute_styles_with(&doc, &cx(), &more);
+    assert_eq!(map.get(id(&doc, "p")).unwrap().text.color.r, 9);
+}
+
+#[test]
+fn paint_of_drawings_is_carried_by_custom_properties() {
+    let doc = parse(
+        "<style>:root { --c: teal } path { fill: var(--c); stroke:red!important } #b { fill: inherit }</style>\
+         <svg><path id=a></path><g><path id=b style='stroke:blue'></path></g></svg>",
+    );
+    let map = styles(&doc);
+    let of = |name: &str, property| {
+        let s = map.get(id(&doc, name)).unwrap();
+        s.custom_property(PAINT_PROPERTIES.iter().find(|p| p.0 == property).unwrap().1).map(|v| v.trim().to_owned())
+    };
+    assert_eq!(of("a", "fill").as_deref(), Some("teal"));
+    assert_eq!(of("a", "stroke").as_deref(), Some("red"));
+    assert_eq!(of("b", "fill"), None);
+}

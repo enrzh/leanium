@@ -27,6 +27,60 @@ pub struct SheetSet {
     pub(crate) layers: LayerTree,
     /// Base for `style` attributes and legacy `background` attributes.
     pub(crate) base: Option<Rc<Url>>,
+    /// The media queries that decided about whole sheets, and the answers.
+    pub(crate) asked: Asked,
+}
+
+/// Media queries that decided about whole sheets, and the answers.
+#[derive(Debug, Default)]
+pub(crate) struct Asked(Vec<(MediaQueryList, bool)>);
+
+impl Asked {
+    pub fn add(&mut self, query: &MediaQueryList, answer: bool) {
+        if !self.0.iter().any(|(q, _)| q == query) {
+            self.0.push((query.clone(), answer));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the answers are the same for this context.
+    pub fn holds(&self, cx: &StyleContext) -> bool {
+        self.0.iter().all(|(q, answer)| q.matches(cx) == *answer)
+    }
+}
+
+/// Parsed style sheets by their text, for collecting those of a document
+/// again: what is as before is not parsed again, and
+/// [`StyleMap::restyle`](crate::StyleMap::restyle) recognises it.
+///
+/// It keeps the sheets that the last call of [`collect`](Self::collect) found,
+/// which are those of its [`SheetSet`]; the cache itself costs a few bytes per
+/// sheet.
+#[derive(Default)]
+pub struct SheetCache(Parsed);
+
+impl SheetCache {
+    /// Like [`collect_sheets`], with `last`, a sheet of the embedder, behind
+    /// all others.
+    pub fn collect(&mut self, doc: &Document, cx: &StyleContext, last: Option<&str>) -> SheetSet {
+        let mut c = Collector::new(doc, cx, Some(&mut self.0));
+        c.run(doc);
+        if let Some(css) = last {
+            let sheet = c.parse(css);
+            c.add(sheet, 0);
+        }
+        let set = c.set;
+        self.0.sweep_unshared();
+        set
+    }
+
+    /// Bytes held, without the sheets.
+    pub fn memory_usage(&self) -> usize {
+        self.0.bytes()
+    }
 }
 
 #[derive(Debug)]
@@ -98,11 +152,7 @@ impl LayerTree {
 /// Collects `<style>` and `<link rel=stylesheet>` sheets and their imports.
 pub fn collect_sheets(doc: &Document, cx: &StyleContext) -> SheetSet {
     let mut c = Collector::new(doc, cx, None);
-    for id in doc.descendants(doc.root()) {
-        if let Some(sheet) = c.sheet_of(doc, id) {
-            c.add(sheet, 0);
-        }
-    }
+    c.run(doc);
     c.set
 }
 
@@ -129,11 +179,6 @@ fn absolute(base: Option<&Url>, href: &str) -> Option<String> {
         Some(b) => b.join(href).ok().map(String::from),
         None => Some(href.to_owned()),
     }
-}
-
-fn media_matches(doc: &Document, id: NodeId, cx: &StyleContext) -> bool {
-    doc.attr(id, a::MEDIA)
-        .is_none_or(|m| MediaQueryList::parse(m).matches(cx))
 }
 
 fn style_text(doc: &Document, id: NodeId) -> String {
@@ -164,6 +209,14 @@ impl Parsed {
     }
 
     /// Forgets the sheets that nothing uses.
+    pub fn sweep_unshared(&mut self) {
+        self.sweep();
+        if self.sheets.capacity() > 64.max(self.sheets.len() * 4) {
+            self.sheets.shrink_to_fit();
+        }
+    }
+
+    /// The same, without giving the room back.
     pub fn sweep(&mut self) {
         self.sheets.retain(|_, s| Rc::strong_count(s) > 1);
     }
@@ -201,6 +254,32 @@ impl<'a> Collector<'a> {
         }
     }
 
+    /// Adds the sheets of the tree of the document.
+    fn run(&mut self, doc: &Document) {
+        for id in doc.descendants(doc.root()) {
+            if let Some(sheet) = self.sheet_of(doc, id) {
+                self.add(sheet, 0);
+            }
+        }
+    }
+
+    /// Whether a sheet applies, noting the question.
+    fn is_wanted(&mut self, query: &MediaQueryList) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let answer = query.matches(self.cx);
+        self.set.asked.add(query, answer);
+        answer
+    }
+
+    fn media_matches(&mut self, doc: &Document, id: NodeId) -> bool {
+        match doc.attr(id, a::MEDIA) {
+            Some(m) => self.is_wanted(&MediaQueryList::parse(m)),
+            None => true,
+        }
+    }
+
     /// Parses a sheet with the document's base.
     pub fn parse(&mut self, css: &str) -> Rc<Stylesheet> {
         self.parse_at(css, self.set.base.clone())
@@ -224,7 +303,7 @@ impl<'a> Collector<'a> {
             Some(a::STYLE) => {
                 let kind = doc.attr(id, a::TYPE).unwrap_or("").trim();
                 if !(kind.is_empty() || kind.eq_ignore_ascii_case("text/css"))
-                    || !media_matches(doc, id, self.cx)
+                    || !self.media_matches(doc, id)
                 {
                     return None;
                 }
@@ -241,7 +320,7 @@ impl<'a> Collector<'a> {
                     || has("alternate")
                     || doc.attr(id, a::DISABLED).is_some()
                     || !(kind.is_empty() || kind.to_ascii_lowercase().starts_with("text/css"))
-                    || !media_matches(doc, id, self.cx)
+                    || !self.media_matches(doc, id)
                 {
                     return None;
                 }
@@ -256,11 +335,12 @@ impl<'a> Collector<'a> {
 
     /// Goes on with the sheets of another tree.
     pub fn take_set(&mut self) -> SheetSet {
-        let base = self.set.base.clone();
+        let (base, asked) = (self.set.base.clone(), std::mem::take(&mut self.set.asked));
         std::mem::replace(
             &mut self.set,
             SheetSet {
                 base,
+                asked,
                 ..Default::default()
             },
         )
@@ -315,7 +395,7 @@ impl<'a> Collector<'a> {
             }
             if self.imports.len() >= MAX_IMPORT_DEPTH
                 || self.imports.contains(&import.url)
-                || !import.media.matches(self.cx)
+                || !self.is_wanted(&import.media)
             {
                 continue;
             }
@@ -350,6 +430,27 @@ impl SheetSet {
             && self.entries.iter().zip(&other.entries).all(same)
             && self.layers.ranks() == other.layers.ranks()
             && self.base == other.base
+    }
+
+    /// Whether collecting again for this context would give the same sheets, if
+    /// the document is as it was: no `media` of a sheet or an `@import` has
+    /// another answer now.
+    pub fn fits(&self, cx: &StyleContext) -> bool {
+        self.asked.holds(cx)
+    }
+
+    /// Whether [`fits`](Self::fits) can say no.
+    pub fn depends_on_media(&self) -> bool {
+        !self.asked.is_empty()
+    }
+
+    /// Approximate bytes held, with the parsed sheets. Nothing for none.
+    pub fn memory_usage(&self) -> usize {
+        let layers = |e: &SheetEntry| e.layers.capacity() * 4;
+        self.entries.capacity() * size_of::<SheetEntry>()
+            + self.entries.iter().map(layers).sum::<usize>()
+            + self.layers.0.capacity().saturating_sub(1) * size_of::<LayerNode>()
+            + self.sheets().map(Stylesheet::memory_usage).sum::<usize>()
     }
 
     /// The sheets in cascade order (imports before the importing sheet).

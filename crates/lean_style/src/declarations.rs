@@ -68,6 +68,28 @@ pub(crate) struct Block {
 }
 
 impl Block {
+    /// Approximate bytes, without what the values point to except the text of
+    /// custom properties and of those that are resolved later.
+    pub fn bytes(&self) -> usize {
+        let text = |d: &Decl| match d {
+            Decl::Custom(c) => {
+                let value = match &c.1 {
+                    CustomValue::Text(t) => t.len(),
+                    _ => 0,
+                };
+                size_of::<(Box<str>, CustomValue)>() + c.0.len() + value
+            }
+            // One text for all longhands of a shorthand.
+            Decl::Late(_, l) => {
+                (size_of::<Late>() + l.text.len()) / Rc::strong_count(l).max(1)
+            }
+            _ => 0,
+        };
+        size_of::<Block>()
+            + self.decls.len() * size_of::<Decl>()
+            + self.decls.iter().map(text).sum::<usize>()
+    }
+
     pub fn normal(&self) -> &[Decl] {
         &self.decls[..self.normal]
     }
@@ -137,7 +159,9 @@ impl BlockBuilder {
             return self.add_flow(property, rtl, text, important);
         }
         if property.is_none() && !custom {
-            return false;
+            // Only in sheets: a drawing has its own attributes at hand.
+            let paint = paint_property(name).filter(|_| self.collect_dropped && !text.is_empty());
+            return paint.is_some_and(|p| self.add_property(None, p, text, important));
         }
         self.add_property(property, name, text, important)
     }
@@ -239,6 +263,37 @@ impl BlockBuilder {
         property.for_each_longhand(|id| out.push(Decl::Late(id, late.clone())));
         true
     }
+}
+
+/// The paint properties of SVG. This crate does not interpret them, but in a
+/// style sheet they count as custom properties with a name from here, so that
+/// they cascade, inherit and resolve `var()`.
+///
+/// The last four are not inherited, but those only matter on elements without
+/// children.
+pub const PAINT_PROPERTIES: [(&str, &str); 14] = [
+    ("clip-rule", "--lean-clip-rule"),
+    ("fill", "--lean-fill"),
+    ("fill-opacity", "--lean-fill-opacity"),
+    ("fill-rule", "--lean-fill-rule"),
+    ("stroke", "--lean-stroke"),
+    ("stroke-dasharray", "--lean-stroke-dasharray"),
+    ("stroke-linecap", "--lean-stroke-linecap"),
+    ("stroke-linejoin", "--lean-stroke-linejoin"),
+    ("stroke-opacity", "--lean-stroke-opacity"),
+    ("stroke-width", "--lean-stroke-width"),
+    ("stroke-dashoffset", "--lean-stroke-dashoffset"),
+    ("stroke-miterlimit", "--lean-stroke-miterlimit"),
+    ("stop-color", "--lean-stop-color"),
+    ("stop-opacity", "--lean-stop-opacity"),
+];
+
+fn paint_property(name: &str) -> Option<&'static str> {
+    if !matches!(name.as_bytes().first(), Some(b'c' | b'f' | b's' | b'C' | b'F' | b'S')) {
+        return None;
+    }
+    let known = PAINT_PROPERTIES.iter();
+    known.into_iter().find(|p| p.0.eq_ignore_ascii_case(name)).map(|p| p.1)
 }
 
 /// Splits a trailing `!important` off and trims. `None` if the value contains

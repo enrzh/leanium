@@ -176,6 +176,28 @@ impl Stylesheet {
         sheet
     }
 
+    /// Approximate bytes held.
+    pub fn memory_usage(&self) -> usize {
+        let selector = |s: &selectors::parser::Selector<Selectors>| {
+            // With the header and the length of a shared slice.
+            32 + s.len() * size_of::<selectors::parser::Component<Selectors>>()
+        };
+        let rule = |r: &StyleRule| {
+            let selectors = r.selectors.slice().iter().map(selector).sum::<usize>();
+            // Rules that are nested or have several parts share a block.
+            selectors + r.block.bytes() / Rc::strong_count(&r.block).max(1)
+        };
+        size_of::<Stylesheet>()
+            + self.rules.capacity() * size_of::<StyleRule>()
+            + self.rules.iter().map(rule).sum::<usize>()
+            + self.conditions.capacity() * size_of::<MediaCondition>()
+            + self.layers.capacity() * size_of::<LayerPath>()
+            + self.imports.capacity() * size_of::<ImportRule>()
+            + self.font_faces.capacity() * size_of::<(u32, FontFace)>()
+            + self.keyframes.capacity() * size_of::<(u32, Keyframes)>()
+            + self.properties.capacity() * size_of::<(u32, Registered)>()
+    }
+
     /// Number of style rules.
     pub fn rule_count(&self) -> usize {
         self.rules.len()

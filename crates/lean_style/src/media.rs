@@ -100,6 +100,11 @@ impl MediaQueryList {
         parse_list(&mut Parser::new(text))
     }
 
+    /// Whether the list matches everything because nothing is in it.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether the list matches.
     pub fn matches(&self, cx: &StyleContext) -> bool {
         self.0.is_empty() || self.0.iter().any(|q| q.matches(cx))

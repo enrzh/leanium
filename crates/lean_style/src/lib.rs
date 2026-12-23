@@ -47,8 +47,9 @@ mod stylesheet;
 mod values;
 mod vars;
 
-pub use collect::{collect_sheets, SheetSet};
+pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
+pub use declarations::PAINT_PROPERTIES;
 pub use dropped::DroppedCss;
 pub use engine::{compute_styles, compute_styles_with};
 pub use map::{StyleMap, StyleMemory};
