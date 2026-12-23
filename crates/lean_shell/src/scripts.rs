@@ -623,7 +623,7 @@ impl<'a> Driver<'a> {
             mutations: Mutations::default(),
         };
         let secret = crate::session::random_name();
-        let hook = format!("{}(\"{secret}\")", canvas::HOOK);
+        let hook = format!("{}(\"{secret}\")", without_comments(canvas::HOOK));
         d.services.borrow_mut().pictures.secret = secret;
         d.enter(|js| js.eval(&hook, "leanium:canvas").map(drop));
         let hook = {
@@ -1448,3 +1448,10 @@ impl<'a> Driver<'a> {
         })
     }
 }
+/// A script of ours without comments that have lines of their own, and without
+/// indentation: the engine reads it again for every document.
+pub(crate) fn without_comments(source: &str) -> String {
+    let lines = source.lines().map(str::trim_start).filter(|l| !l.is_empty() && !l.starts_with("//"));
+    lines.fold(String::with_capacity(source.len()), |all, line| all + line + "\n").trim_end().to_owned()
+}
+

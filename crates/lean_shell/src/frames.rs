@@ -177,7 +177,7 @@ impl Frames {
         let s = &self.seat;
         let around = s.group.around(s.me).unwrap_or(TOP);
         let name = crate::session::js_string(&s.name);
-        format!("{HOOK}(\"{}\", \"{}\", {}, {around}, {name})", self.secret, self.api, s.me)
+        format!("{}(\"{}\", \"{}\", {}, {around}, {name})", crate::scripts::without_comments(HOOK), self.secret, self.api, s.me)
     }
 
     /// The document of this seat has begun.
