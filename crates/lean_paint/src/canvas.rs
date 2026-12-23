@@ -27,7 +27,7 @@ impl Clip {
     /// Calls `f(left, right, coverage)` for the visible parts of `l..r`,
     /// which must lie inside `rect`.
     #[inline]
-    fn parts(&self, y: i32, l: i32, r: i32, mut f: impl FnMut(i32, i32, u8)) {
+    pub fn parts(&self, y: i32, l: i32, r: i32, mut f: impl FnMut(i32, i32, u8)) {
         match &self.mask {
             None => f(l, r, 255),
             Some(m) => m.overlap(y, l, r, f),
@@ -356,7 +356,7 @@ fn over(dst: Pixel, src: u64, keep: u32) -> Pixel {
     high_bytes(sum + ((sum >> 8) & LANES))
 }
 
-fn blend_solid(dst: &mut [Pixel], src: Pixel, cover: u8) {
+pub(crate) fn blend_solid(dst: &mut [Pixel], src: Pixel, cover: u8) {
     if src[3] == 0 || cover == 0 {
         return;
     }
@@ -372,7 +372,7 @@ fn blend_solid(dst: &mut [Pixel], src: Pixel, cover: u8) {
     }
 }
 
-fn blend_row(dst: &mut [Pixel], src: &[Pixel], cover: u8) {
+pub(crate) fn blend_row(dst: &mut [Pixel], src: &[Pixel], cover: u8) {
     if cover == 255 && src.iter().all(|s| s[3] == 255) {
         if dst.len() == src.len() {
             dst.copy_from_slice(src);
@@ -388,7 +388,7 @@ fn blend_row(dst: &mut [Pixel], src: &[Pixel], cover: u8) {
 
 /// Composites one colour through a row of coverages.
 #[inline]
-fn blend_coverage(dst: &mut [Pixel], cover: &[u8], color: Pixel, scale: u8) {
+pub(crate) fn blend_coverage(dst: &mut [Pixel], cover: &[u8], color: Pixel, scale: u8) {
     // Sixteen channels at once. Everything is 16 bits wide and done lane by
     // lane, so that it becomes vector code whatever is around it.
     let by_255 = |v: u16| (v + 128 + ((v + 128) >> 8)) >> 8;

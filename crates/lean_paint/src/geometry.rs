@@ -379,6 +379,14 @@ impl IRect {
         self.l >= self.r || self.t >= self.b
     }
 
+    /// The rows in which it has pixels.
+    pub(crate) fn rows(&self) -> std::ops::Range<i32> {
+        if self.is_empty() {
+            return 0..0;
+        }
+        self.t..self.b
+    }
+
     pub(crate) fn intersect(&self, o: &Self) -> Self {
         Self {
             l: self.l.max(o.l),

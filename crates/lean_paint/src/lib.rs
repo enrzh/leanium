@@ -20,6 +20,7 @@
 #![warn(missing_docs)]
 
 mod canvas;
+mod canvas2d;
 mod display_list;
 mod effects;
 mod fonts;
@@ -44,6 +45,11 @@ pub use display_list::{
     GradientKind, GradientStop, ImageDraw, LineStyle, LinearGradient, MaskComposite, MaskImage,
     MaskLayer, MaskMode, MaskPart, PositionedGlyph, RadialExtent, RoundedRect, Sampling, TextRun,
     TiledImage, Tiling,
+};
+pub use canvas2d::{
+    measure_canvas_text, CanvasCommand, CanvasComposite, CanvasFont, CanvasGradient,
+    CanvasGradientKind, CanvasLine, CanvasMemory, CanvasPaint, CanvasPath, CanvasResources,
+    CanvasStore, CanvasSurface, CanvasTextMetrics, CanvasVerb,
 };
 pub use effects::{BlendMode, Filter};
 pub use fonts::{

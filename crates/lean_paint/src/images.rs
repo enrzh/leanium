@@ -7,6 +7,7 @@
 //! Reduced sizes avoid a full-size copy where the format allows it: JPEG skips
 //! the high frequencies of its blocks, and PNG is averaged row by row.
 
+use crate::canvas2d::CanvasCell;
 use crate::glyphs::QuickState;
 use crate::progressive;
 use crate::svg::{self, InlineSvg, IntrinsicSize, Request};
@@ -99,6 +100,14 @@ pub(crate) enum Source {
     File(Arc<[u8]>),
     /// Added as pixels.
     Raw(Arc<Pixels>),
+    /// What a canvas has drawn at the time.
+    Canvas(Arc<CanvasCell>),
+}
+
+/// A number for a picture that no other has had.
+pub(crate) fn serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// An image without its decoded pixels.
@@ -120,10 +129,9 @@ impl Entry {
     }
 
     fn new(source: Source, width: u32, height: u32) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         Self {
             source,
-            serial: NEXT.fetch_add(1, Ordering::Relaxed),
+            serial: serial(),
             width,
             height,
             vector: None,
@@ -428,7 +436,23 @@ impl ImageStore {
     /// Natural size in pixels, with the EXIF orientation applied.
     pub fn size(&self, id: ImageId) -> Option<(u32, u32)> {
         let inner = self.inner.borrow();
-        inner.entries.get(&id).map(|e| (e.width, e.height))
+        inner.entries.get(&id).map(|e| match &e.source {
+            Source::Canvas(c) => c.size(),
+            _ => (e.width, e.height),
+        })
+    }
+
+    /// Adds the pixels of a canvas, which may change.
+    pub(crate) fn add_canvas(&self, cell: Arc<CanvasCell>) -> ImageId {
+        self.inner.borrow_mut().insert(Entry::new(Source::Canvas(cell), 0, 0))
+    }
+
+    /// The canvas behind an image, if it is one.
+    pub(crate) fn canvas(&self, id: ImageId) -> Option<Arc<CanvasCell>> {
+        match &self.inner.borrow().entries.get(&id)?.source {
+            Source::Canvas(c) => Some(c.clone()),
+            _ => None,
+        }
     }
 
     /// The size an image declares, for layout (CSS Images 3 section 4.1). An
@@ -437,7 +461,11 @@ impl ImageStore {
     pub fn intrinsic_size(&self, id: ImageId) -> Option<IntrinsicSize> {
         let inner = self.inner.borrow();
         let e = inner.entries.get(&id)?;
-        let (w, h) = (e.width as f32, e.height as f32);
+        let (w, h) = match &e.source {
+            Source::Canvas(c) => c.size(),
+            _ => (e.width, e.height),
+        };
+        let (w, h) = (w as f32, h as f32);
         Some(e.vector.unwrap_or(IntrinsicSize {
             width: Some(w),
             height: Some(h),
@@ -448,7 +476,17 @@ impl ImageStore {
     /// An image for use on any thread. It stays valid after
     /// [`remove`](Self::remove).
     pub(crate) fn share(&self, id: ImageId) -> Option<Entry> {
-        self.inner.borrow().entries.get(&id).cloned()
+        let inner = self.inner.borrow();
+        let entry = inner.entries.get(&id)?;
+        let Source::Canvas(cell) = &entry.source else {
+            return Some(entry.clone());
+        };
+        // The threads get what is drawn now.
+        let (pixels, serial) = cell.pixels()?;
+        Some(Entry {
+            serial,
+            ..Entry::new(Source::Raw(pixels.clone()), pixels.width, pixels.height)
+        })
     }
 
     /// Forgets an image. Display lists that still use it paint nothing there.
@@ -472,6 +510,7 @@ impl ImageStore {
                 }
             }
             Source::Raw(p) => inner.memory.raw_bytes -= p.data.len(),
+            Source::Canvas(_) => {}
         }
     }
 
@@ -503,6 +542,7 @@ impl ImageStore {
         let file = match &entry.source {
             Source::File(f) => f,
             Source::Raw(p) => return Some(p.clone()),
+            Source::Canvas(c) => return c.pixels().map(|p| p.0),
         };
         let form = form(entry);
         let decodes = &mut inner.decodes;
@@ -546,6 +586,7 @@ impl Inner {
         match &entry.source {
             Source::File(f) => self.memory.encoded_bytes += f.len(),
             Source::Raw(p) => self.memory.raw_bytes += p.data.len(),
+            Source::Canvas(_) => {}
         }
         let id = ImageId(self.next);
         self.next += 1;
@@ -639,7 +680,7 @@ impl DecodedImages {
 
     /// An image that has to be decoded for a wanted size, if that takes long.
     pub(crate) fn slow(&self, entry: &Entry, min: (f32, f32)) -> Option<Undecoded> {
-        if u64::from(entry.width) * u64::from(entry.height) <= SLOW || matches!(entry.source, Source::Raw(_)) {
+        if u64::from(entry.width) * u64::from(entry.height) <= SLOW || !matches!(entry.source, Source::File(_)) {
             return None;
         }
         let factor = reduction(entry.width, entry.height, min.0, min.1);
@@ -658,6 +699,7 @@ impl DecodedImages {
         let file = match &entry.source {
             Source::File(f) => f,
             Source::Raw(p) => return Some(p.clone()),
+            Source::Canvas(c) => return c.pixels().map(|p| p.0),
         };
         let serial = entry.serial;
         let mut state = self.lock();
@@ -748,6 +790,13 @@ fn swaps_axes(o: Orientation) -> bool {
 pub(crate) fn decode_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let p = decode(data, 1)?;
     Some((p.width, p.height, p.data.to_vec()))
+}
+
+/// The same, if the picture has at most `most` pixels.
+pub(crate) fn decode_within(data: &[u8], most: u64) -> Option<Pixels> {
+    let (w, h) = open(data).ok()?.dimensions();
+    let fits = check_size(w, h).is_ok() && u64::from(w) * u64::from(h) <= most;
+    fits.then(|| decode(data, 1)).flatten()
 }
 
 fn decode(data: &[u8], factor: u32) -> Option<Pixels> {
@@ -952,7 +1001,7 @@ impl Reducer {
     }
 }
 
-fn premultiply(rgba: &mut [u8]) {
+pub(crate) fn premultiply(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
         let a = u32::from(px[3]);
         if a < 255 {

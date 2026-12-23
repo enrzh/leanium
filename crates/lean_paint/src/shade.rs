@@ -38,9 +38,19 @@ impl Map {
         (det != 0.0 && finite).then_some(map)
     }
 
+    /// `x * dx + y * dy + c` for the mapped point, as the same kind of sum
+    /// for the point itself.
+    pub fn linear(&self, dx: f64, dy: f64, c: f64) -> (f64, f64, f64) {
+        (
+            self.a * dx + self.b * dy,
+            self.c * dx + self.d * dy,
+            self.e * dx + self.f * dy + c,
+        )
+    }
+
     /// Maps the centre of a pixel.
     #[inline]
-    fn pixel(&self, x: i32, y: i32) -> (f64, f64) {
+    pub fn pixel(&self, x: i32, y: i32) -> (f64, f64) {
         let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
         (
             self.a * x + self.c * y + self.e,
@@ -169,11 +179,8 @@ impl GradientShade {
                 if tile.is_some() {
                     Field::Linear(dx, dy, c)
                 } else {
-                    Field::Linear(
-                        map.a * dx + map.b * dy,
-                        map.c * dx + map.d * dy,
-                        map.e * dx + map.f * dy + c,
-                    )
+                    let (a, b, c) = map.linear(dx, dy, c);
+                    Field::Linear(a, b, c)
                 }
             }
             GradientKind::Radial { center, radii } => {

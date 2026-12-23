@@ -55,7 +55,7 @@ const MAX_LAYERS: usize = 32;
 /// Rows painted at once if there are groups.
 const STRIP: i32 = 256;
 /// Largest blur, as the standard deviation in device pixels.
-const MAX_SIGMA: f32 = 250.0;
+pub(crate) const MAX_SIGMA: f32 = 250.0;
 
 /// Paints a list into a new `width` x `height` pixmap.
 ///
@@ -704,53 +704,8 @@ impl Painter<'_> {
 
     /// Runs the content of a surface through filters.
     fn filter(&mut self, group: &mut Surface, filters: u32, ts: &Affine) {
-        let k = ts.mean_scale();
         let (w, h) = (group.rect.width() as usize, group.rect.height() as usize);
-        for f in self.list.filters(filters) {
-            if let Some(m) = f.matrix() {
-                m.apply(group.pixels_mut());
-                continue;
-            }
-            match *f {
-                Filter::Blur(sigma) => {
-                    let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
-                    blur_pixels(group.pixels_mut(), w, h, &boxes);
-                }
-                Filter::DropShadow {
-                    offset,
-                    sigma,
-                    color,
-                } => {
-                    let pixels = group.pixels_mut();
-                    let mut cover: Vec<u8> = pixels.iter().map(|p| p[3]).collect();
-                    let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
-                    blur(&mut cover, w, h, &boxes);
-                    let Some(color) = visible(color) else {
-                        continue;
-                    };
-                    let to = |v: f32| v.clamp(-1e6, 1e6).round() as i64;
-                    let dx = to(ts.a * offset.x + ts.c * offset.y);
-                    let dy = to(ts.b * offset.x + ts.d * offset.y);
-                    for (i, p) in pixels.iter_mut().enumerate() {
-                        if p[3] == 255 {
-                            continue;
-                        }
-                        let (x, y) = ((i % w) as i64 - dx, (i / w) as i64 - dy);
-                        if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
-                            continue;
-                        }
-                        let c = u32::from(cover[y as usize * w + x as usize]);
-                        if c > 0 {
-                            // The shadow goes below what is there.
-                            let mut below = color.map(|v| div255(u32::from(v) * c));
-                            crate::canvas::blend(&mut below, *p, 255);
-                            *p = below;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        run_filters(group.pixels_mut(), w, h, self.list.filters(filters), ts);
     }
 
     /// Filters what is below a box.
@@ -1829,6 +1784,55 @@ impl Painter<'_> {
     }
 }
 
+/// Runs `w` x `h` pixels through filters, whose lengths are mapped by `ts`.
+pub(crate) fn run_filters(pixels: &mut [[u8; 4]], w: usize, h: usize, filters: &[Filter], ts: &Affine) {
+    let k = ts.mean_scale();
+    for f in filters {
+        if let Some(m) = f.matrix() {
+            m.apply(pixels);
+            continue;
+        }
+        match *f {
+            Filter::Blur(sigma) => {
+                let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
+                blur_pixels(pixels, w, h, &boxes);
+            }
+            Filter::DropShadow {
+                offset,
+                sigma,
+                color,
+            } => {
+                let mut cover: Vec<u8> = pixels.iter().map(|p| p[3]).collect();
+                let boxes = blur_boxes((sigma.max(0.0) * k).min(MAX_SIGMA));
+                blur(&mut cover, w, h, &boxes);
+                let Some(color) = visible(color) else {
+                    continue;
+                };
+                let to = |v: f32| v.clamp(-1e6, 1e6).round() as i64;
+                let dx = to(ts.a * offset.x + ts.c * offset.y);
+                let dy = to(ts.b * offset.x + ts.d * offset.y);
+                for (i, p) in pixels.iter_mut().enumerate() {
+                    if p[3] == 255 {
+                        continue;
+                    }
+                    let (x, y) = ((i % w) as i64 - dx, (i / w) as i64 - dy);
+                    if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 {
+                        continue;
+                    }
+                    let c = u32::from(cover[y as usize * w + x as usize]);
+                    if c > 0 {
+                        // The shadow goes below what is there.
+                        let mut below = color.map(|v| div255(u32::from(v) * c));
+                        crate::canvas::blend(&mut below, *p, 255);
+                        *p = below;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Brightness of a premultiplied pixel, times its alpha.
 fn luminance(p: &[u8; 4]) -> u8 {
     let [r, g, b] = [p[0], p[1], p[2]].map(u32::from);
@@ -2118,7 +2122,7 @@ fn dash_stroke(side: &BorderSide, length: f32, closed: bool) -> Option<Stroke> {
 
 /// Three box filters that together approximate a Gaussian, each given as the
 /// reach to the left and right of its centre.
-fn blur_boxes(sigma: f32) -> [(usize, usize); 3] {
+pub(crate) fn blur_boxes(sigma: f32) -> [(usize, usize); 3] {
     if sigma < 0.1 {
         return [(0, 0); 3];
     }
@@ -2152,12 +2156,16 @@ fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usiz
     }
 }
 
-fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize, usize); 3]) {
+pub(crate) fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize, usize); 3]) {
     if boxes.iter().all(|b| *b == (0, 0)) || width == 0 {
         return;
     }
     let mut line = vec![0u8; width.max(height)];
     for row in data.chunks_exact_mut(width) {
+        // Around small shapes most is empty.
+        if row.iter().all(|v| *v == 0) {
+            continue;
+        }
         for b in boxes {
             line[..width].copy_from_slice(row);
             box_filter(&line[..width], *b, |i, v| row[i] = v);
@@ -2165,8 +2173,13 @@ fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize, usize); 3
     }
     let mut column = vec![0u8; height];
     for x in 0..width {
+        let mut any = 0;
         for (y, c) in column.iter_mut().enumerate() {
             *c = data[y * width + x];
+            any |= *c;
+        }
+        if any == 0 {
+            continue;
         }
         for b in boxes {
             line[..height].copy_from_slice(&column);

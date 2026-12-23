@@ -413,6 +413,22 @@ impl SpanMask {
         }
     }
 
+    /// The smallest box with all that is covered.
+    pub fn bounds(&self) -> IRect {
+        let mut out = IRect::EMPTY;
+        for (y, _) in (self.top..).zip(self.rows.iter().skip(1)) {
+            if let [first, .., last] | [first @ last] = self.row(y) {
+                out = out.union(&IRect {
+                    l: first.l,
+                    t: y,
+                    r: last.r,
+                    b: y + 1,
+                });
+            }
+        }
+        out
+    }
+
     /// True if every pixel of `area` is fully covered.
     pub fn is_solid(&self, area: &IRect) -> bool {
         (area.t..area.b).all(|y| {

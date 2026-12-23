@@ -9,7 +9,7 @@
 
 use crate::effects::{BlendMode, Filter};
 use crate::fonts::FontId;
-use crate::geometry::{Affine, Color, CornerRadii, Point, Rect};
+use crate::geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
 use crate::images::ImageId;
 use crate::pack::{intern, intern_border, intern_style, BorderStyle, Chunk, Commands, Glyphs, NewRun, Stream, TextStyle};
 use crate::shape::ShapedRun;
@@ -1167,6 +1167,57 @@ impl DisplayList {
             }
         }
         let reach = self.filter_reach().max(other.filter_reach());
+        area.map(|a| if reach > 0.0 { a.inflate(reach) } else { a })
+    }
+
+    /// Where a part of an image shows, in the coordinates of the list. `None`
+    /// if it is not used. `size` is that of the whole image.
+    ///
+    /// For canvases, whose pixels change while the list stays the same; see
+    /// [`CanvasSurface::take_damage`](crate::CanvasSurface::take_damage).
+    pub fn image_area(&self, image: ImageId, size: (u32, u32), part: DeviceRect) -> Option<Rect> {
+        let mut ts = Affine::IDENTITY;
+        let mut stack = Vec::new();
+        let mut area: Option<Rect> = None;
+        let mut commands = self.packed();
+        while let Some(command) = commands.next() {
+            self.follow(&command, &mut ts, &mut stack);
+            let place = |d: &ImageDraw| {
+                let all = Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32);
+                let src = d.src.unwrap_or(all);
+                let (kx, ky) = (d.dest.width / src.width, d.dest.height / src.height);
+                // Smoothing reads one pixel around.
+                let r = Rect::new(part.x as f32, part.y as f32, part.width as f32, part.height as f32);
+                let r = r.inflate(1.0);
+                Rect::from_edges(
+                    (d.dest.x + (r.x - src.x) * kx).max(d.dest.x),
+                    (d.dest.y + (r.y - src.y) * ky).max(d.dest.y),
+                    (d.dest.x + (r.right() - src.x) * kx).min(d.dest.right()),
+                    (d.dest.y + (r.bottom() - src.y) * ky).min(d.dest.bottom()),
+                )
+            };
+            let used = match &command {
+                Command::Image(n) => self.images.get(*n as usize).filter(|d| d.image == image).map(place),
+                Command::TiledImage(n) => {
+                    let tiled = self.tiled_images.get(*n as usize);
+                    tiled.filter(|d| d.image == image).and_then(|_| self.bounds(&command))
+                }
+                _ => None,
+            };
+            let Some(r) = used.filter(|r| !r.is_empty() && ts.is_finite()) else {
+                continue;
+            };
+            let r = ts.map_rect(&r);
+            area = Some(area.map_or(r, |a| {
+                Rect::from_edges(
+                    a.x.min(r.x),
+                    a.y.min(r.y),
+                    a.right().max(r.right()),
+                    a.bottom().max(r.bottom()),
+                )
+            }));
+        }
+        let reach = self.filter_reach();
         area.map(|a| if reach > 0.0 { a.inflate(reach) } else { a })
     }
 
