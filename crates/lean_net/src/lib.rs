@@ -23,6 +23,26 @@
 //! * [`Client::preconnect`] / [`Client::preconnect_many`]: open connections in the
 //!   background while the shell parses; a later request to that origin takes one, and
 //!   waits for one still being set up rather than opening its own.
+//! * [`Client::preconnect_for`]: the same with a budget (at most
+//!   [`ClientConfig::max_preconnect_origins`] origins per partition per 30 s; the rest are counted in
+//!   [`NetStats::preconnects_refused`]), for `<link rel=preconnect>` and navigation start.
+//! * Long-lived streams (EventSource): [`Request::idle_timeout`] ([`IdleTimeout::Never`] keeps the
+//!   connect and head timeouts and only lifts the one for quiet reads), [`Request::cancel`] with a
+//!   [`CancelHandle`] (`cancel()` from any thread ends a blocked read within a few ms with
+//!   [`NetError::Cancelled`] and frees the connection slot).
+//! * Early hints: [`Request::early_hints`] gets the `103` headers (at most 8 per request) while the
+//!   final head is still on its way, on HTTP/1.1 and HTTP/2.
+//! * [`Request::priority`] ([`Priority`]): sent as the RFC 9218 `priority` header on HTTP/2 only
+//!   (the `h2` crate cannot send `PRIORITY_UPDATE`, so there is no re-prioritising); requests that
+//!   wait for a connection start in urgency order.
+//! * DNS: positive answers are cached for [`ClientConfig::dns_ttl`] (at most 10 min), "name does not
+//!   exist" for [`ClientConfig::dns_negative_ttl`] (3 s, at most 60 s); other errors never.
+//! * TLS 0-RTT (early data) is not used: a replayed request must be safe to repeat, which only the
+//!   caller knows, and the saving (one round trip on resumed connections) is covered by
+//!   `preconnect`. Session resumption is on.
+//! * Hostile servers: header limits, decode-ratio limit with bounded-memory streaming decode,
+//!   `h2guard` (flood limits on `SETTINGS`/`PING`/`RST_STREAM`/empty frames and header-block size
+//!   below the `h2` crate), redirect-loop guard, per-phase timeouts; see `tests/hostile.rs`.
 //! * [`Client::fetch_many`] / [`Client::fetch_many_streaming`]: batch fetching in the
 //!   given priority order, `max_parallel` at a time, six per origin.
 //! * [`Client::fetch_detailed`]: the response plus bytes on the wire versus decoded bytes
@@ -210,6 +230,7 @@ mod data;
 mod decode;
 mod error;
 mod h2conn;
+mod h2guard;
 mod mime;
 mod profile;
 mod ws;

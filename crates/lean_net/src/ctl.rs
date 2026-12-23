@@ -119,6 +119,8 @@ struct Ctl {
     hints: Option<EarlyHints>,
     scan: Scan,
     acc: Vec<u8>,
+    /// `103` heads reported for this fetch (a server that sends thousands is not listened to).
+    reported: u8,
 }
 
 thread_local! {
@@ -140,7 +142,7 @@ impl Scope {
             return None;
         }
         let st = cancel.map(|c| c.st.clone());
-        let ctl = Ctl { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), cancel: st.clone(), hints: hints.cloned(), scan: Scan::Off, acc: Vec::new() };
+        let ctl = Ctl { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), cancel: st.clone(), hints: hints.cloned(), scan: Scan::Off, acc: Vec::new(), reported: 0 };
         let prev = CTL.with(|c| c.borrow_mut().replace(ctl));
         Some(Scope { prev, cancel: st })
     }
@@ -208,11 +210,14 @@ pub(crate) fn request_written() {
         if let Some(x) = c.borrow_mut().as_mut().filter(|x| x.hints.is_some()) {
             x.scan = Scan::Heads;
             x.acc.clear();
+            x.reported = 0;
         }
     });
 }
 
 const SCAN_MAX: usize = 16 * 1024;
+/// `103` responses reported per request; the rest are skipped.
+const MAX_HINTS: u8 = 8;
 
 /// Plain bytes of the response, as they arrive. Looks for `1xx` heads in front of the final one
 /// and tells the callback about each `103`.
@@ -250,9 +255,16 @@ pub(crate) fn response_bytes(new: &[u8]) {
                     .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
                     .take(64)
                     .collect();
-                found.push(headers);
+                x.reported = x.reported.saturating_add(1);
+                if x.reported <= MAX_HINTS {
+                    found.push(headers);
+                }
             }
             x.acc.drain(..end + 4);
+            if x.reported == u8::MAX {
+                x.scan = Scan::Off;
+                break;
+            }
         }
         if x.scan == Scan::Off {
             x.acc = Vec::new();

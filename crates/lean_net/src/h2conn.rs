@@ -521,7 +521,7 @@ struct Inner {
 }
 
 enum Connected {
-    H2(SendReq, Box<h2::client::Connection<tokio_rustls::client::TlsStream<TcpStream>, Bytes>>),
+    H2(SendReq, Box<h2::client::Connection<crate::h2guard::Guard<tokio_rustls::client::TlsStream<TcpStream>>, Bytes>>),
     H1(tokio_rustls::client::TlsStream<TcpStream>),
 }
 
@@ -825,7 +825,7 @@ impl Inner {
                 .max_frame_size(MAX_FRAME)
                 .max_header_list_size(MAX_HEADER_LIST)
                 .enable_push(false)
-                .handshake::<_, Bytes>(tls)
+                .handshake::<_, Bytes>(crate::h2guard::Guard::new(tls))
                 .await
                 .map_err(|e| map_h2_error(&e))?;
             Ok(Connected::H2(send, Box::new(connection)))
@@ -932,11 +932,13 @@ impl Inner {
         }
         drop(out);
         let mut resp = resp;
+        let mut hinted = 0u8;
         let resp = poll_fn(|cx| {
             // `103 Early Hints` (and other interim heads) come before the final one.
             if let Some(h) = &cmd.hints {
                 while let Poll::Ready(Some(Ok(info))) = resp.poll_informational(cx) {
-                    if info.status().as_u16() == 103 {
+                    if info.status().as_u16() == 103 && hinted < 8 {
+                        hinted += 1;
                         let list: Vec<(String, String)> = info
                             .headers()
                             .iter()
