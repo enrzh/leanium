@@ -82,6 +82,9 @@ def main():
         report = f.read().replace("@HOLD_PORT@", str(silent.getsockname()[1]))
     with open(os.path.join(scratch, "testharnessreport.js"), "w") as f:
         f.write(report)
+    # the checkout's own testdriver-vendor.js is empty; this one has the input of `leanium --test-input`
+    with open(os.path.join(HERE, "testdriver-vendor.js")) as f, open(os.path.join(scratch, "testdriver-vendor.js"), "w") as g:
+        g.write(f.read())
     config = {
         # Leanium's --local-only knows these two names and no others.
         "browser_host": "localhost",
@@ -89,7 +92,8 @@ def main():
         "server_host": "127.0.0.1",
         "check_subdomains": False,
         "ports": ports,
-        "aliases": [{"url-path": "/resources/testharnessreport.js", "local-dir": scratch}],
+        "aliases": [{"url-path": "/resources/testharnessreport.js", "local-dir": scratch},
+                    {"url-path": "/resources/testdriver-vendor.js", "local-dir": scratch}],
         "logging": {"level": "error", "suppress_handler_traceback": True},
     }
     path = os.path.join(scratch, "serve-config.json")

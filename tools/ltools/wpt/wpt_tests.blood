@@ -109,3 +109,14 @@ test "ports have names that are the same in every run" {
     let ports = std.json.Value.parse("{\"http\":[4001,4002],\"ws\":[4003]}") ?? ltools.js.nil()
     assert stand_ins(ports) == [(":4001", ":{{ports[http][0]}}"), (":4002", ":{{ports[http][1]}}"), (":4003", ":{{ports[ws][0]}}")]
 }
+
+test "tests that load testdriver.js get input" {
+    let page = "<script src=/resources/testharness.js></script><script src=/resources/testdriver.js></script><script src=/resources/testdriver-vendor.js></script>"
+    assert found("dom/a.html", page).tests[0].input
+    assert !found("dom/a.html", "<script src=/resources/testharness.js></script>").tests[0].input
+    assert found("dom/a.any.js", "// META: script=/resources/testdriver.js\n// META: script=/resources/testdriver-vendor.js\n").tests[0].input
+    assert !found("dom/a.any.js", "// META: global=window\n").tests[0].input
+    // a reftest and a crash test run as before
+    assert !found("dom/a-crash.html", page).tests[0].input
+    assert !found("dom/r.html", "<link rel=match href=r-ref.html><script src=/resources/testdriver.js></script>").tests[0].input
+}

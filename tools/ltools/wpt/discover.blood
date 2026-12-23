@@ -51,6 +51,8 @@ pub struct Test {
     /// `timeout=long`: gets three times as long.
     pub long: bool
     pub references: Vec<Reference>
+    /// The test loads `testdriver.js`: it is run with `--test-input`, so that clicks and keys are real.
+    pub input: bool
 }
 
 /// A test that cannot be run here, and why.
@@ -302,6 +304,10 @@ pub fn any_pages(global: str) -> (Vec<str>, Vec<str>) {
     (run, not)
 }
 
+/// Whether a test file names `testdriver.js` (or its actions and vendor files): in a `<script>`, a `// META: script=`, or
+/// a helper it writes in.
+pub fn uses_driver(d: [u8]) -> bool { find_from(d, 0, b"testdriver") < d.len() }
+
 /// Why a page cannot be loaded over plain HTTP from two host names, if so.
 priv fn obstacle(n: Name, variant: str, content: [u8]) -> Option<str> {
     if n.flags.contains("https") || n.flags.contains("h2") || n.flags.contains("serviceworker") { return .Some(NEEDS_TLS) }
@@ -362,14 +368,14 @@ pub fn classify(path: str, move content: Vec<u8>, mut out: Found) {
             for suffix in run { pages.push(path.replace(".any.js", suffix)) }
         } else { pages.push("${bare}html") }
         for page in pages {
-            for v in variants { add(Test { url: "$page$v", kind: .Harness, long, references: [] }, obstacle(n, v, content), mut out) }
+            for v in variants { add(Test { url: "$page$v", kind: .Harness, long, references: [], input: uses_driver(content) }, obstacle(n, v, content), mut out) }
         }
         return
     }
     let xml = n.ending == "xhtml" || n.ending == "xht" || n.ending == "xml" || n.ending == "svg"
     if !xml && n.ending != "html" && n.ending != "htm" { return }
     if n.kind == "crash" || dirs.contains("crashtests") {
-        add(Test { url: path.clone(), kind: .Crash, long: false, references: [] }, obstacle(n, "", content), mut out)
+        add(Test { url: path.clone(), kind: .Crash, long: false, references: [], input: false }, obstacle(n, "", content), mut out)
         return
     }
     if n.kind == "print" || dirs.contains("print") {
@@ -423,7 +429,7 @@ pub fn classify(path: str, move content: Vec<u8>, mut out: Found) {
     if harness || references.len() > 0 {
         if variants.len() == 0 { variants.push("") }
         for v in variants {
-            add(Test { url: "$path$v", kind: if harness { .Harness } else { .Reftest }, long, references: if harness { [] } else { references.clone() } }, obstacle(n, v, text), mut out)
+            add(Test { url: "$path$v", kind: if harness { .Harness } else { .Reftest }, long, references: if harness { [] } else { references.clone() }, input: harness && uses_driver(text) }, obstacle(n, v, text), mut out)
         }
     } else if has_help && !is_reference {
         out.skipped.push(Skipped { path: path.clone(), why: NEEDS_EYES })
