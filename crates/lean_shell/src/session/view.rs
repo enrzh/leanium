@@ -163,6 +163,9 @@ pub(crate) struct View {
     pub may_lead: bool,
     pub messages: Vec<Message>,
     pub console: Vec<(LogLevel, String)>,
+    /// Script has opened the document anew, and with that no listener is there
+    /// any more, not even that of the bridge.
+    pub opened: bool,
 }
 
 impl View {
@@ -617,6 +620,11 @@ impl JsHost for LiveHost {
 
     fn document_write(&mut self, document: &mut Document, markup: &str) -> WriteOutcome {
         self.shell.document_write(document, markup)
+    }
+
+    fn document_opened(&mut self) {
+        self.view.borrow_mut().opened = true;
+        self.shell.document_opened();
     }
 
     /// What `bridge.js` and the scripts of all pages have to say.

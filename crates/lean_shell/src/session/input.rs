@@ -264,6 +264,7 @@ impl PageSession<'_> {
 
     /// Names a node to the next call of the bridge.
     fn point_at(&mut self, node: NodeId) {
+        self.follow_opening();
         if let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) {
             l.run(|js| js.dispatch_event(node, &b.probe, true));
         }

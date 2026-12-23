@@ -1069,6 +1069,7 @@ impl<'a> PageSession<'a> {
             observing: false,
             framed_at: None,
             console: Vec::new(),
+            opened: false,
         }));
 
         let mut current = Url::clone(&page_url);
@@ -2005,6 +2006,7 @@ impl<'a> PageSession<'a> {
                 Engine::Still(_) => return,
             };
             self.follow_security();
+            self.follow_opening();
             self.absorb(mutations);
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();
@@ -2028,6 +2030,17 @@ impl<'a> PageSession<'a> {
             self.find_assets(&[]);
         }
         self.page_moved();
+    }
+
+    /// Script may have opened the document anew. It has the URL of the one whose
+    /// script did that then, and the bridge has to listen again.
+    fn follow_opening(&mut self) {
+        if !std::mem::take(&mut self.view.borrow_mut().opened) {
+            return;
+        }
+        if let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) {
+            l.eval(&format!("{}.opened({})", b.name, js_string(self.url.as_str()))).ok();
+        }
     }
 
     /// Notes the elements that have another canvas or picture of a frame.
@@ -2108,6 +2121,12 @@ impl<'a> PageSession<'a> {
             }
             "reload" => self.updates.push(Update::Reload(self.security.space())),
             "travel" => self.updates.push(Update::Travel(number(0) as i32)),
+            "opened" => {
+                let own = |u: &Url| u.origin().ascii_serialization() == self.security.origin().to_string();
+                if let Some(url) = Url::parse(&arg(0)).ok().filter(own) {
+                    self.same_document(url, self.entry, false);
+                }
+            }
             "hash" | "push" | "replace" => {
                 // The script behind this message runs in the page.
                 let Some(url) = Url::parse(&arg(0)).ok().filter(|u| may_become(&self.page_url, u)) else { return };
@@ -3113,9 +3132,19 @@ impl<'a> PageSession<'a> {
         sandboxed
     }
 
-    fn same_document(&mut self, url: Url, state: u32, push: bool) {
+    fn set_url(&mut self, url: Url) {
         self.view.borrow_mut().url = Some(url.clone());
+        // References in the document are relative to it, and it is the referrer.
+        if let Some(moved) = self.security.moved(&url) {
+            self.services.borrow_mut().page.security = Arc::new(moved);
+            self.follow_security();
+            self.base = self.engine.doc(|d| self.security.base(d));
+        }
         self.url = url;
+    }
+
+    fn same_document(&mut self, url: Url, state: u32, push: bool) {
+        self.set_url(url);
         self.entry = state;
         self.last_entry = self.last_entry.max(state);
         self.updates.push(Update::SameDocument { url: self.url.to_string(), state, push });
@@ -3171,8 +3200,7 @@ impl<'a> PageSession<'a> {
         let Ok(url) = Url::parse(url) else { return };
         let hash = url.fragment() != self.url.fragment();
         self.call(&format!("travel({},{state},{hash})", js_string(url.as_str())));
-        self.view.borrow_mut().url = Some(url.clone());
-        self.url = url;
+        self.set_url(url);
         self.entry = state;
         self.mark_target();
     }

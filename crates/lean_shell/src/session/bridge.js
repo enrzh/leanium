@@ -54,7 +54,8 @@
     else second = node;
     if (!closed.has(node)) apply(stop, e, []);
   };
-  apply(listen, window, [probe, pointed, true]);
+  const hear = () => apply(listen, window, [probe, pointed, true]);
+  hear();
   const attach = window.Element.prototype.attachShadow;
   method(window.Element.prototype, 'attachShadow', function attachShadow(init) {
     const root = apply(attach, this, [init]);
@@ -265,6 +266,11 @@
       current = entry;
       apply(send, window, [new PopStateEvent('popstate', { state })]);
       if (hash) apply(send, window, [new HashChangeEvent('hashchange', { oldURL: old, newURL: url })]);
+    },
+    // The document was opened anew, and had `url` before.
+    opened(url) {
+      hear();
+      if (href !== url) tellHost('opened', href);
     },
     hash(url, push) {
       if (href !== url) moved(url, push)();

@@ -1272,6 +1272,11 @@ impl Driver {
 
     /// Runs a script of the page whose source is here.
     fn run(&mut self, i: usize) {
+        if self.services.borrow().opened {
+            // It belongs to what was there before.
+            self.scripts[i].source = Source::Done;
+            return;
+        }
         let node = self.scripts[i].node;
         let external = self.scripts[i].request.is_some();
         let (loaded, source) = match std::mem::replace(&mut self.scripts[i].source, Source::Done) {

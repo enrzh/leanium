@@ -117,6 +117,20 @@ impl PageSecurity {
         if base != *own && !self.allows_base(&base) { own.clone() } else { base }
     }
 
+    /// The same document after script has given it another URL. `None` if that
+    /// is still the same, but for its fragment.
+    pub(crate) fn moved(&self, to: &Url) -> Option<PageSecurity> {
+        let mut to = to.clone();
+        to.set_fragment(None);
+        let mut now = self.shown().0.clone();
+        now.set_fragment(None);
+        if to == now || !matches!(to.scheme(), "http" | "https" | "file") {
+            return None;
+        }
+        let inner = self.inner.as_ref().map(|_| Arc::new(Inner { shown: to.clone(), base: Some(to.clone()) }));
+        Some(PageSecurity { url: to, inner, ..self.clone() })
+    }
+
     /// `document.URL`, and what it says about references in the document.
     pub(crate) fn shown(&self) -> (&Url, Option<&Url>) {
         self.inner.as_ref().map_or((&self.url, None), |i| (&i.shown, i.base.as_ref()))

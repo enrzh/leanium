@@ -259,13 +259,17 @@ fn written_markup_goes_into_the_stream() {
         // Those with a file hold up what is behind them.
         ("<script>document.write('1<script src=/w.js><\\/script>3'); document.write('4')</script>5", "1w345"),
         ("<script src=/ww.js></script>z", "[w]z"),
-        // Afterwards the page is left alone.
-        ("a<script>onload = () => document.write('gone')</script>", "a"),
+        // Afterwards it replaces the page, which stays open until `close`. What
+        // was still to come for the old one does not run any more.
+        ("a<script>onload = () => document.write('gone')</script>", "gone"),
+        ("a<script>onload = () => { document.write('new<script src=/w.js><\\/script>'); document.write('er'); document.close() }</script>", "newwer"),
+        ("a<script src=/late.js defer></script><script>document.addEventListener('readystatechange', () => { document.open(); document.write('one'); document.close() }, { once: true })</script>", "one"),
     ];
     for (body, want) in cases {
         let server = Server::start(vec![
             at_once("/", "text/html; charset=utf-8", &format!("<!doctype html><body>{body}")),
             after("/w.js", "text/javascript", 30, "document.write('w')"),
+            after("/late.js", "text/javascript", 30, "document.body.append('late')"),
             at_once("/ww.js", "text/javascript", "document.write('[<script src=/w.js></scr' + 'ipt>]')"),
         ]);
         let page = server.load();
