@@ -1,6 +1,6 @@
 # Standalone package (own workspace) so that nothing in the engine workspace
-# depends on `lean_shell` through `lean_sys`. See README in this directory's
-# `run.sh` for how the allocator comparison is run.
+# depends on `lean_shell` through `lean_sys`. `window.py` beside it compares
+# allocator settings in the browser itself.
 [package]
 name = "allocbench"
 version = "0.0.1"

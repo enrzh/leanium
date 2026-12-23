@@ -1,6 +1,7 @@
 //! `lean_sys`: the small OS-level calls Leanium needs, and the only crate in
 //! the workspace that contains `unsafe` for them.
 //!
+//! - [`configure_allocator`] makes the allocator return what is freed.
 //! - [`release_free_memory`] gives freed heap pages back to the OS.
 //! - [`memory`] reports resident and footprint bytes without spawning `ps`.
 //! - [`OsPressure`] reads the OS memory-pressure signal and the footprint.
@@ -14,6 +15,7 @@
 //! tests in `tests/`. Platforms other than macOS and Linux get no-op results
 //! (`false`, zeros, `None`).
 #![warn(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod frozen;
 mod pages;
@@ -73,11 +75,81 @@ pub fn tune_allocator() {
     }
 }
 
+/// The environment that makes macOS' `malloc` return what is freed to it.
+///
+/// Peak footprint of the browser with the page open, and what is left over the
+/// footprint with an empty tab after closing it once / three times, in MB
+/// (`leanium-window`, macOS 27.2, medians of 5, `allocbench/window.py`):
+///
+/// | | default | this | mimalloc 3, purge delay 0, V8 with this |
+/// |---|---|---|---|
+/// | GitHub repository | 62.0, 40.6 / 45.7 | 40.5, 3.1 / 3.2 | 70.4, 9.6 / 11.5 |
+/// | GitHub search | 50.5, 29.7 / 34.0 | 33.9, 3.2 / 3.2 | 60.0, 9.6 / 11.7 |
+/// | Wikipedia article | 44.2, 14.2 / 17.7 | 30.3, 2.0 / 1.9 | 43.2, 5.2 / 6.4 |
+/// | 10,000 cards | 28.0, 4.8 / 6.4 | 20.7, 0.4 / 0.2 | 29.8, 1.9 / 2.2 |
+///
+/// Load times and CPU time do not differ by more than the noise of 10%. On
+/// top of it, `MallocLargeCache=0`, `MallocDeferredReclaim=0`,
+/// `MallocAggressiveMadvise=1`, `MallocNanoZone=0` and
+/// `MallocXzoneAllocationFronts=1` change nothing. `MallocLargeCache=0` instead
+/// of it, alone or with one of the next two, leaves 8 to 13 MB behind. What this leaves is in part really in use,
+/// the rest are holes in small blocks.
+pub const ALLOCATOR_ENV: &[(&str, &str)] = &[("MallocSpaceEfficient", "1")];
+
+/// Sets up the process's allocator. Call it first thing in `main`, before there
+/// are threads, windows or open files.
+///
+/// - macOS: starts the program again with [`ALLOCATOR_ENV`], as the system's
+///   `malloc` reads its settings before `main`. What `main` did up to then
+///   happens twice. A variable that is set already is left alone, so
+///   `MallocSpaceEfficient=0` in the environment turns this off. Returns in the
+///   new process, or in the old one if there is nothing to do or it failed.
+/// - Linux with glibc: fixes the size from which a block gets a mapping of its
+///   own at 128 KB. Otherwise it grows to 32 MB with the blocks that are
+///   freed, and from then on such blocks stay in the heap. (Not measured.)
+/// - With the `mimalloc` feature also [`tune_allocator`].
+pub fn configure_allocator() {
+    tune_allocator();
+    #[cfg(target_os = "macos")]
+    restart_with(ALLOCATOR_ENV);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `mallopt` sets a number in glibc's allocator, under its lock.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn restart_with(settings: &[(&str, &str)]) {
+    use std::os::unix::process::CommandExt;
+    let missing = settings.iter().filter(|(name, _)| std::env::var_os(name).is_none());
+    let missing: Vec<_> = missing.collect();
+    if missing.is_empty() {
+        return;
+    }
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    let mut args = std::env::args_os();
+    let mut command = std::process::Command::new(program);
+    if let Some(name) = args.next() {
+        command.arg0(name);
+    }
+    command.args(args);
+    for (name, value) in missing {
+        command.env(name, value);
+    }
+    // Only comes back if it failed.
+    let _ = command.exec();
+}
+
 /// Asks the allocator to return free memory to the OS. Returns whether a
 /// request was made (not whether anything was released): `true` on macOS and
 /// on Linux with glibc, `false` elsewhere.
 ///
-/// macOS: `malloc_zone_pressure_relief(NULL, 0)` over all zones. Linux:
+/// macOS: `malloc_zone_pressure_relief(NULL, 0)` over all zones. On macOS 27
+/// that has no measurable effect; what counts there is
+/// [`configure_allocator`]. Linux:
 /// `malloc_trim(0)`. With the `mimalloc` feature, mimalloc's own free pages
 /// are collected as well.
 pub fn release_free_memory() -> bool {
