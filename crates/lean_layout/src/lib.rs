@@ -392,6 +392,53 @@ impl LayoutResult {
         out
     }
 
+    /// What [`node_rect`](Self::node_rect) gives, with the blocks inside of an
+    /// inline element: they belong to it, as wide as what is around it. For
+    /// scripts, which measure components that way.
+    pub fn element_rect(&self, doc: &Document, styles: &StyleMap, fonts: &FontContext, node: NodeId) -> Option<Rect> {
+        use lean_style::{Display, Float, Position};
+        let own = self.node_rect(node);
+        let is_inline = |n: NodeId| styles.get(n).is_some_and(|s| s.layout.display == Display::Inline);
+        if !is_inline(node) {
+            return own;
+        }
+        let mut blocks = std::collections::HashSet::new();
+        let mut open = vec![node];
+        while let Some(n) = open.pop() {
+            for child in doc.flat_children(n) {
+                let Some(l) = styles.get(child).map(|s| &s.layout) else { continue };
+                match l.display {
+                    Display::None => {}
+                    Display::Inline | Display::Contents => open.push(child),
+                    d if d.is_inline_level() => {}
+                    _ if l.float != Float::None || matches!(l.position, Position::Absolute | Position::Fixed) => {}
+                    _ => drop(blocks.insert(child.index() as u32)),
+                }
+            }
+        }
+        if blocks.is_empty() {
+            return own;
+        }
+        let view = View::of(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let painter = paint::painter(self, fonts, &view, None);
+        let mut out = own;
+        for (i, b) in self.tree.boxes.iter().enumerate() {
+            if !blocks.contains(&b.node) || b.extra & boxes::DEAD != 0 || b.parent == boxes::NONE {
+                continue;
+            }
+            let (_, y) = self.tree.offset_to(i as u32, boxes::NONE);
+            let (left, _) = self.tree.offset_to(b.parent, boxes::NONE);
+            let e = painter.edges(b.parent);
+            let width = (self.tree.b(b.parent).w - e.x()).max(0.0);
+            let r = Rect::new(left + e.left(), y, width, b.h);
+            out = Some(out.map_or(r, |o| {
+                let (l, t) = (o.x.min(r.x), o.y.min(r.y));
+                Rect::new(l, t, o.right().max(r.right()) - l, o.bottom().max(r.bottom()) - t)
+            }));
+        }
+        out
+    }
+
     /// The content boxes of the elements with a `container-type`.
     pub fn container_sizes(&self, fonts: &FontContext) -> Vec<ContainerSize> {
         use boxes::Kind;

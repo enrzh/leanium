@@ -265,6 +265,23 @@ fn block_inside_inline_splits_it() {
 }
 
 #[test]
+fn inline_elements_reach_around_their_blocks() {
+    let html = "<div style='padding:0 5px'><span id=a>one<div style='height:30px;width:9px'></div>two</span>\
+        <span id=b><i><div style='height:10px'></div></i></span><span id=c>x</span></div>";
+    let p = page(html);
+    let styles = lean_style::compute_styles(&p.doc, &lean_style::StyleContext::new(800.0, 600.0));
+    let rect = |id| {
+        let r = p.out.element_rect(&p.doc, &styles, &fonts(), p.node(id)).unwrap();
+        [r.x, r.y, r.width, r.height]
+    };
+    // Text is 18px high in lines of 20px.
+    assert_eq!(rect("a"), [5.0, 1.0, 790.0, 68.0]);
+    assert_eq!(rect("b"), [5.0, 70.0, 790.0, 10.0]);
+    let c = p.rect("c");
+    assert_eq!(rect("c"), [c.x, c.y, c.width, c.height]);
+}
+
+#[test]
 fn content_size_covers_overflow() {
     let p = page("<div style='width:1000px;height:700px'></div><p style='margin:0 0 50px'>x</p>");
     assert_eq!(p.out.content_size(), Size::new(1000.0, 770.0));
