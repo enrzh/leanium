@@ -960,6 +960,17 @@ fn owner(
     all.values().find(|s| has(s)).cloned()
 }
 
+/// The document of this origin that a node of another frame is in.
+pub(crate) fn node_elsewhere(
+    scope: &v8::PinScope,
+    value: v8::Local<v8::Value>,
+) -> Option<(Rc<Shared>, NodeId)> {
+    let (frames, home) = here(scope).filter(|(frames, _)| frames.len() > 1)?;
+    let of = owner(&frames, scope, &home, value)?;
+    let node = ffi::wrapper_node(v8::Local::<v8::Object>::try_from(value).ok()?)?;
+    (!Rc::ptr_eq(&of, &home) && of.same_origin(&home)).then_some((of, node))
+}
+
 /// Whether frames of these two may touch each other's objects; throws if not.
 fn may_touch(scope: &mut v8::PinScope, here: &Rc<Shared>, there: &Rc<Shared>) -> bool {
     if here.same_origin(there) {

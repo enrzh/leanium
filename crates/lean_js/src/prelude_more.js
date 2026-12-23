@@ -105,7 +105,8 @@
       });
     },
     SVGAElement(p) {
-      string(p, 'rel download hreflang type ping referrerPolicy');
+      string(p, 'rel download hreflang type ping');
+      keyword(p, 'referrerPolicy', policies);
       tokenProperty(p, 'relList', 'rel');
       define(p, { get target() { return new (the('SVGAnimatedString'))(only, this, 'target'); } });
     },
@@ -114,7 +115,7 @@
     SVGRectElement(p) { lengths(p, `${box} rx ry`); },
     SVGLineElement(p) { lengths(p, 'x1 y1 x2 y2'); },
     SVGUseElement(p) { lengths(p, box); },
-    SVGImageElement(p) { lengths(p, box); nullable(p, 'crossOrigin'); },
+    SVGImageElement(p) { lengths(p, box); keyword(p, 'crossOrigin', shares, null, 'anonymous'); },
     SVGForeignObjectElement(p) { lengths(p, box); },
     SVGMarkerElement(p) { lengths(p, 'refX refY markerWidth markerHeight'); },
     SVGMaskElement(p) { lengths(p, box); },
@@ -223,7 +224,6 @@
   });
   extend('HTMLTrackElement', (p) => {
     constants(p.constructor, 'NONE LOADING LOADED ERROR');
-    bool(p, 'default');
     define(p, { get track() { return trackOf(this); }, get readyState() { return 0; } });
   });
   extend('HTMLDataListElement', (p) => define(p, { get options() { return this.querySelectorAll('option'); } }));
@@ -233,11 +233,6 @@
     deleteTFoot() { this.tFoot?.remove(); },
     deleteCaption() { this.caption?.remove(); },
   }));
-  extend('HTMLFormElement', (p) => define(p, {
-    get encoding() { return this.enctype; },
-    set encoding(v) { this.enctype = v; },
-  }));
-  extend('HTMLModElement', (p) => { links(p, 'cite'); string(p, 'dateTime'); });
   for (const [name, type] of [['HTMLFieldSetElement', 'fieldset'], ['HTMLOutputElement', 'output']]) {
     extend(name, (p) => {
       define(p, validity);
@@ -249,22 +244,12 @@
     define(p, { get contentDocument() { return null; }, get contentWindow() { return null; } });
   });
   extend('HTMLButtonElement', (p) => {
-    string(p, 'popoverTargetAction command formEnctype');
     define(p, {
       get popoverTargetElement() { return document.getElementById(this.getAttribute('popovertarget') ?? ''); },
       get commandForElement() { return document.getElementById(this.getAttribute('commandfor') ?? ''); },
     });
   });
 
-  string(HTMLElement.prototype, 'inputMode enterKeyHint autocapitalize');
-  bool(HTMLElement.prototype, 'autofocus');
-  nullable(Element.prototype, 'ariaAtomic=aria-atomic ariaAutoComplete=aria-autocomplete ariaColCount=aria-colcount '
-    + 'ariaColIndex=aria-colindex ariaColSpan=aria-colspan ariaInvalid=aria-invalid '
-    + 'ariaKeyShortcuts=aria-keyshortcuts ariaMultiLine=aria-multiline '
-    + 'ariaMultiSelectable=aria-multiselectable ariaOrientation=aria-orientation '
-    + 'ariaPlaceholder=aria-placeholder ariaPosInSet=aria-posinset ariaReadOnly=aria-readonly '
-    + 'ariaRequired=aria-required ariaRoleDescription=aria-roledescription ariaRowCount=aria-rowcount '
-    + 'ariaRowIndex=aria-rowindex ariaRowSpan=aria-rowspan ariaSetSize=aria-setsize ariaSort=aria-sort');
   define(Document.prototype, {
     createAttributeNS(ns, name) { return new (the('Attr'))(only, null, `${name}`, '', ns === '' ? null : ns); },
     queryCommandState() { return false; },

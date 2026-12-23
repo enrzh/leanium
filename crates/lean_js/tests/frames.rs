@@ -1152,3 +1152,17 @@ fn files_of_other_windows() {
         ("new File([{ name: 'x' }], 'y').size", "15"),
     ]);
 }
+
+#[test]
+fn nodes_of_two_documents_are_equal() {
+    let html = "<p id=p class=a title=b>x<b data-q=1>y</b><!--c--></p>";
+    let (mut js, _, _) = framed(HOME, html);
+    js.eval(&format!("var d = document.createElement('div'); d.innerHTML = '{html}'; var w = frames[0], q = w.document.querySelector('p'), o = d.firstChild"), "a").unwrap();
+    check(&mut js, &[
+        ("o.isEqualNode(q) + ',' + q.isEqualNode(o)", "true,true"),
+        ("q.lastChild.data = 'd'; o.isEqualNode(q)", "false"),
+        ("q.lastChild.data = 'c'; q.firstChild.nextSibling.dataset.q = 2; o.isEqualNode(q)", "false"),
+        ("o.isEqualNode({}) + ',' + o.isEqualNode(null)", "false,false"),
+        ("document.implementation.createDocumentType('a', 'b', 'c').isEqualNode(w.document.implementation.createDocumentType('a', 'b', 'c'))", "true"),
+    ]);
+}

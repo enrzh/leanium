@@ -1073,7 +1073,8 @@
     const dashName = (key) => {
       let name = dashed.get(key);
       if (name === undefined) {
-        name = 'data-' + key.replace(UPPER, (c) => '-' + c.toLowerCase());
+        // A name that no attribute has, as a small letter after `-` cannot be.
+        name = /-[a-z]/.test(key) ? 'data-\0' : 'data-' + key.replace(UPPER, (c) => '-' + c.toLowerCase());
         if (dashed.size < 512) dashed.set(key, name);
       }
       return name;
@@ -1149,33 +1150,118 @@
       f(name, copied(attribute));
     }
   };
-  const reflect = {
-    string: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-      function get() { return this.getAttribute(attribute) ?? ''; },
-      function set(v) { this.setAttribute(attribute, v); })),
-    bool: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-      function get() { return this.hasAttribute(attribute); },
-      function set(v) { this.toggleAttribute(attribute, !!v); })),
-    number: (proto, list, fallback = 0) => words(list, (name, attribute) => accessor(proto, name,
-      function get() {
-        const n = parseInt(this.getAttribute(attribute), 10);
-        return Number.isNaN(n) ? fallback : n;
+  // Attributes that script reads and writes as properties of an element. Each
+  // function takes a prototype and a list of names, with the name of the
+  // attribute behind `=` if it is not the same in lower case. That is all the
+  // table there is: the lists stand in the functions that fill the prototypes,
+  // and no element keeps anything. The two methods are the native ones, whatever
+  // a page puts in their place.
+  let reflect;
+  {
+    const { getAttribute, setAttribute, removeAttribute, toggleAttribute, hasAttribute } = Element.prototype;
+    const { exec } = RegExp.prototype;
+    const { toLowerCase } = String.prototype;
+    const read = (element, name) => apply(getAttribute, element, [name]);
+    const write = (element, name, value) => { apply(setAttribute, element, [name, value]); };
+    const pattern = /^[ \t\n\f\r]*([+-]?\d+)/;
+    // The rules for parsing integers; NaN if there is none.
+    const integerOf = (text) => {
+      const found = text === null ? null : apply(exec, pattern, [text]);
+      return found === null ? NaN : +found[1] + 0;
+    };
+    const realPattern = /^[ \t\n\f\r]*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)/;
+    const realOf = (text) => {
+      const found = text === null ? null : apply(exec, realPattern, [text]);
+      const n = found === null ? NaN : +found[1] + 0;
+      return n - n === 0 ? n : NaN;
+    };
+    const tooSmall = () => { throw new DOMException('the number is too small', 'IndexSizeError'); };
+    const MOST = 0x7fffffff;
+    reflect = {
+      integerOf, realOf,
+      string: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() { return read(this, attribute) ?? ''; },
+        function set(v) { write(this, attribute, v); })),
+      // Setting null is setting the empty string.
+      emptied: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() { return read(this, attribute) ?? ''; },
+        function set(v) { write(this, attribute, v === null ? '' : v); })),
+      bool: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() { return apply(hasAttribute, this, [attribute]); },
+        function set(v) { apply(toggleAttribute, this, [attribute, !!v]); })),
+      signed: (proto, list, fallback = 0) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const n = integerOf(read(this, attribute));
+          return n >= -MOST - 1 && n <= MOST ? n : fallback;
+        },
+        function set(v) { write(this, attribute, v | 0); })),
+      // -1 without a number; the length of a text.
+      length: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const n = integerOf(read(this, attribute));
+          return n >= 0 && n <= MOST ? n : -1;
+        },
+        function set(v) {
+          v |= 0;
+          if (v < 0) tooSmall();
+          write(this, attribute, v);
+        })),
+      // What is outside of the limits is moved into them, or if there is no
+      // upper one it counts as nothing.
+      number: (proto, list, fallback = 0, low = 0, high) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const n = integerOf(read(this, attribute));
+          if (high !== undefined) return n >= 0 ? n < low ? low : n > high ? high : n : fallback;
+          return n >= low && n <= MOST ? n : fallback;
+        },
+        function set(v) {
+          v >>>= 0;
+          write(this, attribute, v > MOST ? fallback : v);
+        })),
+      // Not 0: that is an error, or if `lenient` the default.
+      positive: (proto, list, fallback, lenient) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const n = integerOf(read(this, attribute));
+          return n > 0 && n <= MOST ? n : fallback;
+        },
+        function set(v) {
+          v >>>= 0;
+          if (v === 0 && !lenient) tooSmall();
+          write(this, attribute, v === 0 || v > MOST ? fallback : v);
+        })),
+      url: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() {
+          const v = read(this, attribute);
+          return v === null ? '' : native.resolve(v) ?? v;
+        },
+        function set(v) { write(this, attribute, v); })),
+      // Null without the attribute; setting null removes it.
+      nullable: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
+        function get() { return read(this, attribute); },
+        function set(v) {
+          if (v === null || v === undefined) apply(removeAttribute, this, [attribute]);
+          else write(this, attribute, v);
+        })),
+      // One of the keywords, `missing` without the attribute and `invalid` for
+      // all other values. A keyword may have another one behind `=` that it
+      // stands for; the empty one is `=other`. If `missing` or `invalid` can be null, null is a value.
+      keyword: (proto, list, keywords, missing = '', invalid = missing, nulls = missing === null) => {
+        const known = { __proto__: null };
+        words(keywords, (name, attribute) => { known[name] = attribute; });
+        words(list, (name, attribute) => accessor(proto, name,
+          function get() {
+            const v = read(this, attribute);
+            if (v === null) return missing;
+            // The sign for kelvin is no letter here, but its small one is.
+            return apply(indexOf, v, ['\u212a']) < 0 ? known[apply(toLowerCase, v, [])] ?? invalid : invalid;
+          },
+          function set(v) {
+            if (nulls && (v === null || v === undefined)) apply(removeAttribute, this, [attribute]);
+            else write(this, attribute, v);
+          }));
       },
-      function set(v) { this.setAttribute(attribute, Math.trunc(Number(v)) || 0); })),
-    url: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-      function get() {
-        const v = this.getAttribute(attribute);
-        return v === null ? '' : native.resolve(v) ?? v;
-      },
-      function set(v) { this.setAttribute(attribute, v); })),
-    // Null without the attribute; setting null removes it.
-    nullable: (proto, list) => words(list, (name, attribute) => accessor(proto, name,
-      function get() { return this.getAttribute(attribute); },
-      function set(v) {
-        if (v === null || v === undefined) this.removeAttribute(attribute);
-        else this.setAttribute(attribute, v);
-      })),
-  };
+    };
+  }
   // A second kind of token list, over any attribute: `relList`, `part`.
   const tokenProperty = (proto, name, attribute, supported) => {
     const lists = new WeakMap();
@@ -1303,9 +1389,70 @@
   lazy('CDATASection', () => illegal('CDATASection', Text));
   lazy('ProcessingInstruction', () => {
     const cls = illegal('ProcessingInstruction', CharacterData);
+    // The attributes are what the data says, in the notation of
+    // `<?xml-stylesheet?>`; none if any of it is something else.
+    const notInXml = /[^\t\n\r -\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
+    const pattern = /[ \t\r\n]*([^ \t\r\n=]+)[ \t\r\n]*=[ \t\r\n]*(?:"([^"<]*)"|'([^'<]*)')(?=[ \t\r\n]|$)/y;
+    const entities = { __proto__: null, amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+    const partsOf = (data) => {
+      const parts = new Map();
+      const end = data.trimEnd().length;
+      let good = true;
+      pattern.lastIndex = 0;
+      while (good && pattern.lastIndex < end) {
+        const [, name, double, single] = pattern.exec(data) ?? [];
+        good = name !== undefined && xmlName.test(name) && !parts.has(name);
+        if (!good) break;
+        parts.set(name, (double ?? single).replace(/&(?:#(\d+)|#x([\da-fA-F]+)|(\w+));|&/g, (all, decimal, hex, entity) => {
+          const code = decimal ? parseInt(decimal, 10) : hex ? parseInt(hex, 16) : -1;
+          const text = code < 0 ? entities[entity] : code <= 0x10ffff ? String.fromCodePoint(code) : undefined;
+          good &&= text !== undefined && !notInXml.test(text);
+          return text;
+        }));
+      }
+      if (!good) parts.clear();
+      return parts;
+    };
+    const signs = { '&': 'amp', '"': 'quot', '<': 'lt', '>': 'gt' };
+    const store = (node, parts) => {
+      node.data = [...parts].map(([name, value]) => `${name}="${value.replace(/[&"<>]/g, (c) => `&${signs[c]};`)}"`).join(' ');
+    };
+    const checkName = (name) => {
+      if (!xmlName.test(name)) throw new DOMException('that is no name', 'InvalidCharacterError');
+    };
     define(cls.prototype, {
       get target() { return native.instructionTarget(this); },
       get sheet() { return null; },
+      hasAttributes() { return partsOf(this.data).size > 0; },
+      getAttributeNames() { return [...partsOf(this.data).keys()]; },
+      getAttribute(name) { return partsOf(this.data).get(`${name}`) ?? null; },
+      hasAttribute(name) { return partsOf(this.data).has(`${name}`); },
+      setAttribute(name, value) {
+        need(arguments, 2);
+        checkName(name = `${name}`);
+        if (notInXml.test(value = `${value}`)) throw new DOMException('the value has characters that XML does not', 'InvalidCharacterError');
+        const parts = partsOf(this.data);
+        parts.set(name, value);
+        store(this, parts);
+      },
+      removeAttribute(name) {
+        const parts = partsOf(this.data);
+        if (parts.delete(`${name}`)) store(this, parts);
+      },
+      toggleAttribute(name, force) {
+        checkName(name = `${name}`);
+        const parts = partsOf(this.data);
+        const has = parts.has(name);
+        if (force === undefined ? has : !force) {
+          if (parts.delete(name)) store(this, parts);
+          return false;
+        }
+        if (!has) {
+          parts.set(name, '');
+          store(this, parts);
+        }
+        return true;
+      },
     });
     return cls;
   });
@@ -1433,12 +1580,90 @@
   });
   reflect.string(Element.prototype, 'slot');
   tokenProperty(Element.prototype, 'part', 'part');
-  reflect.nullable(Element.prototype, 'role ariaLabel=aria-label ariaHidden=aria-hidden '
-    + 'ariaExpanded=aria-expanded ariaSelected=aria-selected ariaChecked=aria-checked '
-    + 'ariaDisabled=aria-disabled ariaCurrent=aria-current ariaPressed=aria-pressed '
-    + 'ariaLive=aria-live ariaModal=aria-modal ariaBusy=aria-busy ariaHasPopup=aria-haspopup '
-    + 'ariaLevel=aria-level ariaValueNow=aria-valuenow ariaValueMin=aria-valuemin '
-    + 'ariaValueMax=aria-valuemax ariaValueText=aria-valuetext ariaDescription=aria-description');
+  {
+    const proto = Element.prototype;
+    const { keyword, nullable } = reflect;
+    nullable(proto, 'role ariaLabel=aria-label ariaLevel=aria-level ariaValueNow=aria-valuenow '
+      + 'ariaValueMin=aria-valuemin ariaValueMax=aria-valuemax ariaValueText=aria-valuetext '
+      + 'ariaDescription=aria-description ariaColCount=aria-colcount '
+      + 'ariaColIndex=aria-colindex ariaColSpan=aria-colspan '
+      + 'ariaKeyShortcuts=aria-keyshortcuts '
+      + 'ariaPlaceholder=aria-placeholder ariaPosInSet=aria-posinset '
+      + 'ariaRoleDescription=aria-roledescription ariaRowCount=aria-rowcount '
+      + 'ariaRowIndex=aria-rowindex ariaRowSpan=aria-rowspan ariaSetSize=aria-setsize '
+      + 'ariaBrailleLabel=aria-braillelabel ariaBrailleRoleDescription=aria-brailleroledescription '
+      + 'ariaColIndexText=aria-colindextext ariaRelevant=aria-relevant ariaRowIndexText=aria-rowindextext');
+    // The states are those of ARIA 1.3.
+    keyword(proto, 'ariaBusy=aria-busy ariaDisabled=aria-disabled ariaHidden=aria-hidden ariaModal=aria-modal '
+      + 'ariaMultiLine=aria-multiline ariaMultiSelectable=aria-multiselectable ariaReadOnly=aria-readonly '
+      + 'ariaRequired=aria-required', 'true false', null, 'false');
+    keyword(proto, 'ariaAtomic=aria-atomic', 'true false', null, 'false');
+    keyword(proto, 'ariaExpanded=aria-expanded ariaSelected=aria-selected', 'true false', null);
+    keyword(proto, 'ariaChecked=aria-checked ariaPressed=aria-pressed', 'true false mixed', null);
+    keyword(proto, 'ariaOrientation=aria-orientation', 'horizontal vertical', null);
+    keyword(proto, 'ariaAutoComplete=aria-autocomplete', 'inline list both none', null, 'none');
+    keyword(proto, 'ariaCurrent=aria-current', 'page step location date time true false', null, 'true');
+    keyword(proto, 'ariaHasPopup=aria-haspopup', 'true false menu dialog listbox tree grid', null, 'false');
+    keyword(proto, 'ariaInvalid=aria-invalid', 'true false spelling grammar', null, 'true');
+    keyword(proto, 'ariaLive=aria-live', 'polite assertive off', null, 'off');
+    keyword(proto, 'ariaSort=aria-sort', 'ascending descending other none', null, 'none');
+    // Elements that script has named without an id. They count as long as the
+    // attribute is the empty string that this has made it, and while they are
+    // in a tree around the element.
+    const referred = new WeakMap();
+    const none = (e, attribute) => {
+      const of = referred.get(e);
+      if (of !== undefined) delete of[attribute];
+    };
+    const around = (e, other) => {
+      const root = other.getRootNode();
+      for (let r = e.getRootNode(); r; r = r.host?.getRootNode()) if (r === root) return true;
+      return false;
+    };
+    const named = (e, attribute) => {
+      const value = e.getAttribute(attribute);
+      if (value === null) return none(e, attribute), null;
+      const set = referred.get(e)?.[attribute];
+      if (set !== undefined && value === '') return set.map((r) => r.deref()).filter((x) => x && around(e, x));
+      none(e, attribute);
+      const root = e.getRootNode();
+      return value.split(/[ \t\n\f\r]+/).map((id) => (id === '' ? null : root.getElementById?.(id)
+        ?? (root.nodeType === 1 ? root.querySelector(`#${CSS.escape(id)}`) : null))).filter(Boolean);
+    };
+    const refer = (e, attribute, list) => {
+      for (const x of list) if (!(x instanceof Element)) throw new TypeError('the value is not an Element');
+      e.setAttribute(attribute, '');
+      let of = referred.get(e);
+      if (of === undefined) referred.set(e, of = create(null));
+      of[attribute] = list.map((x) => new WeakRef(x));
+    };
+    const attribute = 'aria-activedescendant';
+    accessor(proto, 'ariaActiveDescendantElement',
+      function get() { return named(this, attribute)?.[0] ?? null; },
+      function set(v) {
+        if (v === null || v === undefined) this.removeAttribute(attribute);
+        else refer(this, attribute, [v]);
+      });
+    words('ariaControlsElements=aria-controls ariaDescribedByElements=aria-describedby ariaDetailsElements=aria-details '
+      + 'ariaErrorMessageElements=aria-errormessage ariaFlowToElements=aria-flowto ariaLabelledByElements=aria-labelledby '
+      + 'ariaOwnsElements=aria-owns', (name, attribute) => {
+      // The same array as long as it has the same elements.
+      const last = new WeakMap();
+      accessor(proto, name,
+        function get() {
+          const now = named(this, attribute);
+          if (now === null) return null;
+          const old = last.get(this);
+          if (old?.length === now.length && now.every((x, i) => x === old[i])) return old;
+          last.set(this, Object.freeze(now));
+          return now;
+        },
+        function set(v) {
+          if (v === null || v === undefined) this.removeAttribute(attribute);
+          else refer(this, attribute, [...v]);
+        });
+    });
+  }
 
   // Animations jump to their end: the page is shown at rest.
   const finishedAnimation = () => {
@@ -1494,8 +1719,8 @@
     blur() { if (native.focused(0) === this) moveFocus(null); },
     get dataset() { return datasetOf(this); },
     get tabIndex() {
-      const n = parseInt(this.getAttribute('tabindex'), 10);
-      return Number.isNaN(n) ? (focusable(this) ? 0 : -1) : n;
+      const n = reflect.integerOf(this.getAttribute('tabindex'));
+      return n >= -0x80000000 && n <= 0x7fffffff ? n : focusable(this) ? 0 : -1;
     },
     set tabIndex(v) { this.setAttribute('tabindex', v | 0); },
     get nonce() { return native.nonce(this) ?? ''; },
@@ -1529,12 +1754,27 @@
     set style(v) { styleOf(this).cssText = v; },
   });
 
-  reflect.string(HTMLElement.prototype, 'title lang dir accessKey');
+  reflect.string(HTMLElement.prototype, 'title lang accessKey');
+  reflect.bool(HTMLElement.prototype, 'inert autofocus');
+  {
+    const { keyword } = reflect;
+    const proto = HTMLElement.prototype;
+    keyword(proto, 'dir', 'ltr rtl auto');
+    keyword(proto, 'enterKeyHint', 'enter done go next previous search send');
+    keyword(proto, 'inputMode', 'none text tel url email numeric decimal search');
+    keyword(proto, 'autocapitalize', 'off=none none on=sentences sentences words characters', '', 'sentences');
+    keyword(proto, 'popover', 'auto manual hint =auto', null, 'manual');
+    keyword(proto, 'writingSuggestions', 'true false =true', 'true', 'true');
+  }
   define(HTMLElement.prototype, {
-    get hidden() { return this.hasAttribute('hidden'); },
-    set hidden(v) { this.toggleAttribute('hidden', !!v); },
-    get inert() { return this.hasAttribute('inert'); },
-    set inert(v) { this.toggleAttribute('inert', !!v); },
+    get hidden() {
+      const v = this.getAttribute('hidden');
+      return v !== null && (/^until-found$/i.test(v) ? 'until-found' : true);
+    },
+    set hidden(v) {
+      if (typeof v === 'string' && /^until-found$/i.test(v)) this.setAttribute('hidden', 'until-found');
+      else this.toggleAttribute('hidden', !!v);
+    },
     get draggable() { return this.getAttribute('draggable') === 'true'; },
     set draggable(v) { this.setAttribute('draggable', !!v); },
     get spellcheck() { return this.getAttribute('spellcheck') !== 'false'; },
@@ -1547,8 +1787,6 @@
       const v = this.closest('[contenteditable]')?.getAttribute('contenteditable');
       return v !== undefined && v !== 'false';
     },
-    get popover() { return this.getAttribute('popover'); },
-    set popover(v) { if (v === null) this.removeAttribute('popover'); else this.setAttribute('popover', v); },
     get innerText() { return this.textContent; },
     set innerText(text) {
       this.textContent = '';
@@ -2930,6 +3168,12 @@
     clear() {},
   });
 
+  for (const [name, attribute] of [['fgColor', 'text'], ['linkColor', 'link'], ['vlinkColor', 'vlink'],
+    ['alinkColor', 'alink'], ['bgColor', 'bgcolor']]) {
+    accessor(Document.prototype, name,
+      function get() { return this.body?.getAttribute(attribute) ?? ''; },
+      function set(v) { this.body?.setAttribute(attribute, v === null ? '' : v); });
+  }
   section('FontFace', () => {
     // Fonts of the page load with its style sheets, not from script.
     class FontFace {
