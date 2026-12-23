@@ -27,6 +27,7 @@ use crate::restyle::StyleChange;
 use crate::rules::{cannot_match, AtomCache, Rule, RuleSet};
 use crate::selector::{never_matches, PseudoClass, Selectors, Tree};
 use crate::state::ElementState;
+use crate::within::{for_each_around, Within};
 
 /// The context of the tree an element is in.
 pub(crate) const OWN: u16 = 1 << 15;
@@ -321,8 +322,9 @@ impl ScopeRules {
             use selectors::parser::MatchesFeaturelessHost as M;
             match s.matches_featureless_host(true) {
                 M::Never => self.rules.add(rule),
-                M::Only => self.host.push(rule),
-                M::Yes => {
+                // The root of an `@scope` can be another element.
+                M::Only if rule.scope == 0 => self.host.push(rule),
+                M::Yes | M::Only => {
                     self.host.push(rule.clone());
                     self.rules.add(rule);
                 }
@@ -332,8 +334,8 @@ impl ScopeRules {
     }
 
     /// Works out what the rules depend on.
-    pub fn find_deps(&mut self) {
-        (self.deps, self.host_deps) = Deps::of_scope(self);
+    pub fn find_deps(&mut self, scopes: &[Within]) {
+        (self.deps, self.host_deps) = Deps::of_scope(self, scopes);
         let mut loose = Loose::default();
         let mut slotted_loose = Loose::default();
         let mut slotted = ElementState::NONE;
@@ -374,6 +376,9 @@ impl ScopeRules {
         let apart = [&self.host, &self.slotted, &self.parts, &self.own_parts];
         for r in own.chain(apart.into_iter().flatten()) {
             inner(&r.selector, &self.rules);
+            for_each_around(scopes, r.scope, |w| {
+                w.selectors().for_each(|s| inner(s, &self.rules))
+            });
         }
         self.loose = loose;
         self.slotted_loose = slotted_loose;

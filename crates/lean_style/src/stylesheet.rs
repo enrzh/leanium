@@ -14,9 +14,10 @@ use crate::declarations::{parse_body, parse_declaration, Block, BlockBuilder};
 use crate::dropped::{Counter, DroppedCss};
 use crate::media::{parse_list, supports_condition, MediaQueryList, StyleQuery};
 use crate::parse::{self as p, err, Env, Res};
-use crate::selector::{clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Selectors};
+use crate::selector::{clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Rejected, Selectors};
 use crate::values::FontStyle;
 use crate::vars::Registered;
+use crate::within::ScopeCondition;
 
 /// Where and how a sheet was written.
 #[derive(Clone, Debug, Default)]
@@ -35,6 +36,8 @@ pub struct Stylesheet {
     pub(crate) conditions: Vec<MediaCondition>,
     /// Full layer names in order of appearance. Index 0 is "no layer".
     pub(crate) layers: Vec<LayerPath>,
+    /// `@scope` rules, numbered from 1.
+    pub(crate) scopes: Vec<ScopeCondition>,
     pub(crate) imports: Vec<ImportRule>,
     pub(crate) font_faces: Vec<(u32, FontFace)>,
     pub(crate) keyframes: Vec<(u32, Keyframes)>,
@@ -46,6 +49,9 @@ pub struct Stylesheet {
 /// First character of the made-up names of anonymous layers.
 pub(crate) const ANONYMOUS: char = '\u{1}';
 const MAX_LAYERS: usize = 4096;
+const MAX_SCOPES: usize = u16::MAX as usize;
+/// `@scope` rules inside each other; each multiplies the work.
+const MAX_SCOPE_DEPTH: usize = 16;
 /// Style rules inside each other; deeper ones are dropped.
 const MAX_NESTING: usize = 32;
 
@@ -56,7 +62,9 @@ pub(crate) struct StyleRule {
     pub selectors: SelectorList<Selectors>,
     pub block: Rc<Block>,
     pub condition: u32,
-    pub layer: u32,
+    pub layer: u16,
+    /// 0 is none.
+    pub scope: u16,
 }
 
 pub(crate) struct MediaCondition {
@@ -162,6 +170,7 @@ impl Stylesheet {
             condition: 0,
             query: None,
             layer: 0,
+            scope: 0,
             nested: false,
             namespaces: Namespaces::default(),
             style: None,
@@ -192,6 +201,7 @@ impl Stylesheet {
             + self.rules.iter().map(rule).sum::<usize>()
             + self.conditions.capacity() * size_of::<MediaCondition>()
             + self.layers.capacity() * size_of::<LayerPath>()
+            + self.scopes.capacity() * size_of::<ScopeCondition>()
             + self.imports.capacity() * size_of::<ImportRule>()
             + self.font_faces.capacity() * size_of::<(u32, FontFace)>()
             + self.keyframes.capacity() * size_of::<(u32, Keyframes)>()
@@ -223,6 +233,11 @@ impl Stylesheet {
         self.keyframes.iter().map(|k| &k.1)
     }
 
+    /// Whether there is an `@scope` whose root is where the sheet is.
+    pub(crate) fn has_own_scope(&self) -> bool {
+        self.scopes.iter().any(|s| s.start.is_none())
+    }
+
     /// Evaluates every `@media` condition for a context.
     pub(crate) fn active_conditions(&self, cx: &crate::StyleContext) -> Vec<bool> {
         let mut active: Vec<bool> = Vec::with_capacity(self.conditions.len());
@@ -241,15 +256,25 @@ struct SheetParser<'s> {
     condition: u32,
     query: Option<Rc<StyleQuery>>,
     layer: u32,
+    /// The `@scope` rule being parsed.
+    scope: u16,
     nested: bool,
     namespaces: Namespaces,
     /// The style rule being parsed, and what `&` means in it.
-    style: Option<(SelectorList<Selectors>, Parent)>,
+    style: Option<Open>,
     /// How many style rules are open.
     depth: usize,
 }
 
+/// What declarations are for: a style rule, or an `@scope`, for its root.
+struct Open {
+    selectors: SelectorList<Selectors>,
+    parent: Parent,
+    is_scope: bool,
+}
+
 enum AtRule {
+    Scope(ScopeCondition),
     Media(MediaQueryList),
     Supports(bool),
     Layers(Vec<LayerPath>),
@@ -292,7 +317,7 @@ impl SheetParser<'_> {
     /// and the declarations around them stay in order.
     fn flush(&mut self) {
         self.count_declarations();
-        let Some((selectors, _)) = &self.style else {
+        let Some(Open { selectors, .. }) = &self.style else {
             return;
         };
         if !self.builder.is_empty() {
@@ -302,9 +327,57 @@ impl SheetParser<'_> {
                 selectors: selectors.clone(),
                 block: Rc::new(block),
                 condition: self.condition,
-                layer: self.layer,
+                layer: self.layer as u16,
+                scope: self.scope,
             });
         }
+    }
+
+    /// Parses selectors that mean what is around them with `&` and `:scope`.
+    fn selectors(&self, input: &mut Parser) -> Result<SelectorList<Selectors>, Rejected> {
+        let parent = self.style.as_ref().map(|s| &s.parent);
+        let scoped = self.style.as_ref().is_some_and(|s| s.is_scope);
+        parse_rule_selectors(input, &self.namespaces, parent, scoped)
+    }
+
+    /// Parses `(<selector-list>)? [to (<selector-list>)]?` of an `@scope`.
+    fn scope_condition(&self, input: &mut Parser) -> Res<ScopeCondition> {
+        let mut depth = 1;
+        let mut at = self.scope;
+        while at != 0 {
+            at = self.sheet.scopes[at as usize - 1].parent;
+            depth += 1;
+        }
+        if depth > MAX_SCOPE_DEPTH || self.sheet.scopes.len() >= MAX_SCOPES {
+            return err();
+        }
+        // Pseudo-elements are no roots and no limits.
+        let elements = |l: SelectorList<Selectors>| match l.slice() {
+            all if all.iter().any(|s| s.pseudo_element().is_some()) => err(),
+            _ => Ok(l),
+        };
+        let mut start = None;
+        if input.try_parse(|i| i.expect_parenthesis_block()).is_ok() {
+            start = Some(input.parse_nested_block(|i| {
+                elements(self.selectors(i).map_err(|_| ParseError::custom(()))?)
+            })?);
+        }
+        let mut end = None;
+        if p::try_word(input, "to") {
+            input.expect_parenthesis_block()?;
+            // These are about the root of this very rule.
+            let root = Parent::new(&SelectorList::implicit_scope());
+            end = Some(input.parse_nested_block(|i| {
+                let list = parse_rule_selectors(i, &self.namespaces, Some(&root), true);
+                elements(list.map_err(|_| ParseError::custom(()))?)
+            })?);
+        }
+        input.expect_exhausted()?;
+        Ok(ScopeCondition {
+            parent: self.scope,
+            start,
+            end,
+        })
     }
 
     /// The id of a layer below the current one; creates it and its parents.
@@ -382,7 +455,7 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 }
                 Ok(())
             }
-            AtRule::Layers(names) if !names.is_empty() && self.style.is_none() => {
+            AtRule::Layers(names) if !names.is_empty() && self.depth == 0 => {
                 for n in &names {
                     self.layer(n);
                 }
@@ -408,6 +481,21 @@ impl<'i> AtRuleParser<'i> for SheetParser<'_> {
                 });
                 let id = self.sheet.conditions.len() as u32 - 1;
                 self.rules(input, id, self.layer);
+            }
+            AtRule::Scope(scope) => {
+                self.sheet.scopes.push(scope);
+                let selectors = SelectorList::implicit_scope();
+                let parent = Parent::new(&selectors);
+                let outer = self.style.replace(Open {
+                    selectors,
+                    parent,
+                    is_scope: true,
+                });
+                let outer_scope = self.scope;
+                self.scope = self.sheet.scopes.len() as u16;
+                self.rules(input, self.condition, self.layer);
+                self.scope = outer_scope;
+                self.style = outer;
             }
             AtRule::Supports(true) => self.rules(input, self.condition, self.layer),
             AtRule::Layers(names) => {
@@ -477,8 +565,8 @@ impl SheetParser<'_> {
     /// Parses what comes before the block of an at-rule.
     fn at_rule(&mut self, name: &str, input: &mut Parser) -> Res<AtRule> {
         let is = |s: &str| name.eq_ignore_ascii_case(s);
-        let in_style = ["media", "supports", "layer", "container"];
-        if self.style.is_some() && !in_style.iter().any(|s| is(s)) {
+        let in_style = ["media", "supports", "layer", "container", "scope"];
+        if self.depth > 0 && !in_style.iter().any(|s| is(s)) {
             return err();
         }
         if is("container") {
@@ -490,6 +578,9 @@ impl SheetParser<'_> {
         }
         if is("media") {
             return Ok(AtRule::Media(parse_list(input)));
+        }
+        if is("scope") {
+            return Ok(AtRule::Scope(self.scope_condition(input)?));
         }
         if is("supports") {
             return Ok(AtRule::Supports(supports_condition(input)?));
@@ -589,9 +680,8 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
     type Error = ();
 
     fn parse_prelude(&mut self, input: &mut Parser<'i>) -> Res<Self::Prelude> {
-        let parent = self.style.as_ref().map(|s| &s.1);
         let start = input.position();
-        parse_rule_selectors(input, &self.namespaces, parent).map_err(|why| {
+        self.selectors(input).map_err(|why| {
             while input.next().is_ok() {}
             let text = input.slice_from(start).trim();
             // In a style rule, a failed declaration is tried as a selector.
@@ -616,7 +706,11 @@ impl<'i> QualifiedRuleParser<'i> for SheetParser<'_> {
         }
         self.flush();
         let parent = Parent::new(&selectors);
-        let outer = self.style.replace((selectors, parent));
+        let outer = self.style.replace(Open {
+            selectors,
+            parent,
+            is_scope: false,
+        });
         self.depth += 1;
         self.style_body(input);
         self.depth -= 1;

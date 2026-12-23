@@ -183,6 +183,21 @@ fn stylesheet(r: &mut Rng) -> String {
             let (axis, k) = (r.pick(&["min-width", "max-width", "height"]), r.below(3));
             rule = format!("@container {name} ({axis}: {k}00px) {{ {rule} }}\n");
         }
+        if r.chance(15) {
+            let start = match r.below(5) {
+                0 => String::new(),
+                _ => format!("({}) ", list(r, 1)),
+            };
+            let end = match r.chance(40) {
+                true => format!("to ({}{})", r.pick(&["", "> ", ":scope "]), complex(r, 1)),
+                false => String::new(),
+            };
+            let own = r.pick(&["", "z-index: 7;", ":scope { top: 9px }", "> * { left: 9px }"]);
+            rule = format!("@scope {start}{end} {{ {own} {rule} }}\n");
+            if r.chance(20) {
+                rule = format!("@scope ({}) {{ {rule} }}\n", complex(r, 1));
+            }
+        }
         // `rem` changes restyle everything; keep them out of most rules.
         css.push_str(&rule);
     }

@@ -688,6 +688,84 @@ fn nesting() {
     );
 }
 
+/// `@scope` on `#a.s > #b.s > (#c.t > #d.u) + #e.u`.
+fn scoped(css: &str) -> Page {
+    Page::new(&format!(
+        "<style>{css}</style><div id=a class=s><div id=b class=s>\
+         <div id=c class=t><div id=d class=u></div></div><div id=e class=u></div></div></div>\
+         <div id=f class=u></div>"
+    ))
+}
+
+#[test]
+fn scopes() {
+    let lefts = |css: &str| -> String {
+        let p = scoped(css);
+        let is_set = |id: &&str| p.style(id).layout.left == px(1.0);
+        ["a", "b", "c", "d", "e", "f"].into_iter().filter(is_set).collect()
+    };
+    // What is inside; the root itself only if it is named.
+    assert_eq!(lefts("@scope (.s) { div { left: 1px } }"), "bcde");
+    assert_eq!(lefts("@scope (#b) { div { left: 1px } }"), "cde");
+    assert_eq!(lefts("@scope (#b) { :scope { left: 1px } }"), "b");
+    assert_eq!(lefts("@scope (#b) { & { left: 1px } }"), "b");
+    assert_eq!(lefts("@scope (#b) { left: 1px }"), "b");
+    assert_eq!(lefts("@scope (#b) { > div { left: 1px } }"), "ce");
+    assert_eq!(lefts("@scope (#b) { #a & div { left: 1px } }"), "cde");
+    assert_eq!(lefts("@scope (#b) { #f, :scope, .u { left: 1px } }"), "bde");
+    // Next to the root is not in scope.
+    assert_eq!(lefts("@scope (#c) { + div { left: 1px } }"), "");
+    // Limits are out, and what they have is.
+    assert_eq!(lefts("@scope (#a) to (.t) { div { left: 1px } }"), "be");
+    assert_eq!(lefts("@scope (#a) to (> .t) { div { left: 1px } }"), "bcde");
+    assert_eq!(lefts("@scope (.s) to (:scope > .t) { div { left: 1px } }"), "bcde");
+    assert_eq!(lefts("@scope (.s) to (.s) { :scope, div { left: 1px } }"), "abcde");
+    // Without a start: where the sheet is.
+    assert_eq!(lefts("@scope { div { left: 1px } }"), "");
+    let own = Page::new(
+        "<div id=a><style>@scope to (.u) { div { left: 1px } :scope { top: 1px } }</style>\
+         <div id=b><div id=c class=u></div></div></div><div id=d></div>",
+    );
+    let left = |id| own.style(id).layout.left == px(1.0);
+    assert_eq!([left("a"), left("b"), left("c"), left("d")], [false, true, false, false]);
+    assert_eq!(own.style("a").layout.top, px(1.0));
+    // In each other, in style rules, and the other way round.
+    assert_eq!(lefts("@scope (#b) { @scope (.s, .t) { div { left: 1px } } }"), "d");
+    assert_eq!(lefts("@scope (#b) { @scope (:scope > .t) { :scope { left: 1px } } }"), "c");
+    assert_eq!(lefts("#b { @scope (& > .t) { .u { left: 1px } } }"), "d");
+    assert_eq!(lefts("#b { @scope (.t) { :scope { left: 1px } } }"), "c");
+    assert_eq!(lefts("@scope (#b) { .t { > .u { left: 1px } } }"), "d");
+    assert_eq!(lefts("@scope (#b) { @media screen { .t { left: 1px } } }"), "c");
+    assert_eq!(lefts("@media print { @scope (#b) { .t { left: 1px } } }"), "");
+    // Not valid.
+    assert_eq!(lefts("@scope (#b::before) { div { left: 1px } }"), "");
+    assert_eq!(lefts("@scope (#b) from (.t) { div { left: 1px } }"), "");
+    assert_eq!(lefts("@scope { x { left: 0 } } #a { left: 1px }"), "a");
+}
+
+#[test]
+fn the_nearest_scope_wins() {
+    let color = |css: &str| scoped(css).style("d").text.color;
+    let (b, a) = (
+        "@scope (#b) { .u { color: green } }",
+        "@scope (#a) { .u { color: red } }",
+    );
+    assert_eq!(color(&format!("{a}{b}")), GREEN);
+    assert_eq!(color(&format!("{b}{a}")), GREEN);
+    // Any scope is nearer than none; the specificity counts more.
+    assert_eq!(color(&format!("{b}.u {{ color: red }}")), GREEN);
+    assert_eq!(color(&format!("{b}div.u {{ color: blue }}")), BLUE);
+    assert_eq!(color(&format!("{b}@scope (#a) {{ :scope .u {{ color: blue }} }}")), BLUE);
+    // The nearest root of one rule.
+    let two = "@scope (#a) { #b, .u { color: red } } @scope (.s) { .u { color: green } }";
+    assert_eq!(color(two), GREEN);
+    // A layer counts more.
+    assert_eq!(color(&format!("@layer x {{ {b} }} {a}")), RED);
+    let deep = "<div class=s>".repeat(3000);
+    let many = "@scope (.s) to (.t) { ".repeat(10);
+    Page::new(&format!("<style>{many} p {{ color: red }}</style>{deep}<p id=x>")).style("x");
+}
+
 #[test]
 fn nesting_bombs_are_bounded() {
     let open = "& &, & & { color: red; ".repeat(200);

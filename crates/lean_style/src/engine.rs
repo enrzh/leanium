@@ -34,6 +34,7 @@ use crate::slots::Slots;
 use crate::stylesheet::Stylesheet;
 use crate::values::*;
 use crate::vars::{CustomProperties, Names, NamesUsed, Registry};
+use crate::within::{self, Scopes};
 use crate::{ColorScheme, MediaType, StyleContext};
 
 /// Caches keyed by element data are dropped when they pass this many bytes.
@@ -221,6 +222,9 @@ impl Basis {
                 .map(|e| {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     e.layers.hash(&mut h);
+                    if e.sheet.has_own_scope() {
+                        e.owner.map(NodeId::index).hash(&mut h);
+                    }
                     (Rc::downgrade(&e.sheet), h.finish())
                 })
                 .collect(),
@@ -295,7 +299,9 @@ impl Basis {
             let mut all = n.0.rules.iter().flat_map(|r| r.selectors.slice());
             cx.shadow.is_some() && all.any(|s| s.is_part())
         };
-        let hard = gone && changed || out.iter().any(|n| registers(n) || parts(n));
+        // What these match depends on where the sheet is, or was.
+        let own = |n: &News| n.0.has_own_scope();
+        let hard = gone && changed || out.iter().any(|n| registers(n) || parts(n) || own(n));
         (!hard).then_some(out)
     }
 
@@ -337,14 +343,15 @@ pub(crate) fn matched_by(
     let mut order = 0;
     for (sheet, active) in news {
         let mut add = |rule: Rule| rules.insert(rule, Some(tree));
-        styler.add_rules(sheet, active, None, Origin::Author, &|_| 0, &mut order, &mut add);
+        styler.add_rules(sheet, active, None, None, Origin::Author, &|_| 0, &mut order, &mut add);
     }
     if order == 0 {
         return;
     }
     let doc = tree.doc;
     let (atoms, lists) = (AtomCache::default(), Lists::default());
-    let mut matcher = Matcher::new(tree, &rules, None, false, atoms, lists);
+    let scopes = styler.scopes.clone();
+    let mut matcher = Matcher::new(tree, &rules, None, false, scopes, atoms, lists);
     let mut open: Vec<(NodeId, usize)> = Vec::new();
     let mut cur = root;
     loop {
@@ -440,10 +447,10 @@ impl Engine {
             };
             let origin = Origin::UserAgent;
             let at = next(&ua[0]);
-            styler.add_sheet(&ua[0], cx, at, origin, &|_| top, &mut order, &mut add);
+            styler.add_sheet(&ua[0], cx, at, None, origin, &|_| top, &mut order, &mut add);
             if tree.quirks() {
                 let at = next(&ua[1]);
-                styler.add_sheet(&ua[1], cx, at, origin, &|_| top, &mut order, &mut add);
+                styler.add_sheet(&ua[1], cx, at, None, origin, &|_| top, &mut order, &mut add);
             }
             let mut add = |rule: Rule| match shadows {
                 // Only shadow trees have parts.
@@ -462,7 +469,7 @@ impl Engine {
                 let layer = |l: u32| ranks[e.layers[l as usize] as usize];
                 let origin = Origin::Author;
                 let at = next(&e.sheet);
-                styler.add_sheet(&e.sheet, cx, at, origin, &layer, &mut order, &mut add);
+                styler.add_sheet(&e.sheet, cx, at, e.owner, origin, &layer, &mut order, &mut add);
             }
         }
         if let (true, Some(scoped)) = (tree.flat, cx.shadow) {
@@ -481,13 +488,12 @@ impl Engine {
         }
         if keep {
             let parts = engine.shadows.as_ref().map_or(&[][..], |s| &s.parts);
-            engine.deps = Deps::new(&mut engine.rules, parts);
+            let scopes = &engine.styler.scopes;
+            engine.deps = Deps::new(&mut engine.rules, parts, scopes);
             if let Some(s) = &mut engine.shadows {
-                s.ua_deps = Deps::new(&mut s.ua, &[]);
-                s.scopes
-                    .iter_mut()
-                    .flatten()
-                    .for_each(ScopeRules::find_deps);
+                s.ua_deps = Deps::new(&mut s.ua, &[], &[]);
+                let all = s.scopes.iter_mut().flatten();
+                all.for_each(|s| s.find_deps(scopes));
             }
         }
         engine
@@ -525,7 +531,7 @@ impl Engine {
             let mut add = |rule: Rule| rules.insert(rule, only);
             let origin = Origin::Author;
             self.styler
-                .add_sheet(&e.sheet, cx, None, origin, &layer, &mut order, &mut add);
+                .add_sheet(&e.sheet, cx, None, None, origin, &layer, &mut order, &mut add);
         }
         rules.blocks = self.styler.blocks.len() - before;
         if shadows.scopes.len() <= slot {
@@ -571,7 +577,7 @@ impl Engine {
             self.add_scope(tree, cx, slot, scope, None);
             if let Some(s) = &mut self.shadows {
                 if let Some(rules) = &mut s.scopes[slot] {
-                    rules.find_deps();
+                    rules.find_deps(&self.styler.scopes);
                 }
                 s.caches(&mut self.atoms)[slot + 1] = AtomCache::sparse();
             }
@@ -594,15 +600,18 @@ impl Engine {
     }
 
     fn has_has(&self) -> bool {
-        self.rules.has_has || self.shadows.as_ref().is_some_and(|s| s.has_has())
+        let scopes = &self.styler.scopes;
+        self.rules.has_has || scopes.iter().any(|w| w.uses().0) || self.shadows.as_ref().is_some_and(|s| s.has_has())
     }
 
     pub fn has_defined(&self) -> bool {
-        self.rules.has_defined || self.shadows.as_ref().is_some_and(|s| s.has_defined())
+        let scopes = &self.styler.scopes;
+        self.rules.has_defined || scopes.iter().any(|w| w.uses().1) || self.shadows.as_ref().is_some_and(|s| s.has_defined())
     }
 
     fn drop_has(&mut self) {
         self.rules.drop_has();
+        within::drop_has(&mut self.styler.scopes);
         if let Some(s) = &mut self.shadows {
             s.drop_has();
         }
@@ -643,6 +652,7 @@ impl Engine {
                 &self.rules,
                 shadows,
                 link,
+                &self.styler.scopes,
                 root,
                 plan,
                 &mut self.lists,
@@ -664,7 +674,8 @@ impl Engine {
             None => {
                 let shadows = shadows.as_deref();
                 let (atoms, lists) = (take(atoms), take(lists));
-                let mut m = Matcher::new(tree, rules, shadows, link, atoms, lists);
+                let scopes = styler.scopes.clone();
+                let mut m = Matcher::new(tree, rules, shadows, link, scopes, atoms, lists);
                 styler.visit_all(tree, root, cx.skip_hidden, &mut m, map);
             }
         }
@@ -850,6 +861,8 @@ type VariablesCache = FastMap<
 pub(crate) struct Styler {
     /// With their origin and layer.
     pub blocks: Vec<(Origin, u32, Rc<Block>)>,
+    /// The `@scope` rules that rules refer to.
+    pub scopes: Scopes,
     /// `blocks` beyond this come from attributes and may be dropped.
     pub rule_blocks: usize,
     inline: HashMap<Box<str>, u32>,
@@ -903,6 +916,7 @@ impl Styler {
         let initial = pools.intern(initial).0;
         Styler {
             blocks: Vec::new(),
+            scopes: Scopes::default(),
             rule_blocks: 0,
             inline: HashMap::new(),
             hints: HashMap::new(),
@@ -938,13 +952,14 @@ impl Styler {
 
     /// Adds what is in a sheet. `add` takes the rules and tells which can
     /// match. With `conditions`, also those that do not apply now; their
-    /// conditions have numbers from there on.
+    /// conditions have numbers from there on. The sheet is in `owner`.
     #[allow(clippy::too_many_arguments)]
     fn add_sheet(
         &mut self,
         sheet: &Stylesheet,
         cx: &StyleContext,
         conditions: Option<u32>,
+        owner: Option<NodeId>,
         origin: Origin,
         layer: &dyn Fn(u32) -> u32,
         order: &mut u32,
@@ -960,7 +975,7 @@ impl Styler {
         for q in sheet.rules.iter().filter_map(|r| r.block.query.as_ref()) {
             self.questions.add(q);
         }
-        self.add_rules(sheet, &active, conditions, origin, layer, order, add);
+        self.add_rules(sheet, &active, conditions, owner, origin, layer, order, add);
     }
 
     /// Adds the rules with an active condition, or all.
@@ -970,6 +985,7 @@ impl Styler {
         sheet: &Stylesheet,
         active: &[bool],
         conditions: Option<u32>,
+        owner: Option<NodeId>,
         origin: Origin,
         layer: &dyn Fn(u32) -> u32,
         order: &mut u32,
@@ -979,6 +995,7 @@ impl Styler {
             true => selectors::context::QuirksMode::Quirks,
             false => selectors::context::QuirksMode::NoQuirks,
         };
+        let scopes = within::add(&mut self.scopes, &sheet.scopes, owner);
         for rule in &sheet.rules {
             let condition = match conditions {
                 Some(start) if rule.condition != 0 => start + rule.condition,
@@ -986,7 +1003,7 @@ impl Styler {
                 _ => 0,
             };
             *order += 1;
-            let layer = layer(rule.layer);
+            let layer = layer(rule.layer as u32);
             let block = self.blocks.len() as u32;
             let mut used = false;
             for selector in rule.selectors.slice() {
@@ -999,6 +1016,10 @@ impl Styler {
                     hashes: AncestorHashes::new(selector, mode),
                     pseudo,
                     condition,
+                    scope: match rule.scope {
+                        0 => 0,
+                        s => scopes + s as u32,
+                    },
                     rank: Rank::new(
                         origin,
                         layer,

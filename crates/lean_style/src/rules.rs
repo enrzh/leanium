@@ -24,7 +24,7 @@ pub(crate) enum Origin {
 
 /// Orders matched blocks; the last one wins. From the top: the [`Origin`], the
 /// tree the rule is from (see [`crate::scope`]; 0 in a [`Rule`]), the layer,
-/// the specificity, the order and the block; packed, since they are compared
+/// the specificity, how near the scoping root is, the order and the block; packed, since they are compared
 /// for every element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Rank {
@@ -33,6 +33,13 @@ pub(crate) struct Rank {
     block: u32,
 }
 
+/// Where the parts of a strength start. Rules beyond the largest order are in
+/// the order of their blocks.
+const NEARNESS: u32 = 22;
+const SPECIFICITY: u32 = 34;
+const ORDER: u64 = (1 << NEARNESS) - 1;
+const NEAREST: u64 = (1 << (SPECIFICITY - NEARNESS)) - 1;
+
 /// A place at or above this is of an author.
 const AUTHOR: u64 = (Origin::Author as u64) << 48;
 
@@ -40,8 +47,18 @@ impl Rank {
     pub fn new(origin: Origin, layer: u32, specificity: u32, order: u32, block: u32) -> Self {
         Rank {
             place: (origin as u64) << 48 | layer as u64,
-            strength: (specificity as u64) << 32 | order as u64,
+            strength: (specificity as u64) << SPECIFICITY | (order as u64).min(ORDER),
             block,
+        }
+    }
+
+    /// The same for a rule in an `@scope` whose root is so far away.
+    #[inline]
+    pub fn near(self, hops: u32) -> Self {
+        let nearness = NEAREST - (hops as u64).min(NEAREST - 1);
+        Rank {
+            strength: self.strength | nearness << NEARNESS,
+            ..self
         }
     }
 
@@ -74,6 +91,8 @@ pub(crate) struct Rule {
     /// Position of its `@media` condition in [`crate::engine::Engine`]; 0 if
     /// it always applies.
     pub condition: u32,
+    /// Position of its `@scope` in [`crate::within::Scopes`]; 0 is none.
+    pub scope: u32,
     pub rank: Rank,
 }
 

@@ -20,7 +20,8 @@ use selectors::{Element, OpaqueElement};
 use crate::hints::hint_key;
 use crate::rules::{AtomCache, FastMap, Rank, Rule, RuleSet};
 use crate::scope::{Shadows, CONTEXT, MAX_CONTEXTS, OWN, OWN_CONTEXT};
-use crate::selector::{ElementRef, Kids, PseudoElement, Tree};
+use crate::selector::{ElementRef, Kids, PseudoElement, Selectors, Tree};
+use crate::within::{self, Scopes, Within};
 
 /// Numbered lists of blocks in cascade order. Number 0 is the empty list.
 /// If rules of several trees apply, [`CONTEXT`] or [`OWN_CONTEXT`] stands
@@ -94,6 +95,7 @@ pub(crate) struct Matcher<'a> {
     link: bool,
     /// Which conditions of rules are met. Not needed if all rules apply.
     pub conditions: &'a [bool],
+    scopes: Scopes,
     pub atoms: AtomCache,
     pub lists: Lists,
     caches: SelectorCaches,
@@ -113,6 +115,7 @@ impl<'a> Matcher<'a> {
         rules: &'a RuleSet,
         shadows: Option<&'a Shadows>,
         link: bool,
+        scopes: Scopes,
         mut atoms: AtomCache,
         lists: Lists,
     ) -> Self {
@@ -127,6 +130,7 @@ impl<'a> Matcher<'a> {
             open: Vec::new(),
             link,
             conditions: &[],
+            scopes,
             atoms,
             lists,
             caches: SelectorCaches::default(),
@@ -250,6 +254,7 @@ impl<'a> Matcher<'a> {
             is_host: false,
             context: if self.shadows.is_some() { OWN } else { 0 },
             conditions: self.conditions,
+            scopes: &self.scopes,
             ranks: &mut self.ranks,
         };
         search.run(&self.buckets, &rules.buckets);
@@ -269,6 +274,7 @@ impl<'a> Matcher<'a> {
             is_host: host == Some(id),
             context,
             conditions: self.conditions,
+            scopes: &self.scopes,
             ranks: &mut self.ranks,
         };
         search.run(&[0], std::slice::from_ref(rules));
@@ -388,6 +394,7 @@ struct Search<'m, 'a, const FLAT: bool> {
     is_host: bool,
     context: u16,
     conditions: &'m [bool],
+    scopes: &'m [Within],
     ranks: &'m mut [Vec<Rank>; 4],
 }
 
@@ -418,11 +425,15 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                         any_pseudo = true;
                         continue;
                     }
-                    if rule.condition != 0 && !self.conditions[rule.condition as usize] {
-                        continue;
-                    }
-                    let hashes = Some(&rule.hashes);
-                    if matches_selector(&rule.selector, 0, hashes, self.element, &mut cx) {
+                    let mut rank = rule.rank;
+                    let is_match = if rule.condition | rule.scope == 0 {
+                        let hashes = Some(&rule.hashes);
+                        matches_selector(&rule.selector, 0, hashes, self.element, &mut cx)
+                    } else {
+                        let all = (self.conditions, self.scopes);
+                        matches_if(all, rule, self.element, &mut rank, &mut cx)
+                    };
+                    if is_match {
                         let list = match rule.pseudo {
                             None => 0,
                             Some(PseudoElement::Before) => 1,
@@ -430,8 +441,8 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                             Some(_) => 3,
                         };
                         self.ranks[list].push(match FLAT {
-                            true => rule.rank.within(self.context),
-                            false => rule.rank,
+                            true => rank.within(self.context),
+                            false => rank,
                         });
                     }
                 }
@@ -441,6 +452,26 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
             }
         }
     }
+}
+
+/// Matches a rule in an `@media` or `@scope`.
+#[inline(never)]
+fn matches_if<const FLAT: bool>(
+    (conditions, scopes): (&[bool], &[Within]),
+    rule: &Rule,
+    element: ElementRef<FLAT>,
+    rank: &mut Rank,
+    cx: &mut MatchingContext<Selectors>,
+) -> bool {
+    if rule.condition != 0 && !conditions[rule.condition as usize] {
+        return false;
+    }
+    if rule.scope == 0 {
+        return matches_selector(&rule.selector, 0, Some(&rule.hashes), element, cx);
+    }
+    let hops = within::match_rule(scopes, rule, element, cx);
+    *rank = rank.near(hops.unwrap_or(0));
+    hops.is_some()
 }
 
 // ----- several threads -----
@@ -740,11 +771,13 @@ impl Worker<'_> {
 
 /// Matches every element from the root on. Numbers refer to `lists`. `None` if
 /// a larger stack is needed and no thread can be started.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn match_all(
     tree: &Tree,
     rules: &RuleSet,
     shadows: Option<&Shadows>,
     link: bool,
+    scopes: &Scopes,
     root: NodeId,
     plan: Plan,
     lists: &mut Lists,
@@ -769,6 +802,7 @@ pub(crate) fn match_all(
             rules,
             shadows,
             link,
+            scopes.clone(),
             AtomCache::default(),
             Lists::default(),
         ),

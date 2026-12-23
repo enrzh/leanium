@@ -490,7 +490,7 @@ pub(crate) struct Parent {
 
 /// Parses a selector list without namespaces or nesting.
 pub(crate) fn parse_selectors(input: &mut Parser) -> Res<SelectorList<Selectors>> {
-    parse_rule_selectors(input, &Namespaces::default(), None)
+    parse_rule_selectors(input, &Namespaces::default(), None, false)
         .map_err(|_| cssparser::ParseError::custom(()))
 }
 
@@ -499,11 +499,12 @@ pub(crate) fn parse_selectors(input: &mut Parser) -> Res<SelectorList<Selectors>
 pub(crate) struct Rejected(pub Option<Box<str>>);
 
 /// Parses the selectors of a style rule. In a nested rule `&` is replaced by
-/// the parent's selectors.
+/// the parent's selectors; `scoped` is for one right inside of an `@scope`.
 pub(crate) fn parse_rule_selectors(
     input: &mut Parser,
     namespaces: &Namespaces,
     parent: Option<&Parent>,
+    scoped: bool,
 ) -> Result<SelectorList<Selectors>, Rejected> {
     let parser = SelectorParser {
         namespaces,
@@ -511,6 +512,7 @@ pub(crate) fn parse_rule_selectors(
         host_context: Cell::new(false),
     };
     let relative = match parent {
+        Some(_) if scoped => ParseRelative::ForScope,
         Some(_) => ParseRelative::ForNesting,
         None => ParseRelative::No,
     };

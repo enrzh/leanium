@@ -741,7 +741,8 @@ impl StyleMap {
         } = engine;
         let link = styler.hint_cx.link.is_some();
         let shadows = shadows.as_deref();
-        let mut matcher = Matcher::new(tree, rules, shadows, link, take(atoms), take(lists));
+        let scopes = styler.scopes.clone();
+        let mut matcher = Matcher::new(tree, rules, shadows, link, scopes, take(atoms), take(lists));
         matcher.conditions = conditions;
         // With many marks, looking at all children is cheaper than sorting.
         let dense = marks.links.len() > 64 && marks.links.len() > doc.node_count() / 16;
@@ -1013,7 +1014,8 @@ impl StyleMap {
         } = &mut *engine;
         let link = styler.hint_cx.link.is_some();
         let shadows = shadows.as_deref();
-        let mut matcher = Matcher::new(&tree, rules, shadows, link, take(atoms), take(lists));
+        let scopes = styler.scopes.clone();
+        let mut matcher = Matcher::new(&tree, rules, shadows, link, scopes, take(atoms), take(lists));
         matcher.conditions = conditions;
         let mut pseudo = Vec::new();
         let mut parent = None;

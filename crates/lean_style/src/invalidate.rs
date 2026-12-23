@@ -18,6 +18,7 @@ use crate::rules::{compound_keys, AtomCache, Rule, RuleSet};
 use crate::scope::{ScopeRules, DEFINED};
 use crate::selector::{parent_element, PseudoClass, Selectors};
 use crate::state::ElementState;
+use crate::within::{for_each_around, Within};
 
 /// A region around an element, as a set of these bits. "Below" excludes the
 /// element itself.
@@ -193,13 +194,13 @@ struct Builder<'a> {
 
 impl Deps {
     /// Adds buckets to the rules for names that only occur in `:has()`.
-    pub fn new(rules: &mut RuleSet, parts: &[Rule]) -> Deps {
-        Self::build(rules, &[(parts, PARTS)]).0
+    pub fn new(rules: &mut RuleSet, parts: &[Rule], scopes: &[Within]) -> Deps {
+        Self::build(rules, &[(parts, PARTS)], scopes).0
     }
 
     /// Those of the rules of a scope: what depends on the elements of a tree,
     /// and what depends on its host.
-    pub fn of_scope(s: &mut ScopeRules) -> (Deps, Deps) {
+    pub fn of_scope(s: &mut ScopeRules, scopes: &[Within]) -> (Deps, Deps) {
         Self::build(
             &mut s.rules,
             &[
@@ -208,10 +209,15 @@ impl Deps {
                 (&s.parts, PARTS),
                 (&s.own_parts, PARTS),
             ],
+            scopes,
         )
     }
 
-    fn build(rules: &mut RuleSet, apart: &[(&[Rule], u32)]) -> (Deps, Deps) {
+    fn build(
+        rules: &mut RuleSet,
+        apart: &[(&[Rule], u32)],
+        scopes: &[Within],
+    ) -> (Deps, Deps) {
         let mut b = Builder {
             rules,
             deps: Deps::default(),
@@ -221,14 +227,17 @@ impl Deps {
         for i in 0..b.rules.buckets.len() {
             for j in 0..b.rules.buckets[i].len() {
                 b.subjects = vec![i as u32];
-                let selector = b.rules.buckets[i][j].selector.clone();
+                let rule = &b.rules.buckets[i][j];
+                let (selector, scope) = (rule.selector.clone(), rule.scope);
                 b.selector(&selector, &Path::new(SELF), 0);
+                b.scope(scopes, scope);
             }
         }
         for &(rules, subject) in apart {
             b.subjects = vec![subject];
             for r in rules {
                 b.selector(&r.selector, &Path::new(SELF), 0);
+                b.scope(scopes, r.scope);
             }
         }
         let mut both = (b.deps, b.host);
@@ -357,6 +366,15 @@ impl Builder<'_> {
         for i in state.bits() {
             self.deps.states[i].extend(&deps);
         }
+    }
+
+    /// Records what an `@scope` asks of the elements around the subject.
+    fn scope(&mut self, scopes: &[Within], n: u32) {
+        for_each_around(scopes, n, |w| {
+            for s in w.selectors() {
+                self.selector(s, &Path::new(SELF | BENEATH), 0);
+            }
+        });
     }
 
     /// Records a selector whose subject reaches the rule's by `path`.

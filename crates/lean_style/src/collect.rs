@@ -88,6 +88,8 @@ pub(crate) struct SheetEntry {
     pub sheet: Rc<Stylesheet>,
     /// Node in the layer tree for each of the sheet's layers.
     pub layers: Vec<u32>,
+    /// The parent of the element it comes from, if that is an element.
+    pub owner: Option<NodeId>,
 }
 
 /// Cascade layers of all sheets; node 0 is the unlayered root.
@@ -234,6 +236,8 @@ pub(crate) struct Collector<'a> {
     /// Sheets by requested URL; pages often import the same one twice.
     cache: HashMap<String, Option<Rc<Stylesheet>>>,
     loads: usize,
+    /// The owner of what is added now.
+    owner: Option<NodeId>,
     /// Sheets being imported right now, to stop cycles.
     imports: Vec<Rc<str>>,
 }
@@ -250,6 +254,7 @@ impl<'a> Collector<'a> {
             parsed,
             cache: HashMap::new(),
             loads: 0,
+            owner: None,
             imports: Vec::new(),
         }
     }
@@ -258,9 +263,11 @@ impl<'a> Collector<'a> {
     fn run(&mut self, doc: &Document) {
         for id in doc.descendants(doc.root()) {
             if let Some(sheet) = self.sheet_of(doc, id) {
+                self.owner = doc.parent_element(id);
                 self.add(sheet, 0);
             }
         }
+        self.owner = None;
     }
 
     /// Whether a sheet applies, noting the question.
@@ -416,7 +423,11 @@ impl<'a> Collector<'a> {
                     .insert(layer, &named(&sheet.layers[layers.len()])),
             );
         }
-        self.set.entries.push(SheetEntry { sheet, layers });
+        self.set.entries.push(SheetEntry {
+            sheet,
+            layers,
+            owner: self.owner,
+        });
     }
 }
 

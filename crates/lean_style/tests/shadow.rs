@@ -665,6 +665,10 @@ fn sheet(r: &mut Rng) -> String {
                 "@media (min-width: {}px) {{ {rule} }}",
                 r.pick(&["500", "900"])
             ),
+            2 | 3 => format!(
+                "@scope {} {{ {rule} }}",
+                r.pick(&["", "(:host)", "(:host(.a))", "(div)", "(.a) to (.b)", "to (:scope > *)"])
+            ),
             _ => rule,
         });
     }
