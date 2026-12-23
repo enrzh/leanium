@@ -14,7 +14,7 @@ use selectors::parser::{Combinator, Component, NthSelectorData, NthType, Selecto
 use lean_sys::PageVec;
 
 use crate::map::Bits;
-use crate::rules::{compound_keys, subject_keys, AtomCache, Rule, RuleSet};
+use crate::rules::{compound_keys, subject_keys, AtomCache, PageMap, Rule, RuleSet};
 use crate::scope::{ScopeRules, DEFINED, HAS_SLOTTED};
 use crate::selector::{has_auto_direction, parent_element, PseudoClass, Selectors};
 use crate::state::ElementState;
@@ -156,10 +156,10 @@ impl Path {
 /// All dependencies of a set of rules.
 #[derive(Default)]
 pub(crate) struct Deps {
-    classes: HashMap<Box<str>, Vec<Dep>>,
-    ids: HashMap<Box<str>, Vec<Dep>>,
+    classes: PageMap<Box<str>, Vec<Dep>>,
+    ids: PageMap<Box<str>, Vec<Dep>>,
     /// By lower-case name.
-    attrs: HashMap<Box<str>, Vec<Dep>>,
+    attrs: PageMap<Box<str>, Vec<Dep>>,
     states: [Vec<Dep>; ElementState::COUNT],
     empty: Vec<Dep>,
     /// First and last children.
@@ -290,7 +290,7 @@ impl Deps {
     }
 
     pub fn bytes(&self) -> usize {
-        let map = |m: &HashMap<Box<str>, Vec<Dep>>| {
+        let map = |m: &PageMap<Box<str>, Vec<Dep>>| {
             m.capacity() * 41
                 + m.iter()
                     .map(|(k, v)| k.len() + v.capacity() * size_of::<Dep>())

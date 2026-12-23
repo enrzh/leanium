@@ -1,7 +1,7 @@
 //! Glue between the `selectors` crate and `lean_dom`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -19,6 +19,7 @@ use selectors::parser::{
 use selectors::{Element, OpaqueElement, SelectorImpl};
 
 use crate::parse::Res;
+use crate::rules::PageMap;
 use crate::state::{is_disabled, is_open, ElementState, ElementStates};
 
 // ----- names -----
@@ -39,7 +40,7 @@ struct NameData {
 
 thread_local! {
     /// Names seen while one sheet is parsed, so repeated ones are stored once.
-    static POOL: RefCell<HashMap<Box<str>, Name>> = RefCell::default();
+    static POOL: RefCell<PageMap<Box<str>, Name>> = RefCell::default();
 }
 
 /// Frees the name pool; call after parsing a sheet.
