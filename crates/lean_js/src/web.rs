@@ -468,7 +468,8 @@ fn feed_parser(scope: Scope, html: &str) -> bool {
     }
 }
 
-/// `write(html)`: `document.write`. Without a parser to feed, as all scripts
+/// `write(html)`: `document.write`. A document that script has opened has a
+/// parser of its own, see `writing.rs`. Without a parser to feed, as all scripts
 /// run after parsing, the markup goes right behind the running script, or to
 /// the end of the body. Returns whether there was one.
 fn document_write(scope: Scope, args: Args, mut rv: Ret) {
@@ -478,6 +479,10 @@ fn document_write(scope: Scope, args: Args, mut rv: Ret) {
     let parsing = ffi::shared(scope).state.borrow().parsing.is_some();
     if parsing {
         let text = html.to_rust_string_lossy(scope);
+        if crate::writing::write(scope, &text) {
+            rv.set_bool(true);
+            return;
+        }
         if feed_parser(scope, &text) {
             rv.set_bool(true);
             return;

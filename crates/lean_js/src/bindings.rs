@@ -519,6 +519,7 @@ impl Templates {
         crate::layout::natives_into(s, natives);
         crate::canvas::natives_into(s, natives);
         crate::frames::natives_into(s, natives);
+        crate::writing::natives_into(s, natives);
         crate::idb::natives_into(s, natives);
         crate::events::natives_into(s, natives);
         crate::media::natives_into(s, natives);

@@ -151,6 +151,7 @@ impl TreeIndex {
                     if tag == atoms::SCRIPT
                         || tag == atoms::LINK
                         || tag == atoms::META
+                        || tag == atoms::IFRAME
                         || (policed && policy::is_watched(doc, n))
                     {
                         self.arrived.push(n);

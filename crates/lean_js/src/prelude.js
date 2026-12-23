@@ -446,6 +446,13 @@
       if (I.stoppedNow(event)) return;
     }
   };
+  // All listeners and handlers of a target go.
+  const forgetListeners = (target) => {
+    const lists = registry.get(target);
+    for (const type in lists) for (const l of lists[type]) l.removed = true;
+    registry.delete(target);
+    handlers.delete(target);
+  };
   const unlisten = (target, type, l) => {
     l.removed = true;
     const lists = registry.get(target);
