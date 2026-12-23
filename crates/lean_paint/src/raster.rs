@@ -9,6 +9,7 @@
 //! edges crisp and lets fills and rectangular clips run without masks.
 
 use crate::canvas::{visible, Clip, Solid, Surface, MAX_AREA};
+use crate::clip_path::ClipPath;
 use crate::display_list::{
     Backdrop, Border, BorderSide, BoxShadow, Command, Decoration, DecorationLines, DisplayList,
     GradientKind, GradientStop, ImageDraw, LineStyle, MaskComposite, MaskMode, Sampling, TextRun,
@@ -451,6 +452,12 @@ impl Painter<'_> {
                     Some(r) => self.push_clip(r.rect, r.radii),
                     None => self.clips.push(self.clip.clone()),
                 },
+                Command::PushClipPath(n) => {
+                    self.clips.push(self.clip.clone());
+                    if let Some(p) = list.clip_paths().get(n as usize) {
+                        self.clip_to_path(p);
+                    }
+                }
                 Command::PopClip => self.pop_clip(),
                 Command::PushTransform(n) => {
                     self.transforms.push(self.ts);
@@ -604,6 +611,23 @@ impl Painter<'_> {
         let mask = SpanMask::new(&mut self.scanner, &area, rule, self.clip.mask.as_deref());
         // Away from the corners the rectangle does it all.
         self.clip.mask = (!mask.is_solid(&area)).then(|| Rc::new(mask));
+    }
+
+    fn clip_to_path(&mut self, path: &ClipPath) {
+        self.clip.rect = self.clip.rect.intersect(&path.bounds(&self.ts));
+        let area = self.clip.rect;
+        if area.is_empty() {
+            return;
+        }
+        let outer = self.clip.mask.as_deref();
+        match path.mask(&mut self.scanner, &self.ts, &area, outer) {
+            None => self.clip = Clip::new(IRect::EMPTY),
+            Some(mask) => {
+                self.clip.rect = area.intersect(&mask.bounds());
+                let solid = self.clip.rect.is_empty() || mask.is_solid(&self.clip.rect);
+                self.clip.mask = (!solid).then(|| Rc::new(mask));
+            }
+        }
     }
 
     fn pop_clip(&mut self) {

@@ -124,7 +124,8 @@ pub(super) enum Shape<'a> {
     Rect([f32; 4]),
 }
 
-fn add_path(out: &mut impl Outline, path: &CanvasPath) {
+/// Adds a path to a scanner or another path.
+pub(crate) fn add_path(out: &mut impl Outline, path: &CanvasPath) {
     let (mut at, mut start) = ([0.0f32; 2], [0.0f32; 2]);
     let mut closed = false;
     for step in path.steps() {
@@ -237,7 +238,7 @@ pub(super) struct Tools<'a> {
     pub ts: Affine,
 }
 
-/// The visible part of a smaller area that may reach far out.
+/// The box around mapped points, and a pixel more.
 fn hull(ts: &Affine, points: impl Iterator<Item = [f32; 2]>) -> IRect {
     let mut b = [
         f32::INFINITY,
@@ -257,6 +258,11 @@ fn hull(ts: &Affine, points: impl Iterator<Item = [f32; 2]>) -> IRect {
         .inflate(1)
 }
 
+/// The pixels a path can touch.
+pub(crate) fn path_bounds(path: &CanvasPath, ts: &Affine) -> IRect {
+    hull(ts, path.points.iter().copied())
+}
+
 impl Item<'_> {
     /// The canvas pixels it can touch.
     pub fn bounds(&self, ts: &Affine) -> IRect {
@@ -269,7 +275,7 @@ impl Item<'_> {
             ]
         };
         match self {
-            Item::Shape(Shape::Path(p), _) => hull(ts, p.points.iter().copied()),
+            Item::Shape(Shape::Path(p), _) => path_bounds(p, ts),
             Item::Shape(Shape::Outline(p), _) => hull(ts, p.points().iter().map(|p| [p.x, p.y])),
             Item::Shape(Shape::Rect([x, y, w, h]), _) => {
                 hull(ts, corners(&Rect::new(*x, *y, *w, *h)).into_iter())

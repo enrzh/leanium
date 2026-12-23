@@ -21,6 +21,7 @@
 
 mod canvas;
 mod canvas2d;
+mod clip_path;
 mod display_list;
 mod effects;
 mod fonts;
@@ -51,6 +52,7 @@ pub use canvas2d::{
     CanvasGradientKind, CanvasLine, CanvasMemory, CanvasPaint, CanvasPath, CanvasResources,
     CanvasStore, CanvasSurface, CanvasTextMetrics, CanvasVerb,
 };
+pub use clip_path::{ClipPart, ClipPath};
 pub use effects::{BlendMode, Filter};
 pub use fonts::{
     FontBudget, FontContext, FontFamily, FontId, FontMemory, FontMetrics, FontRequest,

@@ -413,6 +413,68 @@ impl SpanMask {
         }
     }
 
+    /// The rows of `area` made anew: `row` pushes the spans of one.
+    fn build(area: &IRect, mut row: impl FnMut(i32, &mut Vec<Span>)) -> Self {
+        let mut out = Self {
+            top: area.t,
+            rows: Vec::with_capacity(area.height() as usize + 1),
+            spans: Vec::new(),
+        };
+        for y in area.rows() {
+            out.start_row(y);
+            row(y, &mut out.spans);
+        }
+        out.start_row(area.b);
+        out.spans.shrink_to_fit();
+        out
+    }
+
+    /// What this one or the other covers.
+    pub fn union(&self, other: &Self, area: &IRect) -> Self {
+        Self::build(area, |y, out| {
+            let (a, b) = (self.row(y), other.row(y));
+            let (mut i, mut j, mut x) = (0, 0, area.l);
+            loop {
+                while a.get(i).is_some_and(|s| s.r <= x) {
+                    i += 1;
+                }
+                while b.get(j).is_some_and(|s| s.r <= x) {
+                    j += 1;
+                }
+                // The coverage from `x` on, and where it changes.
+                let at = |s: Option<&Span>| match s {
+                    None => (0, i32::MAX),
+                    Some(s) if s.l > x => (0, s.l),
+                    Some(s) => (s.cover, s.r),
+                };
+                let ((c, m), (d, n)) = (at(a.get(i)), at(b.get(j)));
+                let end = m.min(n);
+                if end == i32::MAX {
+                    return;
+                }
+                let cover = c + mul(255 - c, d);
+                if cover > 0 {
+                    out.push(Span { l: x, r: end, cover });
+                }
+                x = end;
+            }
+        })
+    }
+
+    /// The product with an outer mask.
+    pub fn within(&self, outer: &Self, area: &IRect) -> Self {
+        Self::build(area, |y, out| {
+            for s in self.row(y) {
+                outer.overlap(y, s.l, s.r, |l, r, c| {
+                    let cover = mul(s.cover, c);
+                    if cover > 0 {
+                        out.push(Span { l, r, cover });
+                    }
+                });
+            }
+        })
+    }
+
     /// The smallest box with all that is covered.
     pub fn bounds(&self) -> IRect {
         let mut out = IRect::EMPTY;
@@ -622,6 +684,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn masks_join() {
+        let mut s = Scanner::default();
+        let area = rect(0, 0, 12, 1);
+        let mut part = |x: f32, w: f32| {
+            s.begin(&Affine::IDENTITY, &AREA);
+            add_box(&mut s, &Rect::new(x, 0.0, w, 1.0), &CornerRadii::ZERO);
+            SpanMask::new(&mut s, &area, Rule::NonZero, None)
+        };
+        let (a, b, c) = (part(1.0, 3.5), part(3.0, 3.0), part(8.0, 2.0));
+        let covers = |m: &SpanMask| {
+            let mut out = [0; 12];
+            m.overlap(0, 0, 12, |l, r, c| out[l as usize..r as usize].fill(c));
+            out
+        };
+        let all = a.union(&b, &area).union(&c, &area);
+        assert_eq!(covers(&all), [0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0]);
+        let half = a.union(&c, &area);
+        assert_eq!(covers(&half)[3..5], [255, 128]);
+        assert_eq!(covers(&half.within(&b, &area)), [0, 0, 0, 255, 128, 0, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

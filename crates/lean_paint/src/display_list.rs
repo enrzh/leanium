@@ -7,6 +7,7 @@
 //! rounded boxes unpack the whole list once and keep the result, so they are
 //! for tools, tests and small lists. Painting does not use them.
 
+use crate::clip_path::ClipPath;
 use crate::effects::{BlendMode, Filter};
 use crate::fonts::FontId;
 use crate::geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
@@ -15,7 +16,7 @@ use crate::pack::{intern, intern_border, intern_style, BorderStyle, Chunk, Comma
 use crate::shape::ShapedRun;
 use lean_mem::PageVec;
 use std::ops::BitOr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// One paint command. Numbers in tuple variants index the side table that the
 /// matching accessor of [`DisplayList`] reads.
@@ -39,6 +40,8 @@ pub enum Command {
     PushClipRect(Rect),
     /// Intersects the clip with entry `.0` of [`DisplayList::rounded_rects`].
     PushClipRoundedRect(u32),
+    /// Intersects the clip with entry `.0` of [`DisplayList::clip_paths`].
+    PushClipPath(u32),
     /// Undoes the last clip.
     PopClip,
     /// Starts a group that is composited with this opacity.
@@ -450,6 +453,7 @@ pub struct DisplayList {
     /// Ranges in `filter_steps`.
     filters: PageVec<(u32, u32)>,
     filter_steps: PageVec<Filter>,
+    clip_paths: Vec<Arc<ClipPath>>,
     /// Made by the accessors that need it.
     unpacked: OnceLock<Box<Unpacked>>,
 }
@@ -689,6 +693,16 @@ impl DisplayList {
         }
         let i = intern(&mut self.radii, &radii);
         self.stream_mut().round_clip(&rect, i);
+    }
+
+    /// Clips to a shape until [`pop_clip`](Self::pop_clip), with smooth edges.
+    /// It costs one mask with a few numbers per row, and no group. For an
+    /// element with a `clip-path`, push it outside of all that the element
+    /// and its children paint.
+    pub fn push_clip_path(&mut self, path: impl Into<Arc<ClipPath>>) {
+        self.clip_paths.push(path.into());
+        let i = self.clip_paths.len() as u32 - 1;
+        self.stream_mut().plain(Command::PushClipPath(i));
     }
 
     /// Undoes the last clip.
@@ -1021,6 +1035,11 @@ impl DisplayList {
             .unwrap_or_default()
     }
 
+    /// Side table for [`Command::PushClipPath`].
+    pub fn clip_paths(&self) -> &[Arc<ClipPath>] {
+        &self.clip_paths
+    }
+
     /// Side table for [`Command::Backdrop`].
     pub fn backdrops(&self) -> &[Backdrop] {
         &self.backdrops
@@ -1071,6 +1090,7 @@ impl DisplayList {
         self.backdrops.shrink_to_fit();
         self.filters.shrink_to_fit();
         self.filter_steps.shrink_to_fit();
+        self.clip_paths.shrink_to_fit();
     }
 
     /// Bytes held by the list.
@@ -1100,6 +1120,8 @@ impl DisplayList {
             + self.backdrops.bytes()
             + self.filters.bytes()
             + self.filter_steps.bytes()
+            + self.clip_paths.capacity() * size_of::<Arc<ClipPath>>()
+            + self.clip_paths.iter().map(|p| p.memory()).sum::<usize>()
     }
 
     /// The area in which this list and `other` may paint different pixels, or
@@ -1130,7 +1152,9 @@ impl DisplayList {
             let (mut ts, mut stack) = (ts, Vec::new());
             for command in middle {
                 let (kind, step) = match command {
-                    Command::PushClipRect(_) | Command::PushClipRoundedRect(_) => (0, 1),
+                    Command::PushClipRect(_)
+                    | Command::PushClipRoundedRect(_)
+                    | Command::PushClipPath(_) => (0, 1),
                     Command::PopClip => (0, -1),
                     Command::PushOpacity(_)
                     | Command::PushMask(_)
@@ -1298,6 +1322,9 @@ impl DisplayList {
                         (s.mode, s.composite) == (t.mode, t.composite)
                             && self.same_command(&s.content, other, &t.content)
                     })
+            }
+            (Command::PushClipPath(i), Command::PushClipPath(j)) => {
+                entry(&self.clip_paths, i, &other.clip_paths, j)
             }
             (Command::PushFilter(i), Command::PushFilter(j)) => self.filters(i) == other.filters(j),
             (Command::Backdrop(i), Command::Backdrop(j)) => {

@@ -12,6 +12,7 @@ mod store;
 mod text;
 mod types;
 
+pub(crate) use draw::{add_path, path_bounds};
 pub use store::{CanvasMemory, CanvasStore};
 pub use text::measure_canvas_text;
 pub use types::{

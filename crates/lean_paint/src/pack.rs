@@ -121,6 +121,7 @@ const TILED: u8 = 17;
 const MASK: u8 = 18;
 const FILTER: u8 = 19;
 const BACKDROP: u8 = 20;
+const PATH_CLIP: u8 = 21;
 const KIND: u8 = 0x1f;
 /// The box is in the short form.
 const SHORT: u8 = 0x20;
@@ -581,6 +582,11 @@ impl Stream {
                 return self.apart(place);
             }
             Command::PopClip => return self.pop_clip(),
+            Command::PushClipPath(i) => {
+                let [a, b, c, d] = i.to_le_bytes();
+                self.bytes.extend_from_slice(&[PATH_CLIP, a, b, c, d]);
+                return self.clipped(place);
+            }
             Command::PushOpacity(o) => (OPACITY, o.to_bits()),
             Command::PushBlend(mode) => (BLEND, blend_number(mode)),
             Command::Image(i) => (IMAGE, i),
@@ -1074,6 +1080,7 @@ impl Iterator for Commands<'_> {
             TILED => Command::TiledImage(r.u32()),
             MASK => Command::PushMask(r.u32()),
             FILTER => Command::PushFilter(r.u32()),
+            PATH_CLIP => Command::PushClipPath(r.u32()),
             _ => Command::Backdrop(r.u32()),
         })
     }
