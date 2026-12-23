@@ -23,7 +23,7 @@ mod frozen;
 mod pages;
 mod pressure;
 mod watch;
-pub use fonts::fallback_font;
+pub use fonts::{fallback_font, font_families};
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};

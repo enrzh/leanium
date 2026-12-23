@@ -6,8 +6,18 @@ pub fn fallback_font(text: &str, language: Option<&str>) -> Option<String> {
     imp::fallback_font(text, language)
 }
 
+/// The names of all families that the system lists, without those it hides.
+/// Slow: it starts the font service. Empty on systems other than macOS.
+pub fn font_families() -> Vec<String> {
+    imp::font_families()
+}
+
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    pub fn font_families() -> Vec<String> {
+        Vec::new()
+    }
+
     pub fn fallback_font(_: &str, _: Option<&str>) -> Option<String> {
         None
     }
@@ -40,6 +50,9 @@ mod imp {
         static kCFTypeDictionaryKeyCallBacks: Callbacks;
         static kCFTypeDictionaryValueCallBacks: Callbacks;
         fn CFRelease(object: Ref);
+        fn CFArrayGetCount(array: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
+        fn CFRetain(object: Ref) -> Ref;
         fn CFDictionaryCreate(
             allocator: Ref,
             keys: *const Ref,
@@ -69,6 +82,7 @@ mod imp {
         fn CTFontCreateForString(font: Ref, string: Ref, range: Range) -> Ref;
         fn CTFontCreateForStringWithLanguage(font: Ref, string: Ref, range: Range, language: Ref) -> Ref;
         fn CTFontCopyFamilyName(font: Ref) -> Ref;
+        fn CTFontManagerCopyAvailableFontFamilyNames() -> Ref;
     }
 
     /// An object of which this program holds one reference.
@@ -128,6 +142,19 @@ mod imp {
                 &raw const kCFTypeDictionaryValueCallBacks,
             ))?;
             Owned::new(CTFontDescriptorCreateWithAttributes(attributes.get()))
+        }
+    }
+
+    pub fn font_families() -> Vec<String> {
+        // SAFETY: the call returns null or an array of strings to be released.
+        // The indices are those of the array, which lives as long as they are
+        // used, and each string gets a reference of its own.
+        unsafe {
+            let Some(names) = Owned::new(CTFontManagerCopyAvailableFontFamilyNames()) else {
+                return Vec::new();
+            };
+            let name = |i| Owned::new(CFRetain(CFArrayGetValueAtIndex(names.get(), i)));
+            (0..CFArrayGetCount(names.get())).filter_map(name).map(|n| text(&n)).collect()
         }
     }
 
