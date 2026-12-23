@@ -433,6 +433,7 @@ fn react(scope: &mut v8::PinScope, reaction: Reaction) {
             Reaction::Connected(_) => args.push(kind(0)),
             Reaction::Disconnected(_) => args.push(kind(1)),
             Reaction::Copied(_) => args.push(kind(3)),
+            Reaction::Moved(_) => args.push(kind(4)),
             Reaction::Attribute(_, name, old) => {
                 args.push(kind(2));
                 args.push(js_str(scope, state.doc.atom_str(name)).into());

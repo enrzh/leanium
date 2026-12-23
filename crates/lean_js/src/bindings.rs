@@ -728,6 +728,14 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
         js_name(s, "classToken").into(),
         v8::FunctionTemplate::new_raw(s, class_token).into(),
     );
+    crate::ranges::natives_into(s, natives);
+    add(s, natives, "nodeOf", create_xml_node);
+    add(s, natives, "serializeXml", serialize_xml);
+    add(s, natives, "instructionTarget", instruction_target);
+    add(s, natives, "prefix", element_prefix);
+    add(s, natives, "attributeNS", attribute_ns);
+    add(s, natives, "setAttributeNS", set_attribute_ns);
+    add(s, natives, "attributeUri", attribute_uri);
     add(s, natives, "log", log);
     add(s, natives, "report", report_error);
     add(s, natives, "fetch", start_fetch);
@@ -848,6 +856,9 @@ fn new_wrapper<'s>(
         NodeKind::Doctype => &t.doctype,
     };
     let object = v8::Local::new(scope, template).new_instance(scope)?;
+    if matches!(state.doc.node_type(node), 4 | 7) {
+        crate::html::dress_later(scope, object, state.doc.is_cdata(node));
+    }
     Some(adopt_wrapper(scope, state, node, object))
 }
 
@@ -1014,7 +1025,10 @@ node_getters! {
     last_element_child = |s, n| s.doc.last_element_child(n);
     next_element_sibling = |s, n| s.doc.next_element_sibling(n);
     previous_element_sibling = |s, n| s.doc.prev_element_sibling(n);
-    owner_document = |s, n| Some(s.doc.root()).filter(|&d| d != n);
+    owner_document = |s, n| match s.inert_document(n) {
+        Some((document, _)) => Some(document).filter(|&d| d != n),
+        None => Some(s.doc.root()).filter(|&d| d != n),
+    };
     document_element = |s, _n| s.doc.document_element();
     head = |s, _n| section(&s.doc, &[atoms::HEAD]);
     body = |s, _n| section(&s.doc, &[atoms::BODY, atoms::FRAMESET]);
@@ -1036,32 +1050,30 @@ pub(crate) fn section(doc: &lean_dom::Document, tags: &[lean_dom::Atom]) -> Opti
 fn node_type(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let state = ffi::shared(scope).state.borrow();
-    rv.set_int32(type_number(state.doc.kind(node)));
-}
-
-#[inline(always)]
-pub(crate) fn type_number(kind: Option<NodeKind>) -> i32 {
-    match kind {
-        Some(NodeKind::Element) => 1,
-        Some(NodeKind::Text) => 3,
-        Some(NodeKind::Comment) => 8,
-        Some(NodeKind::Document) => 9,
-        Some(NodeKind::Doctype) => 10,
-        Some(NodeKind::DocumentFragment) => 11,
-        None => 0,
-    }
+    rv.set_int32(state.doc.node_type(node) as i32);
 }
 
 fn node_name(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let State { doc, strings, .. } = &mut *ffi::shared(scope).state.borrow_mut();
     let name = match doc.kind(node) {
+        Some(NodeKind::Element) if doc.prefix(node).is_some() => {
+            let name = qualified_name(doc, node);
+            js_str(scope, &match doc.is_html_element(node) {
+                true => name.to_ascii_uppercase(),
+                false => name,
+            })
+        }
         Some(NodeKind::Element) => match strings.tag_name(scope, doc, node) {
             Some(name) => name,
             None => return,
         },
+        Some(NodeKind::Text) if doc.is_cdata(node) => js_name(scope, "#cdata-section"),
         Some(NodeKind::Text) => js_name(scope, "#text"),
-        Some(NodeKind::Comment) => js_name(scope, "#comment"),
+        Some(NodeKind::Comment) => match doc.instruction_target(node) {
+            Some(target) => js_str(scope, target),
+            None => js_name(scope, "#comment"),
+        },
         Some(NodeKind::Document) => js_name(scope, "#document"),
         Some(NodeKind::DocumentFragment) => js_name(scope, "#document-fragment"),
         Some(NodeKind::Doctype) => js_str(scope, doc.doctype(node).map_or("", |d| &d.name)),
@@ -1099,6 +1111,17 @@ fn nullable_string<'s>(
         Some(v8::String::empty(scope))
     } else {
         to_js_string(scope, value)
+    }
+}
+
+fn nullable_text<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> Option<String> {
+    if value.is_null() {
+        Some(String::new())
+    } else {
+        to_text(scope, value)
     }
 }
 
@@ -1419,34 +1442,247 @@ fn create_element_ns(scope: Scope, args: Args, mut rv: Ret) {
     if !may_make_node(scope) {
         return;
     }
-    let Some(ns) = nullable_string(scope, args.get(0)) else {
+    let Some(ns) = nullable_text(scope, args.get(0)) else {
         return;
     };
-    let Some(name) = to_js_string(scope, args.get(1)) else {
+    let Some(name) = to_text(scope, args.get(1)) else {
         return;
     };
-    let namespace = with_str(scope, ns, Namespace::from_url);
-    let created = {
+    let failed = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        let tag = with_str(scope, name, |name| {
-            // `lean_dom` stores local names only; a prefix is dropped.
-            let local = name.rsplit(':').next().unwrap_or(name);
-            valid_name(local).then(|| state.doc.intern(local))
+        let node = check_qualified(&ns, &name).map(|()| {
+            if name.contains(':') {
+                return state.doc.create_element_qualified(&ns, &name);
+            }
+            match Namespace::from_url(&ns) {
+                Some(known) => {
+                    let tag = state.doc.intern(&name);
+                    state.doc.create_element_ns(known, tag)
+                }
+                None => state.doc.create_element_qualified(&ns, &name),
+            }
         });
-        if let Some(tag) = tag {
-            let node = state
-                .doc
-                .create_element_ns(namespace.unwrap_or_default(), tag);
-            return_node(scope, &mut rv, state, Some(node));
+        match node {
+            Ok(node) => {
+                return_node(scope, &mut rv, state, Some(node));
+                None
+            }
+            Err(failed) => Some(failed),
         }
-        tag.is_some()
     };
-    if !created {
-        throw_dom(
-            scope,
+    if let Some((name, message)) = failed {
+        throw_dom(scope, name, message);
+    }
+}
+
+/// The name of an element with its prefix.
+fn qualified_name(doc: &lean_dom::Document, node: NodeId) -> String {
+    let local = doc.tag_name(node).unwrap_or("");
+    match doc.prefix(node) {
+        Some(prefix) => format!("{prefix}:{local}"),
+        None => local.to_owned(),
+    }
+}
+
+/// Checks a qualified name with its namespace, as `createElementNS` and
+/// `setAttributeNS` have to. Returns the exception and its message.
+fn check_qualified(ns: &str, name: &str) -> Result<(), (&'static str, &'static str)> {
+    let mut parts = name.split(':');
+    let valid = match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), None, _) => valid_name(local),
+        (Some(prefix), Some(local), None) => valid_name(prefix) && valid_name(local),
+        _ => false,
+    };
+    if !valid {
+        return Err((
             "InvalidCharacterError",
             "the qualified name provided is not a valid name",
+        ));
+    }
+    let prefix = name.split_once(':').map(|p| p.0);
+    let is_xmlns = prefix == Some("xmlns") || name == "xmlns";
+    let fits = !(prefix.is_some() && ns.is_empty()
+        || prefix == Some("xml") && ns != Namespace::Xml.url()
+        || is_xmlns != (ns == Namespace::XmlNs.url()));
+    if fits {
+        Ok(())
+    } else {
+        Err((
+            "NamespaceError",
+            "the qualified name does not fit the namespace",
+        ))
+    }
+}
+
+/// `nodeOf(kind, text, target)`: a node that only XML documents have: 4 a CDATA
+/// section, 7 a processing instruction.
+fn create_xml_node(scope: Scope, args: Args, mut rv: Ret) {
+    if !may_make_node(scope) {
+        return;
+    }
+    let cdata = args.get(0).uint32_value(scope) == Some(4);
+    let Some(text) = to_text(scope, args.get(1)) else {
+        return;
+    };
+    let target = if cdata {
+        String::new()
+    } else {
+        let Some(target) = to_text(scope, args.get(2)) else {
+            return;
+        };
+        target
+    };
+    let end = if cdata { "]]>" } else { "?>" };
+    if text.contains(end) || !(cdata || valid_name(&target)) {
+        return throw_dom(
+            scope,
+            "InvalidCharacterError",
+            "the data has the end of the node in it, or the target is not a valid name",
         );
+    }
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let node = if cdata {
+        state.doc.create_cdata(&text)
+    } else {
+        state.doc.create_processing_instruction(&target, &text)
+    };
+    return_node(scope, &mut rv, state, Some(node));
+}
+
+/// `instructionTarget(node)`
+fn instruction_target(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let state = ffi::shared(scope).state.borrow();
+    if let Some(target) = state.doc.instruction_target(node) {
+        rv.set(js_str(scope, target).into());
+    }
+}
+
+/// `prefix(element)`: `null` if it has none.
+fn element_prefix(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let state = ffi::shared(scope).state.borrow();
+    match state.doc.prefix(node) {
+        Some(prefix) => rv.set(js_str(scope, prefix).into()),
+        None => rv.set_null(),
+    }
+}
+
+/// How an attribute is stored that has this namespace and local name: the
+/// namespace and name of `lean_dom`, and the qualified name.
+fn find_qualified(
+    doc: &lean_dom::Document,
+    node: NodeId,
+    ns: &str,
+    local: &str,
+) -> Option<(Namespace, lean_dom::Atom, String)> {
+    let known = Namespace::from_url(ns).filter(|_| !ns.is_empty());
+    let found = doc.attrs(node).find(|a| match known {
+        Some(known) => a.namespace == known && doc.atom_str(a.name) == local,
+        None => {
+            let name = doc.atom_str(a.name);
+            let uri = doc.attr_namespace_uri(node, a.namespace, a.name);
+            a.namespace == Namespace::None
+                && uri.unwrap_or("") == ns
+                && (if uri.is_some() {
+                    name.rsplit(':').next() == Some(local)
+                } else {
+                    name == local
+                })
+        }
+    })?;
+    let name = format!("{}{}", attribute_prefix(&found), doc.atom_str(found.name));
+    Some((found.namespace, found.name, name))
+}
+
+/// `attributeNS(element, ns, local, what)`: 0 the value, 1 the qualified name,
+/// both `null` if there is none; 2 removes it.
+fn attribute_ns(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let (Some(ns), Some(local)) = (
+        nullable_text(scope, args.get(1)),
+        to_text(scope, args.get(2)),
+    ) else {
+        return;
+    };
+    let what = args.get(3).uint32_value(scope).unwrap_or(0);
+    {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        let found = find_qualified(&state.doc, node, &ns, &local);
+        let Some((ns, name, qualified)) = found else {
+            return rv.set_null();
+        };
+        match what {
+            0 => {
+                let value = state.doc.attr_ns(node, ns, name).unwrap_or("");
+                rv.set(js_str(scope, value).into());
+            }
+            1 => rv.set(js_str(scope, &qualified).into()),
+            _ => {
+                // Cannot fail: it is a live element.
+                let _ = state.remove_attribute_ns(node, ns, name);
+            }
+        }
+    }
+    settle(scope);
+}
+
+/// `setAttributeNS(element, ns, name, value)`
+fn set_attribute_ns(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let (Some(ns), Some(name), Some(value)) = (
+        nullable_text(scope, args.get(1)),
+        to_text(scope, args.get(2)),
+        to_js_string(scope, args.get(3)),
+    ) else {
+        return;
+    };
+    let result = {
+        let state = &mut *ffi::shared(scope).state.borrow_mut();
+        check_qualified(&ns, &name).map(|()| {
+            // One that is there keeps its prefix.
+            let local = name.rsplit(':').next().unwrap_or(&name);
+            let found = find_qualified(&state.doc, node, &ns, local);
+            // Cannot fail: it is a live element.
+            let _ = with_str(scope, value, |value| match found {
+                Some((Namespace::None, name, _)) => state.set_attribute(node, name, value),
+                _ => state.set_attribute_ns(node, &ns, &name, value),
+            });
+        })
+    };
+    if let Err((name, message)) = result {
+        return throw_dom(scope, name, message);
+    }
+    settle(scope);
+}
+
+/// `attributeUri(element, name)`: the namespace of an attribute by its
+/// qualified name.
+fn attribute_uri(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_null();
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let Some(name) = to_text(scope, args.get(1)) else {
+        return;
+    };
+    let state = ffi::shared(scope).state.borrow();
+    let doc = &state.doc;
+    let found = doc
+        .attrs(node)
+        .find(|a| format!("{}{}", attribute_prefix(a), doc.atom_str(a.name)) == name);
+    if let Some(uri) = found.and_then(|a| doc.attr_namespace_uri(node, a.namespace, a.name)) {
+        if !uri.is_empty() {
+            rv.set(js_name(scope, uri).into());
+        }
     }
 }
 
@@ -1520,9 +1756,9 @@ fn local_name(scope: Scope, args: Args, mut rv: Ret) {
 fn namespace_uri(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let state = ffi::shared(scope).state.borrow();
-    match state.doc.namespace(node) {
-        None | Some(Namespace::None) => rv.set_null(),
-        Some(ns) => rv.set(js_name(scope, ns.url()).into()),
+    match state.doc.namespace_uri(node) {
+        None => rv.set_null(),
+        Some(uri) => rv.set(js_name(scope, uri).into()),
     }
 }
 
@@ -1751,6 +1987,11 @@ fn get_attribute_names(scope: Scope, args: Args, mut rv: Ret) {
 fn inner_html(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let state = ffi::shared(scope).state.borrow();
+    if state.is_xml(node) {
+        let xml = lean_dom::serialize_xml_checked(&state.doc, node, false);
+        drop(state);
+        return return_xml(scope, rv, xml);
+    }
     let doc = &state.doc;
     let container = doc.template_contents(node).unwrap_or(node);
     let html: String = doc
@@ -1763,7 +2004,33 @@ fn inner_html(scope: Scope, args: Args, mut rv: Ret) {
 fn outer_html(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let state = ffi::shared(scope).state.borrow();
+    if state.is_xml(node) {
+        let xml = lean_dom::serialize_xml_checked(&state.doc, node, true);
+        drop(state);
+        return return_xml(scope, rv, xml);
+    }
     rv.set(js_str(scope, &lean_dom::serialize(&state.doc, node)).into());
+}
+
+fn return_xml(
+    scope: &mut v8::PinScope,
+    mut rv: Ret,
+    xml: Result<String, lean_dom::NotWellFormed>,
+) {
+    match xml {
+        Ok(xml) => rv.set(js_str(scope, &xml).into()),
+        Err(error) => throw_dom(scope, "InvalidStateError", &error.to_string()),
+    }
+}
+
+/// `serializeXml(node)`
+fn serialize_xml(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let state = ffi::shared(scope).state.borrow();
+    let xml = lean_dom::serialize_xml(&state.doc, node);
+    rv.set(js_str(scope, &xml).into());
 }
 
 /// `classToken(element, token, op)`: 0 tests, 1 adds, 2 removes a class and

@@ -47,6 +47,8 @@ pub(crate) enum Reaction {
     Attribute(NodeId, Atom, Option<String>),
     /// Made by `cloneNode`.
     Copied(NodeId),
+    /// Moved by `moveBefore`.
+    Moved(NodeId),
 }
 
 impl Reaction {
@@ -55,6 +57,7 @@ impl Reaction {
             Reaction::Connected(n)
             | Reaction::Disconnected(n)
             | Reaction::Copied(n)
+            | Reaction::Moved(n)
             | Reaction::Attribute(n, ..) => *n,
         }
     }
@@ -373,7 +376,14 @@ impl State {
         };
         let old_parent = self.doc.parent(child);
         let old_siblings = (self.doc.prev_sibling(child), self.doc.next_sibling(child));
+        let points = (!self.ranges.is_empty()).then(|| {
+            self.ranges
+                .before_insertion(&self.doc, parent, child, reference)
+        });
         self.doc.insert_before(parent, child, reference)?;
+        if let Some(points) = points {
+            self.ranges.inserted(points);
+        }
         if fragment {
             // From the end, so that each finds its next sibling in the lists.
             for &n in moved.iter().rev() {
@@ -414,6 +424,58 @@ impl State {
             .child_moved(&self.doc, before, child, from, to);
         self.memo.child_moved(&self.doc, before, child, from, to);
         self.index.tree_version += 1;
+    }
+
+    /// `moveBefore`: like [`State::insert`], but a custom element may stay as
+    /// it is.
+    pub fn move_before(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        reference: Option<NodeId>,
+    ) -> Result<(), DomError> {
+        self.index.ensure(&self.doc, &mut self.wrappers);
+        let siblings = (self.doc.prev_sibling(child), self.doc.next_sibling(child));
+        let old = self.doc.parent(child);
+        let reference = match reference {
+            Some(r) if r == child => siblings.1,
+            r => r,
+        };
+        let points = (!self.ranges.is_empty()).then(|| {
+            self.ranges
+                .before_insertion(&self.doc, parent, child, reference)
+        });
+        self.doc.move_before(parent, child, reference)?;
+        if let Some(points) = points {
+            self.ranges.inserted(points);
+        }
+        self.child_moved(child, old, Some(parent));
+        if self.observers.active() {
+            if let Some(old) = old {
+                self.observers
+                    .children(&self.doc, old, &[], &[child], siblings);
+            }
+            let siblings = (self.doc.prev_sibling(child), self.doc.next_sibling(child));
+            self.observers
+                .children(&self.doc, parent, &[child], &[], siblings);
+        }
+        if self.log.is_on() {
+            self.log.next = siblings.1;
+        }
+        let from = self.index.reactions.len();
+        self.inserted(old, parent, child);
+        // One callback instead of two, if the element has it.
+        let new = self.index.reactions.split_off(from);
+        for reaction in new {
+            match reaction {
+                Reaction::Disconnected(n) => {
+                    self.index.reactions.push_back(Reaction::Moved(n));
+                }
+                Reaction::Connected(_) => {}
+                other => self.index.reactions.push_back(other),
+            }
+        }
+        Ok(())
     }
 
     /// Bookkeeping after `child` moved from `old` to `parent`.
@@ -476,6 +538,9 @@ impl State {
         if self.log.is_on() {
             self.log.next = self.doc.next_sibling(child);
         }
+        if !self.ranges.is_empty() {
+            self.ranges.before_removal(&self.doc, parent, child);
+        }
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
         self.child_moved(child, Some(parent), None);
@@ -531,6 +596,14 @@ impl State {
 
     /// Forgets all about nodes that are about to go.
     pub fn let_go(&mut self, nodes: &[NodeId]) {
+        if !self.ranges.is_empty() {
+            self.ranges.freed(self.doc.root(), nodes);
+        }
+        if !self.inert.is_empty() {
+            for node in nodes {
+                self.inert.remove(node);
+            }
+        }
         self.collections.freed(nodes);
         self.memo.freed(nodes);
         for &node in nodes {
@@ -633,6 +706,9 @@ impl State {
             self.observers.text(&self.doc, node, old);
         }
         self.doc.set_text(node, text)?;
+        if !self.ranges.is_empty() {
+            self.ranges.text_replaced(node, 0, usize::MAX, 0);
+        }
         self.record(MutationRecord::Text { node });
         if self.policy.on {
             if let Some(parent) = self.doc.parent(node) {
@@ -677,6 +753,48 @@ impl State {
         let lists = self.lists_with(el, name);
         if self.doc.remove_attr_ns(el, Namespace::None, name)? {
             self.attribute_changed(el, name, old_id, lists);
+        }
+        Ok(())
+    }
+
+    /// `setAttributeNS`, with a namespace URL and a qualified name.
+    pub fn set_attribute_ns(
+        &mut self,
+        el: NodeId,
+        uri: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<(), DomError> {
+        if uri.is_empty() {
+            let name = self.doc.intern(name);
+            return self.set_attribute(el, name, value);
+        }
+        self.index.ensure(&self.doc, &mut self.wrappers);
+        let local = name.rsplit(':').next().unwrap_or(name);
+        let atom = self.doc.intern(match Namespace::from_url(uri) {
+            Some(_) => local,
+            None => name,
+        });
+        self.before_attribute(el, atom);
+        self.doc.set_attr_qualified(el, uri, name, value)?;
+        self.attribute_changed(el, atom, self.doc.id(el), 0);
+        Ok(())
+    }
+
+    /// Removes an attribute by the namespace it is stored with.
+    pub fn remove_attribute_ns(
+        &mut self,
+        el: NodeId,
+        ns: Namespace,
+        name: Atom,
+    ) -> Result<(), DomError> {
+        if ns == Namespace::None {
+            return self.remove_attribute(el, name);
+        }
+        self.index.ensure(&self.doc, &mut self.wrappers);
+        self.before_attribute(el, name);
+        if self.doc.remove_attr_ns(el, ns, name)? {
+            self.attribute_changed(el, name, self.doc.id(el), 0);
         }
         Ok(())
     }
@@ -789,16 +907,38 @@ impl State {
             self.doc.parse_fragment(context, html)
         };
         if !scripts && crate::markup::may_have_script(html) {
-            for &n in &nodes {
-                let doc = &self.doc;
-                each(doc, n, false, |s, _| {
-                    if doc.tag(s) == Some(atoms::SCRIPT) {
-                        self.started_scripts.insert(s);
-                    }
-                });
-            }
+            self.never_run(&nodes);
         }
         nodes
+    }
+
+    /// The document without a window that a node is in, and whether that is an
+    /// XML document.
+    #[inline]
+    pub fn inert_document(&self, node: NodeId) -> Option<(NodeId, bool)> {
+        if self.inert.is_empty() {
+            return None;
+        }
+        let root = self.doc.root_node(node);
+        self.inert.get(&root).map(|&xml| (root, xml))
+    }
+
+    /// Whether the markup of a node is XML.
+    #[inline]
+    pub fn is_xml(&self, node: NodeId) -> bool {
+        self.inert_document(node).is_some_and(|d| d.1)
+    }
+
+    /// Scripts in the trees never run.
+    pub fn never_run(&mut self, nodes: &[NodeId]) {
+        let doc = &self.doc;
+        for &n in nodes {
+            each(doc, n, false, |s, _| {
+                if doc.tag(s) == Some(atoms::SCRIPT) {
+                    self.started_scripts.insert(s);
+                }
+            });
+        }
     }
 
     /// Inserts parsed nodes before `reference`.
@@ -921,7 +1061,7 @@ impl State {
     }
 
     /// Copies one node without children.
-    fn clone_one(&mut self, node: NodeId) -> Result<NodeId, CloneError> {
+    pub fn clone_one(&mut self, node: NodeId) -> Result<NodeId, CloneError> {
         if !self.may_create(1) {
             return Err(CloneError::TooManyNodes);
         }
@@ -936,17 +1076,33 @@ impl State {
             NodeKind::DocumentFragment => doc.create_fragment(),
             NodeKind::Text => {
                 let text = doc.text(node).unwrap_or("").to_owned();
-                doc.create_text(&text)
+                if doc.is_cdata(node) {
+                    doc.create_cdata(&text)
+                } else {
+                    doc.create_text(&text)
+                }
             }
             NodeKind::Comment => {
                 let text = doc.text(node).unwrap_or("").to_owned();
-                doc.create_comment(&text)
+                match doc.instruction_target(node).map(str::to_owned) {
+                    Some(target) => doc.create_processing_instruction(&target, &text),
+                    None => doc.create_comment(&text),
+                }
             }
             NodeKind::Element => {
                 let (Some(namespace), Some(tag)) = (doc.namespace(node), doc.tag(node)) else {
                     return Err(CloneError::Document);
                 };
-                let copy = doc.create_element_ns(namespace, tag);
+                let prefix = doc.prefix(node).map(|p| format!("{p}:"));
+                let uri = doc.namespace_uri(node).unwrap_or("");
+                let rare = prefix.is_some() || (namespace == Namespace::None && !uri.is_empty());
+                let copy = if rare {
+                    let name = prefix.unwrap_or_default() + doc.atom_str(tag);
+                    let uri = uri.to_owned();
+                    doc.create_element_qualified(&uri, &name)
+                } else {
+                    doc.create_element_ns(namespace, tag)
+                };
                 let attrs: Vec<(Namespace, Atom, String)> = doc
                     .attrs(node)
                     .map(|a| (a.namespace, a.name, a.value.to_owned()))
@@ -955,8 +1111,18 @@ impl State {
                     if let (atoms::NONCE, Some(nonce)) = (name, &hidden) {
                         value.clone_from(nonce);
                     }
+                    let uri = match ns {
+                        Namespace::None => doc.attr_namespace_uri(node, ns, name),
+                        _ => None,
+                    };
                     // Cannot fail: `copy` is a live element.
-                    let _ = doc.set_attr_ns(copy, ns, name, &value);
+                    let _ = match uri.map(str::to_owned) {
+                        Some(uri) => {
+                            let name = doc.atom_str(name).to_owned();
+                            doc.set_attr_qualified(copy, &uri, &name, &value)
+                        }
+                        None => doc.set_attr_ns(copy, ns, name, &value),
+                    };
                 }
                 copy
             }

@@ -1062,7 +1062,7 @@
     class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
     class XMLHttpRequest extends XMLHttpRequestEventTarget {
       #state = 0; #method; #url; #async = true; #headers; #run = 0; #timer = 0; #type = ''; #id;
-      #status = 0; #finalUrl = ''; #received = null; #bytes = null; #cached; #mime = null;
+      #status = 0; #finalUrl = ''; #received = null; #bytes = null; #cached; #document; #mime = null;
       #upload = new XMLHttpRequestUpload();
       #credentials = false; #sent = false;
       timeout = 0;
@@ -1138,7 +1138,7 @@
             this.#received = headers;
             this.#to(2);
             this.#bytes = bytes;
-            this.#cached = undefined;
+            this.#cached = this.#document = undefined;
             this.#to(3);
             this.#event('progress', bytes.length);
             this.#to(4);
@@ -1172,7 +1172,22 @@
         if (this.#type !== '' && this.#type !== 'text') throw new DOMException('the response is not text', 'InvalidStateError');
         return this.#bytes ? (this.#cached ??= native.decode(this.#bytes, 0, false)) : '';
       }
-      get responseXML() { return null; }
+      get responseXML() {
+        if (this.#type !== '' && this.#type !== 'document') throw new DOMException('the response is not a document', 'InvalidStateError');
+        if (this.#type === 'document') return this.response;
+        if (this.#state !== 4 || !this.#bytes) return null;
+        return this.#document ??= this.#parse(false);
+      }
+      // HTML only if a document was asked for.
+      #parse(html) {
+        const mime = `${this.#mime ?? this.#received.get('content-type') ?? 'text/xml'}`.split(';')[0].trim().toLowerCase();
+        const text = () => native.decode(this.#bytes, 0, false);
+        if (mime === 'text/html') return html ? inertDocument(text()) : null;
+        if (!/^(text|application)\/xml$|\+xml$/.test(mime)) return null;
+        const known = ['text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'];
+        const doc = inertDocument(text(), known.includes(mime) ? mime : 'application/xml');
+        return doc.querySelector('parsererror') ? null : doc;
+      }
       get response() {
         if (this.#type === '' || this.#type === 'text') return this.responseText;
         if (this.#state !== 4 || !this.#bytes) return null;
@@ -1181,7 +1196,7 @@
           const mime = this.#mime ?? this.#received.get('content-type') ?? '';
           if (this.#type === 'arraybuffer') this.#cached = this.#bytes.slice().buffer;
           else if (this.#type === 'blob') this.#cached = new (the('Blob'))([this.#bytes], { type: mime });
-          else if (this.#type === 'document') this.#cached = inertDocument(text(), 'text/html');
+          else if (this.#type === 'document') this.#cached = this.#parse(true);
           else {
             try {
               this.#cached = JSON.parse(text());

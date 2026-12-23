@@ -1,7 +1,7 @@
 //! Native helpers behind the prelude's web APIs: markup insertion, URLs,
 //! encodings, layout questions and mutation records.
 
-use lean_dom::{Atom, DomError, NodeId, NodeKind};
+use lean_dom::{Atom, DomError, NodeId, NodeKind, ParseLimits, XmlError};
 use url::Url;
 
 use crate::bindings::{
@@ -32,6 +32,10 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
         "setMarkup": set_markup,
         "insertMarkup": insert_markup,
         "fragment": markup_fragment,
+        "parseDocument": parse_document,
+        "documentOf": document_of,
+        "doctype": create_doctype,
+        "doctypePart": doctype_part,
         "write": document_write,
         "templateContent": template_content,
         "position": compare_position,
@@ -64,6 +68,23 @@ enum Outcome {
     Done(Result<(), DomError>),
     /// Nothing was parsed, see [`JsLimits`](crate::JsLimits).
     TooManyNodes,
+    /// It was XML, and not well-formed.
+    Malformed(XmlError),
+}
+
+/// Why nothing was parsed.
+pub(crate) enum NotParsed {
+    TooManyNodes,
+    Malformed(XmlError),
+}
+
+impl From<NotParsed> for Outcome {
+    fn from(e: NotParsed) -> Outcome {
+        match e {
+            NotParsed::TooManyNodes => Outcome::TooManyNodes,
+            NotParsed::Malformed(error) => Outcome::Malformed(error),
+        }
+    }
 }
 
 /// Throws for a change that failed, and runs what one that did not set off.
@@ -73,12 +94,13 @@ fn finish(scope: &mut v8::PinScope, outcome: Outcome) {
             check(scope, result);
         }
         Outcome::TooManyNodes => throw_too_many_nodes(scope),
+        Outcome::Malformed(error) => throw_dom(scope, "SyntaxError", &error.to_string()),
     }
     settle(scope);
 }
 
 /// Parses markup by the rules for the content of `node`; for the document and
-/// for fragments, those of a `body`. With `shadows`, templates in it may
+/// for fragments, those of a `body`; in XML documents, those of XML. With `shadows`, templates in it may
 /// declare shadow roots.
 pub(crate) fn parse(
     shared: &Shared,
@@ -86,8 +108,11 @@ pub(crate) fn parse(
     node: NodeId,
     html: &str,
     (scripts, shadows): (bool, bool),
-) -> Option<Vec<NodeId>> {
-    let counted = state.may_parse(html)?;
+) -> Result<Vec<NodeId>, NotParsed> {
+    let counted = state.may_parse(html).ok_or(NotParsed::TooManyNodes)?;
+    if state.is_xml(node) {
+        return parse_xml(shared, state, node, html, scripts, counted);
+    }
     let doc = &state.doc;
     let known = if doc.is_element(node) {
         Some(node)
@@ -103,7 +128,132 @@ pub(crate) fn parse(
         // Cannot fail: it was made above and has no parent.
         let _ = state.doc.remove(context);
     }
-    Some(nodes)
+    Ok(nodes)
+}
+
+fn parse_xml(
+    shared: &Shared,
+    state: &mut State,
+    node: NodeId,
+    xml: &str,
+    scripts: bool,
+    counted: usize,
+) -> Result<Vec<NodeId>, NotParsed> {
+    let known = state.doc.is_element(node);
+    let context = if known {
+        node
+    } else {
+        state.doc.create_element("body")
+    };
+    let limits = xml_limits(state);
+    let before = state.doc.node_count();
+    let nodes = state.doc.parse_xml_fragment(context, xml, &limits);
+    let made = state.doc.node_count().saturating_sub(before);
+    state.created = state.created.saturating_add(made.saturating_sub(counted));
+    if !known {
+        // Cannot fail: it was made above and has no parent.
+        let _ = state.doc.remove(context);
+    }
+    let nodes = nodes.map_err(NotParsed::Malformed)?;
+    if !scripts {
+        state.never_run(&nodes);
+    }
+    policy::strip_styles(shared, state, &nodes);
+    Ok(nodes)
+}
+
+/// Entities can make many nodes of little markup.
+fn xml_limits(state: &State) -> ParseLimits {
+    ParseLimits {
+        max_nodes: state.limits.nodes_per_task,
+        ..ParseLimits::default()
+    }
+}
+
+/// `parseDocument(text, type)`: a fragment with what is in a document, for
+/// `DOMParser`; `undefined` if there is no such type.
+fn parse_document(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(text) = to_text(scope, args.get(0)) else {
+        return;
+    };
+    let Some(mime) = to_text(scope, args.get(1)) else {
+        return;
+    };
+    let shared = ffi::shared(scope);
+    {
+        let state = &mut *shared.state.borrow_mut();
+        if let Some(counted) = state.may_parse(&text) {
+            let limits = xml_limits(state);
+            let Some(parsed) = lean_dom::parse_document_limited(&text, &mime, &limits) else {
+                return;
+            };
+            let made = parsed.node_count();
+            state.created = state.created.saturating_add(made.saturating_sub(counted));
+            let fragment = state.doc.import_node(&parsed, parsed.root(), true);
+            state.never_run(&[fragment]);
+            policy::strip_styles(shared, state, &[fragment]);
+            state.inert.insert(fragment, !parsed.is_html_document());
+            return return_node(scope, &mut rv, state, Some(fragment));
+        }
+    }
+    throw_too_many_nodes(scope);
+}
+
+/// `documentOf(doctype)`: a fragment that counts as an XML document, with a
+/// copy of a doctype if there is one.
+fn document_of(scope: Scope, args: Args, mut rv: Ret) {
+    let doctype = node_arg(scope, args.get(0));
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    // Only documents may have a doctype, so it comes in as part of one.
+    let mut made = lean_dom::Document::new();
+    if let Some(doctype) = doctype.and_then(|n| state.doc.doctype(n)) {
+        let doctype = made.create_doctype(doctype.clone());
+        let _ = made.append_child(made.root(), doctype);
+    }
+    let fragment = state.doc.import_node(&made, made.root(), true);
+    state.inert.insert(fragment, true);
+    return_node(scope, &mut rv, state, Some(fragment));
+}
+
+/// `doctype(name, public, system)`: a new doctype.
+fn create_doctype(scope: Scope, args: Args, mut rv: Ret) {
+    let mut parts = Vec::new();
+    for i in 0..3 {
+        let Some(part) = to_text(scope, args.get(i)) else {
+            return;
+        };
+        parts.push(part);
+    }
+    let mut parts = parts.into_iter();
+    let mut next = || parts.next().unwrap_or_default();
+    let doctype = lean_dom::Doctype {
+        name: next(),
+        public_id: next(),
+        system_id: next(),
+    };
+    if doctype.name.contains([' ', '\t', '\n', '\x0c', '\r', '>', '\0']) {
+        return throw_dom(
+            scope,
+            "InvalidCharacterError",
+            "the name is not one for a doctype",
+        );
+    }
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    let node = state.doc.create_doctype(doctype);
+    return_node(scope, &mut rv, state, Some(node));
+}
+
+/// `doctypePart(node, which)`: 0 `publicId`, 1 `systemId`.
+fn doctype_part(scope: Scope, args: Args, mut rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let system = args.get(1).uint32_value(scope) == Some(1);
+    let state = ffi::shared(scope).state.borrow();
+    if let Some(d) = state.doc.doctype(node) {
+        let part = if system { &d.system_id } else { &d.public_id };
+        rv.set(js_str(scope, part).into());
+    }
 }
 
 /// Replaces the children of a node by parsed markup.
@@ -119,8 +269,9 @@ fn replace_children(
         return Outcome::Done(Err(DomError::WrongKind));
     }
     let target = doc.template_contents(node).unwrap_or(node);
-    let Some(nodes) = parse(shared, state, node, html, (false, shadows)) else {
-        return Outcome::TooManyNodes;
+    let nodes = match parse(shared, state, node, html, (false, shadows)) {
+        Ok(nodes) => nodes,
+        Err(e) => return e.into(),
     };
     state.clear_children(target);
     Outcome::Done(state.insert_all(target, nodes, None))
@@ -188,8 +339,9 @@ pub(crate) fn set_outer_html(scope: Scope, args: Args, _rv: Ret) {
             None => Outcome::Done(Ok(())),
             Some(parent) if parent == state.doc.root() => Outcome::Done(Err(DomError::Hierarchy)),
             Some(parent) => with_str(scope, html, |html| {
-                let Some(nodes) = parse(shared, state, parent, html, (false, false)) else {
-                    return Outcome::TooManyNodes;
+                let nodes = match parse(shared, state, parent, html, (false, false)) {
+                    Ok(nodes) => nodes,
+                    Err(e) => return e.into(),
                 };
                 let next = state.doc.next_sibling(node);
                 state.detach(node);
@@ -233,8 +385,8 @@ fn insert_markup(scope: Scope, args: Args, _rv: Ret) {
             None => Outcome::Done(Err(DomError::Hierarchy)),
             Some(parent) => with_str(scope, html, |html| {
                 match parse(shared, state, parent, html, (false, false)) {
-                    Some(nodes) => Outcome::Done(state.insert_all(parent, nodes, reference)),
-                    None => Outcome::TooManyNodes,
+                    Ok(nodes) => Outcome::Done(state.insert_all(parent, nodes, reference)),
+                    Err(e) => e.into(),
                 }
             }),
         }
@@ -253,7 +405,7 @@ fn markup_fragment(scope: Scope, args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let fragment = {
         let state = &mut *shared.state.borrow_mut();
-        let fragment = with_str(scope, html, |html| {
+        let fragment: Result<NodeId, NotParsed> = with_str(scope, html, |html| {
             let context = context.unwrap_or(state.doc.root());
             let nodes = parse(shared, state, context, html, (true, shadows))?;
             let fragment = state.doc.create_fragment();
@@ -261,13 +413,13 @@ fn markup_fragment(scope: Scope, args: Args, mut rv: Ret) {
                 // Cannot fail: fresh nodes in a fresh fragment.
                 let _ = state.doc.append_child(fragment, n);
             }
-            Some(fragment)
+            Ok(fragment)
         });
-        return_node(scope, &mut rv, state, fragment);
+        return_node(scope, &mut rv, state, fragment.as_ref().ok().copied());
         fragment
     };
-    if fragment.is_none() {
-        throw_too_many_nodes(scope);
+    if let Err(e) = fragment {
+        finish(scope, e.into());
     }
 }
 
@@ -356,7 +508,7 @@ fn document_write(scope: Scope, args: Args, mut rv: Ret) {
         match place {
             None => Outcome::Done(Ok(())),
             Some((parent, reference)) => with_str(scope, html, |html| {
-                let Some(nodes) = parse(shared, state, parent, html, (true, false)) else {
+                let Ok(nodes) = parse(shared, state, parent, html, (true, false)) else {
                     return Outcome::TooManyNodes;
                 };
                 // To a policy, this is the parser's work, not the script's.

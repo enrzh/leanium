@@ -175,6 +175,11 @@ pub(crate) struct State {
     pub selectors: SelectorCache,
     /// What matching them found out about the document.
     pub memo: crate::memo::Memo,
+    /// Ranges, the selection and node iterators of the page.
+    pub ranges: crate::ranges::Ranges,
+    /// Fragments that script takes for documents, and whether they are XML
+    /// documents.
+    pub inert: crate::fastmap::FastMap<NodeId, bool>,
     /// Functions the prelude hands back to native code.
     pub hooks: Hooks,
     /// Detached wrappers that trigger the next collection pass.
@@ -320,6 +325,8 @@ impl State {
             collections: Collections::default(),
             selectors: SelectorCache::default(),
             memo: Default::default(),
+            ranges: Default::default(),
+            inert: Default::default(),
             hooks: Hooks::default(),
             collect_at: MIN_COLLECT,
             sheets: AdoptedSheets::default(),
@@ -353,6 +360,9 @@ impl State {
     pub fn changed_unseen(&mut self) {
         self.version += 1;
         self.log.reset();
+        if !self.ranges.is_empty() {
+            self.ranges.recheck(&self.doc);
+        }
     }
 
     /// Finds slots with other nodes: for the host now, for script at the next

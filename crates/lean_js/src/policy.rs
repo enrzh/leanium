@@ -384,10 +384,16 @@ pub(crate) fn parse_markup(
     // In case it was more than the estimate, which `counted` nodes are for.
     let made = state.doc.node_count().saturating_sub(before);
     state.created = state.created.saturating_add(made.saturating_sub(counted));
+    strip_styles(shared, state, &nodes);
+    nodes
+}
+
+/// Takes the `style` attributes that are refused out of parsed trees.
+pub(crate) fn strip_styles(shared: &Shared, state: &mut State, nodes: &[NodeId]) {
     if state.policy.on {
         let mut styled = Vec::new();
         let mut all = Vec::new();
-        for &n in &nodes {
+        for &n in nodes {
             crate::node::subtree(&state.doc, n, &mut all);
         }
         for n in all {
@@ -405,7 +411,6 @@ pub(crate) fn parse_markup(
                 .remove_attr_ns(n, lean_dom::Namespace::None, atoms::STYLE);
         }
     }
-    nodes
 }
 
 /// Runs a change that comes from the CSS object model on a `<style>` element.

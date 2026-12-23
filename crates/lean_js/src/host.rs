@@ -661,6 +661,22 @@ pub trait JsHost {
         None
     }
 
+    /// The boxes of the text and the elements in a range, for
+    /// `Range.getClientRects`, in viewport coordinates as `[x, y, width,
+    /// height]`: one for each line box that a text in it takes part in, cut to
+    /// the characters in the range, and those of the elements that are in it as
+    /// a whole. A collapsed range in a text has one box of width 0, that of the
+    /// caret. `None`, the default, makes script get the box of the element
+    /// around the range instead.
+    fn range_rects(
+        &mut self,
+        view: &DomView,
+        range: &lean_dom::StaticRange,
+    ) -> Option<Vec<[f64; 4]>> {
+        let _ = (view, range);
+        None
+    }
+
     /// Whether the host calls
     /// [`JsRuntime::deliver_layout`](crate::JsRuntime::deliver_layout) with
     /// each frame, and answers the questions about boxes below. While it does

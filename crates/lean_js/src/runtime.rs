@@ -979,6 +979,18 @@ impl JsRuntime {
         self.fire(Target::Node(node), name, bubbles, true)
     }
 
+    /// Selects from the anchor to the focus, as the user does with the mouse,
+    /// or nothing, and fires `selectionchange`. Returns false, and does
+    /// nothing, if a point is not in the document. What is selected is at
+    /// [`Document::selection`].
+    pub fn select(&mut self, points: Option<(lean_dom::Boundary, lean_dom::Boundary)>) -> bool {
+        let done = self.shared.state.borrow_mut().select_points(points);
+        if done {
+            self.fire(Target::Document, "selectionchange", false, false);
+        }
+        done
+    }
+
     fn fire(&mut self, target: Target, name: &str, bubbles: bool, cancelable: bool) -> bool {
         if self.is_bare() && !self.has_handler(target, name) {
             return true;
@@ -1517,6 +1529,7 @@ impl JsRuntime {
                 + state.index.bytes()
                 + state.collections.bytes()
                 + state.memo.bytes()
+                + state.ranges.bytes()
                 + state.log.heap_bytes()
                 + state.layout.bytes();
         }
@@ -1554,6 +1567,8 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.collections.clear(scope);
     state.selectors.clear();
     state.memo.clear();
+    state.ranges = Default::default();
+    state.inert = Default::default();
     state.strings.clear(scope);
     state.index.invalidate();
     state.mutations = Mutations::default();

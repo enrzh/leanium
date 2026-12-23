@@ -23,10 +23,9 @@
   values.EventTarget = EventTarget;
   for (const [names, parent] of [
     ['ResizeObserverEntry ResizeObserverSize ValidityState IdleDeadline TimeRanges Touch '
-      + 'AbstractRange UserActivation PerformanceEntry '
+      + 'UserActivation PerformanceEntry '
       + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
     ['Animation Screen ScreenOrientation VisualViewport', 'EventTarget'],
-    ['StaticRange', 'AbstractRange'],
     ['PerformanceMark PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '
       + 'PerformanceLongTaskTiming PerformanceEventTiming LargestContentfulPaint LayoutShift', 'PerformanceEntry'],
     ['PerformanceNavigationTiming', 'PerformanceResourceTiming'],
@@ -270,12 +269,8 @@
     + 'ariaPlaceholder=aria-placeholder ariaPosInSet=aria-posinset ariaReadOnly=aria-readonly '
     + 'ariaRequired=aria-required ariaRoleDescription=aria-roledescription ariaRowCount=aria-rowcount '
     + 'ariaRowIndex=aria-rowindex ariaRowSpan=aria-rowspan ariaSetSize=aria-setsize ariaSort=aria-sort');
-  define(Element.prototype, {
-    getAttributeNodeNS(ns, name) { return this.getAttributeNode(qualified(ns, name)); },
-    setAttributeNodeNS(attr) { return this.setAttributeNode(attr); },
-  });
   define(Document.prototype, {
-    createAttributeNS(ns, name) { return new (the('Attr'))(only, null, `${name}`, ''); },
+    createAttributeNS(ns, name) { return new (the('Attr'))(only, null, `${name}`, '', ns === '' ? null : ns); },
     queryCommandState() { return false; },
     queryCommandIndeterm() { return false; },
     queryCommandValue() { return ''; },
@@ -366,6 +361,10 @@
     });
   }
 
+  define(DocumentType.prototype, {
+    get publicId() { return native.doctypePart(this, 0); },
+    get systemId() { return native.doctypePart(this, 1); },
+  });
   // Documents without a window are fragments (see `inertDocument`). They keep
   // the functions of one, which look at what they are called on, but are
   // instances of `Document`.

@@ -56,16 +56,26 @@ nodes! {
     last_element_child = |doc, n| doc.last_element_child(n);
     next_element_sibling = |doc, n| doc.next_element_sibling(n);
     previous_element_sibling = |doc, n| doc.prev_element_sibling(n);
-    owner_document = |doc, n| Some(doc.root()).filter(|&d| d != n);
     document_element = |doc, _n| doc.document_element();
     body = |doc, _n| crate::bindings::section(doc, &[atoms::BODY, atoms::FRAMESET]);
+}
+
+#[inline(always)]
+pub(crate) fn owner_document(q: Quick) -> Answer {
+    let node = q.node()?;
+    let state = &*q.shared().state.try_borrow().ok()?;
+    if !state.inert.is_empty() {
+        return None;
+    }
+    let root = state.doc.root();
+    node_answer(q, state, Some(root).filter(|&d| d != node))
 }
 
 #[inline(always)]
 pub(crate) fn node_type(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
-    q.set_int(crate::bindings::type_number(state.doc.kind(node)));
+    q.set_int(state.doc.node_type(node) as i32);
     Some(())
 }
 
@@ -73,7 +83,7 @@ pub(crate) fn node_type(q: Quick) -> Answer {
 pub(crate) fn node_name(q: Quick) -> Answer {
     let node = q.node()?;
     let state = q.shared().state.try_borrow().ok()?;
-    if !state.doc.is_html_element(node) {
+    if !state.doc.is_html_element(node) || state.doc.prefix(node).is_some() {
         return None;
     }
     q.set(state.strings.known_tag(state.doc.tag(node)?)?);

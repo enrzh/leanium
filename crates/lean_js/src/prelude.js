@@ -76,8 +76,8 @@
 
   const codes = {
     IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
-    NotFoundError: 8, NotSupportedError: 9, InvalidStateError: 11, SyntaxError: 12,
-    SecurityError: 18, NetworkError: 19, AbortError: 20, QuotaExceededError: 22, TimeoutError: 23,
+    NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11, SyntaxError: 12,
+    NamespaceError: 14, InvalidNodeTypeError: 24, DataCloneError: 25, SecurityError: 18, NetworkError: 19, AbortError: 20, QuotaExceededError: 22, TimeoutError: 23,
   };
   class DOMException extends Error {
     constructor(message = '', name = 'Error') {
@@ -211,7 +211,27 @@
   };
   const eventMembers = {
     __proto__: null,
-    MouseEvent: modifierState,
+    UIEvent: {
+      initUIEvent(type, bubbles, cancelable, view = null, detail = 0) {
+        this.initEvent(type, bubbles, cancelable);
+        internals.setFields(this, { view, detail });
+      },
+    },
+    MouseEvent: {
+      ...modifierState,
+      initMouseEvent(type, bubbles, cancelable, view = null, detail = 0, screenX = 0, screenY = 0, clientX = 0, clientY = 0,
+        ctrlKey = false, altKey = false, shiftKey = false, metaKey = false, button = 0, relatedTarget = null) {
+        this.initEvent(type, bubbles, cancelable);
+        internals.setFields(this, { view, detail, screenX, screenY, clientX, clientY, x: clientX, y: clientY,
+          ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget });
+      },
+    },
+    MessageEvent: {
+      initMessageEvent(type, bubbles, cancelable, data = null, origin = '', lastEventId = '', source = null, ports = []) {
+        this.initEvent(type, bubbles, cancelable);
+        internals.setFields(this, { data, origin, lastEventId, source, ports });
+      },
+    },
     KeyboardEvent: modifierState,
     PointerEvent: { getCoalescedEvents() { return []; }, getPredictedEvents() { return []; } },
     InputEvent: { getTargetRanges() { return []; } },
@@ -266,6 +286,7 @@
     };
   };
   values.Event = Event;
+  values.CustomEvent = CustomEvent;
   lazy('UIEvent MouseEvent PointerEvent WheelEvent DragEvent KeyboardEvent FocusEvent '
     + 'InputEvent CompositionEvent TouchEvent AnimationEvent TransitionEvent ClipboardEvent '
     + 'ProgressEvent MessageEvent ErrorEvent PromiseRejectionEvent PopStateEvent '

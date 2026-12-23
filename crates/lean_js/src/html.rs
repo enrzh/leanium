@@ -191,6 +191,9 @@ pub(crate) struct Interfaces {
     by_tag: Vec<u8>,
     /// Rows whose wrappers exist but whose members do not.
     pending: Vec<usize>,
+    /// Wrappers of CDATA sections (true) and processing instructions, which
+    /// are made like those of texts and comments.
+    undressed: Vec<(v8::Global<v8::Object>, bool)>,
 }
 
 impl Interfaces {
@@ -353,13 +356,48 @@ fn complete_now(scope: &mut v8::PinScope) {
     let shared = ffi::shared(scope);
     shared.undecorated.set(false);
     let rows = std::mem::take(&mut shared.interfaces.borrow_mut().pending);
+    let undressed = std::mem::take(&mut shared.interfaces.borrow_mut().undressed);
     v8::scope!(let scope, scope);
+    for (object, cdata) in undressed {
+        v8::tc_scope!(let tc, scope);
+        let name = if cdata {
+            "CDATASection"
+        } else {
+            "ProcessingInstruction"
+        };
+        dress(tc, &object, name);
+    }
     let decorate = decorate_hook(scope);
     for row in rows {
         v8::tc_scope!(let tc, scope);
         // Fails only if the page broke the built-ins it relies on.
         constructor(tc, row, decorate);
     }
+}
+
+/// Notes a wrapper of a node that only XML has: its prototype takes script to
+/// make.
+pub(crate) fn dress_later(scope: &v8::PinScope, object: v8::Local<v8::Object>, cdata: bool) {
+    let shared = ffi::shared(scope);
+    let object = v8::Global::new(scope, object);
+    shared.interfaces.borrow_mut().undressed.push((object, cdata));
+    shared.undecorated.set(true);
+}
+
+/// Gives an object the prototype of an interface of the prelude. Fails only if
+/// the page broke the built-ins it relies on.
+fn dress(scope: &mut v8::PinScope, object: &v8::Global<v8::Object>, name: &str) -> Option<bool> {
+    let provide = {
+        let state = ffi::shared(scope).state.borrow();
+        let hook = state.hooks.provide.as_ref()?;
+        v8::Local::new(scope, hook)
+    };
+    let this = v8::undefined(scope).into();
+    let name = js_name(scope, name).into();
+    let class = provide.call(scope, this, &[name])?.to_object(scope)?;
+    let key = js_name(scope, "prototype").into();
+    let prototype = class.get(scope, key)?;
+    v8::Local::new(scope, object).set_prototype(scope, prototype)
 }
 
 fn decorate_hook<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::Local<'s, v8::Function>> {
