@@ -9,9 +9,8 @@
 //!    - macOS: `kern.memorystatus_vm_pressure_level` (sysctl), the value the
 //!      `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` source delivers: 1 normal,
 //!      2 warning, 4 critical. A sysctl read needs no queue, thread or
-//!      callback context, and it is one small unsafe call; a dispatch source
-//!      would add a block-less C callback, a global and a lifetime to manage
-//!      for no gain when the caller polls anyway.
+//!      callback context, and it is one small unsafe call. A caller that does
+//!      not want to poll uses [`PressureWatch`](crate::PressureWatch).
 //!    - Linux: PSI (`/proc/pressure/memory`, `avg10` of `some` and `full`), or
 //!      `MemAvailable / MemTotal` from `/proc/meminfo` where PSI is missing.
 //! 2. The process footprint against two thresholds, with 10% hysteresis. This
@@ -178,7 +177,7 @@ fn system_level(_: &OsPressureConfig) -> PressureLevel {
 }
 
 #[cfg(target_os = "linux")]
-fn system_level(c: &OsPressureConfig) -> PressureLevel {
+pub(crate) fn system_level(c: &OsPressureConfig) -> PressureLevel {
     if let Ok(text) = std::fs::read_to_string("/proc/pressure/memory") {
         if let Some(psi) = parse_psi(&text) {
             return psi_level(c, psi);

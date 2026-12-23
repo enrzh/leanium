@@ -4,6 +4,7 @@
 //! - [`release_free_memory`] gives freed heap pages back to the OS.
 //! - [`memory`] reports resident and footprint bytes without spawning `ps`.
 //! - [`OsPressure`] reads the OS memory-pressure signal and the footprint.
+//! - [`PressureWatch`] calls back when that signal changes.
 //! - [`PageVec`] and [`PageString`] are growable arrays that own whole pages
 //!   and unmap them when dropped.
 //! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
@@ -17,9 +18,11 @@
 mod frozen;
 mod pages;
 mod pressure;
+mod watch;
 pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
+pub use watch::PressureWatch;
 
 #[cfg(feature = "mimalloc")]
 pub use mimalloc::MiMalloc;
@@ -33,8 +36,9 @@ pub struct ProcessMemory {
     /// Highest resident set size so far (`ru_maxrss`).
     pub peak_resident_bytes: u64,
     /// The physical footprint that Activity Monitor and `footprint` report:
-    /// dirty plus compressed pages owned by the process. `None` where the OS
-    /// has no such number (Linux).
+    /// dirty plus compressed pages owned by the process. Linux: anonymous
+    /// resident pages plus what is in swap, which is nearly the same. `None`
+    /// where the OS has no such number.
     pub footprint_bytes: Option<u64>,
 }
 
@@ -118,7 +122,7 @@ fn release_platform() -> bool {
 ///
 /// macOS: `proc_pid_rusage` (`RUSAGE_INFO_V4`: `ri_resident_size`,
 /// `ri_phys_footprint`) and `getrusage`. Linux: `/proc/self/statm` and
-/// `getrusage`. Costs one or two system calls; no process is spawned.
+/// `/proc/self/status`, and `getrusage`. No process is spawned.
 pub fn memory() -> ProcessMemory {
     let peak_resident_bytes = peak_resident();
     #[cfg(target_os = "macos")]
@@ -132,7 +136,7 @@ pub fn memory() -> ProcessMemory {
     ProcessMemory {
         resident_bytes: current_resident().unwrap_or(0),
         peak_resident_bytes,
-        footprint_bytes: None,
+        footprint_bytes: anonymous(),
     }
 }
 
@@ -201,9 +205,36 @@ fn current_resident() -> Option<u64> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn anonymous() -> Option<u64> {
+    parse_status(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn anonymous() -> Option<u64> {
+    None
+}
+
+/// `RssAnon` plus `VmSwap` from `/proc/self/status`, in bytes.
+#[cfg(any(target_os = "linux", test))]
+fn parse_status(text: &str) -> Option<u64> {
+    let kb = |key: &str| -> Option<u64> {
+        let line = text.lines().find_map(|l| l.strip_prefix(key))?;
+        line.split_ascii_whitespace().next()?.parse().ok()
+    };
+    Some((kb("RssAnon:")? + kb("VmSwap:").unwrap_or(0)) * 1024)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_status_is_parsed() {
+        let text = "Name:\tx\nVmRSS:\t  900 kB\nRssAnon:\t     500 kB\nRssFile:\t 400 kB\nVmSwap:\t      12 kB\n";
+        assert_eq!(parse_status(text), Some(512 * 1024));
+        assert_eq!(parse_status("Name: x"), None);
+    }
 
     #[test]
     fn parallelism_is_positive() {

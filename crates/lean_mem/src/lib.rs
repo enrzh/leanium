@@ -7,7 +7,9 @@
 //!   read through a shared, budgeted [`HotBlocks`] cache.
 //! - [`BudgetedCache`]: the cache all subsystems use; byte costs, eviction, pinning.
 //! - [`PressureController`]: turns memory pressure into short reclaim steps.
-//! - [`SnapshotWriter`], [`Snapshot`]: the container for frozen tabs, and
+//! - [`MemoryAccount`], [`Charge`], [`account`]: memory by tab and by kind.
+//! - [`Frozen`]: the arrays of a document packed in place, for frozen tabs.
+//! - [`SnapshotWriter`], [`Snapshot`]: a container for snapshots, and
 //!   [`tree`], an encoder for trees with names, attributes and text.
 //! - [`compact_ids`], [`ChunkedVec`]: closing holes in arenas addressed by `u32`.
 //! - [`PageVec`], [`PageString`] (from `lean_sys`): contiguous arrays that own
@@ -111,6 +113,7 @@
 #[cfg(feature = "codec-bench")]
 use {ruzstd as _, zstd as _}; // used by an example
 
+mod account;
 mod cache;
 mod chunked;
 mod codec;
@@ -122,6 +125,9 @@ mod pressure;
 mod snapshot;
 pub mod tree;
 
+pub use account::{
+    account, memory_by_kind, Charge, EnteredAccount, MemoryAccount, MemoryKind, MemoryUsage,
+};
 pub use cache::{BudgetedCache, CacheStats};
 pub use chunked::ChunkedVec;
 pub use codec::{decompress, Codec, Compressor};

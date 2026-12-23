@@ -14,6 +14,16 @@ pub enum MemoryPressure {
     Critical,
 }
 
+impl From<lean_sys::PressureLevel> for MemoryPressure {
+    fn from(level: lean_sys::PressureLevel) -> Self {
+        match level {
+            lean_sys::PressureLevel::None => MemoryPressure::None,
+            lean_sys::PressureLevel::Moderate => MemoryPressure::Moderate,
+            lean_sys::PressureLevel::Critical => MemoryPressure::Critical,
+        }
+    }
+}
+
 /// Tells how short memory is.
 ///
 /// The OS signal (sysctl on macOS, PSI on Linux) comes from `lean_sys`: with
@@ -30,11 +40,7 @@ pub trait PressureSource {
 #[cfg(feature = "os-pressure")]
 impl PressureSource for lean_sys::OsPressure {
     fn poll(&mut self) -> MemoryPressure {
-        match lean_sys::OsPressure::poll(self) {
-            lean_sys::PressureLevel::None => MemoryPressure::None,
-            lean_sys::PressureLevel::Moderate => MemoryPressure::Moderate,
-            lean_sys::PressureLevel::Critical => MemoryPressure::Critical,
-        }
+        lean_sys::OsPressure::poll(self).into()
     }
 }
 
