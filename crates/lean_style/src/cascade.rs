@@ -1,7 +1,6 @@
 //! The cascade: from matched declaration blocks to a computed style.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::containers::{Question, UNITS};
@@ -10,7 +9,7 @@ use crate::engine::Styler;
 use crate::map::NONE;
 use crate::parse::{font_units, is_monospace, Cx};
 use crate::properties::*;
-use crate::rules::Origin;
+use crate::rules::{Origin, PageMap};
 use crate::scope::OWN_CONTEXT;
 use crate::shorthands::{parse_property, Flow, Property, Shorthand};
 use crate::values::*;
@@ -318,7 +317,7 @@ impl<'s> Cascade<'s> {
                     .collect();
             let mut known = self.styler.variables.borrow_mut();
             let (_, set, names) = known.entry(key).or_insert_with(|| {
-                let mut declared = HashMap::new();
+                let mut declared = PageMap::default();
                 for d in self.custom.iter().flat_map(|d| d.iter()) {
                     if let Decl::Custom(c) = d {
                         declared.insert(&*c.0, &c.1);

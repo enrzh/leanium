@@ -1,9 +1,10 @@
 //! The rules that apply to a document, indexed for matching. Nothing here
 //! refers to declarations other than by number, so that threads can share it.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::mem::size_of;
+use std::sync::OnceLock;
 
 use lean_dom::{Atom, Document, NodeId};
 use lean_sys::PageVec;
@@ -111,9 +112,9 @@ pub(crate) struct RuleSet {
     asked: u32,
     /// Those for `::backdrop`, which few elements have.
     pub backdrop: Vec<Rule>,
-    ids: HashMap<Box<str>, u32>,
-    classes: HashMap<Box<str>, u32>,
-    tags: HashMap<Box<str>, u32>,
+    ids: PageMap<Box<str>, u32>,
+    classes: PageMap<Box<str>, u32>,
+    tags: PageMap<Box<str>, u32>,
     /// Ids and classes ignore case in quirks mode.
     pub mode: QuirksMode,
     pub has_has: bool,
@@ -264,9 +265,9 @@ impl RuleSet {
             any: 0,
             asked: 0,
             backdrop: Vec::new(),
-            ids: HashMap::new(),
-            classes: HashMap::new(),
-            tags: HashMap::new(),
+            ids: PageMap::default(),
+            classes: PageMap::default(),
+            tags: PageMap::default(),
             mode: match tree.doc.quirks_mode() {
                 lean_dom::QuirksMode::Quirks => QuirksMode::Quirks,
                 lean_dom::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
@@ -390,7 +391,7 @@ impl RuleSet {
 
     /// Approximate bytes held, without the selectors shared with the sheets.
     pub fn bytes(&self) -> usize {
-        let names = |m: &HashMap<Box<str>, u32>| {
+        let names = |m: &PageMap<Box<str>, u32>| {
             m.capacity() * 25 + m.keys().map(|k| k.len()).sum::<usize>()
         };
         self.buckets.capacity() * size_of::<Vec<Rule>>()
@@ -435,7 +436,7 @@ impl AtomCache {
         let s = doc.atom_str(atom);
         let lower = s.to_ascii_lowercase();
         let name = if rules.quirks() { &*lower } else { s };
-        let find = |m: &HashMap<Box<str>, u32>, k: &str| m.get(k).copied().unwrap_or(0);
+        let find = |m: &PageMap<Box<str>, u32>, k: &str| m.get(k).copied().unwrap_or(0);
         let info = AtomInfo {
             hash: hash_str(s) & BLOOM_HASH_MASK,
             id: find(&rules.ids, name),
@@ -517,3 +518,99 @@ impl Hasher for Mix {
 }
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;
+
+/// A fast hash for what comes from the page: names, values, whole styles. Its
+/// key is random for each process, so that no page can be made of names that
+/// all end up in one place.
+#[derive(Clone, Copy)]
+pub(crate) struct Keyed {
+    state: u64,
+    key: u64,
+}
+
+/// Both halves of a product: every bit depends on all those of both factors.
+#[inline]
+fn fold(a: u64, b: u64) -> u64 {
+    let all = a as u128 * b as u128;
+    all as u64 ^ (all >> 64) as u64
+}
+
+impl Default for Keyed {
+    #[inline]
+    fn default() -> Self {
+        static KEYS: OnceLock<Keyed> = OnceLock::new();
+        *KEYS.get_or_init(|| {
+            let random = RandomState::new();
+            Keyed {
+                state: random.hash_one(1),
+                key: random.hash_one(2) | 1,
+            }
+        })
+    }
+}
+
+impl Hasher for Keyed {
+    #[inline]
+    fn finish(&self) -> u64 {
+        fold(self.state, self.key.rotate_left(32))
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_le_bytes(*w));
+        }
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        // The length keeps apart what differs in zeros at the end only.
+        self.state = self.state.wrapping_add(bytes.len() as u64);
+        self.write_u64(u64::from_le_bytes(last));
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(v as u64)
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(v as u64)
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.state = fold(self.state ^ v, self.key);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64)
+    }
+}
+
+/// A map with keys from the page.
+pub(crate) type PageMap<K, V> = HashMap<K, V, BuildHasherDefault<Keyed>>;
+pub(crate) type PageSet<K> = HashSet<K, BuildHasherDefault<Keyed>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_differ() {
+        let hash = |parts: &[&[u8]]| {
+            let mut h = Keyed::default();
+            parts.iter().for_each(|p| h.write(p));
+            h.finish()
+        };
+        let mut seen = HashSet::new();
+        for n in 0..40 {
+            assert!(seen.insert(hash(&[&vec![0; n]])), "{n} zeros");
+            assert!(seen.insert(hash(&[&vec![b'a'; n], b"b"])), "{n} letters");
+        }
+        // Spread over both ends, which is what a table looks at.
+        let all: Vec<u64> = (0..4096u32).map(|n| hash(&[&n.to_le_bytes()])).collect();
+        for shift in [0, 57] {
+            let mut places = [0; 128];
+            all.iter()
+                .for_each(|h| places[(h >> shift) as usize % 128] += 1);
+            assert!(places.iter().all(|&n| n < 80), "{places:?}");
+        }
+    }
+}
