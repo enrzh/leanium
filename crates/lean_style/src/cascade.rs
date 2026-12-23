@@ -45,6 +45,8 @@ pub(crate) struct Computed {
     pub style: ComputedStyle,
     /// A property that does not inherit by itself was taken from the parent.
     pub explicit: bool,
+    /// A length refers to the viewport.
+    pub sees_viewport: bool,
     /// What was asked about the containers around it.
     pub asks: Vec<Question>,
     /// The custom properties that were declared or looked at.
@@ -196,6 +198,7 @@ impl Styler {
         Computed {
             names,
             explicit: explicit.get(),
+            sees_viewport: font.values.sees_viewport.get() || rest.values.sees_viewport.get(),
             asks,
             style,
         }
@@ -563,6 +566,9 @@ impl<'c, 's> Resolver<'c, 's> {
         let result = parse_property(late.property, text, &cx, &mut values);
         if cx.measures.get() {
             self.values.measures.set(true);
+        }
+        if cx.sees_viewport.get() {
+            self.values.sees_viewport.set(true);
         }
         // Remember how a font size was obtained.
         if cx.size_keyword.get() {

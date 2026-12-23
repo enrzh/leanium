@@ -23,7 +23,7 @@ use lean_dom::{Document, NodeId};
 use lean_paint::FontContext;
 use lean_style::{
     BorderCollapse, ComputedStyle, Damage, Display, LengthOrAuto, Position, RestyleResult,
-    Size as Dim, StyleChange, StyleMap, WhiteSpace,
+    Size as Dim, StyleChange, StyleMap, WhiteSpace, WritingMode,
 };
 use lean_sys::PageVec;
 
@@ -34,7 +34,7 @@ use crate::finish::{self, Reach, SLACK};
 use crate::flow::{Flow, Strut};
 use crate::inline::plain;
 use crate::nodes::Nodes;
-use crate::{lay_out, ImageResolver, LayoutResult};
+use crate::{lay_out, ImageResolver, LayoutResult, Size};
 
 /// Something that happened to a laid out document, for
 /// [`LayoutResult::update`].
@@ -242,10 +242,13 @@ pub fn update(
     fonts: &FontContext,
     images: &dyn ImageResolver,
     changes: &[Change],
+    viewport: Size,
 ) -> Updated {
-    if changes.is_empty() {
+    let resized = r.viewport != viewport;
+    if changes.is_empty() && !resized {
         return Updated::Nothing;
     }
+    let old = std::mem::replace(&mut r.viewport, viewport);
     let mut u = Update {
         nodes: Nodes { doc, flat: r.flat },
         r,
@@ -253,14 +256,15 @@ pub fn update(
         map,
         fonts,
         images,
-        out: Updated::Nothing,
+        out: if resized { Updated::Relaid } else { Updated::Nothing },
         done: HashSet::new(),
         finish: false,
-        again: false,
+        // What does not depend on the size is remembered.
+        again: resized,
         counts: None,
         last: None,
     };
-    let why = match u.run(changes) {
+    let why = match u.run(changes, old) {
         Ok(()) => return u.out,
         Err(why) => why,
     };
@@ -424,7 +428,7 @@ impl Update<'_> {
     }
 
     /// Fails if the whole page must be laid out.
-    fn run(&mut self, changes: &[Change]) -> Result<(), Why> {
+    fn run(&mut self, changes: &[Change], old: Size) -> Result<(), Why> {
         if self.r.tree.boxes.len() < 2 {
             return Err("empty page");
         }
@@ -549,6 +553,9 @@ impl Update<'_> {
         if self.out == Updated::Nothing {
             return Ok(());
         }
+        if old != self.r.viewport {
+            self.forget_viewport(old);
+        }
         if self.again && self.out == Updated::Relaid {
             self.lay_out()?;
         }
@@ -607,6 +614,32 @@ impl Update<'_> {
         let any = !lost.is_empty() || loose;
         self.release(lost.into_iter());
         any
+    }
+
+    /// Forgets the few things that refer to the window without it being part
+    /// of what is known about them.
+    fn forget_viewport(&mut self, old: Size) {
+        if self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks {
+            // Both fill it.
+            let (root, body) = self.r.root;
+            for id in [body, root].into_iter().filter(|id| *id != NONE) {
+                self.forget(id);
+            }
+        }
+        if old.height == self.r.viewport.height {
+            return;
+        }
+        // Vertical lines are as long as the window is high.
+        let turned = |s: &Rc<ComputedStyle>| s.text.writing_mode != WritingMode::HorizontalTb;
+        if !self.r.styles.iter().any(turned) {
+            return;
+        }
+        for id in 0..self.r.tree.boxes.len() as u32 {
+            let b = self.b(id);
+            if b.extra & DEAD == 0 && build::turned_content(b, &self.r.styles) {
+                self.forget(id);
+            }
+        }
     }
 
     /// Lays out the page with what is known about it.

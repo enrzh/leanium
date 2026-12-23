@@ -409,6 +409,7 @@ struct Live {
     scoped: lean_style::ScopedSheets,
     styles: lean_style::StyleMap,
     page: LayoutResult,
+    size: Size,
 }
 
 /// Effects on whole boxes. Only some seeds have them, so that the documents
@@ -449,6 +450,7 @@ const PAINT_PROPS: &[&str] = &[
 
 impl Live {
     fn new(html: &str) -> Self {
+        // Some depend on the window; the others are as they were.
         let doc = with_shadow_trees(html);
         let cx = lean_style::StyleContext::new(800.0, 600.0);
         let sheets = lean_style::collect_sheets(&doc, &cx);
@@ -463,6 +465,7 @@ impl Live {
             scoped,
             styles,
             page,
+            size: Size::new(800.0, 600.0),
         }
     }
 
@@ -479,18 +482,22 @@ impl Live {
             });
         }
         self.doc.take_slot_changes();
-        let cx = lean_style::StyleContext::new(800.0, 600.0);
+        let cx = lean_style::StyleContext::new(self.size.width, self.size.height);
+        if !self.scoped.fits(&cx) {
+            self.scoped.collect(&self.doc, &cx, None);
+        }
         self.scoped.update(&self.doc, &cx, &changes, None);
         let cx = cx.with_shadow(&self.scoped);
         let done = self.styles.restyle(&self.doc, &cx, &self.sheets, &changes);
         let list = Change::list(&changes, &done);
+        let (doc, styles) = (&self.doc, &self.styles);
         self.page
-            .update(&self.doc, &self.styles, &fonts(), &Pictures, &list)
+            .resize(doc, styles, &fonts(), &Pictures, self.size, &list)
     }
 
     /// How the page differs from one that is laid out from scratch.
     fn difference(&self) -> Option<String> {
-        let size = Size::new(800.0, 600.0);
+        let size = self.size;
         let fresh = layout_document(&self.doc, &self.styles, &fonts(), &Pictures, size);
         let (a, b) = (self.page.content_size(), fresh.content_size());
         let mut rects = [HashMap::new(), HashMap::new()];
@@ -723,6 +730,32 @@ const FOUND_LATER: [u64; 37] = [
     80_001_122_533,
 ];
 
+/// Rules that refer to the window, for some of those where it changes.
+fn sized(seed: u64) -> &'static str {
+    if FOUND.contains(&seed) || FOUND_LATER.contains(&seed) {
+        return "";
+    }
+    match seed % 8 {
+        1 => "<style>html,body{height:100%} li{height:5vh} p+p{width:50vw} b{margin-left:3vmin}</style>",
+        3 => "<style>div>div{height:40%} span{min-width:10vw} @media (min-width:600px){p{padding:5px} b{display:block}}</style>",
+        5 => "<style>body{min-height:100vh;display:flex;flex-direction:column} div{max-height:50vh;writing-mode:vertical-rl}</style>",
+        _ => "",
+    }
+}
+
+/// Another size of the window, in every other document.
+fn window(rng: &mut Random, old: Size, seed: u64) -> Size {
+    if seed % 2 == 0 || FOUND.contains(&seed) || FOUND_LATER.contains(&seed) {
+        return old;
+    }
+    match rng.below(6) {
+        0 | 1 => Size::new(old.width, 300.0 + 37.0 * rng.below(20) as f32),
+        2 | 3 => Size::new(150.0 + 53.0 * rng.below(20) as f32, old.height),
+        4 => Size::new(800.0, 600.0),
+        _ => old,
+    }
+}
+
 /// Updates give the same page as laying it out again.
 #[test]
 fn updates_equal_full_layout() {
@@ -748,6 +781,7 @@ fn updates_equal_full_layout() {
         }
         let mut run = |html: &str, count: bool| {
             let mut rng = Random(start ^ 0xABCD);
+            let mut sizer = Random(start ^ 0x1234);
             // Every fourth one in quirks mode.
             let doctype = if seed % 4 == 3 { "" } else { "<!DOCTYPE html>" };
             let sheet = if seed % 5 == 4 {
@@ -761,11 +795,17 @@ fn updates_equal_full_layout() {
             } else {
                 ""
             };
-            let mut live = Live::new(&format!("{doctype}{sheet}{counters}<body>{html}"));
+            let mut live = Live::new(&format!("{doctype}{sheet}{counters}{}<body>{html}", sized(seed)));
             for step in 0..8 {
                 let mut log = String::new();
                 let before = lean_dom::serialize(&live.doc, live.doc.root());
+                live.size = window(&mut sizer, live.size, seed);
+                let size = live.size;
                 let did = live.change(|doc| {
+                    // Often nothing else happens.
+                    if size != Size::new(800.0, 600.0) && rng.below(2) == 0 {
+                        return Vec::new();
+                    }
                     let mut c = mutate(doc, &mut rng, seed % 13 == 5);
                     // Often several things happen before anyone looks.
                     if seed % 6 == 1 && !FOUND.contains(&seed) {
@@ -782,7 +822,8 @@ fn updates_equal_full_layout() {
                 if let Some(d) = live.difference() {
                     let after = lean_dom::serialize(&live.doc, live.doc.root());
                     return Some(format!(
-                        "step {step}, {did:?} by {log}: {d}\nfrom {before}\nto   {after}"
+                        "step {step}, {did:?} by {log} in {:?}: {d}\nfrom {before}\nto   {after}",
+                        live.size
                     ));
                 }
             }
@@ -977,11 +1018,13 @@ fn shadow_updates_equal_full_layout() {
         };
         let mut run = |html: &str, count: bool| {
             let mut rng = Random(start ^ 0xABCD);
-            let mut live = Live::new(&format!("<!DOCTYPE html>{counters}<body>{html}"));
+            let mut sizer = Random(start ^ 0x1234);
+            let mut live = Live::new(&format!("<!DOCTYPE html>{counters}{}<body>{html}", sized(seed)));
             for step in 0..8 {
                 let mut log = String::new();
                 let before = show(&live.doc, live.doc.root());
                 let more = if seed % 4 == 1 { rng.below(4) } else { 0 };
+                live.size = window(&mut sizer, live.size, seed);
                 let did = live.change(|doc| {
                     let c = (0..=more).flat_map(|_| mutate_trees(doc, &mut rng));
                     let c: Vec<StyleChange> = c.collect();
@@ -994,7 +1037,8 @@ fn shadow_updates_equal_full_layout() {
                 if let Some(d) = live.difference() {
                     let after = show(&live.doc, live.doc.root());
                     return Some(format!(
-                        "step {step}, {did:?} by {log}: {d}\nfrom {before}\nto   {after}"
+                        "step {step}, {did:?} by {log} in {:?}: {d}\nfrom {before}\nto   {after}",
+                        live.size
                     ));
                 }
             }

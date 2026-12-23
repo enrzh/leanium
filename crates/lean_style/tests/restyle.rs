@@ -452,7 +452,19 @@ fn check(page: &Page, map: &StyleMap, fresh: &StyleMap, what: &str) {
 
 fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usize) {
     let mut r = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let css = stylesheet(&mut r);
+    let mut css = stylesheet(&mut r);
+    // In some, the window gets another size now and then.
+    let mut sizer = Rng(seed ^ 0x5151_5151 | 1);
+    let resizes = seed % 3 == 1;
+    if resizes {
+        let rule = |r: &mut Rng, what: &str| format!("{} {{ {what} }}\n", complex(r, 0));
+        css.push_str(&rule(&mut sizer, "width: 10vw; --a: 3vh"));
+        css.push_str(&rule(&mut sizer, "font-size: 2vmin"));
+        css.push_str(&rule(&mut sizer, "height: calc(1em + 2svh); vertical-align: 1cqw"));
+        css.push_str("p::before { content: 'x'; margin: 1vmax }");
+        let media = rule(&mut sizer, "color: rgb(9,9,9)");
+        css.push_str(&format!("@media (min-width: 650px) {{ {media} }}"));
+    }
     let mut html = String::from(if quirks { "" } else { "<!doctype html>" });
     html.push_str(&format!("<style>{css}</style><body>"));
     for _ in 0..12 {
@@ -462,7 +474,7 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
         doc: parse_html(html.as_bytes(), Some("utf-8")),
         states: ElementStates::new(),
     };
-    let base = StyleContext {
+    let mut base = StyleContext {
         skip_hidden,
         threads: 1,
         ..StyleContext::new(800.0, 600.0)
@@ -473,6 +485,10 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
     let mut sizes: Vec<ContainerSize> = Vec::new();
     for step in 0..steps {
         let old = snapshot(&page, &map);
+        if resizes && sizer.chance(50) {
+            let size = |r: &mut Rng| 500.0 + 100.0 * r.below(4) as f32;
+            base.viewport = (size(&mut sizer), size(&mut sizer));
+        }
         let count = if r.chance(5) { 30 } else { 1 + r.below(3) };
         let changes: Vec<_> = (0..count).flat_map(|_| page.mutate(&mut r)).collect();
         let cx = base.clone().with_states(&page.states);
@@ -644,6 +660,38 @@ impl Counted {
 
 fn context() -> StyleContext<'static> {
     StyleContext::new(1000.0, 800.0)
+}
+
+#[test]
+fn another_window_only_reaches_what_refers_to_it() {
+    let list = "<p class=plain><b></b></p>".repeat(300);
+    let css = ".plain { color: red } #user { width: 10vw } #user::before { content: 'x'; top: 5vh }
+        #inside { font-size: 2vh } @media (min-width: 500px) { .plain { height: 1px } }";
+    let html = format!("<style>{css}</style>{list}<p id=user></p><p id=inside><b></b></p>");
+    let doc = parse_html(html.as_bytes(), None);
+    let mut cx = context();
+    let sheets = collect_sheets(&doc, &cx);
+    let mut map = compute_styles_with(&doc, &cx, &sheets);
+    let mut go = |size| {
+        cx.viewport = size;
+        let r = map.restyle(&doc, &cx, &sheets, &[]);
+        check_resized(&doc, &cx, &sheets, &map);
+        (r.restyled, r.changed.len(), r.full)
+    };
+    assert_eq!(go((900.0, 800.0)), (2, 1, false));
+    // With the one that inherits the font size.
+    assert_eq!(go((900.0, 700.0)), (3, 3, false));
+    assert_eq!(go((900.0, 700.0)), (0, 0, false));
+    // The media query says something else.
+    assert!(go((400.0, 700.0)).2);
+    assert_eq!(go((450.0, 700.0)), (2, 1, false));
+}
+
+fn check_resized(doc: &Document, cx: &StyleContext, sheets: &SheetSet, map: &StyleMap) {
+    let fresh = compute_styles_with(doc, cx, sheets);
+    for n in doc.descendants(doc.root()).filter(|n| doc.is_element(*n)) {
+        assert!(alike(map.get(n), fresh.get(n)) && alike(map.before(n), fresh.before(n)));
+    }
 }
 
 #[test]

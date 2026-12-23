@@ -490,7 +490,7 @@ fn drawings_use_places_in_other_files() {
     let server = Server::start(vec![
         route("/", "text/html", page.clone()),
         route("/csp", "text/html", page).header("Content-Security-Policy: img-src 'none'"),
-        route("/late", "text/html", "<!doctype html><style>body{margin:0} svg{display:block}</style><p id=p></p>"),
+        route("/late", "text/html", "<!doctype html><style>body{margin:0} svg{display:block}</style><p id=p></p><script>0</script>"),
         route("/i.svg", "image/svg+xml", FILE),
     ]);
     let drawn = |path| {

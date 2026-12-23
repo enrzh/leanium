@@ -412,9 +412,11 @@ impl StyleMap {
         self.conceal();
         self.forget_removed(doc, changes);
         let root = doc.document_element();
+        let basis = Basis::new(doc, cx, sheets);
+        let resized = self.basis != basis;
         let (Some(root), true) = (
             root.filter(|r| self.style_index(*r).is_some() && self.root == root),
-            self.basis == Basis::new(doc, cx, sheets),
+            !resized || self.basis.only_resized(&basis, cx, sheets),
         ) else {
             return self.restyle_all(doc, cx, sheets);
         };
@@ -477,6 +479,10 @@ impl StyleMap {
         }
         tree.undefined = undefined.as_deref();
         engine.styler.trim_caches(IDLE_BUDGET);
+        if resized {
+            engine.styler.set_viewport(cx.viewport);
+            self.basis = basis;
+        }
         if engine.lists.bytes() > LISTS_BUDGET {
             engine.lists = Lists::default();
             engine.styler.forget_results();
@@ -503,6 +509,18 @@ impl StyleMap {
                 marks.mark(doc, n);
             }
         }
+        if resized {
+            // Those inside get what they inherit from them.
+            let is = |s: u32| s != NONE && self.sized.get(s as usize);
+            let own = self.index.iter().enumerate().filter(|(_, s)| is(**s));
+            let own = own.map(|(i, _)| i);
+            let pseudo = self.pseudo.iter().filter(|p| p.styles.into_iter().any(is));
+            for i in own.chain(pseudo.map(|p| p.node as usize)) {
+                if let Some(n) = NodeId::from_index(i).filter(|n| doc.is_alive(*n)) {
+                    marks.mark(doc, n);
+                }
+            }
+        }
         // Restyling runs on one thread, a full run on several.
         let nodes = doc.node_count();
         if cx.threads != 1 && nodes >= MIN_NODES && marks.links.len() > nodes / 3 {
@@ -514,11 +532,13 @@ impl StyleMap {
         let result = if marks.path.get(root.index()) {
             std::mem::swap(&mut self.styles, &mut engine.styler.styles);
             std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+            std::mem::swap(&mut self.sized, &mut engine.styler.sized);
             std::mem::swap(&mut self.names, &mut engine.styler.names);
             std::mem::swap(&mut self.containers, &mut engine.styler.containers);
             let result = self.restyle_marked(&tree, cx, &mut engine, root, marks);
             std::mem::swap(&mut self.styles, &mut engine.styler.styles);
             std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+            std::mem::swap(&mut self.sized, &mut engine.styler.sized);
             std::mem::swap(&mut self.names, &mut engine.styler.names);
             std::mem::swap(&mut self.containers, &mut engine.styler.containers);
             result
@@ -890,7 +910,7 @@ impl StyleMap {
         }
         let mut place = vec![NONE; self.styles.len()];
         let mut kept: Vec<Rc<ComputedStyle>> = Vec::new();
-        let mut explicit = Bits::default();
+        let (mut explicit, mut sized) = (Bits::default(), Bits::default());
         let pseudo = self.pseudo.iter_mut().flat_map(|p| p.styles.iter_mut());
         for i in self.index.iter_mut().chain(pseudo).filter(|i| **i != NONE) {
             let old = *i as usize;
@@ -899,12 +919,16 @@ impl StyleMap {
                 if self.explicit.get(old) {
                     explicit.set(kept.len());
                 }
+                if self.sized.get(old) {
+                    sized.set(kept.len());
+                }
                 kept.push(self.styles[old].clone());
             }
             *i = place[old];
         }
         self.styles = kept;
         self.explicit = explicit;
+        self.sized = sized;
         self.names.renumber(&place);
         styler.adopt(&mut self.styles);
         styler.live_styles = self.styles.len();
@@ -945,6 +969,7 @@ impl StyleMap {
         path.reverse();
         std::mem::swap(&mut self.styles, &mut engine.styler.styles);
         std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+        std::mem::swap(&mut self.sized, &mut engine.styler.sized);
         std::mem::swap(&mut self.names, &mut engine.styler.names);
         std::mem::swap(&mut self.containers, &mut engine.styler.containers);
         self.index
@@ -994,6 +1019,7 @@ impl StyleMap {
         *lists = take(&mut matcher.lists);
         std::mem::swap(&mut self.styles, &mut engine.styler.styles);
         std::mem::swap(&mut self.explicit, &mut engine.styler.explicit);
+        std::mem::swap(&mut self.sized, &mut engine.styler.sized);
         std::mem::swap(&mut self.names, &mut engine.styler.names);
         std::mem::swap(&mut self.containers, &mut engine.styler.containers);
         self.update_pseudo(pseudo);

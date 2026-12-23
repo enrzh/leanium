@@ -159,6 +159,7 @@ pub(crate) fn compute_in(
     map.styles = take(&mut engine.styler.styles);
     map.styles.shrink_to_fit();
     map.explicit = take(&mut engine.styler.explicit);
+    map.sized = take(&mut engine.styler.sized);
     map.names = take(&mut engine.styler.names);
     map.names.shrink_to_fit();
     map.containers = take(&mut engine.styler.containers);
@@ -178,12 +179,19 @@ pub(crate) struct Basis {
     /// stay taken as long as this exists, so equal means the same sheet.
     sheets: Vec<Weak<Stylesheet>>,
     base: Option<Rc<Url>>,
+    viewport: (f32, f32),
     /// Hash of the layer order and the plain settings.
     settings: u64,
 }
 
 impl PartialEq for Basis {
     fn eq(&self, other: &Self) -> bool {
+        self.viewport == other.viewport && self.same_but_viewport(other)
+    }
+}
+
+impl Basis {
+    fn same_but_viewport(&self, other: &Self) -> bool {
         self.settings == other.settings
             && self.base == other.base
             && self.sheets.len() == other.sheets.len()
@@ -203,8 +211,6 @@ impl Basis {
             e.layers.hash(&mut h);
         }
         for v in [
-            cx.viewport.0,
-            cx.viewport.1,
             cx.device_pixel_ratio,
             cx.default_font_size,
         ] {
@@ -223,8 +229,21 @@ impl Basis {
                 .map(|e| Rc::downgrade(&e.sheet))
                 .collect(),
             base: sheets.base.clone(),
+            viewport: cx.viewport,
             settings: h.finish(),
         }
+    }
+
+    /// Whether only the size of the viewport is another one, and no `@media`
+    /// rule has another answer because of that.
+    pub fn only_resized(&self, new: &Self, cx: &StyleContext, sheets: &SheetSet) -> bool {
+        if !self.same_but_viewport(new) {
+            return false;
+        }
+        let old = StyleContext { viewport: self.viewport, ..cx.clone() };
+        let scopes = cx.shadow.into_iter().flat_map(|s| s.scopes());
+        let mut all = scopes.map(|(_, s)| &s.set).chain([sheets]).flat_map(|s| &s.entries);
+        all.all(|e| e.sheet.active_conditions(&old) == e.sheet.active_conditions(cx))
     }
 
     pub fn same_sheets(&self, other: &Self) -> bool {
@@ -712,6 +731,8 @@ pub(crate) struct Styler {
     pub styles: Vec<Rc<ComputedStyle>>,
     pub explicit: Bits,
     /// As in [`StyleMap`].
+    pub sized: Bits,
+    /// As in [`StyleMap`].
     pub names: NamesUsed,
     /// The `@property` rules by name.
     pub registry: Registry,
@@ -759,6 +780,7 @@ impl Styler {
             dark: cx.color_scheme == ColorScheme::Dark,
             styles: Vec::new(),
             explicit: Bits::default(),
+            sized: Bits::default(),
             names: NamesUsed::default(),
             registry: Registry::new(),
             pools,
@@ -1066,6 +1088,9 @@ impl Styler {
         let list = &lists.lists[(list & !PSEUDO) as usize];
         let c = self.compute(parent, list, hint, inline);
         let i = self.add(c.style, c.explicit);
+        if c.sees_viewport {
+            self.sized.set(i as usize);
+        }
         let asked = self.containers.set(c.asks);
         self.names.add(i, &c.names);
         self.cache_bytes += size_of::<(ResultKey, (u32, u32))>() + 8;
@@ -1099,7 +1124,16 @@ impl Styler {
         let (style, key) = self.pools.intern_inherited(style);
         let i = self.add_shared(style, key, self.explicit.get(other as usize));
         self.names.copy(i, other);
+        if self.sized.get(other as usize) {
+            self.sized.set(i as usize);
+        }
         i
+    }
+
+    /// The window has another size.
+    pub fn set_viewport(&mut self, viewport: (f32, f32)) {
+        self.viewport = viewport;
+        self.results = FastMap::default();
     }
 
     /// The styles of an element that only inherits something else than before:

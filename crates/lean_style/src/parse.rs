@@ -48,6 +48,8 @@ pub(crate) struct Cx<'a> {
     pub dependent: Cell<bool>,
     /// A length refers to `container`.
     pub measures: Cell<bool>,
+    /// A length refers to `viewport`.
+    pub sees_viewport: Cell<bool>,
     /// The font size derives from a keyword / from the parent's size.
     pub size_keyword: Cell<bool>,
     pub size_relative: Cell<bool>,
@@ -103,6 +105,7 @@ impl<'a> Cx<'a> {
             body_color: None,
             dependent: Cell::new(false),
             measures: Cell::new(false),
+            sees_viewport: Cell::new(false),
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
             channels: Cell::new(None),
@@ -202,6 +205,8 @@ impl<'a> Cx<'a> {
             } else {
                 return None;
             };
+            // Without a container, its units are those of the viewport.
+            self.sees_viewport.set(true);
             dep(base) / 100.0
         };
         Some(finite(v * factor))

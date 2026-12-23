@@ -28,6 +28,8 @@ pub struct StyleMap {
     /// By style index: whether a declaration inherited something that does
     /// not inherit by itself.
     pub(crate) explicit: Bits,
+    /// By style index: whether a length refers to the viewport.
+    pub(crate) sized: Bits,
     pub(crate) names: NamesUsed,
     /// Sorted by node index.
     pub(crate) pseudo: PageVec<PseudoStyles>,
@@ -228,6 +230,7 @@ impl StyleMap {
             style_bytes: self.styles.capacity() * 8
                 + self.styles.len() * (16 + size_of::<ComputedStyle>())
                 + self.explicit.bytes()
+                + self.sized.bytes()
                 + self.names.bytes(),
             other_bytes: self.pseudo.bytes()
                 + self.font_faces.capacity() * size_of::<FontFace>()

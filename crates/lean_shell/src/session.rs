@@ -1896,17 +1896,19 @@ impl<'a> PageSession<'a> {
         let possible = !self.engine.doc(too_deep);
         if possible {
             let scripted = self.view.borrow().computed;
+            let full = pending.all || pending.layout || self.view.borrow().layout.is_none();
             let changes = self.restyle(&pending, version);
             // New styles can bring backgrounds or show pictures that were
             // hidden, and new text can need another font.
-            let roots = self.engine.doc(|doc| self.places(doc, changes.as_deref()));
+            // Which picture is best can depend on the size of the window.
+            let known = changes.as_deref().filter(|_| !pending.size);
+            let roots = self.engine.doc(|doc| self.places(doc, known));
             if !roots.is_empty() {
                 self.find_assets(&roots);
             }
             let services = self.services.borrow();
             let v = &mut *self.view.borrow_mut();
             v.computed = false;
-            let full = pending.all || pending.layout || v.layout.is_none();
             self.engine.view(|doc, view| {
                 let defined = |n| view.is_some_and(|v| v.is_defined(n));
                 let sheets = services.sheets(&defined);
@@ -1917,8 +1919,11 @@ impl<'a> PageSession<'a> {
                         }
                         v.catch_up(doc, sheets);
                     }
-                    Some(changes) if !full => {
-                        if !changes.is_empty() {
+                    Some(mut changes) if !full => {
+                        if pending.size {
+                            changes.extend(v.arrived.drain(..).map(Change::Content));
+                        }
+                        if !changes.is_empty() || v.is_resized() {
                             v.update(doc, sheets, &changes);
                         }
                     }
@@ -2317,9 +2322,6 @@ impl<'a> PageSession<'a> {
             v.cx.device_pixel_ratio = to.device_pixel_ratio;
         }
         self.pending.size = true;
-        self.pending.layout = true;
-        self.pending.images = true;
-        self.view.borrow_mut().look.relayout();
         self.restate();
         self.call(&format!(
             "resized({},{},{})",

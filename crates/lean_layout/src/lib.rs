@@ -256,6 +256,15 @@ pub fn layout_document(
     lay_out(doc, styles, fonts, images, viewport, false).0
 }
 
+/// A size that can be computed with.
+fn clean(viewport: Size) -> Size {
+    let clean = |v: f32| match v.is_finite() {
+        true => v.clamp(0.0, 1e6),
+        false => 0.0,
+    };
+    Size::new(clean(viewport.width), clean(viewport.height))
+}
+
 /// [`layout_document`]; if there will be updates, what it found out about the
 /// boxes is worth keeping.
 pub(crate) fn lay_out(
@@ -266,14 +275,7 @@ pub(crate) fn lay_out(
     viewport: Size,
     keep: bool,
 ) -> (LayoutResult, engine::Memory) {
-    let clean = |v: f32| {
-        if v.is_finite() {
-            v.clamp(0.0, 1e6)
-        } else {
-            0.0
-        }
-    };
-    let viewport = Size::new(clean(viewport.width), clean(viewport.height));
+    let viewport = clean(viewport);
     let flat = styles.is_flat();
     let built = build::build(doc, styles, images);
     let mut tree = built.tree;
@@ -320,6 +322,11 @@ pub(crate) fn lay_out(
 }
 
 impl LayoutResult {
+    /// The viewport it was laid out for.
+    pub fn viewport(&self) -> Size {
+        self.viewport
+    }
+
     /// The scrollable size of the page, at least the viewport's.
     pub fn content_size(&self) -> Size {
         self.content
@@ -500,7 +507,24 @@ impl LayoutResult {
         images: &dyn ImageResolver,
         changes: &[Change],
     ) -> Updated {
-        update::update(self, doc, styles, fonts, images, changes)
+        update::update(self, doc, styles, fonts, images, changes, self.viewport)
+    }
+
+    /// [`update`](Self::update) for a viewport of another size: `changes` then
+    /// also has what [`StyleMap::restyle`] found for that. Only boxes whose
+    /// surroundings have another size than before, or percentages and the like
+    /// that refer to it, are laid out again. The first call for a page lays
+    /// all of it out.
+    pub fn resize(
+        &mut self,
+        doc: &Document,
+        styles: &StyleMap,
+        fonts: &FontContext,
+        images: &dyn ImageResolver,
+        viewport: Size,
+        changes: &[Change],
+    ) -> Updated {
+        update::update(self, doc, styles, fonts, images, changes, clean(viewport))
     }
 
     /// Drops what makes the next [`update`](Self::update) fast; the one after

@@ -155,7 +155,7 @@ impl View {
         match self.look.for_layout() {
             Some(mut changes) if self.layout.is_some() => {
                 changes.extend(self.arrived.drain(..).map(Change::Content));
-                if !changes.is_empty() {
+                if !changes.is_empty() || self.is_resized() {
                     self.update(doc, sheets, &changes);
                 }
             }
@@ -186,20 +186,32 @@ impl View {
         self.generation += 1;
     }
 
+    /// Whether the layout is for another size of the window.
+    pub fn is_resized(&self) -> bool {
+        self.layout.as_ref().is_some_and(|l| l.viewport() != self.viewport())
+    }
+
     /// Brings the layout up to date with changes to the document and its
-    /// styles.
+    /// styles, and with the size of the window.
     pub fn update(&mut self, doc: &Document, sheets: Sheets, changes: &[Change]) {
+        let (size, resized) = (self.viewport(), self.is_resized());
         let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else {
             return self.lay_out(doc, sheets);
         };
         self.arrived.clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().changed();
-        let updated = layout.update(doc, styles, fonts, &Resolver(&self.images, styles), changes);
+        let updated = layout.resize(doc, styles, fonts, &Resolver(&self.images, styles), size, changes);
         if let Some(why) = layout.rebuilt_because().filter(|_| updated == Updated::Rebuilt) {
             *self.rebuilt.entry(why).or_default() += 1;
         }
         let settled = settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
+        if resized {
+            self.scrolls.retain(|node, at| {
+                *at = layout.scroll_to(*node, *at);
+                *at != Point::new(0.0, 0.0)
+            });
+        }
         if updated != Updated::Nothing || settled {
             self.moved();
         }

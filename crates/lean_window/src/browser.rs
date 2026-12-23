@@ -447,9 +447,9 @@ pub struct Browser {
     showing: Showing,
     entered: Option<Entered>,
     returns: Vec<Return>,
-    /// When the window got a size that the page was not told yet, and one that
-    /// it was told but is not shown at yet.
-    resized: (Option<Instant>, Option<Instant>),
+    /// When the window got a size that the page was not told yet, and those
+    /// that it was told but is not shown at yet.
+    resized: (Option<Instant>, Vec<(Viewport, Instant)>),
     /// Times until it was, in ms.
     resizes: Vec<f32>,
     pressure: OsPressure,
@@ -543,7 +543,7 @@ impl Browser {
             showing: Showing::default(),
             entered: None,
             returns: Vec::new(),
-            resized: (None, None),
+            resized: (None, Vec::new()),
             resizes: Vec::new(),
             pressure,
             tend_at: Instant::now() + TEND,
@@ -889,7 +889,7 @@ impl Browser {
     }
 
     fn leave_tab(&mut self, now: Instant) {
-        self.resized = (None, None);
+        self.resized = (None, Vec::new());
         self.adopt_layout(self.active);
         self.take_picture();
         self.entered = None;
@@ -1141,7 +1141,8 @@ impl Browser {
                 if s.asked == s.info.viewport && s.asked != viewport {
                     s.asked = viewport;
                     s.page.send(Command::Resize(viewport));
-                    self.resized.1 = self.resized.0.take();
+                    let since = self.resized.0.take();
+                    self.resized.1.extend(since.map(|at| (viewport, at)));
                 }
             }
             if let Some(l) = self.tab().and_then(|t| t.loading.as_ref()).filter(|_| self.resize_at.is_none()) {
@@ -2366,8 +2367,11 @@ impl Browser {
 
     /// Records the times of the frame that [`draw`](Self::draw) composed.
     pub fn frame_done(&mut self, started: Instant, presented: Instant, period: Duration) {
-        if self.shown().is_some_and(|s| s.asked == s.info.viewport) {
-            if let Some(at) = self.resized.1.take().filter(|_| self.resizes.len() < 1000) {
+        // The window can have the next size by now.
+        let shown = self.shown().map(|s| s.info.viewport);
+        if let Some(i) = self.resized.1.iter().rposition(|r| Some(r.0) == shown) {
+            let at = self.resized.1.drain(..=i).next_back().map(|r| r.1);
+            if let Some(at) = at.filter(|_| self.resizes.len() < 1000) {
                 self.resizes.push(presented.saturating_duration_since(at).as_secs_f32() * 1000.0);
             }
         }
