@@ -33,7 +33,7 @@ pub(crate) fn document_base(doc: &Document, url: &Url) -> Url {
 
 /// What `collect_sheets` will ask for first: `<link rel=stylesheet>` hrefs and
 /// the `@import`s of inline `<style>`, with the same filters it applies.
-fn first_wave(page: &PageSecurity, doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Vec<SubresourceRequest> {
+pub(crate) fn first_wave(page: &PageSecurity, doc: &Document, base: &Url, cx: &StyleContext, quirks: bool) -> Vec<SubresourceRequest> {
     below(doc, doc.root()).flat_map(|id| sheets_of(Some(page), doc, id, base, cx, quirks)).collect()
 }
 

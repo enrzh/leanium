@@ -26,7 +26,7 @@ use lean_js::{
     JsRuntime, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
 use lean_layout::LayoutResult;
-use lean_net::{CacheMode, Client};
+use lean_net::Client;
 use lean_paint::{FontContext, Point};
 use lean_style::{ScopedSheets, SheetSet, StyleContext, StyleMap, Url};
 
@@ -1154,7 +1154,7 @@ impl<'a> Driver<'a> {
             js.fire_load();
             Ok(())
         });
-        self.security.set_cache_mode(CacheMode::Default);
+        self.security.end_load();
 
         let loaded = Instant::now();
         self.loaded = Some(loaded);

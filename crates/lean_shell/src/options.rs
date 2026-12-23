@@ -85,11 +85,16 @@ pub struct LoadOptions {
 impl LoadOptions {
     /// The same for the parts of the document.
     pub(crate) fn cache_mode_of_parts(&self) -> CacheMode {
-        match self.cache_mode {
-            CacheMode::NoCache => CacheMode::Default,
-            CacheMode::OnlyIfCached => CacheMode::ForceCache,
-            mode => mode,
-        }
+        cache_mode_of_parts(self.cache_mode)
+    }
+}
+
+/// How the parts of a document that is loaded like this use the cache.
+pub(crate) fn cache_mode_of_parts(document: CacheMode) -> CacheMode {
+    match document {
+        CacheMode::NoCache => CacheMode::Default,
+        CacheMode::OnlyIfCached => CacheMode::ForceCache,
+        mode => mode,
     }
 }
 

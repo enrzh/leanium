@@ -10,7 +10,7 @@ use lean_net::{AddressSpace, CacheMode, CancelHandle, Client, Response};
 use lean_style::Url;
 
 use crate::pool::Wake;
-use crate::security::{fetch_document, Embedding, Initiator, Piece};
+use crate::security::{fetch_document, Ahead, Embedding, Initiator, Piece};
 
 /// The encoding may be declared in this many bytes.
 const PRESCAN: usize = 1024;
@@ -42,6 +42,8 @@ pub(crate) struct Ask<'a> {
     pub timeout: Duration,
     pub max_bytes: usize,
     pub cache_mode: CacheMode,
+    /// Takes what the server announces before it answers.
+    pub ahead: Ahead,
 }
 
 /// The body of a document whose head is here. Dropping it ends the request.
@@ -64,7 +66,7 @@ impl Incoming {
         let (client, theirs) = (client.clone(), wake.clone());
         let (url, initiator, post) = (ask.url.clone(), ask.initiator.cloned(), ask.post.map(<[u8]>::to_vec));
         let limits = (ask.timeout, ask.max_bytes, ask.cache_mode);
-        let (frame, cancel) = (ask.frame.cloned(), ask.cancel);
+        let (frame, cancel, ahead) = (ask.frame.cloned(), ask.cancel, ask.ahead);
         let theirs_to_end = cancel.clone();
         let thread = std::thread::spawn(move || {
             let send = |m| {
@@ -78,7 +80,7 @@ impl Incoming {
                     Piece::Data(data) => Message::Data(data.to_vec()),
                 })
             };
-            let end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_deref(), limits, &theirs_to_end, &mut sink);
+            let end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_deref(), limits, &theirs_to_end, &ahead, &mut sink);
             send(Message::End(end));
         });
         match messages.recv() {

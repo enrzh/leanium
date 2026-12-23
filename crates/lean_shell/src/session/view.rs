@@ -17,6 +17,7 @@ use lean_style::{
     compute_styles_with, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap,
 };
 
+use super::glide::Glides;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::computed_value;
 use crate::incremental::Look;
@@ -106,6 +107,8 @@ pub(crate) struct View {
     pub scrolls: HashMap<NodeId, Point>,
     /// Counts layouts.
     pub generation: u64,
+    /// The same for the places and sizes of boxes alone.
+    pub geometry: u64,
     /// Why the whole page was laid out, with counts.
     pub rebuilt: BTreeMap<&'static str, usize>,
     /// The versions of the document that styles and layout belong to. `None`
@@ -127,6 +130,8 @@ pub(crate) struct View {
     pub scroll: (f32, f32),
     /// A script has scrolled the page, which the browser does not know yet.
     pub page_moved: bool,
+    /// What scrolls bit by bit.
+    pub(super) glides: Glides,
     /// What was scrolled by script since the last frame, which fires `scroll`:
     /// elements, or `None` for the page.
     pub scrolled: Vec<Option<NodeId>>,
@@ -207,6 +212,7 @@ impl View {
             self.old = old;
         }
         self.generation += 1;
+        self.geometry += 1;
     }
 
     /// Whether the layout is for another size of the window.
@@ -236,13 +242,21 @@ impl View {
                 *at != Point::new(0.0, 0.0)
             });
         }
-        if updated != Updated::Nothing || settled {
+        if updated > Updated::Repainted || settled {
             self.moved();
+        } else if updated == Updated::Repainted {
+            self.repainted();
         }
     }
 
     /// The layout looks different now, without being a new one.
     fn moved(&mut self) {
+        self.geometry += 1;
+        self.repainted();
+    }
+
+    /// The same if every box is where it was.
+    fn repainted(&mut self) {
         self.old = None;
         self.edited = true;
         self.generation += 1;
@@ -548,15 +562,17 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.scroll_box(node))
     }
 
-    // All scrolling is done at once.
-    fn scroll_to(&mut self, dom: &DomView, node: Option<NodeId>, to: [f64; 2], _: ScrollBehavior) {
+    // `scroll-behavior` is not among the styles, so `Auto` means at once.
+    fn scroll_to(&mut self, dom: &DomView, node: Option<NodeId>, to: [f64; 2], how: ScrollBehavior) {
         self.update(dom, true);
-        self.view.borrow_mut().scroll(dom.document, node, to);
+        let smooth = how == ScrollBehavior::Smooth;
+        self.view.borrow_mut().scroll_how(smooth, |v| v.scroll(dom.document, node, to));
     }
 
     fn scroll_into_view(&mut self, dom: &DomView, node: NodeId, how: ScrollIntoView) {
         self.update(dom, true);
-        self.view.borrow_mut().show(dom.document, node, how);
+        let smooth = how.behavior == ScrollBehavior::Smooth;
+        self.view.borrow_mut().scroll_how(smooth, |v| v.show(dom.document, node, how));
     }
 
     fn idle_time(&mut self) -> f64 {

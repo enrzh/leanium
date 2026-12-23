@@ -115,6 +115,17 @@ fn answer(stream: &mut (impl Read + Write), scheme: &str, handler: &Handler, log
     seen.body = String::from_utf8_lossy(&buf[end..]).into_owned();
     log.lock().unwrap().push(seen.clone());
     let (status, extra, body) = handler(&seen);
+    // What comes before a line of its own is said early.
+    let extra = match extra.split_once("\n--\n") {
+        Some((early, rest)) => {
+            let early: String = early.lines().map(|l| format!("{l}\r\n")).collect();
+            let _ = write!(stream, "HTTP/1.1 103 Early Hints\r\n{early}\r\n");
+            let _ = stream.flush();
+            std::thread::sleep(Duration::from_millis(200));
+            rest.to_owned()
+        }
+        None => extra,
+    };
     let extra: String = extra.trim().lines().map(|l| format!("{}\r\n", l.trim())).collect();
     let _ = write!(stream, "HTTP/1.1 {status} X\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
 }
@@ -1591,4 +1602,39 @@ fn frames_of_secure_pages_are_secure() {
         assert!(p.eval("heard.join('; ')").contains("https://a.test true"));
     });
     assert!(secure.urls().contains(&"GET https://a.test/in".to_owned()));
+}
+
+// ----- Early Hints -----
+
+#[test]
+fn what_is_announced_early_is_here_early() {
+    let links = "link: </own.js>; rel=preload; as=script, <http://b.test/b.css>; rel=preload; as=style\n\
+        link: <http://b.test/unused.css>; rel=preload; as=style, <http://inside.test/i.js>; rel=preload; as=script\n\
+        link: </refused.js>; rel=preload; as=script, <http://c.test/no.js>; rel=preload; as=script\n\
+        content-security-policy: script-src 'self' inside.test";
+    let page = "<body><script>document.cookie = 'late=1'</script><link rel=stylesheet href=http://b.test/b.css><script src=/own.js></script>
+        <script src=/refused.js></script>";
+    let first = Arc::new(Mutex::new(Vec::new()));
+    let order = first.clone();
+    let start = Instant::now();
+    let w = world(move |r| {
+        order.lock().unwrap().push((r.url.clone(), start.elapsed()));
+        match r.url.rsplit('/').next() {
+            // The rules of the document are stricter than those of the hint.
+            Some("") => html(&format!("{links}\n--\ncontent-type: text/html\ncontent-security-policy: script-src 'unsafe-inline' a.test/own.js"), page),
+            Some(f) if f.ends_with("css") => open_to_all("text/css", "body { color: rgb(1, 2, 3) }"),
+            _ => open_to_all("text/javascript", "window.ran = (window.ran ?? '') + document.currentScript.src"),
+        }
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        assert_eq!(p.eval("window.ran + getComputedStyle(document.body).color"), "http://a.test/own.jsrgb(1, 2, 3)");
+        assert!(p.warned("refused.js"));
+    });
+    let urls = w.outside.urls();
+    let want = ["http://a.test/", "http://a.test/own.js", "http://a.test/refused.js", "http://b.test/b.css", "http://b.test/unused.css"];
+    assert_eq!(urls, want.map(|u| format!("GET {u}")), "each once");
+    assert!(w.inside.take().is_empty());
+    let first = first.lock().unwrap();
+    let at = |url: &str| first.iter().find(|(u, _)| u == url).unwrap().1;
+    assert!(at("http://a.test/own.js") < at("http://a.test/") + Duration::from_millis(150), "{first:?}");
 }

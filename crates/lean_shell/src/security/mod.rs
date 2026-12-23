@@ -55,6 +55,7 @@
 //! server on 127.0.0.1 say so to the network client
 //! ([`lean_net::ClientConfig::test_address_spaces`]).
 
+mod ahead;
 mod csp;
 mod fetch;
 mod frame;
@@ -71,6 +72,7 @@ pub use fetch::{
 };
 pub use integrity::integrity_matches;
 pub use navigate::{FormRules, Initiator};
+pub(crate) use ahead::Ahead;
 pub(crate) use frame::Embedding;
 pub(crate) use fetch::{preconnect, stream_subresource, Carriage, Part};
 pub(crate) use navigate::{fetch_document, Piece};

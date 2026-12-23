@@ -6,6 +6,7 @@ use lean_dom::{atoms as a, Document, Namespace, NodeId};
 use lean_net::{AddressSpace, CacheMode};
 use lean_style::Url;
 
+use super::ahead::Ahead;
 use super::csp::{CspSubject, CspUse, Policy};
 use super::fetch::{Preflights, SubresourceRequest};
 use super::frame::Framing;
@@ -43,6 +44,8 @@ struct Shared {
     script: Mutex<ScriptTables>,
     /// How requests use the cache unless script says so, while the page loads.
     cache: Mutex<CacheMode>,
+    /// What the server has announced before the document came.
+    ahead: Mutex<Ahead>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -117,6 +120,21 @@ impl PageSecurity {
     /// Has the requests of the page use the cache like this from now on.
     pub(crate) fn set_cache_mode(&self, mode: CacheMode) {
         *lock(&self.shared.cache) = mode;
+    }
+
+    /// Has the page use what was sent for before it was here.
+    pub(crate) fn set_ahead(&self, ahead: Ahead) {
+        *lock(&self.shared.ahead) = ahead;
+    }
+
+    pub(super) fn ahead(&self) -> Ahead {
+        lock(&self.shared.ahead).clone()
+    }
+
+    /// The `load` event was fired: what the page asks for now is not part of it.
+    pub(crate) fn end_load(&self) {
+        self.set_cache_mode(CacheMode::Default);
+        self.ahead().clear();
     }
 
     pub(super) fn cache_mode(&self) -> CacheMode {

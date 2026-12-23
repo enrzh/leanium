@@ -838,3 +838,69 @@ fn typing_stays_cheap_for_pages_with_scripts() {
         assert_eq!(p.eval("i.value"), "abcd");
     });
 }
+
+/// Sheets for another window are fetched when it has that size.
+#[test]
+fn media_sheets_after_a_resize() {
+    let html = "<link rel=stylesheet media='(max-width:500px)' href='data:text/css,@import%20url(\"data:text/css,.b%7Bdisplay:none%7D\");.a%7Bdisplay:none%7D'>
+        <link rel=stylesheet media=print href='data:text/css,.c%7Bdisplay:none%7D'><p class=a>first<p class=b>second<p class=c>third";
+    for script in ["", "<script>1</script>"] {
+        with(&format!("{html}{script}"), |p| {
+            assert!(p.shows("first") && p.shows("second"));
+            for (width, small) in [(400.0, true), (700.0, false), (300.0, true)] {
+                p.send(Command::Resize(Viewport { width, height: 400.0, device_pixel_ratio: 1.0 }));
+                let end = Instant::now() + Duration::from_secs(3);
+                while p.shows("second") == small && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(2));
+                    p.settle();
+                }
+                assert_eq!((p.shows("first"), p.shows("second"), p.shows("third")), (!small, !small, true), "{width}");
+            }
+        });
+    }
+}
+
+#[test]
+fn smooth_scrolling_takes_time() {
+    let html = "<body style='margin:0'><div id=box style='height:100px;overflow:auto'><div style='height:1000px'></div></div>
+        <div style='height:3000px'></div><p id=p>p</p><script>let n = 0; onscroll = () => n++; box.onscroll = () => n++</script>";
+    with(html, |p| {
+        let steps = |p: &mut Page| {
+            let mut all = Vec::new();
+            let end = Instant::now() + Duration::from_secs(3);
+            while p.s.wants_animation() && Instant::now() < end {
+                p.s.animate();
+                p.s.refresh();
+                for u in p.s.take_updates() {
+                    if let Update::ScrollTo(x, y) = u {
+                        all.push(y);
+                        // As the browser does.
+                        p.s.command(Command::Scroll(x, y), Instant::now());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            all
+        };
+        assert_eq!(p.eval("scrollTo({ top: 900, behavior: 'smooth' }); scrollY"), "0");
+        let all = steps(p);
+        assert!(all.len() > 10 && all.is_sorted() && all[1] < 500.0 && all.last() == Some(&900.0), "{all:?}");
+        assert!(p.eval("n").parse::<i32>().unwrap() > 10);
+        assert_eq!(p.eval("scrollTo({ top: 0, behavior: 'instant' }); scrollY"), "0");
+        steps(p);
+        // An element, and one that is brought into view.
+        assert_eq!(p.eval("box.scrollTo({ top: 500, behavior: 'smooth' }); p.scrollIntoView({ behavior: 'smooth' }); box.scrollTop + scrollY"), "0");
+        let all = steps(p);
+        assert_eq!(p.eval("box.scrollTop"), "500");
+        assert!(all.len() > 10 && *all.last().unwrap() > 2000.0, "{all:?}");
+        // The user comes first, and so does another call.
+        p.eval("scrollTo({ top: 0, behavior: 'smooth' })");
+        p.s.animate();
+        p.send(Command::Scroll(0.0, 1234.0));
+        steps(p);
+        assert_eq!(p.eval("scrollY"), "1234");
+        p.eval("scrollTo({ top: 0, behavior: 'smooth' }); scrollTo(0, 50)");
+        steps(p);
+        assert_eq!(p.eval("scrollY"), "50");
+    });
+}

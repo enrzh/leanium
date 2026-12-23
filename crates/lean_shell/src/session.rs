@@ -27,10 +27,12 @@ mod edit;
 mod forms;
 mod frames;
 mod freeze;
+mod glide;
 mod hit;
 mod input;
 pub(crate) use input::content_box;
 mod keys;
+mod sheets;
 pub(crate) mod view;
 
 use std::cell::RefCell;
@@ -73,7 +75,7 @@ use crate::scripts::live::Live;
 use crate::scripts::loading::{Advance, Loading, Start};
 use crate::scripts::{DriverInput, Step};
 use crate::security::{
-    Embedding, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
+    Ahead, Embedding, Initiator, PageSecurity, Policy, ReferrerPolicy, ScriptContext, SubresourceRequest,
 };
 use crate::shadow::{above, around, below, is_connected as connected, walk_shown};
 use crate::svg::Drawings;
@@ -392,6 +394,7 @@ impl Arrived {
         }
         let load = &options.load;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };
+        let ahead = Ahead::default();
         let ask = Ask {
             url: &url,
             initiator: load.initiator.as_ref(),
@@ -401,6 +404,7 @@ impl Arrived {
             timeout: load.overall_deadline,
             max_bytes: load.max_document_bytes,
             cache_mode: load.cache_mode,
+            ahead: ahead.clone(),
         };
         let (response, space, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
         incoming.check(response.charset.as_deref()).map_err(failed)?;
@@ -410,6 +414,7 @@ impl Arrived {
             None => PageSecurity::new(&url, &response.headers, space),
         };
         security.set_cache_mode(load.cache_mode_of_parts());
+        security.set_ahead(ahead);
         Ok(Arrived {
             security,
             url,
@@ -730,13 +735,14 @@ struct Assets {
     lazy: Vec<(NodeId, SubresourceRequest)>,
     /// Fonts that were sent for before a rule asked for them.
     early: EarlyFonts,
+    sheets: sheets::LateSheets,
     /// The first frame is on screen.
     shown: bool,
 }
 
 impl Assets {
     fn waiting(&self) -> bool {
-        self.in_flight > 0 || !self.fonts.is_empty()
+        self.in_flight > 0 || !self.fonts.is_empty() || self.sheets.waiting()
     }
 }
 
@@ -885,6 +891,7 @@ impl<'a> PageSession<'a> {
             edited: false,
             scrolls: HashMap::new(),
             generation: 0,
+            geometry: 0,
             rebuilt: Default::default(),
             style_version: None,
             layout_version: None,
@@ -905,6 +912,7 @@ impl<'a> PageSession<'a> {
             secret: random_name(),
             messages: Vec::new(),
             page_moved: false,
+            glides: glide::Glides::new(visible),
             scrolled: Vec::new(),
             index: RefCell::default(),
             framed_at: None,
@@ -1387,7 +1395,7 @@ impl<'a> PageSession<'a> {
     pub fn wants_animation(&self) -> bool {
         match &self.engine {
             Engine::Live(l) => {
-                self.visible && !self.parked && (l.wants_frame() || !self.view.borrow().scrolled.is_empty() || self.wants_observers())
+                self.visible && !self.parked && (l.wants_frame() || self.view.borrow().scrolls_on() || self.wants_observers())
             }
             Engine::Still(_) => false,
         }
@@ -1395,7 +1403,7 @@ impl<'a> PageSession<'a> {
 
     fn place(&self) -> (u64, (f32, f32)) {
         let v = self.view.borrow();
-        (v.generation, v.scroll)
+        (v.geometry, v.scroll)
     }
 
     /// Whether observers of the layout may have to hear something. While a
@@ -1678,12 +1686,22 @@ impl<'a> PageSession<'a> {
         if !self.wants_animation() {
             return;
         }
-        self.view.borrow_mut().framed_at = Some(Instant::now());
+        {
+            let v = &mut *self.view.borrow_mut();
+            let now = Instant::now();
+            v.framed_at = Some(now);
+            v.glide(now);
+        }
+        self.page_moved();
         self.tell_scrolled();
         if let Engine::Live(l) = &mut self.engine {
             l.animation_frame();
         }
         self.after_script();
+        if self.wants_observers() {
+            // The layout is due anyway, and may be no news to them.
+            self.refresh();
+        }
         if self.wants_observers() {
             if let Engine::Live(l) = &mut self.engine {
                 l.deliver_layout();
@@ -2115,6 +2133,7 @@ impl<'a> PageSession<'a> {
                 self.restate();
             }
         }
+        self.find_sheets();
         self.place_frames();
         if let Some(node) = self.show.take() {
             self.scroll_into_view(node, ScrollAlign::Nearest);
@@ -2131,7 +2150,7 @@ impl<'a> PageSession<'a> {
         let look = live || !std::mem::replace(&mut self.sheets_done, self.loading.is_none());
         let done = self.sheets_done && !live;
         self.engine.view(|doc, view| {
-            let sheets_changed = (look || pending.size) && services.refresh_sheets(&v.cx, doc);
+            let sheets_changed = (look || pending.size || pending.sheets) && services.refresh_sheets(&v.cx, doc);
             // Scripts had this computed, perhaps before the last change.
             let stale = version.is_none() || v.style_version != version || sheets_changed;
             let changes = &pending.changes;
@@ -2381,7 +2400,7 @@ impl<'a> PageSession<'a> {
 
     /// Takes what has arrived. Returns whether there was anything.
     fn receive_assets(&mut self, wait: Duration) -> bool {
-        let mut any = false;
+        let mut any = self.receive_sheets();
         let mut wait = wait;
         while let Some((asset, result)) = self.assets.fetcher.as_ref().and_then(|p| p.next(wait)) {
             wait = Duration::ZERO;
@@ -2487,6 +2506,7 @@ impl<'a> PageSession<'a> {
             v.cx.device_pixel_ratio = to.device_pixel_ratio;
         }
         self.pending.size = true;
+        self.assets.sheets.check = true;
         self.restate();
         self.call(&format!(
             "resized({},{},{})",
@@ -2514,6 +2534,11 @@ impl<'a> PageSession<'a> {
     }
 
     fn scrolled(&mut self, x: f32, y: f32) {
+        if self.view.borrow_mut().glides.is_echo(x, y) {
+            // The page is further already.
+            self.load_near();
+            return self.place_frames();
+        }
         let old = std::mem::replace(&mut self.view.borrow_mut().scroll, (x, y));
         self.load_near();
         self.place_frames();
@@ -2531,6 +2556,7 @@ impl<'a> PageSession<'a> {
             return;
         }
         self.visible = on;
+        self.view.borrow_mut().glides.allowed = on;
         self.frozen = false;
         self.hidden_since = now;
         self.set_activity(if on && !self.parked { Activity::Active } else { self.hidden_activity() });

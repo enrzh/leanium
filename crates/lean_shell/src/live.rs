@@ -203,7 +203,7 @@ impl<'a> Live<'a> {
         if self.course.is_none() && !self.loaded && !self.d.pending_before_load() {
             self.loaded = true;
             self.run(|js| js.fire_load());
-            self.d.security.set_cache_mode(CacheMode::Default);
+            self.d.security.end_load();
             self.code = self.d.services.borrow().code.is_some().then(|| Instant::now() + CODE_AFTER);
         }
         if self.code.is_some_and(|at| at <= now) {

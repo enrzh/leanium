@@ -256,6 +256,22 @@ pub(crate) fn preconnect(client: &Client, page: &PageSecurity, url: &Url) {
     client.preconnect_for(url.as_str(), Some(&page.cache_site()), AddressPolicy::AtLeast(page.space));
 }
 
+/// Which answers from the cache a request may get.
+fn partition(page: &PageSecurity, cors_for: Option<&str>, include: bool) -> String {
+    format!("{}|{}|{include}", page.cache_site(), cors_for.unwrap_or("-"))
+}
+
+impl PageSecurity {
+    /// The one of the first request for something that is on the web.
+    pub(super) fn partition_of(&self, request: &SubresourceRequest) -> String {
+        let same = self.origin.is_origin_of(&request.url);
+        let origin = self.origin.to_string();
+        let include = request.credentials == Credentials::Include || request.credentials == Credentials::SameOrigin && same;
+        let cors = request.mode == RequestMode::Cors && !same;
+        partition(self, cors.then_some(origin.as_str()), include)
+    }
+}
+
 enum Failure {
     /// A rule forbids it.
     Refused(String),
@@ -476,8 +492,8 @@ fn run(
         };
         req.addresses = AddressPolicy::AtLeast(page.space);
         // A copy fetched for one site, origin or credentials mode is not for another.
-        let asker = if cors { origin.as_str() } else { "-" };
-        req.cache_partition = Some(format!("{}|{asker}|{include}", page.cache_site()));
+        let partition = partition(page, cors.then_some(origin.as_str()), include);
+        req.cache_partition = Some(partition.clone());
         // Nobody finds what is kept for an origin that ends with the page.
         req.disk_cache = !own.is_opaque();
         req.cache_mode = cache_mode;
@@ -518,7 +534,12 @@ fn run(
         };
         let (response, verdict) = match sink.as_deref_mut().filter(|_| !checks_integrity(request)) {
             None => {
-                let response = client.fetch(&req)?;
+                let plain = redirects == 0 && method == "GET" && request.headers.is_empty();
+                let early = plain.then(|| page.ahead().take(url.as_str(), &partition, left)).flatten();
+                let response = match early {
+                    Some(response) => response,
+                    None => client.fetch(&req)?,
+                };
                 let verdict = judge(&response)?;
                 (response, verdict)
             }
