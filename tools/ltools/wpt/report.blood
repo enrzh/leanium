@@ -1,0 +1,285 @@
+namespace ltools.wpt
+
+// From results.json to the summary, and the difference of two of them.
+
+/// Results of one directory. A page whose harness did not end well counts as one more failed subtest, so
+/// that what never ran lowers the share.
+struct Tally {
+    root: str
+    tests: u64
+    /// Tests in which everything passed.
+    clean: u64
+    subtests: u64
+    passed: u64
+    timeouts: u64
+    crashes: u64
+    skipped: u64
+    causes: Map<str, Cause>
+    /// Reftests by topic: how many there are, how many failed.
+    areas: Map<str, (u64, u64)>
+}
+
+/// Failures with the same message, numbers and strings aside.
+struct Cause {
+    subtests: u64
+    tests: u64
+    last: str
+    message: str
+    example: str
+}
+
+priv fn root_of(roots: Vec<str>, url: str) -> str {
+    let best = ""
+    for r in roots {
+        if url.starts_with(r) && r.len() > best.len() { best = r.clone() }
+    }
+    best
+}
+
+/// `assert_equals: x expected "a" but got 3` and the like without what differs from test to test.
+pub fn cause_of(message: str) -> str {
+    let line = std.text.lines(message)
+    if line.len() == 0 { return "(no message)" }
+    let text = line[0].clone()
+    let d: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '"' {
+            let end = i + 1
+            while end < d.len() && d[end] != '"' { end += if d[end] == '\\' { 2 } else { 1 } }
+            out.push_str("\"…\"")
+            i = end + 1
+            continue
+        }
+        if d[i] >= '0' && d[i] <= '9' && (i == 0 || !is_letter(d[i - 1])) {
+            while i < d.len() && ((d[i] >= '0' && d[i] <= '9') || d[i] == '.') { i += 1 }
+            out.push_byte('N')
+            continue
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    ltools.js.head(out.into_str_lossy(), 200)
+}
+
+/// The topic of a reftest: its directory below `root`, or the first two words of its name.
+pub fn area_of(root: str, url: str) -> str {
+    let rest = if url.len() > root.len() + 1 { url[root.len() + 1..].clone() } else { url.clone() }
+    if rest.contains("/") { return "${std.text.split(rest, "/")[0]}/" }
+    let words = std.text.split(std.text.split(rest, ".")[0], "-")
+    if words.len() > 2 { "${words[0]}-${words[1]}-*" } else { "${words[0]}*" }
+}
+
+priv fn Tally.blame(mut t: Tally, message: str, url: str) {
+    let key = cause_of(message)
+    let c = t.causes.remove(key) ?? Cause { subtests: 0, tests: 0, last: "", message: message.clone(), example: url.clone() }
+    c.subtests += 1
+    if c.last != url {
+        c.tests += 1
+        c.last = url.clone()
+    }
+    t.causes.insert(key, move c)
+}
+
+priv fn row_text(row: std.json.Value, k: u64) -> str from {} { item_text(row, k) }
+
+priv fn tally(v: std.json.Value) -> Vec<Tally> {
+    let roots = ltools.js.texts(v, "meta.roots")
+    let out: Vec<Tally> = [Tally { root: r.clone(), tests: 0, clean: 0, subtests: 0, passed: 0, timeouts: 0, crashes: 0, skipped: 0, causes: Map.new(), areas: Map.new() } for r in roots]
+    if ltools.js.at(v, "skipped") is .Some(list) {
+        for k in 0..list.len() {
+            let .Some(s) = list.at_view(k) else { continue }
+            let root = root_of(roots, item_text(s, 0))
+            for t in mut out { if t.root == root { t.skipped += 1 } }
+        }
+    }
+    if ltools.js.at(v, "tests") is .Some(list) {
+        for k in 0..list.len() {
+            let .Some(r) = list.at_view(k) else { continue }
+            let url = ltools.js.text(r, "test") ?? ""
+            let root = root_of(roots, url)
+            for t in mut out { if t.root == root { t.count(r, url) } }
+        }
+    }
+    out
+}
+
+priv fn Tally.count(mut t: Tally, r: std.json.Value, url: str) {
+    let status = ltools.js.text(r, "status") ?? ""
+    let message = ltools.js.text(r, "message") ?? ""
+    let is_reftest = ltools.js.text(r, "type") == .Some("reftest")
+    let good = status == "OK" || status == "PASS"
+    t.tests += 1
+    if status == "TIMEOUT" { t.timeouts += 1 }
+    if status == "CRASH" { t.crashes += 1 }
+    let bad: u64 = 0
+    if ltools.js.at(r, "subtests") is .Some(rows) {
+        for k in 0..rows.len() {
+            let .Some(row) = rows.at_view(k) else { continue }
+            t.subtests += 1
+            if row_text(row, 1) == "PASS" {
+                t.passed += 1
+                continue
+            }
+            bad += 1
+            let s = row_text(row, 1)
+            t.blame(if s == "FAIL" { row_text(row, 2) } else { "$s of a subtest" }, url)
+        }
+    }
+    if !good || !ltools.js.has(r, "subtests") {
+        t.subtests += 1
+        if good { t.passed += 1 } else {
+            bad += 1
+            // equal messages would only say that pictures differ
+            if !is_reftest || status != "FAIL" { t.blame(if message.len() == 0 { "$status: a test of the page did not end" } else { "$status: $message" }, url) }
+        }
+    }
+    if is_reftest {
+        let area = area_of(t.root, url)
+        let n = t.areas.remove(area) ?? (0, 0)
+        t.areas.insert(area, (n.0 + 1, n.1 + if good { 0 } else { 1 }))
+    }
+    if bad == 0 && good { t.clean += 1 }
+}
+
+priv fn share(part: u64, whole: u64) -> str { if whole == 0 { "" } else { ltools.js.fixed(100.0 * part.to_f64() / whole.to_f64(), 1) } }
+
+/// Text from a test as inline code in a table or list.
+priv fn quoted(text: str) -> str { "`${ltools.js.head(text.replace("\n", " ").replace("`", "'").replace("|", "¦"), 220)}`" }
+
+/// One line per directory.
+pub fn table(v: std.json.Value) -> str { table_of(tally(v)) }
+
+priv fn table_of(tallies: Vec<Tally>) -> str {
+    let out = "| Directory | Tests | all passed | Subtests | passed | % | Timeouts | Crashes | not run |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+    let sum: [u64; 7] = [0, 0, 0, 0, 0, 0, 0]
+    for t in tallies {
+        out.push("| ${t.root} | ${t.tests} | ${t.clean} | ${t.subtests} | ${t.passed} | ${share(t.passed, t.subtests)} | ${t.timeouts} | ${t.crashes} | ${t.skipped} |\n")
+        let row = [t.tests, t.clean, t.subtests, t.passed, t.timeouts, t.crashes, t.skipped]
+        for k in 0..7u64 { sum[k] += row[k] }
+    }
+    out.push("| **all** | ${sum[0]} | ${sum[1]} | ${sum[2]} | ${sum[3]} | ${share(sum[3], sum[2])} | ${sum[4]} | ${sum[5]} | ${sum[6]} |\n")
+    out
+}
+
+const TOP: u64 = 5
+
+pub fn markdown(v: std.json.Value) -> str {
+    let tallies = tally(v)
+    let out = "# Web Platform Tests\n\n"
+    out.push("${ltools.js.text(v, "meta.date") ?? ""}, WPT ${ltools.js.head(ltools.js.text(v, "meta.wpt_revision") ?? "", 10)}, Leanium binary ${ltools.js.text(v, "meta.leanium_xxh64") ?? ""}, macOS ${ltools.js.text(v, "meta.macos") ?? ""}.\n")
+    out.push("A page whose harness did not end well counts as one more failed subtest; a reftest or crash test is one subtest.\n\n")
+    out.push(table_of(tallies))
+    out.push("\n## Not run\n\n")
+    let why: Map<str, u64> = Map.new()
+    if ltools.js.at(v, "skipped") is .Some(list) {
+        for k in 0..list.len() {
+            if list.at_view(k) is .Some(s) { why.insert(item_text(s, 1), (why.get(item_text(s, 1)) ?? 0) + 1) }
+        }
+    }
+    why.for_each { reason, n => out.push("- $n: $reason\n") }
+    out.push("\n## Causes\n\nMost frequent first, by the number of tests with it. Numbers and strings that differ are one cause; the text is that of its first test.\n")
+    for t in tallies {
+        if t.clean == t.tests { continue }
+        out.push("\n### ${t.root}\n\n")
+        let causes: Vec<(u64, u64, str)> = []
+        t.causes.for_each { _, c => causes.push((c.tests, c.subtests, "${quoted(c.message)}, as in ${quoted(c.example)}")) }
+        causes.sort_by({ (a: (u64, u64, str), b: (u64, u64, str)) -> Ordering => if a.0 != b.0 { b.0.cmp(a.0) } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } })
+        for k in 0..std.num.min(TOP, causes.len()) {
+            out.push("${k + 1}. ${causes[k].0} tests, ${causes[k].1} subtests: ${causes[k].2}\n")
+        }
+        let areas: Vec<(u64, u64, str)> = []
+        t.areas.for_each { name, n => if n.1 > 0 { areas.push((n.1, n.0, name.clone())) } }
+        areas.sort_by({ (a: (u64, u64, str), b: (u64, u64, str)) -> Ordering => if a.0 != b.0 { b.0.cmp(a.0) } else { a.2.cmp(b.2) } })
+        if areas.len() > 0 {
+            let parts = [ "`${areas[k].2}` ${areas[k].0} of ${areas[k].1}" for k in 0..std.num.min(TOP * 2, areas.len()) ]
+            out.push("\nReftests that fail, by topic: ${std.text.join(parts, ", ")}.\n")
+        }
+    }
+    out
+}
+
+// ----------------------------------------------------------------- compare
+
+/// What changed from one run to another; every entry is a line for the reader.
+pub struct Comparison {
+    pub worse: Vec<str>
+    pub better: Vec<str>
+    /// Tests that are in one of the two only.
+    pub only_a: u64
+    pub only_b: u64
+    pub both: u64
+}
+
+/// The status and, under `"name"`, of each subtest. The key of the page itself is empty.
+priv fn states(r: std.json.Value) -> Map<str, (bool, str)> {
+    let out: Map<str, (bool, str)> = Map.new()
+    let status = ltools.js.text(r, "status") ?? ""
+    out.insert("", (status == "OK" || status == "PASS", "$status ${ltools.js.text(r, "message") ?? ""}"))
+    if ltools.js.at(r, "subtests") is .Some(rows) {
+        for k in 0..rows.len() {
+            if rows.at_view(k) is .Some(row) { out.insert("\"${item_text(row, 0)}\"", (item_text(row, 1) == "PASS", "${item_text(row, 1)} ${item_text(row, 2)}")) }
+        }
+    }
+    out
+}
+
+priv fn places(v: std.json.Value) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    if ltools.js.at(v, "tests") is .Some(list) {
+        for k in 0..list.len() {
+            if list.at_view(k) is .Some(r) { out.insert(ltools.js.text(r, "test") ?? "", k) }
+        }
+    }
+    out
+}
+
+priv fn change_line(url: str, name: str, now: str) -> str {
+    let text = std.text.trim(ltools.js.head(now.replace("\n", " "), 200))
+    if name.len() == 0 { "$url  $text" } else { "$url  $name  $text" }
+}
+
+/// A subtest that passed and is missing now is worse, too; one that is new and fails is not.
+pub fn compare(a: std.json.Value, b: std.json.Value) -> Comparison {
+    let c = Comparison { worse: [], better: [], only_a: 0, only_b: 0, both: 0 }
+    let there = places(b)
+    let .Some(old) = ltools.js.at(a, "tests") else { return c }
+    let .Some(new) = ltools.js.at(b, "tests") else { return c }
+    for k in 0..old.len() {
+        let .Some(r) = old.at_view(k) else { continue }
+        let url = ltools.js.text(r, "test") ?? ""
+        let .Some(at) = there.lookup(url) else {
+            c.only_a += 1
+            continue
+        }
+        c.both += 1
+        let .Some(s) = new.at_view(at) else { continue }
+        let was = states(r)
+        let is_now = states(s)
+        for name in was.keys_view() {
+            let one = was.get(name) ?? (false, "")
+            let two = is_now.get(name) ?? (false, "is not there any more")
+            if one.0 && !two.0 { c.worse.push(change_line(url, name, two.1)) }
+            if !one.0 && two.0 { c.better.push(change_line(url, name, two.1)) }
+        }
+        for name in is_now.keys_view() {
+            if !was.contains(name) && (is_now.get(name) ?? (false, "")).0 { c.better.push(change_line(url, name, "PASS (new)")) }
+        }
+    }
+    c.only_b = new.len() - c.both
+    c
+}
+
+pub fn Comparison.text(c: Comparison, most: u64) -> str {
+    let out = ""
+    for (title, list) in [("worse", c.worse.clone()), ("better", c.better.clone())] {
+        let n = if most == 0 { list.len() } else { std.num.min(most, list.len()) }
+        for k in 0..n { out.push("$title  ${list[k]}\n") }
+        if n < list.len() { out.push("$title  ... and ${list.len() - n} more\n") }
+    }
+    out.push("${c.both} tests in both: ${c.worse.len()} results worse, ${c.better.len()} better")
+    if c.only_a > 0 { out.push("; ${c.only_a} tests only in A") }
+    if c.only_b > 0 { out.push("; ${c.only_b} tests only in B") }
+    out
+}

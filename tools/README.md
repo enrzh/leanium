@@ -8,6 +8,7 @@
 | `tools/lt bench run\|report\|sheet\|compare\|serve` | time and memory against Chrome, scaling | `bench/README.md` |
 | `tools/lt refcheck record\|compare DIR` | does this build draw what an earlier one drew? | below |
 | `tools/lt stats run`, `stats compare A B` | `--stats` over many runs; is B slower or larger than A? | below |
+| `tools/lt wpt run DIR`, `wpt compare A B` | Web Platform Tests: how many pass, which failures are new? | `wpt/README.md`, `wpt/BASELINE.md` |
 | `tools/lt trace DIR` | stages, late requests and messages of one load | below |
 | `python3 tools/bench/bench.py snapshot\|record\|gen\|js` | makes the pages (HTTPS, so Python); JS suites | `bench/README.md` |
 
@@ -20,9 +21,10 @@
 ```sh
 tools/lt refcheck compare /Volumes/Predator/Caches/leanium-refs/<date> --leanium NEW   # nothing drawn differently
 tools/lt stats compare OLD NEW                                                          # nothing more than 5 % slower
+tools/lt wpt run DIR --leanium NEW --filter css/css-grid && tools/lt wpt compare BASELINE DIR   # nothing that passed fails
 ```
 
-Both exit with 1 when the answer is no.
+All exit with 1 when the answer is no.
 
 ## refcheck
 
@@ -45,9 +47,10 @@ For each difference it prints the changed pixels, the box around them and the la
 `<page>.new.png` and `<page>.diff.png` (changes in red) next to the references or to `--out`, and everything to
 `report.json` (`--json` prints it).
 
-The references say what an engine drew, **not what is right**: `iframes`, `svg-paint`, `script-dom` and `sticky`
-record known gaps (empty frames, no SVG text, no canvas, scroll positions set by scripts). An improvement shows
-up as a difference; look at it and record again. Text depends on the fonts of the macOS version, which is noted
+The references say what an engine drew, **not what is right**. The set `2026-12-22` still has gaps that are closed
+now: empty frames (`iframes`), no SVG text (`svg-paint`), no canvas (`script-dom`), scroll positions set by scripts
+(`sticky`). All four are drawn in the set `2026-12-23c`. An improvement shows up as a difference; look at it and
+record again. Text depends on the fonts of the macOS version, which is noted
 in the manifest. Generated bench pages are drawn at their smallest size and only the top 720 rows.
 
 The current references are in `/Volumes/Predator/Caches/leanium-refs/2026-12-22` (11 MB, not in the repository;

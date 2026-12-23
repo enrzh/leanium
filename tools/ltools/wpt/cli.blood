@@ -1,0 +1,97 @@
+namespace ltools.wpt
+
+/// Web Platform Tests: how many pass, which failures are new (tools/wpt/README.md).
+@derive(cli.Command)
+pub enum Args {
+    /// Run tests; writes results.json and summary.md. Goes on where an interrupted run of the same binary stopped.
+    Run {
+        @cli.Command(positional: true, help: "directory of the results")
+        dir: str
+        @cli.Command(help: "comma separated files and directories of the checkout (default: the list in tools/wpt/README.md)")
+        filter: Option<str>
+        @cli.Command(default: "4", help: "pages at the same time")
+        jobs: u64
+        @cli.Command(default: "10", help: "seconds a page may take; three times as long when the test asks for it")
+        timeout: f64
+        @cli.Command(help: "leanium binary (or env LEANIUM_BENCH_LEANIUM)")
+        leanium: Option<str>
+        @cli.Command(default: "/Volumes/Predator/Caches/wpt", help: "the checkout of web-platform-tests")
+        wpt: str
+        @cli.Command(default: "/Volumes/Predator/Caches/wpt-venv", help: "the Python environment of its server")
+        venv: str
+        @cli.Command(help: "keep test, reference and difference of failed reftests in DIR/pictures")
+        pictures: bool
+    }
+    /// What would run, and what cannot be run and why.
+    List {
+        @cli.Command(help: "comma separated files and directories of the checkout")
+        filter: Option<str>
+        @cli.Command(default: "/Volumes/Predator/Caches/wpt", help: "the checkout of web-platform-tests")
+        wpt: str
+    }
+    /// Write summary.md of a results.json again and print it.
+    Report {
+        @cli.Command(positional: true, help: "directory of the results")
+        dir: str
+    }
+    /// Regressions and improvements from A to B (results.json or directories). Fails when something that
+    /// passed in A does not pass in B.
+    Compare {
+        @cli.Command(positional: true, help: "the state before")
+        a: str
+        @cli.Command(positional: true, help: "the state after")
+        b: str
+        @cli.Command(default: "50", help: "lines to print of each list; 0 prints all")
+        most: u64
+    }
+}
+
+/// What the engine is measured by when no `--filter` is given.
+pub const ROOTS: [str; 15] = ["dom", "html/syntax", "html/dom", "css/CSS2", "css/css-flexbox", "css/css-grid", "css/css-cascade", "css/selectors", "css/css-shadow", "shadow-dom", "fetch/api/basic", "url", "encoding", "IndexedDB", "websockets"]
+
+priv fn roots_of(filter: Option<str>) -> Vec<str> {
+    if filter is .Some(f) { return [std.text.trim(p) for p in std.text.split(f, ",") if std.text.trim(p).len() > 0] }
+    [r.clone() for r in ROOTS]
+}
+
+priv fn results_of(path: str) -> std.json.Value needs { std.sys.Fs } fails { ltools.Failure } {
+    let file = if path.ends_with(".json") { path.clone() } else { "$path/results.json" }
+    ltools.js.load(file) catch {
+        std.json.Bad { .. } => fail ltools.Failure { why: "$file is not JSON" }
+        std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+    }
+}
+
+pub fn run(args: Args) needs { ltools.proc.Machine, std.tasks.Tasks } fails { ltools.Failure } {
+    match move args.clone() {
+        .Run { dir, filter, jobs, timeout, leanium, wpt, venv, pictures } => {
+            let o = Options {
+                dir: ltools.engine.absolute(dir), checkout: ltools.engine.absolute(wpt), venv: ltools.engine.absolute(venv),
+                leanium: ltools.engine.absolute(ltools.engine.leanium_path(leanium, true)?), filter: roots_of(filter), jobs, timeout, pictures,
+            }
+            if !(std.sys.Fs.exists("${o.checkout}/resources/testharness.js") ?? false) { fail ltools.Failure { why: "no web-platform-tests in ${o.checkout}: see tools/wpt/README.md" } }
+            if !ltools.engine.is_program("${o.venv}/bin/python") { fail ltools.Failure { why: "no Python environment in ${o.venv}: see tools/wpt/README.md" } }
+            run_all(o) catch {
+                std.sys.IoError { kind, path } => fail ltools.io_failure(std.sys.IoError { kind, path })
+                ltools.Failure { why } => fail ltools.Failure { why }
+            }
+            ltools.bench.say(table(results_of(o.dir)?))
+            ltools.bench.say("${o.dir}/summary.md")
+        }
+        .List { filter, wpt } => {
+            let found = discover(ltools.engine.absolute(wpt), roots_of(filter)) catch { e => fail ltools.io_failure(e) }
+            for t in found.tests { ltools.bench.say("${t.kind.text()}  ${t.url}") }
+            for s in found.skipped { ltools.bench.say("skipped  ${s.path}  ${s.why}") }
+        }
+        .Report { dir } => {
+            let text = markdown(results_of(dir)?)
+            std.sys.write_text("${ltools.engine.absolute(dir)}/summary.md", text) catch { e => fail ltools.io_failure(e) }
+            ltools.bench.say(text)
+        }
+        .Compare { a, b, most } => {
+            let c = compare(results_of(a)?, results_of(b)?)
+            ltools.bench.say(c.text(most))
+            if c.worse.len() > 0 { fail ltools.Failure { why: "wpt: ${c.worse.len()} results that passed do not pass any more" } }
+        }
+    }
+}

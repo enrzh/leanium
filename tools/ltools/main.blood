@@ -12,6 +12,8 @@ pub enum Args {
     Refcheck { action: ltools.refcheck.Args }
     /// Times and memory of Leanium alone, and whether another build is slower or larger.
     Stats { action: ltools.stats.Args }
+    /// Web Platform Tests: how many pass, and which failures are new (tools/wpt/README.md).
+    Wpt { action: ltools.wpt.Args }
     /// What Leanium tells about one load: stages, late requests, messages.
     Trace {
         @cli.Command(positional: true, help: "snapshot directory (with manifest.json), or a directory of files")
@@ -46,7 +48,7 @@ priv fn dispatch(args: Args) -> u8 needs { ltools.proc.Machine, std.sys.Signals,
     let browsers = match args {
         .Bench { action } => action.starts_browsers()
         .Corpus { action } => action.starts_browsers()
-        .Refcheck { .. } | .Stats { .. } | .Trace { .. } => false
+        .Refcheck { .. } | .Stats { .. } | .Wpt { .. } | .Trace { .. } => false
     }
     if browsers && !ltools.guard.is_inside() { return ltools.guard.run()? }
     match args {
@@ -54,6 +56,7 @@ priv fn dispatch(args: Args) -> u8 needs { ltools.proc.Machine, std.sys.Signals,
         .Corpus { action } => ltools.corpus.run(action)?
         .Refcheck { action } => ltools.refcheck.run(action)?
         .Stats { action } => ltools.stats.run(action)?
+        .Wpt { action } => ltools.wpt.run(action)?
         .Trace { dir, path, leanium, engine_args, json } => ltools.trace.run(dir, path, leanium, engine_args, json)?
     }
     0

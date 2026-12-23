@@ -3,7 +3,7 @@ namespace ltools.proc
 // Child processes: run to the end with a time limit and measure, or find and end whole groups.
 
 /// The C library calls `std.sys` has no safe form of: process groups and all three load averages.
-pub extern service Host {
+pub shareable extern service Host {
     fn killpg(group: i32, sig: i32) -> i32 = "killpg"
     fn getloadavg(mut out: Loads, count: i32) -> i32 = "getloadavg"
 }
@@ -14,6 +14,9 @@ pub struct Loads { pub vals: [f64; 3] }
 
 /// Everything the measuring half of the tools needs from the operating system.
 pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Stdio, Host }
+
+/// The part of it that running a child needs, which worker threads may use (`Env` may not).
+pub bundle Children = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Stdio, Host }
 
 pub const SIGTERM: i32 = 15
 pub const SIGKILL: i32 = 9
@@ -63,7 +66,7 @@ pub fn status_of(e: std.sys.Exit) -> i64 {
 
 /// Runs `argv` in its own process group. After `limit_s` seconds the whole group is killed; what the
 /// program had written until then is kept.
-pub fn run(argv: [str], limit_s: f64) -> Ran needs { Machine } fails { std.sys.IoError } {
+pub fn run(argv: [str], limit_s: f64) -> Ran needs { Children } fails { std.sys.IoError } {
     let start = std.sys.Clock.now()
     let child = std.sys.spawn_io(command(argv), options(true))?
     let group = child.pid().to_i32()
@@ -98,7 +101,7 @@ pub fn run(argv: [str], limit_s: f64) -> Ran needs { Machine } fails { std.sys.I
 }
 
 /// Signals a process group (`0` only asks); `false` when nothing in it can be signalled any more.
-pub fn signal_group(group: i32, sig: i32) -> bool needs { Machine } {
+pub fn signal_group(group: i32, sig: i32) -> bool needs { Children } {
     group > 1 && Host.killpg(group, sig) == 0
 }
 

@@ -61,12 +61,25 @@ macOS arm64, December 2026. Blood is pre-alpha; check these again after an updat
 11. **`catch { … }` cannot be followed by an operator**: `if f(x) catch { e => fail g(e) } != y {` is a syntax
     error; bind it with `let` first.
 
+12. **Small ones from `ltools.wpt`**: `test` is a keyword everywhere, also as a parameter; `[str; 3]` has no
+    `.contains` (a `Vec` has); `try f()?` is refused, it is `try f()` or `try { f()? }`; an arm of `catch` is one
+    expression, so `NotFound {} => { n += 1; continue }` does not parse (use `lookup` and `let … else`); a closure
+    for `run_workers` cannot return `.Some(x)` built from a captured error (name the type, or return a `str`);
+    two byte strings of different length do not fit into one array literal.
+
+## Threads
+
+`std.tasks.run_workers(n) { w => … }` with a `std.sync.Atomic<u64>` as the queue was enough for `wpt run`. The closure
+reaches `shareable` services only. An `extern service` can be declared so (`pub shareable extern service`);
+`std.sys.Env` is not one. `ltools.proc.Children` is the bundle without it. Children are started and read from
+several threads at once without trouble. Finding the 16,000 tests in 24,000 files takes 0.4 s.
+
 ## Missing
 
 - An HTTP client without TLS: `pkg/http` brings Blood's own, unaudited, crypto along. `ltools.net` has its
   own small GET and WebSocket client.
 - Audited TLS. `snapshot` and `record` fetch over HTTPS and so stay in Python. `gen` stays because its pages
-  come from the sequence of Python's `random`; `js` was not ported, its text is out of date. (`pkg/regex`
+  come from the sequence of Python's `random`; `js` was not ported. (`pkg/regex`
   exists and was not tried.)
 - `std.text` pads only into an existing string (`push_pad_start`), there is no function that returns one.
 - `killpg` and `getloadavg` need FFI declarations (two symbols in `package.blood`).

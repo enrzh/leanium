@@ -1,0 +1,452 @@
+namespace ltools.wpt
+
+// Which files of a web-platform-tests checkout are tests, of what kind, and with which references.
+// Follows `tools/manifest/sourcefile.py` of the checkout, which is not run.
+
+/// How the result of a test is found.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    /// testharness.js: the page tells.
+    Harness
+    /// The picture of the test is compared with that of another page.
+    Reftest
+    /// It is enough that the engine survives.
+    Crash
+}
+
+pub fn Kind.text(k: Kind) -> str {
+    match k {
+        .Harness => "testharness"
+        .Reftest => "reftest"
+        .Crash => "crashtest"
+    }
+}
+
+/// What `<meta name=fuzzy>` allows: the largest channel difference and the number of pixels.
+@derive(Eq, Show, Copy)
+pub struct Fuzzy {
+    pub delta_min: u64
+    pub delta_max: u64
+    pub pixels_min: u64
+    pub pixels_max: u64
+}
+
+pub const EXACT: Fuzzy = Fuzzy { delta_min: 0, delta_max: 0, pixels_min: 0, pixels_max: 0 }
+
+@derive(Eq, Show)
+pub struct Reference {
+    /// Path on the server, or another URL (`about:blank`).
+    pub url: str
+    /// `rel=match`, or `rel=mismatch`.
+    pub same: bool
+    pub fuzzy: Fuzzy
+}
+
+/// One URL to load.
+@derive(Eq, Show)
+pub struct Test {
+    /// Path on the server with the variant (`dom/a.any.worker.html?x`), without the first slash.
+    pub url: str
+    pub kind: Kind
+    /// `timeout=long`: gets three times as long.
+    pub long: bool
+    pub references: Vec<Reference>
+}
+
+/// A test that cannot be run here, and why.
+@derive(Eq, Show)
+pub struct Skipped {
+    pub path: str
+    pub why: str
+}
+
+pub struct Found {
+    pub tests: Vec<Test>
+    pub skipped: Vec<Skipped>
+}
+
+// ------------------------------------------------------------------ markup
+
+/// A `<script>`, `<link>` or `<meta>` tag.
+struct Tag {
+    name: str
+    keys: Vec<str>
+    values: Vec<str>
+}
+
+priv fn Tag.get(t: Tag, key: str) -> str from {} {
+    for k in 0..t.keys.len() {
+        if t.keys[k] == key { return t.values[k].clone() }
+    }
+    ""
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Where `what` starts at or after `from`, in any case of the letters; the end of `d` if nowhere.
+priv fn find_from(d: [u8], from: u64, what: [u8]) -> u64 {
+    let i = from
+    while i + what.len() <= d.len() {
+        let k: u64 = 0
+        while k < what.len() && std.text.ascii_lower(d[i + k]) == what[k] { k += 1 }
+        if k == what.len() { return i }
+        i += 1
+    }
+    d.len()
+}
+
+priv fn plain(d: [u8]) -> str { std.text.from_utf8_lossy(d).replace("&amp;", "&") }
+
+/// The name without a namespace prefix (`h:link`), in lower case.
+priv fn local_name(d: [u8]) -> str {
+    let s = std.text.ascii_lower_str(std.text.from_utf8_lossy(d))
+    let at = s.find(":") catch { NotFound {} => return s }
+    s[at + 1..].clone()
+}
+
+/// The tags of interest in a page. Comments, scripts, styles and titles are not looked into. `xml` says whether `<script/>` is a whole element.
+priv fn tags_in(d: [u8], xml: bool) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    let i: u64 = 0
+    while i + 1 < d.len() {
+        if d[i] != '<' {
+            i += 1
+            continue
+        }
+        if d[i..].starts_with(b"<!--") {
+            i = find_from(d, i + 4, b"-->") + 3
+            continue
+        }
+        if d[i..].starts_with(b"<![CDATA[") {
+            i = find_from(d, i + 9, b"]]>") + 3
+            continue
+        }
+        if !is_letter(d[i + 1]) {
+            i += 1
+            continue
+        }
+        let start = i + 1
+        i = start
+        while i < d.len() && !std.bytes.is_space(d[i]) && d[i] != '>' && d[i] != '/' { i += 1 }
+        let t = Tag { name: local_name(d[start..i]), keys: [], values: [] }
+        let closed = false
+        while i < d.len() && d[i] != '>' {
+            if std.bytes.is_space(d[i]) || d[i] == '/' {
+                closed = d[i] == '/'
+                i += 1
+                continue
+            }
+            closed = false
+            let from = i
+            while i < d.len() && d[i] != '=' && d[i] != '>' && d[i] != '/' && !std.bytes.is_space(d[i]) { i += 1 }
+            let key = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[from..i]))
+            while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+            let value = ""
+            if i < d.len() && d[i] == '=' {
+                i += 1
+                while i < d.len() && std.bytes.is_space(d[i]) { i += 1 }
+                if i < d.len() && (d[i] == '"' || d[i] == '\'') {
+                    let quote = d[i]
+                    let at = i + 1
+                    i = at
+                    while i < d.len() && d[i] != quote { i += 1 }
+                    value = plain(d[at..i])
+                    i += 1
+                } else {
+                    let at = i
+                    while i < d.len() && d[i] != '>' && !std.bytes.is_space(d[i]) { i += 1 }
+                    value = plain(d[at..i])
+                }
+            }
+            t.keys.push(key)
+            t.values.push(value)
+        }
+        i += 1
+        let name = t.name.clone()
+        if name == "script" || name == "link" || name == "meta" { out.push(move t) }
+        if !(xml && closed) && i < d.len() {
+            if name == "script" { i = find_from(d, i, b"</script") }
+            else if name == "style" { i = find_from(d, i, b"</style") }
+            else if name == "title" { i = find_from(d, i, b"</title") }
+        }
+    }
+    out
+}
+
+/// The bytes of a page without a byte order mark; UTF-16 loses its zero bytes, which is enough for tags.
+priv fn readable(move d: Vec<u8>) -> Vec<u8> {
+    let wide = d.len() > 1 && ((d[0] == 0xff && d[1] == 0xfe) || (d[0] == 0xfe && d[1] == 0xff))
+    if wide { [c for c in d if c != 0] } else { d }
+}
+
+// --------------------------------------------------------------------- names
+
+/// `href` as seen from the page `/base`, without the first slash; `about:` and other schemes stay.
+pub fn resolve(base: str, href: str) -> str {
+    let h = std.text.trim(href)
+    if h.starts_with("about:") || h.contains("://") || h.starts_with("data:") { return h }
+    if h.starts_with("/") { return h[1..].clone() }
+    if h.starts_with("?") || h.starts_with("#") || h.len() == 0 { return "$base$h" }
+    let cut = h.len()
+    for mark in ["?", "#"] {
+        if (h.find(mark) catch { NotFound {} => h.len() }) < cut { cut = h.find(mark) ?? cut }
+    }
+    let parts = std.text.split(base, "/")
+    parts.truncate(parts.len() - 1)
+    let steps = std.text.split(h[..cut].clone(), "/")
+    for k in 0..steps.len() {
+        let step = steps[k].clone()
+        if step == "." || step == ".." {
+            if step == ".." && parts.len() > 0 { parts.truncate(parts.len() - 1) }
+            if k + 1 == steps.len() { parts.push("") }
+        } else { parts.push(step) }
+    }
+    "${std.text.join(parts, "/")}${h[cut..]}"
+}
+
+/// `a-ref`, `ref2`, `x-notref-1`: the name of a reference, not of a test.
+pub fn is_reference_name(name: str) -> bool {
+    let d: [u8] = name
+    let i: u64 = 0
+    while i + 3 <= d.len() {
+        if !d[i..].starts_with(b"ref") {
+            i += 1
+            continue
+        }
+        let from = if i >= 3 && d[i - 3..].starts_with(b"not") { i - 3 } else { i }
+        let end = i + 3
+        while end < d.len() && d[end] >= '0' && d[end] <= '9' { end += 1 }
+        let opens = from == 0 || d[from - 1] == '-' || d[from - 1] == '_' || i == 0 || d[i - 1] == '-' || d[i - 1] == '_'
+        if opens && (end == d.len() || d[end] == '-' || d[end] == '_') { return true }
+        i += 1
+    }
+    false
+}
+
+/// A file name in the parts WPT gives a meaning: `a-manual.https.html` has the type `manual`, the flag
+/// `https` and the ending `html`.
+struct Name {
+    stem: str
+    ending: str
+    kind: str
+    flags: Vec<str>
+}
+
+priv fn name_of(file: str) -> Name {
+    let cut = file.rsplit_once(".") catch { NotFound {} => return Name { stem: file.clone(), ending: "", kind: "", flags: [] } }
+    let stem = cut.before
+    let dash = stem.rsplit_once("-") catch { NotFound {} => std.text.Pair { before: "", after: "" } }
+    let words = std.text.split(if stem.contains("-") { dash.after } else { stem }, ".")
+    let flags = [words[k].clone() for k in 1..words.len()]
+    Name { stem, ending: cut.after, kind: if stem.contains("-") { words[0].clone() } else { "" }, flags }
+}
+
+// ------------------------------------------------------------------- fuzzy
+
+priv fn range_of(text: str) -> Option<(u64, u64)> {
+    let t = std.text.trim(text)
+    let p = t.split_once("-") catch { NotFound {} => std.text.Pair { before: t.clone(), after: t.clone() } }
+    let lo = std.num.parse_u64(std.text.trim(p.before)) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    let hi = std.num.parse_u64(std.text.trim(p.after)) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    .Some((lo, hi))
+}
+
+/// `maxDifference=0-2;totalPixels=0-100`, or the same without the names.
+pub fn parse_fuzzy(text: str) -> Option<Fuzzy> {
+    let parts = std.text.split(text, ";")
+    if parts.len() != 2 { return .None }
+    let delta: Option<(u64, u64)> = .None
+    let pixels: Option<(u64, u64)> = .None
+    for k in 0..2u64 {
+        let named = parts[k].split_once("=") catch { NotFound {} => std.text.Pair { before: "", after: parts[k].clone() } }
+        let key = std.text.trim(named.before)
+        let .Some(r) = range_of(named.after) else { return .None }
+        if key == "maxDifference" || (key == "" && k == 0) { delta = .Some(r) } else { pixels = .Some(r) }
+    }
+    let .Some(d) = delta else { return .None }
+    let .Some(p) = pixels else { return .None }
+    .Some(Fuzzy { delta_min: d.0, delta_max: d.1, pixels_min: p.0, pixels_max: p.1 })
+}
+
+// --------------------------------------------------------------- one file
+
+/// The `// META: key=value` lines a script starts with.
+priv fn script_meta(d: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in std.text.lines(std.text.from_utf8_lossy(d)) {
+        let rest = line.strip_prefix("//") catch { NotFound {} => break }
+        let rest = std.text.trim(rest).strip_prefix("META:") catch { NotFound {} => break }
+        let p = rest.split_once("=") catch { NotFound {} => break }
+        out.push((std.text.trim(p.before), std.text.trim(p.after)))
+    }
+    out
+}
+
+/// The endings of the pages the server makes from an `.any.js` file, and the globals this engine has none of.
+pub fn any_pages(global: str) -> (Vec<str>, Vec<str>) {
+    let names: Vec<str> = if global == "" { ["window", "dedicatedworker"] } else { [std.text.trim(g) for g in std.text.split(global, ",")] }
+    let run: Vec<str> = []
+    let not: Vec<str> = []
+    for n in names {
+        if n == "window" { run.push(".any.html") }
+        else if n == "dedicatedworker" { run.push(".any.worker.html") }
+        else if n == "worker" {
+            run.push(".any.worker.html")
+            not.push("sharedworker")
+            not.push("serviceworker")
+        }
+        else if n == "dedicatedworker-module" { run.push(".any.worker-module.html") }
+        else if n == "window-module" { run.push(".any.window-module.html") }
+        else if n != "jsshell" { not.push(n.clone()) }
+    }
+    (run, not)
+}
+
+/// Why a page cannot be loaded over plain HTTP from two host names, if so.
+priv fn obstacle(n: Name, variant: str, content: [u8]) -> Option<str> {
+    if n.flags.contains("https") || n.flags.contains("h2") || n.flags.contains("serviceworker") { return .Some(NEEDS_TLS) }
+    if variant.contains("wss") || variant.contains("wpt_flags=h") { return .Some(NEEDS_TLS) }
+    if n.flags.contains("sub") {
+        for word in ["{{domains[", "{{hosts["] {
+            let mark: [u8] = word
+            let at = find_from(content, 0, mark)
+            while at < content.len() {
+                // {{domains[]}}, {{hosts[alt][]}} and {{hosts[][]}} are the two names there are
+                let end = find_from(content, at, b"}}")
+                if !content[at..end].ends_with(b"[]") { return .Some(NEEDS_HOSTS) }
+                at = find_from(content, end, mark)
+            }
+        }
+    }
+    .None
+}
+
+pub const NEEDS_TLS: str = "needs HTTPS, WSS or HTTP/2 with WPT's certificate"
+pub const NEEDS_HOSTS: str = "needs subdomains"
+pub const NEEDS_EYES: str = "to be judged by eye or by hand"
+pub const NEEDS_PRINT: str = "print"
+
+const NOT_TESTS: [str; 3] = ["resources", "support", "tools"]
+
+/// Adds what the file `path` of the checkout is.
+pub fn classify(path: str, move content: Vec<u8>, mut out: Found) {
+    let dirs = std.text.split(path, "/")
+    let file = dirs[dirs.len() - 1].clone()
+    dirs.truncate(dirs.len() - 1)
+    if dirs.len() == 0 || dirs[0] == "common" || file.starts_with(".") || file.starts_with("MANIFEST") || path.starts_with("css/CSS2/archive/") || path.starts_with("css/common/") { return }
+    for d in NOT_TESTS { if dirs.contains(d) { return } }
+    let n = name_of(file)
+    let base = path[..path.len() - file.len()].clone()
+    let bare = path[..path.len() - n.ending.len()].clone()
+    if n.kind == "manual" || n.kind == "visual" {
+        if n.ending != "js" || n.flags.len() > 0 { out.skipped.push(Skipped { path: path.clone(), why: NEEDS_EYES }) }
+        return
+    }
+    if n.ending == "js" {
+        let is_any = n.flags.contains("any")
+        if !is_any && !n.flags.contains("window") && !n.flags.contains("worker") { return }
+        let meta = script_meta(content)
+        let global = ""
+        let long = false
+        let variants: Vec<str> = []
+        for (key, value) in meta {
+            if key == "global" { global = value.clone() }
+            if key == "timeout" { long = value == "long" }
+            if key == "variant" { variants.push(value.clone()) }
+        }
+        if variants.len() == 0 { variants.push("") }
+        let pages: Vec<str> = []
+        if is_any {
+            let (run, not) = any_pages(global)
+            for g in not { out.skipped.push(Skipped { path: "$path ($g)", why: "runs in a $g, which the engine does not have" }) }
+            for suffix in run { pages.push(path.replace(".any.js", suffix)) }
+        } else { pages.push("${bare}html") }
+        for page in pages {
+            for v in variants { add(Test { url: "$page$v", kind: .Harness, long, references: [] }, obstacle(n, v, content), mut out) }
+        }
+        return
+    }
+    let xml = n.ending == "xhtml" || n.ending == "xht" || n.ending == "xml" || n.ending == "svg"
+    if !xml && n.ending != "html" && n.ending != "htm" { return }
+    if n.kind == "crash" || dirs.contains("crashtests") {
+        add(Test { url: path.clone(), kind: .Crash, long: false, references: [] }, obstacle(n, "", content), mut out)
+        return
+    }
+    if n.kind == "print" || dirs.contains("print") {
+        out.skipped.push(Skipped { path: path.clone(), why: NEEDS_PRINT })
+        return
+    }
+    let text = readable(move content)
+    let harness = false
+    let long = false
+    let by_hand = false
+    let has_help = false
+    let variants: Vec<str> = []
+    let references: Vec<Reference> = []
+    let fuzzies: Vec<str> = []
+    for t in tags_in(text, xml) {
+        if t.name == "script" && (t.get("src") == "/resources/testharness.js") { harness = true }
+        if t.name == "link" {
+            let rel = t.get("rel")
+            if rel == "help" { has_help = true }
+            if (rel == "match" || rel == "mismatch") && t.keys.contains("href") {
+                references.push(Reference { url: resolve(path, t.get("href")), same: rel == "match", fuzzy: EXACT })
+            }
+        }
+        if t.name == "meta" {
+            let name = t.get("name")
+            let value = t.get("content")
+            if name == "timeout" { long = value == "long" }
+            if name == "variant" { variants.push(value.clone()) }
+            if name == "fuzzy" { fuzzies.push(value.clone()) }
+            if name == "flags" {
+                for f in std.text.split_whitespace(value) {
+                    if std.text.split_whitespace("animated font history interact paged speech userstyle").contains(f) { by_hand = true }
+                }
+            }
+        }
+    }
+    for f in fuzzies {
+        // `other.html:0-1;0-2` is for one reference only
+        let p = f.rsplit_once(":") catch { NotFound {} => std.text.Pair { before: "", after: f.clone() } }
+        let .Some(range) = parse_fuzzy(p.after) else { continue }
+        let only = resolve(path, p.before)
+        for r in mut references {
+            if p.before.len() == 0 || r.url == only { r.fuzzy = range }
+        }
+    }
+    let is_reference = is_reference_name(n.stem) || base.contains("/reference/")
+    if by_hand && !is_reference {
+        out.skipped.push(Skipped { path: path.clone(), why: NEEDS_EYES })
+        return
+    }
+    if harness || references.len() > 0 {
+        if variants.len() == 0 { variants.push("") }
+        for v in variants {
+            add(Test { url: "$path$v", kind: if harness { .Harness } else { .Reftest }, long, references: if harness { [] } else { references.clone() } }, obstacle(n, v, text), mut out)
+        }
+    } else if has_help && !is_reference {
+        out.skipped.push(Skipped { path: path.clone(), why: NEEDS_EYES })
+    }
+}
+
+priv fn add(move t: Test, why: Option<str>, mut out: Found) {
+    if why is .Some(w) { out.skipped.push(Skipped { path: t.url.clone(), why: w.clone() }) } else { out.tests.push(move t) }
+}
+
+/// The tests in the files and directories `roots` of the checkout, sorted by URL.
+pub fn discover(checkout: str, roots: Vec<str>) -> Found needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Found { tests: [], skipped: [] }
+    for root in roots {
+        let files: Vec<str> = if (std.sys.Fs.stat("$checkout/$root")?.mode & 0o170000) == 0o040000 {
+            ["$root/$f" for f in ltools.site.files_below("$checkout/$root")?]
+        } else { [root.clone()] }
+        for f in files {
+            if [".html", ".htm", ".xht", ".xhtml", ".xml", ".svg", ".js"].any({ e => f.ends_with(e) }) {
+                classify(f, std.sys.Fs.read("$checkout/$f")?, mut out)
+            }
+        }
+    }
+    out.tests.sort_by({ (a: Test, b: Test) -> Ordering => a.url.cmp(b.url) })
+    out
+}

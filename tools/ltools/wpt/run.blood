@@ -1,0 +1,435 @@
+namespace ltools.wpt
+
+// Runs the tests of a checkout: `wpt serve` in one child process, one fresh Leanium per page.
+
+pub struct Options {
+    /// Where the results go; what is there from the same binary and checkout is kept.
+    pub dir: str
+    pub checkout: str
+    pub venv: str
+    pub leanium: str
+    pub filter: Vec<str>
+    pub jobs: u64
+    pub timeout: f64
+    pub pictures: bool
+}
+
+/// What a worker needs to know.
+struct Site {
+    leanium: str
+    checkout: str
+    dir: str
+    origin: str
+    /// Every port as `:54321` and what stands for it in the results, which else differ from run to run.
+    ports: Vec<(str, str)>
+    timeout: f64
+    pictures: bool
+}
+
+const LONG: f64 = 3.0
+
+// ------------------------------------------------------------------ server
+
+/// Runs `body` while `wpt serve` answers; passes the origin of the tests and all ports.
+@inline
+priv fn while_serving<T>(o: Options, body: |str, Vec<(str, str)>| -> T) -> T needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let script = "${ltools.engine.tools_dir()?}/wpt/serve.py"
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    // -I: nothing in the checkout can replace a module of Python
+    let argv = ["${o.venv}/bin/python", "-I", script, o.checkout.clone(), "${o.dir}/server"]
+    let child = std.sys.spawn_io(ltools.proc.command(argv), options) catch { e => fail ltools.io_failure(e) }
+    let ports: Result<std.json.Value, ltools.Failure> = try ports_of(mut child)
+    if ports is .Ok(p) {
+        let first = if ltools.js.at(p, "http") is .Some(l) { if l.at_view(0) is .Some(n) { n.encode() } else { "" } } else { "" }
+        let got = body("http://localhost:$first/", stand_ins(p))
+        ltools.proc.end_group(move child)
+        return got
+    }
+    ltools.proc.end_group(move child)
+    fail ltools.Failure { why: "wpt serve did not start (see tools/wpt/README.md)" }
+}
+
+priv fn ports_of(mut child: std.sys.IoChild) -> std.json.Value fails { ltools.Failure } {
+    let line = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(line.view_of(), '\n').is_none() {
+        let n = child.read_stdout_within(mut line, ltools.proc.nanos(90.0)) catch { e => fail ltools.io_failure(e) }
+        if n == 0 { fail ltools.Failure { why: "no ports" } }
+    }
+    let text = line.into_str_lossy()
+    let rest = text.strip_prefix("PORTS ") catch { NotFound {} => fail ltools.Failure { why: "no ports" } }
+    std.json.Value.parse(rest) catch { std.json.Bad { .. } => fail ltools.Failure { why: "no ports" } }
+}
+
+/// `:54321` and `:{{ports[http][0]}}`, as WPT itself writes it.
+priv fn stand_ins(ports: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for scheme in ltools.js.keys(ports, "") {
+        if ltools.js.at(ports, scheme) is .Some(list) {
+            for k in 0..list.len() {
+                if list.at_view(k) is .Some(n) { out.push((":${n.encode()}", ":{{ports[$scheme][$k]}}")) }
+            }
+        }
+    }
+    out
+}
+
+priv fn Site.steady(s: Site, text: str) -> str {
+    let out = text.clone()
+    if !out.contains(":") { return out }
+    for (port, name) in s.ports {
+        if out.contains(port) { out = out.replace(port, name) }
+    }
+    out
+}
+
+// -------------------------------------------------------------- one page
+
+/// `status`, and why.
+struct Verdict {
+    status: str
+    message: str
+}
+
+priv fn verdict(status: str, message: str) -> Verdict { Verdict { status: status.clone(), message: message.clone() } }
+
+/// The first panic or script error in what the engine wrote.
+pub fn first_error(err: str) -> str {
+    let lines = std.text.lines(err)
+    for k in 0..lines.len() {
+        let line = lines[k].clone()
+        if line.contains("has overflowed its stack") { return "stack overflow" }
+        if line.contains("panicked at ") {
+            // without the thread number and the place of the sources; what it says is on the next line
+            let place = std.text.split(line, "panicked at ")[1].clone()
+            for mark in ["/registry/src/", "/leanium/"] {
+                if place.contains(mark) { place = std.text.split(place, mark)[1].clone() }
+            }
+            return ltools.js.head("panicked at $place ${if k + 1 < lines.len() { lines[k + 1].clone() } else { "" }}", 300)
+        }
+    }
+    for line in lines {
+        if line.contains("leanium: script error: ") { return ltools.js.head(std.text.split(line, "leanium: script error: ")[1], 300) }
+    }
+    ""
+}
+
+/// The addresses the server had nothing for: part of some tests, and else a gap of the checkout.
+priv fn missing(err: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(err) {
+        if !line.starts_with("leanium: warning: ") || !line.contains(": HTTP 404") { continue }
+        for word in std.text.split_whitespace(line) {
+            if word.starts_with("http") && out.len() < 20 { out.push(word.strip_suffix(":") ?? word.clone()) }
+        }
+    }
+    out
+}
+
+/// How a run failed as a whole, or nothing.
+priv fn broken(r: ltools.proc.Ran, limit: f64) -> Option<Verdict> {
+    let .Some(kind) = ltools.corpus.crash_kind(r, true) else {
+        if r.err.contains("leanium: warning: Document http") {
+            for line in std.text.lines(r.err) {
+                if line.contains("warning: Document http") && line.contains(": HTTP ") { return .Some(verdict("ERROR", line[line.find("HTTP ") ?? 0..].clone())) }
+            }
+        }
+        return .None
+    }
+    if kind == "hang" { return .Some(verdict("TIMEOUT", "the engine did not end within ${limit.to_u64()} s")) }
+    let told = first_error(r.err)
+    let last = std.text.lines(std.text.trim(r.err))
+    let why = if told.len() > 0 { told } else if last.len() > 0 { ltools.js.head(last[last.len() - 1], 300) } else { "" }
+    .Some(verdict(if kind == "error-exit" { "ERROR" } else { "CRASH" }, "$kind (exit ${r.rc}): $why"))
+}
+
+priv fn Site.load(s: Site, t: Test, url: str, png: Option<str>) -> (ltools.proc.Ran, f64) needs { ltools.proc.Children } {
+    let limit = if t.long { s.timeout * LONG } else { s.timeout }
+    let argv: Vec<str> = [s.leanium.clone(), "--headless", "--width", "800", "--height", "600", "--local-only", "--js-console",
+        "--timeout", "${(limit + 2.0).to_u64()}", "--js-budget-ms", "${(limit * 1000.0).to_u64() + 1000}"]
+    if png is .Some(p) {
+        argv.push("--screenshot")
+        argv.push(p.clone())
+    }
+    argv.push(if url.starts_with("about:") { url.clone() } else { "${s.origin}$url" })
+    let kill = limit * 2.0 + 10.0
+    let r = ltools.proc.run(argv, kill) catch { e => ltools.proc.Ran { rc: 127, out: "", err: ltools.io_text(e), wall_ms: 0.0, timed_out: false } }
+    (r, kill)
+}
+
+const SUBTEST: [str; 5] = ["PASS", "FAIL", "TIMEOUT", "NOTRUN", "PRECONDITION_FAILED"]
+const HARNESS: [str; 4] = ["OK", "ERROR", "TIMEOUT", "PRECONDITION_FAILED"]
+const MOST_SUBTESTS: u64 = 1000000
+
+/// What testharnessreport.js told: a status for the page, and every subtest in its order as
+/// `["name", "PASS"]` or `["name", "FAIL", "message"]`.
+pub fn read_reports(err: str) -> (Option<(str, str)>, Vec<std.json.Value>) {
+    let page: Option<(str, str)> = .None
+    let names: Vec<str> = []
+    let states: Vec<Option<(u64, str)>> = []
+    for line in std.text.lines_views(err) {
+        let at = line.find("@wpt [") catch { NotFound {} => continue }
+        let v = std.json.Value.parse(line[at + 5..]) catch { std.json.Bad { .. } => continue }
+        let kind = item_text(v, 0)
+        if kind == "end" {
+            page = .Some((HARNESS[std.num.min(item_number(v, 1), 3)].clone(), item_text(v, 2)))
+        }
+        if kind == "start" || kind == "result" {
+            let index = item_number(v, 1)
+            if index >= MOST_SUBTESTS { continue }
+            while names.len() <= index {
+                names.push("")
+                states.push(.None)
+            }
+            if kind == "start" { names[index] = item_text(v, 2) } else {
+                names[index] = item_text(v, 3)
+                states[index] = .Some((std.num.min(item_number(v, 2), 4), item_text(v, 4)))
+            }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    let seen: Map<str, u64> = Map.new()
+    for k in 0..names.len() {
+        if names[k].len() == 0 && states[k].is_none() { continue }
+        let n = (seen.get(names[k]) ?? 0) + 1
+        seen.insert(names[k].clone(), n)
+        // names are cut to a length, so some may have become equal
+        let name = if n > 1 { "${names[k]} #$n" } else { names[k].clone() }
+        let row = ltools.js.list([ltools.js.s(name)])
+        if states[k] is .Some(state) {
+            ltools.js.push(mut row, ltools.js.s(SUBTEST[state.0]))
+            if state.0 != 0 { ltools.js.push(mut row, ltools.js.s(state.1)) }
+        } else {
+            ltools.js.push(mut row, ltools.js.s("TIMEOUT"))
+            ltools.js.push(mut row, ltools.js.s("still running at the end"))
+        }
+        out.push(move row)
+    }
+    (page, out)
+}
+
+priv fn item_text(v: std.json.Value, k: u64) -> str from {} { if v.at_view(k) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn item_number(v: std.json.Value, k: u64) -> u64 { if v.at_view(k) is .Some(x) { (x.as_f64() ?? 0.0).to_u64() } else { 0 } }
+
+priv fn Site.run_harness(s: Site, t: Test, mut rec: std.json.Value) -> Verdict needs { ltools.proc.Children } {
+    let (r, kill) = s.load(t, t.url, .None)
+    let steady = Ran_steady(r, s)
+    let (page, subtests) = read_reports(steady.err)
+    let gaps = missing(steady.err)
+    if gaps.len() > 0 { ltools.js.set(mut rec, "missing", ltools.js.strings(gaps)) }
+    let failed = broken(steady, kill)
+    let n = subtests.len()
+    ltools.js.set(mut rec, "subtests", ltools.js.list(move subtests))
+    if failed is .Some(v) { return v.clone() }
+    if page is .Some(p) { return Verdict { status: p.0.clone(), message: p.1.clone() } }
+    let told = first_error(steady.err)
+    if n == 0 && !steady.err.contains("@wpt [") {
+        return verdict("ERROR", if told.len() > 0 { told } else { "the test harness did not start" })
+    }
+    verdict("TIMEOUT", if told.len() > 0 { "the page ended before its tests: $told" } else { "the page ended before its tests" })
+}
+
+/// The run with ports that do not change.
+priv fn Ran_steady(r: ltools.proc.Ran, s: Site) -> ltools.proc.Ran {
+    ltools.proc.Ran { rc: r.rc, out: "", err: s.steady(r.err), wall_ms: r.wall_ms, timed_out: r.timed_out }
+}
+
+/// The picture of a page, or what went wrong.
+priv fn Site.shoot(s: Site, t: Test, url: str, png: str) -> Result<Vec<u8>, Verdict> needs { ltools.proc.Children } {
+    std.sys.Fs.remove(png) ?? ()
+    let (r, kill) = s.load(t, url, .Some(png.clone()))
+    let steady = Ran_steady(r, s)
+    if broken(steady, kill) is .Some(v) { return .Err(v.clone()) }
+    let bytes = std.sys.Fs.read(png) catch { std.sys.IoError { .. } => return .Err(verdict("ERROR", "no picture was written")) }
+    .Ok(move bytes)
+}
+
+/// The picture of a reference, which many tests can share.
+priv fn Site.reference(s: Site, t: Test, url: str, worker: u64) -> Result<Vec<u8>, Verdict> needs { ltools.proc.Children } {
+    let kept = "${s.dir}/refs/${std.text.fmt_hex_u64(std.hash.xxh64(url, 0), 16)}.png"
+    let old: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(kept)
+    match move old {
+        .Ok { value } => return .Ok(move value)
+        .Err { .. } => {}
+    }
+    let mine = "${s.dir}/refs/$worker.new.png"
+    match move s.shoot(t, url, mine) {
+        .Ok { value } => {
+            std.sys.Fs.rename(mine, kept) ?? ()
+            .Ok(move value)
+        }
+        .Err { error } => .Err(Verdict { status: "ERROR", message: "reference $url: ${error.status} ${error.message}" })
+    }
+}
+
+/// Whether a difference is within what the test allows.
+pub fn within(f: Fuzzy, changed: u64, delta: u64) -> bool {
+    if changed == 0 { return f.delta_min == 0 || f.pixels_min == 0 }
+    delta >= f.delta_min && delta <= f.delta_max && changed >= f.pixels_min && changed <= f.pixels_max
+}
+
+/// Passes when one of the `match` references is equal and all of the `mismatch` ones are not.
+priv fn Site.run_reftest(s: Site, t: Test, worker: u64) -> Verdict needs { ltools.proc.Children } {
+    let wanted: u64 = 0
+    let got: u64 = 0
+    let why: Vec<str> = []
+    let shot: Vec<u8> = match move s.shoot(t, t.url, "${s.dir}/refs/$worker.test.png") {
+        .Ok { value } => move value
+        .Err { error } => return move error
+    }
+    for r in t.references {
+        if !r.url.contains(":") {
+            let path = std.text.split(std.text.split(r.url, "#")[0], "?")[0].clone()
+            if !(std.sys.Fs.exists("${s.checkout}/$path") ?? false) { return verdict("ERROR", "the reference $path is not in the checkout") }
+        }
+        let other: Vec<u8> = match move s.reference(t, r.url, worker) {
+            .Ok { value } => move value
+            .Err { error } => return move error
+        }
+        if r.same { wanted += 1 }
+        let same = true
+        let text = "equal"
+        if !std.bytes.eq(shot, other) {
+            let c: Result<ltools.diff.Change, ltools.png.Error> = try { ltools.diff.measure(ltools.png.decode_bytes(shot, .None)?, ltools.png.decode_bytes(other, .None)?) }
+            if c is .Ok(change) {
+                same = within(r.fuzzy, change.changed, change.max_delta)
+                text = change.text()
+            } else { return verdict("ERROR", "a picture cannot be read") }
+        } else { same = within(r.fuzzy, 0, 0) }
+        if r.same && same { got += 1 }
+        if !r.same && same { return verdict("FAIL", "looks like ${r.url}, which it must not") }
+        if r.same && !same {
+            why.push("differs from ${r.url}: $text")
+            if s.pictures { s.keep(t.url, shot, other) }
+        }
+    }
+    if wanted > 0 && got == 0 { return verdict("FAIL", std.text.join(why, "; ")) }
+    verdict("PASS", "")
+}
+
+/// Keeps the pictures of a failed reftest for a look at them.
+priv fn Site.keep(s: Site, url: str, ours: Vec<u8>, reference: Vec<u8>) needs { ltools.proc.Children } {
+    let name = "${s.dir}/pictures/${url.replace("/", "_").replace("?", "_")}"
+    let _: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all("${s.dir}/pictures")?
+        std.sys.Fs.write("$name.test.png", ours.clone())?
+        std.sys.Fs.write("$name.ref.png", reference.clone())?
+    }
+    let diff: Result<Vec<u8>, ltools.png.Error> = try { ltools.diff.picture(ltools.png.decode_bytes(reference, .None)?, ltools.png.decode_bytes(ours, .None)?) }
+    if diff is .Ok(d) { std.sys.Fs.write("$name.diff.png", d.clone()) ?? () }
+}
+
+priv fn Site.run_one(s: Site, t: Test, worker: u64) -> std.json.Value needs { ltools.proc.Children } {
+    let start = std.sys.Clock.now()
+    let rec = ltools.js.obj()
+    ltools.js.set(mut rec, "test", ltools.js.s(t.url))
+    ltools.js.set(mut rec, "type", ltools.js.s(t.kind.text()))
+    let v = match t.kind {
+        .Harness => s.run_harness(t, mut rec)
+        .Reftest => s.run_reftest(t, worker)
+        .Crash => {
+            let (r, kill) = s.load(t, t.url, .None)
+            broken(Ran_steady(r, s), kill) ?? verdict("PASS", "")
+        }
+    }
+    ltools.js.set(mut rec, "status", ltools.js.s(v.status))
+    if v.message.len() > 0 { ltools.js.set(mut rec, "message", ltools.js.s(v.message)) }
+    ltools.js.set(mut rec, "ms", ltools.js.u(ltools.proc.ms_since(start).to_u64()))
+    rec
+}
+
+// ---------------------------------------------------------------- all pages
+
+/// What a finished run was made with; results of another binary or checkout are not mixed in.
+priv fn identity(o: Options) -> std.json.Value needs { ltools.proc.Machine } fails { ltools.Failure } {
+    let v = ltools.js.obj()
+    let binary = std.sys.Fs.read(o.leanium) catch { e => fail ltools.io_failure(e) }
+    ltools.js.set(mut v, "leanium", ltools.js.s(o.leanium))
+    ltools.js.set(mut v, "leanium_xxh64", ltools.js.s(std.text.fmt_hex_u64(std.hash.xxh64(binary, 0), 16)))
+    ltools.js.set(mut v, "wpt_revision", ltools.js.s(ltools.engine.ask(["/usr/bin/git", "-C", o.checkout.clone(), "rev-parse", "HEAD"])))
+    ltools.js.set(mut v, "timeout_s", ltools.js.f(o.timeout))
+    ltools.js.set(mut v, "macos", ltools.js.s(ltools.engine.ask(["/usr/bin/sw_vers", "-productVersion"])))
+    v
+}
+
+/// The records in `parts/`, by test. The last line of an interrupted run may be half a one.
+priv fn finished(dir: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    let out: Map<str, std.json.Value> = Map.new()
+    for e in std.sys.Fs.list("$dir/parts") ?? [] {
+        if !e.name.ends_with(".jsonl") { continue }
+        let bytes = std.sys.Fs.read("$dir/parts/${e.name}") ?? []
+        for line in std.text.lines(std.text.from_utf8_lossy(bytes)) {
+            let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+            let name = ltools.js.text(v, "test") ?? ""
+            if name.len() > 0 { out.insert(name, move v) }
+        }
+    }
+    out
+}
+
+/// Runs what is not finished yet and writes `results.json` and `summary.md`.
+pub fn run_all(o: Options) needs { ltools.proc.Machine, std.tasks.Tasks } fails { ltools.Failure, std.sys.IoError } {
+    let me = identity(o)?
+    std.sys.Fs.make_dir_all(o.dir)?
+    let before = std.sys.Fs.read_text("${o.dir}/identity.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if before != me.encode() {
+        std.sys.Fs.remove_tree("${o.dir}/parts") ?? ()
+        std.sys.Fs.remove_tree("${o.dir}/refs") ?? ()
+        std.sys.write_text("${o.dir}/identity.json", me.encode())?
+    }
+    std.sys.Fs.make_dir_all("${o.dir}/parts")?
+    std.sys.Fs.make_dir_all("${o.dir}/refs")?
+    let found = discover(o.checkout, o.filter)?
+    let done = finished(o.dir)
+    let todo = [t.clone() for t in found.tests if !done.contains(t.url)]
+    std.sys.Stdio.eprintln("${found.tests.len()} tests, ${found.tests.len() - todo.len()} finished before, ${found.skipped.len()} cannot be run")
+    let start = std.sys.Clock.now()
+    if todo.len() > 0 {
+        let failed = while_serving<Option<str>>(o, { origin, ports =>
+            let site = Site { leanium: o.leanium.clone(), checkout: o.checkout.clone(), dir: o.dir.clone(), origin: origin.clone(), ports: ports.clone(), timeout: o.timeout, pictures: o.pictures }
+            work(site, todo, std.num.max(o.jobs, 1), start)
+        })?
+        if failed is .Some(why) { fail ltools.Failure { why } }
+    }
+    let all = finished(o.dir)
+    let v = ltools.js.obj()
+    ltools.js.set(mut me, "date", ltools.js.s(ltools.engine.local_time("%Y-%m-%d %H:%M:%S")))
+    ltools.js.set(mut me, "roots", ltools.js.strings(o.filter))
+    ltools.js.set(mut v, "meta", move me)
+    let skipped = ltools.js.list([])
+    for s in found.skipped { ltools.js.push(mut skipped, ltools.js.strings([s.path.clone(), s.why.clone()])) }
+    ltools.js.set(mut v, "skipped", move skipped)
+    let tests: Vec<std.json.Value> = []
+    for t in found.tests {
+        if all.remove(t.url) is .Some(r) { tests.push(move r) }
+    }
+    ltools.js.set(mut v, "tests", ltools.js.list(move tests))
+    std.sys.write_text("${o.dir}/results.json", "${v.encode()}\n")?
+    std.sys.write_text("${o.dir}/summary.md", markdown(v))?
+}
+
+/// The workers; each appends its results to a file of its own.
+priv fn work(site: Site, todo: Vec<Test>, jobs: u64, start: u64) -> Option<str> needs { ltools.proc.Children, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let ends = std.tasks.run_workers(jobs) { w =>
+        try {
+            work_one(site, todo, next, w, start)?
+            ""
+        } catch { e => ltools.io_text(e) }
+    }
+    for why in ends { if why.len() > 0 { return .Some(why.clone()) } }
+    .None
+}
+
+priv fn work_one(site: Site, todo: Vec<Test>, next: std.sync.Atomic<u64>, w: u64, start: u64) needs { ltools.proc.Children } fails { std.sys.IoError } {
+    let out = std.sys.Fs.open("${site.dir}/parts/$w.jsonl", .Append)?
+    defer std.sys.Fs.close_quiet(move out)
+    // ends a line that an interrupted run left half written
+    std.sys.Fs.write_all(out, "\n")?
+    loop {
+        let k = next.fetch_add(1, .Relaxed)
+        if k >= todo.len() { break }
+        let v = site.run_one(todo[k], w)
+        std.sys.Fs.write_all(out, "${v.encode()}\n")?
+        if (k + 1) % 250 == 0 || k + 1 == todo.len() { std.sys.Stdio.eprintln("${k + 1}/${todo.len()}  ${(ltools.proc.ms_since(start) / 1000.0).to_u64()} s  ${todo[k].url}") }
+    }
+}

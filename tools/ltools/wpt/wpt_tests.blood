@@ -1,0 +1,101 @@
+namespace ltools.wpt
+
+priv fn found(path: str, text: str) -> Found {
+    let out = Found { tests: [], skipped: [] }
+    classify(path, std.bytes.of_str(text), mut out)
+    out
+}
+
+test "references are resolved like links" {
+    assert resolve("css/a/b.html", "c-ref.html") == "css/a/c-ref.html"
+    assert resolve("css/a/b.html", "../../x/./r.html?q=/../") == "x/r.html?q=/../"
+    assert resolve("css/a/b.html", " /r.html") == "r.html"
+    assert resolve("css/a/b.html", "about:blank") == "about:blank"
+}
+
+test "names of references" {
+    for n in ["ref", "a-ref", "a-notref", "ref2", "a_ref-1", "x-ref12"] { assert is_reference_name(n) }
+    for n in ["reflow", "href", "a-reference", "preref", "a-refs"] { assert !is_reference_name(n) }
+}
+
+test "fuzzy values" {
+    assert parse_fuzzy("maxDifference=0-2;totalPixels=0-100") == .Some(Fuzzy { delta_min: 0, delta_max: 2, pixels_min: 0, pixels_max: 100 })
+    assert parse_fuzzy("totalPixels=7; maxDifference=1-2") == .Some(Fuzzy { delta_min: 1, delta_max: 2, pixels_min: 7, pixels_max: 7 })
+    assert parse_fuzzy(" 15 ; 300 ") == .Some(Fuzzy { delta_min: 15, delta_max: 15, pixels_min: 300, pixels_max: 300 })
+    assert parse_fuzzy("1").is_none() && parse_fuzzy("a;b").is_none()
+}
+
+test "a reftest" {
+    let f = found("css/x/a.html", "<!DOCTYPE html><!-- <link rel=match href=no.html> --><title><link rel=match href=no></title><link rel=match href='a-ref.html'>\n<LINK REL=\"mismatch\" href=\"/b.html?a&amp;b\"/><meta name=fuzzy content='/b.html?a&b:1;2'><script>'<link rel=match href=no>'</script>")
+    assert f.tests.len() == 1 && f.tests[0].kind == .Reftest && f.tests[0].references.len() == 2
+    assert f.tests[0].references[0] == Reference { url: "css/x/a-ref.html", same: true, fuzzy: EXACT }
+    assert f.tests[0].references[1] == Reference { url: "b.html?a&b", same: false, fuzzy: Fuzzy { delta_min: 1, delta_max: 1, pixels_min: 2, pixels_max: 2 } }
+}
+
+test "a self-closed script ends in XML only" {
+    let text = "<html xmlns:h='x'><script src='a.js'/><h:link rel='match' href='r.xht'/></html>"
+    assert found("css/a.xht", text).tests.len() == 1
+    assert found("css/a.html", text).tests.len() == 0
+}
+
+test "harness tests and their variants" {
+    let page = "<script src=/resources/testharness.js></script><meta name=variant content='?a'><meta name=variant content='?b'><meta name=timeout content=long>"
+    let f = found("dom/a.html", page)
+    assert [t.url.clone() for t in f.tests] == ["dom/a.html?a", "dom/a.html?b"] && f.tests[0].long
+    assert found("dom/support/a.html", page).tests.len() == 0
+    assert found("dom/a-manual.html", page).skipped[0].why == NEEDS_EYES
+    assert found("dom/a.https.html", page).skipped.len() == 2
+    assert found("dom/a-crash.html", "").tests[0].kind == .Crash
+    assert found("dom/a.sub.html", "$page {{domains[www]}}").skipped[0].why == NEEDS_HOSTS
+    assert found("dom/a.sub.html", "$page {{domains[]}} {{hosts[alt][]}}").tests.len() == 2
+}
+
+test "script tests" {
+    let f = found("url/a.any.js", "// META: global=window,worker\n// META: variant=?1\n// META: variant=?2\n\n// META: timeout=long\n")
+    assert [t.url.clone() for t in f.tests] == ["url/a.any.html?1", "url/a.any.html?2", "url/a.any.worker.html?1", "url/a.any.worker.html?2"]
+    assert f.skipped.len() == 2 && !f.tests[0].long
+    assert found("url/b.window.js", "").tests[0].url == "url/b.window.html"
+    assert found("url/b.worker.js", "").tests[0].url == "url/b.worker.html"
+    assert found("url/b.js", "").tests.len() == 0
+    assert found("websockets/a.any.js", "// META: variant=?wss\n").skipped[0].why == NEEDS_TLS
+}
+
+test "what the page told" {
+    let err = "leanium: console Log: @wpt [\"begin\"]\nx\nleanium: console Log: @wpt [\"start\",1,\"b\"]\nleanium: console Log: @wpt [\"result\",0,1,\"a\",\"no\\nway\"]\nleanium: console Log: @wpt [\"result\",2,0,\"b\",\"\"]\nleanium: console Log: @wpt [\"end\",2,\"late\",3]\n@wpt [broken\n"
+    let (page, rows) = read_reports(err)
+    assert page == .Some(("TIMEOUT", "late"))
+    assert ltools.js.list(rows).encode() == "[[\"a\",\"FAIL\",\"no\\nway\"],[\"b\",\"TIMEOUT\",\"still running at the end\"],[\"b #2\",\"PASS\"]]"
+}
+
+test "what a panic says" {
+    assert first_error("a\nthread 'main' (55) panicked at /u/.cargo/registry/src/i-1/url-2.5.9/src/lib.rs:2:11:\nboom\n") == "panicked at i-1/url-2.5.9/src/lib.rs:2:11: boom"
+    assert first_error("leanium: script error: TypeError: x\n") == "TypeError: x"
+}
+
+test "allowed differences" {
+    let f = Fuzzy { delta_min: 0, delta_max: 2, pixels_min: 0, pixels_max: 10 }
+    assert within(f, 10, 2) && !within(f, 11, 2) && !within(f, 1, 3) && within(f, 0, 0) && within(EXACT, 0, 0) && !within(EXACT, 1, 1)
+    // a difference that has to be there
+    assert !within(Fuzzy { delta_min: 1, delta_max: 2, pixels_min: 1, pixels_max: 9 }, 0, 0)
+}
+
+test "causes without what differs" {
+    assert cause_of("assert_equals: h1 expected \"a\\\"b\" but got 3.5\nmore") == "assert_equals: h1 expected \"…\" but got N"
+    assert area_of("css/x", "css/x/sub/a.html") == "sub/" && area_of("css/x", "css/x/a-b-c.html") == "a-b-*" && area_of("css/x", "css/x/a-1.html") == "a*"
+}
+
+priv fn results(subtest: str, page: str) -> std.json.Value {
+    std.json.Value.parse("{\"meta\":{\"roots\":[\"dom\"]},\"skipped\":[],\"tests\":[{\"test\":\"dom/a.html\",\"type\":\"testharness\",\"subtests\":[[\"x\",$subtest]],\"status\":\"$page\"}]}") ?? ltools.js.nil()
+}
+
+test "what is worse and what is better" {
+    let good = results("\"PASS\"", "OK")
+    let bad = results("\"FAIL\",\"why\"", "TIMEOUT")
+    let c = compare(good, bad)
+    assert c.both == 1 && c.better.len() == 0 && c.worse == ["dom/a.html  TIMEOUT", "dom/a.html  \"x\"  FAIL why"]
+    let c = compare(bad, good)
+    assert c.worse.len() == 0 && c.better.len() == 2
+    assert compare(good, good).worse.len() == 0
+    let lines = std.text.lines(table(bad))
+    assert lines[2] == "| dom | 1 | 0 | 2 | 0 | 0.0 | 1 | 0 | 0 |"
+}
