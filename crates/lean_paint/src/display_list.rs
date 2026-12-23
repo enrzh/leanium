@@ -19,6 +19,24 @@ use lean_mem::PageVec;
 use std::ops::BitOr;
 use std::sync::{Arc, OnceLock};
 
+impl Command {
+    /// 1 if it opens a clip, a group or a transform, -1 if it closes one.
+    fn nesting(&self) -> i32 {
+        match self {
+            Self::PushClipRect(_)
+            | Self::PushClipRoundedRect(_)
+            | Self::PushClipPath(_)
+            | Self::PushOpacity(_)
+            | Self::PushMask(_)
+            | Self::PushFilter(_)
+            | Self::PushBlend(_)
+            | Self::PushTransform(_) => 1,
+            Self::PopClip | Self::PopLayer | Self::PopTransform => -1,
+            _ => 0,
+        }
+    }
+}
+
 /// One paint command. Numbers in tuple variants index the side table that the
 /// matching accessor of [`DisplayList`] reads.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1177,11 +1195,12 @@ impl DisplayList {
     }
 
     /// The area in which this list and `other` may paint different pixels, or
-    /// `None` if they paint the same. Everything counts as changed if clips,
-    /// groups or transforms do not match.
+    /// `None` if they paint the same. Everything counts as changed if a list
+    /// does not close all clips, groups and transforms that it opens.
     ///
     /// Compares the commands at the start and at the end and takes the bounds
-    /// of what is left in between, so it needs one pass over both lists.
+    /// of what is left in between, so it needs one pass over both lists. If
+    /// that is only a part of a clip, a group or a transform, all of it counts.
     /// Nested lists in the same place are compared in the same way, and only
     /// what differs in them counts.
     pub fn changed_area(&self, other: &Self) -> Option<Rect> {
@@ -1202,10 +1221,12 @@ impl DisplayList {
         let reach = self.filter_reach().max(other.filter_reach());
         let reached = |a: Rect| if reach > 0.0 { a.inflate(reach) } else { a };
         let (mut a, mut b) = (self.packed(), other.packed());
-        let (a, b): (Vec<_>, Vec<_>) = loop {
+        let mut start = 0;
+        let (mut a, mut b): (Vec<_>, Vec<_>) = loop {
             match (a.next(), b.next()) {
                 (None, None) => return area.map(reached),
                 (Some(x), Some(y)) if same((&x, &y)) => {
+                    start += 1;
                     self.follow(&x, &mut ts, &mut stack);
                     look(&x, &y, &ts, &mut area);
                 }
@@ -1213,31 +1234,49 @@ impl DisplayList {
             }
         };
         let tail = a.iter().rev().zip(b.iter().rev());
-        let tail = tail.take_while(|p| same(*p)).count();
+        let mut tail = tail.take_while(|p| same(*p)).count();
         let everything = Rect::new(-1e9, -1e9, 2e9, 2e9);
+        // What is open after the commands in between, and how many of those
+        // that were open before are closed by then.
+        let depth = |middle: &[Command]| {
+            middle.iter().fold((0i32, 0i32), |(open, closed), c| {
+                let open = open + c.nesting();
+                (open, closed.max(-open))
+            })
+        };
+        let (x, y) = (depth(&a[..a.len() - tail]), depth(&b[..b.len() - tail]));
+        if x.0 != y.0 {
+            return Some(everything);
+        }
+        let (mut open, closed) = (x.0, x.1.max(y.1));
+        if closed > 0 {
+            // Back to where the outermost of them was opened.
+            let before: Vec<Command> = self.packed().take(start).collect();
+            let mut level = 0;
+            let opened = before.iter().rposition(|c| {
+                level += c.nesting();
+                level == closed
+            });
+            let Some(at) = opened else {
+                return Some(everything);
+            };
+            // The numbers in commands are those of their own list.
+            a.splice(..0, before[at..].iter().copied());
+            b.splice(..0, other.packed().take(start).skip(at));
+            (ts, stack) = (Affine::IDENTITY, Vec::new());
+            before[..at].iter().for_each(|c| self.follow(c, &mut ts, &mut stack));
+            open += closed;
+        }
+        while open > 0 {
+            if tail == 0 {
+                return Some(everything);
+            }
+            open += a[a.len() - tail].nesting();
+            tail -= 1;
+        }
         for (list, middle) in [(self, &a[..a.len() - tail]), (other, &b[..b.len() - tail])] {
-            // Open clips, groups and transforms.
-            let mut open = [0i32; 3];
             let (mut ts, mut stack) = (ts, Vec::new());
             for command in middle {
-                let (kind, step) = match command {
-                    Command::PushClipRect(_)
-                    | Command::PushClipRoundedRect(_)
-                    | Command::PushClipPath(_) => (0, 1),
-                    Command::PopClip => (0, -1),
-                    Command::PushOpacity(_)
-                    | Command::PushMask(_)
-                    | Command::PushFilter(_)
-                    | Command::PushBlend(_) => (1, 1),
-                    Command::PopLayer => (1, -1),
-                    Command::PushTransform(_) => (2, 1),
-                    Command::PopTransform => (2, -1),
-                    _ => (0, 0),
-                };
-                open[kind] += step;
-                if open[kind] < 0 {
-                    return Some(everything);
-                }
                 list.follow(command, &mut ts, &mut stack);
                 let Some(b) = list.bounds(command).filter(|b| !b.is_empty()) else {
                     continue;
@@ -1247,9 +1286,6 @@ impl DisplayList {
                     return Some(everything);
                 }
                 area = Some(around(area, b));
-            }
-            if open != [0; 3] {
-                return Some(everything);
             }
         }
         if !self.nested.is_empty() {

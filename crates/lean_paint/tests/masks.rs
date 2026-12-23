@@ -341,7 +341,112 @@ fn changed_areas_are_found() {
     let area = a.changed_area(&c).unwrap();
     assert!(area.x >= 10.0 && area.right() <= 48.0, "{area:?}");
     // Another transform moves everything inside.
-    assert!(a.changed_area(&list(&[RED; 4], 1.0)).unwrap().width > 1e6);
+    assert_eq!(a.changed_area(&list(&[RED; 4], 1.0)), Some(Rect::new(0.0, 5.0, 39.0, 8.0)));
     c.push_opacity(0.5);
     assert!(a.changed_area(&c).unwrap().width > 1e6);
+}
+
+/// A box, or a group of others.
+#[derive(Clone, PartialEq, Debug)]
+enum Node {
+    Fill([u8; 4], u8),
+    Group(u8, [u8; 4], Vec<Node>),
+}
+
+/// Random trees, the same in every run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % sides
+    }
+
+    fn rect(&mut self) -> [u8; 4] {
+        [self.roll(50) as u8, self.roll(50) as u8, 1 + self.roll(14) as u8, 1 + self.roll(14) as u8]
+    }
+
+    fn nodes(&mut self, depth: u32) -> Vec<Node> {
+        (0..1 + self.roll(4)).map(|_| self.node(depth)).collect()
+    }
+
+    fn node(&mut self, depth: u32) -> Node {
+        if depth == 0 || self.roll(2) == 0 {
+            return Node::Fill(self.rect(), self.roll(4) as u8);
+        }
+        Node::Group(self.roll(5) as u8, self.rect(), self.nodes(depth - 1))
+    }
+
+    /// Changes, adds or removes something somewhere.
+    fn change(&mut self, nodes: &mut Vec<Node>, depth: u32) {
+        let at = self.roll(nodes.len() as u64 + 1) as usize;
+        match (self.roll(5), nodes.get_mut(at)) {
+            (0, _) | (_, None) => nodes.insert(at, self.node(depth)),
+            (1, _) => drop(nodes.remove(at)),
+            (2, Some(Node::Group(_, rect, _)) | Some(Node::Fill(rect, _))) => *rect = self.rect(),
+            (_, Some(Node::Group(_, _, inner))) => self.change(inner, depth.saturating_sub(1)),
+            (_, Some(Node::Fill(_, color))) => *color = (*color + 1) % 4,
+        }
+    }
+}
+
+fn draw(nodes: &[Node], l: &mut DisplayList) {
+    let rect = |r: &[u8; 4]| Rect::new(r[0].into(), r[1].into(), r[2].into(), r[3].into());
+    for n in nodes {
+        match n {
+            Node::Fill(r, color) => {
+                l.fill_rect(rect(r), [RED, BLUE, Color::BLACK, Color::rgb(0, 200, 90)][usize::from(*color)]);
+            }
+            Node::Group(kind, r, inner) => {
+                let wide = Rect::new(r[0].into(), r[1].into(), 40.0, 40.0);
+                match kind {
+                    0 => l.push_clip_rect(wide),
+                    1 => l.push_clip_rounded_rect(wide, CornerRadii::uniform(6.0)),
+                    2 => l.push_opacity(f32::from(r[2]) / 16.0),
+                    3 => l.push_filter(&[Filter::Blur(f32::from(r[2] % 3))]),
+                    _ => l.push_transform(Affine::translate(f32::from(r[2]) - 7.0, f32::from(r[3]) - 7.0)),
+                }
+                draw(inner, l);
+                match kind {
+                    0 | 1 => l.pop_clip(),
+                    2 | 3 => l.pop_layer(),
+                    _ => l.pop_transform(),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nothing_changes_outside_of_the_changed_area() {
+    let images = ImageStore::default();
+    let mut dice = Dice(20);
+    let list = |nodes: &[Node]| {
+        let mut l = DisplayList::new();
+        draw(nodes, &mut l);
+        l
+    };
+    let mut parts = 0;
+    for round in 0..3000 {
+        let old = dice.nodes(3);
+        let mut new = old.clone();
+        for _ in 0..1 + dice.roll(2) {
+            dice.change(&mut new, 3);
+        }
+        let (a, b) = (list(&old), list(&new));
+        let area = a.changed_area(&b);
+        assert!(area.is_none_or(|r| r.width < 1e6), "{round}: {old:?} {new:?}");
+        assert_eq!(b.changed_area(&a), area, "{round}");
+        parts += usize::from(area.is_some_and(|r| r.width < 40.0));
+        let (p, q) = (paint(&a, &images, 72, 72, 1.0), paint(&b, &images, 72, 72, 1.0));
+        for (x, y) in (0..72).flat_map(|y| (0..72).map(move |x| (x, y))) {
+            // A pixel more on each side for smooth edges, as in the window.
+            let (fx, fy) = (x as f32, y as f32);
+            let inside = area.is_some_and(|r| {
+                fx + 1.0 > r.x - 1.0 && fx < r.right() + 1.0 && fy + 1.0 > r.y - 1.0 && fy < r.bottom() + 1.0
+            });
+            assert!(inside || px(&p, x, y) == px(&q, x, y), "{round}: {x},{y} {area:?}\n{old:?}\n{new:?}");
+        }
+    }
+    assert!(parts > 1000, "{parts}");
 }
