@@ -19,21 +19,58 @@ use lean_mem::PageVec;
 use std::ops::BitOr;
 use std::sync::{Arc, OnceLock};
 
+/// What a pair of commands encloses. Each kind has a stack of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Range {
+    Clip,
+    Group,
+    Transform,
+}
+
 impl Command {
-    /// 1 if it opens a clip, a group or a transform, -1 if it closes one.
+    /// The kind of range that it opens (`true`) or closes.
+    fn range(&self) -> Option<(Range, bool)> {
+        Some(match self {
+            Self::PushClipRect(_) | Self::PushClipRoundedRect(_) | Self::PushClipPath(_) => (Range::Clip, true),
+            Self::PushOpacity(_) | Self::PushMask(_) | Self::PushFilter(_) | Self::PushBlend(_) => (Range::Group, true),
+            Self::PushTransform(_) => (Range::Transform, true),
+            Self::PopClip => (Range::Clip, false),
+            Self::PopLayer => (Range::Group, false),
+            Self::PopTransform => (Range::Transform, false),
+            _ => return None,
+        })
+    }
+
+    /// 1 if it opens a range of any kind, -1 if it closes one.
     fn nesting(&self) -> i32 {
-        match self {
-            Self::PushClipRect(_)
-            | Self::PushClipRoundedRect(_)
-            | Self::PushClipPath(_)
-            | Self::PushOpacity(_)
-            | Self::PushMask(_)
-            | Self::PushFilter(_)
-            | Self::PushBlend(_)
-            | Self::PushTransform(_) => 1,
-            Self::PopClip | Self::PopLayer | Self::PopTransform => -1,
-            _ => 0,
+        self.range().map_or(0, |(_, opens)| if opens { 1 } else { -1 })
+    }
+}
+
+/// Follows which ranges are open.
+#[derive(Clone, Default)]
+struct Nesting {
+    open: Vec<Range>,
+    crossed: bool,
+}
+
+impl Nesting {
+    fn follow<'a>(mut self, commands: impl IntoIterator<Item = &'a Command>) -> Self {
+        commands.into_iter().for_each(|c| self.see(c));
+        self
+    }
+
+    fn see(&mut self, command: &Command) {
+        match command.range() {
+            Some((range, true)) => self.open.push(range),
+            Some((range, false)) => self.crossed |= self.open.pop() != Some(range),
+            None => {}
         }
+    }
+
+    /// Whether each range has ended, inside of the one around it.
+    fn is_whole(&self) -> bool {
+        self.open.is_empty() && !self.crossed
     }
 }
 
@@ -1118,9 +1155,16 @@ impl DisplayList {
         if self.filter_steps.is_empty() {
             return 0.0;
         }
-        // Filters may be nested and scaled.
-        let scale = |t: &Affine| t.a.hypot(t.b).max(t.c.hypot(t.d));
-        let scale = self.transforms.iter().map(scale).fold(1.0, f32::max);
+        // Filters may be nested, and so may the transforms around them.
+        let (mut ts, mut stack, mut scale) = (Affine::IDENTITY, Vec::new(), 1.0f32);
+        if !self.transforms.is_empty() {
+            for command in self.packed() {
+                self.follow(&command, &mut ts, &mut stack);
+                if matches!(command, Command::PushFilter(_) | Command::Backdrop(_)) {
+                    scale = scale.max(ts.max_scale());
+                }
+            }
+        }
         self.filter_steps.iter().map(Filter::reach).sum::<f32>() * scale
     }
 
@@ -1139,8 +1183,19 @@ impl DisplayList {
         &self.transforms
     }
 
-    /// Releases spare capacity. Call it once the list is complete.
+    /// Releases spare capacity. Call it once the list is complete. By then all
+    /// clips, groups and transforms are closed, each inside of the one around
+    /// it. Other lists are painted as well, but any change in them is one of
+    /// the whole picture; see [`changed_area`](Self::changed_area).
     pub fn shrink_to_fit(&mut self) {
+        debug_assert!(
+            {
+                let mut nesting = Nesting::default();
+                self.packed().for_each(|c| nesting.see(&c));
+                nesting.is_whole()
+            },
+            "clips, groups or transforms cross"
+        );
         self.stream_mut().shrink_to_fit();
         self.text_styles.shrink_to_fit();
         self.border_styles.shrink_to_fit();
@@ -1195,8 +1250,8 @@ impl DisplayList {
     }
 
     /// The area in which this list and `other` may paint different pixels, or
-    /// `None` if they paint the same. Everything counts as changed if a list
-    /// does not close all clips, groups and transforms that it opens.
+    /// `None` if they paint the same. Everything counts as changed if clips,
+    /// groups or transforms of a list cross each other or stay open.
     ///
     /// Compares the commands at the start and at the end and takes the bounds
     /// of what is left in between, so it needs one pass over both lists. If
@@ -1222,11 +1277,13 @@ impl DisplayList {
         let reached = |a: Rect| if reach > 0.0 { a.inflate(reach) } else { a };
         let (mut a, mut b) = (self.packed(), other.packed());
         let mut start = 0;
+        let mut nesting = Nesting::default();
         let (mut a, mut b): (Vec<_>, Vec<_>) = loop {
             match (a.next(), b.next()) {
                 (None, None) => return area.map(reached),
                 (Some(x), Some(y)) if same((&x, &y)) => {
                     start += 1;
+                    nesting.see(&x);
                     self.follow(&x, &mut ts, &mut stack);
                     look(&x, &y, &ts, &mut area);
                 }
@@ -1236,6 +1293,11 @@ impl DisplayList {
         let tail = a.iter().rev().zip(b.iter().rev());
         let mut tail = tail.take_while(|p| same(*p)).count();
         let everything = Rect::new(-1e9, -1e9, 2e9, 2e9);
+        // What the painter leaves out of a list that is wrong depends on the
+        // region, so that no part of its picture can be kept.
+        if !nesting.clone().follow(&a).is_whole() || !nesting.follow(&b).is_whole() {
+            return Some(everything);
+        }
         // What is open after the commands in between, and how many of those
         // that were open before are closed by then.
         let depth = |middle: &[Command]| {
