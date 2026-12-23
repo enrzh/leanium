@@ -433,20 +433,30 @@ impl Reaper {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let (weak, s2) = (Arc::downgrade(net), stop.clone());
         let every = (idle_timeout / 4).clamp(Duration::from_millis(20), Duration::from_secs(5));
-        let _ = std::thread::Builder::new().name("lean-net-reaper".into()).stack_size(128 * 1024).spawn(move || loop {
-            {
-                let (m, cv) = &*s2;
-                let g = m.lock().unwrap_or_else(|e| e.into_inner());
-                let (g, _) = cv.wait_timeout_while(g, every, |stopped| !*stopped).unwrap_or_else(|e| e.into_inner());
-                if *g {
-                    return;
+        let _ = net.stash.wake.set(stop.clone());
+        let _ = std::thread::Builder::new().name("lean-net-reaper".into()).stack_size(128 * 1024).spawn(move || {
+            // Quick ticks while an idle connection still holds its buffers; otherwise a long sleep
+            // that a connection going idle cuts short.
+            let mut wait = every;
+            loop {
+                {
+                    let (m, cv) = &*s2;
+                    let g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(net) = weak.upgrade() {
+                        net.stash.sleeping.store(wait >= Duration::from_secs(1), Ordering::Release);
+                    }
+                    let (g, _) = cv.wait_timeout(g, wait).unwrap_or_else(|e| e.into_inner());
+                    if *g {
+                        return;
+                    }
                 }
-            }
-            match weak.upgrade() {
-                Some(net) => {
-                    net.sweep();
+                match weak.upgrade() {
+                    Some(net) => {
+                        net.sweep();
+                        wait = if net.release_idle_buffers() { every.min(Duration::from_millis(250)) } else { every };
+                    }
+                    None => return,
                 }
-                None => return,
             }
         });
         Reaper { stop }

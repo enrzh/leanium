@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -345,7 +345,7 @@ pub(crate) fn connect_happy(
 pub(crate) struct LeanTcpTransport {
     stream: TcpStream,
     peer: Option<SocketAddr>,
-    buffers: LazyBuffers,
+    buffers: SlimBuffers,
     timeout_read: Option<Duration>,
     timeout_write: Option<Duration>,
     /// TLS runs on top of this socket. Bytes waiting on an idle TLS socket are then
@@ -426,6 +426,7 @@ impl Transport for LeanTcpTransport {
             }
         }
         set_timeout(&self.stream, &mut self.timeout_read, timeout.not_zero().map(|d| *d), TcpStream::set_read_timeout)?;
+        self.buffers.drop_output();
         let input = self.buffers.input_append_buf();
         let amount = loop {
             match (&self.stream).read(input) {
@@ -456,7 +457,11 @@ impl Transport for LeanTcpTransport {
             Ok(0) => false,
             Ok(_) => self.tls_inside && !self.used,
         };
-        open && self.stream.set_nonblocking(false).is_ok()
+        let open = open && self.stream.set_nonblocking(false).is_ok();
+        if open && release_requested() {
+            self.buffers.release();
+        }
+        open
     }
 }
 
@@ -488,7 +493,7 @@ impl<In: Transport> Connector<In> for HappyTcp {
         if !use_peer(peer) {
             return Err(refused());
         }
-        let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
+        let buffers = SlimBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
         Ok(Some(Either::B(LeanTcpTransport { stream, peer, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls(), used: false, watched_by: 0 })))
     }
 }
@@ -597,7 +602,7 @@ impl LeanTls {
 }
 
 pub(crate) struct LeanTlsTransport {
-    buffers: LazyBuffers,
+    buffers: SlimBuffers,
     stream: StreamOwned<ClientConnection, TransportAdapter>,
 }
 
@@ -621,6 +626,7 @@ impl Transport for LeanTlsTransport {
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, UError> {
         self.stream.sock.set_timeout(timeout);
+        self.buffers.drop_output();
         let input = self.buffers.input_append_buf();
         let amount = self.stream.read(input)?;
         self.buffers.input_appended(amount);
@@ -628,6 +634,9 @@ impl Transport for LeanTlsTransport {
     }
 
     fn is_open(&mut self) -> bool {
+        if release_requested() {
+            self.buffers.release();
+        }
         self.stream.sock.get_mut().is_open()
     }
 
@@ -660,7 +669,7 @@ impl<In: Transport> Connector<In> for LeanTls {
         if matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed)) {
             add(&self.counters().tls_resumed, 1);
         }
-        let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
+        let buffers = SlimBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
         Ok(Some(Either::B(LeanTlsTransport { buffers, stream: StreamOwned { conn, sock } })))
     }
 }
@@ -687,6 +696,144 @@ const STASH_MAX_TOTAL: usize = 16;
 const STASH_PER_HOST: usize = 6;
 
 type Boxed = Box<dyn Transport>;
+
+/// The read and write buffers of a connection, in place of `ureq`'s `LazyBuffers`, which allocate
+/// 32 KiB + 16 KiB on first use and never give them back (twice that with TLS, where the socket
+/// has its own pair). These
+///
+/// * start the input at 8 KiB and double it up to the configured size only while reads fill it
+///   completely (a big body), so a small response never pays for a big buffer;
+/// * drop the output buffer once a request is written and the connection waits for the response
+///   (`ureq` asks for it again for the next request);
+/// * are freed when the connection sits idle in the pool ([`StashCell::release_buffers`], through
+///   `is_open`, see [`release_requested`]).
+#[derive(Debug)]
+pub(crate) struct SlimBuffers {
+    in_max: usize,
+    out_size: usize,
+    input: Vec<u8>,
+    filled: usize,
+    consumed: usize,
+    /// The last read filled the whole free space: grow before the next one.
+    full: bool,
+    output: Vec<u8>,
+    progress: bool,
+}
+
+const INPUT_START: usize = 8 * 1024;
+const MIN_TMP_SIZE: usize = 10 * 1024;
+
+impl SlimBuffers {
+    pub(crate) fn new(input: usize, output: usize) -> Self {
+        SlimBuffers { in_max: input.max(1), out_size: output.max(1), input: Vec::new(), filled: 0, consumed: 0, full: false, output: Vec::new(), progress: false }
+    }
+
+    /// Frees both buffers if nothing is waiting in the input.
+    fn release(&mut self) {
+        if self.filled == self.consumed {
+            self.input = Vec::new();
+            self.filled = 0;
+            self.consumed = 0;
+            self.output = Vec::new();
+            self.full = false;
+        }
+    }
+
+    /// The request is written: its buffer is not needed until the next one.
+    fn drop_output(&mut self) {
+        self.output = Vec::new();
+    }
+
+    fn ensure_output(&mut self) {
+        if self.output.len() < self.out_size {
+            self.output.resize(self.out_size, 0);
+        }
+    }
+
+    fn shift(&mut self) {
+        if self.consumed == 0 {
+            return;
+        }
+        if self.consumed == self.filled {
+            self.consumed = 0;
+            self.filled = 0;
+        } else if self.filled > self.input.len() / 2 {
+            self.input.copy_within(self.consumed..self.filled, 0);
+            self.filled -= self.consumed;
+            self.consumed = 0;
+        }
+    }
+
+    fn ensure_input(&mut self) {
+        if self.input.is_empty() {
+            self.input.resize(INPUT_START.min(self.in_max), 0);
+        } else if self.full && self.input.len() < self.in_max {
+            let n = (self.input.len() * 2).min(self.in_max);
+            self.input.resize(n, 0);
+        }
+        self.full = false;
+    }
+}
+
+impl Buffers for SlimBuffers {
+    fn output(&mut self) -> &mut [u8] {
+        self.ensure_output();
+        &mut self.output
+    }
+
+    fn input(&self) -> &[u8] {
+        &self.input[self.consumed..self.filled]
+    }
+
+    fn input_append_buf(&mut self) -> &mut [u8] {
+        self.ensure_input();
+        self.shift();
+        &mut self.input[self.filled..]
+    }
+
+    fn tmp_and_output(&mut self) -> (&mut [u8], &mut [u8]) {
+        self.ensure_output();
+        self.ensure_input();
+        self.shift();
+        let free = self.input.len() - self.filled;
+        if free < MIN_TMP_SIZE {
+            // Space to read the request body into (the same rule as `ureq`'s own buffers).
+            let grown = self.input.len() + (MIN_TMP_SIZE - free);
+            self.input.resize(grown, 0);
+        }
+        (&mut self.input[self.filled..], &mut self.output)
+    }
+
+    fn input_appended(&mut self, amount: usize) {
+        self.full = amount > 0 && amount == self.input.len() - self.filled;
+        self.filled += amount;
+        assert!(self.filled <= self.input.len());
+    }
+
+    fn input_consume(&mut self, amount: usize) {
+        self.progress = amount > 0;
+        self.consumed += amount;
+        assert!(self.consumed <= self.filled);
+    }
+
+    fn can_use_input(&self) -> bool {
+        self.filled > self.consumed && self.progress
+    }
+}
+
+thread_local! {
+    static RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the `is_open` call being made is the idle pool's health check that also wants the
+/// buffers freed (the transports are behind `dyn Transport`, whose methods are all there is to
+/// call; a thread-local carries the extra argument).
+fn release_requested() -> bool {
+    RELEASE.with(|r| r.get())
+}
+
+/// Idle connections that have been parked this long give their buffers back.
+const BUFFER_RELEASE_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct LimState {
@@ -802,6 +949,8 @@ struct Idle {
     at: Instant,
     /// Opened by a preconnection and never used.
     fresh: bool,
+    /// Its buffers were given back already.
+    slim: bool,
     transport: Boxed,
     permit: ConnPermit,
 }
@@ -827,6 +976,11 @@ pub(crate) struct StashCell {
     /// Used idle connections are dropped after this long.
     idle_timeout: Duration,
     counters: Arc<Counters>,
+    /// The timer thread's stop flag and condition variable, once it runs (see `client::Reaper`).
+    pub(crate) wake: OnceLock<Arc<(Mutex<bool>, Condvar)>>,
+    /// The timer thread sleeps long; a connection that goes idle wakes it once (so that buffers
+    /// are given back soon after, not after the long sleep).
+    pub(crate) sleeping: AtomicBool,
 }
 
 impl StashCell {
@@ -861,6 +1015,13 @@ impl StashCell {
         drop(st);
         add(&self.counters.connections_evicted, out.len() as u64);
         self.changed.notify_all();
+        if self.sleeping.swap(false, Ordering::AcqRel) {
+            if let Some(w) = self.wake.get() {
+                // Takes the lock so that the notification cannot slip between the timer's check and its wait.
+                let _g = lock(&w.0);
+                w.1.notify_all();
+            }
+        }
         out
     }
 
@@ -887,6 +1048,36 @@ impl StashCell {
         drop(st);
         add(&self.counters.connections_evicted, 1);
         Some(p)
+    }
+
+    /// Idle connections parked for `BUFFER_RELEASE_AFTER` free their buffers; one found closed on
+    /// the way is dropped. Returns how many connections still wait for that (so the timer knows
+    /// whether to come back soon).
+    fn release_buffers(&self, now: Instant) -> usize {
+        let mut dead = Vec::new();
+        let waiting;
+        {
+            let mut st = lock(&self.m);
+            let mut i = 0;
+            while i < st.ready.len() {
+                let p = &mut st.ready[i];
+                if !p.slim && now.saturating_duration_since(p.at) >= BUFFER_RELEASE_AFTER {
+                    RELEASE.with(|r| r.set(true));
+                    let open = p.transport.is_open();
+                    RELEASE.with(|r| r.set(false));
+                    p.slim = true;
+                    if !open {
+                        dead.push(st.ready.remove(i));
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            waiting = st.ready.iter().filter(|p| !p.slim).count();
+        }
+        add(&self.counters.connections_evicted, dead.len() as u64);
+        drop(dead);
+        waiting
     }
 
     fn idle_count(&self) -> usize {
@@ -983,7 +1174,7 @@ impl Drop for Tracked {
         }
         let Some(permit) = self.permit.take() else { return };
         let transport = std::mem::replace(&mut self.inner, Box::new(Dead(LazyBuffers::new(1, 1))));
-        let evicted = self.stash.park(Idle { key: permit.key.clone(), at: Instant::now(), fresh: false, transport, permit });
+        let evicted = self.stash.park(Idle { key: permit.key.clone(), at: Instant::now(), fresh: false, slim: false, transport, permit });
         drop(evicted);
     }
 }
@@ -999,7 +1190,7 @@ enum Acquired {
 /// Everything the connector, the resolver and `Client::preconnect` share.
 pub(crate) struct Shared {
     inner: Box<dyn Connector<(), Out = Boxed>>,
-    stash: Arc<StashCell>,
+    pub(crate) stash: Arc<StashCell>,
     pub(crate) limits: Arc<Limits>,
     pub(crate) counters: Arc<Counters>,
     pub(crate) resolver: Arc<CachingResolver>,
@@ -1026,11 +1217,11 @@ pub(crate) fn background_timeout(connect_timeout: Option<Duration>) -> NextTimeo
 /// path found `http/1.1`) as a `ureq` transport, ready to be parked and reused.
 pub(crate) fn tls_h1_transport(stream: TcpStream, conn: ClientConnection, config: &Config) -> Boxed {
     use ureq::unversioned::transport::time::Instant as UInstant;
-    let buffers = LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size());
+    let buffers = SlimBuffers::new(config.input_buffer_size(), config.output_buffer_size());
     let tcp = LeanTcpTransport {
         peer: stream.peer_addr().ok(),
         stream,
-        buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
+        buffers: SlimBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
         timeout_read: None,
         timeout_write: None,
         tls_inside: true,
@@ -1094,6 +1285,8 @@ impl Shared {
             max_idle_per_host: o.max_idle.min(o.max_per_host.max(1)),
             idle_timeout: o.idle_timeout,
             counters: counters.clone(),
+            wake: OnceLock::new(),
+            sleeping: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&stash);
         let _ = limits.evict.set(Box::new(move || weak.upgrade().and_then(|s| s.evict_oldest()).is_some()));
@@ -1101,7 +1294,7 @@ impl Shared {
             let (park_stash, park_config) = (stash.clone(), config.clone());
             let park: crate::h2conn::ParkFn = Box::new(move |key, stream, conn, permit| {
                 let transport = tls_h1_transport(stream, conn, &park_config);
-                let evicted = park_stash.park(Idle { key: Arc::from(key), at: Instant::now(), fresh: true, transport, permit });
+                let evicted = park_stash.park(Idle { key: Arc::from(key), at: Instant::now(), fresh: true, slim: false, transport, permit });
                 drop(evicted);
             });
             Some(crate::h2conn::H2Manager::new(crate::h2conn::Env {
@@ -1307,7 +1500,7 @@ impl Shared {
                     drop(guard);
                     let mut parked = None;
                     match r {
-                        Ok(transport) => parked = Some(Idle { key: Arc::from(key.as_str()), at: Instant::now(), fresh: true, transport, permit }),
+                        Ok(transport) => parked = Some(Idle { key: Arc::from(key.as_str()), at: Instant::now(), fresh: true, slim: false, transport, permit }),
                         Err(_) => drop(permit),
                     }
                     let mut st = lock(&me.stash.m);
@@ -1391,6 +1584,12 @@ impl Shared {
     pub(crate) fn sweep(&self) -> usize {
         let gone = self.stash.drain_older_than(Instant::now(), None);
         gone.len()
+    }
+
+    /// The idle pool's buffer release (see [`SlimBuffers`]). Returns whether connections are still
+    /// waiting for their turn.
+    pub(crate) fn release_idle_buffers(&self) -> bool {
+        self.stash.release_buffers(Instant::now()) > 0
     }
 
     /// Closes every idle connection that has been idle at least `min_idle`, and idle HTTP/2
@@ -1507,7 +1706,7 @@ mod tests {
         let t = LeanTcpTransport {
             peer: client.peer_addr().ok(),
             stream: client,
-            buffers: LazyBuffers::new(1024, 1024),
+            buffers: SlimBuffers::new(1024, 1024),
             timeout_read: None,
             timeout_write: None,
             tls_inside,
