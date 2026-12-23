@@ -6,6 +6,7 @@
 //! shows it with [`Command::Image`](crate::Command::Image), and other canvases
 //! can draw it. [`CanvasStore`] keeps all canvases of a page within a budget.
 
+mod batch;
 mod draw;
 mod ink;
 mod store;
@@ -29,7 +30,7 @@ use crate::raster::{blur, blur_boxes, run_filters, MAX_SIGMA};
 use crate::scan::{Rule, Scanner, SpanMask};
 use crate::svg::Request;
 use draw::{is_unbounded, Item, Raster, Shape, Tools};
-use ink::{Gradient, Ink, Pattern};
+use ink::{Gradient, Ink, InkShade, Pattern};
 use lean_mem::{Codec, CompressedBytes, PageVec};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -187,6 +188,32 @@ impl State {
     }
 }
 
+/// Work that is worth the start of threads, and as much as may wait in memory
+/// as edges, which are about 150 bytes for each. See [`batch::cost`].
+const MIN_BATCH: usize = 2500;
+const MAX_BATCH: usize = 16_000;
+
+/// How many of the commands can be one batch, and their cost.
+fn batch_end(commands: &[CanvasCommand]) -> (usize, usize) {
+    let mut cost = 0;
+    for (i, c) in commands.iter().enumerate() {
+        cost += match c {
+            CanvasCommand::Fill { path, .. } => batch::cost(path, false),
+            CanvasCommand::Stroke(path) => batch::cost(path, true),
+            CanvasCommand::FillPaint(CanvasPaint::Color(_))
+            | CanvasCommand::StrokePaint(CanvasPaint::Color(_))
+            | CanvasCommand::Line(_)
+            | CanvasCommand::Alpha(_)
+            | CanvasCommand::Transform(_) => 0,
+            _ => return (i, cost),
+        };
+        if cost > MAX_BATCH {
+            return (i + 1, cost);
+        }
+    }
+    (commands.len(), cost)
+}
+
 fn line(l: &CanvasLine) -> Stroke {
     let positive = |v: f32, or: f32| if v.is_finite() && v > 0.0 { v } else { or };
     let offset = if l.dash_offset.is_finite() {
@@ -323,10 +350,72 @@ impl CanvasSurface {
 
     /// Runs commands. The state is kept for the next call.
     pub fn replay(&mut self, commands: &[CanvasCommand], resources: &CanvasResources) {
-        for c in commands {
+        let mut i = 0;
+        // Commands before this one are known to be too few for a batch.
+        let mut checked = 0;
+        while let Some(c) = commands.get(i) {
+            let is_path = matches!(c, CanvasCommand::Fill { .. } | CanvasCommand::Stroke(_));
+            if is_path && i >= checked && self.can_batch() {
+                let (end, cost) = batch_end(&commands[i..]);
+                if cost >= MIN_BATCH {
+                    self.batch(&commands[i..i + end], resources);
+                    i += end;
+                    continue;
+                }
+                checked = i + end;
+            }
             self.run(c, resources);
+            i += 1;
         }
         self.finish();
+    }
+
+    /// Whether paths are only drawn over what is there.
+    fn can_batch(&self) -> bool {
+        let s = &self.state;
+        self.live.is_some()
+            && s.op == CanvasComposite::SourceOver
+            && s.shadow.is_none()
+            && s.filter.is_empty()
+            && s.clip.mask.is_none()
+            && !s.clip.rect.is_empty()
+            && matches!((&s.fill, &s.stroke), (Ink::Solid(_), Ink::Solid(_)))
+    }
+
+    /// Runs commands that [`batch_end`] allows.
+    fn batch(&mut self, commands: &[CanvasCommand], res: &CanvasResources) {
+        let mut jobs = Vec::new();
+        for c in commands {
+            let (path, rule, stroked) = match c {
+                CanvasCommand::Fill { path, even_odd } => (path, rule(*even_odd), false),
+                CanvasCommand::Stroke(path) => (path, Rule::NonZero, true),
+                other => {
+                    self.run(other, res);
+                    continue;
+                }
+            };
+            let s = &self.state;
+            let ink = if stroked { &s.stroke } else { &s.fill };
+            let shade = ink.shade(&s.ts, s.alpha, s.smooth, (0, 0));
+            if let (Some(InkShade::Solid(color)), true) = (shade, usable(path) && s.ts.is_finite())
+            {
+                jobs.push(batch::Job {
+                    path,
+                    rule,
+                    line: stroked.then(|| (*s.line).clone()),
+                    ts: s.ts,
+                    color,
+                });
+            }
+        }
+        let rect = self.whole();
+        let Some(live) = &mut self.live else { return };
+        let to = Raster {
+            px: live.data.as_chunks_mut::<4>().0,
+            rect,
+        };
+        let touched = batch::draw(&jobs, to, &self.state.clip.rect, &mut self.scanner);
+        self.damage = self.damage.union(&touched);
     }
 
     /// Puts the pixels back where others see them.

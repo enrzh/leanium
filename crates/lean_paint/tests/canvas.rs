@@ -1865,3 +1865,39 @@ fn strange_numbers_neither_panic_nor_hang() {
     s.replay(&vec![C::Save; 70_000], &page.res());
     s.replay(&vec![C::Restore; 70_001], &page.res());
 }
+
+#[test]
+fn many_paths_at_once_look_the_same() {
+    let mut commands = vec![C::FillRect([0.0, 0.0, 1.0, 1.0])];
+    for i in 0..400 {
+        let v = |k: usize| ((i * 37 + k * 101) % 997) as f32 * 0.2 - 10.0;
+        let p = path(
+            &[Move, Cubic, Line],
+            &[
+                [v(0), v(1)],
+                [v(2), v(3)],
+                [v(4), v(5)],
+                [v(6), v(7)],
+                [v(8), v(9)],
+            ],
+        );
+        let c = [v(3) / 200.0, v(4) / 200.0, v(5) / 200.0, 0.7];
+        commands.extend([wide(0.5 + v(7).abs() / 40.0), stroke(c), fill(c)]);
+        commands.push(match i % 3 {
+            0 => C::Fill {
+                path: p,
+                even_odd: i % 2 == 0,
+            },
+            _ => C::Stroke(p),
+        });
+    }
+    let page = Page::new();
+    let mut together = CanvasSurface::new(180, 170);
+    together.replay(&commands, &page.res());
+    let mut alone = CanvasSurface::new(180, 170);
+    for c in commands.chunks(1) {
+        alone.replay(c, &page.res());
+    }
+    assert!(together.read([0, 0, 180, 170]) == alone.read([0, 0, 180, 170]));
+    assert_eq!(together.take_damage(), alone.take_damage());
+}

@@ -12,7 +12,12 @@ use tiny_skia::{Path, PathBuilder, PathSegment};
 
 const ONE: i32 = 256;
 /// Covered area of a whole pixel, in units of cover times double width.
-const FULL: i64 = (ONE * ONE * 2) as i64;
+const FULL: i32 = 1 << FULL_BITS;
+const FULL_BITS: u32 = 17;
+/// Pixels of a band, so that it fits the fastest cache.
+const BAND: usize = 24 * 1024;
+/// Changes at the end of a row that belong to no pixel.
+const SPARE: usize = 2;
 /// Coordinates further out than this many pixels are moved in.
 const LIMIT: f32 = 4_000_000.0;
 
@@ -46,6 +51,10 @@ impl Outline for PathBuilder {
     }
 }
 
+fn fixed(v: f32) -> i32 {
+    (v.clamp(-LIMIT, LIMIT) * ONE as f32).round() as i32
+}
+
 /// A line that goes down from `(x0, y0)` to `(x1, y1)`.
 #[derive(Clone, Copy)]
 struct Edge {
@@ -72,25 +81,84 @@ impl Edge {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Cell {
-    x: i32,
-    cover: i32,
-    /// Part of `cover` that lies left of the edge inside this pixel.
-    area: i32,
+/// Receives the coverage of a shape from top to bottom and left to right.
+/// What it does not mention is not covered.
+pub(crate) trait Sink {
+    /// Pixels `l..r` of row `y` with the same coverage.
+    fn run(&mut self, y: i32, l: i32, r: i32, cover: u8);
+    /// Pixels from `x` on, with one coverage each, which may be 0.
+    fn pixels(&mut self, y: i32, x: i32, cover: &[u8]);
+}
+
+/// Joins neighbours of the same coverage and leaves out what has none.
+struct Joined<F> {
+    emit: F,
+    y: i32,
+    l: i32,
+    r: i32,
+    cover: u8,
+}
+
+impl<F: FnMut(i32, i32, i32, u8)> Joined<F> {
+    fn flush(&mut self) {
+        if self.cover > 0 && self.l < self.r {
+            (self.emit)(self.y, self.l, self.r, self.cover);
+        }
+    }
+}
+
+impl<F: FnMut(i32, i32, i32, u8)> Sink for Joined<F> {
+    #[inline]
+    fn run(&mut self, y: i32, l: i32, r: i32, cover: u8) {
+        if cover == self.cover && l == self.r && y == self.y {
+            self.r = r;
+            return;
+        }
+        self.flush();
+        (self.y, self.l, self.r, self.cover) = (y, l, r, cover);
+    }
+    #[inline]
+    fn pixels(&mut self, y: i32, x: i32, cover: &[u8]) {
+        for (x, c) in (x..).zip(cover) {
+            self.run(y, x, x + 1, *c);
+        }
+    }
 }
 
 /// Collects outlines and converts them to spans. Buffers are reused.
 #[derive(Default)]
 pub(crate) struct Scanner {
     edges: Vec<Edge>,
+    /// Edges that go on below the current band.
     active: Vec<Edge>,
-    cells: Vec<Cell>,
+    band: Band,
     start: (f32, f32),
     at: (f32, f32),
     ts: Option<Affine>,
     /// The area to be scanned, a little enlarged: left, top, right, bottom.
     near: [f32; 4],
+    /// Something to the right of the area was left out.
+    open: bool,
+}
+
+/// An outline that is ready to be scanned, by any scanner.
+pub(crate) struct Edges {
+    edges: Vec<Edge>,
+    open: bool,
+}
+
+/// Rows that are scanned together.
+#[derive(Default)]
+struct Band {
+    /// Per pixel, how much the covered area changes from the one before it.
+    changes: Vec<i32>,
+    /// One bit per pixel: it or the next one has a change.
+    marks: Vec<u64>,
+    /// The rows, and the first column and the number of them.
+    top: i32,
+    bottom: i32,
+    left: i32,
+    width: usize,
 }
 
 impl Outline for Scanner {
@@ -120,6 +188,7 @@ impl Outline for Scanner {
             if !hidden {
                 self.edge(self.at, end);
             }
+            self.open |= hidden;
             self.at = end;
             return;
         }
@@ -138,6 +207,7 @@ impl Scanner {
         let r = area.to_rect().inflate(1.0);
         self.near = [r.x, r.y, r.right(), r.bottom()];
         self.edges.clear();
+        self.open = false;
         self.ts = (*ts != Affine::IDENTITY).then_some(*ts);
         self.start = (0.0, 0.0);
         self.at = self.start;
@@ -154,7 +224,6 @@ impl Scanner {
     }
 
     fn edge(&mut self, a: (f32, f32), b: (f32, f32)) {
-        let fixed = |v: f32| (v.clamp(-LIMIT, LIMIT) * ONE as f32).round() as i32;
         let (ay, by) = (fixed(a.1), fixed(b.1));
         if ay == by {
             return;
@@ -196,142 +265,303 @@ impl Scanner {
 
     /// Calls `emit(y, left, right, coverage)` for each run of equal, non-zero
     /// coverage inside `clip`, from top to bottom and left to right.
-    pub fn scan(&mut self, clip: &IRect, rule: Rule, mut emit: impl FnMut(i32, i32, i32, u8)) {
+    pub fn scan(&mut self, clip: &IRect, rule: Rule, emit: impl FnMut(i32, i32, i32, u8)) {
+        let mut joined = Joined {
+            emit,
+            y: 0,
+            l: 0,
+            r: 0,
+            cover: 0,
+        };
+        self.scan_into(clip, rule, &mut joined);
+        joined.flush();
+    }
+
+    /// The same for a [`Sink`].
+    pub fn scan_into(&mut self, clip: &IRect, rule: Rule, sink: &mut impl Sink) {
         self.close();
-        if clip.is_empty() || self.edges.is_empty() {
+        let edges = std::mem::take(&mut self.edges);
+        self.scan_list(&edges, self.open, clip, rule, sink);
+        self.edges = edges;
+    }
+
+    /// Takes the shape out, to be scanned later, inside of the area given to
+    /// `begin`.
+    pub fn take_edges(&mut self) -> Edges {
+        self.close();
+        Edges {
+            edges: self.edges.as_slice().into(),
+            open: self.open,
+        }
+    }
+
+    pub fn scan_edges(&mut self, shape: &Edges, clip: &IRect, rule: Rule, sink: &mut impl Sink) {
+        self.scan_list(&shape.edges, shape.open, clip, rule, sink);
+    }
+
+    fn scan_list(
+        &mut self,
+        edges: &[Edge],
+        open: bool,
+        clip: &IRect,
+        rule: Rule,
+        sink: &mut impl Sink,
+    ) {
+        if clip.is_empty() || edges.is_empty() {
             return;
         }
-        self.edges.sort_unstable_by_key(|e| e.y0);
+        let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for e in edges {
+            (l, r) = (l.min(e.x0.min(e.x1)), r.max(e.x0.max(e.x1)));
+            (t, b) = (t.min(e.y0), b.max(e.y1));
+        }
+        let (t, b) = ((t >> 8).max(clip.t), ((b + ONE - 1) >> 8).min(clip.b));
+        let l = (l >> 8).max(clip.l);
+        let r = match open {
+            true => clip.r,
+            false => ((r >> 8) + 1).min(clip.r),
+        };
+        if l >= r || t >= b {
+            return;
+        }
+        let band = &mut self.band;
+        (band.left, band.width) = (l, (r - l) as usize);
+        let rows = (BAND / (band.width + SPARE)).clamp(1, (b - t) as usize) as i32;
+        if rows == b - t {
+            band.start(t, b);
+            for e in edges {
+                band.add(e);
+            }
+            return band.sweep(rule, sink);
+        }
+        let mut sorted: Vec<&Edge> = edges.iter().filter(|e| e.y1 > t * ONE).collect();
+        sorted.sort_unstable_by_key(|e| e.y0);
         self.active.clear();
-        let bottom = self.edges.iter().map(|e| e.y1).max().unwrap_or(0);
-        let bottom = ((bottom + ONE - 1) >> 8).min(clip.b);
-        let mut y = (self.edges[0].y0 >> 8).max(clip.t);
-        let mut next = 0;
-        while y < bottom {
-            let (top, end) = (y * ONE, (y + 1) * ONE);
-            while let Some(e) = self.edges.get(next).filter(|e| e.y0 < end) {
-                if e.y1 > top && e.x0.min(e.x1) >> 8 < clip.r {
-                    self.active.push(*e);
+        let (mut top, mut next) = (t, 0);
+        while top < b {
+            if self.active.is_empty() {
+                // Jump over rows without edges.
+                match sorted.get(next) {
+                    Some(e) => top = top.max(e.y0 >> 8),
+                    None => return,
+                }
+            }
+            let bottom = (top + rows).min(b);
+            if top >= bottom {
+                return;
+            }
+            band.start(top, bottom);
+            self.active.retain(|e| {
+                band.add(e);
+                e.y1 > bottom * ONE
+            });
+            while let Some(e) = sorted.get(next).filter(|e| e.y0 < bottom * ONE) {
+                band.add(e);
+                if e.y1 > bottom * ONE {
+                    self.active.push(**e);
                 }
                 next += 1;
             }
-            self.active.retain(|e| e.y1 > top);
-            if self.active.is_empty() {
-                // Jump over rows without edges.
-                match self.edges.get(next) {
-                    Some(e) => y = (e.y0 >> 8).max(y + 1),
-                    None => return,
-                }
-                continue;
-            }
-            self.cells.clear();
-            for e in &self.active {
-                let (a, b) = (e.y0.max(top), e.y1.min(end));
-                add_row(&mut self.cells, clip, e.x_at(a), e.x_at(b), b - a, e.sign);
-            }
-            sweep(&mut self.cells, clip, rule, |l, r, cover| {
-                emit(y, l, r, cover)
-            });
-            y += 1;
+            band.sweep(rule, sink);
+            top = bottom;
         }
     }
 }
 
-/// Adds the part of an edge inside one row. It spans `height` of the row
-/// between two horizontal positions.
-fn add_row(cells: &mut Vec<Cell>, clip: &IRect, xa: i32, xb: i32, height: i32, sign: i32) {
-    let (x0, x1) = (xa.min(xb), xa.max(xb));
-    let first = x0 >> 8;
-    if first == x1 >> 8 {
-        // The usual case: the edge stays inside one pixel.
-        if first >= clip.r {
+impl Band {
+    fn start(&mut self, top: i32, bottom: i32) {
+        (self.top, self.bottom) = (top, bottom);
+        let rows = (bottom - top) as usize;
+        // Both are left empty by `sweep`.
+        self.changes.resize(rows * (self.width + SPARE), 0);
+        self.marks.resize(rows * self.width.div_ceil(64), 0);
+    }
+
+    /// Adds what an edge covers to its right.
+    fn add(&mut self, e: &Edge) {
+        let (top, left) = (self.top * ONE, self.left * ONE);
+        let (mut y, end) = (e.y0.max(top), e.y1.min(self.bottom * ONE));
+        if y >= end {
             return;
         }
-        let (x, area) = if first < clip.l {
-            (clip.l, 0)
-        } else {
-            (first, height * ((x0 & 255) + (x1 & 255)))
-        };
-        cells.push(Cell {
-            x,
-            cover: height * sign,
-            area: area * sign,
-        });
-        return;
+        let row = ((y - top) >> 8) as usize;
+        let changes = self.changes.chunks_exact_mut(self.width + SPARE).skip(row);
+        let marks = self
+            .marks
+            .chunks_exact_mut(self.width.div_ceil(64))
+            .skip(row);
+        let mut x = e.x_at(y) - left;
+        for (changes, marks) in changes.zip(marks) {
+            let below = ((y | (ONE - 1)) + 1).min(end);
+            let to = e.x_at(below) - left;
+            add_row(changes, marks, x, to, below - y, e.sign);
+            if below == end {
+                return;
+            }
+            (x, y) = (to, below);
+        }
     }
-    // How much of the height lies left of a position.
-    let done = |x: i32| {
-        if x >= x1 {
-            height
-        } else {
-            (i64::from(height) * i64::from(x - x0) / i64::from(x1 - x0)) as i32
+
+    /// Adds up the changes along each row, and clears them.
+    fn sweep(&mut self, rule: Rule, sink: &mut impl Sink) {
+        let width = self.width;
+        let mut covers = [0u8; 64];
+        let changes = self.changes.chunks_exact_mut(width + SPARE);
+        let marks = self.marks.chunks_exact_mut(width.div_ceil(64));
+        for (y, (changes, marks)) in (self.top..).zip(changes.zip(marks)) {
+            // The sum up to `at`, where the last changed pixels end.
+            let (mut sum, mut at) = (0i32, 0usize);
+            let mut carry = 0;
+            for (i, m) in marks.iter_mut().enumerate() {
+                let m = std::mem::take(m);
+                let mut bits = m | m << 1 | carry;
+                carry = m >> 63;
+                while bits != 0 {
+                    let first = bits.trailing_zeros();
+                    let count = (bits >> first).trailing_ones();
+                    // Adding the lowest bit clears all that follow it.
+                    bits &= bits.wrapping_add(1 << first);
+                    let x = i * 64 + first as usize;
+                    if at < x && sum != 0 {
+                        sink.run(
+                            y,
+                            self.left + at as i32,
+                            self.left + x as i32,
+                            coverage(sum, rule),
+                        );
+                    }
+                    let end = (x + count as usize).min(width);
+                    let Some(part) = changes.get_mut(x..end) else {
+                        break;
+                    };
+                    for (c, v) in covers.iter_mut().zip(part.iter_mut()) {
+                        sum = sum.wrapping_add(std::mem::take(v));
+                        *c = coverage(sum, rule);
+                    }
+                    sink.pixels(y, self.left + x as i32, &covers[..end - x]);
+                    at = end;
+                }
+            }
+            if at < width && sum != 0 {
+                sink.run(
+                    y,
+                    self.left + at as i32,
+                    self.left + width as i32,
+                    coverage(sum, rule),
+                );
+            }
+            // What is right of the last pixel.
+            changes[width..].fill(0);
+        }
+    }
+}
+
+/// From a covered area. Sums wrap around with 16,384 layers of the same
+/// direction.
+#[inline(always)]
+fn coverage(sum: i32, rule: Rule) -> u8 {
+    let v = match rule {
+        Rule::NonZero => sum.saturating_abs().min(FULL),
+        Rule::EvenOdd => {
+            let v = sum & (2 * FULL - 1);
+            v.min(2 * FULL - v)
         }
     };
+    ((v * 255 + FULL / 2) >> FULL_BITS) as u8
+}
+
+/// Adds the part of an edge inside one row. It spans `height` of the row
+/// between two horizontal positions, which count from the first pixel.
+#[inline]
+fn add_row(changes: &mut [i32], marks: &mut [u64], xa: i32, xb: i32, height: i32, sign: i32) {
+    let (x0, x1) = (xa.min(xb), xa.max(xb));
+    let (first, wide) = (x0 >> 8, x1 - x0);
+    // Mostly the edge stays inside of one or two pixels. As nobody can tell
+    // which, both cases are the same code. `area` is the part of the height
+    // that lies left of the edge in its pixel.
+    if first >= 0 && (x1 >> 8) - first <= 1 {
+        let x = first as usize;
+        let to = (first * ONE + ONE).min(x1);
+        // Zero wide is all in the first.
+        let part = (height * (to - x0) + i32::from(wide == 0) * height) / wide.max(1);
+        let area = part * ((x0 & 255) + (to - first * ONE));
+        let rest = height - part;
+        let after = rest * (x1 - to);
+        let end = marks.len() * 64;
+        if let Some([a, b, c]) = changes.get_mut(x..x + 3) {
+            *a = a.wrapping_add((part * 2 * ONE - area) * sign);
+            *b = b.wrapping_add((area + rest * 2 * ONE - after) * sign);
+            *c = c.wrapping_add(after * sign);
+            marks[x / 64] |= 1 << (x % 64);
+            let next = (x + 1).min(end - 1);
+            marks[next / 64] |= u64::from(rest != 0) << (next % 64);
+        }
+        return;
+    }
+    let pixels = marks.len() as i32 * 64;
+    let mut put = |x: usize, cover: i32, area: i32| {
+        // There are more changes than pixels, see `Band::start`.
+        if let (Some([a, b]), Some(m)) = (changes.get_mut(x..x + 2), marks.get_mut(x / 64)) {
+            *a = a.wrapping_add((cover * 2 * ONE - area) * sign);
+            *b = b.wrapping_add(area * sign);
+            *m |= 1 << (x % 64);
+        }
+    };
+    if x1 < 0 {
+        return put(0, height, 0);
+    }
+    // How much of the height lies left of a position.
+    let done = |x: i32| match height.checked_mul(x - x0) {
+        Some(v) => v / wide,
+        None => (i64::from(height) * i64::from(x - x0) / i64::from(wide)) as i32,
+    };
     let (mut from, mut before) = (x0, 0);
-    if first < clip.l {
-        from = (clip.l * ONE).min(x1);
-        before = done(from);
-        cells.push(Cell {
-            x: clip.l,
-            cover: before * sign,
-            area: 0,
-        });
+    if first < 0 {
+        from = x1.min(0);
+        before = if from == x1 { height } else { done(from) };
+        put(0, before, 0);
     }
     while from < x1 {
         let x = from >> 8;
-        if x >= clip.r {
+        if x >= pixels {
             return;
         }
         let to = ((x + 1) * ONE).min(x1);
-        let after = done(to);
+        let after = if to == x1 { height } else { done(to) };
         let part = after - before;
-        cells.push(Cell {
-            x,
-            cover: part * sign,
-            area: part * (from + to - 2 * x * ONE) * sign,
-        });
+        put(x as usize, part, part * (from + to - 2 * x * ONE));
         (from, before) = (to, after);
     }
 }
 
-/// Turns the cells of a row into runs of equal coverage.
-fn sweep(cells: &mut [Cell], clip: &IRect, rule: Rule, mut emit: impl FnMut(i32, i32, u8)) {
-    let coverage = |sum: i64| {
-        let v = match rule {
-            Rule::NonZero => sum.abs().min(FULL),
-            Rule::EvenOdd => {
-                let v = sum.rem_euclid(2 * FULL);
-                v.min(2 * FULL - v)
-            }
+/// Scans a box with sides along the pixels, given by two corners. The same as
+/// for its outline, but faster.
+pub(crate) fn scan_box(a: (f32, f32), b: (f32, f32), clip: &IRect, sink: &mut impl Sink) {
+    // Pixels along one axis with the part of them that is covered: the first,
+    // those that are so wholly, and the last.
+    let parts = |a: f32, b: f32, low: i32, high: i32| {
+        let (a, b) = (fixed(a.min(b)), fixed(a.max(b)));
+        let (first, last) = (a >> 8, b >> 8);
+        let parts = match first == last {
+            true => [(first, first + 1, b - a), (0, 0, 0), (0, 0, 0)],
+            false => [
+                (first, first + 1, ONE - (a & 255)),
+                (first + 1, last, ONE),
+                (last, last + 1, b & 255),
+            ],
         };
-        ((v * 255 + FULL / 2) / FULL) as u8
+        parts.map(|(l, r, part)| (l.max(low), r.min(high), part))
     };
-    cells.sort_unstable_by_key(|c| c.x);
-    let (mut l, mut r, mut value) = (clip.l, clip.l, 0u8);
-    let mut run = |to: i32, v: u8| {
-        if v != value {
-            if value > 0 && l < r {
-                emit(l, r, value);
+    let columns = parts(a.0, b.0, clip.l, clip.r);
+    for (t, b, height) in parts(a.1, b.1, clip.t, clip.b) {
+        let row = columns.map(|(l, r, w)| (l, r, coverage(2 * w * height, Rule::NonZero)));
+        for y in t..b {
+            for (l, r, cover) in row {
+                if l < r && cover > 0 {
+                    sink.run(y, l, r, cover);
+                }
             }
-            (l, value) = (r, v);
         }
-        r = to;
-    };
-    let mut cover = 0i64;
-    let mut i = 0;
-    while let Some(&Cell { x, .. }) = cells.get(i) {
-        let mut area = 0i64;
-        run(x, coverage(cover * 2 * i64::from(ONE)));
-        while let Some(c) = cells.get(i).filter(|c| c.x == x) {
-            cover += i64::from(c.cover);
-            area += i64::from(c.area);
-            i += 1;
-        }
-        run(x + 1, coverage(cover * 2 * i64::from(ONE) - area));
-    }
-    run(clip.r, coverage(cover * 2 * i64::from(ONE)));
-    if value > 0 && l < r {
-        emit(l, r, value);
     }
 }
 
@@ -454,7 +684,11 @@ impl SpanMask {
                 }
                 let cover = c + mul(255 - c, d);
                 if cover > 0 {
-                    out.push(Span { l: x, r: end, cover });
+                    out.push(Span {
+                        l: x,
+                        r: end,
+                        cover,
+                    });
                 }
                 x = end;
             }
@@ -657,6 +891,53 @@ mod tests {
     }
 
     #[test]
+    fn boxes_have_a_short_way() {
+        let mut s = Scanner::default();
+        let mut slow_box = |a: (f32, f32), b: (f32, f32), clip: IRect| {
+            s.begin(&Affine::IDENTITY, &clip);
+            add_polygon(&mut s, &[a, (b.0, a.1), b, (a.0, b.1)]);
+            dense(&mut s, clip, Rule::NonZero)
+        };
+        for i in 0..200 {
+            let v = |k: usize| ((i * 37 + k * 101) % 997) as f32 * 0.043 - 5.0;
+            let (a, b) = ((v(0), v(1)), (v(2), v(3)));
+            let clip = rect(0, 0, 30, 30);
+            let mut fast = vec![0; 900];
+            let emit = |y: i32, l: i32, r: i32, c| {
+                fast[(y * 30 + l) as usize..(y * 30 + r) as usize].fill(c);
+            };
+            let mut joined = Joined {
+                emit,
+                y: 0,
+                l: 0,
+                r: 0,
+                cover: 0,
+            };
+            scan_box(a, b, &clip, &mut joined);
+            joined.flush();
+            assert_eq!(fast, slow_box(a, b, clip), "{a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn bands_do_not_show() {
+        let mut s = Scanner::default();
+        // Higher than a band, and more than 64 pixels wide.
+        let area = rect(0, 0, 1000, 200);
+        s.begin(&Affine::IDENTITY, &area);
+        add_polygon(
+            &mut s,
+            &[(1.5, 1.0), (990.0, 3.0), (700.0, 199.0), (4.0, 150.0)],
+        );
+        let all = dense(&mut s, area, Rule::NonZero);
+        for y in 0..200 {
+            let line = rect(0, y, 1000, y + 1);
+            let start = y as usize * 1000;
+            assert_eq!(dense(&mut s, line, Rule::NonZero), all[start..start + 1000]);
+        }
+    }
+
+    #[test]
     fn clipping_never_changes_coverage() {
         let mut s = Scanner::default();
         let all = rect(-20, -20, 140, 140);
@@ -702,10 +983,16 @@ mod tests {
             out
         };
         let all = a.union(&b, &area).union(&c, &area);
-        assert_eq!(covers(&all), [0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0]);
+        assert_eq!(
+            covers(&all),
+            [0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0]
+        );
         let half = a.union(&c, &area);
         assert_eq!(covers(&half)[3..5], [255, 128]);
-        assert_eq!(covers(&half.within(&b, &area)), [0, 0, 0, 255, 128, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            covers(&half.within(&b, &area)),
+            [0, 0, 0, 255, 128, 0, 0, 0, 0, 0, 0, 0]
+        );
     }
 
     #[test]

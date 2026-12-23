@@ -9,7 +9,7 @@ use crate::fonts::FontContext;
 use crate::geometry::{div255, Affine, CornerRadii, IRect, Point, Rect};
 use crate::glyphs::{Fonts, GlyphImage, GlyphKey, MAX_CACHED_PPEM, SUBPIXELS};
 use crate::images::Pixels;
-use crate::scan::{add_box, mul, Outline, Rule, Scanner};
+use crate::scan::{add_box, mul, scan_box, Outline, Rule, Scanner, Sink};
 use crate::shade::{Axis, ImageShade, Map, Period};
 use std::sync::Arc;
 use tiny_skia::{LineCap, LineJoin, Path, PathBuilder, PixmapRef, Stroke};
@@ -351,6 +351,28 @@ impl Item<'_> {
                         }
                         return;
                     }
+                    if ts.b == 0.0 && ts.c == 0.0 {
+                        let [x, y, w, h] = *r;
+                        let a = ts.apply(Point::new(x, y));
+                        let b = ts.apply(Point::new(x + w, y + h));
+                        let (a, b) = ((a.x, a.y), (b.x, b.y));
+                        return match Plain::new(to, clip, ink, op) {
+                            Some(mut plain) => scan_box(a, b, &area, &mut plain),
+                            None => scan_box(
+                                a,
+                                b,
+                                &area,
+                                &mut Shaded {
+                                    scratch: tools.scratch,
+                                    to,
+                                    clip,
+                                    alpha: 255,
+                                    shade: ink,
+                                    op,
+                                },
+                            ),
+                        };
+                    }
                 }
                 tools.scanner.begin(&ts, &area);
                 match shape {
@@ -364,7 +386,7 @@ impl Item<'_> {
                         );
                     }
                 }
-                scan(tools, to, clip, &area, *rule, 255, ink, op);
+                fill(tools, to, clip, &area, *rule, ink, op);
             }
             Item::Text {
                 glyphs,
@@ -437,6 +459,89 @@ fn span(
         shade.row(l, y, scratch);
         put_row(dst, scratch, cover, op);
     });
+}
+
+/// One colour over what is there, which nearly everything is. Nothing is
+/// clipped but by a box.
+pub(super) struct Plain<'a, 'b> {
+    pub to: &'a mut Raster<'b>,
+    pub color: Pixel,
+}
+
+impl<'a, 'b> Plain<'a, 'b> {
+    fn new(to: &'a mut Raster<'b>, clip: &Clip, ink: &InkShade, op: Op) -> Option<Self> {
+        match ink {
+            InkShade::Solid(color) if op == Op::SourceOver && clip.mask.is_none() => {
+                Some(Self { to, color: *color })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Sink for Plain<'_, '_> {
+    #[inline]
+    fn run(&mut self, y: i32, l: i32, r: i32, cover: u8) {
+        blend_solid(self.to.row(y, l, r), self.color, cover);
+    }
+    #[inline]
+    fn pixels(&mut self, y: i32, x: i32, cover: &[u8]) {
+        let color = self.color;
+        let dst = self.to.row(y, x, x + cover.len() as i32);
+        for (d, c) in dst.iter_mut().zip(cover) {
+            if *c > 0 {
+                blend(d, color, u32::from(*c));
+            }
+        }
+    }
+}
+
+/// Everything else.
+struct Shaded<'a, 'b, S> {
+    scratch: &'a mut Vec<Pixel>,
+    to: &'a mut Raster<'b>,
+    clip: &'a Clip,
+    alpha: u8,
+    shade: &'a mut S,
+    op: Op,
+}
+
+impl<S: Shade> Sink for Shaded<'_, '_, S> {
+    fn run(&mut self, y: i32, l: i32, r: i32, cover: u8) {
+        let cover = mul(cover, self.alpha);
+        span(
+            self.scratch,
+            self.to,
+            self.clip,
+            (y, l, r),
+            cover,
+            self.shade,
+            self.op,
+        );
+    }
+    fn pixels(&mut self, y: i32, x: i32, cover: &[u8]) {
+        for (x, c) in (x..).zip(cover) {
+            if *c > 0 {
+                self.run(y, x, x + 1, *c);
+            }
+        }
+    }
+}
+
+/// Fills the shape in the scanner with ink.
+fn fill(
+    tools: &mut Tools,
+    to: &mut Raster,
+    clip: &Clip,
+    area: &IRect,
+    rule: Rule,
+    ink: &mut InkShade,
+    op: Op,
+) {
+    match Plain::new(to, clip, ink, op) {
+        Some(mut plain) => tools.scanner.scan_into(area, rule, &mut plain),
+        None => scan(tools, to, clip, area, rule, 255, ink, op),
+    }
 }
 
 /// Fills the shape in the scanner.
@@ -648,7 +753,7 @@ fn free_glyph(
                 tools.scanner.add_path(&path);
             }
         }
-        return scan(tools, to, clip, area, Rule::NonZero, 255, ink, op);
+        return fill(tools, to, clip, area, Rule::NonZero, ink, op);
     }
     if stroke.is_some() {
         return;
