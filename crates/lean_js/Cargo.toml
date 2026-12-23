@@ -32,6 +32,10 @@ aes-gcm = { version = "0.11", default-features = false, features = ["aes", "allo
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 
+[dev-dependencies]
+# Only looks at the memory of the process, for the example `tabs`.
+lean_sys = { path = "../lean_sys" }
+
 [[test]]
 name = "jitless"
 path = "tests/jitless.rs"

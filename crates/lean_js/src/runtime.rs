@@ -194,6 +194,7 @@ pub struct JsRuntime {
     // Dropped first: handles become inert once the isolate is gone.
     context: v8::Global<v8::Context>,
     isolate: v8::OwnedIsolate,
+    _tasks: platform::Forget,
     shared: Rc<Shared>,
 }
 
@@ -261,6 +262,7 @@ impl JsRuntime {
                 .external_references(std::borrow::Cow::Borrowed(crate::snapshot::references()));
         }
         let mut isolate = v8::Isolate::new(params);
+        platform::open_tasks(&isolate);
         isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
         isolate.set_capture_stack_trace_for_uncaught_exceptions(true, 10);
 
@@ -292,12 +294,14 @@ impl JsRuntime {
         let context = match context {
             Ok(context) => context,
             Err(error) => {
+                platform::close_tasks(&isolate);
                 ffi::enter_for_drop(&isolate);
                 let document = std::mem::take(&mut shared.state.borrow_mut().doc);
                 return Err(Box::new((error, document)));
             }
         };
         Ok(JsRuntime {
+            _tasks: platform::Forget::new(&isolate),
             context,
             isolate,
             shared,
@@ -1168,6 +1172,7 @@ impl Drop for JsRuntime {
             .borrow_mut()
             .join(Duration::from_secs(2));
         ffi::enter_for_drop(&self.isolate);
+        platform::close_tasks(&self.isolate);
     }
 }
 

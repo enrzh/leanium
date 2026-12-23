@@ -94,6 +94,20 @@ impl Snapshot {
     }
 }
 
+/// `nodes.iter().position(..)`, sixteen at a time: without an exit in between,
+/// the compiler compares them all at once.
+fn position(nodes: &[NodeId], node: NodeId) -> Option<usize> {
+    let (chunks, rest) = nodes.as_chunks::<16>();
+    let hit = chunks
+        .iter()
+        .position(|chunk| chunk.iter().fold(false, |hit, &x| hit | (x == node)));
+    let (start, few) = match hit {
+        Some(i) => (i * 16, &chunks[i][..]),
+        None => (chunks.len() * 16, rest),
+    };
+    few.iter().position(|&x| x == node).map(|i| start + i)
+}
+
 /// Child lists up to this length are kept in step with changes in the middle.
 const MAX_FOLLOWED: usize = 4096;
 
@@ -119,7 +133,7 @@ impl Snapshot {
         let small = nodes.len() <= MAX_FOLLOWED;
         let place = |nodes: &[NodeId], n: NodeId| match nodes {
             [.., last] if *last == n => Some(nodes.len() - 1),
-            _ if small => nodes.iter().position(|&x| x == n),
+            _ if small => position(nodes, n),
             _ => None,
         };
         if from == root {

@@ -93,7 +93,10 @@ pub(crate) fn references() -> &'static [v8::ExternalReference] {
                         .cast(),
                 });
             }
+            platform::close_tasks(&isolate);
+            let forget = platform::Forget::new(&isolate);
             drop(isolate);
+            drop(forget);
             let all = RECORDING
                 .with(|list| list.borrow_mut().take())
                 .unwrap_or_default();

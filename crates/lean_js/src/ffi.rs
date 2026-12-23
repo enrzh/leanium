@@ -107,6 +107,14 @@ pub(crate) fn enter_for_drop(isolate: &v8::OwnedIsolate) {
     unsafe { isolate.enter() };
 }
 
+/// What tells an isolate from all others that are alive: its address, as
+/// V8 hands it to the platform.
+pub(crate) fn isolate_key(isolate: &v8::Isolate) -> usize {
+    // SAFETY: only reads the pointer, which is not used as one here; the type
+    // is a transparent wrapper of it.
+    unsafe { std::mem::transmute::<v8::UnsafeRawIsolatePtr, usize>(isolate.as_raw_isolate_ptr()) }
+}
+
 /// Installs the callback that turns heap exhaustion into termination instead
 /// of a process abort.
 pub(crate) fn watch_heap_limit(isolate: &mut v8::Isolate, shared: &Rc<Shared>) {
@@ -223,8 +231,12 @@ impl BufferBudget {
         if before.saturating_add(len) <= self.limit {
             // Zeroed in all cases: fresh pages come zeroed from the system,
             // so large buffers cost nothing until touched.
-            // SAFETY: `calloc` has no preconditions.
-            let data = unsafe { calloc(len.max(1), 1) };
+            let data = if len >= OWN_PAGES {
+                map(std::ptr::null_mut(), len)
+            } else {
+                // SAFETY: `calloc` has no preconditions.
+                unsafe { calloc(len.max(1), 1) }
+            };
             if !data.is_null() {
                 return data;
             }
@@ -238,6 +250,53 @@ impl BufferBudget {
 extern "C" {
     fn calloc(count: usize, size: usize) -> *mut c_void;
     fn free(data: *mut c_void);
+    fn mmap(at: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64)
+        -> *mut c_void;
+    fn munmap(at: *mut c_void, len: usize) -> i32;
+}
+
+/// Array buffers from this size on get pages of their own, which go back to
+/// the system when the buffer goes. `malloc` keeps those of up to some
+/// megabytes for good.
+const OWN_PAGES: usize = 128 << 10;
+
+/// Fresh private pages of zeros: readable and writable ones anywhere, or
+/// inaccessible ones in place of those at `at`. Null if there are none.
+fn map(at: *mut c_void, len: usize) -> *mut c_void {
+    const READ_WRITE: i32 = 3;
+    const PRIVATE: i32 = 2;
+    const FIXED: i32 = 0x10;
+    /// `MAP_ANON`, and `MAP_NORESERVE` for what is only address space.
+    const EXTRA: (i32, i32) = if cfg!(target_os = "linux") {
+        (0x20, 0x4000)
+    } else {
+        (0x1000, 0x40)
+    };
+    let (prot, flags) = if at.is_null() {
+        (READ_WRITE, 0)
+    } else {
+        (0, FIXED | EXTRA.1)
+    };
+    // SAFETY: a mapping at an address of the system's choice touches nothing
+    // that exists; one in place of others is only asked for by `give_back`.
+    let pages = unsafe { mmap(at, len, prot, PRIVATE | EXTRA.0 | flags, -1, 0) };
+    if pages as isize == -1 {
+        return std::ptr::null_mut();
+    }
+    pages
+}
+
+/// Replaces pages of V8's heap by untouched ones, called when V8 makes them
+/// inaccessible, that is when it has no more use for what is in them. V8
+/// itself only advises the system that they are free, and macOS does not take
+/// that advice for pages that are in its compressor already: they would count
+/// for the process until it ends.
+///
+/// Only [`crate::platform`] calls this, from V8's page allocator.
+pub(crate) fn give_back(at: *mut c_void, len: usize) {
+    if cfg!(unix) && !at.is_null() {
+        map(at, len);
+    }
 }
 
 unsafe extern "C" fn buffer_allocate(budget: &BufferBudget, len: usize) -> *mut c_void {
@@ -246,8 +305,15 @@ unsafe extern "C" fn buffer_allocate(budget: &BufferBudget, len: usize) -> *mut 
 
 unsafe extern "C" fn buffer_free(budget: &BufferBudget, data: *mut c_void, len: usize) {
     budget.used.fetch_sub(len, Ordering::Relaxed);
-    // SAFETY: V8 returns what `allocate` handed out, once.
-    unsafe { free(data) };
+    // SAFETY: V8 returns what `allocate` handed out, once, with its length,
+    // which says where it came from.
+    unsafe {
+        if len >= OWN_PAGES {
+            munmap(data, len);
+        } else {
+            free(data);
+        }
+    };
 }
 
 unsafe extern "C" fn budget_drop(budget: *const BufferBudget) {
