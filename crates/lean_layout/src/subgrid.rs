@@ -978,6 +978,16 @@ impl Engine<'_> {
             sizes[i + 1] -= (gap - g) / 2.0;
         }
         let mut names = self.names_of(outer, axis, at, k);
+        let r = &self.st(id).rare;
+        let own = match k {
+            0 => [&r.grid_column_start, &r.grid_column_end],
+            _ => [&r.grid_row_start, &r.grid_row_end],
+        };
+        let by_line = |l: &&GridLine| matches!(l, GridLine::Line(_) | GridLine::Named(..));
+        if is_lanes(self.st(outer)) && !own.iter().any(by_line) {
+            // Where it is depends on what is in it, so it has no such names.
+            names = own_names(&[], n);
+        }
         if self.mirrored(id, k) {
             sizes.reverse();
             names.reverse();

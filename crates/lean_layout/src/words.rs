@@ -284,6 +284,7 @@ impl TextCache {
         }
         let mut tabs = false;
         let bytes = text.as_bytes();
+        sums.reserve(bytes.len());
         let splits = |b: u8| matches!(b, b' ' | b'\t' | b'\n');
         let mut x = sums.last().copied().unwrap_or(0.0);
         let mut i = 0;
@@ -291,15 +292,15 @@ impl TextCache {
             if splits(bytes[i]) {
                 if bytes[i] == b' ' {
                     // ASCII on this side, so these are character boundaries.
-                    let char_at = |r: Option<&str>, last: bool| {
-                        let mut c = r?.chars();
-                        let c = if last { c.next_back() } else { c.next() };
-                        c.filter(|c| !matches!(c, '\t' | '\n'))
+                    let char_at = |at: usize, last: bool| {
+                        let c = match *bytes.get(at)? {
+                            b if b.is_ascii() => char::from(b),
+                            _ if last => text.get(..=at)?.chars().next_back()?,
+                            _ => text.get(at..)?.chars().next()?,
+                        };
+                        (!matches!(c, '\t' | '\n')).then_some(c)
                     };
-                    let (a, z) = (
-                        char_at(text.get(..i), true),
-                        char_at(text.get(i + 1..), false),
-                    );
+                    let (a, z) = (char_at(i.wrapping_sub(1), true), char_at(i + 1, false));
                     x += f64::from(self.gap(info, a, z, fonts));
                 } else {
                     tabs = true;
@@ -309,13 +310,12 @@ impl TextCache {
                 continue;
             }
             let start = i;
-            let mut digits = true;
-            while i < bytes.len() && !splits(bytes[i]) {
-                digits &= bytes[i].is_ascii_digit();
+            while i < bytes.len() && (bytes[i] > b' ' || !splits(bytes[i])) {
                 i += 1;
             }
             let word = text.get(start..i).unwrap_or("");
-            if digits && word.len() > 1 && self.number(info, word, x, sums, fonts) {
+            let digits = word.len() > 1 && word.bytes().all(|b| b.is_ascii_digit());
+            if digits && self.number(info, word, x, sums, fonts) {
                 x = sums.last().copied().unwrap_or(x);
                 continue;
             }

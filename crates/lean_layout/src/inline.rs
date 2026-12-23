@@ -909,18 +909,21 @@ impl Engine<'_> {
             return;
         }
         let mut s = self.scratch.pop().unwrap_or_default();
-        s.lead = false;
-        // What comes after a first line with a style of its own.
+        // What comes after a first line with a style of its own is gathered
+        // before it. In a loop, as the compiler makes slower code of a function
+        // this large if one more place calls it.
         let mut rest = None;
-        if self.t.has_lead(id) {
-            let mut r = self.scratch.pop().unwrap_or_default();
-            r.lead = false;
-            self.gather(id, &mut r, Some(Cb { w: cw, h: ch }), false);
-            rest = Some(r);
-            s.lead = true;
+        let lead = self.t.has_lead(id);
+        loop {
+            s.lead = rest.is_some();
+            let last = s.lead == lead;
+            self.gather(id, &mut s, Some(Cb { w: cw, h: ch }), full && last);
+            if last {
+                break;
+            }
+            let next = self.scratch.pop().unwrap_or_default();
+            rest = Some(std::mem::replace(&mut s, next));
         }
-        let lead = s.lead;
-        self.gather(id, &mut s, Some(Cb { w: cw, h: ch }), full);
         if self.stopped {
             // The boxes on its lines may have another size already.
             self.memory.forget_lines(id);
@@ -1349,6 +1352,43 @@ impl Engine<'_> {
             .fold(0.0, f32::max)
     }
 
+    /// The background of a first line with a style of its own. `at` is the left
+    /// edge, twice the middle and the baseline of the line.
+    #[cold]
+    fn lead_frag(
+        &self,
+        cx: &Lines,
+        font: FontInfo,
+        (x, middle, baseline): (f32, f32, f32),
+        w: f32,
+        flips: bool,
+        frags: &mut Vec<Frag>,
+    ) {
+        let Some(l) = self.t.leads.get(&cx.id) else {
+            return;
+        };
+        if plain(&self.styles[l.line as usize]) {
+            return;
+        }
+        let (up, y) = match flips {
+            true => (font.descent, middle - baseline),
+            false => (font.ascent, baseline),
+        };
+        frags.push(Frag {
+            id: cx.id,
+            a: 0,
+            b: 0,
+            x: x - cx.px,
+            y: y - up - cx.top,
+            w,
+            h: font.ascent + font.descent,
+            kind: FragKind::Box,
+            rtl: false,
+            ellipsis: false,
+            hyphen: false,
+        });
+    }
+
     /// A box and everything inside is nowhere, as if it was new.
     fn unplace(&mut self, id: u32) {
         let b = *self.t.b(id);
@@ -1774,37 +1814,9 @@ impl Engine<'_> {
         // their letters on the right.
         let flips = self.t.turns && Turn::inside(self.st(cx.id)) == Turn::LeftRight;
         let frag_start = s.frags.len() as u32;
-        if s.lead
-            && self
-                .t
-                .leads
-                .get(&cx.id)
-                .is_some_and(|l| !plain(&self.styles[l.line as usize]))
-        {
-            // The background of the line.
-            let up = if flips {
-                root.font.descent
-            } else {
-                root.font.ascent
-            };
-            let y = if flips {
-                2.0 * fl.y + height - baseline
-            } else {
-                baseline
-            };
-            s.frags.push(Frag {
-                id: cx.id,
-                a: 0,
-                b: 0,
-                x: x0 - cx.px,
-                y: y - up - cx.top,
-                w: pen,
-                h: root.font.ascent + root.font.descent,
-                kind: FragKind::Box,
-                rtl: false,
-                ellipsis: false,
-                hyphen: false,
-            });
+        if s.lead {
+            let at = (x0, 2.0 * fl.y + height, baseline);
+            self.lead_frag(cx, root.font, at, pen, flips, &mut s.frags);
         }
         // Whether there is something on the line before a box.
         let mut begun = false;
