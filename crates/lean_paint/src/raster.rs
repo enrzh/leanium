@@ -2401,6 +2401,61 @@ mod tests {
         }
     }
 
+    /// Blurs line by line and with integers, as a reference.
+    fn plain_blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize, usize); 3]) {
+        let average = |line: &[u8], (left, right): (usize, usize)| -> Vec<u8> {
+            let size = (left + right + 1) as u32;
+            let sum = |i: usize| -> u32 {
+                let end = (i + right + 1).min(line.len());
+                line[i.saturating_sub(left)..end].iter().map(|v| u32::from(*v)).sum()
+            };
+            (0..line.len()).map(|i| ((sum(i) + size / 2) / size) as u8).collect()
+        };
+        for (count, across, along) in [(height, width, 1), (width, 1, width)] {
+            for first in (0..count).map(|n| n * across) {
+                let mut line: Vec<u8> = data[first..].iter().step_by(along).take(width * height / count).copied().collect();
+                for b in boxes {
+                    line = average(&line, *b);
+                }
+                for (i, v) in line.iter().enumerate() {
+                    data[first + i * along] = *v;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_has_the_bits_of_a_plain_one() {
+        let mut seed = 7u32;
+        let mut roll = |sides: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % sides
+        };
+        // Fewer lines than are done at once, as many, some more.
+        for w in [1, 2, 15, 16, 17, 31, 33, 70] {
+            for h in [1, 3, 16, 18, 32, 47] {
+                // The larger boxes reach over both edges.
+                for sigma in [0.4, 1.0, 2.5, 7.0, 40.0] {
+                    let boxes = blur_boxes(sigma);
+                    // Noise, everything opaque, and few pixels at the edges.
+                    for kind in 0..3 {
+                        let mut a: Vec<u8> = (0..w * h).map(|_| if kind == 0 { roll(256) as u8 } else { 255 }).collect();
+                        if kind == 2 {
+                            a.fill(0);
+                            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (roll(w as u32) as usize, h / 2)] {
+                                a[y * w + x] = roll(256) as u8;
+                            }
+                        }
+                        let mut b = a.clone();
+                        blur(&mut a, w, h, &boxes);
+                        plain_blur(&mut b, w, h, &boxes);
+                        assert!(a == b, "{w} x {h}, {sigma}, {kind}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn blur_boxes_match_the_variance() {
         for sigma in [1.0f32, 2.0, 5.0, 10.0, 40.0] {
