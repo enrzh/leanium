@@ -35,6 +35,7 @@ use crate::flow::{Flow, Strut};
 use crate::inline::plain;
 use crate::nodes::Nodes;
 use crate::slices::Inputs;
+use crate::turn::Turn;
 use crate::{lay_out, ImageResolver, LayoutResult, Size};
 
 /// Something that happened to a laid out document, for
@@ -1466,6 +1467,7 @@ impl<'a> Update<'a> {
 
         let block = |id: u32| id == NONE || self.is_block_in_flow(id);
         let alone = !self.again && !percent && self.holds_blocks(p) && block(old) && block(new);
+        let alone = alone && !self.crosses(new, p);
         if alone {
             if let Ok(around) = self.around(p) {
                 if self.fit(&around, prev, old, new, &gone, &mark).is_ok() {
@@ -1600,6 +1602,10 @@ impl<'a> Update<'a> {
         {
             return Err(Stop::Climb(p, "a container that is special"));
         }
+        // Lines across those of the container are as long as it is high.
+        if self.r.tree.children(p).any(|k| self.crosses(k, p)) {
+            return Err(Stop::Climb(p, "lines across the container"));
+        }
         let v = &st.visual;
         let pad = st.padding();
         let px = |l: &lean_style::LengthPercentage| l.resolve(0.0).clamp(0.0, 1e7);
@@ -1628,6 +1634,12 @@ impl<'a> Update<'a> {
             open_top: !self.closed(p) && e.top() == 0.0,
             open_bottom: !self.closed(p) && e.bottom() == 0.0,
         })
+    }
+
+    /// Whether lines in the box `id` go across those of the container `p`.
+    fn crosses(&self, id: u32, p: u32) -> bool {
+        let turn = |id: u32| Turn::inside(self.st(id));
+        self.r.tree.turns && id != NONE && turn(id).crosses(turn(p))
     }
 
     fn solid(&self, id: u32) -> bool {

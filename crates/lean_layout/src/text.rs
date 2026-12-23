@@ -551,6 +551,19 @@ fn bytes(e: &Entry) -> usize {
             .sum::<usize>()
 }
 
+/// Whether text in a language may look different from the same characters in
+/// another: Han characters, and languages that fonts have own forms for. Each
+/// one that fonts are asked for costs time and memory, and pages like those of
+/// Wikipedia link to more than a hundred.
+fn shows(lang: &str) -> bool {
+    const OWN_FORMS: &str = " zh yue wuu nan hak ja ko \
+        az ba bg ca crh gn kk lt mo mt nl pl ro sr mk tr tt uk vi \
+        ar fa ks ku ps sd ug ur hi mr ne sa bn as mn ";
+    let first = lang.split(['-', '_']).next().unwrap_or("");
+    let first = first.to_ascii_lowercase();
+    first.len() > 1 && OWN_FORMS.split(' ').any(|l| l == first)
+}
+
 fn request(t: &TextStyle) -> FontRequest {
     use lean_style::FontFamily as F;
     let mut families: Vec<FontFamily> = t
@@ -574,6 +587,6 @@ fn request(t: &TextStyle) -> FontRequest {
     let mut request = FontRequest::new(families)
         .with_weight(t.font_weight)
         .with_italic(t.font_style != FontStyle::Normal);
-    request.lang = t.lang.as_deref().cloned();
+    request.lang = t.lang.as_deref().filter(|l| shows(l)).cloned();
     request
 }
