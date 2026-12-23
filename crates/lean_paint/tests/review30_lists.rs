@@ -347,12 +347,42 @@ fn no_old_pixels_stay_with_backdrops_in_nested_lists() {
 /// Tiles together are the whole picture.
 #[test]
 fn tiles_fit_together() {
+    seams(99, 0..rounds(2000), &|d| ops(d, 3));
+}
+
+/// Up to four blurred boxes on top of each other, over tile borders, some of
+/// them in groups, lists and transforms, with sharp things in between.
+#[test]
+fn tiles_fit_together_under_chains_of_backdrops() {
+    // Three that did not fit once, and some more.
+    seams(5, [411, 900, 1411].into_iter().chain(0..rounds(150)), &|d| {
+        let mut all = Vec::new();
+        for _ in 0..2 + d.roll(3) {
+            for _ in 0..1 + d.roll(3) {
+                all.push(Op::Fill(rect(d, 30), color(d)));
+            }
+            let place = Rect::new(d.part(20), d.part(20), 30.0 + d.part(30), 30.0 + d.part(30));
+            let glass = Op::Backdrop(place, d.part(6), vec![Filter::Blur(1.0 + d.part(5))]);
+            let whole = Rect::new(0.0, 0.0, 80.0, 80.0);
+            all.push(match d.roll(8) {
+                0 => Op::List(whole, Point::new(0.0, 0.0), vec![glass]),
+                1 => Op::Transform(Affine::scale(1.3, 0.8), vec![glass]),
+                2 => Op::Opacity(0.8, vec![Op::Fill(rect(d, 40), color(d)), glass]),
+                3 => Op::Filter(vec![Filter::Blur(2.0)], vec![Op::Fill(rect(d, 40), color(d)), glass]),
+                4 => Op::Clip(rect(d, 60), vec![glass]),
+                _ => glass,
+            });
+        }
+        all
+    });
+}
+
+fn seams(seed: u64, which: impl Iterator<Item = u64>, make: &dyn Fn(&mut Dice) -> Vec<Op>) {
     let p = pictures();
     let (mut bad, mut worst) = (0, String::new());
-    let n = rounds(2000);
-    for i in 0..n {
-        let mut d = Dice(99 ^ (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let all = ops(&mut d, 3);
+    for i in which {
+        let mut d = Dice(seed ^ (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let all = make(&mut d);
         let l = list(&all, &p);
         let scale = [1.0, 1.25, 2.0, 0.5][d.roll(4) as usize];
         let whole = region(&l, &p, scale, ALL);
@@ -373,13 +403,12 @@ fn tiles_fit_together() {
             }
         }
     }
-    println!("{bad} of {n} have seams\n{worst}");
+    println!("{bad} have seams\n{worst}");
     assert_eq!(bad, 0);
 }
 
 /// Pixels that a filter in a nested list takes from a box outside of it.
 #[test]
-#[ignore = "review30: backdrops in nested lists do not count in filter_reach; main has it, too"]
 fn a_nested_backdrop_spreads_what_changes_below_it() {
     let p = pictures();
     let all = |c| {
@@ -418,7 +447,6 @@ fn a_backdrop_in_a_group_does_not_depend_on_its_neighbours() {
 
 /// The painter blurs a shadow by the mean scale, its bounds go by each axis.
 #[test]
-#[ignore = "review30: shadows are painted outside of their bounds; main has it, too"]
 fn a_shadow_under_an_uneven_scale_stays_in_its_area() {
     let p = pictures();
     let shadow = Op::Shadow(Rect::new(5.0, 140.0, 10.0, 40.0), Point::new(0.0, 0.0), 12.0, 0.0, Color::BLACK, false);
@@ -427,4 +455,39 @@ fn a_shadow_under_an_uneven_scale_stays_in_its_area() {
     let new = [below, Op::Transform(Affine::scale(4.0, 0.25), vec![shadow])];
     let (off, at, area) = repaint(&old, &new, &p, 1.0, 1);
     assert!(off <= 2, "{off} at {at:?}, {area:?}");
+}
+
+/// Rows of equal length do not make a scale even. A blur that is too narrow
+/// is seen where the shadow of a skewed box has to be soft.
+#[test]
+fn a_shadow_under_a_skew_is_as_soft_as_it_has_to_be() {
+    let p = pictures();
+    let far = |k: f32, blur: f32| {
+        let skew = Affine { a: 1.0, b: k, c: k, d: 1.0, e: 0.0, f: 0.0 };
+        let shadow = Op::Shadow(Rect::new(-200.0, -200.0, 400.0, 400.0), Point::new(0.0, 0.0), blur, 0.0, Color::BLACK, false);
+        let place = Affine::translate(40.0, 40.0).concat(&skew).concat(&Affine::translate(-200.0, 0.0));
+        let l = list(&[Op::Transform(place, vec![shadow])], &p);
+        let px = region(&l, &p, 1.0, ALL);
+        // How many pixels of a row are neither black nor white.
+        px[40 * 80 * 4..41 * 80 * 4].chunks(4).filter(|c| (5..250).contains(&c[0])).count()
+    };
+    let (even, skewed) = (far(0.0, 10.0), far(0.9, 10.0));
+    assert!(skewed > even, "{even} {skewed}");
+}
+
+/// How much of a path clip a tile sees must not move the edges that a
+/// backdrop in a group repeats.
+#[test]
+fn a_backdrop_in_a_group_does_not_depend_on_the_tile() {
+    let p = pictures();
+    let shadow = Op::Shadow(Rect::new(14.0, 19.0, 1.5, 16.2), Point::new(5.25, -4.0), 6.7, 2.7, Color::rgb(242, 209, 146), false);
+    let glass = Op::Backdrop(Rect::new(9.7, 19.5, 12.2, 16.0), 3.25, vec![Filter::Blur(2.25), Filter::Invert(1.0)]);
+    let all = [Op::PathClip(Rect::new(15.0, 2.0, 11.75, 43.0), vec![Op::Blend(BlendMode::Normal, vec![shadow, glass])])];
+    let l = list(&all, &p);
+    let whole = region(&l, &p, 2.0, ALL);
+    let part = region(&l, &p, 2.0, DeviceRect { x: 0, y: 40, width: 40, height: 40 });
+    for (y, line) in part.chunks_exact(160).enumerate() {
+        let at = ((40 + y) * SIZE as usize) * 4;
+        assert!(line.iter().zip(&whole[at..]).all(|(a, b)| a.abs_diff(*b) <= 3), "line {y}");
+    }
 }

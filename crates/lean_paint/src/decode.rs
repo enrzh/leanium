@@ -26,6 +26,8 @@ use zune_jpeg::ScanlineReadStatus;
 
 /// Pictures that are decoded at the same time.
 const MAX_DECODES: usize = 4;
+/// The largest profile or Exif data of a WebP file that counts.
+const MAX_METADATA: usize = 4 << 20;
 /// Bytes that they may take together, unless one alone needs more.
 const MAX_LIVE: u64 = 64 << 20;
 
@@ -116,10 +118,21 @@ fn open_gif(data: &[u8]) -> Result<gif::Decoder<Cursor<&[u8]>>, ImageError> {
     options.read_info(Cursor::new(data)).map_err(unsupported)
 }
 
-fn open_webp(data: &[u8]) -> Result<WebP<'_>, ImageError> {
-    let mut d = WebP::new(Cursor::new(data)).map_err(unsupported)?;
-    d.set_memory_limit(MAX_DECODE_BYTES as usize);
-    Ok(d)
+enum AnyWebP<'a> {
+    Whole(Box<WebP<'a>>),
+    CutOff(CutOff<'a>),
+}
+
+fn open_webp(data: &[u8]) -> Result<AnyWebP<'_>, ImageError> {
+    match WebP::new(Cursor::new(data)) {
+        Ok(mut d) => {
+            d.set_memory_limit(MAX_DECODE_BYTES as usize);
+            Ok(AnyWebP::Whole(Box::new(d)))
+        }
+        // What is wrong in another way is refused.
+        Err(e @ image_webp::DecodingError::ChunkMissing) => CutOff::new(data).map(AnyWebP::CutOff).ok_or_else(|| unsupported(e)),
+        Err(e) => Err(unsupported(e)),
+    }
 }
 
 /// The size of a picture as it is shown.
@@ -141,8 +154,13 @@ pub(crate) fn size(data: &[u8]) -> Result<(u32, u32), ImageError> {
             ((d.width().into(), d.height().into()), Orientation::NoTransforms)
         }
         Format::WebP => {
-            let mut d = open_webp(data)?;
-            (d.dimensions(), exif(d.exif_metadata().ok().flatten().as_deref()))
+            match open_webp(data)? {
+                AnyWebP::Whole(mut d) => {
+                    d.set_memory_limit(MAX_METADATA);
+                    (d.dimensions(), exif(d.exif_metadata().ok().flatten().as_deref()))
+                }
+                AnyWebP::CutOff(c) => (c.size, exif(c.exif)),
+            }
         }
     };
     let size = if swaps_axes(orientation) { (size.1, size.0) } else { size };
@@ -407,19 +425,21 @@ fn read_gif(data: &[u8], scale: Scale) -> Option<Pixels> {
 }
 
 fn read_webp(data: &[u8], scale: Scale) -> Option<Picture> {
-    let mut d = open_webp(data).ok()?;
+    let mut d = match open_webp(data).ok()? {
+        AnyWebP::Whole(d) => d,
+        AnyWebP::CutOff(c) => {
+            let profile = c.profile.map(|p| Profile::Icc(p.to_vec()));
+            return Some((read_vp8(c.picture, c.size, scale)?, profile, c.exif.map(<[u8]>::to_vec)));
+        }
+    };
     let size = d.dimensions();
     let area = u64::from(size.0) * u64::from(size.1);
+    d.set_memory_limit(MAX_METADATA);
     let profile = d.icc_profile().ok().flatten().map(Profile::Icc);
     let exif = d.exif_metadata().ok().flatten();
+    d.set_memory_limit(MAX_DECODE_BYTES as usize);
     if d.is_lossy() && !d.is_animated() && !d.has_alpha() {
-        // Some rows of blocks, and little for each of them.
-        let _live = Live::new(cost(size, scale, u64::from(size.0) * 48)?);
-        let d = vp8::Decoder::new(chunk(data, b"VP8 ")?)?;
-        if (d.width as u32, d.height as u32) != size {
-            return None;
-        }
-        return Some((lines_to_rgb(d, scale)?, profile, exif));
+        return Some((read_vp8(chunk(data, b"VP8 ")?.0, size, scale)?, profile, exif));
     }
     let channels = if d.has_alpha() { 4 } else { 3 };
     let _live = Live::new(cost(size, scale, area * 6)?);
@@ -431,14 +451,52 @@ fn read_webp(data: &[u8], scale: Scale) -> Option<Picture> {
     Some((out.finish(), profile, exif))
 }
 
-/// The contents of a chunk of a RIFF file.
-fn chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+fn read_vp8(data: &[u8], size: (u32, u32), scale: Scale) -> Option<Pixels> {
+    // Some rows of blocks, and little for each of them.
+    let _live = Live::new(cost(size, scale, u64::from(size.0) * 48)?);
+    let d = vp8::Decoder::new(data)?;
+    if (d.width as u32, d.height as u32) != size {
+        return None;
+    }
+    lines_to_rgb(d, scale)
+}
+
+/// A file with a `VP8X` head that ends in its lossy picture, or in the chunks
+/// after it. The decoder of the other files wants all chunks that the head
+/// names before it opens one.
+struct CutOff<'a> {
+    size: (u32, u32),
+    picture: &'a [u8],
+    profile: Option<&'a [u8]>,
+    exif: Option<&'a [u8]>,
+}
+
+impl<'a> CutOff<'a> {
+    fn new(data: &'a [u8]) -> Option<Self> {
+        const ALPHA_OR_ANIMATION: u8 = 0x12;
+        let head = data.get(12..)?.strip_prefix(b"VP8X\x0a\0\0\0")?.first_chunk::<10>()?;
+        if head[0] & ALPHA_OR_ANIMATION != 0 {
+            return None;
+        }
+        let side = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], 0]) + 1;
+        let whole = |name| chunk(data, name).filter(|c| c.1 && c.0.len() <= MAX_METADATA).map(|c| c.0);
+        Some(Self {
+            size: (side(4), side(7)),
+            picture: chunk(data, b"VP8 ")?.0,
+            profile: whole(b"ICCP"),
+            exif: whole(b"EXIF"),
+        })
+    }
+}
+
+/// What there is of a chunk of a RIFF file, and whether that is all of it.
+fn chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<(&'a [u8], bool)> {
     let mut rest = data.get(12..)?;
     loop {
         let (head, body) = rest.split_first_chunk::<8>()?;
         let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
         if head.starts_with(name) {
-            return Some(&body[..len.min(body.len())]);
+            return Some((&body[..len.min(body.len())], len <= body.len()));
         }
         rest = body.get(len.checked_add(len % 2)?..)?;
     }

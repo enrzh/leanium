@@ -20,6 +20,8 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -128,11 +130,13 @@ impl FrameWatch {
 pub(crate) struct Guard<S> {
     inner: S,
     watch: FrameWatch,
+    /// Counts reads that brought something.
+    pub(crate) heard: Arc<AtomicU64>,
 }
 
 impl<S> Guard<S> {
     pub(crate) fn new(inner: S) -> Guard<S> {
-        Guard { inner, watch: FrameWatch::new() }
+        Guard { inner, watch: FrameWatch::new(), heard: Arc::default() }
     }
 }
 
@@ -141,10 +145,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for Guard<S> {
         let this = self.get_mut();
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) => match this.watch.feed(&buf.filled()[before..]) {
-                Ok(()) => Poll::Ready(Ok(())),
-                Err(e) => Poll::Ready(Err(e)),
-            },
+            Poll::Ready(Ok(())) => {
+                let new = &buf.filled()[before..];
+                if !new.is_empty() {
+                    this.heard.fetch_add(1, Ordering::SeqCst);
+                }
+                Poll::Ready(this.watch.feed(new))
+            }
             other => other,
         }
     }

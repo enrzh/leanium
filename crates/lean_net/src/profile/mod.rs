@@ -120,7 +120,7 @@ const HSTS_FILE: &str = "hsts";
 const PROTOS_FILE: &str = "protocols";
 const SMALL_FILE_MAX: u64 = 64 << 20;
 /// How long an HTTP/1.1 verdict is kept, as in memory (`h2conn::H1_VERDICT_TTL`).
-pub(crate) const H1_TTL_SECS: u64 = 1800;
+pub(crate) const H1_TTL_SECS: u64 = 24 * 60 * 60;
 /// How long an HTTP/2 verdict is kept on disk.
 pub(crate) const H2_TTL_SECS: u64 = 7 * 86_400;
 
