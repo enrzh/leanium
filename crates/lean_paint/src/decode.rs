@@ -83,11 +83,17 @@ fn unsupported(e: impl ToString) -> ImageError {
 }
 
 fn open_jpeg(data: &[u8]) -> Result<Jpeg<'_>, ImageError> {
+    open_jpeg_as(data, false)
+}
+
+/// With `inks`, four-colour files come out as the four inks, not as RGB.
+fn open_jpeg_as(data: &[u8], inks: bool) -> Result<Jpeg<'_>, ImageError> {
     let options = DecoderOptions::default().set_strict_mode(false).set_max_width(usize::MAX).set_max_height(usize::MAX);
     let mut d = Jpeg::new_with_options(ZCursor::new(data), options);
     d.decode_headers().map_err(|e| unsupported(format!("{e:?}")))?;
     let color = match d.input_colorspace() {
         Some(ColorSpace::Luma) => ColorSpace::Luma,
+        Some(ColorSpace::CMYK | ColorSpace::YCCK) if inks => ColorSpace::CMYK,
         // It converts all others.
         _ => ColorSpace::RGB,
     };
@@ -212,15 +218,41 @@ fn read_jpeg(data: &[u8], scale: Scale) -> Option<Picture> {
             return Some((p, profile, exif));
         }
     }
-    let channels = if d.options().jpeg_get_out_colorspace() == ColorSpace::Luma { 1 } else { 3 };
+    // Four inks with a profile of their own: made into sRGB by it.
+    let inks = match (d.input_colorspace(), d.icc_profile()) {
+        (Some(ColorSpace::CMYK | ColorSpace::YCCK), Some(icc)) => crate::color::cmyk_to_srgb(&icc),
+        _ => None,
+    };
+    let (profile, inks) = match inks {
+        Some(t) => match open_jpeg_as(data, true) {
+            Ok(again) => {
+                d = again;
+                (None, Some(t))
+            }
+            Err(_) => (profile, None),
+        },
+        None => (profile, None),
+    };
+    let channels = if inks.is_some() { 4 } else if d.options().jpeg_get_out_colorspace() == ColorSpace::Luma { 1 } else { 3 };
     let _live = Live::new(cost(size, scale, if progressive { area * 6 } else { 0 })?);
     let row = size.0 as usize * channels;
-    let mut out = Shrink::new(size, channels, scale);
+    let mut out = Shrink::new(size, if inks.is_some() { 3 } else { channels }, scale);
     let mut rows = vec![0; row * 40];
     let mut done = 0;
     let mut lines = d.scanline_output();
+    let mut rgb = vec![0; size.0 as usize * 3];
     while let Ok(ScanlineReadStatus::RowsProcessed { rows: n @ 1.. }) = lines.read_scanlines(&mut rows, row) {
-        rows.chunks_exact(row).take(n).for_each(|r| out.push(r));
+        for r in rows.chunks_exact(row).take(n) {
+            match &inks {
+                Some(t) => {
+                    if !crate::color::inks_row(&**t, r, &mut rgb) {
+                        return None;
+                    }
+                    out.push(&rgb);
+                }
+                None => out.push(r),
+            }
+        }
         done += n;
     }
     if done == 0 {
@@ -586,6 +618,23 @@ mod tests {
                 assert!(off <= Some(3), "{num}/{den}: {off:?}");
             }
         }
+    }
+
+    /// A CMYK file with the Generic CMYK profile of macOS, made from (0, 170, 0).
+    /// Chrome 158 shows it as (80, 167, 72); without the profile it is (77, 240, 3).
+    #[test]
+    fn cmyk_with_a_profile_uses_it() {
+        let data = include_bytes!("../tests/data/cmyk-profile-green.jpg");
+        let p = decode(data, Scale::FULL).unwrap();
+        let at = (4 * p.width as usize + 4) * 4;
+        let px = &p.data[at..at + 4];
+        for (got, want) in px.iter().zip([80, 167, 72, 255]) {
+            assert!(got.abs_diff(want) <= 6, "{px:?}");
+        }
+        // Reduced sizes take the same way.
+        let small = decode(data, Scale { num: 1, den: 4 }).unwrap();
+        assert_eq!((small.width, small.height), (8, 8));
+        assert!(small.data[0].abs_diff(80) <= 6 && small.data[1].abs_diff(167) <= 6);
     }
 
     #[test]

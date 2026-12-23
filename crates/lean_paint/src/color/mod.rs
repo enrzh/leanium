@@ -5,6 +5,8 @@ use moxcms::{
     RenderingIntent, Transform8BitExecutor, TransformOptions,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+mod hdr;
 use std::sync::{Arc, Mutex};
 
 /// What a file says about its colours.
@@ -19,9 +21,11 @@ pub(crate) enum Profile {
 
 /// Ready to use.
 #[derive(Clone)]
-struct Convert {
-    run: Arc<Transform8BitExecutor>,
-    grey: bool,
+enum Convert {
+    /// Through an ICC transform.
+    Icc { run: Arc<Transform8BitExecutor>, grey: bool },
+    /// High dynamic range: PQ or HLG, mapped down to what an sRGB screen shows.
+    Hdr(Arc<hdr::Hdr>),
 }
 
 /// Pictures of a page mostly have the same few profiles. `None` is for those
@@ -29,6 +33,32 @@ struct Convert {
 type Known = Vec<(u64, Option<Convert>)>;
 const MAX_KNOWN: usize = 8;
 static KNOWN: Mutex<Known> = Mutex::new(Vec::new());
+
+/// A transform from the four inks of a CMYK profile to sRGB, or `None` if the
+/// profile is not one of those.
+pub(crate) fn cmyk_to_srgb(icc: &[u8]) -> Option<Arc<Transform8BitExecutor>> {
+    let source = ColorProfile::new_from_slice(icc).ok()?;
+    if source.color_space != DataColorSpace::Cmyk {
+        return None;
+    }
+    let options = TransformOptions { rendering_intent: RenderingIntent::Perceptual, ..Default::default() };
+    source.create_transform_8bit(Layout::Rgba, &ColorProfile::new_srgb(), Layout::Rgb, options).ok()
+}
+
+/// One row of inks, 255 for no ink (as Adobe stores them), as RGB.
+pub(crate) fn inks_row(transform: &Transform8BitExecutor, inks: &[u8], rgb: &mut [u8]) -> bool {
+    let mut straight = [0u8; 4 * 4096];
+    for (from, to) in inks.chunks(4 * 4096).zip(rgb.chunks_mut(3 * 4096)) {
+        let part = &mut straight[..from.len()];
+        for (s, f) in part.iter_mut().zip(from) {
+            *s = 255 - f;
+        }
+        if transform.transform(part, to).is_err() {
+            return false;
+        }
+    }
+    true
+}
 
 /// Pixels converted at once.
 const BATCH: usize = 1024;
@@ -85,15 +115,19 @@ pub(crate) fn to_srgb(pixels: &mut [u8], profile: &Profile) {
 impl Convert {
     /// From RGBA to RGBA, not premultiplied, of at most [`BATCH`] pixels.
     fn apply(&self, from: &[u8], to: &mut [u8]) -> bool {
-        if !self.grey {
-            return self.run.transform(from, to).is_ok();
+        let (run, grey) = match self {
+            Convert::Hdr(h) => return h.apply(from, to),
+            Convert::Icc { run, grey } => (run, *grey),
+        };
+        if !grey {
+            return run.transform(from, to).is_ok();
         }
         let mut grey = [0u8; BATCH];
         let grey = &mut grey[..from.len() / 4];
         for (g, p) in grey.iter_mut().zip(from.as_chunks::<4>().0) {
             *g = p[0];
         }
-        self.run.transform(grey, to).is_ok()
+        run.transform(grey, to).is_ok()
     }
 }
 
@@ -111,9 +145,20 @@ fn set_gamma(profile: &mut ColorProfile, gamma: f64) {
 /// profile is damaged or of another kind of colours.
 fn prepare(profile: &Profile) -> Option<Convert> {
     let source = match profile {
-        Profile::Icc(data) => ColorProfile::new_from_slice(data).ok()?,
-        // HDR (PQ and HLG) needs tone mapping, which is missing here.
-        Profile::Codes(_, 16 | 18) => return None,
+        Profile::Icc(data) => {
+            let source = ColorProfile::new_from_slice(data).ok()?;
+            // A profile that only says "PQ" or "HLG" with code points.
+            if let Some(c) = source.cicp.as_ref() {
+                let (primaries, transfer) = (c.color_primaries as u8, c.transfer_characteristics as u8);
+                if matches!(transfer, 16 | 18) {
+                    return hdr::Hdr::new(primaries, transfer).map(|h| Convert::Hdr(Arc::new(h)));
+                }
+            }
+            source
+        }
+        Profile::Codes(primaries, transfer @ (16 | 18)) => {
+            return hdr::Hdr::new(*primaries, *transfer).map(|h| Convert::Hdr(Arc::new(h)));
+        }
         Profile::Codes(primaries, transfer) => {
             let codes = CicpProfile {
                 color_primaries: (*primaries).try_into().ok()?,
@@ -157,7 +202,7 @@ fn prepare(profile: &Profile) -> Option<Convert> {
     let options = TransformOptions { rendering_intent: RenderingIntent::Perceptual, ..Default::default() };
     let layout = if grey { Layout::Gray } else { Layout::Rgba };
     let run = source.create_transform_8bit(layout, &ColorProfile::new_srgb(), Layout::Rgba, options).ok()?;
-    let convert = Convert { run, grey };
+    let convert = Convert::Icc { run, grey };
     // Most profiles are sRGB in some spelling.
     let mut from = Vec::new();
     for i in 0..9 * 9 * 9 {
