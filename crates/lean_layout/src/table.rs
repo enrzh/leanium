@@ -314,7 +314,12 @@ impl Engine<'_> {
         }
         let plain: f32 = g.columns.iter().map(|k| k.max).sum();
         let parent = self.t.b(id).parent;
-        if parent != NONE && matches!(self.t.b(parent).kind, Kind::Flex | Kind::Grid) {
+        let l = &self.st(id).layout;
+        let part = matches!(&l.width, Dim::Length(v) if v.has_percent());
+        if part && l.table_layout == TableLayout::Fixed {
+            // It takes what there is, whatever is in it.
+            max = 1e6;
+        } else if parent != NONE && matches!(self.t.b(parent).kind, Kind::Flex | Kind::Grid) {
             // There it would ask for all the room, whatever it needs.
             max = 0.0;
         } else if percent >= 1.0 && others > 0.0 {

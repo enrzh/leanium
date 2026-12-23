@@ -7,7 +7,7 @@ use std::rc::Rc;
 use lean_style::{
     Align, BoxSizing, ComputedStyle, Direction, Display, FitTolerance, FlexBasis, FlexDirection,
     FlexWrap, GridLanesPack, GridLine, GridRepeat, GridTrack, LengthOrAuto, LengthPercentage,
-    Overflow, Size as Dim, TrackBreadth, TrackSize, Within,
+    Overflow, Size as Dim, TrackBreadth, TrackSize, Visibility, Within,
 };
 use taffy::{
     AlignContent, AlignItems, AlignmentSafety, AvailableSpace, Baselines, Dimension, GridPlacement,
@@ -668,6 +668,11 @@ impl<'a> Engine<'a> {
         v
     }
 
+    /// Whether an item of a flex container only leaves the height of its line.
+    pub fn collapsed(&self, id: u32) -> bool {
+        self.st(id).text.visibility == Visibility::Collapse
+    }
+
     fn container_style(&self, id: u32, w: Option<f32>, h: Option<f32>, e: &Edges) -> Style {
         self.container_with(id, w, h, e, self.shared(id).map(|s| &**s))
     }
@@ -1237,10 +1242,11 @@ impl<'a> Engine<'a> {
         id: u32,
         w: f32,
         h: Option<f32>,
-        limits: (f32, f32),
+        mut limits: (f32, f32),
         basis: f32,
         full: bool,
     ) -> Laid {
+        let whole = std::mem::take(&mut self.whole);
         let e = self.edges(id, basis);
         let cw = (w - e.x()).max(0.0);
         let ch = h.map(|h| (h - e.y()).max(0.0));
@@ -1250,8 +1256,28 @@ impl<'a> Engine<'a> {
                 (b.x, b.y) = (e.left(), e.top());
             }
         }
-        let list = self.flex_items(id);
+        let mut list = self.flex_items(id);
         let grid = self.t.b(id).kind == Kind::Grid;
+        // Struts (CSS Flexbox 1 section 4.4): collapsed items with the size
+        // they have before they collapse.
+        let mut struts: Vec<(u32, f32, f32)> = Vec::new();
+        if !grid && !whole && list.iter().any(|c| self.collapsed(*c)) {
+            self.whole = true;
+            let laid = self.layout_flex_once(id, w, h, limits, basis, false);
+            let gone = list.iter().filter(|c| self.collapsed(**c));
+            struts = gone.map(|c| (*c, self.t.b(*c).w, self.t.b(*c).h)).collect();
+            if self.st(id).rare.flex_wrap == FlexWrap::Nowrap {
+                list.retain(|c| !self.collapsed(*c));
+                if self.lies(id) && h.is_none() {
+                    limits.0 = limits.0.max(laid.h);
+                }
+                for &(c, w, h) in &struts {
+                    let b = self.t.m(c);
+                    (b.x, b.y) = (e.left(), e.top());
+                    self.layout_root(c, w, Some(h), Cb { w: cw, h: ch }, full);
+                }
+            }
+        }
         if grid && self.huge(&list) {
             let mut fl = crate::flow::Flow::new(e.top());
             self.flow_inside(id, &mut fl, 0.0, e.left(), cw, ch, full);
@@ -1287,6 +1313,27 @@ impl<'a> Engine<'a> {
             let mut s = self.item_style(c, grid, Some(cw), ch.filter(|_| !vague));
             if loose {
                 s.align_self = Some(AlignItems::START);
+            }
+            if let Some(strut) = struts.iter().find(|s| s.0 == c) {
+                let zero = taffy::LengthPercentageAuto::length(0.0);
+                s = Style {
+                    flex_basis: Dimension::length(0.0),
+                    size: match self.lies(id) {
+                        true => taffy::Size {
+                            width: Dimension::length(0.0),
+                            height: Dimension::length(strut.2),
+                        },
+                        false => taffy::Size {
+                            width: Dimension::length(strut.1),
+                            height: Dimension::length(0.0),
+                        },
+                    },
+                    min_size: taffy::Size {
+                        width: zero,
+                        height: zero,
+                    },
+                    ..Style::DEFAULT
+                };
             }
             if grid && self.takes(c) != [false; 2] {
                 self.subgrid_span(c, &mut s);
@@ -1529,7 +1576,10 @@ impl<'a> Engine<'a> {
         if crate::build::turned_content(self.t.b(id), self.styles) {
             return self.turned_content_sizes(id, &e);
         }
-        let list = self.flex_items(id);
+        let mut list = self.flex_items(id);
+        if self.t.b(id).kind == Kind::Flex {
+            list.retain(|c| !self.collapsed(*c));
+        }
         if self.t.b(id).kind == Kind::Grid {
             if self.huge(&list) {
                 let mut out = (0.0f32, 0.0f32);

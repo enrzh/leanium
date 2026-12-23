@@ -127,6 +127,7 @@ impl Engine<'_> {
         );
         let rtl = row && self.st(id).text.direction == Direction::Rtl;
         let mut list = self.flex_items(id);
+        list.retain(|c| !self.collapsed(*c));
         if r.flex_wrap != FlexWrap::Nowrap {
             // A line ends where the next item is further back.
             let at = |c: u32| {

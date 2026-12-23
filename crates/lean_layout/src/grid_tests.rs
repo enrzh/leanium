@@ -479,3 +479,27 @@ fn last_baselines_of_lanes() {
     };
     assert_eq!((at("a"), at("")), (30.0, 0.0));
 }
+/// Collapsed items leave the height of the line and nothing else.
+#[test]
+fn collapsed_flex_items() {
+    let gone = "<p style='visibility:collapse;width:20px;height:40px;margin:0'></p>";
+    let item = "<p id=x style='width:30px;margin:0'></p>";
+    let boxed = |inner: &str| {
+        format!("<div style='display:flex;float:left;gap:10px;align-items:stretch'>{inner}</div>")
+    };
+    for inner in [format!("{gone}{item}"), format!("{item}{gone}")] {
+        assert_eq!(at(&boxed(&inner)), [0.0, 0.0, 30.0, 40.0]);
+        let outer = boxed(&inner)
+            .replace("id=x", "")
+            .replace("<div", "<div id=x");
+        assert_eq!(at(&outer), [0.0, 0.0, 30.0, 40.0]);
+    }
+}
+
+/// The width follows the height of a picture, whatever is beside it.
+#[test]
+fn pictures_as_high_as_their_block() {
+    let html = "<div style='height:200px;width:300px'><div></div>\
+                <canvas id=x width=100 height=100 style='height:100%'></canvas></div>";
+    assert_eq!(at(html), [0.0, 0.0, 200.0, 200.0]);
+}

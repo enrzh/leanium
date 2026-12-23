@@ -340,6 +340,8 @@ pub struct Engine<'a> {
     /// Which sizes given by the style the next replaced element does not
     /// have: 1 for its width, 2 for its height.
     pub ignore: u8,
+    /// The next flex container is laid out as if no item was collapsed.
+    pub whole: bool,
     /// The width of the containing block of the grid being measured.
     pub repeat_basis: Option<f32>,
     /// How often content sizes depended on a height further up.
@@ -397,6 +399,7 @@ impl<'a> Engine<'a> {
             tried: 0,
             vague: false,
             ignore: 0,
+            whole: false,
             repeat_basis: None,
             asked: 0,
             scratch: Vec::new(),
@@ -1264,6 +1267,9 @@ impl<'a> Engine<'a> {
     /// [`fit_width`](Self::fit_width) for a box in a containing block: the
     /// height counts if there is an `aspect-ratio`.
     pub fn width_in(&mut self, id: u32, cb: Cb, avail: f32, e: &Edges) -> f32 {
+        if self.t.b(id).kind == Kind::Replaced {
+            return self.replaced_size(id, Some(cb.w), cb.h, avail).0;
+        }
         if self.st(id).rare.aspect_ratio.ratio.is_some() {
             if let Some(h) = self.heights(id, cb.h, e).0 {
                 if let Some(w) = self.ratio_width(id, h, cb.w, avail, e) {
