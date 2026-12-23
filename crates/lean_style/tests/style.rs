@@ -83,7 +83,7 @@ fn style_record_is_small() {
     );
     // Groups: a regression here costs memory on every page.
     assert!(
-        std::mem::size_of::<TextStyle>() <= 184,
+        std::mem::size_of::<TextStyle>() <= 200,
         "{}",
         std::mem::size_of::<TextStyle>()
     );
@@ -98,7 +98,7 @@ fn style_record_is_small() {
         std::mem::size_of::<VisualStyle>()
     );
     assert!(
-        std::mem::size_of::<RareStyle>() <= 760,
+        std::mem::size_of::<RareStyle>() <= 784,
         "{}",
         std::mem::size_of::<RareStyle>()
     );
@@ -2157,4 +2157,35 @@ fn clip_path_data() {
     for bad in ["''", "'L0 0'", "'M0'", "'M0 0 1'", "'M0 0,'", "'M0 0 a1 2 3 2 0 1 1'", "'M0 0 x'", "M0", "'M0 0 h'"] {
         assert_eq!(path(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn new_longhands() {
+    let st = inline("font-synthesis: style small-caps; content-visibility: auto; contain-intrinsic-size: auto 30px 2em; text-orientation: upright; counter-set: a b 3; text-wrap: pretty");
+    assert_eq!(
+        (st.text.font_synthesis_weight, st.text.font_synthesis_style),
+        (FontSynthesis::None, FontSynthesis::Auto)
+    );
+    let (w, h) = (st.rare.contain_intrinsic_width, st.rare.contain_intrinsic_height);
+    assert_eq!((w.is_auto(), w.px()), (true, Some(30.0)));
+    assert_eq!((h.is_auto(), h.px()), (false, Some(32.0)));
+    assert_eq!(IntrinsicLength::NONE.px(), None);
+    assert!(st.contains().has(Contain::PAINT) && !st.contains().has(Contain::SIZE));
+    assert!(st.is_isolated());
+    let set: Vec<i32> = st.rare.counter_set.iter().map(|c| c.value).collect();
+    assert_eq!(set, [0, 3]);
+    assert_eq!(st.text.text_wrap_style, TextWrapStyle::Pretty);
+    for bad in ["font-synthesis: weight weight", "contain-intrinsic-size: -1px", "content-visibility: none"] {
+        let st = inline(bad);
+        assert_eq!(st, inline(""), "{bad}");
+    }
+    assert!(inline("content-visibility: hidden").contains().has(Contain::SIZE));
+}
+
+#[test]
+fn language_is_inherited() {
+    let p = Page::new("<html lang=de><p id=a>x<b id=b lang=''>y</b><input id=c width=9 lang=' ja '></p>");
+    let lang = |id: &str| p.style(id).text.lang.as_deref().map(|l| l.to_string());
+    assert_eq!([lang("a"), lang("b"), lang("c")], [Some("de".into()), None, Some("ja".into())]);
+    assert_eq!(p.style("c").layout.width, inline("").layout.width);
 }

@@ -176,6 +176,16 @@ longhands! {
         "text-wrap-mode" text_wrap_mode: TextWrapMode = TextWrapMode::Wrap, TextWrapMode, p::text_wrap_mode;
         /// Whether the lines of a block are made equally long.
         "text-wrap-style" text_wrap_style: TextWrapStyle = TextWrapStyle::Auto, TextWrapStyle, p::text_wrap_style;
+        /// How letters stand on vertical lines.
+        "text-orientation" text_orientation: TextOrientation = TextOrientation::Mixed, TextOrientation, p::text_orientation;
+        /// Whether bold letters may be made from others.
+        "font-synthesis-weight" font_synthesis_weight: FontSynthesis = FontSynthesis::Auto, FontSynthesisWeight, p::font_synthesis;
+        /// Whether slanted letters may be made from upright ones.
+        "font-synthesis-style" font_synthesis_style: FontSynthesis = FontSynthesis::Auto, FontSynthesisStyle, p::font_synthesis;
+        /// Whether small capitals may be made from large ones.
+        "font-synthesis-small-caps" font_synthesis_small_caps: FontSynthesis = FontSynthesis::Auto, FontSynthesisSmallCaps, p::font_synthesis;
+        /// The language from the `lang` attribute.
+        "-lean-lang" lang: Option<Rc<Box<str>>> = None, Lang, internal;
         /// The font size came from a keyword (possibly scaled by `em`), so it
         /// follows the smaller default of monospace fonts.
         "-lean-size-from-keyword" size_from_keyword: bool = true, SizeFromKeyword, internal;
@@ -388,6 +398,12 @@ longhands! {
         /// How far the inside of the box is independent of the rest. See
         /// also [`ComputedStyle::contains`].
         "contain" contain: Contain = Contain::NONE, Contain, p::contain;
+        /// Whether the content is laid out and painted at all.
+        "content-visibility" content_visibility: ContentVisibility = ContentVisibility::Visible, ContentVisibility, p::content_visibility;
+        /// How wide content counts as that is not looked at.
+        "contain-intrinsic-width" contain_intrinsic_width: IntrinsicLength = IntrinsicLength::NONE, ContainIntrinsicWidth, p::intrinsic_length;
+        /// How high it does.
+        "contain-intrinsic-height" contain_intrinsic_height: IntrinsicLength = IntrinsicLength::NONE, ContainIntrinsicHeight, p::intrinsic_length;
         /// Whether the box is a stacking context.
         "isolation" isolation: Effect = Effect::None, Isolation, p::isolation;
         /// How the box is mixed with what is below it.
@@ -454,6 +470,8 @@ longhands! {
         "counter-reset" counter_reset: List<CounterChange> = List::EMPTY, CounterReset, p::counter_reset;
         /// Counters to change.
         "counter-increment" counter_increment: List<CounterChange> = List::EMPTY, CounterIncrement, p::counter_increment;
+        /// Counters to give a value; those that do not exist are created.
+        "counter-set" counter_set: List<CounterChange> = List::EMPTY, CounterSet, p::counter_reset;
         /// Preferred ratio.
         "aspect-ratio" aspect_ratio: AspectRatio = AspectRatio { auto: true, ratio: None }, AspectRatio, p::aspect_ratio;
         /// How replaced content fills its box.
@@ -559,7 +577,9 @@ impl ComputedStyle {
             && r.scale.is_empty())
     }
 
-    /// All containment, that of `container-type` included.
+    /// All containment, that of `container-type` and `content-visibility`
+    /// included. With `content-visibility: auto` there is also
+    /// [`Contain::SIZE`] while the content is skipped, which only layout knows.
     pub fn contains(&self) -> Contain {
         let r = &*self.rare;
         let size = match r.container_type {
@@ -567,7 +587,12 @@ impl ComputedStyle {
             ContainerType::InlineSize => Contain::INLINE_SIZE,
             ContainerType::Size => Contain::SIZE,
         };
-        Contain(r.contain.0 | size.0)
+        let skips = match r.content_visibility {
+            ContentVisibility::Visible => 0,
+            ContentVisibility::Auto => 7,
+            ContentVisibility::Hidden => 31,
+        };
+        Contain(r.contain.0 | size.0 | skips)
     }
 
     /// Whether a box with this style is the containing block of fixed boxes
@@ -577,6 +602,7 @@ impl ComputedStyle {
         let r = &*self.rare;
         self.is_transformed()
             || r.contain.0 & 3 != 0
+            || r.content_visibility != ContentVisibility::Visible
             || r.will_change == Effect::Contains
             || !(r.filter.is_empty() && r.backdrop_filter.is_empty())
     }

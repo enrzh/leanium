@@ -85,6 +85,8 @@ shorthands! {
     ];
     Font "font" => [FontStyle, FontVariantCaps, FontWeight, FontStretch, FontSize, LineHeight, FontFamily];
     FontVariant "font-variant" => [FontVariantCaps];
+    FontSynthesis "font-synthesis" => [FontSynthesisWeight, FontSynthesisStyle, FontSynthesisSmallCaps];
+    ContainIntrinsicSize "contain-intrinsic-size" => [ContainIntrinsicWidth, ContainIntrinsicHeight];
     ListStyle "list-style" => [ListStyleType, ListStylePosition, ListStyleImage];
     Overflow "overflow" => [OverflowX, OverflowY];
     TextDecoration "text-decoration" | "-webkit-text-decoration" => [
@@ -241,6 +243,7 @@ const PREFIXED: &[PropertyId] = &[
     P::Filter,
     P::BackdropFilter,
     P::ClipPath,
+    P::TextOrientation,
 ];
 
 impl Property {
@@ -518,6 +521,35 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
                 }
             }
             out.push(Value::FontVariantCaps(caps));
+            Ok(())
+        }
+        S::FontSynthesis => {
+            let mut on = [FontSynthesis::None; 3];
+            if !try_word(i, "none") {
+                while let Ok(word) = i.expect_ident_cloned() {
+                    let all = ["weight", "style", "small-caps", "position"];
+                    match all.iter().position(|a| word.eq_ignore_ascii_case(a)) {
+                        // Only superscripts would need it.
+                        Some(3) => {}
+                        Some(n) if on[n] == FontSynthesis::None => on[n] = FontSynthesis::Auto,
+                        _ => return err(),
+                    }
+                }
+            }
+            out.extend([
+                Value::FontSynthesisWeight(on[0]),
+                Value::FontSynthesisStyle(on[1]),
+                Value::FontSynthesisSmallCaps(on[2]),
+            ]);
+            Ok(())
+        }
+        S::ContainIntrinsicSize => {
+            let w = p::intrinsic_length(i, cx)?;
+            let h = i.try_parse(|i| p::intrinsic_length(i, cx)).unwrap_or(w);
+            out.extend([
+                Value::ContainIntrinsicWidth(w),
+                Value::ContainIntrinsicHeight(h),
+            ]);
             Ok(())
         }
         S::ListStyle => list_style(i, cx, out),

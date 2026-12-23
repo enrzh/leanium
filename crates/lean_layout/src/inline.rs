@@ -954,7 +954,7 @@ impl Engine<'_> {
         left && !s.bidi
             && !s.soft
             && !st.text.text_indent.has_percent()
-            && st.text.text_wrap_style != TextWrapStyle::Balance
+            && st.text.text_wrap_style == TextWrapStyle::Auto
             && s.items.iter().all(plain)
     }
 
@@ -1032,14 +1032,25 @@ impl Engine<'_> {
         let balanced = st.text.text_wrap_style == TextWrapStyle::Balance
             && (l, r) == (cx, cx + cw)
             && clamp == u32::MAX;
-        let measure = match balanced {
+        let mut measure = match balanced {
             true => self.balanced_width(s, base, cw, indent),
             false => f32::INFINITY,
+        };
+        // `pretty`: where to break early for a longer last line.
+        let early = match st.text.text_wrap_style == TextWrapStyle::Pretty
+            && (l, r) == (cx, cx + cw)
+            && clamp == u32::MAX
+        {
+            true => self.pretty_break(s, base, cw, indent),
+            false => None,
         };
 
         'text: while i <= s.breaks.len() {
             let last = i == s.breaks.len();
             let (q, forced) = s.breaks.get(i).copied().unwrap_or((len, false));
+            if early == Some(p) && start < p {
+                measure = 0.0;
+            }
             // Floats anchored in or before this piece.
             while float_at < s.items.len() {
                 let k = s.items[float_at];
@@ -1109,6 +1120,9 @@ impl Engine<'_> {
                     }
                     (l, r) = space(fl);
                     (start, used, indent) = (p, 0.0, 0.0);
+                    if early.is_some() {
+                        measure = f32::INFINITY;
+                    }
                     continue;
                 }
                 // Nothing on the line yet.
@@ -1267,6 +1281,41 @@ impl Engine<'_> {
             }
         }
         high
+    }
+
+    /// The place in front of the last word that fits on the last line but one
+    /// if the last line is too short without that word.
+    fn pretty_break(&self, s: &Scratch, base: u32, cw: f32, indent: f32) -> Option<u32> {
+        let odd = s.soft
+            || s.breaks.iter().any(|b| b.1)
+            || s.extras.iter().any(|e| e.w != 0.0)
+            || s.items.iter().any(|k| k.is == Is::Float);
+        if odd {
+            return None;
+        }
+        let len = s.sums.len() as u32 - 1;
+        // The start of the line, the last break on it, and the last ones of
+        // the line before.
+        let (mut start, mut last, mut left) = (0, 0, cw - indent);
+        let (mut word, mut before) = (0, None);
+        for q in s.breaks.iter().map(|b| b.0).chain([len]) {
+            if s.width(start, self.trimmed(base, last, q, s)) > left + EPS {
+                if last == start {
+                    return None;
+                }
+                before = Some((start, word));
+                (start, left) = (last, cw);
+                if s.width(start, self.trimmed(base, last, q, s)) > left + EPS {
+                    return None;
+                }
+            }
+            (word, last) = (last, q);
+        }
+        let end = self.trimmed(base, start, len, s);
+        let (first, word) = before?;
+        let short = s.width(start, end) < cw / 3.0 && word > first;
+        let fits = s.width(word, end) <= cw && s.width(first, word) > cw / 2.0;
+        (short && fits).then_some(word)
     }
 
     /// `<br clear>`.

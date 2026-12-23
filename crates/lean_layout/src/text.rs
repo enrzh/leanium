@@ -7,7 +7,7 @@ use std::rc::Rc;
 use lean_paint::{
     BaseDirection, FontContext, FontFamily, FontRequest, GenericFamily, ShapeOptions, ShapedRun,
 };
-use lean_style::{ComputedStyle, FontStyle, FontVariantCaps, LineHeight, TextStyle};
+use lean_style::{ComputedStyle, FontStyle, FontSynthesis, FontVariantCaps, LineHeight, TextStyle};
 use lean_sys::PageVec;
 
 use crate::boxes::NONE;
@@ -264,7 +264,8 @@ impl TextCache {
             space: space + t.word_spacing,
             letter_spacing: t.letter_spacing,
             word_spacing: t.word_spacing,
-            small_caps: t.font_variant_caps == FontVariantCaps::SmallCaps,
+            small_caps: t.font_variant_caps == FontVariantCaps::SmallCaps
+                && t.font_synthesis_small_caps == FontSynthesis::Auto,
         }
     }
 
@@ -462,7 +463,9 @@ fn request(t: &TextStyle) -> FontRequest {
     if families.is_empty() {
         families.push(FontFamily::Generic(GenericFamily::Serif));
     }
-    FontRequest::new(families)
+    let mut request = FontRequest::new(families)
         .with_weight(t.font_weight)
-        .with_italic(t.font_style != FontStyle::Normal)
+        .with_italic(t.font_style != FontStyle::Normal);
+    request.lang = t.lang.as_deref().cloned();
+    request
 }

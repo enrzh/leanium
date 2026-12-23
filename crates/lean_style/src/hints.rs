@@ -139,6 +139,11 @@ pub(crate) fn hint_key(link: bool, doc: &Document, id: NodeId, key: &mut String)
         }
         _ => {}
     }
+    if let Some(l) = doc.attr(id, a::LANG) {
+        key.push_str("lang=");
+        key.push_str(l);
+        key.push('\0');
+    }
     if key.is_empty() {
         return false;
     }
@@ -153,6 +158,14 @@ impl HintContext {
         let Some(tag) = doc.tag(id) else {
             return b.finish();
         };
+        if let Some(l) = doc.attr(id, a::LANG) {
+            let l = l.trim();
+            b.push(Value::Lang((!l.is_empty()).then(|| Rc::new(l.into()))));
+        }
+        let picture = |t: &str| t.eq_ignore_ascii_case("image");
+        if tag == a::INPUT && !doc.attr(id, a::TYPE).is_some_and(picture) {
+            return b.finish();
+        }
         let attr = |name: Atom| doc.attr(id, name).filter(|_| relevant(tag, name));
         let is = |v: &str, k: &str| v.trim().eq_ignore_ascii_case(k);
 

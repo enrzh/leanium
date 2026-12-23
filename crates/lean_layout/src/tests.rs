@@ -2023,3 +2023,24 @@ fn places_of_elements() {
     }
     assert!(index.memory_usage() > 0);
 }
+
+#[test]
+fn pretty_lines_do_not_leave_one_word() {
+    let words = |style: &str| {
+        let words = "aaaa ".repeat(9);
+        let p = page(&format!(
+            "<p style='{style};width:19.5ch;font:16px monospace'>{words}</p>"
+        ));
+        let count = |l: &String| l.split_whitespace().count();
+        p.lines().iter().map(count).collect::<Vec<_>>()
+    };
+    assert_eq!(words(""), [4, 4, 1]);
+    assert_eq!(words("text-wrap:pretty"), [4, 3, 2]);
+    assert_eq!(words("text-wrap:pretty;text-indent:3ch"), [3, 4, 2]);
+}
+
+#[test]
+fn counters_can_be_set() {
+    let p = page("<style>#q::before{content:counter(a)}</style><div style='counter-reset:a 5'><p style='counter-increment:a;counter-set:a 9'></p><p id=q></p></div>");
+    assert_eq!(p.lines(), ["9"]);
+}

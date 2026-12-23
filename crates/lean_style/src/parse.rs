@@ -262,7 +262,8 @@ keyword_parsers! {
     image_rendering: ImageRendering, pointer_events: PointerEvents, user_select: UserSelect,
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
     break_inside: BreakInside, writing_mode: WritingMode, text_wrap_mode: TextWrapMode,
-    text_wrap_style: TextWrapStyle, blend_mode: BlendMode, mask_composite: MaskComposite,
+    text_wrap_style: TextWrapStyle, font_synthesis: FontSynthesis,
+    content_visibility: ContentVisibility, text_orientation: TextOrientation, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
     text_overflow: TextOverflow, flex_direction: FlexDirection, flex_wrap: FlexWrap,
@@ -2756,6 +2757,15 @@ pub(crate) fn will_change(input: &mut Parser, _: &Cx) -> Res<Effect> {
     Ok(most(Effect::Contains)
         .or(most(Effect::Stacks))
         .unwrap_or_default())
+}
+
+pub(crate) fn intrinsic_length(input: &mut Parser, cx: &Cx) -> Res<IntrinsicLength> {
+    let auto = try_word(input, "auto");
+    let px = match try_word(input, "none") {
+        true => None,
+        false => Some(positive_px(input, cx)?),
+    };
+    Ok(IntrinsicLength::new(auto, px))
 }
 
 pub(crate) fn contain(input: &mut Parser, _: &Cx) -> Res<Contain> {

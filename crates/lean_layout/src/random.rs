@@ -115,6 +115,7 @@ pub const PROPS: &[&str] = &[
     "break-after:avoid",
     "columns:2;column-fill:auto;height:60px",
     "text-wrap:balance",
+    "text-wrap:pretty",
     "translate:5px 9%",
     "rotate:9deg",
     "isolation:isolate",

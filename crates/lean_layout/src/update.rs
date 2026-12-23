@@ -736,8 +736,7 @@ impl<'a> Update<'a> {
     ) -> bool {
         let counts = |s: &ComputedStyle| {
             s.layout.display == Display::ListItem
-                || !s.rare.counter_reset.is_empty()
-                || !s.rare.counter_increment.is_empty()
+                || build::counts(s)
                 || build::shows_counters(s)
         };
         let boxes = |id: u32| {

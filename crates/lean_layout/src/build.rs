@@ -73,6 +73,12 @@ pub fn element_of(place: u64) -> Option<NodeId> {
     NodeId::from_index((place >> 2) as usize)
 }
 
+/// Whether an element with this style changes counters.
+pub fn counts(st: &ComputedStyle) -> bool {
+    let r = &*st.rare;
+    !(r.counter_reset.is_empty() && r.counter_increment.is_empty() && r.counter_set.is_empty())
+}
+
 /// Whether a style shows counters.
 pub fn shows_counters(st: &ComputedStyle) -> bool {
     use ContentItem::{Counter, Counters};
@@ -394,7 +400,7 @@ pub fn content_shift(st: &ComputedStyle) -> Option<f32> {
 pub fn clips(st: &ComputedStyle) -> bool {
     st.layout.overflow_x != Overflow::Visible
         || st.layout.overflow_y != Overflow::Visible
-        || st.rare.contain.has(Contain::PAINT)
+        || st.contains().has(Contain::PAINT)
 }
 
 fn is_space(b: u8) -> bool {
@@ -1635,7 +1641,7 @@ impl<'a> Builder<'a> {
 
     /// Applies `counter-reset` and `counter-increment`.
     fn count(&mut self, node: NodeId, st: &ComputedStyle) {
-        if st.rare.counter_reset.is_empty() && st.rare.counter_increment.is_empty() {
+        if !counts(st) {
             return;
         }
         self.shown.counting.push(node.index() as u32);
@@ -1659,6 +1665,16 @@ impl<'a> Builder<'a> {
         for c in st.rare.counter_increment.iter() {
             match self.counters.iter_mut().rev().find(|x| x.name == c.name) {
                 Some(x) => x.value = x.value.saturating_add(c.value),
+                None => self.counters.push(Counter {
+                    name: c.name.clone(),
+                    value: c.value,
+                    depth,
+                }),
+            }
+        }
+        for c in st.rare.counter_set.iter() {
+            match self.counters.iter_mut().rev().find(|x| x.name == c.name) {
+                Some(x) => x.value = c.value,
                 None => self.counters.push(Counter {
                     name: c.name.clone(),
                     value: c.value,
@@ -1783,6 +1799,7 @@ impl<'a> Builder<'a> {
                         | ListStyleType::DisclosureOpen
                         | ListStyleType::DisclosureClosed => s.push(' '),
                         ListStyleType::String(_) => {}
+                        ListStyleType::Named(n) => s.push_str(crate::counters::suffix(n)),
                         _ => s.push_str(". "),
                     }
                     text = Some(s);
@@ -1958,9 +1975,9 @@ pub fn flags_of(kind: Kind, st: &ComputedStyle) -> u16 {
         || (l.display.is_inline_level() && l.display != Display::Inline)
         || st.rare.column_count.is_some()
         || st.rare.column_width.is_some()
-        || st.rare.contain.has(Contain::LAYOUT)
+        || st.contains().has(Contain::LAYOUT)
         || (kind == Kind::Block && content_shift(st).is_some())
-        || st.rare.contain.has(Contain::PAINT)
+        || st.contains().has(Contain::PAINT)
         || st.rare.container_type != ContainerType::Normal
     {
         flags |= BFC;
@@ -1993,6 +2010,7 @@ pub fn same_boxes(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && s.list_style_image == t.list_style_image
         && v.counter_reset == w.counter_reset
         && v.counter_increment == w.counter_increment
+        && v.counter_set == w.counter_set
         && v.content == w.content
         && crate::update::has_columns(a) == crate::update::has_columns(b)
 }
@@ -2131,7 +2149,8 @@ pub fn ordinal(value: i32, kind: &ListStyleType) -> String {
         }
         ListStyleType::LowerRoman => roman(value),
         ListStyleType::UpperRoman => roman(value).map(|s| s.to_uppercase()),
-        ListStyleType::Decimal | ListStyleType::Named(_) => None,
+        ListStyleType::Named(n) => crate::counters::number(value, n),
+        ListStyleType::Decimal => None,
     };
     special.unwrap_or_else(|| value.to_string())
 }

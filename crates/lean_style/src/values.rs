@@ -46,6 +46,15 @@ impl Field for Rc<str> {
     }
 }
 
+impl Field for Rc<Box<str>> {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.hash(h)
+    }
+    fn heap(&self) -> usize {
+        self.len() + 32
+    }
+}
+
 impl<T: Field> Field for Option<T> {
     fn feed<H: Hasher>(&self, h: &mut H) {
         self.is_some().hash(h);
@@ -303,9 +312,18 @@ keywords! {
         Add = "add" | "source-over", Subtract = "subtract" | "source-out",
         Intersect = "intersect" | "source-in", Exclude = "exclude" | "xor",
     }
-    /// `text-wrap-style`; the finer points of `pretty` and `stable` are not
-    /// told apart from `auto`.
-    TextWrapStyle { Auto = "auto" | "pretty" | "stable", Balance = "balance", }
+    /// `text-wrap-style`; the finer points of `stable` are not told apart from
+    /// `auto`.
+    TextWrapStyle { Auto = "auto" | "stable", Balance = "balance", Pretty = "pretty", }
+    /// `font-synthesis-weight` and the like: whether a face that a family does
+    /// not have is made from another one.
+    FontSynthesis { Auto = "auto", None = "none", }
+    /// `content-visibility`.
+    ContentVisibility { Visible = "visible", Auto = "auto", Hidden = "hidden", }
+    /// `text-orientation`: how letters stand on vertical lines.
+    TextOrientation {
+        Mixed = "mixed", Upright = "upright", Sideways = "sideways" | "sideways-right",
+    }
 }
 
 impl Display {
@@ -628,7 +646,8 @@ pub enum ListStyleType {
     DisclosureClosed,
     /// A literal marker string.
     String(Rc<str>),
-    /// Another counter style name; render it as decimal.
+    /// Another counter style name. Layout knows the predefined ones and shows
+    /// the others as decimal.
     Named(Rc<str>),
 }
 
@@ -863,6 +882,33 @@ pub enum Effect {
     Stacks,
     /// The box is also the containing block of fixed boxes.
     Contains,
+}
+
+/// `contain-intrinsic-width` and `-height`: how large the content counts as
+/// where it is not looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IntrinsicLength(u32);
+
+impl IntrinsicLength {
+    /// `none`.
+    pub const NONE: Self = IntrinsicLength(f32::NAN.to_bits());
+    /// The sign.
+    const AUTO: u32 = 1 << 31;
+
+    pub(crate) fn new(auto: bool, px: Option<f32>) -> Self {
+        let bits = px.map_or(Self::NONE.0, |v| v.max(0.0).to_bits());
+        IntrinsicLength(bits & !Self::AUTO | if auto { Self::AUTO } else { 0 })
+    }
+
+    /// `auto`: as large as it was the last time it was laid out.
+    pub fn is_auto(self) -> bool {
+        self.0 & Self::AUTO != 0
+    }
+
+    /// In px; `None` is `none`, which is like 0.
+    pub fn px(self) -> Option<f32> {
+        Some(f32::from_bits(self.0 & !Self::AUTO)).filter(|v| !v.is_nan())
+    }
 }
 
 /// `contain`, as a set.
@@ -1123,6 +1169,7 @@ summary_fields!(
 );
 hash_fields!(
     ZIndex,
+    IntrinsicLength,
     Rgba,
     Color,
     FontFamily,
