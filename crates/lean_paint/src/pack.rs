@@ -32,9 +32,61 @@ pub(crate) struct BorderStyle {
     pub sides: [BorderSide; 4],
 }
 
+impl TextStyle {
+    /// Everything but the decoration in one number.
+    #[inline]
+    fn key(&self) -> u128 {
+        u128::from(self.font.0)
+            | u128::from(self.size.to_bits()) << 32
+            | u128::from(color_bits(self.color)) << 64
+            | u128::from(self.decoration.is_some()) << 96
+    }
+}
+
+/// [`intern`] for text styles, which come with every run.
+#[inline]
+pub(crate) fn intern_style(table: &mut PageVec<TextStyle>, style: &TextStyle) -> u32 {
+    let key = style.key();
+    let recent = table.iter().enumerate().rev().take(RECENT);
+    for (i, t) in recent {
+        if t.key() == key && (style.decoration.is_none() || t.decoration == style.decoration) {
+            return i as u32;
+        }
+    }
+    table.push(*style);
+    (table.len() - 1) as u32
+}
+
+impl BorderStyle {
+    /// Whether all bits are the same.
+    #[inline]
+    fn same(&self, other: &Self) -> bool {
+        let mut differ = 0u32;
+        for (a, b) in self.sides.iter().zip(&other.sides) {
+            differ |= a.width.to_bits() ^ b.width.to_bits();
+            differ |= color_bits(a.color) ^ color_bits(b.color);
+            differ |= u32::from(a.style as u8 ^ b.style as u8);
+        }
+        differ == 0 && self.radii == other.radii
+    }
+}
+
+/// [`intern`] for border styles.
+#[inline]
+pub(crate) fn intern_border(table: &mut PageVec<BorderStyle>, style: &BorderStyle) -> u32 {
+    let mut recent = table.iter().enumerate().rev().take(RECENT);
+    if let Some((i, _)) = recent.find(|(_, s)| s.same(style)) {
+        return i as u32;
+    }
+    table.push(*style);
+    (table.len() - 1) as u32
+}
+
+/// How far back the search for the same entry goes.
+const RECENT: usize = 8;
+
 /// Appends `item` unless it is among the last few, and returns its index.
 pub(crate) fn intern<T: Copy + PartialEq>(table: &mut PageVec<T>, item: &T) -> u32 {
-    const RECENT: usize = 8;
     if table.last() == Some(item) {
         return (table.len() - 1) as u32;
     }
@@ -89,6 +141,9 @@ const BOUNDS: u8 = 16;
 /// The number of glyphs takes four bytes instead of one.
 const LONG: u8 = 32;
 
+/// Bytes of a run before its glyphs in the usual form.
+const HEAD: usize = 17;
+
 const FINE_STEPS: f32 = 2048.0;
 const COARSE_STEPS: f32 = 128.0;
 /// Steps per pixel in the short form of a box.
@@ -96,10 +151,10 @@ const BOX_STEPS: f32 = 16.0;
 
 /// `v` in steps if that is exact and fits.
 #[inline]
-fn steps(v: f32) -> Option<[u8; 2]> {
+fn steps(v: f32) -> Option<u16> {
     let s = v * BOX_STEPS;
     let i = s as u16;
-    (f32::from(i) == s).then(|| i.to_le_bytes())
+    (f32::from(i) == s).then_some(i)
 }
 
 /// Reads fields one after the other. Past the end everything is zero; that
@@ -173,36 +228,79 @@ pub(crate) struct Stream {
     scratch: Scratch,
 }
 
-/// Glyphs by field, so that the compiler can look at several at once.
+/// Glyphs by field, and packed on the assumption that they are simple.
 #[derive(Clone, Default, Debug)]
 struct Scratch {
-    x: Vec<f32>,
-    y: Vec<f32>,
-    id: Vec<u16>,
+    // As bytes, so that they can be copied to the stream as they are.
+    x: Vec<[u8; 4]>,
+    y: Vec<[u8; 4]>,
+    id: Vec<[u8; 2]>,
     /// `x` packed in the finest steps.
     fine: Vec<[u8; 2]>,
-    /// How many there are; the arrays may be longer.
+    /// The low bytes of `id`.
+    narrow: Vec<u8>,
+}
+
+/// What the glyphs of a run have in common.
+#[derive(Clone, Copy, Default)]
+struct Seen {
     count: usize,
+    /// Not zero if an offset is no multiple of the finest step, or too far
+    /// from the one before.
+    inexact: u32,
+    /// All bits of the ids.
+    ids: u16,
+    /// Not zero if there are vertical offsets.
+    raised: u32,
 }
 
 impl Scratch {
-    fn fill(&mut self, glyphs: impl IntoIterator<Item = PositionedGlyph>) {
+    #[inline]
+    fn fill(&mut self, glyphs: impl IntoIterator<Item = PositionedGlyph>) -> Seen {
         let glyphs = glyphs.into_iter();
         let (count, most) = glyphs.size_hint();
         if most != Some(count) {
-            return self.fill(glyphs.collect::<Vec<_>>());
+            let glyphs: Vec<_> = glyphs.collect();
+            return self.fill_exactly(glyphs.len(), glyphs.into_iter());
         }
+        self.fill_exactly(count, glyphs)
+    }
+
+    #[inline]
+    fn fill_exactly(&mut self, count: usize, glyphs: impl Iterator<Item = PositionedGlyph>) -> Seen {
         if self.x.len() < count {
-            self.x.resize(count, 0.0);
-            self.y.resize(count, 0.0);
-            self.id.resize(count, 0);
-            self.fine.resize(count, [0; 2]);
+            self.grow(count);
         }
-        self.count = count;
+        let mut seen = Seen::default();
+        let mut before = 0i32;
         let to = self.x.iter_mut().zip(&mut self.y).zip(&mut self.id);
-        for (((x, y), id), g) in to.zip(glyphs) {
-            (*x, *y, *id) = (g.x, g.y, g.id);
+        let to = to.zip(&mut self.fine).zip(&mut self.narrow);
+        // In this order no glyph is taken without a place for it.
+        for ((((((x, y), id), fine), narrow), g), i) in to.zip(glyphs).zip(1..) {
+            (*x, *y, *id) = (g.x.to_le_bytes(), g.y.to_le_bytes(), g.id.to_le_bytes());
+            *narrow = g.id as u8;
+            let v = g.x * FINE_STEPS;
+            let now = v as i32;
+            let d = now.wrapping_sub(before) as u32;
+            before = now;
+            *fine = (d as u16).to_le_bytes();
+            seen.inexact |= u32::from(now as f32 != v) | d >> 16;
+            seen.ids |= g.id;
+            // Minus zero is zero, too.
+            seen.raised |= g.y.to_bits() << 1;
+            seen.count = i;
         }
+        seen
+    }
+
+    #[cold]
+    fn grow(&mut self, count: usize) {
+        let count = count.next_multiple_of(64);
+        self.x.resize(count, [0; 4]);
+        self.y.resize(count, [0; 4]);
+        self.id.resize(count, [0; 2]);
+        self.fine.resize(count, [0; 2]);
+        self.narrow.resize(count, 0);
     }
 
     fn memory(&self) -> usize {
@@ -210,17 +308,32 @@ impl Scratch {
             + self.y.capacity() * 4
             + self.id.capacity() * 2
             + self.fine.capacity() * 2
+            + self.narrow.capacity()
+    }
+}
+
+/// Appends the first `n` items of `from`. Few of them are copied with their
+/// neighbours, as a copy of a fixed length is faster.
+#[inline]
+fn append(bytes: &mut PageVec<u8>, from: &[u8], n: usize) {
+    const FEW: usize = 32;
+    match from.first_chunk::<FEW>() {
+        Some(few) if n <= FEW => {
+            let end = bytes.len() + n;
+            bytes.extend_from_slice(few);
+            bytes.truncate(end);
+        }
+        _ => bytes.extend_from_slice(from.get(..n).unwrap_or(from)),
     }
 }
 
 /// Packs offsets as the difference to the one before, in steps. Returns false
 /// if that is not exact.
-#[inline]
-fn pack_offsets(x: &[f32], scale: f32, to: &mut [[u8; 2]]) -> bool {
+fn pack_offsets(x: &[[u8; 4]], scale: f32, to: &mut [[u8; 2]]) -> bool {
     let mut wrong = 0u32;
     let mut before = 0i32;
     for (x, to) in x.iter().zip(to) {
-        let v = x * scale;
+        let v = f32::from_le_bytes(*x) * scale;
         let now = v as i32;
         let d = now.wrapping_sub(before) as u32;
         wrong |= u32::from(now as f32 != v) | d >> 16;
@@ -240,8 +353,8 @@ pub(crate) struct Chunk {
     pub draws: u16,
     /// Whether images are among them.
     pub images: bool,
-    /// Left, top, right and bottom edge of what they can touch. Without
-    /// draws it is inside out.
+    /// Left and top edge, and minus right and bottom edge, of what they can
+    /// touch. Without draws it is inside out.
     edges: [f32; 4],
 }
 
@@ -249,7 +362,7 @@ impl Chunk {
     /// The area the commands can touch.
     pub fn area(&self) -> Rect {
         let [l, t, r, b] = self.edges;
-        Rect::from_edges(l, t, r, b)
+        Rect::from_edges(l, t, -r, -b)
     }
 }
 
@@ -262,7 +375,10 @@ struct OpenChunk {
     images: bool,
     /// Clips that were pushed in it and are open.
     clips: u16,
+    /// As in [`Chunk`].
     edges: [f32; 4],
+    /// Zero, or no numbers if an edge was none or infinite.
+    odd: [f32; 4],
 }
 
 impl Default for OpenChunk {
@@ -280,7 +396,8 @@ impl OpenChunk {
             draws: 0,
             images: false,
             clips: 0,
-            edges: [far, far, -far, -far],
+            edges: [far; 4],
+            odd: [0.0; 4],
         }
     }
 }
@@ -321,18 +438,11 @@ impl Stream {
         o.count += 1;
         // Empty ones are not painted. The negation is there for NaN.
         if !(r.width <= 0.0 || r.height <= 0.0) {
-            let e = &mut o.edges;
-            let new = [r.x, r.y, r.x + r.width, r.y + r.height];
-            // Infinite and undefined edges make the sum so, too.
-            if !new.iter().sum::<f32>().is_finite() {
-                *e = [f32::NAN; 4];
+            let new = [r.x, r.y, -(r.x + r.width), -(r.y + r.height)];
+            for ((e, odd), new) in o.edges.iter_mut().zip(&mut o.odd).zip(new) {
+                *e = least(*e, new);
+                *odd += new * 0.0;
             }
-            *e = [
-                least(e[0], new[0]),
-                least(e[1], new[1]),
-                -least(-e[2], -new[2]),
-                -least(-e[3], -new[3]),
-            ];
             o.draws += 1;
         }
         o.images |= image;
@@ -354,7 +464,7 @@ impl Stream {
     fn close(&mut self, end: u32) {
         let o = std::mem::replace(&mut self.open, OpenChunk::at(end));
         // Reading a few commands is as fast as looking at a chunk.
-        if o.clips == 0 && o.count >= 6 && !o.edges[0].is_nan() {
+        if o.clips == 0 && o.count >= 6 && !o.odd.iter().sum::<f32>().is_nan() {
             self.chunks.push(Chunk {
                 start: o.start,
                 end,
@@ -387,70 +497,59 @@ impl Stream {
         self.bytes.len() as u32
     }
 
-    /// Writes the kind and a box.
+    /// Writes the lowest `n` bytes of a number. That is much faster than an
+    /// array put together from bytes, which the processor has to wait for.
     #[inline]
-    fn boxed(&mut self, op: u8, r: &Rect) {
-        if let (Some(x), Some(w), Some(h)) = (steps(r.x), steps(r.width), steps(r.height)) {
-            let y = r.y.to_le_bytes();
-            self.bytes.extend_from_slice(&[
-                op | SHORT, x[0], x[1], y[0], y[1], y[2], y[3], w[0], w[1], h[0], h[1],
-            ]);
-            return;
-        }
-        let mut out = [op; 17];
-        let numbers = [r.x, r.y, r.width, r.height];
-        for (to, v) in out[1..].as_chunks_mut().0.iter_mut().zip(numbers) {
-            *to = v.to_le_bytes();
-        }
-        self.bytes.extend_from_slice(&out);
+    fn put(&mut self, number: u128, n: usize) {
+        let end = self.bytes.len() + n;
+        self.bytes.extend_from_slice(&number.to_le_bytes());
+        self.bytes.truncate(end);
     }
 
+    /// Writes the kind, a box, and then the lowest `more` (up to 5) bytes of
+    /// `tail`.
     #[inline]
-    fn index(&mut self, i: u32) {
-        match u16::try_from(i) {
-            Ok(i) => self.bytes.extend_from_slice(&i.to_le_bytes()),
-            Err(_) => self.bytes.extend_from_slice(&i.to_le_bytes()),
+    fn boxed(&mut self, op: u8, r: &Rect, tail: u32, more: usize) {
+        if let (Some(x), Some(w), Some(h)) = (steps(r.x), steps(r.width), steps(r.height)) {
+            let number = u128::from(op | SHORT)
+                | u128::from(x) << 8
+                | u128::from(r.y.to_bits()) << 24
+                | u128::from(w) << 56
+                | u128::from(h) << 72
+                | u128::from(tail) << 88;
+            return self.put(number, 11 + more);
         }
+        self.bytes.push(op);
+        let numbers = [r.x, r.y, r.width, r.height].map(f32::to_le_bytes);
+        self.bytes.extend_from_slice(numbers.as_flattened());
+        self.put(tail.into(), more);
     }
 
     pub fn fill(&mut self, rect: &Rect, c: Color) {
-        if let (Some(x), Some(w), Some(h)) = (steps(rect.x), steps(rect.width), steps(rect.height))
-        {
-            let y = rect.y.to_le_bytes();
-            self.bytes.extend_from_slice(&[
-                FILL | SHORT,
-                x[0], x[1], y[0], y[1], y[2], y[3], w[0], w[1], h[0], h[1], c.r, c.g, c.b, c.a,
-            ]);
-        } else {
-            self.boxed(FILL, rect);
-            self.bytes.extend_from_slice(&[c.r, c.g, c.b, c.a]);
-        }
+        self.boxed(FILL, rect, color_bits(c), 4);
         self.drew(rect, false);
     }
 
     pub fn round(&mut self, rect: &Rect, radii: u32, c: Color) {
-        self.boxed(ROUND | wide(radii), rect);
-        self.index(radii);
-        self.bytes.extend_from_slice(&[c.r, c.g, c.b, c.a]);
+        self.boxed(ROUND | wide(radii), rect, radii, index_size(radii));
+        self.put(color_bits(c).into(), 4);
         self.drew(rect, false);
     }
 
     pub fn border(&mut self, rect: &Rect, style: u32) {
-        self.boxed(BORDER | wide(style), rect);
-        self.index(style);
+        self.boxed(BORDER | wide(style), rect, style, index_size(style));
         self.drew(rect, false);
     }
 
     pub fn clip(&mut self, rect: &Rect) {
         let place = self.len();
-        self.boxed(CLIP, rect);
+        self.boxed(CLIP, rect, 0, 0);
         self.clipped(place);
     }
 
     pub fn round_clip(&mut self, rect: &Rect, radii: u32) {
         let place = self.len();
-        self.boxed(ROUND_CLIP | wide(radii), rect);
-        self.index(radii);
+        self.boxed(ROUND_CLIP | wide(radii), rect, radii, index_size(radii));
         self.clipped(place);
     }
 
@@ -517,30 +616,59 @@ impl Stream {
         size: f32,
         glyphs: impl IntoIterator<Item = PositionedGlyph>,
     ) {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        scratch.fill(glyphs);
-        let head = self.put_text(run, &mut scratch);
-        self.scratch = scratch;
+        let seen = self.scratch.fill(glyphs);
+        let narrow = if seen.ids < 256 { NARROW } else { 0 };
+        let last = match seen.count {
+            0 => 0.0,
+            n => f32::from_le_bytes(self.scratch.x.get(n - 1).copied().unwrap_or_default()),
+        };
+        let (n, glyphs) = (seen.count, &self.scratch);
+        // The offsets never fall if they are exact, so the last one is the
+        // largest. The width covers the glyphs in most runs, and then it will
+        // do as their bounds.
+        let simple = (seen.inexact | seen.raised) == 0 && 0.0 <= run.width && last <= run.width;
+        if !simple || n > 0xff || run.style > 0xffff {
+            let head = self.put_text(run, seen);
+            return self.drew(&head.reach(size), false);
+        }
+        let bits = |v: f32| u128::from(v.to_bits());
+        let head = u128::from(TEXT)
+            | u128::from(FINE | narrow) << 8
+            | u128::from(run.style) << 16
+            | (n as u128) << 32
+            | bits(run.origin.x) << 40
+            | bits(run.origin.y) << 72;
+        self.bytes.reserve(HEAD + n * 4 + 32);
+        self.bytes.extend_from_slice(&head.to_le_bytes());
+        self.bytes.truncate(self.bytes.len() - 3);
+        self.bytes.extend_from_slice(&run.width.to_le_bytes());
+        append(&mut self.bytes, glyphs.fine.as_flattened(), n * 2);
+        if narrow != 0 {
+            append(&mut self.bytes, &glyphs.narrow, n);
+        } else {
+            append(&mut self.bytes, glyphs.id.as_flattened(), n * 2);
+        }
+        let head = RunHead {
+            style: run.style,
+            origin: run.origin,
+            width: run.width,
+            min: Point::default(),
+            max: Point::new(run.width, 0.0),
+        };
         self.drew(&head.reach(size), false);
     }
 
-    fn put_text(&mut self, run: &NewRun, glyphs: &mut Scratch) -> RunHead {
-        let n = glyphs.count;
+    /// Writes a run in the general form.
+    fn put_text(&mut self, run: &NewRun, seen: Seen) -> RunHead {
+        let n = seen.count;
+        let glyphs = &mut self.scratch;
         let (xs, ys) = (&glyphs.x[..n], &glyphs.y[..n]);
         let (codes, fine) = (&glyphs.id[..n], &mut glyphs.fine[..n]);
-        let exact = pack_offsets(xs, FINE_STEPS, fine);
-        let ids = codes.iter().fold(0, |all, id| all | id);
-        // Minus zero is zero, too.
-        let raised = ys.iter().fold(0, |all, y| all | y.to_bits() << 1) != 0;
+        let (exact, raised) = (seen.inexact == 0, seen.raised != 0);
         let (mut min, mut max) = (Point::default(), Point::default());
-        if exact && !raised {
-            // The offsets never fall.
-            max.x = xs.last().copied().unwrap_or(0.0);
-        } else {
-            for (x, y) in xs.iter().zip(ys) {
-                min = Point::new(least(min.x, *x), least(min.y, *y));
-                max = Point::new(-least(-max.x, -x), -least(-max.y, -y));
-            }
+        (min.x, max.x) = extent(xs);
+        if raised {
+            (min.y, max.y) = extent(ys);
         }
         let mut flags = if exact {
             FINE
@@ -549,13 +677,12 @@ impl Stream {
         } else {
             0
         };
-        if ids < 256 {
+        if seen.ids < 256 {
             flags |= NARROW;
         }
         if raised {
             flags |= RAISED;
         }
-        // The width covers the glyphs in most runs, and then it will do.
         let simple = min == Point::default() && max.y == 0.0 && max.x <= run.width;
         if !simple {
             flags |= BOUNDS;
@@ -568,25 +695,17 @@ impl Stream {
         }
         let op = TEXT | wide(run.style);
         let [x, y, w] = [run.origin.x, run.origin.y, run.width].map(f32::to_le_bytes);
-        if op == TEXT && flags & (LONG | BOUNDS) == 0 {
-            // The same as below in one go.
-            let s = (run.style as u16).to_le_bytes();
-            self.bytes.extend_from_slice(&[
-                op, flags, s[0], s[1], count as u8, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3],
-                w[0], w[1], w[2], w[3],
-            ]);
-        } else {
-            self.bytes.extend_from_slice(&[op, flags]);
-            self.index(run.style);
-            match u8::try_from(count) {
-                Ok(n) => self.bytes.push(n),
-                Err(_) => self.bytes.extend_from_slice(&count.to_le_bytes()),
-            }
-            self.bytes.extend_from_slice([x, y, w].as_flattened());
-            if !simple {
-                let bounds = [min.x, min.y, max.x, max.y].map(f32::to_le_bytes);
-                self.bytes.extend_from_slice(bounds.as_flattened());
-            }
+        self.bytes.extend_from_slice(&[op, flags]);
+        let style = run.style.to_le_bytes();
+        self.bytes.extend_from_slice(&style[..index_size(run.style)]);
+        match u8::try_from(count) {
+            Ok(n) => self.bytes.push(n),
+            Err(_) => self.bytes.extend_from_slice(&count.to_le_bytes()),
+        }
+        self.bytes.extend_from_slice([x, y, w].as_flattened());
+        if !simple {
+            let bounds = [min.x, min.y, max.x, max.y].map(f32::to_le_bytes);
+            self.bytes.extend_from_slice(bounds.as_flattened());
         }
         let head = RunHead {
             style: run.style,
@@ -600,25 +719,15 @@ impl Stream {
         if flags & (FINE | COARSE) != 0 {
             self.bytes.extend_from_slice(fine.as_flattened());
         } else {
-            for x in xs {
-                self.bytes.extend_from_slice(&x.to_le_bytes());
-            }
+            self.bytes.extend_from_slice(xs.as_flattened());
         }
         if flags & NARROW != 0 {
-            let old = self.bytes.len();
-            self.bytes.resize(old + n, 0);
-            for (to, id) in self.bytes[old..].iter_mut().zip(codes) {
-                *to = *id as u8;
-            }
+            self.bytes.extend_from_slice(&glyphs.narrow[..n]);
         } else {
-            for id in codes {
-                self.bytes.extend_from_slice(&id.to_le_bytes());
-            }
+            self.bytes.extend_from_slice(codes.as_flattened());
         }
         if raised {
-            for y in ys {
-                self.bytes.extend_from_slice(&y.to_le_bytes());
-            }
+            self.bytes.extend_from_slice(ys.as_flattened());
         }
         head
     }
@@ -702,6 +811,26 @@ impl Stream {
     }
 }
 
+/// The smallest and the largest number, and zero. Undefined ones do not count.
+fn extent(numbers: &[[u8; 4]]) -> (f32, f32) {
+    // Four at a time; the maximum is minus the minimum of the negatives.
+    let (mut min, mut max) = ([0.0f32; 4], [0.0f32; 4]);
+    let (blocks, rest) = numbers.as_chunks::<4>();
+    let mut tail = [[0; 4]; 4];
+    for (to, from) in tail.iter_mut().zip(rest) {
+        *to = *from;
+    }
+    for block in blocks.iter().chain([&tail]) {
+        for ((min, max), v) in min.iter_mut().zip(&mut max).zip(block) {
+            let v = f32::from_le_bytes(*v);
+            (*min, *max) = (least(*min, v), least(*max, -v));
+        }
+    }
+    let all = |v: [f32; 4]| v.into_iter().fold(0.0, least);
+    // Zero has no sign here.
+    (all(min) + 0.0, 0.0 - all(max))
+}
+
 /// `a.min(b)`, but faster, and `a` if `b` is no number.
 #[inline]
 fn least(a: f32, b: f32) -> f32 {
@@ -710,6 +839,21 @@ fn least(a: f32, b: f32) -> f32 {
     } else {
         a
     }
+}
+
+/// Bytes of a table index.
+#[inline]
+fn index_size(index: u32) -> usize {
+    if index > 0xffff {
+        4
+    } else {
+        2
+    }
+}
+
+#[inline]
+fn color_bits(c: Color) -> u32 {
+    u32::from_le_bytes([c.r, c.g, c.b, c.a])
 }
 
 #[inline]
@@ -1017,6 +1161,10 @@ mod tests {
         };
         assert_eq!(round_trip(&line(7.0 + 5.0 / 2048.0, 70), 3000.0), 300 * 3);
         assert_eq!(round_trip(&line(7.5, 1070), 3000.0), 300 * 4);
+        for n in 0..70 {
+            assert_eq!(round_trip(&line(7.5, 70)[..n], 3000.0), n * 3);
+            assert_eq!(round_trip(&line(7.5, 1070)[..n], 3000.0), n * 4);
+        }
         // Too far apart for the finest steps.
         assert_eq!(round_trip(&line(40.5, 70), 9.0), 300 * 3);
         // No multiple of anything.

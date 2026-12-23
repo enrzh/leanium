@@ -11,7 +11,7 @@ use crate::effects::{BlendMode, Filter};
 use crate::fonts::FontId;
 use crate::geometry::{Affine, Color, CornerRadii, Point, Rect};
 use crate::images::ImageId;
-use crate::pack::{intern, BorderStyle, Chunk, Commands, Glyphs, NewRun, Stream, TextStyle};
+use crate::pack::{intern, intern_border, intern_style, BorderStyle, Chunk, Commands, Glyphs, NewRun, Stream, TextStyle};
 use crate::shape::ShapedRun;
 use lean_mem::PageVec;
 use std::ops::BitOr;
@@ -493,7 +493,7 @@ impl DisplayList {
     /// Draws a border.
     pub fn border(&mut self, border: Border) {
         let Border { rect, radii, sides } = border;
-        let i = intern(&mut self.border_styles, &BorderStyle { radii, sides });
+        let i = intern_border(&mut self.border_styles, &BorderStyle { radii, sides });
         self.stream_mut().border(&rect, i);
     }
 
@@ -548,7 +548,7 @@ impl DisplayList {
             decoration,
         };
         let run = NewRun {
-            style: intern(&mut self.text_styles, &style),
+            style: intern_style(&mut self.text_styles, &style),
             origin,
             width,
         };
