@@ -1228,7 +1228,23 @@ impl<'a> Builder<'a> {
                 return false;
             }
             let mut r = self.natural(node, None, None);
-            if let Some(v) = self.doc.attr(node, a::VIEW_BOX) {
+            // Not the size of the picture, which may have been drawn for the
+            // size of the box.
+            let px = |n| {
+                let v = self.doc.attr(node, n)?.trim();
+                let v = v.strip_suffix("px").unwrap_or(v);
+                v.parse::<f32>().ok().filter(|v| *v >= 0.0 && v.is_finite())
+            };
+            (r.w, r.h) = (px(a::WIDTH), px(a::HEIGHT));
+            r.ratio = match (r.w, r.h) {
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+                _ => None,
+            };
+            if let Some(v) = self
+                .doc
+                .attr(node, a::VIEW_BOX)
+                .filter(|_| r.ratio.is_none())
+            {
                 let mut n = v
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
                     .filter(|s| !s.is_empty())
@@ -1239,7 +1255,7 @@ impl<'a> Builder<'a> {
                 }
             }
             if r.ratio.is_none() {
-                (r.w, r.h) = (Some(300.0), Some(150.0));
+                (r.w, r.h) = (r.w.or(Some(300.0)), r.h.or(Some(150.0)));
             }
             self.replaced(node, style, class, r);
             return true;
@@ -1272,6 +1288,9 @@ impl<'a> Builder<'a> {
             }
             a::VIDEO | a::IFRAME | a::EMBED => {
                 let mut r = self.natural(node, Some(300.0), Some(150.0));
+                if tag == a::IFRAME {
+                    r.ratio = None;
+                }
                 r.video = tag == a::VIDEO;
                 self.replaced(node, style, class, r);
             }
@@ -2170,8 +2189,13 @@ impl<'a> Builder<'a> {
             }
         }
         self.place = (place_of(node, which), 0);
+        // Strings side by side are one text, so that letters fit together.
+        let mut text = String::new();
         for item in items.clone().iter() {
             if let ContentItem::Url(url) = item {
+                if !text.is_empty() {
+                    self.text(&std::mem::take(&mut text), style, deco, None);
+                }
                 if let Some(i) = self.images.url_image(url) {
                     let r = Replaced {
                         image: Some(i.id),
@@ -2191,8 +2215,11 @@ impl<'a> Builder<'a> {
                 }
             } else {
                 let t = self.content_text(node, style, item);
-                self.text(&t, style, deco, None);
+                text.push_str(&t);
             }
+        }
+        if !text.is_empty() {
+            self.text(&text, style, deco, None);
         }
         if let Some(f) = self.frames.last_mut() {
             f.flow = flow;

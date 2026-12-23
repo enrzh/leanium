@@ -787,12 +787,7 @@ impl Engine<'_> {
             .get(self.t.b(id).aux as usize)
             .map_or(0, |i| i.text);
         let len = s.sums.len().saturating_sub(1) as u32;
-        let indent = self
-            .st(id)
-            .text
-            .text_indent
-            .to_px()
-            .map_or(0.0, |v| finite(v).max(0.0));
+        let indent = self.st(id).text.text_indent.to_px().map_or(0.0, finite);
         let (mut min, mut max) = (0.0f32, 0.0f32);
         let mut line = indent;
         let mut floats = 0.0;
@@ -1099,6 +1094,11 @@ impl Engine<'_> {
             let (l, r) = fl.floats.space(fl.y, strut);
             (cx.max(l), (cx + cw).min(r))
         };
+        let rtl = st.text.direction == Direction::Rtl;
+        let inside = |l: f32, r: f32, indent: f32| match rtl {
+            true => (l, r - indent),
+            false => (l + indent, r),
+        };
         let (mut l, mut r) = space(fl, strut);
         // Limits on the width at which the breaks are the same.
         let (mut least, mut most) = (0.0f32, f32::INFINITY);
@@ -1195,7 +1195,16 @@ impl Engine<'_> {
                     }
                 }
             }
+            // Without what comes next on the line.
+            let mut before = (l, r);
             loop {
+                if !s.atoms.is_empty() && !fl.floats.is_empty() {
+                    let tall = self.tallest(s, start, q);
+                    before = (l, r);
+                    if tall > strut {
+                        (l, r) = space(fl, tall);
+                    }
+                }
                 let room = (r - l).min(measure) - indent;
                 if used + w - tail <= room + EPS || (p == q && start == p) {
                     break;
@@ -1207,7 +1216,12 @@ impl Engine<'_> {
                     } else {
                         End::Soft
                     };
-                    self.finish_line(&cx_lines, s, fl, start, p, end, l + indent, r);
+                    let (l0, r0) = match s.atoms.is_empty() {
+                        true => (l, r),
+                        false => before,
+                    };
+                    let (a, z) = inside(l0, r0, indent);
+                    self.finish_line(&cx_lines, s, fl, start, p, end, a, z);
                     lines += 1;
                     if end == End::Clamped {
                         break 'text;
@@ -1270,7 +1284,8 @@ impl Engine<'_> {
             // With negative margins later pieces can make a line shorter.
             least = least.max(used - trail + indent);
             if forced {
-                self.finish_line(&cx_lines, s, fl, start, q, End::Forced, l + indent, r);
+                let (a, z) = inside(l, r, indent);
+                self.finish_line(&cx_lines, s, fl, start, q, End::Forced, a, z);
                 lines += 1;
                 self.clear_after_break(s, fl);
                 for f in late.drain(..) {
@@ -1304,7 +1319,8 @@ impl Engine<'_> {
             }
         }
         if s.next < s.items.len() && lines < clamp {
-            self.finish_line(&cx_lines, s, fl, start, len, End::Last, l + indent, r);
+            let (a, z) = inside(l, r, indent);
+            self.finish_line(&cx_lines, s, fl, start, len, End::Last, a, z);
             self.clear_after_break(s, fl);
         }
         for f in late {
@@ -1313,6 +1329,17 @@ impl Engine<'_> {
         self.scratch.extend(rest);
         // Not where rounding could matter.
         (least - EPS + 0.01, most - EPS - 0.01)
+    }
+
+    /// The height of the highest box on a part of a line.
+    fn tallest(&self, s: &Scratch, from: u32, to: u32) -> f32 {
+        let at = s.items.partition_point(|k| k.off < from);
+        s.items[at..]
+            .iter()
+            .take_while(|k| k.off < to)
+            .filter(|k| k.is == Is::Atom)
+            .map(|k| s.atoms[k.len as usize].h)
+            .fold(0.0, f32::max)
     }
 
     /// A box and everything inside is nowhere, as if it was new.

@@ -6,8 +6,8 @@ use std::rc::Rc;
 use lean_dom::QuirksMode;
 use lean_paint::FontContext;
 use lean_style::{
-    Appearance, BoxSizing, ColumnSpan, ComputedStyle, Contain, LengthPercentage, Size as Dim,
-    Within,
+    Appearance, BorderCollapse, BoxSizing, ColumnSpan, ComputedStyle, Contain, LengthPercentage,
+    Size as Dim, Within,
 };
 use lean_sys::PageVec;
 
@@ -337,6 +337,9 @@ pub struct Engine<'a> {
     pub tried: u32,
     /// Percentages in the next box laid out do not refer to its given height.
     pub vague: bool,
+    /// Which sizes given by the style the next replaced element does not
+    /// have: 1 for its width, 2 for its height.
+    pub ignore: u8,
     /// The width of the containing block of the grid being measured.
     pub repeat_basis: Option<f32>,
     /// How often content sizes depended on a height further up.
@@ -393,6 +396,7 @@ impl<'a> Engine<'a> {
             memory: Memory::default(),
             tried: 0,
             vague: false,
+            ignore: 0,
             repeat_basis: None,
             asked: 0,
             scratch: Vec::new(),
@@ -468,13 +472,19 @@ impl<'a> Engine<'a> {
         let b = self.t.b(id);
         if b.has(COLLAPSED) {
             if b.kind == Kind::Table {
-                e = Edges::default();
+                e = Edges {
+                    basis,
+                    ..Edges::default()
+                };
             } else if let Some(c) = self.t.collapsed_border(id) {
                 e.border = c.width;
             }
         }
         if matches!(b.kind, Kind::Row | Kind::RowGroup) {
             e = Edges::default();
+        }
+        if b.kind == Kind::Table && st.text.border_collapse == BorderCollapse::Collapse {
+            e.padding = [0.0; 4];
         }
         if self.t.bars != 0.0 {
             let bars = crate::finish::gutter(self.t, id, st);
@@ -843,6 +853,7 @@ impl<'a> Engine<'a> {
         basis_h: Option<f32>,
         avail: f32,
     ) -> (f32, f32) {
+        let ignore = std::mem::take(&mut self.ignore);
         let st = self.st(id);
         let e = self.edges(id, basis.unwrap_or(0.0));
         let Some(r) = self.t.replaced.get(self.t.b(id).aux as usize).copied() else {
@@ -854,7 +865,15 @@ impl<'a> Engine<'a> {
             false => own.ratio,
         }
         .filter(|v| v.is_finite() && *v > 0.0);
-        let l = &st.layout;
+        let mut l = std::borrow::Cow::Borrowed(&*st.layout);
+        if ignore != 0 {
+            let l = l.to_mut();
+            let (size, min, max) = match ignore {
+                1 => (&mut l.width, &mut l.min_width, &mut l.max_width),
+                _ => (&mut l.height, &mut l.min_height, &mut l.max_height),
+            };
+            (*size, *min, *max) = (Dim::Auto, Dim::Auto, Dim::None);
+        }
         let inner = |v: f32, e: f32| match l.box_sizing {
             BoxSizing::ContentBox => v,
             BoxSizing::BorderBox => (v - e).max(0.0),
@@ -930,7 +949,11 @@ impl<'a> Engine<'a> {
                 let w = match (r.w, r.h, ratio) {
                     (Some(w), ..) => w,
                     (None, Some(h), Some(q)) => h * q,
-                    (None, None, Some(_)) if room > 0.0 && room < 1e6 => room,
+                    // It fills the room there is, and asks for none.
+                    (None, None, Some(_)) => match basis {
+                        Some(_) if room < 1e6 => room,
+                        b => b.map_or(0.0, |b| (b - e.x()).max(0.0)),
+                    },
                     _ => 300.0,
                 };
                 match ratio {
@@ -1251,8 +1274,8 @@ impl<'a> Engine<'a> {
         let w = finite(w).max(0.0);
         let e = self.edges(id, cb.w);
         if b.kind == Kind::Replaced {
-            self.natural = false;
-            let h = fixed.unwrap_or_else(|| self.replaced_height(id, w, cb, &e));
+            let free = std::mem::take(&mut self.natural);
+            let h = fixed.unwrap_or_else(|| self.replaced_height(id, w, cb, &e, free));
             self.set_size(id, w, h);
             return Laid {
                 h,
@@ -1457,7 +1480,8 @@ impl<'a> Engine<'a> {
         b.h = finite(h).max(0.0);
     }
 
-    fn replaced_height(&mut self, id: u32, w: f32, cb: Cb, e: &Edges) -> f32 {
+    fn replaced_height(&mut self, id: u32, w: f32, cb: Cb, e: &Edges, free: bool) -> f32 {
+        self.ignore = 2 * u8::from(free);
         let (rw, rh) = self.replaced_size(id, Some(cb.w), cb.h, w);
         if (rw - w).abs() < 0.01 {
             return rh;
@@ -1468,7 +1492,7 @@ impl<'a> Engine<'a> {
         let given = self
             .length(&l.height, cb.h)
             .or_else(|| self.stretched_height(id, &l.height, cb.h, e));
-        if given.is_some() || !(ratio.is_finite() && ratio > 0.0) {
+        if given.is_some() && !free || !(ratio.is_finite() && ratio > 0.0) {
             return rh;
         }
         (w - e.x()).max(0.0) / ratio + e.y()

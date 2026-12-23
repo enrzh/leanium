@@ -936,6 +936,7 @@ impl<'a> Engine<'a> {
             false => [0.0; 4],
         };
         let row = self.lies(b.parent);
+        let crosses = self.crosses(id);
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
                 Dim::MinContent => self.content_sizes(id).0,
@@ -978,6 +979,7 @@ impl<'a> Engine<'a> {
         };
         let size_w = width(&l.width);
         let basis = match &r.flex_basis {
+            FlexBasis::Size(_) if row && !grid && crosses => Some(Dimension::content()),
             FlexBasis::Size(s) if row && !grid => Some(match &**s {
                 Dim::Stretch => w.map_or(Dimension::content(), |w| {
                     let v = w - outside[1] - outside[3];
@@ -1038,6 +1040,9 @@ impl<'a> Engine<'a> {
         } else {
             r.aspect_ratio.ratio
         };
+        // Limits of one size say nothing about the other if that is given.
+        let given = |d: &Dimension| d.into_option().is_some();
+        let ratio = ratio.filter(|_| !(given(&size_w) && given(&size_h)));
         let align = |a: Align| (a != Align::Auto).then(|| items(a));
         let [justify, own] = self.own_sides(id, grid);
         let field = matches!(b.kind, Kind::Replaced | Kind::Control);
@@ -1421,6 +1426,7 @@ impl<'a> Engine<'a> {
                     false => None,
                 };
                 if self.t.b(id).kind == Kind::Replaced {
+                    self.ignore = u8::from(!own);
                     let (rw, rh) = self.replaced_size(id, basis, cb.h, avail);
                     match known.height {
                         // The natural ratio carries over a given height.
@@ -1579,7 +1585,8 @@ impl<'a> Engine<'a> {
                 (high, most)
             }
         };
-        if high.is_some() || most.is_finite() {
+        let lines = r.flex_wrap == FlexWrap::Balance && r.flex_line_count > 1;
+        if high.is_some() || most.is_finite() || lines {
             let max = self.columns_width(id, &list, high, most, &e);
             return (widest.0 + e.x(), max.max(widest.0 + e.x()));
         }
@@ -1693,15 +1700,16 @@ impl<'a> Engine<'a> {
         }
         let m = self.margins(id, 0.0);
         let m = m[1] + m[3];
-        let base = match basis {
+        let bases = match basis {
             Some(v) => {
                 let e = self.edges(id, 0.0);
                 let v = Self::border_box(st, finite(v), e.x(), 0.0);
-                self.clamp_width(id, v, None, f32::MAX, &e) + m
+                let v = self.clamp_width(id, v, None, f32::MAX, &e) + m;
+                (v, v)
             }
-            None => max,
+            None => (min, max),
         };
-        let fit = |v: f32| {
+        let fit = |v: f32, base: f32| {
             let v = if grows { v } else { v.min(base) };
             if shrinks {
                 v
@@ -1709,12 +1717,20 @@ impl<'a> Engine<'a> {
                 v.max(base)
             }
         };
-        let (min, max) = (fit(min), fit(max));
+        let (min, max) = (fit(min, bases.0), fit(max, bases.1));
         if basis.is_none() {
             return (min, max);
         }
         let e = self.edges(id, 0.0);
-        let mut within = |v: f32| self.clamp_width(id, v - m, None, 0.0, &e) + m;
+        let mut least = 0.0;
+        if st.layout.min_width == Dim::Auto && !self.t.b(id).has(CLIP) {
+            // Nor do they get narrower than their content.
+            least = self.content_sizes(id).0;
+            if let Some(w) = self.width_value(id, &plain(&st.layout.width), None, 0.0, &e) {
+                least = least.min(w);
+            }
+        }
+        let mut within = |v: f32| self.clamp_width(id, (v - m).max(least), None, 0.0, &e) + m;
         (within(min), within(max))
     }
 
