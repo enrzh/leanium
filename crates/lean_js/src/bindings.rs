@@ -1947,7 +1947,7 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
             });
             let same = state.strings.same_attribute;
             if crate::media::is_source(state.doc.tag(node), name) {
-                source = Some((name, same));
+                source = Some(name);
             }
             if same {
                 if let Some(old) = state.doc.attr(node, name) {
@@ -1968,8 +1968,8 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
         );
     }
     settle(scope);
-    if let Some((name, same)) = source {
-        crate::media::source_set(scope, node, name, same);
+    if let Some(name) = source {
+        crate::media::source_set(scope, node, name);
     }
 }
 

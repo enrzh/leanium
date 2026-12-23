@@ -269,7 +269,7 @@ pub(crate) fn is_source(tag: Option<Atom>, name: Atom) -> bool {
 
 /// Script has set `src` or `srcset`, perhaps to what it was. Called with
 /// nothing borrowed.
-pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom, same: bool) {
+pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom) {
     let shared = ffi::shared(scope);
     let tag = shared.state.borrow().doc.tag(node);
     match tag {
