@@ -417,3 +417,15 @@ fn heights_by_content_do_not_stretch() {
                 <div id=x style='height:max-content'></div></div>";
     assert_eq!(at(html), [0.0, 0.0, 100.0, 0.0]);
 }
+
+/// Two rows of 0.4 fr are 40px high each, and then have 80px to share.
+#[test]
+fn small_fractions_of_the_height() {
+    let html = "<div id=x style='display:grid;grid-template-rows:repeat(2,minmax(0,.4fr))'>\
+                <p style='margin:0;height:100px;grid-row:2'></p></div>";
+    assert_eq!(at(html)[3], 80.0);
+    assert_eq!(
+        at(&html.replace("id=x", "").replace("<p ", "<p id=x "))[1],
+        32.0
+    );
+}

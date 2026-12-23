@@ -546,6 +546,21 @@ fn template(
     (tracks, names)
 }
 
+/// Whether flexible rows do not even fill the height once.
+fn thin_rows(st: &ComputedStyle) -> bool {
+    fn sum(list: &[GridTrack]) -> f32 {
+        let part = |t: &GridTrack| match t {
+            GridTrack::Size(TrackSize::Breadth(TrackBreadth::Fr(v)))
+            | GridTrack::Size(TrackSize::MinMax(_, TrackBreadth::Fr(v))) => *v,
+            GridTrack::Repeat(GridRepeat::Count(n), l) => sum(l) * f32::from(*n),
+            _ => 0.0,
+        };
+        list.iter().map(part).sum()
+    }
+    let v = sum(&st.rare.grid_template_rows);
+    v > 0.0 && v < 1.0
+}
+
 /// Whether as many tracks are repeated as there is room for.
 pub fn repeats(list: &[GridTrack]) -> bool {
     let auto = |t: &GridTrack| {
@@ -1199,6 +1214,11 @@ impl<'a> Engine<'a> {
             // Such rows are as high as their content first, and then refer to
             // the height that comes from that.
             self.open = true;
+            h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
+        }
+        if h.is_none() && self.t.b(id).kind == Kind::Grid && thin_rows(self.st(id)) {
+            // Fractions that are less than one together refer to the height
+            // that comes from them.
             h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
         }
         self.layout_flex_once(id, w, h, limits, basis, full)

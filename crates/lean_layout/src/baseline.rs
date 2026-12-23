@@ -254,10 +254,21 @@ impl Engine<'_> {
 
     /// The last baseline of a grid that is laid out: that of its last row.
     fn last_in_grid(&mut self, id: u32) -> Option<f32> {
-        if self.crosses(id) || is_lanes(self.st(id)) {
+        if self.crosses(id) {
             return None;
         }
         let list = self.flex_items(id);
+        if is_lanes(self.st(id)) {
+            // Lanes end anywhere: the lowest line there is.
+            let mut low: Option<f32> = None;
+            for c in list {
+                let (v, start) = self.baseline_of(c, 1, true);
+                let b = self.t.b(c);
+                let v = b.y + if start { v } else { b.h - v };
+                low = Some(low.map_or(v, |l| l.max(v)));
+            }
+            return low;
+        }
         let mut items = Items::default();
         for &c in &list {
             let mut s = self.item_style(c, true, None, None);
