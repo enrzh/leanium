@@ -332,7 +332,6 @@ fn calls_of_observers_and_elements() {
 
 /// The observers of the page call for the guest that has made them.
 #[test]
-#[ignore = "review3: a bound function as callback of an observer of the page leads as the page"]
 fn calls_of_observers_of_the_page() {
     only_who_may(&[
         "new top.MutationObserver(ASSIGN).observe(top.document.body, { attributes: true }); top.document.body.id = 'x'",
@@ -399,7 +398,6 @@ fn script_without_a_document() {
 
 /// The secret of the bridge is not told to the page.
 #[test]
-#[ignore = "review3: console.debug of the prelude hands the secret to Array.prototype.map and join"]
 fn the_secret_stays_secret() {
     let w = framing("", "", |_| html("", ""));
     open(&w, "http://a.test/", |p| {
@@ -417,7 +415,6 @@ fn the_secret_stays_secret() {
 
 /// Nor can a sandboxed guest say with it what it may not do.
 #[test]
-#[ignore = "review3: with the secret, a sandboxed guest leads the page"]
 fn a_guest_sends_no_message_of_the_bridge() {
     let how = "let s = ''; const map = top.Array.prototype.map;
         top.Array.prototype.map = function (...a) { if (typeof this[0] === 'string') s = this[0]; return Reflect.apply(map, this, a) };
