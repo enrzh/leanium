@@ -142,6 +142,12 @@ impl Scoped {
         Some(out)
     }
 
+    /// The document has this version after changes that were told otherwise.
+    /// Before them, [`news`](Self::news) has to be called.
+    pub fn goes_to(&mut self, version: u64) {
+        self.at = self.at.map(|_| version);
+    }
+
     /// Brings the sheets up to date with the document after some changes, which
     /// are `None` if they are not known. Call it before styling.
     pub fn follow(

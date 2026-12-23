@@ -498,6 +498,8 @@ type Defaults = (Option<String>, bool, bool);
 enum Probe {
     /// To take over what script did until now.
     Gather,
+    /// The same, but only what no record tells of.
+    Shadow,
     /// The document was changed by the session, which has told so.
     Edited,
     /// Styles and layout are up to date.
@@ -1858,21 +1860,14 @@ impl<'a> PageSession<'a> {
     /// The document will be changed behind the back of script.
     fn before_edit(&mut self) {
         // The records of what script did end there.
-        if self.view.borrow().look.is_kept() {
-            self.version(Probe::Gather);
-        }
+        let kept = self.view.borrow().look.is_kept();
+        self.version(if kept { Probe::Gather } else { Probe::Shadow });
     }
 
     /// The document was changed behind the back of script.
     fn touched(&mut self, change: StyleChange) {
-        let kept = {
-            let look = &mut self.view.borrow_mut().look;
-            look.tell(change.clone());
-            look.is_kept()
-        };
-        if kept {
-            self.version(Probe::Edited);
-        }
+        self.view.borrow_mut().look.tell(change.clone());
+        self.version(Probe::Edited);
         self.pending.changes.push(change);
         self.restate();
     }
@@ -1888,11 +1883,18 @@ impl<'a> PageSession<'a> {
     fn version(&mut self, why: Probe) -> Option<u64> {
         let Engine::Live(l) = &mut self.engine else { return None };
         let look = &mut self.view.borrow_mut().look;
-        let (services, changes) = (&self.services, &mut self.pending.changes);
+        let (services, pending) = (&self.services, &mut self.pending);
         Some(l.js_mut().with_view(|dom| {
             match why {
-                Probe::Gather => changes.extend(look.gather(dom, &mut services.borrow_mut().scoped)),
-                Probe::Edited => look.goes_to(dom.version),
+                Probe::Gather => pending.changes.extend(look.gather(dom, &mut services.borrow_mut().scoped)),
+                Probe::Shadow => match services.borrow_mut().scoped.news(dom) {
+                    Some(news) => pending.changes.extend(news),
+                    None => pending.all = true,
+                },
+                Probe::Edited => {
+                    look.goes_to(dom.version);
+                    services.borrow_mut().scoped.goes_to(dom.version);
+                }
                 Probe::Fresh => look.note(dom.version),
             }
             dom.version

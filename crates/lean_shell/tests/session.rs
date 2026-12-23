@@ -822,3 +822,19 @@ fn script_scrolls_at_once() {
         assert_eq!(p.eval("n"), "1", "one event for a frame");
     });
 }
+
+/// What the user types changes the document without script; neither styles nor
+/// layout may start over for it.
+#[test]
+fn typing_stays_cheap_for_pages_with_scripts() {
+    let html = "<input id=i style='width:200px'><p id=p>x</p><script>
+        i.oninput = () => p.offsetWidth; new ResizeObserver(() => 0).observe(p); p.getBoundingClientRect();</script>";
+    with(html, |p| {
+        p.click_on("#i");
+        p.type_text("a");
+        let before = p.s.rebuilt();
+        p.type_text("bcd");
+        assert_eq!(p.s.rebuilt(), before);
+        assert_eq!(p.eval("i.value"), "abcd");
+    });
+}
