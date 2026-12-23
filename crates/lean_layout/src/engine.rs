@@ -645,7 +645,10 @@ impl<'a> Engine<'a> {
         };
         let bars = crate::finish::gutter(self.t, id, st);
         let halves = self.outer_halves(id);
-        let v = |s| {
+        let v = |s: &Dim| {
+            if matches!(s, Dim::Auto | Dim::None) {
+                return None;
+            }
             if let Some(h) = self.stretched_height(id, s, basis, e) {
                 return Some(h);
             }
@@ -687,9 +690,19 @@ impl<'a> Engine<'a> {
     }
 
     /// The border box height that `stretch` and `stretch()` stand for.
-    #[inline]
+    #[inline(always)]
     pub fn stretched_height(&self, id: u32, s: &Dim, basis: Option<f32>, e: &Edges) -> Option<f32> {
-        if *s != Dim::Stretch && s.within().is_none() {
+        match s {
+            Dim::Stretch | Dim::Length(LengthPercentage::Calc(_)) => {
+                self.stretched(id, s, basis, e)
+            }
+            _ => None,
+        }
+    }
+
+    #[cold]
+    fn stretched(&self, id: u32, s: &Dim, basis: Option<f32>, e: &Edges) -> Option<f32> {
+        if !matches!(s, Dim::Stretch) && s.within().is_none() {
             return None;
         }
         // The quirk that percentages look further up is not for these.

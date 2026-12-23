@@ -949,7 +949,7 @@ impl<'a> Engine<'a> {
         ];
         let outside = match functions
             .iter()
-            .any(|s| **s == Dim::FitContent || s.within().is_some())
+            .any(|s| matches!(s, Dim::FitContent) || s.within().is_some())
             || matches!(r.flex_basis, FlexBasis::Size(_))
         {
             true => self.margins(id, w.unwrap_or(0.0)),

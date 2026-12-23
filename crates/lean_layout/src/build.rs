@@ -665,7 +665,7 @@ pub fn content_limits(st: &ComputedStyle) -> bool {
 pub fn percent_height(st: &ComputedStyle) -> bool {
     let p = |s: &Size| match s {
         Size::Length(l) => l.has_percent(),
-        s => *s == Size::Stretch,
+        s => matches!(s, Size::Stretch),
     };
     let i = |v: &LengthOrAuto| matches!(v, LengthOrAuto::Length(l) if l.has_percent());
     let moved = st.layout.position == Position::Relative;
@@ -943,7 +943,11 @@ impl<'a> Builder<'a> {
         if turned {
             (boxes, inside) = self.turn(raw, odd);
         }
-        if let Some(line) = self.map.first_line(node).filter(|_| self.has_first_lines) {
+        let line = match self.has_first_lines {
+            true => self.map.first_line(node),
+            false => None,
+        };
+        if let Some(line) = line {
             let id = self.top().id;
             if id != NONE && matches!(self.tree.b(id).kind, Kind::Block | Kind::Cell) {
                 let line = self.intern(line);
@@ -2819,6 +2823,7 @@ pub fn same_boxes(a: &ComputedStyle, b: &ComputedStyle) -> bool {
 }
 
 /// Appends text with its white space processed.
+#[inline(always)]
 fn append(buf: &mut Buf, text: &str, ws: WhiteSpace) {
     let out = &mut buf.text;
     if !collapses(ws) {

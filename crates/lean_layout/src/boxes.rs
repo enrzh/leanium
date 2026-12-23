@@ -442,11 +442,13 @@ impl Tree {
     }
 
     /// Whether the first line of a block has a style of its own.
+    #[inline]
     pub fn has_lead(&self, id: u32) -> bool {
         !self.leads.is_empty() && self.leads.contains_key(&id)
     }
 
     /// The style of a box on a first line.
+    #[cold]
     pub fn lead_style(&self, id: u32) -> u32 {
         self.leads.get(&id).map_or(self.b(id).style, |l| l.style)
     }

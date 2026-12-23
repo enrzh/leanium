@@ -298,6 +298,7 @@ fn nowrap(ws: WhiteSpace) -> bool {
 
 impl Engine<'_> {
     /// The style of a box on a line, which on the first one may be another.
+    #[inline(always)]
     fn style_on(&self, id: u32, lead: bool) -> u32 {
         match lead {
             true => self.t.lead_style(id),
@@ -767,17 +768,21 @@ impl Engine<'_> {
 
     /// Min-content and max-content width of inline content.
     pub fn measure_inline(&mut self, id: u32) -> (f32, f32) {
-        let (min, max) = self.measure_as(id, false);
-        if self.t.has_lead(id) {
-            // The first word and the first line have other letters.
-            let (first, line) = self.measure_as(id, true);
-            return (min.max(first), max.max(line));
+        let (mut min, mut max) = (0.0f32, 0.0f32);
+        let leads = self.t.has_lead(id);
+        // The first word and the first line may have other letters.
+        for lead in [false, true] {
+            if !lead || leads {
+                let v = self.measure_as(id, lead);
+                (min, max) = (min.max(v.0), max.max(v.1));
+            }
         }
         (min, max)
     }
 
     /// The same with the styles of the first line, but only for that, or for
     /// all lines without them.
+    #[inline]
     fn measure_as(&mut self, id: u32, lead: bool) -> (f32, f32) {
         let mut s = self.scratch.pop().unwrap_or_default();
         s.lead = lead;

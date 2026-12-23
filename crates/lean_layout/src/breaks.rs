@@ -54,6 +54,8 @@ const STARTS: u8 = 1 << WORD | 1 << QUOTE | 1 << OPEN;
 
 /// Calls `add` with the offset of every opportunity inside the text and
 /// whether the break is forced.
+// Large, but there is one place that uses it, for every text.
+#[inline(always)]
 pub fn find(text: &str, add: &mut dyn FnMut(u32, bool), scratch: &mut Vec<u32>) {
     scratch.clear();
     if simple(text.as_bytes(), scratch) {
