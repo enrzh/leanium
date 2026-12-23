@@ -1163,3 +1163,73 @@ fn the_pointer_and_the_keyboard_in_shadow_trees() {
         assert_eq!(p.eval("focused()"), "two");
     });
 }
+
+/// Scrolling tells of its end once: at once if a script did it, after a rest if
+/// the user did, and after the last step if it was smooth. It ends where the
+/// boxes that want to be snapped to are, and stays in what keeps it.
+#[test]
+fn scrolling_has_an_end() {
+    let html = format!(
+        "{LOG}<style>body{{margin:0}}.box{{width:200px;height:100px;overflow:auto}}#s{{scroll-snap-type:y mandatory;overscroll-behavior:contain}}
+        #s p{{margin:0;height:100px;scroll-snap-align:start}}#m{{scroll-behavior:smooth}}</style>
+        <div id=s class=box><p></p><p></p><p></p></div><div id=m class=box tabindex=0><div style='height:900px'><p id=t style='margin:0;height:500px;scroll-margin-top:30px'></p>x</div></div>
+        <div style='height:3000px'></div><script>for (const [n,e] of [['s',s],['m',m],['page',document]]) e.addEventListener('scrollend',()=>note(n,(e.scrollingElement??e).scrollTop))</script>"
+    );
+    with(&html, |p| {
+        let rest = |p: &mut Page, ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                p.settle();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        rest(p, 50);
+        assert_eq!(p.eval("log.join()"), "", "nothing has moved");
+        // A script: at once, but not before the script is done.
+        assert_eq!(p.eval("scrollTo(0,10);scrollTo(0,40);log.length"), "0");
+        rest(p, 50);
+        assert_eq!(p.eval("log.splice(0).join()"), "page:40");
+        p.send(Command::Scroll(0.0, 0.0));
+        rest(p, 200);
+        assert_eq!(p.eval("log.splice(0).join()"), "page:0");
+        // The nearest place, and the nearest for the user after a rest.
+        assert_eq!(p.eval("s.scrollTop=130;s.scrollTop"), "100");
+        rest(p, 50);
+        assert_eq!(p.eval("log.splice(0).join()"), "s:100");
+        p.mouse(MouseKind::Move, 20.0, 20.0);
+        let wheel = |p: &mut Page, dy| {
+            p.updates.clear();
+            p.send(Command::Wheel { point: (20.0, 20.0), delta: (0.0, dy), mods: Mods::default(), notched: true });
+            p.updates.iter().any(|u| matches!(u, Update::WheelDefault { .. }))
+        };
+        assert!(!wheel(p, 70.0));
+        assert_eq!(p.eval("s.scrollTop"), "170");
+        rest(p, 700);
+        assert_eq!(p.eval("s.scrollTop+' '+log.splice(0).join()"), "200 s:200");
+        assert!(!wheel(p, 70.0), "the page does not go on with it");
+        rest(p, 200);
+        assert_eq!(p.eval("log.join()"), "", "nothing has moved");
+        // As the style of what scrolls says.
+        assert_eq!(p.eval("m.scrollTop=300;m.scrollTop"), "0");
+        rest(p, 700);
+        assert_eq!(p.eval("m.scrollTop+' '+log.splice(0).join()"), "300 m:300");
+        assert_eq!(p.eval("m.scrollTo({top:310,behavior:'instant'});m.scrollTop"), "310");
+        p.eval("m.focus({preventScroll:true})");
+        p.key(Key::PageDown);
+        assert_eq!(p.eval("m.scrollTop"), "397.5");
+        rest(p, 200);
+        assert_eq!(p.eval("log.splice(0).at(-1)"), "m:397.5");
+        p.eval("m.style.scrollBehavior='auto';m.scrollTop=100;t.scrollIntoView()");
+        assert_eq!(p.eval("m.scrollTop"), "0", "with its margin it would be above the start");
+        rest(p, 50);
+        p.eval("log.length=0;m.scrollTop=400");
+        rest(p, 50);
+        // A shorter content moves it.
+        p.eval("log.length=0;t.remove();m.firstChild.style.height='300px'");
+        rest(p, 50);
+        assert_eq!(p.eval("m.scrollTop+' '+log.splice(0).join()"), "200 m:200");
+        p.eval("m.scrollTop=10;m.remove()");
+        rest(p, 50);
+        assert_eq!(p.eval("log.join()"), "", "what is gone is not told");
+    });
+}

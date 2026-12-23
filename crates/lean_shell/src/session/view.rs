@@ -233,6 +233,7 @@ impl View {
         self.images.drawings.borrow_mut().end(&self.images.store);
         self.index.get_mut().clear();
         let old = self.layout.replace(new);
+        self.keep_offsets();
         let why = if old.is_none() { "first layout" } else { "size, fonts, style sheets or too many changes" };
         *self.rebuilt.entry(why).or_default() += 1;
         if self.old.is_none() && !self.edited {
@@ -252,6 +253,16 @@ impl View {
         if start != self.start {
             let old = std::mem::replace(&mut self.start, start);
             self.scroll_page((self.scroll.0 + start.x - old.x, self.scroll.1 + start.y - old.y));
+        }
+        let Some(styles) = &self.styles else { return };
+        let mut snaps = false;
+        self.leaves_out = false;
+        for s in styles.styles() {
+            self.leaves_out |= s.rare.content_visibility == ContentVisibility::Auto;
+            snaps |= s.scroll().scroll_snap_type.axis != lean_style::SnapAxis::None;
+        }
+        if snaps {
+            self.snap_again();
         }
         let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else { return };
         if !self.leaves_out || layout.pending_viewport().is_some() {
@@ -338,18 +349,33 @@ impl View {
             *self.rebuilt.entry(why).or_default() += 1;
         }
         let settled = settle(layout, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
-        if resized {
-            self.scrolls.retain(|node, at| {
-                *at = layout.scroll_to(*node, *at);
-                *at != Point::new(0.0, 0.0)
-            });
-        }
+        self.keep_offsets();
         if updated > Updated::Repainted || settled {
             self.moved();
         } else if updated == Updated::Repainted {
             self.repainted();
         }
         self.show_near(doc, sheets);
+    }
+
+    /// Elements stay scrolled in another layout, as far as they reach. Those
+    /// without a box now have their place again when they come back.
+    fn keep_offsets(&mut self) {
+        let Some(layout) = self.layout.as_mut().filter(|_| !self.scrolls.is_empty()) else { return };
+        let boxes = layout.scroll_boxes();
+        let mut less = Vec::new();
+        for (node, at) in self.scrolls.iter_mut().filter(|s| boxes.iter().any(|b| b.node == *s.0)) {
+            let old = std::mem::replace(at, layout.scroll_to(*node, *at));
+            if old != *at {
+                less.push((*node, old));
+            }
+        }
+        for (node, old) in less {
+            if !self.scrolled.contains(&Some(node)) {
+                self.scrolled.push(Some(node));
+            }
+            self.glides.moved(Some(node), old, Instant::now());
+        }
     }
 
     /// The layout looks different now, without being a new one.
@@ -742,18 +768,15 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.scroll_box(node))
     }
 
-    // `scroll-behavior` is not among the styles, so `Auto` means at once.
     fn scroll_to(&mut self, dom: &DomView, node: Option<NodeId>, to: [f64; 2], how: ScrollBehavior) {
         self.update(dom, true);
-        let smooth = how == ScrollBehavior::Smooth;
-        self.view.borrow_mut().scroll_how(smooth, |v| v.scroll(dom.document, node, to));
+        self.view.borrow_mut().scroll_how(dom.document, how, |v| v.scroll(dom.document, node, to));
     }
 
     fn scroll_into_view(&mut self, dom: &DomView, node: NodeId, how: ScrollIntoView) {
         self.update(dom, true);
         self.reveal(dom, node);
-        let smooth = how.behavior == ScrollBehavior::Smooth;
-        self.view.borrow_mut().scroll_how(smooth, |v| v.show(dom.document, node, how));
+        self.view.borrow_mut().scroll_how(dom.document, how.behavior, |v| v.show(dom.document, node, how));
     }
 
     fn idle_time(&mut self) -> f64 {

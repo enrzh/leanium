@@ -1478,10 +1478,10 @@ impl Driver {
         let scrolled = std::mem::take(&mut self.services.borrow_mut().scrolled);
         self.enter(|js| {
             for node in scrolled {
-                match node {
-                    Some(node) => js.dispatch_event(node, "scroll", false),
-                    None => js.dispatch_event(js.with_document(|d| d.root()), "scroll", true),
-                };
+                let target = node.unwrap_or_else(|| js.with_document(|d| d.root()));
+                // All scrolling is done at once here.
+                js.dispatch_event(target, "scroll", node.is_none());
+                js.dispatch_event(target, "scrollend", node.is_none());
             }
             js.run_animation_frame();
             js.deliver_layout();

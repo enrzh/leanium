@@ -9,8 +9,10 @@ use lean_layout::{HitResult, ScrollBox, TextPosition};
 use lean_paint::{FontContext, Point, Rect};
 use lean_style::{Direction, Display, UserSelect};
 
-use super::{around, connected, walk_shown, MouseKind, PageSession, Update};
+use super::glide::REST;
+use super::{around, connected, walk_shown, Key, Mods, MouseKind, PageSession, Update};
 use crate::bars::{Bar, Bars, Scrolled};
+use crate::frames::LINE;
 use crate::places::{shift, Scrolls};
 
 /// Wheel events closer together than this belong to one movement.
@@ -82,7 +84,18 @@ impl PageSession<'_> {
         let target = match held {
             Some(None) => None,
             Some(Some(n)) if user.iter().any(|b| b.node == n) => user.iter().find(|b| b.node == n),
-            _ => user.iter().find(|b| moves(b)),
+            _ => {
+                // Some keep what they cannot use themselves.
+                let keeps = |b: &ScrollBox| {
+                    let v = self.view.borrow();
+                    v.styles.as_ref().and_then(|s| s.get(b.node)).is_some_and(|s| {
+                        let (x, y) = (s.scroll().overscroll_behavior_x, s.scroll().overscroll_behavior_y);
+                        let free = lean_style::OverscrollBehavior::Auto;
+                        delta.0 != 0.0 && x != free || delta.1 != 0.0 && y != free
+                    })
+                };
+                user.iter().find(|b| moves(b) || keeps(b))
+            }
         };
         self.input.gesture = Some((target.map(|b| b.node), now));
         let Some(b) = target.copied() else { return false };
@@ -91,6 +104,39 @@ impl PageSession<'_> {
         self.input.bars.show(Some(b.node), (b.scroll_x && delta.0 != 0.0, b.scroll_y && delta.1 != 0.0), now);
         self.scroll_inside(b.node, to);
         true
+    }
+
+    /// Scrolls the innermost element around `node` that a key can move. Returns
+    /// false if it is up to the page.
+    pub(super) fn key_inside(&mut self, node: NodeId, key: &Key, mods: Mods, now: Instant) -> bool {
+        if mods.primary() || mods.ctrl || mods.alt {
+            return false;
+        }
+        let far = f32::MAX;
+        let (ways, pages) = match key {
+            Key::Up => ((0.0, -LINE), 0.0),
+            Key::Down => ((0.0, LINE), 0.0),
+            Key::Left => ((-LINE, 0.0), 0.0),
+            Key::Right => ((LINE, 0.0), 0.0),
+            Key::PageUp => ((0.0, 0.0), -0.875),
+            Key::PageDown => ((0.0, 0.0), 0.875),
+            Key::Home => ((0.0, -far), 0.0),
+            Key::End => ((0.0, far), 0.0),
+            Key::Text(t) if t == " " => ((0.0, 0.0), if mods.shift { -0.875 } else { 0.875 }),
+            _ => return false,
+        };
+        for b in self.scrollers(node) {
+            let most = (b.content.width - b.rect.width, b.content.height - b.rect.height);
+            let by = (if b.scroll_x { ways.0 } else { 0.0 }, if b.scroll_y { ways.1 + pages * b.rect.height } else { 0.0 });
+            let left = |d: f32, at: f32, most: f32| d < 0.0 && at > 0.0 || d > 0.0 && at < most - 0.5;
+            if !left(by.0, b.offset.x, most.0) && !left(by.1, b.offset.y, most.1) {
+                continue;
+            }
+            self.input.bars.show(Some(b.node), (by.0 != 0.0, by.1 != 0.0), now);
+            self.scroll_inside(b.node, Point::new(b.offset.x + by.0, b.offset.y + by.1));
+            return true;
+        }
+        false
     }
 
     // ----- scrollbars -----
@@ -235,9 +281,16 @@ impl PageSession<'_> {
 
     /// Scrolls the content of an element and tells its scripts.
     fn scroll_inside(&mut self, node: NodeId, to: Point) {
-        let old = self.view.borrow().generation;
-        self.view.borrow_mut().scroll_box(node, to);
-        if self.view.borrow().generation != old {
+        let moved = {
+            let v = &mut *self.view.borrow_mut();
+            let old = v.scrolls.get(&node).copied().unwrap_or_default();
+            let moved = v.scroll_box(node, to) != old;
+            if moved {
+                v.glides.moved(Some(node), old, Instant::now() + REST);
+            }
+            moved
+        };
+        if moved {
             self.was_scrolled(node);
         }
     }
@@ -253,7 +306,7 @@ impl PageSession<'_> {
     /// then the page. The layout must be up to date.
     pub(super) fn scroll_into_view(&mut self, node: NodeId, block: ScrollAlign) {
         let how = ScrollIntoView { block, inline: ScrollAlign::Nearest, ..ScrollIntoView::default() };
-        self.engine.doc(|doc| self.view.borrow_mut().show(doc, node, how));
+        self.engine.doc(|doc| self.view.borrow_mut().scroll_how(doc, how.behavior, |v| v.show(doc, node, how)));
         self.page_moved();
     }
 
@@ -270,15 +323,24 @@ impl PageSession<'_> {
     }
 
     /// Fires `scroll` for what scripts have scrolled since the last frame.
-    pub(super) fn tell_scrolled(&mut self) {
+    pub(super) fn tell_scrolled(&mut self, now: Instant) {
         let all = std::mem::take(&mut self.view.borrow_mut().scrolled);
-        if !self.heard(&["scroll"]) {
+        self.tell_moved("scroll", all);
+        // Listeners may have moved it on.
+        let ended = self.view.borrow_mut().ended(now);
+        self.tell_moved("scrollend", ended);
+    }
+
+    fn tell_moved(&mut self, name: &str, all: Vec<Option<NodeId>>) {
+        if all.is_empty() || !self.heard(&[name]) {
             return;
         }
         for node in all {
             // That of the page bubbles from the document to the window.
             let target = node.unwrap_or_else(|| self.engine.doc(|d| d.root()));
-            self.fire_plain(target, "scroll", node.is_none());
+            if self.engine.doc(|d| node.is_none() || connected(d, target)) {
+                self.fire_plain(target, name, node.is_none());
+            }
         }
     }
 

@@ -26,7 +26,7 @@ const RESTLESS: Duration = Duration::from_millis(1500);
 /// Timers this close may change what is seen.
 const SOON: Duration = Duration::from_millis(100);
 /// What an arrow key moves.
-const LINE: f32 = 40.0;
+pub(crate) const LINE: f32 = 40.0;
 
 /// What a frame is made from.
 pub(super) struct Birth {

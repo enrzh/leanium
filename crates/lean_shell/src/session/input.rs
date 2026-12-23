@@ -1074,7 +1074,7 @@ impl PageSession<'_> {
                 return;
             }
         }
-        if !self.key_default(&key, mods, paste) {
+        if !self.key_default(&key, mods, paste) && !self.key_inside(target, &key, mods, Instant::now()) {
             self.updates.push(Update::KeyDefault(key, mods));
         }
     }

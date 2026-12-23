@@ -51,7 +51,7 @@ use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, Mut
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
-use lean_paint::{FontContext, ImageStore, Rect};
+use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
 pub(crate) use driver::drive;
@@ -1721,6 +1721,9 @@ impl<'a> PageSession<'a> {
         if self.unread || self.has_frame_news() {
             add(Some(now));
         }
+        if self.visible && !self.parked && matches!(self.engine, Engine::Live(_)) {
+            add(self.view.borrow().glides.due());
+        }
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -2016,7 +2019,7 @@ impl<'a> PageSession<'a> {
             v.glide(now);
         }
         self.page_moved();
-        self.tell_scrolled();
+        self.tell_scrolled(Instant::now());
         if let Engine::Live(l) = &mut self.engine {
             l.animation_frame();
         }
@@ -2322,6 +2325,7 @@ impl<'a> PageSession<'a> {
                         v.states.remove(node);
                         v.images.by_node.remove(&node);
                         v.scrolls.remove(&node);
+                        v.glides.forget(node);
                     }
                 }
             }
@@ -3028,7 +3032,14 @@ impl<'a> PageSession<'a> {
             self.load_near();
             return self.place_frames();
         }
-        let old = std::mem::replace(&mut self.view.borrow_mut().scroll, (x, y));
+        let old = {
+            let v = &mut *self.view.borrow_mut();
+            let old = std::mem::replace(&mut v.scroll, (x, y));
+            if old != (x, y) {
+                v.glides.moved(None, Point::new(old.0, old.1), Instant::now() + glide::REST);
+            }
+            old
+        };
         self.show_near();
         self.page_moved();
         self.load_near();
