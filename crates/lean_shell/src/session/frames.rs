@@ -147,7 +147,7 @@ impl PageSession<'_> {
         };
         let services = &mut *self.services.borrow_mut();
         let find = |node| places.iter().find(|p| p.0 == node).map(|p| p.1).unwrap_or_default();
-        services.frames.place(&mut services.canvases.borrow_mut(), find);
+        services.frames.place(find);
     }
 
     fn frame_told(&mut self, node: NodeId, news: News) {

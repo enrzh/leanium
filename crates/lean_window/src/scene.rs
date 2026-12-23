@@ -287,6 +287,27 @@ impl Scene {
         any
     }
 
+    /// Frames look different. Returns the rows that show one of them, which have
+    /// to be recorded again, and whether the parts that do not scroll do so too.
+    pub fn outdate(&self, frames: &[ImageId]) -> (Vec<u32>, bool) {
+        // They stand in the list, also with a list in their place.
+        let has = |list: &DisplayList| list.images().iter().any(|d| frames.contains(&d.image));
+        let mut c = self.lock();
+        let rows = c.rows.iter_mut().filter(|(_, r)| has(&r.band.list));
+        let rows = rows.map(|(row, r)| {
+            r.stale = true;
+            *row
+        });
+        let rows = rows.collect();
+        let layers = c.layers.iter().flatten().next().is_some_and(|l| has(&l.band.list));
+        (rows, layers)
+    }
+
+    /// Something was recorded again in the scene that is on screen.
+    pub fn fall_behind(&self) {
+        self.behind.store(true, Ordering::Release);
+    }
+
     /// Whether the window has not shown yet what was repainted.
     pub fn is_behind(&self) -> bool {
         self.behind.load(Ordering::Acquire)

@@ -136,7 +136,9 @@ impl Page<'_> {
     fn color(&self, x: u32, y: u32) -> (u8, u8, u8) {
         let area = Rect::new(0.0, 0.0, VIEWPORT.width, VIEWPORT.height);
         let paint = self.0.paint(|l, fonts, images| {
-            render(&l.display_list(fonts, area), images, fonts, 400, 300, 1.0, Color::WHITE).unwrap()
+            let mut list = l.display_list(fonts, area);
+            self.0.nest_frames(&mut list);
+            render(&list, images, fonts, 400, 300, 1.0, Color::WHITE).unwrap()
         });
         paint.map_or((1, 2, 3), |p| color(&p, x, y))
     }

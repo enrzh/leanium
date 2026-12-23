@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_net::Client;
-use lean_paint::{render, Color, Rect};
+use lean_paint::{Color, Point, RasterAssets, Rect};
 
 use super::{Mailbox, News, Order, Picture, Seat, Status, Target};
 use crate::engine::Js;
@@ -25,8 +25,6 @@ const RESTLESS: Duration = Duration::from_millis(1500);
 const SOON: Duration = Duration::from_millis(100);
 /// A new tab may be opened for so long after a click.
 const ACTIVATION: Duration = Duration::from_secs(5);
-/// Most device pixels of a picture. Larger frames are painted more coarsely.
-const MAX_PIXELS: f32 = (8 << 20) as f32;
 /// What an arrow key moves.
 const LINE: f32 = 40.0;
 
@@ -246,33 +244,18 @@ impl Default for State {
     }
 }
 
-/// What was painted last.
+/// What was recorded last.
 #[derive(Default)]
 struct Painted {
-    size: (u32, u32),
-    /// Of each row.
-    hashes: Vec<u64>,
+    picture: Option<Picture>,
+    /// The part of the document that is in the list.
+    area: Rect,
+    /// Something in it does not scroll.
+    bound: bool,
+    size: (f32, f32),
     generation: u64,
     scroll: (f32, f32),
     overlay: Overlay,
-}
-
-fn hash(row: &[u8]) -> u64 {
-    row.chunks(8).fold(0xcbf2_9ce4_8422_2325, |h: u64, c| {
-        let mut word = [0; 8];
-        word[..c.len()].copy_from_slice(c);
-        (h ^ u64::from_le_bytes(word)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29)
-    })
-}
-
-/// Undoes the multiplication with alpha.
-fn straight(pixels: &mut [u8]) {
-    for p in pixels.chunks_exact_mut(4).filter(|p| p[3] != 255 && p[3] != 0) {
-        let alpha = u32::from(p[3]);
-        for c in &mut p[..3] {
-            *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
-        }
-    }
 }
 
 impl Birth {
@@ -431,6 +414,11 @@ impl Page {
         }
         let blocked = paints && !self.mail.has_room();
         if paints && !blocked {
+            // A document that got shorter does not stay beyond its end.
+            let (at, most) = (self.session.scroll(), self.session.limits());
+            if at.0 > most.0 || at.1 > most.1 {
+                self.scroll_to(at.0, at.1);
+            }
             self.paint();
         }
         if self.loaded.is_none() && self.session.is_loaded() {
@@ -516,7 +504,6 @@ impl Page {
                 self.focused = false;
                 self.session.unfocus();
             }
-            Order::Again => self.painted = Painted::default(),
             Order::Go(target) => return Some(After::Go(target)),
             Order::Lead(to) => return Some(After::Lead(to, false)),
         }
@@ -622,7 +609,8 @@ impl Page {
         self.session.scroll() != (x, y)
     }
 
-    /// Paints if anything looks different, and sends the rows that do.
+    /// Records the document if anything looks different, and sends that. What
+    /// has only been scrolled within the recorded part is sent as it is.
     fn paint(&mut self) {
         let mut overlay = self.session.overlay();
         if !self.focused {
@@ -630,20 +618,41 @@ impl Page {
             (overlay.caret, overlay.ring) = (None, None);
         }
         let (scroll, generation) = (self.session.scroll(), self.session.generation());
-        let drawn = self.session.has_drawn() && !self.session.take_canvas_damage().is_empty();
-        let old = &self.painted;
-        let same = !old.hashes.is_empty() && !drawn && old.generation == generation && old.scroll == scroll && old.overlay == overlay;
-        if same {
-            return;
-        }
         let v = self.session.viewport();
-        let area = v.width * v.height * v.device_pixel_ratio * v.device_pixel_ratio;
-        let scale = v.device_pixel_ratio * (MAX_PIXELS / area.max(1.0)).sqrt().min(1.0);
-        let side = |css: f32| (css * scale).round().max(1.0) as u32;
-        let size = (side(v.width), side(v.height));
-        let pixmap = self.session.paint(|layout, fonts, images| {
-            let mut list = layout.display_list(fonts, Rect::new(scroll.0, scroll.1, v.width, v.height));
-            let (dx, dy) = if overlay.fixed { (0.0, 0.0) } else { scroll };
+        let size = (v.width, v.height);
+        let window = Rect::new(scroll.0, scroll.1, v.width, v.height);
+        let framed = self.session.has_framed() && !self.session.take_framed().is_empty();
+        let drawn = self.session.has_drawn() && !self.session.take_canvas_damage().is_empty() || framed;
+        let old = &self.painted;
+        let moved = old.scroll != scroll;
+        let known = !drawn && (old.generation, old.size) == (generation, size) && old.overlay == overlay;
+        if let Some(p) = old.picture.as_ref().filter(|_| known) {
+            if !moved {
+                return;
+            }
+            let has = |a: &Rect| a.x == window.x && a.y <= window.y && a.bottom() >= window.bottom();
+            if !old.bound && has(&old.area) {
+                let at = Point::new(window.x - old.area.x, window.y - old.area.y);
+                self.mail.show(Picture { at, ..p.clone() });
+                self.painted.scroll = scroll;
+                return;
+            }
+        }
+        let bound = overlay.fixed || !self.session.fixed_boxes().is_empty();
+        let assets = old.picture.as_ref().map(|p| p.assets.clone()).unwrap_or_default();
+        let session = &self.session;
+        let recorded = session.paint(|layout, fonts, images| {
+            let bound = bound || !layout.sticky_boxes(fonts, window).is_empty();
+            let area = if bound {
+                window
+            } else {
+                let end = layout.content_size().height.max(window.bottom());
+                let top = (window.y - v.height).max(0.0);
+                Rect::new(window.x, top, v.width, (window.bottom() + v.height).min(end) - top)
+            };
+            let mut list = layout.display_list(fonts, area);
+            session.nest_frames(&mut list);
+            let (dx, dy) = if overlay.fixed { (0.0, 0.0) } else { (area.x, area.y) };
             let at = |r: &Rect| Rect::new(r.x - dx, r.y - dy, r.width, r.height);
             for r in &overlay.selection {
                 list.fill_rect(at(r), Color::rgba(26, 115, 232, 90));
@@ -663,37 +672,21 @@ impl Page {
                 let [red, green, blue] = overlay.ink;
                 list.fill_rect(at(r), Color::rgb(red, green, blue));
             }
-            render(&list, images, fonts, size.0, size.1, scale, Color::rgba(0, 0, 0, 0))
+            list.shrink_to_fit();
+            let assets = RasterAssets::like(&assets, &list, fonts, images);
+            (list, assets, area, bound)
         });
-        let Some(Ok(pixmap)) = pixmap else { return };
-        let stride = size.0 as usize * 4;
-        let rows = || pixmap.data().chunks_exact(stride);
-        let hashes: Vec<u64> = rows().map(hash).collect();
-        let fresh = self.painted.size != size || self.painted.hashes.len() != hashes.len();
-        let differs = |i: &usize| fresh || self.painted.hashes[*i] != hashes[*i];
-        let first = (0..hashes.len()).find(differs);
-        let last = (0..hashes.len()).rev().find(differs);
-        if let Some((first, last)) = first.zip(last) {
-            let mut pixels = pixmap.data()[first * stride..(last + 1) * stride].to_vec();
-            straight(&mut pixels);
-            self.mail.show(Picture { width: size.0, height: size.1, top: first as u32, pixels });
+        let Some((list, assets, area, bound)) = recorded else { return };
+        let old = self.painted.picture.take();
+        // A page that changes all the time may still look the same.
+        let same = old.filter(|p| !drawn && self.painted.area == area && list.changed_area(&p.list).is_none());
+        let still = same.is_some() && !moved;
+        let at = Point::new(window.x - area.x, window.y - area.y);
+        let picture = same.unwrap_or_else(|| Picture { list: Arc::new(list), assets, at });
+        let picture = Picture { at, ..picture };
+        if !still {
+            self.mail.show(picture.clone());
         }
-        self.painted = Painted { size, hashes, generation, scroll, overlay };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rows_and_pixels() {
-        let (a, mut b) = (vec![7u8; 40], vec![7u8; 40]);
-        assert_eq!(hash(&a), hash(&b));
-        b[39] = 8;
-        assert_ne!(hash(&a), hash(&b));
-        let mut p = vec![50, 100, 0, 128, 1, 2, 3, 255, 0, 0, 0, 0];
-        straight(&mut p);
-        assert_eq!(p, [100, 199, 0, 128, 1, 2, 3, 255, 0, 0, 0, 0]);
+        self.painted = Painted { picture: Some(picture), area, bound, size, generation, scroll, overlay };
     }
 }

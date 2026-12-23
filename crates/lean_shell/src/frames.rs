@@ -17,13 +17,14 @@
 //! ```text
 //!   document around            Mailbox                 thread of the frame
 //!   finds <iframe>s   -- size, input, visibility -->   PageSession
-//!   shows a picture   <-- rows of pixels, news ----    paints its viewport
+//!   shows a picture   <-- display list, news ------    records its viewport
 //!                     ---- Group: letters ----
 //! ```
 //!
-//! The picture is kept with the canvases of the page, so what is true for them
-//! is for frames: only what has changed is painted again, and what nobody sees
-//! is compressed.
+//! The picture is a display list, which the page has in the lists of its own at
+//! the place of the frame ([`Canvases::nest_frames`]). So no pixels are copied,
+//! and what has changed in it is found as with everything else. Some more than
+//! can be seen is recorded: scrolling only moves the list.
 //!
 //! There are limits for the page as a whole: [`MAX_FRAMES`], [`MAX_DEPTH`] and
 //! [`MAX_BYTES`]. A frame beyond them stays empty.
@@ -119,8 +120,6 @@ struct Frame {
     near: Option<Box<Near>>,
     size: Option<Viewport>,
     shown: bool,
-    /// Size of the picture that is there.
-    pixels: Option<(u32, u32)>,
     status: Status,
 }
 
@@ -265,7 +264,6 @@ impl Frames {
                         near: None,
                         size: None,
                         shown: false,
-                        pixels: None,
                         status: Status::default(),
                     });
                 }
@@ -287,7 +285,6 @@ impl Frames {
                         let near = self.list[index].near.take();
                         self.dying.extend(near.map(|n| *n));
                         canvases.close_frame(node, self.list[index].surface());
-                        self.list[index].pixels = None;
                         group.empty(self.list[index].id);
                     }
                     self.list[index].waiting = None;
@@ -480,7 +477,7 @@ impl Frames {
     }
 
     /// Tells all frames where they are.
-    pub fn place(&mut self, canvases: &mut Canvases, place: impl Fn(NodeId) -> Place) {
+    pub fn place(&mut self, place: impl Fn(NodeId) -> Place) {
         for i in 0..self.list.len() {
             let at = place(self.list[i].node);
             let f = &mut self.list[i];
@@ -493,7 +490,6 @@ impl Frames {
             }
             if f.shown != at.shown {
                 f.shown = at.shown;
-                canvases.hide_frame(f.surface(), !at.shown || self.hidden);
                 if let Some(mail) = &f.mail {
                     mail.order(Order::Shown(at.shown));
                 }
@@ -520,9 +516,6 @@ impl Frames {
         let mut late = Vec::new();
         for (index, f) in self.list.iter_mut().enumerate() {
             let Some(mail) = &f.mail else { continue };
-            if canvases.has_lost_frame(1 << 31 | f.id) {
-                mail.order(Order::Again);
-            }
             let Some(parcel) = mail.take() else { continue };
             any = true;
             if parcel.status.loads != f.status.loads {
@@ -533,7 +526,6 @@ impl Frames {
             let surface = f.surface();
             if parcel.blank {
                 canvases.close_frame(f.node, surface);
-                f.pixels = None;
             }
             if let Some(handed) = parcel.handed {
                 if self.hosts.load(Ordering::Acquire) {
@@ -545,12 +537,7 @@ impl Frames {
                 }
             }
             if let Some(p) = parcel.picture {
-                let size = (p.width, p.height);
-                if f.pixels != Some(size) {
-                    f.pixels = Some(size);
-                    canvases.open_frame(f.node, surface, size, !f.shown || self.hidden);
-                }
-                canvases.write_frame(surface, &p);
+                canvases.show_frame(f.node, surface, p);
             }
         }
         for (index, handed) in late {

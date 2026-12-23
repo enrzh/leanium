@@ -341,7 +341,7 @@ pub struct SessionMemory {
     pub images_encoded: usize,
     /// Decoded image pixels.
     pub images_decoded: usize,
-    /// Pixels of canvases.
+    /// Pixels of canvases, and what frames show.
     pub canvases: usize,
     /// Glyphs and font tables, without the index of the system fonts.
     pub fonts: usize,
@@ -1654,6 +1654,23 @@ impl<'a> PageSession<'a> {
         let v = self.view.borrow();
         let canvases = &mut *v.images.canvases.borrow_mut();
         if canvases.is_drawn() { canvases.take_damage() } else { Vec::new() }
+    }
+
+    /// The images that stand for `<iframe>` elements which look different since
+    /// the last call. Lists that have one of them must be made again.
+    pub fn take_framed(&mut self) -> Vec<lean_paint::ImageId> {
+        self.view.borrow().images.canvases.borrow_mut().take_framed()
+    }
+
+    /// Whether [`take_framed`](Self::take_framed) has something.
+    pub fn has_framed(&self) -> bool {
+        self.view.borrow().images.canvases.borrow().has_framed()
+    }
+
+    /// Puts what the frames of the page show into a list made from its layout.
+    /// Without this, they are empty.
+    pub fn nest_frames(&self, list: &mut lean_paint::DisplayList) {
+        self.services.borrow().canvases.borrow().nest_frames(list);
     }
 
     /// What the page holds.

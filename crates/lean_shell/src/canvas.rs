@@ -23,7 +23,7 @@ use lean_dom::{atoms as a, Document, NodeId};
 use lean_js as js;
 use lean_layout::{ResolvedImage, Size};
 use lean_net::Client;
-use lean_paint::{self as paint, CanvasResources, CanvasStore, DeviceRect, FontContext, ImageId, ImageStore};
+use lean_paint::{self as paint, CanvasResources, CanvasStore, DeviceRect, DisplayList, FontContext, ImageId, ImageStore};
 use lean_style::{FilterFunction, Url};
 
 use crate::images;
@@ -52,6 +52,9 @@ pub(crate) struct Canvases {
     pub images: Rc<ImageStore>,
     /// Which canvas an element shows.
     nodes: HashMap<NodeId, u32>,
+    /// What frames show, by the number of their canvas.
+    frames: HashMap<u32, crate::frames::Picture>,
+    framed: Vec<ImageId>,
     /// Elements that show one since [`take_shown`](Self::take_shown).
     shown: Vec<NodeId>,
     /// Something was drawn since [`take_damage`](Self::take_damage).
@@ -68,6 +71,8 @@ impl Canvases {
             store: CanvasStore::default(),
             images,
             nodes: HashMap::new(),
+            frames: HashMap::new(),
+            framed: Vec::new(),
             shown: Vec::new(),
             drawn: false,
             hidden: false,
@@ -80,9 +85,9 @@ impl Canvases {
         self.store.memory().canvases == self.nodes.values().filter(|id| **id >> 31 == 1).count()
     }
 
-    /// Pixels held, in bytes.
+    /// Bytes of the pixels, and of the pictures of frames.
     pub fn bytes(&self) -> usize {
-        self.store.memory().bytes
+        self.store.memory().bytes + self.frames.values().map(|p| p.list.memory_usage()).sum::<usize>()
     }
 
     pub fn open(&mut self, id: js::CanvasId, node: Option<NodeId>, width: u32, height: u32) -> bool {
@@ -103,37 +108,44 @@ impl Canvases {
 
     // ----- pictures of frames, see `frames.rs` -----
 
-    /// An `<iframe>` has a picture of this size from now on.
-    pub fn open_frame(&mut self, node: NodeId, surface: u32, (width, height): (u32, u32), hidden: bool) {
-        self.store.open(surface, width, height, &self.images);
-        // The frame can paint it again.
-        self.store.set_recreatable(surface, true);
-        self.store.set_hidden(surface, hidden);
-        self.nodes.insert(node, surface);
-        self.shown.push(node);
-    }
-
-    pub fn write_frame(&mut self, surface: u32, p: &crate::frames::Picture) {
-        let rows = (p.pixels.len() / 4) as u32 / p.width.max(1);
-        self.store.write(surface, [0, p.top, p.width, rows], &p.pixels);
-        self.drawn = true;
-    }
-
-    pub fn hide_frame(&mut self, surface: u32, hidden: bool) {
-        self.store.set_hidden(surface, hidden);
+    /// An `<iframe>` shows this from now on. For the layout it has an image of
+    /// one empty pixel, in the place of which [`nest_frames`](Self::nest_frames)
+    /// puts the picture.
+    pub fn show_frame(&mut self, node: NodeId, surface: u32, picture: crate::frames::Picture) {
+        if self.nodes.get(&node) != Some(&surface) {
+            self.store.open(surface, 1, 1, &self.images);
+            self.nodes.insert(node, surface);
+            self.shown.push(node);
+        }
+        self.frames.insert(surface, picture);
+        self.framed.extend(self.store.image(surface));
     }
 
     pub fn close_frame(&mut self, node: NodeId, surface: u32) {
         self.store.close(surface, &self.images);
+        self.frames.remove(&surface);
         if self.nodes.get(&node) == Some(&surface) {
             self.nodes.remove(&node);
             self.shown.push(node);
         }
     }
 
-    /// Whether the picture was dropped to save memory since the last call.
-    pub fn has_lost_frame(&mut self, surface: u32) -> bool {
-        self.store.take_lost(surface)
+    /// Puts what frames show into a list that paints a part of the page.
+    pub fn nest_frames(&self, list: &mut DisplayList) {
+        for (surface, p) in &self.frames {
+            if let Some(image) = self.store.image(*surface) {
+                list.replace_image(image, &p.list, &p.assets, p.at);
+            }
+        }
+    }
+
+    /// The images of the frames that look different since the last call.
+    pub fn take_framed(&mut self) -> Vec<ImageId> {
+        std::mem::take(&mut self.framed)
+    }
+
+    pub fn has_framed(&self) -> bool {
+        !self.framed.is_empty()
     }
 
     /// The element is gone.
@@ -217,9 +229,15 @@ impl Canvases {
         }
     }
 
-    /// Compresses all canvases that nobody sees. Returns the bytes freed.
+    /// Compresses all canvases that nobody sees, and drops the pictures of
+    /// frames, which come again with the page. Returns the bytes freed.
     pub fn trim(&mut self) -> usize {
-        self.store.trim_hidden(0)
+        let before = self.bytes();
+        if self.hidden {
+            self.frames.clear();
+        }
+        self.store.trim_hidden(0);
+        before.saturating_sub(self.bytes())
     }
 
     fn translate(&mut self, command: js::CanvasCommand, picture: &dyn Fn(NodeId) -> Option<ImageId>) -> Option<paint::CanvasCommand> {

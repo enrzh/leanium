@@ -259,7 +259,7 @@ impl Services {
             })
             .collect();
         let find = |node: NodeId| places.get(&node).copied().unwrap_or(Place { ratio, ..Place::default() });
-        self.frames.place(&mut self.canvases.borrow_mut(), find);
+        self.frames.place(find);
     }
 
     /// Takes what frames have sent. Returns whether there was anything.

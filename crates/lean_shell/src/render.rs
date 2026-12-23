@@ -123,7 +123,8 @@ pub fn layout_renderer(
             Rect::new(x, y, viewport.width, viewport.height)
         }
     };
-    let list = result.display_list(fonts, part);
+    let mut list = result.display_list(fonts, part);
+    page.images.canvases.borrow().nest_frames(&mut list);
     RenderOutput { list, content_height: content.height, content_width: content.width }
 }
 

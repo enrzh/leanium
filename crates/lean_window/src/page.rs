@@ -585,7 +585,7 @@ impl Worker<'_, '_> {
                 self.flush(false);
                 continue;
             }
-            if self.visible && !blocked && self.session.has_drawn() {
+            if self.visible && !blocked && self.has_drawn() {
                 self.repaint();
             }
             let moved = self.moved();
@@ -614,7 +614,7 @@ impl Worker<'_, '_> {
             let frame = (self.visible && (dirty || animates)).then(|| {
                 self.frame_at.max(if blocked { self.published + UNSHOWN } else { self.frame_at })
             });
-            let moved = (moved || behind && self.session.has_drawn()).then_some(self.published + UNSHOWN);
+            let moved = (moved || behind && self.has_drawn()).then_some(self.published + UNSHOWN);
             let until = [wake, frame, moved].into_iter().flatten().min();
             if self.unfilled {
                 continue;
@@ -764,7 +764,7 @@ impl Worker<'_, '_> {
         let overlay = self.session.overlay();
         if first || self.session.generation() != self.generation {
             self.publish(overlay.clone());
-        } else if self.visible && self.session.has_drawn() && !self.laid.scene.is_behind() {
+        } else if self.visible && self.has_drawn() && !self.laid.scene.is_behind() {
             self.repaint();
         }
         if overlay != self.overlay {
@@ -789,9 +789,38 @@ impl Worker<'_, '_> {
 
     /// Has the tiles with canvases that were drawn on painted again.
     fn redraw(&mut self) -> bool {
+        let framed = self.reframe();
         let damage = self.session.take_canvas_damage();
         let scene = &self.laid.scene;
-        !damage.is_empty() && self.session.paint(|_, fonts, images| scene.repaint(&damage, fonts, images)).unwrap_or(false)
+        let drawn = !damage.is_empty() && self.session.paint(|_, fonts, images| scene.repaint(&damage, fonts, images)).unwrap_or(false);
+        framed || drawn
+    }
+
+    /// Whether something was drawn that needs no new layout.
+    fn has_drawn(&self) -> bool {
+        self.session.has_drawn() || self.session.has_framed()
+    }
+
+    /// Records the rows again whose frames look different.
+    fn reframe(&mut self) -> bool {
+        let frames = self.session.take_framed();
+        if frames.is_empty() {
+            return false;
+        }
+        let (rows, layers) = self.laid.scene.outdate(&frames);
+        if rows.is_empty() && !layers {
+            return false;
+        }
+        // Its bands show the frames as they were.
+        self.laid.same = None;
+        if layers {
+            self.record_layers();
+        }
+        let view = self.view();
+        self.record(rows.into_iter().filter(|r| view.contains(r)).collect());
+        self.unfilled = true;
+        self.laid.scene.fall_behind();
+        true
     }
 
     /// Whether a sticky box that can be seen is no longer where the scene
@@ -981,6 +1010,7 @@ impl Worker<'_, '_> {
                 let view = View { viewport: Rect::new(x, y, v.width, v.height), clip: area, fixed: false };
                 self.session.paint(|result, fonts, images| {
                     let mut list = result.display_view(fonts, &view);
+                    self.session.nest_frames(&mut list);
                     list.shrink_to_fit();
                     let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
                     Band { list: Arc::new(list), assets, scale: g.scale }
@@ -998,7 +1028,8 @@ impl Worker<'_, '_> {
         let laid = &self.laid;
         let scale = laid.viewport.device_pixel_ratio;
         let recorded = self.session.paint(|result, fonts, images| {
-            let (parts, list) = fixed::record(result, fonts, &laid.boxes, laid.viewport)?;
+            let (parts, mut list) = fixed::record(result, fonts, &laid.boxes, laid.viewport)?;
+            self.session.nest_frames(&mut list);
             let assets = RasterAssets::new(&list, fonts, images);
             Some((parts, Band { list: Arc::new(list), assets, scale }))
         });

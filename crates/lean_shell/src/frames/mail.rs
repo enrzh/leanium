@@ -8,6 +8,8 @@ use std::time::Instant;
 use lean_net::CancelHandle;
 use lean_style::Cursor;
 
+use lean_paint::{DisplayList, Point, RasterAssets};
+
 use super::child::Handed;
 use super::group::Group;
 use crate::options::Viewport;
@@ -39,8 +41,6 @@ pub(crate) enum Order {
     /// The keyboard comes with Tab, and whether backwards; or it leaves.
     Focus(bool),
     Blur,
-    /// All pixels are needed again.
-    Again,
     Go(Box<Target>),
     /// Another document leads it elsewhere.
     Lead(Navigation),
@@ -77,13 +77,14 @@ pub(crate) struct Status {
     pub held: bool,
 }
 
-/// Some rows of the picture of a frame, as RGBA that is not premultiplied.
+/// What a frame looks like: the commands that paint a part of its document. The
+/// page paints them where the frame is, so nobody copies any pixels.
+#[derive(Clone)]
 pub(crate) struct Picture {
-    pub width: u32,
-    pub height: u32,
-    /// The first of the rows.
-    pub top: u32,
-    pub pixels: Vec<u8>,
+    pub list: Arc<DisplayList>,
+    pub assets: RasterAssets,
+    /// The point of the list at the top left corner of the frame.
+    pub at: Point,
 }
 
 #[derive(Default)]
