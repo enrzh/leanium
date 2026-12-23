@@ -1087,3 +1087,60 @@ fn the_top_layer_comes_first() {
         assert_eq!(p.eval("n"), "2");
     });
 }
+
+#[test]
+fn the_focus_shows_when_the_keyboard_is_used() {
+    let page = "<style>:focus{color:red}:focus-visible{color:green}</style>\
+        <button id=a>a</button><div id=b tabindex=0>b</div><input id=t><p id=none>none</p><script>0</script>";
+    with(&format!("{LOG}{page}"), |p| {
+        p.eval("for(const e of [a,b,t])e.onfocus=()=>note(e.id,getComputedStyle(e).color);log.length=0");
+        p.click_on("#a");
+        // Script that hears of the focus sees the new style already.
+        assert_eq!(p.eval("log.join()"), "a:rgb(255, 0, 0)");
+        p.eval("log.length=0;b.focus()");
+        assert_eq!(p.eval("log.join()"), "b:rgb(255, 0, 0)", "as what had it before");
+        p.key_with(Key::Shift, Mods { shift: true, ..Mods::default() });
+        assert_eq!(p.eval("getComputedStyle(b).color"), "rgb(255, 0, 0)", "a modifier does nothing");
+        p.key(Key::F(8));
+        assert_eq!(p.eval("getComputedStyle(b).color"), "rgb(0, 128, 0)");
+        p.eval("log.length=0;a.focus()");
+        assert_eq!(p.eval("log.join()"), "a:rgb(0, 128, 0)");
+        p.eval("log.length=0");
+        p.click_on("#t");
+        assert_eq!(p.eval("log.join()"), "t:rgb(0, 128, 0)", "text fields always do");
+        p.eval("log.length=0;a.focus()");
+        assert_eq!(p.eval("log.join()"), "a:rgb(255, 0, 0)");
+        p.click_on("#none");
+        p.eval("log.length=0;b.focus()");
+        assert_eq!(p.eval("log.join()"), "b:rgb(0, 128, 0)");
+    });
+}
+
+#[test]
+fn modifiers_are_keys_but_no_will() {
+    with(&format!("{LOG}<script>onkeydown=onkeyup=e=>note(e.type,e.key,e.code,e.shiftKey)</script>"), |p| {
+        let shift = Mods { shift: true, ..Mods::default() };
+        p.send(Command::Key { key: Key::Shift, mods: Mods::default(), down: true, paste: None });
+        p.send(Command::Key { key: Key::Shift, mods: shift, down: false, paste: None });
+        assert_eq!(p.eval("log.join()"), "keydown:Shift:ShiftLeft:true,keyup:Shift:ShiftLeft:false");
+        p.updates.clear();
+        p.eval("open('https://a.test/')");
+        assert!(p.navigations().is_empty(), "no window opens for that");
+    });
+}
+
+#[test]
+fn a_modal_dialog_is_above_the_page() {
+    let page = "<style>dialog{position:fixed;inset:0;margin:0;width:100px;height:100px;padding:0;border:0;opacity:1}\
+        #over{position:fixed;inset:0;z-index:9999;background:red}dialog:modal{height:50px}</style>\
+        <dialog id=d>x</dialog><div id=over></div>";
+    with(&format!("{LOG}{page}"), |p| {
+        p.eval("over.onclick=()=>note('over');d.onclick=()=>note('d');d.showModal()");
+        assert_eq!(p.eval("getComputedStyle(d).height"), "50px");
+        p.click(20.0, 20.0);
+        assert_eq!(p.eval("log.join()"), "d");
+        p.eval("d.close()");
+        p.click(20.0, 20.0);
+        assert_eq!(p.eval("log.join()"), "d,over");
+    });
+}

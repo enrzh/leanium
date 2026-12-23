@@ -462,6 +462,7 @@ impl PageSession<'_> {
             let label = self.engine.doc(|d| matches!(action_of(d, target), Some(Action::Label(_))));
             if !label || to.is_some() {
                 self.input.by_key = false;
+                self.view.borrow_mut().shows_focus = to.is_none();
                 self.set_focus(to);
             }
             if let Some(edit) = self.input.edit.as_ref().filter(|e| Some(e.node) == to) {
@@ -648,6 +649,8 @@ impl PageSession<'_> {
                 let inside = self.engine.doc(|d| target == control || around(d, target).any(|n| n == control));
                 if !inside && !self.engine.doc(|d| forms::is_disabled(d, control)) {
                     self.input.by_key = false;
+                    // A click of script or of a key leaves this as it is.
+                    self.view.borrow_mut().shows_focus &= detail == 0;
                     self.set_focus(Some(control));
                     self.click(control, mods, detail);
                 }
@@ -923,6 +926,7 @@ impl PageSession<'_> {
     /// A frame was pressed.
     pub(super) fn focus_frame(&mut self, node: NodeId) {
         self.input.by_key = false;
+        self.view.borrow_mut().shows_focus = false;
         self.set_focus(Some(node));
     }
 
@@ -936,9 +940,7 @@ impl PageSession<'_> {
         }
         let kind = to.and_then(|n| self.engine.doc(|d| forms::text_kind(d, n)));
         self.input.ring = to.is_some() && self.input.by_key;
-        let visible = self.input.ring || kind.is_some();
-        let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_focused(d, to, visible));
-        self.restated(changes);
+        self.show_focus();
         self.input.edit = to.zip(kind).map(|(node, kind)| {
             let value = self.engine.doc(|d| forms::value(d, node));
             let mut text = if kind == TextKind::Area { TextEdit::multiline() } else { TextEdit::default() };
@@ -954,6 +956,17 @@ impl PageSession<'_> {
             self.updates.push(Update::Popup(None));
         }
         self.update_listens();
+    }
+
+    /// Tells the styles where the focus is, and whether it is to be seen.
+    fn show_focus(&mut self) {
+        let to = self.input.focus;
+        let told = {
+            let v = &mut *self.view.borrow_mut();
+            self.engine.doc(|d| v.focus(d, to));
+            std::mem::take(&mut v.states_told)
+        };
+        self.pending.changes.extend(told);
     }
 
     /// Moves the focus to the next element in the order of the Tab key.
@@ -1014,12 +1027,18 @@ impl PageSession<'_> {
         if self.key_in_frame(&key, mods, down, &paste) {
             return;
         }
+        let mods = key.mods_with(mods, down);
         let Some(target) = self.key_target() else {
             if down {
                 self.updates.push(Update::KeyDefault(key, mods));
             }
             return;
         };
+        if down && !key.is_modifier() && !mods.ctrl && !mods.alt && !mods.meta && !self.view.borrow().shows_focus {
+            // Whoever uses the keyboard wants to see where he is.
+            self.view.borrow_mut().shows_focus = true;
+            self.show_focus();
+        }
         let (name, code, number) = key.names();
         let fields = |key_code: u32, char_code: u32| {
             let (key, code) = (name.clone(), code.clone());

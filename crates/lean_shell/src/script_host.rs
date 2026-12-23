@@ -14,12 +14,12 @@ use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
-    WorkerRequest, WorkerScriptKind, WriteOutcome,
+    WorkerRequest, WorkerScriptKind, TopLayerKind, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::{unpack_font, FontContext, ImageStore, Point};
-use lean_style::{Adopted, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
+use lean_style::{Adopted, ElementState, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
 
 use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
@@ -576,6 +576,13 @@ impl Services {
         self.complete && self.scopes_complete && (self.scoped_arrivals == self.arrivals || !doc.has_shadow_roots()) && self.sign(doc) == self.signature
     }
 
+    fn tell_states(&mut self, changes: Vec<StyleChange>) {
+        if !changes.is_empty() {
+            self.states_changed.extend(changes);
+            (self.boxes.style_version, self.boxes.layout_version) = (u64::MAX, u64::MAX);
+        }
+    }
+
     /// What is taken out of the document loses the focus, which nobody is told.
     pub fn follow_focus(&mut self, doc: &Document) {
         if self.focused.take_if(|n| !doc.is_connected(*n)).is_some() {
@@ -754,6 +761,12 @@ impl Services {
         }
         true
     }
+}
+
+/// The top layer as `lean_style` wants to have it.
+pub(crate) fn raised(top: &[(NodeId, TopLayerKind)]) -> Vec<(NodeId, ElementState)> {
+    let state = |kind| if kind == TopLayerKind::Modal { ElementState::MODAL } else { ElementState::POPOVER_OPEN };
+    top.iter().map(|&(node, kind)| (node, state(kind))).collect()
 }
 
 pub(crate) struct ShellHost {
@@ -1172,10 +1185,13 @@ impl JsHost for ShellHost {
         // Nobody has used a pointer, so the focus is to be seen.
         services.focused = element;
         let changes = services.states.set_focused(view.document, element, true);
-        if !changes.is_empty() {
-            services.states_changed.extend(changes);
-            (services.boxes.style_version, services.boxes.layout_version) = (u64::MAX, u64::MAX);
-        }
+        services.tell_states(changes);
+    }
+
+    fn top_layer_changed(&mut self, _: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        let services = &mut *self.services.borrow_mut();
+        let changes = services.states.set_top_layer(&raised(top));
+        services.tell_states(changes);
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {

@@ -58,7 +58,6 @@
     const modifier = modifiers[value];
     if (modifier) {
       mods = down ? mods | modifier : mods & ~modifier;
-      return Promise.resolve();
     }
     return send('key', value, down ? 1 : 0, mods);
   };

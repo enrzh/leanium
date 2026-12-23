@@ -119,6 +119,17 @@ pub(crate) fn text_kind(doc: &Document, node: NodeId) -> Option<TextKind> {
     }
 }
 
+/// Whether an element is an editing host.
+pub(crate) fn is_editable(doc: &Document, node: NodeId) -> bool {
+    let value = doc.attr_by_name(node, "contenteditable").filter(|_| html(doc, node).is_some());
+    value.is_some_and(|v| ["", "true", "plaintext-only"].iter().any(|k| v.eq_ignore_ascii_case(k)))
+}
+
+/// Whether one types into an element, so that it always shows its focus.
+pub(crate) fn takes_text(doc: &Document, node: NodeId) -> bool {
+    text_kind(doc, node).is_some() || is_editable(doc, node)
+}
+
 pub(crate) fn is_checkable(doc: &Document, node: NodeId) -> bool {
     input_type(doc, node).is_some_and(|t| t == "checkbox" || t == "radio")
 }
@@ -451,7 +462,7 @@ pub(crate) fn is_focusable(doc: &Document, node: NodeId) -> bool {
         Some(a::BUTTON | a::SELECT | a::TEXTAREA | a::IFRAME) => true,
         Some(a::INPUT) => input_type(doc, node).is_some_and(|t| t != "hidden"),
         Some(a::A | a::AREA) => doc.attr(node, a::HREF).is_some(),
-        Some(_) => doc.tag_name(node).is_some_and(|t| t == "summary"),
+        Some(_) => doc.tag_name(node).is_some_and(|t| t == "summary") || is_editable(doc, node),
         None => false,
     }
 }

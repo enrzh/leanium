@@ -10,13 +10,14 @@ use lean_dom::{atoms, Document, NodeId};
 use lean_js::{ChosenFile, Databases, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsValue, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
-    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
+    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, Waker, WorkerRequest, WriteOutcome,
 };
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
     compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
 
+use super::forms::takes_text;
 use super::glide::Glides;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::{computed_value, tracks};
@@ -25,7 +26,7 @@ use crate::incremental::Look;
 use crate::page::LoadedImage;
 use crate::places::{shift, Places, Scrolls};
 use crate::render::resolved;
-use crate::script_host::{too_deep, Services, ShellHost};
+use crate::script_host::{raised, too_deep, Services, ShellHost};
 use crate::shadow::Sheets;
 use crate::svg::Drawings;
 
@@ -128,6 +129,11 @@ pub(crate) struct View {
     pub shown: (bool, bool),
     /// States that the styles do not know yet.
     pub states_changed: Vec<StyleChange>,
+    /// Those that scripts have changed, until the session has taken them over.
+    pub states_told: Vec<StyleChange>,
+    /// Whether something that gets the focus shows it (`:focus-visible`). Not
+    /// after the pointer has given it to something, until a key is pressed.
+    pub shows_focus: bool,
     /// Elements whose picture has arrived since the last layout.
     pub arrived: Vec<NodeId>,
     pub fonts: Option<FontContext>,
@@ -225,10 +231,6 @@ impl View {
         let mut new = layout_near(doc, styles, fonts, &Resolver(&self.images, styles, fonts), size, near, &relevant);
         settle(&mut new, styles, fonts, (doc, sheets), &self.cx, &self.states, &self.images);
         self.images.drawings.borrow_mut().end(&self.images.store);
-        self.scrolls.retain(|node, at| {
-            *at = new.scroll_to(*node, *at);
-            *at != Point::new(0.0, 0.0)
-        });
         self.index.get_mut().clear();
         let old = self.layout.replace(new);
         let why = if old.is_none() { "first layout" } else { "size, fonts, style sheets or too many changes" };
@@ -252,8 +254,6 @@ impl View {
             self.scroll_page((self.scroll.0 + start.x - old.x, self.scroll.1 + start.y - old.y));
         }
         let (Some(styles), Some(layout)) = (&mut self.styles, &mut self.layout) else { return };
-        let auto = |s: &std::rc::Rc<lean_style::ComputedStyle>| s.rare.content_visibility == ContentVisibility::Auto;
-        self.leaves_out = styles.styles().iter().any(auto);
         if !self.leaves_out || layout.pending_viewport().is_some() {
             return;
         }
@@ -375,6 +375,22 @@ impl View {
             self.moved();
         }
         now
+    }
+
+    /// The focus has moved. Scripts that hear of it see the new styles already.
+    pub fn focus(&mut self, doc: &Document, to: Option<NodeId>) {
+        let visible = to.is_some_and(|n| self.shows_focus || takes_text(doc, n));
+        let changes = self.states.set_focused(doc, to, visible);
+        self.tell_states(changes);
+    }
+
+    /// The states of elements have changed while a script runs.
+    pub fn tell_states(&mut self, changes: Vec<StyleChange>) {
+        if !changes.is_empty() {
+            self.states_changed.extend(changes.iter().cloned());
+            self.states_told.extend(changes);
+            (self.style_version, self.layout_version) = (None, None);
+        }
     }
 
     fn note(&mut self, kind: &str, args: Vec<String>, nodes: Vec<NodeId>) {
@@ -689,12 +705,20 @@ impl JsHost for LiveHost {
         self.ask(dom, |p| p.bounds(node))
     }
 
-    fn focus_changed(&mut self, _: &DomView, element: Option<NodeId>) {
-        self.view.borrow_mut().messages.push(Message {
+    fn focus_changed(&mut self, dom: &DomView, element: Option<NodeId>) {
+        let v = &mut *self.view.borrow_mut();
+        v.focus(dom.document, element);
+        v.messages.push(Message {
             kind: "focus".into(),
             args: Vec::new(),
             nodes: element.into_iter().collect(),
         });
+    }
+
+    fn top_layer_changed(&mut self, _: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        let v = &mut *self.view.borrow_mut();
+        let changes = v.states.set_top_layer(&raised(top));
+        v.tell_states(changes);
     }
 
     fn observes_layout(&mut self) -> bool {

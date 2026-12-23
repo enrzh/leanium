@@ -155,7 +155,7 @@ impl Command {
     pub(crate) fn is_activation(&self) -> bool {
         match self {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
-            Command::Key { key, down, .. } => *down && *key != Key::Escape,
+            Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
             Command::Compose { .. } => true,
             _ => false,
         }
@@ -1052,6 +1052,8 @@ impl<'a> PageSession<'a> {
             shown: (false, false),
             touched: None,
             states_changed: Vec::new(),
+            states_told: Vec::new(),
+            shows_focus: true,
             arrived: Vec::new(),
             fonts,
             images: Images {
@@ -2031,6 +2033,7 @@ impl<'a> PageSession<'a> {
             self.follow_security();
             self.follow_opening();
             self.absorb(mutations);
+            self.pending.changes.append(&mut self.view.borrow_mut().states_told);
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();
                 (std::mem::take(&mut v.messages), std::mem::take(&mut v.console))
