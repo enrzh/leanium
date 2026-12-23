@@ -168,7 +168,10 @@ impl PageLoader {
         };
         services.borrow_mut().canvas_fonts.waits = true;
         if let Until::Console(text) = &opts.scripts.until {
-            services.borrow_mut().last_words = Some(text.clone());
+            let services = &mut *services.borrow_mut();
+            services.last_words = Some(text.clone());
+            // Test suites take it that their fonts are installed.
+            services.asks_for_fonts = true;
         }
         let (mut loading, mut document) = Loading::new(start, incoming, head.charset, false);
         let patience = Duration::from_millis(50);
@@ -286,9 +289,9 @@ impl PageLoader {
 
         // Images.
         let t = Instant::now();
-        let pictures = {
+        let (pictures, mut tried) = {
             let services = &mut *services.borrow_mut();
-            (services.canvases.clone(), std::mem::take(&mut services.pictures.by_url))
+            ((services.canvases.clone(), std::mem::take(&mut services.pictures.by_url)), std::mem::take(&mut services.tried))
         };
         let images: LoadedImages = load_images(
             &self.client,
@@ -303,6 +306,7 @@ impl PageLoader {
             &mut fonts,
             &mut errors,
             pictures,
+            &mut tried,
         );
         timings.fetch_images = t.elapsed();
         timings.to_first_paint_ready = started.elapsed();

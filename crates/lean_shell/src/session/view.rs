@@ -19,7 +19,7 @@ use lean_style::{
 
 use super::glide::Glides;
 use crate::canvas::{self, SharedCanvases};
-use crate::computed::computed_value;
+use crate::computed::{computed_value, tracks};
 use crate::frames::{Whom, TOP};
 use crate::incremental::Look;
 use crate::page::LoadedImage;
@@ -729,7 +729,15 @@ impl JsHost for LiveHost {
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
         let sized = matches!(property, "width" | "height");
-        self.update(dom, sized);
+        let tracks = tracks(property);
+        self.update(dom, sized || tracks.is_some());
+        if let Some(rows) = tracks {
+            let view = self.view.borrow();
+            let value = view.layout.as_ref().and_then(|l| l.grid_template(node, rows, &mut view.index.borrow_mut()));
+            if value.is_some() {
+                return value;
+            }
+        }
         let border_box = if sized {
             self.view.borrow().look(dom.document, |p| p.size(node)).flatten()
         } else {

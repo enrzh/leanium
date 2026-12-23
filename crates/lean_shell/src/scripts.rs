@@ -759,7 +759,9 @@ impl Driver {
     /// Before script runs that may draw text on a canvas.
     fn know_fonts(&self, source: Option<&str>) {
         let used = {
-            let known = &mut self.services.borrow_mut().canvas_fonts;
+            let services = &mut *self.services.borrow_mut();
+            services.asks_for_fonts |= source.is_some_and(|s| s.contains("document.fonts"));
+            let known = &mut services.canvas_fonts;
             known.used |= known.waits && source.is_some_and(|s| s.contains("getContext"));
             known.waits && known.used
         };
@@ -1238,6 +1240,9 @@ impl Driver {
 
     /// Tells the element about its picture.
     fn picture_arrived(&mut self, node: NodeId, url: &str, image: Option<LoadedImage>) {
+        if image.is_some() {
+            self.services.borrow_mut().show_picture(node);
+        }
         if self.services.borrow_mut().pictures.arrived(node, url, image) {
             self.answers.push_back(Answer::Picture(node, image.is_some()));
         }
@@ -1360,6 +1365,7 @@ impl Driver {
         while self.pending_before_load() && !self.left.is_zero() {
             self.turn(None);
         }
+        self.services.borrow_mut().is_loaded = true;
         self.enter(|js| {
             js.fire_load();
             Ok(())
@@ -1477,7 +1483,7 @@ impl Driver {
         self.loading.as_ref().is_some_and(Loading::is_busy)
             || self.services.borrow().pictures.is_waiting()
             || self.services.borrow().frames.is_loading()
-            || self.answers.iter().any(|a| matches!(a, Answer::Frame(_)))
+            || self.answers.iter().any(|a| matches!(a, Answer::Frame(_) | Answer::Picture(..)))
             || self.orders.in_flight > 0
             && (self.blocking > 0 || !self.inserted_modules.is_empty() || self.scripts.iter().any(waiting))
     }
@@ -1596,7 +1602,8 @@ impl Driver {
                 return;
             }
             let Some(styles) = &services.boxes.styles else { return };
-            let jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, &opts);
+            let mut jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, &opts);
+            jobs.retain(|j| !services.tried.urls.contains(j.1.request.url.as_str()));
             crate::warm::send_late(jobs, &orders.client, &orders.budget, page, &opts);
         });
     }

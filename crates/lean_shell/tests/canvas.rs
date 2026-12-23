@@ -334,3 +334,43 @@ fn a_live_canvas_fetches_its_font() {
     let count = |path: &str| hits.get(path).copied().unwrap_or(0);
     assert_eq!((count("/web.ttf"), count("/drawn.ttf"), count("/other.ttf")), (1, 1, 0));
 }
+
+/// After `load`, or if it waits for `document.fonts`, script measures with the
+/// pictures and fonts of the page, each fetched once.
+#[test]
+fn script_measures_what_is_shown() {
+    let Ok(impact) = std::fs::read("/System/Library/Fonts/Supplemental/Impact.ttf") else { return };
+    let head = "<!doctype html><link rel=preload as=image href=a.png><style>@font-face{font-family:Web;src:url(web.ttf)}@font-face{font-family:Lost;src:url(gone.ttf)}
+        @font-face{font-family:Unused;src:url(unused.ttf)}span{font:40px serif;display:inline-block}.w{font-family:Web}.l{font-family:Lost,Web}</style>
+        <span id=a>Wide word</span><span id=b class=w>Wide word</span><span id=l class=l>Wide word</span><br>
+        <img id=i src=a.png><img id=s src=b.png width=5 height=6><img id=g src=gone.png><img loading=lazy src=c.png><p>-</p>
+        <script>const out = [], w = (id) => document.getElementById(id).offsetWidth,
+        look = () => out.push(w('a') == w('b'), w('b') == w('l'), w('i'), w('s')), say = () => document.querySelector('p').textContent = out;";
+    let routes = || {
+        let font = "Content-Type: font/ttf";
+        vec![
+            ("/web.ttf", font, impact.clone()),
+            ("/unused.ttf", font, impact.clone()),
+            ("/a.png", PNG, png(30, 20, [255, 0, 0])),
+            ("/b.png", PNG, png(30, 20, [255, 0, 0])),
+            ("/c.png", PNG, png(30, 20, [255, 0, 0])),
+            ("/d.png", PNG, png(44, 20, [255, 0, 0])),
+        ]
+    };
+    for (script, want) in [
+        ("look(); onload = () => { look(); say() }", "true,true,0,5,false,true,30,5"),
+        ("document.fonts.ready.then(() => { look(); say() })", "false,true,0,5"),
+        // Also what comes later.
+        (
+            "onload = () => { look(); i.src = 'd.png'; look(); const n = new Image; n.id = 'n'; n.src = 'a.png'; document.body.append(n);
+              out.push(w('n')); a.className = 'w'; out.push(w('a') == w('b')); say() }",
+            "false,true,30,5,false,true,44,5,30,true",
+        ),
+    ] {
+        let s = shot(&format!("{head}{script}</script>"), routes());
+        assert_eq!(s.text(), want, "{script}");
+        let hits = ["/web.ttf", "/gone.ttf", "/unused.ttf", "/a.png", "/b.png", "/gone.png"].map(|p| s.hits(p));
+        assert_eq!(hits, [1, 1, 0, 1, 1, 1], "{script}");
+        assert_eq!(s.page.errors.len(), 2, "{:?}", s.page.errors);
+    }
+}
