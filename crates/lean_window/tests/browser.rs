@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use lean_net::{OnLocked, Profile, ProfileOptions};
 use lean_window::input::{parse_key, Mods};
+use lean_window::recover::Wake;
 use lean_window::ui::HEIGHT;
 use lean_window::{Browser, Options, TabState};
 
@@ -1533,4 +1534,58 @@ fn a_page_does_not_stop_the_user_from_leaving() {
     // A page may change its own mind.
     t.b.navigate(&format!("{origin}/alone"), Instant::now());
     t.until("the other page", |b| b.title() == "/other");
+}
+
+/// What a page can do about the tabs that come back after a crash.
+#[test]
+fn saved_tabs_keep_their_limits() {
+    let origin = serve(&[
+        ("/confined", "<iframe src=link sandbox=allow-popups style='border:0;width:300px;height:200px'></iframe>"),
+        ("/free", "<iframe src=link sandbox='allow-popups allow-popups-to-escape-sandbox' style='border:0;width:300px;height:200px'></iframe>"),
+        ("/link", "<a href=two target=_blank style='display:block;height:100px'>open</a>"),
+        ("/two", LONG),
+    ]);
+    let mut t = Bench::new(1.0);
+    for (page, tabs) in [("/confined", 1), ("/free", 2)] {
+        t.open(&format!("{origin}{page}"));
+        t.click(20.0, HEIGHT + 20.0);
+        t.until("a second tab", |b| b.tab_count().0 == 2);
+        t.b.select_tab(1, Instant::now());
+        t.until("its page", |b| b.title() == "/two");
+        t.settle();
+        t.b.scroll_to(700.0, Instant::now());
+        t.settle();
+        let saved = t.b.saved();
+        assert_eq!(saved.tabs.len(), tabs, "{page}: without its sandbox the tab must not come back");
+        assert_eq!(saved.tabs[0].led, None);
+        if let Some(two) = saved.tabs.get(1) {
+            assert!(two.led.is_some(), "a page has led to it");
+            assert_eq!((saved.active, two.scroll), (1, (0.0, 700.0)));
+
+            // The other window, where nothing is loaded that is not looked at.
+            let mut again = Bench::with(Options { saved: saved.clone(), ..Options::default() }, 1.0);
+            again.settle();
+            assert_eq!((again.b.title().to_owned(), again.y()), ("/two".into(), 700.0));
+            assert_eq!(again.b.tab_memory()[0].state, TabState::Discarded);
+            assert_eq!(again.b.saved().tabs[1].led, two.led, "that is not forgotten");
+        }
+        t.b.close_tab(1, Instant::now());
+    }
+
+    // One that has to be asked for does not load by itself.
+    let mut saved = t.b.saved();
+    saved.tabs[0].wake = Wake::Guilty;
+    let mut again = Bench::with(Options { saved, ..Options::default() }, 1.0);
+    again.frame();
+    std::thread::sleep(Duration::from_millis(300));
+    again.frame();
+    assert!(!again.b.loading() && again.b.address().ends_with("/free"));
+    let dark = again.pixels.iter().filter(|p| *p & 0xff_ffff < 0x40_4040).count();
+    assert!(dark > 1000, "there is a note: {dark}");
+    assert_eq!(again.b.saved().tabs[0].wake, Wake::Guilty);
+    again.click(300.0, HEIGHT + 100.0);
+    assert!(again.b.loading());
+    again.settle();
+    assert_eq!(again.b.title(), "/free");
+    assert_eq!(again.b.saved().tabs[0].wake, Wake::Shown);
 }
