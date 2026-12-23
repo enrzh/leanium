@@ -262,3 +262,28 @@ fn dropping_the_client_with_open_connections_is_clean() {
     s.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
     let _ = s.read(&mut [0]);
 }
+
+#[test]
+fn uploads_are_streamed_and_fall_back_only_when_repeatable() {
+    let o = start(Opts::default());
+    let c = knowing(&o);
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+    let post = |path: &str, body| {
+        let mut r = Request::get(o.url(path));
+        r.method = "PUT".into();
+        r.body_stream = Some(body);
+        r
+    };
+    let d2 = data.clone();
+    let again = lean_net::UploadBody::from_opener(Some(3_000_000), move || Ok(Box::new(std::io::Cursor::new(d2.clone()))));
+    let f = c.fetch_detailed(&post("/echo", again.clone())).unwrap();
+    assert_eq!(f.protocol, NetProtocol::Http3);
+    assert!(f.response.body == data);
+    // The server gives the request back unprocessed: TCP gets the whole body.
+    let f = c.fetch_detailed(&post("/reject", again)).unwrap();
+    assert_ne!(f.protocol, NetProtocol::Http3);
+    let once = lean_net::UploadBody::from_reader(None, std::io::Cursor::new(data));
+    assert!(c.fetch(&post("/reject", once)).is_err());
+    let e = c.fetch(&post("/echo", lean_net::UploadBody::from_reader(Some(500_000), &b"short"[..]))).unwrap_err();
+    assert!(matches!(e, lean_net::NetError::Io(_)), "{e:?}");
+}

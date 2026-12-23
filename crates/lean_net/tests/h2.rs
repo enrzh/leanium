@@ -193,6 +193,19 @@ async fn serve_h2(
         tokio::spawn(async move {
             let (parts, mut body) = req.into_parts();
             let mut data = Vec::new();
+            if parts.uri.path() == "/early" {
+                // Refuses without reading, and keeps the stream open for a while.
+                let resp = http::Response::builder().status(413).body(()).unwrap();
+                if let Ok(mut s) = respond.send_response(resp, false) {
+                    let _ = s.send_data(Bytes::from_static(b"too big"), true);
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                return;
+            }
+            if parts.uri.path() == "/deaf" {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                return;
+            }
             while let Some(chunk) = body.data().await {
                 let Ok(chunk) = chunk else { return };
                 let _ = body.flow_control().release_capacity(chunk.len());
@@ -948,4 +961,100 @@ fn a_preconnected_tls_http1_connection_survives_the_session_tickets_that_follow_
     // A used connection that the server closed is still found out.
     assert_eq!(c.fetch(&Request::get(srv.url("/"))).unwrap().body, b"hello");
     assert_eq!(srv.accepted.load(Ordering::SeqCst), 2);
+}
+
+fn upload(url: String, body: lean_net::UploadBody) -> Request {
+    let mut r = Request::get(url);
+    r.method = "POST".into();
+    r.body_stream = Some(body);
+    r
+}
+
+#[test]
+fn h2_uploads_are_streamed_repeated_and_cut_short() {
+    use lean_net::UploadBody;
+    let mut cfg = Config::h2(|s| Reply::ok(format!("{} {:?} {}", s.body.len(), header(s, "content-length"), s.body == pattern(s.body.len())).as_bytes()));
+    cfg.refuse_first = AtomicUsize::new(1);
+    let srv = start(cfg);
+    let c = srv.client();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let o2 = opens.clone();
+    let body = UploadBody::from_opener(Some(3_000_000), move || {
+        o2.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(std::io::Cursor::new(pattern(3_000_000))))
+    });
+    let text = |r: &Request| String::from_utf8(c.fetch(r).unwrap().body).unwrap();
+    // The first stream is refused; the body is read again for the second.
+    assert_eq!(text(&upload(srv.url("/a"), body)), "3000000 Some(\"3000000\") true");
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    assert_eq!(text(&upload(srv.url("/a"), UploadBody::from_reader(None, std::io::Cursor::new(pattern(100_000))))), "100000 None true");
+    assert_eq!(text(&upload(srv.url("/a"), UploadBody::from_reader(None, std::io::empty()))), "0 None true");
+
+    // An early refusal ends an endless upload; its body is still read.
+    let began = Instant::now();
+    let r = c.fetch(&upload(srv.url("/early"), UploadBody::from_reader(None, std::io::repeat(1)))).unwrap();
+    assert_eq!((r.status, r.body.as_slice()), (413, &b"too big"[..]));
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    let e = c.fetch(&upload(srv.url("/a"), UploadBody::from_reader(Some(500_000), &b"short"[..]))).unwrap_err();
+    assert!(matches!(&e, NetError::Io(m) if m.contains("shorter")), "{e:?}");
+    // None of that hurt the connection.
+    assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn h2_uploads_wait_for_the_server_with_bounded_memory_and_can_be_cancelled() {
+    use lean_net::{CancelHandle, UploadBody};
+    let srv = start(Config::h2(|_| Reply::ok(b"")));
+    let c = srv.client_with(ClientConfig { read_timeout: Some(Duration::from_millis(600)), ..ClientConfig::default() });
+    let read = Arc::new(AtomicUsize::new(0));
+    let endless = || {
+        let read = read.clone();
+        UploadBody::from_reader(None, std::io::repeat(1)).on_progress(move |n, _| read.store(n as usize, Ordering::SeqCst))
+    };
+    let began = Instant::now();
+    assert_eq!(c.fetch(&upload(srv.url("/deaf"), endless())).unwrap_err(), NetError::Timeout);
+    assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+    // The window (64 KiB) and a few pieces on the way.
+    assert!(read.load(Ordering::SeqCst) <= 65_535 + 5 * 32 * 1024, "{}", read.load(Ordering::SeqCst));
+
+    let c = srv.client();
+    let handle = CancelHandle::new();
+    let mut r = upload(srv.url("/deaf"), endless());
+    r.cancel = Some(handle.clone());
+    let t = std::thread::spawn(move || (c.fetch(&r).unwrap_err(), Instant::now()));
+    std::thread::sleep(Duration::from_millis(300));
+    let at = Instant::now();
+    handle.cancel();
+    let (e, ended) = t.join().unwrap();
+    assert_eq!(e, NetError::Cancelled);
+    assert!(ended - at < Duration::from_millis(500));
+}
+
+#[test]
+fn h2_downloads_notice_a_short_body_and_resume() {
+    use lean_net::{Download, NetError};
+    let srv = start(Config::h2(|s| {
+        let body = pattern(300_000);
+        let h = |k: &str, v: String| (k.to_string(), v);
+        match header(s, "range") {
+            Some(r) => {
+                let from: usize = r["bytes=".len()..r.len() - 1].parse().unwrap();
+                Reply { status: 206, headers: vec![h("content-range", format!("bytes {from}-299999/300000")), h("etag", "\"a\"".into())], body: body[from..].to_vec(), delay: Duration::ZERO }
+            }
+            // Announces more than it sends.
+            None => Reply { status: 200, headers: vec![h("content-length", "300000".into()), h("etag", "\"a\"".into())], body: body[..100_000].to_vec(), delay: Duration::ZERO },
+        }
+    }));
+    let c = srv.client();
+    let path = std::env::temp_dir().join(format!("lean-h2-download-{}", std::process::id()));
+    let mut d = Download { request: Request::get(srv.url("/f")), path: path.clone(), resume: None };
+    let e = c.download(&d, |_| true).unwrap_err();
+    assert_ne!(e.error, NetError::Cancelled);
+    let at = e.resume.unwrap();
+    assert!(at.received > 0 && at.received <= 100_000);
+    d.resume = Some(at);
+    let done = c.download(&d, |_| true).unwrap();
+    assert!(done.resumed && done.bytes == 300_000);
+    assert_eq!(std::fs::read(&path).unwrap(), pattern(300_000));
+    std::fs::remove_file(path).unwrap();
 }

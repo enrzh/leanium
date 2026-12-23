@@ -479,6 +479,13 @@ impl Transport for LeanTcpTransport {
         // On a TLS connection the handshake writes too; whether a request was sent is known to
         // the TLS layer (`LeanTlsTransport::used`), which says so through `strict_idle`.
         self.used |= !self.tls_inside;
+        if crate::ctl::active() {
+            // A big body can block here for as long as a response can.
+            crate::ctl::watch_socket(&self.stream, &mut self.watched_by);
+            if crate::ctl::cancelled() {
+                return Err(cancelled_io());
+            }
+        }
         let output = &self.buffers.output()[..amount];
         match (&self.stream).write_all(output) {
             Ok(()) => Ok(()),

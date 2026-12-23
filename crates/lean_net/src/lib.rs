@@ -160,8 +160,8 @@
 //!
 //! Not done: connection coalescing across hosts, PING keep-alive (idle connections are closed
 //! after [`ClientConfig::h2_idle_timeout`] instead; a connection that dies silently is found out on
-//! the next request and retried), h2c (prior knowledge over plain http), request bodies streamed
-//! from a reader (bodies are byte vectors), server push (disabled), trailers (ignored), 0-RTT.
+//! the next request and retried), h2c (prior knowledge over plain http),
+//! server push (disabled), trailers (ignored), 0-RTT.
 //! With an HTTP proxy configured HTTP/2 is off.
 //!
 //! ## What it costs and gains (live, 2026-12-22; `examples/h2.txt`, `netprobe pages`)
@@ -203,6 +203,21 @@
 //! the spread, and `h3` is at version 0.0.8. So: leave it off until a measurement on real networks
 //! says otherwise.
 //!
+//! # Downloads and uploads
+//!
+//! [`Client::download`] writes a response to a file with progress and cancelling. When it is cut
+//! off, [`DownloadFailed::resume`] says where to go on; the next attempt sends `Range` with
+//! `If-Range`, and starts again if the server has another version or its answer does not fit. A
+//! navigation decides on the way: [`Client::fetch_streaming_sized`], [`compute_mime`] over the first
+//! [`SNIFF_LENGTH`] bytes, [`is_download`], then [`DownloadFile`] for the rest.
+//! [`suggested_file_name`] and [`create_unique`] make names that cannot leave their directory.
+//! Marking the file as downloaded (quarantine) is left to the caller.
+//!
+//! [`Request::body_stream`] sends a body from a file or reader without holding it: HTTP/1.1 reads
+//! into its output buffer, HTTP/2 and HTTP/3 have at most five pieces of 32 KiB on the way besides
+//! the window. [`MultipartForm`] encodes `multipart/form-data` the same way. A body that can be
+//! opened again is sent again after 307, 308 and safe retries.
+//!
 //! # Persistent profile ([`Profile`])
 //!
 //! [`Profile::open`] (or [`Profile::ephemeral`]) gives a client state that survives restarts:
@@ -241,7 +256,9 @@ mod ctl;
 mod cookies;
 mod data;
 mod decode;
+mod download;
 mod error;
+mod filename;
 mod h2conn;
 mod h2guard;
 #[cfg(feature = "http3")]
@@ -250,7 +267,9 @@ mod h3conn;
 mod h3guard;
 mod mime;
 mod profile;
+mod sniff;
 mod timing;
+mod upload;
 mod ws;
 
 pub use address::{AddressPolicy, AddressSpace};
@@ -258,8 +277,12 @@ pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientC
 pub use conn::{NetStats, TestResolver};
 pub use ctl::{CancelHandle, EarlyHints};
 pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, CookiePartition, MemoryCookieJar, SameSite};
+pub use download::{Download, DownloadFailed, DownloadFile, DownloadProgress, Downloaded, ResumePoint};
 pub use error::NetError;
+pub use filename::{create_unique, parse_content_disposition, safe_file_name, suggested_file_name, ContentDisposition};
 pub use mime::{parse_content_type, sniff_mime};
+pub use sniff::{compute_mime, is_download, SNIFF_LENGTH};
 pub use timing::{ResourceTiming, Span};
+pub use upload::{MultipartForm, UploadBody};
 pub use ws::{WebSocket, WsCloseError, WsEvent, WsFlushed, WsLimits, WsRequest, WsSendError, WsState, WsWake};
 pub use profile::{BlobLimits, BlobUsage, ClearWhat, DiskUsage, OnLocked, Profile, ProfileError, ProfileMode, ProfileOptions, ProfileStats};

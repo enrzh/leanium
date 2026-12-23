@@ -54,6 +54,7 @@ use ureq::http::Uri;
 use crate::address::{AddressPolicy, AddressSpace, Spaces};
 use crate::conn::{add, lock, micros, CachingResolver, ConnPermit, Counters, Dialed, LeanTls, Limits};
 use crate::timing::{Marks, Span};
+use crate::upload::UploadBody;
 use crate::NetError;
 
 /// How long an `http/1.1` verdict about an origin is trusted before probing for h2 again.
@@ -111,6 +112,8 @@ pub(crate) struct H2Request {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    /// Replaces `body`; read on the caller's thread ([`Msg::WantBody`]).
+    pub upload: Option<UploadBody>,
     /// Overall deadline of the fetch.
     pub deadline: Option<Instant>,
     /// Longest wait for the next chunk of the response (a stalled server).
@@ -148,7 +151,12 @@ pub(crate) struct Head {
     pub flow: Option<h2::FlowControl>,
 }
 
+/// The pieces of a streamed request body on their way to the runtime thread.
+pub(crate) type BodyFeed = tokio::sync::mpsc::Receiver<Result<Bytes, NetError>>;
+
 pub(crate) enum Msg {
+    /// The request is out; send its body here.
+    WantBody(tokio::sync::mpsc::Sender<Result<Bytes, NetError>>),
     /// Boxed: a channel allocates room for 31 messages at a time, and there is one head.
     Head(Box<Head>),
     /// A chunk, and whether its window was already given back (see `HIGH_WATER`).
@@ -222,6 +230,19 @@ pub(crate) struct ReqCmd {
 }
 
 impl ReqCmd {
+    /// Asks the caller for the body, if there is one to be streamed.
+    pub(crate) fn feed(&self) -> Option<BodyFeed> {
+        self.req.upload.as_ref()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let _ = self.tx.send(Msg::WantBody(tx));
+        Some(rx)
+    }
+
+    /// Whether the body is there for another attempt.
+    pub(crate) fn repeatable(&self) -> bool {
+        self.req.upload.as_ref().is_none_or(UploadBody::available)
+    }
+
     fn dead(&self) -> bool {
         self.cancel.is_set() || self.req.deadline.is_some_and(|d| Instant::now() >= d)
     }
@@ -318,7 +339,7 @@ impl Read for H2Body {
                     self.done = true;
                     return Err(io::Error::other(e));
                 }
-                Ok(Msg::Head(_) | Msg::Fallback) => {
+                Ok(Msg::Head(_) | Msg::Fallback | Msg::WantBody(_)) => {
                     self.done = true;
                     return Err(io::Error::other(NetError::Protocol("unexpected message in h2 body".into())));
                 }
@@ -467,10 +488,9 @@ impl H2Manager {
         let guard = CancelOnDrop(cancel.clone());
         let (deadline, read_timeout) = (req.deadline, req.read_timeout);
         // Connect, handshake and the server's think time all happen before the head arrives.
-        let head_limit = earliest(
-            deadline,
-            Some(Instant::now() + self.env.connect_timeout.unwrap_or(Duration::from_secs(30)) + read_timeout.unwrap_or(Duration::from_secs(60 * 60))),
-        );
+        let think = read_timeout.unwrap_or(Duration::from_secs(60 * 60));
+        let mut head_limit = earliest(deadline, Some(Instant::now() + self.env.connect_timeout.unwrap_or(Duration::from_secs(30)) + think));
+        let upload = req.upload.clone();
         let (cancel2, tx2) = (guard.0.clone(), tx.clone());
         crate::ctl::on_cancel(move || {
             // Stops the stream on the runtime, and wakes a reader blocked on the channel.
@@ -479,7 +499,28 @@ impl H2Manager {
         });
         let cmd = ReqCmd { hints: crate::ctl::hints(), req, target: target.clone(), tx, cancel, tries: 0, waited: false };
         submit(cmd);
-        match wait_for(&rx, head_limit) {
+        let msg = loop {
+            match (wait_for(&rx, head_limit), &upload) {
+                (Ok(Msg::WantBody(tx)), Some(u)) => {
+                    let mut body = u.open()?;
+                    // Ends early if the runtime no longer wants it; the next message says why.
+                    while let Some(piece) = body.piece().transpose() {
+                        let failed = piece.is_err();
+                        if tx.blocking_send(piece).is_err() || failed {
+                            break;
+                        }
+                        // One piece waits no longer than `patience`; many could.
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Err(NetError::Timeout);
+                        }
+                    }
+                    drop(tx);
+                    head_limit = earliest(deadline, Some(Instant::now() + think));
+                }
+                (m, _) => break m,
+            }
+        };
+        match msg {
             Ok(Msg::Head(h)) => Ok(H2Outcome::Response(H2Response {
                 status: h.status,
                 peer: (h.peer, self.env.spaces.of(h.peer)),
@@ -489,7 +530,7 @@ impl H2Manager {
             })),
             Ok(Msg::Fallback) => Ok(H2Outcome::Fallback),
             Ok(Msg::Fail(e)) => Err(e),
-            Ok(Msg::Data(..) | Msg::Done) => Err(NetError::Protocol("h2 body before head".into())),
+            Ok(Msg::Data(..) | Msg::Done | Msg::WantBody(_)) => Err(NetError::Protocol("h2 body before head".into())),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(NetError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(NetError::Connect("HTTP transport stopped".into())),
         }
@@ -670,8 +711,12 @@ pub(crate) fn build_request(r: &H2Request) -> Result<http::Request<()>, NetError
         let value = http::HeaderValue::from_bytes(v.as_bytes()).map_err(|_| bad("header value"))?;
         b = b.header(name, value);
     }
-    if !r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
-        b = b.header(http::header::CONTENT_LENGTH, r.body.len());
+    let len = match &r.upload {
+        Some(u) => u.len(),
+        None => (!r.body.is_empty() || matches!(r.method.as_str(), "POST" | "PUT" | "PATCH")).then_some(r.body.len() as u64),
+    };
+    if let Some(n) = len {
+        b = b.header(http::header::CONTENT_LENGTH, n);
     }
     b.body(()).map_err(|_| bad("request"))
 }
@@ -975,7 +1020,7 @@ impl Inner {
         if f.kill {
             self.kill_session(&cmd.target.key, id, f.goaway);
         }
-        let again = (f.retry_always || (f.retry_idempotent && idempotent(&cmd.req.method))) && cmd.tries + 1 < MAX_TRIES;
+        let again = (f.retry_always || (f.retry_idempotent && idempotent(&cmd.req.method))) && cmd.tries + 1 < MAX_TRIES && cmd.repeatable();
         if again {
             cmd.tries += 1;
             add(&self.env.counters.h2_retries, 1);
@@ -991,17 +1036,11 @@ impl Inner {
         let send = send.ready().await;
         let mut send = send.map_err(|e| Fail::before_send(&e))?;
         let req = build_request(&cmd.req).map_err(Fail::never)?;
-        let has_body = !cmd.req.body.is_empty();
+        let has_body = !cmd.req.body.is_empty() || cmd.req.upload.is_some();
         marks.request_start = Some(Instant::now());
-        let (resp, mut out) = send.send_request(req, !has_body).map_err(|e| Fail::at_send(&e))?;
-        if has_body {
-            send_body(&mut out, &cmd.req.body).await.map_err(|e| Fail::after_send(&e))?;
-        }
-        drop(out);
-        marks.request_sent = Some(Instant::now());
-        let mut resp = resp;
+        let (mut resp, mut out) = send.send_request(req, !has_body).map_err(|e| Fail::at_send(&e))?;
         let mut hinted = 0u8;
-        let resp = poll_fn(|cx| {
+        let mut poll_head = |cx: &mut std::task::Context<'_>| {
             // `103 Early Hints` (and other interim heads) come before the final one.
             if let Some(h) = &cmd.hints {
                 while let Poll::Ready(Some(Ok(info))) = resp.poll_informational(cx) {
@@ -1012,9 +1051,43 @@ impl Inner {
                 }
             }
             std::pin::Pin::new(&mut resp).poll(cx)
-        })
-        .await
-        .map_err(|e| Fail::after_send(&e))?;
+        };
+        let mut early = None;
+        if has_body {
+            let mut sending = pin!(async {
+                match cmd.feed() {
+                    Some(feed) => send_feed(&mut out, feed, cmd.req.read_timeout).await,
+                    None => send_body(&mut out, &cmd.req.body, true).await.map(drop).map_err(|e| Fail::after_send(&e)),
+                }
+            });
+            let sent = poll_fn(|cx| {
+                if early.is_none() {
+                    if let Poll::Ready(r) = poll_head(cx) {
+                        early = Some(r);
+                    }
+                }
+                // A refusal needs no more of the body. Any other early answer may go with a server
+                // that is still reading.
+                if matches!(&early, Some(Ok(r)) if r.status().as_u16() >= 400) {
+                    return Poll::Ready(Ok(()));
+                }
+                sending.as_mut().poll(cx)
+            })
+            .await;
+            match (sent, &early) {
+                (Err(_), Some(Ok(_))) | (Ok(()), _) => {}
+                (Err(f), _) => return Err(f),
+            }
+        }
+        marks.request_sent = Some(Instant::now());
+        let resp = match early {
+            Some(r) => r,
+            None => poll_fn(poll_head).await,
+        };
+        let resp = resp.map_err(|e| Fail::after_send(&e))?;
+        // Kept open for as long as the response is read: dropping it earlier would reset the
+        // stream if the body was not sent in full.
+        let _out = out;
         marks.first_byte = Some(Instant::now());
         let (parts, mut recv) = resp.into_parts();
         let headers = header_list(&parts.headers, usize::MAX);
@@ -1052,23 +1125,47 @@ impl Inner {
     }
 }
 
-/// Send a request body with flow control: wait for window, send what fits.
-async fn send_body(out: &mut h2::SendStream<Bytes>, body: &Bytes) -> Result<(), h2::Error> {
+/// Send a request body with flow control: wait for window, send what fits. `false`: the server
+/// wants no more of it.
+async fn send_body(out: &mut h2::SendStream<Bytes>, body: &Bytes, end: bool) -> Result<bool, h2::Error> {
     let mut sent = 0;
     while sent < body.len() {
         out.reserve_capacity(body.len() - sent);
         let cap = match poll_fn(|cx| out.poll_capacity(cx)).await {
             Some(Ok(c)) => c,
             Some(Err(e)) => return Err(e),
-            None => return Err(h2::Reason::CANCEL.into()),
+            // The server ended the stream. Why, and whether it has answered (RFC 9113 section 8.1
+            // allows that before the body is complete), comes out of the response.
+            None => return Ok(false),
         };
         if cap == 0 {
             continue;
         }
         let n = cap.min(body.len() - sent);
-        let last = sent + n == body.len();
+        let last = end && sent + n == body.len();
         out.send_data(body.slice(sent..sent + n), last)?;
         sent += n;
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Sends a streamed body as its pieces come. `patience`: longest wait for the server to take one.
+async fn send_feed(out: &mut h2::SendStream<Bytes>, mut feed: BodyFeed, patience: Option<Duration>) -> Result<(), Fail> {
+    while let Some(piece) = feed.recv().await {
+        let piece = match piece {
+            Ok(p) => p,
+            Err(e) => {
+                out.send_reset(h2::Reason::CANCEL);
+                return Err(Fail::never(e));
+            }
+        };
+        let sent = match patience {
+            Some(d) => tokio::time::timeout(d, send_body(out, &piece, false)).await.map_err(|_| Fail::never(NetError::Timeout))?,
+            None => send_body(out, &piece, false).await,
+        };
+        if !sent.map_err(|e| Fail::after_send(&e))? {
+            return Ok(());
+        }
+    }
+    out.send_data(Bytes::new(), true).map_err(|e| Fail::after_send(&e))
 }

@@ -20,6 +20,7 @@ use crate::h2conn::{H2Body, H2Outcome, H2Request, H2Response};
 use crate::body::{Stored, CHUNK};
 use crate::decode::{read_chunks, wrap_decoders, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
+use crate::upload::UploadBody;
 use crate::timing::{Marks, Recorder, ResourceTiming, Timer};
 use crate::NetError;
 
@@ -299,6 +300,10 @@ pub struct Request {
     /// Addresses the request may contact. Default: all. A response that is refused for this
     /// is a [`NetError::Blocked`], and the address was not contacted.
     pub addresses: AddressPolicy,
+    /// A request body that is read while it is sent, for uploads that should not be held in memory;
+    /// it replaces `body`. The total timeout covers the sending too, so give a large upload an
+    /// [`idle_timeout`](Self::idle_timeout) (then there is no total one).
+    pub body_stream: Option<UploadBody>,
     /// The page the request belongs to, for the cookie jar. Default (`None`): ordinary cookies as
     /// ever, and `Partitioned` ones under the top-level site that `cache_partition` begins with.
     /// Use [`CookiePartition::top_level`] to navigate the page itself and
@@ -400,6 +405,7 @@ impl Request {
             redirects: RedirectMode::Follow,
             cookies: RequestCookies::Send(CookieContext::SameSite),
             addresses: AddressPolicy::Any,
+            body_stream: None,
             cookie_partition: None,
             cache_partition: None,
             cache_mode: CacheMode::Default,
@@ -682,6 +688,13 @@ struct H3Route<'a> {
 /// Status, headers, body and protocol of a response, from either transport.
 type WireHead = (u16, Vec<(String, String)>, WireBody, NetProtocol);
 
+/// The body of a request.
+#[derive(Clone, Copy)]
+enum HopBody<'a> {
+    Bytes(&'a [u8]),
+    Stream(&'a UploadBody),
+}
+
 /// The body of a response before decoding, from either transport.
 enum WireBody {
     Ureq(ureq::Body),
@@ -726,6 +739,7 @@ impl Client {
             .timeout_send_request(config.read_timeout)
             .timeout_recv_response(config.read_timeout)
             .timeout_per_read(config.read_timeout)
+            .timeout_per_write(config.read_timeout)
             .max_response_header_size(MAX_RESPONSE_HEAD)
             // `ureq` keeps no idle connections: it drops every connection it is done with, and
             // `conn::Tracked` hands the reusable ones to the client's own idle pool (counted
@@ -1040,6 +1054,21 @@ impl Client {
         self.fetch_into(req, &mut Sink { head: &mut |r, space, _| on_head(r, space), data: &mut on_data })
     }
 
+    /// [`fetch_streaming`](Self::fetch_streaming) that also tells `on_head` how long the body will
+    /// be, if the server said so and it is not compressed (for a progress display).
+    pub fn fetch_streaming_sized(
+        &self,
+        req: &Request,
+        mut on_head: impl FnMut(&Response, Option<AddressSpace>, Option<u64>) -> bool,
+        mut on_data: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Fetched, NetError> {
+        self.fetch_into(req, &mut Sink { head: &mut |r, space, n| on_head(r, space, (n > 0).then_some(n as u64)), data: &mut on_data })
+    }
+
+    pub(crate) fn read_timeout(&self) -> Option<Duration> {
+        self.config.read_timeout
+    }
+
     fn fetch_into(&self, req: &Request, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {
         if req.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(NetError::Cancelled);
@@ -1280,6 +1309,7 @@ impl Client {
         let method = req.method.to_ascii_uppercase();
         let cacheable_req = method == "GET"
             && req.body.is_empty()
+            && req.body_stream.is_none()
             && !req.headers.iter().any(|(k, _)| {
                 ["authorization", "range", "cookie", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"]
                     .iter()
@@ -1358,7 +1388,10 @@ impl Client {
 
         let mut url = start.clone();
         let mut method = method;
-        let mut body: Vec<u8> = req.body.clone();
+        let mut body = match &req.body_stream {
+            Some(u) => HopBody::Stream(u),
+            None => HopBody::Bytes(&req.body),
+        };
         let mut headers: Vec<(String, String)> = req.headers.clone();
         let mut redirects = 0usize;
         // A URL that comes up a third time in a chain is a loop; the plain count (20) would take 20
@@ -1383,7 +1416,7 @@ impl Client {
             if let (true, Some(v)) = (conditional, &stale) {
                 hop_headers.extend(v.request_headers());
             }
-            let mut hop = self.open_hop(req, &url, &method, &hop_headers, &body, hop_timeout, deadline, limit)?;
+            let mut hop = self.open_hop(req, &url, &method, &hop_headers, body, hop_timeout, deadline, limit)?;
             wire_bytes += hop.wire_bytes;
             protocol = hop.protocol;
             timer.hop(hop.marks);
@@ -1451,7 +1484,7 @@ impl Client {
                         || (matches!(status, 301 | 302) && method == "POST");
                     if to_get {
                         method = "GET".into();
-                        body.clear();
+                        body = HopBody::Bytes(&[]);
                         headers.retain(|(k, _)| {
                             !(k.eq_ignore_ascii_case("content-type")
                                 || k.eq_ignore_ascii_case("content-length")
@@ -1552,7 +1585,7 @@ impl Client {
         url: &Url,
         method: &str,
         extra: &[(String, String)],
-        body: &[u8],
+        body: HopBody<'_>,
         timeout: Option<Duration>,
         deadline: Option<Instant>,
         limit: usize,
@@ -1563,6 +1596,9 @@ impl Client {
         // Request headers, shared by both transports.
         let has = |name: &str| extra.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
         let mut all: Vec<(String, String)> = extra.to_vec();
+        if matches!(body, HopBody::Stream(_)) {
+            all.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length") && !k.eq_ignore_ascii_case("transfer-encoding"));
+        }
         if !has("user-agent") {
             all.push(("User-Agent".into(), self.config.user_agent.clone()));
         }
@@ -1608,7 +1644,7 @@ impl Client {
         // Declared before everything that owns the connection, so that on every path it is
         // released after all of them.
         let mut slot: Option<GateGuard<'_>> = None;
-        let h2_request = |body: &[u8]| {
+        let h2_request = || {
             let mut h2_headers = all.clone();
             if let (Some(p), false) = (fetch.priority.header_value(), has("priority")) {
                 h2_headers.push(("priority".into(), p.into()));
@@ -1618,7 +1654,14 @@ impl Client {
                 url: url.as_str().to_string(),
                 headers: h2_headers,
                 urgency: fetch.priority.urgency(),
-                body: bytes::Bytes::copy_from_slice(body),
+                body: match body {
+                    HopBody::Bytes(b) => bytes::Bytes::copy_from_slice(b),
+                    HopBody::Stream(_) => bytes::Bytes::new(),
+                },
+                upload: match body {
+                    HopBody::Bytes(_) => None,
+                    HopBody::Stream(u) => Some(u.clone()),
+                },
                 deadline: deadline.or_else(|| timeout.map(|t| Instant::now() + t)),
                 read_timeout: self.config.read_timeout,
                 policy: fetch.addresses,
@@ -1639,7 +1682,7 @@ impl Client {
         #[cfg(feature = "http3")]
         if let Some(r) = self.h3_route(uri.as_ref(), fetch.cache_partition.as_deref()) {
             if let Some(lease) = r.h3.lease(r.rt, &r.target, r.port, fetch.addresses, r.h2.live(&r.target.key)) {
-                match r.h2.exchange(&r.target, h2_request(body), |cmd| r.h3.send(r.rt, lease, cmd))? {
+                match r.h2.exchange(&r.target, h2_request(), |cmd| r.h3.send(r.rt, lease, cmd))? {
                     // Misdirected: ask where the origin itself lives (RFC 7838 section 6).
                     H2Outcome::Response(a) if a.status == 421 => r.h3.distrust(&r.target.key),
                     H2Outcome::Response(a) => wire = Some(accept(a, NetProtocol::Http3)),
@@ -1649,7 +1692,7 @@ impl Client {
         }
         if let Some(target) = uri.as_ref().filter(|_| wire.is_none()).and_then(|u| self.net.h2_target(u)) {
             let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
-            match h2.request(&target, h2_request(body))? {
+            match h2.request(&target, h2_request())? {
                 H2Outcome::Response(r) => wire = Some(accept(r, NetProtocol::Http2)),
                 H2Outcome::Fallback => {}
             }
@@ -1673,7 +1716,7 @@ impl Client {
                     b = b.header(k.as_str(), v.as_str());
                 }
                 // Bodiless methods send no body headers; POST/PUT/PATCH always send a sized body.
-                let bodiless = body.is_empty() && matches!(method, "GET" | "HEAD" | "DELETE" | "OPTIONS");
+                let bodiless = matches!(body, HopBody::Bytes([])) && matches!(method, "GET" | "HEAD" | "DELETE" | "OPTIONS");
                 // A stream has no total deadline once its head is there: the wait for the head is
                 // bounded by `recv_response`, the body by the idle limit (per read).
                 let head_wait = match (self.config.read_timeout, timeout) {
@@ -1685,28 +1728,32 @@ impl Client {
                     IdleTimeout::Never => None,
                     IdleTimeout::Default => self.config.read_timeout,
                 };
-                let response = if bodiless {
-                    let request = b
-                        .body(())
-                        .map_err(|e| NetError::InvalidUrl(format!("bad request: {e}")))?;
-                    let cfg = self.agent.configure_request(request);
-                    let request = if stream_mode {
-                        cfg.timeout_global(None).timeout_recv_response(head_wait).timeout_per_read(idle).build()
-                    } else {
-                        cfg.timeout_global(timeout).build()
-                    };
-                    self.agent.run(request)
-                } else {
-                    let request = b
-                        .body(body)
-                        .map_err(|e| NetError::InvalidUrl(format!("bad request: {e}")))?;
-                    let cfg = self.agent.configure_request(request);
-                    let request = if stream_mode {
-                        cfg.timeout_global(None).timeout_recv_response(head_wait).timeout_per_read(idle).build()
-                    } else {
-                        cfg.timeout_global(timeout).build()
-                    };
-                    self.agent.run(request)
+                let bad = |e: ureq::http::Error| NetError::InvalidUrl(format!("bad request: {e}"));
+                macro_rules! run {
+                    ($body:expr) => {{
+                        let cfg = self.agent.configure_request(b.body($body).map_err(bad)?);
+                        let request = if stream_mode {
+                            cfg.timeout_global(None).timeout_recv_response(head_wait).timeout_per_read(idle).build()
+                        } else {
+                            cfg.timeout_global(timeout).build()
+                        };
+                        self.agent.run(request)
+                    }};
+                }
+                let response = match body {
+                    HopBody::Bytes(_) if bodiless => run!(()),
+                    HopBody::Bytes(bytes) => run!(bytes),
+                    HopBody::Stream(u) => {
+                        let mut reader = u.open()?;
+                        if let Some(n) = u.len() {
+                            b = b.header("Content-Length", n);
+                        }
+                        let r = run!(ureq::SendBody::from_reader(&mut reader));
+                        if let (Err(_), Some(why)) = (&r, reader.failed) {
+                            return Err(NetError::Io(format!("request body: {why}")));
+                        }
+                        r
+                    }
                 }
                 .map_err(|e| if guard.blocked() { NetError::Blocked(ADDRESS_BLOCKED.into()) } else { map_ureq_error(&e) })?;
                 // Behind a proxy the address is unknown unless the URL names it.

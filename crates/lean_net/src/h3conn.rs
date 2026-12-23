@@ -415,7 +415,8 @@ impl Inner {
             if f.lost {
                 self.drop_session(&cmd.target.key, id, None);
             }
-            let again = f.unprocessed || idempotent(&cmd.req.method);
+            let ours = matches!(f.err, NetError::Io(_));
+            let again = (f.unprocessed || idempotent(&cmd.req.method)) && !ours && cmd.repeatable();
             if again {
                 add(&self.env.counters.h3_fallbacks, 1);
             }
@@ -434,15 +435,28 @@ impl Inner {
         let mut s = Sending { s: send.send_request(req).await.map_err(|e| Fail::new(e, true))?, finished: false };
         // A server may answer without reading the body; then its answer counts.
         let mut wanted = true;
+        let mut feed = cmd.feed();
         let mut body = cmd.req.body.clone();
-        while wanted && !body.is_empty() {
-            let piece = body.split_to(body.len().min(GATHER));
-            match s.s.send_data(piece).await {
-                Ok(()) => {}
-                Err(StreamError::RemoteTerminate { .. }) => wanted = false,
-                Err(e) => return Err(Fail::new(e, false)),
+        while wanted {
+            let piece = match &mut feed {
+                Some(f) => match f.recv().await {
+                    Some(Ok(p)) => p,
+                    Some(Err(err)) => return Err(Fail { err, unprocessed: false, lost: false }),
+                    None => break,
+                },
+                None if body.is_empty() => break,
+                None => body.split_to(body.len().min(GATHER)),
+            };
+            // The transport holds what has not been acknowledged (at most its send window).
+            let patience = cmd.req.read_timeout.unwrap_or(Duration::from_secs(3600));
+            match tokio::time::timeout(patience, s.s.send_data(piece)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(StreamError::RemoteTerminate { .. })) => wanted = false,
+                Ok(Err(e)) => return Err(Fail::new(e, false)),
+                Err(_) => return Err(Fail { err: NetError::Timeout, unprocessed: false, lost: false }),
             }
         }
+        drop(feed);
         if wanted {
             match s.s.finish().await {
                 Ok(()) => s.finished = true,
