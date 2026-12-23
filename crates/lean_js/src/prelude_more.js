@@ -467,16 +467,17 @@
   // Documents without a window are fragments (see `inertDocument`). They keep
   // the functions of one, which look at what they are called on, but are
   // instances of `Document`.
-  const inertPrototypes = new WeakMap();
+  let ofFragments;
   const dressAs = (prototype, doc) => {
-    let inner = inertPrototypes.get(prototype);
-    if (!inner) {
-      const members = Object.getOwnPropertyDescriptors(DocumentFragment.prototype);
-      delete members.constructor;
-      delete members[Symbol.toStringTag];
-      inertPrototypes.set(prototype, inner = create(prototype, members));
+    if (!ofFragments) {
+      ofFragments = Object.getOwnPropertyDescriptors(DocumentFragment.prototype);
+      delete ofFragments.constructor;
+      delete ofFragments[Symbol.toStringTag];
     }
-    setPrototypeOf(doc, inner);
+    for (const key of ownKeys(ofFragments)) {
+      if (Object.getOwnPropertyDescriptor(doc, key) === undefined) defineProperty(doc, key, ofFragments[key]);
+    }
+    setPrototypeOf(doc, prototype);
   };
   const { HTMLDocument } = window;
   values.HTMLDocument = HTMLDocument;

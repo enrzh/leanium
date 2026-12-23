@@ -287,8 +287,7 @@ fn replace_children(
         Ok(nodes) => nodes,
         Err(e) => return e.into(),
     };
-    state.clear_children(target);
-    Outcome::Done(state.insert_all(target, nodes, None))
+    Outcome::Done(state.replace_all(target, |state| state.insert_all(target, nodes, None)))
 }
 
 /// The markup argument; `null` counts as empty.

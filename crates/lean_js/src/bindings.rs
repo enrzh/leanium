@@ -1313,9 +1313,14 @@ fn set_text_content(scope: Scope, args: Args, _rv: Ret) {
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let reused = state.reusable_text(node);
+        // Observers hear of the same text as well, and it moves ranges in it.
+        let heard = match reused == Some(node) {
+            true => state.observers.active() || !state.ranges.is_empty(),
+            false => state.observers.hears_children(&state.doc, node),
+        };
         let result = with_str(scope, text, |text| {
             // A lone surrogate reads as U+FFFD, but is not the same.
-            let same = reused.is_some_and(|n| state.doc.text(n) == Some(text))
+            let same = !heard && reused.is_some_and(|n| state.doc.text(n) == Some(text))
                 && !text.contains('\u{FFFD}');
             state.strings.same_text = same;
             (!same).then(|| state.set_text_content(node, text))

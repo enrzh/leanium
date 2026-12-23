@@ -175,7 +175,7 @@ fn errors_of_ranges() {
         ("p.moveBefore(document.createElement('i'), null)", "HierarchyRequestError"),
         ("document.createElementNS('', 'a:b')", "NamespaceError"),
         ("document.createElementNS('urn:x', 'xmlns')", "NamespaceError"),
-        ("document.createElementNS('urn:x', 'a:b:c')", "InvalidCharacterError"),
+        ("document.createElementNS('urn:x', 'a:b c')", "InvalidCharacterError"),
         ("p.setAttributeNS(null, 'a:b', '')", "NamespaceError"),
         ("document.createProcessingInstruction('x', '?>')", "InvalidCharacterError"),
         ("document.createCDATASection('x')", "NotSupportedError"),

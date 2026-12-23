@@ -348,6 +348,11 @@ fn nodes_know_their_document() {
         ("document.createElementNS(undefined, 'a').namespaceURI + ',' + document.createElementNS('u:', 'f:o:o').localName", "null,o:o"),
         ("['f:o:o', '0:a', 'a:0', ':a', 'a b'].map((n) => { try { document.createElementNS(null, n); return 1 } catch (e) { return e.name[0] } }).join('')", "NNIII"),
         ("['a:0', 'X', 'a b', ''].map((n) => { try { const a = document.createAttribute(n); return a.localName + a.prefix } catch (e) { return e.name[0] } }).join()", "a:0null,xnull,I,I"),
+        ("const x = document.implementation.createDocument(null, 'r'); Object.getPrototypeOf(x) === XMLDocument.prototype && x.querySelector('r') === x.documentElement && x.childNodes.length", "1"),
+        ("try { document.body.append(d) } catch (e) { e.name }", "HierarchyRequestError"),
+        ("const c = document.createElement('u'); c.innerHTML = '<a class=k t=\"/*\"><b s=v></b></a>'; ['/* x */ a.k/**/[t]', '[s=v/**/i]', 'a /* , */ b', 'a[t=\"/*\"]', 'a /* open'].map((q) => c.querySelectorAll(q).length).join()", "1,1,1,1,1"),
+        ("const w = document.createTextNode('abc'), g = document.createRange(); g.setStart(w, 2); w.textContent = 'abc'; g.startOffset", "0"),
+        ("const o1 = new MutationObserver(() => {}), q1 = document.createElement('p'); q1.textContent = 'z'; o1.observe(q1, { childList: true }); q1.textContent = 'z'; o1.takeRecords().length", "1"),
         ("try { p.isSameNode() } catch (e) { e.name }", "TypeError"),
     ]);
     // A document that is gone is nobody's.

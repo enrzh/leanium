@@ -843,7 +843,9 @@ impl State {
             && node != parent
             && !self.doc.ancestors(parent).any(|n| n == node)
             && !matches!(self.doc.kind(node), None | Some(NodeKind::Document))
-            && !self.doc.is_shadow_root(node);
+            && !self.doc.is_shadow_root(node)
+            && !self.is_document(node)
+            && (self.doc.kind(node) != Some(NodeKind::Doctype) || self.is_document(parent));
         if !fits {
             return Err(DomError::Hierarchy.into());
         }
@@ -854,6 +856,9 @@ impl State {
         };
         if before == Some(node) {
             before = self.doc.next_sibling(node);
+        }
+        if self.is_document(parent) {
+            self.check_document_child(parent, node, before, None)?;
         }
         self.detach(node);
         let count = match self.doc.kind(node) {

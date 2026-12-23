@@ -366,6 +366,13 @@ impl State {
         reference: Option<NodeId>,
     ) -> Result<(), DomError> {
         self.index.ensure(&self.doc, &mut self.wrappers);
+        if !self.inert.is_empty() && self.inert.contains_key(&child) {
+            let known = reference.is_none_or(|r| self.doc.parent(r) == Some(parent));
+            return Err(match known {
+                true => DomError::Hierarchy,
+                false => DomError::NotAChild,
+            });
+        }
         if self.is_document(parent) {
             self.check_document_child(parent, child, reference, None)?;
         }
@@ -514,7 +521,7 @@ impl State {
     /// Whether `child` may become a child of `parent`, a document, before
     /// `reference` or in place of `gone`: a document has at most one doctype,
     /// one element after it, and no text.
-    fn check_document_child(
+    pub(crate) fn check_document_child(
         &self,
         parent: NodeId,
         child: NodeId,
@@ -560,7 +567,7 @@ impl State {
         Ok(())
     }
 
-    fn is_document(&self, node: NodeId) -> bool {
+    pub(crate) fn is_document(&self, node: NodeId) -> bool {
         node == self.doc.root() || !self.inert.is_empty() && self.inert.contains_key(&node)
     }
 
@@ -744,15 +751,48 @@ impl State {
             Some(NodeKind::Element | NodeKind::DocumentFragment) => {}
             _ => return Ok(()),
         }
-        if let Some(only) = self.reusable_text(node).filter(|_| !text.is_empty()) {
+        let heard = self.observers.hears_children(&self.doc, node);
+        let reused = self.reusable_text(node).filter(|_| !heard && !text.is_empty());
+        if let Some(only) = reused {
             return self.set_data(only, text);
         }
-        self.clear_children(node);
-        if !text.is_empty() {
-            let new = self.doc.create_text(text);
-            self.insert(node, new, None)?;
+        self.replace_all(node, |state| {
+            if !text.is_empty() {
+                let new = state.doc.create_text(text);
+                state.insert(node, new, None)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Empties a node and lets `put` fill it again with new nodes, which
+    /// observers see as one change.
+    pub fn replace_all(
+        &mut self,
+        node: NodeId,
+        put: impl FnOnce(&mut State) -> Result<(), DomError>,
+    ) -> Result<(), DomError> {
+        if !self.observers.hears_children(&self.doc, node) {
+            self.clear_children(node);
+            return put(self);
         }
-        Ok(())
+        let removed: Vec<NodeId> = self.doc.children(node).collect();
+        self.observers.quiet = true;
+        for &child in &removed {
+            self.detach(child);
+        }
+        let result = put(self);
+        self.observers.quiet = false;
+        let added: Vec<NodeId> = self.doc.children(node).collect();
+        if !(added.is_empty() && removed.is_empty()) {
+            self.observers
+                .children(&self.doc, node, &added, &removed, (None, None));
+        }
+        // They wait for the collection if a record has them.
+        for child in removed {
+            self.discard(child);
+        }
+        result
     }
 
     /// The text node that takes the new text when `textContent` is set: the
