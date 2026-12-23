@@ -888,7 +888,7 @@ fn files(dir: &Path, words: &[&str], out: &mut Vec<PathBuf>) {
 
 /// How many of the values have to be right, in percent of those that only need
 /// what the engine knows.
-const AT_LEAST: f64 = 90.0;
+const AT_LEAST: f64 = 98.0;
 
 #[test]
 fn values_of_the_web_platform_tests() {

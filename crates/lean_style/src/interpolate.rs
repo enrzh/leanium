@@ -341,7 +341,10 @@ impl Blend {
             // Clamped at the end, in [`Op::Mix`].
             _ => finite(a + b - 1.0),
         };
-        let part = |a: f32, b: f32| self.num(a, b).clamp(0.0, 1.0);
+        let part = |a: f32, b: f32| match self.op {
+            Op::Mix(_) => self.num(a, b).clamp(0.0, 1.0),
+            _ => self.num(a, b),
+        };
         let n = a.len().max(b.len());
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -372,7 +375,8 @@ impl Blend {
                 (Grayscale(a), Grayscale(b)) => Grayscale(part(a, b)),
                 (HueRotate(a), HueRotate(b)) => HueRotate(self.num(a, b)),
                 (Invert(a), Invert(b)) => Invert(part(a, b)),
-                (Opacity(a), Opacity(b)) => Opacity(one(a, b).min(1.0)),
+                (Opacity(a), Opacity(b)) if self.is_mix() => Opacity(one(a, b).min(1.0)),
+                (Opacity(a), Opacity(b)) => Opacity(one(a, b)),
                 (Saturate(a), Saturate(b)) => Saturate(one(a, b)),
                 (Sepia(a), Sepia(b)) => Sepia(part(a, b)),
                 _ => return None,

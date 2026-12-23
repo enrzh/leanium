@@ -11,7 +11,7 @@
 //! [`StyleMap::restyle`], which comes here for each element it looks at
 //! ([`Styler::animated`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::mem::take;
 use std::rc::Rc;
 
@@ -42,8 +42,11 @@ const MAX_PER_ELEMENT: usize = 1024;
 const MAX_ANIMATIONS: usize = 200_000;
 /// Keyframes of one animation.
 const MAX_FRAMES: usize = 4096;
-/// Properties of one transition that differ in custom ones.
+/// Custom properties of one animation, or that transitions compare.
 const MAX_CUSTOM: usize = 1024;
+/// Properties of all animations of an element together; the lowest animations
+/// are left out beyond that.
+const MAX_LAYERS: usize = 16_384;
 
 /// An animation or transition of a [`StyleMap`]. Never given out twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -108,6 +111,8 @@ pub enum AnimationEventKind {
     Finish,
     /// For the `cancel` event of an `Animation`.
     Cancel,
+    /// For the `remove` event of an `Animation`, see [`ReplaceState`].
+    Remove,
 }
 
 impl AnimationEventKind {
@@ -124,8 +129,22 @@ impl AnimationEventKind {
             AnimationEventKind::AnimationCancel => "animationcancel",
             AnimationEventKind::Finish => "finish",
             AnimationEventKind::Cancel => "cancel",
+            AnimationEventKind::Remove => "remove",
         }
     }
+}
+
+/// `replaceState` of an `Animation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReplaceState {
+    /// It has an effect as long as its timing says.
+    #[default]
+    Active,
+    /// It ended, and later ones that ended as well hide it completely; it has
+    /// no effect any more and [`StyleMap::animations`] leaves it out.
+    Removed,
+    /// It is never removed, see [`StyleMap::persist_animation`].
+    Persisted,
 }
 
 /// An event to dispatch, in the order of [`Tick::events`].
@@ -235,6 +254,8 @@ pub struct AnimationInfo {
     pub moment: Moment,
     /// `effect.composite`.
     pub composite: Composite,
+    /// `replaceState`.
+    pub replace: ReplaceState,
 }
 
 /// A keyframe of [`StyleMap::animate`].
@@ -351,7 +372,8 @@ struct Animation {
     easing: Easing,
     composite: Composite,
     rule: Option<Rc<Keyframes>>,
-    tracks: Option<Vec<Track>>,
+    /// Shared by the animations of equal elements.
+    tracks: Option<Rc<Vec<Track>>>,
     /// What it said when it was last looked at.
     moment: Moment,
     /// The progress that is in the style.
@@ -360,6 +382,7 @@ struct Animation {
     finished: bool,
     /// A script has it.
     watched: bool,
+    replace: ReplaceState,
 }
 
 impl Animation {
@@ -467,7 +490,7 @@ impl Animation {
         let rising = m.forward == up;
         let p = m.linear;
         let mut least = 1.0f64;
-        for t in self.tracks.iter().flatten() {
+        for t in self.tracks.iter().flat_map(|t| t.iter()) {
             let (a, b) = t.segment(p);
             let (from, to) = (&t.frames[a], &t.frames[b]);
             let edge = if rising { to.at } else { from.at };
@@ -495,7 +518,10 @@ impl Animation {
     }
 
     fn affects(&self, prop: &Prop) -> bool {
-        self.tracks.iter().flatten().any(|t| t.prop == *prop)
+        self.tracks
+            .iter()
+            .flat_map(|t| t.iter())
+            .any(|t| t.prop == *prop)
     }
 }
 
@@ -602,6 +628,13 @@ impl Track {
         (a, a + 1)
     }
 
+    /// Whether nothing below is to be seen at this progress.
+    fn covers(&self, p: f64) -> bool {
+        let (a, b) = self.segment(p);
+        let whole = |f: &Frame| f.value.is_some() && f.composite == Composite::Replace;
+        whole(&self.frames[a]) && whole(&self.frames[b])
+    }
+
     fn sample(&self, p: f64, below: &Val, by: &Mixer) -> Val {
         let (a, b) = self.segment(p);
         let on_top = |f: &Frame| -> Val {
@@ -617,7 +650,10 @@ impl Track {
                 .unwrap_or_else(|| own.clone())
         };
         let (x, y) = (&self.frames[a], &self.frames[b]);
-        let padded = matches!(self.prop, Prop::Long(id) if is_padded(id));
+        let padded = match self.prop {
+            Prop::Long(id) => is_padded(id),
+            Prop::Custom(_) => true,
+        };
         if a == b || p < 0.0 && x.at == 0.0 && y.at == 0.0 {
             let own = on_top(x);
             // Sums may be out of range.
@@ -679,6 +715,40 @@ struct Target {
     made_for: Option<(ResultKey, u64)>,
 }
 
+/// Keyframes with the values that they have for some style: many elements and
+/// many animations of one share them.
+#[derive(Default)]
+struct Made {
+    epoch: u64,
+    all: FastMap<(usize, ResultKey), Vec<MadeOf>>,
+}
+
+type MadeOf = (Rc<Keyframes>, Easing, Composite, Rc<Vec<Track>>);
+
+impl Made {
+    fn get(&self, a: &Animation, key: ResultKey, epoch: u64) -> Option<Rc<Vec<Track>>> {
+        let rule = a.rule.as_ref().filter(|_| self.epoch == epoch)?;
+        let place = (Rc::as_ptr(rule) as usize, key);
+        let mut all = self.all.get(&place)?.iter();
+        let own = all.find(|m| m.1 == a.easing && m.2 == a.composite)?;
+        Some(own.3.clone())
+    }
+
+    fn add(&mut self, a: &Animation, key: ResultKey, epoch: u64, tracks: &Rc<Vec<Track>>) {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.all.clear();
+        }
+        // Those of scripts have keyframes of their own.
+        let (Some(rule), Kind::Css { .. }) = (&a.rule, &a.kind) else {
+            return;
+        };
+        let place = (Rc::as_ptr(rule) as usize, key);
+        let own = (rule.clone(), a.easing.clone(), a.composite, tracks.clone());
+        self.all.entry(place).or_default().push(own);
+    }
+}
+
 /// The animations of a document.
 #[derive(Default)]
 pub(crate) struct Animations {
@@ -695,6 +765,9 @@ pub(crate) struct Animations {
     /// The own styles of animated elements; with whether another style was
     /// computed from it.
     owned: FastMap<u32, bool>,
+    made: Made,
+    /// Look again whether they have animations that are hidden.
+    recheck: Vec<Key>,
     iteration_events: bool,
 }
 
@@ -742,7 +815,6 @@ impl Animations {
         };
         let new = make(id);
         let key = new.key;
-        let order = new.order;
         if index as usize == self.all.len() {
             self.all.push(None);
         }
@@ -760,16 +832,71 @@ impl Animations {
             self.free.push(index);
             return None;
         }
-        let all = &self.all;
-        let place = target.animations.partition_point(|i| {
-            let other = all.get(*i as usize).and_then(Option::as_ref);
-            other.is_none_or(|o| o.order <= order)
-        });
-        target.animations.insert(place, index);
-        target.stacks.clear();
         self.all[index as usize] = Some(new);
         self.count += 1;
+        self.attach(index);
         Some(id)
+    }
+
+    /// Puts an animation at its place in the order of its element.
+    fn attach(&mut self, index: u32) {
+        let of = |i: &u32| self.all.get(*i as usize).and_then(Option::as_ref);
+        let Some(new) = of(&index) else { return };
+        let Some(target) = self.targets.get_mut(&new.key) else {
+            return;
+        };
+        let before = |i: &u32| of(i).is_none_or(|o| o.order <= new.order);
+        let place = target.animations.partition_point(before);
+        target.animations.insert(place, index);
+        target.stacks.clear();
+    }
+
+    /// Takes away what has ended and is hidden by others that ended later
+    /// (Web Animations, "replacing animations"), so that pages that start one
+    /// after another do not pile them up.
+    fn replace_hidden(&mut self, key: Key, now: f64) {
+        let Some(t) = self.targets.get_mut(&key) else {
+            return;
+        };
+        let mut above = Places::default();
+        let mut gone: Vec<u32> = Vec::new();
+        for i in t.animations.iter().rev() {
+            let Some(Some(a)) = self.all.get_mut(*i as usize) else {
+                continue;
+            };
+            let over = matches!(a.kind, Kind::Script) && a.finished;
+            if !over || a.moment.progress.is_none() {
+                continue;
+            }
+            let Some(tracks) = &a.tracks else {
+                // It is new; its values come with the next styles.
+                self.recheck.push(key);
+                break;
+            };
+            let hidden = tracks.iter().all(|t| above.get(&t.prop).is_some());
+            if hidden && a.replace == ReplaceState::Active {
+                a.replace = ReplaceState::Removed;
+                gone.push(*i);
+                let Some(node) = key.id() else { continue };
+                self.events.push(AnimationEvent {
+                    kind: AnimationEventKind::Remove,
+                    animation: a.id,
+                    node,
+                    part: key.part(),
+                    name: "".into(),
+                    elapsed: a.time(now).unwrap_or(0.0),
+                    time: now,
+                });
+            } else {
+                for t in tracks.iter() {
+                    above.insert(&t.prop, 0);
+                }
+            }
+        }
+        if !gone.is_empty() {
+            t.animations.retain(|i| !gone.contains(i));
+            self.stack(key);
+        }
     }
 
     /// Forgets an animation; its target stays, to be styled again.
@@ -832,13 +959,11 @@ impl Animations {
                     push(E::AnimationStart, active / 1e3, last_at);
                     push(E::AnimationEnd, first / 1e3, first_at);
                 }
-                (Active, Active) if was.iteration != is.iteration => {
-                    if self.iteration_events {
-                        let start = is.iteration.max(was.iteration) - a.timing.iteration_start;
-                        let at = start * a.timing.duration;
-                        let time = a.when(a.timing.delay + at, now);
-                        push(E::AnimationIteration, at / 1e3, time);
-                    }
+                (Active, Active) if was.iteration != is.iteration && self.iteration_events => {
+                    let start = is.iteration.max(was.iteration) - a.timing.iteration_start;
+                    let at = start * a.timing.duration;
+                    let time = a.when(a.timing.delay + at, now);
+                    push(E::AnimationIteration, at / 1e3, time);
                 }
                 _ => {}
             },
@@ -978,6 +1103,8 @@ impl Animations {
             t.stacks.clear();
         }
         self.owned = FastMap::default();
+        // Numbers of styles mean others from now on.
+        self.made = Made::default();
         take(&mut self.rest)
     }
 
@@ -994,22 +1121,26 @@ impl Animations {
             return;
         };
         t.stacks.clear();
-        let mut at: FastMap<P, usize> = FastMap::default();
-        for (n, i) in t.animations.iter().enumerate() {
-            let tracks = self.all.get(*i as usize).and_then(Option::as_ref);
-            let tracks = tracks.and_then(|a| a.tracks.as_ref());
-            for (k, track) in tracks.into_iter().flatten().enumerate() {
-                let found = match &track.prop {
-                    Prop::Long(id) => at.get(id).copied(),
-                    p => t.stacks.iter().position(|s| s.prop == *p),
-                };
+        let tracks = |i: &u32| {
+            let own = self.all.get(*i as usize).and_then(Option::as_ref);
+            own.and_then(|a| a.tracks.as_ref())
+        };
+        let mut layers = 0;
+        let first = t.animations.iter().rposition(|i| {
+            layers += tracks(i).map_or(0, |t| t.len());
+            layers > MAX_LAYERS
+        });
+        let first = first.map_or(0, |n| n + 1);
+        let mut at = Places::default();
+        for (n, i) in t.animations.iter().enumerate().skip(first) {
+            let tracks = tracks(i);
+            for (k, track) in tracks.into_iter().flat_map(|t| t.iter()).enumerate() {
+                let found = at.get(&track.prop);
                 let by = (n as u32, k as u32);
                 match found {
                     Some(s) => t.stacks[s].by.push(by),
                     None => {
-                        if let Prop::Long(id) = track.prop {
-                            at.insert(id, t.stacks.len());
-                        }
+                        at.insert(&track.prop, t.stacks.len());
                         t.stacks.push(Stack {
                             prop: track.prop.clone(),
                             by: vec![by],
@@ -1021,6 +1152,29 @@ impl Animations {
     }
 }
 
+/// Where a property is in some list.
+#[derive(Default)]
+struct Places {
+    long: FastMap<P, usize>,
+    custom: HashMap<Rc<str>, usize>,
+}
+
+impl Places {
+    fn get(&self, prop: &Prop) -> Option<usize> {
+        match prop {
+            Prop::Long(id) => self.long.get(id).copied(),
+            Prop::Custom(name) => self.custom.get(name).copied(),
+        }
+    }
+
+    fn insert(&mut self, prop: &Prop, place: usize) {
+        match prop {
+            Prop::Long(id) => self.long.insert(*id, place),
+            Prop::Custom(name) => self.custom.insert(name.clone(), place),
+        };
+    }
+}
+
 /// The value of a property with everything that animates it.
 fn fold(
     all: &[Option<Animation>],
@@ -1029,14 +1183,16 @@ fn fold(
     base: &ComputedStyle,
     by: &Mixer,
 ) -> Val {
+    let one = |(n, k): &(u32, u32)| {
+        let a = all.get(*list.get(*n as usize)? as usize)?.as_ref()?;
+        Some((a.tracks.as_ref()?.get(*k as usize)?, a.moment.progress?))
+    };
+    // What is below a whole value does not matter.
+    let covers = |by: &(u32, u32)| one(by).is_some_and(|(track, p)| track.covers(p));
+    let from = stack.by.iter().rposition(covers).unwrap_or(0);
     let mut value: Option<Val> = None;
-    for (n, k) in &stack.by {
-        let a = list
-            .get(*n as usize)
-            .and_then(|i| all.get(*i as usize)?.as_ref());
-        let Some(a) = a else { continue };
-        let track = a.tracks.as_ref().and_then(|t| t.get(*k as usize));
-        let (Some(track), Some(p)) = (track, a.moment.progress) else {
+    for by_one in &stack.by[from..] {
+        let Some((track, p)) = one(by_one) else {
             continue;
         };
         let below = value.unwrap_or_else(|| stack.prop.of(base));
@@ -1414,11 +1570,12 @@ impl Styler {
                 easing: Easing::Linear,
                 composite: Composite::Replace,
                 rule: None,
-                tracks: Some(vec![track]),
+                tracks: Some(Rc::new(vec![track])),
                 moment: Moment::IDLE,
                 shown: None,
                 finished: false,
                 watched: false,
+                replace: ReplaceState::Active,
             });
         }
     }
@@ -1578,6 +1735,7 @@ impl Styler {
                 shown: None,
                 finished: false,
                 watched: false,
+                replace: ReplaceState::Active,
             });
         }
         let Animations {
@@ -1605,7 +1763,7 @@ impl Styler {
         at.truncate(MAX_FRAMES);
         at.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut tracks: Vec<Track> = Vec::new();
-        let mut places: FastMap<P, usize> = FastMap::default();
+        let mut places = Places::default();
         for (offset, f) in at {
             let c = self.compute(key, list, With::Block(&f.block));
             let mut easing = f.easing.clone().unwrap_or_else(|| a.easing.clone());
@@ -1635,14 +1793,11 @@ impl Styler {
                     modern: is_modern(&prop, &c.style),
                     word: is_word(&prop, &c.style),
                 };
-                let place = match &prop {
-                    Prop::Long(id) => places.get(id).copied(),
-                    p => tracks.iter().position(|t| t.prop == *p),
-                };
-                let Some(place) = place else {
-                    if let Prop::Long(id) = prop {
-                        places.insert(id, tracks.len());
+                let Some(place) = places.get(&prop) else {
+                    if places.custom.len() >= MAX_CUSTOM && prop.custom().is_some() {
+                        continue;
                     }
+                    places.insert(&prop, tracks.len());
                     tracks.push(Track {
                         prop,
                         frames: vec![frame],
@@ -1703,7 +1858,12 @@ impl Styler {
                 continue;
             };
             if a.tracks.is_none() || again && !matches!(a.kind, Kind::Transition { .. }) {
-                let tracks = self.tracks(a, key, list);
+                let tracks = all.made.get(a, key, self.epoch);
+                let tracks = tracks.unwrap_or_else(|| {
+                    let own = Rc::new(self.tracks(a, key, list));
+                    all.made.add(a, key, self.epoch, &own);
+                    own
+                });
                 if let Some(Some(a)) = all.all.get_mut(i as usize) {
                     a.tracks = Some(tracks);
                 }
@@ -1883,6 +2043,10 @@ impl StyleMap {
             }
         }
         if let Some(all) = &mut self.animations {
+            for key in take(&mut all.recheck) {
+                all.replace_hidden(key, now);
+            }
+            all.recheck.clear();
             out.events.append(&mut all.events);
             if out.events.len() > 1 {
                 let order = |e: &AnimationEvent| match all.get(e.animation) {
@@ -1914,13 +2078,23 @@ impl StyleMap {
     ) {
         // Animations first: which of them moved, and which transitions ended.
         let mut over: Vec<u32> = Vec::new();
+        let mut finished: Vec<Key> = Vec::new();
         for i in 0..all.all.len() as u32 {
+            let was = all.at(i).is_some_and(|a| a.finished);
             all.advance(i, now);
             let Some(a) = all.at(i) else { continue };
+            if a.finished && !was && matches!(a.kind, Kind::Script) {
+                finished.push(a.key);
+            }
             if matches!(a.kind, Kind::Transition { .. }) && a.moment.phase == AnimationPhase::After
             {
                 over.push(i);
             }
+        }
+        finished.sort_unstable_by_key(|k| (k.node, k.part));
+        finished.dedup();
+        for key in finished {
+            all.replace_hidden(key, now);
         }
         let mut ended: Vec<Key> = Vec::new();
         for i in over {
@@ -2287,6 +2461,7 @@ impl StyleMap {
             shown: None,
             finished: false,
             watched: true,
+            replace: ReplaceState::Active,
         });
         all.dirty.insert(key);
         id.ok_or(AnimationError::Limit)
@@ -2312,6 +2487,7 @@ impl StyleMap {
             timing: a.timing.clone(),
             moment: a.at(now),
             composite: a.composite,
+            replace: a.replace,
         })
     }
 
@@ -2342,7 +2518,8 @@ impl StyleMap {
             };
             let m = a.at(now);
             let current = m.phase != AnimationPhase::Idle && a.state(now) != PlayState::Finished;
-            if fits && (current || m.progress.is_some()) {
+            let there = a.replace != ReplaceState::Removed;
+            if fits && there && (current || m.progress.is_some()) {
                 a.watched = true;
                 out.push((a.order, a.id));
             }
@@ -2445,6 +2622,25 @@ impl StyleMap {
         Ok(())
     }
 
+    /// `persist()`: it is never removed because others hide it, and has an
+    /// effect again if it was.
+    pub fn persist_animation(
+        &mut self,
+        cx: &StyleContext,
+        id: AnimationId,
+    ) -> Result<(), AnimationError> {
+        let mut removed = false;
+        self.change(cx, id, |a, _| {
+            removed = a.replace == ReplaceState::Removed;
+            a.replace = ReplaceState::Persisted;
+            Ok(())
+        })?;
+        if let (true, Some(all)) = (removed, &mut self.animations) {
+            all.attach(id.index);
+        }
+        Ok(())
+    }
+
     /// Drops an animation of a script that nobody can ask for any more. One
     /// that still does something stays until it is over.
     pub fn forget_animation(&mut self, cx: &StyleContext, id: AnimationId) {
@@ -2453,9 +2649,9 @@ impl StyleMap {
             return;
         };
         let idle = |a: &Animation| {
-            matches!(a.kind, Kind::Script) && a.at(now).progress.is_none() && {
-                matches!(a.state(now), PlayState::Idle | PlayState::Finished)
-            }
+            let over = a.at(now).progress.is_none()
+                && matches!(a.state(now), PlayState::Idle | PlayState::Finished);
+            matches!(a.kind, Kind::Script) && (over || a.replace == ReplaceState::Removed)
         };
         if all.get(id).is_ok_and(idle) {
             if let Some(a) = all.remove(id.index) {
@@ -2565,7 +2761,7 @@ impl StyleMap {
         let base = target.and_then(|t| self.styles.get(t.base as usize));
         let auto = |c: Composite| (c != a.composite).then_some(c);
         let mut out: Vec<AnimationFrame> = Vec::new();
-        for t in a.tracks.iter().flatten() {
+        for t in a.tracks.iter().flat_map(|t| t.iter()) {
             for f in &t.frames {
                 let value = match (&f.value, base) {
                     (Some(v), _) => v.clone(),

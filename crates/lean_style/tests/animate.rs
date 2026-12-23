@@ -668,3 +668,165 @@ fn declarations_as_scripts_see_them() {
     );
     check_declaration("width", &"calc(".repeat(100));
 }
+
+/// Whatever happens in between, when all is over the styles are those of a page
+/// where nothing has ever moved.
+#[test]
+fn all_ends_well() {
+    let css = "\
+        .a { color: rgb(9,9,9); transition: all 300ms } .b { color: red; font-size: 20px }\
+        .c { transition: color 100ms, width 2s 100ms; width: 5em } .d { width: 10px; opacity: .5 }\
+        .e { animation: k 200ms 2 alternate } .f { animation: m 400ms, k 100ms; transition: color 1s }\
+        .g { display: none } .h { display: flex; transform: scale(2); --x: 1em }\
+        .i { transition: display 200ms allow-discrete, opacity 200ms; font-size: 1.5em }\
+        .i::before { content: 'x'; width: var(--x); animation: m 300ms }\
+        .j > * { margin-left: inherit; color: blue } .j { margin-left: 3px; transition: margin 150ms }\
+        @starting-style { .i { opacity: 0 } .d { width: 0 } }\
+        @property --x { syntax: '<length>'; inherits: true; initial-value: 0px }\
+        @keyframes k { from { color: lime; transform: none } 50% { width: 1em !important } }\
+        @keyframes m { to { font-size: 40px; --x: 9px; opacity: 0; visibility: hidden } }";
+    let mut seed = 7u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..40 {
+        let mut html = format!("<style>{css}</style>");
+        for i in 0..12 {
+            html += &format!("<div id=n{i}>");
+            if i % 3 == 2 {
+                html += "</div></div>";
+            }
+        }
+        let mut p = Page::new(&html);
+        let mut now = 0.0;
+        for step in 0..60 {
+            let mut changes = Vec::new();
+            for _ in 0..random(4) {
+                let n = p.id(&format!("n{}", random(12)));
+                let letters = "abcdefghij".as_bytes();
+                let class: Vec<String> = (0..random(4))
+                    .map(|_| char::from(letters[random(10)]).to_string())
+                    .collect();
+                changes.push(StyleChange::attribute(&p.doc, n, "class"));
+                p.doc.set_attr(n, "class", &class.join(" ")).unwrap();
+            }
+            if step % 7 == 3 {
+                // Changes can come with the tick.
+                p.cx.now = Some(now);
+                let (map, tick) = (&mut p.map, &mut p.tick);
+                map.tick(&p.doc, &p.cx, &p.sheets, &changes, &|_, _| true, tick);
+            } else {
+                p.restyle(&changes);
+            }
+            now += random(150) as f64;
+            p.seen = random(3) > 0;
+            p.tick(now);
+        }
+        p.seen = true;
+        // Transitions of children can start when those of parents end.
+        for _ in 0..12 {
+            now += 5000.0;
+            p.tick(now);
+        }
+        assert_eq!(p.next(), None);
+        let still = StyleContext::new(1000.0, 600.0);
+        let fresh = compute_styles_with(&p.doc, &still, &p.sheets);
+        for n in p.doc.descendants(p.doc.root()) {
+            let (a, b) = (p.map.get(n), fresh.get(n));
+            assert_eq!(a.map(|s| &**s), b.map(|s| &**s), "round {round}, {n:?}");
+            assert_eq!(p.map.before(n).map(|s| &**s), fresh.before(n).map(|s| &**s));
+        }
+    }
+}
+
+/// Pages that ask for far too much get less of it, in reasonable time.
+#[test]
+fn too_many_animations() {
+    let names = vec!["k"; 500].join(",");
+    let mut css = String::from("@keyframes k {");
+    for i in 0..3000 {
+        css += &format!("{}% {{ width: {i}px; --a{i}: 1 }}", i as f32 / 30.0);
+    }
+    let mut html =
+        format!("<style>{css}}} p {{ animation: {names}; animation-duration: 1s }}</style>");
+    for _ in 0..300 {
+        html += "<p>x";
+    }
+    let mut p = Page::new(&html);
+    p.tick(0.0);
+    assert!(p.tick.events.len() > 100, "{}", p.tick.events.len());
+    p.tick(100.0);
+    p.tick(2000.0);
+}
+
+#[test]
+fn hidden_animations_are_replaced() {
+    let mut p = Page::new("<p id=a>x");
+    let node = p.id("a");
+    let part = AnimatedPart::Element;
+    let add = |p: &mut Page, css: &str| {
+        let timing = EffectTiming {
+            duration: 10.0,
+            fill: AnimationFill::Forwards,
+            ..Default::default()
+        };
+        let frame = AnimationFrame {
+            css: css.into(),
+            ..Default::default()
+        };
+        let all = [frame];
+        let id = p
+            .map
+            .animate(&p.cx, node, part, &all, timing, Composite::Replace);
+        id.unwrap()
+    };
+    let a = add(&mut p, "left: 1px");
+    let b = add(&mut p, "left: 2px; top: 2px");
+    p.map.persist_animation(&p.cx, b).unwrap();
+    p.tick(20.0);
+    assert_eq!(p.map.animations(&p.doc, &p.cx, None, false), [b]);
+    assert_eq!(
+        p.map.animation(&p.cx, a).unwrap().replace,
+        ReplaceState::Removed
+    );
+    let c = add(&mut p, "left: 3px; top: 3px");
+    let d = add(&mut p, "left: 4px");
+    let events = p.tick(40.0);
+    assert_eq!(events, ["finish a  10", "finish a  10"]);
+    p.map.cancel_animation(&p.cx, c).unwrap();
+    p.map.cancel_animation(&p.cx, d).unwrap();
+    p.tick(50.0);
+    assert_eq!(p.get("a", "left"), "2px");
+    p.map.persist_animation(&p.cx, a).unwrap();
+    p.map.cancel_animation(&p.cx, b).unwrap();
+    p.tick(60.0);
+    assert_eq!(p.get("a", "left"), "1px");
+    assert_eq!(p.map.animations(&p.doc, &p.cx, None, false), [a]);
+    for i in 0..5000 {
+        let id = add(&mut p, "top: 1px");
+        p.tick(100.0 + f64::from(i) * 20.0);
+        p.map.forget_animation(&p.cx, id);
+    }
+    assert!(p.map.animations(&p.doc, &p.cx, None, false).len() < 5);
+}
+
+#[test]
+fn the_host_can_ask_for_less_motion() {
+    let doc = lean_dom::parse_html(
+        b"<style>@media (prefers-reduced-motion: reduce) { p { width: 1px } }\
+          @media (prefers-reduced-motion: no-preference) { p { width: 2px } }</style><p>x",
+        None,
+    );
+    let mut all = doc.descendants(doc.root());
+    let node = all.find(|n| doc.tag_name(*n) == Some("p")).unwrap();
+    for (reduced, want) in [(true, "1px"), (false, "2px")] {
+        let mut cx = StyleContext::new(1000.0, 600.0);
+        cx.reduced_motion = reduced;
+        let map = compute_styles(&doc, &cx);
+        let width = property_value(map.get(node).unwrap(), "width");
+        assert_eq!(width.as_deref(), Some(want));
+    }
+}
