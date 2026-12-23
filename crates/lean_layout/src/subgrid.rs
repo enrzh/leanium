@@ -86,9 +86,18 @@ fn keep_inside(line: &mut Line<taffy::GridPlacement<Name>>, lines: &Lines, areas
             left == 0
         };
         match k {
-            0.. => (0..=n).find(|i| find(*i)).unwrap_or(n + 1),
-            _ => (0..=n).rev().find(|i| find(*i)).unwrap_or(-1),
+            0.. => (0..=n).find(|i| find(*i)).unwrap_or(n + left),
+            _ => (0..=n).rev().find(|i| find(*i)).unwrap_or(-left),
         }
+    };
+    // `k` lines with a name away from a line.
+    let along = |name: &str, k: i32, from: i32, step: i32| {
+        let (mut at, mut left) = (from, k.max(1));
+        while left > 0 && (-k..=n + k).contains(&at) {
+            at += step;
+            left -= !(0..=n).contains(&at) as i32 | has(at.clamp(0, n), name) as i32;
+        }
+        at
     };
     let index = |l: &At<Name>, side: &str| match l {
         At::Line(v) => Some(match v.as_i16() as i32 {
@@ -103,20 +112,21 @@ fn keep_inside(line: &mut Line<taffy::GridPlacement<Name>>, lines: &Lines, areas
         At::NamedLine(name, k) => Some(named(name, *k as i32)),
         _ => None,
     };
-    let span = |l: &At<Name>| match l {
-        At::Span(k) => Some(*k as i32),
-        At::Auto => Some(1),
+    let other = |l: &At<Name>, from: i32, step: i32| match l {
+        At::Span(k) => Some(from + *k as i32 * step),
+        At::Auto => Some(from + step),
+        At::NamedSpan(name, k) => Some(along(name, *k as i32, from.clamp(0, n), step)),
         _ => None,
     };
     let (a, z) = match (index(&line.start, "start"), index(&line.end, "end")) {
         (Some(a), Some(z)) if a != z => (a.min(z), a.max(z)),
         (Some(a), Some(_)) => (a, a + 1),
-        (Some(a), None) => match span(&line.end) {
-            Some(k) => (a, a + k),
+        (Some(a), None) => match other(&line.end, a, 1) {
+            Some(z) => (a.min(z - 1), z),
             None => return,
         },
-        (None, Some(z)) => match span(&line.start) {
-            Some(k) => (z - k, z),
+        (None, Some(z)) => match other(&line.start, z, -1) {
+            Some(a) => (a, z),
             None => return,
         },
         _ => return,
@@ -616,6 +626,15 @@ impl Engine<'_> {
         };
         let lanes = is_lanes(self.st(id));
         let mut found = Found::default();
+        if let Some(own) = own.as_deref().filter(|_| lanes) {
+            let k = lanes_are_rows(self.st(id)) as usize;
+            let areas = areas_of(style, k);
+            items.pin(|_, s| match (k, &own.columns, &own.rows) {
+                (0, Some(l), _) => keep_inside(&mut s.grid_column, l, &areas),
+                (1, _, Some(l)) => keep_inside(&mut s.grid_row, l, &areas),
+                _ => {}
+            });
+        }
         if !lanes {
             found = self.find_slots(id, style, items, input, own.as_deref());
             if let Some(own) = &own {

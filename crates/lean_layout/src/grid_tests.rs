@@ -503,3 +503,27 @@ fn pictures_as_high_as_their_block() {
                 <canvas id=x width=100 height=100 style='height:100%'></canvas></div>";
     assert_eq!(at(html), [0.0, 0.0, 200.0, 200.0]);
 }
+
+/// Items of a subgrid stay in its tracks, whatever lines they ask for.
+#[test]
+fn lines_that_a_subgrid_does_not_have() {
+    for inner in ["grid", "grid-lanes"] {
+        for (lines, y, h) in [
+            ("missing / span 2", 90.0, 40.0),
+            ("missing -1 / span 2", 0.0, 20.0),
+            ("a 8 / span 2", 90.0, 40.0),
+            ("span 2 / a -8", 0.0, 20.0),
+            ("2 / span a 8", 20.0, 110.0),
+            ("span a 8 / 3", 0.0, 50.0),
+            ("span a / a 8", 50.0, 80.0),
+        ] {
+            let html = format!(
+                "<div style='display:grid;grid-template-rows:10px 20px 30px [a] 40px 40px 50px'>\
+                 <div style='display:{inner};grid-template-rows:subgrid;grid-row:2/6'>\
+                 <p id=x style='margin:0;grid-row:{lines}'></p></div></div>"
+            );
+            let r = at(&html);
+            assert_eq!((r[1] - 10.0, r[3]), (y, h), "{inner} {lines}");
+        }
+    }
+}
