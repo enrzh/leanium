@@ -362,9 +362,11 @@ impl View {
     /// without a box now have their place again when they come back.
     fn keep_offsets(&mut self) {
         let Some(layout) = self.layout.as_mut().filter(|_| !self.scrolls.is_empty()) else { return };
-        let boxes = layout.scroll_boxes();
         let mut less = Vec::new();
-        for (node, at) in self.scrolls.iter_mut().filter(|s| boxes.iter().any(|b| b.node == *s.0)) {
+        for (node, at) in &mut self.scrolls {
+            if layout.node_rect(*node).is_none() {
+                continue;
+            }
             let old = std::mem::replace(at, layout.scroll_to(*node, *at));
             if old != *at {
                 less.push((*node, old));

@@ -654,15 +654,24 @@ impl Services {
                 let why = if layout.is_none() { "first layout" } else { "too many changes to tell" };
                 debug_assert!(layout.is_none() || changes.is_none());
                 let size = Size { width: cx.viewport.0, height: cx.viewport.1 };
-                let mut new = lean_layout::layout_document(doc, styles, fonts, &shown, size);
-                self.scrolls.retain(|node, at| {
-                    *at = new.scroll_to(*node, *at);
-                    *at != Point::new(0.0, 0.0)
-                });
-                *layout = Some(new);
+                *layout = Some(lean_layout::layout_document(doc, styles, fonts, &shown, size));
                 Some(why)
             }
         };
+        if let Some(layout) = &mut boxes.layout {
+            // Elements stay scrolled as far as they reach.
+            let scrolled = &mut self.scrolled;
+            self.scrolls.retain(|&node, at| {
+                if layout.node_rect(node).is_none() {
+                    return true;
+                }
+                let old = std::mem::replace(at, layout.scroll_to(node, *at));
+                if *at != old && !scrolled.contains(&Some(node)) {
+                    scrolled.push(Some(node));
+                }
+                *at != Point::default()
+            });
+        }
         if let Some(why) = rebuilt {
             *self.rebuilt.entry(why).or_default() += 1;
         }
@@ -891,7 +900,9 @@ impl Scrolls for Services {
 
     fn scroll_element(&mut self, node: NodeId, to: Point) {
         let Some(layout) = &mut self.boxes.layout else { return };
+        let old = self.scrolls.get(&node).copied().unwrap_or_default();
         let now = layout.scroll_to(node, to);
+        let now = layout.scroll_to(node, layout.snap(Some(node), old, now));
         if self.scrolls.insert(node, now).unwrap_or_default() != now && !self.scrolled.contains(&Some(node)) {
             self.scrolled.push(Some(node));
         }
@@ -901,6 +912,10 @@ impl Scrolls for Services {
     }
 
     fn scroll_page(&mut self, to: (f32, f32)) {
+        let to = self.boxes.layout.as_ref().map_or(to, |l| {
+            let at = l.snap(None, Point::new(self.scroll.0, self.scroll.1), Point::new(to.0, to.1));
+            (at.x, at.y)
+        });
         if std::mem::replace(&mut self.scroll, to) != to && !self.scrolled.contains(&None) {
             self.scrolled.push(None);
         }

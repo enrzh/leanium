@@ -472,6 +472,7 @@ impl Page {
             scroll: self.session.scroll(),
             most: self.session.limits(),
             wheel: listens.blocking_wheel,
+            laid: self.session.is_laid(),
             editing: listens.editing,
             held: self.held,
             ..self.status

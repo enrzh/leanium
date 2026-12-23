@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
+    EventData, EventTarget, TrustedEvent,
     script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, JsValue, Listening, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
@@ -1480,8 +1481,10 @@ impl Driver {
             for node in scrolled {
                 let target = node.unwrap_or_else(|| js.with_document(|d| d.root()));
                 // All scrolling is done at once here.
-                js.dispatch_event(target, "scroll", node.is_none());
-                js.dispatch_event(target, "scrollend", node.is_none());
+                for name in ["scroll", "scrollend"] {
+                    let event = TrustedEvent { bubbles: node.is_none(), ..TrustedEvent::new(name, EventData::Plain) };
+                    js.dispatch(EventTarget::Node(target), &event);
+                }
             }
             js.run_animation_frame();
             js.deliver_layout();

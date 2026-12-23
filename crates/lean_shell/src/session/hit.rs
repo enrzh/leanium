@@ -16,7 +16,7 @@ use crate::frames::LINE;
 use crate::places::{shift, Scrolls};
 
 /// Wheel events closer together than this belong to one movement.
-const GESTURE: Duration = Duration::from_millis(200);
+pub(super) const GESTURE: Duration = Duration::from_millis(200);
 
 /// Text that the user has selected on the page.
 #[derive(Clone, Copy, Debug, PartialEq)]

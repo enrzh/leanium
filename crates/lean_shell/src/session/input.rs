@@ -15,7 +15,7 @@ use lean_style::{Appearance, ComputedStyle, Cursor, Display, LengthPercentage, S
 
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, Submission, TextKind};
-use super::hit::{Gesture, Selection};
+use super::hit::{Gesture, Selection, GESTURE};
 use super::order::{tab_order, Rules};
 use super::{connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
 use crate::download::{Answer, Offer, Save};
@@ -148,6 +148,8 @@ pub(super) struct Input {
     /// Its rectangles in a layout.
     pub(super) marks: Option<(Selection, u64, Vec<Rect>)>,
     pub(super) gesture: Gesture,
+    /// What the wheel was last told to, where the pointer was, and when.
+    wheeled: Option<Wheeled>,
     /// The pointer is over an element that can be scrolled.
     pub(super) over_scroller: bool,
     /// Bytes of the edited text that an input method is still working on.
@@ -215,6 +217,20 @@ fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
 /// those that are `usable`.
 fn is_blocked(doc: &Document, usable: Option<&[NodeId]>, node: NodeId) -> bool {
     usable.is_some_and(|free| !std::iter::once(node).chain(around(doc, node)).any(|n| free.contains(&n)))
+}
+
+/// What the wheel turns over. When it has left its place in the document or its
+/// box, that is over.
+#[derive(Clone, Copy)]
+struct Wheeled {
+    node: NodeId,
+    place: [Option<NodeId>; 2],
+    point: (f32, f32),
+    at: Instant,
+}
+
+fn place_of(doc: &Document, node: NodeId) -> [Option<NodeId>; 2] {
+    [doc.parent(node), doc.prev_sibling(node)]
 }
 
 /// Whether an element is not just there for its children.
@@ -290,7 +306,8 @@ impl PageSession<'_> {
         if self.bridge.is_none() || !self.engine.doc(|d| d.is_alive(node)) {
             return true;
         }
-        self.stir(|js| js.dispatch_event(node, name, bubbles)).unwrap_or(true)
+        let event = TrustedEvent { bubbles, ..TrustedEvent::new(name, EventData::Plain) };
+        !self.stir(|js| js.dispatch(EventTarget::Node(node), &event)).unwrap_or_default().default_prevented
     }
 
     fn mouse_fields(&self, button: i16, detail: u32, mods: Mods) -> MouseFields {
@@ -545,7 +562,17 @@ impl PageSession<'_> {
 
     pub(super) fn wheel(&mut self, point: (f32, f32), delta: (f32, f32), mods: Mods, notched: bool, now: Instant) {
         self.input.point = point;
-        let target = self.hit(point).map(|h| h.node);
+        if !self.is_laid() {
+            self.refresh_now();
+        }
+        // One movement of the wheel is told to where it began, whatever comes
+        // under the pointer meanwhile.
+        let held = self.input.wheeled.filter(|w| {
+            let recent = w.point == point && now.saturating_duration_since(w.at) < GESTURE;
+            recent && self.engine.doc(|d| connected(d, w.node) && place_of(d, w.node) == w.place) && self.is_shown(w.node)
+        });
+        let target = held.map(|w| w.node).or_else(|| self.hit(point).map(|h| h.node));
+        self.input.wheeled = target.map(|node| Wheeled { node, place: self.engine.doc(|d| place_of(d, node)), point, at: now });
         if target.is_some_and(|t| self.wheel_in_frame(t, delta, mods, notched, now)) {
             return;
         }
@@ -1089,6 +1116,10 @@ impl PageSession<'_> {
             Some(a::A | a::AREA) => !space,
             _ => d.tag_name(node) == Some("summary"),
         })
+    }
+
+    fn is_shown(&self, node: NodeId) -> bool {
+        self.view.borrow().styles.as_ref().is_some_and(|s| has_box(s, node))
     }
 
     /// What the browser does with a key. Returns whether it did anything.
