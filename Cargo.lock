@@ -1954,6 +1954,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "lean_dom",
+ "lean_style",
  "lean_sys",
  "p256",
  "p384",

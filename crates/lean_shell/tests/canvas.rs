@@ -296,3 +296,41 @@ fn a_live_canvas_reports_what_changed() {
     assert_eq!(eval(&mut s, "c.getBoundingClientRect().width"), "50");
     assert!(s.generation() > layouts);
 }
+
+/// Nobody waits in a page that a user sees: the first text has another font,
+/// and once the right one is here, it is used.
+#[test]
+fn a_live_canvas_fetches_its_font() {
+    let Ok(impact) = std::fs::read("/System/Library/Fonts/Supplemental/Impact.ttf") else { return };
+    let html = format!(
+        "{HEAD}<style>@font-face{{font-family:Web;src:url(web.ttf)}}@font-face{{font-family:Drawn;src:url(drawn.ttf)}}
+         @font-face{{font-family:Other;src:url(other.ttf)}}</style><canvas id=c width=200 height=60></canvas>
+         <script>const g = c.getContext('2d'); const width = (f) => {{ g.font = f; return Math.round(g.measureText('mmmm').width); }};
+         const first = width('40px Web'); g.font = '40px Drawn'; g.fillText('m', 0, 40);</script>"
+    );
+    let font = "Content-Type: font/ttf";
+    let (origin, hits) = serve(vec![
+        ("/", "Content-Type: text/html", html.into_bytes()),
+        ("/web.ttf", font, impact.clone()),
+        ("/drawn.ttf", font, impact.clone()),
+        ("/other.ttf", font, impact),
+    ]);
+    let client = Arc::new(Client::new(Default::default()));
+    let mut arrived = Arrived::fetch(&client, &Navigation::to(format!("{origin}/")), SessionOptions::default()).unwrap();
+    let mut s = PageSession::open(&mut arrived, None, None, true, &Cancel::default()).unwrap();
+    let start = Instant::now();
+    loop {
+        s.command(Command::Eval("[width('40px Web') === width('40px Impact'), width('40px Drawn') === width('40px Impact')].join()".into()), Instant::now());
+        s.refresh();
+        let same = s.take_updates().into_iter().any(|u| matches!(u, Update::Evaluated(Ok(r)) if r == "true,true"));
+        if same {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", hits.lock().unwrap());
+        s.run(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let hits = hits.lock().unwrap();
+    let count = |path: &str| hits.get(path).copied().unwrap_or(0);
+    assert_eq!((count("/web.ttf"), count("/drawn.ttf"), count("/other.ttf")), (1, 1, 0));
+}

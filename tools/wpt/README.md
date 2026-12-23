@@ -91,6 +91,9 @@ once more (`--filter` takes single files) before believing it: some tests depend
 | shared and service workers, shadow realms | the engine has none |
 | visual, manual and print tests | a person or paper |
 
-These do run, and fail for want of a hook rather than of a feature: tests with `testdriver.js` (real clicks and keys), and
-those that need more than ten animation frames after `load`. `reftest-wait` is not known to the engine: the picture
+These do run, and fail for want of a feature rather than of a hook: those that need more than ten animation frames after `load`. `reftest-wait` is not known to the engine: the picture
 is taken when the page has settled, and `TestRendered` is never fired.
+
+Tests that name `testdriver.js` run with `leanium --test-input`, and the server gives them `tools/wpt/testdriver-vendor.js` instead of the empty file of the checkout:
+`click`, `send_keys`, `action_sequence` (so `bless`, `Actions` and user activation) are real input from the top page and its frames of the same origin. Everything else
+(other windows, permissions, cookies, virtual devices, accessibility names) rejects at once with "... is not implemented by testdriver-vendor.js", and the test fails instead of waiting.

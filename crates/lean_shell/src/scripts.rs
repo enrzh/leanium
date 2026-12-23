@@ -444,9 +444,8 @@ enum Answer {
     Picture(NodeId, bool),
     /// The document of an `<iframe>` was loaded.
     Frame(NodeId),
-    /// Another page has changed `localStorage`; the secret of the script that
-    /// is told, and what.
-    Stored(String, News),
+    /// Another page has changed `localStorage`.
+    Stored(News),
     /// What brings a message from another frame to its listeners.
     Letter(Letter),
 }
@@ -715,14 +714,13 @@ impl Driver {
             mutations: Mutations::default(),
         };
         {
-            let secret = crate::session::random_name();
             let services = &mut *d.services.borrow_mut();
             let bell = services.bell.clone();
-            services.web = WebStorage::new(secret.clone(), d.js.number(), bell, d.opts.tab.clone());
+            services.web = WebStorage::new(d.js.number(), bell, d.opts.tab.clone());
             let page = &d.security;
             // Files have no origin either, but their own storage as long as the page lives.
             let refused = page.is_sandboxed("allow-same-origin") || page.origin().is_opaque() && page.url().scheme() != "file";
-            hooks.push(("web_storage", vec![JsValue::String(secret), JsValue::Undefined, JsValue::Bool(refused)]));
+            hooks.push(("web_storage", vec![JsValue::Null, JsValue::Bool(refused)]));
         }
         d.hooks = hooks;
         if !is_guest {
@@ -811,7 +809,7 @@ impl Driver {
         if self.js.watchdog().disarm() {
             self.js.clear_interrupt();
         }
-        if let Err(error) = result {
+        if let Some(Err(error)) = result {
             self.script_failed(&error);
         }
         let spent = t.elapsed();
@@ -868,7 +866,7 @@ impl Driver {
                     }
                     self.js.add_module_script(request.node, &request.url, None)
                 };
-                self.inserted_modules.push((script, request.url));
+                self.inserted_modules.extend(script.map(|s| (s, request.url)));
                 continue;
             }
             let Some(url) = url else {
@@ -976,8 +974,8 @@ impl Driver {
                     Answer::Worker(id, result) => js.complete_worker_script(id, result),
                     Answer::Picture(node, loaded) => js.image_done(node, loaded),
                     Answer::Frame(node) => drop(js.dispatch_event(node, "load", false)),
-                    Answer::Stored(secret, news) => {
-                        let mut args = vec![JsValue::String(secret), JsValue::Number(news.index as f64)];
+                    Answer::Stored(news) => {
+                        let mut args = vec![JsValue::Number(news.index as f64)];
                         args.extend(news.change.map(JsValue::String));
                         js.bootstrap("web_storage", &args)?;
                     }
@@ -1164,8 +1162,7 @@ impl Driver {
         if !services.web.has_news() {
             return false;
         }
-        let secret = services.web.secret();
-        self.answers.extend(services.web.news().into_iter().map(|n| Answer::Stored(secret.to_owned(), n)));
+        self.answers.extend(services.web.news().into_iter().map(Answer::Stored));
         true
     }
 
@@ -1275,6 +1272,11 @@ impl Driver {
 
     /// Runs a script of the page whose source is here.
     fn run(&mut self, i: usize) {
+        if self.services.borrow().opened {
+            // It belongs to what was there before.
+            self.scripts[i].source = Source::Done;
+            return;
+        }
         let node = self.scripts[i].node;
         let external = self.scripts[i].request.is_some();
         let (loaded, source) = match std::mem::replace(&mut self.scripts[i].source, Source::Done) {
@@ -1403,6 +1405,7 @@ impl Driver {
             }
             return;
         }
+        let waits = matches!(self.opts.scripts.until, Until::Console(_));
         let mut last_change = self.now();
         // When the next animation frame is due, if the page wants one.
         let mut frame_due = None;
@@ -1426,7 +1429,14 @@ impl Driver {
                 last_change = self.now();
             } else if self.received != before.1 {
                 // Script has not had its turn with the answer yet.
-            } else if !self.awaits() && (idle || self.now() - last_change >= QUIET) {
+            } else if self.services.borrow().last_words.is_some() {
+                if idle {
+                    // Somebody else may still have something to say, in real time.
+                    let from = Instant::now();
+                    self.receive(Duration::from_millis(20).min(self.left));
+                    self.left = self.left.saturating_sub(from.elapsed());
+                }
+            } else if waits || !self.awaits() && (idle || self.now() - last_change >= QUIET) {
                 break;
             }
         }
@@ -1442,7 +1452,7 @@ impl Driver {
             && (self.js.wants_animation_frame()
                 || !self.services.borrow().scrolled.is_empty()
                 || self.js.wants_layout_delivery()
-                || self.js.observes_layout() && self.observed != self.js.with_view(|v| v.version))
+                || self.js.observes_layout() && self.js.with_view(|v| v.version).is_some_and(|v| v != self.observed))
     }
 
     fn frame(&mut self) {
@@ -1459,7 +1469,7 @@ impl Driver {
             js.deliver_layout();
             Ok(())
         });
-        self.observed = self.js.with_view(|v| v.version);
+        self.observed = self.js.with_view(|v| v.version).unwrap_or(self.observed);
     }
 
     fn pending_before_load(&self) -> bool {
@@ -1542,7 +1552,7 @@ impl Driver {
         self.run_ready_modules();
         let timer = match state {
             IdleState::DeadlineReached => return false,
-            IdleState::WaitingForTimer { due_in_ms } if due_in_ms <= TIMER_CAP_MS => {
+            IdleState::WaitingForTimer { due_in_ms } if due_in_ms <= TIMER_CAP_MS || matches!(self.opts.scripts.until, Until::Console(_)) => {
                 Some(Duration::from_secs_f64(due_in_ms / 1000.0).max(Duration::from_micros(200)))
             }
             IdleState::Idle | IdleState::WaitingForTimer { .. } => None,
@@ -1611,18 +1621,19 @@ impl Driver {
         let mut up = (false, false);
         if !self.js.with_document(too_deep) {
             let (services, cx) = (&self.services, &self.cx);
-            up = self.js.with_view(|view| {
+            let brought = self.js.with_view(|view| {
                 let services = &mut *services.borrow_mut();
                 let layout = services.boxes.layout.is_some() && has_lazy(view.document);
                 services.bring_up(view, cx, if layout { Need::Layout } else { Need::Bare });
                 services.boxes.are_of(view.version)
             });
+            up = brought.unwrap_or(up);
         }
         let (undefined, adopted) = self.js.with_view(|view| {
             let doc = view.document;
             let lacking = doc.has_shadow_roots() && !self.services.borrow().is_fresh(doc);
             (undefined(doc, view), if lacking { adopted_texts(doc, view) } else { AdoptedTexts::new() })
-        });
+        }).unwrap_or_default();
         {
             let services = &mut *self.services.borrow_mut();
             let store = services.canvases.borrow().images.clone();

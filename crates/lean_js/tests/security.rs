@@ -910,6 +910,27 @@ fn rejections_that_are_only_passed_on() {
     check(&mut js, &[("n", "40000")]);
 }
 
+/// The policy of a document holds for what is written after it has loaded, and
+/// so replaces it.
+#[test]
+fn a_document_that_is_opened_keeps_its_policy() {
+    let (mut js, host) = policed("<body>", &["bad"]);
+    js.fire_dom_content_loaded();
+    js.fire_load();
+    js.eval(
+        "var ran = [];
+         document.write('<script nonce=n>ran.push(1)</script><script>ran.push(\"bad\")</script><script src=/bad.js></script><p id=p onclick=\"ran.push(\\'bad\\')\" style=\"color: bad\">x</p><b id=b style=\"color: red\">');
+         document.write('<body style=\"color: bad\"><html style=\"color: bad\">'); document.close(); p.click()",
+        "a.js",
+    )
+    .unwrap();
+    js.run_until_idle(LONG);
+    check(&mut js, &[("ran.join()", "1"), ("document.querySelectorAll('[style]').length + b.style.color", "1red"), ("p.textContent", "x")]);
+    assert!(js.take_resource_requests().iter().all(|r| !r.url.contains("bad")));
+    let host = host.0.borrow();
+    assert!(host.seen.iter().any(|s| s.0 == ContentKind::Script && s.2 == "n" && s.4));
+}
+
 /// A page may replace every method of the language, which must not get it past
 /// what is refused.
 #[test]

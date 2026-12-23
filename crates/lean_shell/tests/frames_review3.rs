@@ -464,14 +464,12 @@ fn led_after(before: &str, to: &str) -> (Vec<(String, String)>, String) {
 }
 
 #[test]
-#[ignore = "review3: after pushState, the old URL with a fragment is loaded as if the frame asked"]
 fn a_new_document_with_a_fragment_has_the_referrer_of_who_asks() {
     let (asked, _) = led_after("n.history.pushState(1, '', '/other')", "/one#x");
     assert_eq!(asked, [("one".to_owned(), "-".to_owned())]);
 }
 
 #[test]
-#[ignore = "review3: after pushState, a fragment set from outside loads the document anew"]
 fn a_fragment_of_the_url_that_a_frame_has_given_itself() {
     let got = led_after("n.history.pushState(1, '', '/other')", "/other#x");
     assert_eq!(got, (Vec::new(), "1 http://a.test/other#x".to_owned()));

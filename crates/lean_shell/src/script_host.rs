@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
-use lean_js::{ImageRequest, ImageState, Databases, FrameInit};
+use lean_js::{Databases, FrameInit, HostArg, ImageRequest, ImageState, JsValue};
 use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
@@ -19,7 +19,7 @@ use lean_js::{
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::{unpack_font, FontContext, ImageStore, Point};
-use lean_style::{Adopted, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
+use lean_style::{Adopted, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
 
 use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
@@ -215,6 +215,8 @@ pub(crate) struct Services {
     pub canvases: SharedCanvases,
     /// The pictures that they may draw.
     pub pictures: Pictures,
+    /// The files that the user has chosen for its forms.
+    pub files: forms::Chosen,
     /// The fonts that they draw with.
     pub canvas_fonts: CanvasFonts,
     /// The documents in this one.
@@ -224,6 +226,16 @@ pub(crate) struct Services {
     pub encoding: &'static encoding_rs::Encoding,
     /// `document.referrer`, if it is not for the engine to say.
     pub referrer: Option<String>,
+    /// The page ends when the console shows this.
+    pub last_words: Option<String>,
+    /// Script has opened the document anew: nothing of what the shell has loaded
+    /// for it runs any more.
+    pub opened: bool,
+    /// What has the focus. A user does nothing in a captured page, but its
+    /// scripts may.
+    pub states: ElementStates,
+    states_changed: Vec<StyleChange>,
+    focused: Option<NodeId>,
 }
 
 /// Whose storage a document sees. Those with an origin of their own have none.
@@ -233,24 +245,31 @@ fn whose(profile: &Option<Profile>, security: &PageSecurity) -> Option<Whose> {
 }
 
 impl Services {
+    /// When the user has clicked or typed in the document, if that counts still.
+    pub fn just_touched(&self) -> Option<Instant> {
+        self.touched.filter(|at| at.elapsed() < crate::frames::ACTIVATION)
+    }
+
     /// Drops what is known about nodes that are gone, as others get their names.
     pub fn forget_nodes(&mut self, news: &lean_js::Mutations) {
-        if self.pictures.is_empty() && self.canvases.borrow().is_empty() {
+        if self.pictures.is_empty() && self.canvases.borrow().is_empty() && self.files.is_empty() && self.states.memory_usage() == 0 {
             return;
         }
         for record in &news.records {
             if let lean_js::MutationRecord::Freed { node } = record {
+                self.files.remove(node);
+                self.states.remove(*node);
                 self.pictures.forget(*node);
                 self.canvases.borrow_mut().forget(*node);
             }
         }
     }
 
-    /// Takes a message of the scripts that the shell adds to a page. Returns
-    /// whether it is one.
-    pub fn hear(&mut self, message: &str) -> bool {
+    /// Takes what the scripts tell that the shell adds to every page.
+    pub fn told(&mut self, name: &str, values: &[HostArg]) -> JsValue {
+        let Some(what) = name.strip_prefix("storage ") else { return JsValue::Undefined };
         let (profile, page) = (&self.profile, &self.page);
-        self.web.hear(message, || whose(profile, &page.security))
+        self.web.told(what, values, || whose(profile, &page.security))
     }
 
     /// What an empty document in an element begins with.
@@ -335,11 +354,17 @@ impl Services {
             page,
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
             pictures: Pictures::default(),
+            files: forms::Chosen::new(),
             canvas_fonts: CanvasFonts::default(),
             frames: Frames::default(),
             web: WebStorage::default(),
             encoding: encoding_rs::UTF_8,
             referrer: None,
+            last_words: None,
+            opened: false,
+            states: ElementStates::new(),
+            states_changed: Vec::new(),
+            focused: None,
             sheets: SheetSet::default(),
             signature: 0,
             parsed: SheetCache::default(),
@@ -528,6 +553,13 @@ impl Services {
         self.complete && self.scopes_complete && (self.scoped_arrivals == self.arrivals || !doc.has_shadow_roots()) && self.sign(doc) == self.signature
     }
 
+    /// What is taken out of the document loses the focus, which nobody is told.
+    pub fn follow_focus(&mut self, doc: &Document) {
+        if self.focused.take_if(|n| !doc.is_connected(*n)).is_some() {
+            self.states_changed.extend(self.states.set_focused(doc, None, true));
+        }
+    }
+
     /// Brings styles and, if asked for, layout up to date with the document.
     /// It must not be too deep.
     pub fn bring_up(&mut self, view: &DomView, cx: &StyleContext<'static>, need: Need) {
@@ -542,12 +574,14 @@ impl Services {
             let look = std::mem::take(&mut self.boxes.look);
             self.follow_scopes(cx, doc, Some(view), look.told());
             self.boxes.look = look;
+            self.follow_focus(doc);
         }
         let boxes = &mut self.boxes;
         let defined = |n: NodeId| view.is_defined(n);
         let sheets = Sheets { document: &self.sheets, scoped: &self.scoped.sheets, defined: &defined };
         if !is_styled {
-            boxes.look.restyle(&mut boxes.styles, doc, &sheets.dress(cx, None), &self.sheets, Vec::new());
+            let states = std::mem::take(&mut self.states_changed);
+            boxes.look.restyle(&mut boxes.styles, doc, &sheets.dress(cx, Some(&self.states)), &self.sheets, states);
             boxes.style_version = view.version;
         }
         let styled = Instant::now();
@@ -588,7 +622,7 @@ impl Services {
         let laid = Instant::now();
         self.cost.layout += laid - styled;
         if let Some(layout) = &mut boxes.layout {
-            let cx = sheets.dress(cx, None);
+            let cx = sheets.dress(cx, Some(&self.states));
             lean_layout::settle_containers(
                 layout,
                 styles,
@@ -915,6 +949,10 @@ impl JsHost for ShellHost {
         }
     }
 
+    fn document_opened(&mut self) {
+        self.services.borrow_mut().opened = true;
+    }
+
     fn draws_canvas(&mut self) -> bool {
         true
     }
@@ -994,18 +1032,31 @@ impl JsHost for ShellHost {
     }
 
     fn referrer(&mut self) -> Option<String> {
+        self.services.borrow().referrer.clone()
+    }
+
+    fn focus_changed(&mut self, view: &DomView, element: Option<NodeId>) {
         let services = &mut *self.services.borrow_mut();
-        services.web.take_answer().or_else(|| services.referrer.clone())
+        // Nobody has used a pointer, so the focus is to be seen.
+        services.focused = element;
+        let changes = services.states.set_focused(view.document, element, true);
+        if !changes.is_empty() {
+            services.states_changed.extend(changes);
+            (services.boxes.style_version, services.boxes.layout_version) = (u64::MAX, u64::MAX);
+        }
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {
         self.services.borrow().pictures.here(node).is_some_and(|i| i.readable)
     }
 
+    fn told(&mut self, _: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        self.services.borrow_mut().told(name, values)
+    }
+
     fn log(&mut self, level: LogLevel, message: &str) {
-        if self.services.borrow_mut().hear(message) {
-            return;
-        }
+        let services = &mut *self.services.borrow_mut();
+        services.last_words.take_if(|w| message.contains(&**w));
         if self.console {
             let text: String = message.chars().take(2000).collect();
             eprintln!("leanium: console {level:?}: {text}");
@@ -1094,7 +1145,7 @@ impl JsHost for ShellHost {
         if page.is_sandboxed("allow-forms") {
             return true;
         }
-        let to = forms::submission(doc, form, submitter, page.url(), &page.base(doc), services.encoding);
+        let to = forms::submission(doc, form, submitter, page.url(), &page.base(doc), services.encoding, &services.files);
         let Some(Submission { url, body, window }) = to else { return true };
         // The page itself stays where it is.
         let Goal::Window(id) = services.frames.goal(&window) else { return false };

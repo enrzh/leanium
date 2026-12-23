@@ -4,18 +4,21 @@
 //! attribute selectors (all operators, `i`/`s` flags), the combinators
 //! descendant, `>`, `+` and `~`, the structural pseudo-classes, `:not()`,
 //! `:is()`, `:where()`, `:has()` and the states of form controls that show in
-//! attributes. States that need a user, such as `:hover`, never match. Anything
-//! else is a parse error, which script sees as a `SyntaxError`.
+//! attributes. States that need a user, such as `:hover`, never match, nor do
+//! pseudo-elements. Names are those of the style engine, which
+//! `tests/selectors.rs` checks. Anything else is a parse error, which script
+//! sees as a `SyntaxError`.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use lean_dom::{Atom, Document, NodeId, QuirksMode};
+use lean_dom::{Atom, Document, Namespace, NodeId, QuirksMode};
 
 use crate::events::Live;
 use crate::fastmap::FastSet;
 use crate::memo::{Memo, NEAR};
+use crate::states;
 
 /// Nesting limit for `:not(:is(...))`.
 const MAX_DEPTH: usize = 16;
@@ -87,9 +90,44 @@ enum Simple {
     /// `:defined`, with the names of the custom elements at that time.
     Defined(Rc<FastSet<Atom>>),
     Live(LiveState, Rc<Live>),
+    /// `:nth-child(… of …)`: only siblings that match count. The number is for
+    /// their places.
+    NthOf(Nth, SelectorList, u32),
+    /// `|name`
+    NoNamespace,
+    Open,
+    HasSlotted,
+    Lang(Vec<String>),
+    /// `:dir()`: whether from right to left.
+    Dir(bool),
+    /// `:heading`, of any level if there are none.
+    Heading(Vec<i32>),
     /// Valid, but true of nothing here.
     Never,
 }
+
+/// Pseudo-classes that are known, but that nothing here has.
+const NEVER: &[&str] = &[
+    "hover", "active", "focus-visible", "visited", "target", "target-within", "indeterminate",
+    "default", "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range",
+    "read-only", "read-write", "autofill", "-webkit-autofill", "fullscreen",
+    "-webkit-full-screen", "picture-in-picture", "local-link", "blank", "active-view-transition",
+    "seeking", "buffering", "stalled", "muted", "volume-locked", "host",
+];
+
+/// No query finds pseudo-elements.
+const ELEMENTS: &[&str] = &[
+    "before", "after", "marker", "backdrop", "first-letter", "first-line", "placeholder",
+    "selection", "file-selector-button", "details-content", "cue", "grammar-error",
+    "spelling-error", "target-text", "view-transition", "checkmark", "picker-icon", "column",
+    "scroll-marker", "scroll-marker-group", "search-text",
+];
+/// Those that take something in brackets, besides `part` and `slotted`.
+const ELEMENTS_OF: &[&str] = &[
+    "highlight", "cue", "cue-region", "picker", "scroll-button", "view-transition-group",
+    "view-transition-image-pair", "view-transition-old", "view-transition-new",
+    "view-transition-group-children",
+];
 
 /// `an+b`, counted from either end, among all siblings or those of one type.
 #[derive(Clone, Copy, Debug)]
@@ -118,6 +156,8 @@ enum LiveState {
     Popover,
     Focus,
     FocusWithin,
+    Playing,
+    Paused,
 }
 
 #[derive(Debug)]
@@ -127,6 +167,8 @@ struct AttrTest {
     op: AttrOp,
     value: String,
     ignore_case: bool,
+    /// `*|name`
+    any_namespace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +191,8 @@ struct Parser<'a, 'd> {
     custom: &'d FastSet<Atom>,
     live: &'d Rc<Live>,
     volatile: bool,
+    /// The last compound ends in a pseudo-element, so nothing may follow.
+    ended: bool,
 }
 
 /// Parses a selector list, interning its names in `doc`. `custom` has the names
@@ -167,6 +211,7 @@ pub(crate) fn parse(
         custom,
         live,
         volatile: false,
+        ended: false,
     };
     match p.list(0) {
         Some(list) if p.pos == src.len() => Ok(list),
@@ -183,6 +228,11 @@ impl Parser<'_, '_> {
         let hit = self.peek() == Some(byte);
         self.pos += hit as usize;
         hit
+    }
+
+    /// A closing bracket. The end of the text closes all that is open.
+    fn close(&mut self, bracket: u8) -> bool {
+        self.eat(bracket) || self.pos == self.src.len()
     }
 
     /// Skips whitespace; returns whether there was any.
@@ -208,6 +258,60 @@ impl Parser<'_, '_> {
         }
     }
 
+    /// The list of `:is()`: what is not valid in it is left out.
+    fn forgiving_list(&mut self, depth: usize) -> Option<SelectorList> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let mut list = Vec::new();
+        loop {
+            self.space();
+            let start = self.pos;
+            match self.complex(depth) {
+                Some(complex) if matches!(self.peek(), None | Some(b',' | b')')) => {
+                    list.push(complex);
+                }
+                _ => {
+                    self.pos = start;
+                    self.skip();
+                }
+            }
+            if !self.eat(b',') {
+                return Some(self.made(list));
+            }
+        }
+    }
+
+    /// Goes to the next comma or bracket that closes what is around.
+    fn skip(&mut self) {
+        let mut open = Vec::new();
+        while let Some(c) = self.src[self.pos..].chars().next() {
+            match c {
+                ',' | ')' if open.is_empty() => return,
+                '(' => open.push(')'),
+                '[' => open.push(']'),
+                '{' => open.push('}'),
+                c if open.last() == Some(&c) => {
+                    open.pop();
+                }
+                _ => {}
+            }
+            self.pos += c.len_utf8();
+            match c {
+                '"' | '\'' => {
+                    let start = self.pos;
+                    if self.string(c as u8).is_none() {
+                        self.pos = start;
+                    }
+                }
+                '\\' => {
+                    self.escape();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn made(&self, all: Vec<Complex>) -> SelectorList {
         SelectorList {
             all,
@@ -220,12 +324,14 @@ impl Parser<'_, '_> {
     }
 
     fn complex(&mut self, depth: usize) -> Option<Complex> {
+        self.ended = false;
         let mut compounds = vec![self.compound(depth)?];
         let mut combinators = Vec::new();
         loop {
             let spaced = self.space();
             let combinator = match self.peek() {
                 None | Some(b',' | b')') => break,
+                _ if self.ended => return None,
                 Some(b'>') => Combinator::Child,
                 Some(b'+') => Combinator::Next,
                 Some(b'~') => Combinator::Later,
@@ -248,16 +354,26 @@ impl Parser<'_, '_> {
 
     fn compound(&mut self, depth: usize) -> Option<Vec<Simple>> {
         let mut out = Vec::new();
-        let mut universal = false;
-        if self.eat(b'*') {
-            universal = true;
-        } else if self.at_ident() {
+        let mut universal = self.eat(b'*');
+        if self.eat(b'|') {
+            // Of any namespace, as without this, or of none. No prefix is
+            // declared.
+            if !universal {
+                out.push(Simple::NoNamespace);
+            }
+            universal = self.eat(b'*');
+            if !universal && !self.at_ident() {
+                return None;
+            }
+        }
+        if !universal && self.at_ident() {
             let name = self.ident()?;
             let (exact, lower) = self.names(&name);
             out.push(Simple::Type(exact, lower));
         }
         loop {
             match self.peek() {
+                Some(b'#' | b'.' | b'[') if self.ended => return None,
                 Some(b'#') => {
                     self.pos += 1;
                     let id = self.name()?;
@@ -274,7 +390,12 @@ impl Parser<'_, '_> {
                 }
                 Some(b':') => {
                     self.pos += 1;
-                    self.pseudo(depth, &mut out)?;
+                    if self.eat(b':') {
+                        let name = self.ident()?.to_ascii_lowercase();
+                        out.push(self.pseudo_element(depth, &name)?);
+                    } else {
+                        self.pseudo(depth, &mut out)?;
+                    }
                 }
                 _ => break,
             }
@@ -284,7 +405,15 @@ impl Parser<'_, '_> {
 
     fn pseudo(&mut self, depth: usize, out: &mut Vec<Simple>) -> Option<()> {
         let name = self.ident()?.to_ascii_lowercase();
+        let of_user = ["hover", "active", "focus", "focus-visible", "focus-within"];
+        if self.ended && !of_user.contains(&name.as_str()) {
+            return None;
+        }
         let simple = match name.as_str() {
+            "before" | "after" | "first-line" | "first-letter" => {
+                self.pseudo_element(depth, &name)?
+            }
+            _ if self.peek() == Some(b'(') => self.functional(depth, &name)?,
             "root" => Simple::Root,
             "scope" => {
                 self.volatile = true;
@@ -297,45 +426,70 @@ impl Parser<'_, '_> {
                 out.push(Simple::FirstChild);
                 Simple::LastChild
             }
-            "not" | "is" | "where" => {
-                if !self.eat(b'(') {
-                    return None;
-                }
-                let list = self.list(depth + 1)?;
-                if !self.eat(b')') {
-                    return None;
-                }
-                if name == "not" {
-                    Simple::Not(list)
-                } else {
-                    Simple::Is(list)
-                }
-            }
             "first-of-type" => Simple::Nth(Nth::one(false)),
             "last-of-type" => Simple::Nth(Nth::one(true)),
             "only-of-type" => {
                 out.push(Simple::Nth(Nth::one(false)));
                 Simple::Nth(Nth::one(true))
             }
+            "checked" => Simple::State(State::Checked),
+            "disabled" => Simple::State(State::Disabled),
+            "enabled" => Simple::State(State::Enabled),
+            "required" => Simple::State(State::Required),
+            "optional" => Simple::State(State::Optional),
+            "link" | "any-link" | "-webkit-any-link" => Simple::State(State::Link),
+            "defined" => Simple::Defined(Rc::new(self.custom.clone())),
+            "placeholder-shown" => Simple::State(State::PlaceholderShown),
+            "modal" => Simple::Live(LiveState::Modal, self.live.clone()),
+            "popover-open" => Simple::Live(LiveState::Popover, self.live.clone()),
+            "playing" => Simple::Live(LiveState::Playing, self.live.clone()),
+            "paused" => Simple::Live(LiveState::Paused, self.live.clone()),
+            "focus" => Simple::Live(LiveState::Focus, self.live.clone()),
+            "focus-within" => Simple::Live(LiveState::FocusWithin, self.live.clone()),
+            "open" => Simple::Open,
+            "has-slotted" => Simple::HasSlotted,
+            "heading" => Simple::Heading(Vec::new()),
+            name if NEVER.contains(&name) => Simple::Never,
+            _ => return None,
+        };
+        self.volatile |= matches!(
+            simple,
+            Simple::Live(..) | Simple::Dir(_) | Simple::HasSlotted
+        );
+        out.push(simple);
+        Some(())
+    }
+
+    /// A pseudo-class with something in brackets.
+    fn functional(&mut self, depth: usize, name: &str) -> Option<Simple> {
+        self.pos += 1;
+        let simple = match name {
+            "not" => Simple::Not(self.list(depth + 1)?),
+            "is" | "where" | "-webkit-any" => Simple::Is(self.forgiving_list(depth + 1)?),
             "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
-                if !self.eat(b'(') {
-                    return None;
-                }
                 let rest = &self.src[self.pos..];
-                let end = rest.find(')')?;
-                let (a, b) = an_plus_b(&rest[..end])?;
-                self.pos += end + 1;
-                Simple::Nth(Nth {
+                let text = &rest[..rest.find(')').unwrap_or(rest.len())];
+                let of = text.to_ascii_lowercase().find(" of ");
+                let (a, b) = an_plus_b(&text[..of.unwrap_or(text.len())])?;
+                let nth = Nth {
                     a,
                     b,
                     from_end: name.contains("last"),
                     of_type: name.ends_with("type"),
-                })
+                };
+                match of {
+                    Some(_) if nth.of_type => return None,
+                    Some(end) => {
+                        self.pos += end + 4;
+                        Simple::NthOf(nth, self.list(depth + 1)?, numbers(1))
+                    }
+                    None => {
+                        self.pos += text.len();
+                        Simple::Nth(nth)
+                    }
+                }
             }
             "has" => {
-                if !self.eat(b'(') {
-                    return None;
-                }
                 let mut list = Vec::new();
                 loop {
                     self.space();
@@ -354,37 +508,125 @@ impl Parser<'_, '_> {
                     }
                     let complex = self.complex(depth + 1)?;
                     list.push((combinator, self.made(vec![complex])));
-                    if self.eat(b')') {
-                        break Simple::Has(list);
-                    }
                     if !self.eat(b',') {
-                        return None;
+                        break Simple::Has(list);
                     }
                 }
             }
-            "checked" => Simple::State(State::Checked),
-            "disabled" => Simple::State(State::Disabled),
-            "enabled" => Simple::State(State::Enabled),
-            "required" => Simple::State(State::Required),
-            "optional" => Simple::State(State::Optional),
-            "link" | "any-link" => Simple::State(State::Link),
-            "defined" => Simple::Defined(Rc::new(self.custom.clone())),
-            "placeholder-shown" => Simple::State(State::PlaceholderShown),
-            "modal" => Simple::Live(LiveState::Modal, self.live.clone()),
-            "popover-open" => Simple::Live(LiveState::Popover, self.live.clone()),
-            "focus" => Simple::Live(LiveState::Focus, self.live.clone()),
-            "focus-within" => Simple::Live(LiveState::FocusWithin, self.live.clone()),
-            "hover" | "active" | "focus-visible" | "visited" | "target" | "indeterminate"
-            | "invalid" | "user-invalid" | "autofill" | "fullscreen" | "host" | "playing" => Simple::Never,
+            "lang" => {
+                let mut ranges = Vec::new();
+                loop {
+                    self.space();
+                    ranges.push(match self.peek()? {
+                        quote @ (b'"' | b'\'') => {
+                            self.pos += 1;
+                            self.string(quote)?
+                        }
+                        _ => self.ident()?,
+                    });
+                    self.space();
+                    if !self.eat(b',') {
+                        break Simple::Lang(ranges);
+                    }
+                }
+            }
+            "dir" => {
+                self.space();
+                match self.ident()?.to_ascii_lowercase().as_str() {
+                    "rtl" => Simple::Dir(true),
+                    "ltr" => Simple::Dir(false),
+                    // Allowed, but nothing has it.
+                    _ => Simple::Never,
+                }
+            }
+            "heading" => {
+                let mut levels = Vec::new();
+                loop {
+                    self.space();
+                    let rest = &self.src[self.pos..];
+                    let end = rest.find([',', ')', ' ']).unwrap_or(rest.len());
+                    levels.push(rest[..end].parse().ok()?);
+                    self.pos += end;
+                    self.space();
+                    if !self.eat(b',') {
+                        break Simple::Heading(levels);
+                    }
+                }
+            }
+            // The host of a shadow tree is in none of the trees that are
+            // searched.
+            "host" | "host-context" => {
+                self.one_compound(depth)?;
+                Simple::Never
+            }
+            "state" | "active-view-transition-type" => self.anything()?,
             _ => return None,
         };
-        self.volatile |= matches!(simple, Simple::Live(..));
-        out.push(simple);
-        Some(())
+        self.space();
+        self.close(b')').then_some(simple)
+    }
+
+    fn one_compound(&mut self, depth: usize) -> Option<()> {
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        self.space();
+        self.compound(depth + 1)?;
+        (!self.ended).then_some(())
+    }
+
+    /// Something that is in brackets and of no matter here.
+    fn anything(&mut self) -> Option<Simple> {
+        self.space();
+        let start = self.pos;
+        self.skip();
+        while self.eat(b',') {
+            self.skip();
+        }
+        (self.pos > start).then_some(Simple::Never)
+    }
+
+    /// What follows `::`.
+    fn pseudo_element(&mut self, depth: usize, name: &str) -> Option<Simple> {
+        if depth > 0 {
+            return None;
+        }
+        if self.eat(b'(') {
+            match name {
+                "slotted" => self.one_compound(depth)?,
+                "part" => {
+                    self.space();
+                    self.ident()?;
+                    while self.space() && self.at_ident() {
+                        self.ident()?;
+                    }
+                }
+                _ if ELEMENTS_OF.contains(&name) => {
+                    self.anything()?;
+                }
+                _ => return None,
+            }
+            self.space();
+            if !self.close(b')') {
+                return None;
+            }
+        } else if !ELEMENTS.contains(&name) && !name.starts_with("-webkit-") {
+            return None;
+        }
+        self.ended = true;
+        Some(Simple::Never)
     }
 
     fn attribute(&mut self) -> Option<Simple> {
         self.space();
+        let rest = &self.src[self.pos..];
+        let any_namespace = rest.starts_with("*|");
+        if any_namespace {
+            self.pos += 2;
+        } else {
+            // Of none, as without a prefix.
+            self.eat(b'|');
+        }
         let name = self.ident()?;
         let (name, lower) = self.names(&name);
         self.space();
@@ -394,8 +636,9 @@ impl Parser<'_, '_> {
             op: AttrOp::Exists,
             value: String::new(),
             ignore_case: false,
+            any_namespace,
         };
-        if self.eat(b']') {
+        if self.close(b']') {
             return Some(Simple::Attr(Box::new(test)));
         }
         test.op = match self.peek()? {
@@ -428,7 +671,7 @@ impl Parser<'_, '_> {
             };
             self.space();
         }
-        self.eat(b']').then(|| Simple::Attr(Box::new(test)))
+        self.close(b']').then(|| Simple::Attr(Box::new(test)))
     }
 
     fn names(&mut self, name: &str) -> (Atom, Atom) {
@@ -478,9 +721,12 @@ impl Parser<'_, '_> {
     fn string(&mut self, quote: u8) -> Option<String> {
         let mut out = String::new();
         loop {
-            let c = self.src[self.pos..].chars().next()?;
+            let Some(c) = self.src[self.pos..].chars().next() else {
+                return Some(out);
+            };
             self.pos += c.len_utf8();
             match c {
+                '\\' if self.pos == self.src.len() => {}
                 '\\' if self.eat(b'\n') => {}
                 '\\' => out.push(self.escape()?),
                 '\n' => return None,
@@ -557,6 +803,32 @@ impl Nth {
             }
         }
         self.has(position)
+    }
+
+    /// The place of an element among the siblings that match. Each sibling is
+    /// looked at once in all, as the places on the way are remembered.
+    #[inline(never)]
+    fn matches_of(self, cx: &Place, el: NodeId, list: &SelectorList, number: u32) -> bool {
+        let mut way = Vec::new();
+        let mut before = 0;
+        let mut at = Some(el);
+        while let Some(n) = at {
+            if let Some(known) = cx.memo.answer((number, n)) {
+                before = known;
+                break;
+            }
+            way.push(n);
+            at = if self.from_end {
+                cx.doc.next_element_sibling(n)
+            } else {
+                cx.doc.prev_element_sibling(n)
+            };
+        }
+        for &n in way.iter().rev() {
+            before += u32::from(list.matches(cx, n));
+            cx.memo.remember((number, n), before);
+        }
+        self.has(before as i32)
     }
 
     fn fits(self, (start, end): (u32, u32)) -> bool {
@@ -788,7 +1060,7 @@ impl SelectorList {
         match c.compounds.as_slice() {
             [compound] => match compound.as_slice() {
                 [Simple::Class(class)] => Some((Kind::Class, *class)),
-                [Simple::Type(exact, _)] => Some((Kind::Tag, *exact)),
+                [Simple::Type(exact, _)] => Some((Kind::Type, *exact)),
                 _ => None,
             },
             _ => None,
@@ -1121,17 +1393,34 @@ fn matches_compound(simples: &[Simple], cx: &Place, el: NodeId) -> bool {
             .any(|(c, rest)| has_related(cx, el, *c, rest)),
         Simple::State(state) => state.matches(doc, el),
         Simple::Defined(custom) => is_defined(doc, el, custom),
+        Simple::NthOf(nth, list, number) => {
+            list.matches(cx, el) && nth.matches_of(cx, el, list, *number)
+        }
+        Simple::NoNamespace => {
+            doc.namespace(el) == Some(Namespace::None) && doc.namespace_uri(el).is_none()
+        }
+        Simple::Open => states::is_open(doc, el),
+        Simple::HasSlotted => states::has_slotted(doc, el),
+        Simple::Lang(ranges) => states::has_language(doc, el, ranges),
+        Simple::Dir(rtl) => states::is_rtl(doc, el) == *rtl,
+        Simple::Heading(levels) => states::heading_level(doc, el)
+            .is_some_and(|l| levels.is_empty() || levels.contains(&l)),
         Simple::Never => false,
         Simple::Live(state, live) => match state {
             LiveState::Modal => live.is_modal(el),
             LiveState::Popover => live.is_popover(el),
             LiveState::Focus => live.focused() == Some(el),
             LiveState::FocusWithin => live.has_focus_within(doc, el),
+            LiveState::Playing => is_media(doc, el) && live.is_playing(el),
+            LiveState::Paused => is_media(doc, el) && !live.is_playing(el),
         },
     })
 }
 
-/// Class test that follows the document's quirks mode.
+fn is_media(doc: &Document, el: NodeId) -> bool {
+    doc.is_html_element(el) && matches!(doc.tag(el), Some(lean_dom::atoms::AUDIO | lean_dom::atoms::VIDEO))
+}
+
 /// `:defined`: any element but one with the name of a custom element that has no
 /// definition yet.
 pub(crate) fn is_defined(doc: &Document, el: NodeId, custom: &FastSet<Atom>) -> bool {
@@ -1154,9 +1443,14 @@ impl AttrTest {
         } else {
             self.name
         };
-        let Some(value) = doc.attr(el, name) else {
-            return false;
-        };
+        if self.any_namespace {
+            let mut attrs = doc.attrs(el).filter(|a| a.name == name);
+            return attrs.any(|a| self.holds(a.value));
+        }
+        doc.attr(el, name).is_some_and(|value| self.holds(value))
+    }
+
+    fn holds(&self, value: &str) -> bool {
         if self.op == AttrOp::Exists {
             return true;
         }
@@ -1255,6 +1549,22 @@ mod tests {
             ("body #a #a", 0),
             ("body #a", 1),
             ("#a :not(#a)", 4),
+            ("[lang", 1),
+            ("[lang='en-GB", 1),
+            (":not(p", 6),
+            ("p::before, p:after, ::-webkit-x, ::part(a b), ::slotted(p)", 0),
+            (":is(p, ::before, 5, :unknown(','), b)", 4),
+            (":is()", 0),
+            ("*|p, *|*:root", 4),
+            ("|p", 0),
+            ("[*|lang], [|class]", 2),
+            (":lang(en), :lang('de', fr)", 1),
+            (":lang('*-gb')", 1),
+            (":dir(rtl)", 0),
+            ("p:dir(ltr)", 3),
+            (":nth-child(1 of .x)", 2),
+            (":nth-last-child(1 of p)", 2),
+            ("p:nth-child(2n of p:not(.x), .x)", 2),
         ] {
             assert_eq!(count(html, selector), n, "{selector}");
         }
@@ -1271,13 +1581,19 @@ mod tests {
             "> p",
             "..a",
             "#",
-            "[a",
             "[a=]",
             ":unknown",
-            "p::before",
             "a:not(",
             "a)",
-            "[a='x]",
+            "p::unknown",
+            "p::before b",
+            "p::before.a",
+            ":not(p::before)",
+            "x|p",
+            ":lang()",
+            ":heading(a)",
+            ":nth-of-type(2 of p)",
+            "[a='x\n']",
             ":nth-child(x)",
             "\\",
         ] {

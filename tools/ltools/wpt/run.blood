@@ -146,6 +146,8 @@ priv fn Site.load(s: Site, t: Test, url: str, png: Option<str>) -> (ltools.proc.
     let limit = if t.long { s.timeout * LONG } else { s.timeout }
     let argv: Vec<str> = [s.leanium.clone(), "--headless", "--width", "800", "--height", "600", "--local-only", "--js-console",
         "--timeout", "${(limit + 2.0).to_u64()}", "--js-budget-ms", "${(limit * 1000.0).to_u64() + 1000}"]
+    // --test-input goes with none of --full-page, --stats and --profile, which are not used here
+    if t.input && png.is_none() { argv.push("--test-input") }
     if png is .Some(p) {
         argv.push("--screenshot")
         argv.push(p.clone())

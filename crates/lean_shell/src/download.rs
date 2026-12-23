@@ -1,0 +1,300 @@
+//! Answers that are saved instead of shown.
+//!
+//! Whether an answer is a page is known when its head is here, and sometimes
+//! the first bytes (see [`Arrived::ask`](crate::session::Arrived::ask)). Then the
+//! request goes on, with the disk in place of the parser: nothing is asked for
+//! twice, so it also works for the answer to a form. Only going on after an
+//! interruption takes a new request.
+//!
+//! What has arrived is in `NAME.part`. The file gets its real name when it is
+//! complete, never that of a file that is there, and before that the mark of
+//! macOS for files from the internet. Nothing is ever opened.
+
+use std::fmt;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use lean_net::{
+    create_unique, suggested_file_name, CancelHandle, Client, Download, DownloadFile, DownloadProgress, Request, Response,
+    ResumePoint,
+};
+use lean_style::Url;
+
+use crate::arrive::{Incoming, Kind};
+use crate::session::Navigation;
+
+/// Something that a page or the user wants to be saved.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Save {
+    /// It has yet to be asked for.
+    Fetch(Navigation),
+    /// It has begun to arrive.
+    Take(Offer),
+}
+
+/// An answer that can be taken once.
+#[derive(Clone)]
+pub struct Offer(Arc<Mutex<Option<Answer>>>);
+
+impl Offer {
+    /// Ends its transfer from outside.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        let answer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        answer.as_ref().map_or_else(CancelHandle::new, Answer::cancel_handle)
+    }
+
+    /// Takes it.
+    pub fn take(&self) -> Option<Answer> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl From<Answer> for Offer {
+    fn from(answer: Answer) -> Offer {
+        Offer(Arc::new(Mutex::new(Some(answer))))
+    }
+}
+
+impl fmt::Debug for Offer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Offer")
+    }
+}
+
+impl PartialEq for Offer {
+    fn eq(&self, other: &Offer) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// An answer that is not shown. Dropping it ends its request.
+pub struct Answer {
+    name: String,
+    typed: bool,
+    touched: Option<Instant>,
+    head: Response,
+    total: Option<u64>,
+    /// For another try. The answer to a form has none.
+    request: Option<Request>,
+    incoming: Incoming,
+}
+
+impl fmt::Debug for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Answer").field("name", &self.name).field("total", &self.total).finish_non_exhaustive()
+    }
+}
+
+impl Answer {
+    pub(crate) fn new(to: &Navigation, head: Response, total: Option<u64>, request: Request, incoming: Incoming) -> Answer {
+        let named = to.download.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        // The server has the first word, and none but the origin of the page may
+        // name files of others.
+        let disposition = head.header("content-disposition");
+        let mut name = suggested_file_name(disposition, &head.final_url, &head.mime);
+        let has_name = disposition.is_some_and(|d| lean_net::parse_content_disposition(d).filename.is_some());
+        if let Some(named) = named.filter(|_| !has_name && may_name(to, &head.final_url)) {
+            name = lean_net::safe_file_name(named);
+        }
+        Answer {
+            name,
+            typed: to.initiator.is_none(),
+            touched: to.touched,
+            total,
+            request: (request.method == "GET").then_some(request),
+            head,
+            incoming,
+        }
+    }
+
+    /// Bytes that script has made, under a `blob:` URL.
+    pub(crate) fn of(name: &str, mime: &str, bytes: Vec<u8>, touched: Option<Instant>) -> Answer {
+        let total = Some(bytes.len() as u64);
+        let mime = mime.split(';').next().unwrap_or("").trim().to_owned();
+        let name = match name.trim() {
+            "" => suggested_file_name(None, "", &mime),
+            name => lean_net::safe_file_name(name),
+        };
+        let head = Response { status: 200, headers: Vec::new(), body: Vec::new(), final_url: String::new(), mime, charset: None };
+        Answer { name, typed: false, touched, head, total, request: None, incoming: Incoming::of(bytes, Kind::Html) }
+    }
+
+    /// What the file is to be called.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the user has typed the address.
+    pub fn typed(&self) -> bool {
+        self.typed
+    }
+
+    /// When the user did what has led here, if that was just before.
+    pub fn touched(&self) -> Option<Instant> {
+        self.touched
+    }
+
+    /// Ends the transfer from outside.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.incoming.cancel_handle()
+    }
+
+    /// Gives up the transfer for one that begins later. The answer comes back if
+    /// it cannot be had again.
+    pub fn later(self) -> Result<Partial, Box<Answer>> {
+        match self.request.clone() {
+            Some(request) => Ok(Partial { name: self.name, part: None, request: Some(request), resume: None }),
+            None => Err(Box::new(self)),
+        }
+    }
+
+    /// Writes it to a new file in `dir`. `progress` hears of every piece, and
+    /// ends it with `false`. Blocks until it is complete.
+    pub fn save(mut self, dir: &Path, mut progress: impl FnMut(&DownloadProgress) -> bool) -> Result<PathBuf, Stopped> {
+        let stop = |why: String| Stopped { why, partial: None };
+        let (part, file) = new_part(dir, &self.name).map_err(stop)?;
+        let mut partial = Partial { name: self.name, part: Some(part), request: self.request, resume: None };
+        let mut file = DownloadFile::new(file, &self.head, self.total);
+        let mut go = progress(&file.progress());
+        let mut why = None;
+        while go && why.is_none() {
+            let Some(piece) = self.incoming.next_piece() else { break };
+            match file.write(&piece) {
+                Ok(()) => go = progress(&file.progress()),
+                Err(e) => why = Some(e.to_string()),
+            }
+        }
+        let why = why.or_else(|| match self.incoming.end() {
+            Some(Err(e)) if go => Some(e.clone()),
+            Some(Ok(())) if go => None,
+            _ => Some("cancelled".into()),
+        });
+        partial.resume = file.resume_point().filter(|_| partial.request.is_some());
+        let why = why.or_else(|| file.finish().err().map(|e| e.to_string()));
+        match why {
+            Some(why) => Err(Stopped { why, partial: Some(partial) }),
+            None => partial.finish(dir),
+        }
+    }
+}
+
+/// Whether the `download` attribute counts for this URL.
+fn may_name(to: &Navigation, url: &str) -> bool {
+    let Some(by) = &to.initiator else { return true };
+    match Url::parse(url) {
+        Ok(url) => url.scheme() == "data" || url.origin() == by.url.origin(),
+        Err(_) => false,
+    }
+}
+
+fn new_part(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
+    let dir = dir.canonicalize().map_err(|e| format!("cannot write to {}: {e}", dir.display()))?;
+    create_unique(&dir, &format!("{name}.part")).map_err(|e| format!("cannot write to {}: {e}", dir.display()))
+}
+
+/// Why a download has ended before its end.
+#[derive(Debug)]
+pub struct Stopped {
+    /// In words.
+    pub why: String,
+    /// What is there of it.
+    pub partial: Option<Partial>,
+}
+
+/// A download that is not complete. What is there is deleted with it.
+#[derive(Debug)]
+pub struct Partial {
+    name: String,
+    part: Option<PathBuf>,
+    request: Option<Request>,
+    resume: Option<ResumePoint>,
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if let Some(part) = self.part.take() {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+}
+
+impl Partial {
+    /// Whether another try can help.
+    pub fn can_go_on(&self) -> bool {
+        self.request.is_some()
+    }
+
+    /// Goes on where it ended, or from the beginning if the server cannot do
+    /// that or has another version by now. Like [`Answer::save`] otherwise.
+    pub fn go_on(
+        mut self,
+        client: &Client,
+        dir: &Path,
+        cancel: CancelHandle,
+        progress: impl FnMut(&DownloadProgress) -> bool,
+    ) -> Result<PathBuf, Stopped> {
+        let Some(request) = self.request.clone() else {
+            return Err(Stopped { why: "it cannot be asked for again".into(), partial: Some(self) });
+        };
+        let path = match &self.part {
+            Some(part) => part.clone(),
+            None => {
+                let (part, _) = new_part(dir, &self.name).map_err(|why| Stopped { why, partial: None })?;
+                self.part.insert(part).clone()
+            }
+        };
+        let request = Request { cancel: Some(cancel), ..request };
+        match client.download(&Download { request, path, resume: self.resume.take() }, progress) {
+            Ok(_) => self.finish(dir),
+            Err(e) => {
+                let why = e.status.map_or_else(|| e.to_string(), |s| format!("HTTP {s}"));
+                self.resume = e.resume;
+                Err(Stopped { why, partial: Some(self) })
+            }
+        }
+    }
+
+    /// Gives the file its mark and its name.
+    fn finish(mut self, dir: &Path) -> Result<PathBuf, Stopped> {
+        let done = (|| {
+            let part = self.part.as_deref().ok_or("there is no file")?;
+            let dir = part.parent().unwrap_or(dir);
+            mark(part)?;
+            // An empty file holds the name, so that no other is replaced.
+            let (path, _) = create_unique(dir, &self.name).map_err(|e| e.to_string())?;
+            std::fs::rename(part, &path).map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                e.to_string()
+            })?;
+            Ok::<_, String>(path)
+        })();
+        match done {
+            Ok(path) => {
+                self.part = None;
+                Ok(path)
+            }
+            Err(why) => Err(Stopped { why, partial: Some(self) }),
+        }
+    }
+}
+
+/// Has the system ask before it runs what is in the file.
+#[cfg(target_os = "macos")]
+fn mark(path: &Path) -> Result<(), String> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // Downloaded by an application, not looked at yet.
+    let value = format!("0081;{now:08x};Leanium;");
+    let mut tool = std::process::Command::new("/usr/bin/xattr");
+    let done = tool.args(["-w", "com.apple.quarantine", &value]).arg(path).stderr(std::process::Stdio::null()).status();
+    match done {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err("the file cannot be marked as downloaded".into()),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mark(_: &Path) -> Result<(), String> {
+    Ok(())
+}

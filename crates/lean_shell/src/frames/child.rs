@@ -10,11 +10,12 @@ use lean_paint::{Color, Point, RasterAssets, Rect};
 
 use super::{Inline, Mailbox, News, Order, Picture, Seat, Status, Step, Target, Wish, ACTIVATION};
 use crate::bars::Bar;
+use crate::download::{Offer, Save};
 use crate::engine::Js;
 use crate::options::Viewport;
 use crate::page::PageError;
 use crate::security::Origin;
-use crate::session::{Arrived, Command, Key, Mods, MouseKind, Navigation, Overlay, PageSession, SessionOptions, Update};
+use crate::session::{Arrived, Command, Key, Mods, MouseKind, Navigation, Overlay, PageSession, Reply, SessionOptions, Update};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 /// A document waits this long for the size it is shown at.
@@ -75,7 +76,7 @@ pub(super) fn live_after(handed: Handed) {
 fn go_on(birth: Birth, mut state: State, mut next: Option<Target>, mut here: Option<(Target, Arrived)>) {
     loop {
         let (target, arrived) = match (here.take(), next.take()) {
-            (Some((target, arrived)), _) => (target, Ok(arrived)),
+            (Some((target, arrived)), _) => (target, Ok(Reply::Page(Box::new(arrived)))),
             (None, Some(target)) => {
                 let arrived = birth.fetch(&target);
                 if birth.mail.is_led() {
@@ -89,12 +90,16 @@ fn go_on(birth: Birth, mut state: State, mut next: Option<Target>, mut here: Opt
             (None, None) => return,
         };
         let arrived = match arrived {
-            Ok(arrived) => arrived,
-            Err(error) => {
+            Ok(Reply::Page(arrived)) => *arrived,
+            other => {
                 if birth.mail.is_ended() {
                     return;
                 }
-                birth.mail.news(News::Console(format!("Warn: a frame shows nothing: {error}")));
+                match other {
+                    Ok(Reply::File(file)) => birth.mail.news(News::Save(Save::Take(Offer::from(*file)))),
+                    Err(error) => birth.mail.news(News::Console(format!("Warn: a frame shows nothing: {error}"))),
+                    Ok(_) => {}
+                }
                 birth.mail.clear();
                 state.loads += 1;
                 next = birth.rest(&mut state);
@@ -273,9 +278,9 @@ impl Birth {
     }
 
     /// Waits for the head of a document.
-    fn fetch(&self, target: &Target) -> Result<Arrived, PageError> {
+    fn fetch(&self, target: &Target) -> Result<Reply, PageError> {
         match &target.inline {
-            Some(_) => Ok(self.inline(target)),
+            Some(_) => Ok(Reply::Page(Box::new(self.inline(target)))),
             None => {
                 let (embedding, cancel) = (Some(&target.embedding), self.mail.begin_request());
                 Arrived::fetch_for(&self.client, &target.to, self.options.clone(), embedding, cancel)
@@ -567,6 +572,8 @@ impl Page {
                             p
                         })));
                     }
+                    Update::Files { ask, multiple } => self.mail.news(News::Files(ask, multiple)),
+                    Update::Save(what) => self.mail.news(News::Save(what)),
                     Update::Clipboard(text) => self.mail.news(News::Clipboard(text)),
                     Update::Console(text) => self.mail.news(News::Console(text)),
                     _ => {}

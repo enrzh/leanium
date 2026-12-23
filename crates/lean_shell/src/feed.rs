@@ -130,7 +130,7 @@ impl Feed {
         let (options, limits) = (ParseOptions { encoding_hint: None, scripting }, limits());
         let mut parser = match kind {
             Kind::Srcdoc => HtmlParser::for_srcdoc(&options, &limits),
-            Kind::Html | Kind::Xml => HtmlParser::new(&options, &limits),
+            Kind::Html | Kind::Xml | Kind::Text => HtmlParser::new(&options, &limits),
         };
         parser.pause_at_scripts(scripting);
         parser.allow_shadow_roots(true);

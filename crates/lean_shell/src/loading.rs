@@ -943,7 +943,7 @@ impl Driver {
                 _ => None,
             };
             let url = script.request.as_ref().map_or(&*self.page_url, |r| &r.url).to_string();
-            let module = self.js.add_module_script(script.node, &url, inline.as_deref());
+            let Some(module) = self.js.add_module_script(script.node, &url, inline.as_deref()) else { return };
             script.source = Source::Module(module);
             self.collect();
             self.deliver();

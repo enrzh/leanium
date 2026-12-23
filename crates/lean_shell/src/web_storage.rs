@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use lean_js::{DatabaseStore, StoreChange};
+use lean_js::{DatabaseStore, HostArg, JsValue, StoreChange};
 
 use crate::script_host::Bell;
 
@@ -213,12 +213,8 @@ impl TabStorage {
 /// What a document has to do with storage.
 #[derive(Default)]
 pub(crate) struct WebStorage {
-    /// Starts the messages of `web_storage.js`.
-    secret: String,
     ear: Arc<Ear>,
     areas: [Option<Arc<Area>>; 2],
-    /// The answer to a question, until it is taken.
-    answer: Option<String>,
     tab: TabStorage,
 }
 
@@ -231,46 +227,36 @@ pub(crate) struct Whose {
 
 impl WebStorage {
     /// `engine` tells the engines of a process apart.
-    pub fn new(secret: String, engine: usize, bell: Bell, tab: TabStorage) -> WebStorage {
+    pub fn new(engine: usize, bell: Bell, tab: TabStorage) -> WebStorage {
         let ear = Arc::new(Ear { news: Mutex::default(), bell, engine });
-        WebStorage { secret, ear, areas: [None, None], answer: None, tab }
+        WebStorage { ear, areas: [None, None], tab }
     }
 
-    /// Takes a message of the script. Returns whether it is one. `whose` is
-    /// `None` for a document that has no storage of its own.
-    pub fn hear(&mut self, message: &str, whose: impl FnOnce() -> Option<Whose>) -> bool {
-        if self.secret.is_empty() {
-            return false;
-        }
-        let Some(rest) = message.strip_prefix(self.secret.as_str()) else { return false };
-        let mut parts = rest.split('\n');
-        let mut head = parts.next().unwrap_or_default().chars();
-        let (Some(what), Some(index)) = (head.next(), head.next().and_then(|c| c.to_digit(10)).filter(|i| *i < 2)) else {
-            return true;
+    /// Takes what the script tells, and returns its answer. `whose` is `None`
+    /// for a document that has no storage of its own.
+    pub fn told(&mut self, what: &str, values: &[HostArg], whose: impl FnOnce() -> Option<Whose>) -> JsValue {
+        let index = match values.first() {
+            Some(HostArg::Value(JsValue::Number(n))) if *n == 0.0 => 0,
+            Some(HostArg::Value(JsValue::Number(n))) if *n == 1.0 => 1,
+            _ => return JsValue::Undefined,
         };
-        let index = index as usize;
-        if what == '=' || self.areas[index].is_none() {
+        if what == "used" || self.areas[index].is_none() {
             self.open(index, whose);
         }
-        let Some(area) = &self.areas[index] else {
-            self.answer = (what == '?').then(String::new);
-            return true;
+        let Some(area) = &self.areas[index] else { return JsValue::Undefined };
+        let text = |i: usize| match values.get(i) {
+            Some(HostArg::Value(JsValue::String(s))) => s,
+            _ => "null",
         };
-        let mut next = || parts.next().unwrap_or("null");
+        let url = text(1);
         match what {
-            '?' => self.answer = Some(area.items()),
-            '+' => {
-                let (key, value) = (next(), next());
-                area.change(&self.ear, Some(key), Some(value), next());
-            }
-            '-' => {
-                let key = next();
-                area.change(&self.ear, Some(key), None, next());
-            }
-            '*' => area.change(&self.ear, None, None, next()),
+            "items" => return JsValue::String(area.items()),
+            "set" => area.change(&self.ear, Some(text(2)), Some(text(3)), url),
+            "delete" => area.change(&self.ear, Some(text(2)), None, url),
+            "clear" => area.change(&self.ear, None, None, url),
             _ => {}
         }
-        true
+        JsValue::Undefined
     }
 
     fn open(&mut self, index: usize, whose: impl FnOnce() -> Option<Whose>) {
@@ -297,17 +283,8 @@ impl WebStorage {
         self.areas.iter().all(Option::is_some)
     }
 
-    /// The answer to the question that was asked last.
-    pub fn take_answer(&mut self) -> Option<String> {
-        self.answer.take()
-    }
-
     pub fn has_news(&self) -> bool {
         !lock(&self.ear.news).is_empty()
-    }
-
-    pub fn secret(&self) -> &str {
-        &self.secret
     }
 
     /// What others have changed.

@@ -68,9 +68,27 @@ pub(crate) struct Parsing {
     deferred: HashSet<NodeId>,
     /// The text nodes the parser made last. It may append to one of them.
     texts: Vec<NodeId>,
+    /// Whether script writes the document, so that nobody else looks after the
+    /// style sheets and frames in it.
+    written: bool,
 }
 
 impl Parsing {
+    /// For a document that script has emptied: the parser refers to none of
+    /// the nodes there are.
+    pub fn empty(doc: &Document) -> Parsing {
+        let mut parsing = Parsing {
+            written: true,
+            ..Parsing::default()
+        };
+        for id in (0..doc.node_capacity()).filter_map(NodeId::from_index) {
+            if !doc.is_alive(id) {
+                parsing.vacant.add(id);
+            }
+        }
+        parsing
+    }
+
     /// Starts with all nodes there are.
     pub fn new(doc: &Document) -> Parsing {
         let mut parsing = Parsing::default();
@@ -184,6 +202,16 @@ impl Before {
 pub(crate) fn step<R>(shared: &Shared, state: &mut State, f: impl FnOnce(&mut Document) -> R) -> R {
     state.index.ensure(&state.doc, &mut state.wrappers);
     let mut before = Before::new(state);
+    // What the embedder parses is up to the embedder.
+    let checked = before.parsing.written && state.policy.on;
+    // A later tag of theirs gives these two the attributes that they lack.
+    let mut unstyled = Vec::new();
+    if checked {
+        let html = state.doc.document_element();
+        let body = html.and_then(|h| state.doc.children(h).find(|&c| state.doc.tag(c) == Some(atoms::BODY)));
+        unstyled.extend(html.into_iter().chain(body));
+        unstyled.retain(|&n| state.doc.attr(n, atoms::STYLE).is_none());
+    }
     let result = f(&mut state.doc);
     if state.doc.node_capacity() < before.capacity {
         // Another document. Nothing that is known holds for it.
@@ -192,6 +220,10 @@ pub(crate) fn step<R>(shared: &Shared, state: &mut State, f: impl FnOnce(&mut Do
         return result;
     }
     let new = find_new(&state.doc, &mut before);
+    if checked {
+        unstyled.retain(|&n| state.doc.is_alive(n));
+        policy::strip_own_styles(shared, state, new.iter().chain(&unstyled).copied());
+    }
     let grown = report_changed(state, &before);
     if !new.is_empty() {
         report_new(shared, state, &before, &new);
@@ -371,6 +403,7 @@ fn report_new(shared: &Shared, state: &mut State, before: &Before, new: &[NodeId
     let known = state.index.known_connected(state.doc.root()).is_some();
     state.index.tree_version += 1;
     state.index.class_version += 1;
+    state.collections.attributes_came();
     if known {
         for &(parent, first) in &runs {
             if !state.is_connected(parent) {
@@ -412,7 +445,7 @@ fn report_new(shared: &Shared, state: &mut State, before: &Before, new: &[NodeId
 
     // What has to happen to single elements, also in document order.
     for root in roots {
-        look_at(shared, state, root, &is_new);
+        look_at(shared, state, root, before.parsing.written, &is_new);
     }
     for &(parent, first) in &runs {
         if !state.is_connected(parent) {
@@ -421,13 +454,19 @@ fn report_new(shared: &Shared, state: &mut State, before: &Before, new: &[NodeId
         let mut next = Some(first);
         while let Some(root) = next.filter(|&n| is_new(n)) {
             next = state.doc.next_sibling(root);
-            look_at(shared, state, root, &is_new);
+            look_at(shared, state, root, before.parsing.written, &is_new);
         }
     }
 }
 
 /// Notes what a new, connected tree sets off.
-fn look_at(shared: &Shared, state: &mut State, root: NodeId, is_new: &impl Fn(NodeId) -> bool) {
+fn look_at(
+    shared: &Shared,
+    state: &mut State,
+    root: NodeId,
+    written: bool,
+    is_new: &impl Fn(NodeId) -> bool,
+) {
     let mut nonces = Vec::new();
     let State {
         doc, index, policy, ..
@@ -436,7 +475,11 @@ fn look_at(shared: &Shared, state: &mut State, root: NodeId, is_new: &impl Fn(No
         let Some(tag) = doc.tag(n).filter(|_| is_new(n)) else {
             return;
         };
-        if tag == atoms::META {
+        let concerns = |tag| {
+            let watched = policy.on && policy::is_watched(doc, n);
+            tag == atoms::LINK || tag == atoms::IFRAME || watched
+        };
+        if tag == atoms::META || written && concerns(tag) {
             index.arrived.push(n);
         } else if index.custom.contains(&tag) {
             index.reactions.push_back(Reaction::Connected(n));

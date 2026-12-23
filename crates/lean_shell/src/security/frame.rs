@@ -101,6 +101,11 @@ impl Embedding {
         Embedding { by: by.clone(), framing: Arc::new(framing) }
     }
 
+    /// Whether a sandbox takes something away from what the frame shows.
+    pub fn sandboxes(&self, allowance: &str) -> bool {
+        self.framing.sandbox.iter().any(|p| p.sandboxes(allowance))
+    }
+
     /// Notes why the frame stays empty.
     pub fn warn(&self, url: &str, why: &str) {
         self.by.warn(format!("a frame with {}: {why}", short(url)));

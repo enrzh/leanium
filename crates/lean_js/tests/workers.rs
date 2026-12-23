@@ -497,7 +497,7 @@ fn limits_hold() {
     let mut page = Page::with(
         config,
         &[
-            ("w.js", "onmessage = (e) => { if (e.data === 'eat') { const a = []; for (;;) a.push(new Array(1000).fill(a.length)); } if (e.data === 'buffers') { const b = []; try { for (;;) b.push(new ArrayBuffer(1 << 20)) } catch (x) { postMessage(x.name) } } else postMessage(e.data) }"),
+            ("w.js", "onmessage = (e) => { if (e.data === 'eat') { for (let i = 0; i < 40; i++) try { new ArrayBuffer(1e9) } catch {} const a = []; for (;;) a.push(new Array(1000).fill(a.length)); } if (e.data === 'buffers') { const b = []; try { for (;;) b.push(new ArrayBuffer(1 << 20)) } catch (x) { postMessage(x.name) } } else postMessage(e.data) }"),
         ],
     );
     page.worker("{}");

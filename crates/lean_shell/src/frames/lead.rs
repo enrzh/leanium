@@ -7,10 +7,12 @@
 //! in it. What the frame then shows is for the document around it to decide,
 //! see [`Frames::grant`](super::Frames::grant).
 
+use std::time::Instant;
+
 use lean_dom::NodeId;
 
 use super::group::TOP;
-use super::{Seat, Step, ACTIVATION};
+use super::{Seat, Step};
 use crate::script_host::Services;
 use crate::security::PageSecurity;
 use crate::session::Navigation;
@@ -39,7 +41,7 @@ pub(crate) struct Asker<'a> {
     page: &'a PageSecurity,
     seat: &'a Seat,
     /// The user has just done something in it.
-    touched: bool,
+    touched: Option<Instant>,
     /// Script of an empty document in it asks, for which the user has done
     /// nothing.
     empty: bool,
@@ -47,13 +49,12 @@ pub(crate) struct Asker<'a> {
 
 impl<'a> Asker<'a> {
     pub fn of(services: &'a Services) -> Asker<'a> {
-        let touched = services.touched.is_some_and(|at| at.elapsed() < ACTIVATION);
-        Asker { page: &services.page.security, seat: &services.frames.seat, touched, empty: false }
+        Asker { page: &services.page.security, seat: &services.frames.seat, touched: services.just_touched(), empty: false }
     }
 
     /// For the script of an empty document in that one.
     pub fn within(services: &'a Services) -> Asker<'a> {
-        Asker { touched: false, empty: true, ..Asker::of(services) }
+        Asker { touched: None, empty: true, ..Asker::of(services) }
     }
 
     /// Whether it may. `needs_touch` is for a sandbox that only the script
@@ -63,7 +64,10 @@ impl<'a> Asker<'a> {
         let boxed = self.page.is_boxed();
         let may = match whom {
             Whom::Window(id) if id == me && !self.empty => true,
-            Whom::Window(TOP) => self.page.may_leave_page(self.touched) && (self.touched || !needs_touch),
+            Whom::Window(TOP) => {
+                let touched = self.touched.is_some();
+                self.page.may_leave_page(touched) && (touched || !needs_touch)
+            },
             Whom::Window(id) => group.may_lead(me, id, boxed),
             Whom::Within(around, _) => around == me || group.may_lead(me, around, boxed),
         };
@@ -74,7 +78,8 @@ impl<'a> Asker<'a> {
     }
 
     /// The lead, if it may.
-    pub fn lead(&self, whom: Whom, to: Navigation, step: Step, needs_touch: bool) -> Option<Lead> {
+    pub fn lead(&self, whom: Whom, mut to: Navigation, step: Step, needs_touch: bool) -> Option<Lead> {
+        to.touched = to.touched.filter(|_| !self.empty).or(self.touched);
         self.may_lead(whom, needs_touch).then(|| Lead { whom, to, step, at: self.seat.group.tick() })
     }
 }

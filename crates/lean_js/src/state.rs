@@ -87,6 +87,8 @@ pub(crate) struct Shared {
     pub unannounced: Cell<bool>,
     /// How many scripts of `document.write` are on the stack.
     pub writing: Cell<u32>,
+    /// The document between `document.open` and its `load`.
+    pub written: RefCell<crate::writing::Writing>,
     pub limits: JsLimits,
 }
 

@@ -418,6 +418,8 @@ pub(crate) struct Loader {
 /// The web fonts that canvases of a captured page use. A script waits for
 /// `document.fonts` before it draws, but that says at once that all is here.
 /// So what draws or measures text waits for its font.
+///
+/// A page that a user sees sends for them, and uses them when they are here.
 #[derive(Default)]
 pub(crate) struct CanvasFonts {
     /// The page is only captured. One that a user sees must not wait.
@@ -431,9 +433,37 @@ pub(crate) struct CanvasFonts {
     pub done: Vec<FontFace>,
     /// The font that each canvas is set to.
     set: HashMap<u32, js::CanvasFont>,
+    /// What was drawn or measured so far: every character once for each font.
+    pub asked: Vec<(js::CanvasFont, String)>,
+    /// Some of that is new.
+    pub is_new: bool,
 }
 
+/// Fonts that are told apart in [`CanvasFonts::asked`].
+const MAX_ASKED: usize = 64;
+
 impl CanvasFonts {
+    /// Notes that some text is drawn or measured.
+    pub fn ask(&mut self, font: &js::CanvasFont, text: &str) {
+        let same = |f: &js::CanvasFont| f.families == font.families && f.weight == font.weight && f.italic == font.italic;
+        let at = match self.asked.iter().position(|a| same(&a.0)) {
+            Some(at) => at,
+            None if self.asked.len() >= MAX_ASKED => return,
+            None => {
+                self.asked.push((font.clone(), String::new()));
+                self.asked.len() - 1
+            }
+        };
+        let known = &mut self.asked[at].1;
+        for c in text.chars() {
+            // More characters than that are of a font that is needed anyway.
+            if known.len() < 4096 && !known.contains(c) {
+                known.push(c);
+                self.is_new = true;
+            }
+        }
+    }
+
     /// The fonts and texts in some commands.
     pub fn texts(&mut self, id: js::CanvasId, commands: &[js::CanvasCommand]) -> Vec<(js::CanvasFont, String)> {
         if !commands.iter().any(|c| matches!(c, js::CanvasCommand::Font(_) | js::CanvasCommand::Text { .. })) {

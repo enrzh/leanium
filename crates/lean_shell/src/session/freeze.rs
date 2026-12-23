@@ -118,6 +118,9 @@ impl PageSession<'_> {
         if self.services.borrow().frames.is_held() {
             return Some(Hold::Edited);
         }
+        if self.input.is_choosing() || !self.services.borrow().files.is_empty() {
+            return Some(Hold::Edited);
+        }
         let edited = self.engine.doc(|doc| {
             self.defaults.iter().any(|(node, (value, ..))| {
                 doc.is_alive(*node)

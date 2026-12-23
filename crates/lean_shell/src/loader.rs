@@ -15,7 +15,7 @@ use crate::css::load_sheets;
 use crate::engine::Js;
 use crate::frames::{end_guests, step_guests, Launch};
 use crate::images::load_images;
-use crate::options::{Budget, LoadOptions, Viewport};
+use crate::options::{Budget, LoadOptions, Until, Viewport};
 use crate::page::{
     LoadCounts, LoadedImages, LoadedPage, PageError, ResourceError, ResourceKind, Timings,
 };
@@ -76,6 +76,18 @@ impl PageLoader {
         self
     }
 
+    /// Shows a page as a window does until it has come to rest, or as long as
+    /// `until` and `budget` of [`ScriptOptions`](crate::ScriptOptions) say, and
+    /// returns a picture of the viewport as a PNG file.
+    ///
+    /// For test suites: with `leaniumTestInput` (see `session/test_input.js`)
+    /// the page can do all that its user could. Never show it a page that is not
+    /// a test.
+    pub fn drive(&self, url: &str, opts: &LoadOptions) -> Result<Vec<u8>, String> {
+        let options = SessionOptions { load: opts.clone(), script_cookies: self.cookies.clone(), ..SessionOptions::default() };
+        crate::session::drive(&self.client, url, options)
+    }
+
     /// The network client.
     pub fn client(&self) -> &Arc<Client> {
         &self.client
@@ -105,12 +117,17 @@ impl PageLoader {
             frame: None,
             cancel: lean_net::CancelHandle::new(),
             post: None,
+            saves: false,
             timeout: opts.overall_deadline,
             max_bytes: opts.max_document_bytes,
             cache_mode: opts.cache_mode,
             ahead: ahead.clone(),
         };
-        let (head, space, mut incoming) = Incoming::open(&self.client, ask).map_err(failed)?;
+        let (head, mut incoming) = Incoming::open(&self.client, ask).map_err(failed)?;
+        if head.is_file {
+            return Err(failed(format!("{} is saved as a file, not shown", head.response.mime)));
+        }
+        let (head, space) = (head.response, head.space);
         incoming.check(head.charset.as_deref()).map_err(failed)?;
         let status = head.status;
         if status >= 400 {
@@ -150,6 +167,9 @@ impl PageLoader {
             services: &services,
         };
         services.borrow_mut().canvas_fonts.waits = true;
+        if let Until::Console(text) = &opts.scripts.until {
+            services.borrow_mut().last_words = Some(text.clone());
+        }
         let (mut loading, mut document) = Loading::new(start, incoming, head.charset, false);
         let patience = Duration::from_millis(50);
         let engine = loop {
@@ -250,7 +270,9 @@ impl PageLoader {
         let t = Instant::now();
         let defined = |n| undefined.as_ref().is_some_and(|u| !u.contains(&n));
         let all = Sheets { document: &sheets, scoped: &scoped, defined: &defined };
-        let dressed = all.dress(&cx, None);
+        services.borrow_mut().follow_focus(&document);
+        let states = std::mem::take(&mut services.borrow_mut().states);
+        let dressed = all.dress(&cx, Some(&states));
         let styles = match styled {
             Some(mut styles) => {
                 if !changes.is_empty() {
@@ -306,6 +328,7 @@ impl PageLoader {
             counts,
             errors,
             scripts,
+            states,
             security: Arc::unwrap_or_clone(security),
             styles: RefCell::new(Some((vp, styles))),
             fonts: RefCell::new(fonts),
@@ -390,7 +413,7 @@ pub fn style(page: &LoadedPage, viewport: Viewport) -> StyleMap {
         }
     }
     let defined = |n| page.is_defined(n);
-    let cx = page.sheets_of_trees(&defined).dress(&context(&page.url, viewport), None);
+    let cx = page.sheets_of_trees(&defined).dress(&context(&page.url, viewport), Some(&page.states));
     compute_styles_with(&page.document, &cx, &page.sheets)
 }
 

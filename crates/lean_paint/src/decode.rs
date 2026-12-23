@@ -2,9 +2,9 @@
 //!
 //! Where a format allows it, rows go straight from the decoder into a
 //! [`Shrink`], so that no more than some rows exist at the size of the file:
-//! sequential JPEG and PNG that are not interlaced. A GIF frame is read whole
-//! (one byte per pixel). Interlaced files need
-//! one buffer in the format of the file, lossy WebP its three planes, and
+//! sequential JPEG, PNG that are not interlaced, and lossy WebP without alpha
+//! (see [`crate::vp8`]). A GIF frame is read whole (one byte per pixel).
+//! Interlaced files need one buffer in the format of the file, and
 //! progressive JPEG its coefficients, of which [`crate::jpeg`] keeps only a
 //! part. Damage in the middle of a file leaves the rows before it.
 //!
@@ -14,6 +14,7 @@ use crate::color::{to_srgb, Profile};
 use crate::images::{ImageError, Pixels, MAX_DECODE_BYTES, MAX_SIDE};
 use crate::jpeg;
 use crate::shrink::{Scale, Shrink};
+use crate::vp8;
 use image::metadata::Orientation;
 use lean_sys::PageVec;
 use std::io::Cursor;
@@ -410,13 +411,13 @@ fn read_webp(data: &[u8], scale: Scale) -> Option<Picture> {
     let profile = d.icc_profile().ok().flatten().map(Profile::Icc);
     let exif = d.exif_metadata().ok().flatten();
     if d.is_lossy() && !d.is_animated() && !d.has_alpha() {
-        let _live = Live::new(cost(size, scale, area * 2)?);
-        let frame = image_webp::vp8::Vp8Decoder::decode_frame(chunk(data, b"VP8 ")?).ok()?;
-        if (u32::from(frame.width), u32::from(frame.height)) != size {
+        // Some rows of blocks, and little for each of them.
+        let _live = Live::new(cost(size, scale, u64::from(size.0) * 48)?);
+        let d = vp8::Decoder::new(chunk(data, b"VP8 ")?)?;
+        if (d.width as u32, d.height as u32) != size {
             return None;
         }
-        let planes = [&frame.ybuf[..], &frame.ubuf, &frame.vbuf];
-        return Some((planes_to_rgb(planes, size, scale)?, profile, exif));
+        return Some((lines_to_rgb(d, scale)?, profile, exif));
     }
     let channels = if d.has_alpha() { 4 } else { 3 };
     let _live = Live::new(cost(size, scale, area * 6)?);
@@ -441,56 +442,53 @@ fn chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     }
 }
 
-/// Converts planes with a quarter of the chroma samples (RFC 6386), smoothly
+/// Converts lines with a quarter of the chroma samples (RFC 6386), smoothly
 /// enlarged: each pixel takes 9, 3, 3 and 1 parts of the four around it.
-fn planes_to_rgb<'a>([luma, blue, red]: [&'a [u8]; 3], (width, height): (u32, u32), scale: Scale) -> Option<Pixels> {
-    let (w, h) = (width as usize, height as usize);
-    let stride = w.next_multiple_of(16);
+fn lines_to_rgb(d: vp8::Decoder, scale: Scale) -> Option<Pixels> {
+    let (w, h) = (d.width, d.height);
     let half = w.div_ceil(2);
-    let mut out = Shrink::new((width, height), 3, scale);
+    let mut out = Shrink::new((w as u32, h as u32), 3, scale);
     let mut line = vec![0u8; w * 3];
-    if scale.num * 2 <= scale.den {
-        // Averaged as they are, and each sample of chroma for four pixels.
-        // Averaging makes that as smooth.
-        for y in 0..h {
-            let row = |plane: &'a [u8], stride: usize, y: usize, len: usize| plane.get(y * stride..)?.get(..len);
-            let chroma = [blue, red].map(|p| row(p, stride / 2, y / 2, half));
-            let (l, [Some(u), Some(v)]) = (row(luma, stride, y, w)?, chroma) else {
-                return None;
-            };
-            for ((px, l), (u, v)) in line.chunks_mut(6).zip(l.chunks(2)).zip(u.iter().zip(v)) {
+    // Averaged as they are, and each sample of chroma for four pixels.
+    // Averaging makes that as smooth.
+    let coarse = scale.num * 2 <= scale.den;
+    // Each pixel has a sample on its own side and one further away.
+    let far = |i: usize| if i.is_multiple_of(2) { (i / 2).saturating_sub(1) } else { (i / 2 + 1).min(half - 1) };
+    let mut sums = [vec![0u16; half], vec![0u16; half]];
+    let count = d.lines(|l| {
+        if coarse {
+            let chroma = l.blue[0].iter().zip(l.red[0]);
+            for ((px, l), (u, v)) in line.chunks_mut(6).zip(l.luma.chunks(2)).zip(chroma) {
                 for (px, l) in px.as_chunks_mut::<3>().0.iter_mut().zip(l) {
                     *px = [*l, *u, *v];
                 }
             }
-            out.push(&line);
+            return out.push(&line);
         }
-        let mut out = out.finish();
-        for px in out.data.as_chunks_mut::<4>().0 {
-            let [r, g, b] = studio_to_rgb(px[0].into(), px[1].into(), px[2].into());
-            *px = [r, g, b, 255];
-        }
-        return Some(out);
-    }
-    // Each pixel has a sample on its own side and one further away.
-    let far = |i: usize, count: usize| if i.is_multiple_of(2) { (i / 2).saturating_sub(1) } else { (i / 2 + 1).min(count - 1) };
-    let mut sums = [vec![0u16; half], vec![0u16; half]];
-    for y in 0..h {
-        for (sums, plane) in sums.iter_mut().zip([blue, red]) {
-            let row = |i: usize| plane.get(i * (stride / 2)..)?.get(..half);
-            for ((s, a), b) in sums.iter_mut().zip(row(y / 2)?).zip(row(far(y, h.div_ceil(2)))?) {
+        for (sums, [near, far]) in sums.iter_mut().zip([l.blue, l.red]) {
+            for ((s, a), b) in sums.iter_mut().zip(near).zip(far) {
                 *s = 3 * u16::from(*a) + u16::from(*b);
             }
         }
-        let row = luma.get(y * stride..)?.get(..w)?;
-        for (x, (px, l)) in line.as_chunks_mut::<3>().0.iter_mut().zip(row).enumerate() {
-            let (near, far) = (x / 2, far(x, half));
+        for (x, (px, l)) in line.as_chunks_mut::<3>().0.iter_mut().zip(l.luma).enumerate() {
+            let (near, far) = (x / 2, far(x));
             let chroma = |s: &[u16]| i32::from((3 * s[near] + s[far] + 8) / 16);
             *px = studio_to_rgb(i32::from(*l), chroma(&sums[0]), chroma(&sums[1]));
         }
         out.push(&line);
+    });
+    if count == 0 {
+        return None;
     }
-    Some(out.finish())
+    let mut out = out.finish();
+    if coarse {
+        // What is missing of a damaged picture stays clear.
+        for px in out.data.as_chunks_mut::<4>().0.iter_mut().filter(|px| px[3] > 0) {
+            let [r, g, b] = studio_to_rgb(px[0].into(), px[1].into(), px[2].into());
+            *px = [r, g, b, 255];
+        }
+    }
+    Some(out)
 }
 
 /// ITU-R BT.601 with luma from 16 to 235 and chroma from 16 to 240. Factors in
@@ -654,12 +652,13 @@ mod tests {
     #[test]
     fn damage_leaves_what_came_before() {
         let image = picture(64, 64, false);
-        for f in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Gif] {
-            let data = encode(&image, f, false);
-            let good = decode(&data, Scale::FULL).unwrap();
+        let mut files = vec![lossy(&image)];
+        files.extend([ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Gif].map(|f| encode(&image, f, false)));
+        for (f, data) in files.iter().enumerate() {
+            let good = decode(data, Scale::FULL).unwrap();
             let cut = decode(&data[..data.len() * 3 / 4], Scale::FULL).unwrap();
-            assert_eq!(good.data[..64 * 4 * 16], cut.data[..64 * 4 * 16], "{f:?}");
-            assert_eq!(cut.data[64 * 4 * 63..], [0; 64 * 4], "{f:?}");
+            assert_eq!(good.data[..64 * 4 * 8], cut.data[..64 * 4 * 8], "{f}");
+            assert_eq!(cut.data[64 * 4 * 63..], [0; 64 * 4], "{f}");
         }
     }
 

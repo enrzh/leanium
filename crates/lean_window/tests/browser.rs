@@ -663,7 +663,9 @@ fn scrollbars_fade_and_can_be_dragged() {
     t.b.scroll_pixels(0.0, 40.0, Instant::now());
     t.settle();
     assert!(there(&t));
-    wait_until(&mut t, "fading", |t| !there(t));
+    // The last frame of it may be too faint to be seen, and is drawn all the same.
+    let soon = |at: Instant| at <= Instant::now() + Duration::from_millis(50);
+    wait_until(&mut t, "fading", |t| !there(t) && !t.b.needs_frame() && !t.b.next_wakeup(Instant::now()).is_some_and(soon));
     // At rest, nothing is drawn any more, and nobody wants to wake up soon.
     for _ in 0..20 {
         std::thread::sleep(Duration::from_millis(5));

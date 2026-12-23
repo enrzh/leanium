@@ -766,6 +766,12 @@ fn initiator(scope: &mut v8::PinScope, home: &Rc<Shared>) -> Rc<Shared> {
     }
 }
 
+/// The document whose script calls the running function, if it still exists.
+pub(crate) fn caller(scope: &mut v8::PinScope) -> Option<Rc<Shared>> {
+    let (_, home) = here(scope)?;
+    Some(initiator(scope, &home)).filter(|c| !c.place.dead)
+}
+
 /// The frame that asks for a callback, if that is another one than the frame
 /// whose function it asks, and the callback is no script that says itself whose
 /// it is: a bound function, or one of the prelude.
