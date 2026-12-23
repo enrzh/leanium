@@ -577,6 +577,9 @@ pub(crate) fn scaled_metrics(font: &Font, size: f32) -> FontMetrics {
     }
 }
 
+/// A font file, on the heap or mapped.
+pub(crate) type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 impl Inner {
     fn clear_stacks(&mut self) {
         self.stacks = Vec::new();
@@ -759,26 +762,30 @@ impl Inner {
         self.intern(key, None)
     }
 
+    /// The file of a font, the index of the face in it, and the bytes to count.
+    pub fn data(&mut self, id: FontId) -> Option<(FontBytes, u32, usize)> {
+        Some(match self.records.get(id.0 as usize)?.key.source {
+            Source::Family(family, index) => {
+                let family = self.collection.family(family)?;
+                let info = family.fonts().get(index)?;
+                let blob = info.load(Some(&mut self.sources));
+                // Keep only the weak reference; the user owns the data from here.
+                self.sources.prune(0, false);
+                let blob = blob?;
+                let bytes = blob.as_ref().len();
+                (Arc::new(blob), info.index(), bytes)
+            }
+            // Counted when it was registered.
+            Source::Web(i) => (self.web.get(i as usize)?.data.clone()?, 0, 0),
+        })
+    }
+
     pub fn load(&mut self, id: FontId) -> Option<&mut Loaded> {
         self.clock += 1;
         let clock = self.clock;
         if !self.loaded.contains_key(&id) {
+            let (data, index, bytes) = self.data(id)?;
             let key = &self.records.get(id.0 as usize)?.key;
-            type Data = Arc<dyn AsRef<[u8]> + Send + Sync>;
-            let (data, index, bytes): (Data, u32, usize) = match key.source {
-                Source::Family(family, index) => {
-                    let family = self.collection.family(family)?;
-                    let info = family.fonts().get(index)?;
-                    let blob = info.load(Some(&mut self.sources));
-                    // Keep only the weak reference; `Font` owns the data from here.
-                    self.sources.prune(0, false);
-                    let blob = blob?;
-                    let bytes = blob.as_ref().len();
-                    (Arc::new(blob), info.index(), bytes)
-                }
-                // Counted when it was registered.
-                Source::Web(i) => (self.web.get(i as usize)?.data.clone()?, 0, 0),
-            };
             let mut font = Font::new(data, index)?;
             if !key.axes.is_empty() {
                 let settings = key

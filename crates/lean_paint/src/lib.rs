@@ -38,6 +38,7 @@ mod shape;
 mod shared;
 mod svg;
 mod svg_depth;
+mod svg_text;
 mod webfont;
 
 pub use display_list::{

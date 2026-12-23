@@ -10,6 +10,8 @@
 use crate::canvas2d::CanvasCell;
 use crate::glyphs::QuickState;
 use crate::progressive;
+use crate::fonts::FontContext;
+use crate::svg_text::SvgFonts;
 use crate::svg::{self, InlineSvg, IntrinsicSize, Request};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
@@ -121,6 +123,8 @@ pub(crate) struct Entry {
     pub height: u32,
     /// Set for SVG documents.
     pub vector: Option<IntrinsicSize>,
+    /// For the text in an SVG document.
+    fonts: Option<Arc<SvgFonts>>,
 }
 
 impl Entry {
@@ -135,6 +139,7 @@ impl Entry {
             width,
             height,
             vector: None,
+            fonts: None,
         }
     }
 }
@@ -163,10 +168,10 @@ enum Form {
 }
 
 impl Form {
-    fn make(&self, file: &[u8]) -> Option<Pixels> {
+    fn make(&self, file: &[u8], entry: &Entry) -> Option<Pixels> {
         match self {
             Form::Reduced(factor) => decode(file, *factor),
-            Form::Drawing(request) => svg::rasterize(file, request),
+            Form::Drawing(request) => svg::rasterize(file, request, entry.fonts.as_deref()),
         }
     }
 }
@@ -327,7 +332,7 @@ impl ImageStore {
     /// is read; damage further on shows up as an image that paints nothing.
     ///
     /// SVG documents are drawn at the size they are painted at, so they stay
-    /// sharp at any scale. Text in them is not drawn.
+    /// sharp at any scale. Text in them needs [`load_svg_fonts`](Self::load_svg_fonts).
     pub fn add(&self, encoded: impl Into<Arc<[u8]>>) -> Result<ImageId, ImageError> {
         let encoded = encoded.into();
         if svg::looks_like_svg(&encoded) {
@@ -355,6 +360,36 @@ impl ImageStore {
             vector: Some(intrinsic),
             ..Entry::new(Source::File(encoded), side(w), side(h))
         }))
+    }
+
+    /// Finds the fonts for the text of an SVG document; without them it is not
+    /// drawn. Costs nothing but a look at the file if it has no text. Call it
+    /// after adding the image, and again when web fonts have arrived. Returns
+    /// whether the picture has changed.
+    ///
+    /// `<text>`, `<tspan>` and `<textPath>` work with all lists of positions,
+    /// `text-anchor`, `dominant-baseline`, spacing and decorations. Slanted or
+    /// bold styles that a family lacks are not imitated.
+    pub fn load_svg_fonts(&self, id: ImageId, fonts: &FontContext) -> bool {
+        let inner = &mut *self.inner.borrow_mut();
+        let Some(entry) = inner.entries.get_mut(&id) else {
+            return false;
+        };
+        let Source::File(file) = &entry.source else {
+            return false;
+        };
+        if entry.vector.is_none() {
+            return false;
+        }
+        let found = SvgFonts::find(file, fonts).map(Arc::new);
+        if found == entry.fonts {
+            return false;
+        }
+        inner.decodes.take(entry.serial);
+        inner.decodes.failed.remove(&entry.serial);
+        entry.fonts = found;
+        entry.serial = serial();
+        true
     }
 
     /// Adds an inline `<svg>` element, given as its serialised subtree, or
@@ -553,7 +588,7 @@ impl ImageStore {
             return None;
         }
         decodes.prepare(entry.serial, &form);
-        decodes.finish(entry.serial, &form, form.make(file))
+        decodes.finish(entry.serial, &form, form.make(file, entry))
     }
 }
 
@@ -722,7 +757,7 @@ impl DecodedImages {
         state.decodes.prepare(serial, &form);
         drop(state);
         let _busy = Busy(self, serial);
-        let pixels = form.make(file);
+        let pixels = form.make(file, entry);
         let mut state = self.lock();
         if state.decodes.failed.len() >= MAX_FAILED {
             state.decodes.failed.clear();

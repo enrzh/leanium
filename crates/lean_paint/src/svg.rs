@@ -1,16 +1,18 @@
 //! SVG images: size, and rasterising at the size they are painted at.
 //!
 //! Parsing and drawing are done by `usvg` and `resvg`. Scripts and links to
-//! other files are never followed, and text is not drawn.
+//! other files are never followed. Text needs the fonts that
+//! [`SvgFonts`] has found for it.
 
 use crate::geometry::Color;
 use crate::images::Pixels;
 use crate::svg_depth::is_shallow;
+use crate::svg_text::SvgFonts;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use tiny_skia::{Pixmap, Transform};
 use usvg::roxmltree::{Document, Node, ParsingOptions};
-use usvg::{ImageHrefResolver, Options, Resolvers, Tree};
+use usvg::{FontResolver, ImageHrefResolver, Options, Resolvers, Tree};
 
 /// Large images are drawn in square pieces of this size, as needed.
 pub(crate) const PIECE: u32 = 1024;
@@ -153,7 +155,7 @@ pub(crate) fn looks_like_svg(data: &[u8]) -> bool {
     data.starts_with(b"<") && head.windows(4).any(|w| w == b"<svg" || w == b":svg")
 }
 
-fn parse(text: &str) -> Option<Document<'_>> {
+pub(crate) fn parse(text: &str) -> Option<Document<'_>> {
     let options = ParsingOptions {
         allow_dtd: true,
         nodes_limit: MAX_NODES,
@@ -256,15 +258,8 @@ fn embedded_images() -> ImageHrefResolver<'static> {
     }
 }
 
-/// Draws one piece of an image that passed [`intrinsic_size`].
-pub(crate) fn rasterize(data: &[u8], request: &Request) -> Option<Pixels> {
-    let [w, h] = request.size.map(f32::from_bits);
-    let [dx, dy] = request.shift.map(f32::from_bits);
-    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
-        return None;
-    }
-    let text = with_viewport(std::str::from_utf8(data).ok()?, w, h)?;
-    let doc = parse(&text)?;
+/// Reads a document with the fonts of a resolver.
+pub(crate) fn tree(doc: &Document, font: &dyn FontResolver) -> Option<Tree> {
     let options = Options {
         default_size: usvg::Size::from_wh(300.0, 150.0)?,
         max_depth: MAX_DEPTH,
@@ -272,8 +267,26 @@ pub(crate) fn rasterize(data: &[u8], request: &Request) -> Option<Pixels> {
     };
     let resolvers = Resolvers {
         image_href: embedded_images(),
+        font,
     };
-    let tree = Tree::from_xmltree(&doc, &options, &resolvers).ok()?;
+    Tree::from_xmltree(doc, &options, &resolvers).ok()
+}
+
+/// Draws one piece of an image that passed [`intrinsic_size`].
+pub(crate) fn rasterize(
+    data: &[u8],
+    request: &Request,
+    fonts: Option<&SvgFonts>,
+) -> Option<Pixels> {
+    let [w, h] = request.size.map(f32::from_bits);
+    let [dx, dy] = request.shift.map(f32::from_bits);
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return None;
+    }
+    let text = with_viewport(std::str::from_utf8(data).ok()?, w, h)?;
+    let doc = parse(&text)?;
+    let none = SvgFonts::default();
+    let tree = tree(&doc, fonts.unwrap_or(&none))?;
     drop(doc);
     let scale = (w / tree.size().width(), h / tree.size().height());
     let (all_w, all_h) = ((dx + w).ceil() as u32, (dy + h).ceil() as u32);

@@ -21,9 +21,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 jpeg-decoder = { version = "0.3", default-features = false }
 # PNG row by row. The same version that `image` uses.
 png = "0.18"
-# SVG. No text, no file access; embedded images go through the decoders above.
-resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
-usvg = { version = "0.51", default-features = false }
+# SVG. No file access: fonts come from this crate, embedded images go through
+# the decoders above.
+resvg = { version = "0.51", default-features = false, features = ["raster-images", "text"] }
+usvg = { version = "0.51", default-features = false, features = ["text"] }
 # The data of SVG paths; the version `usvg` uses.
 svgtypes = "0.16"
 # WOFF2 table transforms; Brotli comes from the version `lean_net` uses.
