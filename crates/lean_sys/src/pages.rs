@@ -98,10 +98,24 @@ unsafe fn unmap(_at: *mut u8, _bytes: usize) {}
 /// # Safety
 /// `at..at + bytes` must be page-aligned, lie in one mapping made by [`map`],
 /// and hold nothing that is still needed.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 unsafe fn renew(at: *mut u8, bytes: usize) -> bool {
-    // SAFETY: guaranteed by the caller; MAP_FIXED atomically replaces only
-    // pages that the caller owns.
+    // Not `mmap` with MAP_FIXED: when that fails, Linux may have removed the
+    // old pages already, and the array would have a hole.
+    // SAFETY: guaranteed by the caller. On private anonymous memory this drops
+    // the pages; the mapping stays and reads as zeros.
+    unsafe { libc::madvise(at.cast(), bytes, libc::MADV_DONTNEED) == 0 }
+}
+
+/// See above.
+///
+/// # Safety
+/// As above.
+#[cfg(all(unix, not(target_os = "linux")))]
+unsafe fn renew(at: *mut u8, bytes: usize) -> bool {
+    // MADV_DONTNEED keeps the contents and the footprint on macOS.
+    // SAFETY: guaranteed by the caller; MAP_FIXED replaces only pages that the
+    // caller owns. If it fails, macOS puts the old pages back.
     let p = unsafe {
         libc::mmap(
             at.cast(),
@@ -539,10 +553,10 @@ impl PageVec<u32> {
 
     /// The elements as atomics, for several threads to fill in.
     pub fn as_atomic(&mut self) -> &[AtomicU32] {
-        // SAFETY: both types have the same size and, on every target, the same
-        // alignment (checked below). The exclusive borrow lasts as long as the
-        // result, so there is no other access than through the atomics.
         const { assert!(align_of::<AtomicU32>() == align_of::<u32>()) };
+        // SAFETY: both types have the same size and alignment (see above), and
+        // the elements are initialised. The exclusive borrow lasts as long as
+        // the result, so there is no other access than through the atomics.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.len) }
     }
 }
@@ -823,6 +837,35 @@ mod tests {
         v.resize(1 << 20, 9);
         assert_eq!((v[99_999], v[100_000], v[(1 << 20) - 1]), (7, 9, 9));
         assert_eq!(v.as_ptr(), at);
+    }
+
+    #[test]
+    fn renewed_pages_are_zero_and_the_rest_stays() {
+        let page = page_size();
+        let at = map(4 * page).unwrap().as_ptr();
+        // SAFETY: a mapping of our own; all accesses are inside of it.
+        unsafe {
+            at.write_bytes(9, 4 * page);
+            assert!(renew(at.add(page), 2 * page));
+            let all = std::slice::from_raw_parts(at, 4 * page);
+            for (i, part) in all.chunks(page).enumerate() {
+                let want = if i == 1 || i == 2 { 0 } else { 9 };
+                assert!(part.iter().all(|&b| b == want));
+            }
+            unmap(at, 4 * page);
+        }
+    }
+
+    #[test]
+    fn aligned_records_are_aligned() {
+        #[derive(Clone, Copy)]
+        #[repr(align(256))]
+        struct Wide(u8);
+        for n in [1, 100, 1000] {
+            let v: PageVec<Wide> = (0..n).map(|i| Wide(i as u8)).collect();
+            assert_eq!(v.as_ptr() as usize % 256, 0);
+            assert!(v.iter().enumerate().all(|(i, w)| w.0 == i as u8));
+        }
     }
 
     #[test]

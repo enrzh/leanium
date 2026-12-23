@@ -220,7 +220,7 @@ impl FrozenArenas {
         };
         let raw = arena.raw();
         self.raw += raw.len();
-        if part.stride % 4 == 0 {
+        if part.stride.is_multiple_of(4) {
             // The first chunk decides for all.
             let sample = &raw[..raw.len().min(part.chunk())];
             let size = |filter, work: &mut Work| work.pack(sample, part.stride, filter).len();
