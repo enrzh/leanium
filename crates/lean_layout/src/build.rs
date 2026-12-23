@@ -160,6 +160,8 @@ struct Ctx {
     split: bool,
     node: Option<NodeId>,
     buf: Option<Buf>,
+    /// The space in front of a box out of the flow, for what follows it.
+    gap: Option<(u32, u32)>,
 }
 
 struct Frame {
@@ -580,6 +582,7 @@ impl Ctx {
             split: false,
             node: None,
             buf: None,
+            gap: None,
         }
     }
     fn tableish(&self) -> bool {
@@ -1116,7 +1119,7 @@ impl<'a> Builder<'a> {
             b.flags |= BFC;
             if let Some(c) = self.ctx.last_mut() {
                 let mut own = Ctx::new(id, style, Kind::Flex);
-                own.node = c.node;
+                (own.node, own.gap) = (c.node, c.gap);
                 *c = own;
             }
         }
@@ -1814,6 +1817,7 @@ impl<'a> Builder<'a> {
             rec.flags |= CAPTION;
         }
         ctx.id = self.add(rec, class);
+        ctx.gap = self.gap.take();
         self.ctx.push(ctx);
     }
 
@@ -2157,7 +2161,7 @@ impl<'a> Builder<'a> {
             }
         }
         if self.top().kind != Kind::Inline {
-            self.gap = None;
+            self.gap = self.top().gap;
         }
         self.close_at(self.ctx.len() - 1);
     }

@@ -1737,3 +1737,36 @@ fn updates_do_not_pile_up() {
     l.page.release_caches();
     assert!(l.page.memory_usage() < now);
 }
+
+/// A grid that was a subgrid has its own tracks, and spaces in a table stay
+/// what they were when only boxes after them change.
+#[test]
+fn updates_of_former_subgrids_and_spaces_in_tables() {
+    let grid = "<!DOCTYPE html><div style='display:inline-grid'><p>x</p>\
+                <ul id=x style='display:grid;grid:subgrid/subgrid;grid-column:span 3'>word</ul>\
+                <p style='width:450px'>some</p></div>";
+    let table = "<!DOCTYPE html><pre><p style='display:table;float:left'> \
+                 <b style='position:absolute'>x</b><i id=x></i><b>word</b></p></pre>";
+    for (html, style) in [
+        (
+            grid,
+            "display:grid;grid-template-columns:repeat(auto-fill,30px);min-width:50%",
+        ),
+        (table, "display:none"),
+        (table, "display:block"),
+        (table, "position:absolute"),
+    ] {
+        let mut l = Live::new(html);
+        let root = l.doc.document_element().unwrap();
+        let mut all = l.doc.descendants(root);
+        let x = all
+            .find(|n| l.doc.attr(*n, lean_dom::atoms::ID) == Some("x"))
+            .unwrap();
+        l.change(|doc| {
+            let c = StyleChange::attribute(doc, x, "style");
+            doc.set_attr(x, "style", style).unwrap();
+            vec![c]
+        });
+        assert_eq!(l.difference(), None, "{style} in {html}");
+    }
+}

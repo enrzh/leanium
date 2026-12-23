@@ -471,7 +471,8 @@ impl Engine<'_> {
     pub fn shared(&self, id: u32) -> Option<&Rc<Shared>> {
         match self.t.shared.is_empty() {
             true => None,
-            false => self.t.shared.get(&id),
+            // It may be from before the style changed.
+            false => (self.t.shared.get(&id)).filter(|_| self.takes(id) != [false; 2]),
         }
     }
 
