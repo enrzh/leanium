@@ -190,8 +190,7 @@ impl PartialEq for Basis {
         self.viewport == other.viewport
             && self.settings == other.settings
             && self.base == other.base
-            && self.sheets.len() == other.sheets.len()
-            && self.common_start(other) == self.sheets.len()
+            && self.same_layers(other)
     }
 }
 
@@ -240,7 +239,7 @@ impl Basis {
     /// Which rules are different for `new`, which `cx` and `sheets` lead to.
     /// `None` if that is not all, or if it cannot be told; with `changed`, the
     /// document is another one than before, and nobody knows any more what
-    /// rules that are gone did there.
+    /// rules of sheets that are gone did there.
     pub fn news(
         &self,
         new: &Self,
@@ -286,9 +285,6 @@ impl Basis {
             for e in entries[..start].iter().chain(&entries[entries.len() - end..]) {
                 let (was, is) = (e.sheet.active_conditions(&old), e.sheet.active_conditions(cx));
                 if was != is {
-                    if changed {
-                        return None;
-                    }
                     let differ = was.iter().zip(&is).map(|(a, b)| a != b);
                     out.push((e.sheet.clone(), differ.collect()));
                 }
@@ -305,6 +301,11 @@ impl Basis {
 
     pub fn is_resized(&self, new: &Self) -> bool {
         self.viewport != new.viewport
+    }
+
+    /// The same sheets in the same layers.
+    pub fn same_layers(&self, other: &Self) -> bool {
+        self.sheets.len() == other.sheets.len() && self.common_start(other) == self.sheets.len()
     }
 
     pub fn same_sheets(&self, other: &Self) -> bool {
@@ -336,7 +337,7 @@ pub(crate) fn matched_by(
     let mut order = 0;
     for (sheet, active) in news {
         let mut add = |rule: Rule| rules.insert(rule, Some(tree));
-        styler.add_rules(sheet, active, Origin::Author, &|_| 0, &mut order, &mut add);
+        styler.add_rules(sheet, active, None, Origin::Author, &|_| 0, &mut order, &mut add);
     }
     if order == 0 {
         return;
@@ -382,6 +383,10 @@ pub(crate) struct Engine {
     pub lists: Lists,
     /// For restyling only.
     pub deps: Deps,
+    /// Which `@media` conditions are met, those of all sheets of the document
+    /// one after the other. For restyling only; otherwise there are no rules
+    /// that do not apply. The first is always met.
+    pub conditions: Vec<bool>,
     pub styler: Styler,
     /// The rules of shadow trees, if the document has any.
     pub shadows: Option<Box<Shadows>>,
@@ -400,6 +405,7 @@ impl Engine {
             atoms: AtomCache::default(),
             lists: Lists::default(),
             deps: Deps::default(),
+            conditions: vec![true],
             styler: Styler::new(tree, cx, sheets),
             shadows: tree.flat.then(|| Box::new(Shadows::new(tree))),
             dead_blocks: 0,
@@ -415,8 +421,17 @@ impl Engine {
                 rules,
                 styler,
                 shadows,
+                conditions,
                 ..
             } = &mut engine;
+            // Where the conditions of the next sheet start.
+            let mut next = |sheet: &Stylesheet| {
+                keep.then(|| {
+                    let start = conditions.len();
+                    conditions.extend(sheet.active_conditions(cx));
+                    start as u32
+                })
+            };
             let mut add = |rule: Rule| {
                 if let Some(s) = shadows {
                     s.ua.insert(rule.clone(), only);
@@ -424,9 +439,11 @@ impl Engine {
                 rules.insert(rule, only)
             };
             let origin = Origin::UserAgent;
-            styler.add_sheet(&ua[0], cx, origin, &|_| top, &mut order, &mut add);
+            let at = next(&ua[0]);
+            styler.add_sheet(&ua[0], cx, at, origin, &|_| top, &mut order, &mut add);
             if tree.quirks() {
-                styler.add_sheet(&ua[1], cx, origin, &|_| top, &mut order, &mut add);
+                let at = next(&ua[1]);
+                styler.add_sheet(&ua[1], cx, at, origin, &|_| top, &mut order, &mut add);
             }
             let mut add = |rule: Rule| match shadows {
                 // Only shadow trees have parts.
@@ -444,7 +461,8 @@ impl Engine {
             for e in &sheets.entries {
                 let layer = |l: u32| ranks[e.layers[l as usize] as usize];
                 let origin = Origin::Author;
-                styler.add_sheet(&e.sheet, cx, origin, &layer, &mut order, &mut add);
+                let at = next(&e.sheet);
+                styler.add_sheet(&e.sheet, cx, at, origin, &layer, &mut order, &mut add);
             }
         }
         if let (true, Some(scoped)) = (tree.flat, cx.shadow) {
@@ -475,6 +493,17 @@ impl Engine {
         engine
     }
 
+    /// Evaluates the `@media` conditions of the document's sheets again, which
+    /// must be the ones it was made with.
+    pub fn update_conditions(&mut self, tree: &Tree, cx: &StyleContext, sheets: &SheetSet) {
+        let ua = ua_sheets();
+        let ua = ua.iter().take(1 + tree.quirks() as usize);
+        self.conditions.truncate(1);
+        for s in ua.chain(sheets.entries.iter().map(|e| &e.sheet)) {
+            self.conditions.extend(s.active_conditions(cx));
+        }
+    }
+
     /// Adds the rules of a scope of [`ScopedSheets`].
     fn add_scope(
         &mut self,
@@ -496,7 +525,7 @@ impl Engine {
             let mut add = |rule: Rule| rules.insert(rule, only);
             let origin = Origin::Author;
             self.styler
-                .add_sheet(&e.sheet, cx, origin, &layer, &mut order, &mut add);
+                .add_sheet(&e.sheet, cx, None, origin, &layer, &mut order, &mut add);
         }
         rules.blocks = self.styler.blocks.len() - before;
         if shadows.scopes.len() <= slot {
@@ -646,6 +675,7 @@ impl Engine {
             + self.atoms.bytes()
             + self.lists.bytes()
             + self.deps.bytes()
+            + self.conditions.capacity()
             + self.shadows.as_ref().map_or(0, |s| s.bytes())
             + self.styler.bytes()
     }
@@ -907,11 +937,14 @@ impl Styler {
     }
 
     /// Adds what is in a sheet. `add` takes the rules and tells which can
-    /// match.
+    /// match. With `conditions`, also those that do not apply now; their
+    /// conditions have numbers from there on.
+    #[allow(clippy::too_many_arguments)]
     fn add_sheet(
         &mut self,
         sheet: &Stylesheet,
         cx: &StyleContext,
+        conditions: Option<u32>,
         origin: Origin,
         layer: &dyn Fn(u32) -> u32,
         order: &mut u32,
@@ -927,14 +960,16 @@ impl Styler {
         for q in sheet.rules.iter().filter_map(|r| r.block.query.as_ref()) {
             self.questions.add(q);
         }
-        self.add_rules(sheet, &active, origin, layer, order, add);
+        self.add_rules(sheet, &active, conditions, origin, layer, order, add);
     }
 
-    /// Adds the rules with an active condition.
+    /// Adds the rules with an active condition, or all.
+    #[allow(clippy::too_many_arguments)]
     fn add_rules(
         &mut self,
         sheet: &Stylesheet,
         active: &[bool],
+        conditions: Option<u32>,
         origin: Origin,
         layer: &dyn Fn(u32) -> u32,
         order: &mut u32,
@@ -945,9 +980,11 @@ impl Styler {
             false => selectors::context::QuirksMode::NoQuirks,
         };
         for rule in &sheet.rules {
-            if !active[rule.condition as usize] {
-                continue;
-            }
+            let condition = match conditions {
+                Some(start) if rule.condition != 0 => start + rule.condition,
+                None if !active[rule.condition as usize] => continue,
+                _ => 0,
+            };
             *order += 1;
             let layer = layer(rule.layer);
             let block = self.blocks.len() as u32;
@@ -961,6 +998,7 @@ impl Styler {
                     selector: selector.clone(),
                     hashes: AncestorHashes::new(selector, mode),
                     pseudo,
+                    condition,
                     rank: Rank::new(
                         origin,
                         layer,

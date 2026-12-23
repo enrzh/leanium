@@ -71,6 +71,9 @@ pub(crate) struct Rule {
     pub selector: Selector<Selectors>,
     pub hashes: AncestorHashes,
     pub pseudo: Option<PseudoElement>,
+    /// Position of its `@media` condition in [`crate::engine::Engine`]; 0 if
+    /// it always applies.
+    pub condition: u32,
     pub rank: Rank,
 }
 

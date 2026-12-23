@@ -436,15 +436,24 @@ impl StyleMap {
             self.engine = None;
             self.roots = Some(Roots::default());
         }
+        // It knows the rules that did not apply until now.
+        let flipped = !news.is_empty() && self.basis.same_layers(&basis);
         if !news.is_empty() {
-            self.engine = None;
+            if !flipped {
+                self.engine = None;
+            }
             self.font_faces = sheets.font_faces(cx);
             self.font_faces.extend(scoped.into_iter().flat_map(|s| s.font_faces(cx)));
         }
         let kept = self.engine.take().filter(|e| !e.is_worn());
         let is_new = kept.is_none();
         let mut engine = match kept {
-            Some(e) => e,
+            Some(mut e) => {
+                if flipped {
+                    e.update_conditions(&tree, cx, sheets);
+                }
+                e
+            }
             None => Box::new(Engine::resume(&tree, cx, sheets, self)),
         };
         if engine.deep {
@@ -727,11 +736,13 @@ impl StyleMap {
             lists,
             styler,
             shadows,
+            conditions,
             ..
         } = engine;
         let link = styler.hint_cx.link.is_some();
         let shadows = shadows.as_deref();
         let mut matcher = Matcher::new(tree, rules, shadows, link, take(atoms), take(lists));
+        matcher.conditions = conditions;
         // With many marks, looking at all children is cheaper than sorting.
         let dense = marks.links.len() > 64 && marks.links.len() > doc.node_count() / 16;
         if !dense {
@@ -997,11 +1008,13 @@ impl StyleMap {
             lists,
             styler,
             shadows,
+            conditions,
             ..
         } = &mut *engine;
         let link = styler.hint_cx.link.is_some();
         let shadows = shadows.as_deref();
         let mut matcher = Matcher::new(&tree, rules, shadows, link, take(atoms), take(lists));
+        matcher.conditions = conditions;
         let mut pseudo = Vec::new();
         let mut parent = None;
         let mut add = |map: &mut Self, m: &mut Matcher, n: NodeId, parent: Option<u32>| {

@@ -92,6 +92,8 @@ pub(crate) struct Matcher<'a> {
     open: Vec<(NodeId, usize, Option<NodeId>)>,
     /// Whether links have a hint, from `<body link>`.
     link: bool,
+    /// Which conditions of rules are met. Not needed if all rules apply.
+    pub conditions: &'a [bool],
     pub atoms: AtomCache,
     pub lists: Lists,
     caches: SelectorCaches,
@@ -124,6 +126,7 @@ impl<'a> Matcher<'a> {
             shadows,
             open: Vec::new(),
             link,
+            conditions: &[],
             atoms,
             lists,
             caches: SelectorCaches::default(),
@@ -246,6 +249,7 @@ impl<'a> Matcher<'a> {
             host: host.map(|h| self.tree.element::<true>(h).opaque()),
             is_host: false,
             context: if self.shadows.is_some() { OWN } else { 0 },
+            conditions: self.conditions,
             ranks: &mut self.ranks,
         };
         search.run(&self.buckets, &rules.buckets);
@@ -264,6 +268,7 @@ impl<'a> Matcher<'a> {
             host: host.map(|h| self.tree.element::<true>(h).opaque()),
             is_host: host == Some(id),
             context,
+            conditions: self.conditions,
             ranks: &mut self.ranks,
         };
         search.run(&[0], std::slice::from_ref(rules));
@@ -382,6 +387,7 @@ struct Search<'m, 'a, const FLAT: bool> {
     /// The element is that host.
     is_host: bool,
     context: u16,
+    conditions: &'m [bool],
     ranks: &'m mut [Vec<Rank>; 4],
 }
 
@@ -410,6 +416,9 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                 for rule in &all[b as usize] {
                     if rule.pseudo.is_some() != pseudo {
                         any_pseudo = true;
+                        continue;
+                    }
+                    if rule.condition != 0 && !self.conditions[rule.condition as usize] {
                         continue;
                     }
                     let hashes = Some(&rule.hashes);
