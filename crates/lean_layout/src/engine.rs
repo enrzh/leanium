@@ -989,6 +989,9 @@ impl<'a> Engine<'a> {
                         Some(b) => (b - e.x()).max(0.0),
                         // As if there was no ratio, if it wants a part.
                         None if matches!(&l.width, Dim::Length(v) if v.has_percent()) => 300.0,
+                        // `taffy` asks for the size to start from, not for
+                        // what the content needs.
+                        None if room >= 1e6 => 300.0,
                         None => 0.0,
                     },
                     _ => 300.0,

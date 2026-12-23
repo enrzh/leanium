@@ -2478,3 +2478,35 @@ fn blocks_out_of_lines_and_wide_floats() {
         p.at("x", [left, 30.0, 475.0, 10.0]);
     }
 }
+
+/// Pictures with a ratio and no size of their own do not vanish in flex
+/// containers.
+#[test]
+fn svg_without_a_size_as_flex_item() {
+    let of = |text: &str, svg: &str| {
+        let r = page(&format!(
+            "<style>body{{margin:0}}</style><div style='display:flex;width:100px;\
+             align-items:flex-start'>{text}<svg id=x viewBox='0 0 2 2' style='{svg}'></svg></div>"
+        ))
+        .rect("x");
+        [r.width, r.height]
+    };
+    assert_eq!(of("", ""), [100.0, 100.0]);
+    assert_eq!(of("", "max-height:40px"), [40.0, 40.0]);
+    assert_eq!(of("<b style='width:20px;flex:none'></b>", ""), [80.0, 80.0]);
+}
+
+/// Columns of vertical text run to the left or right.
+#[test]
+fn sides_in_columns_of_vertical_text() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-lr"] {
+        for (side, x) in [("left", 0.0), ("right", 50.0)] {
+            page(&format!(
+                "<style>body{{margin:0}}</style><div style='display:flex;flex-direction:column;\
+                 width:100px;writing-mode:{mode};justify-content:{side}'>\
+                 <div id=x style='width:50px;height:50px'></div></div>"
+            ))
+            .at("x", [x, 0.0, 50.0, 50.0]);
+        }
+    }
+}

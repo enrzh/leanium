@@ -715,7 +715,12 @@ impl<'a> Engine<'a> {
                         r.flex_direction,
                         FlexDirection::Column | FlexDirection::ColumnReverse
                     ) {
-                    true => side(r.justify_content, true, true),
+                    // Columns only run to a side if lines are vertical.
+                    true => {
+                        let to = Turn::inside(st);
+                        let left = to != Turn::RightLeft;
+                        side(r.justify_content, left, !left || to == Turn::None)
+                    }
                     false => side(r.justify_content, !rtl, rtl),
                 },
                 mx,
