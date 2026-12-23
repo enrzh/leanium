@@ -94,6 +94,7 @@ mod shrink;
 mod svg;
 mod svg_depth;
 mod svg_text;
+mod tilestore;
 mod webfont;
 
 pub use display_list::{
@@ -125,6 +126,7 @@ pub use reclaim::{FontReclaim, ImageReclaim};
 pub use scrollbar::Scrollbar;
 pub use shape::{visual_order, BaseDirection, Glyph, Orientation, ShapeOptions, ShapedRun};
 pub use shared::{RasterAssets, Rasterizer};
+pub use tilestore::{content_hash, SharedTile, TileStore, TileStoreStats};
 pub use svg::{InlineSvg, IntrinsicSize};
 pub use canvas::recycle;
 pub use scratch::release_scratch;
