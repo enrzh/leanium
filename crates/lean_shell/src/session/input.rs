@@ -16,7 +16,8 @@ use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign,
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection};
-use super::{connected, displayed, resolve_link_in, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
+use super::{connected, displayed, resolve_link_in, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
+use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
 use crate::frames::Goal;
 use crate::security::ReferrerPolicy;
@@ -666,6 +667,9 @@ impl PageSession<'_> {
             let url = d.attr(link, a::HREF).and_then(|h| resolve_link_in(&self.page_url, &self.base, h, encoding));
             (url, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
         });
+        if self.save_link(link, new_tab) {
+            return;
+        }
         let Some(url) = url else { return };
         let bare = |u: &Url| {
             let mut u = u.clone();
@@ -683,6 +687,32 @@ impl PageSession<'_> {
         } else {
             self.navigate(url, None, false, false, referrer, false);
         }
+    }
+
+    /// Saves what a link with `download` leads to, instead of going there. Of
+    /// another origin its answer decides, as for any link.
+    fn save_link(&mut self, link: NodeId, new_tab: bool) -> bool {
+        let found = self.engine.doc(|d| {
+            let name = d.attr_by_name(link, "download")?.to_owned();
+            Some((name, self.base.join(d.attr(link, a::HREF)?.trim()).ok()?))
+        });
+        let Some((name, url)) = found.filter(|_| !new_tab) else { return false };
+        let save = match url.scheme() {
+            "blob" => {
+                let Engine::Live(l) = &mut self.engine else { return true };
+                let Some(data) = l.js().blob(url.as_str()) else { return true };
+                let touched = self.services.borrow().just_touched();
+                Save::Take(Offer::from(Answer::of(&name, &data.mime, data.bytes, touched)))
+            }
+            "http" | "https" | "data" if url.scheme() == "data" || url.origin() == self.page_url.origin() => {
+                Save::Fetch(Navigation { download: Some(name), ..self.navigation(url, None, None, false) })
+            }
+            _ => return false,
+        };
+        if !self.sandboxed("allow-downloads") {
+            self.updates.push(Update::Save(save));
+        }
+        true
     }
 
     // ----- forms -----

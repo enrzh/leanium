@@ -438,7 +438,7 @@ impl PageSecurity {
 
     /// For a load that a link or script of this page starts.
     pub fn as_initiator(&self) -> Initiator {
-        Initiator { url: self.url.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone() }
+        Initiator { url: self.url.clone(), referrer_policy: self.referrer_policy, space: self.space, form: None, sandbox: self.tab.clone(), may_save: !self.is_sandboxed("allow-downloads") }
     }
 
     /// For a load that a form of this page starts. The policies of the page

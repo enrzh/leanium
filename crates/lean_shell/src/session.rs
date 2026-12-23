@@ -59,6 +59,7 @@ pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};
 use crate::clock::Clock;
+use crate::download::{Answer, Save};
 use crate::feed::Edits;
 use crate::engine::Js;
 use crate::frames::{end_guests, Inline, Launch, Seat};
@@ -169,6 +170,12 @@ pub struct Navigation {
     /// How the cache is used if not in the ordinary way; see
     /// [`LoadOptions::cache_mode`].
     pub cache_mode: CacheMode,
+    /// It is to be saved as a file, whatever it is; with the name that the
+    /// `download` attribute of a link proposes, which may be empty.
+    pub download: Option<String>,
+    /// When the user did what leads there, if that was just before. A page may
+    /// start one download for each.
+    pub touched: Option<Instant>,
 }
 
 impl Navigation {
@@ -280,6 +287,8 @@ pub enum Command {
 /// What the page wants from the browser around it, or tells it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
+    /// Save something as a file.
+    Save(Save),
     /// Leave this page.
     Navigate {
         /// Where to.
@@ -381,6 +390,17 @@ impl SessionMemory {
     }
 }
 
+/// What a server has answered to a navigation.
+#[derive(Debug)]
+pub enum Reply {
+    /// A page, or another document that can be shown.
+    Page(Box<Arrived>),
+    /// A file to be saved.
+    File(Box<Answer>),
+    /// Nothing: everything stays as it is.
+    Nothing,
+}
+
 /// A document whose head has arrived; its body may still be on the way. The session borrows
 /// from it.
 pub struct Arrived {
@@ -397,10 +417,28 @@ pub struct Arrived {
     referrer: String,
 }
 
+impl std::fmt::Debug for Arrived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Arrived").field("url", &self.url.as_str()).finish_non_exhaustive()
+    }
+}
+
 impl Arrived {
-    /// Asks for the document of a page and waits until it begins to arrive.
+    /// Asks for the document of a page and waits until it begins to arrive. A
+    /// file is an error here.
     pub fn fetch(client: &Arc<Client>, to: &Navigation, options: SessionOptions) -> Result<Arrived, PageError> {
-        Self::fetch_for(client, to, options, None, lean_net::CancelHandle::new())
+        let failed = |message: String| PageError::Fetch { url: to.url.clone(), message };
+        match Self::ask(client, to, options, lean_net::CancelHandle::new())? {
+            Reply::Page(page) => Ok(*page),
+            Reply::File(file) => Err(failed(format!("{} is a file to be saved, not a page", file.name()))),
+            Reply::Nothing => Err(failed("there is no content".into())),
+        }
+    }
+
+    /// Asks for something to be shown or saved, and waits until it is known what
+    /// the answer is.
+    pub fn ask(client: &Arc<Client>, to: &Navigation, options: SessionOptions, cancel: lean_net::CancelHandle) -> Result<Reply, PageError> {
+        Self::fetch_for(client, to, options, None, cancel)
     }
 
     /// The same for a frame, if there is one.
@@ -410,7 +448,7 @@ impl Arrived {
         mut options: SessionOptions,
         frame: Option<&Embedding>,
         cancel: lean_net::CancelHandle,
-    ) -> Result<Arrived, PageError> {
+    ) -> Result<Reply, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
         if to.cache_mode != CacheMode::Default {
@@ -426,12 +464,24 @@ impl Arrived {
             frame,
             cancel,
             post: to.post.as_ref(),
+            saves: to.download.is_some(),
             timeout: load.overall_deadline,
             max_bytes: load.max_document_bytes,
             cache_mode: load.cache_mode,
             ahead: ahead.clone(),
         };
-        let (response, space, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
+        let (head, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
+        if head.is_file {
+            let boxed = load.initiator.as_ref().is_some_and(|by| !by.may_save || by.sandbox.sandboxes("allow-downloads"));
+            if boxed || frame.is_some_and(|f| f.sandboxes("allow-downloads")) {
+                return Err(failed("a sandbox forbids to save files (allow-downloads)".into()));
+            }
+            return Ok(Reply::File(Box::new(Answer::new(to, head.response, head.total, head.request, incoming))));
+        }
+        let (response, space) = (head.response, head.space);
+        if matches!(response.status, 204 | 205) {
+            return Ok(Reply::Nothing);
+        }
         incoming.check(response.charset.as_deref()).map_err(failed)?;
         let url = Url::parse(&response.final_url).unwrap_or(url);
         let security = match frame {
@@ -448,7 +498,7 @@ impl Arrived {
         security.note_navigation(began, response.status);
         let referrer = ahead.referrer();
         security.set_ahead(ahead);
-        Ok(Arrived {
+        Ok(Reply::Page(Box::new(Arrived {
             security,
             url,
             status: response.status,
@@ -458,7 +508,7 @@ impl Arrived {
             errors: Vec::new(),
             seat: Seat::default(),
             referrer,
-        })
+        })))
     }
 
     /// The document of a frame that is in the page.

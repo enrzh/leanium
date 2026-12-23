@@ -16,6 +16,7 @@ use lean_js::BlobData;
 use lean_style::Url;
 
 use crate::bars::Bar;
+use crate::download::Save;
 use crate::options::Viewport;
 use crate::security::Embedding;
 use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
@@ -92,6 +93,8 @@ pub(crate) enum News {
     Out(bool),
     /// A new tab.
     Open(Navigation),
+    /// Something to be saved.
+    Save(Save),
     Console(String),
 }
 

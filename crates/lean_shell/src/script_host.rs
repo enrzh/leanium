@@ -233,6 +233,11 @@ fn whose(profile: &Option<Profile>, security: &PageSecurity) -> Option<Whose> {
 }
 
 impl Services {
+    /// When the user has clicked or typed in the document, if that counts still.
+    pub fn just_touched(&self) -> Option<Instant> {
+        self.touched.filter(|at| at.elapsed() < crate::frames::ACTIVATION)
+    }
+
     /// Drops what is known about nodes that are gone, as others get their names.
     pub fn forget_nodes(&mut self, news: &lean_js::Mutations) {
         if self.pictures.is_empty() && self.canvases.borrow().is_empty() {

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_net::{
-    AddressPolicy, AddressSpace, CacheMode, CancelHandle, Client, CookieContext, CookiePartition, NetError, Priority, RedirectMode,
+    AddressPolicy, AddressSpace, CacheMode, CancelHandle, Client, CookieContext, CookiePartition, IdleTimeout, NetError, Priority, RedirectMode,
     Request, RequestCookies, Response, MAX_REDIRECTS,
 };
 use lean_style::Url;
@@ -15,6 +15,9 @@ use super::ahead::Ahead;
 use super::csp::Policy;
 use super::frame::Embedding;
 use super::origin::{Origin, ReferrerPolicy};
+
+/// A document that is silent for longer than this has ended.
+const MAX_SILENCE: Duration = Duration::from_secs(60);
 
 /// The page whose link or script starts a load.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +32,9 @@ pub struct Initiator {
     pub form: Option<FormRules>,
     /// What the documents of the tab are confined by.
     pub sandbox: Confinement,
+    /// Whether what it leads to may be saved as a file: not out of a sandbox
+    /// without `allow-downloads`.
+    pub may_save: bool,
 }
 
 /// The sandbox of a tab that a sandboxed document has opened without
@@ -41,6 +47,11 @@ impl Confinement {
     /// Whether there is one.
     pub fn is_some(&self) -> bool {
         !self.0.is_empty()
+    }
+
+    /// Whether it takes something away.
+    pub(crate) fn sandboxes(&self, allowance: &str) -> bool {
+        self.0.iter().any(|p| p.sandboxes(allowance))
     }
 }
 
@@ -56,14 +67,22 @@ impl Initiator {
     /// still on no more private a network than the page in `space` that led
     /// there.
     pub fn again(url: Url, space: AddressSpace) -> Initiator {
-        Initiator { url, referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default() }
+        Initiator { url, referrer_policy: ReferrerPolicy::NoReferrer, space, form: None, sandbox: Confinement::default(), may_save: true }
     }
 }
 
 /// A part of a document from the network.
 pub(crate) enum Piece<'a> {
-    /// The response without its body, and where it came from.
-    Head(Response, Option<AddressSpace>),
+    /// The response without its body.
+    Head {
+        response: Response,
+        /// Where it came from.
+        space: Option<AddressSpace>,
+        /// The size of its body, if the server has told it.
+        total: Option<u64>,
+        /// What it answers.
+        request: Request,
+    },
     /// The next bytes of the body.
     Data(&'a [u8]),
 }
@@ -76,14 +95,17 @@ pub(crate) enum Piece<'a> {
 /// so do those for a document in a `frame`.
 ///
 /// The document goes to `sink` while it arrives: first its head, then the
-/// pieces of its body. `false` from there ends the request.
+/// pieces of its body. `false` from there ends the request. It has to see to it
+/// that a page has an end, as a file may be of any size. `saves` says that no page
+/// is wanted.
 pub(crate) fn fetch_document(
     client: &Arc<Client>,
     url: &Url,
     initiator: Option<&Initiator>,
     frame: Option<&Embedding>,
     mut post: Option<&FormBody>,
-    (timeout, max_bytes, cache_mode): (Duration, usize, CacheMode),
+    (timeout, cache_mode): (Duration, CacheMode),
+    saves: bool,
     cancel: &CancelHandle,
     ahead: &Ahead,
     sink: &mut dyn FnMut(Piece) -> bool,
@@ -91,7 +113,7 @@ pub(crate) fn fetch_document(
     let deadline = Instant::now() + timeout;
     let from = initiator.map(|i| (Origin::of(&i.url), i));
     let web = |u: &Url| matches!(u.scheme(), "http" | "https");
-    if frame.is_none() && initiator.is_some_and(|i| web(&i.url) || i.url.scheme() == "data") && !web(url) && url.as_str() != "about:blank" {
+    if frame.is_none() && initiator.is_some_and(|i| web(&i.url) || i.url.scheme() == "data") && !web(url) && url.as_str() != "about:blank" && !(saves && url.scheme() == "data") {
         return Err(format!("a web page may not open {}: URLs", url.scheme()));
     }
     let mut policy = initiator.map(|i| i.referrer_policy).unwrap_or_default();
@@ -110,7 +132,8 @@ pub(crate) fn fetch_document(
         cross_site |= from.as_ref().is_some_and(|(origin, _)| !origin.same_site(&Origin::of(&current)));
         let mut request = Request::get(current.as_str());
         request.timeout = Some(deadline.saturating_duration_since(Instant::now()));
-        request.max_response_bytes = Some(max_bytes);
+        request.max_response_bytes = Some(usize::MAX);
+        request.idle_timeout = IdleTimeout::After(timeout.min(MAX_SILENCE));
         request.cache_mode = cache_mode;
         request.priority = Priority::Document;
         request.cancel = Some(cancel.clone());
@@ -152,7 +175,7 @@ pub(crate) fn fetch_document(
         let leads_on = std::cell::Cell::new(false);
         let sink = std::cell::RefCell::new(&mut *sink);
         let unwanted = std::cell::RefCell::new(None);
-        let on_head = |head: &Response, space: Option<AddressSpace>| {
+        let on_head = |head: &Response, space: Option<AddressSpace>, total: Option<u64>| {
             leads_on.set(redirect_target(head.status, head.header("location"), &current).is_some());
             if leads_on.get() {
                 return true;
@@ -166,10 +189,12 @@ pub(crate) fn fetch_document(
                 last.set_fragment(current.fragment());
                 head.final_url = last.into();
             }
-            (sink.borrow_mut())(Piece::Head(head, space))
+            // For going on with a file: for the URL and the rules of this answer.
+            let again = Request { cancel: None, early_hints: None, timeout: None, ..request.clone() };
+            (sink.borrow_mut())(Piece::Head { response: head, space, total, request: again })
         };
         let on_data = |data: &[u8]| leads_on.get() || (sink.borrow_mut())(Piece::Data(data));
-        let result = client.fetch_streaming(&request, on_head, on_data);
+        let result = client.fetch_streaming_sized(&request, on_head, on_data);
         if let Some(why) = unwanted.take() {
             return Err(why);
         }

@@ -105,12 +105,17 @@ impl PageLoader {
             frame: None,
             cancel: lean_net::CancelHandle::new(),
             post: None,
+            saves: false,
             timeout: opts.overall_deadline,
             max_bytes: opts.max_document_bytes,
             cache_mode: opts.cache_mode,
             ahead: ahead.clone(),
         };
-        let (head, space, mut incoming) = Incoming::open(&self.client, ask).map_err(failed)?;
+        let (head, mut incoming) = Incoming::open(&self.client, ask).map_err(failed)?;
+        if head.is_file {
+            return Err(failed(format!("{} is saved as a file, not shown", head.response.mime)));
+        }
+        let (head, space) = (head.response, head.space);
         incoming.check(head.charset.as_deref()).map_err(failed)?;
         let status = head.status;
         if status >= 400 {

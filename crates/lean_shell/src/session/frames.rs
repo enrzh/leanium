@@ -184,6 +184,7 @@ impl PageSession<'_> {
                 }
             }
             News::Open(to) => self.updates.push(Update::Navigate { to, new_tab: true, replace: false }),
+            News::Save(what) => self.updates.push(Update::Save(what)),
             News::Console(text) => self.updates.push(Update::Console(text)),
         }
     }
@@ -301,7 +302,7 @@ impl PageSession<'_> {
         let mut initiator = if form { self.security.as_form_initiator() } else { self.security.as_initiator() };
         initiator.url = self.url.clone();
         initiator.referrer_policy = referrer.unwrap_or(initiator.referrer_policy);
-        Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() }
+        Navigation { url: to.into(), post, initiator: Some(initiator), touched: self.services.borrow().just_touched(), ..Navigation::default() }
     }
 
     // ----- for the thread of a frame, about the page in it -----
