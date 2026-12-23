@@ -168,6 +168,28 @@ pub struct WsRequest {
     pub deflate: bool,
     /// Size caps and timeouts.
     pub limits: WsLimits,
+    /// Called on the `lean-ws` thread, with no lock held, each time a queued message has been
+    /// completely written (and flushed) to the connection. It gets what is still queued, so a
+    /// host can lower `bufferedAmount` and fire `bufferedamountlow` without polling. Keep it
+    /// quick. Default: none.
+    pub on_flushed: Option<WsFlushed>,
+    /// Idle ping: after this long without receiving anything the client sends a ping, and if
+    /// nothing at all arrives within [`ping_timeout`](Self::ping_timeout) after it, the connection
+    /// fails (`Error` then `Closed` 1006). Receiving any byte resets it. `None` (default): no
+    /// pings, a silent connection stays open for ever.
+    pub ping_interval: Option<Duration>,
+    /// How long to wait for any sign of life after an idle ping. Default 20 s.
+    pub ping_timeout: Duration,
+}
+
+/// Callback for [`WsRequest::on_flushed`]; the argument is [`WebSocket::buffered_amount`] after the write.
+#[derive(Clone)]
+pub struct WsFlushed(pub Arc<dyn Fn(usize) + Send + Sync>);
+
+impl std::fmt::Debug for WsFlushed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WsFlushed")
+    }
 }
 
 impl WsRequest {
@@ -183,6 +205,9 @@ impl WsRequest {
             cache_partition: None,
             deflate: true,
             limits: WsLimits::default(),
+            on_flushed: None,
+            ping_interval: None,
+            ping_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -277,6 +302,8 @@ struct Out {
     /// Code, reason, and whether it goes before queued messages (a failure) or after them.
     close: Option<(u16, Vec<u8>, bool)>,
     close_written: bool,
+    /// An idle ping is to be sent.
+    ping: bool,
 }
 
 #[derive(Default)]
@@ -301,6 +328,8 @@ struct Inner {
     /// When our closing frame was written (the server's has to come within `close_timeout`).
     close_deadline: Mutex<Option<tokio::time::Instant>>,
     url: Mutex<String>,
+    on_flushed: Option<WsFlushed>,
+    ping: Option<(Duration, Duration)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -578,6 +607,8 @@ impl Client {
             finished: AtomicBool::new(false),
             close_deadline: Mutex::new(None),
             url: Mutex::new(plan.display_url.clone()),
+            on_flushed: req.on_flushed.clone(),
+            ping: req.ping_interval.filter(|d| !d.is_zero()).map(|d| (d, req.ping_timeout.max(Duration::from_millis(1)))),
         });
         let env = WsEnv {
             net: self.net.clone(),
@@ -1219,7 +1250,12 @@ fn deflate_message(data: &[u8]) -> Option<Vec<u8>> {
 // ------------------------------------------------------------------------------------ writer
 
 async fn write_all_timeout<W: AsyncWrite + Unpin>(w: &mut W, data: &[u8], limit: Duration) -> io::Result<()> {
-    match tokio::time::timeout(limit, w.write_all(data)).await {
+    match tokio::time::timeout(limit, async {
+        w.write_all(data).await?;
+        w.flush().await
+    })
+    .await
+    {
         Ok(r) => r,
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "write timed out")),
     }
@@ -1229,6 +1265,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(inner: Arc<Inner>, mut w: W, deflate:
     enum Act {
         Close(u16, Vec<u8>),
         Pong(Vec<u8>),
+        Ping,
         Data,
         Idle,
     }
@@ -1255,6 +1292,8 @@ async fn write_loop<W: AsyncWrite + Unpin>(inner: Arc<Inner>, mut w: W, deflate:
                 Act::Close(c, r)
             } else if let Some(p) = o.pong.take() {
                 Act::Pong(p)
+            } else if std::mem::take(&mut o.ping) {
+                Act::Ping
             } else if cur.is_some() {
                 Act::Data
             } else if let Some(m) = o.msgs.pop_front() {
@@ -1292,6 +1331,11 @@ async fn write_loop<W: AsyncWrite + Unpin>(inner: Arc<Inner>, mut w: W, deflate:
                 encode_frame(&mut frame, true, false, 10, &p);
                 write_all_timeout(&mut w, &frame, limit).await
             }
+            Act::Ping => {
+                frame.clear();
+                encode_frame(&mut frame, true, false, 9, b"lean");
+                write_all_timeout(&mut w, &frame, limit).await
+            }
             Act::Data => {
                 let Some(c) = cur.as_mut() else { continue };
                 let end = (c.off + frag).min(c.data.len());
@@ -1308,7 +1352,12 @@ async fn write_loop<W: AsyncWrite + Unpin>(inner: Arc<Inner>, mut w: W, deflate:
                 }
                 let r = write_all_timeout(&mut w, &frame, limit).await;
                 if done {
-                    inner.out_bytes.fetch_sub(accounted, Ordering::SeqCst);
+                    let left = inner.out_bytes.fetch_sub(accounted, Ordering::SeqCst) - accounted;
+                    if r.is_ok() {
+                        if let Some(f) = &inner.on_flushed {
+                            (f.0)(left);
+                        }
+                    }
                 }
                 r
             }
@@ -1368,6 +1417,9 @@ struct Rx<R> {
     buf: Vec<u8>,
     pos: usize,
     end: usize,
+    /// When something last arrived, and whether an idle ping is out since then.
+    last_rx: tokio::time::Instant,
+    ping_out: bool,
 }
 
 impl<R: AsyncRead + Unpin> Rx<R> {
@@ -1393,19 +1445,37 @@ impl<R: AsyncRead + Unpin> Rx<R> {
                 frame_deadline = Some(tokio::time::Instant::now() + inner.limits.frame_timeout);
             }
             let close_deadline = *lock(&inner.close_deadline);
-            let deadline = match (close_deadline, frame_deadline) {
+            let mut deadline = match (close_deadline, frame_deadline) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
+            };
+            // Idle pings: only between frames and not while closing.
+            let pinging = match inner.ping {
+                Some((every, wait)) if idle && deadline.is_none() && self.avail() == 0 => {
+                    let at = self.last_rx + if self.ping_out { every + wait } else { every };
+                    deadline = Some(at);
+                    true
+                }
+                _ => false,
             };
             let (end, cap) = (self.end, self.buf.len());
             let w = wait_read(&mut self.r, &mut self.buf[end..cap], &inner.poke_r, deadline).await.map_err(Fail::Io)?;
             match w {
-                Wake::Data(k) => self.end += k,
+                Wake::Data(k) => {
+                    self.end += k;
+                    self.last_rx = tokio::time::Instant::now();
+                    self.ping_out = false;
+                }
                 Wake::Eof => return Err(Fail::Eof),
                 Wake::Poked => {
                     if self.avail() == 0 && idle {
                         return Ok(false);
                     }
+                }
+                Wake::Timeout if pinging && !self.ping_out => {
+                    self.ping_out = true;
+                    lock(&inner.out).ping = true;
+                    inner.poke_w.notify_one();
                 }
                 Wake::Timeout => return Err(Fail::Timeout),
             }
@@ -1436,7 +1506,7 @@ struct Assembly {
 }
 
 async fn read_loop(inner: &Arc<Inner>, rd: tokio::io::ReadHalf<Box<dyn Stream>>, leftover: Vec<u8>, deflate: Option<DeflateParams>) -> Result<Finish, NetError> {
-    let mut rx = Rx { r: rd, buf: vec![0u8; READ_BUF.max(leftover.len())], pos: 0, end: leftover.len() };
+    let mut rx = Rx { r: rd, buf: vec![0u8; READ_BUF.max(leftover.len())], pos: 0, end: leftover.len(), last_rx: tokio::time::Instant::now(), ping_out: false };
     rx.buf[..leftover.len()].copy_from_slice(&leftover);
     drop(leftover);
     let mut inflater: Option<Inflater> = deflate.map(|p| Inflater::new(!p.server_no_context_takeover));

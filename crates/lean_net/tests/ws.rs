@@ -1138,3 +1138,95 @@ fn wss_with_a_self_signed_certificate() {
     assert!(matches!(e, NetError::Tls(_) | NetError::Connect(_) | NetError::Io(_)), "{e:?}");
     h.join().unwrap();
 }
+
+// ---------------------------------------------------------------- flushed callback and idle ping
+
+#[test]
+fn flushed_callback_reports_what_is_still_queued_without_polling() {
+    use std::sync::{Arc, Mutex};
+    let (addr, srv) = serve1(|mut s| {
+        accept(&mut s, "");
+        for _ in 0..3 {
+            let _ = read_cframe(&mut s);
+        }
+        send(&mut s, 8, &1000u16.to_be_bytes());
+        let _ = read_cframe(&mut s);
+    });
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let mut req = WsRequest::new(format!("ws://{addr}/"));
+    req.on_flushed = Some(lean_net::WsFlushed(Arc::new(move |left| s2.lock().unwrap().push(left))));
+    let ws = client().websocket(req, None).unwrap();
+    expect_open(&ws);
+    ws.send_text("aaaa").unwrap();
+    ws.send_text("bb").unwrap();
+    ws.send_binary(&[1, 2, 3]).unwrap();
+    let t = std::time::Instant::now();
+    while seen.lock().unwrap().len() < 3 && t.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let got = seen.lock().unwrap().clone();
+    assert_eq!(got.len(), 3, "one call per completed message: {got:?}");
+    assert_eq!(*got.last().unwrap(), 0, "the last call sees an empty queue");
+    assert!(got.windows(2).all(|w| w[0] >= w[1]), "queue only shrinks: {got:?}");
+    assert_eq!(ws.buffered_amount(), 0);
+    drop(ws);
+    srv.join().unwrap();
+}
+
+#[test]
+fn idle_ping_is_sent_and_a_silent_server_is_cut_off() {
+    // A server that answers pings keeps the socket open for several intervals.
+    let (addr, srv) = serve1(|mut s| {
+        accept(&mut s, "");
+        let mut pings = 0;
+        while let Some(f) = read_cframe(&mut s) {
+            if f.op == 9 {
+                pings += 1;
+                send(&mut s, 10, &f.payload);
+                if pings == 3 {
+                    send(&mut s, 8, &1000u16.to_be_bytes());
+                }
+            }
+            if f.op == 8 {
+                break;
+            }
+        }
+        assert!(pings >= 3);
+    });
+    let mut req = WsRequest::new(format!("ws://{addr}/"));
+    req.ping_interval = Some(Duration::from_millis(100));
+    req.ping_timeout = Duration::from_millis(400);
+    let ws = client().websocket(req, None).unwrap();
+    expect_open(&ws);
+    let ev = until_closed(&ws);
+    assert!(matches!(ev.last(), Some(WsEvent::Closed { code: 1000, .. })), "{ev:?}");
+    srv.join().unwrap();
+
+    // A server that never answers: the connection fails after interval + timeout, and not before.
+    let (addr, srv) = serve1(|mut s| {
+        accept(&mut s, "");
+        thread::sleep(Duration::from_millis(1500));
+    });
+    let mut req = WsRequest::new(format!("ws://{addr}/"));
+    req.ping_interval = Some(Duration::from_millis(100));
+    req.ping_timeout = Duration::from_millis(300);
+    let ws = client().websocket(req, None).unwrap();
+    expect_open(&ws);
+    let t = std::time::Instant::now();
+    assert!(matches!(assert_failed(&ws), NetError::Timeout));
+    let took = t.elapsed();
+    assert!(took >= Duration::from_millis(350) && took < Duration::from_millis(1200), "{took:?}");
+    srv.join().unwrap();
+
+    // Without the option nothing is ever sent: the server sees no frame in 400 ms.
+    let (addr, srv) = serve1(|mut s| {
+        accept(&mut s, "");
+        s.set_read_timeout(Some(Duration::from_millis(400))).ok();
+        assert!(read_cframe(&mut s).is_none());
+    });
+    let ws = open(&client(), addr);
+    expect_open(&ws);
+    srv.join().unwrap();
+    drop(ws);
+}
