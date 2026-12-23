@@ -277,3 +277,90 @@ fn writing_is_like_having_the_text_in_the_source() {
         assert_eq!(run_all(&main, &writes), by_substitution(&main, &writes), "{main:?} {by_name:?}");
     }
 }
+
+/// Every node must reach the end of its chain of parents, and be among the
+/// children of its parent.
+fn assert_is_a_tree(p: &HtmlParser, ids: &[NodeId], case: &str) {
+    let d = p.document();
+    let count = d.node_count();
+    for &id in ids {
+        let steps = std::iter::successors(Some(id), |&n| d.parent(n)).take(count + 2).count();
+        assert!(steps <= count + 1, "a cycle: {case}");
+        if let Some(up) = d.parent(id) {
+            assert_eq!(d.children(up).take(count + 1).filter(|&c| c == id).count(), 1, "{case}");
+        }
+    }
+}
+
+/// Web Platform Test html/syntax/parsing/adoption-agency-reparenting-cycle:
+/// a script moves the common ancestor into the block that the adoption agency
+/// then puts into that ancestor.
+#[test]
+fn a_script_cannot_make_the_parser_close_a_cycle() {
+    for inner in ["", "<i>"] {
+        let mut p = parser(&format!("<body><div><b>{inner}<p><script>s</script></b></div>after"));
+        let s = script(p.run(None));
+        let (block, ancestor, body_id) = {
+            let d = p.document();
+            let block = d.parent(s).unwrap();
+            let up: Vec<NodeId> = std::iter::successors(d.parent(block), |&n| d.parent(n)).collect();
+            let depth = 1 + usize::from(!inner.is_empty());
+            (block, up[depth], up[depth + 1])
+        };
+        p.enter_script();
+        p.document_mut().append_child(body_id, block).unwrap();
+        p.document_mut().append_child(block, ancestor).unwrap();
+        p.leave_script();
+        assert_eq!(p.run(None), Progress::NeedInput);
+        assert_is_a_tree(&p, &[s, block, ancestor, body_id], inner);
+        assert!(!body(&p).contains("<div>"), "{}", body(&p));
+    }
+}
+
+/// Scripts move nodes at random while the parser is in the middle of
+/// misnested formatting and tables.
+#[test]
+fn the_tree_stays_a_tree_whatever_scripts_move() {
+    const PIECES: [&str; 16] = [
+        "<div>", "</div>", "<b>", "</b>", "<i>", "</i>", "<p>", "</p>", "<table>", "<tr><td>", "</table>", "<a>",
+        "</a>", "text", "<select><option>", "<template>",
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..3000 {
+        let mut text = String::from("<body>");
+        for _ in 0..12 {
+            text.push_str(PIECES[random(PIECES.len())]);
+            if random(3) == 0 {
+                text.push_str("<script>s</script>");
+            }
+        }
+        let mut p = parser(&text);
+        let mut known: Vec<NodeId> = Vec::new();
+        while let Progress::Script(s) = p.run(None) {
+            {
+                let d = p.document();
+                let up = std::iter::successors(Some(s), |&n| d.parent(n)).filter(|&n| n != d.root());
+                for n in up {
+                    if !known.contains(&n) {
+                        known.push(n);
+                    }
+                }
+            }
+            p.enter_script();
+            for _ in 0..3 {
+                let (to, what) = (known[random(known.len())], known[random(known.len())]);
+                // Refused when it would be a cycle; that is the point.
+                let _ = p.document_mut().append_child(to, what);
+            }
+            p.leave_script();
+            assert_is_a_tree(&p, &known, &text);
+        }
+        assert_is_a_tree(&p, &known, &text);
+    }
+}

@@ -1827,7 +1827,7 @@ impl Document {
 
     /// Whether `node` is `root` or below it, counting template contents as
     /// being below their `<template>` and shadow trees as below their host.
-    fn contains_inclusive(&self, root: NodeId, node: NodeId) -> bool {
+    pub(crate) fn contains_inclusive(&self, root: NodeId, node: NodeId) -> bool {
         if root == node {
             return true;
         }

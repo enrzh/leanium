@@ -176,8 +176,17 @@ impl Sink {
         let doc = &mut *self.doc.borrow_mut();
         let child = match child {
             NodeOrText::AppendNode(h) => {
+                if reference == Some(h.id) {
+                    return;
+                }
                 // The parser may move nodes that already have a parent.
                 doc.unlink(h.id);
+                // Scripts that ran meanwhile can have put `parent` into the
+                // node it moves. The standard says nothing about that; the
+                // node then stays out of the tree instead of closing a cycle.
+                if doc.contains_inclusive(h.id, parent) {
+                    return;
+                }
                 h.id
             }
             NodeOrText::AppendText(text) => {
