@@ -573,6 +573,41 @@ fn unchanged_tiles_are_kept() {
     assert_eq!(t.color(10.0, 1.0, 1.0) >> 16, 0xfe);
 }
 
+/// What a script draws on a canvas is painted again, and nothing else is.
+#[test]
+fn canvases_are_painted_as_they_change() {
+    let origin = serve(&[(
+        "/",
+        "<canvas id=c width=600 height=100 style='display:block'></canvas><div style='height:600px;background:linear-gradient(red,blue)'></div>\
+         <canvas id=d width=40 height=40 style='position:fixed;right:0;top:200px'></canvas>\
+         <script>const g=c.getContext('2d'),h=d.getContext('2d');let n=0,stop=1;\
+         const f=(x,color)=>{g.fillStyle=color;g.fillRect(x,0,50,100)};f(0,'#ff0000');\
+         const step=()=>{f(300,++n%2?'#00ff00':'#0000ff');h.fillStyle='#00ffff';h.fillRect(0,0,40,40);if(n<stop)requestAnimationFrame(step)}</script>",
+    )]);
+    let mut t = Bench::new(1.0);
+    t.open(&origin);
+    assert_eq!((t.color(10.0, 10.0, 1.0), t.color(310.0, 10.0, 1.0)), (0xff0000, 0xffffff));
+    t.eval("step()");
+    t.settle();
+    assert_eq!((t.color(10.0, 10.0, 1.0), t.color(310.0, 10.0, 1.0)), (0xff0000, 0x00ff00));
+    assert_eq!(t.color(590.0, 210.0, 1.0), 0x00ffff);
+    // Every frame shows a whole state.
+    t.eval("stop=40;step()");
+    let start = Instant::now();
+    let mut seen = std::collections::HashSet::new();
+    while start.elapsed() < Duration::from_millis(500) {
+        let _ = t.wake.recv_timeout(Duration::from_millis(5));
+        t.frame();
+        let color = t.color(310.0, 10.0, 1.0);
+        assert_eq!(color, t.color(340.0, 90.0, 1.0));
+        assert_eq!(t.color(590.0, 210.0, 1.0), 0x00ffff);
+        seen.insert(color);
+    }
+    assert_eq!(seen.len(), 2, "{seen:x?}");
+    t.settle();
+    assert_eq!(t.color(310.0, 10.0, 1.0), 0x0000ff);
+}
+
 /// Scrolling goes on while a script keeps the page busy.
 #[test]
 fn a_busy_page_scrolls() {

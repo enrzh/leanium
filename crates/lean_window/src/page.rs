@@ -313,6 +313,12 @@ impl PageHandle {
         }
     }
 
+    /// Tells the page that everything it has repainted is on screen.
+    pub fn caught_up(&self) {
+        self.mailbox.lock().news = true;
+        self.mailbox.wake.notify_one();
+    }
+
     /// Replaces the list of rows of tiles to record next, most urgent first.
     /// The page marks the scene when it has done them.
     pub fn want_rows(&self, layout: u64, rows: Vec<u32>) {
@@ -543,7 +549,8 @@ impl Worker<'_, '_> {
                 continue;
             }
             let now = Instant::now();
-            let blocked = shown != self.laid.id && now < self.published + UNSHOWN;
+            let behind = shown != self.laid.id || self.laid.scene.is_behind();
+            let blocked = behind && now < self.published + UNSHOWN;
             let animates = self.session.wants_animation();
             let wake = self.session.wake_at(now);
             let due = wake.is_some_and(|t| t <= now);
@@ -558,6 +565,9 @@ impl Worker<'_, '_> {
                 self.spent = now.elapsed();
                 self.flush(false);
                 continue;
+            }
+            if self.visible && !blocked && self.session.has_drawn() {
+                self.repaint();
             }
             let moved = self.moved();
             if moved && !blocked {
@@ -585,7 +595,7 @@ impl Worker<'_, '_> {
             let frame = (self.visible && (dirty || animates)).then(|| {
                 self.frame_at.max(if blocked { self.published + UNSHOWN } else { self.frame_at })
             });
-            let moved = moved.then_some(self.published + UNSHOWN);
+            let moved = (moved || behind && self.session.has_drawn()).then_some(self.published + UNSHOWN);
             let until = [wake, frame, moved].into_iter().flatten().min();
             if self.unfilled {
                 continue;
@@ -731,8 +741,11 @@ impl Worker<'_, '_> {
     fn flush(&mut self, first: bool) {
         let overlay = self.session.overlay();
         if first || self.session.generation() != self.generation {
-            self.publish(overlay);
-        } else if overlay != self.overlay {
+            self.publish(overlay.clone());
+        } else if self.visible && self.session.has_drawn() && !self.laid.scene.is_behind() {
+            self.repaint();
+        }
+        if overlay != self.overlay {
             self.overlay = overlay.clone();
             self.post.send(PageEvent::Overlay(overlay));
         }
@@ -740,6 +753,23 @@ impl Worker<'_, '_> {
             self.report = true;
             self.post.send(PageEvent::Update(self.command, update));
         }
+    }
+
+    /// Shows what scripts have drawn on canvases, in the layout as it is. The
+    /// next time waits until this is on screen.
+    fn repaint(&mut self) {
+        if self.redraw() {
+            self.published = Instant::now();
+            self.laid.scene.announce();
+            (self.post.waker)();
+        }
+    }
+
+    /// Has the tiles with canvases that were drawn on painted again.
+    fn redraw(&mut self) -> bool {
+        let damage = self.session.take_canvas_damage();
+        let scene = &self.laid.scene;
+        !damage.is_empty() && self.session.paint(|_, fonts, images| scene.repaint(&damage, fonts, images)).unwrap_or(false)
     }
 
     /// Whether a sticky box that can be seen is no longer where the scene
@@ -845,6 +875,7 @@ impl Worker<'_, '_> {
             }
             self.unfilled = true;
         }
+        self.redraw();
         self.overlay = overlay;
         self.session.title().clone_into(&mut info.title);
         info.anchor = self.session.anchor();
@@ -930,7 +961,7 @@ impl Worker<'_, '_> {
                     let mut list = result.display_view(fonts, &view);
                     list.shrink_to_fit();
                     let assets = RasterAssets::like(&scene.some_assets(row), &list, fonts, images);
-                    Band { list, assets, scale: g.scale }
+                    Band { list: Arc::new(list), assets, scale: g.scale }
                 })
             });
             if let Some(band) = band {
@@ -947,7 +978,7 @@ impl Worker<'_, '_> {
         let recorded = self.session.paint(|result, fonts, images| {
             let (parts, list) = fixed::record(result, fonts, &laid.boxes, laid.viewport)?;
             let assets = RasterAssets::new(&list, fonts, images);
-            Some((parts, Band { list, assets, scale }))
+            Some((parts, Band { list: Arc::new(list), assets, scale }))
         });
         match recorded.flatten() {
             Some((parts, band)) => laid.scene.put_layers(&parts, Some(band)),

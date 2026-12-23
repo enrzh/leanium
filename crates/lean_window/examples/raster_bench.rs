@@ -45,7 +45,7 @@ fn main() {
             let mut list = l.display_list(&fonts, row_area(&g, row));
             list.shrink_to_fit();
             let assets = RasterAssets::like(&scene.some_assets(row), &list, &fonts, &page.images.store);
-            scene.put(row, Band { list, assets, scale });
+            scene.put(row, Band { list: std::sync::Arc::new(list), assets, scale });
         }
         println!("{} at {scale}x, {} kB of images", url.rsplit('/').nth(1).unwrap_or(&url), page.images.store.memory_usage().encoded_bytes >> 10);
         let first = px(2.0 * vp.height).div_ceil(TILE).min(rows);

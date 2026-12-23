@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use lean_paint::{Color, DeviceRect, DisplayList, RasterAssets, Rect};
+use lean_paint::{Color, DeviceRect, DisplayList, FontContext, ImageId, ImageStore, RasterAssets, Rect};
 
 use crate::raster::Job;
 use crate::tiles::{tile_size, PxRect, TileKey, TILE};
@@ -32,7 +32,7 @@ fn stamp() -> u64 {
 /// A recorded part of a page.
 pub struct Band {
     /// The commands; the origin is the top left of the recorded area.
-    pub list: DisplayList,
+    pub list: Arc<DisplayList>,
     /// Its fonts and images.
     pub assets: RasterAssets,
     /// Device pixels per CSS pixel.
@@ -68,6 +68,8 @@ struct Row {
 struct Layer {
     rect: PxRect,
     key: TileKey,
+    /// What to show until that one is painted.
+    before: Option<TileKey>,
     band: Arc<Band>,
 }
 
@@ -99,12 +101,14 @@ pub struct Scene {
     content: Mutex<Content>,
     /// The page has recorded something that the UI thread has asked for.
     news: AtomicBool,
+    /// Pictures have changed since the window last showed all of it.
+    behind: AtomicBool,
 }
 
 impl Scene {
     /// An empty scene.
     pub fn new(geometry: Geometry) -> Scene {
-        Scene { geometry, content: Mutex::default(), news: AtomicBool::new(false) }
+        Scene { geometry, content: Mutex::default(), news: AtomicBool::new(false), behind: AtomicBool::new(false) }
     }
 
     /// A scene that starts with the rows of another one, marked as stale.
@@ -210,9 +214,82 @@ impl Scene {
         let layer = |rect: &PxRect| Layer {
             rect: *rect,
             key: same(rect).unwrap_or_else(|| TileKey::layer(stamp())),
+            before: None,
             band: band.clone(),
         };
         c.layers = Some(parts.iter().map(layer).collect());
+    }
+
+    /// Pictures have other pixels now, in these parts; see
+    /// [`lean_paint::CanvasStore::take_damage`]. Tiles that show them are
+    /// painted again, the others stay. Returns whether there are any.
+    pub fn repaint(&self, damage: &[(ImageId, DeviceRect)], fonts: &FontContext, images: &ImageStore) -> bool {
+        // The area of a list that looks different.
+        let area = |list: &DisplayList| {
+            let parts = damage.iter().filter(|(id, _)| list.images().iter().any(|d| d.image == *id) || !list.tiled_images().is_empty());
+            let areas = parts.filter_map(|(id, part)| list.image_area(*id, images.size(*id)?, *part));
+            areas.reduce(|a, b| {
+                let (right, bottom) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+                let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+                Rect::new(x, y, right - x, bottom - y)
+            })
+        };
+        let fresh = |old: &Band| {
+            let assets = RasterAssets::like(&old.assets, &old.list, fonts, images);
+            Arc::new(Band { list: old.list.clone(), assets, scale: old.scale })
+        };
+        let mut any = false;
+        let mut c = self.lock();
+        for (&row, r) in &mut c.rows {
+            let Some(area) = area(&r.band.list) else { continue };
+            r.band = fresh(&r.band);
+            let edge = |v: f32| f64::from(v) * f64::from(self.geometry.scale);
+            let height = f64::from(tile_size(self.geometry.content, 0, row).1);
+            if edge(area.y) - 1.0 >= height || edge(area.bottom()) + 1.0 <= 0.0 {
+                continue;
+            }
+            let shift = f64::from(self.geometry.shift);
+            let (left, right) = (edge(area.x) - shift - 1.0, edge(area.right()) - shift + 1.0);
+            r.before = r.stamps.clone();
+            for (i, s) in r.stamps.iter_mut().enumerate() {
+                let start = i as f64 * f64::from(TILE);
+                if left < start + f64::from(TILE) && right > start {
+                    *s = stamp();
+                    any = true;
+                }
+            }
+        }
+        let layers = c.layers.iter_mut().flatten();
+        let mut new: Option<(Arc<Band>, Option<Rect>)> = None;
+        for l in layers {
+            // All of them share one list.
+            let (band, area) = new.get_or_insert_with(|| {
+                let area = area(&l.band.list);
+                (if area.is_some() { fresh(&l.band) } else { l.band.clone() }, area)
+            });
+            let Some(a) = area else { break };
+            l.band = band.clone();
+            let edge = |v: f32| f64::from(v) * f64::from(band.scale);
+            if edge(a.x) - 1.0 < f64::from(l.rect.x + l.rect.w)
+                && edge(a.right()) + 1.0 > f64::from(l.rect.x)
+                && edge(a.y) - 1.0 < f64::from(l.rect.y + l.rect.h)
+                && edge(a.bottom()) + 1.0 > f64::from(l.rect.y)
+            {
+                l.before = Some(l.key);
+                l.key = TileKey::layer(stamp());
+                any = true;
+            }
+        }
+        drop(c);
+        if any {
+            self.behind.store(true, Ordering::Release);
+        }
+        any
+    }
+
+    /// Whether the window has not shown yet what was repainted.
+    pub fn is_behind(&self) -> bool {
+        self.behind.load(Ordering::Acquire)
     }
 
     /// Drops rows far from `near` when all of them take too much memory.
@@ -237,6 +314,7 @@ impl Scene {
     pub fn clear(&self) {
         let old = std::mem::take(&mut *self.lock());
         drop(old);
+        self.behind.store(false, Ordering::Release);
     }
 
     /// Tells the UI thread to look again. The caller wakes it.
@@ -254,6 +332,11 @@ impl Scene {
     /// Whether something was announced that was not looked at.
     pub fn has_news(&self) -> bool {
         self.news.load(Ordering::Acquire)
+    }
+
+    /// Everything in view is painted. Returns whether that is news.
+    pub fn catch_up(&self) -> bool {
+        self.behind.swap(false, Ordering::AcqRel)
     }
 
     /// What there is for tiles given as column and row.
@@ -275,11 +358,12 @@ impl Scene {
         tiles.iter().map(spot).collect()
     }
 
-    /// The parts that do not scroll, and where they are in the page area.
+    /// The parts that do not scroll, where they are in the page area, and what
+    /// to show of them until they are painted.
     /// `None` if the page has not recorded them yet.
-    pub fn layers(&self) -> Option<Vec<(PxRect, TileKey)>> {
+    pub fn layers(&self) -> Option<Vec<(PxRect, TileKey, Option<TileKey>)>> {
         let c = self.lock();
-        Some(c.layers.as_ref()?.iter().map(|l| (l.rect, l.key)).collect())
+        Some(c.layers.as_ref()?.iter().map(|l| (l.rect, l.key, l.before)).collect())
     }
 
     /// The jobs that paint some layers.
@@ -333,7 +417,7 @@ mod tests {
         for x in x {
             list.fill_rect(Rect::new(*x, 0.0, 10.0, 10.0), Color::BLACK);
         }
-        Band { list, assets: RasterAssets::default(), scale: 2.0 }
+        Band { list: Arc::new(list), assets: RasterAssets::default(), scale: 2.0 }
     }
 
     fn stamps(s: &Scene, row: u32) -> Vec<Option<u64>> {

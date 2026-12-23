@@ -325,7 +325,12 @@ impl Plan {
     /// Adds the parts of a layout that do not scroll.
     fn add_layers(&mut self, have: &Tiles, info: &LayoutInfo) {
         self.jobs.extend(info.scene.layer_jobs(|k| !have.layers.contains_key(k)));
-        self.keep.extend(info.scene.layers().into_iter().flatten().map(|l| l.1));
+        for (_, key, before) in info.scene.layers().into_iter().flatten() {
+            if !have.layers.contains_key(&key) {
+                self.keep.extend(before);
+            }
+            self.keep.insert(key);
+        }
     }
 }
 
@@ -678,7 +683,7 @@ impl Browser {
             && !self.needs_frame()
             && !self.moving()
             && self.gaps == Gaps::default()
-            && !self.scenes().any(|s| s.has_news())
+            && !self.scenes().any(|s| s.has_news() || s.is_behind())
             && self.shared.raster.idle()
             && self
                 .inbox
@@ -1188,6 +1193,14 @@ impl Browser {
             self.refresh_tiles();
         }
         self.collect_tiles(now);
+        // What a script has drawn is shown when all of it is painted.
+        let area = self.page_area();
+        let whole = |s: &&Shown| s.info.scene.is_behind() && self.tiles.complete(&s.info, view_of(&s.info, s.scroll.offset(), area));
+        if let Some(s) = self.shown().filter(whole) {
+            s.info.scene.catch_up();
+            s.page.caught_up();
+            self.dirty = true;
+        }
         if self.tidy_at.is_some_and(|t| now >= t) {
             self.tidy_at = None;
             self.prefetch = false;
@@ -2371,9 +2384,11 @@ impl Browser {
                 None => gaps.missing += 1,
             }
         }
-        for (rect, key) in s.info.scene.layers().unwrap_or_default() {
-            match self.tiles.layers.get(&key) {
-                Some(tile) => gpu.tile(key, tile, area.x + rect.x, area.y + rect.y),
+        for (rect, key, before) in s.info.scene.layers().unwrap_or_default() {
+            let get = |k: TileKey| self.tiles.layers.get(&k).map(|t| (k, t));
+            gaps.stale += usize::from(before.is_some() && !self.tiles.layers.contains_key(&key));
+            match get(key).or_else(|| get(before?)) {
+                Some((key, tile)) => gpu.tile(key, tile, area.x + rect.x, area.y + rect.y),
                 None => gaps.missing += 1,
             }
         }
@@ -2484,8 +2499,9 @@ fn compose(f: &mut Frame, area: PxRect, tiles: &mut Tiles, info: &LayoutInfo, vi
         gaps.missing += 1;
         return gaps;
     };
-    for (rect, key) in all {
-        match layers.get(&key) {
+    for (rect, key, before) in all {
+        gaps.stale += usize::from(before.is_some() && !layers.contains_key(&key));
+        match layers.get(&key).or_else(|| layers.get(&before?)) {
             Some(tile) => compose_layer(f, area, rect, tile),
             None => gaps.missing += 1,
         }
