@@ -978,9 +978,11 @@ impl JsRuntime {
             return;
         }
         self.announce();
-        self.shared.state.borrow_mut().ready_state = "complete";
+        let before = std::mem::replace(&mut self.shared.state.borrow_mut().ready_state, "complete");
         self.mark("domComplete");
-        self.fire(Target::Document, "readystatechange", false, false);
+        if before != "complete" {
+            self.fire(Target::Document, "readystatechange", false, false);
+        }
         self.mark("loadEventStart");
         self.fire(Target::Window, "load", false, false);
         self.mark("loadEventEnd");
@@ -1410,6 +1412,9 @@ impl JsRuntime {
         let state = &mut *self.shared.state.borrow_mut();
         if state.parsing.is_none() {
             state.parsing = Some(Box::new(Parsing::new(&state.doc)));
+            if !self.shared.written.borrow().is_opened() {
+                state.ready_state = "loading";
+            }
         }
     }
 

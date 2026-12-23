@@ -554,6 +554,14 @@ pub(crate) fn settle_place(
         (a, b) => a.or(b),
     };
     shared.place.sandbox.set(sandbox);
+    // No parser fills it, so it is complete from the start; see
+    // `begin_parsing` for one that is filled all the same.
+    {
+        let state = &mut *shared.state.borrow_mut();
+        if state.url.split(['#', '?']).next() == Some("about:blank") {
+            state.ready_state = "complete";
+        }
+    }
     let origin = match origin {
         _ if sandbox.is_some_and(|s| !s.same_origin) => Origin::new_opaque(),
         FrameOrigin::Opaque => Origin::new_opaque(),

@@ -1101,3 +1101,24 @@ fn the_caller_is_found_when_frames_go() {
     run(&mut js, "bound()");
     assert_eq!(took(&top), "https://example.com:8080/led Push by https://example.com:8080/a");
 }
+
+/// A document that no parser fills is complete from the start, also when
+/// script fills it. `document.open` and a parser of the host change that.
+#[test]
+fn an_empty_frame_is_complete() {
+    let (mut js, id, _) = framed("about:blank", "");
+    js.eval("var d = frames[0].document, seen = []; d.onreadystatechange = () => seen.push(d.readyState)", "a").unwrap();
+    check(&mut js, &[("d.readyState", "complete"), ("d.body.innerHTML = '<p>x'; d.readyState", "complete")]);
+    js.in_frame(id, |js| js.fire_load());
+    check(&mut js, &[("seen.length", "0"), ("d.open(); d.readyState", "loading"), ("d.write('<p>y'); d.close(); 0", "0")]);
+    js.run_until_idle(std::time::Duration::from_secs(1));
+    check(&mut js, &[("d.readyState + d.body.textContent", "completey")]);
+    let (mut js, id, _) = framed("about:blank", "");
+    js.in_frame(id, |js| js.begin_parsing());
+    check(&mut js, &[("frames[0].document.readyState", "loading")]);
+    js.in_frame(id, |js| {
+        js.end_parsing();
+        js.fire_load();
+    });
+    check(&mut js, &[("frames[0].document.readyState", "complete")]);
+}
