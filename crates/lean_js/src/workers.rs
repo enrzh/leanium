@@ -398,6 +398,14 @@ pub(crate) fn create(
     } else {
         WorkerScriptKind::Classic
     };
+    // The prelude checks this too, but script can change what that relies on.
+    if source.is_none() && !url.starts_with("data:") {
+        let origin = url::Url::parse(url).map(|url| url.origin().ascii_serialization());
+        let allowed = origin.is_ok_and(|to| to != "null" && to == shared.origin().text());
+        if !allowed {
+            return Err("the script has another origin".to_owned());
+        }
+    }
     let (id, request) = {
         let workers = &mut *shared.workers.borrow_mut();
         workers.leaving.retain(|thread| !thread.is_finished());

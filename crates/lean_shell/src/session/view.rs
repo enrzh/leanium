@@ -21,7 +21,7 @@ use lean_style::{
 use super::glide::Glides;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::computed_value;
-use crate::frames::TOP;
+use crate::frames::{Whom, TOP};
 use crate::incremental::Look;
 use crate::page::LoadedImage;
 use crate::places::{shift, Places, Scrolls};
@@ -125,6 +125,8 @@ pub(crate) struct View {
     pub look: Look,
     /// What that has changed since then; `None` for everything.
     pub touched: Option<Vec<Change>>,
+    /// Script knows that something was shown, and that it had content.
+    pub shown: (bool, bool),
     /// States that the styles do not know yet.
     pub states_changed: Vec<StyleChange>,
     /// Elements whose picture has arrived since the last layout.
@@ -159,6 +161,9 @@ pub(crate) struct View {
     pub framed_at: Option<Instant>,
     /// Starts the messages of the bridge.
     pub secret: String,
+    /// Whether the script that has just asked may lead this window; see `may`
+    /// in `bridge.js`.
+    pub may_lead: bool,
     pub messages: Vec<Message>,
     pub console: Vec<(LogLevel, String)>,
 }
@@ -517,6 +522,10 @@ impl Scrolls for View {
 }
 
 impl JsHost for LiveHost {
+    fn reports_performance(&mut self) -> bool {
+        true
+    }
+
     fn styles_shadow_trees(&mut self) -> bool {
         self.shell.styles_shadow_trees()
     }
@@ -741,17 +750,22 @@ impl JsHost for LiveHost {
             (frames.seat.me, frames.desk.clone())
         };
         let desk = &mut *desk.borrow_mut();
+        if request.url == "leanium-ask:" {
+            // See `may` in `bridge.js`, which now asks for the answer.
+            self.view.borrow_mut().may_lead = desk.may_lead(Whom::Window(me), request);
+            return true;
+        }
         let is_own = desk.is_own(request, &self.services);
         if !is_own || me != TOP {
             // The document around a frame has the last word about where that is
             // led.
-            let Some(lead) = desk.judge(me, request) else { return true };
+            let Some(lead) = desk.judge(Whom::Window(me), request) else { return true };
             let bare = |url: &str| url.split('#').next().unwrap_or("").to_owned();
             let own = self.services.borrow().page.security.url().to_string();
             // Script of the document itself never says so.
             let here = !is_own && request.url.contains('#') && bare(request.url) == bare(&own);
             if request.kind != NavigationKind::Reload && !here {
-                desk.leads.push(lead);
+                desk.post(lead);
                 return true;
             }
         }
@@ -767,7 +781,11 @@ impl JsHost for LiveHost {
     }
 
     fn match_media(&mut self, query: &str) -> bool {
-        MediaQueryList::parse(query).matches(&self.view.borrow().cx)
+        let v = &mut *self.view.borrow_mut();
+        if query == v.secret {
+            return std::mem::take(&mut v.may_lead);
+        }
+        MediaQueryList::parse(query).matches(&v.cx)
     }
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {

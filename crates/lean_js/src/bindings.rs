@@ -746,6 +746,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "setAttributeNS", set_attribute_ns);
     add(s, natives, "attributeUri", attribute_uri);
     add(s, natives, "log", log);
+    add(s, natives, "tellHost", crate::media::tell_host);
     add(s, natives, "report", report_error);
     add(s, natives, "fetch", start_fetch);
     add(s, natives, "environment", environment);
@@ -1948,7 +1949,7 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
             });
             let same = state.strings.same_attribute;
             if crate::media::is_source(state.doc.tag(node), name) {
-                source = Some((name, same));
+                source = Some(name);
             }
             if same {
                 if let Some(old) = state.doc.attr(node, name) {
@@ -1969,8 +1970,8 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
         );
     }
     settle(scope);
-    if let Some((name, same)) = source {
-        crate::media::source_set(scope, node, name, same);
+    if let Some(name) = source {
+        crate::media::source_set(scope, node, name);
     }
 }
 
@@ -2501,7 +2502,7 @@ fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
         args: (2..args.length())
             .map(|i| v8::Global::new(scope, args.get(i)))
             .collect(),
-        from: crate::frames::stranger(scope, function),
+        from: crate::frames::stranger(scope, function.into()),
     };
     let now = now(scope);
     let shared = ffi::shared(scope);
@@ -2565,7 +2566,7 @@ fn request_animation_frame(scope: Scope, args: Args, mut rv: Ret) {
             );
         }
         let call = Call {
-            from: crate::frames::stranger(scope, function),
+            from: crate::frames::stranger(scope, function.into()),
             function: v8::Global::new(scope, function),
             args: Vec::new(),
         };
@@ -2667,6 +2668,10 @@ fn start_fetch(scope: Scope, args: Args, mut rv: Ret) {
             .filter(|v| v.is_string())?;
         to_text(scope, value)
     };
+    // The prelude refuses them too, but script can change what that relies on.
+    if ["CONNECT", "TRACE", "TRACK"].iter().any(|m| method.eq_ignore_ascii_case(m)) {
+        return rv.set(js_name(scope, "the method is not allowed").into());
+    }
     let mut headers = Vec::new();
     let flat = list(args.get(2));
     for i in 0..flat.map_or(0, |f| f.length() / 2) {

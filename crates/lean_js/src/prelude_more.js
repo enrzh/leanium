@@ -326,7 +326,7 @@
       }
       get kind() { return 'string'; }
       get type() { return this.#type; }
-      getAsString(callback) { if (callback != null) this.#give(callback); }
+      getAsString(callback) { if (callback != null) this.#give(callbackArg(callback)); }
       getAsFile() { return null; }
     }
     tag(DataTransferItem);

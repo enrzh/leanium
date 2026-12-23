@@ -982,6 +982,52 @@ fn a_sandboxed_guest_does_not_lead_the_page_away() {
     assert_eq!(took(&top), "https://example.com:8080/mine Push by https://example.com:8080/a");
 }
 
+/// Functions of the page that a guest leaves with the page to be called later,
+/// as `LEAD`, and what the page does then by itself.
+const LEFT: &[(&str, &str)] = &[
+    ("new top.MutationObserver(LEAD).observe(top.document.body, { attributes: true })", "document.body.id = 'x'"),
+    ("new top.ResizeObserver(LEAD).observe(top.document.body)", ""),
+    ("new top.IntersectionObserver(LEAD).observe(top.document.body)", ""),
+    ("new top.PerformanceObserver(LEAD).observe({ entryTypes: ['mark'] })", "performance.mark('x')"),
+    ("top.requestIdleCallback(LEAD)", ""),
+    ("top.addEventListener('x', { handleEvent: LEAD })", "dispatchEvent(new Event('x'))"),
+    ("top.onfocus = { handleEvent: LEAD }", "dispatchEvent(new Event('focus'))"),
+    ("top.document.body.animate([]).onfinish = LEAD", ""),
+    ("const c = top.eval('(class extends HTMLElement {})'); c.prototype.connectedCallback = LEAD; top.customElements.define('x-y', c)",
+     "document.body.append(document.createElement('x-y'))"),
+    ("top.w = top.document.createTreeWalker(top.document.body, 1, LEAD)", "document.body.append(document.createElement('p')); w.nextNode()"),
+    ("top.w = top.document.createTreeWalker(top.document.body, 1, { acceptNode: LEAD })",
+     "document.body.append(document.createElement('p')); w.nextNode()"),
+    ("top.r = new top.ReadableStream({ pull: LEAD })", "r.getReader().read()"),
+    ("top.r = new top.ReadableStream({ cancel: LEAD })", "r.cancel()"),
+    ("top.r = new top.WritableStream({ write: LEAD })", "r.getWriter().write(1)"),
+    ("top.r = new top.TransformStream({ transform: LEAD })", "r.writable.getWriter().write(1)"),
+    ("top.r = new top.Observable(LEAD)", "r.subscribe()"),
+    ("top.r = new top.Observable((s) => { top.s = s }); top.r.subscribe(LEAD)", "s.next(1)"),
+    ("top.r = new top.Observable((s) => { top.s = s }); top.r.map(LEAD).subscribe()", "s.next(1)"),
+];
+
+#[test]
+fn what_a_guest_leaves_to_be_called_is_its_own() {
+    for (guest, page) in LEFT {
+        let guest = guest.replace("LEAD", "top.location.assign.bind(top.location, '/led')");
+        for (sandbox, expected) in [
+            (None, format!("https://example.com:8080/led Push by {GUEST}")),
+            (Some("allow-scripts allow-same-origin"), String::new()),
+        ] {
+            let (mut js, id, top, _) = navigators("", GUEST, sandbox);
+            run(&mut js, "1");
+            inside(&mut js, id, &guest);
+            run(&mut js, page);
+            settle(&mut js);
+            settle(&mut js);
+            // A filter is asked about more than one node.
+            let took = took(&top);
+            assert!(took.split("; ").all(|t| t == expected), "{guest}: {took}");
+        }
+    }
+}
+
 #[test]
 fn the_page_leads_a_guest_with_functions_of_the_guest() {
     let sandbox = Some("allow-scripts allow-same-origin");

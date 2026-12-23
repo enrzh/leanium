@@ -100,18 +100,33 @@
   // ----- navigation -----
 
   const fail = (message, kind) => { throw new window.DOMException(message, kind); };
+  const L = window.Location.prototype;
+  const { assign: lead, replace: leadAndReplace } = L;
+  const media = window.matchMedia;
+  const { get: matches } = own(window.MediaQueryList.prototype, 'matches');
+  // Whether the script that calls may lead this window: the functions here can
+  // be called by other documents, and only the engine knows whose script it is.
+  // It asks the host, as for a real URL, or throws if a sandbox forbids it.
+  const may = () => {
+    apply(lead, location, ['leanium-ask:']);
+    return apply(matches, media(secret), []);
+  };
   const go = (to, replace) => {
     let url;
-    try { url = new URL(`${to}`, document.baseURI).href; } catch { fail(`'${to}' is not a valid URL`, 'SyntaxError'); }
+    const text = `${to}`;
+    try { url = new URL(text, document.baseURI).href; } catch { fail(`'${text}' is not a valid URL`, 'SyntaxError'); }
     const here = location.href;
     if (url.includes('#') && url.split('#')[0] === here.split('#')[0]) {
+      if (!may()) return;
       if (url !== here) later(moved(url, !replace));
       post('hash', url, replace || url === here ? 1 : 0, current);
+    } else if (url.startsWith('javascript:')) {
+      if (may()) post('go', url, replace ? 1 : 0);
     } else {
-      post('go', url, replace ? 1 : 0);
+      // A reference is relative to the document that calls.
+      apply(replace ? leadAndReplace : lead, location, [text]);
     }
   };
-  const L = window.Location.prototype;
   method(L, 'assign', function (to) { go(to, false); });
   method(L, 'replace', function (to) { go(to, true); });
   method(L, 'reload', function () { post('reload'); });
@@ -154,9 +169,15 @@
     states.set(current, state);
     post('replace', location.href, current);
   });
-  method(H, 'back', () => post('travel', -1));
-  method(H, 'forward', () => post('travel', 1));
-  method(H, 'go', (n = 0) => (n | 0 ? post('travel', n | 0) : post('reload')));
+  const travel = (by) => {
+    let ok = false;
+    // Whoever may not, is not told.
+    try { ok = may(); } catch {}
+    if (ok) post('travel', by);
+  };
+  method(H, 'back', () => travel(-1));
+  method(H, 'forward', () => travel(1));
+  method(H, 'go', (n = 0) => (n | 0 ? travel(n | 0) : post('reload')));
 
   // ----- forms -----
 
@@ -185,7 +206,6 @@
   const D = window.Document.prototype;
   getter(D, 'visibilityState', () => (visible ? 'visible' : 'hidden'));
   getter(D, 'hidden', () => !visible);
-  const media = window.matchMedia;
   let lists = [];
   method(window, 'matchMedia', (query) => {
     const list = media(query);

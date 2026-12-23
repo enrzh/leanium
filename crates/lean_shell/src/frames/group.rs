@@ -1,10 +1,10 @@
 //! All documents of a page: who is in whom, and what they send each other.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_js::BroadcastGroup;
-use lean_net::MemoryCookieJar;
 
 use super::mail::{Mailbox, Wish};
 use crate::script_host::Bell;
@@ -74,17 +74,16 @@ pub(crate) struct Spot {
 /// The documents of a page. Shared by their threads.
 pub(crate) struct Group {
     tree: Mutex<Tree>,
-    /// The cookies of third parties.
-    pub jar: Arc<MemoryCookieJar>,
     /// The channels of third parties.
     pub strangers: BroadcastGroup,
+    clock: AtomicU64,
 }
 
 impl Default for Group {
     fn default() -> Self {
         let mut tree = Tree::default();
         tree.members.insert(TOP, Member::default());
-        Group { tree: Mutex::new(tree), jar: Arc::default(), strangers: BroadcastGroup::default() }
+        Group { tree: Mutex::new(tree), strangers: BroadcastGroup::default(), clock: AtomicU64::new(1) }
     }
 }
 
@@ -296,13 +295,20 @@ impl Group {
         own.or_else(|| self.lock().members.iter().find(|(_, m)| !name.is_empty() && m.name == name).map(|(id, _)| *id))
     }
 
-    /// Whether `from` may have `to` show something else: a document around it
-    /// may, and one of the same origin as one of those.
-    pub fn may_lead(&self, from: u32, to: u32) -> bool {
+    /// Puts what is asked of frames in order, whoever asks: a later question has
+    /// a higher number.
+    pub fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether `from` may have `to`, a frame, show something else: a document
+    /// around it may, and unless it is `boxed` by a sandbox, one of the same
+    /// origin as the frame or one of those. See [`Asker`](super::Asker).
+    pub fn may_lead(&self, from: u32, to: u32, boxed: bool) -> bool {
         let tree = self.lock();
         let Some(asker) = tree.members.get(&from) else { return false };
         let mut at = tree.members.get(&to).and_then(|m| m.around);
-        let same = |m: &Member| m.origin.is_some() && m.origin == asker.origin;
+        let same = |m: &Member| !boxed && m.origin.is_some() && m.origin == asker.origin;
         if tree.members.get(&to).is_some_and(same) {
             return true;
         }
@@ -322,18 +328,14 @@ impl Group {
         let around = {
             let mut tree = self.lock();
             let Some(m) = tree.members.get_mut(&id) else { return };
+            if m.wish.as_ref().is_some_and(|w| w.at > wish.at) {
+                return;
+            }
             m.wish = Some(Box::new(wish));
             m.around
         };
         if let Some(around) = around {
             self.ring(around);
-        }
-    }
-
-    /// Forgets the wish for a frame that shows something else now.
-    pub fn unask(&self, id: u32) {
-        if let Some(m) = self.lock().members.get_mut(&id) {
-            m.wish = None;
         }
     }
 
@@ -419,9 +421,11 @@ mod tests {
         enter(a, "a");
         enter(b, "b");
         enter(inner, "c");
-        assert!(g.may_lead(TOP, inner) && g.may_lead(a, inner) && g.may_lead(inner, inner));
-        assert!(!g.may_lead(b, inner) && !g.may_lead(inner, a) && !g.may_lead(a, b));
+        assert!([true, false].iter().all(|&boxed| g.may_lead(TOP, inner, boxed) && g.may_lead(a, inner, boxed)));
+        assert!(g.may_lead(inner, inner, false));
+        assert!(!g.may_lead(b, inner, false) && !g.may_lead(inner, a, false) && !g.may_lead(a, b, false));
         enter(b, "a");
-        assert!(g.may_lead(b, inner) && g.may_lead(a, b));
+        assert!(g.may_lead(b, inner, false) && g.may_lead(a, b, false));
+        assert!(!g.may_lead(b, inner, true) && !g.may_lead(a, b, true));
     }
 }

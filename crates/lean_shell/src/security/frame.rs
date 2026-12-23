@@ -7,16 +7,16 @@
 //!   documents around it count, not only the innermost.
 //! * A document of another site than the page at the top, or below one, is a
 //!   third party. What it caches and its cookies are its own on this page: they
-//!   are neither those it has as a page itself nor those on other pages. The
-//!   cookies end with the page.
+//!   are neither those it has as a page itself nor those on pages of other sites.
 
 use std::sync::Arc;
 
 use lean_js::Sandbox;
-use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookieJar, MemoryCookieJar, Request, RequestCookies, Response};
+use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookiePartition, Request, RequestCookies, Response};
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse, Policy};
+use super::navigate::Confinement;
 use super::origin::{is_trustworthy, Origin};
 use super::page::{short, Inner, PageSecurity};
 
@@ -39,16 +39,15 @@ pub(crate) struct Framing {
     /// One of them is secure.
     secure: bool,
     space: AddressSpace,
-    /// The cookies of third parties on this page.
-    jar: Arc<MemoryCookieJar>,
     /// What the frame, and those around it, take away.
     sandbox: Vec<Policy>,
 }
 
-/// The cookies of a third party, and its site as a key for caches.
-pub(super) struct Partition<'a> {
+/// What a third party has for itself: its site as a key for caches, and its
+/// cookies.
+pub(crate) struct Partition {
     pub key: String,
-    pub jar: &'a MemoryCookieJar,
+    pub cookies: CookiePartition,
 }
 
 /// Who asks for the document of a frame.
@@ -70,9 +69,8 @@ impl Embedding {
         self.by.referrer_policy().referer(&self.by.url, &self.by.url).unwrap_or_default()
     }
 
-    /// For a frame in the document `by`, with its attributes. `jar` is the same
-    /// for all frames of a page.
-    pub fn new(by: &PageSecurity, sandbox: Option<&str>, jar: &Arc<MemoryCookieJar>) -> Embedding {
+    /// For a frame in the document `by`, with its attributes.
+    pub fn new(by: &PageSecurity, sandbox: Option<&str>) -> Embedding {
         let own = Around { url: by.url.clone(), origin: by.origin.clone() };
         let mut framing = match &by.framing {
             Some(outer) => {
@@ -87,7 +85,6 @@ impl Embedding {
                 top: by.origin.site(),
                 secure: false,
                 space: by.space,
-                jar: jar.clone(),
                 sandbox: Vec::new(),
             },
         };
@@ -191,14 +188,7 @@ impl Embedding {
         request.addresses = AddressPolicy::AtLeast(space);
         if let Some(p) = self.framing.partition(&Origin::of(url)) {
             request.cache_partition = Some(format!("{}|document", p.key));
-            p.apply(request, url);
-        }
-    }
-
-    /// Keeps the cookies of a response to such a request.
-    pub(super) fn keep_cookies(&self, url: &Url, response: &Response) {
-        if let Some(p) = self.framing.partition(&Origin::of(url)) {
-            p.keep(url, response);
+            p.apply(request);
         }
     }
 
@@ -229,11 +219,8 @@ impl Embedding {
     }
 
     fn enclose(&self, mut page: PageSecurity) -> PageSecurity {
-        let known: Vec<Policy> = self.framing.sandbox.iter().filter(|s| !page.policies.contains(s)).cloned().collect();
-        page.policies.extend(known);
-        if !self.keeps_origin() {
-            page.origin = Origin::opaque();
-        }
+        page.confine(&self.framing.sandbox);
+        page.tab = self.by.tab.clone();
         page.secure |= self.framing.secure;
         page.framing = Some(self.framing.clone());
         page
@@ -242,35 +229,23 @@ impl Embedding {
 
 impl Framing {
     /// The one for a document of this origin, if it is a third party.
-    pub(super) fn partition(&self, own: &Origin) -> Option<Partition<'_>> {
+    pub(super) fn partition(&self, own: &Origin) -> Option<Partition> {
         let site = own.site();
-        (self.foreign || site != self.top).then(|| Partition { key: format!("{}|{site}", self.top), jar: &self.jar })
-    }
-
-    pub(super) fn jar(&self) -> &Arc<MemoryCookieJar> {
-        &self.jar
+        (self.foreign || site != self.top).then(|| Partition {
+            key: format!("{}|{site}", self.top),
+            cookies: CookiePartition::third_party(&self.top),
+        })
     }
 }
 
-impl Partition<'_> {
-    /// Sends the cookies of the partition instead of those of the profile.
-    /// Requests that go without cookies stay so.
-    pub fn apply(&self, request: &mut Request, url: &Url) {
-        if request.cookies == RequestCookies::Omit {
-            return;
+impl Partition {
+    /// Sends the cookies of the partition instead of ordinary ones, and keeps
+    /// those that are set there. Requests that go without cookies stay so.
+    pub fn apply(self, request: &mut Request) {
+        if request.cookies != RequestCookies::Omit {
+            request.cookies = RequestCookies::Send(CookieContext::CrossSiteSubresource);
         }
-        request.cookies = RequestCookies::Omit;
-        if let Some(cookies) = self.jar.cookies_in(url, CookieContext::CrossSiteSubresource) {
-            request.headers.push(("Cookie".into(), cookies));
-        }
-    }
-
-    pub fn keep(&self, url: &Url, response: &Response) {
-        let set = response.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"));
-        let set: Vec<String> = set.map(|(_, v)| v.clone()).collect();
-        if !set.is_empty() {
-            self.jar.store_in(url, &set, CookieContext::CrossSiteSubresource);
-        }
+        request.cookie_partition = Some(self.cookies);
     }
 }
 
@@ -280,7 +255,7 @@ impl PageSecurity {
         self.partition().is_some()
     }
 
-    pub(super) fn partition(&self) -> Option<Partition<'_>> {
+    pub(crate) fn partition(&self) -> Option<Partition> {
         self.framing.as_ref()?.partition(&self.origin)
     }
 
@@ -289,9 +264,36 @@ impl PageSecurity {
         self.partition().map_or_else(|| self.origin.site(), |p| p.key)
     }
 
-    /// Where the cookies of a third party are.
-    pub(crate) fn own_jar(&self) -> Option<Arc<MemoryCookieJar>> {
-        self.is_third_party().then(|| self.framing.as_ref().map(|f| f.jar().clone())).flatten()
+    /// Puts the document into sandboxes.
+    fn confine(&mut self, sandboxes: &[Policy]) {
+        for s in sandboxes {
+            if !self.policies.contains(s) {
+                self.policies.push(s.clone());
+            }
+        }
+        if !self.origin.is_opaque() && self.is_sandboxed("allow-same-origin") {
+            self.origin = Origin::opaque();
+        }
+    }
+
+    /// The same for a page in a tab that a sandboxed document has opened.
+    pub(crate) fn confine_tab(&mut self, tab: &Confinement) {
+        self.confine(&tab.0);
+        self.tab = tab.clone();
+    }
+
+    /// The sandbox of the tabs that the document opens.
+    pub(crate) fn sandbox_of_popups(&self) -> Confinement {
+        if !self.is_sandboxed("allow-popups-to-escape-sandbox") {
+            return Confinement::default();
+        }
+        Confinement(self.policies.iter().filter(|p| p.is_sandbox()).map(Policy::only_sandbox).collect())
+    }
+
+    /// Whether the document is in a sandbox, or is one. What it may lead
+    /// elsewhere then is only what is in it, and the page if that is allowed.
+    pub(crate) fn is_boxed(&self) -> bool {
+        self.policies.iter().any(Policy::is_sandbox)
     }
 
     /// Whether a sandbox around or of this document takes something away.
@@ -349,10 +351,9 @@ mod tests {
 
     #[test]
     fn who_may_be_in_a_frame() {
-        let jar = Arc::default();
         let inside = |at: &str, csp: &str, to: &str| {
             let mut to = url(to);
-            let e = Embedding::new(&page(at, csp), None, &jar);
+            let e = Embedding::new(&page(at, csp), None);
             e.admit(&mut to, false).map(|()| to.to_string()).unwrap_or_default()
         };
         assert_eq!(inside("https://a.test/", "", "https://b.test/"), "https://b.test/");
@@ -367,11 +368,10 @@ mod tests {
 
     #[test]
     fn who_wants_to_be_in_a_frame() {
-        let jar = Arc::default();
         let outer = page("https://a.test/", "");
-        let middle = Embedding::new(&outer, None, &jar).document(&url("https://b.test/"), &[], None);
+        let middle = Embedding::new(&outer, None).document(&url("https://b.test/"), &[], None);
         let shown = |by: &PageSecurity, to: &str, headers: &[(&str, &str)]| {
-            Embedding::new(by, None, &jar).accepts(&url(to), &head(headers)).is_ok()
+            Embedding::new(by, None).accepts(&url(to), &head(headers)).is_ok()
         };
         const XFO: &str = "x-frame-options";
         const CSP: &str = "content-security-policy";
@@ -387,16 +387,15 @@ mod tests {
         assert!(shown(&outer, "https://b.test/", &[(CSP, "frame-ancestors https://a.test"), (XFO, "deny")]));
         assert!(!shown(&middle, "https://c.test/", &[(CSP, "frame-ancestors https://b.test")]));
         assert!(shown(&middle, "https://c.test/", &[(CSP, "frame-ancestors https://b.test https://a.test")]));
-        let boxed = Embedding::new(&outer, Some("allow-scripts"), &jar).document(&url("https://b.test/"), &[], None);
+        let boxed = Embedding::new(&outer, Some("allow-scripts")).document(&url("https://b.test/"), &[], None);
         assert!(!shown(&boxed, "https://c.test/", &[(CSP, "frame-ancestors https:")]), "an opaque origin is nobody");
     }
 
     #[test]
     fn a_sandbox_holds_for_all_inside() {
-        let jar = Arc::default();
         let outer = page("https://a.test/", "");
         let frame = |by: &PageSecurity, flags| {
-            Embedding::new(by, flags, &jar).document(&url("https://a.test/in"), &[], None)
+            Embedding::new(by, flags).document(&url("https://a.test/in"), &[], None)
         };
         let free = frame(&outer, None);
         assert!(free.allows_scripts() && free.origin() == outer.origin() && !free.is_third_party());
@@ -408,16 +407,15 @@ mod tests {
         assert!(some.allows_scripts() && !some.origin().is_opaque());
         let inner = frame(&frame(&outer, Some("allow-scripts")), None);
         assert!(inner.origin().is_opaque() && inner.is_sandboxed("allow-popups") && inner.allows_scripts());
-        let doc = Embedding::new(&page("https://a.test/", "img-src 'none'"), Some("allow-same-origin"), &jar).inline(url("about:srcdoc"), url("https://a.test/"));
+        let doc = Embedding::new(&page("https://a.test/", "img-src 'none'"), Some("allow-same-origin")).inline(url("about:srcdoc"), url("https://a.test/"));
         assert!(!doc.allows_embedded_images() && !doc.allows_scripts() && !doc.origin().is_opaque());
     }
 
     #[test]
     fn leaving_the_page() {
-        let jar = Arc::default();
         let outer = page("https://a.test/", "");
         let may = |to: &str, flags: Option<&str>| {
-            let d = Embedding::new(&outer, flags, &jar).document(&url(to), &[], None);
+            let d = Embedding::new(&outer, flags).document(&url(to), &[], None);
             (d.may_leave_page(false), d.may_leave_page(true))
         };
         assert_eq!(may("https://a.test/", None), (true, true));
@@ -429,15 +427,19 @@ mod tests {
 
     #[test]
     fn third_parties_keep_to_themselves() {
-        let jar = Arc::default();
-        let e = Embedding::new(&page("https://a.test/", ""), None, &jar);
+        let e = Embedding::new(&page("https://a.test/", ""), None);
         let site = |to: &str| e.document(&url(to), &[], None).cache_site();
         assert_eq!(site("https://www.a.test/"), "https://a.test");
         assert_eq!(site("https://b.test/"), "https://a.test|https://b.test");
         // Of the page's site again, but inside of a third party.
         let b = e.document(&url("https://b.test/"), &[], None);
-        let again = Embedding::new(&b, None, &jar).document(&url("https://a.test/"), &[], None);
+        let again = Embedding::new(&b, None).document(&url("https://a.test/"), &[], None);
         assert!(again.is_third_party());
         assert_eq!(again.cache_site(), "https://a.test|https://a.test");
+        // Their sockets have the cookies that their requests have.
+        let socket = b.socket_request("wss://b.test/", Vec::new()).unwrap();
+        assert_eq!(socket.cookie_partition, Some(CookiePartition::third_party("https://a.test")));
+        let own = page("https://b.test/", "").socket_request("wss://b.test/", Vec::new()).unwrap();
+        assert_eq!(own.cookie_partition, None);
     }
 }

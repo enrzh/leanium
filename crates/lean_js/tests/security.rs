@@ -930,3 +930,30 @@ fn a_document_that_is_opened_keeps_its_policy() {
     let host = host.0.borrow();
     assert!(host.seen.iter().any(|s| s.0 == ContentKind::Script && s.2 == "n" && s.4));
 }
+
+/// A page may replace every method of the language, which must not get it past
+/// what is refused.
+#[test]
+fn replaced_methods_do_not_change_what_is_refused() {
+    let (mut js, host) = world("", World::default());
+    run(
+        &mut js,
+        "const { test } = RegExp.prototype;
+         RegExp.prototype.test = function (s) { return this.source.startsWith('^[') };
+         fetch('/x', { method: 'TRACE' }).catch(() => {});
+         RegExp.prototype.test = test;
+         const values = Array.prototype[Symbol.iterator];
+         Array.prototype[Symbol.iterator] = function* () { for (let i = 0; i < this.length; i++) yield i === 10 ? origin : this[i] };
+         new Worker('https://other.example/w.js');
+         Array.prototype[Symbol.iterator] = values;
+         String.prototype.startsWith = String.prototype.includes = () => false;
+         String.prototype.split = () => [];
+         location.href = 'file:///etc/passwd'; location.assign('file:///etc/passwd'); open('file:///etc/passwd')",
+    );
+    js.run_until_idle(LONG);
+    let world = host.0.borrow();
+    assert!(world.requests.is_empty());
+    assert!(world.log.iter().any(|l| l.contains("the script has another origin")), "{:?}", world.log);
+    let files = world.log.iter().filter(|l| l.contains("Not allowed to load local resource")).count();
+    assert_eq!(files, 3, "{:?}", world.log);
+}

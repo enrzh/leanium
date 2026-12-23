@@ -632,10 +632,11 @@ impl Late {
                 _ => drop(p.eval("setTimeout(go, 20); 0")),
             }
             p.settle();
-            // WebAssembly is compiled on other threads, which wake nobody.
-            for _ in 0..if act.contains("instantiate") { 20 } else { 0 } {
+            // WebAssembly is compiled on other threads, which wake nobody. There
+            // is one answer at once and one later.
+            let end = Instant::now() + Duration::from_secs(5);
+            while act.contains("instantiate") && p.eval("out.length > 1") != "true" && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
-                p.eval("0");
             }
             let out = p.eval("out.join('|')");
             assert_eq!(p.leaves(), None);
@@ -1275,14 +1276,14 @@ const GUESSED: &str = "<title>-</title><script src=/slow.js></script><link rel=s
         seen.push(getComputedStyle(p).width === '7px');
         seen.push(await ask('script', { type: 'module', src: '/m.js' }));
         seen.push(await import('/m.js').then(() => 'loaded', e => e.name));
-        seen.push(performance.getEntriesByType?.('resource').length ?? 0);
+        seen.push(performance.getEntriesByType('resource').map(e => e.name.split('/').pop()).join());
         document.title += ' ' + seen.join(' ') };
     </script>";
 const ADD_POLICY: &str = "document.head.append(Object.assign(document.createElement('meta'), { httpEquiv: 'content-security-policy',
     content: \"script-src 'nonce-n'; style-src 'none'\" }));
     const early = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: '/a.css' });
     early.onload = () => document.title += 'loaded'; early.onerror = () => document.title += 'refused'; document.head.append(early);";
-const GUESSED_RESULT: &str = "-refused false refused false refused TypeError 0";
+const GUESSED_RESULT: &str = "-refused false refused false refused TypeError slow.js";
 
 fn guessed(url: &str) -> (&'static str, &'static str) {
     match url.rsplit('/').next() {
@@ -1774,4 +1775,31 @@ fn what_is_announced_early_is_here_early() {
     let first = first.lock().unwrap();
     let at = |url: &str| first.iter().find(|(u, _)| u == url).unwrap().1;
     assert!(at("http://a.test/own.js") < at("http://a.test/") + Duration::from_millis(150), "{first:?}");
+}
+
+/// Script sees when the page was loaded, and of other origins only what they
+/// let it see.
+#[test]
+fn times_of_requests() {
+    let page = "<body>text<script>
+        const all = []; new PerformanceObserver(l => all.push(...l.getEntries().map(e => e.name))).observe({ type: 'resource', buffered: true });
+        const of = (type) => performance.getEntriesByType(type);
+        const show = (e) => [e.name, e.initiatorType, e.responseStatus, e.decodedBodySize, e.nextHopProtocol, e.requestStart > 0, e.responseEnd >= e.startTime].join(' ');
+        </script><script src=/a.js></script><script src=http://b.test/closed.js></script><script src=http://b.test/open.js></script>";
+    let w = world(move |r| match r.url.as_str() {
+        "http://a.test/" => html("", page),
+        "http://b.test/open.js" => (200, "content-type: text/javascript\ntiming-allow-origin: http://a.test".into(), "1".into()),
+        _ => (200, "content-type: text/javascript".into(), "1".into()),
+    });
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        let want = "http://a.test/a.js script 200 1 http/1.1 true true, http://b.test/closed.js script 0 0  false true, http://b.test/open.js script 200 1 http/1.1 true true";
+        assert_eq!(p.eval("of('resource').map(show).sort().join(', ')"), want);
+        assert_eq!(p.eval("all.length"), "3");
+        assert_eq!(
+            p.eval("(([n]) => [of('navigation').length, n.name, n.responseStatus, n.startTime, n.responseStart > 0, n.loadEventEnd > n.responseStart].join())(of('navigation'))"),
+            "1,http://a.test/,200,0,true,true"
+        );
+        assert_eq!(p.eval("of('paint').map(e => e.name).join()"), "first-paint,first-contentful-paint");
+        assert_eq!(p.eval("performance.timing.responseStart >= performance.timing.navigationStart"), "true");
+    });
 }

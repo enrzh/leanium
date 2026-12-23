@@ -589,7 +589,7 @@
         action = `${action}`;
         if (!actions.includes(action)) throw new TypeError(`'${action}' is not a valid action`);
         if (handler === null || handler === undefined) handlers.delete(action);
-        else handlers.set(action, callbackArg(handler) ?? handler);
+        else handlers.set(action, callbackArg(handler));
         tell();
       }
       setPositionState(v) {

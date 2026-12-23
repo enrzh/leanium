@@ -740,6 +740,22 @@ impl Driver {
         for (name, args) in std::mem::take(&mut self.hooks) {
             self.enter(|js| js.bootstrap(name, &args).map(drop));
         }
+        self.report_timings();
+    }
+
+    /// Tells script when requests of the page were made. Returns whether there
+    /// was anything to tell.
+    pub fn report_timings(&mut self) -> bool {
+        if self.clock.skips() || !self.js.has_context() || !self.security.has_timings() {
+            return false;
+        }
+        let security = self.security.clone();
+        self.enter(|js| {
+            let now = js.now();
+            security.take_timings(now).into_iter().for_each(|r| js.record_performance(r));
+            Ok(())
+        });
+        true
     }
 
     /// Before script runs that may draw text on a canvas.
@@ -878,6 +894,7 @@ impl Driver {
                 let known = {
                     let services = &mut *self.services.borrow_mut();
                     if services.guessed.remove(&request.url) {
+                        self.security.guessed(&request.url, false);
                         services.css.remove(&request.url);
                     }
                     services.css.get(&request.url).map(Option::is_some)
@@ -1156,11 +1173,11 @@ impl Driver {
     /// what its scripts want of them.
     fn mind_frames(&mut self) {
         self.follow_frames();
-        let leads = std::mem::take(&mut self.services.borrow().frames.desk.borrow_mut().leads);
         {
             let frames = &self.services.borrow().frames;
+            let leads = frames.desk.borrow_mut().take_leads(frames.seat.me);
             // The page itself stays where it is, as with a link.
-            leads.into_iter().filter(|l| l.id != frames.seat.me).for_each(|l| frames.lead(l.id, l.to, l.step));
+            leads.into_iter().for_each(|l| drop(frames.lead(l)));
         }
         if self.services.borrow().frames.is_asking() {
             grant(&self.js, &self.services);

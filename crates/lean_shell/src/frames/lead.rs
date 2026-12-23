@@ -1,0 +1,80 @@
+//! Who may lead which document of a page elsewhere.
+//!
+//! There are many ways to do it: a link or a form with a `target`, `location` of
+//! another window, `window.open` with the name of a frame. All of them come
+//! through [`Asker::lead`], which is the only maker of a [`Lead`]: it knows the
+//! document that asks, with its sandbox, its policies and what the user has done
+//! in it. What the frame then shows is for the document around it to decide,
+//! see [`Frames::grant`](super::Frames::grant).
+
+use lean_dom::NodeId;
+
+use super::group::TOP;
+use super::{Seat, Step, ACTIVATION};
+use crate::script_host::Services;
+use crate::security::PageSecurity;
+use crate::session::Navigation;
+
+/// Who is led elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Whom {
+    Window(u32),
+    /// The frame of an element in a document. It has no number yet if script has
+    /// just made it.
+    Within(u32, NodeId),
+}
+
+/// A document leads another one elsewhere, and may do so.
+pub(crate) struct Lead {
+    pub(super) whom: Whom,
+    /// Its initiator is the document that asks.
+    pub(super) to: Navigation,
+    pub(super) step: Step,
+    /// When, see [`Group::tick`](super::Group::tick).
+    pub(super) at: u64,
+}
+
+/// A document that wants to lead another one elsewhere.
+pub(crate) struct Asker<'a> {
+    page: &'a PageSecurity,
+    seat: &'a Seat,
+    /// The user has just done something in it.
+    touched: bool,
+    /// Script of an empty document in it asks, for which the user has done
+    /// nothing.
+    empty: bool,
+}
+
+impl<'a> Asker<'a> {
+    pub fn of(services: &'a Services) -> Asker<'a> {
+        let touched = services.touched.is_some_and(|at| at.elapsed() < ACTIVATION);
+        Asker { page: &services.page.security, seat: &services.frames.seat, touched, empty: false }
+    }
+
+    /// For the script of an empty document in that one.
+    pub fn within(services: &'a Services) -> Asker<'a> {
+        Asker { touched: false, empty: true, ..Asker::of(services) }
+    }
+
+    /// Whether it may. `needs_touch` is for a sandbox that only the script
+    /// engine knows.
+    pub fn may_lead(&self, whom: Whom, needs_touch: bool) -> bool {
+        let (group, me) = (&self.seat.group, self.seat.me);
+        let boxed = self.page.is_boxed();
+        let may = match whom {
+            Whom::Window(id) if id == me && !self.empty => true,
+            Whom::Window(TOP) => self.page.may_leave_page(self.touched) && (self.touched || !needs_touch),
+            Whom::Window(id) => group.may_lead(me, id, boxed),
+            Whom::Within(around, _) => around == me || group.may_lead(me, around, boxed),
+        };
+        if !may {
+            self.page.warn("a frame may not lead that one, or the page around it, elsewhere".into());
+        }
+        may
+    }
+
+    /// The lead, if it may.
+    pub fn lead(&self, whom: Whom, to: Navigation, step: Step, needs_touch: bool) -> Option<Lead> {
+        self.may_lead(whom, needs_touch).then(|| Lead { whom, to, step, at: self.seat.group.tick() })
+    }
+}

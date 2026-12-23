@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, MutationRecord, Mutations, ScrollAlign, Waker};
+use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, MutationRecord, Mutations, PerformanceRecord, ScrollAlign, Waker};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
@@ -139,6 +139,19 @@ impl Default for SessionOptions {
             image_patience: Duration::from_millis(100),
             script_cookies: None,
             group: BroadcastGroup::default(),
+        }
+    }
+}
+
+impl Command {
+    /// Whether the user has done something that shows a will of his own, so that
+    /// script may open a window for it. Escape is for getting rid of things.
+    pub(crate) fn is_activation(&self) -> bool {
+        match self {
+            Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
+            Command::Key { key, down, .. } => *down && *key != Key::Escape,
+            Command::Compose { .. } => true,
+            _ => false,
         }
     }
 }
@@ -406,6 +419,7 @@ impl Arrived {
         let load = &options.load;
         let failed = |message| PageError::Fetch { url: url.to_string(), message };
         let ahead = Ahead::default();
+        let began = Instant::now();
         let ask = Ask {
             url: &url,
             initiator: load.initiator.as_ref(),
@@ -422,9 +436,16 @@ impl Arrived {
         let url = Url::parse(&response.final_url).unwrap_or(url);
         let security = match frame {
             Some(frame) => frame.document(&url, &response.headers, space),
-            None => PageSecurity::new(&url, &response.headers, space),
+            None => {
+                let mut page = PageSecurity::new(&url, &response.headers, space);
+                if let Some(by) = &load.initiator {
+                    page.confine_tab(&by.sandbox);
+                }
+                page
+            }
         };
         security.set_cache_mode(load.cache_mode_of_parts());
+        security.note_navigation(began, response.status);
         let referrer = ahead.referrer();
         security.set_ahead(ahead);
         Ok(Arrived {
@@ -919,7 +940,7 @@ impl<'a> PageSession<'a> {
         let base = security.base(&Document::new());
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(base.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
-        let cookies = security.own_jar().or_else(|| options.script_cookies.clone());
+        let cookies = options.script_cookies.clone();
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
         let mut services = Services::new(page, opts.image_decoded_budget);
@@ -950,6 +971,7 @@ impl<'a> PageSession<'a> {
             layout_version: None,
             computed: false,
             look: Look::default(),
+            shown: (false, false),
             touched: None,
             states_changed: Vec::new(),
             arrived: Vec::new(),
@@ -963,6 +985,7 @@ impl<'a> PageSession<'a> {
             },
             scroll: (0.0, 0.0),
             secret: random_name(),
+            may_lead: false,
             messages: Vec::new(),
             page_moved: false,
             glides: glide::Glides::new(visible),
@@ -1737,7 +1760,10 @@ impl<'a> PageSession<'a> {
     pub fn close(mut self) -> Option<FontContext> {
         end_guests(&self.services, true);
         if let (Engine::Live(l), Some(b), false) = (&mut self.engine, &self.bridge, self.frozen) {
-            l.leave(&format!("{}.leave()", b.name));
+            // Without scripts, nobody listens, and the bridge is not there.
+            if l.is_primed() {
+                l.leave(&format!("{}.leave()", b.name));
+            }
         }
         if self.options.load.scripts.console {
             for warning in self.security.warnings() {
@@ -1759,17 +1785,16 @@ impl<'a> PageSession<'a> {
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
         }
+        if command.is_activation() {
+            self.touch(now);
+        }
         match command {
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
             Command::Key { key, mods, down, paste } => {
-                if down && key != Key::Escape {
-                    self.touch(now);
-                }
                 self.key(key, mods, down, paste);
             }
             Command::Compose { text, caret, done } => {
-                self.touch(now);
                 self.compose(text, caret, done);
             }
             Command::Choose(option) => self.choose(option),
@@ -2351,6 +2376,9 @@ impl<'a> PageSession<'a> {
                 }
             });
         }
+        if possible {
+            self.tell_paint();
+        }
         if pending.title {
             self.update_title();
         }
@@ -2379,6 +2407,32 @@ impl<'a> PageSession<'a> {
             self.scroll_into_view(node, ScrollAlign::Nearest);
         }
         new
+    }
+
+    /// Tells script when the document was first shown, and first with content.
+    fn tell_paint(&mut self) {
+        let Engine::Live(l) = &mut self.engine else { return };
+        let shown = self.view.borrow().shown;
+        if shown == (true, true) || !self.visible || !l.js().has_context() {
+            return;
+        }
+        let content = l.js().with_document(|doc| {
+            let body = below(doc, doc.root()).find(|&n| doc.tag(n) == Some(a::BODY));
+            body.is_some_and(|body| {
+                let text = |n| doc.text(n).is_some_and(|t| !t.trim().is_empty());
+                let hidden = |n| doc.parent(n).is_some_and(|p| matches!(doc.tag(p), Some(a::SCRIPT | a::STYLE)));
+                below(doc, body).any(|n| matches!(doc.tag(n), Some(a::IMG | a::CANVAS | a::SVG)) || text(n) && !hidden(n))
+            })
+        });
+        for contentful in [false, true] {
+            if if contentful { content && !shown.1 } else { !shown.0 } {
+                l.run(|js| {
+                    let at = js.now();
+                    js.record_performance(PerformanceRecord::Paint { contentful, at });
+                });
+            }
+        }
+        self.view.borrow_mut().shown = (true, content);
     }
 
     /// Applies the changes to the styles. Returns what that means for the
@@ -2935,7 +2989,10 @@ impl<'a> PageSession<'a> {
         if new_tab && self.sandboxed("allow-popups") {
             return;
         }
-        let to = self.navigation(to, post, referrer, form);
+        let mut to = self.navigation(to, post, referrer, form);
+        if let Some(by) = to.initiator.as_mut().filter(|_| new_tab) {
+            by.sandbox = self.security.sandbox_of_popups();
+        }
         self.updates.push(Update::Navigate { to, new_tab, replace });
     }
 

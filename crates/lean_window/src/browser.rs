@@ -403,9 +403,11 @@ pub struct TabMemory {
 /// Loads an address again. A page cannot lead to a more private
 /// network by having the user do that: `space` is where the page came from that
 /// led to the address, if one did.
-fn again(url: String, space: Option<AddressSpace>, cache_mode: CacheMode) -> Navigation {
-    let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https"));
-    let initiator = target.zip(space).map(|(u, s)| Initiator::again(u, s));
+/// `led` is who led there; a sandbox for the tab stays.
+fn again(url: String, space: Option<AddressSpace>, led: Option<&Initiator>, cache_mode: CacheMode) -> Navigation {
+    let sandbox = led.map(|i| i.sandbox.clone()).unwrap_or_default();
+    let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https") || sandbox.is_some());
+    let initiator = target.zip(space).map(|(u, s)| Initiator { sandbox, ..Initiator::again(u, s) });
     Navigation { url, initiator, cache_mode, post: None }
 }
 
@@ -1124,7 +1126,7 @@ impl Browser {
             None => t.history.current().and_then(|e| e.initiator.as_ref()),
         };
         let mode = if hard { CacheMode::Reload } else { CacheMode::NoCache };
-        let to = again(url, initiator.map(|i| i.space), mode);
+        let to = again(url, initiator.map(|i| i.space), initiator, mode);
         if !to.url.is_empty() {
             self.load(self.active, to, Kind::Reload, now);
         }
@@ -1477,7 +1479,8 @@ impl Browser {
             }
             Update::Reload(space) => {
                 if let Some(s) = t.shown.as_ref().filter(|_| !from_loading) {
-                    let to = again(s.info.url.clone(), Some(space), CacheMode::NoCache);
+                    let led = t.history.current().and_then(|e| e.initiator.as_ref());
+                    let to = again(s.info.url.clone(), Some(space), led, CacheMode::NoCache);
                     self.load(index, to, Kind::Reload, now);
                 }
             }
@@ -1909,9 +1912,16 @@ impl Browser {
 
     /// The user does something to the page.
     fn touch(&mut self, now: Instant) {
-        self.acted_at.get_or_insert(now);
+        self.act(now);
         if let Some(s) = self.shown_mut() {
             s.touched = Some(now);
+        }
+    }
+
+    /// The same for what lets the page open no tabs.
+    fn act(&mut self, now: Instant) {
+        self.acted_at.get_or_insert(now);
+        if let Some(s) = self.shown_mut() {
             s.target = None;
         }
     }
@@ -2361,7 +2371,10 @@ impl Browser {
         let pastes = mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("v"));
         let paste = pastes.then(clipboard::read);
         s.acting = s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
-        self.touch(now);
+        match key {
+            Key::Escape => self.act(now),
+            _ => self.touch(now),
+        }
     }
 
     /// Keys that scroll.
