@@ -141,8 +141,10 @@ pub(crate) fn size(data: &[u8]) -> Result<(u32, u32), ImageError> {
             ((d.width().into(), d.height().into()), Orientation::NoTransforms)
         }
         Format::WebP => {
-            let mut d = open_webp(data)?;
-            (d.dimensions(), exif(d.exif_metadata().ok().flatten().as_deref()))
+            match open_webp(data) {
+                Ok(mut d) => (d.dimensions(), exif(d.exif_metadata().ok().flatten().as_deref())),
+                Err(e) => (cut_off_webp(data).ok_or(e)?.0, Orientation::NoTransforms),
+            }
         }
     };
     let size = if swaps_axes(orientation) { (size.1, size.0) } else { size };
@@ -407,19 +409,16 @@ fn read_gif(data: &[u8], scale: Scale) -> Option<Pixels> {
 }
 
 fn read_webp(data: &[u8], scale: Scale) -> Option<Picture> {
-    let mut d = open_webp(data).ok()?;
+    let Ok(mut d) = open_webp(data) else {
+        let (size, picture) = cut_off_webp(data)?;
+        return Some((read_vp8(picture, size, scale)?, chunk(data, b"ICCP").map(|p| Profile::Icc(p.to_vec())), None));
+    };
     let size = d.dimensions();
     let area = u64::from(size.0) * u64::from(size.1);
     let profile = d.icc_profile().ok().flatten().map(Profile::Icc);
     let exif = d.exif_metadata().ok().flatten();
     if d.is_lossy() && !d.is_animated() && !d.has_alpha() {
-        // Some rows of blocks, and little for each of them.
-        let _live = Live::new(cost(size, scale, u64::from(size.0) * 48)?);
-        let d = vp8::Decoder::new(chunk(data, b"VP8 ")?)?;
-        if (d.width as u32, d.height as u32) != size {
-            return None;
-        }
-        return Some((lines_to_rgb(d, scale)?, profile, exif));
+        return Some((read_vp8(chunk(data, b"VP8 ")?, size, scale)?, profile, exif));
     }
     let channels = if d.has_alpha() { 4 } else { 3 };
     let _live = Live::new(cost(size, scale, area * 6)?);
@@ -429,6 +428,29 @@ fn read_webp(data: &[u8], scale: Scale) -> Option<Picture> {
     let mut out = Shrink::new(size, channels, scale);
     all.chunks_exact(row).for_each(|r| out.push(r));
     Some((out.finish(), profile, exif))
+}
+
+fn read_vp8(data: &[u8], size: (u32, u32), scale: Scale) -> Option<Pixels> {
+    // Some rows of blocks, and little for each of them.
+    let _live = Live::new(cost(size, scale, u64::from(size.0) * 48)?);
+    let d = vp8::Decoder::new(data)?;
+    if (d.width as u32, d.height as u32) != size {
+        return None;
+    }
+    lines_to_rgb(d, scale)
+}
+
+/// The size and the picture of a file with a `VP8X` head that ends in its
+/// lossy picture, or in the chunks after it. The decoder of the other files
+/// wants all chunks before it opens one.
+fn cut_off_webp(data: &[u8]) -> Option<((u32, u32), &[u8])> {
+    const ALPHA_OR_ANIMATION: u8 = 0x12;
+    let head = data.get(12..)?.strip_prefix(b"VP8X\x0a\0\0\0")?.first_chunk::<10>()?;
+    if head[0] & ALPHA_OR_ANIMATION != 0 {
+        return None;
+    }
+    let side = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], 0]) + 1;
+    Some(((side(4), side(7)), chunk(data, b"VP8 ")?))
 }
 
 /// The contents of a chunk of a RIFF file.
