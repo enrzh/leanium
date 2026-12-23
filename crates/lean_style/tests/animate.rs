@@ -568,3 +568,103 @@ fn hostile_numbers() {
     p.set("a", "style", "width: 3px");
     p.tick(4.0);
 }
+
+#[test]
+fn keyframes_can_be_read() {
+    let mut p = Page::new(
+        "<style>#a { width: 2em; font-size: 10px; animation: k 1s ease-in }\
+         @keyframes k { 20% { width: 5em; animation-timing-function: steps(2) } to { left: 1px; width: 10px } }\
+         </style><p id=a>x",
+    );
+    p.tick(0.0);
+    let node = p.id("a");
+    let id = p.map.animations(&p.doc, &p.cx, Some(node), false)[0];
+    let frames = p.map.animation_frames(id).unwrap();
+    let show = |f: &AnimationFrame| {
+        let easing = f.easing.as_ref().unwrap().to_string();
+        format!("{} {easing} {}", f.offset.unwrap(), f.css)
+    };
+    let mut all: Vec<String> = frames.iter().map(show).collect();
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            "0 ease-in width: 20px; left: auto;",
+            "0.2 steps(2) width: 50px;",
+            "1 ease-in width: 10px; left: 1px;"
+        ]
+    );
+    assert_eq!(Easing::parse(" ease-in"), Some(Easing::EaseIn));
+    assert_eq!(Easing::parse("ease-in x"), None);
+}
+
+/// Scripts hold new animations at their start until the next frame.
+#[test]
+fn held_animations_are_quiet() {
+    let mut p = Page::new("<p id=a>x");
+    let node = p.id("a");
+    let frame = AnimationFrame {
+        css: "opacity: 0".into(),
+        ..Default::default()
+    };
+    let timing = EffectTiming {
+        duration: 100.0,
+        ..Default::default()
+    };
+    let part = AnimatedPart::Element;
+    let id = p
+        .map
+        .animate(&p.cx, node, part, &[frame], timing, Composite::Replace);
+    let id = id.unwrap();
+    p.map.pause_animation(&p.cx, id).unwrap();
+    p.map.seek_animation(&p.cx, id, 0.0).unwrap();
+    about(p.next(), 0.0);
+    assert!(p.tick(5.0).is_empty());
+    assert_eq!(p.next(), None);
+    p.map.set_animation_start(&p.cx, id, Some(5.0)).unwrap();
+    about(p.next(), 5.0);
+    assert!(p.tick(55.0).is_empty());
+    assert_eq!(p.style("a").rare.opacity, 0.5);
+    assert_eq!(p.tick(110.0), ["finish a  100"]);
+}
+
+#[test]
+fn declarations_as_scripts_see_them() {
+    for (name, value, want) in [
+        ("margin", "0 AUTO", "0px auto"),
+        ("margin", "1px 2px 1px 2px", "1px 2px"),
+        ("border", "RED solid 1px", "1px solid red"),
+        ("border", "none", "none"),
+        ("color", "#F00", "rgb(255, 0, 0)"),
+        (
+            "transform",
+            "translateX(0) rotate(0)",
+            "translateX(0px) rotate(0deg)",
+        ),
+        ("line-height", "0", "0"),
+        ("width", "calc(1px + 2px)", "calc(3px)"),
+        ("width", "calc(1em + 2px)", "calc(1em + 2px)"),
+        ("width", "var( --x,1PX)", "var( --x,1PX)"),
+        ("--x", " A  b ", "A  b"),
+        ("flex", "1", "1 1 0%"),
+        ("font-family", "'A b', Arial", "\"A b\", Arial"),
+        ("opacity", ".50", "0.5"),
+        ("width", "INHERIT", "inherit"),
+    ] {
+        let want = DeclarationCheck::Valid(want.into());
+        assert_eq!(check_declaration(name, value), want, "{name}: {value}");
+    }
+    for (name, value) in [
+        ("width", "1"),
+        ("width", ""),
+        ("width", "1px !important"),
+        ("color", "1px; x"),
+    ] {
+        assert_eq!(check_declaration(name, value), DeclarationCheck::Invalid);
+    }
+    assert_eq!(
+        check_declaration("nothing", "1"),
+        DeclarationCheck::Unchecked
+    );
+    check_declaration("width", &"calc(".repeat(100));
+}

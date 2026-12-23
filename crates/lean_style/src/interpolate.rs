@@ -68,8 +68,8 @@ impl Blend {
             Op::Mix(t) => a as f64 + (b - a) as f64 * t,
             Op::Add | Op::Accumulate => (a + b) as f64,
         };
-        // Halves go up.
-        ((v + 0.5).floor()).clamp(-2_147_483_648.0, 2_147_483_647.0) as i64
+        // Halves go up, also those that an easing hits only nearly.
+        ((v + 0.5 + 1e-5).floor()).clamp(-2_147_483_648.0, 2_147_483_647.0) as i64
     }
 
     fn weights(self) -> (f32, f32) {
@@ -137,14 +137,6 @@ impl Blend {
                 CalcNode::Linear { px, percent } if px <= 0.0 && percent <= 0.0 => {
                     LengthPercentage::Percent(0.0)
                 }
-                CalcNode::Linear { px, percent } if px < 0.0 || percent < 0.0 => {
-                    let own = CalcNode::Linear { px, percent };
-                    let zero = CalcNode::Linear {
-                        px: 0.0,
-                        percent: 0.0,
-                    };
-                    LengthPercentage::Calc(Rc::new(CalcNode::Max(vec![zero, own])))
-                }
                 _ => LengthPercentage::Calc(n),
             },
         })
@@ -190,7 +182,7 @@ impl Blend {
         if sum <= 0.0 {
             return Rgba::TRANSPARENT;
         }
-        let by = if self.is_mix() { sum } else { sum.min(1.0) };
+        let by = sum.min(1.0);
         let part = |v: f32, w: f32| self.num(v * x, w * y) / by;
         if self.oklab {
             // Without a colour of its own, transparent takes the other one.
@@ -242,7 +234,7 @@ impl Blend {
                 };
                 Some(BackgroundSize::Size(one(a, c)?, one(b, d)?))
             }
-            _ => None,
+            (a, b) => (a == b).then(|| a.clone()),
         }
     }
 
@@ -254,6 +246,9 @@ impl Blend {
         initial: T,
         one: impl Fn(&T, &T) -> Option<T>,
     ) -> Option<List<T>> {
+        if a.is_empty() && b.is_empty() {
+            return Some(List::EMPTY);
+        }
         let initial = [initial];
         let or = |l| -> &[T] {
             let l: &List<T> = l;
@@ -343,7 +338,8 @@ impl Blend {
         // Amounts that change nothing at 1.
         let one = |a: f32, b: f32| match self.op {
             Op::Mix(_) => self.positive(a, b),
-            _ => finite(a + b - 1.0).max(0.0),
+            // Clamped at the end, in [`Op::Mix`].
+            _ => finite(a + b - 1.0),
         };
         let part = |a: f32, b: f32| self.num(a, b).clamp(0.0, 1.0);
         let n = a.len().max(b.len());
@@ -693,6 +689,7 @@ impl Blend {
                 use crate::values::VerticalAlign as V;
                 let length = |v: &V| match v {
                     V::Length(l) => Some(l.clone()),
+                    V::Baseline => Some(LengthPercentage::ZERO),
                     _ => None,
                 };
                 self.length(&length(a)?, &length(b)?).map(V::Length)
@@ -824,6 +821,27 @@ pub(crate) fn flip(a: &Value, b: &Value, t: f64) -> Value {
         _ if t < 0.5 => a.clone(),
         _ => b.clone(),
     }
+}
+
+/// Whether the value right at a keyframe may look different from the one in the
+/// keyframe, since lists are filled up to the length of the other one.
+pub(crate) fn is_padded(id: P) -> bool {
+    matches!(
+        id,
+        P::Transform
+            | P::Translate
+            | P::Rotate
+            | P::Scale
+            | P::Filter
+            | P::BackdropFilter
+            | P::BoxShadow
+            | P::TextShadow
+            | P::BackgroundPosition
+            | P::BackgroundSize
+            | P::MaskPosition
+            | P::MaskSize
+            | P::VerticalAlign
+    )
 }
 
 /// Whether animations and transitions leave a property alone.
@@ -1007,7 +1025,10 @@ fn step(by: Blend, a: &TransformOp, b: &TransformOp) -> Option<TransformOp> {
         (Translate(x, y), Translate(u, v)) => Translate(by.length(x, u)?, by.length(y, v)?),
         (Scale(x, y), Scale(u, v)) => Scale(by.factor(*x, *u), by.factor(*y, *v)),
         (Rotate(a), Rotate(b)) => Rotate(by.num(*a, *b)),
-        (Skew(x, y), Skew(u, v)) => Skew(by.num(*x, *u), by.num(*y, *v)),
+        // `skewX()` and `skewY()` are different functions.
+        (Skew(x, y), Skew(u, v)) if x * v == 0.0 && y * u == 0.0 || x * y != 0.0 => {
+            Skew(by.num(*x, *u), by.num(*y, *v))
+        }
         (Matrix(a), Matrix(b)) => Matrix(Parts::blend(by, a, b)?),
         _ => return None,
     })
@@ -1194,10 +1215,11 @@ impl Parts {
     }
 
     fn blend(by: Blend, a: &[f32; 6], b: &[f32; 6]) -> Option<[f32; 6]> {
-        if a == b && by.is_mix() {
-            return Some(*a);
+        let same = a == b && by.is_mix();
+        let (mut a, b, own) = (Parts::of(a)?, Parts::of(b)?, *a);
+        if same {
+            return Some(own);
         }
-        let (mut a, b) = (Parts::of(a)?, Parts::of(b)?);
         let (num, one): (fn(f64, f64, f64) -> f64, f64) = match by.op {
             Op::Mix(t) => {
                 // Not the long way around.

@@ -13,7 +13,7 @@ fn number(v: f32) -> String {
     (v + 0.0).to_string()
 }
 
-fn ident(name: &str) -> String {
+pub(crate) fn ident(name: &str) -> String {
     let mut out = String::new();
     // Writing to a string does not fail.
     let _ = cssparser::serialize_identifier(name, &mut out);

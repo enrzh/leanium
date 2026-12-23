@@ -45,7 +45,7 @@ fn parse_item(kind: &str, input: &mut Parser, cx: &Cx) -> Res<Item> {
         }
         "<number>" => Item::Number(parse::number(input, cx)?, ""),
         "<integer>" => Item::Integer(parse::integer(input, cx)?),
-        "<angle>" => Item::Number(parse::angle(input)?, "deg"),
+        "<angle>" => Item::Number(parse::angle(input, cx)?, "deg"),
         "<time>" => {
             let Time(ms) = time(input)?;
             Item::Number((ms / 1000.0) as f32, "s")

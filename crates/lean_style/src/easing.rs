@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use cssparser::{Parser, Token};
 
-use crate::parse::{err, finite, number, Cx, Res};
+use crate::parse::{err, finite, number, Cx, Env, Res};
 use crate::values::Field;
 use std::hash::Hasher;
 
@@ -48,6 +48,16 @@ pub enum StepPosition {
 }
 
 impl Easing {
+    /// Parses an `<easing-function>`, as for `easing` in scripts. `Display`
+    /// gives the text back.
+    pub fn parse(text: &str) -> Option<Easing> {
+        let (env, style) = (Env::default(), Default::default());
+        let mut input = Parser::new(text);
+        let own = Easing::read(&mut input, &Cx::probe(&env, &style)).ok()?;
+        input.expect_exhausted().ok()?;
+        Some(own)
+    }
+
     /// The output for an input progress. `before` is whether the animation is
     /// before its active phase, which matters at the jumps of `steps()`.
     pub fn at(&self, x: f64, before: bool) -> f64 {
@@ -107,7 +117,7 @@ impl Easing {
         })
     }
 
-    pub(crate) fn parse(input: &mut Parser, cx: &Cx) -> Res<Easing> {
+    pub(crate) fn read(input: &mut Parser, cx: &Cx) -> Res<Easing> {
         let name = match input.next()?.clone() {
             Token::Ident(name) => {
                 let is = |s: &str| name.eq_ignore_ascii_case(s);
@@ -302,11 +312,11 @@ fn bezier([x1, y1, x2, y2]: [f64; 4], x: f64) -> f64 {
     }
     let curve = |a: f64, b: f64, t: f64| {
         let (c, d) = (3.0 * a, 3.0 * (b - a));
-        (((1.0 - c - d) * t + (d - c)) * t + c) * t
+        (((1.0 - d) * t + (d - c)) * t + c) * t
     };
     let slope = |a: f64, b: f64, t: f64| {
         let (c, d) = (3.0 * a, 3.0 * (b - a));
-        (3.0 * (1.0 - c - d) * t + 2.0 * (d - c)) * t + c
+        (3.0 * (1.0 - d) * t + 2.0 * (d - c)) * t + c
     };
     // Newton's method, then halving where that does not get anywhere.
     let mut t = x;

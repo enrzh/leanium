@@ -203,6 +203,11 @@ impl BlockBuilder {
         self.normal.is_empty() && self.important.is_empty()
     }
 
+    /// Whether something was added with `!important`.
+    pub fn is_important(&self) -> bool {
+        !self.important.is_empty()
+    }
+
     /// Takes the declarations collected so far; the builder can be reused.
     pub fn finish(&mut self) -> Block {
         let normal = self.normal.len();

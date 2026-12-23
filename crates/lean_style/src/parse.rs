@@ -62,6 +62,8 @@ pub(crate) struct Cx<'a> {
     pub modern: Cell<bool>,
     /// Quirk: unitless numbers are px for the property being parsed.
     pub unitless: Cell<bool>,
+    /// In calculations, dimensions are angles.
+    pub angles: Cell<bool>,
 }
 
 /// Lengths beyond this are clamped; keeps layout arithmetic finite.
@@ -117,6 +119,7 @@ impl<'a> Cx<'a> {
             channels: Cell::new(None),
             modern: Cell::new(false),
             unitless: Cell::new(false),
+            angles: Cell::new(false),
         }
     }
 
@@ -421,10 +424,16 @@ fn calc_value(input: &mut Parser, cx: &Cx) -> Res<Calc> {
     match input.next()?.clone() {
         Token::Number { value, .. } => Ok(Calc::Num(finite(value))),
         Token::Percentage { unit_value, .. } => Ok(Calc::Len(linear(0.0, finite(unit_value)))),
-        Token::Dimension { value, unit, .. } => match cx.length(value, &unit) {
-            Some(px) => Ok(Calc::Len(linear(px, 0.0))),
-            None => err(),
-        },
+        Token::Dimension { value, unit, .. } => {
+            let own = match cx.angles.get() {
+                true => degrees(value, &unit),
+                false => cx.length(value, &unit),
+            };
+            match own {
+                Some(v) => Ok(Calc::Len(linear(v, 0.0))),
+                None => err(),
+            }
+        }
         Token::ParenthesisBlock => input.parse_nested_block(|i| calc_sum(i, cx)),
         Token::Function(name) => calc_function(&name, input, cx),
         Token::Ident(name) => match () {
@@ -472,6 +481,42 @@ fn calc_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
 /// percentages, which are only known in layout, they are not supported.
 fn math_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
     let is = |s: &str| name.eq_ignore_ascii_case(s);
+    if is("sin") || is("cos") || is("tan") {
+        let radians = match with_angles(cx, true, || calc_sum(input, cx))? {
+            Calc::Num(n) => n,
+            Calc::Len(CalcNode::Linear { px, percent: 0.0 }) => px.to_radians(),
+            _ => return err(),
+        };
+        return Ok(Calc::Num(finite(match () {
+            _ if is("sin") => radians.sin(),
+            _ if is("cos") => radians.cos(),
+            _ => radians.tan(),
+        })));
+    }
+    if is("sign") {
+        // Of a value of any type.
+        for angles in [cx.angles.get(), !cx.angles.get()] {
+            let one = |i: &mut Parser| match with_angles(cx, angles, || calc_sum(i, cx))? {
+                Calc::Num(n)
+                | Calc::Len(CalcNode::Linear {
+                    px: n,
+                    percent: 0.0,
+                }) => {
+                    i.expect_exhausted()?;
+                    Ok(if n == 0.0 { 0.0 } else { n.signum() })
+                }
+                _ => err(),
+            };
+            if let Ok(n) = input.try_parse(one) {
+                return Ok(Calc::Num(n));
+            }
+        }
+        return err();
+    }
+    let arc = is("asin") || is("acos") || is("atan");
+    if (arc || is("atan2")) && !cx.angles.get() {
+        return err();
+    }
     let mut strategy = "nearest";
     if is("round") {
         for s in ["nearest", "up", "down", "to-zero"] {
@@ -500,9 +545,13 @@ fn math_function(name: &str, input: &mut Parser, cx: &Cx) -> Res<Calc> {
         true => err(),
         false => Ok(Calc::Num(finite(n))),
     };
+    let turned = |radians: f32| Ok(Calc::Len(linear(finite(radians.to_degrees()), 0.0)));
     match v[..] {
         [a] if is("abs") => Ok(same(a.abs())),
-        [a] if is("sign") => Ok(Calc::Num(if a == 0.0 { 0.0 } else { a.signum() })),
+        [a] if is("asin") && !lengths => turned(a.asin()),
+        [a] if is("acos") && !lengths => turned(a.acos()),
+        [a] if is("atan") && !lengths => turned(a.atan()),
+        [a, b] if is("atan2") => turned(a.atan2(b)),
         [a] if is("sqrt") => number(a.sqrt()),
         [a] if is("exp") => number(a.exp()),
         [a] if is("log") => number(a.ln()),
@@ -661,18 +710,38 @@ pub(crate) fn opacity(input: &mut Parser, cx: &Cx) -> Res<f32> {
     Ok(fraction(input, cx)?.clamp(0.0, 1.0))
 }
 
-pub(crate) fn angle(input: &mut Parser) -> Res<f32> {
-    match input.next()? {
-        Token::Number { value, .. } if *value == 0.0 => Ok(0.0),
-        Token::Dimension { value, unit, .. } => match () {
-            _ if unit.eq_ignore_ascii_case("deg") => Ok(finite(*value)),
-            _ if unit.eq_ignore_ascii_case("grad") => Ok(finite(*value * 0.9)),
-            _ if unit.eq_ignore_ascii_case("rad") => Ok(finite(value.to_degrees())),
-            _ if unit.eq_ignore_ascii_case("turn") => Ok(finite(*value * 360.0)),
+/// An angle in degrees.
+pub(crate) fn angle(input: &mut Parser, cx: &Cx) -> Res<f32> {
+    match input.next()?.clone() {
+        Token::Number { value, .. } if value == 0.0 => Ok(0.0),
+        Token::Dimension { value, unit, .. } => match degrees(value, &unit) {
+            Some(v) => Ok(v),
+            None => err(),
+        },
+        Token::Function(name) => match with_angles(cx, true, || calc_function(&name, input, cx))? {
+            Calc::Len(CalcNode::Linear { px, percent: 0.0 }) => Ok(px),
             _ => err(),
         },
         _ => err(),
     }
+}
+
+fn degrees(value: f32, unit: &str) -> Option<f32> {
+    Some(finite(match () {
+        _ if unit.eq_ignore_ascii_case("deg") => value,
+        _ if unit.eq_ignore_ascii_case("grad") => value * 0.9,
+        _ if unit.eq_ignore_ascii_case("rad") => value.to_degrees(),
+        _ if unit.eq_ignore_ascii_case("turn") => value * 360.0,
+        _ => return None,
+    }))
+}
+
+/// Runs something with dimensions in calculations being angles or lengths.
+fn with_angles<T>(cx: &Cx, on: bool, run: impl FnOnce() -> T) -> T {
+    let before = cx.angles.replace(on);
+    let out = run();
+    cx.angles.set(before);
+    out
 }
 
 // ----- box values -----
@@ -1036,10 +1105,10 @@ pub(crate) fn font_weight(input: &mut Parser, cx: &Cx) -> Res<u16> {
     }
 }
 
-pub(crate) fn font_style(input: &mut Parser, _: &Cx) -> Res<FontStyle> {
+pub(crate) fn font_style(input: &mut Parser, cx: &Cx) -> Res<FontStyle> {
     let s = ident(input, FontStyle::from_keyword)?;
     if s == FontStyle::Oblique {
-        let _ = input.try_parse(angle);
+        let _ = input.try_parse(|i| angle(i, cx));
     }
     Ok(s)
 }
@@ -1384,7 +1453,7 @@ fn hue(input: &mut Parser, cx: &Cx) -> Res<f32> {
         return Ok(0.0);
     }
     input
-        .try_parse(angle)
+        .try_parse(|i| angle(i, cx))
         .or_else(|_: ParseError<()>| number(input, cx))
 }
 
@@ -1913,7 +1982,7 @@ pub(crate) fn image(input: &mut Parser, cx: &Cx) -> Res<BackgroundImage> {
 
 fn linear_gradient(input: &mut Parser, cx: &Cx) -> Res<LinearGradient> {
     let direction = input.try_parse(|i| -> Res<GradientDirection> {
-        let d = if let Ok(a) = i.try_parse(angle) {
+        let d = if let Ok(a) = i.try_parse(|i| angle(i, cx)) {
             GradientDirection::Angle(a)
         } else {
             i.expect_ident_matching("to")?;
@@ -2053,7 +2122,7 @@ fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
     let head = input.try_parse(|i| -> Res<()> {
         let mut any = color_space(i);
         if try_word(i, "from") {
-            from = angle(i)?;
+            from = angle(i, cx)?;
             any = true;
         }
         if try_word(i, "at") {
@@ -2069,7 +2138,7 @@ fn conic_gradient(input: &mut Parser, cx: &Cx) -> Res<ConicGradient> {
         (from, position) = (0.0, None);
     }
     let turn = |i: &mut Parser, _: &Cx| -> Res<LengthPercentage> {
-        if let Ok(a) = i.try_parse(angle) {
+        if let Ok(a) = i.try_parse(|i| angle(i, cx)) {
             return Ok(LengthPercentage::Percent(a / 360.0));
         }
         Ok(LengthPercentage::Percent(finite(i.expect_percentage()?)))
@@ -2388,30 +2457,36 @@ pub(crate) fn position_2d(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
 }
 
 pub(crate) fn transform_origin(input: &mut Parser, cx: &Cx) -> Res<Position2D> {
-    // A third value (z) would be read as a third position part, so split it.
-    let state = input.state();
-    let p = position_2d(input, cx);
-    if p.is_ok() && input.is_exhausted() {
-        return p;
-    }
-    input.reset(&state);
-    let one = |i: &mut Parser| -> Res<LengthPercentage> {
-        if let Some(f) = try_ident(i, |s| match () {
-            _ if s.eq_ignore_ascii_case("left") || s.eq_ignore_ascii_case("top") => Some(0.0),
-            _ if s.eq_ignore_ascii_case("center") => Some(0.5),
-            _ if s.eq_ignore_ascii_case("right") || s.eq_ignore_ascii_case("bottom") => Some(1.0),
-            _ => None,
-        }) {
-            return Ok(LengthPercentage::Percent(f));
+    // A third value (z) would be read as a third position part, so look for
+    // that first.
+    let with_z = |input: &mut Parser| -> Res<Position2D> {
+        let one = |i: &mut Parser| -> Res<(Option<bool>, LengthPercentage)> {
+            let side = try_ident(i, |s| match () {
+                _ if s.eq_ignore_ascii_case("left") => Some((Some(true), 0.0)),
+                _ if s.eq_ignore_ascii_case("right") => Some((Some(true), 1.0)),
+                _ if s.eq_ignore_ascii_case("top") => Some((Some(false), 0.0)),
+                _ if s.eq_ignore_ascii_case("bottom") => Some((Some(false), 1.0)),
+                _ if s.eq_ignore_ascii_case("center") => Some((None, 0.5)),
+                _ => None,
+            });
+            match side {
+                Some((axis, f)) => Ok((axis, LengthPercentage::Percent(f))),
+                None => Ok((None, length_percentage(i, cx)?)),
+            }
+        };
+        let (a, b) = (one(input)?, one(input)?);
+        length(input, cx)?;
+        input.expect_exhausted()?;
+        match (a.0, b.0) {
+            (Some(false), Some(false)) | (Some(true), Some(true)) => err(),
+            (Some(false), _) | (_, Some(true)) => Ok(Position2D { x: b.1, y: a.1 }),
+            _ => Ok(Position2D { x: a.1, y: b.1 }),
         }
-        length_percentage(i, cx)
     };
-    let p = Position2D {
-        x: one(input)?,
-        y: one(input)?,
-    };
-    length(input, cx)?;
-    Ok(p)
+    if let Ok(p) = input.try_parse(with_z) {
+        return Ok(p);
+    }
+    position_2d(input, cx)
 }
 
 fn shadow(input: &mut Parser, cx: &Cx, is_box: bool) -> Res<Shadow> {
@@ -2542,7 +2617,7 @@ pub(crate) fn rotate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
         }
     };
     let before = input.try_parse(axis).ok();
-    let degrees = angle(input)?;
+    let degrees = angle(input, cx)?;
     let axis = before.or_else(|| input.try_parse(axis).ok());
     let [x, y, z] = axis.unwrap_or([0.0, 0.0, 1.0]);
     let degrees = match x == 0.0 && y == 0.0 {
@@ -2629,7 +2704,7 @@ fn filter_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<FilterFunction> {
         "sepia" => Sepia(amount(1.0)?),
         "hue-rotate" => match i.is_exhausted() {
             true => HueRotate(0.0),
-            false => HueRotate(angle(i)?),
+            false => HueRotate(angle(i, cx)?),
         },
         "drop-shadow" => {
             let mut color = i.try_parse(|i| self::color(i, cx)).ok();
@@ -3050,14 +3125,14 @@ fn transform_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Option<Transfo
         }
         "scalex" => TransformOp::Scale(fraction(i, cx)?, 1.0),
         "scaley" => TransformOp::Scale(1.0, fraction(i, cx)?),
-        "rotate" | "rotatez" => TransformOp::Rotate(angle(i)?),
+        "rotate" | "rotatez" => TransformOp::Rotate(angle(i, cx)?),
         "skew" => {
-            let x = angle(i)?;
-            let y = if second(i) { angle(i)? } else { 0.0 };
+            let x = angle(i, cx)?;
+            let y = if second(i) { angle(i, cx)? } else { 0.0 };
             TransformOp::Skew(x, y)
         }
-        "skewx" => TransformOp::Skew(angle(i)?, 0.0),
-        "skewy" => TransformOp::Skew(0.0, angle(i)?),
+        "skewx" => TransformOp::Skew(angle(i, cx)?, 0.0),
+        "skewy" => TransformOp::Skew(0.0, angle(i, cx)?),
         "translatez" | "scalez" | "rotatex" | "rotatey" | "rotate3d" | "perspective" => {
             while i.next().is_ok() {}
             return Ok(None);

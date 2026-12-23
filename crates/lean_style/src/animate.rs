@@ -22,7 +22,7 @@ use crate::collect::SheetSet;
 use crate::declarations::{parse_frames_text, Block, Decl};
 use crate::easing::Easing;
 use crate::engine::{ResultKey, Styled, Styler};
-use crate::interpolate::{flip, is_fixed, Blend, Op};
+use crate::interpolate::{flip, is_fixed, is_padded, Blend, Op};
 use crate::map::{PseudoStyles, StyleMap, NONE, PSEUDOS};
 use crate::matching::Lists;
 use crate::motion::*;
@@ -528,12 +528,6 @@ impl Mixer<'_> {
 
     /// Between two values, also of those that have nothing in between.
     fn mix(&self, (a, x): (&Val, &Frame), (b, y): (&Val, &Frame), t: f64, prop: &Prop) -> Val {
-        if t == 0.0 {
-            return a.clone();
-        }
-        if t == 1.0 {
-            return b.clone();
-        }
         let mixed = match x.word || y.word {
             true => None,
             false => self.blend(Op::Mix(t), a, b, x.modern || y.modern, prop.custom()),
@@ -623,8 +617,14 @@ impl Track {
                 .unwrap_or_else(|| own.clone())
         };
         let (x, y) = (&self.frames[a], &self.frames[b]);
+        let padded = matches!(self.prop, Prop::Long(id) if is_padded(id));
         if a == b || p < 0.0 && x.at == 0.0 && y.at == 0.0 {
-            return on_top(x);
+            let own = on_top(x);
+            // Sums may be out of range.
+            return match padded && x.composite == Composite::Accumulate {
+                true => by.mix((&own, x), (&own, x), 1.0, &self.prop),
+                false => own,
+            };
         }
         let size = y.at - x.at;
         let t = match size > 0.0 {
@@ -632,8 +632,8 @@ impl Track {
             false => 1.0,
         };
         match t {
-            0.0 => on_top(x),
-            1.0 => on_top(y),
+            0.0 if !padded => on_top(x),
+            1.0 if !padded => on_top(y),
             t => by.mix((&on_top(x), x), (&on_top(y), y), t, &self.prop),
         }
     }
@@ -2552,6 +2552,73 @@ impl StyleMap {
             (a.rule, a.composite, a.tracks) = (Some(rule), composite, None);
             Ok(())
         })
+    }
+
+    /// `getKeyframes()`: the keyframes with their offsets and easing. Values
+    /// are computed ones; those of animations from scripts are missing until
+    /// the first tick or restyle after [`StyleMap::animate`], and scripts have
+    /// theirs as they were written anyway.
+    pub fn animation_frames(&self, id: AnimationId) -> Option<Vec<AnimationFrame>> {
+        let all = self.animations.as_ref()?;
+        let a = all.get(id).ok()?;
+        let target = all.targets.get(&a.key);
+        let base = target.and_then(|t| self.styles.get(t.base as usize));
+        let auto = |c: Composite| (c != a.composite).then_some(c);
+        let mut out: Vec<AnimationFrame> = Vec::new();
+        for t in a.tracks.iter().flatten() {
+            for f in &t.frames {
+                let value = match (&f.value, base) {
+                    (Some(v), _) => v.clone(),
+                    // What is missing at the ends comes from below.
+                    (None, Some(b)) if !matches!(a.kind, Kind::Script) => t.prop.of(b),
+                    _ => continue,
+                };
+                let text = match (&t.prop, value) {
+                    (Prop::Long(id), Val::Long(v)) => {
+                        let mut own = base.map_or_else(Default::default, |b| (**b).clone());
+                        own.set(&v);
+                        crate::serialize::property_value(&own, id.name())
+                            .map(|v| format!("{}: {v};", id.name()))
+                    }
+                    (Prop::Custom(n), Val::Custom(Some(v))) => Some(format!("{n}: {v};")),
+                    _ => None,
+                };
+                // Without the noise of numbers with less precision.
+                let at = (f.at * 1e6).round() / 1e6;
+                let (easing, composite) = (Some(f.easing.clone()), auto(f.composite));
+                let place = out.iter().position(|o| {
+                    o.offset == Some(at) && o.easing == easing && o.composite == composite
+                });
+                let place = place.unwrap_or_else(|| {
+                    out.push(AnimationFrame {
+                        offset: Some(at),
+                        easing,
+                        composite,
+                        css: String::new(),
+                    });
+                    out.len() - 1
+                });
+                let css = &mut out[place].css;
+                if let Some(text) = text {
+                    if !css.is_empty() {
+                        css.push(' ');
+                    }
+                    css.push_str(&text);
+                }
+            }
+        }
+        if a.tracks.is_none() {
+            for f in a.rule.iter().flat_map(|r| &r.frames) {
+                out.extend(f.offsets.iter().map(|at| AnimationFrame {
+                    offset: Some((f64::from(*at) * 1e6).round() / 1e6),
+                    easing: Some(f.easing.clone().unwrap_or_else(|| a.easing.clone())),
+                    composite: f.composite.and_then(auto),
+                    css: String::new(),
+                }));
+            }
+        }
+        out.sort_by(|a, b| a.offset.unwrap_or(0.0).total_cmp(&b.offset.unwrap_or(0.0)));
+        Some(out)
     }
 
     /// `commitStyles()`: the declarations to put into the `style` attribute,

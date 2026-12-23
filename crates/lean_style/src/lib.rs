@@ -31,6 +31,7 @@ mod collect;
 mod containers;
 mod counter_style;
 mod declarations;
+mod declared;
 mod dropped;
 mod easing;
 mod engine;
@@ -57,6 +58,8 @@ mod timing;
 mod typed;
 mod vars;
 mod within;
+#[cfg(test)]
+mod wpt_values;
 
 pub use animate::{
     AnimatedPart, AnimationError, AnimationEvent, AnimationEventKind, AnimationFrame, AnimationId,
@@ -66,6 +69,7 @@ pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
 pub use counter_style::{CounterStyle, CounterSystem};
 pub use declarations::{supports_property, PAINT_PROPERTIES};
+pub use declared::{check_declaration, DeclarationCheck};
 pub use dropped::DroppedCss;
 pub use easing::{Easing, StepPosition};
 pub use engine::{compute_styles, compute_styles_with};

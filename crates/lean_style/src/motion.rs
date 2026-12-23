@@ -261,7 +261,7 @@ pub(crate) fn delays(i: &mut Parser, _: &Cx) -> Res<List<Time>> {
     list(i, time)
 }
 pub(crate) fn easings(i: &mut Parser, cx: &Cx) -> Res<List<Easing>> {
-    list(i, |i| Easing::parse(i, cx))
+    list(i, |i| Easing::read(i, cx))
 }
 pub(crate) fn counts(i: &mut Parser, cx: &Cx) -> Res<List<f32>> {
     list(i, |i| count(i, cx))
@@ -340,7 +340,7 @@ pub(crate) fn animation(input: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> Re
                     false => duration(i),
                 }
             }) || o.duration.is_some() && set(&mut o.delay, i, time)
-                || set(&mut o.easing, i, |i| Easing::parse(i, cx))
+                || set(&mut o.easing, i, |i| Easing::read(i, cx))
                 || set(&mut o.count, i, |i| count(i, cx))
                 || set(&mut o.direction, i, |i| {
                     ident(i, AnimationDirection::from_keyword)
@@ -397,7 +397,7 @@ pub(crate) fn transition(input: &mut Parser, cx: &Cx, out: &mut Vec<Value>) -> R
         let mut any = false;
         while set(&mut o.duration, i, duration)
             || o.duration.is_some() && set(&mut o.delay, i, time)
-            || set(&mut o.easing, i, |i| Easing::parse(i, cx))
+            || set(&mut o.easing, i, |i| Easing::read(i, cx))
             || set(&mut o.behavior, i, |i| {
                 ident(i, TransitionBehavior::from_keyword)
             })
