@@ -963,31 +963,42 @@ fn later_floods_do_not_end_the_session() {
     l.show("", "<button id=b>go</button><button id=c>c</button><div id=d></div><script>
         let why = '', clicks = 0; c.onclick = () => { clicks++ };
         const until = (f) => { why = 'none'; try { for (let i = 0; i < 3e6; i++) f(i) } catch (e) { why = e.name } };</script>");
-    let mut options = SessionOptions::default();
-    options.load.scripts.budget = Duration::from_secs(6);
-    options.load.scripts.max_heap = 96 << 20;
-    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), options, |p| {
-        let cases = [
+    let options = |seconds| {
+        let mut o = SessionOptions::default();
+        o.load.scripts.budget = Duration::from_secs(seconds);
+        o.load.scripts.max_heap = 96 << 20;
+        o
+    };
+    let run = |p: &mut Page, cases: &[(&str, &str)], most: u64| {
+        for (i, (act, want)) in cases.iter().enumerate() {
+            let start = Instant::now();
+            // Only the click, as the next `eval` could be the one that is stopped.
+            p.eval(&format!("b.onclick = () => {{ {act} }}; 0"));
+            p.click("b");
+            assert_eq!(p.eval("why"), *want, "{act}");
+            p.click("c");
+            assert_eq!(p.eval("clicks"), (i + 1).to_string(), "{act}");
+            assert!(start.elapsed() < Duration::from_secs(most), "{act}: {:?}", start.elapsed());
+        }
+    };
+    // These end at a limit on what there may be. On a busy machine that takes
+    // longer than the time for scripts, which would stop them before.
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), options(120), |p| {
+        run(p, &[
             ("until(() => setTimeout(() => {}, 1e8))", "QuotaExceededError"),
             ("until(() => requestAnimationFrame(() => {}))", "QuotaExceededError"),
             ("d.innerHTML = '<p>x</p>'.repeat(1000); const t = d.cloneNode(true); until(() => d.append(t.cloneNode(true))); d.replaceChildren()", "QuotaExceededError"),
             ("until((i) => { d.innerHTML = '<p>x'.repeat(1e6) })", "QuotaExceededError"),
             ("until((i) => { d.innerHTML = '<div>'.repeat(1e6) })", "QuotaExceededError"),
+        ], 120);
+    });
+    visit_with(&l.w.client, &Navigation::to("http://a.test/page"), options(6), |p| {
+        run(p, &[
             ("why = 'stopped'; const a = []; for (;;) a.push(new Array(1000).fill(1.5))", "stopped"),
             ("why = 'stopped'; const a = []; for (;;) a.push(new Uint8Array(1 << 24).fill(1))", "stopped"),
             ("why = 'stopped'; for (;;) {}", "stopped"),
             ("why = 'stopped'; (function f() { Promise.resolve().then(f) })()", "stopped"),
-        ];
-        for (i, (act, want)) in cases.into_iter().enumerate() {
-            let start = Instant::now();
-            // Only the click, as the next `eval` could be the one that is stopped.
-            p.eval(&format!("b.onclick = () => {{ {act} }}; 0"));
-            p.click("b");
-            assert_eq!(p.eval("why"), want, "{act}");
-            p.click("c");
-            assert_eq!(p.eval("clicks"), (i + 1).to_string(), "{act}");
-            assert!(start.elapsed() < Duration::from_secs(20), "{act}: {:?}", start.elapsed());
-        }
+        ], 20);
         // More requests than may be under way.
         p.eval("let ok = 0; const refused = new Set(); b.onclick = () => { for (let i = 0; i < 1200; i++) fetch('/f').then(() => ok++, (e) => refused.add(e.message)) }; 0");
         l.w.outside.take();

@@ -1023,6 +1023,7 @@ impl<'a> PageSession<'a> {
         let (loading, document) = Loading::new(start, incoming, charset, true);
         let view = Rc::new(RefCell::new(View {
             cx,
+            url: None,
             states: ElementStates::new(),
             styles: None,
             layout: None,
@@ -3079,6 +3080,7 @@ impl<'a> PageSession<'a> {
     }
 
     fn same_document(&mut self, url: Url, state: u32, push: bool) {
+        self.view.borrow_mut().url = Some(url.clone());
         self.url = url;
         self.entry = state;
         self.last_entry = self.last_entry.max(state);
@@ -3135,6 +3137,7 @@ impl<'a> PageSession<'a> {
         let Ok(url) = Url::parse(url) else { return };
         let hash = url.fragment() != self.url.fragment();
         self.call(&format!("travel({},{state},{hash})", js_string(url.as_str())));
+        self.view.borrow_mut().url = Some(url.clone());
         self.url = url;
         self.entry = state;
         self.mark_target();

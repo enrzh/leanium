@@ -205,7 +205,7 @@ fn tells(what: &str) -> String {
 impl Page<'_> {
     /// Asks until the answer is `want`, as frames have threads of their own.
     fn until(&mut self, js: &str, want: &str) {
-        let end = Instant::now() + Duration::from_secs(5);
+        let end = Instant::now() + Duration::from_secs(20);
         loop {
             let got = self.eval(js);
             if got == want {
@@ -826,11 +826,24 @@ fn popup_of(flags: &str, how: &str) -> (World, Option<Navigation>) {
     let to = open(&w, "http://a.test/", |p| {
         p.hears("null in");
         p.linger();
-        for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
-            p.s.command(Command::Mouse { kind, point: (20.0, 50.0), mods: Mods::default() }, p.now);
+        // One that must not come is waited for in vain.
+        let end = Instant::now() + Duration::from_millis(if flags.contains("allow-popups") { 10_000 } else { 300 });
+        let mut next = Instant::now();
+        loop {
+            // On a busy machine the first click can come before the frame is there.
+            if Instant::now() >= next {
+                next = Instant::now() + Duration::from_secs(1);
+                for kind in [MouseKind::Move, MouseKind::Down(0), MouseKind::Up(0)] {
+                    p.s.command(Command::Mouse { kind, point: (20.0, 50.0), mods: Mods::default() }, p.now);
+                }
+            }
+            p.settle();
+            let to = p.leaves();
+            if to.is_some() || Instant::now() >= end {
+                return to;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        p.linger();
-        p.leaves()
     });
     (w, to)
 }

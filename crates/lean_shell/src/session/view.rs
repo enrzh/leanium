@@ -15,8 +15,7 @@ use lean_js::{
 use lean_layout::{layout_near, BoxIndex, Change, LayoutResult, Progress, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{
-    compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap,
-};
+    compute_styles_with, ContentVisibility, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap, Url};
 
 use super::glide::Glides;
 use crate::canvas::{self, SharedCanvases};
@@ -99,6 +98,8 @@ pub(crate) struct Message {
 
 pub(crate) struct View {
     pub cx: StyleContext<'static>,
+    /// The URL that the document has given itself, or moved to.
+    pub url: Option<Url>,
     pub states: ElementStates,
     pub styles: Option<StyleMap>,
     pub layout: Option<LayoutResult>,
@@ -438,6 +439,16 @@ pub(crate) struct LiveHost {
 }
 
 impl LiveHost {
+    /// The URL of the document as script sees it: the session may not have
+    /// looked at the last change yet.
+    fn current_url(&self) -> String {
+        let v = self.view.borrow();
+        let page = &self.services.borrow().page.security;
+        let told = v.messages.iter().rev().filter(|m| matches!(&*m.kind, "hash" | "push" | "replace"));
+        let told = told.filter_map(|m| Url::parse(m.args.first()?).ok()).find(|u| super::may_become(page.url(), u));
+        told.or_else(|| v.url.clone()).unwrap_or_else(|| page.url().clone()).into()
+    }
+
     fn update(&mut self, dom: &DomView, layout: bool) {
         let services = &mut *self.services.borrow_mut();
         let v = &mut *self.view.borrow_mut();
@@ -761,7 +772,7 @@ impl JsHost for LiveHost {
             // led.
             let Some(lead) = desk.judge(Whom::Window(me), request) else { return true };
             let bare = |url: &str| url.split('#').next().unwrap_or("").to_owned();
-            let own = self.services.borrow().page.security.url().to_string();
+            let own = self.current_url();
             // Script of the document itself never says so.
             let here = !is_own && request.url.contains('#') && bare(request.url) == bare(&own);
             if request.kind != NavigationKind::Reload && !here {
