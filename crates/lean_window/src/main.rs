@@ -188,7 +188,13 @@ fn open_profile(a: &Args) -> Result<Option<Profile>, String> {
         None if a.incognito || a.script.is_some() => return Ok(None),
         None => default_profile(),
     };
-    let opened = dir.map(|dir| Profile::open(&dir).map_err(|e| format!("cannot open the profile {}: {e}", dir.display())));
+    let opened = dir.map(|dir| {
+        #[cfg(target_os = "macos")]
+        if a.profile.is_none() {
+            return lean_window::sealed::open(&dir, &lean_window::sealed::Keychain::default());
+        }
+        lean_shell::open_profile(&dir, None).map_err(|e| format!("cannot open the profile {}: {e}", dir.display()))
+    });
     match opened {
         Some(Ok(profile)) => {
             if profile.mode() == ProfileMode::ReadOnly {

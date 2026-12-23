@@ -36,6 +36,7 @@ pub mod pages;
 pub mod raster;
 pub mod scene;
 pub mod script;
+pub mod sealed;
 pub mod scroll;
 pub mod stats;
 pub mod threads;

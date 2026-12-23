@@ -937,6 +937,12 @@ pub fn open_profile(path: &Path, key: Option<[u8; 32]>) -> Result<Profile, Profi
     Ok(profile)
 }
 
+/// A key for [`open_profile`], from the random numbers of the system. `None` if
+/// there are none.
+pub fn new_key() -> Option<[u8; 32]> {
+    random().ok()
+}
+
 /// The databases of an origin, for documents whose cache is that of `site`.
 pub(crate) fn of(profile: &Profile, origin: &str, site: &str) -> Arc<Databases> {
     storage(profile, None).databases(origin, site)

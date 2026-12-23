@@ -1,7 +1,7 @@
 //! `lean_shell`: loads a page and drives the Leanium pipeline.
 //!
 //! ```text
-//! PageLoader::load (with scripts)  ->  style  ->  Renderer (layout seam)  ->  capture (PNG)
+//! PageLoader::load (with scripts)  ->  style  ->  Renderer (layout)  ->  capture (PNG)
 //! ```
 //!
 //! * [`PageLoader::load`] fetches the document, style sheets (with `@import`s)
@@ -13,12 +13,16 @@
 //! * [`security`] decides what may be loaded, read and run: origins, CORS,
 //!   cookies, private networks, mixed content, integrity and content policies.
 //! * [`style`] gives the [`StyleMap`](lean_style::StyleMap).
-//! * [`default_renderer`] is the seam where `lean_layout` plugs in; until then
-//!   a placeholder renderer draws the title and the body text.
+//! * [`default_renderer`] lays the page out with `lean_layout` and records what
+//!   there is to paint. [`placeholder_renderer`] draws only the title and the
+//!   text, for tests that must not depend on layout.
 //! * [`capture`] rasterises and encodes the PNG; [`stats_json`] builds the
 //!   `--stats` report.
+//! * [`session::PageSession`] is a page that someone looks at and uses, for the
+//!   window. It loads the same way and then stays: scripts run on, and what they
+//!   change is brought to the screen.
 //!
-//! The `leanium` binary in this crate wraps these steps.
+//! The `leanium` binary in this crate wraps the steps of a capture.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -58,7 +62,7 @@ mod warm;
 
 pub use lean_js::use_lean_malloc;
 pub use codestore::clear_data;
-pub use databases::open_profile;
+pub use databases::{new_key, open_profile};
 pub use images::pick_image_source;
 pub use json::JsonObject;
 pub use loader::{style, PageLoader};

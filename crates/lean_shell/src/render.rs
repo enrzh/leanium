@@ -1,21 +1,14 @@
-//! The layout seam and the temporary placeholder renderer.
+//! From a loaded page to what is painted of it.
 //!
-//! # Wiring in `lean_layout`
+//! [`default_renderer`] is the layout engine: `lean_layout` places the boxes and
+//! records the display list. It gets the pictures of the page through
+//! [`ImageResolver`](lean_layout::ImageResolver): those of elements by their node, those of `url(...)` by their
+//! URL. The binary, [`capture`](crate::capture) and the tests go through a [`Renderer`], so
+//! that a test can put [`placeholder_renderer`] in its place, which draws the
+//! title and the text without any layout.
 //!
-//! The only place that names a renderer is [`default_renderer`] below. To
-//! switch to the real layout engine:
-//!
-//! 1. add `lean_layout = { path = "../lean_layout" }` to
-//!    `crates/lean_shell/Cargo.toml`;
-//! 2. write a function with the [`Renderer`] signature that calls layout and
-//!    returns a [`RenderOutput`] (display list, content size), for example
-//!    `fn layout_renderer(page, styles, fonts, viewport) -> RenderOutput`;
-//! 3. change the body of [`default_renderer`] to `layout_renderer`.
-//!
-//! Nothing else changes: the binary, `capture` and the tests only call
-//! `default_renderer()`. For images, layout resolves `<img>` through
-//! `page.images.for_node(node)` and CSS `url(...)` through
-//! `page.images.get(url)`; both give an `ImageId` for `page.images.store`.
+//! Live pages do not come here: [`session`](crate::session) keeps the layout
+//! and updates it.
 
 use lean_dom::{atoms as a, Document, NodeId, NodeKind};
 use lean_paint::{Color, DisplayList, FontContext, FontFamily, FontRequest, GenericFamily, Point, Rect};
@@ -40,8 +33,7 @@ pub struct RenderOutput {
 /// The styles are mutable because `@container` rules depend on the layout.
 pub type Renderer = fn(&LoadedPage, &mut StyleMap, &mut FontContext, Viewport) -> RenderOutput;
 
-/// The renderer the shell uses. THIS IS THE ONE LINE TO CHANGE when
-/// `lean_layout` lands; see the module documentation.
+/// The renderer the shell uses: `lean_layout`.
 pub fn default_renderer() -> Renderer {
     layout_renderer
 }
