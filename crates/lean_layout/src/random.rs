@@ -1034,9 +1034,9 @@ fn random_updates(interrupted: bool) {
     let first: u64 = first.unwrap_or(1);
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
-    // The last ones were about the room for scrollbars and about aligned
-    // content.
-    let last = [41_060_964, 71_092_858];
+    // The last ones were about the room for scrollbars, about aligned
+    // content and about last baselines of grids inside of grids.
+    let last = [41_060_964, 71_092_858, 2_868_924];
     let known = FOUND.into_iter().chain(FOUND_LATER).chain(last);
     let known = known.filter(|_| rounds.is_none());
     for seed in known.chain(first..first + rounds.unwrap_or(150)) {
@@ -1301,8 +1301,8 @@ fn shadow_updates_equal_full_layout() {
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
     // These went wrong once: slots and hosts that enter the top layer while
-    // what is in them changes.
-    for seed in (first..first + rounds).chain([5_058_511, 23_074_300]) {
+    // what is in them changes, or with a space between parts of a table.
+    for seed in (first..first + rounds).chain([5_058_511, 23_074_300, 2_871_481]) {
         let start = seed.wrapping_mul(0x9E37_79B9);
         let mut rng = Random(start);
         let props = if seed % 3 > 0 { &PROPS[..12] } else { PROPS };

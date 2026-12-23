@@ -216,7 +216,9 @@ impl Engine<'_> {
         } else if axis == 1 && !crossing {
             // The height of a table is that without its captions.
             let h = (b.kind != Kind::Table).then_some(b.h);
-            let laid = self.layout_root(id, b.w, h, Cb { w: b.w, h: None }, false);
+            // A result that is only remembered does not say where the items are.
+            let placed = last && matches!(b.kind, Kind::Grid | Kind::Flex);
+            let laid = self.layout_root(id, b.w, h, Cb { w: b.w, h: None }, placed);
             let line = match last {
                 true if b.kind == Kind::Grid => self.last_in_grid(id).or(laid.last),
                 true if b.kind == Kind::Flex => self.last_in_flex(id).or(laid.last),

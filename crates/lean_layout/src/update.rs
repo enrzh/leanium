@@ -793,6 +793,7 @@ impl<'a> Update<'a> {
                 let gone = Change::Removed { node, parent };
                 work.push((0, Some((parent, id)), gone));
             } else if self.index().nodes.get(node.index()) == Some(&HOLLOW)
+                || self.leaves_space(node, parent)
                 // Its former children are not known as such any more, nor are
                 // those of what is in it if nothing was known until now.
                 || fresh.contains(&node)
@@ -810,6 +811,18 @@ impl<'a> Update<'a> {
         }
         self.r.tree.tops = kept;
         (left, moved)
+    }
+
+    /// Whether a space in a node without a box may be shown next to parts of a
+    /// table. Nothing tells whose it is.
+    fn leaves_space(&self, node: NodeId, parent: NodeId) -> bool {
+        let p = self.box_of(parent);
+        let apart = |k: Kind| matches!(k, Kind::Block | Kind::Cell | Kind::Flex | Kind::Grid);
+        if p < HOLLOW && apart(self.b(p).kind) {
+            return false;
+        }
+        let mut inside = self.nodes.descendants(node);
+        inside.any(|n| self.doc.text(n).is_some_and(|t| !t.is_empty()))
     }
 
     /// Whether numbers or counters of others may depend on a box in the top
