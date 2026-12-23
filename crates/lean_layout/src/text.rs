@@ -378,9 +378,12 @@ impl TextCache {
         self.words = Words::default();
     }
 
-    /// Drops what is not needed for painting.
-    pub fn trim(&mut self) {
-        self.words = Words::default();
+    /// Drops what is not needed for painting. While a window is being resized,
+    /// the same words are measured again and again, so they stay then.
+    pub fn trim(&mut self, resized: bool) {
+        if !resized {
+            self.words = Words::default();
+        }
         if self.old_bytes > 0 {
             self.old = Shelf::default();
             self.old_bytes = 0;

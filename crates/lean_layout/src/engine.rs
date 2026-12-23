@@ -120,6 +120,15 @@ pub struct Lined {
     /// Baselines relative to the first line.
     pub first: Option<f32>,
     pub last: Option<f32>,
+    /// The lines are the same at all widths from the first to the second one.
+    pub range: (f32, f32),
+}
+
+impl Lined {
+    /// Whether the lines are also those of a box of this width.
+    pub fn fits(&self, w: f32) -> bool {
+        self.w == w || self.range.0 <= w && w < self.range.1 && !self.w.is_nan()
+    }
 }
 
 /// Blocks that a box has, and what their places depend on. All positions are

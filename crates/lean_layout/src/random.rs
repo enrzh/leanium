@@ -773,7 +773,8 @@ fn window(rng: &mut Random, old: Size, seed: u64) -> Size {
         0 | 1 => Size::new(old.width, 300.0 + 37.0 * rng.below(20) as f32),
         2 | 3 => Size::new(150.0 + 53.0 * rng.below(20) as f32, old.height),
         4 => Size::new(800.0, 600.0),
-        _ => old,
+        // As when someone drags the edge of the window.
+        _ => Size::new(old.width + rng.below(29) as f32 - 14.0, old.height),
     }
 }
 

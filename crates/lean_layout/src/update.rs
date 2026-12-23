@@ -561,7 +561,8 @@ impl Update<'_> {
         if self.out == Updated::Nothing {
             return Ok(());
         }
-        if old != self.r.viewport {
+        let resized = old != self.r.viewport;
+        if resized {
             self.forget_viewport(old);
         }
         if self.again && self.out == Updated::Relaid {
@@ -572,7 +573,7 @@ impl Update<'_> {
             r.content = finish::finish(&mut r.tree, &r.styles, r.viewport, true);
         }
         r.canvas = finish::canvas(&mut r.tree, &r.styles, r.root.0, r.root.1);
-        r.texts.get_mut().trim();
+        r.texts.get_mut().trim(resized);
         Ok(())
     }
 

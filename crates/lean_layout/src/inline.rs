@@ -7,7 +7,8 @@
 
 use lean_paint::visual_order;
 use lean_style::{
-    BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, OverflowWrap, TextAlign,
+    BorderStyle, Clear, Color, ComputedStyle, Direction, Hyphens, LengthOrAuto, OverflowWrap,
+    Position, TextAlign,
     TextOverflow, TextWrapStyle, UnicodeBidi, VerticalAlign, WhiteSpace, WordBreak,
 };
 
@@ -821,7 +822,8 @@ impl Engine<'_> {
         let alone = self.memory.all && self.across.is_none();
         if alone {
             let same = |l: &&Lined| {
-                (l.w, l.left, l.ch) == (cw, cx - px, ch)
+                l.fits(cw)
+                    && (l.left, l.ch) == (cx - px, ch)
                     && fl.floats.shape(cx, fl.here(), l.h) == l.floats
             };
             if let Some(l) = self.memory.lines(id).filter(same).copied() {
@@ -847,16 +849,21 @@ impl Engine<'_> {
             let around = (fl.first.take(), fl.last.take());
             fl.settle();
             let (y, count) = (fl.y, fl.floats.count());
-            self.fill_lines(id, &mut s, fl, px, cx, cw, ch, full);
+            let range = self.fill_lines(id, &mut s, fl, px, cx, cw, ch, full);
             if alone && full && fl.floats.count() == count {
+                let floats = fl.floats.shape(cx, y, fl.y - y);
                 let lines = Lined {
                     w: cw,
                     left: cx - px,
                     ch,
                     h: fl.y - y,
-                    floats: fl.floats.shape(cx, y, fl.y - y),
+                    floats,
                     first: fl.first.map(|v| v - y),
                     last: fl.last.map(|v| v - y),
+                    range: match floats == 0 && self.scales(id, &s) {
+                        true => range,
+                        false => (f32::INFINITY, 0.0),
+                    },
                 };
                 self.memory.set_lines(id, lines);
             }
@@ -903,6 +910,36 @@ impl Engine<'_> {
         self.scratch.push(s);
     }
 
+    /// Whether the width of a block only matters to its lines by where they
+    /// break: nothing on them is placed or sized by it.
+    fn scales(&self, id: u32, s: &Scratch) -> bool {
+        let st = self.st(id);
+        let left = matches!(
+            st.text.text_align,
+            TextAlign::Start | TextAlign::Left | TextAlign::LegacyLeft
+        );
+        let plain = |k: &Item| match k.is {
+            Is::Text | Is::Break | Is::Close | Is::Abs => true,
+            Is::Atom | Is::Float => false,
+            Is::Open => {
+                let (st, p) = (self.st(k.id), self.st(k.id).padding());
+                let m = st.margin();
+                let wide = |l: &LengthOrAuto| matches!(l, LengthOrAuto::Length(l) if l.has_percent());
+                st.layout.position == Position::Static
+                    && ![p.top, p.right, p.bottom, p.left].iter().any(|v| v.has_percent())
+                    && ![m.right, m.left].into_iter().any(wide)
+            }
+        };
+        left && !s.bidi
+            && !s.soft
+            && !st.text.text_indent.has_percent()
+            && st.text.text_wrap_style != TextWrapStyle::Balance
+            && s.items.iter().all(plain)
+    }
+
+    /// Returns the smallest width at which the lines are the same, and the
+    /// one from which on they are not. That is only right if the block
+    /// [`scales`](Self::scales).
     #[allow(clippy::too_many_arguments)]
     fn fill_lines(
         &mut self,
@@ -914,7 +951,7 @@ impl Engine<'_> {
         cw: f32,
         ch: Option<f32>,
         full: bool,
-    ) {
+    ) -> (f32, f32) {
         fl.settle();
         let style = self.t.b(id).style;
         let st = self.st(id);
@@ -961,6 +998,8 @@ impl Engine<'_> {
             (cx.max(l), (cx + cw).min(r))
         };
         let (mut l, mut r) = space(fl);
+        // Limits on the width at which the breaks are the same.
+        let (mut least, mut most) = (0.0f32, f32::INFINITY);
         let mut late: Vec<u32> = Vec::new();
         let mut float_at = 0;
         let (mut start, mut p) = (0u32, 0u32);
@@ -1033,6 +1072,7 @@ impl Engine<'_> {
                     break;
                 }
                 if start < p {
+                    most = most.min(used + w - tail + indent);
                     let end = if lines + 1 == clamp {
                         End::Clamped
                     } else {
@@ -1082,6 +1122,7 @@ impl Engine<'_> {
                 if cut == p {
                     break;
                 }
+                least = f32::INFINITY;
                 used += s.width(p, cut);
                 w -= s.width(p, cut);
                 p = cut;
@@ -1091,6 +1132,8 @@ impl Engine<'_> {
             trail = tail;
             p = q;
             i += 1;
+            // With negative margins later pieces can make a line shorter.
+            least = least.max(used - trail + indent);
             if forced {
                 self.finish_line(&cx_lines, s, fl, start, q, End::Forced, l + indent, r);
                 lines += 1;
@@ -1104,6 +1147,9 @@ impl Engine<'_> {
                 (l, r) = space(fl);
                 (start, used, trail, indent) = (q, 0.0, 0.0, 0.0);
             }
+        }
+        if clamp != u32::MAX || cx_lines.ellipsis && least > cw {
+            least = f32::INFINITY;
         }
         if lines == clamp {
             // What is cut off has no place, whatever it had before.
@@ -1129,6 +1175,8 @@ impl Engine<'_> {
         for f in late {
             self.place_float(f, fl, px, cx, cw, ch, Some(fl.y), full);
         }
+        // Not where rounding could matter.
+        (least - EPS + 0.01, most - EPS - 0.01)
     }
 
     /// A box and everything inside is nowhere, as if it was new.

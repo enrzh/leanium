@@ -303,7 +303,7 @@ pub(crate) fn lay_out(
     };
     let canvas = finish::canvas(&mut tree, &styles, built.root, built.body);
     tree.shrink();
-    texts.trim();
+    texts.trim(false);
     let page = LayoutResult {
         images: built.images,
         tree,
