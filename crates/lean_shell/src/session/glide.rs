@@ -20,6 +20,8 @@ const STEPS: usize = 60;
 pub(super) const REST: Duration = Duration::from_millis(100);
 /// Scrolling that has not ended; more than that is no user.
 const ENDS: usize = 1000;
+/// Places to snap to in both directions may each lead away from the other.
+const SENT: u8 = 2;
 
 /// Something that is scrolled bit by bit; the page for `None`.
 struct Glide {
@@ -28,6 +30,8 @@ struct Glide {
     to: Point,
     since: Instant,
     takes: Duration,
+    /// How often it was sent on already, as it could not stay where it was.
+    sent: u8,
 }
 
 /// Something that was scrolled, and is about to have been.
@@ -36,6 +40,8 @@ struct End {
     /// Where it was before.
     from: Point,
     due: Instant,
+    /// See [`Glide::sent`].
+    sent: u8,
 }
 
 #[derive(Default)]
@@ -75,8 +81,8 @@ impl Glides {
     pub fn moved(&mut self, node: Option<NodeId>, from: Point, due: Instant) {
         let room = self.ends.len() < ENDS;
         match self.ends.iter_mut().find(|e| e.node == node) {
-            Some(e) => e.due = due,
-            None if room => self.ends.push(End { node, from, due }),
+            Some(e) => (e.due, e.sent) = (due, 0),
+            None if room => self.ends.push(End { node, from, due, sent: 0 }),
             None => {}
         }
     }
@@ -125,27 +131,22 @@ impl View {
         }
     }
 
-    fn start(&mut self, node: Option<NodeId>, from: Point, to: Point) {
+    fn start(&mut self, node: Option<NodeId>, from: Point, to: Point, sent: u8) {
         let way = (to.x - from.x).hypot(to.y - from.y);
         let takes = Duration::from_secs_f32((way / 3000.0).clamp(LEAST, MOST));
-        self.glides.all.push(Glide { node, from, to, since: Instant::now(), takes });
+        self.glides.all.push(Glide { node, from, to, since: Instant::now(), takes, sent });
     }
 
     /// Lets `f` scroll. What is to move smoothly goes back to where it was, and
     /// from there to the new place with the next frames.
     pub(super) fn scroll_how(&mut self, doc: &Document, how: ScrollBehavior, f: impl FnOnce(&mut View)) {
-        let before = (self.scroll, self.scrolls.clone(), self.scrolled.clone(), self.page_moved);
+        let page_moved = self.page_moved;
+        self.journal = Some(Vec::new());
         f(self);
-        let mut moved: Vec<Option<NodeId>> = Vec::new();
-        moved.extend(self.scrolls.keys().chain(before.1.keys()).copied().map(Some));
-        moved.sort_unstable();
-        moved.dedup();
-        moved.push(None);
-        for node in moved {
-            let from = match node {
-                Some(node) => before.1.get(&node).copied().unwrap_or_default(),
-                None => Point::new(before.0 .0, before.0 .1),
-            };
+        let mut moved = self.journal.take().unwrap_or_default();
+        // The page comes last.
+        moved.sort_unstable_by_key(|m| (m.0.is_none(), m.0));
+        for (node, from, told) in moved {
             let at = self.offset(node);
             if at == from {
                 continue;
@@ -167,13 +168,13 @@ impl View {
             // As if nothing had happened.
             match node {
                 Some(node) => drop(self.scroll_box(node, from)),
-                None => (self.scroll, self.page_moved) = (before.0, before.3),
+                None => (self.scroll, self.page_moved) = ((from.x, from.y), page_moved),
             }
-            if !before.2.contains(&node) {
+            if !told {
                 self.scrolled.retain(|n| *n != node);
             }
             if to != from {
-                self.start(node, from, to);
+                self.start(node, from, to, 0);
             }
         }
     }
@@ -207,8 +208,8 @@ impl View {
             }
             let at = self.offset(e.node);
             let to = self.snapped(e.node, e.from, at);
-            if (to.x - at.x).abs().max((to.y - at.y).abs()) > 0.5 {
-                self.start(e.node, at, to);
+            if e.sent < SENT && (to.x - at.x).abs().max((to.y - at.y).abs()) > 0.5 {
+                self.start(e.node, at, to, e.sent + 1);
             } else {
                 out.push(e.node);
             }
@@ -243,6 +244,9 @@ impl View {
                 self.glides.all.push(g);
             } else {
                 self.glides.moved(g.node, g.from, now);
+                if let Some(e) = self.glides.ends.iter_mut().find(|e| e.node == g.node) {
+                    e.sent = g.sent;
+                }
             }
         }
     }

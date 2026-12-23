@@ -347,7 +347,9 @@ impl PageSession<'_> {
 
     /// The user has just done something in it.
     pub(crate) fn touch(&mut self, now: Instant) {
-        self.services.borrow_mut().touched = Some(now);
+        let mut services = self.services.borrow_mut();
+        services.touched = Some(now);
+        services.acted = true;
     }
 
     /// The frame is far from what the user sees: no animations, and timers now

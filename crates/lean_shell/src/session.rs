@@ -135,6 +135,8 @@ pub struct SessionOptions {
     /// Pages that hear each other on `BroadcastChannel`s if they have the same
     /// origin. Options that are cloned for every page of a profile share it.
     pub group: BroadcastGroup,
+    /// Those of [`Navigation::refreshes`]. Set with the document.
+    pub refreshes: u32,
 }
 
 impl Default for SessionOptions {
@@ -148,6 +150,7 @@ impl Default for SessionOptions {
             image_patience: Duration::from_millis(100),
             script_cookies: None,
             group: BroadcastGroup::default(),
+            refreshes: 0,
         }
     }
 }
@@ -184,6 +187,9 @@ pub struct Navigation {
     /// When the user did what leads there, if that was just before. A page may
     /// start one download for each.
     pub touched: Option<Instant>,
+    /// How many pages in a row have led here by `<meta http-equiv=refresh>`,
+    /// without the user having done anything in them.
+    pub refreshes: u32,
 }
 
 impl Navigation {
@@ -473,6 +479,7 @@ impl Arrived {
     ) -> Result<Reply, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
+        options.refreshes = to.refreshes;
         if to.cache_mode != CacheMode::Default {
             options.load.cache_mode = to.cache_mode;
         }
@@ -1079,6 +1086,7 @@ impl<'a> PageSession<'a> {
             page_moved: false,
             glides: glide::Glides::new(visible),
             scrolled: Vec::new(),
+            journal: None,
             start: Default::default(),
             index: RefCell::default(),
             until: None,
@@ -1728,7 +1736,8 @@ impl<'a> PageSession<'a> {
             add(Some(now));
         }
         if self.visible && !self.parked && matches!(self.engine, Engine::Live(_)) {
-            add(self.view.borrow().glides.due());
+            // Once that has come it is for `animate`.
+            add(self.view.borrow().glides.due().filter(|t| *t > now));
         }
         add(self.plays_at());
         add(self.again_at(now));
@@ -2261,6 +2270,7 @@ impl<'a> PageSession<'a> {
             }
         }
         if m.overflowed {
+            self.look_again(&m);
             self.pending.all = true;
             self.pending.layout = true;
             self.pending.images = true;
@@ -2276,6 +2286,7 @@ impl<'a> PageSession<'a> {
         if m.records.is_empty() {
             return;
         }
+        self.look_again(&m);
         if !self.services.borrow().files.is_empty() {
             self.tidy_files();
         }

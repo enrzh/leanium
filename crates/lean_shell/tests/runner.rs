@@ -156,6 +156,7 @@ key c true false
 key ArrowLeft true false
 key d true false
 value aXdc text
+key Shift true false
 pointerdown true 125 108 0 true
 mousedown true 125 108 0 true
 mouseup true 125 108 0 true

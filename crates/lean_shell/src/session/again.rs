@@ -6,13 +6,19 @@
 //! without scripts has none of this, as the standard says of everything that
 //! happens by itself.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document};
 
-use super::{resolve_link, PageSession, Update};
+use lean_js::{MutationRecord, Mutations};
 
-/// A page that shows itself again and again gets this much time each.
+use super::{connected, resolve_link, PageSession, Update};
+
+/// So many pages may lead on at once until the user does something.
+const MANY: u32 = 10;
+/// Each of those after them, and a page that shows itself again and again, gets
+/// this much time.
 const SELF: Duration = Duration::from_secs(1);
 /// Nobody waits longer.
 const LONGEST: f64 = 1e8;
@@ -23,6 +29,8 @@ pub(super) enum Again {
     /// It is not here yet.
     #[default]
     Unknown,
+    /// It says nothing. A script may still have it say something.
+    Nothing,
     Never,
     At(Instant, Box<lean_style::Url>),
 }
@@ -77,7 +85,7 @@ impl PageSession<'_> {
     pub(super) fn again_at(&self, now: Instant) -> Option<Instant> {
         match &self.again {
             Again::Unknown => self.is_loaded().then_some(now),
-            Again::Never => None,
+            Again::Nothing | Again::Never => None,
             Again::At(at, _) => Some(*at),
         }
     }
@@ -85,7 +93,7 @@ impl PageSession<'_> {
     /// Counts from the moment the page is complete, and goes when it is time.
     pub(super) fn go_again(&mut self, now: Instant) {
         if matches!(self.again, Again::Unknown) && self.is_loaded() {
-            self.again = self.plan_again(now).unwrap_or(Again::Never);
+            self.again = self.plan_again(now);
         }
         if !matches!(&self.again, Again::At(at, _) if now >= *at) {
             return;
@@ -94,12 +102,47 @@ impl PageSession<'_> {
             let mut to = self.navigation(*url, None, None, false);
             // Nobody has clicked.
             to.touched = None;
+            to.refreshes = self.refreshes() + 1;
             self.updates.push(Update::Navigate { to, new_tab: false, replace: true });
         }
     }
 
-    fn plan_again(&self, now: Instant) -> Option<Again> {
-        let (seconds, href) = self.engine.doc(wanted)?;
+    fn refreshes(&self) -> u32 {
+        if self.services.borrow().acted { 0 } else { self.options.refreshes }
+    }
+
+    /// A script has changed something. In a page that says nothing yet, a new
+    /// element or attribute may.
+    pub(super) fn look_again(&mut self, m: &Mutations) {
+        if !matches!(self.again, Again::Nothing) {
+            return;
+        }
+        let new = m.overflowed || self.engine.doc(|d| {
+            let meta = |n| d.tag(n) == Some(a::META);
+            // Those inside of another new one are looked at with that.
+            let mut seen = HashSet::new();
+            m.records.iter().any(|r| match *r {
+                MutationRecord::ChildInserted { parent, child } => {
+                    let first = seen.insert(child) && !seen.contains(&parent);
+                    first && connected(d, child) && (meta(child) || d.descendants(child).any(meta))
+                }
+                MutationRecord::Attribute { element, .. } => meta(element) && connected(d, element),
+                _ => false,
+            })
+        });
+        if new {
+            self.again = Again::Unknown;
+        }
+    }
+
+    fn plan_again(&self, now: Instant) -> Again {
+        match self.engine.doc(wanted) {
+            Some((seconds, href)) => self.time_again(seconds, href, now).unwrap_or(Again::Never),
+            None => Again::Nothing,
+        }
+    }
+
+    fn time_again(&self, seconds: f64, href: Option<String>, now: Instant) -> Option<Again> {
         if self.sandboxed("allow-scripts") {
             return None;
         }
@@ -108,7 +151,7 @@ impl PageSession<'_> {
             None if matches!(self.page_url.scheme(), "http" | "https" | "file") => self.url.clone(),
             None => return None,
         };
-        let least = if url == self.url { SELF } else { Duration::ZERO };
+        let least = if url == self.url || self.refreshes() >= MANY { SELF } else { Duration::ZERO };
         Some(Again::At(now + Duration::from_secs_f64(seconds).max(least), Box::new(url)))
     }
 }

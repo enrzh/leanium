@@ -394,13 +394,21 @@ fn refresh_with_odd_values() {
         _ => html("", "x"),
     });
     let leads = |path: &str| visit(&w.client, &Navigation::to(format!("http://a.test/{path}")), |p| {
-        let (runs, _) = p.live(300);
-        (p.leaves().map(|n| n.url.to_string()), runs)
+        let (mut runs, _) = p.live(300);
+        let mut to = p.leaves();
+        // The machine may be busy.
+        for _ in 0..if path == "late" { 20 } else { 0 } {
+            if to.is_none() {
+                runs += p.live(200).0;
+                to = p.leaves();
+            }
+        }
+        (to.map(|n| n.url.to_string()), runs)
     });
     let (to, runs) = leads("long");
     assert!(to.is_none() && runs < 20, "{runs}");
     assert_eq!(leads("many").0.as_deref(), Some("http://a.test/first"));
-    println!("a meta that script inserts later: {:?}", leads("late").0);
+    assert_eq!(leads("late").0.as_deref(), Some("http://a.test/late2"), "one that a script inserts later");
 }
 
 /// Frames that lead each other on for ever do not keep the page around them busy.
@@ -445,18 +453,6 @@ fn a_hidden_page_that_refreshes() {
 }
 
 // ----- accesskey and Tab -----
-
-/// The window asks the page for keys only if it says that it wants some.
-#[test]
-#[ignore = "review33: `Listens::keys` leaves out `accesskey`, so the window keeps the key"]
-fn a_page_with_access_keys_wants_keys() {
-    let w = alone("<button accesskey=s onclick='document.title=1'>a</button>");
-    at(&w.client, |p| {
-        p.eval("0");
-        let told = p.updates.iter().any(|u| matches!(u, Update::Listens(l) if l.keys));
-        assert!(told, "the window scrolls instead of passing the key on");
-    });
-}
 
 /// Keys that a script makes do nothing, and those for one document reach no other.
 #[test]
@@ -544,7 +540,6 @@ fn tab_through_very_many() {
 
 /// Each radio button with a name of its own has the whole document looked at.
 #[test]
-#[ignore = "review33: the Tab key takes time with the square of the number of groups"]
 fn tab_through_many_radio_groups() {
     let make = |name: &str| format!("<div id=r></div><script>r.innerHTML = Array.from({{length: 2000}}, (_, i) => `<input type=radio {name}>`).join('')</script>");
     let (without, with) = (tab_time(&make("")), tab_time(&make("name=g${i}")));
@@ -555,7 +550,6 @@ fn tab_through_many_radio_groups() {
 
 /// Areas that are seen only from where another one is left: each way to snap leads on.
 #[test]
-#[ignore = "review33: two axes that depend on each other glide for ever, without `scrollend`"]
 fn places_to_snap_to_that_push_each_other() {
     // All assignments of the four corners to the two axes.
     let mut worst = (0, String::new());
@@ -635,7 +629,6 @@ fn scrolling_with_endless_sizes() {
 
 /// What the end of a scrolling costs until the next frame.
 #[test]
-#[ignore = "review33: `wake_at` asks for `run`, which cannot tell of the end"]
 fn waiting_for_the_end_costs_nothing() {
     let w = alone("<style>body{margin:0}#s{width:100px;height:100px;overflow:auto}</style><div id=s><p style='height:900px'></div><script>0</script>");
     at(&w.client, |p| {
@@ -661,7 +654,6 @@ fn waiting_for_the_end_costs_nothing() {
 
 /// A small change of a page costs the same if many elements in it are scrolled.
 #[test]
-#[ignore = "review33: `keep_offsets` looks at every box for each scrolled element after each layout"]
 fn a_change_with_many_scrolled_elements() {
     let w = alone("<style>.s{height:20px;width:50px;overflow:hidden}.s p{height:90px;margin:0}</style><div id=r></div><p id=t>0</p>
         <script>r.innerHTML = '<div class=s><p>x</p></div>'.repeat(1000) + '<b>x</b><i>y</i>'.repeat(5000)</script>");
@@ -711,17 +703,14 @@ fn pictures_out_of_sight_cost_nothing() {
             p.live(500);
             let (runs, frames) = p.live(500);
             println!("{how}: {runs} runs, {frames} frames");
-            if !["clipped", "opacity"].contains(&how) {
-                assert!(runs < 3 && frames < 3, "{how}: {runs} {frames}");
-                assert!(p.s.wake_at(Instant::now()).is_none(), "{how}");
-            }
+            assert!(runs < 3 && frames < 3, "{how}: {runs} {frames}");
+            assert!(p.s.wake_at(Instant::now()).is_none(), "{how}");
         });
     }
 }
 
 /// Small files of large pictures, shown small, in a page where something is enlarged.
 #[test]
-#[ignore = "review33: nothing limits the canvases of all moving pictures together"]
 fn many_large_pictures_have_a_limit() {
     let w = pictures(
         "<div id=r></div><div id=g style='width:1px;height:1px'>.</div>
@@ -753,5 +742,32 @@ fn very_many_pictures() {
         let runs = p.live(500);
         assert!(runs.0 < 3, "{runs:?}");
         println!("{} MB counted after all are gone", p.s.memory().total() >> 20);
+    });
+}
+
+/// What is done once for each change must not grow with the page.
+#[test]
+fn small_changes_of_a_large_page() {
+    let w = alone("<style>.s{height:20px;overflow:hidden}.s p{height:90px;margin:0}#o{height:50px;overflow:auto}</style><div id=o><p style='height:900px'></div><p id=t>0</p><div id=r></div>
+        <script>function fill(n) { r.innerHTML = '<div class=s><p>x</p></div>'.repeat(n / 100) + '<b>x</b>'.repeat(n); for (const e of document.querySelectorAll('.s')) e.scrollTop = 10 }</script>");
+    at(&w.client, |p| {
+        let mut time = |n: usize, what: &str| {
+            p.eval(&format!("fill({n}); 0"));
+            p.live(100);
+            let js = format!("(() => {{ const t0 = performance.now(); for (let i = 0; i < 300; i++) {{ {what} }} return performance.now() - t0 }})()");
+            (0..3).map(|_| p.eval(&js).parse::<f64>().unwrap()).fold(f64::MAX, f64::min)
+        };
+        let mut bad = false;
+        for (name, what) in [
+            ("scrolling an element", "o.scrollTop = i"),
+            ("smooth scrolling", "o.scrollTo({top: i, behavior: 'smooth'})"),
+            ("scrolling the page", "scrollTo(0, i)"),
+            ("inserting", "t.append(document.createElement('i'))"),
+        ] {
+            let (small, large) = (time(100, what), time(10_000, what));
+            println!("{name}: {small} ms with 100 elements, {large} ms with 10000");
+            bad |= large > small * 4.0 + 20.0;
+        }
+        assert!(!bad, "see above");
     });
 }

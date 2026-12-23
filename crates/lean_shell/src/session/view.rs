@@ -149,6 +149,9 @@ pub(crate) struct View {
     /// What was scrolled by script since the last frame, which fires `scroll`:
     /// elements, or `None` for the page.
     pub scrolled: Vec<Option<NodeId>>,
+    /// While that is of interest: what has been scrolled, where it was before,
+    /// and whether it was among `scrolled` by then.
+    pub(super) journal: Option<Vec<(Option<NodeId>, Point, bool)>>,
     /// Where the page begins: at the right for `vertical-rl`.
     pub start: Point,
     /// Finds boxes in the layout.
@@ -366,8 +369,9 @@ impl View {
     fn keep_offsets(&mut self) {
         let Some(layout) = self.layout.as_mut().filter(|_| !self.scrolls.is_empty()) else { return };
         let mut less = Vec::new();
+        let mut index = BoxIndex::default();
         for (node, at) in &mut self.scrolls {
-            if layout.node_rect(*node).is_none() {
+            if layout.node_rect_with(*node, &mut index).is_none() {
                 continue;
             }
             let old = std::mem::replace(at, layout.scroll_to(*node, *at));
@@ -396,12 +400,21 @@ impl View {
         self.generation += 1;
     }
 
+    fn note_scroll(&mut self, node: Option<NodeId>, from: Point) {
+        let known = |j: &Vec<(Option<NodeId>, Point, bool)>| j.iter().any(|e| e.0 == node);
+        if self.journal.as_ref().is_some_and(|j| !known(j)) {
+            let told = self.scrolled.contains(&node);
+            self.journal.get_or_insert_default().push((node, from, told));
+        }
+    }
+
     /// Scrolls the content of an element. Returns the offset it has now.
     pub fn scroll_box(&mut self, node: NodeId, to: Point) -> Point {
         let Some(layout) = &mut self.layout else { return Point::new(0.0, 0.0) };
         let old = self.scrolls.get(&node).copied().unwrap_or_default();
         let now = layout.scroll_to(node, to);
         if now != old {
+            self.note_scroll(Some(node), old);
             self.scrolls.insert(node, now);
             self.moved();
         }
@@ -553,6 +566,7 @@ impl Scrolls for View {
 
     fn scroll_page(&mut self, to: (f32, f32)) {
         if self.scroll != to {
+            self.note_scroll(None, Point::new(self.scroll.0, self.scroll.1));
             self.scroll = to;
             self.page_moved = true;
             if !self.scrolled.contains(&None) {

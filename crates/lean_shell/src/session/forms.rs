@@ -5,6 +5,8 @@
 //! `value` attribute, `checked` and `selected` say what is chosen, and the
 //! value of a `<textarea>` is its text.
 
+use std::collections::HashMap;
+
 use std::io::{self, Read};
 use std::rc::Rc;
 
@@ -188,7 +190,7 @@ pub(crate) fn chosen(doc: &Document, select: NodeId) -> Option<NodeId> {
 }
 
 /// The root of the tree a node is in: the document or a shadow root.
-fn tree_of(doc: &Document, node: NodeId) -> NodeId {
+pub(super) fn tree_of(doc: &Document, node: NodeId) -> NodeId {
     doc.containing_shadow_root(node).unwrap_or(doc.root())
 }
 
@@ -259,6 +261,30 @@ pub(crate) fn radio_group(doc: &Document, node: NodeId) -> Vec<NodeId> {
                 && form_of(doc, n) == form
         })
         .collect()
+}
+
+/// The groups of all radio buttons with a name in the tree that `root` stands for.
+pub(super) fn radio_groups(doc: &Document, root: NodeId) -> Vec<Vec<NodeId>> {
+    let mut out: Vec<Vec<NodeId>> = Vec::new();
+    let mut known: HashMap<(&str, Option<NodeId>), usize> = HashMap::new();
+    // Looking for an id goes through the whole tree.
+    let mut named: HashMap<&str, Option<NodeId>> = HashMap::new();
+    for n in doc.descendants(root) {
+        if input_type(doc, n).as_deref() != Some("radio") {
+            continue;
+        }
+        let Some(name) = doc.attr(n, a::NAME).filter(|n| !n.is_empty()) else { continue };
+        let form = match doc.attr_by_name(n, "form") {
+            Some(id) => *named.entry(id).or_insert_with(|| form_of(doc, n)),
+            None => form_of(doc, n),
+        };
+        let at = *known.entry((name, form)).or_insert_with(|| {
+            out.push(Vec::new());
+            out.len() - 1
+        });
+        out[at].push(n);
+    }
+    out
 }
 
 /// Names and values a form sends, after "constructing the entry list" of the

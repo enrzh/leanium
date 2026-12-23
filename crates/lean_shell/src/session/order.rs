@@ -26,6 +26,8 @@ struct Walk<'a> {
     path: HashSet<NodeId>,
     /// The radio buttons that stand for their groups, by each member.
     radios: HashMap<NodeId, NodeId>,
+    /// The trees whose radio buttons are in there.
+    grouped: HashSet<NodeId>,
 }
 
 /// Every element that the Tab key stops at, in its order, and `from`.
@@ -36,7 +38,7 @@ pub(super) fn tab_order(doc: &Document, rules: Rules) -> Vec<NodeId> {
         path.insert(n);
         at = owner(doc, n);
     }
-    let mut walk = Walk { doc, rules, path, radios: HashMap::new() };
+    let mut walk = Walk { doc, rules, path, radios: HashMap::new(), grouped: HashSet::new() };
     let mut out = Vec::new();
     // Scopes nest as deep as slots and hosts do, which may be very deep.
     let mut open = vec![walk.scope(doc.root()).into_iter()];
@@ -136,8 +138,9 @@ impl Walk<'_> {
         if forms::input_type(doc, node).as_deref() != Some("radio") {
             return true;
         }
-        if !self.radios.contains_key(&node) {
-            let group = forms::radio_group(doc, node);
+        let tree = forms::tree_of(doc, node);
+        let groups = if self.grouped.insert(tree) { forms::radio_groups(doc, tree) } else { Vec::new() };
+        for group in groups {
             let mut usable = group.iter().copied().filter(|&n| {
                 forms::tab_index(doc, n).is_some() && (self.rules.boxed)(n) && (self.rules.reachable)(n)
             });
@@ -145,7 +148,8 @@ impl Walk<'_> {
                 let checked = group.iter().copied().find(|&n| doc.attr(n, a::CHECKED).is_some());
                 checked.filter(|&n| usable.any(|u| u == n))
             });
-            let one = chosen.or_else(|| if self.rules.back { usable.last() } else { usable.next() }).unwrap_or(node);
+            let one = chosen.or_else(|| if self.rules.back { usable.last() } else { usable.next() });
+            let Some(one) = one else { continue };
             self.radios.extend(group.into_iter().map(|n| (n, one)));
         }
         self.radios.get(&node).is_none_or(|&one| one == node)

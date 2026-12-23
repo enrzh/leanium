@@ -218,6 +218,8 @@ pub(crate) struct Services {
     pub scrolled: Vec<Option<NodeId>>,
     /// When the user has last clicked or typed in the document.
     pub touched: Option<Instant>,
+    /// The user has done something in it at some time.
+    pub acted: bool,
     /// What scripts draw on, with all pictures of the page.
     pub canvases: SharedCanvases,
     /// The limit for its pictures.
@@ -434,6 +436,7 @@ impl Services {
             scrolls: HashMap::new(),
             scrolled: Vec::new(),
             touched: None,
+            acted: false,
         }
     }
 
