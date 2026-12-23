@@ -1379,3 +1379,46 @@ fn closing_leaves_time_for_last_words() {
         assert_eq!(*log.lock().unwrap(), ["/bye"], "busy: {busy}");
     }
 }
+
+/// However often the loop wakes, the page moves once per frame. Without
+/// frames, as in a window that nobody sees, it arrives all the same and wakes
+/// the loop only now and then.
+#[test]
+fn a_page_moves_once_per_frame() {
+    let mut t = Bench::new(1.0);
+    t.open("data:text/html,<body style='margin:0;height:9000px'>");
+    let before = t.b.ticks();
+    t.b.scroll_lines(0.0, 100.0, Instant::now());
+    let (mut frames, mut wakes) = (0, 0);
+    while t.b.moving() {
+        for _ in 0..20 {
+            t.b.update(Instant::now());
+            wakes += 1;
+        }
+        let now = Instant::now();
+        assert!(t.b.next_wakeup(now).is_none_or(|at| at > now + Duration::from_millis(20)) || !t.b.moving());
+        t.b.draw(&mut t.pixels, now);
+        t.b.frame_done(now, Instant::now(), Duration::from_millis(16));
+        assert!(t.b.next_wakeup(now).is_some_and(|at| at <= now) || !t.b.moving(), "the next frame is due");
+        frames += 1;
+        std::thread::sleep(Duration::from_millis(8));
+        assert!(frames < 1000);
+    }
+    let ticks = t.b.ticks() - before;
+    assert!(ticks <= frames + 1 && wakes >= 20 * ticks - 20, "{ticks} in {frames} frames, {wakes} wakes");
+    assert!(t.y() > 1000.0);
+
+    let before = t.b.ticks();
+    t.b.scroll_lines(0.0, -1000.0, Instant::now());
+    let (start, mut wakes) = (Instant::now(), 0);
+    while t.b.moving() {
+        t.b.update(Instant::now());
+        wakes += 1;
+        let now = Instant::now();
+        let at = t.b.next_wakeup(now).unwrap();
+        std::thread::sleep(at.saturating_duration_since(now));
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+    assert!(wakes < 100 && t.b.ticks() - before < 60, "{wakes} wakes");
+    assert_eq!(t.y(), 0.0);
+}
