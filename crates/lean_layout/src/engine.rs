@@ -438,6 +438,10 @@ impl<'a> Engine<'a> {
         if matches!(b.kind, Kind::Row | Kind::RowGroup) {
             e = Edges::default();
         }
+        let bars = crate::finish::gutter(self.t, id, st);
+        for (side, bar) in e.border.iter_mut().zip(bars) {
+            *side += bar;
+        }
         e
     }
 
@@ -458,10 +462,11 @@ impl<'a> Engine<'a> {
         Some(finite(v).max(0.0))
     }
 
-    /// Converts a `width` or `height` value to the border box.
-    fn border_box(st: &ComputedStyle, v: f32, edges: f32) -> f32 {
+    /// Converts a `width` or `height` value to the border box. Scrollbars take
+    /// their room, which is in the edges, from the content.
+    fn border_box(st: &ComputedStyle, v: f32, edges: f32, bars: f32) -> f32 {
         match st.layout.box_sizing {
-            BoxSizing::ContentBox => v + edges,
+            BoxSizing::ContentBox => (v + edges - bars).max(edges),
             BoxSizing::BorderBox => v.max(edges),
         }
     }
@@ -477,9 +482,10 @@ impl<'a> Engine<'a> {
     ) -> Option<f32> {
         match s {
             Dim::Auto | Dim::None => None,
-            Dim::Length(_) => self
-                .length(s, basis)
-                .map(|v| Self::border_box(self.st(id), v, e.x())),
+            Dim::Length(_) => self.length(s, basis).map(|v| {
+                let bars = crate::finish::gutter(self.t, id, self.st(id));
+                Self::border_box(self.st(id), v, e.x(), bars[1] + bars[3])
+            }),
             Dim::MinContent => Some(self.content_sizes(id).0),
             Dim::MaxContent => Some(self.content_sizes(id).1),
             Dim::FitContent => {
@@ -551,10 +557,11 @@ impl<'a> Engine<'a> {
             None if self.t.turns && self.crosses(id) => Some(self.window(id).1),
             _ => basis,
         };
+        let bars = crate::finish::gutter(self.t, id, st);
         let v = |s| {
             self.length(s, basis).map(|v| match whole {
                 true => v.max(e.y()),
-                false => Self::border_box(st, v, e.y()),
+                false => Self::border_box(st, v, e.y(), bars[0] + bars[2]),
             })
         };
         let max = v(&l.max_height).unwrap_or(f32::INFINITY);

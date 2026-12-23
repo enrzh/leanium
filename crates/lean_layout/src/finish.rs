@@ -368,7 +368,7 @@ impl Walk {
             // The text in fields is always cut off.
             if b.has(CLIP) || b.kind == Kind::Control {
                 if record && scrolls(st) && b.kind != Kind::Control {
-                    let (w, h) = content_size(&b, st, &scroll);
+                    let (w, h) = content_size(&b, st, &scroll, gutter(t, done.id, st));
                     let (x, y) = match turned_content(&b, styles) {
                         true => content_start(&b, st, &scroll),
                         false => (0.0, 0.0),
@@ -479,8 +479,48 @@ pub fn scrolls(st: &ComputedStyle) -> bool {
     moves(st.layout.overflow_x) || moves(st.layout.overflow_y)
 }
 
-/// The size of what a box scrolls, at least its padding box.
-fn content_size(b: &BoxRec, st: &ComputedStyle, inside: &Reach) -> (f32, f32) {
+/// The room for the scrollbars of a box, between its border and its padding:
+/// top, right, bottom, left.
+#[inline]
+pub fn gutter(t: &Tree, id: u32, st: &ComputedStyle) -> [f32; 4] {
+    if t.bars == 0.0 {
+        return [0.0; 4];
+    }
+    room_for_bars(t, id, st)
+}
+
+#[cold]
+fn room_for_bars(t: &Tree, id: u32, st: &ComputedStyle) -> [f32; 4] {
+    use lean_style::{Overflow, ScrollbarGutter, ScrollbarWidth};
+    let mut out = [0.0; 4];
+    let s = st.scroll();
+    let bar = match s.scrollbar_width {
+        ScrollbarWidth::Auto => t.bars,
+        ScrollbarWidth::Thin => (t.bars / 2.0).round(),
+        ScrollbarWidth::None => 0.0,
+    };
+    let b = t.b(id);
+    // Vertical lines get none.
+    let turned = Turn::around(st) != Turn::None || Turn::inside(st) != Turn::None;
+    let blocks = matches!(b.kind, Kind::Block | Kind::Flex | Kind::Cell);
+    if bar == 0.0 || !b.has(CLIP) || !scrolls(st) || turned || !blocks {
+        return out;
+    }
+    if st.layout.overflow_y == Overflow::Scroll || s.scrollbar_gutter != ScrollbarGutter::Auto {
+        out[1] = bar;
+    }
+    if s.scrollbar_gutter == ScrollbarGutter::BothEdges {
+        out[3] = bar;
+    }
+    if st.layout.overflow_x == Overflow::Scroll {
+        out[2] = bar;
+    }
+    out
+}
+
+/// The size of what a box scrolls, at least its padding box without the room
+/// for scrollbars.
+fn content_size(b: &BoxRec, st: &ComputedStyle, inside: &Reach, bars: [f32; 4]) -> (f32, f32) {
     let v = &st.visual;
     let along = |size: f32, reach: f32, edges: [f32; 2], padding: &lean_style::LengthPercentage| {
         let own = (size - edges[0] - edges[1]).max(0.0);
@@ -492,8 +532,14 @@ fn content_size(b: &BoxRec, st: &ComputedStyle, inside: &Reach) -> (f32, f32) {
         own.max(end)
     };
     let (x, y) = (
-        [v.border_left_width, v.border_right_width],
-        [v.border_top_width, v.border_bottom_width],
+        [
+            v.border_left_width + bars[3],
+            v.border_right_width + bars[1],
+        ],
+        [
+            v.border_top_width + bars[0],
+            v.border_bottom_width + bars[2],
+        ],
     );
     (
         along(b.w, inside.0[2], x, &st.layout.padding_right),

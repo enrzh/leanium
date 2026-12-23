@@ -258,7 +258,9 @@ impl<'a> Painter<'a> {
         let v = &self.st(f).visual;
         let p = self.st(f).padding();
         let px = |l: &LengthPercentage| l.to_px().unwrap_or(0.0);
-        (b.w - v.border_left_width - v.border_right_width - px(p.left) - px(p.right)).max(0.0)
+        let bars = crate::finish::gutter(self.t, f, self.st(f));
+        let edges = v.border_left_width + v.border_right_width + bars[1] + bars[3];
+        (b.w - edges - px(p.left) - px(p.right)).max(0.0)
     }
 
     fn rect(&self, id: u32, x: f32, y: f32) -> Rect {
@@ -706,7 +708,8 @@ impl<'a> Painter<'a> {
         }
         let (dx, dy) = t.offset_to(id, c);
         let (k, e) = (t.b(c), self.edges(c));
-        let all = |i: usize| e.border[i] + e.padding[i];
+        let bars = crate::finish::gutter(t, c, self.st(c));
+        let all = |i: usize| e.border[i] + e.padding[i] + bars[i];
         let st = self.st(id);
         let margin = st.margin();
         let m = |v: &LengthOrAuto| v.resolve(k.w).unwrap_or(0.0);

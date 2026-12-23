@@ -51,7 +51,7 @@ pub struct ElementBox {
 
 impl LayoutResult {
     /// The boxes of a node in the order of the tree.
-    fn boxes_of(&self, node: NodeId, index: &mut BoxIndex) -> Vec<u32> {
+    pub(crate) fn boxes_of(&self, node: NodeId, index: &mut BoxIndex) -> Vec<u32> {
         let key = node.index() as u32;
         let all = self.tree.boxes.iter().enumerate();
         let counts =

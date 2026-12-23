@@ -525,6 +525,11 @@ impl<'a> Engine<'a> {
         let (l, r) = (&*st.layout, &*st.rare);
         let e = self.edges(id, w.unwrap_or(0.0));
         let content_box = l.box_sizing == BoxSizing::ContentBox;
+        // Scrollbars take their room, which is in the edges, from the content.
+        let bars = match content_box {
+            true => crate::finish::gutter(self.t, id, st),
+            false => [0.0; 4],
+        };
         // Keywords become lengths; intrinsic sizes include the edges.
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
@@ -541,7 +546,7 @@ impl<'a> Engine<'a> {
         let mut width = |s: &Dim| match s {
             Dim::Length(v) => match length(v, w) {
                 (true, v) => Dimension::percent(v.max(0.0)),
-                (false, v) => Dimension::length(v.max(0.0)),
+                (false, v) => Dimension::length((v - bars[1] - bars[3]).max(0.0)),
             },
             Dim::Stretch => Dimension::stretch(),
             s => keyword(s).map_or(Dimension::auto(), Dimension::length),
@@ -557,7 +562,9 @@ impl<'a> Engine<'a> {
             s => limit(width(s), s),
         });
         let height = |s: &Dim| match s {
-            Dim::Length(LengthPercentage::Px(v)) => Some((false, finite(*v).max(0.0))),
+            Dim::Length(LengthPercentage::Px(v)) => {
+                Some((false, (finite(*v) - bars[0] - bars[2]).max(0.0)))
+            }
             Dim::Length(LengthPercentage::Percent(v)) => Some((true, finite(*v).max(0.0))),
             Dim::Length(v) => h.map(|h| (false, finite(v.resolve(h)).max(0.0))),
             _ => None,

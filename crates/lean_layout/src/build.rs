@@ -355,7 +355,10 @@ impl<'a> Builder<'a> {
             map,
             images,
             quirks: doc.quirks_mode() == lean_dom::QuirksMode::Quirks,
-            tree: Tree::default(),
+            tree: Tree {
+                bars: map.scrollbar_room(),
+                ..Tree::default()
+            },
             styles: Vec::new(),
             facts: Vec::new(),
             derived: HashMap::new(),

@@ -421,6 +421,8 @@ struct Live {
     states: ElementStates,
     /// Changes the top layer, if there is one.
     raises: Option<Random>,
+    /// For scrollbars.
+    room: f32,
 }
 
 /// Effects on whole boxes. Only some seeds have them, so that the documents
@@ -467,7 +469,8 @@ impl Live {
     fn new(html: &str) -> Self {
         // Some depend on the window; the others are as they were.
         let doc = with_shadow_trees(html);
-        let cx = lean_style::StyleContext::new(800.0, 600.0);
+        let mut cx = lean_style::StyleContext::new(800.0, 600.0);
+        cx.scrollbar_room = room(html);
         let sheets = lean_style::collect_sheets(&doc, &cx);
         let mut scoped = lean_style::ScopedSheets::new();
         scoped.collect(&doc, &cx, None);
@@ -484,6 +487,7 @@ impl Live {
             stops: None,
             states: ElementStates::default(),
             raises: None,
+            room: room(html),
         }
     }
 
@@ -572,7 +576,8 @@ impl Live {
             });
         }
         self.doc.take_slot_changes();
-        let cx = lean_style::StyleContext::new(self.size.width, self.size.height);
+        let mut cx = lean_style::StyleContext::new(self.size.width, self.size.height);
+        cx.scrollbar_room = self.room;
         if !self.scoped.fits(&cx) {
             self.scoped.collect(&self.doc, &cx, None);
         }
@@ -911,6 +916,19 @@ const BACKDROPS: &str = "<style>[style*=green]::backdrop{background:red;inset:10
     [style*=opacity]::backdrop{display:none} b::backdrop{position:absolute;border:3px solid} \
     li:popover-open{display:list-item} [style*=float]{position:absolute}</style>";
 
+/// For documents with scrollbars that take room.
+const BARS: &str = "<style>div{overflow:scroll} [style*=float]{overflow:auto;scrollbar-gutter:stable} \
+    li{overflow:hidden scroll;scrollbar-width:thin} [style*=flex]{overflow:hidden;scrollbar-gutter:stable both-edges}\
+    </style>";
+
+fn room(html: &str) -> f32 {
+    if html.contains(BARS) {
+        14.5
+    } else {
+        0.0
+    }
+}
+
 /// Rules that refer to the window, for some of those where it changes.
 fn sized(seed: u64) -> &'static str {
     if FOUND.contains(&seed) || FOUND_LATER.contains(&seed) {
@@ -989,10 +1007,12 @@ fn random_updates(interrupted: bool) {
                 ""
             };
             let raises = seed % 4 == 2 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
+            let bars = seed % 4 == 0 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let mut live = Live::new(&format!(
-                "{doctype}{sheet}{counters}{}{}<body>{html}",
+                "{doctype}{sheet}{counters}{}{}{}<body>{html}",
                 sized(seed),
-                if raises { BACKDROPS } else { "" }
+                if raises { BACKDROPS } else { "" },
+                if bars { BARS } else { "" }
             ));
             live.raises = raises.then_some(Random(start ^ 0x7095));
             live.stops = interrupted.then_some(Random(start ^ 0x5709));

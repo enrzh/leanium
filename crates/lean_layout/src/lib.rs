@@ -45,6 +45,9 @@ mod paint_box;
 mod places;
 #[cfg(test)]
 mod random;
+mod scroll;
+#[cfg(test)]
+mod scroll_tests;
 mod skip;
 mod slices;
 mod table;

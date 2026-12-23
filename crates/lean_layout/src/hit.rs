@@ -475,22 +475,24 @@ impl LayoutResult {
 
     // ----- scrolling -----
 
-    fn scroller(&self, id: u32) -> Option<&Scroller> {
+    pub(crate) fn scroller(&self, id: u32) -> Option<&Scroller> {
         let all = &self.tree.scrollers;
         let i = all.binary_search_by_key(&id, |s| s.id).ok()?;
         all.get(i)
     }
 
-    /// The padding box of a scroller, relative to its corner.
-    fn port(&self, id: u32) -> Rect {
+    /// The padding box of a scroller without the room for scrollbars,
+    /// relative to its corner.
+    pub(crate) fn port(&self, id: u32) -> Rect {
         let b = self.tree.b(id);
         let v = &self.styles[b.style as usize].visual;
-        let (x, y) = (v.border_left_width, v.border_top_width);
+        let bars = crate::finish::gutter(&self.tree, id, &self.styles[b.style as usize]);
+        let (x, y) = (v.border_left_width + bars[3], v.border_top_width + bars[0]);
         Rect::new(
             x,
             y,
-            (b.w - x - v.border_right_width).max(0.0),
-            (b.h - y - v.border_bottom_width).max(0.0),
+            (b.w - x - v.border_right_width - bars[1]).max(0.0),
+            (b.h - y - v.border_bottom_width - bars[2]).max(0.0),
         )
     }
 

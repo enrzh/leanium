@@ -382,6 +382,8 @@ pub struct Tree {
     /// one.
     pub loose: PageVec<u32>,
     pub skips: Skips,
+    /// How much room scrollbars take; 0 if they lie over the content.
+    pub bars: f32,
     /// The top layer, topmost last.
     pub tops: Vec<Top>,
 }

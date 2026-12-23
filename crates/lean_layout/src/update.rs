@@ -489,6 +489,9 @@ impl<'a> Update<'a> {
         if self.r.flat != self.map.is_flat() {
             return Err("first shadow tree");
         }
+        if self.r.tree.bars != self.map.scrollbar_room() {
+            return Err("other scrollbars");
+        }
         if self.b(0).kind == Kind::Flex {
             return Err("vertical page");
         }
@@ -1836,6 +1839,10 @@ impl<'a> Update<'a> {
             if let Some(c) = self.r.tree.collapsed_border(p) {
                 e.border = c.width;
             }
+        }
+        let bars = finish::gutter(&self.r.tree, p, st);
+        for (side, bar) in e.border.iter_mut().zip(bars) {
+            *side += bar;
         }
         // Only relative offsets in percent look at the height, and those are
         // sorted out elsewhere.
