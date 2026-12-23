@@ -930,11 +930,15 @@
     if (url !== null && begins(url, 'file:') && !begins(href, 'file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
     }
+    const asked = internals.navigation;
+    if (asked !== undefined && url !== null
+      && !asked.ask(kind === 1 ? 'replace' : 'push', url, { same: here, hash: here })) return;
     if (here) {
       const old = href;
+      const from = steps.list[steps.at];
       moveTo(url);
-      historyState = null;
-      native.historyPush(url, kind === 1, [null, []]);
+      enter(url, kind === 1, null, asked?.state());
+      asked?.entered(kind === 1 ? 'replace' : 'push', from);
       setTimeout(() => dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: url }), true), 0);
       return;
     }
@@ -943,6 +947,8 @@
     }
   };
   const reload = () => {
+    const asked = internals.navigation;
+    if (asked !== undefined && !asked.ask('reload', href)) return;
     if (!native.navigate(ownFrame, href, 2)) native.log(3, `navigation from script is not supported yet: ${href}`);
   };
   section('Location', () => {
@@ -985,11 +991,48 @@
   defineProperty(document, 'location', fixedLocation);
 
   let historyState = null;
-  // The host went to another entry of this document.
-  const restored = (state, url) => {
-    const old = href;
-    moveTo(url);
+  // The entries of this document as `navigation` shows them: their number, URL
+  // and a state of its own. The first has the URL that the document came with.
+  let steps;
+  const forgetSteps = () => { steps = { first: startUrl, list: [{ n: 0, url: null, state: undefined }], at: 0, last: 0 }; };
+  forgetSteps();
+  // There is another entry with what `history.state` is now, or instead of this
+  // one.
+  const enter = (url, replace, state, own) => {
+    const { list } = steps;
+    const entry = { n: ++steps.last, url, state: own };
+    if (replace) {
+      entry.key = list[steps.at].key;
+    } else {
+      list.length = ++steps.at;
+      if (steps.at === 100) {
+        list.shift();
+        steps.at--;
+      }
+    }
+    list[steps.at] = entry;
     historyState = state;
+    native.historyPush(url, replace, work().pack([state, entry.n], []).plain);
+  };
+  // The host went to another entry of this document.
+  const restored = (packed, url) => {
+    const old = href;
+    const n = packed === null ? 0 : packed[1];
+    const { list } = steps;
+    let at = 0;
+    while (at < list.length && list[at].n !== n) at++;
+    const from = list[steps.at];
+    if (at < list.length) {
+      if (internals.navigation !== undefined && at !== steps.at) internals.navigation.travel(list[at]);
+      steps.at = at;
+    } else {
+      // Older than all that are known here.
+      steps.list = [{ n, url, state: undefined }];
+      steps.at = 0;
+    }
+    moveTo(url);
+    const state = historyState = packed === null ? null : packed[0];
+    if (from !== steps.list[steps.at]) internals.navigation?.entered('traverse', from);
     dispatch(window, new (the('PopStateEvent'))('popstate', { state }), true);
     if (href !== old && href.split('#')[0] === old.split('#')[0]) {
       dispatch(window, new (the('HashChangeEvent'))('hashchange', { oldURL: old, newURL: href }), true);
@@ -1005,16 +1048,24 @@
       get state() { return historyState; }
       scrollRestoration = 'auto';
       #change(state, url, replace) {
-        const { clone, pack } = work();
+        const { clone } = work();
         const copy = clone(state, []).data;
-        if (url !== undefined && url !== null) {
-          const to = native.resolve(`${url}`);
-          if (to === null || !moveTo(to)) {
-            throw new DOMException('the document cannot have this URL', 'SecurityError');
-          }
+        const to = url === undefined || url === null ? href : native.resolve(`${url}`);
+        const type = replace ? 'replace' : 'push';
+        const asked = internals.navigation;
+        const old = href;
+        if (to === null || (to !== old && !moveTo(to))) {
+          throw new DOMException('the document cannot have this URL', 'SecurityError');
         }
-        historyState = copy;
-        native.historyPush(href, replace, pack(copy, []).plain);
+        const from = steps.list[steps.at];
+        if (asked !== undefined) {
+          // Now that it is known that the document may have the URL.
+          moveTo(old);
+          if (!asked.ask(type, to, { same: true })) return;
+          moveTo(to);
+        }
+        enter(to, replace, copy, asked?.state());
+        asked?.entered(type, from);
       }
       pushState(state, title, url) { this.#change(state, url, false); this.#length++; }
       replaceState(state, title, url) { this.#change(state, url, true); }
@@ -1051,7 +1102,7 @@
       get doNotTrack() { return null; }
       get plugins() { return asList('PluginArray', []); }
       get mimeTypes() { return asList('MimeTypeArray', []); }
-      get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
+      get userActivation() { the('UserActivation'); return values.userActivation; }
       get pdfViewerEnabled() { return false; }
       javaEnabled() { return false; }
       get clipboard() { the('Clipboard'); return internals.clipboard(); }

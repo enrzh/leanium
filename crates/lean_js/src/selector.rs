@@ -4,7 +4,7 @@
 //! attribute selectors (all operators, `i`/`s` flags), the combinators
 //! descendant, `>`, `+` and `~`, the structural pseudo-classes, `:not()`,
 //! `:is()`, `:where()`, `:has()` and the states of form controls that show in
-//! attributes. States that need a user, such as `:hover`, never match, nor do
+//! attributes. States that nothing here knows, such as `:visited`, never match, nor do
 //! pseudo-elements. Names are those of the style engine, which
 //! `tests/selectors.rs` checks. Anything else is a parse error, which script
 //! sees as a `SyntaxError`.
@@ -108,7 +108,7 @@ enum Simple {
 
 /// Pseudo-classes that are known, but that nothing here has.
 const NEVER: &[&str] = &[
-    "hover", "active", "focus-visible", "visited", "target", "target-within", "indeterminate",
+    "visited", "target", "target-within", "indeterminate",
     "default", "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range",
     "read-only", "read-write", "autofill", "-webkit-autofill", "fullscreen",
     "-webkit-full-screen", "picture-in-picture", "local-link", "blank", "active-view-transition",
@@ -156,6 +156,9 @@ enum LiveState {
     Popover,
     Focus,
     FocusWithin,
+    FocusVisible,
+    Hover,
+    Active,
     Playing,
     Paused,
 }
@@ -446,6 +449,9 @@ impl Parser<'_, '_> {
             "paused" => Simple::Live(LiveState::Paused, self.live.clone()),
             "focus" => Simple::Live(LiveState::Focus, self.live.clone()),
             "focus-within" => Simple::Live(LiveState::FocusWithin, self.live.clone()),
+            "focus-visible" => Simple::Live(LiveState::FocusVisible, self.live.clone()),
+            "hover" => Simple::Live(LiveState::Hover, self.live.clone()),
+            "active" => Simple::Live(LiveState::Active, self.live.clone()),
             "open" => Simple::Open,
             "has-slotted" => Simple::HasSlotted,
             "heading" => Simple::Heading(Vec::new()),
@@ -1411,6 +1417,9 @@ fn matches_compound(simples: &[Simple], cx: &Place, el: NodeId) -> bool {
             LiveState::Popover => live.is_popover(el),
             LiveState::Focus => live.focused() == Some(el),
             LiveState::FocusWithin => live.has_focus_within(doc, el),
+            LiveState::FocusVisible => live.has_visible_focus(el),
+            LiveState::Hover => live.is_hovered(doc, el),
+            LiveState::Active => live.is_active(doc, el),
             LiveState::Playing => is_media(doc, el) && live.is_playing(el),
             LiveState::Paused => is_media(doc, el) && !live.is_playing(el),
         },

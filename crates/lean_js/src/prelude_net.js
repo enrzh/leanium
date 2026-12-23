@@ -1024,9 +1024,9 @@
         if (content.type && !this.#headers.has('content-type')) this.#headers.set('content-type', content.type);
       }
       static {
-        internals.received = (status, url, headers, bytes, type, redirected) =>
+        internals.received = (status, url, headers, bytes, type, redirected, text) =>
           new Response(noBody.includes(status) ? { bytes: null, type: null } : isA('ReadableStream', bytes) ? { stream: bytes, type: null } : { bytes, type: null }, null, only,
-            { status, url, type, redirected, headers: internals.freeze(headers), statusText: /^(data|blob):/.test(url) && status === 200 ? 'OK' : '' });
+            { status, url, type, redirected, headers: internals.freeze(headers), statusText: text ?? (/^(data|blob):/.test(url) && status === 200 ? 'OK' : '') });
       }
       get status() { return this.#status; }
       get statusText() { return this.#statusText; }

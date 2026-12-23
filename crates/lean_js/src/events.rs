@@ -412,7 +412,23 @@ pub(crate) struct Live {
     focused: Cell<Option<NodeId>>,
     /// Audio and video that is not paused. The prelude holds them meanwhile.
     playing: RefCell<Vec<NodeId>>,
+    /// The element under the pointer, and the one it presses.
+    hovered: Cell<Option<NodeId>>,
+    active: Cell<Option<NodeId>>,
+    /// The user has pointed at something since the last key.
+    pointing: Cell<bool>,
+    /// The focus shows: `:focus-visible`.
+    visible: Cell<bool>,
+    /// When the user last did something on the page, see
+    /// [`JsRuntime::user_activated`].
+    activated: Cell<Option<f64>>,
+    /// Fonts are loading, see [`JsRuntime::set_fonts_loading`].
+    pub fonts: Cell<bool>,
 }
+
+/// How long after the user has done something a page may do what only the user
+/// may ask for, in milliseconds.
+const ACTIVATION: f64 = 5000.0;
 
 impl Live {
     pub fn is_playing(&self, element: NodeId) -> bool {
@@ -440,13 +456,60 @@ impl Live {
     }
 
     pub fn has_focus_within(&self, doc: &Document, element: NodeId) -> bool {
-        std::iter::successors(self.focused.get(), |&n| parent(doc, n)).any(|n| n == element)
+        is_within(doc, self.focused.get(), element)
+    }
+
+    pub fn has_visible_focus(&self, element: NodeId) -> bool {
+        self.focused.get() == Some(element) && self.visible.get()
+    }
+
+    pub fn is_hovered(&self, doc: &Document, element: NodeId) -> bool {
+        is_within(doc, self.hovered.get(), element)
+    }
+
+    pub fn is_active(&self, doc: &Document, element: NodeId) -> bool {
+        is_within(doc, self.active.get(), element)
+    }
+
+    /// The user has done something at this time.
+    pub fn activate(&self, now: f64) {
+        self.activated.set(Some(now));
+    }
+
+    /// Whether the user has ever done something, and whether just now.
+    fn activation(&self, now: f64) -> (bool, bool) {
+        let at = self.activated.get();
+        (at.is_some(), at.is_some_and(|at| now - at < ACTIVATION))
     }
 
     pub fn clear(&self) {
         self.top.borrow_mut().clear();
         self.playing.borrow_mut().clear();
         self.focused.set(None);
+        self.hovered.set(None);
+        self.active.set(None);
+        self.activated.set(None);
+        self.fonts.set(false);
+    }
+}
+
+/// Whether a node, if there is one, is an element or in it.
+fn is_within(doc: &Document, node: Option<NodeId>, element: NodeId) -> bool {
+    std::iter::successors(node, |&n| parent(doc, n)).any(|n| n == element)
+}
+
+/// Whether an element takes text, so that the focus always shows there.
+fn takes_text(doc: &Document, element: NodeId) -> bool {
+    let attribute = |name| doc.atom(name).and_then(|name| doc.attr(element, name));
+    match doc.tag_name(element) {
+        Some("textarea") => true,
+        Some("input") => !attribute("type").is_some_and(|kind| {
+            const OTHERS: [&str; 9] = [
+                "button", "checkbox", "color", "file", "image", "radio", "range", "reset", "submit",
+            ];
+            OTHERS.iter().any(|o| kind.eq_ignore_ascii_case(o))
+        }),
+        _ => attribute("contenteditable").is_some_and(|v| !v.eq_ignore_ascii_case("false")),
     }
 }
 
@@ -458,8 +521,10 @@ impl State {
         let root = self.doc.root();
         let doc = &self.doc;
         let is_gone = |n: NodeId| doc.composed_root_node(n) != root;
-        if live.focused.get().is_some_and(is_gone) {
-            live.focused.set(None);
+        for held in [&live.focused, &live.hovered, &live.active] {
+            if held.get().is_some_and(is_gone) {
+                held.set(None);
+            }
         }
         let gone: Vec<_> = live.top().into_iter().filter(|e| is_gone(e.0)).collect();
         for (element, _) in gone {
@@ -470,7 +535,8 @@ impl State {
     /// Whether [`State::sweep_live`] has anything to look for.
     #[inline]
     pub fn has_live(&self) -> bool {
-        self.live.focused.get().is_some() || !self.live.top.borrow().is_empty()
+        let held = [&self.live.focused, &self.live.hovered, &self.live.active];
+        held.iter().any(|n| n.get().is_some()) || !self.live.top.borrow().is_empty()
     }
 
     fn set_top(&mut self, element: NodeId, kind: Option<TopLayerKind>) {
@@ -539,7 +605,7 @@ pub(crate) enum Arg<'a> {
 }
 
 impl Arg<'_> {
-    fn node(node: Option<NodeId>) -> Self {
+    pub fn node(node: Option<NodeId>) -> Self {
         node.map_or(Arg::Nothing, Arg::Node)
     }
 
@@ -637,6 +703,9 @@ pub(crate) enum Call {
     MediaControl = 10,
     SessionAction = 11,
     Bootstrap = 12,
+    Fonts = 13,
+    Navigate = 14,
+    FormControl = 15,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -815,6 +884,15 @@ impl JsRuntime {
     /// listens. What the browser does by itself afterwards is up to the host.
     pub fn dispatch(&mut self, target: EventTarget, event: &TrustedEvent) -> EventOutcome {
         self.announce();
+        if let EventData::Key(key) = &event.data {
+            if event.name == "keydown" {
+                self.live().pointing.set(false);
+                // This key is there to leave things.
+                if key.key != "Escape" {
+                    self.user_activated();
+                }
+            }
+        }
         let transfer = event.data.transfer();
         if !self.is_heard(target, &event.name) {
             return EventOutcome {
@@ -878,6 +956,7 @@ impl JsRuntime {
     pub fn pointer(&mut self, input: &PointerInput) -> PointerOutcome {
         let id = input.pointer.id;
         let hit = input.target.filter(|&n| self.is_connected(n));
+        self.note_pointer(input, hit);
         self.settle_capture(input);
         let target = self.with_pointer(id, |p| p.capture).or(hit);
         let mut outcome = PointerOutcome {
@@ -954,6 +1033,69 @@ impl JsRuntime {
             self.shared().pointers.borrow_mut().0.remove(&id);
         }
         outcome
+    }
+
+    fn live(&self) -> std::rc::Rc<Live> {
+        self.shared().state.borrow().live.clone()
+    }
+
+    /// For `:hover`, `:active` and what the user has done.
+    fn note_pointer(&mut self, input: &PointerInput, hit: Option<NodeId>) {
+        let touch = input.pointer.kind == PointerKind::Touch;
+        let live = self.live();
+        match input.action {
+            PointerAction::Move => live.hovered.set(hit),
+            PointerAction::Down => {
+                live.hovered.set(hit);
+                live.pointing.set(true);
+                if input.mouse.button == 0 {
+                    live.active.set(hit);
+                }
+                if input.pointer.kind == PointerKind::Mouse {
+                    self.user_activated();
+                }
+            }
+            PointerAction::Up => {
+                live.hovered.set(hit.filter(|_| !touch));
+                live.active.set(None);
+                if input.pointer.kind != PointerKind::Mouse {
+                    self.user_activated();
+                }
+            }
+            PointerAction::Cancel | PointerAction::Leave => {
+                live.hovered.set(None);
+                live.active.set(None);
+            }
+        }
+    }
+
+    /// What `:hover` and `:active` match in `matches()` and `querySelector()`:
+    /// the elements under the pointer and under the finger or button that is
+    /// down, with all that they are in. [`JsRuntime::pointer`] and
+    /// [`JsRuntime::dispatch`] of `keydown` note all of that by themselves;
+    /// this is for hosts that only call them if the page listens.
+    pub fn set_pointed(&mut self, hovered: Option<NodeId>, active: Option<NodeId>) {
+        let live = self.live();
+        if active.is_some() {
+            live.pointing.set(true);
+        }
+        live.hovered.set(hovered.filter(|&n| self.is_connected(n)));
+        live.active.set(active.filter(|&n| self.is_connected(n)));
+    }
+
+    /// The user has clicked, touched or pressed a key on this document, for
+    /// `navigator.userActivation`: it counts for the documents it is in too,
+    /// and for those of its origin inside of it. Documents in other runtimes
+    /// need a call of their own.
+    pub fn user_activated(&mut self) {
+        let now = self.now();
+        crate::frames::activate(&self.frames(), self.shared(), now);
+    }
+
+    /// Whether the user has done something here within the last five seconds:
+    /// `navigator.userActivation.isActive`.
+    pub fn is_user_activated(&self) -> bool {
+        self.live().activation(self.now()).1
     }
 
     fn with_pointer<R>(&self, id: i32, f: impl FnOnce(&mut Pointer) -> R) -> R {
@@ -1227,6 +1369,10 @@ fn listened(scope: Scope, args: Args, _rv: Ret) {
     let all = &mut *ffi::shared(scope).heap.listened.borrow_mut();
     // More than there are types: script makes them up.
     if all.len() < 4096 || all.contains_key(&name) {
+        // `scrollend` follows from `scroll`, see `prelude_end.js`.
+        if name == "scrollend" {
+            all.entry("scroll".into()).or_default();
+        }
         *all.entry(name).or_default() |= active;
     }
 }
@@ -1311,8 +1457,100 @@ fn focused(scope: Scope, args: Args, mut rv: Ret) {
     let node = node_arg(scope, args.get(1));
     let state = &mut *shared.state.borrow_mut();
     if state.live.focused.replace(node) != node {
+        let live = &state.live;
+        let shows = node.is_some_and(|n| !live.pointing.get() || takes_text(&state.doc, n));
+        live.visible.set(shows);
         shared.host.borrow_mut().focus_changed(&state.view(), node);
     }
+}
+
+/// `activation(0)`: what the user has done: nothing (0), something (1), or
+/// something just now (2).
+fn activation(scope: Scope, _args: Args, mut rv: Ret) {
+    let shared = ffi::shared(scope);
+    let now = shared.now();
+    let (ever, just) = shared.state.borrow().live.activation(now);
+    rv.set_int32(i32::from(ever) + i32::from(just));
+}
+
+/// `fontsLoading(0)`
+fn fonts_loading(scope: Scope, _args: Args, mut rv: Ret) {
+    rv.set_bool(ffi::shared(scope).state.borrow().live.fonts.get());
+}
+
+/// `form.name`: the control of a form with that name or id, or a list of them.
+/// Only looks at names that nothing else has. The prelude makes the object;
+/// this finds out whether there is something to make.
+pub(crate) fn form_control(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) -> v8::Intercepted {
+    crate::frames::about(scope, args.holder(), v8::Intercepted::kNo, |scope| {
+        let holder = args.holder();
+        if !has_control(scope, holder, name) {
+            return v8::Intercepted::kNo;
+        }
+        let hook = ffi::shared(scope).state.borrow().hooks.host.clone();
+        let Some(hook) = hook else {
+            return v8::Intercepted::kNo;
+        };
+        let call = v8::Integer::new(scope, Call::FormControl as i32).into();
+        let this = v8::undefined(scope).into();
+        let hook = v8::Local::new(scope, &hook);
+        match hook.call(scope, this, &[call, holder.into(), name.into()]) {
+            Some(value) if !value.is_undefined() => {
+                rv.set(value);
+                v8::Intercepted::kYes
+            }
+            Some(_) => v8::Intercepted::kNo,
+            None => v8::Intercepted::kYes,
+        }
+    })
+}
+
+/// `name in form`
+pub(crate) fn form_control_query(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Integer>,
+) -> v8::Intercepted {
+    crate::frames::about(scope, args.holder(), v8::Intercepted::kNo, |scope| {
+        if !has_control(scope, args.holder(), name) {
+            return v8::Intercepted::kNo;
+        }
+        // Not read-only: the page may put something else there.
+        rv.set_int32(v8::PropertyAttribute::DONT_ENUM.as_u32() as i32);
+        v8::Intercepted::kYes
+    })
+}
+
+/// Whether something in the form has the name or the id.
+fn has_control(
+    scope: &mut v8::PinScope,
+    form: v8::Local<v8::Object>,
+    name: v8::Local<v8::Name>,
+) -> bool {
+    let Some(form) = ffi::wrapper_node(form) else {
+        return false;
+    };
+    let Ok(name) = v8::Local::<v8::String>::try_from(name) else {
+        return false;
+    };
+    if name.length() == 0 {
+        return false;
+    }
+    let name = name.to_rust_string_lossy(scope);
+    let state = ffi::shared(scope).state.borrow();
+    let doc = &state.doc;
+    if !doc.is_element(form) {
+        return false;
+    }
+    let is = |n: NodeId, attribute| doc.attr(n, attribute) == Some(name.as_str());
+    let mut inside = doc.descendants(form);
+    inside.any(|n| is(n, lean_dom::atoms::NAME) || is(n, lean_dom::atoms::ID))
 }
 
 /// `playing(element, on)`: whether an `<audio>` or `<video>` is not paused.
@@ -1335,4 +1573,6 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
     add_native(s, natives, "topLayer", top_layer);
     add_native(s, natives, "setTop", set_top);
     add_native(s, natives, "focused", focused);
+    add_native(s, natives, "activation", activation);
+    add_native(s, natives, "fontsLoading", fonts_loading);
 }

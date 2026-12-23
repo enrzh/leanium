@@ -960,6 +960,25 @@ fn owner(
     all.values().find(|s| has(s)).cloned()
 }
 
+/// The user has done something in a document: see
+/// [`JsRuntime::user_activated`](crate::JsRuntime::user_activated).
+pub(crate) fn activate(frames: &Frames, shared: &Shared, now: f64) {
+    let below = frames.below(shared.place.id);
+    let mut above = Vec::new();
+    let mut id = shared.place.id;
+    while id != 0 {
+        let Some(frame) = frames.get(id) else { break };
+        id = frame.place.parent;
+        above.push(id);
+    }
+    for other in frames.list(false) {
+        let id = other.place.id;
+        if above.contains(&id) || (below.contains(&id) && other.same_origin(shared)) {
+            other.state.borrow().live.activate(now);
+        }
+    }
+}
+
 /// The document of this origin that a node of another frame is in.
 pub(crate) fn node_elsewhere(
     scope: &v8::PinScope,

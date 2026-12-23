@@ -1066,7 +1066,7 @@
       async databases() {
         const list = lent.idbNames(0);
         const out = [];
-        for (let i = 0; i < list.length; i += 2) out.push({ name: list[i], version: list[i + 1] });
+        for (let i = 0; i < list.length; i += 2) if (list[i] !== internals.cacheName) out.push({ name: list[i], version: list[i + 1] });
         return out;
       }
       cmp(a, b) {

@@ -3193,9 +3193,36 @@
     tag(FontFace);
     const fonts = new EventTarget();
     const fontSet = new Set();
+    // Fulfilled when the document has loaded and no font is on its way; a new
+    // one each time that more fonts load.
+    let ready;
+    let done = null;
+    let loading = false;
+    const wait = () => {
+      ready = new Promise((resolve) => { done = resolve; });
+    };
+    internals.fontsChanged = () => {
+      const now = native.fontsLoading(0);
+      if (now && !loading) {
+        loading = true;
+        if (done === null) wait();
+        native.task(() => dispatch(fonts, fontEvent('loading'), true));
+      }
+      if (now || document.readyState !== 'complete') return;
+      if (done !== null) done(fonts);
+      done = null;
+      if (!loading) return;
+      loading = false;
+      native.task(() => dispatch(fonts, fontEvent('loadingdone'), true));
+    };
+    const FontFaceSetLoadEvent = eventClass('FontFaceSetLoadEvent', Event, { fontfaces: [] });
+    const fontEvent = (type) => new FontFaceSetLoadEvent(type);
+    wait();
+    internals.fontsChanged();
+    defineHandlers([fonts], ['loading', 'loadingdone', 'loadingerror']);
     define(fonts, {
-      status: 'loaded',
-      ready: Promise.resolve(fonts),
+      get status() { return loading ? 'loading' : 'loaded'; },
+      get ready() { return ready; },
       check: () => true,
       load: async () => [],
       add(f) { fontSet.add(f); return fonts; },

@@ -494,7 +494,9 @@
       + 'crossOriginIsolated event onerror onmessage onmessageerror onunhandledrejection onrejectionhandled '
       + 'onlanguagechange onoffline ononline indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase '
       + 'IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord '
-      + 'IDBVersionChangeEvent DOMStringList Observable Subscriber';
+      + 'IDBVersionChangeEvent DOMStringList Observable Subscriber '
+      + 'Scheduler scheduler TaskController TaskSignal TaskPriorityChangeEvent TrustedHTML TrustedScript TrustedScriptURL '
+      + 'TrustedTypePolicy TrustedTypePolicyFactory trustedTypes Cache CacheStorage caches';
     const enterWorker = (port, name) => {
       const keep = new Set(workerNames.split(' '));
       for (const key of languageNames) keep.add(key);

@@ -69,10 +69,18 @@ pub(crate) fn field(object: v8::Local<v8::Object>, field: i32) -> u32 {
 /// have at least one internal field.
 #[inline]
 pub(crate) fn is_wrapper(object: v8::Local<v8::Object>) -> bool {
-    let object: *const v8::Object = &*object;
+    let pointer: *const v8::Object = &*object;
     // SAFETY: a `Local` points to a slot that holds the object's tagged
     // address.
-    unsafe { layout::is_api_object(*object.cast::<usize>()) }
+    let address = unsafe { *pointer.cast::<usize>() };
+    // SAFETY: as above.
+    if unsafe { layout::is_api_object(address) } {
+        return true;
+    }
+    // Forms have properties that V8 asks for, which makes them special like
+    // collections. Those have more fields.
+    // SAFETY: as above.
+    unsafe { layout::is_special_object(address) && object.internal_field_count() == 1 }
 }
 
 /// Whether the object is a collection of nodes.
@@ -595,10 +603,22 @@ mod layout {
         (0x422..=0x80A).contains(&unsafe { kind(word) })
     }
 
-    /// The same for one with an indexed property handler: a collection.
+    /// The same, or one of the next kind: anything made from a template of
+    /// this crate, all of which have a field.
     ///
     /// # Safety
     /// `word` is a live tagged value.
+    #[inline(always)]
+    pub unsafe fn has_fields(word: usize) -> bool {
+        // SAFETY: as above.
+        unsafe { is_api_object(word) || is_special_object(word) }
+    }
+
+    /// The same for one with a handler for properties: a collection or a form.
+    ///
+    /// # Safety
+    /// `word` is a live tagged value.
+    #[inline(always)]
     pub unsafe fn is_special_object(word: usize) -> bool {
         // SAFETY: as above. `kJSSpecialApiObjectType`
         unsafe { kind(word) == 0x410 }
@@ -748,7 +768,7 @@ impl<'q> Quick<'q> {
         // SAFETY: the receiver is a live value, and an object from a template
         // has at least one field.
         let node = unsafe {
-            if !layout::is_api_object(word.0) {
+            if !layout::has_fields(word.0) {
                 return false;
             }
             NodeId::from_index(layout::field(word.0, 0) as usize)
@@ -778,7 +798,7 @@ impl<'q> Quick<'q> {
         // SAFETY: arguments are live values, and an object from a template has
         // at least one field.
         let node = unsafe {
-            if !layout::is_api_object(word.0) {
+            if !layout::has_fields(word.0) {
                 return None;
             }
             NodeId::from_index(layout::field(word.0, 0) as usize)?

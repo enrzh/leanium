@@ -6,6 +6,16 @@
   const listClass = (name) => {
     const cls = illegal(name, Array);
     define(cls.prototype, { item(i) { return this[i] ?? null; } });
+    if (name === 'RadioNodeList') {
+      const isRadio = (e) => e.localName === 'input' && e.type === 'radio';
+      define(cls.prototype, {
+        get value() { return this.find((e) => isRadio(e) && e.checked)?.value ?? ''; },
+        set value(v) {
+          const radio = this.find((e) => isRadio(e) && e.value === `${v}`);
+          if (radio) radio.checked = true;
+        },
+      });
+    }
     if (name === 'DOMStringList') define(cls.prototype, { contains(s) { return this.includes(`${s}`); } });
     // `map` and the like return plain arrays.
     defineProperty(cls, Symbol.species, { value: Array });
@@ -23,7 +33,7 @@
   values.EventTarget = EventTarget;
   for (const [names, parent] of [
     ['ResizeObserverEntry ResizeObserverSize ValidityState IdleDeadline TimeRanges Touch '
-      + 'UserActivation PerformanceEntry '
+      + 'PerformanceEntry '
       + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
     ['Animation Screen ScreenOrientation VisualViewport', 'EventTarget'],
     ['PerformanceMark PerformanceMeasure PerformanceResourceTiming PerformancePaintTiming '

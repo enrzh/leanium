@@ -550,6 +550,10 @@ impl Templates {
         let node_list = collection(s, "NodeList");
         let html_collection = collection(s, "HTMLCollection");
         html_collection.method(s, "namedItem", 1, named_item);
+        snapshot::record_named_reading(
+            crate::events::form_control,
+            crate::events::form_control_query,
+        );
         snapshot::record_named(
             named_getter,
             named_setter,
@@ -744,6 +748,17 @@ impl Templates {
         if name == "HTMLIFrameElement" {
             window_property(scope, instance, "contentWindow");
         }
+        if name == "HTMLFormElement" {
+            // Only asked for what neither the form nor its prototypes have.
+            let handler = v8::NamedPropertyHandlerConfiguration::new()
+                .getter(crate::events::form_control)
+                .query(crate::events::form_control_query)
+                .flags(
+                    v8::PropertyHandlerFlags::NON_MASKING
+                        | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS,
+                );
+            instance.set_named_property_handler(handler);
+        }
         (
             v8::Global::new(scope, template),
             v8::Global::new(scope, instance),
@@ -852,6 +867,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "runUrl", run_javascript_url);
     add(s, natives, "nonce", element_nonce);
     add(s, natives, "encoding", encoding);
+    add(s, natives, "codeLike", policy::code_like);
     add(s, natives, "setStyle", set_style);
     add(s, natives, "sheetText", set_sheet_text);
     add(s, natives, "cookie", cookie);

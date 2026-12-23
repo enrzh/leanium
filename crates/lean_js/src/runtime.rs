@@ -45,6 +45,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_work.js"),
         include_str!("prelude_canvas.js"),
         include_str!("prelude_idb.js"),
+        include_str!("prelude_apis.js"),
         include_str!("prelude_events.js"),
         include_str!("prelude_media.js"),
         include_str!("prelude_frames.js"),
@@ -1011,6 +1012,39 @@ impl JsRuntime {
     pub fn dispatch_event(&mut self, node: NodeId, name: &str, bubbles: bool) -> bool {
         self.announce();
         self.fire(Target::Node(node), name, bubbles, true)
+    }
+
+    /// Whether fonts of the page are on their way, for `document.fonts`: its
+    /// `ready` waits until the document has loaded and none is. Call it when
+    /// the first one is asked for, and when the last one is there or has
+    /// failed.
+    pub fn set_fonts_loading(&mut self, loading: bool) {
+        let live = self.shared.state.borrow().live.clone();
+        if live.fonts.replace(loading) != loading && !self.is_bare() {
+            self.call_host(crate::events::Call::Fonts, &[]);
+        }
+    }
+
+    /// The user is about to go to another URL by a click on a link, a form or
+    /// a button of the browser: fires `navigate` at `window.navigation`, if the
+    /// page has asked for that. Returns whether to go on; if not, the page has
+    /// prevented it, or it shows the other URL by itself and
+    /// [`JsHost::push_history`](crate::JsHost::push_history) was called for it.
+    /// `source` is the link or the button. What script starts asks by itself.
+    pub fn navigate_event(&mut self, url: &str, replace: bool, source: Option<NodeId>) -> bool {
+        if self.is_bare() {
+            return true;
+        }
+        let args = [
+            crate::events::Arg::Text(url),
+            crate::events::Arg::Flag(replace),
+            crate::events::Arg::node(source),
+        ];
+        // Without an answer, a listener has failed: the user still gets there.
+        !matches!(
+            self.call_host(crate::events::Call::Navigate, &args),
+            crate::events::Answer::Flag(false)
+        )
     }
 
     /// The encoding the document came in, by any of its labels, for

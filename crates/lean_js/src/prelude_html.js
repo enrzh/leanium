@@ -50,6 +50,28 @@
       return native.nodeList(this, around && !byId.includes(around) ? [...byId, around] : byId);
     },
   };
+  // The controls of a form in the order of the tree, also those that are
+  // elsewhere and name it.
+  const controlsOf = (form) => {
+    const kinds = ['button, fieldset, input:not([type=image i]), object, output, select, textarea', ...formNames];
+    const id = form.id;
+    const all = [];
+    for (const e of form.querySelectorAll(kinds.join())) {
+      if (!e.hasAttribute('form') || e.getAttribute('form') === id) all.push(e);
+    }
+    if (id === '' || !form.isConnected) return all;
+    const others = [...form.getRootNode().querySelectorAll(`[form="${CSS.escape(id)}"]`)]
+      .filter((e) => !form.contains(e) && e.matches(kinds.join()));
+    if (others.length === 0) return all;
+    return [...all, ...others].sort((a, b) => (a.compareDocumentPosition(b) & 4 ? -1 : 1));
+  };
+  // One, a list of several, or undefined.
+  const controlNamed = (all, name) => {
+    const found = all.filter((e) => e.id === name || e.getAttribute('name') === name);
+    return found.length < 2 ? found[0] : asList('RadioNodeList', found);
+  };
+  internals.formControl = (form, name) => controlNamed(controlsOf(form), name)
+    ?? controlNamed([...form.querySelectorAll('img')], name);
   const textControl = {
     select() {},
     setSelectionRange(start, end, direction = 'none') { selections.set(this, [start, end, direction]); },
@@ -326,10 +348,13 @@
       tokenProperty(p, 'relList', 'rel');
       define(p, {
         get elements() {
-          const all = [...this.querySelectorAll(['button, fieldset, input:not([type=image i]), object, output, select, textarea',
-            ...formNames].join())];
-          for (const e of all) for (const name of [e.name, e.id]) if (name && !(name in all)) all[name] = e;
-          all.namedItem = (name) => all.find((e) => e.id === name || e.name === name) ?? null;
+          const all = controlsOf(this);
+          for (const e of all) {
+            for (const name of [e.getAttribute('name'), e.id]) {
+              if (name && !(name in all)) defineProperty(all, name, { value: controlNamed(all, name), configurable: true });
+            }
+          }
+          defineProperty(all, 'namedItem', { value: (name) => controlNamed(all, `${name}`) ?? null, configurable: true });
           return asList('HTMLFormControlsCollection', all);
         },
         get length() { return this.elements.length; },
