@@ -252,7 +252,8 @@ pub fn walk(t: &mut Tree, styles: &[Rc<ComputedStyle>], root: u32, record: bool)
         if holds || stack.is_empty() {
             scroll.merge(std::mem::replace(&mut escaped, Reach::NONE), 0.0, 0.0);
         }
-        if b.has(CLIP) {
+        // The text in fields is always cut off.
+        if b.has(CLIP) || b.kind == Kind::Control {
             if record && scrolls(st) && b.kind != Kind::Control {
                 let (w, h) = content_size(&b, st, &scroll);
                 t.scrollers.push(Scroller { id: done.id, w, h });

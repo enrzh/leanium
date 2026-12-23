@@ -2114,6 +2114,8 @@ impl Update<'_> {
                 || chain.outside
                 || chain.absorbed.is_some_and(|x| !hides(x))
                 || chain.grown.iter().any(|g| t.b(g.0).extra & SPILLS != 0)
+                // What sticks out of a lower box may do so further out, too.
+                || chain.grown.iter().any(|g| g.1 < 0.0 && t.b(g.0).has(OVERFLOWS))
             {
                 return false;
             }

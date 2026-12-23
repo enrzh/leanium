@@ -557,7 +557,7 @@ impl Live {
             });
             if hit(&self.page) != hit(&fresh) && near[0] == near[1] {
                 let (got, want) = (hit(&self.page), hit(&fresh));
-                return Some(format!("hit at {x} {y}: {got:?}, want {want:?}"));
+                return Some(format!("hit at {x} {y}: {got:?}, want {want:?}{}", trees()));
             }
         }
         let scrolls = |p: &LayoutResult| {
