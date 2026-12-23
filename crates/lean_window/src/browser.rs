@@ -1364,6 +1364,13 @@ impl Browser {
                 }
             }
             PageEvent::Overlay(o) => {
+                // Scrollbars move with the picture of their frame, which is
+                // shown when all of it is painted.
+                let waits = |s: &Shown| s.next.is_none() && s.info.scene.is_behind() && {
+                    let old = &s.live.overlay;
+                    old.bars != o.bars && *old == Overlay { bars: old.bars.clone(), ..o.clone() }
+                };
+                let waits = !from_loading && t.shown.as_ref().is_some_and(waits);
                 match (&mut t.loading, &mut t.shown) {
                     (Some(l), _) if from_loading => l.live.overlay = o,
                     (_, Some(s)) => match &mut s.next {
@@ -1372,7 +1379,9 @@ impl Browser {
                     },
                     _ => {}
                 }
-                self.show_update(active);
+                if !waits {
+                    self.show_update(active);
+                }
             }
             PageEvent::Update(command, update) => self.on_update(index, from_loading, command, update, now),
             PageEvent::LinkRect(r) => self.found_link = Some(r),
