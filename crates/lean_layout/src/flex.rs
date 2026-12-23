@@ -546,6 +546,25 @@ fn template(
     (tracks, names)
 }
 
+/// Whether as many tracks are repeated as there is room for.
+pub fn repeats(list: &[GridTrack]) -> bool {
+    let auto = |t: &GridTrack| {
+        matches!(
+            t,
+            GridTrack::Repeat(GridRepeat::AutoFill | GridRepeat::AutoFit, _)
+        )
+    };
+    list.iter().any(auto)
+}
+
+/// A size without the keywords for sizes of the content.
+fn plain(s: &Dim) -> Dim {
+    match s {
+        Dim::Length(_) if s.within().is_none() => s.clone(),
+        _ => Dim::Auto,
+    }
+}
+
 /// Tracks that refer to a size that is not known behave as `auto`, which
 /// `taffy` only half does.
 fn open_tracks(list: &mut [GridTemplateComponent<Name>], auto: &mut [TrackSizingFunction]) {
@@ -1465,6 +1484,7 @@ impl<'a> Engine<'a> {
             }
             self.tried += 1;
             let mut style = self.container_style(id, None, None, &e);
+            let high = self.count_repeats(id, &mut style, &e);
             open_tracks(
                 &mut style.grid_template_columns,
                 &mut style.grid_auto_columns,
@@ -1480,7 +1500,12 @@ impl<'a> Engine<'a> {
                 items.push(c, s);
             }
             let mut style = style;
+            let known_dimensions = taffy::Size {
+                width: None,
+                height: high,
+            };
             let input = LayoutInput {
+                known_dimensions,
                 axis: RequestedAxis::Both,
                 available_space: taffy::Size {
                     width: AvailableSpace::MaxContent,
@@ -1500,6 +1525,7 @@ impl<'a> Engine<'a> {
                     run_mode: RunMode::ComputeSize,
                     sizing_mode: SizingMode::ContentSize,
                     axis: RequestedAxis::Horizontal,
+                    known_dimensions,
                     available_space: taffy::Size {
                         width: space,
                         height: AvailableSpace::MaxContent,
@@ -1563,6 +1589,39 @@ impl<'a> Engine<'a> {
             (true, _) => (widest.0, sum.1 + gaps),
         };
         (min + e.x(), max + e.x())
+    }
+
+    /// Limits of the size decide how often tracks of a grid are repeated.
+    /// Gives the height if that matters and is known.
+    fn count_repeats(&mut self, id: u32, style: &mut Style, e: &Edges) -> Option<f32> {
+        let st = self.st(id);
+        if repeats(&st.rare.grid_template_columns) {
+            let basis = self.repeat_basis;
+            let l = &st.layout;
+            let mut min = self.width_value(id, &plain(&l.min_width), basis, 0.0, e);
+            let max = self.width_value(id, &plain(&l.max_width), basis, 0.0, e);
+            if let (None, Some(q)) = (min, st.rare.aspect_ratio.ratio) {
+                let (_, h, _) = self.known_heights(id, e);
+                if h > e.y() && q.is_finite() {
+                    min = Some(finite((h - e.y()) * q) + e.x());
+                }
+            }
+            if let Some(v) = min {
+                style.min_size.width = Lpa::length(v);
+            }
+            if let Some(v) = max {
+                style.max_size.width = Lpa::length(v);
+            }
+        }
+        if !repeats(&st.rare.grid_template_rows) {
+            return None;
+        }
+        let (h, min, max) = self.known_heights(id, e);
+        style.min_size.height = Lpa::length(min);
+        if max.is_finite() {
+            style.max_size.height = Lpa::length(max);
+        }
+        h
     }
 
     /// The width of a container whose items fill columns of a known height.

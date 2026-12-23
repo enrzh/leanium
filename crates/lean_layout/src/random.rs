@@ -126,6 +126,8 @@ pub const PROPS: &[&str] = &[
     "filter:blur(1px)",
     "height:40px;aspect-ratio:2",
     "height:100%",
+    "display:grid;grid-template-columns:repeat(auto-fill,30px);min-width:50%",
+    "display:inline-grid;grid-template-rows:repeat(auto-fill,30px);grid-auto-flow:column;max-height:50%",
     "position:relative;top:50%",
     "display:flex;flex-flow:column wrap;height:60px",
     "flex:0 0 50px",

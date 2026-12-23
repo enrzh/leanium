@@ -337,6 +337,8 @@ pub struct Engine<'a> {
     pub tried: u32,
     /// Percentages in the next box laid out do not refer to its given height.
     pub vague: bool,
+    /// The width of the containing block of the grid being measured.
+    pub repeat_basis: Option<f32>,
     /// How often content sizes depended on a height further up.
     asked: u32,
     // Boxed, as they are taken out for every block of text.
@@ -391,6 +393,7 @@ impl<'a> Engine<'a> {
             memory: Memory::default(),
             tried: 0,
             vague: false,
+            repeat_basis: None,
             asked: 0,
             scratch: Vec::new(),
             grids: HashMap::new(),
@@ -1016,12 +1019,40 @@ impl<'a> Engine<'a> {
     #[inline]
     pub fn content_sizes_in(&mut self, id: u32, e: &Edges) -> (f32, f32) {
         let (min, max) = self.content_sizes(id);
+        if self.t.b(id).kind == Kind::Grid && e.basis > 0.0 && self.parts_of_basis(id) {
+            // Limits in percent decide about the number of tracks.
+            self.repeat_basis = Some(e.basis);
+            let v = self.flex_content_sizes(id);
+            self.repeat_basis = None;
+            // Boxes inside are not where they were placed.
+            self.forget(id);
+            return v;
+        }
         let p = self.st(id).padding();
         if !(p.left.has_percent() || p.right.has_percent()) {
             return (min, max);
         }
         let more = e.x() - self.edges(id, 0.0).x();
         (min + more, max + more)
+    }
+
+    fn parts_of_basis(&self, id: u32) -> bool {
+        let st = self.st(id);
+        let part = |s: &Dim| matches!(s, Dim::Length(l) if l.has_percent());
+        (part(&st.layout.min_width) || part(&st.layout.max_width))
+            && crate::flex::repeats(&st.rare.grid_template_columns)
+    }
+
+    /// The heights of a box as far as they are known before layout.
+    pub fn known_heights(&mut self, id: u32, e: &Edges) -> (Option<f32>, f32, f32) {
+        let around = match crate::build::percent_height(self.st(id)) {
+            true => {
+                self.asked += 1;
+                self.height_around(id, 0)
+            }
+            false => None,
+        };
+        self.heights(id, around, e)
     }
 
     fn compute_content_sizes(&mut self, id: u32) -> (f32, f32) {
