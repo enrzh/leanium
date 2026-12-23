@@ -812,9 +812,9 @@ pub trait JsHost {
         None
     }
 
-    /// Script has set the `src` of an `<iframe>` in the document to what it was
-    /// already, which loads it again. A new value shows in the
-    /// [mutations](crate::JsRuntime::take_mutations).
+    /// Script has set the `src` of an `<iframe>` in the document, perhaps to
+    /// what it was already, which loads it again. Called at once, so that the
+    /// host knows the order of this and of navigations by script.
     fn frame_source_set(&mut self, view: &DomView, element: NodeId) {
         let _ = (view, element);
     }

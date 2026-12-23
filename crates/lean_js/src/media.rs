@@ -275,7 +275,7 @@ pub(crate) fn source_set(scope: &mut v8::PinScope, node: NodeId, name: Atom, sam
     match tag {
         Some(atoms::IFRAME) => {
             let state = &mut *shared.state.borrow_mut();
-            if same && name == atoms::SRC && state.is_connected(node) {
+            if name == atoms::SRC && state.is_connected(node) {
                 let mut host = shared.host.borrow_mut();
                 host.frame_source_set(&state.view(), node);
             }
