@@ -424,10 +424,12 @@
 
   section('ReadableStream', () => {
     class ReadableStream {
-      #queue = []; #waiting = []; #state = 'open'; #error; #source; #controller; #pulling = false;
+      #queue = []; #waiting = []; #state = 'open'; #error; #source; #next; #leave; #controller; #pulling = false; #again = false;
       #reader = null; #closed = Promise.withResolvers(); #started;
       constructor(source = {}) {
         this.#source = source;
+        this.#next = methodOf(source, 'pull');
+        this.#leave = methodOf(source, 'cancel');
         this.#closed.promise.catch(() => {});
         const controller = {
           enqueue: (chunk) => {
@@ -435,6 +437,7 @@
             const w = this.#waiting.shift();
             if (w) w.resolve({ value: chunk, done: false });
             else this.#queue.push(chunk);
+            this.#pull();
           },
           close: () => {
             if (this.#state !== 'open') throw new TypeError('the stream is closed');
@@ -463,11 +466,17 @@
         }
       }
       async #pull() {
-        if (this.#pulling || !this.#source.pull) return;
+        if (!this.#next) return;
+        // Once more only if something has happened meanwhile.
+        if (this.#pulling) return void (this.#again = true);
         this.#pulling = true;
         try {
           await this.#started;
-          while (this.#waiting.length && this.#state === 'open') await this.#source.pull(this.#controller);
+          do {
+            this.#again = false;
+            if (!this.#waiting.length || this.#state !== 'open') break;
+            await apply(this.#next, this.#source, [this.#controller]);
+          } while (this.#again);
         } catch (e) {
           this.#controller.error(e);
         } finally {
@@ -503,7 +512,7 @@
         this.#queue = [];
         this.#state = 'closing';
         this.#drain();
-        await this.#source.cancel?.(reason);
+        if (this.#leave) await apply(this.#leave, this.#source, [reason]);
       }
       cancel(reason) { return this.#cancel(reason); }
       tee() {
@@ -573,12 +582,14 @@
   });
   section('WritableStream', () => {
     class WritableStream {
-      #sink; #last; #controller; #writer = null;
+      #sink; #methods; #last; #controller; #writer = null;
       constructor(sink = {}) {
         this.#sink = sink;
+        this.#methods = { __proto__: null, write: methodOf(sink, 'write'), close: methodOf(sink, 'close'), abort: methodOf(sink, 'abort') };
         this.#controller = { error() {}, signal: new (the('AbortController'))().signal };
         this.#last = Promise.resolve(sink.start?.(this.#controller));
       }
+      #tell(name, args) { return this.#methods[name] && apply(this.#methods[name], this.#sink, args); }
       get locked() { return this.#writer !== null; }
       getWriter() {
         const stream = this;
@@ -592,9 +603,9 @@
           ready: Promise.resolve(),
           closed: done.promise,
           desiredSize: 1,
-          write: (chunk) => next(() => stream.#sink.write?.(chunk, stream.#controller)),
-          close: () => next(() => stream.#sink.close?.(stream.#controller)).then(() => done.resolve()),
-          abort: (reason) => next(() => stream.#sink.abort?.(reason)),
+          write: (chunk) => next(() => stream.#tell('write', [chunk, stream.#controller])),
+          close: () => next(() => stream.#tell('close', [stream.#controller])).then(() => done.resolve()),
+          abort: (reason) => next(() => stream.#tell('abort', [reason])),
           releaseLock() { stream.#writer = null; },
         });
       }
@@ -608,6 +619,8 @@
     class TransformStream {
       constructor(transformer = {}) {
         let controller;
+        const transform = methodOf(transformer, 'transform');
+        const flush = methodOf(transformer, 'flush');
         this.readable = new (the('ReadableStream'))({ start(c) { controller = c; } });
         const target = {
           enqueue: (chunk) => controller.enqueue(chunk),
@@ -616,9 +629,9 @@
         };
         this.writable = new (the('WritableStream'))({
           start: () => transformer.start?.(target),
-          write: (chunk) => (transformer.transform ? transformer.transform(chunk, target) : target.enqueue(chunk)),
+          write: (chunk) => (transform ? apply(transform, transformer, [chunk, target]) : target.enqueue(chunk)),
           async close() {
-            await transformer.flush?.(target);
+            if (flush) await apply(flush, transformer, [target]);
             controller.close();
           },
           abort: (e) => controller.error(e),

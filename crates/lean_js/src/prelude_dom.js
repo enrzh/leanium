@@ -1439,16 +1439,15 @@
   // Animations jump to their end: the page is shown at rest.
   const finishedAnimation = () => {
     const animation = as('Animation', new EventTarget());
+    defineHandlers([animation], ['finish', 'cancel']);
     define(animation, {
       playState: 'finished', currentTime: 0, playbackRate: 1, effect: null, pending: false,
-      onfinish: null, oncancel: null,
       play() {}, pause() {}, cancel() {}, reverse() {}, commitStyles() {}, persist() {},
       updatePlaybackRate() {}, finish() {},
     });
     animation.finished = animation.ready = Promise.resolve(animation);
     later(() => {
       const event = new Event('finish');
-      animation.onfinish?.(event);
       dispatch(animation, event, true);
     });
     return animation;
@@ -1727,7 +1726,7 @@
 
   const callbackArg = (callback) => {
     if (typeof callback !== 'function') throw new TypeError("parameter 1 is not of type 'Function'");
-    return callback;
+    return forLater(callback);
   };
   section('MutationRecord MutationObserver WebKitMutationObserver', () => {
     const mutationObservers = new Map();
@@ -2181,7 +2180,7 @@
         const callback = (key) => {
           const f = prototype[`${key}Callback`];
           if (f !== undefined && typeof f !== 'function') throw new TypeError(`${key}Callback is not a function`);
-          return f;
+          return f && forLater(f);
         };
         const definition = {
           name, constructor, prototype,
@@ -2258,7 +2257,7 @@
       if (filter == null) return undefined;
       if (typeof filter !== 'function' && typeof filter !== 'object') throw new TypeError('the filter is not an object');
       let active = false;
-      return (node) => {
+      return forLater((node) => {
         if (active) throw new DOMException('the filter is running', 'InvalidStateError');
         active = true;
         try {
@@ -2266,7 +2265,7 @@
         } finally {
           active = false;
         }
-      };
+      }, filter);
     };
     class TreeWalker {
       #root; #show; #filter; #ask; #current;

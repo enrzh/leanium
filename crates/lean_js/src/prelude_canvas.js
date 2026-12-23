@@ -964,7 +964,7 @@
         return `data:${kind};base64,${parts.join('')}`;
       },
       toBlob(canvas, callback, type, quality) {
-        callbackArg(callback);
+        callback = callbackArg(callback);
         const blob = blobOf(encoded(canvas, type, quality));
         later(() => callback(blob));
       },

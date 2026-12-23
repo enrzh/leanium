@@ -454,6 +454,27 @@
     else delete lists[type];
   };
 
+  // A function of the page that is called later, in the name of the document
+  // that has asked for it if that is not evident: see `asker`. What is asked
+  // about may be the object that has the function.
+  const forLater = (f, about = f) => {
+    const from = native.asker(about);
+    if (from === undefined) return f;
+    return function () {
+      native.answerFor(from);
+      try {
+        return apply(f, this, arguments);
+      } finally {
+        native.answerFor();
+      }
+    };
+  };
+  // The same for a method that an object of the page may have.
+  const methodOf = (object, name) => {
+    const f = object?.[name];
+    return f === undefined || f === null ? undefined : forLater(f);
+  };
+
   // `I` are the internals of the document that has made the event.
   // `around` is the way to the root for a target that is no node but has one.
   const dispatch = (target, event, trusted, I = internals, around = undefined) => {

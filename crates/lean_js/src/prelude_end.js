@@ -95,7 +95,7 @@
       });
     },
     requestIdleCallback(f, options) {
-      callbackArg(f);
+      f = callbackArg(f);
       const timeout = Number(options?.timeout);
       idle.set(++lastIdle, [f, timeout > 0 ? native.now() + timeout : Infinity]);
       if (!idling) setTimeout(beIdle, 1);

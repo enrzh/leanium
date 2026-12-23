@@ -567,7 +567,7 @@
     const AbortSignal = the('AbortSignal');
     const callable = (f, what) => {
       if (typeof f !== 'function') throw new TypeError(`${what} is not a function`);
-      return f;
+      return forLater(f);
     };
     const report = (e) => native.report(e);
     const quietly = (f, ...args) => {
@@ -602,7 +602,7 @@
         for (const o of observers) o.complete();
       }
       addTeardown(teardown) {
-        callable(teardown, 'the teardown');
+        teardown = callable(teardown, 'the teardown');
         if (this.#active) this.#teardowns.push(teardown);
         else quietly(teardown);
       }
@@ -677,13 +677,16 @@
       }
       subscribe(observer = undefined, options = undefined) {
         const own = { next() {}, error: report, complete() {} };
-        if (typeof observer === 'function') own.next = (v) => quietly(observer, v);
+        if (typeof observer === 'function') {
+          const next = callable(observer);
+          own.next = (v) => quietly(next, v);
+        }
         else if (observer !== undefined && observer !== null) {
           if (typeof observer !== 'object') throw new TypeError('the observer is neither a function nor an object');
           for (const name of ['complete', 'error', 'next']) {
-            const f = observer[name];
-            if (f !== undefined) own[name] = (...args) => quietly(() => apply(callable(f, name), observer, args));
-            if (f !== undefined) callable(f, name);
+            if (observer[name] === undefined) continue;
+            const f = callable(observer[name], name);
+            own[name] = (...args) => quietly(() => apply(f, observer, args));
           }
         }
         this.#run(own, signalOf(options));
@@ -697,11 +700,11 @@
         for (const [symbol, isAsync] of [[Symbol.asyncIterator, true], [Symbol.iterator, false]]) {
           const method = value[symbol];
           if (method === undefined || method === null) continue;
-          callable(method, 'the method for the iterator');
+          const iterate = callable(method, 'the method for the iterator');
           return new Observable((subscriber) => {
             const { signal } = subscriber;
             if (signal.aborted) return;
-            const iterator = apply(method, value, []);
+            const iterator = apply(iterate, value, []);
             if (iterator === null || typeof iterator !== 'object') throw new TypeError('the iterator is not an object');
             const { next } = iterator;
             let ended = false;
@@ -763,7 +766,7 @@
         });
       }
       map(mapper) {
-        callable(mapper, 'the mapper');
+        mapper = callable(mapper, 'the mapper');
         return new Observable((subscriber) => {
           let i = 0;
           this.#run(pass(subscriber, (v) => {
@@ -773,7 +776,7 @@
         });
       }
       filter(predicate) {
-        callable(predicate, 'the predicate');
+        predicate = callable(predicate, 'the predicate');
         return new Observable((subscriber) => {
           let i = 0;
           this.#run(pass(subscriber, (v) => {
@@ -800,7 +803,7 @@
         });
       }
       flatMap(mapper) {
-        callable(mapper, 'the mapper');
+        mapper = callable(mapper, 'the mapper');
         return new Observable((subscriber) => {
           const queue = [];
           let i = 0;
@@ -828,7 +831,7 @@
         });
       }
       switchMap(mapper) {
-        callable(mapper, 'the mapper');
+        mapper = callable(mapper, 'the mapper');
         return new Observable((subscriber) => {
           let i = 0;
           let done = false;
@@ -855,8 +858,8 @@
       }
       inspect(inspector = undefined) {
         const own = typeof inspector === 'function' ? { next: inspector } : inspector ?? {};
-        const { subscribe, abort, next, error, complete } = own;
-        for (const [name, f] of Object.entries({ subscribe, abort, next, error, complete })) if (f !== undefined) callable(f, name);
+        const [subscribe, abort, next, error, complete] = ['subscribe', 'abort', 'next', 'error', 'complete']
+          .map((name) => own[name] === undefined ? undefined : callable(own[name], name));
         return new Observable((subscriber) => {
           const { signal } = subscriber;
           // Only if it is the consumer that ends it.
@@ -889,7 +892,7 @@
         });
       }
       catch(callback) {
-        callable(callback, 'the callback');
+        callback = callable(callback, 'the callback');
         return new Observable((subscriber) => {
           this.#run({
             ...pass(subscriber, (v) => subscriber.next(v)),
@@ -901,7 +904,7 @@
         });
       }
       finally(callback) {
-        callable(callback, 'the callback');
+        callback = callable(callback, 'the callback');
         return new Observable((subscriber) => {
           subscriber.addTeardown(callback);
           this.#run(pass(subscriber, (v) => subscriber.next(v)), subscriber.signal);
@@ -925,7 +928,7 @@
         return this.#promise(options, (resolve) => ({ next: (v) => all.push(v), complete: () => resolve(all) }));
       }
       async forEach(callback, options = undefined) {
-        callable(callback, 'the callback');
+        callback = callable(callback, 'the callback');
         let i = 0;
         return this.#promise(options, (resolve, reject, found, failed) => ({
           next(v) {
@@ -940,7 +943,7 @@
       }
       // `test` says of each result of the callback whether it settles all.
       #search(callback, options, test, last) {
-        callable(callback, 'the callback');
+        callback = callable(callback, 'the callback');
         let i = 0;
         return this.#promise(options, (resolve, reject, found, failed) => ({
           next(v) {
@@ -971,7 +974,7 @@
         }));
       }
       async reduce(reducer, ...rest) {
-        callable(reducer, 'the reducer');
+        reducer = callable(reducer, 'the reducer');
         let sum = rest.length > 0 ? [rest[0]] : null;
         let i = 0;
         return this.#promise(rest[1], (resolve, reject, found, failed) => ({

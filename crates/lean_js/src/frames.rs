@@ -769,13 +769,16 @@ fn initiator(scope: &mut v8::PinScope, home: &Rc<Shared>) -> Rc<Shared> {
 /// The frame that asks for a callback, if that is another one than the frame
 /// whose function it asks, and the callback is no script that says itself whose
 /// it is: a bound function, or one of the prelude.
-pub(crate) fn stranger(scope: &mut v8::PinScope, callback: v8::Local<v8::Function>) -> Option<u32> {
+pub(crate) fn stranger(scope: &mut v8::PinScope, callback: v8::Local<v8::Object>) -> Option<u32> {
     if !ffi::shared(scope).multi.get() {
         return None;
     }
     let (frames, home) = here(scope)?;
-    if frames.scripts.borrow().contains_key(&callback.script_id()) {
-        return None;
+    // An object whose function is looked up later may have any.
+    if let Ok(callback) = v8::Local::<v8::Function>::try_from(callback) {
+        if frames.scripts.borrow().contains_key(&callback.script_id()) {
+            return None;
+        }
     }
     let from = initiator(scope, &home);
     (!Rc::ptr_eq(&from, &home)).then_some(if from.place.dead { GONE } else { from.place.id })
@@ -783,7 +786,7 @@ pub(crate) fn stranger(scope: &mut v8::PinScope, callback: v8::Local<v8::Functio
 
 /// `asker(callback)`: what [`stranger`] says, or `undefined`.
 fn asker(scope: Scope, args: Args, mut rv: Ret) {
-    if let Ok(callback) = v8::Local::<v8::Function>::try_from(args.get(0)) {
+    if let Ok(callback) = v8::Local::<v8::Object>::try_from(args.get(0)) {
         if let Some(from) = stranger(scope, callback) {
             rv.set_uint32(from);
         }

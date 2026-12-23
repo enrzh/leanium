@@ -2500,7 +2500,7 @@ fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
         args: (2..args.length())
             .map(|i| v8::Global::new(scope, args.get(i)))
             .collect(),
-        from: crate::frames::stranger(scope, function),
+        from: crate::frames::stranger(scope, function.into()),
     };
     let now = now(scope);
     let shared = ffi::shared(scope);
@@ -2564,7 +2564,7 @@ fn request_animation_frame(scope: Scope, args: Args, mut rv: Ret) {
             );
         }
         let call = Call {
-            from: crate::frames::stranger(scope, function),
+            from: crate::frames::stranger(scope, function.into()),
             function: v8::Global::new(scope, function),
             args: Vec::new(),
         };
