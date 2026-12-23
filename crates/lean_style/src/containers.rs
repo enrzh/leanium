@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 use lean_dom::{Document, NodeId};
 
+use crate::map::PSEUDOS;
 use crate::media::StyleQuery;
 use crate::properties::ComputedStyle;
 use crate::rules::FastMap;
@@ -213,13 +214,13 @@ impl Containers {
 
     /// Notes the sets of what an element and its pseudo-elements asked.
     #[inline]
-    pub fn user(&mut self, node: NodeId, element: u32, pseudo: [u32; 3]) {
-        if element != 0 || pseudo != [0; 3] {
+    pub fn user(&mut self, node: NodeId, element: u32, pseudo: [u32; PSEUDOS]) {
+        if element != 0 || pseudo != [0; PSEUDOS] {
             self.add_user(node, element, pseudo);
         }
     }
 
-    fn add_user(&mut self, node: NodeId, element: u32, pseudo: [u32; 3]) {
+    fn add_user(&mut self, node: NodeId, element: u32, pseudo: [u32; PSEUDOS]) {
         let mut some = pseudo.into_iter().filter(|s| *s != 0);
         let first = some.next().unwrap_or(0);
         let inside = match some.any(|s| s != first) {

@@ -358,7 +358,7 @@ impl Property {
             // The value of the exception is only valid in the built-in sheet.
             let long = P::ALL
                 .iter()
-                .filter(|id| **id == P::QuirkyMargins || !id.name().starts_with("-lean-"));
+                .filter(|id| matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-"));
             let mut t: HashMap<String, Property> = long
                 .map(|&id| (id.name().to_owned(), Property::Long(id)))
                 .collect();

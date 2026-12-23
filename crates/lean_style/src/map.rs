@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::rc::Rc;
 
 use lean_dom::NodeId;
@@ -33,6 +33,8 @@ pub struct StyleMap {
     pub(crate) names: NamesUsed,
     /// Sorted by node index.
     pub(crate) pseudo: PageVec<PseudoStyles>,
+    /// See [`top_layer`](StyleMap::top_layer).
+    pub(crate) top: Box<[NodeId]>,
     pub(crate) font_faces: Vec<FontFace>,
     pub(crate) elements: usize,
     pub(crate) root: Option<NodeId>,
@@ -63,11 +65,53 @@ impl fmt::Debug for StyleMap {
     }
 }
 
+/// How many pseudo-elements have a style.
+pub(crate) const PSEUDOS: usize = 4;
+
+/// Set in the node of an entry for `::backdrop`, which so few elements have
+/// that the others do not keep room for it.
+const BACKDROP: u32 = 1 << 31;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PseudoStyles {
-    pub node: u32,
-    /// `::before`, `::after` and `::marker`; each may be `NONE`.
+    /// The index of the node, with [`BACKDROP`] or not.
+    node: u32,
+    /// `::before`, `::after` and `::marker`, or only `::backdrop`; each may
+    /// be `NONE`.
     pub styles: [u32; 3],
+}
+
+impl PseudoStyles {
+    /// The two entries for the pseudo-elements of a node.
+    pub fn of(id: NodeId, all: [u32; PSEUDOS]) -> [Self; 2] {
+        let node = id.index() as u32;
+        let [before, after, marker, backdrop] = all;
+        [
+            PseudoStyles {
+                node,
+                styles: [before, after, marker],
+            },
+            PseudoStyles {
+                node: node | BACKDROP,
+                styles: [backdrop, NONE, NONE],
+            },
+        ]
+    }
+
+    /// Whether there is nothing in it.
+    pub fn is_empty(&self) -> bool {
+        self.styles == [NONE; 3]
+    }
+
+    /// The index of the node.
+    pub fn index(&self) -> usize {
+        (self.node & !BACKDROP) as usize
+    }
+
+    /// What entries are sorted by.
+    pub fn key(&self) -> u32 {
+        self.node
+    }
 }
 
 /// A growing set of small numbers.
@@ -154,12 +198,28 @@ impl StyleMap {
         self.index.get(id.index()).copied().filter(|&i| i != NONE)
     }
 
-    pub(crate) fn pseudo(&self, id: NodeId) -> Option<&PseudoStyles> {
-        let i = self
-            .pseudo
-            .binary_search_by_key(&(id.index() as u32), |p| p.node)
-            .ok()?;
+    fn entry(&self, key: u32) -> Option<&PseudoStyles> {
+        let i = self.pseudo.binary_search_by_key(&key, |p| p.node).ok()?;
         self.pseudo.get(i)
+    }
+
+    fn pseudo(&self, id: NodeId) -> Option<&PseudoStyles> {
+        self.entry(id.index() as u32)
+    }
+
+    /// Whether any element has a `::backdrop`; they come last.
+    pub(crate) fn has_backdrops(&self) -> bool {
+        self.pseudo.last().is_some_and(|p| p.node & BACKDROP != 0)
+    }
+
+    /// The styles of the pseudo-elements of an element.
+    pub(crate) fn pseudos(&self, id: NodeId) -> [u32; PSEUDOS] {
+        let [before, after, marker] = self.pseudo(id).map_or([NONE; 3], |p| p.styles);
+        let backdrop = match self.has_backdrops() {
+            true => self.entry(id.index() as u32 | BACKDROP),
+            false => None,
+        };
+        [before, after, marker, backdrop.map_or(NONE, |p| p.styles[0])]
     }
 
     /// The style of `::before`, if it generates content.
@@ -176,6 +236,21 @@ impl StyleMap {
     /// Otherwise markers inherit from the element.
     pub fn marker(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
         self.at(self.pseudo(id)?.styles[2])
+    }
+
+    /// The style of the `::backdrop` of an element in the top layer.
+    pub fn backdrop(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        match self.has_backdrops() {
+            true => self.at(self.pseudos(id)[3]),
+            false => None,
+        }
+    }
+
+    /// The elements of the top layer when the styles were computed, the
+    /// topmost last; see
+    /// [`ElementStates::set_top_layer`](crate::ElementStates::set_top_layer).
+    pub fn top_layer(&self) -> &[NodeId] {
+        &self.top
     }
 
     /// Every distinct style. After a [`restyle`](Self::restyle) this may
@@ -233,6 +308,7 @@ impl StyleMap {
                 + self.sized.bytes()
                 + self.names.bytes(),
             other_bytes: self.pseudo.bytes()
+                + size_of_val(&*self.top)
                 + self.font_faces.capacity() * size_of::<FontFace>()
                 + self.revealed.capacity() * 4
                 + self.basis.bytes()

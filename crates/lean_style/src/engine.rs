@@ -20,7 +20,7 @@ use crate::containers::{Containers, Questions};
 use crate::declarations::{parse_style_attribute, Block, Decl};
 use crate::hints::{hint_key, HintContext};
 use crate::invalidate::Deps;
-use crate::map::{Bits, PseudoStyles, StyleMap, NONE};
+use crate::map::{Bits, PseudoStyles, StyleMap, NONE, PSEUDOS};
 use crate::matching::{
     match_all, Found, Lists, Matched, Matcher, Plan, MAX_HAS_DEPTH, SAFE_HAS_DEPTH,
 };
@@ -127,6 +127,7 @@ pub(crate) fn compute_in(
     let mut map = StyleMap {
         font_faces: sheets.font_faces(cx),
         basis: Basis::new(doc, cx, sheets),
+        top: cx.states.map_or(&[][..], |s| s.top_layer()).into(),
         ..Default::default()
     };
     for e in &sheets.entries {
@@ -164,7 +165,7 @@ pub(crate) fn compute_in(
     map.names = take(&mut engine.styler.names);
     map.names.shrink_to_fit();
     map.containers = take(&mut engine.styler.containers);
-    map.pseudo.sort_unstable_by_key(|p| p.node);
+    map.pseudo.sort_unstable_by_key(|p| p.key());
     map.pseudo.shrink_to_fit();
     if !undefined.is_empty() {
         map.undefined = Some(Box::new(undefined));
@@ -356,7 +357,7 @@ pub(crate) fn matched_by(
     let mut cur = root;
     loop {
         let found = matcher.find(cur);
-        if found.element != 0 || found.pseudo != [0; 3] {
+        if found.element != 0 || found.pseudo != [0; PSEUDOS] {
             visit(cur);
         }
         if let Some(child) = doc.first_element_child(cur) {
@@ -837,8 +838,8 @@ fn groups(s: &ComputedStyle) -> [usize; 5] {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Styled {
     pub element: u32,
-    /// As in [`PseudoStyles`].
-    pub pseudo: [u32; 3],
+    /// `::before`, `::after`, `::marker` and `::backdrop`, or `NONE`.
+    pub pseudo: [u32; PSEUDOS],
 }
 
 /// Parent style, list, hint block and inline block.
@@ -1127,11 +1128,9 @@ impl Styler {
             let s = self.element(doc, cur, parent, &found, source.lists());
             map.index[cur.index()] = s.element;
             map.elements += 1;
-            if s.pseudo != [NONE; 3] {
-                map.pseudo.push(PseudoStyles {
-                    node: cur.index() as u32,
-                    styles: s.pseudo,
-                });
+            if s.pseudo != [NONE; PSEUDOS] {
+                let entries = PseudoStyles::of(cur, s.pseudo);
+                map.pseudo.extend(entries.into_iter().filter(|p| !p.is_empty()));
             }
 
             if !(skip_hidden && self.is_hidden(s.element)) {
@@ -1203,14 +1202,19 @@ impl Styler {
             }
         }
         // Also of those without a box, which may get one from a container query.
-        let mut inside = [0; 3];
+        let mut inside = [0; PSEUDOS];
         let mut pseudo = |which: usize| {
             let list = found.pseudo[which];
             if list == 0 {
                 return NONE;
             }
-            let is_marker = which == 2;
-            if is_marker && self.styles[element as usize].layout.display != Display::ListItem {
+            let own = &self.styles[element as usize].layout;
+            let is_there = match which {
+                2 => own.display == Display::ListItem,
+                3 => own.overlay,
+                _ => true,
+            };
+            if !is_there {
                 return NONE;
             }
             let (i, asked) = self.style([element, list | PSEUDO, NONE, NONE], lists);
@@ -1218,11 +1222,11 @@ impl Styler {
             self.names.copy(element, i);
             match self.styles[i as usize].rare.content {
                 Content::Items(_) => i,
-                _ if is_marker => i,
+                _ if which >= 2 => i,
                 _ => NONE,
             }
         };
-        let pseudo = [pseudo(0), pseudo(1), pseudo(2)];
+        let pseudo = [0, 1, 2, 3].map(&mut pseudo);
         self.containers.user(id, asked, inside);
         Styled { element, pseudo }
     }

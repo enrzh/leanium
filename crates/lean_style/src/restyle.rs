@@ -14,13 +14,13 @@ use crate::engine::{
 };
 use crate::hints::HintContext;
 use crate::invalidate::{Invalidator, Marks, OtherTrees};
-use crate::map::{Bits, PseudoStyles, StyleMap, NONE};
+use crate::map::{Bits, PseudoStyles, StyleMap, NONE, PSEUDOS};
 use crate::matching::{Lists, Matcher, MIN_NODES, SAFE_HAS_DEPTH};
 use crate::properties::{ComputedStyle, PropertyId as P};
 use crate::rules::FastMap;
 use crate::scope::{Loose, Roots, Shadows, MAX_CONTEXTS, NO_SCOPE};
 use crate::selector::{for_each_below, Kids, Tree};
-use crate::state::ElementState;
+use crate::state::{moved, ElementState};
 use crate::values::*;
 use crate::vars::Differences;
 use crate::StyleContext;
@@ -155,8 +155,8 @@ pub enum Damage {
 /// What [`StyleMap::restyle`] did.
 #[derive(Clone, Debug, Default)]
 pub struct RestyleResult {
-    /// The elements whose style, or that of `::before` or `::after`, is
-    /// different now. New elements are [`Damage::Relayout`]; removed ones are
+    /// The elements whose style, or that of a pseudo-element, is different
+    /// now, and those with another place in the top layer. New elements are [`Damage::Relayout`]; removed ones are
     /// not listed. With container queries, a few may be listed that are
     /// as before.
     pub changed: Vec<(NodeId, Damage)>,
@@ -357,7 +357,20 @@ impl StyleMap {
         sheets: &SheetSet,
         changes: &[StyleChange],
     ) -> RestyleResult {
-        self.restyle_with(doc, cx, sheets, changes, &[])
+        let top = cx.states.map_or(&[][..], |s| s.top_layer());
+        let old = match *self.top == *top {
+            true => None,
+            false => Some(std::mem::replace(&mut self.top, top.into())),
+        };
+        let mut result = self.restyle_with(doc, cx, sheets, changes, &[]);
+        // The place in the top layer is not in the styles.
+        let moved = old.map_or(Vec::new(), |old| moved(&old, top));
+        if !moved.is_empty() {
+            let shown = moved.into_iter().filter(|n| self.style_index(*n).is_some());
+            let before = shown.map(|n| (n, Damage::Repaint)).collect();
+            result.merge(before);
+        }
+        result
     }
 
     /// Whether an element is a container for queries about its size, or was
@@ -534,7 +547,7 @@ impl StyleMap {
             let own = self.index.iter().enumerate().filter(|(_, s)| is(**s));
             let own = own.map(|(i, _)| i);
             let pseudo = self.pseudo.iter().filter(|p| p.styles.into_iter().any(is));
-            for i in own.chain(pseudo.map(|p| p.node as usize)) {
+            for i in own.chain(pseudo.map(PseudoStyles::index)) {
                 if let Some(n) = NodeId::from_index(i).filter(|n| doc.is_alive(*n)) {
                     marks.mark(doc, n);
                 }
@@ -618,10 +631,6 @@ impl StyleMap {
             restyled: self.elements,
             full: true,
         };
-        let none = PseudoStyles {
-            node: 0,
-            styles: [NONE; 3],
-        };
         for (i, &new) in self.index.iter().enumerate() {
             let Some(id) = NodeId::from_index(i).filter(|_| new != NONE) else {
                 continue;
@@ -629,11 +638,7 @@ impl StyleMap {
             let was = old.index.get(i).copied().unwrap_or(NONE);
             let mut d = cache.between((&old.styles, was), (&self.styles, new));
             if !(old.pseudo.is_empty() && self.pseudo.is_empty()) {
-                let (a, b) = (
-                    old.pseudo(id).unwrap_or(&none),
-                    self.pseudo(id).unwrap_or(&none),
-                );
-                for (a, b) in a.styles.into_iter().zip(b.styles) {
+                for (a, b) in old.pseudos(id).into_iter().zip(self.pseudos(id)) {
                     d = d.max(cache.between((&old.styles, a), (&self.styles, b)));
                 }
             }
@@ -648,11 +653,12 @@ impl StyleMap {
         if let Some(s) = self.index.get_mut(i).filter(|s| **s != NONE) {
             *s = NONE;
             self.elements -= 1;
-            if !self.pseudo.is_empty() {
-                pseudo.push(PseudoStyles {
-                    node: i as u32,
-                    styles: [NONE; 3],
-                });
+            if let Some(id) = NodeId::from_index(i).filter(|_| !self.pseudo.is_empty()) {
+                let [most, backdrop] = PseudoStyles::of(id, [NONE; PSEUDOS]);
+                pseudo.push(most);
+                if self.has_backdrops() {
+                    pseudo.push(backdrop);
+                }
             }
         }
     }
@@ -685,10 +691,10 @@ impl StyleMap {
     /// Replaces entries of the pseudo-element table; both styles `NONE`
     /// removes one. The last update of a node counts.
     fn update_pseudo(&mut self, mut updates: Vec<PseudoStyles>) {
-        let gone = |p: &PseudoStyles| p.styles == [NONE; 3];
+        let gone = PseudoStyles::is_empty;
         if updates.len() <= 16 {
             for u in updates {
-                match self.pseudo.binary_search_by_key(&u.node, |p| p.node) {
+                match self.pseudo.binary_search_by_key(&u.key(), PseudoStyles::key) {
                     Ok(i) if gone(&u) => drop(self.pseudo.remove(i)),
                     Ok(i) => self.pseudo[i] = u,
                     Err(_) if gone(&u) => {}
@@ -698,18 +704,18 @@ impl StyleMap {
             return;
         }
         // Stable, so that the last one of a node stays last.
-        updates.sort_by_key(|p| p.node);
+        updates.sort_by_key(PseudoStyles::key);
         let old = take(&mut self.pseudo);
         let mut old = old.iter().copied().peekable();
         let mut updates = updates.into_iter().peekable();
         while let Some(u) = updates.next() {
-            if updates.peek().is_some_and(|n| n.node == u.node) {
+            if updates.peek().is_some_and(|n| n.key() == u.key()) {
                 continue;
             }
-            while let Some(p) = old.next_if(|p| p.node < u.node) {
+            while let Some(p) = old.next_if(|p| p.key() < u.key()) {
                 self.pseudo.push(p);
             }
-            old.next_if(|p| p.node == u.node);
+            old.next_if(|p| p.key() == u.key());
             if !gone(&u) {
                 self.pseudo.push(u);
             }
@@ -793,7 +799,7 @@ impl StyleMap {
                     let names = differences.between(set(was), set(to));
                     let own = Styled {
                         element: old,
-                        pseudo: self.pseudo(cur).map_or([NONE; 3], |p| p.styles),
+                        pseudo: self.pseudos(cur),
                     };
                     now = styler.shift(own, was, to, &names);
                 }
@@ -912,18 +918,16 @@ impl StyleMap {
         if old == NONE {
             self.elements += 1;
         }
-        let p = self.pseudo(id).copied();
-        let was = p.map_or([NONE; 3], |p| p.styles);
+        let was = self.pseudos(id);
         if was != now.pseudo {
-            pseudo.push(PseudoStyles {
-                node: id.index() as u32,
-                styles: now.pseudo,
-            });
+            let (old, new) = (PseudoStyles::of(id, was), PseudoStyles::of(id, now.pseudo));
+            let differ = old.iter().zip(new).filter(|(a, b)| *a != b);
+            pseudo.extend(differ.map(|(_, b)| b));
         }
         if new {
             return Styled {
                 element: NONE,
-                pseudo: [NONE; 3],
+                pseudo: [NONE; PSEUDOS],
             };
         }
         Styled {

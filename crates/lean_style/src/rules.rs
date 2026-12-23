@@ -104,6 +104,8 @@ pub(crate) struct Rule {
 pub(crate) struct RuleSet {
     /// Bucket 0 holds the rules without any of those.
     pub buckets: Vec<Vec<Rule>>,
+    /// Those for `::backdrop`, which few elements have.
+    pub backdrop: Vec<Rule>,
     ids: HashMap<Box<str>, u32>,
     classes: HashMap<Box<str>, u32>,
     tags: HashMap<Box<str>, u32>,
@@ -254,6 +256,7 @@ impl RuleSet {
     pub fn new(tree: &Tree) -> Self {
         RuleSet {
             buckets: vec![Vec::new()],
+            backdrop: Vec::new(),
             ids: HashMap::new(),
             classes: HashMap::new(),
             tags: HashMap::new(),
@@ -323,6 +326,10 @@ impl RuleSet {
     /// Adds a rule that may match.
     pub fn add(&mut self, rule: Rule) {
         self.note(&rule.selector);
+        if rule.pseudo == Some(PseudoElement::Backdrop) {
+            self.backdrop.push(rule);
+            return;
+        }
         let mut buckets: Vec<u32> = Vec::new();
         for k in subject_keys(&rule.selector) {
             let b = self.bucket(&k);
@@ -355,6 +362,7 @@ impl RuleSet {
             m.capacity() * 25 + m.keys().map(|k| k.len()).sum::<usize>()
         };
         self.buckets.capacity() * size_of::<Vec<Rule>>()
+            + self.backdrop.capacity() * size_of::<Rule>()
             + self.buckets.iter().map(Vec::capacity).sum::<usize>() * size_of::<Rule>()
             + names(&self.ids)
             + names(&self.classes)

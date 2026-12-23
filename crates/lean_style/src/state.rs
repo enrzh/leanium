@@ -30,7 +30,14 @@ impl ElementState {
     /// Not `:checked`, whatever the attributes say.
     pub const UNCHECKED: Self = Self(1 << 7);
 
-    pub(crate) const COUNT: usize = 8;
+    /// `:modal`: a dialog that was opened with `showModal()`. Set by
+    /// [`ElementStates::set_top_layer`].
+    pub const MODAL: Self = Self(1 << 8);
+    /// `:popover-open`: a popover that is shown. Set by
+    /// [`ElementStates::set_top_layer`].
+    pub const POPOVER_OPEN: Self = Self(1 << 9);
+
+    pub(crate) const COUNT: usize = 10;
 
     /// Whether all states in `other` are set.
     pub fn contains(self, other: Self) -> bool {
@@ -92,6 +99,8 @@ impl BitOrAssign for ElementState {
 pub struct ElementStates {
     /// Sorted by node.
     entries: Vec<(NodeId, ElementState)>,
+    /// The top layer, the topmost element last.
+    top: Vec<NodeId>,
 }
 
 impl ElementStates {
@@ -129,6 +138,7 @@ impl ElementStates {
         if let Ok(i) = self.find(node) {
             self.entries.remove(i);
         }
+        self.top.retain(|n| *n != node);
     }
 
     /// Gives `state` to exactly the nodes in `now`.
@@ -181,6 +191,50 @@ impl ElementStates {
         self.assign(ElementState::TARGET, node.as_slice())
     }
 
+    /// Sets the top layer: its elements in the order in which they lie on top
+    /// of each other, the topmost last, each with [`ElementState::MODAL`] or
+    /// [`ElementState::POPOVER_OPEN`]. The other elements lose these states.
+    ///
+    /// Elements that only changed places are reported as well, so whenever
+    /// the result is not empty, styles and layout have to be brought up to
+    /// date; [`StyleMap::top_layer`](crate::StyleMap::top_layer) hands the
+    /// order on to layout. Setting what is set already costs next to nothing.
+    pub fn set_top_layer(&mut self, top: &[(NodeId, ElementState)]) -> Vec<StyleChange> {
+        let both = ElementState::MODAL | ElementState::POPOVER_OPEN;
+        let same = |(old, (new, state)): (&NodeId, &(NodeId, ElementState))| {
+            old == new && !self.get(*new).difference(*state).meets(both)
+        };
+        if self.top.len() == top.len() && self.top.iter().zip(top).all(same) {
+            return Vec::new();
+        }
+        let old = std::mem::take(&mut self.top);
+        for (n, _) in top {
+            // Each element is in it once.
+            if !self.top.contains(n) {
+                self.top.push(*n);
+            }
+        }
+        let with = |state: ElementState| -> Vec<NodeId> {
+            let all = top.iter().filter(|t| t.1.contains(state));
+            all.map(|t| t.0).collect()
+        };
+        let mut changes = self.assign(ElementState::MODAL, &with(ElementState::MODAL));
+        changes.extend(self.assign(
+            ElementState::POPOVER_OPEN,
+            &with(ElementState::POPOVER_OPEN),
+        ));
+        for node in moved(&old, &self.top) {
+            let changed = ElementState::NONE;
+            changes.push(StyleChange::State { node, changed });
+        }
+        changes
+    }
+
+    /// The elements of the top layer, the topmost last.
+    pub fn top_layer(&self) -> &[NodeId] {
+        &self.top
+    }
+
     /// Overrides whether an element is checked; `None` goes back to the
     /// attributes.
     pub fn set_checked(&mut self, node: NodeId, checked: Option<bool>) -> Option<StyleChange> {
@@ -194,6 +248,7 @@ impl ElementStates {
     /// Bytes held.
     pub fn memory_usage(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<(NodeId, ElementState)>()
+            + self.top.capacity() * std::mem::size_of::<NodeId>()
     }
 
     pub(crate) fn is_checked(&self, doc: &Document, node: NodeId) -> bool {
@@ -212,6 +267,21 @@ impl ElementStates {
             _ => false,
         }
     }
+}
+
+/// The elements in both lists that lie above another number of the others that
+/// are in both.
+pub(crate) fn moved(old: &[NodeId], new: &[NodeId]) -> Vec<NodeId> {
+    let before = old.iter().filter(|n| new.contains(n));
+    let after = new.iter().filter(|n| old.contains(n));
+    let both = before.zip(after);
+    both.filter(|(a, b)| a != b).map(|(_, b)| *b).collect()
+}
+
+/// `:open`: a disclosure or a dialog that is.
+pub(crate) fn is_open(doc: &Document, node: NodeId) -> bool {
+    matches!(html_tag(doc, node), Some(a::DETAILS | a::DIALOG))
+        && doc.attr(node, a::OPEN).is_some()
 }
 
 fn html_tag(doc: &Document, node: NodeId) -> Option<Atom> {

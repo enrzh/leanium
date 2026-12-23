@@ -132,6 +132,7 @@ impl Loose {
                     PseudoClass::Dir(_) => self.attr("dir"),
                     PseudoClass::Link => self.attr("href"),
                     PseudoClass::Defined => self.attr(DEFINED),
+                    PseudoClass::Open => self.attr("open"),
                     PseudoClass::HostContext(l) => {
                         l.slice().iter().for_each(|s| self.selector(rules, s))
                     }

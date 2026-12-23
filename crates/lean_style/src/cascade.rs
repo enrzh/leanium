@@ -613,6 +613,15 @@ fn adjust(s: &mut ComputedStyle, is_root: bool, parent: &ComputedStyle) {
         s.set(&Value::Clear(Clear::None));
         s.set(&Value::VerticalAlign(VerticalAlign::Baseline));
     }
+    if s.layout.overlay {
+        // In the top layer.
+        if !matches!(s.layout.position, Position::Absolute | Position::Fixed) {
+            s.set(&Value::Position(Position::Absolute));
+        }
+        if s.layout.display == Display::Contents {
+            s.set(&Value::Display(Display::Block));
+        }
+    }
     let l = &*s.layout;
     let out_of_flow = matches!(l.position, Position::Absolute | Position::Fixed);
     if out_of_flow && l.float != Float::None {

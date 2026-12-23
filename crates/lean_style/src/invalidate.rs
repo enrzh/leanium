@@ -570,6 +570,7 @@ impl Builder<'_> {
             PseudoClass::Dir(_) => self.attr("dir", &inherited),
             PseudoClass::Link => self.attr("href", path),
             PseudoClass::Defined => self.attr(DEFINED, path),
+            PseudoClass::Open => self.attr("open", path),
             // For the first, see `Loose`.
             PseudoClass::HostContext(_) | PseudoClass::Never => {}
         }

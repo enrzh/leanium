@@ -18,6 +18,7 @@ use selectors::matching::matches_selector;
 use selectors::{Element, OpaqueElement};
 
 use crate::hints::hint_key;
+use crate::map::PSEUDOS;
 use crate::rules::{AtomCache, FastMap, Rank, Rule, RuleSet};
 use crate::scope::{Shadows, CONTEXT, MAX_CONTEXTS, OWN, OWN_CONTEXT};
 use crate::selector::{ElementRef, Kids, PseudoElement, Selectors, Tree};
@@ -77,8 +78,8 @@ impl Lists {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Found {
     pub element: u32,
-    /// For `::before`, `::after` and `::marker`.
-    pub pseudo: [u32; 3],
+    /// For `::before`, `::after`, `::marker` and `::backdrop`.
+    pub pseudo: [u32; PSEUDOS],
     /// The element has a `style` attribute or presentational hints.
     pub attrs: bool,
 }
@@ -103,7 +104,7 @@ pub(crate) struct Matcher<'a> {
     bloom: Box<BloomFilter>,
     hashes: Vec<u32>,
     // Scratch space.
-    ranks: [Vec<Rank>; 4],
+    ranks: [Vec<Rank>; 1 + PSEUDOS],
     buckets: Vec<u32>,
     blocks: Vec<u32>,
     /// The attributes of the element, as in [`crate::rules::needs`].
@@ -227,7 +228,7 @@ impl<'a> Matcher<'a> {
         }
         Found {
             element: self.number(0),
-            pseudo: [self.number(1), self.number(2), self.number(3)],
+            pseudo: [1, 2, 3, 4].map(|list| self.number(list)),
             attrs: others
                 && (doc.attr(id, atoms::STYLE).is_some()
                     || hint_key(self.link, doc, id, &mut self.key)),
@@ -271,6 +272,9 @@ impl<'a> Matcher<'a> {
             ranks: &mut self.ranks,
         };
         search.run(&self.buckets, &rules.buckets);
+        if !rules.backdrop.is_empty() && self.tree.is_on_top(id) {
+            search.run(&[0], std::slice::from_ref(&rules.backdrop));
+        }
     }
 
     /// Matches an element with rules of another tree, or as a part.
@@ -411,7 +415,7 @@ struct Search<'m, 'a, const FLAT: bool> {
     context: u16,
     conditions: &'m [bool],
     scopes: &'m [Within],
-    ranks: &'m mut [Vec<Rank>; 4],
+    ranks: &'m mut [Vec<Rank>; 1 + PSEUDOS],
 }
 
 impl<const FLAT: bool> Search<'_, '_, FLAT> {
@@ -457,6 +461,7 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                             None => 0,
                             Some(PseudoElement::Before) => 1,
                             Some(PseudoElement::After) => 2,
+                            Some(PseudoElement::Backdrop) => 4,
                             Some(_) => 3,
                         };
                         self.ranks[list].push(match FLAT {
@@ -553,7 +558,7 @@ pub(crate) struct Matched {
     codes: PageVec<u32>,
     lists: Vec<Vec<u32>>,
     /// Sorted by node index.
-    pseudo: PageVec<(u32, [u32; 3])>,
+    pseudo: PageVec<(u32, [u32; PSEUDOS])>,
 }
 
 impl Matched {
@@ -564,9 +569,9 @@ impl Matched {
             let i = self
                 .pseudo
                 .binary_search_by_key(&(id.index() as u32), |p| p.0);
-            i.map_or([0; 3], |i| self.pseudo[i].1)
+            i.map_or([0; PSEUDOS], |i| self.pseudo[i].1)
         } else {
-            [0; 3]
+            [0; PSEUDOS]
         };
         Found {
             element: list[(code & LIST) as usize],
@@ -648,12 +653,12 @@ struct Worker<'a> {
     /// Not in `shared`, whose cache lines change hands.
     codes: &'a [AtomicU32],
     number: u32,
-    pseudo: PageVec<(u32, [u32; 3])>,
+    pseudo: PageVec<(u32, [u32; PSEUDOS])>,
     since: u32,
 }
 
 impl Worker<'_> {
-    fn work(mut self) -> (Lists, PageVec<(u32, [u32; 3])>) {
+    fn work(mut self) -> (Lists, PageVec<(u32, [u32; PSEUDOS])>) {
         while let Some(task) = self.shared.take() {
             let _finish = Finish(self.shared);
             self.run(task);
@@ -667,7 +672,7 @@ impl Worker<'_> {
         if f.attrs {
             code |= ATTRS;
         }
-        if f.pseudo != [0; 3] {
+        if f.pseudo != [0; PSEUDOS] {
             code |= PSEUDO;
             self.pseudo.push((id.index() as u32, f.pseudo));
         }

@@ -261,6 +261,9 @@ longhands! {
         "-lean-quirky-margins" quirky_margins: u16 = 0, QuirkyMargins, p::ua_number;
         /// For `display: contents`: its children are flex or grid items.
         "-lean-holds-items" holds_items: bool = false, HoldsItems, internal;
+        /// The element is in the top layer, or this is its `::backdrop`; what
+        /// `overlay: auto` stands for in CSS. Only the built-in sheet sets it.
+        "-lean-overlay" overlay: bool = false, Overlay, p::ua_flag;
         /// For layout, which swaps sides and sizes where lines are vertical:
         /// what it did. Always 0 in a [`StyleMap`](crate::StyleMap).
         "-lean-turn" turn: u8 = 0, Turn, internal;

@@ -889,6 +889,19 @@ impl Page {
 fn run(seed: u64, steps: usize) -> (usize, usize, usize) {
     let r = &mut Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut page = Page::new(r);
+    // In some, elements enter and leave the top layer.
+    let layer = &mut Rng(seed ^ 0x7070_7070 | 1);
+    if seed % 3 == 0 {
+        for s in page.sheets.iter_mut().chain(&mut page.adopted) {
+            let of = [
+                ":host(:popover-open)", ":popover-open", "::slotted(:popover-open)", "::part(p):popover-open",
+                ":host", "", "::slotted(*)", "::part(q)", ":not(:popover-open)",
+            ];
+            let end = layer.pick(&["", "::backdrop", "::backdrop"]);
+            let of = layer.pick(&of);
+            s.push_str(&format!("{of}{end} {{ color: rgb({} 0 0) }}", layer.below(9)));
+        }
+    }
     let mut scoped = ScopedSheets::new();
     let mut map: Option<StyleMap> = None;
     // Those of the document stay.
@@ -899,6 +912,19 @@ fn run(seed: u64, steps: usize) -> (usize, usize, usize) {
         if step > 0 {
             for _ in 0..1 + r.below(3) {
                 changes.extend(page.mutate(r));
+            }
+            if seed % 3 == 0 && layer.chance(60) {
+                let all: Vec<NodeId> = all(&page.doc).into_iter().filter(|n| page.doc.is_element(*n)).collect();
+                let mut top = page.states.top_layer().to_vec();
+                top.retain(|_| layer.chance(70));
+                let n = all[layer.below(all.len())];
+                if !top.contains(&n) {
+                    changes.push(StyleChange::attribute(&page.doc, n, "popover"));
+                    page.doc.set_attr(n, "popover", "").unwrap();
+                    top.insert(layer.below(top.len() + 1), n);
+                }
+                let top: Vec<_> = top.into_iter().map(|n| (n, ElementState::POPOVER_OPEN)).collect();
+                changes.extend(page.states.set_top_layer(&top));
             }
         }
         for m in page.doc.take_mutations() {
@@ -950,7 +976,7 @@ fn run(seed: u64, steps: usize) -> (usize, usize, usize) {
         let fresh = compute_styles_with(doc, &with, &sheets);
         for n in all(doc) {
             let both =
-                |m: &StyleMap| [m.get(n), m.before(n), m.after(n), m.marker(n)].map(|s| s.cloned());
+                |m: &StyleMap| [m.get(n), m.before(n), m.after(n), m.marker(n), m.backdrop(n)].map(|s| s.cloned());
             let (a, b) = (both(map), both(&fresh));
             if a != b {
                 let lines = |s| {

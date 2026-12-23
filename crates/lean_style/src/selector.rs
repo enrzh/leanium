@@ -19,7 +19,7 @@ use selectors::parser::{
 use selectors::{Element, OpaqueElement, SelectorImpl};
 
 use crate::parse::Res;
-use crate::state::{is_disabled, ElementState, ElementStates};
+use crate::state::{is_disabled, is_open, ElementState, ElementStates};
 
 // ----- names -----
 
@@ -164,6 +164,8 @@ pub(crate) enum PseudoClass {
     Link,
     /// `:defined`: false for the custom elements that are not known yet.
     Defined,
+    /// `:open`.
+    Open,
     /// `:host-context()`; only made inside of `:host()`.
     HostContext(SelectorList<Selectors>),
     Lang(Arc<[Box<str>]>),
@@ -206,6 +208,8 @@ pub(crate) enum PseudoElement {
     Before,
     After,
     Marker,
+    /// Only elements in the top layer have one.
+    Backdrop,
     /// Parsed, not computed.
     Other,
 }
@@ -335,9 +339,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "placeholder-shown",
             "autofill",
             "-webkit-autofill",
-            "open",
-            "popover-open",
-            "modal",
             "fullscreen",
             "-webkit-full-screen",
             "playing",
@@ -366,6 +367,9 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("disabled") => PseudoClass::Disabled(true),
             _ if is("enabled") => PseudoClass::Disabled(false),
             _ if is("defined") => PseudoClass::Defined,
+            _ if is("open") => PseudoClass::Open,
+            _ if is("modal") => PseudoClass::Is(ElementState::MODAL),
+            _ if is("popover-open") => PseudoClass::Is(ElementState::POPOVER_OPEN),
             _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
             _ => return unsupported(name),
         })
@@ -415,7 +419,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "first-letter",
             "placeholder",
             "selection",
-            "backdrop",
             "file-selector-button",
             "details-content",
             "cue",
@@ -435,6 +438,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("before") => PseudoElement::Before,
             _ if is("after") => PseudoElement::After,
             _ if is("marker") => PseudoElement::Marker,
+            _ if is("backdrop") => PseudoElement::Backdrop,
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
             _ if name
@@ -750,6 +754,12 @@ impl<'a> Tree<'a> {
         }
     }
 
+    /// Whether an element is in the top layer.
+    #[inline]
+    pub fn is_on_top(&self, id: NodeId) -> bool {
+        self.states.is_some_and(|s| s.top_layer().contains(&id))
+    }
+
     /// `FLAT` can only be false if [`Tree::flat`] is.
     pub fn element<const FLAT: bool>(&self, id: NodeId) -> ElementRef<'_, FLAT> {
         debug_assert!(FLAT || !self.flat);
@@ -966,6 +976,7 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
                 .tree
                 .undefined
                 .is_some_and(|all| all.contains(&self.id)),
+            PseudoClass::Open => is_open(self.tree.doc, self.id),
             PseudoClass::HostContext(list) => self.is_around(list, cx),
             PseudoClass::Never => false,
             PseudoClass::Is(s) => self

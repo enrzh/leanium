@@ -5,7 +5,7 @@ template, title { display: none }
 [hidden] { display: none }
 embed[hidden] { display: inline; height: 0; width: 0 }
 input[type=hidden i] { display: none !important }
-dialog:not([open]) { display: none }
+dialog:not([open]), [popover]:not(:popover-open):not(dialog[open]) { display: none }
 
 html, body { display: block }
 body { margin: 8px }
@@ -115,7 +115,15 @@ progress { width: 10em; height: 1em; vertical-align: -.2em }
 meter { width: 5em; height: 1em; vertical-align: -.2em }
 label { cursor: default }
 
-dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background: Canvas; color: CanvasText }
+dialog { position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background: Canvas; color: CanvasText }
+dialog:modal { position: fixed; overflow: auto; inset-block: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
+dialog:popover-open { display: block }
+[popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: .25em; overflow: auto; background: Canvas; color: CanvasText }
+/* The top layer. */
+dialog:modal, [popover]:popover-open { -lean-overlay: 1 !important }
+::backdrop { display: block; position: fixed; inset: 0; -lean-overlay: 1 !important }
+dialog::backdrop { background: rgba(0, 0, 0, .1) }
+[popover]:popover-open::backdrop { pointer-events: none !important; background: transparent }
 marquee { display: inline-block; text-align: start }
 
 [dir=ltr i] { direction: ltr }

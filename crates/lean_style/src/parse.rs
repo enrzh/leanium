@@ -2356,6 +2356,11 @@ pub(crate) fn ua_number(input: &mut Parser, cx: &Cx) -> Res<u16> {
     Ok(input.expect_integer()?.clamp(0, 1000) as u16)
 }
 
+/// 1 for yes, which only the built-in sheet can say.
+pub(crate) fn ua_flag(input: &mut Parser, cx: &Cx) -> Res<bool> {
+    Ok(ua_number(input, cx)? != 0)
+}
+
 /// `translate`: like the function, with an optional third axis.
 pub(crate) fn translate(input: &mut Parser, cx: &Cx) -> Res<List<TransformOp>> {
     if try_word(input, "none") {

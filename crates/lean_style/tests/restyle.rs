@@ -426,7 +426,7 @@ fn difference(a: Option<&Rc<ComputedStyle>>, b: Option<&Rc<ComputedStyle>>) -> S
         .collect()
 }
 
-type Snapshot = HashMap<NodeId, [Option<Rc<ComputedStyle>>; 4]>;
+type Snapshot = HashMap<NodeId, [Option<Rc<ComputedStyle>>; 5]>;
 
 fn snapshot(page: &Page, map: &StyleMap) -> Snapshot {
     let all = page.elements();
@@ -439,6 +439,7 @@ fn snapshot(page: &Page, map: &StyleMap) -> Snapshot {
                     map.before(n).cloned(),
                     map.after(n).cloned(),
                     map.marker(n).cloned(),
+                    map.backdrop(n).cloned(),
                 ],
             )
         })
@@ -452,6 +453,7 @@ fn check(page: &Page, map: &StyleMap, fresh: &StyleMap, what: &str) {
             ("before", map.before(n), fresh.before(n)),
             ("after", map.after(n), fresh.after(n)),
             ("marker", map.marker(n), fresh.marker(n)),
+            ("backdrop", map.backdrop(n), fresh.backdrop(n)),
         ] {
             assert!(
                 alike(a, b),
@@ -463,6 +465,62 @@ fn check(page: &Page, map: &StyleMap, fresh: &StyleMap, what: &str) {
         }
     }
     assert_eq!(map.element_count(), fresh.element_count(), "{what}");
+    assert_eq!(map.top_layer(), fresh.top_layer(), "{what}");
+}
+
+/// Rules about the top layer.
+fn top_rules(r: &mut Rng) -> String {
+    let own = |r: &mut Rng| r.pick(&[":modal", ":popover-open", ":open", ":not(:modal)"]);
+    let rule = |r: &mut Rng, end: &str| {
+        let (around, inside) = (complex(r, 1), complex(r, 1));
+        let s = match r.below(5) {
+            0 => format!("{around} {}", own(r)),
+            1 => format!("{} {inside}", own(r)),
+            2 => format!("{inside}:has({})", own(r)),
+            3 => format!("{} + {inside}", own(r)),
+            _ => own(r).into(),
+        };
+        format!("{s}{end} {{ {} }}\n", declarations(r))
+    };
+    let mut css: String = (0..4).map(|_| rule(r, "")).collect();
+    css.push_str(&rule(r, "::backdrop"));
+    css.push_str(&format!("::backdrop {{ {} }}\n", declarations(r)));
+    css
+}
+
+/// Another top layer: some elements stay in it, others come and go.
+fn change_top_layer(page: &mut Page, r: &mut Rng) -> Vec<StyleChange> {
+    let mut changes = Vec::new();
+    let mut top = page.states.top_layer().to_vec();
+    match r.below(6) {
+        0 => top.clear(),
+        1 if !top.is_empty() => drop(top.remove(r.below(top.len()))),
+        2 if !top.is_empty() => {
+            let n = top.remove(r.below(top.len()));
+            top.insert(r.below(top.len() + 1), n);
+        }
+        _ => {
+            let n = page.some(r);
+            if r.chance(80) {
+                for name in ["popover", "open"] {
+                    changes.push(StyleChange::attribute(&page.doc, n, name));
+                    page.doc.set_attr(n, name, "").unwrap();
+                }
+            }
+            if !top.contains(&n) {
+                top.insert(r.below(top.len() + 1), n);
+            }
+        }
+    }
+    let all: Vec<_> = top
+        .into_iter()
+        .map(|n| match page.doc.tag_name(n) {
+            Some("dialog") => (n, ElementState::MODAL),
+            _ => (n, ElementState::POPOVER_OPEN),
+        })
+        .collect();
+    changes.extend(page.states.set_top_layer(&all));
+    changes
 }
 
 fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usize) {
@@ -480,10 +538,21 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
         let media = rule(&mut sizer, "color: rgb(9,9,9)");
         css.push_str(&format!("@media (min-width: 650px) {{ {media} }}"));
     }
+    // In some, elements enter and leave the top layer.
+    let mut layer = Rng(seed ^ 0x7070_7070 | 1);
+    let has_top = seed % 4 == 3;
+    if has_top {
+        css.push_str(&top_rules(&mut layer));
+    }
     let mut html = String::from(if quirks { "" } else { "<!doctype html>" });
     html.push_str(&format!("<style>{css}</style><body>"));
     for _ in 0..12 {
         html.push_str(&subtree(&mut r, 0));
+    }
+    if has_top {
+        for _ in 0..3 {
+            html.push_str(&format!("<dialog>{}</dialog>", subtree(&mut layer, 3)));
+        }
     }
     let mut page = Page {
         doc: parse_html(html.as_bytes(), Some("utf-8")),
@@ -516,7 +585,11 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
             base.viewport = (size(&mut sizer), size(&mut sizer));
         }
         let count = if r.chance(5) { 30 } else { 1 + r.below(3) };
-        let changes: Vec<_> = (0..count).flat_map(|_| page.mutate(&mut r)).collect();
+        let mut changes: Vec<_> = (0..count).flat_map(|_| page.mutate(&mut r)).collect();
+        let top_before = page.states.top_layer().to_vec();
+        if has_top && layer.chance(60) {
+            changes.extend(change_top_layer(&mut page, &mut layer));
+        }
         if !extra.is_empty() && sizer.chance(40) {
             let last = extra.get(sizer.below(5)).map(|s| &**s);
             kept.push(std::mem::replace(&mut sheets, cache.collect(&page.doc, &base, last)));
@@ -566,14 +639,15 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
                 continue;
             }
             let was = old.get(&n);
-            let differs = was.is_none_or(|w| (0..4).any(|i| !same(w[i].as_ref(), now[i].as_ref())));
+            let differs = was.is_none_or(|w| (0..5).any(|i| !same(w[i].as_ref(), now[i].as_ref())));
             let visible = now[0].is_some();
             if visible {
                 // What asks for the size of a container may be listed though
                 // it is as before.
                 let is = listed.contains_key(&n);
                 let asks = css.contains("cq") || css.contains("@container");
-                assert!(differs == is || is && asks, "{n:?} {what}");
+                let raised = top_before.contains(&n) && map.top_layer().contains(&n);
+                assert!(differs == is || is && (asks || raised), "{n:?} {what}");
             }
             if let (Some(Some(a)), Some(b), Some(d)) = (was.map(|w| &w[0]), &now[0], listed.get(&n))
             {
@@ -639,6 +713,75 @@ fn random_changes_with_hidden_elements_skipped() {
     for seed in first_seed()..first_seed() + seeds() / 2 {
         run(seed + 10_000, 25, seed % 5 == 0, true);
     }
+}
+
+#[test]
+fn the_top_layer() {
+    let css = "body { color: rgb(1,0,0); opacity: .5 } dialog { color: rgb(2,0,0) }
+        ::backdrop { z-index: 3 } #m::backdrop { background-color: rgb(4,0,0) }
+        #m:modal { top: 5px } :popover-open { left: 6px } :open { right: 7px }";
+    let html = format!(
+        "<!doctype html><style>{css}</style><body><dialog id=m><p id=in>x</dialog><dialog id=n open>y</dialog>\
+         <div id=p popover style='display: contents; position: relative'>z</div><b id=b popover=manual>u</b><i>v</i>"
+    );
+    let mut doc = parse_html(html.as_bytes(), None);
+    let sheets = collect_sheets(&doc, &context());
+    let id = |doc: &Document, id: &str| {
+        let mut all = doc.descendants(doc.root());
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(id)).unwrap()
+    };
+    let [m, n, p, b] = ["m", "n", "p", "b"].map(|i| id(&doc, i));
+    let mut states = ElementStates::new();
+    let mut map = compute_styles_with(&doc, &context().with_states(&states), &sheets);
+    let display = |map: &StyleMap, n| map.get(n).unwrap().layout.display;
+    assert_eq!([m, n, b].map(|n| display(&map, n)), [Display::None, Display::Block, Display::None]);
+    assert!([m, n, p, b].iter().all(|n| map.backdrop(*n).is_none()));
+    let right = |map: &StyleMap, n| map.get(n).unwrap().layout.right.clone();
+    assert_eq!(right(&map, n), LengthOrAuto::Length(LengthPercentage::Px(7.0)));
+
+    // In they go.
+    let (modal, popover) = (ElementState::MODAL, ElementState::POPOVER_OPEN);
+    let mut changes = vec![StyleChange::attribute(&doc, m, "open")];
+    doc.set_attr(m, "open", "").unwrap();
+    let top = [(m, modal), (p, popover), (b, popover)];
+    changes.extend(states.set_top_layer(&top));
+    assert!(states.set_top_layer(&top).is_empty());
+    let r = map.restyle(&doc, &context().with_states(&states), &sheets, &changes);
+    assert!(!r.full && r.restyled <= 5, "{r:?}");
+    assert_eq!(map.top_layer(), [m, p, b]);
+    let style = |map: &StyleMap, n| map.get(n).unwrap().clone();
+    let s = style(&map, m);
+    assert_eq!((s.layout.display, s.layout.position), (Display::Block, Position::Fixed));
+    assert_eq!(s.layout.top, LengthOrAuto::Length(LengthPercentage::Px(5.0)));
+    assert!(s.layout.overlay && !style(&map, n).layout.overlay);
+    // What is on top is out of flow and has a box.
+    let s = style(&map, p);
+    assert_eq!((s.layout.display, s.layout.position), (Display::Block, Position::Absolute));
+    let back = map.backdrop(m).unwrap();
+    assert_eq!(back.visual.background_color, Color::Rgba(Rgba::rgb(4, 0, 0)));
+    assert_eq!((back.layout.z_index, back.layout.position), (ZIndex::Index(3), Position::Fixed));
+    // It inherits from the element, and only what inherits.
+    assert_eq!((back.text.color.r, back.rare.opacity), (2, 1.0));
+    let back = map.backdrop(b).unwrap();
+    assert_eq!(back.visual.background_color, Color::TRANSPARENT);
+    assert_eq!(back.text.pointer_events, PointerEvents::None);
+
+    // Another order is not a matter of style.
+    let changes = states.set_top_layer(&[(p, popover), (m, modal), (b, popover)]);
+    assert!(!changes.is_empty());
+    let r = map.restyle(&doc, &context().with_states(&states), &sheets, &changes);
+    assert_eq!((r.restyled, r.damage()), (0, Some(Damage::Repaint)));
+    assert_eq!(map.top_layer(), [p, m, b]);
+
+    // Out again.
+    let changes = states.set_top_layer(&[(m, modal)]);
+    let r = map.restyle(&doc, &context().with_states(&states), &sheets, &changes);
+    assert!(!r.full && r.restyled <= 3, "{r:?}");
+    assert!(map.backdrop(p).is_none() && map.backdrop(m).is_some());
+    assert_eq!(display(&map, b), Display::None);
+    let fresh = compute_styles_with(&doc, &context().with_states(&states), &sheets);
+    let page = Page { doc, states };
+    check(&page, &map, &fresh, "");
 }
 
 /// The page as a script left it, and what each change made the engine do.
