@@ -57,6 +57,9 @@ pub(crate) struct Cx<'a> {
     pub size_relative: Cell<bool>,
     /// What the names in a relative colour stand for.
     pub channels: Cell<Option<Channels>>,
+    /// A colour was written in another way than those of old, so that it
+    /// changes through Oklab.
+    pub modern: Cell<bool>,
     /// Quirk: unitless numbers are px for the property being parsed.
     pub unitless: Cell<bool>,
 }
@@ -112,6 +115,7 @@ impl<'a> Cx<'a> {
             size_keyword: Cell::new(false),
             size_relative: Cell::new(false),
             channels: Cell::new(None),
+            modern: Cell::new(false),
             unitless: Cell::new(false),
         }
     }
@@ -334,7 +338,7 @@ fn linear(px: f32, percent: f32) -> CalcNode {
     CalcNode::Linear { px, percent }
 }
 
-fn scale(n: CalcNode, f: f32) -> CalcNode {
+pub(crate) fn scale(n: CalcNode, f: f32) -> CalcNode {
     match n {
         CalcNode::Linear { px, percent } => linear(finite(px * f), finite(percent * f)),
         CalcNode::Scale(g, inner) => CalcNode::Scale(finite(f * g), inner),
@@ -561,7 +565,7 @@ fn extreme(args: Vec<Calc>, min: bool) -> Res<Calc> {
     ))
 }
 
-fn to_lp(n: CalcNode) -> LengthPercentage {
+pub(crate) fn to_lp(n: CalcNode) -> LengthPercentage {
     match n {
         CalcNode::Linear { px, percent: 0.0 } => LengthPercentage::Px(px),
         CalcNode::Linear { px: 0.0, percent } => LengthPercentage::Percent(percent),
@@ -1341,6 +1345,20 @@ fn unit_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
+/// A colour to mix in Oklab.
+pub(crate) fn to_oklab(c: Rgba) -> [f32; 3] {
+    let unit = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0);
+    MixSpace::Oklab.components(unit).0
+}
+
+/// The colour for components in Oklab.
+pub(crate) fn from_oklab(c: [f32; 3], alpha: f32) -> Rgba {
+    match rgba(MixSpace::Oklab.to_rgb(c), alpha) {
+        Color::Rgba(c) => c,
+        Color::Current => Rgba::TRANSPARENT,
+    }
+}
+
 fn rgba(c: [f32; 3], alpha: f32) -> Color {
     Color::Rgba(Rgba {
         r: unit_to_u8(c[0]),
@@ -1473,6 +1491,7 @@ fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         return Ok(rgba(c, a));
     }
     if is("lab") || is("lch") || is("oklab") || is("oklch") {
+        cx.modern.set(true);
         let ok = is("oklab") || is("oklch");
         let l = channel(i, cx, if ok { 1.0 } else { 100.0 })?;
         let (a, b) = if is("lch") || is("oklch") {
@@ -1487,6 +1506,7 @@ fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         return Ok(rgba(rgb, alpha(i, cx)?));
     }
     if is("color") {
+        cx.modern.set(true);
         let matrix = i.try_parse(|i| {
             ident(i, |s| match () {
                 _ if s.eq_ignore_ascii_case("xyz") || s.eq_ignore_ascii_case("xyz-d65") => {
@@ -1532,6 +1552,7 @@ fn plain_color_function(name: &str, i: &mut Parser, cx: &Cx) -> Res<Color> {
         return Ok(if cx.dark { dark } else { light });
     }
     if is("color-mix") {
+        cx.modern.set(true);
         return color_mix(i, cx);
     }
     err()
@@ -2664,7 +2685,7 @@ fn from_end(parts: &[&LengthPercentage]) -> LengthPercentage {
 }
 
 /// Whether the text follows the grammar of SVG path data. Empty data is none.
-fn is_path_data(text: &str) -> bool {
+pub(crate) fn is_path_data(text: &str) -> bool {
     let mut rest = text.trim_start();
     if !rest.starts_with(['M', 'm']) {
         return false;

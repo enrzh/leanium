@@ -72,6 +72,8 @@ pub(crate) struct Block {
     normal: usize,
     /// What the parent has to be like.
     pub query: Option<Rc<StyleQuery>>,
+    /// It is in `@starting-style`.
+    pub starting: bool,
 }
 
 impl Block {
@@ -106,6 +108,23 @@ impl Block {
     }
     pub fn is_empty(&self) -> bool {
         self.decls.is_empty()
+    }
+
+    /// A block of an animation.
+    pub fn of(decls: Vec<Decl>) -> Block {
+        Block {
+            normal: decls.len(),
+            decls: decls.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The custom properties among the normal declarations.
+    pub fn customs(&self) -> impl Iterator<Item = &Rc<str>> {
+        self.normal().iter().filter_map(|d| match d {
+            Decl::Custom(c) => Some(&c.0),
+            _ => None,
+        })
     }
 }
 
@@ -192,7 +211,14 @@ impl BlockBuilder {
             decls: self.normal.drain(..).collect(),
             normal,
             query: None,
+            starting: false,
         }
+    }
+
+    /// The same without what is important, for keyframes.
+    pub fn finish_frame(&mut self) -> Block {
+        self.important.clear();
+        self.finish()
     }
 
     /// Adds `name: text`; `text` may end in `!important`. Returns false, and
@@ -249,7 +275,7 @@ impl BlockBuilder {
             if parse_property(property, text, &cx, &mut self.values).is_err() {
                 return false;
             }
-            if !cx.dependent.get() {
+            if !cx.dependent.get() && !cx.modern.get() {
                 out.extend(self.values.drain(..).map(match logical {
                     true => Decl::Logical,
                     false => Decl::Value,
@@ -444,6 +470,27 @@ impl RuleBodyItemParser<'_, (), ()> for BodyParser<'_> {
     fn parse_qualified(&self) -> bool {
         true
     }
+}
+
+/// Parses the inside of a keyframe.
+pub(crate) fn parse_frame(input: &mut Parser, builder: &mut BlockBuilder) -> Block {
+    for _ in RuleBodyParser::new(input, &mut BodyParser(builder)) {}
+    builder.finish_frame()
+}
+
+/// Parses the declarations of keyframes that a script made.
+pub(crate) fn parse_frames_text<'t>(
+    frames: impl Iterator<Item = &'t str>,
+    cx: &crate::StyleContext,
+) -> Vec<Block> {
+    let env = Rc::new(Env {
+        base: cx.base_url.as_ref().map(|u| Rc::new(u.clone())),
+        quirks: false,
+        ua: false,
+    });
+    let mut builder = BlockBuilder::new(env);
+    let mut one = |css| parse_frame(&mut Parser::new(css), &mut builder);
+    frames.map(&mut one).collect()
 }
 
 /// Parses the inside of a `{}` block.

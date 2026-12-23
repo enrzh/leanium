@@ -22,18 +22,25 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+#[macro_use]
+mod values;
+
+mod animate;
 mod cascade;
 mod collect;
 mod containers;
 mod counter_style;
 mod declarations;
 mod dropped;
+mod easing;
 mod engine;
 mod hints;
+mod interpolate;
 mod invalidate;
 mod map;
 mod matching;
 mod media;
+mod motion;
 mod parse;
 mod properties;
 mod restyle;
@@ -46,29 +53,41 @@ mod shorthands;
 mod slots;
 mod state;
 mod stylesheet;
-mod values;
+mod timing;
+mod typed;
 mod vars;
 mod within;
 
+pub use animate::{
+    AnimatedPart, AnimationError, AnimationEvent, AnimationEventKind, AnimationFrame, AnimationId,
+    AnimationInfo, AnimationSource, Composited, PlayState, Tick,
+};
 pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
 pub use counter_style::{CounterStyle, CounterSystem};
 pub use declarations::{supports_property, PAINT_PROPERTIES};
 pub use dropped::DroppedCss;
+pub use easing::{Easing, StepPosition};
 pub use engine::{compute_styles, compute_styles_with};
 pub use map::{StyleMap, StyleMemory};
 pub use media::{supports_condition, MediaQueryList};
+pub use motion::{
+    AnimationDirection, AnimationFill, AnimationName, AnimationPlayState, Composite, Time,
+    TransitionBehavior, TransitionProperty,
+};
 pub use properties::{
-    BoxStyle, ComputedStyle, PropertyId, RareStyle, ScrollStyle, TextStyle, VisualStyle,
+    BoxStyle, ComputedStyle, MotionStyle, PropertyId, RareStyle, ScrollStyle, TextStyle,
+    VisualStyle,
 };
 pub use restyle::{Damage, RestyleResult, StyleChange};
 pub use scoped::{Adopted, ScopedSheets};
 pub use selector::{is_style_rule, supports_selector};
-pub use serialize::grid_value;
+pub use serialize::{grid_value, property_value};
 pub use state::{ElementState, ElementStates};
 pub use stylesheet::{
     FontFace, FontSource, ImportRule, Keyframe, Keyframes, SheetOptions, Stylesheet,
 };
+pub use timing::{AnimationPhase, EffectTiming, Moment};
 pub use url::Url;
 pub use values::*;
 
@@ -153,6 +172,12 @@ pub struct StyleContext<'a> {
     /// for large documents only, 1 stays on the calling thread, and other
     /// numbers are used as given, up to 8.
     pub threads: usize,
+    /// `prefers-reduced-motion: reduce`.
+    pub reduced_motion: bool,
+    /// The time of the page's animations in ms, from any fixed moment on.
+    /// Animations and transitions run with it, see [`StyleMap::tick`];
+    /// without one (the default) there are none.
+    pub now: Option<f64>,
 }
 
 impl<'a> StyleContext<'a> {
@@ -172,6 +197,8 @@ impl<'a> StyleContext<'a> {
             is_defined: None,
             scrollbar_room: 0.0,
             threads: 0,
+            reduced_motion: false,
+            now: None,
         }
     }
 
@@ -190,6 +217,12 @@ impl<'a> StyleContext<'a> {
     /// Sets the test for `:defined`.
     pub fn with_defined(mut self, is_defined: &'a dyn Fn(lean_dom::NodeId) -> bool) -> Self {
         self.is_defined = Some(is_defined);
+        self
+    }
+
+    /// Runs animations, see [`now`](Self::now).
+    pub fn with_now(mut self, now: f64) -> Self {
+        self.now = Some(now);
         self
     }
 

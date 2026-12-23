@@ -184,6 +184,7 @@ impl Field for CustomProperties {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Registered {
     pub name: Rc<str>,
+    pub syntax: Rc<str>,
     pub inherits: bool,
     pub initial: Option<Rc<str>>,
 }
