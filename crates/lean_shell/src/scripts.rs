@@ -453,7 +453,7 @@ enum For {
     Frame,
 }
 
-struct Driver<'a> {
+struct Driver {
     js: Js,
     windows: Windows,
     /// The version of the document that observers of the layout know.
@@ -467,12 +467,12 @@ struct Driver<'a> {
     watchdog: Watchdog,
     orders: Orders,
     /// The document, until it is complete with its style sheets.
-    loading: Option<Loading<'a>>,
-    page_url: &'a Url,
+    loading: Option<Loading>,
+    page_url: Rc<Url>,
     security: Arc<PageSecurity>,
     /// A nonce of the page's scripts. What they import inherits it.
     nonce: String,
-    opts: &'a LoadOptions,
+    opts: Rc<LoadOptions>,
     scripts: Vec<Script>,
     /// Modules sent for or received before the runtime asked for them.
     /// `None` while on their way.
@@ -504,11 +504,11 @@ struct Driver<'a> {
 }
 
 /// What a [`Driver`] is made from.
-pub(crate) struct DriverInput<'a> {
+pub(crate) struct DriverInput {
     pub document: Document,
-    pub loading: Loading<'a>,
-    pub page_url: &'a Url,
-    pub opts: &'a LoadOptions,
+    pub loading: Loading,
+    pub page_url: Rc<Url>,
+    pub opts: Rc<LoadOptions>,
     pub services: Rc<RefCell<Services>>,
     /// The clock of the host.
     pub clock: Clock,
@@ -518,14 +518,14 @@ pub(crate) struct DriverInput<'a> {
 /// Runs the scripts of a page that is being parsed, and parses it to the end.
 /// Takes the document and gives it back; the script engine and all its memory
 /// are gone afterwards.
-pub(crate) fn run_scripts<'a>(
+pub(crate) fn run_scripts(
     document: Document,
-    loading: Loading<'a>,
-    page_url: &'a Url,
+    loading: Loading,
+    page_url: Rc<Url>,
     cx: &StyleContext<'static>,
-    opts: &'a LoadOptions,
+    opts: Rc<LoadOptions>,
     services: Rc<RefCell<Services>>,
-) -> Result<ScriptOutcome, Box<Failed<'a>>> {
+) -> Result<ScriptOutcome, Box<Failed>> {
     let console = opts.scripts.console;
     let clock = Clock::skipping();
     let host = ShellHost::new(services.clone(), clock, cx.clone(), console, opts.scripts.budget / 3);
@@ -537,10 +537,10 @@ pub(crate) fn run_scripts<'a>(
 }
 
 /// Why there is no engine, and everything that it was given.
-pub(crate) struct Failed<'a> {
+pub(crate) struct Failed {
     pub message: String,
     pub document: Document,
-    pub loading: Option<Loading<'a>>,
+    pub loading: Option<Loading>,
 }
 
 /// What [`Driver::step_document`] did.
@@ -574,10 +574,10 @@ fn start_framed(
     }
 }
 
-impl<'a> Driver<'a> {
+impl Driver {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
-    fn start(input: DriverInput<'a>) -> Result<Driver<'a>, Box<Failed<'a>>> {
+    fn start(input: DriverInput) -> Result<Driver, Box<Failed>> {
         let DriverInput { document, mut loading, page_url, opts, services, clock, host } = input;
         let security = services.borrow().page.security.clone();
         let vp = opts.viewport;
@@ -647,6 +647,7 @@ impl<'a> Driver<'a> {
             services,
             orders,
             page_url,
+            left: opts.scripts.budget,
             security,
             nonce: loading.nonce.clone(),
             opts,
@@ -664,7 +665,6 @@ impl<'a> Driver<'a> {
             minder: Minder::default(),
             streams,
             sockets: Sockets::default(),
-            left: opts.scripts.budget,
             report: ScriptReport::default(),
             mutations: Mutations::default(),
         };
@@ -731,7 +731,7 @@ impl<'a> Driver<'a> {
     fn collect(&mut self) {
         self.follow_policies();
         for request in self.js.take_resource_requests() {
-            let url = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u));
+            let url = Url::parse(&request.url).ok().filter(|u| allowed(&self.page_url, u));
             if request.kind == lean_js::ResourceKind::Module {
                 let script = if request.url.is_empty() {
                     let text = self.js.script_text(request.node);
@@ -769,7 +769,7 @@ impl<'a> Driver<'a> {
                 .js
                 .with_document(|doc| SubresourceRequest::of_element(url, destination, doc, request.node).with_nonce(security, doc, request.node));
             wanted.parser_inserted = false;
-            let mut job = script_job(wanted, self.opts);
+            let mut job = script_job(wanted, &self.opts);
             if sheet {
                 if let Err(why) = self.security.allows_sheet(&job.request) {
                     // Not even one that is here. It stays for the element that
@@ -803,14 +803,14 @@ impl<'a> Driver<'a> {
                     self.wanted.push(url);
                 }
                 None => {
-                    match Url::parse(&url).ok().filter(|u| allowed(self.page_url, u)) {
+                    match Url::parse(&url).ok().filter(|u| allowed(&self.page_url, u)) {
                         Some(target) => {
                             let request = self.module_requests.remove(&url).unwrap_or_else(|| SubresourceRequest {
                                 nonce: self.nonce.clone(),
                                 parser_inserted: false,
                                 ..SubresourceRequest::new(target, Destination::Module)
                             });
-                            self.submit(Tag::Module(url), script_job(request, self.opts));
+                            self.submit(Tag::Module(url), script_job(request, &self.opts));
                         }
                         None => {
                             let error = Err("the URL is not allowed".into());
@@ -1048,7 +1048,7 @@ impl<'a> Driver<'a> {
         if !self.loading.as_ref().is_none_or(Loading::is_parsed) || !self.services.borrow().frames.wants_places() {
             return;
         }
-        let (services, cx, opts) = (&self.services, &self.cx, self.opts);
+        let (services, cx, opts) = (&self.services, &self.cx, &self.opts);
         self.js.with_view(|view| {
             let services = &mut *services.borrow_mut();
             if too_deep(view.document) {
@@ -1067,7 +1067,7 @@ impl<'a> Driver<'a> {
     /// Before `load`, a page with canvases has the pictures of the document.
     fn want_pictures(&mut self) {
         let services = &self.services;
-        let base = self.loading.as_ref().map_or(self.page_url, |l| l.base());
+        let base = self.loading.as_ref().map_or(&*self.page_url, |l| l.base());
         self.js.with_document(|doc| {
             let services = &mut *services.borrow_mut();
             let drawn = !services.canvases.borrow().is_empty();
@@ -1082,7 +1082,7 @@ impl<'a> Driver<'a> {
     fn send_for_drawn(&mut self) {
         let wanted = self.services.borrow_mut().pictures.take_wanted();
         for (node, url) in wanted {
-            let request = Url::parse(&url).ok().filter(|u| allowed(self.page_url, u)).filter(|_| self.opts.load_images);
+            let request = Url::parse(&url).ok().filter(|u| allowed(&self.page_url, u)).filter(|_| self.opts.load_images);
             let Some(target) = request else {
                 self.picture_arrived(node, &url, None);
                 continue;
@@ -1093,7 +1093,7 @@ impl<'a> Driver<'a> {
             match known {
                 Some(image) => self.picture_arrived(node, &url, Some(image)),
                 None => {
-                    let (_, job) = images::image_job(request, self.opts);
+                    let (_, job) = images::image_job(request, &self.opts);
                     self.submit(Tag::Picture(node, url, key), job);
                 }
             }
@@ -1419,7 +1419,7 @@ impl<'a> Driver<'a> {
     /// scripts wait for answers. If these come at once it is not worth it, as
     /// the page has to be styled and laid out for it.
     fn send_for_pictures(&mut self) {
-        let opts = self.opts;
+        let opts = self.opts.clone();
         if self.opts.scripts.until == Until::Load || !(opts.load_images || opts.load_fonts) {
             return;
         }
@@ -1436,12 +1436,12 @@ impl<'a> Driver<'a> {
                 return;
             }
             let Some(styles) = &services.boxes.styles else { return };
-            let jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, opts);
-            crate::warm::send_late(jobs, &orders.client, &orders.budget, page, opts);
+            let jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, &opts);
+            crate::warm::send_late(jobs, &orders.client, &orders.budget, page, &opts);
         });
     }
 
-    fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<Failed<'a>>> {
+    fn finish(mut self, max_depth: usize) -> Result<ScriptOutcome, Box<Failed>> {
         self.watchdog.arm(Instant::now() + Duration::from_millis(200));
         self.js.hide_unslotted();
         self.watchdog.disarm();

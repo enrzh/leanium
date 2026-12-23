@@ -474,13 +474,13 @@ impl Arrived {
 }
 
 /// The document, with or without a script engine around it.
-enum Engine<'a> {
-    Live(Box<Live<'a>>),
+enum Engine {
+    Live(Box<Live>),
     /// Pages without scripts never pay for V8.
     Still(Box<Document>),
 }
 
-impl Engine<'_> {
+impl Engine {
     fn doc<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
         match self {
             Engine::Live(l) => l.js().with_document(f),
@@ -764,14 +764,14 @@ impl Assets {
 
 /// Hands the failed requests over when the session ends.
 struct Failures<'a> {
-    errors: &'a mut Vec<ResourceError>,
+    errors: Option<&'a mut Vec<ResourceError>>,
     services: Rc<RefCell<Services>>,
 }
 
 impl Drop for Failures<'_> {
     fn drop(&mut self) {
-        if let Ok(mut services) = self.services.try_borrow_mut() {
-            self.errors.append(&mut services.errors);
+        if let (Some(errors), Ok(mut services)) = (&mut self.errors, self.services.try_borrow_mut()) {
+            errors.append(&mut services.errors);
         }
     }
 }
@@ -786,9 +786,9 @@ struct Pace {
 
 /// A live page. See the module documentation.
 pub struct PageSession<'a> {
-    engine: Engine<'a>,
+    engine: Engine,
     /// The document while it is not complete; a script engine takes it over.
-    loading: Option<Loading<'a>>,
+    loading: Option<Loading>,
     /// The engine could not be started.
     no_engine: bool,
     /// `document.referrer`.
@@ -805,14 +805,14 @@ pub struct PageSession<'a> {
     _failures: Failures<'a>,
     view: Rc<RefCell<View>>,
     services: Rc<RefCell<Services>>,
-    options: &'a SessionOptions,
+    options: Rc<SessionOptions>,
     client: Arc<Client>,
     /// What the document is and allows. A new document has another session.
     security: Arc<PageSecurity>,
     /// For requests after the load: no deadline and no total.
     budget: Arc<Budget>,
     /// The URL the document was loaded from.
-    page_url: &'a Url,
+    page_url: Rc<Url>,
     base: Url,
     /// The URL now, after `pushState` and fragments.
     url: Url,
@@ -870,7 +870,7 @@ impl<'a> PageSession<'a> {
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
         let Arrived { url, body, security, options, client, errors, seat, referrer, .. } = arrived;
-        let (page_url, options): (&'a Url, &'a SessionOptions) = (url, options);
+        let (page_url, options) = (Rc::new(url.clone()), Rc::new(options.clone()));
         let opts = &options.load;
         let (incoming, charset) = body.take()?;
         let endless = LoadOptions {
@@ -893,13 +893,13 @@ impl<'a> PageSession<'a> {
         services.code = SiteCode::open(client.profile(), security.origin()).filter(|_| !third);
         services.profile = Some(client.profile().clone());
         services.frames.seat = seat.clone();
-        services.frames.launch = Some(Launch { client: client.clone(), options: options.clone() });
+        services.frames.launch = Some(Launch { client: client.clone(), options: (*options).clone() });
         services.frames.enter(&security, &services.bell);
         services.frames.stale = true;
         let canvases = services.canvases.clone();
         let store = canvases.borrow().images.clone();
         let services = Rc::new(RefCell::new(services));
-        let start = Start { client, budget: &live_budget, opts, page_url, cx: &cx, services: &services };
+        let start = Start { client, budget: &live_budget, opts: Rc::new(opts.clone()), page_url: page_url.clone(), cx: &cx, services: &services };
         let (loading, document) = Loading::new(start, incoming, charset, true);
         let view = Rc::new(RefCell::new(View {
             cx,
@@ -944,7 +944,7 @@ impl<'a> PageSession<'a> {
             console: Vec::new(),
         }));
 
-        let mut current = page_url.clone();
+        let mut current = Url::clone(&page_url);
         if let Some(f) = fragment {
             current.set_fragment(Some(f));
         }
@@ -959,15 +959,15 @@ impl<'a> PageSession<'a> {
             arrivals: 0,
             pace: Pace { next: now, gap: PACE.0, urgent: false },
             cancel: cancel.clone(),
-            _failures: Failures { errors, services: services.clone() },
+            _failures: Failures { errors: Some(errors), services: services.clone() },
             view,
             services,
             options,
             client: client.clone(),
             security,
             budget: live_budget,
+            base: Url::clone(&page_url),
             page_url,
-            base: page_url.clone(),
             url: current,
             entry: 0,
             last_entry: 0,
@@ -1092,12 +1092,12 @@ impl<'a> PageSession<'a> {
         }
         self.follow_security();
         self.send_assets();
-        self.base = self.engine.doc(|d| allowed_base(d, self.page_url, &self.security));
+        self.base = self.engine.doc(|d| allowed_base(d, &self.page_url, &self.security));
         !cancel.is_cancelled()
     }
 
     /// The document, while it is not complete with its style sheets.
-    fn loading(&self) -> Option<&Loading<'a>> {
+    fn loading(&self) -> Option<&Loading> {
         match &self.engine {
             Engine::Live(l) => l.loading(),
             Engine::Still(_) => self.loading.as_ref(),
@@ -1131,13 +1131,13 @@ impl<'a> PageSession<'a> {
             Engine::Still(doc) => std::mem::take(&mut **doc),
             Engine::Live(_) => return,
         };
-        let (options, services, view) = (self.options, &self.services, &self.view);
-        let opts = &options.load;
+        let (services, view) = (&self.services, &self.view);
+        let opts = Rc::new(self.options.load.clone());
         let clock = Clock::real();
         let cx = view.borrow().cx.clone();
         let shell = ShellHost::new(services.clone(), clock, cx, opts.scripts.console, opts.scripts.budget);
         let host = Box::new(LiveHost { shell, services: services.clone(), view: view.clone() });
-        let input = DriverInput { document, loading, page_url: self.page_url, opts, services: services.clone(), clock, host };
+        let input = DriverInput { document, loading, page_url: self.page_url.clone(), opts, services: services.clone(), clock, host };
         let mut live = match Live::new(input) {
             Ok(live) => Box::new(live),
             Err(failed) => {
@@ -1272,7 +1272,7 @@ impl<'a> PageSession<'a> {
             // Fonts that the page before had too.
             if let (Some(fonts), Some(styles)) = (&v.fonts, &v.styles) {
                 let rules = styles.font_faces();
-                let here = fonts::reuse(fonts, &self.security, &origin(self.page_url), rules);
+                let here = fonts::reuse(fonts, &self.security, &origin(&self.page_url), rules);
                 self.assets.faces.extend(here.into_iter().map(|i| rules[i].clone()));
             }
         }
@@ -1846,7 +1846,7 @@ impl<'a> PageSession<'a> {
                 }
             }
             "go" => {
-                if let Some(url) = resolve_link(self.page_url, &self.base, &arg(0)) {
+                if let Some(url) = resolve_link(&self.page_url, &self.base, &arg(0)) {
                     self.navigate(url, None, false, arg(1) == "1", None, false);
                 }
             }
@@ -1856,7 +1856,7 @@ impl<'a> PageSession<'a> {
                     let why = "Warn: a window was not opened, as the user has not clicked or typed";
                     return self.updates.push(Update::Console(why.into()));
                 }
-                if let Some(url) = resolve_link(self.page_url, &self.base, &arg(0)) {
+                if let Some(url) = resolve_link(&self.page_url, &self.base, &arg(0)) {
                     self.navigate(url, None, true, false, None, false);
                 }
             }
@@ -1864,7 +1864,7 @@ impl<'a> PageSession<'a> {
             "travel" => self.updates.push(Update::Travel(number(0) as i32)),
             "hash" | "push" | "replace" => {
                 // The script behind this message runs in the page.
-                let Some(url) = Url::parse(&arg(0)).ok().filter(|u| may_become(self.page_url, u)) else { return };
+                let Some(url) = Url::parse(&arg(0)).ok().filter(|u| may_become(&self.page_url, u)) else { return };
                 let hash = m.kind == "hash";
                 let push = m.kind == "push" || (hash && arg(1) != "1");
                 let state = number(if hash { 2 } else { 1 }) as u32;
@@ -2218,7 +2218,7 @@ impl<'a> PageSession<'a> {
         let new = generation != self.seen;
         self.seen = generation;
         if new {
-            self.base = self.engine.doc(|d| allowed_base(d, self.page_url, &self.security));
+            self.base = self.engine.doc(|d| allowed_base(d, &self.page_url, &self.security));
         }
         if self.has_scripts() {
             if let Some(current) = self.version(if possible { Probe::Fresh } else { Probe::Gather }) {
@@ -2584,7 +2584,7 @@ impl<'a> PageSession<'a> {
         new.sort_by_key(|f| f.rule);
         let v = &mut *self.view.borrow_mut();
         let context = v.fonts.get_or_insert_with(FontContext::new);
-        let origin = origin(self.page_url);
+        let origin = origin(&self.page_url);
         for f in new {
             self.pending.layout |= fonts::register(context, &origin, &f.face, &f.url, f.data);
         }

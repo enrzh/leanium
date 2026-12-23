@@ -36,17 +36,17 @@ pub(super) struct Minder {
     calm: Option<Instant>,
 }
 
-impl Driver<'_> {
+impl Driver {
     /// Sends for the scripts that workers have asked for.
     pub(super) fn send_for_workers(&mut self) {
         let requests = std::mem::take(&mut self.services.borrow_mut().worker_scripts);
         for request in requests {
             let first = matches!(request.kind, WorkerScriptKind::Classic | WorkerScriptKind::Module);
-            let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u)) else {
+            let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(&self.page_url, u)) else {
                 self.answers.push_back(Answer::Worker(request.id, Err("the URL is not allowed".into())));
                 continue;
             };
-            let job = script_job(PageSecurity::worker_request(&request, url), self.opts);
+            let job = script_job(PageSecurity::worker_request(&request, url), &self.opts);
             let rules = self.minder.rules.get(&request.worker).map_or(&self.security, |r| &r.imports).clone();
             self.orders.send(Tag::Worker(request.id, request.worker, first), job, &rules);
         }

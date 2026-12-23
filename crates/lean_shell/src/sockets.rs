@@ -58,7 +58,7 @@ impl Sockets {
     }
 }
 
-impl Driver<'_> {
+impl Driver {
     /// Does what script has asked for.
     pub(super) fn obey_sockets(&mut self) {
         let orders = std::mem::take(&mut self.services.borrow_mut().sockets);

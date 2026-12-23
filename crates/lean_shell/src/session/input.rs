@@ -382,7 +382,7 @@ impl PageSession<'_> {
                 Cursor::Auto => hit.cursor,
                 other => other,
             };
-            let href = link.and_then(|l| resolve_link(self.page_url, &self.base, doc.attr(l, a::HREF)?));
+            let href = link.and_then(|l| resolve_link(&self.page_url, &self.base, doc.attr(l, a::HREF)?));
             (cursor, href.map(String::from))
         })
     }
@@ -633,7 +633,7 @@ impl PageSession<'_> {
             } else {
                 d.attr(link, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse)
             };
-            let url = d.attr(link, a::HREF).and_then(|h| resolve_link(self.page_url, &self.base, h));
+            let url = d.attr(link, a::HREF).and_then(|h| resolve_link(&self.page_url, &self.base, h));
             (url, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
         });
         let Some(url) = url else { return };

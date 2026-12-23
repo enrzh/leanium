@@ -298,11 +298,11 @@ enum Role {
     Run(Box<Script>, String),
 }
 
-pub(crate) struct Loading<'a> {
+pub(crate) struct Loading {
     client: Arc<Client>,
     budget: Arc<Budget>,
-    opts: &'a LoadOptions,
-    page_url: &'a Url,
+    opts: Rc<LoadOptions>,
+    page_url: Rc<Url>,
     cx: StyleContext<'static>,
     services: Rc<RefCell<Services>>,
     pub wake: Wake,
@@ -342,32 +342,32 @@ pub(crate) struct Loading<'a> {
 }
 
 /// What a [`Loading`] is made from.
-pub(crate) struct Start<'s, 'a> {
+pub(crate) struct Start<'s> {
     pub client: &'s Arc<Client>,
     pub budget: &'s Arc<Budget>,
-    pub opts: &'a LoadOptions,
-    pub page_url: &'a Url,
+    pub opts: Rc<LoadOptions>,
+    pub page_url: Rc<Url>,
     pub cx: &'s StyleContext<'static>,
     pub services: &'s Rc<RefCell<Services>>,
 }
 
-impl<'a> Loading<'a> {
+impl Loading {
     /// Begins to parse a document that arrives. For a page that is only
     /// captured, requests for images and fonts are kept in the [`Budget`];
     /// one that is `interactive` finds them in [`Loading::assets`].
-    pub fn new(start: Start<'_, 'a>, incoming: Incoming, charset: Option<String>, interactive: bool) -> (Loading<'a>, Document) {
+    pub fn new(start: Start<'_>, incoming: Incoming, charset: Option<String>, interactive: bool) -> (Loading, Document) {
         let Start { client, budget, opts, page_url, cx, services } = start;
         let scripting = opts.scripts.enabled && services.borrow().page.security.allows_scripts();
         let (feed, document) = Feed::new(scripting);
         services.borrow_mut().feed = Some(Box::new(feed));
         services.borrow_mut().pictures.loader =
-            opts.load_images.then(|| Loader { client: client.clone(), budget: budget.clone(), opts: opts.clone() });
+            opts.load_images.then(|| Loader { client: client.clone(), budget: budget.clone(), opts: (*opts).clone() });
         let wake = incoming.wake().clone();
         let loading = Loading {
             client: client.clone(),
             budget: budget.clone(),
-            opts,
-            page_url,
+            opts: opts.clone(),
+            page_url: page_url.clone(),
             cx: cx.clone(),
             services: services.clone(),
             incoming: Some(incoming),
@@ -377,7 +377,7 @@ impl<'a> Loading<'a> {
             handlers: false,
             parsed: false,
             quirks: false,
-            base: page_url.clone(),
+            base: Url::clone(&page_url),
             has_base: false,
             scan: Scan::new(scripting),
             scanned: 0,
@@ -549,14 +549,14 @@ impl<'a> Loading<'a> {
         if script.module {
             self.preload(orders, page, request);
         } else {
-            orders.want(Tag::Script(index), false, request, self.opts, page);
+            orders.want(Tag::Script(index), false, request, &self.opts, page);
         }
     }
 
     /// Sends for a module, once.
     fn preload(&mut self, orders: &mut Orders, page: &Arc<PageSecurity>, request: &SubresourceRequest) {
         let url = request.url.to_string();
-        orders.want(Tag::Module(url.clone()), true, request, self.opts, page);
+        orders.want(Tag::Module(url.clone()), true, request, &self.opts, page);
         self.preloads.push(url);
     }
 
@@ -631,7 +631,7 @@ impl<'a> Loading<'a> {
             match doc.tag(n) {
                 Some(a::BASE) if !self.has_base && doc.is_html_element(n) && doc.attr(n, a::HREF).is_some() => {
                     self.has_base = true;
-                    let base = crate::css::document_base(doc, self.page_url);
+                    let base = crate::css::document_base(doc, &self.page_url);
                     if base == *self.page_url || page.allows_base(&base) {
                         self.base = base;
                     }
@@ -653,8 +653,8 @@ impl<'a> Loading<'a> {
             }
         }
         self.orders = orders;
-        let (at, cx) = ((self.page_url, &self.base), &self.cx);
-        let jobs = warm::look(&mut self.warm, &self.client, &page, doc, news.iter().copied(), at, cx, self.opts);
+        let (at, cx) = ((&*self.page_url, &self.base), &self.cx);
+        let jobs = warm::look(&mut self.warm, &self.client, &page, doc, news.iter().copied(), at, cx, &self.opts);
         if self.keeps_assets && !jobs.is_empty() {
             let (client, budget, wake) = (&self.client, &self.budget, &self.wake);
             let early = self.early.get_or_insert_with(|| Early::new(client, &page, budget, wake));
@@ -688,14 +688,14 @@ impl<'a> Loading<'a> {
         let page = page.with_meta(&doc).map(Arc::new).unwrap_or(page);
         let mut base = self.base.clone();
         if !self.has_base {
-            base = crate::css::document_base(&doc, self.page_url);
+            base = crate::css::document_base(&doc, &self.page_url);
         }
         for n in doc.descendants(doc.root()).filter(|&n| doc.is_html_element(n)) {
             match doc.tag(n) {
                 Some(a::LINK) if doc.attr(n, a::REL) == Some("modulepreload") => {
                     if let Some(url) = doc.attr(n, a::HREF).and_then(|h| script_url(&base, h)) {
                         let request = SubresourceRequest::of_element(url, Destination::Module, &doc, n);
-                        orders.guess(true, request, self.opts, &page);
+                        orders.guess(true, request, &self.opts, &page);
                     }
                 }
                 Some(a::LINK) => {
@@ -706,7 +706,7 @@ impl<'a> Loading<'a> {
                 Some(a::SCRIPT) if doc.attr(n, a::SRC).is_some() => {
                     if let Role::Run(script, _) = role(&doc, n, &base, &page) {
                         if let Some(request) = script.request {
-                            orders.guess(script.module, request, self.opts, &page);
+                            orders.guess(script.module, request, &self.opts, &page);
                         }
                     }
                 }
@@ -716,7 +716,7 @@ impl<'a> Loading<'a> {
         // Hosts only: the parser stands at a script, see the rule above.
         self.warm.stop();
         let nodes = doc.descendants(doc.root());
-        warm::look(&mut self.warm, &self.client, &page, &doc, nodes, (self.page_url, &base), &self.cx, self.opts);
+        warm::look(&mut self.warm, &self.client, &page, &doc, nodes, (&self.page_url, &base), &self.cx, &self.opts);
     }
 
     /// Sends for a style sheet, unless that was done already.
@@ -886,7 +886,7 @@ pub(super) enum Phase {
     Deferred,
 }
 
-impl Driver<'_> {
+impl Driver {
     /// Prepares going through the document with
     /// [`step_document`](Self::step_document).
     pub(super) fn begin_document(&mut self, slice: Option<Duration>) -> Course {
@@ -915,7 +915,7 @@ impl Driver<'_> {
                 Source::Ready(Err(_)) => return,
                 _ => None,
             };
-            let url = script.request.as_ref().map_or(self.page_url, |r| &r.url).to_string();
+            let url = script.request.as_ref().map_or(&*self.page_url, |r| &r.url).to_string();
             let module = self.js.add_module_script(script.node, &url, inline.as_deref());
             script.source = Source::Module(module);
             self.collect();

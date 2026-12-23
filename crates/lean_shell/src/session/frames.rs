@@ -71,7 +71,7 @@ impl PageSession<'_> {
             self.frame_told(node, news);
         }
         for lead in leads {
-            if let Some(url) = resolve_link(self.page_url, &self.base, &lead.url) {
+            if let Some(url) = resolve_link(&self.page_url, &self.base, &lead.url) {
                 let to = self.navigation(url, None, None, false);
                 self.lead(lead.id, to);
             }

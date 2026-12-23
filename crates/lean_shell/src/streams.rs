@@ -401,7 +401,7 @@ impl Common {
     }
 }
 
-impl Driver<'_> {
+impl Driver {
     /// Sends the requests that script has made.
     pub(super) fn send_requests(&mut self) {
         let (requests, aborted) = {
@@ -410,7 +410,7 @@ impl Driver<'_> {
         };
         for (request, patience, keepalive) in requests {
             let id = request.id;
-            let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(self.page_url, u)) else {
+            let Some(url) = Url::parse(&request.url).ok().filter(|u| allowed(&self.page_url, u)) else {
                 self.answers.push_back(Answer::Fetch(id, Err(NETWORK_ERROR.into())));
                 continue;
             };
@@ -422,7 +422,7 @@ impl Driver<'_> {
             wanted.method = request.method;
             wanted.headers = request.headers;
             wanted.body = request.body.map(String::into_bytes).unwrap_or_default();
-            let mut job = script_job(wanted, self.opts);
+            let mut job = script_job(wanted, &self.opts);
             if !self.clock.skips() && !keepalive {
                 // An answer may take as long as it likes; that nothing at all
                 // comes is noticed below.

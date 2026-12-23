@@ -139,11 +139,12 @@ impl PageLoader {
             },
         });
         let services = Rc::new(RefCell::new(services));
+        let shared = Rc::new(opts.clone());
         let start = Start {
             client: &self.client,
             budget: &budget,
-            opts,
-            page_url: &final_url,
+            opts: shared.clone(),
+            page_url: Rc::new(final_url.clone()),
             cx: &cx,
             services: &services,
         };
@@ -162,7 +163,7 @@ impl PageLoader {
         let mut left = Some(loading);
         if engine {
             let t = Instant::now();
-            let result = left.take().map(|l| run_scripts(document, l, &final_url, &cx, opts, services.clone()));
+            let result = left.take().map(|l| run_scripts(document, l, Rc::new(final_url.clone()), &cx, shared, services.clone()));
             match result {
                 Some(Ok(mut done)) => {
                     document = std::mem::take(&mut done.document);

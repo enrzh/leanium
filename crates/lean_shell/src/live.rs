@@ -27,8 +27,8 @@ const MIND: Duration = Duration::from_secs(1);
 const PARSE_SLICE: Duration = Duration::from_millis(8);
 
 /// The scripts of a page and their event loop.
-pub(crate) struct Live<'a> {
-    d: Driver<'a>,
+pub(crate) struct Live {
+    d: Driver,
     /// The scripts of the document, until all have run.
     course: Option<Course>,
     /// The next one of them is on its way.
@@ -51,7 +51,7 @@ pub(crate) struct Live<'a> {
     keeps: bool,
 }
 
-impl Drop for Live<'_> {
+impl Drop for Live {
     fn drop(&mut self) {
         // What was made is written when the services are gone.
         if self.code.is_some_and(|at| self.keeps || at <= Instant::now()) {
@@ -60,9 +60,9 @@ impl Drop for Live<'_> {
     }
 }
 
-impl<'a> Live<'a> {
+impl Live {
     /// Starts the engine. A failure gives the document back.
-    pub fn new(input: DriverInput<'a>) -> Result<Live<'a>, Box<Failed<'a>>> {
+    pub fn new(input: DriverInput) -> Result<Live, Box<Failed>> {
         Ok(Live {
             d: Driver::start(input)?,
             course: None,
@@ -154,7 +154,7 @@ impl<'a> Live<'a> {
     }
 
     /// The document, while it is not complete with its style sheets.
-    pub fn loading(&self) -> Option<&Loading<'a>> {
+    pub fn loading(&self) -> Option<&Loading> {
         self.d.loading.as_ref()
     }
 
