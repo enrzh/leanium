@@ -723,6 +723,14 @@ impl<'a> Builder<'a> {
             self.marker(node, map.marker(node), style, deco);
         }
         if self.tree.skips.skips(&st, node.index() as u32) && crate::skip::can_skip(kind) {
+            if turned && !odd {
+                // As large as if there were lines in the other direction.
+                self.tree.turns = true;
+                let id = self.top().id;
+                let b = self.tree.m(id);
+                b.kind = Kind::Flex;
+                b.flags |= BFC;
+            }
             self.close_ctx();
             self.end_counters();
             return;

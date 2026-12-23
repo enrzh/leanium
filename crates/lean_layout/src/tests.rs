@@ -2284,3 +2284,17 @@ fn counters_stay_in_contained_boxes() {
         <div style='contain:style'><b></b><i></i></div><i></i>");
     assert_eq!(p.lines(), ["1", "5"]);
 }
+
+#[test]
+fn vertical_boxes_without_content_are_as_large_as_told() {
+    let p = page(
+        "<style>div{writing-mode:vertical-lr;content-visibility:hidden}</style>\
+         <div id=a style='contain-intrinsic-size:50px 70px;height:80px'>some words</div>\
+         <div id=b style='contain-intrinsic-size:50px 70px;display:flex'>some words</div>\
+         <div id=c>some words</div>",
+    );
+    let size = |id| (p.rect(id).width, p.rect(id).height);
+    assert_eq!(size("a"), (50.0, 80.0));
+    assert_eq!(size("b"), (50.0, 70.0));
+    assert_eq!(size("c"), (0.0, 0.0));
+}

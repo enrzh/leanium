@@ -500,7 +500,7 @@ impl Engine<'_> {
         }
         let c = self.t.b(id).first;
         if c == NONE {
-            return Some(e.x());
+            return Some(e.x() + self.empty_size(id).0);
         }
         let (h, min, max) = self.heights(id, room, e);
         let long = self.crossing_length(id, fixed.or(h), (min, max), room, e);

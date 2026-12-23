@@ -580,7 +580,7 @@ impl<'a> Engine<'a> {
     }
 
     /// The size of the content of such a box.
-    fn empty_size(&self, id: u32) -> (f32, f32) {
+    pub fn empty_size(&self, id: u32) -> (f32, f32) {
         self.t.skips.size(self.st(id), self.t.b(id).node)
     }
 
