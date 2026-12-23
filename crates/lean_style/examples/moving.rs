@@ -1,5 +1,5 @@
 //! How long a tick takes with many animated elements, and with one on a page of
-//! many: `target/release/examples/moving [elements] [ticks]`
+//! many: `target/release/examples/moving [elements [ticks [name]]]`
 
 use std::time::Instant;
 
@@ -9,6 +9,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut number = |or| args.next().map_or(or, |n| n.parse().expect("a number"));
     let (n, ticks): (usize, usize) = (number(1000), number(1000));
+    let only = std::env::args().nth(3);
     for (name, frames, all) in [
         ("nothing", "", false),
         ("one spinner", "to { transform: rotate(360deg) }", false),
@@ -30,6 +31,9 @@ fn main() {
             true,
         ),
     ] {
+        if only.as_ref().is_some_and(|o| o != name) {
+            continue;
+        }
         let mut html = format!(
             "<style>.a {{ width: 10px; animation: k 1s infinite; display: block }}\
              @keyframes k {{ {frames} }}</style>"
