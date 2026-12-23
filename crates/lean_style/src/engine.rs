@@ -877,8 +877,18 @@ impl Styler {
             let kids = |n| doc.flat_children(n).filter(|n| doc.is_element(*n));
             self.visit(tree, root, skip_hidden, source, map, kids);
         } else {
-            let next = |n: &NodeId| doc.next_element_sibling(*n);
-            let kids = |n| std::iter::successors(doc.first_element_child(n), next);
+            // The next one is looked up when it is its turn. After the last,
+            // nobody asks again: it would start over.
+            let kids = |n| {
+                let mut last = None;
+                std::iter::from_fn(move || {
+                    last = match last {
+                        None => doc.first_element_child(n),
+                        Some(n) => doc.next_element_sibling(n),
+                    };
+                    last
+                })
+            };
             self.visit(tree, root, skip_hidden, source, map, kids);
         }
     }
