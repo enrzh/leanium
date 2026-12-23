@@ -788,8 +788,15 @@ fn range_feature(input: &mut Parser, container: bool) -> Res<Condition> {
     Ok(Condition::And(vec![first, range(input, f, op, container)?]))
 }
 
+/// Evaluates the condition of an `@supports` rule, as `CSS.supports(text)`
+/// does. That one also takes a declaration without parentheses.
+pub fn supports_condition(text: &str) -> bool {
+    let whole = |text: &str| supports_prelude(&mut Parser::new(text)).unwrap_or(false);
+    whole(text) || whole(&format!("({text})"))
+}
+
 /// Evaluates an `@supports` prelude.
-pub(crate) fn supports_condition(input: &mut Parser) -> Res<bool> {
+pub(crate) fn supports_prelude(input: &mut Parser) -> Res<bool> {
     let c = condition(input, 0, &|i, function| {
         let start = i.position();
         match function {
@@ -811,7 +818,7 @@ pub(crate) fn supports_condition(input: &mut Parser) -> Res<bool> {
                 while i.next().is_ok() {}
                 let text = i.slice_from(start);
                 let value = text.split_once(':').map_or("", |v| v.1);
-                Condition::Fixed(crate::declarations::supports(&name, value))
+                Condition::Fixed(crate::declarations::supports_property(&name, value))
             }
         }
     })?;

@@ -13,7 +13,7 @@ use url::Url;
 use crate::counter_style::CounterStyle;
 use crate::declarations::{parse_body, parse_declaration, Block, BlockBuilder};
 use crate::dropped::{Counter, DroppedCss};
-use crate::media::{parse_list, supports_condition, MediaQueryList, StyleQuery};
+use crate::media::{parse_list, supports_prelude, MediaQueryList, StyleQuery};
 use crate::parse::{self as p, err, Env, Res};
 use crate::selector::{
     clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Rejected, Selectors,
@@ -596,7 +596,7 @@ impl SheetParser<'_> {
             return Ok(AtRule::Scope(self.scope_condition(input)?));
         }
         if is("supports") {
-            return Ok(AtRule::Supports(supports_condition(input)?));
+            return Ok(AtRule::Supports(supports_prelude(input)?));
         }
         if is("layer") {
             if input.is_exhausted() {
@@ -667,13 +667,13 @@ impl SheetParser<'_> {
             };
             let supported = match input.try_parse(|i| i.expect_function_matching("supports")) {
                 Ok(()) => input.parse_nested_block(|i| -> Res<bool> {
-                    if let Ok(b) = i.try_parse(supports_condition) {
+                    if let Ok(b) = i.try_parse(supports_prelude) {
                         return Ok(b);
                     }
                     let start = i.position();
                     while i.next().is_ok() {}
                     let (n, v) = i.slice_from(start).split_once(':').unwrap_or(("", ""));
-                    Ok(crate::declarations::supports(n.trim(), v))
+                    Ok(crate::declarations::supports_property(n.trim(), v))
                 })?,
                 Err(_) => true,
             };

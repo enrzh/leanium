@@ -477,6 +477,98 @@ fn selectors() {
     assert!(red(":is(:frob, li)", "l1"));
 }
 
+/// The elements with an id that a selector matches.
+fn matched(html: &str, selector: &str) -> String {
+    let p = Page::new(&format!("<style>{selector} {{ top: 1px }}</style>{html}"));
+    let all = p.doc.descendants(p.doc.root());
+    let hit = |n: &NodeId| p.map.get(*n).is_some_and(|s| s.layout.top == px(1.0));
+    all.filter(hit)
+        .filter_map(|n| p.doc.attr_by_name(n, "id"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn directions() {
+    let html = "<p id=a>x<p id=b dir=rtl><i id=c>x</i><i id=d dir=nonsense>x</i><i id=e dir=ltr>x</i></p>\
+                <p id=f dir=auto><i dir=ltr>x</i><script>x</script> 1 \u{5d0}</p><p id=g dir=auto>x \u{5d0}</p>\
+                <bdi id=h>\u{627}</bdi><input id=i dir=auto value=\u{5d0}>";
+    assert_eq!(matched(html, "[id]:dir(rtl)"), "b c d f h i");
+    assert_eq!(matched(html, "[id]:dir(ltr)"), "a e g");
+    assert_eq!(matched(html, "[id]:not(:dir(x))"), "a b c d e f g h i");
+    let p = Page::new(html);
+    let rtl = |id| p.style(id).text.direction == Direction::Rtl;
+    assert!(rtl("f") && rtl("h") && !rtl("g") && !rtl("a"));
+}
+
+#[test]
+fn languages() {
+    let html = "<p id=a lang=de-Latn-DE-1996><p id=b lang=de><p id=c lang=fr-CH><p id=d lang=''><p id=e lang=de-x-DE>";
+    for (range, ids) in [
+        ("de", "a b e"),
+        ("\"de\"", "a b e"),
+        ("'*-DE'", "a"),
+        ("\\*-CH", "c"),
+        ("'de-DE'", "a"),
+        ("de-latn", "a"),
+        ("''", "d"),
+        ("'*'", "a b c e"),
+        ("fr, 'de-DE'", "a c"),
+    ] {
+        assert_eq!(
+            matched(html, &format!("[id]:lang({range})")),
+            ids,
+            "{range}"
+        );
+    }
+}
+
+#[test]
+fn headings() {
+    let html = "<h1 id=a></h1><h2 id=b></h2><section headingoffset=1><h1 id=c></h1><h6 id=d></h6>\
+                <h1 id=e headingreset></h1></section><p id=f></p>";
+    assert_eq!(matched(html, "[id]:heading"), "a b c d e");
+    assert_eq!(matched(html, "[id]:heading(2)"), "b c");
+    assert_eq!(matched(html, "[id]:heading(1, 7)"), "a d e");
+}
+
+#[test]
+fn what_is_supported() {
+    for (name, value, yes) in [
+        ("display", "grid", true),
+        ("display", "grid-lanes", false),
+        ("display", "inline grid-lanes", false),
+        ("flex-wrap", "wrap", true),
+        ("flex-wrap", "balance", false),
+        ("flex-flow", "row balance", false),
+        ("color", "", false),
+        ("--x", "", true),
+        ("colour", "red", false),
+    ] {
+        assert_eq!(supports_property(name, value), yes, "{name}: {value}");
+    }
+    assert!(supports_condition(
+        "(display: grid) and (not (display: grid-lanes))"
+    ));
+    assert!(supports_condition("display: grid"));
+    assert!(supports_condition("selector(:has(a))"));
+    assert!(!supports_condition("selector(:frob)"));
+    assert!(!supports_condition("("));
+    assert!(supports_selector(":heading(1), a:lang('de') > b"));
+    assert!(!supports_selector("a::frob") && !supports_selector("a,") && !supports_selector(""));
+    assert!(is_style_rule("a > b { color: red }") && is_style_rule("a{"));
+    for bad in [
+        "[disabled{}",
+        ":host-context{}",
+        "a",
+        "a{} b{}",
+        "{}",
+        "a:frob{}",
+    ] {
+        assert!(!is_style_rule(bad), "{bad}");
+    }
+}
+
 #[test]
 fn valid_selectors_do_not_break_their_rule() {
     let harmless = [

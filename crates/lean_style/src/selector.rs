@@ -177,6 +177,10 @@ pub(crate) enum PseudoClass {
     Checked,
     /// `:disabled`, or `:enabled` if false.
     Disabled(bool),
+    /// `:heading`, or `:heading()` with the levels.
+    Heading(Arc<[i32]>),
+    /// `:has-slotted`.
+    HasSlotted,
     /// A state that is not tracked, or `:visited`: never matches.
     Never,
 }
@@ -346,7 +350,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "picture-in-picture",
             "local-link",
             "blank",
-            "has-slotted",
             "active-view-transition",
             "seeking",
             "buffering",
@@ -368,6 +371,8 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("enabled") => PseudoClass::Disabled(false),
             _ if is("defined") => PseudoClass::Defined,
             _ if is("open") => PseudoClass::Open,
+            _ if is("heading") => PseudoClass::Heading(Arc::from([])),
+            _ if is("has-slotted") => PseudoClass::HasSlotted,
             _ if is("modal") => PseudoClass::Is(ElementState::MODAL),
             _ if is("popover-open") => PseudoClass::Is(ElementState::POPOVER_OPEN),
             _ if UNTRACKED.iter().any(|s| is(s)) => PseudoClass::Never,
@@ -389,7 +394,17 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
         }
         if name.eq_ignore_ascii_case("dir") {
             let dir = input.expect_ident_cloned()?;
-            return Ok(PseudoClass::Dir(dir.eq_ignore_ascii_case("rtl")));
+            return Ok(match () {
+                _ if dir.eq_ignore_ascii_case("rtl") => PseudoClass::Dir(true),
+                _ if dir.eq_ignore_ascii_case("ltr") => PseudoClass::Dir(false),
+                // Allowed, but nothing has it.
+                _ => PseudoClass::Never,
+            });
+        }
+        if name.eq_ignore_ascii_case("heading") {
+            let list =
+                input.parse_comma_separated(|i| -> SelRes<i32> { Ok(i.expect_integer()?) })?;
+            return Ok(PseudoClass::Heading(list.into()));
         }
         if name.eq_ignore_ascii_case("host-context") {
             self.host_context.set(true);
@@ -496,6 +511,25 @@ pub(crate) struct Parent {
 pub(crate) fn parse_selectors(input: &mut Parser) -> Res<SelectorList<Selectors>> {
     parse_rule_selectors(input, &Namespaces::default(), None, false)
         .map_err(|_| cssparser::ParseError::custom(()))
+}
+
+/// Whether a selector list can be used here, as `CSS.supports("selector(…)")`
+/// and `querySelector` ask. Pseudo-classes that never match are valid.
+pub fn supports_selector(selectors: &str) -> bool {
+    Parser::new(selectors)
+        .parse_entirely(parse_selectors)
+        .is_ok()
+}
+
+/// Whether `text` is one style rule with valid selectors, as `insertRule()`
+/// has to know. In `[a{}` the braces belong to the selector, so nobody
+/// should split the text at the first one.
+pub fn is_style_rule(text: &str) -> bool {
+    let mut input = Parser::new(text);
+    let selectors = input.parse_until_before(cssparser::Delimiter::CurlyBracketBlock, |i| {
+        i.parse_entirely(parse_selectors)
+    });
+    selectors.is_ok() && input.expect_curly_bracket_block().is_ok() && input.is_exhausted()
 }
 
 /// An invalid selector list, with the name of the pseudo-class or
@@ -990,22 +1024,18 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
             PseudoClass::Disabled(on) => {
                 self.tree.states.is_some() && is_disabled(self.tree.doc, self.id) == Some(*on)
             }
-            PseudoClass::Dir(rtl) => {
-                self.inherited_attr(atoms::DIR)
-                    .is_some_and(|d| d.eq_ignore_ascii_case("rtl"))
-                    == *rtl
+            PseudoClass::Dir(rtl) => is_rtl(self.tree.doc, self.id) == *rtl,
+            PseudoClass::Heading(levels) => heading_level(self.tree.doc, self.id)
+                .is_some_and(|l| levels.is_empty() || levels.contains(&l)),
+            PseudoClass::HasSlotted => {
+                let doc = self.tree.doc;
+                doc.is_slot(self.id)
+                    && !doc.assigned_nodes(self.id).is_empty()
+                    && !doc.flattened_assigned_nodes(self.id).is_empty()
             }
             PseudoClass::Lang(ranges) => {
                 let lang = self.inherited_attr(atoms::LANG).unwrap_or("");
-                ranges.iter().any(|r| {
-                    let r = r.trim_start_matches("*-");
-                    let prefix = lang
-                        .get(..r.len())
-                        .is_some_and(|p| p.eq_ignore_ascii_case(r));
-                    !r.is_empty()
-                        && prefix
-                        && matches!(lang.as_bytes().get(r.len()), None | Some(b'-'))
-                })
+                ranges.iter().any(|r| in_range(lang, r))
             }
         }
     }
@@ -1091,6 +1121,151 @@ impl<const FLAT: bool> Element for ElementRef<'_, FLAT> {
     fn add_element_unique_hashes(&self, filter: &mut BloomFilter) -> bool {
         element_hashes(self.tree.doc, self.id, &mut |h| filter.insert_hash(h));
         true
+    }
+}
+
+/// Whether a language is in a range, by the extended filtering of RFC 4647.
+fn in_range(lang: &str, range: &str) -> bool {
+    if lang.is_empty() || range.is_empty() {
+        return lang.is_empty() && range.is_empty();
+    }
+    let (mut tags, mut wanted) = (lang.split('-'), range.split('-'));
+    let first = |r: &str, t: &str| r == "*" || r.eq_ignore_ascii_case(t);
+    if !first(wanted.next().unwrap_or(""), tags.next().unwrap_or("")) {
+        return false;
+    }
+    wanted.filter(|w| *w != "*").all(|w| loop {
+        match tags.next() {
+            Some(t) if t.eq_ignore_ascii_case(w) => return true,
+            Some(t) if t.len() != 1 => {}
+            _ => return false,
+        }
+    })
+}
+
+/// The parent, or the slot an element is shown in, or the host.
+fn flat_parent(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let up = doc.assigned_slot(id).or_else(|| doc.parent(id))?;
+    match doc.is_shadow_root(up) {
+        true => doc.shadow_host(up),
+        false => Some(up),
+    }
+}
+
+/// The level of an HTML heading, with the offsets of what it is in.
+fn heading_level(doc: &Document, id: NodeId) -> Option<i32> {
+    let own = match doc.tag(id)? {
+        atoms::H1 => 1,
+        atoms::H2 => 2,
+        atoms::H3 => 3,
+        atoms::H4 => 4,
+        atoms::H5 => 5,
+        atoms::H6 => 6,
+        _ => return None,
+    };
+    if !doc.is_html_element(id) {
+        return None;
+    }
+    let (mut offset, mut at) = (0, Some(id));
+    while let Some(n) = at.filter(|n| doc.is_element(*n) && offset < 8) {
+        let own = doc.attr_by_name(n, "headingoffset");
+        let own = own.and_then(|v| v.trim_ascii().parse::<i32>().ok());
+        offset += own.unwrap_or(0).clamp(0, 8);
+        if doc.attr_by_name(n, "headingreset").is_some() {
+            break;
+        }
+        at = flat_parent(doc, n);
+    }
+    Some((own + offset).min(9))
+}
+
+/// What `dir` says, if it is one of the known values: true for `auto`.
+fn dir_auto(doc: &Document, id: NodeId) -> Option<Result<bool, ()>> {
+    let v = doc.attr(id, atoms::DIR)?;
+    match () {
+        _ if v.eq_ignore_ascii_case("rtl") => Some(Ok(true)),
+        _ if v.eq_ignore_ascii_case("ltr") => Some(Ok(false)),
+        _ if v.eq_ignore_ascii_case("auto") => Some(Err(())),
+        _ => None,
+    }
+}
+
+/// Whether the direction of an element follows its text.
+pub(crate) fn has_auto_direction(doc: &Document, id: NodeId) -> bool {
+    match dir_auto(doc, id) {
+        Some(v) => v.is_err(),
+        None => doc.tag(id) == Some(atoms::BDI) && doc.is_html_element(id),
+    }
+}
+
+/// The directionality of an element (HTML section 3.2.6.4).
+fn is_rtl(doc: &Document, id: NodeId) -> bool {
+    let mut at = Some(id);
+    while let Some(n) = at.filter(|n| doc.is_element(*n)) {
+        match dir_auto(doc, n) {
+            Some(Ok(rtl)) => return rtl,
+            _ if has_auto_direction(doc, n) => return text_is_rtl(doc, n),
+            _ => {}
+        }
+        let kind = || doc.attr(n, atoms::TYPE);
+        if doc.tag(n) == Some(atoms::INPUT) && kind().is_some_and(|t| t.eq_ignore_ascii_case("tel"))
+        {
+            return false;
+        }
+        at = doc.parent(n).and_then(|p| match doc.is_shadow_root(p) {
+            true => doc.shadow_host(p),
+            false => Some(p),
+        });
+    }
+    false
+}
+
+/// The direction of the first letter that has one.
+fn text_is_rtl(doc: &Document, id: NodeId) -> bool {
+    let first = |text: &str| text.chars().find_map(letter_is_rtl);
+    if doc.tag(id) == Some(atoms::INPUT) {
+        return doc.attr(id, atoms::VALUE).and_then(first) == Some(true);
+    }
+    let mut at = doc.first_child(id);
+    while let Some(n) = at {
+        let skip = match doc.is_element(n) {
+            true => {
+                matches!(
+                    doc.tag(n),
+                    Some(atoms::BDI | atoms::SCRIPT | atoms::STYLE | atoms::TEXTAREA)
+                ) || dir_auto(doc, n).is_some()
+            }
+            false => {
+                if let Some(rtl) = doc.text(n).and_then(first) {
+                    return rtl;
+                }
+                true
+            }
+        };
+        at = match doc.first_child(n).filter(|_| !skip) {
+            Some(c) => Some(c),
+            None => {
+                let up = std::iter::successors(Some(n), |n| doc.parent(*n));
+                up.take_while(|n| *n != id)
+                    .find_map(|n| doc.next_sibling(n))
+            }
+        };
+    }
+    false
+}
+
+/// Whether a letter is of a script from right to left; nothing for characters
+/// that have no direction.
+fn letter_is_rtl(c: char) -> Option<bool> {
+    match u32::from(c) {
+        0x5BE..=0x8FF
+        | 0xFB1D..=0xFDFF
+        | 0xFE70..=0xFEFC
+        | 0x10800..=0x10FFF
+        | 0x1E800..=0x1EFFF => c.is_alphabetic().then_some(true),
+        0x200E => Some(false),
+        0x200F => Some(true),
+        _ => c.is_alphabetic().then_some(false),
     }
 }
 

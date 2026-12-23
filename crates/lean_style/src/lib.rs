@@ -52,16 +52,17 @@ mod within;
 pub use collect::{collect_sheets, SheetCache, SheetSet};
 pub use containers::ContainerSize;
 pub use counter_style::{CounterStyle, CounterSystem};
-pub use declarations::PAINT_PROPERTIES;
+pub use declarations::{supports_property, PAINT_PROPERTIES};
 pub use dropped::DroppedCss;
 pub use engine::{compute_styles, compute_styles_with};
 pub use map::{StyleMap, StyleMemory};
-pub use media::MediaQueryList;
+pub use media::{supports_condition, MediaQueryList};
 pub use properties::{
     BoxStyle, ComputedStyle, PropertyId, RareStyle, ScrollStyle, TextStyle, VisualStyle,
 };
 pub use restyle::{Damage, RestyleResult, StyleChange};
 pub use scoped::{Adopted, ScopedSheets};
+pub use selector::{is_style_rule, supports_selector};
 pub use state::{ElementState, ElementStates};
 pub use stylesheet::{
     FontFace, FontSource, ImportRule, Keyframe, Keyframes, SheetOptions, Stylesheet,

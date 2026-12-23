@@ -1245,8 +1245,13 @@ fn mark_in_tree(
                     n => inv.children(*parent, None, Some(*n)),
                 }
             }
+            StyleChange::SlotChanged { slot } => {
+                if doc.is_element(*slot) && is_live(*slot) {
+                    inv.slotted(*slot);
+                }
+            }
             // About the flat tree only.
-            StyleChange::ShadowAttached { .. } | StyleChange::SlotChanged { .. } => {}
+            StyleChange::ShadowAttached { .. } => {}
         }
     }
     for &p in counts.keys() {
@@ -1270,7 +1275,7 @@ fn depth_with(doc: &Document, node: NodeId) -> usize {
 // ----- shadow trees -----
 
 /// The node that says which tree a change happened in.
-fn place_of(change: &StyleChange) -> NodeId {
+pub(crate) fn place_of(change: &StyleChange) -> NodeId {
     match change {
         StyleChange::Attribute { node, .. }
         | StyleChange::Inserted { node }
@@ -1281,6 +1286,27 @@ fn place_of(change: &StyleChange) -> NodeId {
         StyleChange::ShadowAttached { host } => *host,
         StyleChange::SlotChanged { slot } => *slot,
     }
+}
+
+/// What is in a slot is also in the slots that show it further in, and so is
+/// what a slot shows if there is nothing for it.
+fn slots_further_in(doc: &Document, changes: &[StyleChange]) -> Vec<StyleChange> {
+    let mut out = Vec::new();
+    for c in changes {
+        let slot = match c {
+            StyleChange::SlotChanged { slot } => Some(*slot),
+            StyleChange::Inserted { node } if doc.is_alive(*node) => doc.parent(*node),
+            StyleChange::Removed { parent, .. } => Some(*parent),
+            _ => None,
+        };
+        let Some(slot) = slot.filter(|s| doc.is_alive(*s) && doc.is_slot(*s)) else {
+            continue;
+        };
+        let inner = |s: &NodeId| doc.assigned_slot(*s);
+        let all = std::iter::successors(inner(&slot), inner).take(MAX_CONTEXTS as usize);
+        out.extend(all.map(|slot| StyleChange::SlotChanged { slot }));
+    }
+    out
 }
 
 /// Like [`mark_changes`] for a document with shadow trees: the changes in
@@ -1304,10 +1330,12 @@ fn mark_in_all_trees(
         return true;
     };
     shadows.caches(atoms);
+    let more = slots_further_in(doc, changes);
+    let changes = || changes.iter().chain(&more);
     // By the top of the tree.
     let mut trees: Vec<(NodeId, Vec<&StyleChange>)> = Vec::new();
     let mut at: HashMap<NodeId, Option<usize>> = HashMap::new();
-    for c in changes {
+    for c in changes() {
         let place = place_of(c);
         if !doc.is_alive(place) {
             continue;

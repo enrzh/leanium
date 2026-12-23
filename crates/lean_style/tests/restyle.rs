@@ -25,7 +25,7 @@ impl Rng {
 
 const TAGS: &[&str] = &[
     "div", "p", "span", "ul", "li", "a", "b", "input", "fieldset", "legend", "table", "td",
-    "option",
+    "option", "h2", "bdi",
 ];
 const CLASSES: &[&str] = &["c0", "c1", "c2", "c3", "c4", "C5", "c6", "late"];
 const VARS: &[&str] = &["--a", "--b", "--reg"];
@@ -73,7 +73,15 @@ fn compound(r: &mut Rng, depth: usize) -> String {
             11 => ":disabled".into(),
             12 => ":enabled".into(),
             13 => ":link".into(),
-            14 => r.pick(&[":dir(rtl)", ":lang(de)"]).into(),
+            14 => r
+                .pick(&[
+                    ":dir(rtl)",
+                    ":dir(ltr)",
+                    ":lang(de)",
+                    ":heading",
+                    ":heading(2, 3)",
+                ])
+                .into(),
             15 => r
                 .pick(&[":root", ":visited", "[class~=c1]", "[style]"])
                 .into(),
@@ -305,8 +313,20 @@ impl Page {
             }
             5 | 6 => {
                 let name = r.pick(&[
-                    "id", "data-x", "dir", "lang", "href", "disabled", "checked", "hidden",
-                    "style", "border", "open", "class",
+                    "id",
+                    "data-x",
+                    "dir",
+                    "lang",
+                    "href",
+                    "disabled",
+                    "checked",
+                    "hidden",
+                    "style",
+                    "border",
+                    "open",
+                    "class",
+                    "headingoffset",
+                    "headingreset",
                 ]);
                 let c = StyleChange::attribute(&self.doc, n, name);
                 if r.chance(30) {
@@ -314,7 +334,7 @@ impl Page {
                 } else {
                     let v = match name {
                         "id" => format!("i{}", r.below(4)),
-                        "dir" => r.pick(&["rtl", "ltr"]).into(),
+                        "dir" => r.pick(&["rtl", "ltr", "auto", "x"]).into(),
                         "lang" => r.pick(&["de", "en"]).into(),
                         "style" => declarations(r),
                         _ => r.below(3).to_string(),
@@ -346,7 +366,7 @@ impl Page {
                 vec![c, StyleChange::inserted(n)]
             }
             11 => {
-                let t = self.doc.create_text(r.pick(&["", "x"]));
+                let t = self.doc.create_text(r.pick(&["", "x", "\u{5d0}"]));
                 self.doc.append_child(n, t).unwrap();
                 vec![StyleChange::inserted(t)]
             }
@@ -360,7 +380,9 @@ impl Page {
                     return vec![];
                 };
                 if r.chance(50) {
-                    self.doc.set_text(t, r.pick(&["", "y"])).unwrap();
+                    self.doc
+                        .set_text(t, r.pick(&["", "y", "1\u{5d0}"]))
+                        .unwrap();
                     return vec![StyleChange::text(t)];
                 }
                 let c = StyleChange::removed(&self.doc, t).unwrap();

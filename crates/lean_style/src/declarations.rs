@@ -411,8 +411,9 @@ pub(crate) fn parse_style_attribute(text: &str, env: &Rc<Env>) -> Block {
     parse_body(&mut Parser::new(text), &mut BlockBuilder::new(env.clone()))
 }
 
-/// Whether `name: value` is supported, for `@supports`.
-pub(crate) fn supports(name: &str, value: &str) -> bool {
+/// Whether `name: value` is supported, for `@supports` and
+/// `CSS.supports(name, value)`.
+pub fn supports_property(name: &str, value: &str) -> bool {
     // Pages have to know that these are not painted.
     !only_stacks(name, value) && BlockBuilder::new(Rc::default()).add(name, value)
 }

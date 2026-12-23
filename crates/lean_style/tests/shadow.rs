@@ -427,6 +427,38 @@ fn language_and_direction_come_through_the_host() {
     );
 }
 
+#[test]
+fn text_decides_about_the_direction_in_a_shadow_tree() {
+    let mut doc = parse(
+        "<div dir=auto><i id=t>x</i><x-a><template shadowrootmode=open><style>b:dir(rtl) { color: rgb(2 0 0) }</style>\
+         <b id=b>x</b></template></x-a></div>",
+    );
+    let mut scoped = ScopedSheets::new();
+    scoped.collect(&doc, &cx(), None);
+    let cx = cx().with_shadow(&scoped);
+    let sheets = collect_sheets(&doc, &cx);
+    let mut s = compute_styles_with(&doc, &cx, &sheets);
+    let is = |doc: &Document, s: &StyleMap| s.get(id(doc, "b")).unwrap().text.color.r;
+    assert_eq!(is(&doc, &s), 0);
+    let text = doc.first_child(id(&doc, "t")).unwrap();
+    doc.set_text(text, "\u{5d0}").unwrap();
+    s.restyle(&doc, &cx, &sheets, &[StyleChange::text(text)]);
+    assert_eq!(is(&doc, &s), 2);
+}
+
+#[test]
+fn slots_with_something_in_them() {
+    let css = "<style>slot { color: rgb(1 0 0) } :has-slotted { color: rgb(2 0 0) }</style>";
+    check(
+        &format!(
+            "<x-a><template>{css}<slot id=a>fallback</slot><slot id=b name=n></slot></template><p slot=n></p></x-a>\
+             <x-b><template><x-a><template>{css}<slot id=c></slot></template><slot><p></p></slot></x-a></template></x-b>\
+             <x-b><template><x-a><template>{css}<slot id=d></slot></template><slot></slot></x-a></template></x-b>"
+        ),
+        &[("a", 1), ("b", 2), ("c", 2), ("d", 1)],
+    );
+}
+
 fn component(i: usize) -> String {
     format!(
         "<x-card id=c{i}><template shadowrootmode=open><style>:host {{ display: block; color: rgb(1 0 0) }}\
@@ -597,7 +629,7 @@ fn compound(r: &mut Rng, depth: usize) -> String {
             5 => ":defined",
             6 => ":not(:defined)",
             7 => ":root",
-            8 => ":lang(de)",
+            8 => r.pick(&[":lang(de)", ":has-slotted", ":not(:has-slotted)"]),
             9 => return format!("{s}:has({})", complex(r, 2)),
             10 => return format!("{s}:not({})", complex(r, 2)),
             _ => return format!("{s}:is({}, {})", complex(r, 2), compound(r, 2)),

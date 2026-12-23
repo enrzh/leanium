@@ -133,6 +133,11 @@ impl Loose {
                     PseudoClass::Link => self.attr("href"),
                     PseudoClass::Defined => self.attr(DEFINED),
                     PseudoClass::Open => self.attr("open"),
+                    PseudoClass::HasSlotted => self.attr(HAS_SLOTTED),
+                    PseudoClass::Heading(_) => {
+                        self.attr("headingoffset");
+                        self.attr("headingreset")
+                    }
                     PseudoClass::HostContext(l) => {
                         l.slice().iter().for_each(|s| self.selector(rules, s))
                     }
@@ -170,9 +175,16 @@ impl Loose {
                     .any(|n| self.names.contains(&*format!("{sign}{}", rules.fold(n))))
             }
             StyleChange::Defined { .. } => self.names.contains(DEFINED_NAME),
+            StyleChange::SlotChanged { .. } => self.names.contains(HAS_SLOTTED_NAME),
             StyleChange::Inserted { .. }
             | StyleChange::Removed { .. }
-            | StyleChange::Text { .. } => self.structure,
+            | StyleChange::Text { .. } => {
+                // The text can decide about the direction.
+                let place = crate::restyle::place_of(change);
+                let mut around = std::iter::once(place).chain(doc.ancestors(place));
+                let auto = |n| crate::selector::has_auto_direction(doc, n);
+                self.structure || self.names.contains("[dir") && around.any(auto)
+            }
             _ => false,
         }
     }
@@ -185,6 +197,9 @@ impl Loose {
 /// Stands for `:defined` among the attributes; no real one is called that.
 pub(crate) const DEFINED: &str = ":defined";
 const DEFINED_NAME: &str = "[:defined";
+/// The same for `:has-slotted`.
+pub(crate) const HAS_SLOTTED: &str = ":has-slotted";
+const HAS_SLOTTED_NAME: &str = "[:has-slotted";
 
 /// Whether a selector inside `:host()` or `::slotted()` only looks at names
 /// and states of that very element.
@@ -200,6 +215,8 @@ fn is_local(s: &Selector<Selectors>) -> bool {
             PseudoClass::HostContext(_)
                 | PseudoClass::Lang(_)
                 | PseudoClass::Dir(_)
+                | PseudoClass::Heading(_)
+                | PseudoClass::HasSlotted
                 | PseudoClass::Disabled(_)
         ),
         _ => true,

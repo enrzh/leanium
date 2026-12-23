@@ -15,8 +15,8 @@ use lean_sys::PageVec;
 
 use crate::map::Bits;
 use crate::rules::{compound_keys, subject_keys, AtomCache, Rule, RuleSet};
-use crate::scope::{ScopeRules, DEFINED};
-use crate::selector::{parent_element, PseudoClass, Selectors};
+use crate::scope::{ScopeRules, DEFINED, HAS_SLOTTED};
+use crate::selector::{has_auto_direction, parent_element, PseudoClass, Selectors};
 use crate::state::ElementState;
 use crate::within::{for_each_around, Within};
 
@@ -578,6 +578,11 @@ impl Builder<'_> {
             PseudoClass::Link => self.attr("href", path),
             PseudoClass::Defined => self.attr(DEFINED, path),
             PseudoClass::Open => self.attr("open", path),
+            PseudoClass::HasSlotted => self.attr(HAS_SLOTTED, path),
+            PseudoClass::Heading(_) => {
+                self.attr("headingoffset", &inherited);
+                self.attr("headingreset", &inherited);
+            }
             // For the first, see `Loose`.
             PseudoClass::HostContext(_) | PseudoClass::Never => {}
         }
@@ -1155,6 +1160,23 @@ impl<'a> Invalidator<'a> {
     pub fn content(&mut self, parent: NodeId) {
         let deps = self.deps;
         self.apply(Changed::One(parent), &deps.empty);
+        // The text decides about the direction of what is around.
+        if let Some(d) = deps.attrs.get("dir") {
+            let doc = self.doc;
+            let mut around = std::iter::once(parent).chain(doc.ancestors(parent));
+            if let Some(n) = around.find(|n| has_auto_direction(doc, *n)) {
+                self.apply(Changed::One(n), d);
+            }
+        }
+    }
+
+    /// Something else is in the slot.
+    pub fn slotted(&mut self, slot: NodeId) {
+        let deps = self.deps;
+        self.marks.mark(self.doc, slot);
+        if let Some(d) = deps.attrs.get(HAS_SLOTTED) {
+            self.apply(Changed::One(slot), d);
+        }
     }
 
     /// An element was inserted at `node`, or removed before `next`. With
