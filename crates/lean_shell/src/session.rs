@@ -919,7 +919,7 @@ impl<'a> PageSession<'a> {
         let base = security.base(&Document::new());
         let mut cx = StyleContext::new(vp.width, vp.height).with_base_url(base.as_str());
         cx.device_pixel_ratio = vp.device_pixel_ratio;
-        let cookies = security.own_jar().or_else(|| options.script_cookies.clone());
+        let cookies = options.script_cookies.clone();
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
         let mut services = Services::new(page, opts.image_decoded_budget);

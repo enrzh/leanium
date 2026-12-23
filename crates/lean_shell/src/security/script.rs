@@ -10,7 +10,7 @@ use lean_js::{
     WorkerRequest, WorkerScriptKind,
     ContentCheck, ContentKind, FetchCredentials, FetchMode, FetchOptions, FetchRequest, ResponseInfo, ResponseKind,
 };
-use lean_net::MemoryCookieJar;
+use lean_net::{CookieContext, MemoryCookieJar};
 use lean_style::Url;
 
 use super::csp::{CspSubject, CspUse};
@@ -64,12 +64,20 @@ impl ScriptContext {
     /// Opaque origins have none.
     pub fn cookie(&self, url: &str) -> Option<String> {
         let Some(url) = self.cookie_url(url) else { return Some(String::new()) };
-        Some(self.cookies.as_ref()?.cookies_for_script(&url).unwrap_or_default())
+        let jar = self.cookies.as_ref()?;
+        let cookies = match self.security.partition() {
+            Some(third) => jar.cookies_for_script_in(&url, CookieContext::CrossSiteSubresource, &third.cookies),
+            None => jar.cookies_for_script(&url),
+        };
+        Some(cookies.unwrap_or_default())
     }
 
     pub fn set_cookie(&self, url: &str, cookie: &str) {
         if let (Some(jar), Some(url)) = (&self.cookies, self.cookie_url(url)) {
-            jar.set_from_script(&url, cookie);
+            match self.security.partition() {
+                Some(third) => jar.set_from_script_in(&url, cookie, CookieContext::CrossSiteSubresource, &third.cookies),
+                None => jar.set_from_script(&url, cookie),
+            };
         }
     }
 

@@ -480,16 +480,9 @@ fn run(
             (true, false) => RequestCookies::Send(CookieContext::SameSite),
             (true, true) => RequestCookies::Send(CookieContext::CrossSiteSubresource),
         };
-        let third = page.partition();
-        if let Some(third) = &third {
-            third.apply(&mut req, &url);
+        if let Some(third) = page.partition() {
+            third.apply(&mut req);
         }
-        // Where cookies take part, those that are set are kept.
-        let keep = |response: &Response| {
-            if let Some(third) = third.as_ref().filter(|_| include) {
-                third.keep(&url, response);
-            }
-        };
         req.addresses = AddressPolicy::AtLeast(page.space);
         // A copy fetched for one site, origin or credentials mode is not for another.
         let partition = partition(page, cors.then_some(origin.as_str()), include);
@@ -510,7 +503,6 @@ fn run(
 
         // Decides by the status and the headers.
         let judge = |response: &Response| {
-            keep(response);
             if cors {
                 cors_check(response, &origin, include).map_err(Failure::Refused)?;
             } else if tainting == Tainting::Opaque {

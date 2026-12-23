@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lean_net::{
-    AddressPolicy, AddressSpace, CacheMode, CancelHandle, Client, CookieContext, NetError, Priority, RedirectMode,
+    AddressPolicy, AddressSpace, CacheMode, CancelHandle, Client, CookieContext, CookiePartition, NetError, Priority, RedirectMode,
     Request, RequestCookies, Response, MAX_REDIRECTS,
 };
 use lean_style::Url;
@@ -114,7 +114,9 @@ pub(crate) fn fetch_document(
             (true, None) => CookieContext::CrossSiteNavigation,
             (true, Some(_)) => CookieContext::CrossSiteSubresource,
         });
+        request.cookie_partition = Some(CookiePartition::top_level());
         if let Some(frame) = frame.filter(|_| web(&current)) {
+            request.cookie_partition = None;
             frame.prepare(&mut request, &current, initiator.map(|i| i.space));
         }
         let referer = from.as_ref().and_then(|(_, i)| policy.referer(&i.url, &current));
@@ -136,9 +138,6 @@ pub(crate) fn fetch_document(
         let sink = std::cell::RefCell::new(&mut *sink);
         let unwanted = std::cell::RefCell::new(None);
         let on_head = |head: &Response, space: Option<AddressSpace>| {
-            if let Some(frame) = frame.filter(|_| web(&current)) {
-                frame.keep_cookies(&current, head);
-            }
             leads_on.set(redirect_target(head.status, head.header("location"), &current).is_some());
             if leads_on.get() {
                 return true;

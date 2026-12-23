@@ -425,7 +425,7 @@ mod tests {
         let mail = Mailbox::new(Arc::default(), 0);
         let page = crate::security::PageSecurity::new(&Url::parse("http://a.test/").unwrap(), &[], None);
         let go = |url: &str| {
-            let embedding = Embedding::new(&page, None, &Arc::default());
+            let embedding = Embedding::new(&page, None);
             mail.order(Order::Go(Box::new(Target { to: Navigation::to(url), inline: None, step: Step::New, embedding })));
         };
         let request = mail.begin_request();

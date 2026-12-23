@@ -323,7 +323,7 @@ impl Frames {
     }
 
     pub fn embedding(&self, doc: &Document, node: NodeId, page: &PageSecurity) -> Embedding {
-        Embedding::new(page, doc.attr_by_name(node, "sandbox"), &self.seat.group.jar)
+        Embedding::new(page, doc.attr_by_name(node, "sandbox"))
     }
 
     /// What a `blob:` URL stands for, if the policies let the frame show it.

@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_js::BroadcastGroup;
-use lean_net::MemoryCookieJar;
 
 use super::mail::{Mailbox, Wish};
 use crate::script_host::Bell;
@@ -74,8 +73,6 @@ pub(crate) struct Spot {
 /// The documents of a page. Shared by their threads.
 pub(crate) struct Group {
     tree: Mutex<Tree>,
-    /// The cookies of third parties.
-    pub jar: Arc<MemoryCookieJar>,
     /// The channels of third parties.
     pub strangers: BroadcastGroup,
 }
@@ -84,7 +81,7 @@ impl Default for Group {
     fn default() -> Self {
         let mut tree = Tree::default();
         tree.members.insert(TOP, Member::default());
-        Group { tree: Mutex::new(tree), jar: Arc::default(), strangers: BroadcastGroup::default() }
+        Group { tree: Mutex::new(tree), strangers: BroadcastGroup::default() }
     }
 }
 
