@@ -69,7 +69,7 @@ fn overlap(a: &Rect, b: &Rect) -> Rect {
     Rect::new(x, y, a.right().min(b.right()) - x, a.bottom().min(b.bottom()) - y)
 }
 
-/// The pictures of `list` that may be seen in `window`, in the order in which
+/// The pictures of `list` that may be seen in `window`, a part of it, in the order in which
 /// they are painted, and how much larger than their boxes.
 fn in_sight(list: &DisplayList, window: Rect, mut found: impl FnMut(ImageId, (f32, f32))) {
     let mut around = vec![Affine::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)];
@@ -147,7 +147,8 @@ impl View {
         let list = layout.display_list(fonts, window);
         let (all, seen) = (&self.plays.all, &mut self.plays.seen);
         let mut order = Vec::new();
-        in_sight(&list, window, |id, size| {
+        // Its origin is the corner of the window.
+        in_sight(&list, Rect::new(0.0, 0.0, size.width, size.height), |id, size| {
             if all.contains(&id) {
                 let s = seen.entry(id).or_insert_with(|| {
                     order.push(id);
