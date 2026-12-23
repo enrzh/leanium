@@ -4,116 +4,214 @@ Leanium is an independent browser engine with two equal goals: low memory and
 full speed. Rust for everything that touches untrusted input (parsing, DOM, style,
 layout, paint, network); proven C/C++ components where rewriting makes no sense
 (V8 for JavaScript, system or FFmpeg codecs for media, optionally Skia GPU).
+Today only V8 is in the build; media codecs and Skia are not (see "Not there yet").
 
 It is written from the web specifications and from first principles. No code
 from other browser projects is copied in. Third-party code enters only as a
 normal dependency with a permissive licence (MIT, Apache-2.0, BSD, ISC, Zlib;
 MPL-2.0 is accepted for unmodified dependencies such as `cssparser`/`selectors`).
 
-## Pipeline
+## Crates
 
-    URL -> lean_net (fetch) -> lean_dom (HTML parse, arena DOM)
-        -> lean_style (CSS parse, cascade, computed styles)
-        -> lean_layout (box tree, block/inline/flex/grid, text shaping)   [milestone 1, wave 2]
-        -> lean_paint (display list -> pixels)
-        -> lean_shell (headless CLI, later a window)                      [wave 2]
-    lean_js (V8 binding, DOM bindings, event loop)                        [milestone 2]
+Ten crates in one workspace. Dependencies point one way only; a crate never
+reaches back. (`lean_mem` lists `lean_dom`, `lean_style`, `lean_layout` and
+`lean_paint` only as dev-dependencies, for tests.)
 
-Dependencies point one way only, left to right. A crate never reaches back.
+| Crate | Owns | Main entry points | Depends on |
+|---|---|---|---|
+| `lean_sys` | The small OS calls, and the only `unsafe` outside the V8 FFI: freeing heap pages, memory figures, OS memory-pressure signal, page-backed arrays | `release_free_memory`, `memory`, `OsPressure`, `PageVec`, `PageString`; optional `MiMalloc` (feature `mimalloc`, off) | libc |
+| `lean_mem` | Compaction and compression: budgeted caches, compressed text, pressure controller, snapshot container, string pool | `BudgetedCache`, `CompressedStr`, `PressureController`, `Reclaimable`, `SnapshotWriter`, `StrPool`, `ChunkedVec` | `lean_sys` |
+| `lean_dom` | Arena DOM (32-byte nodes, interned atoms), HTML parsing, serialisation, shadow trees, mutation log | `Document`, `NodeId`, `Atom`, `parse_html`, `HtmlParser`, `ParseLimits` | `lean_sys`, `html5ever` |
+| `lean_net` | Blocking network layer: HTTP/1.1 and HTTP/2, TLS, cache, cookies, WebSocket, persistent profile | `Client`, `Request`, `fetch`, `fetch_many`, `fetch_streaming`, `Profile`, `AddressPolicy` | `lean_mem`, `lean_sys` |
+| `lean_style` | CSS parsing, selectors, cascade, computed styles, incremental restyle | `compute_styles`, `StyleMap`, `ComputedStyle`, `StyleMap::restyle`, `StylesheetLoader` | `lean_dom`, `lean_sys` |
+| `lean_paint` | Fonts and shaping, image decoding, SVG, canvas 2D surfaces, display lists, software rasteriser | `FontContext`, `ImageStore`, `DisplayList`, `render`, `render_region`, `Rasterizer`, `encode_png` | `lean_mem`, `lean_sys` |
+| `lean_layout` | Box tree, block/inline/flex/grid/table/multicol layout, hit testing, incremental update, display list recording | `layout_document`, `LayoutResult::display_list`, `LayoutResult` update and hit-test methods | `lean_dom`, `lean_style`, `lean_paint`, `lean_sys` |
+| `lean_js` | V8 embedding: DOM and web-platform bindings, event loop, modules, workers, WebSocket, canvas commands, startup snapshots, code cache | `JsRuntime`, `JsConfig`, `JsHost` (what the runtime needs from its embedder) | `lean_dom`, `lean_sys`, `v8` |
+| `lean_shell` | Page loading and the security model; the headless `leanium` binary; live page sessions | `PageLoader::load`, `capture`, `stats_json`, `security`, `session::PageSession`, `relieve` | all of the above except `lean_window` |
+| `lean_window` | The window: tabs, input, scrolling, tiles, raster threads, tab lifecycle; the `leanium-window` binary | `Browser`, `Options`, `TabState`, `script` | `lean_shell` and the crates under it |
 
-## Memory rules (these are the point of the project)
+`lean_js` does not depend on style, layout or network: what it needs from them
+(geometry, requests, storage estimates) it asks of the embedder through `JsHost`.
+`lean_shell` is where the pieces meet.
+
+## Load pipeline
+
+    URL -> lean_net (fetch, streaming body)
+        -> lean_dom HtmlParser (parsed while the bytes arrive)
+           + lean_shell scan (sub-resources requested ahead of the parser)
+           + lean_js (scripts run where they stand in the document)
+        -> lean_style (cascade, computed styles; incremental after changes)
+        -> lean_layout (box tree, layout, display list per visible area)
+        -> lean_paint (software raster to RGBA)
+        -> PNG (headless) or tiles in a window
+
+Steps, with where each is:
+
+1. Document fetch (`lean_shell::security::navigate`) streams the body into the
+   parser (`arrive.rs`, `feed.rs`). Style sheets, scripts and module preloads
+   are requested as soon as their elements are seen (`loading.rs`). While the
+   parser waits, `scan.rs` reads ahead in the unparsed text for style sheets
+   and scripts; its result is used only if the parser finds the same element
+   and no policy has appeared that the request was not checked against.
+   Connections and images are warmed early (`warm.rs`, `Client::preconnect`).
+2. Sub-resources are fetched in parallel on a bounded thread pool (`pool.rs`).
+   Scripts run in the page's `JsRuntime`; `document.write` feeds the same parser.
+3. `lean_style::compute_styles` builds the `StyleMap`. Later changes (DOM
+   mutations from scripts, other viewport size, media queries and sheets that
+   come and go) go through `StyleMap::restyle` and `lean_layout`'s update path,
+   driven by the mutation log (`incremental.rs`); a frame with several tasks
+   costs one style and layout pass, and none if nothing visible changed.
+4. `lean_layout::layout_document` lays out the page. It keeps no glyphs: lines
+   store text ranges, and visible lines are shaped again when painted.
+   `LayoutResult::display_list` records any visible rectangle without another layout.
+5. Headless: `lean_shell::capture` rasterises and writes a PNG. Window:
+   each page is a `lean_shell::session::PageSession` on a thread of its own
+   (`lean_window::page`). It records display lists in bands, one per row of
+   tiles (`scene.rs`). Raster threads (`raster.rs`, one by default) paint tiles
+   from immutable display lists; the UI thread composes frames from tiles
+   (`tiles.rs`) and never waits for the page, so scrolling goes on while scripts run.
+   `position: fixed` boxes are painted as a separate layer (`fixed.rs`).
+   Tiles off screen are kept LZ4-packed.
+6. Script engine (`lean_js`): one V8 isolate per page, one wrapper per node,
+   wrappers of detached trees freed by a collection pass (`collect.rs`). Startup
+   uses a snapshot of the context made once and embedded in the binary, one per
+   mode (JIT, jitless; `snapshot.rs`). V8 code caches of scripts seen twice are
+   stored in the profile (`lean_shell::codestore`, partitioned by top-level
+   site). Dedicated workers run in a runtime and thread of their own and reach
+   the outside only through the page (`workers.rs`, `lean_shell::minder`).
+   Each page has limits on heap, timers, nodes and array buffers (`limits.rs`)
+   and a watchdog for scripts that hang.
+
+## Memory design
 
 Measured on another Rust engine before this project started: a DOM node of 872
 bytes, a GC table that doubled to 59 MB, 24 MB of freed-but-retained heap at
-idle, and per-append work that scanned all siblings. Leanium avoids each by design:
+idle, and per-append work that scanned all siblings. Leanium avoids each by design.
+The rules are the target; the notes say what the code does today.
 
 1. Small, dense nodes. `lean_dom` nodes live in one arena, addressed by a
-   `NodeId(NonZeroU32)`. Target: 32 bytes for the fixed part of a node. Tree links are
-   `u32`. Rare data (attributes beyond class/id, listeners, shadow roots) sits
-   in side tables keyed by `NodeId`. A `size_of` test pins the size.
-2. Interned names and strings. Tag names, attribute names, class names and
-   CSS identifiers are `Atom(u32)`. Text is stored once, in a shared byte arena.
-3. Shared computed styles. Elements with equal computed values share one
-   `Rc<ComputedStyle>`; inherited and non-inherited groups are split so that
-   siblings share the inherited half.
+   `NodeId(NonZeroU32)`. The fixed part of a node is 32 bytes, pinned by a
+   compile-time assertion and a test. Rare data sits in side tables keyed by `NodeId`.
+2. Interned names and strings. Tag names, attribute names and class names are
+   `Atom(u32)`. Text is stored once, in shared byte arenas.
+3. Shared computed styles. Equal styles are the same `Rc` allocation; a style
+   has four groups that are shared on their own.
 4. No quadratic work. Insert, remove and style invalidation are O(changed
-   nodes). Every such path has a test that runs 100k operations.
-5. Bounded growth. Large vectors grow in chunks, not by doubling, once they
-   pass 1 MB. Caches have explicit byte budgets and an eviction policy.
-6. Give memory back. After load and when idle, release freed pages to the OS.
-7. Compaction and compression (`lean_mem`). Data that is not needed right now
-   is kept small: background tabs are frozen and their state stored compressed;
-   decoded images, raster tiles and shaped-text caches are discarded and
-   rebuilt on demand; large text and stylesheet sources are held compressed
-   once parsed; arenas are compacted after load so holes return to the OS. A
-   memory-pressure signal drives this in levels (trim caches, then compress,
-   then freeze), and the foreground tab is never slowed by it.
+   nodes). Tests run 100k-node cases (`lean_dom/tests/linear.rs`,
+   `lean_style/tests/scale.rs`, `lean_layout/tests/scale.rs`).
+5. Bounded growth. Large vectors grow in chunks (`ChunkedVec`). Caches have
+   explicit byte budgets (`BudgetedCache`; fonts, glyphs, decoded images,
+   canvases, the HTTP cache).
+6. Give memory back.
+   - Page-backed arenas: `lean_sys::PageVec` and `PageString` own whole pages
+     and unmap them when dropped or shrunk. `lean_dom`, the tables of
+     `lean_style`, the arenas of `lean_layout`, response bodies in `lean_net`
+     and raster tiles use them. Source: `lean_mem` crate docs say a 100k-element
+     document held 10 MB and left 12.7 MB behind with the system allocator,
+     under 0.5 MB with `PageVec`.
+   - Allocator switch: on macOS, `lean_js::use_lean_malloc` (called first in
+     both binaries) restarts the process once with `MallocSpaceEfficient=1`,
+     because the system `malloc` otherwise keeps freed blocks of 8 KB and up.
+     `lean_sys::release_free_memory` asks the allocator for its free pages.
+     A `mimalloc` feature exists in `lean_sys`; nothing in the workspace enables it.
+   - V8 gives memory it frees back to the system, and the V8 heap uses
+     pointer compression (default feature, limits the heap to 4 GB).
+7. Compaction and compression (`lean_mem`). Implemented: compressed style
+   sheet sources (`CompressedStr`), packed tiles, and the pressure ladder below.
+   The snapshot container (`SnapshotWriter`, `tree`) exists in `lean_mem`, but
+   `lean_shell` and `lean_window` do not use it: a frozen page keeps its
+   document and scripts in memory.
 8. One process per browser by default; process isolation is a later, opt-in
-   mode, because it is the largest single memory cost in other browsers.
+   mode. It does not exist yet.
+
+### Tab lifecycle and pressure
+
+`lean_window::lifecycle` defines four states:
+
+| State | Dropped | On return |
+|---|---|---|
+| active | nothing | |
+| hidden | tiles, display lists, decoded images; timers slowed, no animations | picture shown at once, painted again meanwhile |
+| frozen | also styles, layout, parsed sheets, unused script memory; no script runs | layout is redone |
+| discarded | the page; address, history, scroll position, form values are kept | page loaded again |
+
+Hidden becomes frozen after `--freeze-after` (default 30 s) and discarded after
+`--discard-after` (default 3600 s). Pages that load, play something, or hold
+typed text are not frozen or discarded.
+Pressure: `lean_sys::OsPressure` reads the OS signal (macOS memorystatus, Linux
+pressure information) and the footprint; `--memory-budget MB` adds a limit.
+`lean_shell::relieve` then trims, in order: network (idle connections, DNS,
+in-memory responses when critical), fonts, images, layout caches, script heap,
+allocator. The browser freezes and then discards the tabs unused for longest.
+`lean_mem::PressureController` is the mechanism with the three stages
+(trim caches, compress, freeze).
 
 ## Speed rules (equal in weight to the memory rules)
 
-1. JavaScript runs on V8 with its full JIT pipeline for foreground tabs. The
-   binding layer between V8 and the DOM is designed for speed: integer atoms,
-   no string copies for attribute and tag lookups, wrapper objects cached per node.
-2. Everything is incremental. A DOM change invalidates only the affected
-   styles, boxes and display-list ranges; nothing re-walks the whole document
-   per mutation or per frame.
-3. Parallel where it pays: sub-resource fetching and decoding off the main
-   thread, style computation and tile raster across a thread pool, without
-   holding duplicate copies of data.
-4. GPU compositing and raster for the window build; software raster stays as
-   the fallback and for headless.
-5. Cache-friendly data: arenas, indices instead of pointers, struct-of-arrays
-   for hot loops. The memory rules and the speed rules reinforce each other here.
-6. Every crate carries benchmarks (`cargo bench` or timed tests) for its hot
-   paths, and `tools/bench` compares whole-page load time, memory and a JS suite
-   against Chrome. A change that slows a tracked benchmark by more than 5%
-   needs a reason in the commit message.
+1. JavaScript runs on V8 with its JIT; `--jitless` selects the no-JIT mode.
+   Hot getters take a quick path that answers from the call frame (`quick.rs`);
+   there is one wrapper per node and string caches for names and values.
+2. Everything is incremental where it was built to be: restyle, layout update,
+   tile stamps (an unchanged band keeps its tiles across layouts).
+3. Parallel where it pays: sub-resource fetching on a bounded pool, page
+   thread, UI thread and raster thread(s) separate. `lean_style` starts no threads.
+4. GPU compositing exists only as an experiment (`lean_window` feature `gpu`,
+   `--compositor gpu`). Software raster is the path in use.
+5. Cache-friendly data: arenas, indices instead of pointers.
+6. Every crate carries benchmarks or timed tests. `tools/lt` compares whole-page
+   load time and memory against Chrome (`bench`), checks that a change draws
+   the same pictures (`refcheck`) and that it is not slower or larger (`stats`).
+   A change that slows a tracked benchmark by more than 5% needs a reason in the
+   commit message (`stats compare` uses 5% for times, 3% for memory).
 7. When memory and speed conflict, the default favours the foreground tab's
-   speed and the background tabs' memory; the policy is configurable per tab.
+   speed and the background tabs' memory.
 
-## Crate contracts for milestone 1, wave 1
+## Security layer
 
-Each crate owns its public types. Later crates are written against what the
-earlier ones export, so keep the public surface small and documented.
+The rules of the web live in `lean_shell::security`; `lean_net` provides the
+mechanisms. Every request but the document itself goes through one gate
+(`security::fetch`).
 
-- `lean_dom`: `Document`, `NodeId`, `NodeKind`, `Atom`; tree navigation
-  (`parent`, `first_child`, `last_child`, `next_sibling`, `prev_sibling`,
-  `children`, `descendants`), mutation (`create_element`, `create_text`,
-  `append_child`, `insert_before`, `remove`), element data (`tag`, `attr`,
-  `attrs`, `id`, `classes`), `text`. `parse_html(bytes, encoding_hint) ->
-  Document` via `html5ever`. Implements what `selectors::Element` needs through
-  a thin `ElementRef<'a>` wrapper (or exposes enough for `lean_style` to do it).
-- `lean_net`: blocking `fetch(&Request) -> Result<Response, NetError>` for
-  `http`, `https`, `file` and `data` URLs; redirects, gzip/brotli/deflate,
-  timeouts, a response size limit, and a small in-memory cache with a byte budget.
-- `lean_style`: CSS parsing with `cssparser`, selector matching with
-  `selectors`, a user-agent sheet, the cascade (origin, specificity, order,
-  `!important`, inheritance, `var()`), and `ComputedStyle` for the properties
-  layout and paint need. Output: `StyleMap` giving `Rc<ComputedStyle>` per
-  element `NodeId`.
-- `lean_paint`: a `DisplayList` (fill rect, rounded rect, border, text run,
-  image, clip, opacity layer, transform) and a software rasteriser to RGBA
-  with `tiny-skia`; PNG encode. Text runs carry glyph ids and positions; font
-  loading and glyph outlines are owned here.
+- Origins and sites, referrer policies (`origin.rs`).
+- Content Security Policy Level 3 and Subresource Integrity (`csp.rs`,
+  `integrity.rs`); `lean_js` asks the host before it runs or inserts content.
+- Mixed content: on a secure page, images from named hosts are fetched over
+  https instead; other insecure sub-resources are refused.
+  `upgrade-insecure-requests` upgrades all of them.
+- CORS with preflights, tainting, MIME type checks, cookie rules (`SameSite`).
+- Private-network rule: every request carries an `AddressPolicy`; a page may
+  not reach an address on a more private network than its own
+  (`AddressSpace`), checked after name resolution and for reused connections.
+- Partitioning: the response cache (memory and disk), the blob store and HSTS
+  recording are keyed by the top-level site. Connections, TLS tickets and the
+  DNS cache are shared on purpose (see the `lean_net` docs).
+- Hostile servers: header and decode limits, redirect-loop guard, HTTP/2 flood
+  limits, timeouts (`lean_net/tests/hostile.rs`).
+- Profile: `--profile DIR` keeps cookies and the HTTP cache on disk with `0700`/`0600`
+  permissions, CRC-checked files, one writer at a time. `Profile::open_with_key`
+  can encrypt every file, but neither binary calls it, and keychain integration
+  is not written; profiles are therefore stored unencrypted today. The headless
+  binary keeps nothing without `--profile`. The window keeps a profile in the
+  user's data directory unless `--incognito` or `--script` is given.
+- Untrusted input: no `unsafe` outside `lean_sys` and the V8 FFI; parse errors
+  are values; `lean_dom` and `lean_js` have hostile-input tests and a fuzz test.
 
-## Crate contracts for milestone 1, wave 2
+## Not there yet
 
-- `lean_layout`: builds the box tree from `Document` + `StyleMap` (anonymous
-  boxes, `display: contents`, pseudo-elements, list markers), lays it out
-  (block and inline formatting contexts with line breaking, floats, positioned
-  boxes, tables, flex, grid, replaced elements) and emits a `lean_paint::DisplayList`
-  in correct paint order. Measures text through `lean_paint::FontContext`.
-  Exposes the document size for scrolling and hit-testing data for later.
-- `lean_shell`: the `leanium` binary. Loads a URL (document, stylesheets,
-  images, in parallel off the main thread), runs the pipeline and writes a
-  PNG. `--stats` prints per-stage timings and memory.
+Nested documents (`<iframe>` is a replaced box of default size with no content;
+`lean_dom` has a design note), canvas display (2D commands are produced by
+`lean_js` and `lean_paint` can draw them, but `lean_shell` does not connect
+them, so `getContext` returns null), audio and video playback (the elements
+exist; `<video poster>` is loaded), WebGL, IndexedDB, service workers,
+persistent `localStorage`, extensions, printing, accessibility tree, DevTools,
+spell check, a downloads interface, Linux and Windows builds (macOS only; the
+clipboard and the allocator switch are macOS code), HTTP/3, process isolation,
+GPU raster. `MILESTONES.md` lists the evidence for each.
 
 ## Engineering rules
 
 - Each change keeps `cargo test -p <crate>` green and adds tests for new behaviour.
-- No `unsafe` outside `lean_js` FFI and documented, tested arena internals.
+- No `unsafe` outside `lean_sys` and the `lean_js` FFI (`ffi.rs`).
 - No panics on untrusted input: parse errors become values.
 - Public items have doc comments. Commit messages: `area: what changed`.
 - Parallel work: one agent per crate folder. Use your own target dir
