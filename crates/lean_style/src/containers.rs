@@ -12,7 +12,6 @@
 //! same number, and one that is not asked anything has the number of what is
 //! around it, so that its size makes no difference to the styles.
 
-use std::collections::HashMap;
 use std::mem::size_of;
 use std::rc::Rc;
 
@@ -21,7 +20,7 @@ use lean_dom::{Document, NodeId};
 use crate::map::PSEUDOS;
 use crate::media::StyleQuery;
 use crate::properties::ComputedStyle;
-use crate::rules::FastMap;
+use crate::rules::{FastMap, PageMap};
 use crate::values::ContainerType;
 
 /// The size of the content box of an element with a `container-type`.
@@ -107,7 +106,7 @@ pub(crate) struct Containers {
     sizes: FastMap<u32, (f32, f32)>,
     /// Number 0 stands for none, so these start with 1.
     scopes: Vec<Scope>,
-    known: HashMap<Scope, u16>,
+    known: PageMap<Scope, u16>,
     /// Different sets of questions; the first one is empty.
     sets: Vec<Rc<[Question]>>,
     /// By node index: the sets of an element and its pseudo-elements. Some

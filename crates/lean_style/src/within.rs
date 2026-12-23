@@ -1,7 +1,6 @@
 //! `@scope`: rules for what is inside of some elements and not inside of
 //! others in there.
 
-use std::cell::Cell;
 use std::sync::Arc;
 
 use lean_dom::NodeId;
@@ -103,6 +102,22 @@ struct Step<'a, const FLAT: bool> {
 }
 
 impl<const FLAT: bool> Step<'_, FLAT> {
+    fn key(self) -> u32 {
+        (self.element.id.index() as u32) << 1 | self.is_host as u32
+    }
+
+    /// The one on the way up with this key.
+    fn at(self, key: u32) -> Self {
+        let id = NodeId::from_index(key as usize >> 1);
+        Step {
+            element: ElementRef {
+                id: id.unwrap_or(self.element.id),
+                ..self.element
+            },
+            is_host: key & 1 != 0,
+        }
+    }
+
     fn up(self) -> Option<Self> {
         if self.is_host {
             return None;
@@ -135,80 +150,208 @@ impl<const FLAT: bool> Step<'_, FLAT> {
 /// deep tree and scopes in each other, nothing is in scope.
 const MAX_STEPS: u32 = 1 << 16;
 
+/// What is known about a scope at an element: where its nearest root is.
+#[derive(Clone, Copy, Default)]
+struct Known {
+    /// The scope; 0 for an empty place.
+    scope: u32,
+    /// The element, times 2, plus 1 if it is there as the host.
+    at: u32,
+    /// The root in the same form, or [`NO_ROOT`], and how far away it is.
+    root: u32,
+    hops: u32,
+    /// Whether there is a limit before the root.
+    cut: Option<bool>,
+}
+
+const NO_ROOT: u32 = u32::MAX;
+const PLACES: usize = 1 << 12;
+
+/// The nearest scoping roots of the elements looked at last. Those of an
+/// element are mostly the ones of its parent, so that nobody has to walk up the
+/// tree for every rule. It is of a fixed size: what has lost its place is found
+/// out again.
+#[derive(Default)]
+pub(crate) struct RootCache(Vec<Known>);
+
+impl RootCache {
+    fn place(scope: u32, at: u32) -> usize {
+        let h = (at ^ scope.rotate_left(20)).wrapping_mul(0x9e37_79b1);
+        (h >> 20) as usize % PLACES
+    }
+
+    #[inline]
+    fn get(&self, scope: u32, at: u32) -> Option<Known> {
+        let known = self.0.get(Self::place(scope, at))?;
+        (known.scope == scope && known.at == at).then_some(*known)
+    }
+
+    fn put(&mut self, known: Known) {
+        if self.0.is_empty() {
+            self.0.resize(PLACES, Known::default());
+        }
+        self.0[Self::place(known.scope, known.at)] = known;
+    }
+}
+
+/// A scoping root and how far away it is.
+type Root<'a, const FLAT: bool> = (Step<'a, FLAT>, u32);
+
 struct Walk<'w> {
     all: &'w [Within],
-    steps: Cell<u32>,
+    known: &'w mut RootCache,
+    steps: u32,
 }
 
 impl Walk<'_> {
-    fn is_over(&self) -> bool {
-        self.steps.set(self.steps.get() + 1);
-        self.steps.get() > MAX_STEPS
+    fn is_over(&mut self) -> bool {
+        self.steps += 1;
+        self.steps > MAX_STEPS
     }
-}
 
-/// Calls `hit` with the scoping roots around an element that is in scope, the
-/// nearest first, and how far away they are, until it returns true.
-fn find_root<'a, const FLAT: bool>(
-    walk: &Walk,
-    n: u32,
-    from: Step<'a, FLAT>,
-    cx: &mut MatchingContext,
-    hit: &mut dyn FnMut(Step<'a, FLAT>, u32, &mut MatchingContext) -> bool,
-) -> bool {
-    let Some(w) = walk.all.get(n as usize).filter(|w| !w.dead) else {
-        return false;
-    };
-    let mut at = Some(from);
-    let mut hops = 0;
-    while let Some(root) = at {
-        if walk.is_over() {
-            return false;
+    /// The nearest root of scope `n`, whatever its limits say, which may be the
+    /// element itself.
+    fn nearest<'a, const FLAT: bool>(
+        &mut self,
+        n: u32,
+        from: Step<'a, FLAT>,
+        cx: &mut MatchingContext,
+    ) -> Option<Root<'a, FLAT>> {
+        if let Some(k) = self.known.get(n, from.key()) {
+            return (k.root != NO_ROOT).then(|| (from.at(k.root), k.hops));
         }
-        at = root.up();
+        let all = self.all;
+        let w = all.get(n as usize).filter(|w| !w.dead)?;
+        let mut found = None;
+        let mut at = Some(from);
+        // How many of those on the way are not known yet.
+        let mut passed = 0;
+        while let Some(e) = at {
+            if self.is_over() {
+                return None;
+            }
+            if let Some(k) = self.known.get(n, e.key()) {
+                found = (k.root != NO_ROOT).then(|| (e.at(k.root), passed + k.hops));
+                break;
+            }
+            at = e.up();
+            passed += 1;
+            if self.is_root(w, e, at.is_none(), cx) {
+                found = Some((e, passed - 1));
+                break;
+            }
+        }
+        let mut at = Some(from);
+        for i in 0..passed {
+            let Some(e) = at else { break };
+            self.known.put(Known {
+                scope: n,
+                at: e.key(),
+                root: found.map_or(NO_ROOT, |r| r.0.key()),
+                hops: found.map_or(0, |r| r.1 - i),
+                cut: None,
+            });
+            at = e.up();
+        }
+        found
+    }
+
+    /// Whether an element is a root of the scope.
+    fn is_root<const FLAT: bool>(
+        &mut self,
+        w: &Within,
+        e: Step<FLAT>,
+        is_top: bool,
+        cx: &mut MatchingContext,
+    ) -> bool {
         let is_owner = match w.owner {
             _ if w.start.is_some() => true,
-            Some(o) => o == root.element.id,
-            None => at.is_none(),
+            Some(o) => o == e.element.id,
+            None => is_top,
         };
-        let fits = |outer: Option<Step<'a, FLAT>>, cx: &mut MatchingContext| {
-            w.start.as_ref().is_none_or(|l| root.matches(l, outer, cx))
+        let fits = |outer: Option<Step<FLAT>>, cx: &mut MatchingContext| {
+            w.start.as_ref().is_none_or(|l| e.matches(l, outer, cx))
         };
-        let is_root = is_owner
+        is_owner
             && match w.parent {
                 0 => fits(None, cx),
-                p => find_root(walk, p, root, cx, &mut |outer, _, cx| fits(Some(outer), cx)),
-            };
-        if is_root && !is_cut_off(walk, w, from, root, cx) && hit(root, hops, cx) {
-            return true;
-        }
-        hops += 1;
+                p => self.any_root(p, e, cx, |outer, _, cx| fits(Some(outer), cx)),
+            }
     }
-    false
-}
 
-/// Whether there is a limit between an element and the scoping root.
-fn is_cut_off<const FLAT: bool>(
-    walk: &Walk,
-    w: &Within,
-    from: Step<FLAT>,
-    root: Step<FLAT>,
-    cx: &mut MatchingContext,
-) -> bool {
-    let Some(end) = &w.end else { return false };
-    let mut at = Some(from);
-    while let Some(e) = at.filter(|e| e.element.id != root.element.id) {
-        if walk.is_over() || e.matches(end, Some(root), cx) {
-            return true;
+    /// Calls `hit` with the scoping roots around an element that is in scope,
+    /// the nearest first, and how far away they are, until it returns true.
+    fn any_root<'a, const FLAT: bool>(
+        &mut self,
+        n: u32,
+        from: Step<'a, FLAT>,
+        cx: &mut MatchingContext,
+        mut hit: impl FnMut(Step<'a, FLAT>, u32, &mut MatchingContext) -> bool,
+    ) -> bool {
+        let mut next = self.nearest(n, from, cx);
+        let mut is_nearest = true;
+        while let Some((root, hops)) = next {
+            if !self.is_cut_off(n, from, root, is_nearest, cx) && hit(root, hops, cx) {
+                return true;
+            }
+            is_nearest = false;
+            next = root.up().and_then(|e| self.nearest(n, e, cx));
+            next = next.map(|(root, more)| (root, hops + 1 + more));
         }
-        at = e.up();
+        false
     }
-    false
+
+    /// Whether there is a limit between an element and a scoping root.
+    fn is_cut_off<const FLAT: bool>(
+        &mut self,
+        n: u32,
+        from: Step<FLAT>,
+        root: Step<FLAT>,
+        is_nearest: bool,
+        cx: &mut MatchingContext,
+    ) -> bool {
+        let all = self.all;
+        let Some(end) = all.get(n as usize).and_then(|w| w.end.as_ref()) else {
+            return false;
+        };
+        let mut cut = false;
+        let mut passed = 0;
+        let mut at = Some(from);
+        while let Some(e) = at.filter(|e| e.key() != root.key()) {
+            if self.is_over() {
+                return true;
+            }
+            let known = self.known.get(n, e.key()).filter(|_| is_nearest);
+            if let Some(known) = known.and_then(|k| k.cut) {
+                cut = known;
+                break;
+            }
+            passed += 1;
+            if e.matches(end, Some(root), cx) {
+                cut = true;
+                break;
+            }
+            at = e.up();
+        }
+        if is_nearest {
+            let mut at = Some(from);
+            for _ in 0..passed {
+                let Some(e) = at else { break };
+                if let Some(known) = self.known.get(n, e.key()) {
+                    let cut = Some(cut);
+                    self.known.put(Known { cut, ..known });
+                }
+                at = e.up();
+            }
+        }
+        cut
+    }
 }
 
 /// Matches a rule in an `@scope`. Returns how far away the scoping root is.
 pub(crate) fn match_rule<const FLAT: bool>(
     all: &[Within],
+    known: &mut RootCache,
     rule: &Rule,
     element: ElementRef<FLAT>,
     cx: &mut MatchingContext,
@@ -231,20 +374,24 @@ pub(crate) fn match_rule<const FLAT: bool>(
             }
         }
     }
+    let mut walk = Walk {
+        all,
+        known,
+        steps: 0,
+    };
+    let fits = |root: Option<Step<FLAT>>, cx: &mut MatchingContext| {
+        cx.nest_for_scope(root.map(|r| r.element.opaque()), |cx| {
+            matches_selector(&rule.selector, 0, Some(&rule.hashes), element, cx)
+        })
+    };
     let mut found = None;
-    let steps = Cell::new(0);
-    find_root(
-        &Walk { all, steps },
-        rule.scope,
-        from,
-        cx,
-        &mut |root, hops, cx| {
-            let is_match = cx.nest_for_scope(Some(root.element.opaque()), |cx| {
-                matches_selector(&rule.selector, 0, Some(&rule.hashes), element, cx)
-            });
+    // Most selectors do not ask for the root, and most do not match.
+    if rule.by_root || fits(None, cx) {
+        walk.any_root(rule.scope, from, cx, |root, hops, cx| {
+            let is_match = !rule.by_root || fits(Some(root), cx);
             found = is_match.then_some(hops);
             is_match
-        },
-    );
+        });
+    }
     found
 }
