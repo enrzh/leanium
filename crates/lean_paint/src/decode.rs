@@ -1,0 +1,651 @@
+//! From an encoded file to pixels, at the size that is needed.
+//!
+//! Where a format allows it, rows go straight from the decoder into a
+//! [`Shrink`], so that no more than some rows exist at the size of the file:
+//! sequential JPEG, PNG and GIF that are not interlaced. Interlaced files need
+//! one buffer in the format of the file, lossy WebP its three planes, and
+//! progressive JPEG its coefficients, of which [`crate::jpeg`] keeps only a
+//! part. Damage in the middle of a file leaves the rows before it.
+//!
+//! All threads together hold a limited amount of such buffers; see [`Live`].
+
+use crate::color::{to_srgb, Profile};
+use crate::images::{ImageError, Pixels, MAX_DECODE_BYTES, MAX_SIDE};
+use crate::jpeg;
+use crate::shrink::{Scale, Shrink};
+use image::metadata::Orientation;
+use lean_sys::PageVec;
+use std::io::Cursor;
+use std::sync::{Condvar, Mutex};
+use zune_jpeg::zune_core::bytestream::ZCursor;
+use zune_jpeg::zune_core::colorspace::ColorSpace;
+use zune_jpeg::zune_core::options::DecoderOptions;
+use zune_jpeg::ScanlineReadStatus;
+
+/// Pictures that are decoded at the same time.
+const MAX_DECODES: usize = 4;
+/// Bytes that they may take together, unless one alone needs more.
+const MAX_LIVE: u64 = 64 << 20;
+
+/// The part of the budget for decoding that one picture uses. Taking it waits
+/// until there is room.
+struct Live(u64);
+
+static BUDGET: Mutex<(usize, u64)> = Mutex::new((0, 0));
+static ROOM: Condvar = Condvar::new();
+
+impl Live {
+    fn new(bytes: u64) -> Live {
+        let mut now = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        while now.0 > 0 && (now.0 >= MAX_DECODES || now.1 + bytes > MAX_LIVE) {
+            now = ROOM.wait(now).unwrap_or_else(|e| e.into_inner());
+        }
+        now.0 += 1;
+        now.1 += bytes;
+        Live(bytes)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let mut now = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        now.0 -= 1;
+        now.1 -= self.0;
+        ROOM.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Jpeg,
+    Png,
+    Gif,
+    WebP,
+}
+
+fn format(data: &[u8]) -> Option<Format> {
+    match data {
+        [0xff, 0xd8, 0xff, ..] => Some(Format::Jpeg),
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => Some(Format::Png),
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => Some(Format::Gif),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(Format::WebP),
+        _ => None,
+    }
+}
+
+type Jpeg<'a> = zune_jpeg::JpegDecoder<ZCursor<&'a [u8]>>;
+type Png<'a> = png::Reader<Cursor<&'a [u8]>>;
+type WebP<'a> = image_webp::WebPDecoder<Cursor<&'a [u8]>>;
+
+fn unsupported(e: impl ToString) -> ImageError {
+    ImageError::Unsupported(e.to_string())
+}
+
+fn open_jpeg(data: &[u8]) -> Result<Jpeg<'_>, ImageError> {
+    let options = DecoderOptions::default().set_strict_mode(false).set_max_width(usize::MAX).set_max_height(usize::MAX);
+    let mut d = Jpeg::new_with_options(ZCursor::new(data), options);
+    d.decode_headers().map_err(|e| unsupported(format!("{e:?}")))?;
+    let color = match d.input_colorspace() {
+        Some(ColorSpace::Luma) => ColorSpace::Luma,
+        // It converts all others.
+        _ => ColorSpace::RGB,
+    };
+    d.set_options(options.jpeg_set_out_colorspace(color));
+    Ok(d)
+}
+
+fn open_png(data: &[u8]) -> Result<Png<'_>, ImageError> {
+    let limits = png::Limits { bytes: MAX_DECODE_BYTES as usize };
+    let mut d = png::Decoder::new_with_limits(Cursor::new(data), limits);
+    d.set_ignore_text_chunk(true);
+    d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    d.read_info().map_err(unsupported)
+}
+
+fn open_gif(data: &[u8]) -> Result<gif::Decoder<Cursor<&[u8]>>, ImageError> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::Indexed);
+    options.read_info(Cursor::new(data)).map_err(unsupported)
+}
+
+fn open_webp(data: &[u8]) -> Result<WebP<'_>, ImageError> {
+    let mut d = WebP::new(Cursor::new(data)).map_err(unsupported)?;
+    d.set_memory_limit(MAX_DECODE_BYTES as usize);
+    Ok(d)
+}
+
+/// The size of a picture as it is shown.
+pub(crate) fn size(data: &[u8]) -> Result<(u32, u32), ImageError> {
+    let exif = |e: Option<&[u8]>| e.and_then(Orientation::from_exif_chunk).unwrap_or(Orientation::NoTransforms);
+    let (size, orientation) = match format(data).ok_or_else(|| unsupported("unknown format"))? {
+        Format::Jpeg => {
+            let d = open_jpeg(data)?;
+            let (w, h) = d.dimensions().ok_or(ImageError::BadSize)?;
+            ((w as u32, h as u32), exif(d.exif().map(|e| &e[..])))
+        }
+        Format::Png => {
+            let d = open_png(data)?;
+            let info = d.info();
+            ((info.width, info.height), exif(info.exif_metadata.as_deref()))
+        }
+        Format::Gif => {
+            let d = open_gif(data)?;
+            ((d.width().into(), d.height().into()), Orientation::NoTransforms)
+        }
+        Format::WebP => {
+            let mut d = open_webp(data)?;
+            (d.dimensions(), exif(d.exif_metadata().ok().flatten().as_deref()))
+        }
+    };
+    let size = if swaps_axes(orientation) { (size.1, size.0) } else { size };
+    if size.0 == 0 || size.1 == 0 || size.0 > MAX_SIDE || size.1 > MAX_SIDE {
+        return Err(ImageError::BadSize);
+    }
+    Ok(size)
+}
+
+fn swaps_axes(o: Orientation) -> bool {
+    matches!(
+        o,
+        Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH
+    )
+}
+
+/// Decodes to premultiplied RGBA in sRGB. Blocks while too much is decoded on
+/// other threads.
+pub(crate) fn decode(data: &[u8], scale: Scale) -> Option<Pixels> {
+    size(data).ok()?;
+    let (mut pixels, profile, exif) = match format(data)? {
+        Format::Jpeg => read_jpeg(data, scale)?,
+        Format::Png => read_png(data, scale)?,
+        Format::Gif => (read_gif(data, scale)?, None, None),
+        Format::WebP => read_webp(data, scale)?,
+    };
+    if let Some(profile) = profile {
+        to_srgb(&mut pixels.data, &profile);
+    }
+    match exif.as_deref().and_then(Orientation::from_exif_chunk) {
+        None | Some(Orientation::NoTransforms) => Some(pixels),
+        Some(o) => Some(turn(&pixels, o)),
+    }
+}
+
+/// Decodes at full size if there are at most `most` pixels.
+pub(crate) fn decode_within(data: &[u8], most: u64) -> Option<Pixels> {
+    let (w, h) = size(data).ok()?;
+    let fits = u64::from(w) * u64::from(h) <= most;
+    fits.then(|| decode(data, Scale::FULL)).flatten()
+}
+
+/// Pixels, their colours, and the Exif data.
+type Picture = (Pixels, Option<Profile>, Option<Vec<u8>>);
+
+/// Bytes of the result, and of what is needed besides.
+fn cost((w, h): (u32, u32), scale: Scale, besides: u64) -> Option<u64> {
+    let all = u64::from(scale.of(w)) * u64::from(scale.of(h)) * 4 + besides;
+    (all <= MAX_DECODE_BYTES).then_some(all)
+}
+
+fn buffer(len: usize) -> PageVec<u8> {
+    let mut v = PageVec::with_capacity(len);
+    v.resize(len, 0);
+    v
+}
+
+fn read_jpeg(data: &[u8], scale: Scale) -> Option<Picture> {
+    let mut d = open_jpeg(data).ok()?;
+    let size = d.dimensions()?;
+    let size = (size.0 as u32, size.1 as u32);
+    let profile = d.icc_profile().map(Profile::Icc);
+    let exif = d.exif().cloned();
+    let area = u64::from(size.0) * u64::from(size.1);
+    let progressive = is_progressive(data);
+    // The pixels per block that are enough.
+    let n = [1, 2, 4].into_iter().find(|n| scale.num * 8 <= scale.den * n);
+    if let Some(n) = n {
+        // Low frequencies as 16 bits and a mark for each coefficient, for up
+        // to three samples per pixel.
+        let kept = if progressive { area / 64 * 3 * (u64::from(n * n) * 2 + 8) } else { 0 };
+        let _live = Live::new(cost(size, scale, kept)?);
+        if let Some(p) = jpeg::decode(data, n as usize, scale, MAX_DECODE_BYTES as usize) {
+            return Some((p, profile, exif));
+        }
+    }
+    let channels = if d.options().jpeg_get_out_colorspace() == ColorSpace::Luma { 1 } else { 3 };
+    let _live = Live::new(cost(size, scale, if progressive { area * 6 } else { 0 })?);
+    let row = size.0 as usize * channels;
+    let mut out = Shrink::new(size, channels, scale);
+    let mut rows = vec![0; row * 40];
+    let mut done = 0;
+    let mut lines = d.scanline_output();
+    while let Ok(ScanlineReadStatus::RowsProcessed { rows: n @ 1.. }) = lines.read_scanlines(&mut rows, row) {
+        rows.chunks_exact(row).take(n).for_each(|r| out.push(r));
+        done += n;
+    }
+    if done == 0 {
+        // Its height may only come at the end.
+        let mut d = open_jpeg(data).ok()?;
+        let mut all = buffer(row * size.1 as usize);
+        d.decode_into(&mut all).ok()?;
+        all.chunks_exact(row).for_each(|r| out.push(r));
+    }
+    Some((out.finish(), profile, exif))
+}
+
+fn is_progressive(data: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(&[0xff, marker, high, low]) = data.get(at..).and_then(|d| d.first_chunk::<4>()) {
+        match marker {
+            0xc2 | 0xc6 | 0xca | 0xce => return true,
+            0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => return false,
+            0xff => at += 1,
+            _ => at += 2 + usize::from(u16::from_be_bytes([high, low])),
+        }
+    }
+    false
+}
+
+fn read_png(data: &[u8], scale: Scale) -> Option<Picture> {
+    use png::{BitDepth, ColorType};
+    let mut d = open_png(data).ok()?;
+    let info = d.info();
+    let size = (info.width, info.height);
+    let interlaced = info.interlaced;
+    let profile = png_profile(info);
+    let exif = info.exif_metadata.as_ref().map(|e| e.to_vec());
+    let channels = match d.output_color_type() {
+        (ColorType::Grayscale, BitDepth::Eight) => 1,
+        (ColorType::GrayscaleAlpha, BitDepth::Eight) => 2,
+        (ColorType::Rgb, BitDepth::Eight) => 3,
+        (ColorType::Rgba, BitDepth::Eight) => 4,
+        _ => return None,
+    };
+    let row = size.0 as usize * channels;
+    let all = if interlaced { row * size.1 as usize } else { 0 };
+    let _live = Live::new(cost(size, scale, all as u64)?);
+    let mut out = Shrink::new(size, channels, scale);
+    if interlaced {
+        let mut all = buffer(all);
+        // What is damaged stays transparent, or black without alpha.
+        if d.next_frame(&mut all).is_err() && all.iter().all(|b| *b == 0) {
+            return None;
+        }
+        all.chunks_exact(row).for_each(|r| out.push(r));
+    } else {
+        let mut done = 0;
+        while let Ok(Some(r)) = d.next_row() {
+            out.push(r.data());
+            done += 1;
+        }
+        if done == 0 {
+            return None;
+        }
+    }
+    Some((out.finish(), profile, exif))
+}
+
+/// The colours of a PNG. The first of these chunks that is there counts
+/// (PNG 3, section 4.3): cICP, iCCP, sRGB, gAMA with cHRM.
+fn png_profile(info: &png::Info) -> Option<Profile> {
+    if let Some(c) = &info.coding_independent_code_points {
+        return Some(Profile::Codes(c.color_primaries, c.transfer_function));
+    }
+    if let Some(icc) = &info.icc_profile {
+        return Some(Profile::Icc(icc.to_vec()));
+    }
+    let gamma = info.gama_chunk.filter(|_| info.srgb.is_none())?.into_scaled();
+    let places = info.chrm_chunk.map(|c| [c.white, c.red, c.green, c.blue].map(|p| (p.0.into_scaled(), p.1.into_scaled())));
+    Some(Profile::Gamma(gamma, places))
+}
+
+/// The first frame.
+fn read_gif(data: &[u8], scale: Scale) -> Option<Pixels> {
+    let mut d = open_gif(data).ok()?;
+    let size = (u32::from(d.width()), u32::from(d.height()));
+    let frame = d.next_frame_info().ok()??;
+    let (left, top) = (usize::from(frame.left), u32::from(frame.top));
+    let (width, height) = (usize::from(frame.width), u32::from(frame.height));
+    let (clear, interlaced) = (frame.transparent, frame.interlaced);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut colors = [[0u8; 4]; 256];
+    for (i, (to, c)) in colors.iter_mut().zip(d.palette().ok()?.as_chunks::<3>().0).enumerate() {
+        if clear.map(usize::from) != Some(i) {
+            *to = [c[0], c[1], c[2], 255];
+        }
+    }
+    let all = if interlaced { width * height as usize } else { 0 };
+    let _live = Live::new(cost(size, scale, all as u64)?);
+    let mut all = buffer(all);
+    if interlaced {
+        d.read_into_buffer(&mut all).ok()?;
+    }
+    let whole = clear.is_none() && left == 0 && top == 0 && (width as u32, height) == size;
+    let mut out = Shrink::new(size, if whole { 3 } else { 4 }, scale);
+    let mut opaque = vec![[0u8; 3]; if whole { width } else { 0 }];
+    let mut indices = vec![0u8; width];
+    let mut line = vec![[0u8; 4]; size.0 as usize];
+    for y in 0..size.1 {
+        if y < top || y - top >= height {
+            line.fill([0; 4]);
+        } else {
+            let row = if interlaced {
+                let at = (y - top) as usize * width;
+                &all[at..at + width]
+            } else {
+                match d.fill_buffer(&mut indices) {
+                    Ok(true) => {}
+                    _ if y == top => return None,
+                    _ => break,
+                }
+                &indices[..]
+            };
+            if whole {
+                for (px, i) in opaque.iter_mut().zip(row) {
+                    let [r, g, b, _] = colors[usize::from(*i)];
+                    *px = [r, g, b];
+                }
+                out.push(opaque.as_flattened());
+                continue;
+            }
+            for (px, i) in line.iter_mut().skip(left).zip(row) {
+                *px = colors[usize::from(*i)];
+            }
+        }
+        out.push(line.as_flattened());
+    }
+    Some(out.finish())
+}
+
+fn read_webp(data: &[u8], scale: Scale) -> Option<Picture> {
+    let mut d = open_webp(data).ok()?;
+    let size = d.dimensions();
+    let area = u64::from(size.0) * u64::from(size.1);
+    let profile = d.icc_profile().ok().flatten().map(Profile::Icc);
+    let exif = d.exif_metadata().ok().flatten();
+    if d.is_lossy() && !d.is_animated() && !d.has_alpha() {
+        let _live = Live::new(cost(size, scale, area * 2)?);
+        let frame = image_webp::vp8::Vp8Decoder::decode_frame(chunk(data, b"VP8 ")?).ok()?;
+        if (u32::from(frame.width), u32::from(frame.height)) != size {
+            return None;
+        }
+        let planes = [&frame.ybuf[..], &frame.ubuf, &frame.vbuf];
+        return Some((planes_to_rgb(planes, size, scale)?, profile, exif));
+    }
+    let channels = if d.has_alpha() { 4 } else { 3 };
+    let _live = Live::new(cost(size, scale, area * 6)?);
+    let row = size.0 as usize * channels;
+    let mut all = buffer(row * size.1 as usize);
+    d.read_image(&mut all).ok()?;
+    let mut out = Shrink::new(size, channels, scale);
+    all.chunks_exact(row).for_each(|r| out.push(r));
+    Some((out.finish(), profile, exif))
+}
+
+/// The contents of a chunk of a RIFF file.
+fn chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut rest = data.get(12..)?;
+    loop {
+        let (head, body) = rest.split_first_chunk::<8>()?;
+        let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if head.starts_with(name) {
+            return Some(&body[..len.min(body.len())]);
+        }
+        rest = body.get(len.checked_add(len % 2)?..)?;
+    }
+}
+
+/// Converts planes with a quarter of the chroma samples (RFC 6386), smoothly
+/// enlarged: each pixel takes 9, 3, 3 and 1 parts of the four around it.
+fn planes_to_rgb<'a>([luma, blue, red]: [&'a [u8]; 3], (width, height): (u32, u32), scale: Scale) -> Option<Pixels> {
+    let (w, h) = (width as usize, height as usize);
+    let stride = w.next_multiple_of(16);
+    let half = w.div_ceil(2);
+    let mut out = Shrink::new((width, height), 3, scale);
+    let mut line = vec![0u8; w * 3];
+    if scale.num * 2 <= scale.den {
+        // Averaged as they are, and each sample of chroma for four pixels.
+        // Averaging makes that as smooth.
+        for y in 0..h {
+            let row = |plane: &'a [u8], stride: usize, y: usize, len: usize| plane.get(y * stride..)?.get(..len);
+            let chroma = [blue, red].map(|p| row(p, stride / 2, y / 2, half));
+            let (l, [Some(u), Some(v)]) = (row(luma, stride, y, w)?, chroma) else {
+                return None;
+            };
+            for ((px, l), (u, v)) in line.chunks_mut(6).zip(l.chunks(2)).zip(u.iter().zip(v)) {
+                for (px, l) in px.as_chunks_mut::<3>().0.iter_mut().zip(l) {
+                    *px = [*l, *u, *v];
+                }
+            }
+            out.push(&line);
+        }
+        let mut out = out.finish();
+        for px in out.data.as_chunks_mut::<4>().0 {
+            let [r, g, b] = studio_to_rgb(px[0].into(), px[1].into(), px[2].into());
+            *px = [r, g, b, 255];
+        }
+        return Some(out);
+    }
+    // Each pixel has a sample on its own side and one further away.
+    let far = |i: usize, count: usize| if i.is_multiple_of(2) { (i / 2).saturating_sub(1) } else { (i / 2 + 1).min(count - 1) };
+    let mut sums = [vec![0u16; half], vec![0u16; half]];
+    for y in 0..h {
+        for (sums, plane) in sums.iter_mut().zip([blue, red]) {
+            let row = |i: usize| plane.get(i * (stride / 2)..)?.get(..half);
+            for ((s, a), b) in sums.iter_mut().zip(row(y / 2)?).zip(row(far(y, h.div_ceil(2)))?) {
+                *s = 3 * u16::from(*a) + u16::from(*b);
+            }
+        }
+        let row = luma.get(y * stride..)?.get(..w)?;
+        for (x, (px, l)) in line.as_chunks_mut::<3>().0.iter_mut().zip(row).enumerate() {
+            let (near, far) = (x / 2, far(x, half));
+            let chroma = |s: &[u16]| i32::from((3 * s[near] + s[far] + 8) / 16);
+            *px = studio_to_rgb(i32::from(*l), chroma(&sums[0]), chroma(&sums[1]));
+        }
+        out.push(&line);
+    }
+    Some(out.finish())
+}
+
+/// ITU-R BT.601 with luma from 16 to 235 and chroma from 16 to 240. Factors in
+/// 1/16384, sums in 1/64.
+#[inline]
+fn studio_to_rgb(y: i32, u: i32, v: i32) -> [u8; 3] {
+    let part = |v: i32, factor: i32| (v * factor) >> 8;
+    let byte = |v: i32| (v >> 6).clamp(0, 255) as u8;
+    let y = part(y, 19_077);
+    [
+        byte(y + part(v, 26_149) - 14_234),
+        byte(y - part(u, 6_419) - part(v, 13_320) + 8_708),
+        byte(y + part(u, 33_050) - 17_685),
+    ]
+}
+
+/// Applies the Exif orientation.
+fn turn(from: &Pixels, orientation: Orientation) -> Pixels {
+    let (w, h) = (from.width as usize, from.height as usize);
+    let swap = swaps_axes(orientation);
+    let (width, height) = if swap { (h, w) } else { (w, h) };
+    // Where the first pixel of the result comes from, and what is one to the
+    // right and one down.
+    let (w1, h1) = (w as isize - 1, h as isize - 1);
+    let (first, right, down): ((isize, isize), (isize, isize), (isize, isize)) = match orientation {
+        Orientation::NoTransforms => ((0, 0), (1, 0), (0, 1)),
+        Orientation::FlipHorizontal => ((w1, 0), (-1, 0), (0, 1)),
+        Orientation::Rotate180 => ((w1, h1), (-1, 0), (0, -1)),
+        Orientation::FlipVertical => ((0, h1), (1, 0), (0, -1)),
+        Orientation::Rotate90 => ((0, h1), (0, -1), (1, 0)),
+        Orientation::Rotate270 => ((w1, 0), (0, 1), (-1, 0)),
+        Orientation::Rotate90FlipH => ((0, 0), (0, 1), (1, 0)),
+        Orientation::Rotate270FlipH => ((w1, h1), (0, -1), (-1, 0)),
+    };
+    let place = |(x, y): (isize, isize)| y * w as isize + x;
+    let (first, right, down) = (place(first), place(right), place(down));
+    let source = from.data.as_chunks::<4>().0;
+    let mut data = PageVec::with_capacity(from.data.len());
+    let mut line = Vec::with_capacity(width * 4);
+    for y in 0..height as isize {
+        line.clear();
+        for x in 0..width as isize {
+            let at = first + y * down + x * right;
+            line.extend_from_slice(&source.get(at as usize).copied().unwrap_or_default());
+        }
+        data.extend_from_slice(&line);
+    }
+    Pixels { width: width as u32, height: height as u32, data }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, ImageFormat, RgbaImage};
+
+    fn picture(w: u32, h: u32, alpha: bool) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |x, y| {
+            let a = if alpha { (x * 9 + y) as u8 } else { 255 };
+            image::Rgba([(x * 5) as u8, (y * 3) as u8, ((x ^ y) * 4) as u8, a])
+        })
+    }
+
+    fn encode(image: &RgbaImage, format: ImageFormat, alpha: bool) -> Vec<u8> {
+        let mut out = Cursor::new(Vec::new());
+        let image = DynamicImage::ImageRgba8(image.clone());
+        let image = if alpha { image } else { DynamicImage::ImageRgb8(image.into_rgb8()) };
+        image.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    fn lossy(image: &RgbaImage) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = image_webp::WebPEncoder::new(&mut out);
+        let mut params = image_webp::EncoderParams::default();
+        params.use_lossy = true;
+        params.lossy_quality = 80;
+        e.set_params(params);
+        let rgb = DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+        e.encode(&rgb, image.width(), image.height(), image_webp::ColorType::Rgb8).unwrap();
+        out
+    }
+
+    /// What the `image` crate makes of it, premultiplied.
+    fn whole(data: &[u8]) -> Vec<u8> {
+        let mut all = image::load_from_memory(data).unwrap().into_rgba8().into_raw();
+        crate::images::premultiply(&mut all);
+        all
+    }
+
+    #[test]
+    fn rows_give_the_same_pixels_as_whole_pictures() {
+        for (w, h) in [(1, 1), (2, 3), (33, 17), (64, 80), (131, 97)] {
+            for alpha in [false, true] {
+                let image = picture(w, h, alpha);
+                let mut files = vec![lossy(&image)];
+                for f in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Gif, ImageFormat::WebP] {
+                    files.push(encode(&image, f, alpha && f != ImageFormat::Jpeg));
+                }
+                for (i, data) in files.iter().enumerate() {
+                    let p = decode(data, Scale::FULL).unwrap();
+                    assert_eq!((p.width, p.height), (w, h));
+                    assert!(*p.data == whole(data), "file {i} of {w}x{h}, alpha {alpha}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_pictures_look_like_large_ones() {
+        // Smooth, so that all ways of averaging give about the same.
+        let image = RgbaImage::from_fn(512, 384, |x, y| image::Rgba([(x / 2) as u8, (y / 2) as u8, 90, 255]));
+        let mut files = vec![lossy(&image)];
+        for f in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
+            files.push(encode(&image, f, false));
+        }
+        for data in files {
+            let full = decode(&data, Scale::FULL).unwrap();
+            for (num, den) in [(3, 4), (1, 2), (3, 8), (1, 3), (1, 5), (1, 8), (9, 128), (1, 16)] {
+                let scale = Scale { num, den };
+                let p = decode(&data, scale).unwrap();
+                assert_eq!((p.width, p.height), (scale.of(512), scale.of(384)));
+                let mut want = Shrink::new((512, 384), 4, scale);
+                full.data.chunks_exact(512 * 4).for_each(|r| want.push(r));
+                let off = p.data.iter().zip(&*want.finish().data).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(off <= Some(3), "{num}/{den}: {off:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn orientations_turn_like_the_image_crate() {
+        let from = picture(5, 3, false);
+        let pixels = Pixels { width: 5, height: 3, data: from.as_raw().as_slice().into() };
+        for i in 1..=8 {
+            let o = Orientation::from_exif(i).unwrap();
+            let mut want = DynamicImage::ImageRgba8(from.clone());
+            want.apply_orientation(o);
+            let got = turn(&pixels, o);
+            assert_eq!((got.width, got.height), (want.width(), want.height()));
+            assert!(*got.data == *want.into_rgba8().as_raw(), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn damage_leaves_what_came_before() {
+        let image = picture(64, 64, false);
+        for f in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Gif] {
+            let data = encode(&image, f, false);
+            let good = decode(&data, Scale::FULL).unwrap();
+            let cut = decode(&data[..data.len() * 3 / 4], Scale::FULL).unwrap();
+            assert_eq!(good.data[..64 * 4 * 16], cut.data[..64 * 4 * 16], "{f:?}");
+            assert_eq!(cut.data[64 * 4 * 63..], [0; 64 * 4], "{f:?}");
+        }
+    }
+
+    #[test]
+    fn damage_never_panics() {
+        let image = picture(40, 23, false);
+        let mut files = vec![lossy(&image)];
+        for f in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::Gif, ImageFormat::WebP] {
+            files.push(encode(&image, f, false));
+        }
+        for good in files {
+            for i in 0..good.len() {
+                let mut flipped = good.clone();
+                flipped[i] ^= 1 << (i % 8);
+                for data in [&good[..i], &flipped] {
+                    for (num, den) in [(1, 1), (1, 2), (11, 64), (1, 8)] {
+                        let scale = Scale { num, den };
+                        if let Some(p) = decode(data, scale) {
+                            let (w, h) = size(data).unwrap();
+                            let size = (p.width, p.height);
+                            assert!(size == (scale.of(w), scale.of(h)), "{:?} {i} {} {num}/{den} {size:?} {w}x{h}", &good[..4], data.len());
+                            assert_eq!(p.data.len(), size.0 as usize * size.1 as usize * 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sizes in headers cost nothing before there are pixels for them.
+    #[test]
+    fn huge_sizes_are_refused() {
+        let mut png = encode(&picture(8, 8, false), ImageFormat::Png, false);
+        for side in [30_000u32, 32_767, 40_000] {
+            png[16..20].copy_from_slice(&side.to_be_bytes());
+            png[20..24].copy_from_slice(&side.to_be_bytes());
+            let crc = crc(&png[12..29]);
+            png[29..33].copy_from_slice(&crc.to_be_bytes());
+            assert_eq!(size(&png).is_ok(), side <= MAX_SIDE);
+            assert!(decode(&png, Scale::FULL).is_none());
+            // Small enough, but there is not a single row.
+            assert!(decode(&png, Scale { num: 1, den: 64 }).is_none());
+        }
+    }
+
+    fn crc(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |c, b| {
+            (0..8).fold(c ^ u32::from(*b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 })
+        })
+    }
+}

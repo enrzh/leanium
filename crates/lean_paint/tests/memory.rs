@@ -40,6 +40,6 @@ fn large_images_are_not_decoded_in_full() {
         render(&list, &images, &fonts, 300, 200, 1.0, Color::WHITE).unwrap();
         let peak = HEAP.peak_usage() - before;
         println!("{name}: peak {peak} bytes, all pixels take {full}");
-        assert!(peak < full / 4, "{name}: {peak}");
+        assert!(peak < full / 16, "{name}: {peak}");
     }
 }

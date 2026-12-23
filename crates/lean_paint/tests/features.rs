@@ -1061,4 +1061,9 @@ fn drafts_leave_out_large_images() {
     assert!(missing.is_empty());
     let whole = rasterizer.render_region(&list, &assets, 1.0, Color::WHITE, region).unwrap();
     assert!(second == whole && px(&second, 20, 20) == RED4);
+
+    // At another size the old pixels are better than none.
+    let zoomed = DeviceRect { x: 0, y: 0, width: 200, height: 100 };
+    let (third, missing) = rasterizer.render_draft(&list, &assets, 2.0, Color::WHITE, zoomed).unwrap();
+    assert_eq!((px(&third, 40, 40), missing.len()), (RED4, 1));
 }

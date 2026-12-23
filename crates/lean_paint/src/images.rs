@@ -4,25 +4,24 @@
 //! a size that suits the destination. Decoded pixels are a cache with a byte
 //! budget: evicted ones are decoded again when needed.
 //!
-//! Reduced sizes avoid a full-size copy where the format allows it: JPEG skips
-//! the high frequencies of its blocks, and PNG is averaged row by row.
+//! [`crate::decode`] makes the reduced sizes without a full-size copy where the
+//! format allows it.
 
 use crate::canvas2d::CanvasCell;
 use crate::glyphs::QuickState;
-use crate::progressive;
+use crate::decode;
 use crate::fonts::FontContext;
+use crate::shrink::Scale;
 use crate::svg_text::SvgFonts;
 use crate::svg::{self, InlineSvg, IntrinsicSize, Request};
-use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use lean_sys::PageVec;
 use lean_mem::BudgetedCache;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Instant;
 use tiny_skia::PixmapRef;
 
 /// Identifies an image in an [`ImageStore`]. Ids are never reused.
@@ -60,9 +59,9 @@ pub struct ImageMemory {
     pub raw_bytes: usize,
 }
 
-const MAX_SIDE: u32 = 32_767;
+pub(crate) const MAX_SIDE: u32 = 32_767;
 /// Bound on what one decode may allocate.
-const MAX_DECODE_BYTES: u64 = 512 << 20;
+pub(crate) const MAX_DECODE_BYTES: u64 = 512 << 20;
 
 /// Premultiplied RGBA pixels.
 pub(crate) struct Pixels {
@@ -151,29 +150,42 @@ impl Entry {
 /// drawings of an SVG document (oldest first). One cache entry per image.
 #[derive(Default)]
 struct Decoded {
-    pixels: Option<Arc<Pixels>>,
+    pixels: Vec<(Scale, Arc<Pixels>)>,
     drawings: Vec<(Request, Arc<Pixels>)>,
+    /// When it was used last, from [`Decodes::now`].
+    used: Cell<u64>,
 }
+
+/// Sizes of a bitmap that are kept, if a page shows it at several.
+const MAX_SIZES: usize = 4;
+/// Bytes of them, unless there is only one.
+const MAX_SIZES_BYTES: usize = 1 << 20;
+/// Bytes of decoded images that stay for any time within the budget. Above
+/// that only those stay that were used in the last [`RECENT`] milliseconds.
+/// So a page that is scrolled keeps those around the viewport, and one that
+/// needs many at once does not decode them over and over.
+const SETTLED: usize = 4 << 20;
+const RECENT: u64 = 1000;
 
 impl Decoded {
     fn bytes(&self) -> usize {
-        let drawings: usize = self.drawings.iter().map(|d| d.1.data.len()).sum();
-        self.pixels.as_ref().map_or(0, |p| p.data.len()) + drawings
+        let drawings = self.drawings.iter().map(|d| &d.1);
+        self.pixels.iter().map(|p| &p.1).chain(drawings).map(|p| p.data.len()).sum()
     }
 }
 
 /// Which decoded form of an image is wanted.
 #[derive(Clone, Copy)]
 enum Form {
-    /// Divided by this factor.
-    Reduced(u32),
+    /// All of a bitmap at some size.
+    Reduced(Scale),
     Drawing(Request),
 }
 
 impl Form {
     fn make(&self, file: &[u8], entry: &Entry) -> Option<Pixels> {
         match self {
-            Form::Reduced(factor) => decode(file, *factor),
+            Form::Reduced(scale) => decode::decode(file, *scale),
             Form::Drawing(request) => svg::rasterize(file, request, entry.fonts.as_deref()),
         }
     }
@@ -191,6 +203,7 @@ struct Decodes {
     oversize: Option<(u64, Decoded)>,
     /// Images with a damaged body; do not try again.
     failed: HashSet<u64>,
+    start: Instant,
 }
 
 impl Decodes {
@@ -200,14 +213,38 @@ impl Decodes {
             cache: BudgetedCache::new(budget),
             oversize: None,
             failed: HashSet::new(),
+            start: Instant::now(),
         }
+    }
+
+    /// Milliseconds since it was made.
+    fn now(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
     }
 
     /// The decoded data of an image; marks it as used.
     fn get(&self, serial: u64) -> Option<&Decoded> {
-        match &self.oversize {
-            Some((i, d)) if *i == serial => Some(d),
-            _ => self.cache.get(&serial),
+        let decoded = match &self.oversize {
+            Some((i, d)) if *i == serial => d,
+            _ => self.cache.get(&serial)?,
+        };
+        decoded.used.set(self.now());
+        Some(decoded)
+    }
+
+    /// Drops what was not used since `since`, except for [`SETTLED`] bytes.
+    fn settle(&mut self, since: u64) {
+        if self.cache.bytes() <= SETTLED {
+            return;
+        }
+        let times = self.cache.iter().map(|(serial, d)| (d.used.get(), *serial));
+        let mut old: Vec<(u64, u64)> = times.filter(|t| t.0 < since).collect();
+        old.sort_unstable();
+        for (_, serial) in old {
+            if self.cache.bytes() <= SETTLED {
+                break;
+            }
+            self.cache.remove(&serial);
         }
     }
 
@@ -216,20 +253,15 @@ impl Decodes {
         match form {
             // Keeping to one size, even if there is a finer one, makes the
             // result independent of what was painted before.
-            Form::Reduced(f) => decoded.pixels.as_ref().filter(|p| {
-                p.width == entry.width.div_ceil(*f) && p.height == entry.height.div_ceil(*f)
-            }),
+            Form::Reduced(s) => decoded.pixels.iter().find(|p| p.0 == *s).map(|p| &p.1),
             Form::Drawing(r) => decoded.drawings.iter().find(|d| d.0 == *r).map(|d| &d.1),
         }
         .cloned()
     }
 
-    /// Before decoding: another size of a bitmap goes first, so that both are
-    /// never held at once.
-    fn prepare(&mut self, serial: u64, form: &Form) {
-        if let Form::Reduced(_) = form {
-            self.take(serial);
-        }
+    /// The newest pixels of a bitmap, at whatever size.
+    fn any(&self, entry: &Entry) -> Option<Arc<Pixels>> {
+        self.get(entry.serial)?.pixels.last().map(|p| p.1.clone())
     }
 
     /// Keeps a new decode. `None` marks the image as damaged.
@@ -238,11 +270,16 @@ impl Decodes {
             self.failed.insert(serial);
             return None;
         };
-        let mut decoded = Decoded::default();
+        let mut decoded = self.take(serial).unwrap_or_default();
         match form {
-            Form::Reduced(_) => decoded.pixels = Some(pixels.clone()),
+            Form::Reduced(scale) => {
+                decoded.pixels.push((*scale, pixels.clone()));
+                let most = MAX_SIZES_BYTES.min(self.budget.saturating_sub(DecodedCache::OVERHEAD));
+                while decoded.pixels.len() > MAX_SIZES || decoded.pixels.len() > 1 && decoded.bytes() > most {
+                    decoded.pixels.remove(0);
+                }
+            }
             Form::Drawing(request) => {
-                decoded = self.take(serial).unwrap_or_default();
                 decoded.drawings.push((*request, pixels.clone()));
                 // Too much for the budget: older drawings of the same document go.
                 while decoded.bytes() + DecodedCache::OVERHEAD > self.budget
@@ -253,10 +290,13 @@ impl Decodes {
             }
         }
         self.oversize = None;
+        let now = self.now();
+        decoded.used.set(now);
         let cost = decoded.bytes();
         if let Err(decoded) = self.cache.insert(serial, decoded, cost) {
             self.oversize = Some((serial, decoded));
         }
+        self.settle(now.saturating_sub(RECENT));
         Some(pixels)
     }
 
@@ -335,7 +375,10 @@ impl ImageStore {
     }
 
     /// Adds a PNG, JPEG, GIF (first frame), WebP or SVG file. Only the header
-    /// is read; damage further on shows up as an image that paints nothing.
+    /// is read; damage further on leaves out the rows after it, or all of them.
+    ///
+    /// Colours with an ICC profile, or as a PNG describes them, become sRGB.
+    /// CMYK profiles are ignored. The Exif orientation is applied.
     ///
     /// SVG documents are drawn at the size they are painted at, so they stay
     /// sharp at any scale. Text in them needs [`load_svg_fonts`](Self::load_svg_fonts).
@@ -344,13 +387,7 @@ impl ImageStore {
         if svg::looks_like_svg(&encoded) {
             return self.add_svg(encoded);
         }
-        let mut decoder = open(&encoded)?;
-        let (mut width, mut height) = decoder.dimensions();
-        if swaps_axes(decoder.orientation().unwrap_or(Orientation::NoTransforms)) {
-            (width, height) = (height, width);
-        }
-        drop(decoder);
-        check_size(width, height)?;
+        let (width, height) = decode::size(&encoded)?;
         let inner = &mut *self.inner.borrow_mut();
         Ok(inner.insert(Entry::new(Source::File(encoded), width, height)))
     }
@@ -594,14 +631,13 @@ impl ImageStore {
         if decodes.failed.contains(&entry.serial) {
             return None;
         }
-        decodes.prepare(entry.serial, &form);
         decodes.finish(entry.serial, &form, form.make(file, entry))
     }
 }
 
 /// The reduced size to decode for a wanted size.
 fn reduced(entry: &Entry, min: (f32, f32)) -> Form {
-    Form::Reduced(reduction(entry.width, entry.height, min.0, min.1))
+    Form::Reduced(Scale::fit((entry.width, entry.height), min))
 }
 
 impl Images for ImageStore {
@@ -670,12 +706,12 @@ const SLOW: u64 = 1_000_000;
 #[derive(Clone)]
 pub struct Undecoded {
     entry: Entry,
-    factor: u32,
+    scale: Scale,
 }
 
 impl PartialEq for Undecoded {
     fn eq(&self, other: &Self) -> bool {
-        self.entry.serial == other.entry.serial && self.factor == other.factor
+        self.entry.serial == other.entry.serial && self.scale == other.scale
     }
 }
 
@@ -728,16 +764,21 @@ impl DecodedImages {
         if u64::from(entry.width) * u64::from(entry.height) <= SLOW || !matches!(entry.source, Source::File(_)) {
             return None;
         }
-        let factor = reduction(entry.width, entry.height, min.0, min.1);
+        let scale = Scale::fit((entry.width, entry.height), min);
         let state = self.lock();
         let known = state.decodes.failed.contains(&entry.serial)
-            || state.decodes.find(entry, &Form::Reduced(factor)).is_some();
-        (!known).then(|| Undecoded { entry: entry.clone(), factor })
+            || state.decodes.find(entry, &Form::Reduced(scale)).is_some();
+        (!known).then(|| Undecoded { entry: entry.clone(), scale })
+    }
+
+    /// The pixels of an image that are there, at some other size than wanted.
+    pub(crate) fn stand_in(&self, entry: &Entry) -> Option<Arc<Pixels>> {
+        self.lock().decodes.any(entry)
     }
 
     /// Decodes an image. Returns when it is there, or known to be damaged.
     pub fn decode(&self, image: &Undecoded) {
-        self.form(&image.entry, Form::Reduced(image.factor));
+        self.form(&image.entry, Form::Reduced(image.scale));
     }
 
     fn form(&self, entry: &Entry, form: Form) -> Option<Arc<Pixels>> {
@@ -764,7 +805,6 @@ impl DecodedImages {
                 .wait(state)
                 .unwrap_or_else(|e| e.into_inner());
         }
-        state.decodes.prepare(serial, &form);
         drop(state);
         let _busy = Busy(self, serial);
         let pixels = form.make(file, entry);
@@ -793,257 +833,10 @@ fn check_size(width: u32, height: u32) -> Result<(), ImageError> {
     Ok(())
 }
 
-/// Largest power of two to divide the size by, up to 16, that still gives
-/// at least the wanted size.
-fn reduction(width: u32, height: u32, min_width: f32, min_height: f32) -> u32 {
-    let mut factor = 1;
-    while factor < 16 {
-        let next = (factor * 2) as f32;
-        if width as f32 / next < min_width.max(1.0) || height as f32 / next < min_height.max(1.0) {
-            break;
-        }
-        factor *= 2;
-    }
-    factor
-}
-
-fn open(data: &[u8]) -> Result<impl ImageDecoder + '_, ImageError> {
-    let mut reader = ImageReader::new(Cursor::new(data))
-        .with_guessed_format()
-        .map_err(|e| ImageError::Unsupported(e.to_string()))?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SIDE);
-    limits.max_image_height = Some(MAX_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    reader
-        .into_decoder()
-        .map_err(|e| ImageError::Unsupported(e.to_string()))
-}
-
-fn swaps_axes(o: Orientation) -> bool {
-    matches!(
-        o,
-        Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH
-    )
-}
-
 /// Decodes to premultiplied RGBA at full size.
 pub(crate) fn decode_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let p = decode(data, 1)?;
+    let p = decode::decode(data, Scale::FULL)?;
     Some((p.width, p.height, p.data.to_vec()))
-}
-
-/// The same, if the picture has at most `most` pixels.
-pub(crate) fn decode_within(data: &[u8], most: u64) -> Option<Pixels> {
-    let (w, h) = open(data).ok()?.dimensions();
-    let fits = check_size(w, h).is_ok() && u64::from(w) * u64::from(h) <= most;
-    fits.then(|| decode(data, 1)).flatten()
-}
-
-fn decode(data: &[u8], factor: u32) -> Option<Pixels> {
-    let mut decoder = open(data).ok()?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    // The special paths give up on anything unusual, including damage.
-    let reduced = match factor {
-        1 => None,
-        _ if data.starts_with(&[0xFF, 0xD8]) => reduce_jpeg(data, factor),
-        _ if data.starts_with(b"\x89PNG") => reduce_png(data, factor),
-        _ => None,
-    };
-    let pixels = match reduced {
-        Some(p) => p,
-        None => {
-            if decoder.total_bytes() > MAX_DECODE_BYTES {
-                return None;
-            }
-            convert(DynamicImage::from_decoder(decoder).ok()?, factor)
-        }
-    };
-    if orientation == Orientation::NoTransforms {
-        return Some(pixels);
-    }
-    let raw = image::RgbaImage::from_raw(pixels.width, pixels.height, pixels.data.to_vec())?;
-    let mut turned = DynamicImage::ImageRgba8(raw);
-    turned.apply_orientation(orientation);
-    Some(Pixels {
-        width: turned.width(),
-        height: turned.height(),
-        data: turned.into_rgba8().as_raw().as_slice().into(),
-    })
-}
-
-fn convert(image: DynamicImage, factor: u32) -> Pixels {
-    let (width, height) = (image.width(), image.height());
-    // Reducing from the decoder's own layout avoids a full-size RGBA copy.
-    match image {
-        DynamicImage::ImageRgba8(i) if factor == 1 => {
-            let mut data = PageVec::from(i.as_raw().as_slice());
-            drop(i);
-            premultiply(&mut data);
-            Pixels {
-                width,
-                height,
-                data,
-            }
-        }
-        DynamicImage::ImageRgba8(i) => reduce(i.as_raw(), 4, width, height, factor),
-        DynamicImage::ImageRgb8(i) => reduce(i.as_raw(), 3, width, height, factor),
-        DynamicImage::ImageLuma8(i) => reduce(i.as_raw(), 1, width, height, factor),
-        other => reduce(other.into_rgba8().as_raw(), 4, width, height, factor),
-    }
-}
-
-/// Decodes a JPEG at an eighth, a quarter or half of its size by using only
-/// the low frequencies of each block.
-fn reduce_jpeg(data: &[u8], factor: u32) -> Option<Pixels> {
-    let scale = factor.min(8);
-    if let Some(p) = progressive::decode(data, scale as usize, MAX_DECODE_BYTES as usize) {
-        return Some(reduce(&p.data, p.channels, p.width, p.height, factor / scale));
-    }
-    use jpeg_decoder::PixelFormat;
-    let mut decoder = jpeg_decoder::Decoder::new(data);
-    decoder.set_max_decoding_buffer_size(MAX_DECODE_BYTES as usize);
-    decoder.read_info().ok()?;
-    let info = decoder.info()?;
-    let channels = match info.pixel_format {
-        PixelFormat::L8 => 1,
-        PixelFormat::RGB24 => 3,
-        // The usual decoder knows the inverted colours of CMYK files.
-        PixelFormat::L16 | PixelFormat::CMYK32 => return None,
-    };
-    let scale = scale as u16;
-    let (w, h) = (info.width.div_ceil(scale), info.height.div_ceil(scale));
-    if decoder.scale(w, h).ok()? != (w, h) {
-        return None;
-    }
-    let pixels = decoder.decode().ok()?;
-    if pixels.len() != usize::from(w) * usize::from(h) * channels {
-        return None;
-    }
-    let rest = factor / u32::from(scale);
-    Some(reduce(&pixels, channels, w.into(), h.into(), rest))
-}
-
-/// Decodes a PNG row by row, keeping only the reduced rows.
-fn reduce_png(data: &[u8], factor: u32) -> Option<Pixels> {
-    use png::{BitDepth, ColorType, Transformations};
-    let limits = png::Limits {
-        bytes: MAX_DECODE_BYTES as usize,
-    };
-    let mut decoder = png::Decoder::new_with_limits(Cursor::new(data), limits);
-    decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let info = reader.info();
-    if info.interlaced || info.is_animated() {
-        return None;
-    }
-    let (width, height) = (info.width, info.height);
-    let channels = match reader.output_color_type() {
-        (ColorType::Grayscale, BitDepth::Eight) => 1,
-        (ColorType::GrayscaleAlpha, BitDepth::Eight) => 2,
-        (ColorType::Rgb, BitDepth::Eight) => 3,
-        (ColorType::Rgba, BitDepth::Eight) => 4,
-        _ => return None,
-    };
-    let mut reducer = Reducer::new(width, height, channels, factor);
-    while let Some(row) = reader.next_row().ok()? {
-        reducer.push(row.data());
-    }
-    Some(reducer.finish())
-}
-
-/// Averages `factor` x `factor` blocks into premultiplied RGBA. `channels` is
-/// 1 (grey), 2 (grey and alpha), 3 (RGB) or 4 (RGBA).
-fn reduce(src: &[u8], channels: usize, width: u32, height: u32, factor: u32) -> Pixels {
-    let mut reducer = Reducer::new(width, height, channels, factor);
-    for row in src.chunks_exact(width as usize * channels) {
-        reducer.push(row);
-    }
-    reducer.finish()
-}
-
-struct Reducer {
-    channels: usize,
-    factor: usize,
-    width: u32,
-    height: u32,
-    /// Sums per output pixel: colour times alpha, alpha, count.
-    sums: Vec<[u32; 5]>,
-    /// Rows in `sums`.
-    rows: usize,
-    line: Vec<u8>,
-    data: PageVec<u8>,
-}
-
-impl Reducer {
-    fn new(width: u32, height: u32, channels: usize, factor: u32) -> Self {
-        let (width, height) = (width.div_ceil(factor), height.div_ceil(factor));
-        Self {
-            channels,
-            factor: factor as usize,
-            width,
-            height,
-            sums: vec![[0; 5]; width as usize],
-            rows: 0,
-            line: Vec::with_capacity(width as usize * 4),
-            data: PageVec::with_capacity(width as usize * height as usize * 4),
-        }
-    }
-
-    fn push(&mut self, row: &[u8]) {
-        let blocks = row.chunks(self.channels * self.factor);
-        for (s, block) in self.sums.iter_mut().zip(blocks) {
-            for px in block.chunks_exact(self.channels) {
-                let (r, g, b, a) = match *px {
-                    [l] => (l, l, l, 255),
-                    [l, a] => (l, l, l, a),
-                    [r, g, b] => (r, g, b, 255),
-                    [r, g, b, a] => (r, g, b, a),
-                    _ => (0, 0, 0, 0),
-                };
-                let a = u32::from(a);
-                s[0] += u32::from(r) * a;
-                s[1] += u32::from(g) * a;
-                s[2] += u32::from(b) * a;
-                s[3] += a;
-                s[4] += 1;
-            }
-        }
-        self.rows += 1;
-        if self.rows == self.factor {
-            self.flush();
-        }
-    }
-
-    fn flush(&mut self) {
-        for s in &mut self.sums {
-            let n = s[4].max(1);
-            let alpha = (s[3] + n / 2) / n;
-            let channel = |c: u32| ((c + n * 255 / 2) / (n * 255)).min(alpha) as u8;
-            self.line.extend([channel(s[0]), channel(s[1]), channel(s[2]), alpha as u8]);
-            *s = [0; 5];
-        }
-        self.data.extend_from_slice(&self.line);
-        self.line.clear();
-        self.rows = 0;
-    }
-
-    fn finish(mut self) -> Pixels {
-        if self.rows > 0 {
-            self.flush();
-        }
-        let size = self.width as usize * self.height as usize * 4;
-        self.data.resize(size, 0);
-        Pixels {
-            width: self.width,
-            height: self.height,
-            data: self.data,
-        }
-    }
 }
 
 pub(crate) fn premultiply(rgba: &mut [u8]) {
@@ -1061,23 +854,45 @@ pub(crate) fn premultiply(rgba: &mut [u8]) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reduction_never_goes_below_the_wanted_size() {
-        assert_eq!(reduction(1000, 1000, 500.0, 500.0), 2);
-        assert_eq!(reduction(1000, 1000, 501.0, 501.0), 1);
-        assert_eq!(reduction(1000, 100, 100.0, 100.0), 1);
-        assert_eq!(reduction(100_000, 100_000, 1.0, 1.0), 16);
-        assert_eq!(reduction(10, 10, f32::NAN, f32::NAN), 8);
+    fn pixels(kb: u32) -> Option<Pixels> {
+        let data = vec![9; kb as usize * 1024].as_slice().into();
+        Some(Pixels { width: 256, height: kb, data })
     }
 
     #[test]
-    fn reduce_averages_premultiplied() {
-        // Opaque red and transparent green average to half-transparent red.
-        let p = reduce(&[255, 0, 0, 255, 0, 255, 0, 0], 4, 2, 1, 2);
-        assert_eq!((p.width, p.height), (1, 1));
-        assert_eq!(*p.data, [128, 0, 0, 128]);
-        // An odd width keeps its last column.
-        let p = reduce(&[10, 20, 30], 1, 3, 1, 2);
-        assert_eq!(*p.data, [15, 15, 15, 255, 30, 30, 30, 255]);
+    fn unused_pictures_go_before_the_budget_is_full() {
+        let mut d = Decodes::new(32 << 20);
+        let form = Form::Reduced(Scale::FULL);
+        for i in 0..20 {
+            d.finish(i, &form, pixels(512));
+        }
+        assert_eq!(d.bytes(), 10 << 20);
+        d.settle(0);
+        assert_eq!(d.bytes(), 10 << 20);
+        // As if all but these were painted long ago.
+        for i in 0..12 {
+            d.get(i).expect("is there").used.set(5000);
+        }
+        for i in 12..20 {
+            assert!(d.cache.contains(&i));
+        }
+        d.settle(5000);
+        assert!((0..12).all(|i| d.cache.contains(&i)));
+        assert_eq!(d.bytes(), 6 << 20);
+        // Some always stay.
+        d.settle(u64::MAX);
+        assert!(d.bytes() > SETTLED - (1 << 20) && d.bytes() <= SETTLED);
+    }
+
+    #[test]
+    fn a_picture_is_kept_at_some_sizes() {
+        let mut d = Decodes::new(32 << 20);
+        for num in 1..=9 {
+            d.finish(1, &Form::Reduced(Scale { num, den: 16 }), pixels(64));
+        }
+        assert_eq!(d.bytes(), MAX_SIZES * (64 << 10));
+        // Large ones replace each other.
+        d.finish(1, &Form::Reduced(Scale::FULL), pixels(2048));
+        assert_eq!(d.bytes(), 2 << 20);
     }
 }

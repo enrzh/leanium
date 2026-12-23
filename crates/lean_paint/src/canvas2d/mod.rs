@@ -1033,7 +1033,7 @@ impl CanvasSurface {
     /// that can be decoded or has more than `max_pixels`.
     pub fn decode(&mut self, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
         let limit = (max_pixels as u64).min(MAX_PIXELS);
-        let pixels = crate::images::decode_within(file, limit)?;
+        let pixels = crate::decode::decode_within(file, limit)?;
         let size = (pixels.width, pixels.height);
         self.reset(size.0, size.1);
         self.live = Some(pixels);

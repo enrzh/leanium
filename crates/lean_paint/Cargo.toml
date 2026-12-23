@@ -18,8 +18,12 @@ skrifa = "0.50"
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 image-webp = "0.2.5" # MIT OR Apache-2.0; what `image` uses, for its lossy encoder
-# JPEG at 1/2, 1/4 or 1/8 size without decoding all of it.
-jpeg-decoder = { version = "0.3", default-features = false }
+# JPEG row by row. The same version that `image` uses, as are the next two.
+zune-jpeg = "0.5"
+# GIF row by row.
+gif = "0.14"
+# ICC profiles.
+moxcms = "0.8"
 # PNG row by row. The same version that `image` uses.
 png = "0.18"
 # SVG. No file access: fonts come from this crate, embedded images go through
@@ -38,6 +42,8 @@ unicode-segmentation = "1"
 unicode-vo = "0.1"
 
 [dev-dependencies]
+# What `src/jpeg.rs` is compared with.
+jpeg-decoder = { version = "0.3", default-features = false }
 # Peak heap measurements in `examples/bench.rs` and `tests/memory.rs`.
 peak_alloc = "0.3"
 # Makes WOFF2 files from installed fonts.

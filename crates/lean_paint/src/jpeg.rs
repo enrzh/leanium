@@ -1,15 +1,21 @@
-//! Progressive JPEG at an eighth, a quarter or half of its size.
+//! JPEG at an eighth, a quarter or half of its size.
 //!
-//! The usual decoders keep every coefficient of such a file until its last
+//! A reduced picture only needs the low frequencies of each block, so the work
+//! for the others, and for most of the pixels, is left out. Rows of blocks go
+//! out as soon as they are complete, straight into a [`Shrink`].
+//!
+//! A sequential file is read once and needs memory for two rows of blocks. The
+//! usual decoders keep every coefficient of a progressive file until its last
 //! scan: more than 200 MB for a photo of 37 megapixels, whatever size is
-//! wanted. A reduced picture only needs the low frequencies of each block. So
-//! this decoder keeps those, and one bit for each of the others, because the
-//! later scans depend on which of them are zero. At an eighth it needs the DC
-//! coefficients alone and skips most of the file.
+//! wanted. This one keeps the low frequencies, and one bit for each of the
+//! others, because the later scans depend on which of them are zero. At an
+//! eighth it needs the DC coefficients alone and skips most of the file.
 //!
 //! Written from ITU-T T.81 (annexes B, F and G). Anything unusual or damaged
 //! gives `None`; the caller has a general decoder for that.
 
+use crate::images::Pixels;
+use crate::shrink::{Scale, Shrink};
 use lean_sys::PageVec;
 
 /// Position in the block, row by row, of each coefficient of the file.
@@ -22,14 +28,6 @@ const ZIGZAG: [u8; 64] = [
 ];
 /// Bits that are looked up at once.
 const FAST: u32 = 9;
-
-/// A picture with one or three bytes per pixel.
-pub(crate) struct Plain {
-    pub width: u32,
-    pub height: u32,
-    pub channels: usize,
-    pub data: PageVec<u8>,
-}
 
 struct Huffman {
     /// Symbol and length for codes of up to `FAST` bits; length 0 for others.
@@ -82,6 +80,19 @@ impl<'a> Bits<'a> {
 
     #[inline]
     fn fill(&mut self) {
+        // Four bytes at once if none of them is special.
+        if self.count <= 32 {
+            if let Some(&next) = self.data.get(self.at..).and_then(|d| d.first_chunk::<4>()) {
+                let v = u32::from_be_bytes(next);
+                // A byte of ones is a zero in the complement.
+                if (!v).wrapping_sub(0x0101_0101) & v & 0x8080_8080 == 0 {
+                    self.buffer |= u64::from(v) << (32 - self.count);
+                    self.count += 32;
+                    self.at += 4;
+                    return;
+                }
+            }
+        }
         while self.count <= 56 {
             let byte = match self.data.get(self.at) {
                 Some(0xff) if self.data.get(self.at + 1) == Some(&0) => {
@@ -202,14 +213,16 @@ struct Decoder<'a> {
     interval: usize,
     /// The three components are red, green and blue.
     rgb: bool,
+    /// All coefficients of a block come together.
+    sequential: bool,
 }
 
-/// Decodes at 1/`scale` (2, 4 or 8). `limit` bounds the memory.
-pub(crate) fn decode(data: &[u8], scale: usize, limit: usize) -> Option<Plain> {
-    let n = match scale {
-        2 | 4 | 8 => 8 / scale,
-        _ => return None,
-    };
+/// Decodes with `n` (1, 2 or 4) pixels for the eight of each block, and goes on
+/// from there to `scale`. `limit` bounds the memory.
+pub(crate) fn decode(data: &[u8], n: usize, scale: Scale, limit: usize) -> Option<Pixels> {
+    if !matches!(n, 1 | 2 | 4) {
+        return None;
+    }
     let mut place = [None; 64];
     for (p, z) in place.iter_mut().zip(ZIGZAG) {
         let (x, y) = (usize::from(z) % 8, usize::from(z) / 8);
@@ -227,9 +240,9 @@ pub(crate) fn decode(data: &[u8], scale: usize, limit: usize) -> Option<Plain> {
         ac: [const { None }; 4],
         interval: 0,
         rgb: false,
+        sequential: false,
     };
-    d.read(limit)?;
-    Some(d.finish(scale))
+    d.read(limit, scale)
 }
 
 fn number(b: &[u8]) -> usize {
@@ -237,7 +250,7 @@ fn number(b: &[u8]) -> usize {
 }
 
 impl Decoder<'_> {
-    fn read(&mut self, limit: usize) -> Option<()> {
+    fn read(&mut self, limit: usize, scale: Scale) -> Option<Pixels> {
         let data = self.data;
         if !data.starts_with(&[0xff, 0xd8]) {
             return None;
@@ -259,11 +272,15 @@ impl Decoder<'_> {
             match marker {
                 0xdb => self.quantisation(body)?,
                 0xc4 => self.huffman(body)?,
-                0xc2 if self.parts.is_empty() => self.frame(body, limit)?,
+                0xc0..=0xc2 if self.parts.is_empty() => {
+                    self.sequential = marker != 0xc2;
+                    self.frame(body, limit)?;
+                }
                 // Other kinds of coding, or a second frame.
                 0xc0..=0xcf => return None,
                 0xdd => self.interval = number(body.get(..2)?),
                 0xee if body.starts_with(b"Adobe") && body.len() >= 12 => self.rgb = body[11] == 0,
+                0xda if self.sequential => return self.stream(body, at, scale),
                 0xda => {
                     at = self.scan(body, at)?;
                     if self.n == 1 && self.exact(body) {
@@ -274,7 +291,8 @@ impl Decoder<'_> {
             }
         }
         // Every component needs at least its DC coefficients.
-        (!self.parts.is_empty() && self.parts.iter().all(|c| c.steps.is_some())).then_some(())
+        let complete = !self.parts.is_empty() && self.parts.iter().all(|c| c.steps.is_some());
+        complete.then(|| self.finish(scale))
     }
 
     /// Whether a scan was the last one for the DC coefficients of all
@@ -325,8 +343,11 @@ impl Decoder<'_> {
         }
         self.most = specs.clone().map(factors).fold((1, 1), |m, f| (m.0.max(f.0), m.1.max(f.1)));
         let mcus = (width.div_ceil(8 * self.most.0), height.div_ceil(8 * self.most.1));
-        let bytes = self.n * self.n * 2 + if self.n > 1 { 8 } else { 0 };
-        let blocks: usize = specs.clone().map(factors).map(|(h, v)| mcus.0 * h * mcus.1 * v).sum();
+        // A sequential file needs one row of blocks at a time.
+        let kept = if self.sequential { 1 } else { mcus.1 };
+        let bits = self.n > 1 && !self.sequential;
+        let bytes = self.n * self.n * 2 + if bits { 8 } else { 0 };
+        let blocks: usize = specs.clone().map(factors).map(|(h, v)| mcus.0 * h * kept * v).sum();
         if blocks.checked_mul(bytes)? > limit {
             return None;
         }
@@ -340,7 +361,7 @@ impl Decoder<'_> {
                 (height * v).div_ceil(most.1).div_ceil(8),
             );
             let all = if count == 1 { own } else { (mcus.0 * h, mcus.1 * v) };
-            let blocks = all.0 * all.1;
+            let blocks = all.0 * if self.sequential { v } else { all.1 };
             self.parts.push(Component {
                 id: s[0],
                 h,
@@ -350,7 +371,7 @@ impl Decoder<'_> {
                 all,
                 own,
                 low: zeros(blocks * self.n * self.n),
-                set: vec![0; if self.n > 1 { blocks } else { 0 }],
+                set: vec![0; if bits { blocks } else { 0 }],
                 dc: 0,
             });
         }
@@ -453,28 +474,141 @@ impl Decoder<'_> {
         Some(bits.at)
     }
 
-    fn finish(self, scale: usize) -> Plain {
-        let (width, height) = (self.size.0.div_ceil(scale), self.size.1.div_ceil(scale));
-        let (n, most) = (self.n, self.most);
-        let mut planes: Vec<Plane> = self.parts.into_iter().map(|c| Plane::new(c, n, most, (width, height))).collect();
-        let channels = planes.len();
-        let mut data = PageVec::with_capacity(width * height * channels);
-        let mut line = Vec::with_capacity(width * channels);
-        for y in 0..height {
-            let rows: Vec<&[u8]> = planes.iter_mut().map(|p| &p.row(y)[..width]).collect();
-            match rows[..] {
-                [r, g, b] if self.rgb => {
-                    line.extend(r.iter().zip(g).zip(b).flat_map(|((r, g), b)| [*r, *g, *b]));
+    /// How many MCUs there are in a row, and how many rows.
+    fn mcus(&self) -> (usize, usize) {
+        (self.size.0.div_ceil(8 * self.most.0), self.size.1.div_ceil(8 * self.most.1))
+    }
+
+    /// Decodes the only scan of a sequential file.
+    fn stream(&mut self, head: &[u8], at: usize, scale: Scale) -> Option<Pixels> {
+        let count = usize::from(*head.first()?);
+        if count != self.parts.len() || head.get(1 + 2 * count..4 + 2 * count)? != [0, 63, 0] {
+            return None;
+        }
+        let mut tables = Vec::with_capacity(count);
+        for (part, s) in self.parts.iter_mut().zip(head[1..].chunks_exact(2)) {
+            if part.id != s[0] {
+                return None;
+            }
+            part.steps = Some(self.tables[part.table]?);
+            tables.push((usize::from(s[1] >> 4), usize::from(s[1] & 15)));
+        }
+        let (mcus, n) = (self.mcus(), self.n * self.n);
+        let mut rows = self.rows(scale);
+        let mut bits = Bits::new(self.data, at);
+        for row in 0..mcus.1 {
+            for part in &mut self.parts {
+                part.low.fill(0);
+            }
+            for column in 0..mcus.0 {
+                let done = row * mcus.0 + column;
+                if done > 0 && self.interval > 0 && done.is_multiple_of(self.interval) {
+                    bits.restart()?;
+                    self.parts.iter_mut().for_each(|p| p.dc = 0);
                 }
-                [y, cb, cr] => line.extend(y.iter().zip(cb).zip(cr).flat_map(|((y, cb), cr)| rgb(*y, *cb, *cr))),
-                [y, ..] => line.extend_from_slice(y),
+                for (part, &(dc, ac)) in self.parts.iter_mut().zip(&tables) {
+                    let (dc, ac) = (self.dc.get(dc)?.as_ref()?, self.ac.get(ac)?.as_ref()?);
+                    for b in 0..part.h * part.v {
+                        let at = b / part.h * part.all.0 + column * part.h + b % part.h;
+                        let block = part.low.get_mut(at * n..(at + 1) * n)?;
+                        dc_first(&mut bits, dc, 0, &mut part.dc, block)?;
+                        ac_all(&mut bits, ac, block, &self.place)?;
+                    }
+                }
+            }
+            if bits.overrun() {
+                return None;
+            }
+            for (plane, part) in rows.planes.iter_mut().zip(&self.parts) {
+                plane.push(&part.low);
+            }
+            rows.emit();
+        }
+        Some(rows.out.finish())
+    }
+
+    fn rows(&self, scale: Scale) -> Rows {
+        let part = 8 / self.n;
+        let size = (self.size.0.div_ceil(part), self.size.1.div_ceil(part));
+        let planes: Vec<Plane> = self.parts.iter().map(|c| Plane::new(c, self.n, self.most, size.0)).collect();
+        let result = (scale.of(self.size.0 as u32), scale.of(self.size.1 as u32));
+        let small = (size.0 as u32, size.1 as u32);
+        let out = Shrink::with_result(small, planes.len(), scale.after(self.n as u32), result);
+        Rows { planes, rgb: self.rgb, y: 0, size, line: Vec::with_capacity(size.0 * 3), out }
+    }
+
+    /// Makes the pixels from the coefficients of a progressive file.
+    fn finish(&self, scale: Scale) -> Pixels {
+        let mut rows = self.rows(scale);
+        for row in 0..self.mcus().1 {
+            for (plane, part) in rows.planes.iter_mut().zip(&self.parts) {
+                let len = part.all.0 * part.v * self.n * self.n;
+                plane.push(part.low.get(row * len..(row + 1) * len).unwrap_or_default());
+            }
+            rows.emit();
+        }
+        rows.out.finish()
+    }
+}
+
+/// Puts the components together, row by row.
+struct Rows {
+    planes: Vec<Plane>,
+    rgb: bool,
+    /// The next row of the picture.
+    y: usize,
+    size: (usize, usize),
+    line: Vec<u8>,
+    out: Shrink,
+}
+
+impl Rows {
+    /// Writes the rows for which there are samples.
+    fn emit(&mut self) {
+        let (width, line) = (self.size.0, &mut self.line);
+        while self.y < self.size.1 && self.planes.iter().all(|p| p.has(self.y)) {
+            self.planes.iter_mut().for_each(|p| p.make(self.y));
+            line.clear();
+            match &self.planes[..] {
+                [r, g, b] => {
+                    let (a, b, c) = (r.row(width), g.row(width), b.row(width));
+                    let px = a.iter().zip(b).zip(c);
+                    match self.rgb {
+                        true => line.extend(px.flat_map(|((r, g), b)| [*r, *g, *b])),
+                        false => line.extend(px.flat_map(|((y, cb), cr)| rgb(*y, *cb, *cr))),
+                    }
+                    self.out.push(line);
+                }
+                [y, ..] => self.out.push(y.row(width)),
                 [] => {}
             }
-            data.extend_from_slice(&line);
-            line.clear();
+            self.y += 1;
         }
-        Plain { width: width as u32, height: height as u32, channels, data }
     }
+}
+
+/// The AC coefficients of a block (figure F.13).
+#[inline]
+fn ac_all(bits: &mut Bits, t: &Huffman, block: &mut [i16], place: &[Option<u8>; 64]) -> Option<()> {
+    let mut k = 1;
+    while k < 64 {
+        let symbol = bits.symbol(t)?;
+        let (r, s) = (usize::from(symbol >> 4), u32::from(symbol & 15));
+        if s == 0 {
+            if r < 15 {
+                break;
+            }
+            k += 16;
+            continue;
+        }
+        k += r;
+        let v = bits.number(s);
+        if let Some(p) = *place.get(k)? {
+            block[usize::from(p)] = v as i16;
+        }
+        k += 1;
+    }
+    Some(())
 }
 
 #[inline]
@@ -619,8 +753,15 @@ fn zeros<T: Copy + Default>(count: usize) -> PageVec<T> {
 
 /// The samples of a component, enlarged to the size of the picture.
 struct Plane {
-    samples: PageVec<u8>,
+    n: usize,
+    steps: [u16; 64],
+    wave: [[f32; 4]; 4],
+    /// Two rows of MCUs: the newest, and the one before it.
+    samples: Vec<u8>,
     stride: usize,
+    /// Rows of samples per row of MCUs, and those that there are so far.
+    unit: usize,
+    have: usize,
     /// Rows that belong to the picture.
     rows: usize,
     /// Sampling factor, and the largest one, from top to bottom.
@@ -628,6 +769,7 @@ struct Plane {
     /// For each column of the picture: two samples and the weight of the second
     /// one out of 128. `None` if nothing is enlarged.
     columns: Option<Vec<(u32, u32, u32)>>,
+    /// The current row.
     line: Vec<u8>,
 }
 
@@ -640,10 +782,8 @@ fn between(at: usize, (own, most): (usize, usize), count: usize) -> (usize, usiz
 }
 
 impl Plane {
-    fn new(c: Component, n: usize, most: (usize, usize), (width, _): (usize, usize)) -> Plane {
-        let steps = c.steps.unwrap_or([1; 64]);
+    fn new(c: &Component, n: usize, most: (usize, usize), width: usize) -> Plane {
         let stride = c.all.0 * n;
-        let mut samples = zeros::<u8>(stride * c.all.1 * n);
         // An inverse DCT of n points. The gain of the forward one with eight
         // points is in it.
         let mut wave = [[0f32; 4]; 4];
@@ -653,9 +793,38 @@ impl Plane {
                 *w = angle.cos() * if u == 0 { 1.0 } else { 2f32.sqrt() } / 8f32.sqrt();
             }
         }
+        let count = (c.own.0 * n).min(stride);
+        // The picture may end inside a block.
+        let inside = (width * c.h).div_ceil(most.0).clamp(1, count);
+        let columns = (c.h != most.0 || c.v != most.1).then(|| {
+            let place = |x| between(x, (c.h, most.0), inside);
+            (0..width).map(place).map(|(a, b, w)| (a as u32, b as u32, w)).collect()
+        });
+        let unit = c.v * n;
+        Plane {
+            n,
+            steps: c.steps.unwrap_or([1; 64]),
+            wave,
+            samples: vec![0; stride * unit * 2],
+            stride,
+            unit,
+            have: 0,
+            rows: c.own.1 * n,
+            v: (c.v, most.1),
+            columns,
+            line: Vec::with_capacity(width),
+        }
+    }
+
+    /// Takes the next row of MCUs.
+    fn push(&mut self, blocks: &[i16]) {
+        let (n, stride, wave, steps) = (self.n, self.stride, &self.wave, &self.steps);
+        let half = stride * self.unit;
+        self.samples.copy_within(half.., 0);
+        let samples = &mut self.samples[half..];
         let clamp = |v: f32| (v + 128.5).clamp(0.0, 255.0) as u8;
-        for (i, block) in c.low.chunks_exact(n * n).enumerate() {
-            let at = i / c.all.0 * n * stride + i % c.all.0 * n;
+        for (i, block) in blocks.chunks_exact(n * n).enumerate() {
+            let at = i / (stride / n) * n * stride + i % (stride / n) * n;
             let dc = f32::from(block[0]) * f32::from(steps[0]) / 8.0;
             if block[1..].iter().all(|v| *v == 0) {
                 for y in 0..n {
@@ -679,25 +848,38 @@ impl Plane {
                 }
             }
         }
-        let count = (c.own.0 * n).min(stride);
-        // The picture may end inside a block.
-        let inside = (width * c.h).div_ceil(most.0).clamp(1, count);
-        let columns = (c.h != most.0 || c.v != most.1).then(|| {
-            let place = |x| between(x, (c.h, most.0), inside);
-            (0..width).map(place).map(|(a, b, w)| (a as u32, b as u32, w)).collect()
-        });
-        Plane { samples, stride, rows: c.own.1 * n, v: (c.v, most.1), columns, line: Vec::with_capacity(width) }
+        self.have += self.unit;
     }
 
-    fn row(&mut self, y: usize) -> &[u8] {
-        let Some(columns) = &self.columns else { return &self.samples[y * self.stride..][..self.stride] };
-        let (a, b, w) = between(y, self.v, self.rows);
-        let (a, b) = (&self.samples[a * self.stride..][..self.stride], &self.samples[b * self.stride..][..self.stride]);
-        let mix = |i: u32| u32::from(a[i as usize]) * (128 - w) + u32::from(b[i as usize]) * w;
-        self.line.clear();
-        self.line.extend(columns.iter().map(|&(l, r, w)| ((mix(l) * (128 - w) + mix(r) * w + (1 << 13)) >> 14) as u8));
-        &self.line
+    /// Whether the samples for a row of the picture are there.
+    fn has(&self, y: usize) -> bool {
+        let last = if self.columns.is_some() { between(y, self.v, self.rows).1 } else { y };
+        last < self.have
     }
+
+    /// Enlarges a row.
+    fn make(&mut self, y: usize) {
+        self.line.clear();
+        let Some(columns) = &self.columns else {
+            let row = line(&self.samples, self.stride, self.unit, self.have, y);
+            return self.line.extend_from_slice(row);
+        };
+        let (a, b, w) = between(y, self.v, self.rows);
+        let row = |y| line(&self.samples, self.stride, self.unit, self.have, y);
+        let (a, b) = (row(a), row(b));
+        let mix = |i: u32| u32::from(a[i as usize]) * (128 - w) + u32::from(b[i as usize]) * w;
+        self.line.extend(columns.iter().map(|&(l, r, w)| ((mix(l) * (128 - w) + mix(r) * w + (1 << 13)) >> 14) as u8));
+    }
+
+    fn row(&self, width: usize) -> &[u8] {
+        &self.line[..width]
+    }
+}
+
+/// A row out of the last two rows of MCUs.
+fn line(samples: &[u8], stride: usize, unit: usize, have: usize, y: usize) -> &[u8] {
+    let y = (y + 2 * unit).saturating_sub(have).min(2 * unit - 1);
+    &samples[y * stride..][..stride]
 }
 
 fn rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
@@ -716,6 +898,9 @@ mod tests {
         ("grey", include_bytes!("../tests/data/progressive-grey.jpg")),
     ];
 
+    const SCALES: [(usize, Scale); 3] =
+        [(4, Scale { num: 1, den: 2 }), (2, Scale { num: 1, den: 4 }), (1, Scale { num: 1, den: 8 })];
+
     /// The same picture from a decoder that keeps everything.
     fn reference(data: &[u8], width: u32, height: u32) -> Vec<u8> {
         let mut d = jpeg_decoder::Decoder::new(data);
@@ -727,13 +912,14 @@ mod tests {
     #[test]
     fn looks_like_that_of_another_decoder() {
         for (name, data) in FILES {
-            for scale in [2, 4, 8] {
-                let got = decode(data, scale, 1 << 20).unwrap_or_else(|| panic!("{name} at 1/{scale}"));
+            for (n, scale) in SCALES {
+                let got = decode(data, n, scale, 1 << 20).unwrap_or_else(|| panic!("{name} at {n}/8"));
                 let want = reference(data, got.width, got.height);
-                assert_eq!(got.data.len(), want.len());
-                let off: Vec<u32> = got.data.iter().zip(&want).map(|(a, b)| u32::from(a.abs_diff(*b))).collect();
+                let channels = want.len() / (got.data.len() / 4);
+                let got = got.data.as_chunks::<4>().0.iter().flat_map(|p| p[..channels].to_vec());
+                let off: Vec<u32> = got.zip(&want).map(|(a, b)| u32::from(a.abs_diff(*b))).collect();
                 let mean = off.iter().sum::<u32>() as f32 / off.len() as f32;
-                assert!(mean < 1.5, "{name} at 1/{scale}: off by {mean}");
+                assert!(mean < 1.5, "{name} at {n}/8: off by {mean}");
             }
         }
     }
@@ -741,8 +927,9 @@ mod tests {
     #[test]
     fn damage_is_refused() {
         for (_, data) in FILES {
-            assert!(decode(data, 2, 1000).is_none(), "too large");
-            assert!(decode(data, 3, 1 << 20).is_none());
+            let half = SCALES[0].1;
+            assert!(decode(data, 4, half, 1000).is_none(), "too large");
+            assert!(decode(data, 3, half, 1 << 20).is_none());
             // Anything may come out, but no panic.
             let mut x = 1u32;
             for _ in 0..1000 {
@@ -753,8 +940,8 @@ mod tests {
                     bad[at] = (x >> 3) as u8;
                 }
                 bad.truncate(bad.len() - (x >> 16) as usize % 64);
-                for scale in [2, 4, 8] {
-                    let _ = decode(&bad, scale, 1 << 22);
+                for (n, scale) in SCALES {
+                    let _ = decode(&bad, n, scale, 1 << 22);
                 }
             }
         }

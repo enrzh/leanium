@@ -157,7 +157,8 @@ impl Images for SharedImages<'_> {
                 if !missing.contains(&image) {
                     missing.push(image);
                 }
-                return None;
+                // Another size is better than nothing until then.
+                return self.decoded.stand_in(entry);
             }
         }
         self.decoded.pixels(entry, min)
@@ -204,8 +205,8 @@ impl Rasterizer {
         self.render(list, assets, scale, background, region, None).map(|r| r.0)
     }
 
-    /// The same, but leaves out large images that are not decoded yet, and
-    /// returns them. After [`DecodedImages::decode`], which any thread can
+    /// The same, but leaves out large images that are not decoded yet, or
+    /// paints them from another size, and returns them. After [`DecodedImages::decode`], which any thread can
     /// call, the region has to be painted again.
     pub fn render_draft(
         &self,
