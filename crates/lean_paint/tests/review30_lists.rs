@@ -379,7 +379,6 @@ fn tiles_fit_together() {
 
 /// Pixels that a filter in a nested list takes from a box outside of it.
 #[test]
-#[ignore = "review30: backdrops in nested lists do not count in filter_reach; main has it, too"]
 fn a_nested_backdrop_spreads_what_changes_below_it() {
     let p = pictures();
     let all = |c| {
@@ -418,7 +417,6 @@ fn a_backdrop_in_a_group_does_not_depend_on_its_neighbours() {
 
 /// The painter blurs a shadow by the mean scale, its bounds go by each axis.
 #[test]
-#[ignore = "review30: shadows are painted outside of their bounds; main has it, too"]
 fn a_shadow_under_an_uneven_scale_stays_in_its_area() {
     let p = pictures();
     let shadow = Op::Shadow(Rect::new(5.0, 140.0, 10.0, 40.0), Point::new(0.0, 0.0), 12.0, 0.0, Color::BLACK, false);
@@ -427,4 +425,21 @@ fn a_shadow_under_an_uneven_scale_stays_in_its_area() {
     let new = [below, Op::Transform(Affine::scale(4.0, 0.25), vec![shadow])];
     let (off, at, area) = repaint(&old, &new, &p, 1.0, 1);
     assert!(off <= 2, "{off} at {at:?}, {area:?}");
+}
+
+/// How much of a path clip a tile sees must not move the edges that a
+/// backdrop in a group repeats.
+#[test]
+fn a_backdrop_in_a_group_does_not_depend_on_the_tile() {
+    let p = pictures();
+    let shadow = Op::Shadow(Rect::new(14.0, 19.0, 1.5, 16.2), Point::new(5.25, -4.0), 6.7, 2.7, Color::rgb(242, 209, 146), false);
+    let glass = Op::Backdrop(Rect::new(9.7, 19.5, 12.2, 16.0), 3.25, vec![Filter::Blur(2.25), Filter::Invert(1.0)]);
+    let all = [Op::PathClip(Rect::new(15.0, 2.0, 11.75, 43.0), vec![Op::Blend(BlendMode::Normal, vec![shadow, glass])])];
+    let l = list(&all, &p);
+    let whole = region(&l, &p, 2.0, ALL);
+    let part = region(&l, &p, 2.0, DeviceRect { x: 0, y: 40, width: 40, height: 40 });
+    for (y, line) in part.chunks_exact(160).enumerate() {
+        let at = ((40 + y) * SIZE as usize) * 4;
+        assert!(line.iter().zip(&whole[at..]).all(|(a, b)| a.abs_diff(*b) <= 3), "line {y}");
+    }
 }
