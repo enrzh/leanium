@@ -89,7 +89,10 @@ impl JsHost for Layout {
         let bounds = self.place(view.document, node)?;
         Some(ElementLayout {
             bounds,
-            border_size: [bounds[2], bounds[3]],
+            border_size: match attribute(view.document, node, "data-inline") {
+                Some(_) => [0.0; 2],
+                None => [bounds[2], bounds[3]],
+            },
             content: [1.0, 2.0, bounds[2] - 2.0, bounds[3] - 4.0],
             vertical: attribute(view.document, node, "data-vertical").is_some(),
         })
@@ -378,7 +381,7 @@ fn offsets_count_from_the_offset_parent() {
            <s id=g></s>
          </div>
          <div id=m data-box='0 500 10 10' data-transform='matrix(1, 0, 0, 1, 0, 0)'><b id=h data-box='3 507 1 1' data-position=fixed></b></div>
-         <div id=v data-box='1 2 30.6 40.4' data-vertical=1></div>",
+         <div id=v data-box='1 2 30.6 40.4' data-vertical=1></div><u id=u data-box='1 2 12 18' data-inline=1></u>",
     );
     let probe = "o = (id) => { const e = document.getElementById(id); return [e.offsetParent?.id || e.offsetParent?.localName, e.offsetLeft, e.offsetTop].join() }; 1";
     check(
@@ -396,6 +399,7 @@ fn offsets_count_from_the_offset_parent() {
             ("o('h')", "m,3,7"),
             ("[document.body, document.documentElement].map((e) => [e.offsetParent, e.offsetLeft, e.offsetTop].join()).join('|')", ",0,0|,0,0"),
             ("[v.offsetWidth, v.offsetHeight].join()", "40,31"),
+            ("[u.offsetWidth, u.offsetHeight].join()", "12,18"),
             ("n = document.createElement('p'); [n.offsetParent, n.offsetTop, n.offsetWidth].join()", ",0,0"),
         ],
     );
