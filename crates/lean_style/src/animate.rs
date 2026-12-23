@@ -786,6 +786,16 @@ pub(crate) struct Was {
     pub hidden: (bool, bool),
 }
 
+impl Was {
+    pub const NOTHING: Was = Was {
+        styles: Styled {
+            element: NONE,
+            pseudo: [NONE; PSEUDOS],
+        },
+        hidden: (false, false),
+    };
+}
+
 impl Animations {
     fn get(&self, id: AnimationId) -> Result<&Animation, AnimationError> {
         let found = self.all.get(id.index as usize).and_then(Option::as_ref);

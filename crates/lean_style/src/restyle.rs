@@ -905,7 +905,11 @@ impl StyleMap {
                         },
                         hidden: around,
                     };
-                    styler.element(doc, cur, parent, &found, &matcher.lists, Some(was))
+                    let lists = &matcher.lists;
+                    match styler.clock {
+                        None => styler.element::<false>(doc, cur, parent, &found, lists, &was),
+                        Some(_) => styler.element::<true>(doc, cur, parent, &found, lists, &was),
+                    }
                 });
                 if body != styler.body_color || rem != styler.root_font_size {
                     complete = false;
@@ -1158,7 +1162,7 @@ impl StyleMap {
                 return style;
             }
             let found = m.find(n);
-            let now = styler.element(doc, n, parent, &found, &m.lists, None);
+            let now = styler.element::<false>(doc, n, parent, &found, &m.lists, &Was::NOTHING);
             map.replace(n, now, true, &mut pseudo);
             map.revealed.push(n.index() as u32);
             now.element
