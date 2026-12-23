@@ -9,7 +9,7 @@
 use lean_style::{Clear, Direction, Float, LengthOrAuto, Position, Size as Dim, TextAlign};
 
 use crate::boxes::*;
-use crate::engine::{finite, Cb, Engine, Flowed};
+use crate::engine::{finite, Cb, Edges, Engine, Flowed, Laid};
 
 /// From `y` down to the next band, the space between floats is `l..r`.
 #[derive(Clone, Copy, Debug)]
@@ -107,7 +107,9 @@ impl Floats {
         i + 1
     }
 
-    fn insert(&mut self, y: f32, h: f32, edge: f32, left: bool) {
+    /// A float from `y` to `y + h` that reaches to `edge`; without one, there
+    /// is nothing to keep clear of.
+    fn insert(&mut self, y: f32, h: f32, edge: Option<f32>, left: bool) {
         self.count += 1;
         self.last_top = if self.is_empty() {
             y
@@ -128,9 +130,9 @@ impl Floats {
                 r: f32::INFINITY,
             });
         }
-        if h <= 0.0 {
+        let Some(edge) = edge.filter(|_| h > 0.0) else {
             return;
-        }
+        };
         let from = self.split(y);
         let to = self.split(bottom);
         for b in &mut self.bands[from..to] {
@@ -177,6 +179,16 @@ impl Strut {
     pub fn sum(&self) -> f32 {
         self.pos.max(self.quirky) + self.neg
     }
+    fn with(mut self, m: f32) -> Strut {
+        self.add(m);
+        self
+    }
+    fn join(mut self, other: Strut) -> Strut {
+        self.add(other.pos);
+        self.add(other.neg);
+        self.quirky = self.quirky.max(other.quirky);
+        self
+    }
     /// The bottom of a table cell follows.
     pub fn end_of_cell(&mut self) {
         self.quirky = 0.0;
@@ -201,6 +213,15 @@ pub struct Flow {
     pub last: Option<f32>,
     /// Quirks mode: only margins since the start of the body or a cell.
     pub start: bool,
+    /// The pending margins are those of a box with clearance, so they do not
+    /// collapse with the lower one of the box around.
+    cleared: bool,
+    /// Floats on the left and on the right that would move along with the
+    /// pending margins.
+    near: (bool, bool),
+    /// A box that does not fit next to such floats. Its margin does not move
+    /// them.
+    apart: u32,
     /// The next box was interrupted here and is entered as it was then.
     resumed: bool,
 }
@@ -271,7 +292,20 @@ impl Flow {
             first: None,
             last: None,
             start: false,
+            cleared: false,
+            near: (false, false),
+            apart: NONE,
             resumed: false,
+        }
+    }
+
+    /// Whether floats that `clear` is about move along with pending margins.
+    fn is_near(&self, clear: Clear) -> bool {
+        match clear {
+            Clear::None => false,
+            Clear::Left => self.near.0,
+            Clear::Right => self.near.1,
+            Clear::Both => self.near.0 || self.near.1,
         }
     }
 
@@ -283,6 +317,8 @@ impl Flow {
     /// Turns pending margins into space.
     pub fn settle(&mut self) {
         self.start = false;
+        self.cleared = false;
+        self.near = (false, false);
         self.lead.get_or_insert(self.strut);
         self.turned.get_or_insert(self.strut);
         self.y += self.strut.sum();
@@ -350,7 +386,8 @@ impl Engine<'_> {
         }
         // Columns move the blocks afterwards, and in quirks mode more things
         // count.
-        let alone = self.across.is_none() && !self.full_quirks;
+        let near = fl.is_near(Clear::Both);
+        let alone = self.across.is_none() && !self.full_quirks && !near;
         let floats = !fl.floats.is_empty();
         let (y, strut, loose) = (fl.y, fl.strut, fl.top().is_nan());
         if alone {
@@ -382,7 +419,8 @@ impl Engine<'_> {
         if self.stopped {
             return;
         }
-        if alone && full && fl.floats.count() == count && fl.floats.bottom() <= fl.least {
+        let plain = alone && !fl.cleared;
+        if plain && full && fl.floats.count() == count && fl.floats.bottom() <= fl.least {
             let least = fl.least - y;
             let y = y + fl.turned.map_or(0.0, |s| s.sum());
             let flowed = Flowed {
@@ -538,15 +576,25 @@ impl Engine<'_> {
         }
         if st.layout.clear != Clear::None {
             let bottom = fl.floats.clear(st.layout.clear);
-            let mut s = fl.strut;
-            s.add(mt);
-            fl.least = fl.least.min(fl.y + s.sum());
-            if bottom > fl.y + s.sum() {
-                // Clearance: the margin above no longer collapses.
+            // With the margins inside that collapse with its own.
+            let own = match fl.floats.is_empty() {
+                true => Strut::default().with(mt),
+                false => self.margins_ahead(id, mt, cw),
+            };
+            let top = fl.y + fl.strut.join(own).sum();
+            fl.least = fl.least.min(top);
+            // Floats that would move along are always in the way.
+            let near = fl.is_near(st.layout.clear) && bottom > fl.here();
+            if bottom > top || near {
+                // Clearance: the margin above no longer collapses, and the
+                // upper border is right below the floats.
                 fl.settle();
-                fl.y = bottom;
-                mt = 0.0;
+                fl.y = bottom - own.sum();
+                fl.cleared = true;
             }
+        }
+        if b.has(BFC) && fl.apart == id {
+            mt = 0.0;
         }
         fl.strut.add(mt);
         let cb = Cb { w: cw, h: ch };
@@ -560,41 +608,23 @@ impl Engine<'_> {
         if b.has(BFC) {
             fl.settle();
             let from = fl.y;
-            let (mut l, mut r) = (cx, cx + cw);
+            let (mut l, mut r, mut beside) = (cx, cx + cw, false);
             let mut w = self.width_in(id, cb, cw - m[1] - m[3], &e);
-            if !fl.floats.is_empty() {
-                // Such boxes stay beside floats, or move below them.
-                let fills = !self.shrinks(id) && st.layout.width == Dim::Auto;
-                let need = match fills {
-                    true => self.content_sizes(id).0.min(w),
-                    false => w,
-                };
-                loop {
-                    let (fl_l, fl_r) = fl.floats.space(fl.y, 1.0);
-                    (l, r) = (cx.max(fl_l), (cx + cw).min(fl_r));
-                    let free = l <= cx && r >= cx + cw;
-                    if free || need <= r - l + 0.01 {
-                        break;
-                    }
-                    match fl.floats.below(fl.y) {
-                        Some(y) => fl.y = y,
-                        None => break,
-                    }
+            let laid = match fl.floats.bottom() > fl.y {
+                false => self.layout_root(id, w, None, cb, full),
+                true => {
+                    let rtl = self.st(parent).text.direction == Direction::Rtl;
+                    let (laid, room);
+                    (laid, w, room) = self.lay_beside(id, fl, (cx, cw), w, &m, &e, cb, rtl, full);
+                    (l, r) = room.unwrap_or((l, r));
+                    beside = room.is_some();
+                    laid
                 }
-                if fills && (l > cx || r < cx + cw) {
-                    let left = l.max(cx + m[3]);
-                    let right = r.min(cx + cw - m[1]);
-                    w = self.clamp_width(id, (right - left).max(0.0), Some(cw), right - left, &e);
-                }
-            }
+            };
             let y = fl.y;
-            let laid = self.layout_root(id, w, None, cb, full);
-            let x = if l > cx || r < cx + cw {
-                let left = l.max(cx + m[3]);
-                let right = r.min(cx + cw - m[1]);
-                self.align_block(id, parent, left, right - left, w, [0.0; 4])
-            } else {
-                self.align_block(id, parent, cx, cw, w, m)
+            let x = match beside {
+                true => self.align_block(id, parent, l, r - l, w, [0.0; 4]),
+                false => self.align_block(id, parent, cx, cw, w, m),
             };
             let top = fl.top();
             let k = self.t.m(id);
@@ -647,6 +677,9 @@ impl Engine<'_> {
             min = min.max(e.y() + self.font(b.style).line_height());
         }
         let mut h = 0.0;
+        if fl.cleared && !fl.top().is_nan() && min <= e.y() {
+            fl.settle();
+        }
         if let Some(d) = def {
             if fl.top().is_nan() && d > 0.0 {
                 fl.settle();
@@ -789,7 +822,17 @@ impl Engine<'_> {
         let (mw, mh) = (w + m[1] + m[3], h + m[0] + m[2]);
         let start = match at {
             Some(y) => y,
-            None if fl.top().is_nan() => self.peek(id, fl, cw),
+            None if fl.top().is_nan() => {
+                let left = st.layout.float != Float::Right;
+                let near = match left {
+                    true => &mut fl.near.0,
+                    false => &mut fl.near.1,
+                };
+                *near = true;
+                let (y, apart) = self.peek(id, fl, cw, mw);
+                fl.apart = apart;
+                y
+            }
             None => fl.here(),
         };
         let mut y = start.max(fl.floats.clear(st.layout.clear));
@@ -810,7 +853,8 @@ impl Engine<'_> {
         }
         let left = st.layout.float != Float::Right;
         let x = if left { l } else { r - mw };
-        fl.floats.insert(y, mh, if left { x + mw } else { x }, left);
+        let edge = if left { x + mw } else { x };
+        fl.floats.insert(y, mh, (mw > 0.0).then_some(edge), left);
         let top = if fl.top().is_nan() { start } else { fl.top() };
         let b = self.t.m(id);
         (b.x, b.y) = (x + m[3] - px, y + m[0] - top);
@@ -819,7 +863,9 @@ impl Engine<'_> {
 
     /// Where the current position will be once the margins that follow a
     /// float have collapsed with the ones before it.
-    fn peek(&self, id: u32, fl: &Flow, cw: f32) -> f32 {
+    /// Also returns a box that does not fit next to the float, which is `mw`
+    /// wide; the margins of that do not count.
+    fn peek(&self, id: u32, fl: &Flow, cw: f32, mw: f32) -> (f32, u32) {
         let mut s = fl.strut;
         let mut parent = self.t.b(id).parent;
         let mut at = self.t.b(id).next;
@@ -852,12 +898,23 @@ impl Engine<'_> {
                 at = b.next;
                 continue;
             }
-            if self.st(at).layout.clear != Clear::None {
-                break;
-            }
             let m = self.margins(at, cw);
-            s.add(m[0]);
+            let clear = self.st(at).layout.clear;
+            if clear != Clear::None {
+                let ahead = s.join(self.margins_ahead(at, m[0], cw));
+                if fl.is_near(clear) || fl.floats.clear(clear) > fl.y + ahead.sum() {
+                    break;
+                }
+            }
             let e = self.edges(at, cw);
+            if b.has(BFC) {
+                let l = &self.st(at).layout;
+                let own = self.length(&l.width, Some(cw));
+                if mw + own.map_or(e.x(), |w| w.max(e.x())) > cw + 0.01 {
+                    return (fl.y + s.sum(), at);
+                }
+            }
+            s.add(m[0]);
             let text = b.has(INLINE_KIDS)
                 && self
                     .t
@@ -879,6 +936,126 @@ impl Engine<'_> {
             s.add(m[2]);
             at = b.next;
         }
-        fl.y + s.sum()
+        (fl.y + s.sum(), NONE)
+    }
+
+    /// The upper margin of a block, `mt`, with those of the boxes inside that
+    /// collapse with it.
+    fn margins_ahead(&self, id: u32, mt: f32, cw: f32) -> Strut {
+        let mut s = Strut::default().with(mt);
+        let solid = |id: u32| {
+            let b = self.t.b(id);
+            let ifc = self.t.ifcs.get(b.aux as usize);
+            b.has(BFC)
+                || self.edges(id, cw).top() > 0.0
+                || b.has(INLINE_KIDS) && ifc.is_some_and(|i| i.text_len > 0)
+        };
+        if solid(id) {
+            return s;
+        }
+        let (mut parent, mut at) = (id, self.t.b(id).first);
+        if self.t.b(id).has(INLINE_KIDS) {
+            at = NONE;
+        }
+        // Floats inside push down what clears them.
+        let mut floats = false;
+        for _ in 0..64 {
+            if at == NONE {
+                let e = self.edges(parent, cw);
+                let height = self.heights(parent, None, &e).0.is_some_and(|h| h > 0.0);
+                if parent == id || e.bottom() > 0.0 || height {
+                    break;
+                }
+                s.add(self.margins(parent, cw)[2]);
+                at = self.t.b(parent).next;
+                parent = self.t.b(parent).parent;
+                continue;
+            }
+            let b = self.t.b(at);
+            if !b.in_flow() {
+                floats |= b.has(FLOAT);
+                at = b.next;
+                continue;
+            }
+            if floats && self.st(at).layout.clear != Clear::None {
+                break;
+            }
+            s.add(self.margins(at, cw)[0]);
+            if solid(at) {
+                break;
+            }
+            parent = at;
+            at = match b.has(INLINE_KIDS) {
+                true => NONE,
+                false => b.first,
+            };
+        }
+        s
+    }
+
+    /// Lays out a box that establishes a formatting context where it does not
+    /// overlap floats: next to them if there is room, or below (CSS 2.2
+    /// section 9.5). `w` is its width without floats. Returns its width and,
+    /// if floats matter, the room it has.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn lay_beside(
+        &mut self,
+        id: u32,
+        fl: &mut Flow,
+        (cx, cw): (f32, f32),
+        w: f32,
+        m: &[f32; 4],
+        e: &Edges,
+        cb: Cb,
+        rtl: bool,
+        full: bool,
+    ) -> (Laid, f32, Option<(f32, f32)>) {
+        const EPS: f32 = 0.01;
+        let shrinks = self.shrinks(id);
+        let fills = !shrinks && self.st(id).layout.width == Dim::Auto;
+        let own = (cx + m[3], cx + cw - m[1]);
+        // The height that has to be free of floats.
+        let mut tall = 1.0f32;
+        loop {
+            let (a, z) = fl.floats.space(fl.y, tall);
+            let mut room = (own.0.max(a), own.1.min(z));
+            let beside = a > own.0 || z < own.1;
+            if beside && fills {
+                // What fills the room next to floats does not stick out.
+                room = (room.0.max(cx), room.1.min(cx + cw));
+            }
+            let mut used = w;
+            if beside {
+                let free = room.1 - room.0;
+                if fills {
+                    used = self.clamp_width(id, free.max(0.0), Some(cw), free, e);
+                } else if shrinks {
+                    used = self.width_in(id, cb, free.max(0.0), e);
+                }
+                // It begins where lines do, and its other end may only stick
+                // out where there are no floats.
+                let fits = match rtl {
+                    false => {
+                        let end = room.0 + used - EPS;
+                        end <= z && (a <= own.0 || end <= own.1.max(cx + cw))
+                    }
+                    true => {
+                        let end = room.1 - used + EPS;
+                        end >= a && (z >= own.1 || end >= own.0.min(cx))
+                    }
+                };
+                if !fits {
+                    if let Some(y) = fl.floats.below(fl.y) {
+                        (fl.y, tall) = (y, 1.0);
+                        continue;
+                    }
+                }
+            }
+            let laid = self.layout_root(id, used, None, cb, full);
+            if self.stopped || laid.h <= tall || fl.floats.space(fl.y, laid.h) == (a, z) {
+                return (laid, used, beside.then_some(room));
+            }
+            tall = laid.h;
+        }
     }
 }

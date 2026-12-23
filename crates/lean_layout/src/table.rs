@@ -356,8 +356,9 @@ impl Engine<'_> {
             let cw = span_x(c).1;
             let l = self.layout_root(c.id, cw, None, Cb { w: cw, h: None }, full);
             let r = c.row as usize;
-            if aligns_baseline(&self.st(c.id).layout.vertical_align) {
-                let base = l.first.unwrap_or(l.h);
+            // Cells without a line are not aligned with others.
+            let base = l.first.filter(|_| aligns_baseline(&self.st(c.id).layout.vertical_align));
+            if let Some(base) = base {
                 bases[r] = bases[r].max(base);
                 if c.rows == 1 {
                     below[r] = below[r].max(l.h - base);
@@ -461,7 +462,7 @@ impl Engine<'_> {
                 VerticalAlign::Top => 0.0,
                 VerticalAlign::Middle => (ch - l.content) / 2.0,
                 VerticalAlign::Bottom => ch - l.content,
-                _ => bases[r] - l.first.unwrap_or(l.h),
+                _ => l.first.map_or(0.0, |v| bases[r] - v),
             };
             // Less is rounding, which must not decide about percentages.
             if self.t.b(c.id).has(PCT_H) && ch > l.h + 0.01 {
@@ -505,9 +506,15 @@ impl Engine<'_> {
         let first = match (ys.first(), bases.first()) {
             (Some(y), Some(b)) if *b > 0.0 => Some(y + b),
             (Some(y), Some(_)) => {
-                // No cell aligns to the baseline: use the first cell's line.
-                let c = g.cells.iter().zip(&laid).find(|(c, _)| c.row == 0);
-                c.and_then(|(_, l)| l.first).map(|v| y + v)
+                // No cell aligns to the baseline: use the first cell's line,
+                // or the lower edge of cells without any.
+                let mut row = g.cells.iter().zip(&laid).filter(|(c, _)| c.row == 0);
+                let line = row.clone().next().and_then(|(_, l)| l.first);
+                let lowest = || {
+                    let aligned = |id: u32| aligns_baseline(&self.st(id).layout.vertical_align);
+                    row.any(|(c, _)| aligned(c.id)).then(|| heights[0])
+                };
+                line.or_else(lowest).map(|v| y + v)
             }
             _ => None,
         };
