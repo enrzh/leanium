@@ -153,6 +153,11 @@ impl StrArena {
     pub fn shrink(&mut self) {
         self.buf.shrink_to_fit();
     }
+
+    /// The array, for [`lean_sys::Freeze`].
+    pub fn arena(&mut self) -> &mut PageString {
+        &mut self.buf
+    }
 }
 
 /// Append-only storage of attribute values, addressed by one `u32` each: the
@@ -246,6 +251,11 @@ impl ValueArena {
 
     pub fn shrink(&mut self) {
         self.buf.shrink_to_fit();
+    }
+
+    /// The array, for [`lean_sys::Freeze`].
+    pub fn arena(&mut self) -> &mut PageString {
+        &mut self.buf
     }
 }
 
@@ -358,6 +368,11 @@ impl<T: Copy + Default> SlicePool<T> {
     pub fn shrink(&mut self) {
         self.data.shrink_to_fit();
         self.free.iter_mut().for_each(Vec::shrink_to_fit);
+    }
+
+    /// The array, for [`lean_sys::Freeze`].
+    pub fn arena(&mut self) -> &mut PageVec<T> {
+        &mut self.data
     }
 }
 

@@ -561,6 +561,13 @@ pub(crate) struct Interner {
 }
 
 impl Interner {
+    /// Visits its arrays, for [`lean_sys::Freeze`].
+    pub fn arenas(&mut self, visit: &mut dyn FnMut(&mut dyn lean_sys::Arena)) {
+        visit(&mut self.text);
+        visit(&mut self.ends);
+        visit(&mut self.table.slots);
+    }
+
     fn dynamic<'a>(text: &'a str, ends: &[u32], index: usize) -> Option<&'a str> {
         let end = *ends.get(index)? as usize;
         let start = if index == 0 {

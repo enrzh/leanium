@@ -393,6 +393,25 @@ impl Default for Document {
     }
 }
 
+/// Packs a document that nobody needs for a while, see [`lean_sys::Frozen`]:
+/// ids stay as they are. Shadow roots, ranges and the maps for what is rare
+/// keep their memory.
+///
+/// The document must not be read or changed while it is packed.
+/// [`Frozen`](lean_sys::Frozen) owns it and so sees to that.
+impl lean_sys::Freeze for Document {
+    fn arenas(&mut self, visit: &mut dyn FnMut(&mut dyn lean_sys::Arena)) {
+        visit(&mut self.nodes);
+        visit(&mut self.elements);
+        visit(&mut self.free_elements);
+        visit(self.attrs.arena());
+        visit(self.classes.arena());
+        visit(self.values.arena());
+        visit(self.text.arena());
+        self.interner.arenas(visit);
+    }
+}
+
 impl Document {
     /// An empty HTML document.
     pub fn new() -> Self {
@@ -2071,6 +2090,30 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packed_document_comes_back_as_it_was() {
+        let html: String = (0..3000)
+            .map(|i| format!("<p class='a b{i}' data-n{} title='t{i}'>text {i}<!--c-->", i % 40))
+            .collect();
+        let mut doc = crate::parse_html(html.as_bytes(), None);
+        let gone = doc.descendants(doc.root()).nth(50).unwrap();
+        doc.remove(gone).unwrap();
+        doc.shrink_to_fit();
+        let (before, bytes) = (crate::serialize(&doc, doc.root()), doc.memory_usage().total());
+        let frozen = lean_sys::Frozen::new(doc);
+        assert!(frozen.bytes() * 2 < bytes, "{} of {bytes}", frozen.bytes());
+        let mut doc = frozen.thaw().unwrap();
+        assert_eq!(crate::serialize(&doc, doc.root()), before);
+        assert_eq!(doc.memory_usage().total(), bytes);
+        // It can be changed as before: free slots and names are still known.
+        let p = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("p")).unwrap();
+        doc.set_attr(p, "data-n7", "x").unwrap();
+        assert_eq!(doc.attr_by_name(p, "data-n7"), Some("x"));
+        let new = doc.create_element("section");
+        doc.append_child(p, new).unwrap();
+        assert!(doc.is_alive(new));
+    }
 
     #[test]
     fn record_sizes() {
