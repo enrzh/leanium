@@ -492,6 +492,9 @@ impl<'a> Update<'a> {
         if self.r.tree.bars != self.map.scrollbar_room() {
             return Err("other scrollbars");
         }
+        if self.r.tree.counter_styles != *self.map.counter_styles() {
+            return Err("other counter styles");
+        }
         if self.b(0).kind == Kind::Flex {
             return Err("vertical page");
         }

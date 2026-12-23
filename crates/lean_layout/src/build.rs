@@ -11,9 +11,9 @@ use std::rc::Rc;
 use lean_dom::{atoms as a, Document, FlatChildren, NodeId, NodeKind};
 use lean_style::{
     Align, BackgroundImage, BorderStyle, ComputedStyle, Contain, ContainerType, Content,
-    ContentItem, Direction, Display, Float, LengthOrAuto, LengthPercentage, ListStylePosition,
-    ListStyleType, Overflow, Position, Quotes, Rgba, Size, StyleMap, TextStyle, TextTransform,
-    VerticalAlign, WhiteSpace, WritingMode, ZIndex,
+    ContentItem, CounterStyle, CounterSystem, Direction, Display, Float, LengthOrAuto,
+    LengthPercentage, ListStylePosition, ListStyleType, Overflow, Position, Quotes, Rgba, Size,
+    StyleMap, TextStyle, TextTransform, VerticalAlign, WhiteSpace, WritingMode, ZIndex,
 };
 
 use lean_paint::IntrinsicSize;
@@ -357,6 +357,7 @@ impl<'a> Builder<'a> {
             quirks: doc.quirks_mode() == lean_dom::QuirksMode::Quirks,
             tree: Tree {
                 bars: map.scrollbar_room(),
+                counter_styles: map.counter_styles().clone(),
                 ..Tree::default()
             },
             styles: Vec::new(),
@@ -1929,14 +1930,14 @@ impl<'a> Builder<'a> {
                 known.map_or("".into(), |t| (**t).into())
             }
             ContentItem::Counter(name, kind) => {
-                let t = ordinal(self.counter(name).unwrap_or(0), kind);
+                let t = ordinal(self.counter(name).unwrap_or(0), kind, self.map);
                 self.show(t)
             }
             ContentItem::Counters(name, sep, kind) => {
                 let all = self.counters.iter().filter(|c| c.name == *name);
-                let t: Vec<String> = all.map(|c| ordinal(c.value, kind)).collect();
+                let t: Vec<String> = all.map(|c| ordinal(c.value, kind, self.map)).collect();
                 self.show(match t.is_empty() {
-                    true => ordinal(0, kind),
+                    true => ordinal(0, kind, self.map),
                     false => t.join(sep),
                 })
             }
@@ -2190,7 +2191,7 @@ impl<'a> Builder<'a> {
                     if inside && !self.part && numbered(&t) {
                         self.shown.inside.push((node.index() as u32, value));
                     }
-                    let mut s = ordinal(value, kind);
+                    let mut s = ordinal(value, kind, self.map);
                     match kind {
                         ListStyleType::Disc
                         | ListStyleType::Circle
@@ -2198,7 +2199,13 @@ impl<'a> Builder<'a> {
                         | ListStyleType::DisclosureOpen
                         | ListStyleType::DisclosureClosed => s.push(' '),
                         ListStyleType::String(_) => {}
-                        ListStyleType::Named(n) => s.push_str(crate::counters::suffix(n)),
+                        ListStyleType::Named(n) => match custom(self.map, n) {
+                            Some(_) => {
+                                let (before, after) = affixes(self.map, n);
+                                s = format!("{before}{s}{after}");
+                            }
+                            None => s.push_str(crate::counters::suffix(n)),
+                        },
                         _ => s.push_str(". "),
                     }
                     text = Some(s);
@@ -2542,8 +2549,53 @@ fn transform(text: &str, t: TextTransform, before: Option<char>) -> String {
     }
 }
 
+/// The `@counter-style` rule of this name.
+fn custom<'a>(map: &'a StyleMap, name: &str) -> Option<&'a CounterStyle> {
+    map.counter_styles().iter().rev().find(|c| &*c.name == name)
+}
+
+/// The numbers of a style by its name, which may be that of a rule. `depth`
+/// ends circles.
+fn by_name(value: i32, name: &str, map: &StyleMap, depth: u32) -> String {
+    let next = match custom(map, name) {
+        _ if depth > 8 => return value.to_string(),
+        None => {
+            let kind = ListStyleType::from_name(name);
+            return ordinal_of(value, &kind, map, depth);
+        }
+        Some(c) => {
+            let other = |n: &str, v| Some(by_name(v, n, map, depth + 1));
+            match c.text(value, other) {
+                Some(text) => return text,
+                None => c.fallback.as_deref().unwrap_or("decimal"),
+            }
+        }
+    };
+    by_name(value, next, map, depth + 1)
+}
+
+/// What a marker in a style of the page begins and ends with.
+fn affixes(map: &StyleMap, name: &str) -> (Rc<str>, Rc<str>) {
+    let (mut before, mut after, mut name) = (None, None, name);
+    for _ in 0..8 {
+        let Some(c) = custom(map, name) else { break };
+        before = before.or(c.prefix.clone());
+        after = after.or(c.suffix.clone());
+        let CounterSystem::Extends(n) = &c.system else {
+            return (before.unwrap_or_default(), after.unwrap_or(". ".into()));
+        };
+        name = n;
+    }
+    let own = || crate::counters::suffix(name).into();
+    (before.unwrap_or_default(), after.unwrap_or_else(own))
+}
+
 /// A counter value in a counter style, without its suffix.
-pub fn ordinal(value: i32, kind: &ListStyleType) -> String {
+pub fn ordinal(value: i32, kind: &ListStyleType, map: &StyleMap) -> String {
+    ordinal_of(value, kind, map, 0)
+}
+
+fn ordinal_of(value: i32, kind: &ListStyleType, map: &StyleMap, depth: u32) -> String {
     fn alphabetic(value: i32, first: u32, count: u32) -> Option<String> {
         let mut n = u32::try_from(value).ok().filter(|n| *n > 0)?;
         let mut out = Vec::new();
@@ -2608,6 +2660,9 @@ pub fn ordinal(value: i32, kind: &ListStyleType) -> String {
         }
         ListStyleType::LowerRoman => roman(value),
         ListStyleType::UpperRoman => roman(value).map(|s| s.to_uppercase()),
+        ListStyleType::Named(n) if custom(map, n).is_some() => {
+            return by_name(value, n, map, depth);
+        }
         ListStyleType::Named(n) => crate::counters::number(value, n),
         ListStyleType::Decimal => None,
     };

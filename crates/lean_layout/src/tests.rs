@@ -781,6 +781,42 @@ fn images() {
 }
 
 #[test]
+fn counter_styles_of_the_page() {
+    let texts = |css: &str| {
+        let p = page(&format!(
+            "<style>{css}</style><ol style='list-style:x'><li>a<li>b<li>c</ol>"
+        ));
+        let t = &p.out.tree;
+        let one = |m: &boxes::Marker| match m.kind {
+            boxes::MarkerKind::Text(a, n) => t.text[a as usize..(a + n) as usize].to_string(),
+            _ => String::new(),
+        };
+        t.markers.iter().map(one).collect::<Vec<_>>().join("|")
+    };
+    assert_eq!(
+        texts("@counter-style x{symbols:'*';suffix:' '}"),
+        "* |** |*** "
+    );
+    assert_eq!(
+        texts(
+            "@counter-style x{system:fixed;symbols:A;prefix:'<';suffix:'>';fallback:upper-roman}"
+        ),
+        "<A>|<II>|<III>"
+    );
+    assert_eq!(
+        texts("@counter-style x{system:extends y;pad:2 '0'} @counter-style y{system:extends hiragana;suffix:')'}"),
+        "0あ)|0い)|0う)"
+    );
+    // The last one counts; circles end; without a rule it is decimal.
+    assert_eq!(
+        texts("@counter-style x{symbols:a} @counter-style x{symbols:b;suffix:''} @media print{@counter-style x{symbols:c}}"),
+        "b|bb|bbb"
+    );
+    assert_eq!(texts("@counter-style x{system:extends x}"), "1. |2. |3. ");
+    assert_eq!(texts(""), "1. |2. |3. ");
+}
+
+#[test]
 fn controls_have_a_size_and_text() {
     let p = page("<input id=a value=hello><button id=b>Go</button><select id=c><option>x<option selected>chosen</select><input id=d type=hidden>");
     assert!(p.rect("a").width > 100.0 && p.rect("a").height > 15.0);
