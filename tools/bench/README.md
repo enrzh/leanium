@@ -95,9 +95,8 @@ scripts runs hardly any. What Chrome asks for but Leanium did not is a 404.
 
 In snapshot mode nothing can reach the real network: Chrome runs with
 `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`, Leanium with
-`--local-only` if `--help` lists it. Without that flag (binaries before
-2026-12-22) Leanium fetches what scripts name by absolute URL from the
-internet and its times contain that; a warning says so. If an answer came from
+`--local-only`. If `--help` does not list that flag (binaries before 2026-12-22,
+or no answer in time), the run ends before it opens a page. If an answer came from
 another host, the run lists it as `LEAK` and exits with 1 after writing its
 reports (`leaks`, and `elsewhere_bytes` per run, in results.json); such results
 must not be compared. `--live` uses the real URLs and no host blocking.
