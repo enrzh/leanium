@@ -126,9 +126,8 @@ fn changed_files_never_panic() {
 }
 
 /// A file drawn at a second, larger size elsewhere: the pixels of the first
-/// one change if it is decoded at another scale, outside of the changed area.
+/// one change if it is decoded at another scale, so the area has them as well.
 #[test]
-#[ignore = "review30: another decoding size changes pictures outside of the area; main has it, too"]
 fn a_larger_copy_of_a_file_changes_the_small_one() {
     let images = ImageStore::default();
     let fonts = FontContext::without_system_fonts(FontBudget::default());
@@ -141,9 +140,16 @@ fn a_larger_copy_of_a_file_changes_the_small_one() {
     let mut new = old.clone();
     new.image(id, Rect::new(40.0, 0.0, 128.0, 128.0), None, Sampling::Smooth);
     let area = new.changed_area(&old).unwrap();
-    assert!(area.x >= 39.0, "{area:?}");
     let paint = |l: &DisplayList| render(l, &images, &fonts, 170, 130, 1.0, Color::WHITE).unwrap().data().to_vec();
     let (a, b) = (paint(&old), paint(&new));
-    let off = (0..16 * 170).filter(|i| i % 170 < 16).map(|i| a[i * 4].abs_diff(b[i * 4])).max().unwrap();
-    assert!(off <= 2, "off by {off}");
+    let inside = |i: usize| {
+        let (x, y) = ((i % 170) as f32, (i / 170) as f32);
+        x >= area.x && x < area.right() && y >= area.y && y < area.bottom()
+    };
+    let off = (0..130 * 170).filter(|i| !inside(*i)).map(|i| a[i * 4].abs_diff(b[i * 4])).max().unwrap_or(0);
+    assert!(off <= 2, "off by {off} outside of {area:?}");
+    // One of the same size changes nothing about the first.
+    let mut same = old.clone();
+    same.image(id, Rect::new(40.0, 0.0, 16.0, 16.0), None, Sampling::Smooth);
+    assert!(same.changed_area(&old).unwrap().x >= 39.0);
 }

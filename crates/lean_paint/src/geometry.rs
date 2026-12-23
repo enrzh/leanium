@@ -351,6 +351,17 @@ impl Affine {
         self.a.hypot(self.b).max(self.c.hypot(self.d))
     }
 
+    /// How far a blur spreads across and down in the result, for one that
+    /// spreads by one in all directions.
+    pub(crate) fn spreads(&self) -> (f32, f32) {
+        let (x, y) = (self.a.hypot(self.c), self.b.hypot(self.d));
+        // Turning changes nothing but the last bits.
+        if (x - y).abs() <= x.max(y) * 1e-3 {
+            return (self.mean_scale(), self.mean_scale());
+        }
+        (x, y)
+    }
+
     /// The square root of the area scale.
     pub(crate) fn mean_scale(&self) -> f32 {
         (self.a * self.d - self.b * self.c).abs().sqrt()
