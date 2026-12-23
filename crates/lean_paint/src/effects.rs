@@ -44,7 +44,7 @@ impl Filter {
         match *self {
             Filter::Blur(s) => blur(s),
             Filter::DropShadow { offset, sigma, .. } => {
-                blur(sigma) + offset.x.abs().max(offset.y.abs())
+                blur(sigma) + offset.x.hypot(offset.y)
             }
             _ => 0.0,
         }

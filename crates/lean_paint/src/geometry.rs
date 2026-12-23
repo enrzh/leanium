@@ -346,6 +346,11 @@ impl Affine {
             .all(|v| v.is_finite())
     }
 
+    /// The most that a length grows along one of the axes.
+    pub(crate) fn max_scale(&self) -> f32 {
+        self.a.hypot(self.b).max(self.c.hypot(self.d))
+    }
+
     /// The square root of the area scale.
     pub(crate) fn mean_scale(&self) -> f32 {
         (self.a * self.d - self.b * self.c).abs().sqrt()

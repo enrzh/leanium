@@ -265,7 +265,7 @@ fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usiz
                     continue;
                 };
                 let reach: f32 = list.filters(b.filters).iter().map(Filter::reach).sum();
-                let reach = (reach * ts.mean_scale()).min(MAX_SIGMA * 3.0).ceil();
+                let reach = (reach * ts.max_scale()).min(MAX_SIGMA * 3.0).ceil();
                 if reach > 0.0 && ts.is_finite() {
                     let r = ts.map_rect(&b.shape.rect).round_out();
                     if !r.intersect(&region).is_empty() {
@@ -451,6 +451,12 @@ impl<'a> Skipping<'a> {
         }
         self.commands.next()
     }
+}
+
+/// How many pixels a filter spreads its input at a scale. Offsets may be
+/// turned, so that they count in all directions.
+fn filter_reach(filter: &Filter, scale: f32) -> i32 {
+    (filter.reach() * scale).min(MAX_SIGMA * 6.0).ceil() as i32
 }
 
 impl Painter<'_> {
@@ -751,13 +757,12 @@ impl Painter<'_> {
     fn push_filter(&mut self, start: u32, filters: u32) -> u32 {
         let steps = self.list.filters(filters);
         let (end, bounds, _) = self.measure_group(start);
-        let k = self.ts.mean_scale();
+        let k = self.ts.max_scale();
         // The result, and what goes into the visible part of it.
         let mut all = bounds;
         let mut reach = 0;
         for f in steps {
-            // Offsets may be turned, so that they count in all directions.
-            let r = (f.reach() * k).min(MAX_SIGMA * 6.0).ceil() as i32;
+            let r = filter_reach(f, k);
             all = all.inflate(r);
             reach += r;
         }
@@ -795,7 +800,7 @@ impl Painter<'_> {
     /// Filters what is below a box.
     fn backdrop(&mut self, b: &Backdrop) {
         let shape = &b.shape;
-        let k = self.ts.mean_scale();
+        let k = self.ts.max_scale();
         let steps = self.list.filters(b.filters);
         let reach: f32 = steps.iter().map(|f| f.reach() * k).sum();
         let reach = reach.min(MAX_SIGMA * 3.0).ceil() as i32;
@@ -894,7 +899,13 @@ impl Painter<'_> {
     /// area it can touch, and how many drawing commands it has.
     fn measure_group(&self, start: u32) -> (u32, IRect, usize) {
         let mut area = IRect::EMPTY;
-        let (mut depth, mut draws) = (0usize, 0);
+        let mut draws = 0;
+        // For each group inside, the area before it, and how far it spreads.
+        let mut groups: Vec<(IRect, i32)> = Vec::new();
+        let with = |(before, reach): (IRect, i32), area: IRect| match area.is_empty() {
+            true => before,
+            false => before.union(&area.inflate(reach)),
+        };
         let mut ts = self.ts;
         let mut stack = Vec::new();
         let mut commands = Skipping::new(self.list, self.list.packed_at(start));
@@ -911,12 +922,21 @@ impl Painter<'_> {
             });
             let Some(command) = command else { break };
             match command {
-                Command::PushOpacity(_)
-                | Command::PushMask(_)
-                | Command::PushFilter(_)
-                | Command::PushBlend(_) => depth += 1,
-                Command::PopLayer if depth == 0 => return (commands.place(), area, draws),
-                Command::PopLayer => depth -= 1,
+                Command::PushOpacity(_) | Command::PushMask(_) | Command::PushBlend(_) => {
+                    // Blending must not see what is below the group, either.
+                    let blends = matches!(command, Command::PushBlend(m) if m != BlendMode::Normal);
+                    draws += usize::from(blends);
+                    groups.push((std::mem::replace(&mut area, IRect::EMPTY), 0));
+                }
+                Command::PushFilter(n) => {
+                    let steps = self.list.filters(n).iter();
+                    let reach = steps.map(|f| filter_reach(f, ts.max_scale())).sum();
+                    groups.push((std::mem::replace(&mut area, IRect::EMPTY), reach));
+                }
+                Command::PopLayer => match groups.pop() {
+                    None => return (commands.place(), area, draws),
+                    Some(group) => area = with(group, area),
+                },
                 Command::PushTransform(n) => {
                     stack.push(ts);
                     if let Some(t) = self.list.transforms().get(n as usize) {
@@ -928,13 +948,18 @@ impl Painter<'_> {
                     let Some(b) = self.list.bounds(&command) else {
                         continue;
                     };
-                    // Another list may draw things on top of each other.
-                    draws += if matches!(command, Command::List(_)) { 2 } else { 1 };
+                    // Another list may draw things on top of each other, and
+                    // a backdrop must not see what is below the group.
+                    let several = matches!(command, Command::List(_) | Command::Backdrop(_));
+                    draws += if several { 2 } else { 1 };
                     if !b.is_empty() && ts.is_finite() {
                         area = area.union(&ts.map_rect(&b).round_out().inflate(1));
                     }
                 }
             }
+        }
+        while let Some(group) = groups.pop() {
+            area = with(group, area);
         }
         (commands.place(), area, draws)
     }
@@ -2256,52 +2281,81 @@ fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usiz
     }
 }
 
+/// Rows or columns that are blurred at the same time.
+const LANES: usize = 16;
+
 pub(crate) fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize, usize); 3]) {
     if boxes.iter().all(|b| *b == (0, 0)) || width == 0 {
         return;
     }
-    let mut line = scratch::zeros(width.max(height));
-    for row in data.chunks_exact_mut(width) {
-        // Around small shapes most is empty.
-        if row.iter().all(|v| *v == 0) {
-            continue;
-        }
-        for b in boxes {
-            line[..width].copy_from_slice(row);
-            box_filter(&line[..width], *b, |i, v| row[i] = v);
-        }
-    }
-    let mut column = scratch::zeros(height);
-    for x in 0..width {
+    let mut lines = scratch::zeros(2 * LANES * width.max(height));
+    blur_lines(data, (height, width), (width, 1), boxes, &mut lines);
+    blur_lines(data, (width, height), (1, width), boxes, &mut lines);
+    scratch::put(lines);
+}
+
+/// Blurs `count` lines of `len` pixels. The steps are those from a line to
+/// the next one and from a pixel to the next one in its line.
+fn blur_lines(
+    data: &mut [u8],
+    (count, len): (usize, usize),
+    (across, along): (usize, usize),
+    boxes: &[(usize, usize); 3],
+    lines: &mut [u8],
+) {
+    let (from, to) = lines.as_chunks_mut::<LANES>().0.split_at_mut(len);
+    let (mut from, mut to) = (from, &mut to[..len]);
+    for first in (0..count).step_by(LANES) {
+        let lanes = LANES.min(count - first);
         let mut any = 0;
-        for (y, c) in column.iter_mut().enumerate() {
-            *c = data[y * width + x];
-            any |= *c;
+        for (i, pixels) in from.iter_mut().enumerate() {
+            let at = first * across + i * along;
+            for (k, v) in pixels[..lanes].iter_mut().enumerate() {
+                *v = data[at + k * across];
+                any |= *v;
+            }
         }
+        // Around small shapes most is empty.
         if any == 0 {
             continue;
         }
         for b in boxes {
-            line[..height].copy_from_slice(&column);
-            box_filter(&line[..height], *b, |i, v| column[i] = v);
+            box_filter(from, *b, to);
+            std::mem::swap(&mut from, &mut to);
         }
-        for (y, c) in column.iter().enumerate() {
-            data[y * width + x] = *c;
+        for (i, pixels) in from.iter().enumerate() {
+            let at = first * across + i * along;
+            for (k, v) in pixels[..lanes].iter().enumerate() {
+                data[at + k * across] = *v;
+            }
         }
     }
-    scratch::put(line);
-    scratch::put(column);
 }
 
-/// Running average over `i - left ..= i + right`; outside counts as zero.
-fn box_filter(src: &[u8], (left, right): (usize, usize), mut out: impl FnMut(usize, u8)) {
+/// Running averages over `i - left ..= i + right`; outside counts as zero.
+fn box_filter<const N: usize>(src: &[[u8; N]], (left, right): (usize, usize), out: &mut [[u8; N]]) {
     let size = (left + right + 1) as u32;
-    let mut sum: u32 = src.iter().take(right).map(|v| u32::from(*v)).sum();
-    for i in 0..src.len() {
-        sum += src.get(i + right).map_or(0, |v| u32::from(*v));
-        out(i, ((sum + size / 2) / size) as u8);
+    let mut sums = [0u32; N];
+    let add = |sums: &mut [u32; N], pixels: &[u8; N]| {
+        for (s, v) in sums.iter_mut().zip(pixels) {
+            *s += u32::from(*v);
+        }
+    };
+    for pixels in src.iter().take(right) {
+        add(&mut sums, pixels);
+    }
+    for (i, out) in out.iter_mut().enumerate() {
+        if let Some(pixels) = src.get(i + right) {
+            add(&mut sums, pixels);
+        }
+        for (o, s) in out.iter_mut().zip(&sums) {
+            // As exact as with integers, since both are below 2^24.
+            *o = ((s + size / 2) as f32 / size as f32) as u8;
+        }
         if i >= left {
-            sum -= u32::from(src[i - left]);
+            for (s, v) in sums.iter_mut().zip(&src[i - left]) {
+                *s -= u32::from(*v);
+            }
         }
     }
 }
@@ -2312,9 +2366,94 @@ mod tests {
 
     #[test]
     fn box_filter_is_a_centred_average() {
-        let mut out = [0u8; 5];
-        box_filter(&[0, 0, 90, 0, 0], (1, 1), |i, v| out[i] = v);
-        assert_eq!(out, [0, 30, 30, 30, 0]);
+        let mut out = [[0u8]; 5];
+        box_filter(&[[0], [0], [90], [0], [0]], (1, 1), &mut out);
+        assert_eq!(out, [[0], [30], [30], [30], [0]]);
+    }
+
+    #[test]
+    fn averages_are_rounded_like_integers() {
+        for size in (1..400u32).chain([4095, 4096, 65_535]) {
+            let near = (0..=255).flat_map(|k| [(k * size).saturating_sub(1), k * size]);
+            for sum in near {
+                assert_eq!((sum as f32 / size as f32) as u32, sum / size, "{sum} / {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_is_the_same_in_every_place() {
+        // More columns and rows than are done at once, and not a multiple.
+        let (w, h, boxes) = (53, 37, blur_boxes(2.0));
+        let dot = |x: usize, y: usize| {
+            let mut data = vec![0u8; w * h];
+            data[y * w + x] = 255;
+            blur(&mut data, w, h, &boxes);
+            data
+        };
+        let first = dot(10, 10);
+        for (x, y) in [(15, 16), (16, 15), (40, 26), (31, 20)] {
+            let other = dot(x, y);
+            for (dy, dx) in (0..20).flat_map(|dy| (0..20).map(move |dx| (dy, dx))) {
+                let at = |data: &[u8], x: usize, y: usize| data[(y + dy - 10) * w + x + dx - 10];
+                assert_eq!(at(&first, 10, 10), at(&other, x, y), "{x} {y} {dx} {dy}");
+            }
+        }
+    }
+
+    /// Blurs line by line and with integers, as a reference.
+    fn plain_blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize, usize); 3]) {
+        let average = |line: &[u8], (left, right): (usize, usize)| -> Vec<u8> {
+            let size = (left + right + 1) as u32;
+            let sum = |i: usize| -> u32 {
+                let end = (i + right + 1).min(line.len());
+                line[i.saturating_sub(left)..end].iter().map(|v| u32::from(*v)).sum()
+            };
+            (0..line.len()).map(|i| ((sum(i) + size / 2) / size) as u8).collect()
+        };
+        for (count, across, along) in [(height, width, 1), (width, 1, width)] {
+            for first in (0..count).map(|n| n * across) {
+                let mut line: Vec<u8> = data[first..].iter().step_by(along).take(width * height / count).copied().collect();
+                for b in boxes {
+                    line = average(&line, *b);
+                }
+                for (i, v) in line.iter().enumerate() {
+                    data[first + i * along] = *v;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_has_the_bits_of_a_plain_one() {
+        let mut seed = 7u32;
+        let mut roll = |sides: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % sides
+        };
+        // Fewer lines than are done at once, as many, some more.
+        for w in [1, 2, 15, 16, 17, 31, 33, 70] {
+            for h in [1, 3, 16, 18, 32, 47] {
+                // The larger boxes reach over both edges.
+                for sigma in [0.4, 1.0, 2.5, 7.0, 40.0] {
+                    let boxes = blur_boxes(sigma);
+                    // Noise, everything opaque, and few pixels at the edges.
+                    for kind in 0..3 {
+                        let mut a: Vec<u8> = (0..w * h).map(|_| if kind == 0 { roll(256) as u8 } else { 255 }).collect();
+                        if kind == 2 {
+                            a.fill(0);
+                            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (roll(w as u32) as usize, h / 2)] {
+                                a[y * w + x] = roll(256) as u8;
+                            }
+                        }
+                        let mut b = a.clone();
+                        blur(&mut a, w, h, &boxes);
+                        plain_blur(&mut b, w, h, &boxes);
+                        assert!(a == b, "{w} x {h}, {sigma}, {kind}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
