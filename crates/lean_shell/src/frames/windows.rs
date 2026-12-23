@@ -34,6 +34,7 @@ use lean_js::{
 use super::blank::{self, blank};
 use super::group::{Group, Letter, Spot, TOP};
 use super::{Asker, Lead, Step, Whom};
+use crate::canvas::SharedCanvases;
 use crate::clock::Clock;
 use crate::engine::Js;
 use crate::script_host::Services;
@@ -415,6 +416,16 @@ impl Windows {
         let page = legacy.borrow().page.clone();
         let frame = js.frame_of(parent, element)?;
         js.in_frame(frame, |js| js.with_document(is_filled))?.then_some(page)
+    }
+
+    /// What script has drawn on in the empty document of a frame, before
+    /// [`adopt`](Self::adopt).
+    pub fn canvases(&self, id: u32) -> Option<SharedCanvases> {
+        let around = self.group.around(id)?;
+        let element = self.own.get(&around)?.iter().find(|o| o.1 == id)?.0;
+        let legacy = self.desk.borrow().find_blank(around, id, element)?.legacy.upgrade()?;
+        let canvases = legacy.borrow().canvases.clone();
+        canvases
     }
 
     /// Makes the empty document of a frame a real one, as it is: from now on

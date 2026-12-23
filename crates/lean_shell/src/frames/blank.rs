@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    CanvasFont, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
+    CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, ContentCheck, DomChange, DomView, ElementLayout, FrameInit, FrameOrigin, InputFile, JsHost, LogLevel,
     NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView,
 };
 use lean_style::StyleContext;
@@ -16,12 +16,10 @@ use lean_style::StyleContext;
 use super::relay::Relay;
 use super::windows::Desk;
 use super::Whom;
+use crate::canvas::SharedCanvases;
 use crate::script_host::{Services, ShellHost};
 use crate::security::PageSecurity;
 use crate::session::files::Chosen;
-
-/// Pixels of its pictures; nobody loads any.
-const DECODED: usize = 1 << 20;
 
 /// What the document takes from the one around it.
 pub(crate) struct Origin {
@@ -29,6 +27,8 @@ pub(crate) struct Origin {
     pub cx: StyleContext<'static>,
     pub clock: crate::clock::Clock,
     pub budget: std::time::Duration,
+    /// Bytes of decoded pictures.
+    pub decoded: usize,
 }
 
 /// The host. What leads it elsewhere is for the document around it. Styles and layout are made when script first asks for them.
@@ -73,12 +73,14 @@ pub(super) struct Legacy {
     /// Its policies, with those that script has written into it.
     pub page: Arc<PageSecurity>,
     pub left: Left,
+    /// What script has drawn on, if it has.
+    pub canvases: Option<SharedCanvases>,
 }
 
 impl Blank {
     fn shell(&mut self) -> Option<&mut ShellHost> {
-        if let Some(Origin { page, cx, clock, budget }) = self.origin.take() {
-            let services = Rc::new(RefCell::new(Services::new(page, DECODED)));
+        if let Some(Origin { page, cx, clock, budget, decoded }) = self.origin.take() {
+            let services = Rc::new(RefCell::new(Services::new(page, decoded)));
             self.shell = Some(ShellHost::new(services, clock, cx, false, budget));
         }
         self.shell.as_mut()
@@ -91,7 +93,7 @@ impl Blank {
 pub(crate) fn blank(origin: Option<Origin>, desk: Rc<RefCell<Desk>>, me: Whom) -> FrameInit {
     let viewport = origin.as_ref().map(|o| (o.cx.viewport.0 as u32, o.cx.viewport.1 as u32));
     let page = origin.as_ref().map(|o| o.page.security.clone());
-    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), left: Left::default() })));
+    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), left: Left::default(), canvases: None })));
     let host: Box<dyn JsHost> = Box::new(Blank { origin, shell: None, desk: desk.clone(), me, legacy: legacy.clone() });
     let host = Rc::new(RefCell::new(host));
     if let Some(legacy) = legacy {
@@ -129,7 +131,7 @@ impl JsHost for Blank {
 
     fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
         if let Some(legacy) = &self.legacy {
-            let Legacy { page, left } = &mut *legacy.borrow_mut();
+            let Legacy { page, left, .. } = &mut *legacy.borrow_mut();
             left.tidy(view);
             left.files.set(&mut self.desk.borrow_mut().lent, page.origin(), input, files);
         }
@@ -217,6 +219,52 @@ impl JsHost for Blank {
 
     fn match_media(&mut self, query: &str) -> bool {
         self.shell().is_some_and(|s| s.match_media(query))
+    }
+
+    // ----- canvases, which the session takes over as they are -----
+
+    fn draws_canvas(&mut self) -> bool {
+        self.legacy.is_some()
+    }
+
+    fn canvas_open(&mut self, id: CanvasId, node: Option<NodeId>, width: u32, height: u32) -> bool {
+        let Some(shell) = self.shell() else { return false };
+        let opened = shell.canvas_open(id, node, width, height);
+        let canvases = shell.services.borrow().canvases.clone();
+        if let Some(legacy) = &self.legacy {
+            legacy.borrow_mut().canvases = Some(canvases);
+        }
+        opened
+    }
+
+    fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
+        if let Some(shell) = &mut self.shell {
+            shell.canvas_draw(id, commands);
+        }
+    }
+
+    fn canvas_close(&mut self, id: CanvasId) {
+        if let Some(shell) = &mut self.shell {
+            shell.canvas_close(id);
+        }
+    }
+
+    fn canvas_read(&mut self, id: CanvasId, area: [u32; 4]) -> Option<Vec<u8>> {
+        self.shell.as_mut()?.canvas_read(id, area)
+    }
+
+    fn canvas_write(&mut self, id: CanvasId, area: [u32; 4], pixels: &[u8]) {
+        if let Some(shell) = &mut self.shell {
+            shell.canvas_write(id, area, pixels);
+        }
+    }
+
+    fn canvas_encode(&mut self, id: CanvasId, kind: &str, quality: Option<f64>) -> Option<(String, Vec<u8>)> {
+        self.shell.as_mut()?.canvas_encode(id, kind, quality)
+    }
+
+    fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
+        self.shell.as_mut()?.canvas_decode(id, file, max_pixels)
     }
 
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {

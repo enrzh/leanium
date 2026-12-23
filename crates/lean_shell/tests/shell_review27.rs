@@ -645,7 +645,6 @@ fn a_page_without_an_origin_fills_frames() {
 
 /// Script finds in a filled frame what it finds in one with `srcdoc`.
 #[test]
-#[ignore = "review27: a frame that script fills never gets a canvas"]
 fn a_filled_frame_can_do_what_others_can() {
     let w = filled("", "<iframe id=f></iframe><iframe id=g srcdoc='<p>x'></iframe>");
     at(&w.client, |p| {
@@ -709,5 +708,25 @@ fn files_of_script_have_one_limit() {
         p.eval("g.srcdoc = '<p>y'; 0");
         p.linger();
         assert!(fits(p), "after the document");
+    });
+}
+
+/// What was drawn before the frame has a session is there afterwards, and the
+/// drawing goes on as it was.
+#[test]
+fn canvases_of_an_empty_frame_stay() {
+    let w = filled("", "<iframe id=f></iframe>");
+    at(&w.client, |p| {
+        // Nodes that are gone, so that the canvas has the name of one.
+        p.eval("var W = f.contentWindow, D = W.document; for (let i = 0; i < 50; i++) D.body.innerHTML = '<p>x<b>y</b>z'; D.body.innerHTML = '';
+            var c = D.createElement('canvas'), g = c.getContext('2d'); c.width = 40; c.height = 30; D.body.append(c); g.fillStyle = 'rgb(1,2,3)'; g.translate(10, 0); g.fillRect(0, 0, 5, 5);
+            var px = (x, y) => [...g.getImageData(x, y, 1, 1).data].join(); 0");
+        assert_eq!(p.eval("px(12, 2) + ' ' + px(2, 2)"), "1,2,3,255 0,0,0,0");
+        p.linger();
+        assert_eq!(p.eval("px(12, 2) + ' ' + px(2, 2)"), "1,2,3,255 0,0,0,0");
+        p.eval("g.fillRect(0, 10, 5, 5); 0");
+        assert_eq!(p.eval("px(12, 12) + ' ' + px(2, 12)"), "1,2,3,255 0,0,0,0", "the state is there too");
+        assert_eq!(p.eval("c.getBoundingClientRect().width"), "40");
+        assert_eq!(p.eval("c.toDataURL().length > 100"), "true");
     });
 }

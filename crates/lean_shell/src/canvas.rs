@@ -145,6 +145,23 @@ impl Canvases {
         !self.framed.is_empty()
     }
 
+    /// Which canvas each element shows.
+    pub fn nodes(&self) -> HashMap<NodeId, u32> {
+        self.nodes.clone()
+    }
+
+    /// Has elements show canvases that they have shown before, if both are still
+    /// there and the element shows no other.
+    pub fn show_again(&mut self, doc: &Document, before: HashMap<NodeId, u32>) {
+        for (node, id) in before {
+            let is_there = doc.is_alive(node) && doc.tag(node) == Some(a::CANVAS) && self.store.image(id).is_some();
+            if is_there && !self.nodes.contains_key(&node) {
+                self.nodes.insert(node, id);
+                self.shown.push(node);
+            }
+        }
+    }
+
     /// The element is gone.
     pub fn forget(&mut self, node: NodeId) {
         self.nodes.remove(&node);

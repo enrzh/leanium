@@ -214,6 +214,8 @@ pub(crate) struct Services {
     pub touched: Option<Instant>,
     /// What scripts draw on, with all pictures of the page.
     pub canvases: SharedCanvases,
+    /// The limit for its pictures.
+    decoded: usize,
     /// The pictures that they may draw.
     pub pictures: Pictures,
     /// The files that the user has chosen for its forms.
@@ -320,6 +322,7 @@ impl Services {
             cx,
             clock,
             budget,
+            decoded: self.decoded,
         }
     }
 
@@ -371,6 +374,7 @@ impl Services {
         Services {
             page,
             canvases: Rc::new(RefCell::new(Canvases::new(Rc::new(ImageStore::new(decoded))))),
+            decoded,
             pictures: Pictures::default(),
             files: Chosen::default(),
             tried: Tried::default(),
