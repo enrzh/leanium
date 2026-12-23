@@ -287,7 +287,9 @@ fn read_png(data: &[u8], scale: Scale) -> Option<Picture> {
 /// The colours of a PNG. The first of these chunks that is there counts
 /// (PNG 3, section 4.3): cICP, iCCP, sRGB, gAMA with cHRM.
 fn png_profile(info: &png::Info) -> Option<Profile> {
-    if let Some(c) = &info.coding_independent_code_points {
+    // Pixels in the narrow range of video are not for a PNG; browsers show
+    // them as if nothing was said.
+    if let Some(c) = info.coding_independent_code_points.filter(|c| c.is_video_full_range_image) {
         return Some(Profile::Codes(c.color_primaries, c.transfer_function));
     }
     if let Some(icc) = &info.icc_profile {

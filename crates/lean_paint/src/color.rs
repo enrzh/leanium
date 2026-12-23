@@ -97,11 +97,23 @@ impl Convert {
     }
 }
 
+fn set_gamma(profile: &mut ColorProfile, gamma: f64) {
+    // As a table, because a plain gamma is only kept to 1/256.
+    let table = (0..1024).map(|i| ((f64::from(i) / 1023.0).powf(gamma) * 65535.0).round() as u16);
+    let curve = moxcms::ToneReprCurve::Lut(table.collect());
+    profile.cicp = None;
+    profile.red_trc = Some(curve.clone());
+    profile.green_trc = Some(curve.clone());
+    profile.blue_trc = Some(curve);
+}
+
 /// `None` if the colours are sRGB to within a rounding error, or if the
 /// profile is damaged or of another kind of colours.
 fn prepare(profile: &Profile) -> Option<Convert> {
     let source = match profile {
         Profile::Icc(data) => ColorProfile::new_from_slice(data).ok()?,
+        // HDR (PQ and HLG) needs tone mapping, which is missing here.
+        Profile::Codes(_, 16 | 18) => return None,
         Profile::Codes(primaries, transfer) => {
             let codes = CicpProfile {
                 color_primaries: (*primaries).try_into().ok()?,
@@ -109,8 +121,13 @@ fn prepare(profile: &Profile) -> Option<Convert> {
                 matrix_coefficients: MatrixCoefficients::Identity,
                 full_range: true,
             };
-            let source = ColorProfile::new_from_cicp(codes);
-            source.red_trc.is_some().then_some(source)?
+            let mut source = ColorProfile::new_from_cicp(codes);
+            source.red_trc.as_ref()?;
+            if matches!(transfer, 1 | 6 | 14 | 15) {
+                // These describe cameras; a screen has this gamma (BT.1886).
+                set_gamma(&mut source, 2.4);
+            }
+            source
         }
         Profile::Gamma(gamma, places) => {
             let mut source = ColorProfile::new_srgb();
@@ -125,14 +142,11 @@ fn prepare(profile: &Profile) -> Option<Convert> {
             if !(10_000..=1_000_000).contains(gamma) {
                 return None;
             }
-            // As a table, because a plain gamma is only kept to 1/256.
-            let power = 1e5 / f64::from(*gamma);
-            let table = (0..1024).map(|i| ((f64::from(i) / 1023.0).powf(power) * 65535.0).round() as u16);
-            let curve = moxcms::ToneReprCurve::Lut(table.collect());
-            source.cicp = None;
-            source.red_trc = Some(curve.clone());
-            source.green_trc = Some(curve.clone());
-            source.blue_trc = Some(curve);
+            // Alone, about this gamma stands for sRGB.
+            if places.is_none() && gamma.abs_diff(45_455) < 45_455 / 20 {
+                return None;
+            }
+            set_gamma(&mut source, 1e5 / f64::from(*gamma));
             source
         }
     };
@@ -178,7 +192,7 @@ mod tests {
         let all: Vec<u8> = (0..=255).flat_map(|v| [v, 255 - v, v / 2, 255]).collect();
         let srgb = ColorProfile::new_srgb().encode().expect("encodes");
         let mut profiles = vec![Profile::Icc(Vec::new()), Profile::Icc(vec![1; 200]), Profile::Codes(1, 13)];
-        profiles.extend([Profile::Codes(200, 200), Profile::Gamma(0, None), Profile::Gamma(45_455, Some([(0, 0); 4]))]);
+        profiles.extend([Profile::Codes(200, 200), Profile::Gamma(0, None), Profile::Gamma(45_455, None), Profile::Gamma(45_455, Some([(0, 0); 4]))]);
         for i in (0..srgb.len()).step_by(7) {
             // Must not panic; some changes make another valid profile.
             let mut bad = srgb.clone();
