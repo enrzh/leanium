@@ -376,6 +376,50 @@ fn text_alignment() {
     assert_eq!(f[1].h, 0.0);
 }
 
+/// Chinese has no spaces to spread: every character gets a share.
+#[test]
+fn justified_chinese() {
+    let html = |mode: &str| {
+        format!(
+            "<div style='font:20px sans-serif;text-align:justify;{mode}'>\
+             中文字很多很多ab中文字很多很多很多</div>"
+        )
+    };
+    for mode in ["width:110px", "writing-mode:vertical-rl;height:110px"] {
+        let p = page(&html(mode));
+        let f: Vec<_> = p.out.tree.frags.iter().collect();
+        let f: Vec<_> = f.iter().filter(|f| f.kind == FragKind::Text).collect();
+        // Five of 20 px and four places between them.
+        assert!((f[0].h - 2.5).abs() < 0.01, "{f:?}");
+        assert!((f[0].w - 110.0).abs() < 0.01, "{f:?}");
+        assert_eq!(f.last().unwrap().h, 0.0);
+    }
+    // The last glyph is painted where the line ends.
+    let p = page(&html("width:110px"));
+    let list = p.paint();
+    let glyphs = list.glyphs(&list.text_runs()[0]);
+    let first: Vec<_> = glyphs.iter().map(|g| g.x).collect();
+    assert_eq!(first, [0.0, 22.5, 45.0, 67.5, 90.0]);
+}
+
+/// `text-underline-position: under` puts the line below the letters.
+#[test]
+fn underlines_below() {
+    let lines = |css: &str| {
+        let list = page(&format!("<u style='font:20px sans-serif;{css}'>agy</u>")).paint();
+        let all = list.text_runs().iter();
+        let all = all.filter(|r| {
+            list.decoration(r)
+                .is_some_and(|d| d.lines != lean_paint::DecorationLines::NONE)
+        });
+        all.map(|r| r.origin.y).collect::<Vec<_>>()
+    };
+    let (usual, under) = (lines(""), lines("text-underline-position:under"));
+    assert_eq!((usual.len(), under.len()), (1, 1));
+    assert!(under[0] > usual[0] + 1.0, "{usual:?} {under:?}");
+    assert_eq!(lines("text-underline-position:left"), usual);
+}
+
 #[test]
 fn line_height_and_vertical_align() {
     let p = page(

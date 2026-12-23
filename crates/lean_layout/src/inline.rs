@@ -1852,12 +1852,12 @@ impl Engine<'_> {
         }
     }
 
-    /// Spreads `slack` over the spaces of a line.
+    /// Spreads `slack` over the spaces and wide characters of a line.
     fn justify(&self, s: &mut Scratch, base: u32, slack: f32) {
-        let text = self.t.text.as_bytes();
+        let text = &self.t.text;
         let spaces = |a: u32, b: u32| {
             text.get((base + a) as usize..(base + b) as usize)
-                .map_or(0, |t| t.iter().filter(|c| **c == b' ').count())
+                .map_or(0, |t| crate::words::gaps(t, 0, t.len()))
         };
         let total: usize = s
             .entries

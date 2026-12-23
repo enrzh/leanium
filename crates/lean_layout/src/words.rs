@@ -388,6 +388,57 @@ fn prefix_sums(runs: &[ShapedRun], len: usize, sums: &mut PageVec<f32>) {
     }
 }
 
+/// Whether justified lines are spread between a character and the next one, as
+/// in Chinese and Japanese; Korean has spaces.
+fn is_wide(c: char) -> bool {
+    matches!(u32::from(c),
+        0x2E80..=0x312F | 0x3190..=0x9FFF | 0xA000..=0xA4CF | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F | 0xFF00..=0xFF64 | 0x20000..=0x3FFFF)
+}
+
+/// Whether it belongs to the character before it.
+fn is_mark(c: char) -> bool {
+    matches!(u32::from(c), 0x3099 | 0x309A | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
+}
+
+/// How many places between `from` and `to` in a piece of a line get a share of
+/// the free room when it is justified: every space, and the end of every wide
+/// character that another one follows.
+pub fn gaps(text: &str, from: usize, to: usize) -> usize {
+    let Some(part) = text.get(from..to) else {
+        return 0;
+    };
+    if part.is_ascii() {
+        return part.bytes().filter(|b| *b == b' ').count();
+    }
+    let mut n = 0;
+    let mut before: Option<char> = None;
+    let next = text[to..].chars().next();
+    for c in part.chars().map(Some).chain([next]) {
+        let ends = c.is_some_and(|c| !is_mark(c));
+        n += usize::from(match before {
+            Some(' ') => true,
+            Some(b) => ends && (is_wide(b) || is_mark(b)),
+            None => false,
+        });
+        before = c;
+    }
+    n
+}
+
+/// Where the first piece of a word ends that has nothing to spread inside.
+pub fn until_gap(text: &str, from: usize, to: usize) -> usize {
+    if text[from..to].is_ascii() {
+        return to;
+    }
+    let mut all = text[from..to].char_indices();
+    let end = all.find_map(|(i, c)| {
+        let (at, end) = (from + i, from + i + c.len_utf8());
+        (gaps(text, at, end) > 0).then_some(end)
+    });
+    end.unwrap_or(to)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

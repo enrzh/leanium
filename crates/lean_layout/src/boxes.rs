@@ -189,7 +189,7 @@ pub struct Frag {
     pub x: f32,
     pub y: f32,
     pub w: f32,
-    /// Text: extra space per space character. Box: height.
+    /// Text: extra space at every one of its `words::gaps`. Box: height.
     pub h: f32,
     pub kind: FragKind,
     pub rtl: bool,

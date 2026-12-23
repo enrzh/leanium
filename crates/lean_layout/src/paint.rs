@@ -20,6 +20,7 @@ use crate::hit::Probe;
 use crate::paint_box::{color, inner_radii, intersect, radii, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
 use crate::turn::{is_inner, Letters, Turn};
+use crate::words::{gaps, until_gap};
 use crate::{LayoutResult, StickyBox, View};
 
 /// Lines are looked up by position; glyphs may stick out by this much.
@@ -1213,20 +1214,36 @@ impl<'a> Painter<'a> {
                 let first = l.split(['-', '_']).next().unwrap_or("");
                 first.eq_ignore_ascii_case("ja") || first.eq_ignore_ascii_case("ko")
             });
+            // Which side was asked for, with overlines on the other.
+            use lean_style::UnderlinePosition as Under;
+            let right = match st.text.text_underline_position {
+                Under::Left | Under::UnderLeft | Under::FromFontLeft => false,
+                Under::Right | Under::UnderRight | Under::FromFontRight => true,
+                _ => japanese,
+            };
             for d in more.iter().rev().chain(&first) {
                 for line in [Lines::UNDERLINE, Lines::OVERLINE] {
-                    self.vertical_line(&font, middle, f.w, d, line, japanese);
+                    self.vertical_line(&font, middle, f.w, d, line, right);
                 }
             }
             let end = self.runs(info, text, f, x, y, ink, None);
             for d in more.iter().rev().chain(&first) {
-                self.vertical_line(&font, middle, f.w, d, Lines::LINE_THROUGH, japanese);
+                self.vertical_line(&font, middle, f.w, d, Lines::LINE_THROUGH, right);
             }
             self.after(info, f, end, y, ink);
             if flips {
                 self.list.pop_transform();
             }
             return;
+        }
+        use lean_style::UnderlinePosition as Under;
+        let place = st.text.text_underline_position;
+        if matches!(place, Under::Under | Under::UnderLeft | Under::UnderRight) {
+            for d in more.iter_mut().rev().chain(&mut first) {
+                self.line_below(&font, Point::new(x, y), f.w, d);
+            }
+            more.retain(|d| d.lines != DecorationLines::NONE);
+            first = first.filter(|d| d.lines != DecorationLines::NONE);
         }
         // Under- and overlines go below the text, line-through on top.
         for d in more.iter().rev() {
@@ -1247,9 +1264,35 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Draws the underline of a decoration below the letters and takes it out
+    /// of the decoration.
+    fn line_below(&mut self, font: &FontInfo, at: Point, long: f32, d: &mut Decoration) {
+        if !d.lines.contains(DecorationLines::UNDERLINE) {
+            return;
+        }
+        let Some(id) = self.fonts.primary_font(self.texts.request(font), font.size) else {
+            return;
+        };
+        let m = self.fonts.metrics(id, font.size);
+        let thick = d.thickness.unwrap_or(m.underline_thickness).max(1.0);
+        // From where painting puts it by itself.
+        let y = at.y + font.descent + thick / 2.0 - m.underline_offset;
+        let line = Decoration {
+            lines: DecorationLines::UNDERLINE,
+            ..*d
+        };
+        let none = std::iter::empty::<PositionedGlyph>();
+        let at = Point::new(at.x, y);
+        self.list
+            .text_run(id, font.size, d.color, at, long, none, Some(line));
+        let rest = [DecorationLines::OVERLINE, DecorationLines::LINE_THROUGH];
+        let rest = rest.into_iter().filter(|l| d.lines.contains(*l));
+        d.lines = rest.fold(DecorationLines::NONE, |a, b| a | b);
+    }
+
     /// Draws one of the lines of a decoration along letters that stand upright
-    /// or could. In Japanese and Korean it is on the right what is on the left
-    /// for others.
+    /// or could. An underline is on the left or on the `right`, where it is in
+    /// Japanese and Korean, and an overline on the other side.
     fn vertical_line(
         &mut self,
         font: &FontInfo,
@@ -1257,7 +1300,7 @@ impl<'a> Painter<'a> {
         long: f32,
         d: &Decoration,
         line: DecorationLines,
-        japanese: bool,
+        right: bool,
     ) {
         if !d.lines.contains(line) {
             return;
@@ -1267,9 +1310,9 @@ impl<'a> Painter<'a> {
         let over = (font.ascent + font.descent) / 2.0;
         // From the middle of the letters to the upper edge of the line.
         let (y, usual) = if line == DecorationLines::UNDERLINE {
-            (if japanese { -beside - thick } else { beside }, 0)
+            (if right { -beside - thick } else { beside }, 0)
         } else if line == DecorationLines::OVERLINE {
-            (if japanese { over } else { -over - thick }, 1)
+            (if right { over } else { -over - thick }, 1)
         } else {
             ((2.0 - thick / 2.0).round(), 2)
         };
@@ -1404,12 +1447,23 @@ impl<'a> Painter<'a> {
                         before = Some(' ');
                         continue;
                     }
-                    n => &rest[..n.unwrap_or(rest.len())],
+                    n => {
+                        let end = n.unwrap_or(rest.len());
+                        &rest[..if f.h == 0.0 {
+                            end
+                        } else {
+                            until_gap(rest, 0, end)
+                        }]
+                    }
+                };
+                let more = match f.h == 0.0 {
+                    true => 0.0,
+                    false => gaps(rest, 0, word.len()) as f32 * f.h,
                 };
                 rest = &rest[word.len()..];
                 before = word.chars().next_back();
                 let all = self.texts.shape(info, false, word, self.fonts);
-                let next = pen + wide(&all);
+                let next = pen + wide(&all) + more;
                 parts.push((std::mem::replace(&mut pen, next), all));
             }
         }
@@ -1452,7 +1506,7 @@ impl<'a> Painter<'a> {
     }
 
     /// Draws left-to-right text from the same pieces it was measured in (see
-    /// `words.rs`), with `extra` room at every space.
+    /// `words.rs`), with `extra` room at every one of its [`gaps`].
     fn line_of_words(
         &mut self,
         info: u32,
@@ -1489,8 +1543,15 @@ impl<'a> Painter<'a> {
                 continue;
             }
             let end = bytes[i..].iter().position(|b| *b == b' ');
-            let end = end.map_or(bytes.len(), |n| i + n);
+            let mut end = end.map_or(bytes.len(), |n| i + n);
+            if extra != 0.0 {
+                end = until_gap(text, i, end);
+            }
             let word = &text[i..end];
+            let more = match extra != 0.0 && !word.is_ascii() {
+                true => gaps(text, i, end) as f32 * extra,
+                false => 0.0,
+            };
             i = end;
             let new;
             let runs = match self.texts.known(info, false, word) {
@@ -1519,6 +1580,7 @@ impl<'a> Painter<'a> {
                     }
                 }));
             }
+            pen += more;
         }
         if let Some((id, size)) = font {
             let origin = Point::new(at.x + from, at.y);

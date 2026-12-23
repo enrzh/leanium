@@ -156,8 +156,7 @@ impl Painter<'_> {
         };
         for g in order.iter().flat_map(|r| &r.glyphs) {
             let at = (g.cluster as usize).min(text.len());
-            let space = text.as_bytes().get(at) == Some(&b' ');
-            let w = g.x_advance + if space { f.h } else { 0.0 };
+            let w = g.x_advance;
             match glyphs.last_mut() {
                 Some(l) if l.0 == at => l.1 += w,
                 _ => glyphs.push((at, w)),
@@ -170,6 +169,10 @@ impl Painter<'_> {
         let mut x = 0.0;
         for (at, w) in glyphs {
             let end = starts[starts.partition_point(|s| *s <= at).min(starts.len() - 1)];
+            let w = match f.h == 0.0 {
+                true => w,
+                false => w + crate::words::gaps(text, at, end) as f32 * f.h,
+            };
             // Several characters may share a glyph.
             let inside = text.get(at..end).unwrap_or("");
             let n = inside.chars().count().max(1) as f32;
