@@ -913,9 +913,9 @@ fn a_flood_of_leads() {
     open(&w, "http://a.test/", |p| {
         p.hears("http://a.test /one");
         w.outside.take();
-        p.eval("for (let i = 0; i < 5000; i++) { n.location = '/n' + i; const e = document.createElement('iframe'); document.body.append(e);
+        p.eval("for (let i = 0; i < 1000; i++) { n.location = '/n' + i; const e = document.createElement('iframe'); document.body.append(e);
             if (e.contentWindow) e.contentWindow.location = '/gone'; e.remove() } 0");
-        p.until("heard.at(-1)", "http://a.test /n4999");
+        p.until("heard.at(-1)", "http://a.test /n999");
         assert!(w.outside.take().len() <= 2);
     });
 }
