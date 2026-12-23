@@ -6,6 +6,8 @@
 //! offsets, stacking and `pointer-events` need no second implementation, and
 //! only the boxes around the point are looked at.
 
+use std::collections::HashMap;
+
 use lean_dom::{atoms, Document, NodeId};
 use lean_paint::{Affine, FontContext, Point, Rect};
 use lean_style::{ComputedStyle, Cursor, Overflow, PointerEvents, TextTransform, UserSelect};
@@ -254,6 +256,9 @@ impl LayoutResult {
             if at == NONE || at == 0 {
                 break doc.document_element()?;
             }
+            if let Some(top) = t.tops.iter().find(|t| t.behind == at) {
+                break top.node;
+            }
             let b = t.b(at);
             let n = NodeId::from_index(b.node as usize).filter(|_| b.node != 0);
             if let Some(n) = n.filter(|n| doc.is_element(*n)) {
@@ -327,7 +332,6 @@ impl LayoutResult {
         from: TextPosition,
         to: TextPosition,
     ) -> Vec<Rect> {
-        let t = &self.tree;
         let mut p = run(self, fonts, &View::of(Rect::new(0.0, 0.0, 0.0, 0.0)), None);
         // Text boxes in between, in document order.
         let mut out = Vec::new();
@@ -335,25 +339,49 @@ impl LayoutResult {
         let ordered = from.node == to.node && from.offset > to.offset;
         let (mut from, mut to) = if ordered { (to, from) } else { (from, to) };
         let mut inside = false;
+        let mut look = |id: u32| {
+            let node = self.tree.b(id).node;
+            let mut last = false;
+            if ends.contains(&node) {
+                if !inside && node != from.node.index() as u32 {
+                    std::mem::swap(&mut from, &mut to);
+                }
+                last = inside || from.node == to.node;
+                inside = true;
+            }
+            if inside {
+                self.selected(&mut p, doc, id, &from, &to, &mut out);
+            }
+            last
+        };
+        if self.tree.tops.is_empty() {
+            self.texts_until(look);
+            return out;
+        }
+        // The boxes of the top layer are not where their nodes are.
+        let mut texts: HashMap<u32, Vec<u32>> = HashMap::new();
+        self.texts_until(|id| {
+            texts.entry(self.tree.b(id).node).or_default().push(id);
+            false
+        });
+        for n in self.nodes(doc).descendants(doc.root()) {
+            let own = texts.get(&(n.index() as u32));
+            if own.into_iter().flatten().any(|id| look(*id)) {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Visits the text boxes of nodes in the order of the boxes until
+    /// `visit` returns true.
+    fn texts_until(&self, mut visit: impl FnMut(u32) -> bool) {
+        let t = &self.tree;
         let mut at = 0;
-        // The lines of this context were looked at up to here.
         while at != NONE {
             let b = *t.b(at);
-            if b.kind == Kind::Text && b.node != 0 {
-                let mut last = false;
-                if ends.contains(&b.node) {
-                    if !inside && b.node != from.node.index() as u32 {
-                        std::mem::swap(&mut from, &mut to);
-                    }
-                    last = inside || from.node == to.node;
-                    inside = true;
-                }
-                if inside {
-                    self.selected(&mut p, doc, at, &from, &to, &mut out);
-                }
-                if last {
-                    break;
-                }
+            if b.kind == Kind::Text && b.node != 0 && visit(at) {
+                break;
             }
             // The next box in document order.
             if b.kind != Kind::Text && b.first != NONE {
@@ -367,7 +395,6 @@ impl LayoutResult {
                 at = t.b(at).next;
             }
         }
-        out
     }
 
     /// The text of a text box in `Tree::text`.

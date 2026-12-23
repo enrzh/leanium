@@ -139,7 +139,7 @@ impl LayoutResult {
             images,
         };
         let mut keep = HashSet::new();
-        for &n in relevant {
+        for &n in relevant.iter().chain(styles.top_layer()) {
             let nodes = self.nodes(doc);
             keep.extend(nodes.ancestors(n).map(|n| n.index() as u32));
         }

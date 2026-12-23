@@ -138,7 +138,12 @@ impl Engine<'_> {
         let (t, bottom) = (i.top.resolve(area.h), i.bottom.resolve(area.h));
         let m = self.margins(id, area.w);
         let e = self.edges(id, area.w);
-        let (static_x, static_y) = (b.x - area.x, b.y - area.y);
+        // Boxes in the top layer were in no flow.
+        let overlay = st.layout.overlay && b.parent == 0;
+        let (static_x, static_y) = match overlay {
+            true => (0.0, 0.0),
+            false => (b.x - area.x, b.y - area.y),
+        };
         let cb = Cb {
             w: area.w,
             h: Some(area.h),
@@ -196,7 +201,10 @@ impl Engine<'_> {
         let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
         let h = self.layout_root(id, w, fixed, cb, true).h;
 
-        let (jx, jy) = self.static_alignment(id);
+        let (jx, jy) = match overlay {
+            true => (None, None),
+            false => self.static_alignment(id),
+        };
         let g = st.margin();
         let x = match (l, r) {
             (Some(l), Some(r)) => {

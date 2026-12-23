@@ -109,6 +109,8 @@ pub struct Part<'a> {
     pub parent: u32,
     /// The box is on a line.
     pub atomic: bool,
+    /// See [`raised`]. Those inside of the element are left out.
+    pub raised: &'a [NodeId],
     /// The numbers of list items.
     pub numbers: &'a HashMap<u32, i32>,
     /// What counters show, by place.
@@ -173,6 +175,8 @@ struct Frame {
     fence: usize,
     /// Next ordinal and step, for lists.
     list: Option<(i32, i32)>,
+    /// Not an element: between one in the top layer and the one around it.
+    raised: bool,
 }
 
 struct Counter {
@@ -244,6 +248,100 @@ struct Builder<'a> {
     spare: Vec<String>,
     root: u32,
     body: u32,
+    /// See [`raised`].
+    raised: Vec<NodeId>,
+    /// The boxes of those that were built already.
+    lifted: Vec<(NodeId, u32)>,
+    /// What was open around elements in the top layer that are open, and what
+    /// was the first box in the initial containing block.
+    stash: Vec<(Vec<Ctx>, u32)>,
+}
+
+/// The elements in the top layer that have a box there, topmost last. Others
+/// in the list are not rendered.
+pub fn raised(
+    nodes: Nodes,
+    map: &StyleMap,
+    images: &dyn ImageResolver,
+    skips: &crate::skip::Skips,
+) -> Vec<NodeId> {
+    let list = map.top_layer();
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let doc = nodes.doc;
+    let hides = |n: NodeId| {
+        let Some(st) = map.get(n) else { return true };
+        let display = st.layout.display;
+        let html = doc.is_html_element(n);
+        display == Display::None
+            || leaf_tag(doc.tag(n).unwrap_or(a::DIV), html)
+            || html && doc.tag(n) == Some(a::OBJECT) && images.element_image(doc, n).is_some()
+            || display != Display::Contents
+                && crate::skip::can_skip(box_kind(st))
+                && skips.skips(st, n.index() as u32)
+    };
+    let fits = |n: &NodeId| {
+        let shown = doc.is_alive(*n)
+            && doc.is_element(*n)
+            && map.get(*n).is_some_and(|s| {
+                s.layout.overlay && !matches!(s.layout.display, Display::None | Display::Contents)
+            });
+        let special = matches!(doc.tag(*n), Some(a::BODY | a::BR | a::WBR));
+        if !shown || special && doc.is_html_element(*n) || Some(*n) == doc.document_element() {
+            return false;
+        }
+        let mut last = None;
+        for up in nodes.ancestors(*n) {
+            if doc.is_element(up) && hides(up) {
+                return false;
+            }
+            last = Some(up);
+        }
+        last == Some(doc.root())
+    };
+    let mut out: Vec<NodeId> = Vec::new();
+    for n in list.iter().filter(|n| fits(n)) {
+        if !out.contains(n) {
+            out.push(*n);
+        }
+    }
+    out
+}
+
+/// The style of a box in the initial containing block without lines in it.
+pub fn page_style(styles: &mut Vec<Rc<ComputedStyle>>, derived: &mut Derived, style: u32) -> u32 {
+    match Turn::of(styles[style as usize].text.writing_mode) {
+        Turn::None => style,
+        _ => derive(styles, derived, style, MAPPED),
+    }
+}
+
+/// Makes the box for a `::backdrop` with this style. It is not linked.
+pub fn backdrop(tree: &mut Tree, styles: &[Rc<ComputedStyle>], style: u32) -> u32 {
+    let mut rec = BoxRec::new(Kind::Block, style, None);
+    rec.flags = flags_of(Kind::Block, &styles[style as usize]);
+    rec.parent = 0;
+    let id = push(&mut tree.boxes, rec);
+    let (x, y) = (f32::NAN, f32::NAN);
+    tree.abs.push(Abs { id, x, y });
+    id
+}
+
+/// Puts the boxes of the top layer behind the others.
+pub fn link_tops(tree: &mut Tree) {
+    let mut last = tree.b(0).first;
+    if last == NONE {
+        return;
+    }
+    for i in 0..tree.tops.len() {
+        let top = tree.tops[i];
+        for id in [top.behind, top.id].into_iter().filter(|id| *id != NONE) {
+            tree.m(last).next = id;
+            last = id;
+        }
+    }
+    tree.m(last).next = NONE;
 }
 
 impl<'a> Builder<'a> {
@@ -278,6 +376,9 @@ impl<'a> Builder<'a> {
             spare: Vec::new(),
             root: NONE,
             body: NONE,
+            raised: Vec::new(),
+            lifted: Vec::new(),
+            stash: Vec::new(),
         }
     }
 }
@@ -303,6 +404,7 @@ pub fn build_part(
     b.derived = std::mem::take(p.derived);
     b.known = std::mem::take(p.known);
     (b.root, b.body) = (p.root, p.body);
+    b.raised = p.raised.to_vec();
     let mut at = p.parent;
     while at != NONE {
         b.depth += 1;
@@ -334,6 +436,7 @@ pub fn build_part(
         flow: WritingMode::HorizontalTb,
         fence: 0,
         list: None,
+        raised: false,
     });
     b.element(node, deco);
     b.run(1);
@@ -358,6 +461,7 @@ pub fn build(
 ) -> Built {
     let mut b = Builder::new(doc, map, images);
     b.tree.skips = skips;
+    b.raised = raised(b.nodes, map, images, &b.tree.skips);
     b.styles = map.styles().to_vec();
     // Box 0 is the initial containing block.
     let mut initial = ComputedStyle::default();
@@ -388,6 +492,20 @@ pub fn build(
         b.close_ctx();
     }
     b.close_ctx();
+    for node in std::mem::take(&mut b.raised) {
+        let Some(&(_, id)) = b.lifted.iter().find(|l| l.0 == node) else {
+            continue;
+        };
+        let mut behind = NONE;
+        let st = map.backdrop(node);
+        if let Some(st) = st.filter(|s| s.layout.display != Display::None) {
+            let style = b.intern(st);
+            let style = page_style(&mut b.styles, &mut b.derived, style);
+            behind = backdrop(&mut b.tree, &b.styles, style);
+        }
+        b.tree.tops.push(Top { node, id, behind });
+    }
+    link_tops(&mut b.tree);
     b.shown.odd_quotes |= !b.quotes.is_empty();
     let mut images = HashMap::new();
     style_images(&b.styles, b.images, &mut images);
@@ -588,6 +706,13 @@ impl<'a> Builder<'a> {
     // ----- elements -----
 
     fn element(&mut self, node: NodeId, deco: u32) {
+        if !self.raised.is_empty() && self.raised.contains(&node) {
+            if !self.part {
+                self.lift(node);
+            } else if self.frames.len() > 1 {
+                return self.pass_by(node);
+            }
+        }
         let found = match self.part {
             true => self.map.get(node).map(|st| self.intern(st)),
             false => self.map.style_index(node),
@@ -620,7 +745,7 @@ impl<'a> Builder<'a> {
             );
         }
         if display == Display::Contents {
-            if self.leaf_tag(tag, html) {
+            if leaf_tag(tag, html) {
                 return;
             }
             if self.map.before(node).is_some() || self.map.after(node).is_some() {
@@ -746,6 +871,60 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// What comes next, an element in the top layer, has its box in the
+    /// initial containing block. Ends when this frame is closed.
+    fn lift(&mut self, node: NodeId) {
+        let BoxRec { first, style, .. } = *self.tree.b(0);
+        let mut ctx = Ctx::new(0, style, Kind::Block);
+        ctx.mode = Mode::Block;
+        self.tree.m(0).first = NONE;
+        let around = std::mem::replace(&mut self.ctx, vec![ctx]);
+        self.stash.push((around, first));
+        self.frames.push(Frame {
+            node,
+            child: None,
+            style,
+            deco: NONE,
+            ctx: false,
+            turned: 0,
+            flow: WritingMode::HorizontalTb,
+            fence: self.frames.last().map_or(0, |f| f.fence),
+            list: None,
+            raised: true,
+        });
+    }
+
+    /// The end of [`lift`](Self::lift); its frame is gone already.
+    fn lower(&mut self, node: NodeId) {
+        // What the element did to counters is seen by those after it.
+        let depth = self.frames.len();
+        for c in self.counters.iter_mut().rev() {
+            if c.depth <= depth {
+                break;
+            }
+            c.depth = depth;
+        }
+        let id = self.tree.b(0).first;
+        if let Some((ctx, first)) = self.stash.pop() {
+            self.ctx = ctx;
+            self.tree.m(0).first = first;
+        }
+        if id != NONE && self.tree.b(id).node as usize == node.index() {
+            self.lifted.push((node, id));
+        }
+    }
+
+    /// Leaves out an element, but not its number.
+    fn pass_by(&mut self, node: NodeId) {
+        let Some(st) = self.map.get(node) else { return };
+        let list = |f: &Frame| f.list.is_some();
+        if st.layout.display == Display::ListItem {
+            if let Some(i) = self.list_of_item().filter(|i| list(&self.frames[*i])) {
+                self.number(node, i);
+            }
+        }
+    }
+
     /// How lines run around what comes next.
     fn flow(&self) -> WritingMode {
         self.frames.last().map_or(self.flow, |f| f.flow)
@@ -840,6 +1019,7 @@ impl<'a> Builder<'a> {
             turned: 0,
             flow,
             list,
+            raised: false,
         });
         let map = self.map;
         if let Some(st) = map.before(node) {
@@ -861,6 +1041,10 @@ impl<'a> Builder<'a> {
     fn close_element(&mut self) {
         let Some(f) = self.frames.last() else { return };
         let (node, deco) = (f.node, f.deco);
+        if f.raised {
+            self.frames.pop();
+            return self.lower(node);
+        }
         let map = self.map;
         if let Some(st) = map.after(node) {
             self.generated(node, 1, st, deco);
@@ -885,28 +1069,6 @@ impl<'a> Builder<'a> {
         while self.counters.last().is_some_and(|c| c.depth > depth) {
             self.counters.pop();
         }
-    }
-
-    /// Elements without a box for their children.
-    fn leaf_tag(&self, tag: lean_dom::Atom, html: bool) -> bool {
-        !html && tag == a::SVG
-            || html
-                && matches!(
-                    tag,
-                    a::IMG
-                        | a::BR
-                        | a::WBR
-                        | a::INPUT
-                        | a::SELECT
-                        | a::TEXTAREA
-                        | a::CANVAS
-                        | a::VIDEO
-                        | a::AUDIO
-                        | a::IFRAME
-                        | a::EMBED
-                        | a::PROGRESS
-                        | a::METER
-                )
     }
 
     /// Replaced elements and form controls. Returns true if handled.
@@ -1928,29 +2090,46 @@ impl<'a> Builder<'a> {
         n
     }
 
+    /// The open element that counts an item: the list, or if it is further out
+    /// the parent.
+    fn list_of_item(&self) -> Option<usize> {
+        let mut n = self.frames.len();
+        if n > 0 && self.frames[n - 1].raised {
+            // The item itself is in the top layer.
+            n -= 1;
+        }
+        let near = (n.saturating_sub(8)..n).rev();
+        near.take_while(|&i| !self.frames[i].raised)
+            .find(|&i| self.frames[i].list.is_some())
+            .or(n.checked_sub(1))
+    }
+
+    /// The number of an item that the frame `i` counts.
+    fn number(&mut self, node: NodeId, i: usize) -> i32 {
+        let (next, step) = self.frames[i].list.unwrap_or((1, 1));
+        let given = self.numbers.and_then(|n| n.get(&(node.index() as u32)));
+        let value = given.copied().unwrap_or_else(|| {
+            self.doc
+                .attr(node, a::VALUE)
+                .filter(|_| self.doc.tag(node) == Some(a::LI))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(next)
+        });
+        self.frames[i].list = Some((value.saturating_add(step), step));
+        value
+    }
+
     /// The marker of a list item; `own` is the style of its `::marker`.
     fn marker(&mut self, node: NodeId, own: Option<&Rc<ComputedStyle>>, style: u32, deco: u32) {
-        let n = self.frames.len();
-        let owner = (n.saturating_sub(8)..n)
-            .rev()
-            .find(|&i| self.frames[i].list.is_some())
-            .or(n.checked_sub(1));
+        let owner = self.list_of_item();
         let mut value = 1;
         let t = self.styles[style as usize].text.clone();
         if let Some(i) = owner {
-            let (next, step) = self.frames[i].list.unwrap_or((1, 1));
             let given = self.numbers.and_then(|n| n.get(&(node.index() as u32)));
             // The list may be further out than what is built.
             self.entangled |=
                 self.part && given.is_none() && self.frames[i].list.is_none() && numbered(&t);
-            value = given.copied().unwrap_or_else(|| {
-                self.doc
-                    .attr(node, a::VALUE)
-                    .filter(|_| self.doc.tag(node) == Some(a::LI))
-                    .and_then(|v| v.trim().parse().ok())
-                    .unwrap_or(next)
-            });
-            self.frames[i].list = Some((value.saturating_add(step), step));
+            value = self.number(node, i);
         }
         let inside = t.list_style_position == ListStylePosition::Inside;
         let id = self.top().id;
@@ -2051,6 +2230,28 @@ impl<'a> Builder<'a> {
             baseline: 0.0,
         });
     }
+}
+
+/// Elements without a box for their children.
+fn leaf_tag(tag: lean_dom::Atom, html: bool) -> bool {
+    !html && tag == a::SVG
+        || html
+            && matches!(
+                tag,
+                a::IMG
+                    | a::BR
+                    | a::WBR
+                    | a::INPUT
+                    | a::SELECT
+                    | a::TEXTAREA
+                    | a::CANVAS
+                    | a::VIDEO
+                    | a::AUDIO
+                    | a::IFRAME
+                    | a::EMBED
+                    | a::PROGRESS
+                    | a::METER
+            )
 }
 
 /// Finds the pictures of backgrounds and masks.
@@ -2416,7 +2617,11 @@ pub fn ordinal(value: i32, kind: &ListStyleType) -> String {
 pub fn bullet(ascent: f32) -> (f32, f32, f32) {
     let a = ascent.round().clamp(1.0, 1e4) as i32;
     let off = a * 2 / 3;
-    (off as f32, ((off + 1) / 2) as f32, (a - 3 * (a - off) / 2) as f32)
+    (
+        off as f32,
+        ((off + 1) / 2) as f32,
+        (a - 3 * (a - off) / 2) as f32,
+    )
 }
 
 /// Makes such a shape from the background or border of an empty box.

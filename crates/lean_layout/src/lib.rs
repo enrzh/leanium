@@ -51,6 +51,8 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod text;
+#[cfg(test)]
+mod top_tests;
 mod turn;
 mod update;
 mod words;

@@ -309,6 +309,16 @@ pub struct Abs {
     pub y: f32,
 }
 
+/// An element in the top layer. Its box and the one for its `::backdrop` are
+/// children of the initial containing block, after everything else.
+#[derive(Clone, Copy, Debug)]
+pub struct Top {
+    pub node: NodeId,
+    pub id: u32,
+    /// `NONE` if there is no box for the backdrop.
+    pub behind: u32,
+}
+
 /// A box whose content can be scrolled, and the size of that content.
 #[derive(Clone, Copy, Debug)]
 pub struct Scroller {
@@ -372,6 +382,8 @@ pub struct Tree {
     /// one.
     pub loose: PageVec<u32>,
     pub skips: Skips,
+    /// The top layer, topmost last.
+    pub tops: Vec<Top>,
 }
 
 /// Appends and returns the position.
@@ -495,6 +507,7 @@ impl Tree {
             + bytes(&self.indexes)
             + bytes(&self.loose)
             + self.skips.memory()
+            + self.tops.capacity() * size_of::<Top>()
     }
 
     pub fn shrink(&mut self) {

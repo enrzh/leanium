@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use lean_dom::{Document, MutationKind, NodeId, ShadowRootInit, SlotAssignment};
 use lean_paint::{Command, DisplayList, Rect};
-use lean_style::StyleChange;
+use lean_style::{ElementState, ElementStates, StyleChange};
 
 use crate::boxes::{Kind, DEAD, NONE};
 use crate::tests::{fonts, raw, survives, Pictures};
@@ -418,6 +418,9 @@ struct Live {
     size: Size,
     /// Interrupts the layout, if there is one.
     stops: Option<Random>,
+    states: ElementStates,
+    /// Changes the top layer, if there is one.
+    raises: Option<Random>,
 }
 
 /// Effects on whole boxes. Only some seeds have them, so that the documents
@@ -479,12 +482,86 @@ impl Live {
             page,
             size: Size::new(800.0, 600.0),
             stops: None,
+            states: ElementStates::default(),
+            raises: None,
         }
+    }
+
+    /// Changes the top layer at random, or only what is not in the document
+    /// any more.
+    fn raise(&mut self) -> Vec<StyleChange> {
+        let Some(rng) = &mut self.raises else {
+            return Vec::new();
+        };
+        let doc = &mut self.doc;
+        let mut changes = Vec::new();
+        let state = |doc: &Document, n: NodeId| match doc.attr_by_name(n, "popover") {
+            Some(_) => ElementState::POPOVER_OPEN,
+            None => ElementState::MODAL,
+        };
+        let mut list: Vec<NodeId> = self.states.top_layer().to_vec();
+        list.retain(|n| doc.is_alive(*n) && doc.is_connected(*n));
+        for _ in 0..rng.below(3) {
+            match rng.below(6) {
+                0 | 1 if !list.is_empty() => {
+                    let n = list.remove(rng.below(list.len()));
+                    // Else it is one like any other element.
+                    if doc.attr_by_name(n, "open").is_some() && rng.below(3) > 0 {
+                        changes.push(StyleChange::attribute(doc, n, "open"));
+                        let _ = doc.remove_attr(n, "open");
+                    }
+                }
+                2 if !list.is_empty() => {
+                    let n = list.remove(rng.below(list.len()));
+                    list.push(n);
+                }
+                kind => {
+                    let mut all = vec![doc.root()];
+                    let mut next = 0;
+                    while let Some(&n) = all.get(next) {
+                        next += 1;
+                        all.extend(doc.children(n));
+                        all.extend(doc.shadow_root(n));
+                    }
+                    all.retain(|n| doc.is_element(*n));
+                    let mut node = all[rng.below(all.len())];
+                    if kind == 3 {
+                        let new = doc.create_element("dialog");
+                        let inside = doc.create_element(TAGS[rng.below(TAGS.len())]);
+                        let text = doc.create_text(WORDS[rng.below(WORDS.len())]);
+                        doc.append_child(inside, text).unwrap();
+                        doc.append_child(new, inside).unwrap();
+                        let style = PROPS[rng.below(PROPS.len())];
+                        doc.set_attr(new, "style", style).unwrap();
+                        let special = ["html", "head", "style"];
+                        if special.contains(&doc.tag_name(node).unwrap_or("")) {
+                            continue;
+                        }
+                        doc.set_attr(new, "open", "").unwrap();
+                        doc.append_child(node, new).unwrap();
+                        changes.push(StyleChange::inserted(new));
+                        node = new;
+                    } else if doc.attr_by_name(node, "popover").is_none() {
+                        changes.push(StyleChange::attribute(doc, node, "popover"));
+                        doc.set_attr(node, "popover", "").unwrap();
+                    }
+                    list.retain(|n| *n != node);
+                    list.push(node);
+                }
+            }
+        }
+        let list: Vec<_> = list.into_iter().map(|n| (n, state(doc, n))).collect();
+        changes.extend(self.states.set_top_layer(&list));
+        if std::env::var_os("TREES").is_some() {
+            println!("top layer {:?} {changes:?}", self.states.top_layer());
+        }
+        changes
     }
 
     /// Does `edit`, which returns what it changed.
     fn change(&mut self, edit: impl FnOnce(&mut Document) -> Vec<StyleChange>) -> Updated {
         let mut changes = edit(&mut self.doc);
+        changes.extend(self.raise());
         for m in self.doc.take_mutations() {
             changes.extend(match m.kind {
                 MutationKind::ShadowAttached => {
@@ -500,7 +577,7 @@ impl Live {
             self.scoped.collect(&self.doc, &cx, None);
         }
         self.scoped.update(&self.doc, &cx, &changes, None);
-        let cx = cx.with_shadow(&self.scoped);
+        let cx = cx.with_shadow(&self.scoped).with_states(&self.states);
         let done = self.styles.restyle(&self.doc, &cx, &self.sheets, &changes);
         let list = Change::list(&changes, &done);
         let (doc, styles) = (&self.doc, &self.styles);
@@ -539,7 +616,8 @@ impl Live {
     fn look(&mut self, y: f32, height: f32) {
         let near = Rect::new(0.0, y, self.size.width, height);
         let (doc, styles) = (&self.doc, &self.styles);
-        self.page.show_near(doc, styles, &fonts(), &Pictures, near, &[]);
+        self.page
+            .show_near(doc, styles, &fonts(), &Pictures, near, &[]);
     }
 
     /// Finishes a layout that was interrupted.
@@ -596,6 +674,22 @@ impl Live {
         }
         if (a.width - b.width).abs() > 0.1 || (a.height - b.height).abs() > 0.1 {
             return Some(format!("size {a:?}, want {b:?}{}", trees()));
+        }
+        let tops = |p: &LayoutResult| -> Vec<_> {
+            let of = |id: u32| p.tree.boxes.get(id as usize).map(|b| [b.x, b.y, b.w, b.h]);
+            let tops = p.tree.tops.iter();
+            tops.map(|t| (t.node, of(t.id), of(t.behind))).collect()
+        };
+        let near = |a: Option<[f32; 4]>, b: Option<[f32; 4]>| {
+            let near =
+                |a: [f32; 4], b: [f32; 4]| a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 0.1);
+            a.is_some() == b.is_some() && a.zip(b).is_none_or(|(a, b)| near(a, b))
+        };
+        let (got, want) = (tops(&self.page), tops(&fresh));
+        let same =
+            |(a, b): (&(_, _, _), &(_, _, _))| a.0 == b.0 && near(a.1, b.1) && near(a.2, b.2);
+        if got.len() != want.len() || !got.iter().zip(&want).all(same) {
+            return Some(format!("top layer {got:?}, want {want:?}{}", trees()));
         }
         // Hit testing and scrolling see the same page.
         let view = Rect::new(0.0, 0.0, b.width, b.height);
@@ -812,6 +906,11 @@ const FOUND_LATER: [u64; 39] = [
     80_001_122_533,
 ];
 
+/// For documents with a top layer.
+const BACKDROPS: &str = "<style>[style*=green]::backdrop{background:red;inset:10px} \
+    [style*=opacity]::backdrop{display:none} b::backdrop{position:absolute;border:3px solid} \
+    li:popover-open{display:list-item} [style*=float]{position:absolute}</style>";
+
 /// Rules that refer to the window, for some of those where it changes.
 fn sized(seed: u64) -> &'static str {
     if FOUND.contains(&seed) || FOUND_LATER.contains(&seed) {
@@ -889,10 +988,13 @@ fn random_updates(interrupted: bool) {
             } else {
                 ""
             };
+            let raises = seed % 4 == 2 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let mut live = Live::new(&format!(
-                "{doctype}{sheet}{counters}{}<body>{html}",
-                sized(seed)
+                "{doctype}{sheet}{counters}{}{}<body>{html}",
+                sized(seed),
+                if raises { BACKDROPS } else { "" }
             ));
+            live.raises = raises.then_some(Random(start ^ 0x7095));
             live.stops = interrupted.then_some(Random(start ^ 0x5709));
             for step in 0..8 {
                 let mut log = String::new();
@@ -1123,10 +1225,13 @@ fn shadow_updates_equal_full_layout() {
         let mut run = |html: &str, count: bool| {
             let mut rng = Random(start ^ 0xABCD);
             let mut sizer = Random(start ^ 0x1234);
+            let raises = seed % 3 == 1;
             let mut live = Live::new(&format!(
-                "<!DOCTYPE html>{counters}{}<body>{html}",
-                sized(seed)
+                "<!DOCTYPE html>{counters}{}{}<body>{html}",
+                sized(seed),
+                if raises { BACKDROPS } else { "" }
             ));
+            live.raises = raises.then_some(Random(start ^ 0x7095));
             if seed % 2 == 0 {
                 live.stops = Some(Random(start ^ 0x5709));
             }

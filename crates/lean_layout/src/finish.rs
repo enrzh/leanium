@@ -25,7 +25,8 @@ pub struct Canvas {
 /// Whether a box is the root of a stacking context.
 pub fn stacks(st: &ComputedStyle, item: bool) -> bool {
     let positioned = st.layout.position != Position::Static;
-    matches!(st.layout.position, Position::Fixed | Position::Sticky)
+    st.layout.overlay
+        || matches!(st.layout.position, Position::Fixed | Position::Sticky)
         || st.layout.z_index != ZIndex::Auto && (positioned || item)
         || st.is_isolated()
 }
@@ -216,10 +217,7 @@ pub fn end(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size, scroll: &
     let mut before = (0.0, 0.0);
     if first != NONE && t.b(0).kind == Kind::Flex {
         let b = *t.b(first);
-        let at = (
-            (viewport.width - b.w) / 2.0,
-            (viewport.height - b.h) / 2.0,
-        );
+        let at = ((viewport.width - b.w) / 2.0, (viewport.height - b.h) / 2.0);
         let mode = Turn::inside(&styles[b.style as usize]);
         if mode == Turn::RightLeft {
             left = clean(b.x - at.0 - scroll.0[0]);
@@ -231,6 +229,16 @@ pub fn end(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size, scroll: &
         before = (b.x - at.0, b.y - at.1);
         let k = t.m(first);
         (k.x, k.y) = (at.0 + left, at.1 + up);
+        // The initial containing block is there, too.
+        for i in 0..t.tops.len() {
+            let top = t.tops[i];
+            for id in [top.behind, top.id].into_iter().filter(|id| *id != NONE) {
+                let b = t.m(id);
+                if styles[b.style as usize].layout.position == Position::Absolute {
+                    (b.x, b.y) = (b.x + left, b.y + up);
+                }
+            }
+        }
         let up = up - before.1;
         if up != 0.0 {
             // These are relative to the first box, but for its own.
@@ -316,6 +324,8 @@ impl Walk {
                     t.sticky |= st.layout.position == Position::Sticky;
                     t.backdrop = t.backdrop.max(reach(&st.rare.backdrop_filter));
                     let z = match st.layout.z_index {
+                        // The top layer; the order in the tree does the rest.
+                        _ if st.layout.overlay && context == 0 => i32::MAX,
                         ZIndex::Index(z) if stacks(st, is_item(t, id)) => z,
                         _ => 0,
                     };
@@ -496,12 +506,11 @@ fn content_size(b: &BoxRec, st: &ComputedStyle, inside: &Reach) -> (f32, f32) {
 fn content_start(b: &BoxRec, st: &ComputedStyle, inside: &Reach) -> (f32, f32) {
     let m = Turn::around(st).back().concat(&Turn::inside(st).matrix());
     let v = &st.visual;
-    let along = |reach: f32, edge: f32, padding: &lean_style::LengthPercentage| {
-        match reach < edge - 0.5 {
+    let along =
+        |reach: f32, edge: f32, padding: &lean_style::LengthPercentage| match reach < edge - 0.5 {
             true => (reach - edge).max(-1e7) - padding.resolve(0.0),
             false => 0.0,
-        }
-    };
+        };
     let (mut x, mut y) = (0.0, 0.0);
     if b.w > 0.0 && m.a.min(m.c) < 0.0 {
         x = along(inside.0[0], v.border_left_width, &st.layout.padding_left);

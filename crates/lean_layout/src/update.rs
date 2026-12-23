@@ -154,7 +154,9 @@ impl Index {
     }
 
     /// Makes the boxes from `from` on known.
-    fn add(&mut self, t: &Tree, nodes: Nodes, from: usize) {
+    fn add(&mut self, t: &Tree, nodes: Nodes, tops: &[NodeId], from: usize) {
+        // Nothing around an element in the top layer has it inside.
+        let parent = |n: NodeId| nodes.parent(n).filter(|_| !tops.contains(&n));
         let boxes = t.boxes.iter().enumerate().skip(from);
         for (i, b) in boxes.filter(|(_, b)| b.node != 0) {
             let n = self.nodes.get_mut(b.node as usize);
@@ -164,13 +166,13 @@ impl Index {
             *n = i as u32;
             // Usually the parent was here just before. One without a box may
             // be known from earlier, but the one around it had a box then.
-            let mut up = NodeId::from_index(b.node as usize).and_then(|n| nodes.parent(n));
+            let mut up = NodeId::from_index(b.node as usize).and_then(parent);
             while let Some(p) = up {
                 match self.nodes.get_mut(p.index()) {
                     Some(n) if *n >= HOLLOW => *n = HOLLOW,
                     _ => break,
                 }
-                up = nodes.parent(p);
+                up = parent(p);
             }
         }
         for &n in &t.loose {
@@ -181,7 +183,7 @@ impl Index {
                     Some(n) if *n == NONE => *n = HOLLOW,
                     _ => break,
                 }
-                at = nodes.parent(n);
+                at = parent(n);
             }
         }
     }
@@ -202,7 +204,8 @@ impl Index {
             first_styles: r.styles.len(),
             first_lines: r.tree.lines.len() + r.tree.frags.len(),
         };
-        out.add(&r.tree, Nodes { doc, flat: r.flat }, 0);
+        let tops: Vec<NodeId> = r.tree.tops.iter().map(|t| t.node).collect();
+        out.add(&r.tree, Nodes { doc, flat: r.flat }, &tops, 0);
         out
     }
 }
@@ -211,6 +214,20 @@ impl Index {
 pub fn has_columns(st: &ComputedStyle) -> bool {
     st.rare.column_count.is_some() || st.rare.column_width.is_some()
 }
+
+/// Whether what an element in the top layer or something in it has to do with
+/// numbers or counters may matter outside, or cannot be told from inside.
+fn tells(st: &ComputedStyle, itself: bool) -> bool {
+    let item = st.layout.display == Display::ListItem;
+    let inside = st.text.list_style_position == lean_style::ListStylePosition::Inside;
+    item && (itself || inside && build::numbered(&st.text))
+        || build::counts(st)
+        || build::shows_counters(st)
+}
+
+/// Changes with how far in they are, and for what is gone the parent and the
+/// box it had.
+type Work = Vec<(usize, Option<(NodeId, u32)>, Change)>;
 
 /// Why a unit cannot be laid out alone.
 enum Stop {
@@ -277,6 +294,9 @@ pub struct Update<'a> {
     r: &'a mut LayoutResult,
     doc: &'a Document,
     nodes: Nodes<'a>,
+    /// The elements in the top layer, topmost last. For most purposes they are
+    /// not in any other element.
+    tops: Vec<NodeId>,
     map: &'a StyleMap,
     fonts: &'a FontContext,
     images: &'a dyn ImageResolver,
@@ -416,6 +436,7 @@ impl<'a> Update<'a> {
                 flat: r.flat,
             },
             r,
+            tops: Vec::new(),
             doc: all.doc,
             map: all.map,
             fonts: all.fonts,
@@ -520,6 +541,7 @@ impl<'a> Update<'a> {
                 work.push((0, Some((parent, id)), *c));
             }
         }
+        let (left, moved) = self.raise(changes, &mut work);
         // Nothing is known yet about nodes that are new here.
         for c in changes {
             let (Change::Inserted(node) | Change::Children(node)) = *c else {
@@ -549,6 +571,9 @@ impl<'a> Update<'a> {
         let mut paint = Vec::new();
         let vertical = self.r.tree.turns || self.map.styles().iter().any(is_vertical);
         for c in changes {
+            if matches!(c, Change::Style(n, _) if left.contains(n)) {
+                continue;
+            }
             if let (Change::Style(n, _), true) = (*c, vertical) {
                 // The styles of boxes there are not those of the elements.
                 if let Some(top) = self.outermost_vertical(n)? {
@@ -573,8 +598,8 @@ impl<'a> Update<'a> {
         }
         // Those that are closed now, too: what follows was nested in them.
         let odd = self.r.shown.odd_quotes;
-        self.count_again(&mut work);
-        if (odd || self.r.shown.odd_quotes) && !work.is_empty() {
+        self.count_again(&mut work, moved == Some(true));
+        if (odd || self.r.shown.odd_quotes) && (moved.is_some() || !work.is_empty()) {
             return Err("open quotes");
         }
         for w in work.iter_mut().filter(|_| vertical) {
@@ -603,7 +628,7 @@ impl<'a> Update<'a> {
                 | Change::Named(n)
                 | Change::Children(n) => n,
             };
-            w.0 = self.nodes.ancestors(n).count();
+            w.0 = self.ancestors(n).count();
         }
         work.sort_by_key(|w| w.0);
         for (_, gone, c) in work {
@@ -622,6 +647,7 @@ impl<'a> Update<'a> {
                 self.repaint(n, d)?;
             }
         }
+        self.settle_tops(moved.is_some())?;
         if self.out == Updated::Nothing {
             return Ok(());
         }
@@ -651,6 +677,193 @@ impl<'a> Update<'a> {
         r.complete(self.old != r.viewport);
     }
 
+    /// As in the boxes: those in the top layer are not in other elements.
+    #[inline]
+    fn parent(&self, n: NodeId) -> Option<NodeId> {
+        match !self.tops.is_empty() && self.tops.contains(&n) {
+            true => Some(self.doc.root()),
+            false => self.nodes.parent(n),
+        }
+    }
+
+    /// See [`parent`](Self::parent).
+    fn ancestors(&self, n: NodeId) -> impl Iterator<Item = NodeId> + use<'_, 'a> {
+        std::iter::successors(self.parent(n), |n| self.parent(*n))
+    }
+
+    /// Finds the elements in the top layer and takes the boxes away from those
+    /// that are not there any more, or must be built again. Those that will
+    /// get new boxes are `done`, see [`settle_tops`](Self::settle_tops).
+    /// Returns those that left it, and if any did or are new, whether numbers
+    /// and counters may be different.
+    fn raise(&mut self, changes: &[Change], work: &mut Work) -> (Vec<NodeId>, Option<bool>) {
+        self.tops = build::raised(self.nodes, self.map, self.images, &self.r.tree.skips);
+        let was = std::mem::take(&mut self.r.tree.tops);
+        let (mut left, mut moved) = (Vec::new(), None);
+        if self.tops.is_empty() && was.is_empty() {
+            return (left, moved);
+        }
+        let fresh: HashSet<NodeId> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Inserted(n) | Change::Children(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        let nodes = self.nodes;
+        let is_new = |n: NodeId| {
+            !fresh.is_empty() && nodes.ancestors(n).chain([n]).any(|n| fresh.contains(&n))
+        };
+        let mut kept = Vec::new();
+        for top in was {
+            let stays = self.tops.contains(&top.node);
+            if stays && !is_new(top.node) {
+                kept.push(top);
+                continue;
+            }
+            let counts = self.tells(top.id) || !self.r.shown.counting.is_empty();
+            moved = Some(moved == Some(true) || counts);
+            let gone = self.subtree(top.id);
+            let attached = self.doc.is_alive(top.node)
+                && nodes.ancestors(top.node).last() == Some(self.doc.root());
+            if !attached {
+                self.release(gone.iter().copied());
+            }
+            self.kill(&gone, usize::MAX);
+            if top.behind != NONE {
+                self.kill(&[top.behind], usize::MAX);
+            }
+            if stays {
+                continue;
+            }
+            left.push(top.node);
+            let st = self.map.get(top.node).filter(|_| attached);
+            let hidden = st.is_none_or(|s| s.layout.display == Display::None);
+            if !hidden && !is_new(top.node) {
+                work.push((0, None, Change::Inserted(top.node)));
+            }
+        }
+        for node in self.tops.clone() {
+            if kept.iter().any(|k| k.node == node) {
+                continue;
+            }
+            self.done.insert(node);
+            let mut counts = !self.r.shown.counting.is_empty();
+            for n in nodes.descendants(node).chain([node]) {
+                let own = [self.map.get(n), self.map.before(n), self.map.after(n)];
+                counts |= own.into_iter().flatten().any(|s| tells(s, n == node));
+            }
+            moved = Some(moved == Some(true) || counts);
+            let inserted = |c: &Change| *c == Change::Inserted(node);
+            if nodes.parent(node).is_some_and(is_new) || changes.iter().any(inserted) {
+                continue;
+            }
+            // It may have been shown where it is in the document.
+            let Some(parent) = nodes.parent(node) else {
+                continue;
+            };
+            let id = self.box_of(node);
+            if id != NONE {
+                for k in self.subtree(id) {
+                    let n = self.b(k).node as usize;
+                    if let Some(v) = self.index().nodes.get_mut(n).filter(|v| **v == k) {
+                        *v = NONE;
+                    }
+                }
+                let gone = Change::Removed { node, parent };
+                work.push((0, Some((parent, id)), gone));
+            } else if self.index().nodes.get(node.index()) == Some(&HOLLOW)
+                || work.iter().filter_map(|w| w.1).any(|(p, id)| {
+                    let up = nodes.ancestors(p).chain([p]);
+                    id != NONE && up.into_iter().any(|n| n == node)
+                })
+            {
+                work.push((0, None, Change::Content(parent)));
+            }
+        }
+        self.r.tree.tops = kept;
+        (left, moved)
+    }
+
+    /// Whether numbers or counters of others may depend on a box in the top
+    /// layer.
+    fn tells(&self, id: u32) -> bool {
+        let all = self.subtree(id);
+        all.into_iter().any(|k| tells(self.st(k), k == id))
+    }
+
+    /// Builds the boxes of the elements that are new in the top layer and puts
+    /// all of them in order.
+    fn settle_tops(&mut self, mut changed: bool) -> Result<(), Why> {
+        if self.tops.is_empty() && !changed {
+            return Ok(());
+        }
+        let mark = self.mark();
+        let was = std::mem::take(&mut self.r.tree.tops);
+        let mut now = Vec::with_capacity(self.tops.len());
+        for node in self.tops.clone() {
+            let mut id = self.box_of(node);
+            if id == NONE {
+                let (first, flags) = (self.b(0).first, self.b(0).flags);
+                let new = self.build_part(0, false, node);
+                let root = self.r.tree.m(0);
+                (root.first, root.flags) = (first, flags);
+                id = new.ok_or("not one box in the top layer")?;
+                changed = true;
+            }
+            let r = &mut *self.r;
+            let old = was.iter().find(|t| t.node == node).map(|t| t.behind);
+            let old = old.filter(|b| *b != NONE);
+            let st = self.map.backdrop(node);
+            let st = st.filter(|s| s.layout.display != Display::None);
+            let style = st.map(|st| {
+                let known = &mut r.index.get_or_insert_with(Default::default).styles;
+                let i = *known
+                    .entry(Rc::as_ptr(st) as usize)
+                    .or_insert_with(|| build::push_style(&mut r.styles, st.clone()));
+                build::page_style(&mut r.styles, &mut r.derived, i)
+            });
+            let styles = &r.styles;
+            let same = |a: u32, b: u32| a == b || styles[a as usize] == styles[b as usize];
+            let behind = match (old, style) {
+                (Some(old), Some(s)) if same(r.tree.b(old).style, s) => old,
+                (None, None) => NONE,
+                (old, style) => {
+                    let from = style.map_or(0, |s| s as usize);
+                    let new = style.map(|s| build::backdrop(&mut r.tree, &r.styles, s));
+                    build::style_images(&r.styles[from..], self.images, &mut r.images);
+                    if let Some(old) = old {
+                        self.kill(&[old], usize::MAX);
+                    }
+                    changed = true;
+                    new.unwrap_or(NONE)
+                }
+            };
+            now.push(Top { node, id, behind });
+        }
+        if changed {
+            self.r.tree.collapsed.truncate(mark.collapsed);
+            self.with_engine(|en| en.collapse_borders(mark.boxes as u32));
+            self.register(mark.boxes);
+            self.forget(0);
+            self.again = true;
+            self.out = self.out.max(Updated::Relaid);
+        }
+        let ids = |t: &Vec<Top>| t.iter().map(|t| t.node).collect::<Vec<_>>();
+        if ids(&was) != ids(&now) {
+            self.finish = true;
+            self.out = self.out.max(Updated::Repainted);
+        }
+        // Nothing but these comes after the root element's box.
+        let root = finish::root_box(&self.r.tree);
+        if root != NONE {
+            self.r.tree.m(root).next = NONE;
+        }
+        self.r.tree.tops = now;
+        build::link_tops(&mut self.r.tree);
+        Ok(())
+    }
+
     /// The outermost element around a node, or the node, whose lines are not
     /// horizontal. All of it is built at once.
     fn outermost_vertical(&self, node: NodeId) -> Result<Option<NodeId>, Why> {
@@ -660,11 +873,10 @@ impl<'a> Update<'a> {
             if self.map.get(n).is_some_and(is_vertical) {
                 out = Some(n);
             }
-            at = self.nodes.parent(n);
+            at = self.parent(n);
         }
         let page = |n: NodeId| {
-            Some(n) == self.doc.document_element()
-                || self.doc.tag(n) == Some(lean_dom::atoms::BODY)
+            Some(n) == self.doc.document_element() || self.doc.tag(n) == Some(lean_dom::atoms::BODY)
         };
         match out {
             Some(n) if page(n) => Err("vertical page"),
@@ -708,7 +920,7 @@ impl<'a> Update<'a> {
     /// Something was removed from `parent` that had no box itself. Finds the
     /// boxes that were inside of it and returns whether there are any.
     fn orphans(&mut self, parent: NodeId) -> bool {
-        let up = std::iter::once(parent).chain(self.nodes.ancestors(parent));
+        let up = std::iter::once(parent).chain(self.ancestors(parent));
         // Blocks inside of an inline box are next to its pieces.
         let around = |b: &u32| *b != NONE && self.b(*b).kind != Kind::Inline;
         let Some(top) = up.map(|n| self.box_of(n)).find(around) else {
@@ -788,9 +1000,7 @@ impl<'a> Update<'a> {
         (above, lost): &(HashSet<NodeId>, bool),
     ) -> bool {
         let counts = |s: &ComputedStyle| {
-            s.layout.display == Display::ListItem
-                || build::counts(s)
-                || build::shows_counters(s)
+            s.layout.display == Display::ListItem || build::counts(s) || build::shows_counters(s)
         };
         let boxes = |id: u32| {
             // Blocks inside of an inline box are next to its pieces.
@@ -861,12 +1071,14 @@ impl<'a> Update<'a> {
     /// Finds the numbers and counters that are different after changes to the
     /// structure, and adds their elements to the work.
     #[allow(clippy::type_complexity)]
-    fn count_again(&mut self, work: &mut Vec<(usize, Option<(NodeId, u32)>, Change)>) {
+    fn count_again(
+        &mut self,
+        work: &mut Vec<(usize, Option<(NodeId, u32)>, Change)>,
+        surely: bool,
+    ) {
         let counting = self.counting(work.iter().map(|w| &w.2));
-        if !work
-            .iter()
-            .any(|(_, gone, c)| self.may_count(gone, c, &counting))
-        {
+        let may = |w: &(_, _, _)| self.may_count(&w.1, &w.2, &counting);
+        if !surely && !work.iter().any(may) {
             return;
         }
         let shows = |s: &Rc<ComputedStyle>| {
@@ -911,8 +1123,7 @@ impl<'a> Update<'a> {
     /// The node is in an element that was just built.
     fn covered(&self, node: NodeId) -> bool {
         !self.done.is_empty()
-            && (self.done.contains(&node)
-                || self.nodes.ancestors(node).any(|n| self.done.contains(&n)))
+            && (self.done.contains(&node) || self.ancestors(node).any(|n| self.done.contains(&n)))
     }
 
     /// The node is in the document and in nothing with `display: none`, or
@@ -932,7 +1143,7 @@ impl<'a> Update<'a> {
                     return false;
                 }
             }
-            at = self.nodes.parent(n);
+            at = self.parent(n);
         }
         false
     }
@@ -1013,7 +1224,7 @@ impl<'a> Update<'a> {
 
     /// A node was inserted or has a very different style.
     fn element(&mut self, node: NodeId, new: bool) -> Result<(), Why> {
-        let Some(parent) = self.nodes.parent(node) else {
+        let Some(parent) = self.parent(node) else {
             return Ok(());
         };
         if self.covered(node) || !self.rendered(parent) {
@@ -1111,7 +1322,7 @@ impl<'a> Update<'a> {
                         // Never down, or this would not end.
                         let to = self
                             .node_of(to)
-                            .filter(|t| self.nodes.ancestors(n).any(|a| a == *t));
+                            .filter(|t| self.ancestors(n).any(|a| a == *t));
                         if let Some(t) = to {
                             n = t;
                             continue;
@@ -1119,7 +1330,7 @@ impl<'a> Update<'a> {
                     }
                 }
             }
-            n = self.nodes.parent(n).ok_or(why)?;
+            n = self.parent(n).ok_or(why)?;
         }
     }
 
@@ -1202,7 +1413,7 @@ impl<'a> Update<'a> {
             return false;
         }
         if b.parent == NONE || b.parent == 0 {
-            return false;
+            return self.node_of(id).is_some_and(|n| self.tops.contains(&n));
         }
         let p = self.b(b.parent);
         let collapse = || self.st(id).text.border_collapse == BorderCollapse::Collapse;
@@ -1301,7 +1512,7 @@ impl<'a> Update<'a> {
     /// The container and the box before a node without a box, if there are
     /// only blocks or items around it.
     fn gap(&self, node: NodeId) -> Option<(u32, u32)> {
-        let parent = self.nodes.parent(node)?;
+        let parent = self.parent(node)?;
         let p = self.box_of(parent);
         let items = self.holds_items(p);
         if !self.holds_blocks(p) && !items || self.is_fieldset(p) {
@@ -1335,7 +1546,7 @@ impl<'a> Update<'a> {
                     continue;
                 }
                 let id = self.box_of(k);
-                if id == NONE {
+                if id == NONE || self.tops.contains(&k) {
                     let st = self.map.get(k).filter(|_| self.doc.is_element(k));
                     if st.is_some_and(|s| s.layout.display == Display::Contents) {
                         return None;
@@ -1506,6 +1717,7 @@ impl<'a> Update<'a> {
             body: r.root.1,
             parent: p,
             atomic,
+            raised: &self.tops,
             numbers: &counts.numbers,
             texts: &counts.texts,
         };
@@ -1978,10 +2190,8 @@ impl<'a> Update<'a> {
                 stuck = false;
             } else if floats || d != 0.0 {
                 let margin = l.margin_bottom.resolve(0.0).unwrap_or(0.0);
-                stuck |= margin < 0.0
-                    || l.height != Dim::Auto
-                    || l.max_height != Dim::None
-                    || sized;
+                stuck |=
+                    margin < 0.0 || l.height != Dim::Auto || l.max_height != Dim::None || sized;
             }
             if d != 0.0 {
                 let t = &self.r.tree;
@@ -2194,7 +2404,7 @@ impl<'a> Update<'a> {
         let Some(index) = r.index.as_mut() else {
             return;
         };
-        index.add(&r.tree, self.nodes, from);
+        index.add(&r.tree, self.nodes, &self.tops, from);
     }
 
     fn place_absolute(&mut self, from: usize, mark: &Mark) {
