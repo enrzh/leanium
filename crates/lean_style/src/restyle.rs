@@ -213,9 +213,26 @@ fn damage(old: &ComputedStyle, new: &ComputedStyle) -> Option<Damage> {
         let d = match id {
             P::Cursor | P::SizeFromKeyword | P::PointerEvents | P::UserSelect => Damage::Invisible,
             // What this does to other values shows there.
-            P::Container | P::ContainerName => Damage::Invisible,
+            P::Container | P::ContainerName | P::Scroll => Damage::Invisible,
+            // Those who scroll ask for them when they do.
+            P::ScrollBehavior
+            | P::OverscrollBehaviorX
+            | P::OverscrollBehaviorY
+            | P::ScrollMarginTop
+            | P::ScrollMarginRight
+            | P::ScrollMarginBottom
+            | P::ScrollMarginLeft
+            | P::ScrollPaddingTop
+            | P::ScrollPaddingRight
+            | P::ScrollPaddingBottom
+            | P::ScrollPaddingLeft
+            | P::ScrollSnapType
+            | P::ScrollSnapAlign
+            | P::ScrollSnapStop => Damage::Invisible,
             P::Color
             | P::TextShadow
+            | P::TextUnderlinePosition
+            | P::ScrollbarColor
             | P::EmptyCells
             | P::Opacity
             | P::MixBlendMode

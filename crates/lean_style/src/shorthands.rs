@@ -91,6 +91,13 @@ shorthands! {
     Gap "gap" | "grid-gap" => [RowGap, ColumnGap, ColumnGapNormal];
     ColumnGap "column-gap" | "grid-column-gap" | "-webkit-column-gap" => [ColumnGap, ColumnGapNormal];
     Container "container" => [ContainerName, ContainerType];
+    OverscrollBehavior "overscroll-behavior" => [OverscrollBehaviorX, OverscrollBehaviorY];
+    ScrollMargin "scroll-margin" => [ScrollMarginTop, ScrollMarginRight, ScrollMarginBottom, ScrollMarginLeft];
+    ScrollMarginInline "scroll-margin-inline" => [ScrollMarginLeft, ScrollMarginRight];
+    ScrollMarginBlock "scroll-margin-block" => [ScrollMarginTop, ScrollMarginBottom];
+    ScrollPadding "scroll-padding" => [ScrollPaddingTop, ScrollPaddingRight, ScrollPaddingBottom, ScrollPaddingLeft];
+    ScrollPaddingInline "scroll-padding-inline" => [ScrollPaddingLeft, ScrollPaddingRight];
+    ScrollPaddingBlock "scroll-padding-block" => [ScrollPaddingTop, ScrollPaddingBottom];
     TextWrap "text-wrap" => [TextWrapMode, TextWrapStyle];
     WhiteSpace "white-space" => [WhiteSpace, TextWrapMode];
     PlaceContent "place-content" => [AlignContent, JustifyContent];
@@ -160,6 +167,16 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("border-end-start-radius", P::BorderBottomLeftRadius),
     ("overflow-inline", P::OverflowX),
     ("overflow-block", P::OverflowY),
+    ("overscroll-behavior-inline", P::OverscrollBehaviorX),
+    ("overscroll-behavior-block", P::OverscrollBehaviorY),
+    ("scroll-margin-inline-start", P::ScrollMarginLeft),
+    ("scroll-margin-inline-end", P::ScrollMarginRight),
+    ("scroll-margin-block-start", P::ScrollMarginTop),
+    ("scroll-margin-block-end", P::ScrollMarginBottom),
+    ("scroll-padding-inline-start", P::ScrollPaddingLeft),
+    ("scroll-padding-inline-end", P::ScrollPaddingRight),
+    ("scroll-padding-block-start", P::ScrollPaddingTop),
+    ("scroll-padding-block-end", P::ScrollPaddingBottom),
     ("contain-intrinsic-inline-size", P::ContainIntrinsicWidth),
     ("contain-intrinsic-block-size", P::ContainIntrinsicHeight),
     ("font-width", P::FontStretch),
@@ -175,6 +192,10 @@ const LOGICAL_SHORTHANDS: &[&str] = &[
     "padding-block",
     "inset-inline",
     "inset-block",
+    "scroll-margin-inline",
+    "scroll-margin-block",
+    "scroll-padding-inline",
+    "scroll-padding-block",
     "border-inline",
     "border-block",
     "border-inline-width",
@@ -282,6 +303,18 @@ const SIDES: &[[PropertyId; 4]] = &[
         P::BorderBottomColor,
         P::BorderLeftColor,
     ],
+    [
+        P::ScrollMarginTop,
+        P::ScrollMarginRight,
+        P::ScrollMarginBottom,
+        P::ScrollMarginLeft,
+    ],
+    [
+        P::ScrollPaddingTop,
+        P::ScrollPaddingRight,
+        P::ScrollPaddingBottom,
+        P::ScrollPaddingLeft,
+    ],
 ];
 const CORNERS: &[[PropertyId; 4]] = &[[
     P::BorderTopLeftRadius,
@@ -295,6 +328,7 @@ const AXES: &[[PropertyId; 2]] = &[
     [P::MaxWidth, P::MaxHeight],
     [P::OverflowX, P::OverflowY],
     [P::ContainIntrinsicWidth, P::ContainIntrinsicHeight],
+    [P::OverscrollBehaviorX, P::OverscrollBehaviorY],
 ];
 
 impl Value {
@@ -327,6 +361,9 @@ impl Value {
             MaxWidth | MaxHeight;
             OverflowX | OverflowY;
             ContainIntrinsicWidth | ContainIntrinsicHeight;
+            OverscrollBehaviorX | OverscrollBehaviorY;
+            ScrollMarginTop | ScrollMarginRight | ScrollMarginBottom | ScrollMarginLeft;
+            ScrollPaddingTop | ScrollPaddingRight | ScrollPaddingBottom | ScrollPaddingLeft;
         }
     }
 }
@@ -526,7 +563,14 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
     match s {
         S::All => err(),
         // One to four values: top, right, bottom, left.
-        S::Margin | S::Padding | S::Inset | S::BorderWidth | S::BorderStyle | S::BorderColor => {
+        S::Margin
+        | S::Padding
+        | S::Inset
+        | S::ScrollMargin
+        | S::ScrollPadding
+        | S::BorderWidth
+        | S::BorderStyle
+        | S::BorderColor => {
             // Each side has its own `Value` variant, so parse per side,
             // rereading the source for the values that are repeated.
             let state = i.state();
@@ -569,6 +613,11 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         | S::BorderBlockStyle
         | S::BorderBlockColor
         | S::Overflow
+        | S::OverscrollBehavior
+        | S::ScrollMarginInline
+        | S::ScrollMarginBlock
+        | S::ScrollPaddingInline
+        | S::ScrollPaddingBlock
         | S::PlaceContent
         | S::PlaceItems
         | S::PlaceSelf => {

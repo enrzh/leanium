@@ -280,6 +280,28 @@ keywords! {
         Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate",
         BidiOverride = "bidi-override", IsolateOverride = "isolate-override", Plaintext = "plaintext",
     }
+    /// `scroll-behavior`.
+    ScrollBehavior { Auto = "auto", Smooth = "smooth", }
+    /// `overscroll-behavior-x`, `overscroll-behavior-y`.
+    OverscrollBehavior { Auto = "auto", Contain = "contain", None = "none", }
+    /// The axes of `scroll-snap-type`; `None` is no snapping.
+    SnapAxis { None = "none", X = "x", Y = "y", Block = "block", Inline = "inline", Both = "both", }
+    /// One axis of `scroll-snap-align`.
+    SnapEdge { None = "none", Start = "start", End = "end", Center = "center", }
+    /// `scroll-snap-stop`.
+    SnapStop { Normal = "normal", Always = "always", }
+    /// `scrollbar-width`.
+    ScrollbarWidth { Auto = "auto", Thin = "thin", None = "none", }
+    /// `scrollbar-gutter`.
+    ScrollbarGutter { Auto = "auto", Stable = "stable", BothEdges = "stable both-edges", }
+    /// `text-underline-position`. `Left` and `Right` are the sides of
+    /// vertical lines; on horizontal ones they are `Auto`, and the values with
+    /// `Under` are `Under`.
+    UnderlinePosition {
+        Auto = "auto", FromFont = "from-font", Under = "under", Left = "left", Right = "right",
+        UnderLeft = "under left", UnderRight = "under right",
+        FromFontLeft = "from-font left", FromFontRight = "from-font right",
+    }
     /// `column-span`.
     ColumnSpan { None = "none", All = "all", }
     /// `container-type`.
@@ -770,7 +792,7 @@ pub enum Quotes {
     /// `none`: no marks.
     None,
     /// Opening and closing marks, outermost first; never empty.
-    Pairs(Rc<[(Rc<str>, Rc<str>)]>),
+    Pairs(Rc<Box<[(Rc<str>, Rc<str>)]>>),
 }
 
 /// Direction of a linear gradient.
@@ -964,6 +986,24 @@ pub struct ClipRect {
     pub right: LengthOrAuto,
     pub bottom: LengthOrAuto,
     pub left: LengthOrAuto,
+}
+
+/// `scroll-snap-type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SnapType {
+    /// Where there is snapping.
+    pub axis: SnapAxis,
+    /// `mandatory`; else `proximity`.
+    pub mandatory: bool,
+}
+
+/// `scroll-snap-align`. The axes are those of the scrolled box around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SnapAlign {
+    /// Across the lines.
+    pub block: SnapEdge,
+    /// Along the lines.
+    pub inline: SnapEdge,
 }
 
 /// `container-name`. Rare, so it is only a pointer.
@@ -1181,7 +1221,9 @@ hash_fields!(
     TextDecorationLine,
     CounterChange,
     GridAutoFlow,
-    GridLine
+    GridLine,
+    SnapType,
+    SnapAlign
 );
 
 macro_rules! struct_fields {
@@ -1197,6 +1239,24 @@ struct_fields! {
     Shadow { x, y, blur, spread, color, inset }
     AspectRatio { auto, ratio }
     ClipRect { top, right, bottom, left }
+}
+
+impl Field for Rc<ClipRect> {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        (**self).feed(h)
+    }
+    fn heap(&self) -> usize {
+        16 + size_of::<ClipRect>() + (**self).heap()
+    }
+}
+
+impl Field for Rc<[Color; 2]> {
+    fn feed<H: Hasher>(&self, h: &mut H) {
+        self.hash(h)
+    }
+    fn heap(&self) -> usize {
+        16 + size_of::<[Color; 2]>()
+    }
 }
 
 impl Field for Rc<ClipPath> {

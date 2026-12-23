@@ -260,6 +260,8 @@ macro_rules! keyword_parsers {
 }
 keyword_parsers! {
     position: Position, float: Float, clear: Clear, box_sizing: BoxSizing, overflow: Overflow,
+    scroll_behavior: ScrollBehavior, overscroll_behavior: OverscrollBehavior, snap_stop: SnapStop,
+    snap_axis: SnapAxis, snap_edge: SnapEdge, scrollbar_width: ScrollbarWidth,
     table_layout: TableLayout, border_style: BorderStyle, font_variant_caps: FontVariantCaps,
     text_transform: TextTransform, white_space: WhiteSpace, word_break: WordBreak,
     overflow_wrap: OverflowWrap, hyphens: Hyphens, list_style_position: ListStylePosition,
@@ -777,7 +779,7 @@ pub(crate) fn corner_radius(input: &mut Parser, cx: &Cx) -> Res<CornerRadius> {
     Ok(CornerRadius { x, y })
 }
 
-pub(crate) fn clip_rect(input: &mut Parser, cx: &Cx) -> Res<Option<ClipRect>> {
+pub(crate) fn clip_rect(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<ClipRect>>> {
     if try_word(input, "auto") {
         return Ok(None);
     }
@@ -790,12 +792,12 @@ pub(crate) fn clip_rect(input: &mut Parser, cx: &Cx) -> Res<Option<ClipRect>> {
             }
             Ok(v)
         };
-        Ok(Some(ClipRect {
+        Ok(Some(Rc::new(ClipRect {
             top: side(false)?,
             right: side(false)?,
             bottom: side(false)?,
             left: side(true)?,
-        }))
+        })))
     })
 }
 
@@ -2059,6 +2061,67 @@ pub(crate) fn auto_color(input: &mut Parser, cx: &Cx) -> Res<Option<Color>> {
     color(input, cx).map(Some)
 }
 
+pub(crate) fn scrollbar_color(input: &mut Parser, cx: &Cx) -> Res<Option<Rc<[Color; 2]>>> {
+    if try_word(input, "auto") {
+        return Ok(None);
+    }
+    Ok(Some(Rc::new([color(input, cx)?, color(input, cx)?])))
+}
+
+pub(crate) fn scrollbar_gutter(input: &mut Parser, _: &Cx) -> Res<ScrollbarGutter> {
+    let before = try_word(input, "both-edges");
+    let v = ident(input, ScrollbarGutter::from_keyword)?;
+    match before || v != ScrollbarGutter::Auto && try_word(input, "both-edges") {
+        true if v == ScrollbarGutter::Auto => err(),
+        true => Ok(ScrollbarGutter::BothEdges),
+        false => Ok(v),
+    }
+}
+
+/// `auto | [ from-font | under ] || [ left | right ]`.
+pub(crate) fn underline_position(input: &mut Parser, _: &Cx) -> Res<UnderlinePosition> {
+    use UnderlinePosition::*;
+    let (mut place, mut side) = (None, None);
+    for _ in 0..2 {
+        match try_ident(input, UnderlinePosition::from_keyword) {
+            Some(Auto) if place.is_none() && side.is_none() => return Ok(Auto),
+            Some(v @ (FromFont | Under)) if place.is_none() => place = Some(v),
+            Some(v @ (Left | Right)) if side.is_none() => side = Some(v),
+            None if place.is_some() || side.is_some() => break,
+            _ => return err(),
+        }
+    }
+    Ok(match (place, side) {
+        (Some(Under), Some(Left)) => UnderLeft,
+        (Some(Under), Some(_)) => UnderRight,
+        (Some(_), Some(Left)) => FromFontLeft,
+        (Some(_), Some(_)) => FromFontRight,
+        (v, None) | (None, v) => v.unwrap_or(Auto),
+    })
+}
+
+pub(crate) fn scroll_padding(input: &mut Parser, cx: &Cx) -> Res<LengthOrAuto> {
+    if try_word(input, "auto") {
+        return Ok(LengthOrAuto::Auto);
+    }
+    positive(input, cx).map(LengthOrAuto::Length)
+}
+
+pub(crate) fn snap_type(input: &mut Parser, cx: &Cx) -> Res<SnapType> {
+    let axis = snap_axis(input, cx)?;
+    let mandatory = axis != SnapAxis::None && try_word(input, "mandatory");
+    if axis != SnapAxis::None && !mandatory {
+        try_word(input, "proximity");
+    }
+    Ok(SnapType { axis, mandatory })
+}
+
+pub(crate) fn snap_align(input: &mut Parser, cx: &Cx) -> Res<SnapAlign> {
+    let block = snap_edge(input, cx)?;
+    let inline = input.try_parse(|i| snap_edge(i, cx)).unwrap_or(block);
+    Ok(SnapAlign { block, inline })
+}
+
 /// `none` or names; stops in front of anything else.
 pub(crate) fn container_name(input: &mut Parser, _: &Cx) -> Res<ContainerNames> {
     if try_word(input, "none") {
@@ -2095,7 +2158,7 @@ pub(crate) fn quotes(input: &mut Parser, _: &Cx) -> Res<Quotes> {
     }
     match pairs.is_empty() {
         true => err(),
-        false => Ok(Quotes::Pairs(pairs.into())),
+        false => Ok(Quotes::Pairs(Rc::new(pairs.into()))),
     }
 }
 

@@ -16,7 +16,38 @@ macro_rules! longhands {
         $group:ident: $Group:ident, inherited = $inherited:literal {
             $( $(#[$fm:meta])* $css:literal $field:ident: $ty:ty = $init:expr, $Id:ident, $parse:expr; )*
         }
-    )*) => {
+    )*
+        // A group that is only a pointer in another one until it is used.
+        ; $(#[$nm:meta])*
+        $nested:ident: $Nested:ident in $outer:ident {
+            $( $(#[$nfm:meta])* $ncss:literal $nfield:ident: $nty:ty = $ninit:expr, $NId:ident, $nparse:expr; )*
+        }
+    ) => {
+        $(#[$nm])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $Nested { $( $(#[$nfm])* #[doc = concat!("\n\nCSS: `", $ncss, "`.")] pub $nfield: $nty, )* }
+
+        impl $Nested {
+            /// The initial values.
+            const INITIAL: &'static $Nested = &$Nested { $($nfield: $ninit,)* };
+        }
+
+        impl Default for $Nested {
+            fn default() -> Self { $Nested::INITIAL.clone() }
+        }
+
+        impl Field for Rc<$Nested> {
+            fn feed<H: Hasher>(&self, h: &mut H) { $(self.$nfield.feed(h);)* }
+            fn heap(&self) -> usize { 16 + size_of::<$Nested>() $(+ self.$nfield.heap())* }
+        }
+
+        impl ComputedStyle {
+            #[doc = concat!("The values of [`", stringify!($Nested), "`].")]
+            pub fn $nested(&self) -> &$Nested {
+                self.$outer.$nested.as_deref().unwrap_or($Nested::INITIAL)
+            }
+        }
+
         $(
             $(#[$gm])*
             #[derive(Clone, Debug, PartialEq)]
@@ -36,35 +67,38 @@ macro_rules! longhands {
         #[allow(missing_docs)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
-        pub enum PropertyId { $($($Id,)*)* }
+        pub enum PropertyId { $($($Id,)*)* $($NId,)* }
 
         impl PropertyId {
             /// Every longhand.
-            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)*];
+            pub const ALL: &'static [PropertyId] = &[$($(PropertyId::$Id,)*)* $(PropertyId::$NId,)*];
 
             /// The CSS name.
             pub fn name(self) -> &'static str {
-                match self { $($(PropertyId::$Id => $css,)*)* }
+                match self { $($(PropertyId::$Id => $css,)*)* $(PropertyId::$NId => $ncss,)* }
             }
 
             /// Whether the property inherits by default.
             pub fn inherited(self) -> bool {
-                match self { $($(PropertyId::$Id => $inherited,)*)* }
+                match self { $($(PropertyId::$Id => $inherited,)*)* $(PropertyId::$NId => false,)* }
             }
         }
 
         /// A computed value of one longhand.
         #[derive(Clone, Debug, PartialEq)]
-        pub(crate) enum Value { $($($Id($ty),)*)* }
+        pub(crate) enum Value { $($($Id($ty),)*)* $($NId($nty),)* }
 
         impl Value {
             pub fn id(&self) -> PropertyId {
-                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* }
+                match self { $($(Value::$Id(_) => PropertyId::$Id,)*)* $(Value::$NId(_) => PropertyId::$NId,)* }
             }
         }
 
         pub(crate) fn parse_longhand(id: PropertyId, input: &mut Parser, cx: &Cx) -> Res<Value> {
-            match id { $($(PropertyId::$Id => $parse(input, cx).map(Value::$Id),)*)* }
+            match id {
+                $($(PropertyId::$Id => $parse(input, cx).map(Value::$Id),)*)*
+                $(PropertyId::$NId => $nparse(input, cx).map(Value::$NId),)*
+            }
         }
 
         impl ComputedStyle {
@@ -73,22 +107,37 @@ macro_rules! longhands {
                 $(if !Rc::ptr_eq(&self.$group, &other.$group) {
                     $(if self.$group.$field != other.$group.$field { f(PropertyId::$Id) })*
                 })*
+                if self.$outer.$nested != other.$outer.$nested {
+                    let (a, b) = (self.$nested(), other.$nested());
+                    $(if a.$nfield != b.$nfield { f(PropertyId::$NId) })*
+                }
             }
 
             /// Sets a longhand; leaves a group shared if nothing changes.
             pub(crate) fn set(&mut self, value: &Value) {
-                match value { $($(Value::$Id(v) => {
-                    if self.$group.$field != *v { Rc::make_mut(&mut self.$group).$field = v.clone(); }
-                })*)* }
+                match value {
+                    $($(Value::$Id(v) => {
+                        if self.$group.$field != *v { Rc::make_mut(&mut self.$group).$field = v.clone(); }
+                    })*)*
+                    $(Value::$NId(v) => {
+                        if self.$nested().$nfield != *v {
+                            let own = Rc::make_mut(&mut self.$outer).$nested.get_or_insert_default();
+                            Rc::make_mut(own).$nfield = v.clone();
+                        }
+                    })*
+                }
             }
 
             /// Copies a longhand from another style.
             pub(crate) fn copy(&mut self, id: PropertyId, from: &ComputedStyle) {
-                match id { $($(PropertyId::$Id => {
-                    if self.$group.$field != from.$group.$field {
-                        Rc::make_mut(&mut self.$group).$field = from.$group.$field.clone();
-                    }
-                })*)* }
+                match id {
+                    $($(PropertyId::$Id => {
+                        if self.$group.$field != from.$group.$field {
+                            Rc::make_mut(&mut self.$group).$field = from.$group.$field.clone();
+                        }
+                    })*)*
+                    $(PropertyId::$NId => self.set(&Value::$NId(from.$nested().$nfield.clone())),)*
+                }
             }
         }
     };
@@ -166,6 +215,10 @@ longhands! {
         "image-rendering" image_rendering: ImageRendering = ImageRendering::Auto, ImageRendering, p::image_rendering;
         /// Colour of checked and filled form controls; `None` is `auto`.
         "accent-color" accent_color: Option<Color> = None, AccentColor, p::auto_color;
+        /// Colours of the thumb and the track of scrollbars; `None` is `auto`.
+        "scrollbar-color" scrollbar_color: Option<Rc<[Color; 2]>> = None, ScrollbarColor, p::scrollbar_color;
+        /// Where underlines go.
+        "text-underline-position" text_underline_position: UnderlinePosition = UnderlinePosition::Auto, TextUnderlinePosition, p::underline_position;
         /// Whether the element can be hit by the pointer.
         "pointer-events" pointer_events: PointerEvents = PointerEvents::Auto, PointerEvents, p::pointer_events;
         /// Whether its text can be selected.
@@ -487,9 +540,50 @@ longhands! {
         /// Where replaced content sits in its box.
         "object-position" object_position: Position2D = CENTER, ObjectPosition, p::position_2d;
         /// Clip rectangle of absolutely positioned boxes.
-        "clip" clip: Option<ClipRect> = None, Clip, p::clip_rect;
+        "clip" clip: Option<Rc<ClipRect>> = None, Clip, p::clip_rect;
         /// Native look of form controls.
         "appearance" appearance: Appearance = Appearance::None, Appearance, p::appearance;
+        /// What [`ComputedStyle::scroll`] gives, if any of it was set.
+        "-lean-scroll" scroll: Option<Rc<ScrollStyle>> = None, Scroll, internal;
+    }
+
+    ;
+    /// How a box is scrolled, and how its place counts for boxes around it
+    /// that are. See [`ComputedStyle::scroll`].
+    scroll: ScrollStyle in rare {
+        /// Whether scrolling by scripts and links takes time.
+        "scroll-behavior" scroll_behavior: ScrollBehavior = ScrollBehavior::Auto, ScrollBehavior, p::scroll_behavior;
+        /// What happens at the left and right end.
+        "overscroll-behavior-x" overscroll_behavior_x: OverscrollBehavior = OverscrollBehavior::Auto, OverscrollBehaviorX, p::overscroll_behavior;
+        /// What happens at the top and bottom end.
+        "overscroll-behavior-y" overscroll_behavior_y: OverscrollBehavior = OverscrollBehavior::Auto, OverscrollBehaviorY, p::overscroll_behavior;
+        /// Room to keep around the box when it is scrolled to, in px.
+        "scroll-margin-top" scroll_margin_top: f32 = 0.0, ScrollMarginTop, p::length;
+        /// See the top.
+        "scroll-margin-right" scroll_margin_right: f32 = 0.0, ScrollMarginRight, p::length;
+        /// See the top.
+        "scroll-margin-bottom" scroll_margin_bottom: f32 = 0.0, ScrollMarginBottom, p::length;
+        /// See the top.
+        "scroll-margin-left" scroll_margin_left: f32 = 0.0, ScrollMarginLeft, p::length;
+        /// The part of the scrolled area that does not count as seen;
+        /// percentages refer to its height.
+        "scroll-padding-top" scroll_padding_top: LengthOrAuto = LengthOrAuto::Auto, ScrollPaddingTop, p::scroll_padding;
+        /// The same; percentages refer to its width.
+        "scroll-padding-right" scroll_padding_right: LengthOrAuto = LengthOrAuto::Auto, ScrollPaddingRight, p::scroll_padding;
+        /// See the top.
+        "scroll-padding-bottom" scroll_padding_bottom: LengthOrAuto = LengthOrAuto::Auto, ScrollPaddingBottom, p::scroll_padding;
+        /// See the right.
+        "scroll-padding-left" scroll_padding_left: LengthOrAuto = LengthOrAuto::Auto, ScrollPaddingLeft, p::scroll_padding;
+        /// Whether and how strictly scrolling ends at boxes inside.
+        "scroll-snap-type" scroll_snap_type: SnapType = SnapType { axis: SnapAxis::None, mandatory: false }, ScrollSnapType, p::snap_type;
+        /// Which edges of the box scrolling ends at.
+        "scroll-snap-align" scroll_snap_align: SnapAlign = SnapAlign { block: SnapEdge::None, inline: SnapEdge::None }, ScrollSnapAlign, p::snap_align;
+        /// Whether scrolling may pass the box.
+        "scroll-snap-stop" scroll_snap_stop: SnapStop = SnapStop::Normal, ScrollSnapStop, p::snap_stop;
+        /// How wide scrollbars are.
+        "scrollbar-width" scrollbar_width: ScrollbarWidth = ScrollbarWidth::Auto, ScrollbarWidth, p::scrollbar_width;
+        /// Whether there is room for a scrollbar that is not needed.
+        "scrollbar-gutter" scrollbar_gutter: ScrollbarGutter = ScrollbarGutter::Auto, ScrollbarGutter, p::scrollbar_gutter;
     }
 }
 

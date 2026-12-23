@@ -55,7 +55,9 @@ pub use dropped::DroppedCss;
 pub use engine::{compute_styles, compute_styles_with};
 pub use map::{StyleMap, StyleMemory};
 pub use media::MediaQueryList;
-pub use properties::{BoxStyle, ComputedStyle, PropertyId, RareStyle, TextStyle, VisualStyle};
+pub use properties::{
+    BoxStyle, ComputedStyle, PropertyId, RareStyle, ScrollStyle, TextStyle, VisualStyle,
+};
 pub use restyle::{Damage, RestyleResult, StyleChange};
 pub use scoped::{Adopted, ScopedSheets};
 pub use state::{ElementState, ElementStates};

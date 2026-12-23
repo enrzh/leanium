@@ -104,6 +104,109 @@ fn style_record_is_small() {
     );
 }
 
+// ----- scrolling -----
+
+#[test]
+fn scrolling() {
+    let s = inline("");
+    assert!(s.rare.scroll.is_none());
+    assert_eq!(*s.scroll(), ScrollStyle::default());
+    let s = inline(
+        "scroll-behavior: smooth; overscroll-behavior: contain none; scroll-snap-type: both mandatory; \
+         scroll-snap-align: start center; scroll-snap-stop: always; scroll-margin: 1px 2px 3px; \
+         scroll-padding: 10% auto 4px; scrollbar-width: thin; scrollbar-gutter: stable both-edges",
+    );
+    let v = s.scroll();
+    assert_eq!(v.scroll_behavior, ScrollBehavior::Smooth);
+    assert_eq!(v.overscroll_behavior_x, OverscrollBehavior::Contain);
+    assert_eq!(v.overscroll_behavior_y, OverscrollBehavior::None);
+    assert_eq!(
+        v.scroll_snap_type,
+        SnapType {
+            axis: SnapAxis::Both,
+            mandatory: true
+        }
+    );
+    assert_eq!(v.scroll_snap_align.block, SnapEdge::Start);
+    assert_eq!(v.scroll_snap_align.inline, SnapEdge::Center);
+    assert_eq!(v.scroll_snap_stop, SnapStop::Always);
+    assert_eq!(
+        [
+            v.scroll_margin_top,
+            v.scroll_margin_right,
+            v.scroll_margin_bottom,
+            v.scroll_margin_left
+        ],
+        [1.0, 2.0, 3.0, 2.0]
+    );
+    assert_eq!(
+        v.scroll_padding_top,
+        LengthOrAuto::Length(LengthPercentage::Percent(0.1))
+    );
+    assert_eq!(v.scroll_padding_left, LengthOrAuto::Auto);
+    assert_eq!(v.scroll_padding_bottom, px(4.0));
+    assert_eq!(v.scrollbar_width, ScrollbarWidth::Thin);
+    assert_eq!(v.scrollbar_gutter, ScrollbarGutter::BothEdges);
+
+    let s = inline("scroll-snap-type: y; scroll-snap-align: end; scroll-padding: -1px");
+    let v = s.scroll();
+    assert_eq!(v.scroll_snap_type.axis, SnapAxis::Y);
+    assert!(!v.scroll_snap_type.mandatory);
+    assert_eq!(v.scroll_snap_align.inline, SnapEdge::End);
+    assert_eq!(v.scroll_padding_top, LengthOrAuto::Auto);
+
+    let s = inline(
+        "direction: rtl; scroll-margin-inline-start: 5px; scroll-padding-inline: 6px 7px; \
+         writing-mode: vertical-rl; overscroll-behavior-inline: none; scroll-margin-block-start: 8px",
+    );
+    let v = s.scroll();
+    assert_eq!((v.scroll_margin_bottom, v.scroll_margin_right), (5.0, 8.0));
+    assert_eq!(v.scroll_padding_bottom, px(6.0));
+    assert_eq!(v.scroll_padding_top, px(7.0));
+    assert_eq!(v.overscroll_behavior_y, OverscrollBehavior::None);
+
+    for bad in [
+        "scroll-snap-type: none mandatory",
+        "scroll-snap-type: mandatory",
+        "scrollbar-gutter: both-edges",
+        "scrollbar-gutter: auto both-edges",
+        "scrollbar-gutter: both-edges auto",
+        "scroll-margin: 5%",
+        "scrollbar-width: 5px",
+    ] {
+        assert!(inline(bad).rare.scroll.is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn scrollbar_colors_and_underlines_inherit() {
+    let doc = lean_dom::parse_html(
+        b"<div style='scrollbar-color: red currentcolor; text-underline-position: left under'><p>",
+        None,
+    );
+    let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+    let p = doc
+        .descendants(doc.root())
+        .find(|n| doc.tag_name(*n) == Some("p"));
+    let s = map.get(p.unwrap()).unwrap();
+    let colors = s.text.scrollbar_color.as_deref();
+    assert_eq!(colors, Some(&[Color::Rgba(RED), Color::Current]));
+    assert_eq!(s.text.text_underline_position, UnderlinePosition::UnderLeft);
+    for (css, want) in [
+        ("under", UnderlinePosition::Under),
+        ("right", UnderlinePosition::Right),
+        ("right from-font", UnderlinePosition::FromFontRight),
+        ("auto", UnderlinePosition::Auto),
+        ("auto left", UnderlinePosition::Auto),
+        ("left right", UnderlinePosition::Auto),
+        ("under under", UnderlinePosition::Auto),
+    ] {
+        let s = inline(&format!("text-underline-position: {css}"));
+        assert_eq!(s.text.text_underline_position, want, "{css}");
+    }
+    assert_eq!(inline("scrollbar-color: red").text.scrollbar_color, None);
+}
+
 // ----- user-agent defaults -----
 
 #[test]
