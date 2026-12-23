@@ -33,7 +33,7 @@ fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             collect(&path, out);
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "js")) {
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("rs" | "js" | "html")) {
             out.push(path);
         }
     }

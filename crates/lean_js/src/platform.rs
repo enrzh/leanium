@@ -51,7 +51,11 @@ pub(crate) fn ensure_initialized(mode: JsMode, stack_size: Option<usize>) -> Res
         // Otherwise V8 compiles the functions on the stack again to tell the
         // lines of an error. With large functions, as libraries have, one
         // error that a page catches took 3 ms. The lines take 1% of its heap.
-        v8::V8::set_flags_from_string("--no-enable-lazy-source-positions");
+        // The prelude in a snapshot goes without: its functions are small, and
+        // hardly anyone asks for their lines.
+        if !crate::snapshot::is_made() {
+            v8::V8::set_flags_from_string("--no-enable-lazy-source-positions");
+        }
         // What a closed page leaves behind goes back to the system at once. V8
         // would keep it for other isolates, and only ever clean up when one of
         // them is told of memory pressure.

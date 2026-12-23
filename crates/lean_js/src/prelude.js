@@ -301,6 +301,22 @@
   const isRoot = (target) => target === window || target === document || target === document.body
     || target === document.documentElement;
 
+  // The attribute for a type. Always the same string object, one that V8 has
+  // in its table of names, as native code finds those without reading them.
+  const onNames = create(null);
+  let onCount = 0;
+  const onName = (type) => {
+    const known = onNames[type];
+    if (known !== undefined) return known;
+    const [name] = ownKeys({ ['on' + type]: 0 });
+    if (onCount < 200) {
+      onCount++;
+      onNames[type] = name;
+    }
+    return name;
+  };
+  const { getAttribute } = Element.prototype;
+
   const handlerOf = (target, type) => handlers.get(target)?.[type];
   const setHandler = (target, type, value, source) => {
     let all = handlers.get(target);
@@ -324,10 +340,10 @@
   // The attribute behind a handler, or null.
   const handlerSource = (target, type) => {
     if (target === window) {
-      return windowEvents.has(type) ? document.body?.getAttribute('on' + type) ?? null : null;
+      return windowEvents.has(type) ? document.body?.getAttribute(onName(type)) ?? null : null;
     }
     if (!(target instanceof Element)) return null;
-    const source = target.getAttribute('on' + type);
+    const source = target.getAttribute(onName(type));
     return source !== null && windowEvents.has(type) && target === document.body ? null : source;
   };
   // Compiles an `onclick="..."` attribute that is new or has changed.
@@ -356,9 +372,17 @@
 
   // How many listeners have thrown.
   let thrown = 0;
-  const invoke = (event, target, type, capture, I) => {
-    if (!capture) syncHandler(target, type);
-    const list = registry.get(target)?.[type];
+  // `on` is the attribute for the type if the target is a node or the window.
+  const invoke = (event, target, type, capture, I, on) => {
+    let list = registry.get(target)?.[type];
+    if (!capture) {
+      // Most targets on the way have neither listeners nor the attribute.
+      if (list === undefined && on !== null
+        && (target === window ? !windowEvents.has(type)
+          : target.nodeType !== 1 || apply(getAttribute, target, [on]) === null)) return;
+      syncHandler(target, type);
+      list = registry.get(target)?.[type];
+    }
     if (list === undefined) return;
     // `list` is replaced, never changed, by add and remove.
     for (let i = 0; i < list.length; i++) {
@@ -391,12 +415,14 @@
   // `around` is the way to the root for a target that is no node but has one.
   const dispatch = (target, event, trusted, I = internals, around = undefined) => {
     const type = event.type;
-    let nodes = native.eventPath(target, 'on' + type);
+    const name = onName(type);
+    let nodes = native.eventPath(target, name);
     if (nodes === false) {
       nodes = dispatchAround(target, event, trusted, I);
       if (typeof nodes === 'boolean') return nodes;
     }
     const path = nodes ?? around ?? [target];
+    const on = nodes === undefined ? null : name;
     // The window sees every event of the document except `load`.
     if (nodes !== undefined && type !== 'load') {
       const last = nodes[nodes.length - 1];
@@ -411,16 +437,16 @@
     window.event = event;
     for (let i = path.length - 1; i > 0 && !I.stopped(event); i--) {
       I.at(event, path[i], 1);
-      invoke(event, path[i], type, true, I);
+      invoke(event, path[i], type, true, I, on);
     }
     for (let i = 0; i < path.length && !I.stopped(event); i++) {
       if (i > 0 && !event.bubbles) break;
       I.at(event, path[i], i ? 3 : 2);
       if (i === 0) {
-        invoke(event, target, type, true, I);
+        invoke(event, target, type, true, I, on);
         if (I.stoppedNow(event)) break;
       }
-      invoke(event, path[i], type, false, I);
+      invoke(event, path[i], type, false, I, on);
     }
     window.event = outer;
     return I.end(event);
@@ -431,7 +457,7 @@
   const dispatchAround = (target, event, trusted, I) => {
     const type = event.type;
     const related = I.field(event, 'relatedTarget') ?? null;
-    const found = native.composedEvent(target, 'on' + type, event.composed, related);
+    const found = native.composedEvent(target, onName(type), event.composed, related);
     if (found === null) return !event.defaultPrevented;
     if (found[0] === target) return found;
     const [nodes, targets, relateds, atTarget, clear] = found;
@@ -452,7 +478,7 @@
         if (!capture && !atTarget[i] && !event.bubbles) continue;
         I.at(event, nodes[i], atTarget[i] ? 2 : capture ? 1 : 3);
         I.seen(event, targets[i], relateds[i]);
-        invoke(event, nodes[i], type, capture, I);
+        invoke(event, nodes[i], type, capture, I, null);
       }
     }
     window.event = outer;

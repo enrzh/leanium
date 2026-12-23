@@ -188,9 +188,14 @@ pub fn staleness(mode: JsMode) -> Staleness {
     }
 }
 
+/// Whether this thread is making a snapshot.
+pub(crate) fn is_made() -> bool {
+    REHEARSAL.with(|r| r.borrow().is_some())
+}
+
 /// The snapshot to start an isolate from, if one is current.
 pub(crate) fn blob(mode: JsMode) -> Option<v8::StartupData> {
-    if !enabled() || staleness(mode) != Staleness::Current {
+    if !enabled() || is_made() || staleness(mode) != Staleness::Current {
         return None;
     }
     // The list of native callbacks must be the one the snapshot was made with.
@@ -208,14 +213,127 @@ pub(crate) fn hooks_key<'s>(scope: &v8::PinScope<'s, '_, ()>) -> v8::Local<'s, v
 
 // ----- making one -----
 
+/// The steps of making a snapshot that concern the prelude.
+#[derive(Clone)]
+enum Rehearsal {
+    /// The prelude runs from its source, and its script is kept.
+    Running,
+    /// The bytecode of the prelude after the rehearsal.
+    Done(Rc<[u8]>),
+}
+
+thread_local! {
+    static REHEARSAL: RefCell<Option<Rehearsal>> = const { RefCell::new(None) };
+    static SCRIPT: RefCell<Option<v8::Global<v8::UnboundScript>>> = const { RefCell::new(None) };
+}
+
+/// Compiles the prelude, while a snapshot is made with the bytecode of the
+/// functions that the rehearsal has called.
+pub(crate) fn compile_prelude<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: v8::Local<'s, v8::String>,
+    origin: &v8::ScriptOrigin<'s>,
+) -> Option<v8::Local<'s, v8::Script>> {
+    use v8::script_compiler::{compile, CachedData, CompileOptions, NoCacheReason, Source};
+    let step = REHEARSAL.with(|r| r.borrow().clone());
+    match step {
+        None => v8::Script::compile(scope, source, Some(origin)),
+        Some(Rehearsal::Running) => {
+            let script = v8::Script::compile(scope, source, Some(origin))?;
+            let unbound = script.get_unbound_script(scope);
+            let unbound = v8::Global::new(scope, unbound);
+            // Only that of the page, not those of its workers and frames.
+            SCRIPT.with(|s| s.borrow_mut().get_or_insert(unbound).clone());
+            Some(script)
+        }
+        Some(Rehearsal::Done(bytes)) => {
+            // While a snapshot is made, V8's parser puts names where all
+            // isolates share them, but the cache does not. It uses the names
+            // that it finds, so they are made before. Another name for the
+            // script keeps V8 from taking this one.
+            let name = v8::String::new(scope, "lean_js:names")?;
+            let other = v8::ScriptOrigin::new(
+                scope, name.into(), 0, 0, false, -1, None, false, false, false, None,
+            );
+            let mut names = Source::new(source, Some(&other));
+            let how = CompileOptions::EagerCompile;
+            compile(scope, &mut names, how, NoCacheReason::NoReason)?;
+            let data = CachedData::new(&bytes);
+            let mut source = Source::new_with_cached_data(source, Some(origin), data);
+            let how = CompileOptions::ConsumeCodeCache;
+            let script = compile(scope, &mut source, how, NoCacheReason::NoReason)?;
+            let used = source.get_cached_data().is_some_and(|c| !c.rejected());
+            used.then_some(script)
+        }
+    }
+}
+
+/// Answers what the rehearsal asks.
+struct Stage;
+
+impl crate::JsHost for Stage {
+    fn log(&mut self, _: crate::LogLevel, _: &str) {}
+    fn observes_layout(&mut self) -> bool {
+        true
+    }
+    fn element_layout(
+        &mut self,
+        _: &crate::DomView,
+        _: lean_dom::NodeId,
+    ) -> Option<crate::ElementLayout> {
+        Some(crate::ElementLayout::default())
+    }
+}
+
+/// Runs a page that does what most pages with scripts do, and returns the
+/// bytecode of the prelude then. V8 compiles functions when they are first
+/// called and forgets their bytecode when they have not been for a while.
+/// With the common ones in the snapshot no page has to compile them again.
+fn rehearse(mode: JsMode) -> Result<Rc<[u8]>, JsError> {
+    let page = include_bytes!("rehearsal.html");
+    let document = lean_dom::parse_html(page, None);
+    let config = crate::JsConfig {
+        mode,
+        ..Default::default()
+    };
+    let mut js = crate::JsRuntime::new(config, Box::new(Stage), document, "https://example.com/")?;
+    let result = js.eval(include_str!("rehearsal.js"), "about:rehearsal")?;
+    if result != crate::JsValue::Bool(true) {
+        return Err(JsError::new(JsErrorKind::Config, "the rehearsal did not get to its end"));
+    }
+    js.fire_load();
+    js.run_until_idle(std::time::Duration::from_millis(100));
+    js.run_animation_frame();
+    js.deliver_layout();
+    js.with_scope(|scope| {
+        let script = SCRIPT.with(|s| s.borrow_mut().take())?;
+        v8::scope!(let scope, scope);
+        let cache = v8::Local::new(scope, script).create_code_cache()?;
+        Some(Rc::from(&cache[..]))
+    })
+    .ok_or_else(|| JsError::new(JsErrorKind::Config, "V8 made no code cache of the prelude"))
+}
+
 /// Builds the snapshot file for `mode`, in this process. Its V8 flags are
 /// those of the mode, so run one process per mode.
 pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
     use crate::runtime;
 
     let failed = |what: &str| JsError::new(JsErrorKind::Config, format!("snapshot: {what}"));
+    let next = |step| REHEARSAL.with(|r| *r.borrow_mut() = step);
+    // Also if this fails half-way.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REHEARSAL.with(|r| r.borrow_mut().take());
+            SCRIPT.with(|s| s.borrow_mut().take());
+        }
+    }
+    let reset = Reset;
+    next(Some(Rehearsal::Running));
     platform::ensure_initialized(mode, None)?;
     let refs = references();
+    next(Some(Rehearsal::Done(rehearse(mode)?)));
     let refused = Arc::new(AtomicBool::new(false));
     let params = v8::CreateParams::default()
         .array_buffer_allocator(ffi::limited_allocator(64 << 20, refused.clone()));
@@ -303,6 +421,7 @@ pub fn build(mode: JsMode) -> Result<Vec<u8>, JsError> {
         drop(context);
     }
     drop(shared);
+    drop(reset);
     let blob = isolate
         .create_blob(v8::FunctionCodeHandling::Keep)
         .ok_or_else(|| failed("V8 made no snapshot"))?;

@@ -1789,7 +1789,7 @@ pub(crate) fn new_context(
                 false,
                 None,
             );
-            v8::Script::compile(tc, source, Some(&origin))?.run(tc)
+            crate::snapshot::compile_prelude(tc, source, &origin)?.run(tc)
         })
         .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
         .and_then(|f| f.call(tc, window.into(), &[native.into(), window.into()]));

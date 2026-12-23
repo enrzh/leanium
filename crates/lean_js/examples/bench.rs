@@ -4,13 +4,13 @@
 //!
 //! Every configuration runs in a process of its own, because V8's flags are
 //! process-wide and so that memory numbers do not mix. Run with
-//! `one <jit|jitless> <default|small> <startup|micro|dom> [rounds]` for a
-//! single one, or with `html` for a page that runs the suites in a browser.
+//! `one <jit|jitless> <default|small> <startup|micro|dom|framed> [rounds]` for a
+//! single one (`framed` is `dom` in a page with a frame that has script), or with `html` for a page that runs the suites in a browser.
 
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use lean_js::{ConsoleHost, JsConfig, JsHost, JsMode, JsRuntime, LogLevel, WorkerRequest};
+use lean_js::{ConsoleHost, FrameId, FrameInit, JsConfig, JsHost, JsMode, JsRuntime, LogLevel, WorkerRequest};
 
 const MICRO: &[(&str, &str)] = &[
     (
@@ -325,8 +325,25 @@ fn memory(config: JsConfig) {
     }
 }
 
+/// Gives the page a frame of the same origin in which script runs, so that
+/// native functions have to find out which document they are about.
+fn add_frame(js: &mut JsRuntime) {
+    let element = js.with_document_mut(|doc| {
+        let element = doc.create_element("iframe");
+        let body = doc.descendants(doc.root()).find(|&n| doc.tag_name(n) == Some("body"));
+        doc.append_child(body.expect("body"), element).expect("room");
+        element
+    });
+    let doc = lean_dom::parse_html(b"<p>inside", None);
+    let init = FrameInit::new(Box::new(ConsoleHost), doc, "https://example.com/inside");
+    let id = js.create_frame(FrameId::MAIN, element, init).expect("frame");
+    js.in_frame(id, |js| js.eval("document.body.id = 'inside'", "bench").map(drop))
+        .expect("frame")
+        .expect("script");
+}
+
 /// Runs each script `rounds` times in fresh runtimes and prints the best.
-fn suite(config: JsConfig, cases: &[(&str, &str)], rounds: usize) {
+fn suite(config: JsConfig, cases: &[(&str, &str)], rounds: usize, framed: bool) {
     // `BENCH_ONLY=a,b` keeps the cases whose name contains one of the texts, for
     // profiling one of them; cases that need earlier ones then fail.
     let only = std::env::var("BENCH_ONLY").ok();
@@ -345,6 +362,9 @@ fn suite(config: JsConfig, cases: &[(&str, &str)], rounds: usize) {
     for _ in 0..rounds {
         drop(last.take());
         let mut js = new_runtime(config.clone());
+        if framed {
+            add_frame(&mut js);
+        }
         values.clear();
         for (i, (name, source)) in cases.iter().enumerate() {
             // A block keeps `const` out of the global scope; `var` survives.
@@ -437,12 +457,13 @@ fn main() {
         let config = config(mode, heap);
         match what {
             "startup" => startup(config),
-            "micro" => suite(config, MICRO, rounds),
-            "frameworks" => suite(config, FRAMEWORK, rounds),
-            "natives" => suite(config, NATIVES, rounds),
+            "micro" => suite(config, MICRO, rounds, false),
+            "frameworks" => suite(config, FRAMEWORK, rounds, false),
+            "natives" => suite(config, NATIVES, rounds, false),
+            "framed" => suite(config, DOM, rounds, true),
             "memory" => memory(config),
             "workers" => workers(config),
-            _ => suite(config, DOM, rounds),
+            _ => suite(config, DOM, rounds, false),
         }
         return;
     }

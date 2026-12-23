@@ -750,6 +750,35 @@ fn may_touch(scope: &mut v8::PinScope, here: &Rc<Shared>, there: &Rc<Shared>) ->
     false
 }
 
+/// Whether script of the current document is running.
+fn is_home(scope: &v8::PinScope) -> bool {
+    let context = ffi::shared(scope).context.borrow();
+    context
+        .as_ref()
+        .is_some_and(|c| *c == scope.get_current_context())
+}
+
+/// Whether a node or a collection belongs to the current document. `None` if
+/// the value is neither.
+fn is_own(scope: &v8::PinScope, value: v8::Local<v8::Value>) -> Option<bool> {
+    let mut object = v8::Local::<v8::Object>::try_from(value).ok()?;
+    if ffi::is_collection(object) {
+        let root = object.get_internal_field(scope, crate::collections::FIELDS - 1)?;
+        let root = v8::Local::<v8::Value>::try_from(root).ok()?;
+        let root = v8::Local::<v8::Object>::try_from(root).ok()?;
+        // Else the node has moved, see `owner`.
+        if !ffi::is_wrapper(root) || ffi::field(object, 0) != ffi::field(root, 0) {
+            return Some(false);
+        }
+        object = root;
+    } else if !ffi::is_wrapper(object) {
+        return None;
+    }
+    let node = ffi::wrapper_node(object)?;
+    let state = ffi::shared(scope).state.try_borrow();
+    Some(state.is_ok_and(|s| s.wrappers.get(node).is_some_and(|w| w.is(object))))
+}
+
 /// Calls a native function with the state and the context of the document it
 /// is about: that of the receiver or of the first argument if they are nodes,
 /// else that of the function.
@@ -760,6 +789,17 @@ pub(crate) fn routed<'s>(
     rv: Ret<'s>,
     callback: &dyn for<'a, 'b, 'c> Fn(Scope<'a, 'b, 'c>, Args<'b>, Ret<'b>),
 ) {
+    // Script is nearly always about its own document, or none: then there is
+    // nothing to switch.
+    let own = |scope: &v8::PinScope| {
+        is_own(scope, args.this().into())
+            .or_else(|| is_own(scope, args.get(0)))
+            .unwrap_or(true)
+    };
+    if is_home(scope) && own(scope) {
+        callback(scope, args, rv);
+        return crate::html::complete(scope);
+    }
     let Some((frames, home)) = here(scope) else {
         return;
     };
@@ -782,6 +822,9 @@ pub(crate) fn about<'s, 'i, R>(
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
 ) -> R {
     if !ffi::shared(scope).multi.get() {
+        return f(scope);
+    }
+    if is_home(scope) && is_own(scope, holder.into()) == Some(true) {
         return f(scope);
     }
     let Some((frames, home)) = here(scope) else {
