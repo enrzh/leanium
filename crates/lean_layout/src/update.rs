@@ -2137,8 +2137,6 @@ impl Update<'_> {
                 || chain.outside
                 || chain.absorbed.is_some_and(|x| !hides(x))
                 || chain.grown.iter().any(|g| t.b(g.0).extra & SPILLS != 0)
-                // What sticks out of a lower box may do so further out, too.
-                || chain.grown.iter().any(|g| g.1 < 0.0 && t.b(g.0).has(OVERFLOWS))
             {
                 return false;
             }
@@ -2225,9 +2223,12 @@ impl Update<'_> {
         }
         // What did not reach out of a box before may do so when it is lower.
         let mut fine = NONE;
-        for &(x, d) in &chain.grown {
+        for (i, &(x, d)) in chain.grown.iter().enumerate() {
             if d < 0.0 {
-                if self.sticks_out(x, fine) {
+                let Some(paint) = self.room(x, &chain.grown[i + 1..]) else {
+                    return false;
+                };
+                if self.sticks_out(x, paint, fine) {
                     return false;
                 }
                 fine = x;
@@ -2247,9 +2248,30 @@ impl Update<'_> {
         true
     }
 
-    /// Whether something in a box may reach below it. Nothing reaches out of
-    /// `fine`, which is known already.
-    fn sticks_out(&mut self, x: u32, fine: u32) -> bool {
+    /// How far down paint may reach in a box without anything new to note: to
+    /// its end, or if it is known that something reaches out, to the end of
+    /// those `around` that do not know. `None` if that is hard to tell.
+    fn room(&self, x: u32, around: &[(u32, f32)]) -> Option<f32> {
+        if !self.b(x).has(OVERFLOWS) {
+            return Some(self.b(x).h);
+        }
+        let (mut room, mut at, mut y) = (f32::INFINITY, x, 0.0);
+        for &(o, _) in around {
+            if self.b(at).parent != o {
+                return None;
+            }
+            y += self.b(at).y;
+            if !self.b(o).has(OVERFLOWS) {
+                room = room.min(self.b(o).h - y);
+            }
+            at = o;
+        }
+        Some(room)
+    }
+
+    /// Whether something in a box may reach below it, and paint below `paint`.
+    /// Nothing reaches out of `fine`, which is known already.
+    fn sticks_out(&mut self, x: u32, paint: f32, fine: u32) -> bool {
         let t = &self.r.tree;
         let b = *t.b(x);
         if b.extra & INDEXED != 0 {
@@ -2272,20 +2294,18 @@ impl Update<'_> {
             return near.len() > 4
                 || near
                     .into_iter()
-                    .any(|(from, stop)| self.kids_stick_out(x, from, stop, fine, 100));
+                    .any(|(from, stop)| self.kids_stick_out(x, (from, stop), paint, fine, 100));
         }
         if b.has(INLINE_KIDS) {
             return b.has(OVERFLOWS);
         }
-        self.kids_stick_out(x, b.first, NONE, fine, 8)
+        self.kids_stick_out(x, (b.first, NONE), paint, fine, 8)
     }
 
-    /// The same for its children before `stop`; `most` of them are looked at
+    /// The same for a row of its children; `most` of them are looked at
     /// closely.
-    fn kids_stick_out(&mut self, x: u32, from: u32, stop: u32, fine: u32, most: usize) -> bool {
+    fn kids_stick_out(&mut self, x: u32, (from, stop): (u32, u32), paint: f32, fine: u32, most: usize) -> bool {
         let r = &mut *self.r;
-        // If it is known that paint reaches out, a bit less does not matter.
-        let known = r.tree.b(x).has(OVERFLOWS);
         let h = r.tree.b(x).h + 0.5;
         let (mut k, mut looked) = (from, 0);
         while k != NONE && k != stop {
@@ -2299,7 +2319,7 @@ impl Update<'_> {
                     return true;
                 }
                 let (ink, scroll) = finish::walk(&mut r.tree, &r.styles, k, false);
-                if b.y + scroll.0[3] > h || !known && b.y + ink.0[3] > h {
+                if b.y + scroll.0[3] > h || b.y + ink.0[3] > paint + 0.5 {
                     return true;
                 }
             }
