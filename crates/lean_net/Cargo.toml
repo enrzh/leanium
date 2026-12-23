@@ -29,6 +29,15 @@ crc32fast = "1.5" # MIT OR Apache-2.0
 # Optional profile encryption (Profile::open_with_key): RustCrypto AEAD, MIT OR Apache-2.0.
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
 
+# HTTP/3 (feature `http3`, see src/h3conn.rs): MIT or Apache-2.0. `quinn` without its defaults (platform verifier, token
+# bloom filter, `log` bridge).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+h3 = { version = "0.0.8", optional = true }
+h3-quinn = { version = "0.0.10", optional = true }
+
+[features]
+http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
+
 [dev-dependencies]
 brotli = { version = "8", default-features = false, features = ["std"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] } # self-signed test certificates

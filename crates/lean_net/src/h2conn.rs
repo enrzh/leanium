@@ -61,10 +61,10 @@ const H1_VERDICT_TTL: Duration = Duration::from_secs(30 * 60);
 const PROTO_TABLE_MAX: usize = 512;
 /// A request is tried at most this many times (first attempt included).
 const MAX_TRIES: u8 = 3;
-const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-const CONN_WINDOW: u32 = 8 * 1024 * 1024;
+pub(crate) const STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+pub(crate) const CONN_WINDOW: u32 = 8 * 1024 * 1024;
 const MAX_FRAME: u32 = 64 * 1024;
-const MAX_HEADER_LIST: u32 = 256 * 1024;
+pub(crate) const MAX_HEADER_LIST: u32 = 256 * 1024;
 /// Requests that may wait for one origin's connection to open.
 const MAX_QUEUED: usize = 1024;
 
@@ -110,7 +110,7 @@ pub(crate) struct H2Request {
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Bytes,
     /// Overall deadline of the fetch.
     pub deadline: Option<Instant>,
     /// Longest wait for the next chunk of the response (a stalled server).
@@ -139,15 +139,16 @@ pub(crate) enum H2Outcome {
 
 // ---------------------------------------------------------------- messages and cancellation
 
-struct Head {
-    status: u16,
-    peer: SocketAddr,
-    headers: Vec<(String, String)>,
-    marks: Marks,
-    flow: h2::FlowControl,
+pub(crate) struct Head {
+    pub status: u16,
+    pub peer: SocketAddr,
+    pub headers: Vec<(String, String)>,
+    pub marks: Marks,
+    /// HTTP/2 only: gives window back (see [`Cancel::drained`] for HTTP/3).
+    pub flow: Option<h2::FlowControl>,
 }
 
-enum Msg {
+pub(crate) enum Msg {
     /// Boxed: a channel allocates room for 31 messages at a time, and there is one head.
     Head(Box<Head>),
     /// A chunk, and whether its window was already given back (see `HIGH_WATER`).
@@ -158,18 +159,20 @@ enum Msg {
 }
 
 /// Set by the caller when it no longer wants the response (drop, timeout, size limit).
-struct Cancel {
+pub(crate) struct Cancel {
     flag: AtomicBool,
     notify: Notify,
     /// Body bytes sent to the caller and not yet read by it.
-    queued: AtomicUsize,
+    pub queued: AtomicUsize,
+    /// HTTP/3: `queued` has fallen to [`HIGH_WATER`] again, read on.
+    pub drained: Notify,
 }
 
 /// While no more than this is queued for the reader, the window of a chunk goes back to the peer
 /// at once, on the runtime thread (cheap: no cross-thread wake-up per chunk). Beyond it the window
 /// is returned only when the reader takes the chunk, so a slow reader stalls the sender after at
 /// most `HIGH_WATER` plus one stream window of queued data.
-const HIGH_WATER: usize = 256 * 1024;
+pub(crate) const HIGH_WATER: usize = 256 * 1024;
 
 impl Cancel {
     fn cancel(&self) {
@@ -191,7 +194,7 @@ impl Drop for CancelOnDrop {
 
 /// Run `fut` unless `cancel` fires first (then `None`). `tokio::select!` needs the `macros`
 /// feature, which this crate does not enable.
-async fn unless_cancelled<F: Future>(cancel: &Cancel, fut: F) -> Option<F::Output> {
+pub(crate) async fn unless_cancelled<F: Future>(cancel: &Cancel, fut: F) -> Option<F::Output> {
     let mut fut = pin!(fut);
     let mut notified = pin!(cancel.notify.notified());
     poll_fn(|cx| {
@@ -206,13 +209,13 @@ async fn unless_cancelled<F: Future>(cancel: &Cancel, fut: F) -> Option<F::Outpu
     .await
 }
 
-struct ReqCmd {
+pub(crate) struct ReqCmd {
     /// Told about `103` responses, on the runtime thread.
-    hints: Option<crate::ctl::EarlyHints>,
-    req: H2Request,
-    target: Target,
-    tx: mpsc::Sender<Msg>,
-    cancel: Arc<Cancel>,
+    pub hints: Option<crate::ctl::EarlyHints>,
+    pub req: H2Request,
+    pub target: Target,
+    pub tx: mpsc::Sender<Msg>,
+    pub cancel: Arc<Cancel>,
     tries: u8,
     /// The request waited for the connection to open.
     waited: bool,
@@ -226,7 +229,7 @@ impl ReqCmd {
 
 // ---------------------------------------------------------------- the response body reader
 
-/// The body of an HTTP/2 response as a blocking reader. Dropping it cancels the stream.
+/// The body of an HTTP/2 (or HTTP/3) response as a blocking reader. Dropping it cancels the stream.
 pub(crate) struct H2Body {
     rx: mpsc::Receiver<Msg>,
     cur: Bytes,
@@ -235,7 +238,7 @@ pub(crate) struct H2Body {
     read_timeout: Option<Duration>,
     /// Window is given back to the peer as the reader takes chunks, so a slow reader slows the
     /// sender down (bounded memory: at most one stream window is ever queued).
-    flow: h2::FlowControl,
+    flow: Option<h2::FlowControl>,
     /// Bytes handed to the caller whose window has not been given back yet (batched: every
     /// release locks the connection and may wake its task).
     unreleased: usize,
@@ -255,7 +258,8 @@ impl H2Body {
 
     fn release(&mut self) {
         if self.unreleased > 0 {
-            let _ = self.flow.release_capacity(std::mem::take(&mut self.unreleased));
+            let n = std::mem::take(&mut self.unreleased);
+            let _ = self.flow.as_mut().map(|f| f.release_capacity(n));
         }
     }
 }
@@ -293,7 +297,10 @@ impl Read for H2Body {
             let limit = earliest(self.deadline, self.read_timeout.map(|d| Instant::now() + d));
             match wait_for(&self.rx, limit) {
                 Ok(Msg::Data(b, released)) => {
-                    self._cancel.0.queued.fetch_sub(b.len(), Ordering::AcqRel);
+                    let before = self._cancel.0.queued.fetch_sub(b.len(), Ordering::AcqRel);
+                    if before > HIGH_WATER && before - b.len() <= HIGH_WATER && self.flow.is_none() {
+                        self._cancel.0.drained.notify_one();
+                    }
                     if !released {
                         self.unreleased += b.len();
                         if self.unreleased >= RELEASE_STEP {
@@ -318,7 +325,7 @@ impl Read for H2Body {
                 Err(mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.done = true;
-                    return Err(io::Error::other(NetError::Connect("HTTP/2 transport stopped".into())));
+                    return Err(io::Error::other(NetError::Connect("HTTP transport stopped".into())));
                 }
             }
         }
@@ -433,8 +440,30 @@ impl H2Manager {
     /// response head. The body is read through the returned [`H2Body`].
     pub(crate) fn request(&self, target: &Target, req: H2Request) -> Result<H2Outcome, NetError> {
         let Some(inner) = self.inner() else { return Ok(H2Outcome::Fallback) };
+        self.exchange(target, req, |cmd| inner.submit(cmd))
+    }
+
+    /// The runtime, for the HTTP/3 side.
+    #[cfg(feature = "http3")]
+    pub(crate) fn runtime(&self) -> Option<&tokio::runtime::Handle> {
+        self.inner().map(|i| &i.handle)
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn env(&self) -> Arc<Env> {
+        self.env.clone()
+    }
+
+    /// Whether the origin has an open connection.
+    #[cfg(feature = "http3")]
+    pub(crate) fn live(&self, key: &str) -> bool {
+        matches!(self.inner.get(), Some(Some(i)) if lock(&i.state).origins.get(key).is_some_and(|o| o.session.is_some()))
+    }
+
+    /// Gives a request to a transport on the runtime thread and waits for the response head.
+    pub(crate) fn exchange(&self, target: &Target, req: H2Request, submit: impl FnOnce(ReqCmd)) -> Result<H2Outcome, NetError> {
         let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(Cancel { flag: AtomicBool::new(false), notify: Notify::new(), queued: AtomicUsize::new(0) });
+        let cancel = Arc::new(Cancel { flag: AtomicBool::new(false), notify: Notify::new(), queued: AtomicUsize::new(0), drained: Notify::new() });
         let guard = CancelOnDrop(cancel.clone());
         let (deadline, read_timeout) = (req.deadline, req.read_timeout);
         // Connect, handshake and the server's think time all happen before the head arrives.
@@ -449,7 +478,7 @@ impl H2Manager {
             let _ = tx2.send(Msg::Fail(NetError::Cancelled));
         });
         let cmd = ReqCmd { hints: crate::ctl::hints(), req, target: target.clone(), tx, cancel, tries: 0, waited: false };
-        inner.submit(cmd);
+        submit(cmd);
         match wait_for(&rx, head_limit) {
             Ok(Msg::Head(h)) => Ok(H2Outcome::Response(H2Response {
                 status: h.status,
@@ -462,7 +491,7 @@ impl H2Manager {
             Ok(Msg::Fail(e)) => Err(e),
             Ok(Msg::Data(..) | Msg::Done) => Err(NetError::Protocol("h2 body before head".into())),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(NetError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(NetError::Connect("HTTP/2 transport stopped".into())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(NetError::Connect("HTTP transport stopped".into())),
         }
     }
 
@@ -508,10 +537,10 @@ type SendReq = h2::client::SendRequest<Bytes>;
 
 /// When a connection was set up.
 #[derive(Clone, Copy)]
-struct Setup {
-    dns: Span,
-    connect: Span,
-    tls_start: Instant,
+pub(crate) struct Setup {
+    pub dns: Span,
+    pub connect: Span,
+    pub tls_start: Instant,
 }
 
 struct Session {
@@ -568,11 +597,11 @@ fn prune(st: &mut State, key: &str) {
     }
 }
 
-fn blocked() -> NetError {
+pub(crate) fn blocked() -> NetError {
     NetError::Blocked(crate::client::ADDRESS_BLOCKED.into())
 }
 
-fn idempotent(method: &str) -> bool {
+pub(crate) fn idempotent(method: &str) -> bool {
     matches!(method, "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE")
 }
 
@@ -623,8 +652,7 @@ impl Fail {
     }
 }
 
-fn build_request(cmd: &ReqCmd) -> Result<http::Request<()>, NetError> {
-    let r = &cmd.req;
+pub(crate) fn build_request(r: &H2Request) -> Result<http::Request<()>, NetError> {
     let bad = |what: &str| NetError::InvalidUrl(format!("bad request ({what})"));
     let method = http::Method::from_bytes(r.method.as_bytes()).map_err(|_| bad("method"))?;
     let mut b = http::Request::builder().method(method).uri(r.url.as_str()).version(http::Version::HTTP_2);
@@ -646,6 +674,11 @@ fn build_request(cmd: &ReqCmd) -> Result<http::Request<()>, NetError> {
         b = b.header(http::header::CONTENT_LENGTH, r.body.len());
     }
     b.body(()).map_err(|_| bad("request"))
+}
+
+/// The first `max` header fields as text.
+pub(crate) fn header_list(h: &http::HeaderMap, max: usize) -> Vec<(String, String)> {
+    h.iter().take(max).map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect()
 }
 
 impl Inner {
@@ -957,7 +990,7 @@ impl Inner {
     async fn stream_inner(&self, id: u64, send: SendReq, peer: SocketAddr, mut marks: Marks, cmd: &ReqCmd) -> Result<(), Fail> {
         let send = send.ready().await;
         let mut send = send.map_err(|e| Fail::before_send(&e))?;
-        let req = build_request(cmd).map_err(Fail::never)?;
+        let req = build_request(&cmd.req).map_err(Fail::never)?;
         let has_body = !cmd.req.body.is_empty();
         marks.request_start = Some(Instant::now());
         let (resp, mut out) = send.send_request(req, !has_body).map_err(|e| Fail::at_send(&e))?;
@@ -974,13 +1007,7 @@ impl Inner {
                 while let Poll::Ready(Some(Ok(info))) = resp.poll_informational(cx) {
                     if info.status().as_u16() == 103 && hinted < 8 {
                         hinted += 1;
-                        let list: Vec<(String, String)> = info
-                            .headers()
-                            .iter()
-                            .take(64)
-                            .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
-                            .collect();
-                        (h.0)(&list);
+                        (h.0)(&header_list(info.headers(), 64));
                     }
                 }
             }
@@ -990,12 +1017,9 @@ impl Inner {
         .map_err(|e| Fail::after_send(&e))?;
         marks.first_byte = Some(Instant::now());
         let (parts, mut recv) = resp.into_parts();
-        let mut headers = Vec::with_capacity(parts.headers.len());
-        for (k, v) in &parts.headers {
-            headers.push((k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()));
-        }
+        let headers = header_list(&parts.headers, usize::MAX);
         let mut flow = recv.flow_control().clone();
-        if cmd.tx.send(Msg::Head(Box::new(Head { status: parts.status.as_u16(), peer, headers, marks, flow: flow.clone() }))).is_err() {
+        if cmd.tx.send(Msg::Head(Box::new(Head { status: parts.status.as_u16(), peer, headers, marks, flow: Some(flow.clone()) }))).is_err() {
             return Ok(());
         }
         loop {
@@ -1029,7 +1053,7 @@ impl Inner {
 }
 
 /// Send a request body with flow control: wait for window, send what fits.
-async fn send_body(out: &mut h2::SendStream<Bytes>, body: &[u8]) -> Result<(), h2::Error> {
+async fn send_body(out: &mut h2::SendStream<Bytes>, body: &Bytes) -> Result<(), h2::Error> {
     let mut sent = 0;
     while sent < body.len() {
         out.reserve_capacity(body.len() - sent);
@@ -1043,7 +1067,7 @@ async fn send_body(out: &mut h2::SendStream<Bytes>, body: &[u8]) -> Result<(), h
         }
         let n = cap.min(body.len() - sent);
         let last = sent + n == body.len();
-        out.send_data(Bytes::copy_from_slice(&body[sent..sent + n]), last)?;
+        out.send_data(body.slice(sent..sent + n), last)?;
         sent += n;
     }
     Ok(())

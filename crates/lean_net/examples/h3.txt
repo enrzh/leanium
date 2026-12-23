@@ -1,0 +1,19 @@
+# examples/h3load.rs, release, macOS, 2026-12-23, machine shared with other builds (load average 5 to 7)
+30 resources, 50 ms round trip, 31 runs each; TCP loss is modelled (see the source)
+                           median        10%        90%
+h2, 0 % loss               509 ms     456 ms     513 ms
+h3, 0 % loss               543 ms     535 ms     553 ms
+h2, 1 % loss              1077 ms     562 ms    1653 ms
+h3, 1 % loss               937 ms     596 ms    1822 ms
+h2, 2 % loss              1704 ms    1182 ms    2160 ms
+h3, 2 % loss              1846 ms     649 ms    2680 ms
+h3 known, UDP blocked:  822 ms over h2
+# examples/memprobe.rs --features http3 (heap bytes held by the client)
+HTTP/2: one idle connection (after 1 request)             44.0 KiB   (44.0 KiB each)
+HTTP/2: one stream in flight (connection existing)        52.2 KiB   (52.2 KiB each)
+HTTP/2: 50 streams in flight (connection existing)       444.7 KiB   (8.9 KiB each)
+HTTP/3: first connection, idle (TLS set-up, socket)       44.0 KiB   (44.0 KiB each)
+HTTP/3: second connection, idle                           36.6 KiB   (36.6 KiB each)
+HTTP/3: one stream in flight, connection included         54.2 KiB   (54.2 KiB each)
+HTTP/3: 50 streams in flight, connection included        566.7 KiB   (11.3 KiB each)
+# stripped examples/netprobe: 4710736 bytes without the feature, 5543280 with it

@@ -19,6 +19,40 @@ use base64::Engine as _;
 use bytes::Bytes;
 use lean_net::{Client, ClientConfig, IdleTimeout, Request, WsEvent, WsRequest};
 
+#[cfg(feature = "http3")]
+#[path = "../tests/h3_support/mod.rs"]
+mod h3_support;
+
+/// HTTP/3: the first connection (socket and configuration included), one more, and streams.
+#[cfg(feature = "http3")]
+fn http3() {
+    let (a, b) = (spawn_server("h3"), spawn_server("h3"));
+    let c = Arc::new(Client::new(ClientConfig {
+        test_root_certs: vec![a.cert.clone(), b.cert.clone()],
+        test_resolver: Some(Arc::new(|_, port| Some(vec![([127, 0, 0, 1], port).into()]))),
+        cache_budget_bytes: 0,
+        ..ClientConfig::default()
+    }));
+    let small = |s: &Srv| c.fetch_detailed(&Request::get(s.url(true, "/small"))).unwrap().protocol;
+    (small(&a), small(&b));
+    c.trim_idle(lean_mem::MemoryPressure::Critical);
+    settle();
+    let mut last = live();
+    let mut step = |label: &str, per: usize| {
+        settle();
+        report(label, live().saturating_sub(last), per);
+        last = live();
+    };
+    assert_eq!(small(&a), lean_net::NetProtocol::Http3);
+    step("HTTP/3: first connection, idle (TLS set-up, socket)", 1);
+    small(&b);
+    step("HTTP/3: second connection, idle", 1);
+    c.trim_idle(lean_mem::MemoryPressure::Critical);
+    settle();
+    report("HTTP/3: one stream in flight, connection included", in_flight(&c, &a.url(true, "/hang"), 1), 1);
+    report("HTTP/3: 50 streams in flight, connection included", in_flight(&c, &a.url(true, "/hang"), 50), 50);
+}
+
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -262,7 +296,6 @@ impl Srv {
             test_root_certs: vec![self.cert.clone()],
             cache_budget_bytes: 0,
             max_connections_per_host: 64,
-            http2: self.cert.is_empty() || true,
             ..ClientConfig::default()
         }))
     }
@@ -280,7 +313,7 @@ impl Srv {
 /// `n` requests to `/hold` in flight (each blocked in a read); returns heap bytes held by them.
 fn in_flight(c: &Arc<Client>, url: &str, n: usize) -> usize {
     // One finished request first: the shared parts (runtime thread, TLS config, resolver) exist.
-    c.fetch(&Request::get(url.replace("/hold", "/small"))).unwrap();
+    c.fetch(&Request::get(url.replace("/hold", "/small").replace("/hang", "/small"))).unwrap();
     c.trim_idle(lean_mem::MemoryPressure::Critical);
     settle();
     let before = live();
@@ -342,6 +375,12 @@ fn main() {
         match a.get(1).map(String::as_str) {
             Some("plain") => serve_plain(),
             Some("tls1") => serve_tls(false),
+            #[cfg(feature = "http3")]
+            Some("h3") => {
+                let o = h3_support::start(h3_support::Opts::default());
+                println!("{} {}", o.port, o.cert.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                std::thread::sleep(Duration::from_secs(3600));
+            }
             _ => serve_tls(true),
         }
         return;
@@ -354,6 +393,7 @@ fn main() {
     let before = live();
     let c = plain.client();
     report("Client::new (no connection)", live() - before, 1);
+    drop(c);
 
     let c = plain.client();
     report("HTTP/1.1 plain: one request in flight (body read blocked)", in_flight(&c, &plain.url(false, "/hold"), 1), 1);
@@ -364,8 +404,6 @@ fn main() {
     let c = plain.client();
     report("HTTP/1.1 plain: 6 idle connections", idle_conn(&c, &plain.url(false, "/small"), 6), 6);
 
-    let mut cfg_tls1 = tls1.client();
-    let _ = &mut cfg_tls1;
     report("HTTP/1.1 TLS: one request in flight", in_flight(&tls1.client(), &tls1.url(true, "/hold"), 1), 1);
     report("HTTP/1.1 TLS: 20 requests in flight", in_flight(&tls1.client(), &tls1.url(true, "/hold"), 20), 20);
     report("HTTP/1.1 TLS: one idle connection", idle_conn(&tls1.client(), &tls1.url(true, "/small"), 1), 1);
@@ -384,6 +422,9 @@ fn main() {
     }
     report("HTTP/2: one stream in flight (connection existing)", in_flight(&tls2.client(), &tls2.url(true, "/hold"), 1), 1);
     report("HTTP/2: 50 streams in flight (connection existing)", in_flight(&tls2.client(), &tls2.url(true, "/hold"), 50), 50);
+
+    #[cfg(feature = "http3")]
+    http3();
 
     // WebSocket.
     {

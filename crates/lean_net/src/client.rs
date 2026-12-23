@@ -16,7 +16,7 @@ use crate::profile::{ClearWhat, Profile, ProfileError};
 use crate::ctl::{CancelHandle, EarlyHints};
 use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
 use crate::cookies::{CookieContext, CookiePartition};
-use crate::h2conn::{H2Body, H2Outcome, H2Request};
+use crate::h2conn::{H2Body, H2Outcome, H2Request, H2Response};
 use crate::body::{Stored, CHUNK};
 use crate::decode::{read_chunks, wrap_decoders, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
@@ -228,6 +228,10 @@ pub struct ClientConfig {
     pub http2: bool,
     /// An HTTP/2 connection without open streams is closed after this long. Default 60 s.
     pub h2_idle_timeout: Duration,
+    /// Use HTTP/3 for origins that announced it with `Alt-Svc`. Default `true`, but it only has an
+    /// effect in builds with the `http3` feature, with [`http2`](Self::http2) on (the two share
+    /// their thread), no proxy, and more than one connection allowed per host.
+    pub http3: bool,
     /// Extra trusted root certificates (DER), added to the built-in web roots. For tests that
     /// run their own TLS server; production code leaves this empty.
     pub test_root_certs: Vec<Vec<u8>>,
@@ -263,6 +267,7 @@ impl Default for ClientConfig {
             idle_connection_timeout: Duration::from_secs(30),
             http2: true,
             h2_idle_timeout: Duration::from_secs(60),
+            http3: true,
             test_root_certs: Vec::new(),
             test_address_spaces: Vec::new(),
             test_resolver: None,
@@ -664,6 +669,16 @@ impl Sink<'_> {
     }
 }
 
+/// An origin that offers HTTP/3, and what is needed to use it.
+#[cfg(feature = "http3")]
+struct H3Route<'a> {
+    h3: &'a crate::h3conn::H3Manager,
+    h2: &'a crate::h2conn::H2Manager,
+    rt: &'a tokio::runtime::Handle,
+    target: crate::h2conn::Target,
+    port: u16,
+}
+
 /// Status, headers, body and protocol of a response, from either transport.
 type WireHead = (u16, Vec<(String, String)>, WireBody, NetProtocol);
 
@@ -733,6 +748,7 @@ impl Client {
                 connect_timeout: config.connect_timeout,
                 happy_delay: config.happy_eyeballs_delay,
                 http2: config.http2,
+                http3: config.http3,
                 h2_idle_timeout: config.h2_idle_timeout,
                 extra_roots: config.test_root_certs.clone(),
                 spaces: spaces.clone(),
@@ -810,7 +826,7 @@ impl Client {
     /// Like [`preconnect`](Self::preconnect), but only to an address that `addresses`
     /// allows. For connections that a page asks for: its host names can lead anywhere.
     pub fn preconnect_within(&self, url: &str, addresses: AddressPolicy) {
-        self.warm(url, 1, addresses);
+        self.warm(url, 1, None, addresses);
     }
 
     /// Preconnects for a page: like [`preconnect_within`](Self::preconnect_within), with a budget.
@@ -856,7 +872,7 @@ impl Client {
                 list.push((origin, now));
             }
         }
-        self.warm(url, connections, addresses);
+        self.warm(url, connections, partition, addresses);
         true
     }
 
@@ -864,10 +880,20 @@ impl Client {
     /// [`ClientConfig::max_connections_per_host`]) connections warm, for a burst of
     /// parallel sub-resource requests to the same origin.
     pub fn preconnect_many(&self, url: &str, connections: usize) {
-        self.warm(url, connections, AddressPolicy::Any);
+        self.warm(url, connections, None, AddressPolicy::Any);
     }
 
-    fn warm(&self, url: &str, connections: usize, addresses: AddressPolicy) {
+    /// Where the origin offers HTTP/3 according to what pages of this site have learned.
+    #[cfg(feature = "http3")]
+    fn h3_route(&self, uri: Option<&ureq::http::Uri>, partition: Option<&str>) -> Option<H3Route<'_>> {
+        let (h3, rt) = (self.net.h3.as_ref()?, self.net.h2.as_ref()?);
+        let target = self.net.https_target(uri?)?;
+        let port = self.profile.alt_port(partition, &target.key)?;
+        Some(H3Route { h3, h2: rt, rt: rt.runtime()?, target, port })
+    }
+
+    #[cfg_attr(not(feature = "http3"), allow(unused_variables))]
+    fn warm(&self, url: &str, connections: usize, partition: Option<&str>, addresses: AddressPolicy) {
         let Ok(u) = Url::parse(url.trim()) else { return };
         let u = self.profile.hsts_upgrade(&u).unwrap_or(u);
         if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
@@ -878,6 +904,12 @@ impl Client {
         origin.set_query(None);
         origin.set_fragment(None);
         let Ok(uri) = origin.as_str().parse::<ureq::http::Uri>() else { return };
+        #[cfg(feature = "http3")]
+        if let Some(r) = self.h3_route(Some(&uri), partition) {
+            if !r.h2.live(&r.target.key) && r.h3.connect(r.rt, &r.target, r.port, addresses) {
+                return;
+            }
+        }
         self.net.preconnect(uri, connections.clamp(1, self.config.max_connections_per_host.max(1)), addresses);
     }
 
@@ -1366,6 +1398,13 @@ impl Client {
                     self.profile.hsts_note(&url, v);
                 }
             }
+            #[cfg(feature = "http3")]
+            if let (Some(v), true, "https") = (hop.head.header("alt-svc"), self.net.h3.is_some(), url.scheme()) {
+                if let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) {
+                    let origin = format!("https://{host}:{port}");
+                    self.profile.alt_note(req.cache_partition.as_deref(), &origin, crate::altsvc::h3_alternative(v, host, port));
+                }
+            }
             let status = hop.head.status;
             if conditional && status == 304 {
                 let merged = self.cache().refresh(&cache_key, &hop.head.headers, SystemTime::now(), Instant::now());
@@ -1569,35 +1608,49 @@ impl Client {
         // Declared before everything that owns the connection, so that on every path it is
         // released after all of them.
         let mut slot: Option<GateGuard<'_>> = None;
-        if let Some(target) = uri.as_ref().and_then(|u| self.net.h2_target(u)) {
-            let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
+        let h2_request = |body: &[u8]| {
             let mut h2_headers = all.clone();
             if let (Some(p), false) = (fetch.priority.header_value(), has("priority")) {
                 h2_headers.push(("priority".into(), p.into()));
             }
-            let req = H2Request {
+            H2Request {
                 method: method.to_string(),
                 url: url.as_str().to_string(),
                 headers: h2_headers,
                 urgency: fetch.priority.urgency(),
-                body: body.to_vec(),
+                body: bytes::Bytes::copy_from_slice(body),
                 deadline: deadline.or_else(|| timeout.map(|t| Instant::now() + t)),
                 read_timeout: self.config.read_timeout,
                 policy: fetch.addresses,
-            };
-            match h2.request(&target, req)? {
-                H2Outcome::Response(mut r) => {
-                    add(&self.net.counters.requests, 1);
-                    if stream_mode {
-                        r.body.relax(match fetch.idle_timeout {
-                            IdleTimeout::After(d) => Some(d),
-                            _ => None,
-                        });
-                    }
-                    space = Some(r.peer.1);
-                    marks = r.marks;
-                    wire = Some((r.status, r.headers, WireBody::H2(r.body), NetProtocol::Http2));
+            }
+        };
+        let mut accept = |mut r: H2Response, protocol: NetProtocol| {
+            add(&self.net.counters.requests, 1);
+            if stream_mode {
+                r.body.relax(match fetch.idle_timeout {
+                    IdleTimeout::After(d) => Some(d),
+                    _ => None,
+                });
+            }
+            space = Some(r.peer.1);
+            marks = r.marks;
+            (r.status, r.headers, WireBody::H2(r.body), protocol)
+        };
+        #[cfg(feature = "http3")]
+        if let Some(r) = self.h3_route(uri.as_ref(), fetch.cache_partition.as_deref()) {
+            if let Some(lease) = r.h3.lease(r.rt, &r.target, r.port, fetch.addresses, r.h2.live(&r.target.key)) {
+                match r.h2.exchange(&r.target, h2_request(body), |cmd| r.h3.send(r.rt, lease, cmd))? {
+                    // Misdirected: ask where the origin itself lives (RFC 7838 section 6).
+                    H2Outcome::Response(a) if a.status == 421 => r.h3.distrust(&r.target.key),
+                    H2Outcome::Response(a) => wire = Some(accept(a, NetProtocol::Http3)),
+                    H2Outcome::Fallback => {}
                 }
+            }
+        }
+        if let Some(target) = uri.as_ref().filter(|_| wire.is_none()).and_then(|u| self.net.h2_target(u)) {
+            let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
+            match h2.request(&target, h2_request(body))? {
+                H2Outcome::Response(r) => wire = Some(accept(r, NetProtocol::Http2)),
                 H2Outcome::Fallback => {}
             }
         }

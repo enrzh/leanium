@@ -105,7 +105,7 @@ use bin::unix_now;
 use diskcache::{DiskHit, DiskTier, Persist, StoreJob};
 use fsutil::{atomic_write_mkdir, create_private_dir, open_private_rw, read_capped, tighten_dir, TMP_PREFIX};
 use hsts::HstsStore;
-use small::{ProtoKind, ProtoStore};
+use small::{ProtoKind, ProtoStore, ALT_TTL_MAX_SECS};
 
 pub use blobs::{BlobLimits, BlobUsage};
 pub(crate) use diskcache::{site_of_key, site_of_url};
@@ -680,8 +680,14 @@ impl Profile {
         if what == ClearWhat::All {
             let mut p = lock(&st.protos);
             match site {
-                None => p.map.clear(),
-                Some(s) => p.map.retain(|k, _| site_of_url(k) != s),
+                None => {
+                    p.map.clear();
+                    p.alt.clear();
+                }
+                Some(s) => {
+                    p.map.retain(|k, _| site_of_url(k) != s);
+                    p.alt.retain(|(partition, origin), _| partition != s && site_of_url(origin) != s);
+                }
             }
             p.dirty = true;
             drop(p);
@@ -850,6 +856,30 @@ impl Profile {
         if dirty {
             self.st().notify(Kind::Protos);
         }
+    }
+
+    /// Remembers where `origin` offers HTTP/3 (`None`: no longer), as learned on a page of the
+    /// site of `partition`.
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
+    pub(crate) fn alt_note(&self, partition: Option<&str>, origin: &str, alt: Option<(u16, u64)>) {
+        let mut p = lock(&self.st().protos);
+        p.set_alt(&partition.map(site_of_key).unwrap_or_default(), origin, alt.map(|(port, ma)| (port, unix_now() + ma.min(ALT_TTL_MAX_SECS))));
+        let dirty = p.dirty;
+        drop(p);
+        if dirty {
+            self.st().notify(Kind::Protos);
+        }
+    }
+
+    /// The UDP port at which `origin` offers HTTP/3, if a page of that site has learned one.
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
+    pub(crate) fn alt_port(&self, partition: Option<&str>, origin: &str) -> Option<u16> {
+        let p = lock(&self.st().protos);
+        if p.alt.is_empty() {
+            return None;
+        }
+        let key = (partition.map(site_of_key).unwrap_or_default(), origin.to_string());
+        p.alt.get(&key).filter(|(_, exp)| *exp > unix_now()).map(|(port, _)| *port)
     }
 
     /// Remembered protocols as `(origin, kind, seconds left)`.

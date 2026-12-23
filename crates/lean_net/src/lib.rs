@@ -180,22 +180,28 @@
 //!   fewer connections hold fewer buffers). Threads: one extra (`lean-h2`) once HTTP/2 was used,
 //!   plus short-lived `lean-h2-connect` threads while a connection is being opened.
 //!
-//! # HTTP/3: note, not implemented
+//! # HTTP/3 (cargo feature `http3`, off by default)
 //!
-//! Measured with a throw-away probe outside this workspace (`quinn` 0.11 with `quinn-proto` and
-//! `quinn-udp`, `h3` 0.0.8, `h3-quinn` 0.0.10, rustls with `ring`; all MIT or Apache-2.0; about 14 new
-//! crates beyond what `lean_net` already links: `futures`, `rand`, `lru-slab`, `tinyvec` and the
-//! quinn/h3 family). A release client and server in one binary (opt-level z, LTO, stripped) is
-//! 1.5 MB, of which rustls, tokio and the certificate generator are shared with `lean_net`; the
-//! client side of QUIC plus h3 is roughly 0.6 to 0.8 MB of code. One loopback connection with one
-//! request: 2.5 ms; resident memory about 470 KiB for the first connection (endpoint, UDP
-//! buffers, TLS config) and about 65 to 70 KiB for each further one (50 connections: 3.6 MB).
-//! `lean_net` would need: a `quinn` endpoint on the `lean-h2` runtime (or its own), an
-//! `h3conn.rs` transport behind the `one_hop` seam, `Alt-Svc` parsing and a per-origin store (in
-//! the profile, next to the protocol memory), a race or fallback to TCP when UDP is blocked, the
-//! address policy applied to the resolved UDP addresses, and the same permit accounting.
-//! The gain is one round trip less on a repeat visit to a known h3 origin and no head-of-line
-//! blocking after loss; the first visit is never h3.
+//! With the feature, an https origin that announced HTTP/3 (`Alt-Svc`, remembered in the profile per
+//! top-level site) is contacted over QUIC when it has no open connection; TCP follows after a head
+//! start of 300 ms, and an origin whose handshake failed is left alone for 5 minutes and longer. The
+//! rules, limits and what is shared with HTTP/2 are described in `src/h3conn.rs`; limits against
+//! hostile servers in `src/h3guard.rs`; the parser is `src/altsvc.rs`. [`ClientConfig::http3`]
+//! switches it off at run time; [`NetStats`] counts `h3_connections`, `h3_streams`, `h3_fallbacks`.
+//! Not done: 0-RTT, connection migration to a new socket, alternatives on other hosts, WebSockets.
+//!
+//! Dependencies (all MIT or Apache-2.0, only with the feature): `quinn`, `quinn-proto`, `quinn-udp`,
+//! `h3`, `h3-quinn`, `futures` (with `-channel`, `-executor`, `-io`, `-macro`), `lru-slab`, `rand`,
+//! `rand_pcg`, `chacha20` 0.10, `tinyvec`.
+//!
+//! Measured 2026-12-23 (`examples/h3.txt`): the stripped probe grows by 0.83 MB (4.71 to 5.54 MB).
+//! Heap: 43 KiB for the first idle connection with its socket, 37 KiB for each further one (HTTP/2:
+//! 44 KiB). A repeat visit of 30 resources with 50 ms round trip took 543 ms against 509 ms for
+//! HTTP/2 without loss, 937 against 1077 ms with 1 % loss, 1846 against 1704 ms with 2 % (the loss on
+//! the TCP side is a model). With UDP blocked: 313 ms more, once. The saved round trip of the
+//! handshake is eaten by the start of the sender's congestion window, the gain under loss is within
+//! the spread, and `h3` is at version 0.0.8. So: leave it off until a measurement on real networks
+//! says otherwise.
 //!
 //! # Persistent profile ([`Profile`])
 //!
@@ -216,8 +222,8 @@
 //!
 //!
 //! Proxies other than environment CONNECT proxies (a WebSocket refuses to connect when one is
-//! configured), and HTTP/3 (see the note above) are out of scope here.
-//! Partitioned by the top-level site: the response cache (both tiers), cookies, the blob store and HSTS
+//! configured) are out of scope here.
+//! Partitioned by the top-level site: the response cache (both tiers), cookies, the blob store, HTTP/3 alternatives and HSTS
 //! recording (first-party responses only). Not partitioned: HTTP/1.1 and HTTP/2 connections, TLS
 //! session tickets and the DNS cache are shared by all partitions, because the connection carries
 //! no credentials (cookies and `Authorization` are per request); a partitioned pool would multiply sockets and handshakes for no change in
@@ -225,6 +231,8 @@
 //! at the URL, because the proxy resolves the name.
 
 mod address;
+#[cfg(feature = "http3")]
+mod altsvc;
 mod body;
 mod cache;
 mod client;
@@ -236,6 +244,10 @@ mod decode;
 mod error;
 mod h2conn;
 mod h2guard;
+#[cfg(feature = "http3")]
+mod h3conn;
+#[cfg(feature = "http3")]
+mod h3guard;
 mod mime;
 mod profile;
 mod timing;

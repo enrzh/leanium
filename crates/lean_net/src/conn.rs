@@ -94,6 +94,12 @@ pub struct NetStats {
     pub h2_goaways: u64,
     /// Origins whose ALPN probe ended in `http/1.1` (the server does not speak h2).
     pub alpn_http1: u64,
+    /// HTTP/3 connections established (`http3` feature; also counted in `connections_opened`).
+    pub h3_connections: u64,
+    /// HTTP/3 streams opened (one per request hop sent over h3).
+    pub h3_streams: u64,
+    /// Requests that waited for or were sent over HTTP/3 and then went over TCP instead.
+    pub h3_fallbacks: u64,
 }
 
 #[derive(Default, Debug)]
@@ -126,6 +132,9 @@ pub(crate) struct Counters {
     pub h2_retries: AtomicU64,
     pub h2_goaways: AtomicU64,
     pub alpn_http1: AtomicU64,
+    pub h3_connections: AtomicU64,
+    pub h3_streams: AtomicU64,
+    pub h3_fallbacks: AtomicU64,
 }
 
 pub(crate) fn add(c: &AtomicU64, n: u64) {
@@ -168,6 +177,9 @@ impl Counters {
             h2_retries: g(&self.h2_retries),
             h2_goaways: g(&self.h2_goaways),
             alpn_http1: g(&self.alpn_http1),
+            h3_connections: g(&self.h3_connections),
+            h3_streams: g(&self.h3_streams),
+            h3_fallbacks: g(&self.h3_fallbacks),
         }
     }
 }
@@ -663,6 +675,17 @@ impl LeanTls {
             Ok(Arc::new(cfg))
         });
         r.clone()
+    }
+
+    /// Configuration for QUIC (used once: the transport keeps what it makes of it). It has a session
+    /// store of its own, because tickets for TCP connections say nothing about QUIC.
+    #[cfg(feature = "http3")]
+    pub(crate) fn config_h3(&self) -> Result<ClientConfig, String> {
+        let mut cfg = (*self.config().map_err(|e| e.to_string())?).clone();
+        cfg.alpn_protocols = vec![b"h3".to_vec()];
+        cfg.resumption = rustls::client::Resumption::in_memory_sessions(64);
+        cfg.enable_early_data = false;
+        Ok(cfg)
     }
 
     pub(crate) fn counters(&self) -> &Arc<Counters> {
@@ -1302,6 +1325,9 @@ pub(crate) struct Shared {
     pub(crate) spaces: Spaces,
     /// The HTTP/2 transport, when enabled (`ClientConfig::http2`) and no proxy is configured.
     pub(crate) h2: Option<crate::h2conn::H2Manager>,
+    /// The HTTP/3 transport; it runs on the thread of the HTTP/2 one.
+    #[cfg(feature = "http3")]
+    pub(crate) h3: Option<crate::h3conn::H3Manager>,
 }
 
 /// Timeout descriptor for connection work done outside a `ureq` request.
@@ -1340,6 +1366,8 @@ pub(crate) struct SharedOpts {
     pub connect_timeout: Option<Duration>,
     pub happy_delay: Duration,
     pub http2: bool,
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
+    pub http3: bool,
     pub h2_idle_timeout: Duration,
     pub extra_roots: Vec<Vec<u8>>,
     pub spaces: Spaces,
@@ -1425,25 +1453,30 @@ impl Shared {
             happy_delay: o.happy_delay,
             tls,
             spaces: o.spaces,
+            // With one connection per host there is none to spare for a race.
+            #[cfg(feature = "http3")]
+            h3: h2.as_ref().filter(|_| o.http3 && o.max_per_host > 1).map(|h| crate::h3conn::H3Manager::new(h.env())),
             h2,
         })
+    }
+
+    /// The connection target for an https `uri`.
+    pub(crate) fn https_target(&self, uri: &Uri) -> Option<crate::h2conn::Target> {
+        if uri.scheme_str() != Some("https") {
+            return None;
+        }
+        let key = origin_key(uri);
+        let host = uri.host()?;
+        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host).to_string();
+        let uri: Uri = format!("{key}/").parse().ok()?;
+        Some(crate::h2conn::Target { key, uri, host })
     }
 
     /// The HTTP/2 target for `uri` if requests to it should try HTTP/2 first: https, h2 enabled,
     /// and the origin is not already known to speak only HTTP/1.1.
     pub(crate) fn h2_target(&self, uri: &Uri) -> Option<crate::h2conn::Target> {
         let h2 = self.h2.as_ref()?;
-        if uri.scheme_str() != Some("https") {
-            return None;
-        }
-        let key = origin_key(uri);
-        if !h2.eligible(&key) {
-            return None;
-        }
-        let host = uri.host()?;
-        let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host).to_string();
-        let uri: Uri = format!("{key}/").parse().ok()?;
-        Some(crate::h2conn::Target { key, uri, host })
+        self.https_target(uri).filter(|t| h2.eligible(&t.key))
     }
 
     /// The environment for [`dial`].
@@ -1703,6 +1736,10 @@ impl Shared {
         drop(gone);
         if let Some(h2) = &self.h2 {
             n += h2.close_idle(min_idle);
+        }
+        #[cfg(feature = "http3")]
+        if let Some(h3) = &self.h3 {
+            n += h3.close_idle(min_idle);
         }
         n
     }
