@@ -525,8 +525,10 @@ impl Update<'_> {
         if work.len() > MANY.max(live / 16) {
             return Err("many changes");
         }
+        // Those that are closed now, too: what follows was nested in them.
+        let odd = self.r.shown.odd_quotes;
         self.count_again(&mut work);
-        if self.r.shown.odd_quotes && !work.is_empty() {
+        if (odd || self.r.shown.odd_quotes) && !work.is_empty() {
             return Err("open quotes");
         }
         // What is further out covers what is inside.
