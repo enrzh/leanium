@@ -34,6 +34,7 @@ mod hit;
 mod input;
 pub(crate) use input::content_box;
 mod keys;
+mod order;
 mod sheets;
 pub(crate) mod view;
 

@@ -1144,3 +1144,22 @@ fn a_modal_dialog_is_above_the_page() {
         assert_eq!(p.eval("log.join()"), "d,over");
     });
 }
+
+#[test]
+fn the_pointer_and_the_keyboard_in_shadow_trees() {
+    let page = "<div id=h><b id=light>light</b><template shadowrootmode=open shadowrootdelegatesfocus>\
+        <p id=text>text</p><input type=button id=one><input type=button id=two><slot></slot></template></div>\
+        <button id=after>after</button><p id=none>none</p><script>0</script>";
+    with(page, |p| {
+        p.eval("globalThis.focused=()=>{let e=document.activeElement;while(e.shadowRoot?.activeElement)e=e.shadowRoot.activeElement;return e.id}");
+        p.click_on("#light");
+        assert_eq!(p.eval("focused()"), "one", "the host gives the focus away");
+        p.eval("h.shadowRoot.getElementById('two').focus()");
+        p.click_on("#light");
+        assert_eq!(p.eval("focused()"), "two", "but not if it is in there");
+        p.key(Key::Tab);
+        assert_eq!(p.eval("focused()"), "after");
+        p.key_with(Key::Tab, Mods { shift: true, ..Mods::default() });
+        assert_eq!(p.eval("focused()"), "two");
+    });
+}

@@ -11,11 +11,12 @@ use lean_js::{
 };
 use lean_layout::HitResult;
 use lean_paint::Rect;
-use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign, Url};
+use lean_style::{Appearance, ComputedStyle, Cursor, Display, LengthPercentage, StyleMap, TextAlign, Url};
 
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection};
+use super::order::{tab_order, Rules};
 use super::{connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
 use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
@@ -214,6 +215,11 @@ fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
 /// those that are `usable`.
 fn is_blocked(doc: &Document, usable: Option<&[NodeId]>, node: NodeId) -> bool {
     usable.is_some_and(|free| !std::iter::once(node).chain(around(doc, node)).any(|n| free.contains(&n)))
+}
+
+/// Whether an element is not just there for its children.
+fn has_box(styles: &StyleMap, node: NodeId) -> bool {
+    styles.get(node).is_some_and(|s| !matches!(s.layout.display, Display::None | Display::Contents))
 }
 
 /// The innermost element that contains both.
@@ -454,10 +460,11 @@ impl PageSession<'_> {
         let had_popup = self.input.popup;
         let go = !self.point(PointerAction::Down, Some(target), button.into(), mods).default_prevented;
         if go && button == 0 {
-            let to = self.engine.doc(|d| {
-                let mut all = std::iter::once(target).chain(around(d, target));
-                all.find(|&n| forms::is_focusable(d, n))
-            });
+            let to = {
+                let v = self.view.borrow();
+                let boxed = |n| v.styles.as_ref().is_none_or(|s| has_box(s, n));
+                self.engine.doc(|d| forms::focus_at(d, target, self.input.focus, &boxed))
+            };
             // A press on a label moves the focus when the click arrives.
             let label = self.engine.doc(|d| matches!(action_of(d, target), Some(Action::Label(_))));
             if !label || to.is_some() {
@@ -976,14 +983,13 @@ impl PageSession<'_> {
             let v = self.view.borrow();
             let Some(styles) = &v.styles else { return };
             self.engine.doc(|d| {
-                let mut all: Vec<(bool, i32, NodeId)> = below(d, d.root())
-                    .filter_map(|n| forms::tab_index(d, n).map(|i| (i == 0, i, n)))
-                    .filter(|&(_, _, n)| displayed(d, styles, n) && !is_blocked(d, usable.as_deref(), n))
-                    .filter(|&(_, _, n)| d.tag(n) != Some(a::IFRAME) || self.frame(n).is_some())
-                    .collect();
-                // Stable, so elements with the same index stay in order.
-                all.sort_by_key(|&(zero, i, _)| (zero, i));
-                all.into_iter().map(|(_, _, n)| n).collect()
+                let frame = |n| d.tag(n) != Some(a::IFRAME) || self.frame(n).is_some();
+                tab_order(d, Rules {
+                    reachable: &|n| displayed(d, styles, n) && !is_blocked(d, usable.as_deref(), n) && frame(n),
+                    boxed: &|n| has_box(styles, n),
+                    from: self.input.focus,
+                    back,
+                })
             })
         };
         let at = self.input.focus.and_then(|f| order.iter().position(|&n| n == f));
