@@ -192,11 +192,18 @@ impl Memory {
 
     /// Heights may be different from here on.
     pub fn forget_tall(&mut self) {
-        for id in std::mem::take(&mut self.tall) {
-            if let Some(c) = self.content.get_mut(id) {
+        self.tall.sort_unstable();
+        self.tall.dedup();
+        for id in &self.tall {
+            if let Some(c) = self.content.get_mut(*id) {
                 c.0 = f32::NAN;
             }
         }
+    }
+
+    /// Boxes whose content sizes may depend on the height of the window.
+    pub fn tall(&self) -> Vec<u32> {
+        self.tall.clone()
     }
 
     /// Something in the box is different.
@@ -274,6 +281,7 @@ impl Memory {
         self.content.bytes()
             + self.memo.bytes()
             + self.memos.bytes()
+            + self.tall.capacity() * 4
             + self.lines.bytes()
             + self.flows.bytes()
     }

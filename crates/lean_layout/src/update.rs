@@ -1007,6 +1007,12 @@ impl<'a> Update<'a> {
                 self.forget(id);
             }
         }
+        // So may the widths of boxes that have a part of its height.
+        for id in self.index().memory.tall() {
+            if (id as usize) < self.r.tree.boxes.len() && self.b(id).extra & DEAD == 0 {
+                self.forget(id);
+            }
+        }
         if !self.r.tree.turns {
             return;
         }
