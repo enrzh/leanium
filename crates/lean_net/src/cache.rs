@@ -11,10 +11,13 @@
 //! * Responses with `Set-Cookie` are never stored (conservative).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+use lean_mem::PageVec;
+
 use crate::body::Stored;
-use crate::AddressSpace;
+use crate::{AddressSpace, Response};
 
 /// Validators of a stored response, sent back in a conditional request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,7 +28,11 @@ pub(crate) struct Validators {
 
 impl Validators {
     pub(crate) fn from_headers(headers: &[(String, String)]) -> Validators {
-        let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
+        Validators::from_pairs(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    }
+
+    fn from_pairs<'a>(headers: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Validators {
+        let get = |n: &str| headers.clone().find(|(k, _)| *k == n).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
         Validators { etag: get("etag"), last_modified: get("last-modified") }
     }
 
@@ -51,17 +58,83 @@ impl Validators {
 /// The request header values a response varied on, in `Vary` order.
 pub(crate) type VaryValues = Vec<(String, Option<String>)>;
 
+/// The head of a stored response in two allocations (the text of the URL, type, charset and every
+/// header name and value back to back, and where each ends) instead of two dozen small strings.
+/// A seven-header response took about 700 bytes as `Vec<(String, String)>` and takes about 250 here;
+/// [`unpack`](Self::unpack) allocates what cloning the strings did on every hit before.
+struct PackedHead {
+    status: u16,
+    has_charset: bool,
+    text: Box<str>,
+    /// End offsets in `text`: final URL, MIME type, charset, then name and value of each header.
+    ends: Box<[u32]>,
+}
+
+impl PackedHead {
+    fn pack(head: &Response) -> PackedHead {
+        let mut text = String::with_capacity(
+            head.final_url.len() + head.mime.len() + head.charset.as_ref().map_or(0, String::len) + head.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>(),
+        );
+        let mut ends = Vec::with_capacity(3 + 2 * head.headers.len());
+        let mut put = |s: &str| {
+            text.push_str(s);
+            ends.push(text.len() as u32);
+        };
+        put(&head.final_url);
+        put(&head.mime);
+        put(head.charset.as_deref().unwrap_or(""));
+        for (k, v) in &head.headers {
+            put(k);
+            put(v);
+        }
+        PackedHead { status: head.status, has_charset: head.charset.is_some(), text: text.into_boxed_str(), ends: ends.into_boxed_slice() }
+    }
+
+    fn piece(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
+        &self.text[start..self.ends[i] as usize]
+    }
+
+    fn final_url(&self) -> &str {
+        self.piece(0)
+    }
+
+    fn headers(&self) -> impl Iterator<Item = (&str, &str)> + Clone {
+        (0..(self.ends.len() - 3) / 2).map(|n| (self.piece(3 + 2 * n), self.piece(4 + 2 * n)))
+    }
+
+    fn unpack(&self) -> Response {
+        Response {
+            status: self.status,
+            headers: self.headers().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(),
+            final_url: self.piece(0).to_string(),
+            mime: self.piece(1).to_string(),
+            charset: self.has_charset.then(|| self.piece(2).to_string()),
+        }
+    }
+}
+
 struct Entry {
-    response: Stored,
+    head: PackedHead,
+    body: Arc<PageVec<u8>>,
     expires: Instant,
     /// End of the `stale-while-revalidate` window.
     swr_until: Instant,
-    validators: Validators,
+    /// Whether the response has an `ETag` or `Last-Modified` (the validators themselves are read
+    /// from the stored headers when needed, not kept twice).
+    has_validators: bool,
     vary: VaryValues,
     /// Where the response came from.
     space: Option<AddressSpace>,
     tick: u64,
     cost: usize,
+}
+
+impl Entry {
+    fn stored(&self) -> Stored {
+        Stored { head: self.head.unpack(), body: self.body.clone() }
+    }
 }
 
 /// Result of a cache lookup.
@@ -82,15 +155,22 @@ pub(crate) struct Cache {
     budget: usize,
     used: usize,
     tick: u64,
-    map: HashMap<String, Entry>,
-    lru: BTreeMap<u64, String>,
+    /// Entries are boxed: a table slot holds 8 bytes, not the 250 of an `Entry`, and a table that is
+    /// up to half empty costs next to nothing. The key is shared with `lru`.
+    map: HashMap<Arc<str>, Box<Entry>>,
+    lru: BTreeMap<u64, Arc<str>>,
 }
 
-/// Approximate heap cost of keeping a response.
+/// Heap cost of keeping a response, as measured (`examples/cacheentries.rs`: 785 bytes beyond the
+/// body for a seven-header response, which this gives within 5 %): the body and its `Arc`, the
+/// packed head (text and end offsets), the key (in the table and the LRU list, one allocation),
+/// the `Vary` values, the boxed entry, and a slot each in the table and the LRU list.
 fn cost_of(key: &str, r: &Stored, vary: &VaryValues) -> usize {
-    let headers: usize = r.head.headers.iter().map(|(k, v)| k.len() + v.len() + 48).sum();
+    let head = &r.head;
+    let text = head.final_url.len() + head.mime.len() + head.charset.as_ref().map_or(0, String::len) + head.headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+    let ends = 4 * (3 + 2 * head.headers.len());
     let vary: usize = vary.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, String::len) + 48).sum();
-    r.body.len() + headers + vary + key.len() + r.head.final_url.len() + r.head.mime.len() + 160
+    r.body.len() + 64 + text + ends + vary + key.len() + 16 + 144 + 80
 }
 
 impl Cache {
@@ -114,20 +194,21 @@ impl Cache {
             return Lookup::Miss;
         }
         let fresh = e.expires > now;
-        if !fresh && e.validators.is_empty() {
+        if !fresh && !e.has_validators {
             self.remove(key);
             return Lookup::Miss;
         }
         self.tick += 1;
         let tick = self.tick;
+        let Some(k) = self.map.get_key_value(key).map(|(k, _)| k.clone()) else { return Lookup::Miss };
         let Some(e) = self.map.get_mut(key) else { return Lookup::Miss };
         self.lru.remove(&e.tick);
         e.tick = tick;
-        self.lru.insert(tick, key.to_string());
+        self.lru.insert(tick, k);
         if fresh {
-            Lookup::Fresh(e.response.clone())
+            Lookup::Fresh(e.stored())
         } else {
-            Lookup::Stale { response: e.response.clone(), validators: e.validators.clone(), swr_ok: now < e.swr_until }
+            Lookup::Stale { response: e.stored(), validators: Validators::from_pairs(e.head.headers()), swr_ok: now < e.swr_until }
         }
     }
 
@@ -159,8 +240,8 @@ impl Cache {
         if self.budget == 0 || cost > self.budget / 2 {
             return;
         }
-        let validators = Validators::from_headers(&response.head.headers);
-        if policy.fresh_for.is_zero() && validators.is_empty() {
+        let has_validators = !Validators::from_headers(&response.head.headers).is_empty();
+        if policy.fresh_for.is_zero() && !has_validators {
             return;
         }
         while self.used + cost > self.budget {
@@ -172,10 +253,11 @@ impl Cache {
             }
         }
         self.tick += 1;
-        self.lru.insert(self.tick, key.to_string());
+        let key: Arc<str> = Arc::from(key);
+        self.lru.insert(self.tick, key.clone());
         self.map.insert(
-            key.to_string(),
-            Entry { response, expires: now + policy.fresh_for, swr_until: now + policy.fresh_for + policy.swr, validators, vary, space: None, tick: self.tick, cost },
+            key,
+            Box::new(Entry { head: PackedHead::pack(&response.head), body: response.body, expires: now + policy.fresh_for, swr_until: now + policy.fresh_for + policy.swr, has_validators, vary, space: None, tick: self.tick, cost }),
         );
         self.used += cost;
     }
@@ -184,25 +266,27 @@ impl Cache {
     /// recompute freshness and return the updated response.
     pub(crate) fn refresh(&mut self, key: &str, not_modified: &[(String, String)], now: SystemTime, now_i: Instant) -> Option<Stored> {
         let e = self.map.get_mut(key)?;
-        merge_not_modified(&mut e.response.head.headers, not_modified);
-        let pol = policy(&e.response.head.headers, now);
+        let mut merged = e.stored();
+        merge_not_modified(&mut merged.head.headers, not_modified);
+        e.head = PackedHead::pack(&merged.head);
+        let pol = policy(&merged.head.headers, now);
         let fresh_for = pol.map_or(Duration::ZERO, |p| p.fresh_for);
         e.expires = now_i + fresh_for;
         e.swr_until = e.expires + pol.map_or(Duration::ZERO, |p| p.swr);
-        e.validators = Validators::from_headers(&e.response.head.headers);
-        let r = e.response.clone();
+        e.has_validators = !Validators::from_headers(&merged.head.headers).is_empty();
+        let r = merged;
         let (cost_old, tick_old) = (e.cost, e.tick);
         // Re-cost: header values may have changed length.
         let new_cost = cost_of(key, &r, &self.map.get(key)?.vary);
         self.used = self.used - cost_old + new_cost;
-        if let Some(e) = self.map.get_mut(key) {
+        if let Some((k, e)) = self.map.get_key_value(key).map(|(k, _)| k.clone()).zip(self.map.get_mut(key)) {
             e.cost = new_cost;
             self.tick += 1;
             self.lru.remove(&tick_old);
             e.tick = self.tick;
-            self.lru.insert(self.tick, key.to_string());
+            self.lru.insert(self.tick, k);
         }
-        if fresh_for.is_zero() && self.map.get(key).is_some_and(|e| e.validators.is_empty()) {
+        if fresh_for.is_zero() && self.map.get(key).is_some_and(|e| !e.has_validators) {
             self.remove(key);
         }
         Some(r)
@@ -225,9 +309,9 @@ impl Cache {
             .iter()
             .filter(|(k, e)| {
                 let (partition, url) = k.rsplit_once(' ').unwrap_or(("", k));
-                (!partition.is_empty() && site_of_key(partition) == want) || site_of_url(url) == want || site_of_url(&e.response.head.final_url) == want
+                (!partition.is_empty() && site_of_key(partition) == want) || site_of_url(url) == want || site_of_url(e.head.final_url()) == want
             })
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k.to_string())
             .collect();
         for k in victims {
             self.remove(&k);
