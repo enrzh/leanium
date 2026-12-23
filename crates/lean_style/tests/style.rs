@@ -2161,11 +2161,12 @@ fn clip_path_data() {
 
 #[test]
 fn new_longhands() {
-    let st = inline("font-synthesis: style small-caps; content-visibility: auto; contain-intrinsic-size: auto 30px 2em; text-orientation: upright; counter-set: a b 3; text-wrap: pretty");
+    let st = inline("font-synthesis: style small-caps; content-visibility: auto; contain-intrinsic-size: auto 30px 2em; text-orientation: upright; text-combine-upright: all; counter-set: a b 3; text-wrap: pretty");
     assert_eq!(
         (st.text.font_synthesis_weight, st.text.font_synthesis_style),
         (FontSynthesis::None, FontSynthesis::Auto)
     );
+    assert_eq!(st.text.text_combine_upright, TextCombineUpright::All);
     let (w, h) = (st.rare.contain_intrinsic_width, st.rare.contain_intrinsic_height);
     assert_eq!((w.is_auto(), w.px()), (true, Some(30.0)));
     assert_eq!((h.is_auto(), h.px()), (false, Some(32.0)));

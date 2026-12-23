@@ -178,6 +178,8 @@ longhands! {
         "text-wrap-style" text_wrap_style: TextWrapStyle = TextWrapStyle::Auto, TextWrapStyle, p::text_wrap_style;
         /// How letters stand on vertical lines.
         "text-orientation" text_orientation: TextOrientation = TextOrientation::Mixed, TextOrientation, p::text_orientation;
+        /// Whether text takes the place of one letter on vertical lines.
+        "text-combine-upright" text_combine_upright: TextCombineUpright = TextCombineUpright::None, TextCombineUpright, p::text_combine_upright;
         /// Whether bold letters may be made from others.
         "font-synthesis-weight" font_synthesis_weight: FontSynthesis = FontSynthesis::Auto, FontSynthesisWeight, p::font_synthesis;
         /// Whether slanted letters may be made from upright ones.

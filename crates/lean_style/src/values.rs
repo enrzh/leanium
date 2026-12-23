@@ -324,6 +324,9 @@ keywords! {
     TextOrientation {
         Mixed = "mixed", Upright = "upright", Sideways = "sideways" | "sideways-right",
     }
+    /// `text-combine-upright`: whether the text of a box takes the place of one
+    /// upright letter on a vertical line.
+    TextCombineUpright { None = "none", All = "all", }
 }
 
 impl Display {

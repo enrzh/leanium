@@ -267,7 +267,7 @@ keyword_parsers! {
     unicode_bidi: UnicodeBidi, column_span: ColumnSpan, column_fill: ColumnFill, container_type: ContainerType,
     break_inside: BreakInside, writing_mode: WritingMode, text_wrap_mode: TextWrapMode,
     text_wrap_style: TextWrapStyle, font_synthesis: FontSynthesis,
-    content_visibility: ContentVisibility, text_orientation: TextOrientation, blend_mode: BlendMode, mask_composite: MaskComposite,
+    content_visibility: ContentVisibility, text_orientation: TextOrientation, text_combine_upright: TextCombineUpright, blend_mode: BlendMode, mask_composite: MaskComposite,
     border_collapse: BorderCollapse, caption_side: CaptionSide, empty_cells: EmptyCells,
     visibility: Visibility, direction: Direction, text_decoration_style: TextDecorationStyle,
     text_overflow: TextOverflow, flex_direction: FlexDirection, flex_wrap: FlexWrap,
