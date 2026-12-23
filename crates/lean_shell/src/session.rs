@@ -23,6 +23,7 @@
 //! `lean_js` offers no hooks for typed input events, navigation and history
 //! yet. `session/bridge.js` adds them; see there.
 
+mod again;
 mod driver;
 mod edit;
 pub(crate) mod files;
@@ -908,6 +909,8 @@ pub struct PageSession<'a> {
     engine: Engine,
     /// The document while it is not complete; a script engine takes it over.
     loading: Option<Loading>,
+    /// Whether it leads elsewhere by itself.
+    again: again::Again,
     /// The engine could not be started.
     no_engine: bool,
     /// `document.referrer`.
@@ -1096,6 +1099,7 @@ impl<'a> PageSession<'a> {
         Some(PageSession {
             engine: Engine::Still(Box::new(document)),
             loading: Some(loading),
+            again: Default::default(),
             no_engine: false,
             referrer: referrer.clone(),
             unread: false,
@@ -1229,13 +1233,13 @@ impl<'a> PageSession<'a> {
     fn free(self) -> PageSession<'static> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
-            engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
+            engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
-            engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
+            engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: failures,
@@ -1727,6 +1731,7 @@ impl<'a> PageSession<'a> {
             add(self.view.borrow().glides.due());
         }
         add(self.plays_at());
+        add(self.again_at(now));
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -2011,6 +2016,7 @@ impl<'a> PageSession<'a> {
         self.follow_frames();
         arrived |= self.receive_assets(Duration::ZERO);
         self.use_fonts(false);
+        self.go_again(now);
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;

@@ -1284,3 +1284,24 @@ fn pictures_move_in_sight() {
         assert_eq!(moves(p), 0);
     });
 }
+
+#[test]
+fn access_keys() {
+    let html = "<button accesskey='s' onclick='log += 1'>a</button><button accesskey='x S' onclick='log += 2'>b</button>
+        <input id=t accesskey=t><button accesskey=h style='display:none' onclick='log += 3'>c</button><a accesskey=l href='#x'>l</a>
+        <script>log = ''</script>";
+    with(html, |p| {
+        let both = Mods { ctrl: true, alt: true, ..Mods::default() };
+        for k in ["s", "x", "h", "l"] {
+            p.key_with(Key::Text(k.into()), both);
+        }
+        p.key(Key::Text("s".into()));
+        assert_eq!(p.eval("log + location.hash"), "12#x");
+        p.key_with(Key::Text("T".into()), both);
+        assert_eq!(p.eval("document.activeElement.id + '|' + t.value"), "t|");
+        // The page may keep the key to itself.
+        p.eval("addEventListener('keydown', e => e.preventDefault()); log = ''; 0");
+        p.key_with(Key::Text("s".into()), both);
+        assert_eq!(p.eval("log"), "");
+    });
+}

@@ -1122,6 +1122,22 @@ impl PageSession<'_> {
         self.view.borrow().styles.as_ref().is_some_and(|s| has_box(s, node))
     }
 
+    /// The key of `accesskey` leads to an element and does what it is there for.
+    fn use_access_key(&mut self, node: NodeId, mods: Mods) {
+        let usable = self.usable();
+        let blocked = self.engine.doc(|d| is_blocked(d, usable.as_deref(), node));
+        if blocked || self.view.borrow().layout.as_ref().is_none_or(|l| l.node_rect(node).is_none()) {
+            return;
+        }
+        if self.engine.doc(|d| forms::is_focusable(d, node)) {
+            self.set_focus(Some(node));
+        }
+        if self.engine.doc(|d| connected(d, node) && forms::text_kind(d, node).is_none()) {
+            // The keys that lead here say nothing about how to follow a link.
+            self.click(node, Mods { shift: mods.shift, ..Mods::default() }, 0);
+        }
+    }
+
     /// What the browser does with a key. Returns whether it did anything.
     fn key_default(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
         if *key == Key::Escape && self.input.popup.is_none() && self.modal_or_popover() {
@@ -1130,6 +1146,12 @@ impl PageSession<'_> {
         if *key == Key::Tab && !mods.ctrl && !mods.alt && !mods.meta {
             self.focus_next(mods.shift);
             return true;
+        }
+        if let (Key::Text(t), true) = (key, mods.ctrl && mods.alt && !mods.meta) {
+            if let Some(node) = self.engine.doc(|d| named_by_key(d, t)) {
+                self.use_access_key(node, mods);
+                return true;
+            }
         }
         if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c")) {
             if let Some(text) = self.selected_text() {
@@ -1621,4 +1643,12 @@ impl PageSession<'_> {
             t.place(offset, extend);
         });
     }
+}
+
+/// The first element whose `accesskey` names the key.
+fn named_by_key(doc: &Document, key: &str) -> Option<NodeId> {
+    let is = |k: &str| k.chars().count() == 1 && k.to_lowercase() == key.to_lowercase();
+    doc.descendants(doc.root()).find(|&n| {
+        doc.attr_by_name(n, "accesskey").is_some_and(|v| v.split_ascii_whitespace().any(is))
+    })
 }
