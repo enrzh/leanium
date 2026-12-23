@@ -6,10 +6,11 @@ use std::rc::Rc;
 
 use lean_style::{
     Align, BoxSizing, ComputedStyle, Direction, FlexBasis, FlexDirection, FlexWrap, GridLine,
-    GridRepeat, GridTrack, LengthOrAuto, LengthPercentage, Size as Dim, TrackBreadth, TrackSize,
+    GridRepeat, GridTrack, LengthOrAuto, LengthPercentage, Overflow, Size as Dim, TrackBreadth,
+    TrackSize,
 };
 use taffy::{
-    AlignContent, AlignItems, AvailableSpace, Baselines, Dimension, GridPlacement,
+    AlignContent, AlignItems, AlignmentSafety, AvailableSpace, Baselines, Dimension, GridPlacement,
     GridTemplateArea, GridTemplateAreas, GridTemplateComponent, GridTemplateRepetition, Layout,
     LayoutInput, LayoutOutput, Line, MaxTrackSizingFunction, MinMax, MinTrackSizingFunction,
     NodeId, RepetitionCount, RequestedAxis, RunMode, SizingMode, TrackSizingFunction,
@@ -303,7 +304,8 @@ fn lpa(l: &LengthOrAuto, basis: Option<f32>) -> Lpa {
 }
 
 fn items(a: Align) -> AlignItems {
-    match a {
+    let (a, safe) = a.safety();
+    let to = match a {
         Align::Start | Align::SelfStart | Align::Left => AlignItems::START,
         Align::End | Align::SelfEnd | Align::Right => AlignItems::END,
         Align::FlexStart => AlignItems::FLEX_START,
@@ -313,11 +315,16 @@ fn items(a: Align) -> AlignItems {
         Align::LastBaseline => AlignItems::END,
         Align::Stretch => AlignItems::STRETCH,
         _ => AlignItems::NORMAL,
+    };
+    match safe {
+        true => to.with_safety(AlignmentSafety::Safe),
+        false => to,
     }
 }
 
 fn content(a: Align) -> AlignContent {
-    match a {
+    let (a, safe) = a.safety();
+    let to = match a {
         Align::Start | Align::Left => AlignContent::START,
         Align::End | Align::Right => AlignContent::END,
         Align::FlexStart => AlignContent::FLEX_START,
@@ -328,6 +335,10 @@ fn content(a: Align) -> AlignContent {
         Align::SpaceAround => AlignContent::SPACE_AROUND,
         Align::SpaceEvenly => AlignContent::SPACE_EVENLY,
         _ => AlignContent::NORMAL,
+    };
+    match safe {
+        true => to.with_safety(AlignmentSafety::Safe),
+        false => to,
     }
 }
 
@@ -611,6 +622,13 @@ impl<'a> Engine<'a> {
                 false => taffy::BoxSizing::BorderBox,
             },
             overflow: match b.has(CLIP) {
+                // This is no scroll container.
+                true if l.overflow_x == Overflow::Clip && l.overflow_y == Overflow::Clip => {
+                    taffy::Point {
+                        x: taffy::Overflow::Clip,
+                        y: taffy::Overflow::Clip,
+                    }
+                }
                 true => taffy::Point {
                     x: taffy::Overflow::Hidden,
                     y: taffy::Overflow::Hidden,
@@ -915,9 +933,17 @@ impl<'a> Engine<'a> {
         );
         let gap = r.column_gap.to_px().map_or(0.0, finite);
         let gaps = gap * list.len().saturating_sub(1) as f32;
+        let one_line = row && r.flex_wrap == FlexWrap::Nowrap;
+        let align = r.align_items;
+        // The height of the line, if it does not depend on the content.
+        let line = self.heights(id, None, &e).0.filter(|_| one_line);
+        let line = line.map(|h| (h - e.y()).max(0.0));
         let (mut widest, mut sum) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
         for &c in &list {
-            let (mut a, z) = self.contribution(c);
+            let (mut a, mut z) = self.contribution(c);
+            if let Some(w) = line.and_then(|h| self.stretched_width(c, h, align)) {
+                (a, z) = (w, w);
+            }
             if self.t.b(c).has(CLIP) && self.st(c).layout.width == Dim::Auto {
                 // Scroll containers can shrink to nothing.
                 let k = self.st(c);
@@ -934,6 +960,29 @@ impl<'a> Engine<'a> {
             (true, _) => (widest.0, sum.1 + gaps),
         };
         (min + e.x(), max + e.x())
+    }
+
+    /// The width with margins of an item with an `aspect-ratio` that is as high
+    /// as its line.
+    fn stretched_width(&mut self, id: u32, line: f32, align: Align) -> Option<f32> {
+        let st = self.st(id);
+        st.rare.aspect_ratio.ratio?;
+        let own = match st.rare.align_self {
+            Align::Auto => align,
+            own => own,
+        };
+        let m = st.margin();
+        let auto = |v: &LengthOrAuto| *v == LengthOrAuto::Auto;
+        if !matches!(own, Align::Normal | Align::Stretch)
+            || st.layout.height != Dim::Auto
+            || auto(m.top)
+            || auto(m.bottom)
+        {
+            return None;
+        }
+        let (m, e) = (self.margins(id, 0.0), self.edges(id, 0.0));
+        let h = (line - m[0] - m[2]).max(e.y());
+        Some(self.ratio_width(id, h, 0.0, 0.0, &e)? + m[1] + m[3])
     }
 
     /// `aspect-ratio` of a box that is not replaced: its height for a width.

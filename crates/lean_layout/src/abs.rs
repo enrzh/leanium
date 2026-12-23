@@ -26,12 +26,28 @@ pub struct Area {
     child: bool,
 }
 
+/// See [`share`].
+#[derive(Clone, Copy)]
+struct Share {
+    part: f32,
+    /// The same if the box is larger than the room.
+    spill: f32,
+}
+
+impl Share {
+    /// What is in front of a box if this much is free around it.
+    fn of(self, free: f32) -> f32 {
+        free * if free < 0.0 { self.spill } else { self.part }
+    }
+}
+
 /// How far to the right or down a box goes in the free room: 0 is the start
 /// of it, 1 the end. The other arguments are the same for `start`,
 /// `flex-start` and `self-start`; `left` and `right` have a meaning only along
 /// horizontal axes.
-fn share(a: Align, start: f32, flex: f32, own: f32, across: bool) -> f32 {
-    match a {
+fn share(a: Align, start: f32, flex: f32, own: f32, across: bool) -> Share {
+    let (a, safe) = a.safety();
+    let part = match a {
         Align::Center | Align::SpaceAround | Align::SpaceEvenly => 0.5,
         Align::Start | Align::Baseline => start,
         Align::End | Align::LastBaseline => 1.0 - start,
@@ -42,7 +58,9 @@ fn share(a: Align, start: f32, flex: f32, own: f32, across: bool) -> f32 {
         Align::Right if across => 1.0,
         Align::Left | Align::Right => start,
         _ => flex,
-    }
+    };
+    let spill = if safe { start } else { part };
+    Share { part, spill }
 }
 
 impl Engine<'_> {
@@ -312,12 +330,12 @@ impl Engine<'_> {
                         (true, true) => slack / 2.0,
                         (true, false) => slack,
                         (false, true) => 0.0,
-                        _ => slack * between_x.unwrap_or(from),
+                        _ => between_x.map_or(slack * from, |s| s.of(slack)),
                     }
             }
             (Some(l), None) => l + m[3],
             (None, Some(r)) => area.w - r - m[1] - w,
-            (None, None) => static_x + m[3] + jx.map_or(0.0, |(k, s)| k * (s - w - m[1] - m[3])),
+            (None, None) => static_x + m[3] + jx.map_or(0.0, |(k, s)| k.of(s - w - m[1] - m[3])),
         };
         let y = match (t, bottom) {
             (Some(t), Some(q)) => {
@@ -327,12 +345,12 @@ impl Engine<'_> {
                         (true, true) => slack / 2.0,
                         (true, false) => slack,
                         (false, true) => 0.0,
-                        _ => slack * between_y.unwrap_or(0.0),
+                        _ => between_y.map_or(0.0, |s| s.of(slack)),
                     }
             }
             (Some(t), None) => t + m[0],
             (None, Some(q)) => area.h - q - m[2] - h,
-            (None, None) => static_y + m[0] + jy.map_or(0.0, |(k, s)| k * (s - h - m[0] - m[2])),
+            (None, None) => static_y + m[0] + jy.map_or(0.0, |(k, s)| k.of(s - h - m[0] - m[2])),
         };
         let k = self.t.m(id);
         (k.x, k.y) = (area.x + x, area.y + y);
@@ -342,13 +360,21 @@ impl Engine<'_> {
     /// properties, as if the box were the only item: a factor for the free
     /// space, and the size of the area.
     #[allow(clippy::type_complexity)]
-    fn static_alignment(&self, id: u32, area: &Area) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    fn static_alignment(
+        &self,
+        id: u32,
+        area: &Area,
+    ) -> (Option<(Share, f32)>, Option<(Share, f32)>) {
         let p = self.t.frame_of(id);
         let b = self.t.b(p);
         let start = f32::from(self.st(p).text.direction == Direction::Rtl);
         if !matches!(b.kind, Kind::Flex | Kind::Grid) {
             // It ends there where lines begin on the right.
-            return ((start > 0.0).then_some((1.0, 0.0)), None);
+            let end = Share {
+                part: 1.0,
+                spill: 1.0,
+            };
+            return ((start > 0.0).then_some((end, 0.0)), None);
         }
         let e = self.edges(p, 0.0);
         let (w, h) = match area.child {

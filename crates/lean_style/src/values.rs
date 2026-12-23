@@ -263,6 +263,9 @@ keywords! {
         FlexStart = "flex-start", FlexEnd = "flex-end", SelfStart = "self-start", SelfEnd = "self-end",
         Center = "center", Left = "left", Right = "right", Baseline = "baseline", LastBaseline = "last baseline",
         SpaceBetween = "space-between", SpaceAround = "space-around", SpaceEvenly = "space-evenly",
+        SafeStart = "safe start", SafeEnd = "safe end", SafeFlexStart = "safe flex-start",
+        SafeFlexEnd = "safe flex-end", SafeSelfStart = "safe self-start", SafeSelfEnd = "safe self-end",
+        SafeCenter = "safe center", SafeLeft = "safe left", SafeRight = "safe right",
     }
     /// `object-fit`.
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
@@ -422,6 +425,35 @@ impl CalcNode {
                 .map(|n| n.resolve(basis))
                 .fold(f32::NEG_INFINITY, f32::max),
         }
+    }
+}
+
+/// Positions, and what they are with `safe` in front.
+const SAFE: [(Align, Align); 9] = [
+    (Align::Start, Align::SafeStart),
+    (Align::End, Align::SafeEnd),
+    (Align::FlexStart, Align::SafeFlexStart),
+    (Align::FlexEnd, Align::SafeFlexEnd),
+    (Align::SelfStart, Align::SafeSelfStart),
+    (Align::SelfEnd, Align::SafeSelfEnd),
+    (Align::Center, Align::SafeCenter),
+    (Align::Left, Align::SafeLeft),
+    (Align::Right, Align::SafeRight),
+];
+
+impl Align {
+    /// The value without `safe`, and whether that was there: then what is too
+    /// large is aligned to the start, so that nothing of it is out of reach.
+    pub fn safety(self) -> (Align, bool) {
+        match SAFE.iter().find(|s| s.1 == self) {
+            Some(s) => (s.0, true),
+            None => (self, false),
+        }
+    }
+
+    /// The value with `safe` in front. `None` where that makes no sense.
+    pub(crate) fn safe(self) -> Option<Align> {
+        SAFE.iter().find(|s| s.0 == self).map(|s| s.1)
     }
 }
 

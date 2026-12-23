@@ -2672,3 +2672,22 @@ fn first_letter_styles() {
     let li = of(lean_dom::atoms::LI).unwrap();
     assert_eq!(li.layout.display, Display::Inline);
 }
+
+#[test]
+fn safe_alignment() {
+    let of = |v: &str| {
+        let html = format!("<div style='align-self:center;align-self:{v}'>");
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+        let mut all = doc.descendants(doc.root());
+        let div = all.find(|n| doc.tag(*n) == Some(lean_dom::atoms::DIV));
+        map.get(div.unwrap()).unwrap().rare.align_self
+    };
+    assert_eq!(of("safe end"), Align::SafeEnd);
+    assert_eq!(of("safe end").safety(), (Align::End, true));
+    assert_eq!(of("unsafe end"), Align::End);
+    assert_eq!(of("safe end").as_str(), "safe end");
+    // Nonsense.
+    assert_eq!(of("safe baseline"), Align::Center);
+    assert_eq!(of("safe"), Align::Center);
+}

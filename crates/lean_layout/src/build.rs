@@ -598,7 +598,7 @@ fn accepts(parent: Kind, child: Class) -> bool {
 /// `align-content` of a block container: the part of the free space above its
 /// content.
 pub fn content_shift(st: &ComputedStyle) -> Option<f32> {
-    match st.rare.align_content {
+    match st.rare.align_content.safety().0 {
         Align::Center | Align::SpaceAround | Align::SpaceEvenly => Some(0.5),
         Align::End | Align::FlexEnd | Align::LastBaseline => Some(1.0),
         Align::Normal | Align::Auto => None,
@@ -623,9 +623,19 @@ pub fn collapses(ws: WhiteSpace) -> bool {
     )
 }
 
-/// Quirks mode: whether percentage heights in this box refer to the height
-/// that its own would refer to.
-pub fn passes_height(b: &BoxRec, styles: &[Rc<ComputedStyle>]) -> bool {
+/// Whether percentage heights in this box refer to the height that its own
+/// would refer to: always for anonymous blocks, and more in quirks mode.
+pub fn passes_height(b: &BoxRec, styles: &[Rc<ComputedStyle>], quirks: bool) -> bool {
+    if !quirks {
+        let st = &styles[b.style as usize];
+        return b.node == 0
+            && b.kind == Kind::Block
+            && !b.has(ABS | FLOAT | ATOMIC)
+            && st.layout.height == Size::Auto
+            && !is_inner(st)
+            // Generated boxes are not anonymous.
+            && !matches!(st.rare.content, Content::Items(_));
+    }
     b.kind == Kind::Inline
         || b.kind == Kind::Block
             && !b.has(ABS)
@@ -1648,6 +1658,7 @@ impl<'a> Builder<'a> {
             if st.layout.z_index != ZIndex::Auto {
                 rec.flags |= LAYER;
             }
+            self.tree.ordered |= st.rare.order != 0;
         }
         let pct = rec.kind != Kind::Text && self.facts(rec.kind, rec.style).percent_height;
         let out = rec.flags & ABS != 0;
@@ -1663,9 +1674,9 @@ impl<'a> Builder<'a> {
                 parent
             };
             self.tree.m(at).flags |= PCT_H;
-            // In quirks mode percentages look for a height further up.
+            // Percentages may look for a height further up.
             let mut at = at;
-            while self.quirks && at != 0 && passes_height(self.tree.b(at), &self.styles) {
+            while at != 0 && passes_height(self.tree.b(at), &self.styles, self.quirks) {
                 at = self.tree.b(at).parent;
                 self.tree.m(at).flags |= PCT_H;
             }

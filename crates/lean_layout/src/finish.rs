@@ -1,6 +1,7 @@
 //! What painting needs beyond positions: stacking contexts, the reach of
 //! each box and the page's size and background.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use lean_paint::{Affine, Color, Point, Rect};
@@ -34,6 +35,49 @@ pub fn stacks(st: &ComputedStyle, item: bool) -> bool {
 pub fn is_item(t: &Tree, id: u32) -> bool {
     let p = t.b(id).parent;
     p != NONE && matches!(t.b(p).kind, Kind::Flex | Kind::Grid)
+}
+
+/// The children of a flex or grid container by their `order`, if any has one.
+pub fn in_order(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32) -> Option<Vec<u32>> {
+    if !matches!(t.b(id).kind, Kind::Flex | Kind::Grid) {
+        return None;
+    }
+    let order = |k: &u32| match t.b(*k) {
+        // Those that are not items are as if they had none.
+        b if b.has(ABS) || b.kind == Kind::Text => 0,
+        b => styles[b.style as usize].rare.order,
+    };
+    let mut all: Vec<u32> = t.children(id).collect();
+    if all.iter().all(|k| order(k) == 0) {
+        return None;
+    }
+    all.sort_by_key(order);
+    Some(all)
+}
+
+/// Puts layers of the same level into the order of the boxes, with regard to
+/// the `order` of flex and grid items.
+fn order_layers(t: &mut Tree, styles: &[Rc<ComputedStyle>]) {
+    let mut ranks: HashMap<u32, u32> = t.layers.iter().map(|l| (l.id, 0)).collect();
+    let mut open = vec![0];
+    let mut n = 0;
+    while let Some(id) = open.pop() {
+        if let Some(r) = ranks.get_mut(&id) {
+            *r = n;
+            n += 1;
+        }
+        if t.b(id).kind == Kind::Text {
+            continue;
+        }
+        let from = open.len();
+        match in_order(t, styles, id) {
+            Some(all) => open.extend(all),
+            None => open.extend(t.children(id)),
+        }
+        open[from..].reverse();
+    }
+    let rank = |l: &Layer| ranks.get(&l.id).copied().unwrap_or(0);
+    t.layers.sort_by_key(|l| (l.owner, l.z, rank(l)));
 }
 
 /// The transform of a box whose border box is `r`.
@@ -200,7 +244,10 @@ pub fn root_box(t: &Tree) -> u32 {
 
 /// The last part of [`finish`]: what can be scrolled to is known.
 pub fn end(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size, scroll: &Reach) -> Size {
-    t.layers.sort_by_key(|l| (l.owner, l.z));
+    match t.ordered {
+        true => order_layers(t, styles),
+        false => t.layers.sort_by_key(|l| (l.owner, l.z)),
+    }
     t.indexes.sort_unstable_by_key(|i| i.0);
     t.scrollers.sort_unstable_by_key(|s| s.id);
     let clean = |v: f32| {

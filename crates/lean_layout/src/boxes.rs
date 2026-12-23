@@ -401,6 +401,8 @@ pub struct Tree {
     pub tops: Vec<Top>,
     /// The tracks of grid containers, by box.
     pub grids: HashMap<u32, Rc<Tracks>>,
+    /// A flex or grid item has an `order`.
+    pub ordered: bool,
     /// The elements that had a style for `::first-letter`, by arena index.
     pub lettered: HashSet<u32>,
     /// Text boxes that show only a part of their node, and which.
@@ -487,6 +489,7 @@ impl Tree {
     pub fn children_between(&self, id: u32, top: f32, bottom: f32) -> Between<'_> {
         let chunks = self.chunks_of(id);
         Between {
+            sorted: Vec::new(),
             tree: self,
             at: if chunks.is_empty() {
                 self.b(id).first
@@ -568,6 +571,8 @@ impl Iterator for Kids<'_> {
 
 /// See [`Tree::children_between`].
 pub struct Between<'a> {
+    /// All of them, if they come in another order. The first one is last.
+    sorted: Vec<u32>,
     tree: &'a Tree,
     at: u32,
     stop: u32,
@@ -576,9 +581,27 @@ pub struct Between<'a> {
     bottom: f32,
 }
 
+impl<'a> Between<'a> {
+    /// These boxes, the first one last.
+    pub fn sorted(tree: &'a Tree, sorted: Vec<u32>) -> Self {
+        Between {
+            sorted,
+            tree,
+            at: NONE,
+            stop: NONE,
+            chunks: &[],
+            top: 0.0,
+            bottom: 0.0,
+        }
+    }
+}
+
 impl Iterator for Between<'_> {
     type Item = u32;
     fn next(&mut self) -> Option<u32> {
+        if let Some(id) = self.sorted.pop() {
+            return Some(id);
+        }
         while self.at == self.stop || self.at == NONE {
             let i = self
                 .chunks

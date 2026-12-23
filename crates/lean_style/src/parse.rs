@@ -3117,10 +3117,9 @@ pub(crate) fn column_width(input: &mut Parser, cx: &Cx) -> Res<Option<f32>> {
 
 fn align(input: &mut Parser, allowed: impl Fn(Align) -> bool) -> Res<Align> {
     let mut first = input.expect_ident_cloned()?;
-    if first.eq_ignore_ascii_case("safe")
-        || first.eq_ignore_ascii_case("unsafe")
-        || first.eq_ignore_ascii_case("legacy")
-    {
+    let safe = first.eq_ignore_ascii_case("safe");
+    let guarded = safe || first.eq_ignore_ascii_case("unsafe");
+    if guarded || first.eq_ignore_ascii_case("legacy") {
         first = input.expect_ident_cloned()?;
     }
     let a = if first.eq_ignore_ascii_case("first") || first.eq_ignore_ascii_case("last") {
@@ -3136,11 +3135,10 @@ fn align(input: &mut Parser, allowed: impl Fn(Align) -> bool) -> Res<Align> {
             None => return err(),
         }
     };
-    if allowed(a) {
-        Ok(a)
-    } else {
-        err()
+    if !allowed(a) || guarded && a.safe().is_none() {
+        return err();
     }
+    Ok(a.safe().filter(|_| safe).unwrap_or(a))
 }
 
 fn is_space(a: Align) -> bool {

@@ -275,6 +275,12 @@ impl<'a> Painter<'a> {
     /// The children of a box at height `y` that may be visible.
     fn kids(&self, id: u32, y: f32) -> Between<'a> {
         let v = self.visible;
+        if self.t.ordered {
+            if let Some(mut all) = crate::finish::in_order(self.t, &self.r.styles, id) {
+                all.reverse();
+                return Between::sorted(self.t, all);
+            }
+        }
         self.t.children_between(id, v.y - y, v.bottom() - y)
     }
 

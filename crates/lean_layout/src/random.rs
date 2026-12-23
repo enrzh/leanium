@@ -932,7 +932,8 @@ const GRIDS: &str = "<style>div{display:grid;position:relative;grid:20px auto/1f
     justify-items:end;align-content:center} b,p+p,[style*=float]{position:absolute;grid-area:1/a/3/span 2} \
     ul{display:grid;grid-template-columns:repeat(auto-fit,50px);direction:rtl;position:relative} \
     li+li{position:absolute;grid-column:2;align-self:center;inset:auto 0} span{position:absolute;grid-row:2/3}\
-    [style*=flex]{justify-content:space-between;align-items:center;position:relative}</style>";
+    [style*=flex]{justify-content:space-between;align-items:safe center;position:relative}\
+    i,p{order:-1;margin-left:-9px} b{order:2;align-self:safe end} pre{position:relative;order:1}</style>";
 
 fn room(html: &str) -> f32 {
     if html.contains(BARS) {

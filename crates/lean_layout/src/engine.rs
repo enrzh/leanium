@@ -593,10 +593,10 @@ impl<'a> Engine<'a> {
         self.t.skips.size(self.st(id), self.t.b(id).node)
     }
 
-    /// Quirks mode: what percentage heights in a box without a height of its
-    /// own refer to; `around` is what its own would.
+    /// What percentage heights in a box without a height of its own refer to if
+    /// they look further up; `around` is what its own would.
     pub fn height_through(&self, id: u32, around: Option<f32>) -> Option<f32> {
-        if !self.full_quirks || !crate::build::passes_height(self.t.b(id), self.styles) {
+        if !crate::build::passes_height(self.t.b(id), self.styles, self.full_quirks) {
             return None;
         }
         Some(match self.room_in_viewport(id) {

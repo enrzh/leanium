@@ -1763,7 +1763,7 @@ impl<'a> Update<'a> {
     /// instead of `old`. `None` if that is hard to tell.
     fn percent_inside(&self, p: u32, old: u32, new: u32) -> Option<bool> {
         let quirks = self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks;
-        let passes = |b: &BoxRec| quirks && b.has(PCT_H) && build::passes_height(b, &self.r.styles);
+        let passes = |b: &BoxRec| b.has(PCT_H) && build::passes_height(b, &self.r.styles, quirks);
         let percent = |id: u32| {
             id != NONE && {
                 let b = self.b(id);
@@ -3005,6 +3005,7 @@ impl<'a> Update<'a> {
     /// Gives a box, its text and its anonymous boxes another style.
     fn restyle(&mut self, id: u32, old: u32, new: u32) {
         self.r.tree.m(id).style = new;
+        self.r.tree.ordered |= self.st(id).rare.order != 0;
         // Styles to replace: that of the element, and those derived from it.
         let mut map = vec![(old, new)];
         let mut stack = vec![id];

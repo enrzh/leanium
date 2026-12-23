@@ -322,3 +322,19 @@ fn first_letters_are_part_of_their_text() {
     let x = second.x + second.width * 0.9;
     assert_eq!(place(x), Some((text, 5)));
 }
+
+#[test]
+fn items_are_painted_in_their_order() {
+    let both = |a: &str, b: &str| {
+        let p = page(&format!(
+            "<body style='margin:0;display:flex'>
+             <a id=a style='width:50px;height:50px;order:2;background:#010101;margin-left:-20px;{a}'></a>
+             <a id=b style='width:50px;height:50px;order:1;background:#020202;{b}'></a>"
+        ));
+        id_at(&p, 40.0, 20.0)
+    };
+    assert_eq!(both("", ""), "a");
+    assert_eq!(both("position:relative", "position:relative"), "a");
+    assert_eq!(both("position:relative", "z-index:1"), "b");
+    assert_eq!(both("", "position:relative"), "b");
+}

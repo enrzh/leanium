@@ -97,3 +97,71 @@ fn used_tracks_as_text() {
     let vertical = "writing-mode:vertical-rl;grid:1fr 20px/1fr 1fr";
     assert_eq!(grid(vertical), some("30px 30px", "80px 20px"));
 }
+
+#[test]
+fn safe_alignment_keeps_the_start_in_reach() {
+    let at = |parent: &str, x: &str| {
+        let html = format!(
+            "<div style='position:relative;display:flex;width:100px;height:50px;{parent}'>\
+             <div id=x style='flex:none;width:140px;height:20px;{x}'></div></div>"
+        );
+        let [x, y, ..] = page(&html, 0.0).at("x");
+        (x, y)
+    };
+    assert_eq!(at("justify-content:center", ""), (-20.0, 0.0));
+    assert_eq!(at("justify-content:unsafe center", ""), (-20.0, 0.0));
+    assert_eq!(at("justify-content:safe center", ""), (0.0, 0.0));
+    assert_eq!(
+        at("justify-content:safe center;align-items:safe end", ""),
+        (0.0, 30.0)
+    );
+    let abs = "position:absolute";
+    assert_eq!(at("justify-content:center", abs), (-20.0, 0.0));
+    assert_eq!(at("justify-content:safe center", abs), (0.0, 0.0));
+    let between = "position:absolute;inset:0;justify-self:";
+    assert_eq!(at("", &format!("{between}end")).0, -40.0);
+    assert_eq!(at("", &format!("{between}safe end")).0, 0.0);
+    assert_eq!(at("", &format!("{between}safe end;width:60px")).0, 40.0);
+}
+
+#[test]
+fn a_line_of_known_height_gives_widths() {
+    let w = |s: &str| {
+        let html = format!(
+            "<div id=x style='display:inline-flex;height:100px;{s}'>\
+             <div style='width:30px'></div><div style='aspect-ratio:1/2;margin:5px'></div></div>"
+        );
+        page(&html, 0.0).at("x")[2]
+    };
+    assert_eq!(w(""), 30.0 + 45.0 + 10.0);
+    assert_eq!(w("align-items:center"), 40.0);
+}
+
+#[test]
+fn clipped_items_are_as_wide_as_their_content() {
+    let w = |how: &str| {
+        let html = format!(
+            "<div style='display:flex;width:100px'><div id=x style='overflow:{how}'>\
+             <div style='width:150px;height:5px'></div></div></div>"
+        );
+        page(&html, 0.0).at("x")[2]
+    };
+    assert_eq!(w("clip"), 150.0);
+    assert_eq!(w("hidden"), 100.0);
+}
+
+#[test]
+fn percentages_of_heights_look_through_anonymous_boxes() {
+    let h = |outer: &str, before: &str, css: &str| {
+        let html = format!(
+            "<div style='{outer}'><div style='width:200px;height:200px'>{before}\
+             <canvas id=x width=100 height=100 style='height:100%;{css}'></canvas></div></div>"
+        );
+        page(&html, 0.0).at("x")[3]
+    };
+    for outer in ["", "display:flex;flex-direction:column"] {
+        assert_eq!(h(outer, "", ""), 200.0, "{outer}");
+        assert_eq!(h(outer, "<div></div>", ""), 200.0, "{outer}");
+        assert_eq!(h(outer, "<span>", "display:block"), 200.0, "{outer}");
+    }
+}
