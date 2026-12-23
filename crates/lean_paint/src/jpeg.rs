@@ -899,7 +899,7 @@ mod tests {
     ];
 
     const SCALES: [(usize, Scale); 3] =
-        [(4, Scale { num: 1, den: 2 }), (2, Scale { num: 1, den: 4 }), (1, Scale { num: 1, den: 8 })];
+        [(4, Scale::new(1, 2)), (2, Scale::new(1, 4)), (1, Scale::new(1, 8))];
 
     /// The same picture from a decoder that keeps everything.
     fn reference(data: &[u8], width: u32, height: u32) -> Vec<u8> {

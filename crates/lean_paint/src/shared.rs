@@ -11,6 +11,7 @@ use crate::geometry::{Color, DeviceRect};
 use crate::glyphs::{Fonts, GlyphCache, SharedFonts};
 use crate::images::{DecodedImages, Entry, ImageId, ImageStore, Images, Pixels, Undecoded};
 use crate::raster::{paint, RenderError};
+use crate::shrink::Need;
 use crate::svg::Request;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -149,10 +150,10 @@ impl Images for SharedImages<'_> {
     fn budget(&self) -> usize {
         self.decoded.budget()
     }
-    fn pixels(&self, id: ImageId, min: (f32, f32)) -> Option<Arc<Pixels>> {
+    fn pixels(&self, id: ImageId, need: Need) -> Option<Arc<Pixels>> {
         let entry = self.entry(id)?;
         if let Some(missing) = self.missing {
-            if let Some(image) = self.decoded.slow(entry, min) {
+            if let Some(image) = self.decoded.slow(entry, need) {
                 let mut missing = missing.borrow_mut();
                 if !missing.contains(&image) {
                     missing.push(image);
@@ -161,7 +162,7 @@ impl Images for SharedImages<'_> {
                 return self.decoded.stand_in(entry);
             }
         }
-        self.decoded.pixels(entry, min)
+        self.decoded.pixels(entry, need)
     }
     fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>> {
         self.decoded.drawing(self.entry(id)?, request)

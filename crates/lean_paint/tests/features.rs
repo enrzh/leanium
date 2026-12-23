@@ -1067,3 +1067,98 @@ fn drafts_leave_out_large_images() {
     let (third, missing) = rasterizer.render_draft(&list, &assets, 2.0, Color::WHITE, zoomed).unwrap();
     assert_eq!((px(&third, 40, 40), missing.len()), (RED4, 1));
 }
+
+/// A picture of 600 x 500 with noise, so that a wrong column shows.
+fn noisy() -> Vec<u8> {
+    let mut seed = 7u32;
+    let rgb: Vec<u8> = (0..600 * 500 * 3)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        })
+        .collect();
+    let mut file = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut file).write_image(&rgb, 600, 500, ExtendedColorType::Rgb8).unwrap();
+    file
+}
+
+/// Columns that nobody sees are not kept, and that changes nothing.
+#[test]
+fn cut_pictures_look_like_whole_ones() {
+    let file = noisy();
+    let mut seed = 3u32;
+    let mut roll = |n: i32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) % n as u32) as f32
+    };
+    let mut cut = 0;
+    for round in 0..400 {
+        let (cut_store, whole_store) = (ImageStore::default(), ImageStore::default());
+        let id = cut_store.add(file.clone()).unwrap();
+        assert_eq!(id, whole_store.add(file.clone()).unwrap());
+        let mut l = DisplayList::new();
+        // One of it is as large as the picture, so that enough is decoded.
+        for part in 0..1 + roll(2) as i32 {
+            let zoom = if part == 0 { 1.0 } else { 0.5 + roll(100) / 100.0 };
+            let dest = Rect::new(roll(500) - 450.0, roll(300) - 250.0, 600.0 * zoom + roll(3) / 4.0, 500.0 * zoom);
+            let seen = Rect::new(roll(100) + roll(4) / 4.0, roll(50), 20.0 + roll(120) + roll(4) / 4.0, 100.0);
+            let turned = roll(6) == 0.0;
+            let blurred = roll(4) == 0.0;
+            if turned {
+                l.push_transform(Affine::rotate_degrees(roll(40)));
+            }
+            match roll(4) as i32 {
+                0 => l.push_clip_rounded_rect(seen, CornerRadii::uniform(9.0)),
+                _ => l.push_clip_rect(seen),
+            }
+            if blurred {
+                l.push_filter(&[Filter::Blur(1.0 + roll(5))]);
+            }
+            let src = (roll(3) == 0.0).then(|| Rect::new(roll(300), roll(200), 40.0 + roll(260), 30.0 + roll(270)));
+            let moved = roll(3) == 0.0;
+            if moved {
+                l.push_transform(Affine::translate(roll(50) + 0.3, 0.0));
+            }
+            let dest = if src.is_some() { Rect::new(roll(80), roll(40), 60.0 + roll(500), 90.0) } else { dest };
+            l.image(id, dest, src, if roll(4) == 0.0 { Sampling::Pixelated } else { Sampling::Smooth });
+            if moved {
+                l.pop_transform();
+            }
+            if blurred {
+                l.pop_layer();
+            }
+            l.pop_clip();
+            if turned {
+                l.pop_transform();
+            }
+        }
+        let a = paint_with(&l, &cut_store, 250, 160);
+        // The same, but with all of it far away.
+        l.image(id, Rect::new(5000.0, 0.0, 1.0, 1.0), None, Sampling::Smooth);
+        let b = paint_with(&l, &whole_store, 250, 160);
+        assert!(a.data() == b.data(), "round {round}");
+        let bytes = [&cut_store, &whole_store].map(|s| s.memory_usage().decoded_bytes);
+        assert!(bytes[0] <= bytes[1], "round {round}: {bytes:?}");
+        cut += usize::from(bytes[0] < bytes[1]);
+    }
+    assert!(cut > 100, "{cut}");
+}
+
+/// A picture that moves is not decoded for each step.
+#[test]
+fn a_moving_picture_is_decoded_twice() {
+    let images = ImageStore::default();
+    let id = images.add(noisy()).unwrap();
+    let mut sizes = Vec::new();
+    for x in 0..50 {
+        let mut l = DisplayList::new();
+        l.push_clip_rect(Rect::new(0.0, 0.0, 100.0, 100.0));
+        l.image(id, Rect::new(-10.0 * x as f32, 0.0, 600.0, 500.0), None, Sampling::Smooth);
+        l.pop_clip();
+        paint_with(&l, &images, 100, 100);
+        sizes.push(images.memory_usage().decoded_bytes);
+    }
+    sizes.dedup();
+    assert_eq!(sizes.len(), 2, "{sizes:?}");
+    assert!(sizes[0] < sizes[1] / 3 && sizes[1] == 600 * 500 * 4, "{sizes:?}");
+}

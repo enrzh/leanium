@@ -174,6 +174,8 @@ pub(crate) fn decode(data: &[u8], scale: Scale) -> Option<Pixels> {
     }
     match exif.as_deref().and_then(Orientation::from_exif_chunk) {
         None | Some(Orientation::NoTransforms) => Some(pixels),
+        // Its columns are others.
+        Some(_) if pixels.cut.is_some() => decode(data, scale.whole()),
         Some(o) => Some(turn(&pixels, o)),
     }
 }
@@ -190,7 +192,7 @@ type Picture = (Pixels, Option<Profile>, Option<Vec<u8>>);
 
 /// Bytes of the result, and of what is needed besides.
 fn cost((w, h): (u32, u32), scale: Scale, besides: u64) -> Option<u64> {
-    let all = u64::from(scale.of(w)) * u64::from(scale.of(h)) * 4 + besides;
+    let all = scale.columns(scale.of(w)).len() as u64 * u64::from(scale.of(h)) * 4 + besides;
     (all <= MAX_DECODE_BYTES).then_some(all)
 }
 
@@ -536,7 +538,7 @@ fn turn(from: &Pixels, orientation: Orientation) -> Pixels {
         }
         data.extend_from_slice(&line);
     }
-    Pixels { width: width as u32, height: height as u32, data }
+    Pixels { cut: None, width: width as u32, height: height as u32, data }
 }
 
 #[cfg(test)]
@@ -607,7 +609,7 @@ mod tests {
         for data in files {
             let full = decode(&data, Scale::FULL).unwrap();
             for (num, den) in [(3, 4), (1, 2), (3, 8), (1, 3), (1, 5), (1, 8), (9, 128), (1, 16)] {
-                let scale = Scale { num, den };
+                let scale = Scale::new(num, den);
                 let p = decode(&data, scale).unwrap();
                 assert_eq!((p.width, p.height), (scale.of(512), scale.of(384)));
                 let mut want = Shrink::new((512, 384), 4, scale);
@@ -630,7 +632,7 @@ mod tests {
             assert!(got.abs_diff(want) <= 6, "{px:?}");
         }
         // Reduced sizes take the same way.
-        let small = decode(data, Scale { num: 1, den: 4 }).unwrap();
+        let small = decode(data, Scale::new(1, 4)).unwrap();
         assert_eq!((small.width, small.height), (8, 8));
         assert!(small.data[0].abs_diff(80) <= 6 && small.data[1].abs_diff(167) <= 6);
     }
@@ -638,7 +640,7 @@ mod tests {
     #[test]
     fn orientations_turn_like_the_image_crate() {
         let from = picture(5, 3, false);
-        let pixels = Pixels { width: 5, height: 3, data: from.as_raw().as_slice().into() };
+        let pixels = Pixels { cut: None, width: 5, height: 3, data: from.as_raw().as_slice().into() };
         for i in 1..=8 {
             let o = Orientation::from_exif(i).unwrap();
             let mut want = DynamicImage::ImageRgba8(from.clone());
@@ -675,7 +677,7 @@ mod tests {
                 flipped[i] ^= 1 << (i % 8);
                 for data in [&good[..i], &flipped] {
                     for (num, den) in [(1, 1), (1, 2), (11, 64), (1, 8)] {
-                        let scale = Scale { num, den };
+                        let scale = Scale::new(num, den);
                         if let Some(p) = decode(data, scale) {
                             let (w, h) = size(data).unwrap();
                             let size = (p.width, p.height);
@@ -700,7 +702,7 @@ mod tests {
             assert_eq!(size(&png).is_ok(), side <= MAX_SIDE);
             assert!(decode(&png, Scale::FULL).is_none());
             // Small enough, but there is not a single row.
-            assert!(decode(&png, Scale { num: 1, den: 64 }).is_none());
+            assert!(decode(&png, Scale::new(1, 64)).is_none());
         }
     }
 
