@@ -81,6 +81,9 @@ impl Pending {
 pub(crate) struct Call {
     pub function: v8::Global<v8::Function>,
     pub args: Vec<v8::Global<v8::Value>>,
+    /// The frame whose script asked for the call, if that is not the one it
+    /// runs in, see `frames::initiator`.
+    pub from: Option<u32>,
 }
 
 struct Timer {
@@ -126,8 +129,8 @@ pub(crate) struct Queues {
     /// Whether timers have a turn before tasks and messages. They alternate, as
     /// messages that lead to more messages would keep timers from running.
     timers_first: bool,
-    pub frames: Vec<(u32, v8::Global<v8::Function>)>,
-    running_frames: VecDeque<(u32, v8::Global<v8::Function>)>,
+    pub frames: Vec<(u32, Call)>,
+    running_frames: VecDeque<(u32, Call)>,
     next_frame: u32,
     next_fetch: u32,
     /// Requests in flight, by id, with their URLs.
@@ -275,9 +278,9 @@ impl Queues {
         !self.timers.is_empty()
     }
 
-    pub fn request_frame(&mut self, function: v8::Global<v8::Function>) -> u32 {
+    pub fn request_frame(&mut self, call: Call) -> u32 {
         self.next_frame = self.next_frame % (i32::MAX as u32) + 1;
-        self.frames.push((self.next_frame, function));
+        self.frames.push((self.next_frame, call));
         self.next_frame
     }
 
@@ -393,13 +396,10 @@ pub(crate) fn run_frame(scope: &mut v8::PinScope, time: f64) {
     loop {
         // Taken one by one: a callback may cancel a later one.
         let next = shared.queues.borrow_mut().running_frames.pop_front();
-        let Some((_, function)) = next else { break };
+        let Some((_, mut call)) = next else { break };
         v8::scope!(let scope, scope);
         let arg: v8::Local<v8::Value> = v8::Number::new(scope, time).into();
-        let call = Call {
-            args: vec![v8::Global::new(scope, arg)],
-            function,
-        };
+        call.args = vec![v8::Global::new(scope, arg)];
         run_call(scope, &call);
     }
 }
@@ -422,6 +422,7 @@ pub(crate) fn call<'s>(
 /// Calls a function as one task: reports what it throws, then runs microtasks.
 pub(crate) fn run_call(scope: &mut v8::PinScope, call: &Call) {
     v8::scope!(let scope, scope);
+    let answered = call.from.map(|from| frames::answer_for(scope, Some(from)));
     let function = v8::Local::new(scope, &call.function);
     let args: Vec<_> = call.args.iter().map(|a| v8::Local::new(scope, a)).collect();
     let this = v8::undefined(scope).into();
@@ -431,6 +432,9 @@ pub(crate) fn run_call(scope: &mut v8::PinScope, call: &Call) {
             let error = caught(tc);
             report(tc, error);
         }
+    }
+    if let Some(before) = answered {
+        frames::answer_for(scope, before);
     }
     checkpoint(scope);
 }

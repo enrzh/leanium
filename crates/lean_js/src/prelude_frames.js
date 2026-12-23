@@ -46,7 +46,7 @@
   };
   // Navigates a window. References are relative to the document of the script.
   const steer = (id, to, kind) => {
-    const url = native.resolve(`${to}`);
+    const url = native.resolveFor(`${to}`);
     if (url === null) throw new DOMException(`'${to}' is not a valid URL`, 'SyntaxError');
     if (url.startsWith('file:') && !href.startsWith('file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
@@ -234,7 +234,10 @@
   // documents of one origin know of each other.
   let own;
   const kin = (id) => id !== undefined ? viewOf(id)
-    : own ??= { the, internals, registry, handlers, viewIds, stores };
+    : own ??= {
+      the, internals, registry, handlers, viewIds, stores,
+      placeOf: (self) => internals.placeOf?.(self),
+    };
   // Called when this document has its place.
   const settle = () => {
     ownFrame = native.frameSelf();
@@ -257,7 +260,7 @@
     defineProperty(window, name, { get, set, enumerable: true, configurable: true });
   }
   const openWindow = (url = '', target = '_blank', features = '') => {
-    const to = `${url}` === '' ? '' : native.resolve(`${url}`);
+    const to = `${url}` === '' ? '' : native.resolveFor(`${url}`);
     if (to === null) throw new DOMException(`'${url}' is not a valid URL`, 'SyntaxError');
     target = `${target}`;
     let id = { '': -1, _blank: -1, _self: ownFrame, _parent: native.frameParent(ownFrame) ?? ownFrame, _top: topOf(ownFrame) }[target.toLowerCase()];

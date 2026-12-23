@@ -354,7 +354,11 @@ impl JsRuntime {
         });
         let result = {
             v8::scope_with_context!(let scope, &mut *entered.0, &context);
+            let answers = self.shared.multi.get().then_some(self.shared.place.id);
+            frames::forget_askers(scope);
+            let before = frames::answer_for(scope, answers);
             let result = f(scope);
+            frames::answer_for(scope, before);
             frames::each(scope, crate::canvas::finish);
             result
         };
@@ -1903,11 +1907,16 @@ pub(crate) fn compile_with<'s>(
     let text = source;
     let source = js_str(scope, text);
     let name = js_str(scope, url).into();
-    let options = (*meta != ScriptMeta::default()).then(|| meta.to_options(scope));
+    // With another number in the options, V8 does not give two frames the same
+    // compiled script.
+    let inside = !ffi::shared(scope).place.is_main();
+    let options = (inside || *meta != ScriptMeta::default()).then(|| meta.to_options(scope));
     let origin = v8::ScriptOrigin::new(
         scope, name, 0, 0, false, -1, None, muted, false, false, options,
     );
-    codecache::script(scope, text, source, &origin)
+    let script = codecache::script(scope, text, source, &origin)?;
+    frames::note_script(scope, script.script_id());
+    Some(script)
 }
 
 /// How much script may see of a response when the host does not say: what the
@@ -1995,7 +2004,7 @@ pub(crate) fn finish_fetch(
         .queues
         .borrow_mut()
         .tasks
-        .push_back(event_loop::Call { function, args });
+        .push_back(event_loop::Call { function, args, from: None });
 }
 
 fn eval(scope: &mut v8::PinScope, source: &str, url: &str) -> Result<JsValue, JsError> {

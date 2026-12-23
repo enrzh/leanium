@@ -865,3 +865,193 @@ fn clipboard() {
     check(&mut js, &[("said.join()", "ok,NotAllowedError,TypeError,ok,NotAllowedError,NotAllowedError,NotAllowedError")]);
     assert_eq!(took(&top), "clipboard a; clipboard no; clipboard b");
 }
+
+const GUEST: &str = "https://example.com:8080/guest/";
+
+/// Ways for script to lead the page to `/led` with functions of the page.
+/// Those in the second list do so in a task of its own.
+const LEADS: &[&str] = &[
+    "top.location.href = '/led'",
+    "top.location.assign('/led')",
+    "top.location.replace('/led')",
+    "top.location.pathname = '/led'",
+    "top.document.location.href = '/led'",
+    "top.document.location = '/led'",
+    "top.location = '/led'",
+    "top.Location.prototype.assign.call(top.location, '/led')",
+    "Location.prototype.assign.call(top.location, '/led')",
+    "Object.getOwnPropertyDescriptor(top.Location.prototype, 'href').set.call(top.location, '/led')",
+    "top.Reflect.apply(top.location.assign, top.location, ['/led'])",
+    "['/led'].forEach(top.location.assign, top.location)",
+    "top.location.assign.bind(top.location, '/led')()",
+    "eval(\"top.location.assign('/led')\")",
+    "top.eval(\"location.assign('/led')\")",
+    "new Function(\"top.location.assign('/led')\")()",
+    "new top.Function(\"location.assign('/led')\")()",
+    "top.location.href = { toString() { return '/led' } }",
+    "top.open('/led', '_self')",
+    "top.open('/led', '_top')",
+];
+const LATER: &[&str] = &[
+    "setTimeout(top.location.assign.bind(top.location, '/led'))",
+    "setTimeout(top.location.assign.bind(top.location), 0, '/led')",
+    "top.setTimeout(top.location.assign.bind(top.location, '/led'))",
+    "top.setTimeout(() => top.location.assign('/led'))",
+    "Promise.resolve('/led').then(top.location.assign.bind(top.location))",
+    "top.Promise.resolve('/led').then(top.location.assign.bind(top.location))",
+    "queueMicrotask(top.location.assign.bind(top.location, '/led'))",
+    "top.queueMicrotask(top.location.assign.bind(top.location, '/led'))",
+    "requestAnimationFrame(top.location.assign.bind(top.location, '/led'))",
+    "top.requestAnimationFrame(top.location.assign.bind(top.location, '/led'))",
+    "addEventListener('x', top.location.assign.bind(top.location, '/led')); dispatchEvent(new Event('x'))",
+    "top.addEventListener('x', top.location.assign.bind(top.location, '/led')); top.dispatchEvent(new Event('x'))",
+    "top.onfocus = top.location.assign.bind(top.location, '/led'); top.dispatchEvent(new Event('focus'))",
+    "top.document.onclick = top.location.assign.bind(top.location, '/led'); top.setTimeout('document.dispatchEvent(new Event(\"click\"))')",
+    "top.addEventListener('x', () => top.location.assign('/led')); top.dispatchEvent(new top.Event('x'))",
+];
+
+fn settle(js: &mut JsRuntime) {
+    let second = std::time::Duration::from_secs(1);
+    js.run_until_idle(second);
+    js.run_animation_frame();
+    if let Some(due) = js.next_timer_due() {
+        js.run_timers_at(due, second);
+    }
+}
+
+/// What the page's host is told when a guest runs each of the scripts.
+fn led_by(sandbox: Option<&str>, expected: &str) {
+    for source in LEADS.iter().chain(LATER) {
+        let (mut js, id, top, inner) = navigators("", GUEST, sandbox);
+        // The page has run script before, and has a context.
+        run(&mut js, "1");
+        js.in_frame(id, |js| {
+            let _ = js.eval(source, "test");
+        });
+        settle(&mut js);
+        assert_eq!((took(&top), took(&inner)), (expected.to_owned(), String::new()), "{source}");
+    }
+}
+
+#[test]
+fn a_guest_leads_the_page_away_in_its_own_name() {
+    let led = |more| format!("https://example.com:8080/led Push by {GUEST}{more}").replace("Push", "KIND");
+    for (sandbox, more) in [
+        (None, ""),
+        (Some("allow-scripts allow-same-origin allow-top-navigation allow-popups"), ""),
+        (Some("allow-scripts allow-same-origin allow-top-navigation-by-user-activation"), " if active"),
+    ] {
+        for source in LEADS.iter().chain(LATER) {
+            let (mut js, id, top, _) = navigators("", GUEST, sandbox);
+            run(&mut js, "1");
+            js.in_frame(id, |js| {
+                let _ = js.eval(source, "test");
+            });
+            settle(&mut js);
+            let took = took(&top).replace("Push", "KIND").replace("Replace", "KIND");
+            assert_eq!(took, led(more), "{source}");
+        }
+    }
+}
+
+#[test]
+fn a_sandboxed_guest_does_not_lead_the_page_away() {
+    led_by(Some("allow-scripts allow-same-origin"), "");
+    // Nor within the document, nor with a script for it, nor by the history.
+    let (mut js, id, top, _) = navigators("", GUEST, Some("allow-scripts allow-same-origin"));
+    run(&mut js, "1");
+    for source in [
+        "top.location.hash = '#x'",
+        "top.location.assign('https://example.com:8080/a#x')",
+        "top.location.href = 'javascript:top.led = 1'",
+        "top.history.back()",
+        "top.history.go(-2)",
+        "top.History.prototype.forward.call(top.history)",
+        "history.back.call(top.history)",
+        "setTimeout(top.history.back.bind(top.history))",
+    ] {
+        js.in_frame(id, |js| {
+            let _ = js.eval(source, "test");
+        });
+        settle(&mut js);
+        assert_eq!(took(&top), "", "{source}");
+    }
+    check(&mut js, &[("location.href", "https://example.com:8080/a"), ("typeof led", "undefined")]);
+    // Its own window is its own business, with functions of the page as well.
+    run(&mut js, "location.assign('/mine')");
+    assert_eq!(took(&top), "https://example.com:8080/mine Push by https://example.com:8080/a");
+}
+
+#[test]
+fn the_page_leads_a_guest_with_functions_of_the_guest() {
+    let sandbox = Some("allow-scripts allow-same-origin");
+    let (mut js, id, top, inner) = navigators("<form action=/go></form>", GUEST, sandbox);
+    inside(&mut js, id, "1");
+    for source in [
+        "inner.location.assign('led')",
+        "inner.location.href = 'led'",
+        "inner.Location.prototype.assign.call(inner.location, 'led')",
+        "setTimeout(inner.location.assign.bind(inner.location, 'led'))",
+        "inner.setTimeout(inner.location.assign.bind(inner.location, 'led'))",
+        "inner.open('led', '_self')",
+    ] {
+        run(&mut js, source);
+        settle(&mut js);
+        // The caller's base, too.
+        assert_eq!(took(&inner), "https://example.com:8080/led Push by https://example.com:8080/a", "{source}");
+    }
+    // The guest's own function called by the page: the script is the guest's.
+    inside(&mut js, id, "globalThis.go = () => top.location.assign('/led')");
+    check(&mut js, &[("try { inner.go() } catch (e) { e.name }", "SecurityError")]);
+    // A form is submitted by the document it is in.
+    run(&mut js, "HTMLFormElement.prototype.submit.call(inner.document.forms[0])");
+    inside(&mut js, id, "top.HTMLFormElement.prototype.submit.call(document.forms[0])");
+    assert_eq!((took(&top), took(&inner)), (String::new(), String::new()));
+}
+
+#[test]
+fn windows_are_opened_by_the_caller() {
+    let (mut js, id, top, inner) = navigators("", GUEST, Some("allow-scripts allow-same-origin"));
+    run(&mut js, "1");
+    for source in ["top.open('/pop')", "top.open.call(top, '/pop')", "top.setTimeout(top.open.bind(top, '/pop'))"] {
+        js.in_frame(id, |js| {
+            let _ = js.eval(source, "test");
+        });
+        settle(&mut js);
+        assert!(!format!("{}{}", took(&top), took(&inner)).contains("open"), "{source}");
+    }
+    let (mut js, id, top, inner) = navigators("", GUEST, None);
+    run(&mut js, "1");
+    inside(&mut js, id, "top.open('pop')");
+    assert_eq!((took(&top), took(&inner)), (String::new(), format!("open {GUEST}pop _blank ")));
+}
+
+#[test]
+fn messages_are_from_the_caller() {
+    let (mut js, id, _, _) = navigators("", GUEST, None);
+    run(&mut js, "var got = []; onmessage = (e) => got.push(e.data + (e.source === inner ? 'inner' : e.source === window ? 'own' : '?'))");
+    inside(
+        &mut js,
+        id,
+        "top.postMessage(1); top.postMessage.call(top, 2); setTimeout(top.postMessage.bind(top, 3)); top.eval('postMessage(4)');
+         top.setTimeout(top.postMessage.bind(top), 0, 5)",
+    );
+    run(&mut js, "postMessage(6)");
+    settle(&mut js);
+    check(&mut js, &[("got.sort().join()", "1inner,2inner,3inner,4inner,5inner,6own")]);
+}
+
+#[test]
+fn the_caller_is_found_when_frames_go() {
+    let (mut js, id, top, _) = navigators("", GUEST, Some("allow-scripts allow-same-origin"));
+    run(&mut js, "1");
+    // Functions of a document that is no more act for nobody.
+    inside(&mut js, id, "top.kept = () => top.location.assign('/led'); top.bound = top.location.assign.bind(top.location, '/led'); top.setTimeout(top.bound)");
+    js.drop_frame(id);
+    run(&mut js, "var second = document.querySelectorAll('iframe')[1].contentWindow; try { kept() } catch { }");
+    settle(&mut js);
+    assert_eq!(took(&top), "");
+    // The page itself may call what the guest left.
+    run(&mut js, "bound()");
+    assert_eq!(took(&top), "https://example.com:8080/led Push by https://example.com:8080/a");
+}

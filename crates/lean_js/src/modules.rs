@@ -155,7 +155,8 @@ fn compile(scope: &mut v8::PinScope, key: &str, base: &str, source: &str) -> Res
         .get(key)
         .cloned()
         .unwrap_or_default();
-    let options = shared.policed.get().then(|| meta.to_options(tc));
+    let inside = !shared.place.is_main();
+    let options = (inside || shared.policed.get()).then(|| meta.to_options(tc));
     let text = js_str(tc, source);
     let name = js_str(tc, base).into();
     let origin =
@@ -163,6 +164,9 @@ fn compile(scope: &mut v8::PinScope, key: &str, base: &str, source: &str) -> Res
     let Some(module) = crate::codecache::module(tc, source, text, &origin) else {
         return Err(event_loop::caught(tc).error.to_string());
     };
+    if let Some(id) = module.script_id() {
+        crate::frames::note_script(tc, id);
+    }
     let wanted = specifiers(tc, module);
     let map = &mut *shared.modules.borrow_mut();
     let handle = v8::Global::new(tc, module);

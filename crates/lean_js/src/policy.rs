@@ -53,7 +53,7 @@ impl ScriptMeta {
     /// The form in which V8 keeps it with the compiled script and hands it to
     /// the `import()` callback.
     pub fn to_options<'s>(&self, scope: &v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Data> {
-        let options = v8::PrimitiveArray::new(scope, 2);
+        let options = v8::PrimitiveArray::new(scope, 3);
         let nonce = crate::strings::js_str(scope, &self.nonce);
         options.set(scope, 0, nonce.into());
         options.set(
@@ -61,6 +61,9 @@ impl ScriptMeta {
             1,
             v8::Boolean::new(scope, self.parser_inserted).into(),
         );
+        // For `frames::note_script`: scripts of two frames are never the same.
+        let frame = ffi::shared(scope).place.id;
+        options.set(scope, 2, v8::Integer::new_from_unsigned(scope, frame).into());
         options.into()
     }
 }

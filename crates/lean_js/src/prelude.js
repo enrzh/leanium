@@ -360,9 +360,10 @@
     let all = handlers.get(target);
     if (all === undefined) handlers.set(target, (all = create(null)));
     let h = all[type];
-    if (h === undefined) h = all[type] = { value: null, source: null, entry: null };
+    if (h === undefined) h = all[type] = { value: null, source: null, entry: null, from: undefined };
     h.value = typeof value === 'function' || (typeof value === 'object' && value) ? value : null;
     h.source = source;
+    h.from = value === null ? undefined : native.asker(value);
     if (h.value === null) {
       if (h.entry !== null) unlisten(target, type, h.entry);
       h.entry = null;
@@ -428,8 +429,11 @@
       if (l.removed || l.capture !== capture) continue;
       if (l.once) unlisten(target, type, l);
       I.passive(event, l.passive);
+      const cb = l.callback;
+      // The document that has asked for the call, if it is not evident.
+      const from = l.handler ? cb.from : l.from;
+      if (from !== undefined) native.answerFor(from);
       try {
-        const cb = l.callback;
         if (l.handler) callHandler(cb.value, event, target);
         else if (typeof cb === 'function') apply(cb, target, [event]);
         else cb.handleEvent(event);
@@ -437,6 +441,7 @@
         thrown++;
         native.report(e);
       }
+      if (from !== undefined) native.answerFor();
       I.passive(event, false);
       if (I.stoppedNow(event)) return;
     }
@@ -542,7 +547,7 @@
       for (const l of list) if (l.callback === callback && l.capture === capture) return;
       const passive = o.passive === undefined ? passiveTypes[type] === true && isRoot(target) : !!o.passive;
       if (!(heard[type] >= (passive ? 1 : 2))) hear(type, passive);
-      const l = { callback, capture, once: !!o.once, passive, removed: false };
+      const l = { callback, capture, once: !!o.once, passive, removed: false, from: native.asker(callback) };
       lists[type] = [...list, l];
       if (signal) {
         signal.addEventListener('abort', () => l.removed || unlisten(target, type, l), { once: true });
@@ -842,13 +847,17 @@
     return true;
   };
   // `kind`: 0 for a new entry in the history, 1 for none.
+  // The rights and the base of references are those of the script that calls,
+  // which may belong to another document.
   const navigate = (to, kind = 0) => {
-    const url = native.resolve(`${to}`);
+    const url = native.resolveFor(`${to}`);
+    const here = url !== null && url !== href && url.includes('#') && url.split('#')[0] === href.split('#')[0];
+    if (here || url?.startsWith('javascript:')) native.maySteer();
     if (url !== null && url.startsWith('javascript:')) return native.runUrl(url);
     if (url !== null && url.startsWith('file:') && !href.startsWith('file:')) {
       return native.log(4, `Not allowed to load local resource: ${url}`);
     }
-    if (url !== null && url !== href && url.split('#')[0] === href.split('#')[0] && url.includes('#')) {
+    if (here) {
       const old = href;
       moveTo(url);
       historyState = null;
@@ -866,19 +875,29 @@
   section('Location', () => {
     class Location {
       constructor(key) { guard(key); }
-      toString() { return href; }
-      assign(to) { navigate(to); }
-      replace(to) { navigate(to, 1); }
-      reload() { reload(); }
+      toString() { return placeOf(this).parts.href; }
+      assign(to) { placeOf(this).navigate(to); }
+      replace(to) { placeOf(this).navigate(to, 1); }
+      reload() { placeOf(this).reload(); }
       get ancestorOrigins() { return []; }
     }
+    // The functions of one document work for the location of another.
+    const own = { get parts() { return parts; }, navigate, reload };
+    const placeOf = (self) => {
+      if (self === values.location) return own;
+      const other = native.kinOf(0, self)?.placeOf(self);
+      if (other === undefined) throw new TypeError('Illegal invocation');
+      return other;
+    };
+    internals.placeOf = (self) => (self === values.location ? own : undefined);
     for (const name of URL_PARTS) {
       if (name === 'username' || name === 'password') continue;
       defineProperty(Location.prototype, name, {
-        get: () => parts[name],
+        get() { return placeOf(this).parts[name]; },
         set(value) {
-          if (name === 'href') navigate(value);
-          else if (name !== 'origin') navigate(native.urlSet(href, name, `${value}`)?.[0] ?? '');
+          const place = placeOf(this);
+          if (name === 'href') place.navigate(value);
+          else if (name !== 'origin') place.navigate(native.urlSet(place.parts.href, name, `${value}`)?.[0] ?? '');
         },
         enumerable: true,
         configurable: true,

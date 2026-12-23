@@ -81,7 +81,7 @@ pub(crate) fn accept(shared: &Shared, id: u32, piece: Piece, ticket: Option<Tick
     if let Some(function) = hook {
         let args = Vec::new();
         let queues = &mut *shared.queues.borrow_mut();
-        queues.tasks.push_back(Call { function, args });
+        queues.tasks.push_back(Call { function, args, from: None });
         queues.arrived.push_back(id);
     }
 }

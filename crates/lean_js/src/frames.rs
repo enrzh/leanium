@@ -37,6 +37,7 @@ use lean_dom::{atoms, Document, NodeId};
 use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope};
 use crate::error::{JsError, JsErrorKind};
 use crate::event_loop;
+use crate::fastmap::FastMap;
 use crate::ffi;
 use crate::host::{JsHost, LogLevel, NavigationKind, NavigationRequest};
 use crate::messages::{self, Mail, Packet, Waker};
@@ -49,6 +50,12 @@ use crate::strings::{js_name, js_str, to_text};
 const FRAME_DATA: i32 = 1;
 /// The number of a context whose document is gone.
 const DEAD: i32 = -1;
+/// Stands for a frame that is no more. No frame ever has this number.
+const GONE: u32 = i32::MAX as u32;
+/// How much of the stack is looked at for the script that calls.
+const STACK: usize = 32;
+/// The same while a listener runs that another document has asked for.
+const WHOLE_STACK: usize = 20_000;
 
 /// Names a frame of a [`JsRuntime`](crate::JsRuntime). Numbers are not used
 /// again.
@@ -313,6 +320,12 @@ pub(crate) struct Frames {
     turn: Cell<u32>,
     dead: RefCell<Option<Rc<Shared>>>,
     config: JsConfig,
+    /// The frame of each script by the number that V8 gives it, see
+    /// [`initiator`].
+    scripts: RefCell<FastMap<i32, u32>>,
+    /// For each listener that runs and that another document has asked for: how
+    /// deep the stack was, and who answered before.
+    askers: RefCell<Vec<(usize, Option<u32>)>>,
     /// Windows in other runtimes. Their numbers are not those of frames.
     pub remotes: Remotes,
 }
@@ -326,6 +339,8 @@ impl Frames {
             turn: Cell::new(0),
             dead: RefCell::default(),
             config: config.clone(),
+            scripts: RefCell::default(),
+            askers: RefCell::default(),
             remotes: Remotes::default(),
         });
         let _ = main.place.frames.set(frames);
@@ -607,6 +622,16 @@ fn secure(scope: &v8::PinScope<'_, '_, ()>, context: v8::Local<v8::Context>, sha
 /// Cuts a context off from its frame, for good. Script that still has some of
 /// its functions may call them; those that are native then are about nothing.
 pub(crate) fn retire(scope: &v8::PinScope<'_, '_, ()>, shared: &Shared) {
+    if let Some(frames) = shared.place.frames.get() {
+        let scripts = &mut *frames.scripts.borrow_mut();
+        if shared.place.is_main() {
+            scripts.clear();
+        } else {
+            // They may still run, but for nobody.
+            let own = scripts.values_mut().filter(|of| **of == shared.place.id);
+            own.for_each(|of| *of = GONE);
+        }
+    }
     if let Some(context) = shared.context.borrow_mut().take() {
         let context = v8::Local::new(scope, context);
         if shared.place.frames.get().is_some() {
@@ -660,6 +685,168 @@ pub(crate) fn enter<'s, 'i, R>(
     };
     ffi::set_current(scope, before);
     result
+}
+
+/// The same for what the runtime starts by itself in another document, which
+/// then answers for it.
+fn enter_task<'s, 'i, R>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    to: &Rc<Shared>,
+    f: impl FnOnce(&mut v8::PinScope<'s, 'i>) -> R,
+) -> R {
+    let before = answer_for(scope, Some(to.place.id));
+    let result = enter(scope, to, f);
+    answer_for(scope, before);
+    result
+}
+
+/// Notes whose script this is, by V8's number for it.
+pub(crate) fn note_script(scope: &v8::PinScope, script: i32) {
+    let shared = ffi::shared(scope);
+    if let Some(frames) = shared.place.frames.get() {
+        let of = shared.place.id;
+        frames.scripts.borrow_mut().insert(script, of);
+    }
+}
+
+/// Says which frame answers for what runs now, if no script on the stack does.
+/// V8 keeps that with each promise reaction as well. Returns what it was.
+pub(crate) fn answer_for(scope: &v8::PinScope, frame: Option<u32>) -> Option<u32> {
+    let before = scope.get_continuation_preserved_embedder_data();
+    let before = v8::Local::<v8::Integer>::try_from(before).ok();
+    let before = before.and_then(|n| u32::try_from(n.value()).ok());
+    if before != frame {
+        scope.set_continuation_preserved_embedder_data(match frame {
+            Some(frame) => v8::Integer::new_from_unsigned(scope, frame).into(),
+            None => v8::undefined(scope).into(),
+        });
+    }
+    before
+}
+
+/// The frame whose script calls: the *incumbent settings object* of the HTML
+/// standard. Functions such as `location.assign` are those of the document they
+/// act on, but it is the caller that needs the right to do so, and whose
+/// referrer counts.
+///
+/// V8 knows it, but the binding crate does not give it away, so this is the
+/// innermost script on the stack that belongs to a document: not the prelude,
+/// nor what `eval` made, which belongs to the script around it. Without any, as
+/// when a bound function is a callback, it is the frame that asked for the
+/// call.
+fn initiator(scope: &mut v8::PinScope, home: &Rc<Shared>) -> Rc<Shared> {
+    let Some(frames) = home.place.frames.get().filter(|f| f.len() > 1) else {
+        return home.clone();
+    };
+    v8::scope!(let scope, scope);
+    let of = {
+        let scripts = frames.scripts.borrow();
+        // What is below a listener has not asked for it.
+        let below = frames.askers.borrow().last().map(|a| a.0);
+        let limit = below.map_or(STACK, |_| WHOLE_STACK);
+        let trace = v8::StackTrace::current_stack_trace(scope, limit);
+        let mut found = None;
+        if let Some(trace) = trace {
+            let count = trace.get_frame_count().saturating_sub(below.unwrap_or(0));
+            found = (0..count)
+                .filter_map(|i| trace.get_frame(scope, i))
+                .filter_map(|f| i32::try_from(f.get_script_id()).ok())
+                .find_map(|id| scripts.get(&id).copied());
+        }
+        found
+    };
+    let of = of.or_else(|| {
+        let answers = scope.get_continuation_preserved_embedder_data();
+        let answers = v8::Local::<v8::Integer>::try_from(answers).ok()?;
+        u32::try_from(answers.value()).ok()
+    });
+    match of {
+        Some(of) => frames.get(of).unwrap_or_else(|| frames.dead()),
+        None => of_context(scope, frames, scope.get_entered_or_microtask_context()),
+    }
+}
+
+/// The frame that asks for a callback, if that is another one than the frame
+/// whose function it asks, and the callback is no script that says itself whose
+/// it is: a bound function, or one of the prelude.
+pub(crate) fn stranger(scope: &mut v8::PinScope, callback: v8::Local<v8::Function>) -> Option<u32> {
+    if !ffi::shared(scope).multi.get() {
+        return None;
+    }
+    let (frames, home) = here(scope)?;
+    if frames.scripts.borrow().contains_key(&callback.script_id()) {
+        return None;
+    }
+    let from = initiator(scope, &home);
+    (!Rc::ptr_eq(&from, &home)).then_some(if from.place.dead { GONE } else { from.place.id })
+}
+
+/// `asker(callback)`: what [`stranger`] says, or `undefined`.
+fn asker(scope: Scope, args: Args, mut rv: Ret) {
+    if let Ok(callback) = v8::Local::<v8::Function>::try_from(args.get(0)) {
+        if let Some(from) = stranger(scope, callback) {
+            rv.set_uint32(from);
+        }
+    }
+}
+
+/// `answerFor(id)`: a listener comes that this frame has asked for; without an
+/// argument, it is done.
+fn set_answer(scope: Scope, args: Args, _rv: Ret) {
+    let Some((frames, _)) = here(scope) else {
+        return;
+    };
+    if args.length() == 0 {
+        let last = frames.askers.borrow_mut().pop();
+        if let Some((_, before)) = last {
+            answer_for(scope, before);
+        }
+        return;
+    }
+    let trace = v8::StackTrace::current_stack_trace(scope, WHOLE_STACK);
+    let depth = trace.map_or(0, |t| t.get_frame_count());
+    let before = answer_for(scope, args.get(0).uint32_value(scope));
+    frames.askers.borrow_mut().push((depth, before));
+}
+
+/// Script that was stopped may have left some.
+pub(crate) fn forget_askers(scope: &v8::PinScope) {
+    if let Some(frames) = ffi::shared(scope).place.frames.get() {
+        frames.askers.borrow_mut().clear();
+    }
+}
+
+/// `callsFor()`: the number of the frame whose script calls.
+fn calls_for(scope: Scope, _args: Args, mut rv: Ret) {
+    if let Some((_, home)) = here(scope) {
+        let from = initiator(scope, &home);
+        rv.set_uint32(if from.place.dead { GONE } else { from.place.id });
+    }
+}
+
+/// `resolveFor(text)`: a URL for the script that calls.
+fn resolve_for(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set_null();
+    let (Some(text), Some((_, home))) = (to_text(scope, args.get(0)), here(scope)) else {
+        return;
+    };
+    let from = initiator(scope, &home);
+    let url = from.state.borrow_mut().resolve(&text);
+    if let Some(url) = url {
+        rv.set(js_str(scope, url.as_str()).into());
+    }
+}
+
+/// `maySteer()`: throws if the script that calls may not navigate this window,
+/// for what happens without the host.
+fn may_steer(scope: Scope, _args: Args, _rv: Ret) {
+    let Some((frames, home)) = here(scope).filter(|_| ffi::shared(scope).multi.get()) else {
+        return;
+    };
+    let from = initiator(scope, &home);
+    if from.place.dead || may_navigate(&frames, &from, &home) != Ok(false) {
+        throw_dom(scope, "SecurityError", "the document may not navigate this window");
+    }
 }
 
 /// The frame of a context.
@@ -945,9 +1132,13 @@ pub(crate) fn adopt(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Op
 /// `post(target, value, buffers, ports, origin)`: `postMessage` to the window
 /// of another frame. `origin` is `*`, `/` for that of the sender or an origin.
 fn post(scope: Scope, args: Args, _rv: Ret) {
-    let Some((frames, home)) = here(scope).filter(|(_, home)| !home.place.dead) else {
+    let Some((frames, home)) = here(scope) else {
         return;
     };
+    let home = initiator(scope, &home);
+    if home.place.dead {
+        return;
+    }
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let remote = frames.remotes.look(&frames, id).is_some();
     let target = frame_arg(scope, &frames, args.get(0));
@@ -1433,7 +1624,7 @@ fn may_navigate(frames: &Frames, home: &Rc<Shared>, target: &Rc<Shared>) -> Resu
 /// allowed.
 fn navigate(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(false);
-    let Some((frames, home)) = here(scope).filter(|(_, home)| !home.place.dead) else {
+    let Some((frames, mut home)) = here(scope) else {
         return;
     };
     let Some(url) = to_text(scope, args.get(1)) else {
@@ -1445,6 +1636,13 @@ fn navigate(scope: Scope, args: Args, mut rv: Ret) {
         Some(1) => NavigationKind::Replace,
         _ => NavigationKind::Reload,
     };
+    // To load a document again is its own business.
+    if kind != NavigationKind::Reload {
+        home = initiator(scope, &home);
+    }
+    if home.place.dead {
+        return;
+    }
     let id = args.get(0).uint32_value(scope).unwrap_or(0);
     let allowed = match &target {
         Some(target) => may_navigate(&frames, &home, target),
@@ -1496,7 +1694,10 @@ fn write_clipboard(scope: Scope, args: Args, mut rv: Ret) {
 /// `openWindow(url, name, features)`: `window.open` for another window.
 fn open_window(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(false);
-    let shared = ffi::shared(scope);
+    let Some((_, home)) = here(scope) else {
+        return;
+    };
+    let shared = initiator(scope, &home);
     let (Some(url), Some(name), Some(features)) = (
         to_text(scope, args.get(0)),
         to_text(scope, args.get(1)),
@@ -1533,6 +1734,15 @@ fn submit_form(scope: Scope, args: Args, mut rv: Ret) {
 fn history_go(scope: Scope, args: Args, mut rv: Ret) {
     let delta = args.get(0).int32_value(scope).unwrap_or(0);
     let shared = ffi::shared(scope);
+    // Script of a document that may not lead this window away gets no way
+    // around that. Whether there was a click cannot be asked for here.
+    if let Some((frames, home)) = here(scope).filter(|_| shared.multi.get()) {
+        let from = initiator(scope, &home);
+        if from.place.dead || may_navigate(&frames, &from, &home) != Ok(false) {
+            let message = "the document may not navigate this window";
+            return shared.host.borrow_mut().log(LogLevel::Error, message);
+        }
+    }
     rv.set_bool(shared.host.borrow_mut().history_go(delta));
 }
 
@@ -1574,6 +1784,11 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
     add_native(s, natives, "nodeKind", node_kind);
     add_native(s, natives, "adopt", adopt_node);
     add_native(s, natives, "navigate", navigate);
+    add_native(s, natives, "callsFor", calls_for);
+    add_native(s, natives, "asker", asker);
+    add_native(s, natives, "answerFor", set_answer);
+    add_native(s, natives, "resolveFor", resolve_for);
+    add_native(s, natives, "maySteer", may_steer);
     add_native(s, natives, "openWindow", open_window);
     add_native(s, natives, "writeClipboard", write_clipboard);
     add_native(s, natives, "submitForm", submit_form);
@@ -1596,7 +1811,7 @@ pub(crate) fn each(scope: &mut v8::PinScope, mut f: impl FnMut(&mut v8::PinScope
         return f(scope);
     }
     for shared in running(scope) {
-        enter(scope, &shared, &mut f);
+        enter_task(scope, &shared, &mut f);
     }
 }
 
@@ -1613,7 +1828,7 @@ pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
     let after = list.iter().position(|s| s.place.id > turn).unwrap_or(0);
     list.rotate_left(after);
     for shared in list {
-        if enter(scope, &shared, event_loop::run_one) {
+        if enter_task(scope, &shared, event_loop::run_one) {
             frames.turn.set(shared.place.id);
             return true;
         }

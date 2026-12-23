@@ -2488,6 +2488,7 @@ fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
             ) else {
                 return;
             };
+            crate::frames::note_script(scope, f.script_id());
             f
         }
     };
@@ -2499,6 +2500,7 @@ fn set_timer(scope: Scope, args: Args, mut rv: Ret, repeat: bool) {
         args: (2..args.length())
             .map(|i| v8::Global::new(scope, args.get(i)))
             .collect(),
+        from: crate::frames::stranger(scope, function),
     };
     let now = now(scope);
     let shared = ffi::shared(scope);
@@ -2553,7 +2555,6 @@ fn queue_microtask(scope: Scope, args: Args, _rv: Ret) {
 
 fn request_animation_frame(scope: Scope, args: Args, mut rv: Ret) {
     if let Some(function) = function_arg(scope, &args) {
-        let function = v8::Global::new(scope, function);
         let shared = ffi::shared(scope);
         if shared.queues.borrow().frames.len() >= shared.limits.timers {
             return throw_dom(
@@ -2562,10 +2563,12 @@ fn request_animation_frame(scope: Scope, args: Args, mut rv: Ret) {
                 "too many animation frame callbacks",
             );
         }
-        let id = ffi::shared(scope)
-            .queues
-            .borrow_mut()
-            .request_frame(function);
+        let call = Call {
+            from: crate::frames::stranger(scope, function),
+            function: v8::Global::new(scope, function),
+            args: Vec::new(),
+        };
+        let id = ffi::shared(scope).queues.borrow_mut().request_frame(call);
         rv.set_uint32(id);
     }
 }
@@ -2811,6 +2814,7 @@ fn compile_handler(scope: Scope, args: Args, mut rv: Ret) {
         v8::script_compiler::NoCacheReason::NoReason,
     );
     if let Some(function) = function {
+        crate::frames::note_script(scope, function.script_id());
         function.set_name(js_str(scope, &format!("on{name}")));
         rv.set(function.into());
     }
@@ -2964,6 +2968,7 @@ fn queue_task(scope: Scope, args: Args, _rv: Ret) {
     queues.tasks.push_back(Call {
         function: v8::Global::new(scope, function),
         args: vec![v8::Global::new(scope, args.get(1))],
+        from: None,
     });
 }
 

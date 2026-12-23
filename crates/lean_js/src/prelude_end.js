@@ -85,6 +85,8 @@
     postMessage(data, options, transfer) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present');
       const [target, list] = targetOf(options, transfer, arguments.length);
+      // Script of another document has got hold of this function.
+      if (native.callsFor() !== ownFrame) return work().postTo(ownFrame, data, list, target);
       const { clone, fireMessage } = work();
       const message = clone(data, list);
       native.task(() => {

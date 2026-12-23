@@ -235,7 +235,7 @@ pub(crate) fn accept(shared: &Shared, id: u32, event: SocketEvent, ticket: Optio
     if let Some(function) = hook {
         let args = Vec::new();
         let queues = &mut *shared.queues.borrow_mut();
-        queues.tasks.push_back(Call { function, args });
+        queues.tasks.push_back(Call { function, args, from: None });
         queues.sockets.push_back(id);
     }
 }

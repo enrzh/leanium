@@ -271,7 +271,7 @@ fn queue_event(scope: &mut v8::PinScope, state: &mut State, node: NodeId, name: 
         .into_iter()
         .map(|a| v8::Global::new(scope, a))
         .collect();
-    let call = event_loop::Call { function, args };
+    let call = event_loop::Call { function, args, from: None };
     ffi::shared(scope).queues.borrow_mut().tasks.push_back(call);
 }
 
@@ -299,6 +299,7 @@ pub(crate) fn queue_javascript_url(scope: &mut v8::PinScope, url: &str) -> bool 
                 tc,
                 v8::Local::<v8::Value>::from(js_str(tc, &page)),
             )],
+            from: None,
         };
         shared.queues.borrow_mut().tasks.push_back(call);
         return true;

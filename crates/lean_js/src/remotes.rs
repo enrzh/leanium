@@ -276,6 +276,7 @@ pub(crate) fn queue(scope: &mut v8::PinScope, target: &Shared, message: Posted) 
     queues.tasks.push_back(event_loop::Call {
         function,
         args: vec![v8::Global::new(scope, kind)],
+        from: None,
     });
     target.place.posted.borrow_mut().push_back(message);
     true
