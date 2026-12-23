@@ -1476,6 +1476,16 @@ impl Driver {
 
     fn frame(&mut self) {
         self.report.frames += 1;
+        if !self.services.borrow().scrolls.is_empty() {
+            // What is scrolled may reach less far by now, which is to be told.
+            let (services, cx) = (&self.services, &self.cx);
+            self.js.with_view(|view| {
+                let services = &mut *services.borrow_mut();
+                if !services.boxes.are_of(view.version).1 && !too_deep(view.document) {
+                    services.bring_up(view, cx, Need::Layout);
+                }
+            });
+        }
         let scrolled = std::mem::take(&mut self.services.borrow_mut().scrolled);
         self.enter(|js| {
             for node in scrolled {
