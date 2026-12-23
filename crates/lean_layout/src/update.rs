@@ -1870,6 +1870,13 @@ impl<'a> Update<'a> {
         })
     }
 
+    /// Whether the content is not at the top if there is more room.
+    fn moves_content(&self, id: u32) -> bool {
+        let b = self.b(id);
+        let aligned = || build::content_shift(self.st(id)).is_some_and(|v| v > 0.0);
+        b.has(BUTTON) || b.kind == Kind::Block && b.has(BFC) && aligned()
+    }
+
     /// Whether lines in the box `id` go across those of the container `p`.
     fn crosses(&self, id: u32, p: u32) -> bool {
         let turn = |id: u32| Turn::inside(self.st(id));
@@ -1963,7 +1970,7 @@ impl<'a> Update<'a> {
             return climb("quirky margins");
         }
         // Cells and buttons may have moved their content down.
-        if head && (self.b(p).kind == Kind::Cell || self.b(p).has(BUTTON)) {
+        if head && (self.b(p).kind == Kind::Cell || self.moves_content(p)) {
             return climb("top of a cell or button");
         }
         let percent = |id: u32| {
@@ -2216,6 +2223,9 @@ impl<'a> Update<'a> {
                     margin < 0.0 || l.height != Dim::Auto || l.max_height != Dim::None || sized;
             }
             if d != 0.0 {
+                if self.moves_content(x) {
+                    return climb("content at the end or in the middle");
+                }
                 let t = &self.r.tree;
                 if x == t.root || x == t.body {
                     // In quirks mode they fill the window, and more than that
