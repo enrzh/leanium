@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 
 use cssparser::{ParseError, Parser, Token};
 
+use crate::declarations::Custom;
 use crate::map::NONE;
 use crate::parse::Res;
 use crate::rules::{FastMap, Mix, PageMap, PageSet};
@@ -170,7 +171,8 @@ impl Field for CustomProperties {
         self.sums().hash(h);
     }
     fn heap(&self) -> usize {
-        let text = |s: &Rc<str>| s.len() + 16;
+        // Most are those of the sheet.
+        let text = |s: &Rc<str>| (s.len() + 16) / Rc::strong_count(s);
         self.own
             .iter()
             .map(|(k, v)| 32 + text(k) + v.as_ref().map_or(0, text))
@@ -415,7 +417,7 @@ pub(crate) enum CustomValue {
 /// Computes an element's custom properties from the winning declarations.
 pub(crate) fn resolve(
     inherited: Option<&Rc<CustomProperties>>,
-    declared: &PageMap<&str, &CustomValue>,
+    declared: &PageMap<&str, &Custom>,
     registry: &Registry,
     names: &mut Names,
 ) -> Option<Rc<CustomProperties>> {
@@ -430,12 +432,12 @@ pub(crate) fn resolve(
         names,
     };
     let (mut own, mut local) = (Vec::new(), Vec::new());
-    for &name in declared.keys() {
+    for (&name, custom) in declared {
         let v = r.lookup(name);
         if v.as_ref() != base.and_then(|c| c.get(name)) {
             match registry.get(name) {
                 Some(r) if !r.inherits => local.push((r.name.clone(), v)),
-                _ => own.push((Rc::from(name), v)),
+                _ => own.push((custom.0.clone(), v)),
             }
         }
     }
@@ -463,7 +465,7 @@ pub(crate) fn resolve(
 struct Resolver<'a> {
     registry: &'a Registry,
     inherited: Option<&'a Rc<CustomProperties>>,
-    declared: &'a PageMap<&'a str, &'a CustomValue>,
+    declared: &'a PageMap<&'a str, &'a Custom>,
     done: PageMap<&'a str, Option<Rc<str>>>,
     stack: Vec<&'a str>,
     cyclic: PageSet<&'a str>,
@@ -480,7 +482,7 @@ impl<'a> Resolver<'a> {
             return base.and_then(|c| c.get(name)).cloned();
         };
         let initial = |s: &Self| s.registry.get(name).and_then(|r| r.initial.clone());
-        let text = match value {
+        let text = match &value.1 {
             CustomValue::Inherit => return self.inherited.and_then(|c| c.get(name)).cloned(),
             CustomValue::Initial => return initial(self),
             CustomValue::Text(t) => t,

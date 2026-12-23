@@ -320,7 +320,7 @@ impl<'s> Cascade<'s> {
                 let mut declared = PageMap::default();
                 for d in self.custom.iter().flat_map(|d| d.iter()) {
                     if let Decl::Custom(c) = d {
-                        declared.insert(&*c.0, &c.1);
+                        declared.insert(&*c.0, &**c);
                     }
                 }
                 let mut names = Names::default();
