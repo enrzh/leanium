@@ -348,10 +348,18 @@ pub struct Chunk {
 }
 
 /// Where the tracks of a grid are, and the names of its lines.
-pub type Tracks = taffy::DetailedGridInfo<Rc<str>>;
+#[derive(Debug)]
+pub enum Tracks {
+    Grid(taffy::DetailedGridInfo<Rc<str>>),
+    /// Of a container with tracks in one axis only.
+    Lanes(taffy::DetailedGridLanesInfo<Rc<str>>),
+}
 
 fn track_bytes(t: &Tracks) -> usize {
-    let lines = t.rows.positions.capacity() + t.columns.positions.capacity();
+    let lines = match t {
+        Tracks::Grid(t) => t.rows.positions.capacity() + t.columns.positions.capacity(),
+        Tracks::Lanes(t) => t.tracks.positions.capacity(),
+    };
     size_of::<Tracks>() + 32 + lines * 8
 }
 
@@ -405,6 +413,8 @@ pub struct Tree {
     pub tops: Vec<Top>,
     /// The tracks of grid containers, by box.
     pub grids: HashMap<u32, Rc<Tracks>>,
+    /// What subgrids take from the grids around them, by box.
+    pub shared: HashMap<u32, Rc<crate::subgrid::Shared>>,
     /// A flex or grid item has an `order`.
     pub ordered: bool,
     /// The elements that had a style for `::first-letter`, by arena index.

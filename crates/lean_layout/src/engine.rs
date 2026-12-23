@@ -304,6 +304,8 @@ pub struct Engine<'a> {
     pub natural: bool,
     /// Flex and grid items are only placed to find baselines.
     pub dry: bool,
+    /// The items of the next grid have the heights they have by themselves.
+    pub loose: bool,
     /// Left edge and width of the content box of the columns around, for
     /// `column-span`.
     pub across: Option<(f32, f32)>,
@@ -354,6 +356,7 @@ impl<'a> Engine<'a> {
             probing: 0,
             natural: false,
             dry: false,
+            loose: false,
             across: None,
             memory: Memory::default(),
             tried: 0,

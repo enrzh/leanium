@@ -25,6 +25,7 @@
 
 mod abs;
 mod background;
+mod baseline;
 mod box_map;
 mod boxes;
 mod breaks;
@@ -55,6 +56,7 @@ mod scroll;
 mod scroll_tests;
 mod skip;
 mod slices;
+mod subgrid;
 mod table;
 #[cfg(test)]
 mod tests;

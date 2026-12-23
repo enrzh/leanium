@@ -417,6 +417,8 @@ longhands! {
         "order" order: i32 = 0, Order, p::integer;
         /// Gap between rows.
         "row-gap" row_gap: LengthPercentage = LengthPercentage::ZERO, RowGap, p::gap;
+        /// `row-gap` is `normal`, which is 0 except in subgrids.
+        "-lean-row-gap-normal" row_gap_normal: bool = true, RowGapNormal, internal;
         /// Gap between columns.
         "column-gap" column_gap: LengthPercentage = LengthPercentage::ZERO, ColumnGap, p::gap;
         /// `column-gap` is `normal`, which is 0 except between the columns of
@@ -434,6 +436,12 @@ longhands! {
         "grid-auto-rows" grid_auto_rows: List<TrackSize> = List::EMPTY, GridAutoRows, p::grid_auto_tracks;
         /// Auto-placement.
         "grid-auto-flow" grid_auto_flow: GridAutoFlow = GridAutoFlow { column: false, dense: false }, GridAutoFlow, p::grid_auto_flow;
+        /// Which way the tracks of `display: grid-lanes` run.
+        "grid-lanes-direction" grid_lanes_direction: GridLanesDirection = GridLanesDirection { rows: None, fill_reverse: false, track_reverse: false }, GridLanesDirection, p::grid_lanes_direction;
+        /// Whether items go back into gaps between others.
+        "grid-lanes-pack" grid_lanes_pack: GridLanesPack = GridLanesPack::Normal, GridLanesPack, p::grid_lanes_pack;
+        /// Which tracks count as equally long.
+        "fit-tolerance" fit_tolerance: FitTolerance = FitTolerance::Normal, FitTolerance, p::fit_tolerance;
         /// Placement.
         "grid-row-start" grid_row_start: GridLine = GridLine::Auto, GridRowStart, p::grid_line;
         /// Placement.

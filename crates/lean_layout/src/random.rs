@@ -935,6 +935,25 @@ const GRIDS: &str = "<style>div{display:grid;position:relative;grid:20px auto/1f
     [style*=flex]{justify-content:space-between;align-items:safe center;position:relative}\
     i,p{order:-1;margin-left:-9px} b{order:2;align-self:safe end} pre{position:relative;order:1}</style>";
 
+/// Grids that take the tracks of the ones around them.
+const SUBGRIDS: &str = "<style>div{display:grid;grid:auto 20px/1fr [a] 2fr auto 30px;gap:5px 3px} \
+    div>div,ul{display:grid;grid:subgrid/subgrid;padding:2px 3px;grid-column:span 3;border:1px solid} \
+    div>div>div{direction:rtl;row-gap:9px;grid-row:span 2} ul{grid-auto-rows:7px;grid-template-rows:none} \
+    div>p{grid-column:a/span 2} li+li{grid-area:2/2} b{display:inline-grid;grid-template-rows:subgrid}</style>";
+
+/// Lanes, and subgrids with them.
+const LANES: &str = "<style>div{display:grid-lanes;grid-template-columns:repeat(auto-fill,90px);gap:4px} \
+    div>div{grid-template-columns:subgrid;grid-column:span 2} p+p{grid-column:2;position:relative} \
+    ul{display:inline-grid-lanes;grid-template-rows:20px auto 30px;fit-tolerance:infinite} li+li{grid-row:span 2} \
+    div>div>div{display:grid;grid-template-rows:1fr 2fr} b{display:grid;grid:subgrid/subgrid} \
+    [style*=flex]{flex-wrap:balance} span span{display:table-cell}</style>";
+
+/// Items on common baselines in both directions, some with crossing lines.
+const BASELINES: &str = "<style>div{display:grid;grid:auto 30px/auto 1fr auto;align-items:last baseline;padding:1px 3px} \
+    p{justify-self:baseline;writing-mode:vertical-rl;margin:2px 4px} li{align-self:baseline;writing-mode:vertical-lr} \
+    ul{display:inline-grid;justify-items:last baseline;grid-auto-flow:column} div>div{align-self:baseline;direction:rtl} \
+    span{grid-row:span 2;font-size:20px} b{writing-mode:vertical-lr;text-orientation:sideways;margin:auto}</style>";
+
 fn room(html: &str) -> f32 {
     if html.contains(BARS) {
         14.5
@@ -1027,8 +1046,15 @@ fn random_updates(interrupted: bool) {
             let bars = seed % 4 == 0 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let letters = seed % 9 == 7 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let grids = seed % 9 == 4 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
+            let more = match seed % 9 {
+                _ if FOUND.contains(&seed) || FOUND_LATER.contains(&seed) => "",
+                1 => SUBGRIDS,
+                2 => LANES,
+                3 => BASELINES,
+                _ => "",
+            };
             let mut live = Live::new(&format!(
-                "{doctype}{sheet}{counters}{}{}{}{}{}<body>{html}",
+                "{doctype}{sheet}{counters}{more}{}{}{}{}{}<body>{html}",
                 if grids { GRIDS } else { "" },
                 if letters { LETTERS } else { "" },
                 sized(seed),

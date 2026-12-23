@@ -536,11 +536,13 @@ fn headings() {
 fn what_is_supported() {
     for (name, value, yes) in [
         ("display", "grid", true),
-        ("display", "grid-lanes", false),
-        ("display", "inline grid-lanes", false),
+        ("display", "grid-lanes", true),
+        ("display", "inline grid-lanes", true),
         ("flex-wrap", "wrap", true),
-        ("flex-wrap", "balance", false),
-        ("flex-flow", "row balance", false),
+        ("flex-wrap", "balance", true),
+        ("flex-wrap", "balance wrap-reverse", true),
+        ("flex-wrap", "balance nowrap", false),
+        ("flex-flow", "row balance", true),
         ("color", "", false),
         ("--x", "", true),
         ("colour", "red", false),
@@ -548,7 +550,7 @@ fn what_is_supported() {
         assert_eq!(supports_property(name, value), yes, "{name}: {value}");
     }
     assert!(supports_condition(
-        "(display: grid) and (not (display: grid-lanes))"
+        "(display: grid) and (not (display: grid-rows))"
     ));
     assert!(supports_condition("display: grid"));
     assert!(supports_condition("selector(:has(a))"));
