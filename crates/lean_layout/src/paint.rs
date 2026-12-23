@@ -1183,6 +1183,28 @@ impl<'a> Painter<'a> {
                 self.runs(info, text, f, x + dx, y + dy, c, None);
             }
         }
+        if font.letters != Letters::Along {
+            use DecorationLines as Lines;
+            let middle = Point::new(x, y - font.drop);
+            let japanese = st.text.lang.as_deref().is_some_and(|l| {
+                let first = l.split(['-', '_']).next().unwrap_or("");
+                first.eq_ignore_ascii_case("ja") || first.eq_ignore_ascii_case("ko")
+            });
+            for d in lines.iter().rev() {
+                for line in [Lines::UNDERLINE, Lines::OVERLINE] {
+                    self.vertical_line(&font, middle, f.w, d, line, japanese);
+                }
+            }
+            let end = self.runs(info, text, f, x, y, ink, None);
+            for d in lines.iter().rev() {
+                self.vertical_line(&font, middle, f.w, d, Lines::LINE_THROUGH, japanese);
+            }
+            self.after(info, f, end, y, ink);
+            if flips {
+                self.list.pop_transform();
+            }
+            return;
+        }
         // Under- and overlines go below the text, line-through on top.
         for d in lines.iter().skip(1).rev() {
             let first = text.chars().next().unwrap_or(' ');
@@ -1196,6 +1218,58 @@ impl<'a> Painter<'a> {
                 .text_run(run.font_id, run.size_px, ink, at, f.w, none, Some(*d));
         }
         let end = self.runs(info, text, f, x, y, ink, lines.first().copied());
+        self.after(info, f, end, y, ink);
+        if flips {
+            self.list.pop_transform();
+        }
+    }
+
+    /// Draws one of the lines of a decoration along letters that stand upright
+    /// or could. In Japanese and Korean it is on the right what is on the left
+    /// for others.
+    fn vertical_line(
+        &mut self,
+        font: &FontInfo,
+        middle: Point,
+        long: f32,
+        d: &Decoration,
+        line: DecorationLines,
+        japanese: bool,
+    ) {
+        if !d.lines.contains(line) {
+            return;
+        }
+        let thick = d.thickness.unwrap_or((font.size / 10.0).floor()).max(1.0);
+        let beside = font.size / 2.0 + 1.0;
+        let over = (font.ascent + font.descent) / 2.0;
+        // From the middle of the letters to the upper edge of the line.
+        let (y, usual) = if line == DecorationLines::UNDERLINE {
+            (if japanese { -beside - thick } else { beside }, 0)
+        } else if line == DecorationLines::OVERLINE {
+            (if japanese { over } else { -over - thick }, 1)
+        } else {
+            ((2.0 - thick / 2.0).round(), 2)
+        };
+        let request = self.texts.request(font);
+        let Some(id) = self.fonts.primary_font(request, font.size) else {
+            return;
+        };
+        // Where painting puts it by itself.
+        let m = self.fonts.metrics(id, font.size);
+        let own = [m.underline_offset, -m.ascent, m.strikeout_offset][usual];
+        let at = Point::new(middle.x, middle.y + y + thick / 2.0 - own);
+        let d = Decoration {
+            lines: line,
+            thickness: Some(thick),
+            ..*d
+        };
+        let none = std::iter::empty::<PositionedGlyph>();
+        self.list
+            .text_run(id, font.size, d.color, at, long, none, Some(d));
+    }
+
+    /// Draws what stands after some text at the end of its line.
+    fn after(&mut self, info: u32, f: &Frag, end: f32, y: f32, ink: Color) {
         if f.hyphen {
             self.runs(info, "-", f, end, y, ink, None);
         }
@@ -1206,9 +1280,6 @@ impl<'a> Painter<'a> {
                 self.list.shaped_run(r, Point::new(x, y), ink, None);
                 x += r.advance;
             }
-        }
-        if flips {
-            self.list.pop_transform();
         }
     }
 
@@ -1242,7 +1313,7 @@ impl<'a> Painter<'a> {
         d: Option<Decoration>,
     ) -> f32 {
         let letters = self.texts.letters(info);
-        if letters != Letters::Along && text.chars().any(|c| letters.stands(c)) {
+        if letters > Letters::Mixed || letters == Letters::Mixed && !text.is_ascii() {
             return self.standing(info, text, f, Point::new(x, y), c, d);
         }
         if !f.rtl {
@@ -1280,7 +1351,7 @@ impl<'a> Painter<'a> {
         x
     }
 
-    /// Draws text with upright letters.
+    /// Draws text that may have upright letters.
     fn standing(
         &mut self,
         info: u32,
@@ -1291,22 +1362,14 @@ impl<'a> Painter<'a> {
         d: Option<Decoration>,
     ) -> f32 {
         let font = self.texts.of(info);
-        let middle = at.y - font.drop;
-        // Runs with their place and first character.
-        let mut runs: Vec<(f32, crate::text::Shaped, usize, char)> = Vec::new();
+        // Pieces of the text with their places.
+        let mut parts: Vec<(f32, crate::text::Shaped)> = Vec::new();
+        let wide = |runs: &[lean_paint::ShapedRun]| runs.iter().map(|r| r.advance).sum::<f32>();
         let mut pen = 0.0;
-        let mut add = |all: crate::text::Shaped, i: usize, text: &str, pen: &mut f32| {
-            let from = text.get(all[i].text_range.start..);
-            let first = from.and_then(|t| t.chars().next()).unwrap_or(' ');
-            let wide = all[i].advance;
-            runs.push((*pen, all, i, first));
-            *pen += wide;
-        };
-        if f.rtl {
-            let all = self.texts.shape(info, true, text, self.fonts);
-            for i in (0..all.len()).rev() {
-                add(all.clone(), i, text, &mut pen);
-            }
+        if f.rtl || font.letters == Letters::Combined {
+            let all = self.texts.shape(info, f.rtl, text, self.fonts);
+            pen = wide(&all);
+            parts.push((0.0, all));
         } else {
             let (mut rest, mut before) = (text, None);
             while !rest.is_empty() {
@@ -1323,45 +1386,44 @@ impl<'a> Painter<'a> {
                 rest = &rest[word.len()..];
                 before = word.chars().next_back();
                 let all = self.texts.shape(info, false, word, self.fonts);
-                for i in 0..all.len() {
-                    add(all.clone(), i, word, &mut pen);
-                }
+                let next = pen + wide(&all);
+                parts.push((std::mem::replace(&mut pen, next), all));
             }
         }
-        if let (Some(d), Some((_, all, i, _))) = (d, runs.first()) {
+        let first = parts.iter().find_map(|p| p.1.first());
+        if let (Some(d), Some(r)) = (d, first) {
             let none = std::iter::empty::<PositionedGlyph>();
-            let r = &all[*i];
             self.list
                 .text_run(r.font_id, r.size_px, c, at, pen, none, Some(d));
         }
-        for (x, all, i, first) in runs {
-            let r = &all[i];
-            if !font.letters.stands(first) {
-                self.list.shaped_run(r, Point::new(at.x + x, at.y), c, None);
-                continue;
+        // First those that lie on the line, then all the others at once, turned
+        // back.
+        let mut any = false;
+        for upright in [false, true] {
+            if upright && any {
+                let start = Affine::translate(at.x, at.y);
+                let back = start.concat(&Turn::RightLeft.back());
+                self.list.push_transform(back);
             }
-            // Fonts have other forms of these for vertical lines, where they
-            // are at the upper right.
-            let (mut dx, mut down) = (0.0, font.drop);
-            if Letters::Mixed.stands(first) {
-                down = 0.38 * font.size;
-                if matches!(first, '\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}') {
-                    (dx, down) = (0.6 * font.size, down - 0.6 * font.size);
+            for (x, runs) in &parts {
+                let mut x = *x;
+                for i in 0..runs.len() {
+                    let r = &runs[if f.rtl { runs.len() - 1 - i } else { i }];
+                    if r.upright != upright {
+                        any = true;
+                    } else if upright {
+                        self.list.shaped_run(r, Point::new(0.0, x), c, None);
+                    } else {
+                        self.list.shaped_run(r, Point::new(at.x + x, at.y), c, None);
+                    }
+                    x += r.advance;
                 }
             }
-            let high = (r.advance - font.letter_spacing).max(0.0);
-            let place = Affine::translate(at.x + x + high / 2.0, middle);
-            self.list
-                .push_transform(place.concat(&Turn::RightLeft.back()));
-            let glyphs = r.glyphs.iter().map(|g| PositionedGlyph {
-                x: g.x_offset,
-                y: g.y_offset,
-                id: g.id,
-            });
-            let origin = Point::new(dx, down);
-            self.list
-                .text_run(r.font_id, r.size_px, c, origin, 0.0, glyphs, None);
-            self.list.pop_transform();
+            if upright && any {
+                self.list.pop_transform();
+            } else if !any {
+                break;
+            }
         }
         at.x + pen
     }

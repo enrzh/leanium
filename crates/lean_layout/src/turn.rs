@@ -10,10 +10,10 @@
 
 use std::rc::Rc;
 
-use lean_paint::{Affine, CornerRadii, Rect};
+use lean_paint::{Affine, CornerRadii, Orientation, Rect};
 use lean_style::{
     BorderStyle, ComputedStyle, CornerRadius, Display, LengthPercentage, List, Shadow,
-    TextOrientation, TransformOp, WritingMode,
+    TextCombineUpright, TextOrientation, TextStyle, TransformOp, WritingMode,
 };
 
 use crate::boxes::*;
@@ -362,7 +362,7 @@ pub fn inner_style(st: &ComputedStyle, lead: bool) -> ComputedStyle {
 }
 
 /// How letters stand in lines.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd)]
 #[repr(u8)]
 pub enum Letters {
     /// On the line, whichever way that runs.
@@ -372,61 +372,30 @@ pub enum Letters {
     Mixed,
     /// All of them do.
     Upright,
+    /// All of the text takes the place of one upright letter.
+    Combined,
 }
 
 impl Letters {
-    pub fn of(mode: WritingMode, how: TextOrientation) -> Letters {
-        match (mode, how) {
-            (WritingMode::VerticalRl | WritingMode::VerticalLr, TextOrientation::Mixed) => {
-                Letters::Mixed
-            }
-            (WritingMode::VerticalRl | WritingMode::VerticalLr, TextOrientation::Upright) => {
-                Letters::Upright
-            }
-            _ => Letters::Along,
+    pub fn of(t: &TextStyle) -> Letters {
+        if !matches!(t.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr) {
+            return Letters::Along;
+        }
+        match t.text_orientation {
+            _ if t.text_combine_upright == TextCombineUpright::All => Letters::Combined,
+            TextOrientation::Mixed => Letters::Mixed,
+            TextOrientation::Upright => Letters::Upright,
+            TextOrientation::Sideways => Letters::Along,
         }
     }
 
-    /// Whether a character is upright.
-    pub fn stands(self, c: char) -> bool {
+    pub fn orientation(self) -> Orientation {
         match self {
-            Letters::Along => false,
-            Letters::Mixed => is_upright(c),
-            Letters::Upright => !c.is_whitespace(),
+            Letters::Along => Orientation::Along,
+            Letters::Mixed => Orientation::Mixed,
+            Letters::Upright => Orientation::Upright,
+            Letters::Combined => Orientation::Combined,
         }
-    }
-}
-
-/// Characters that stand upright between others that lie on their side: those
-/// of the scripts of East Asia, and most symbols (Unicode Annex 50). Brackets
-/// and dashes turn with the line.
-fn is_upright(c: char) -> bool {
-    let c = c as u32;
-    if c < 0x1100 {
-        return matches!(
-            c,
-            0xA7 | 0xA9 | 0xAE | 0xB1 | 0xBC..=0xBE | 0xD7 | 0xF7 | 0x2EA | 0x2EB
-        );
-    }
-    match c {
-        0x1100..=0x11FF | 0x1401..=0x167F | 0x18B0..=0x18FF => true,
-        0x2016 | 0x2020 | 0x2021 | 0x2030 | 0x2031 | 0x203B | 0x203C | 0x2042 => true,
-        0x2047..=0x2049 | 0x2051 | 0x2065 | 0x20DD..=0x20E4 | 0x2100 | 0x2101 => true,
-        0x2103..=0x2109 | 0x210F | 0x2113 | 0x2114 | 0x2116 | 0x2117 => true,
-        0x211E..=0x2123 | 0x2125 | 0x2127 | 0x2129 | 0x212E | 0x2135..=0x213F => true,
-        0x2145..=0x214A | 0x214C | 0x214D | 0x214F..=0x2189 | 0x221E | 0x2234 | 0x2235 => true,
-        0x2300..=0x2307 | 0x230C..=0x231F | 0x2324..=0x2328 | 0x232B | 0x237D..=0x239A => true,
-        0x23BE..=0x23CD | 0x23CF | 0x23D1..=0x23DB | 0x23E2..=0x2422 | 0x2424..=0x24FF => true,
-        0x25A0..=0x2619 | 0x2620..=0x2767 | 0x2776..=0x2793 | 0x2B12..=0x2B2F => true,
-        0x2B50..=0x2B59 | 0x2BB8..=0x2BEB | 0x2E50 | 0x2E51 | 0x2E80..=0x2FFF => true,
-        0x3000..=0x3007 | 0x3012 | 0x3013 | 0x3020..=0x302F | 0x3031..=0x309F => true,
-        0x30A1..=0x30FB | 0x30FD..=0xA4CF | 0xA960..=0xA97F | 0xAC00..=0xD7FF => true,
-        0xE000..=0xFAFF | 0xFE10..=0xFE1F | 0xFE30..=0xFE48 | 0xFE50..=0xFE57 => true,
-        0xFE5F..=0xFE62 | 0xFE67..=0xFE6F | 0xFF01..=0xFF07 | 0xFF0A..=0xFF0C => true,
-        0xFF0E..=0xFF19 | 0xFF1F..=0xFF3A | 0xFF3C | 0xFF3E | 0xFF40..=0xFF5A => true,
-        0xFFE0..=0xFFE2 | 0xFFE4..=0xFFE7 | 0xFFF0..=0xFFF8 | 0xFFFC | 0xFFFD => true,
-        0x1F000..=0x1FAFF | 0x20000..=0x3FFFD => true,
-        _ => false,
     }
 }
 

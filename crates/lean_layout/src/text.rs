@@ -5,7 +5,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 use lean_paint::{
-    BaseDirection, FontContext, FontFamily, FontRequest, GenericFamily, ShapeOptions, ShapedRun,
+    BaseDirection, FontContext, FontFamily, FontRequest, GenericFamily, Orientation, ShapeOptions,
+    ShapedRun,
 };
 use lean_style::{ComputedStyle, FontStyle, FontSynthesis, FontVariantCaps, LineHeight, TextStyle};
 use lean_sys::PageVec;
@@ -220,6 +221,10 @@ impl TextCache {
         self.infos[info as usize]
     }
 
+    pub fn request(&self, font: &FontInfo) -> &FontRequest {
+        &self.requests[font.request as usize]
+    }
+
     pub fn letters(&self, info: u32) -> Letters {
         self.infos[info as usize].letters
     }
@@ -233,15 +238,8 @@ impl TextCache {
         };
         let id = fonts.primary_font(&request, size);
         let m = id.map(|id| fonts.metrics(id, size)).unwrap_or_default();
-        let (mut ascent, descent, gap) = (m.ascent.round(), m.descent.round(), m.line_gap.round());
-        if cfg!(target_os = "macos") {
-            // Browsers on macOS give these three old families more room, and
-            // pages are designed around the resulting line heights.
-            let name = id.and_then(|id| fonts.family_name(id)).unwrap_or_default();
-            if matches!(&*name, "Times" | "Helvetica" | "Courier") {
-                ascent += ((ascent + descent) * 0.15 + 0.5).floor();
-            }
-        }
+        let (mut ascent, descent) = id.map(|id| fonts.line_extent(id, size)).unwrap_or_default();
+        let gap = m.line_gap.round();
         let content = ascent + descent;
         let line = match t.line_height {
             LineHeight::Normal => content + gap,
@@ -253,15 +251,23 @@ impl TextCache {
         } else {
             content
         };
-        let letters = Letters::of(t.writing_mode, t.text_orientation);
+        let letters = Letters::of(t);
         let (mut descent, mut drop) = (descent, 0.0);
         if letters != Letters::Along {
-            drop = ascent - content / 2.0;
-            (ascent, descent) = (content / 2.0, content / 2.0);
+            let above = (content / 2.0).floor();
+            drop = ascent - above;
+            (ascent, descent) = (above, content - above);
         }
         let above = ascent + ((line - content) / 2.0).floor();
+        let options = ShapeOptions {
+            orientation: match letters {
+                Letters::Upright => Orientation::Upright,
+                _ => Orientation::Along,
+            },
+            ..Default::default()
+        };
         let space = fonts
-            .shape(" ", &request, size)
+            .shape_with(" ", &request, size, &options)
             .first()
             .map_or(size / 4.0, |r| r.advance);
         let known = self.requests.iter().position(|r| *r == request);
@@ -283,10 +289,7 @@ impl TextCache {
             } else {
                 size / 2.0
             },
-            space: match letters {
-                Letters::Upright => content,
-                _ => space,
-            } + t.word_spacing,
+            space: space + t.word_spacing,
             letter_spacing: t.letter_spacing,
             word_spacing: t.word_spacing,
             small_caps: t.font_variant_caps == FontVariantCaps::SmallCaps
@@ -305,78 +308,10 @@ impl TextCache {
         fonts: &FontContext,
     ) -> Vec<ShapedRun> {
         let i = &self.infos[info as usize];
-        let upright = i.letters == Letters::Upright;
-        if upright || i.letters != Letters::Along && text.chars().any(|c| i.letters.stands(c)) {
-            return self.standing(i, rtl, text, fonts);
+        if i.letters == Letters::Combined {
+            return self.shape_as(i, i.size, false, text, fonts);
         }
         self.shape_plain(i, rtl, text, fonts)
-    }
-
-    /// Shapes text with upright letters: each is a run of its own, whose glyphs
-    /// are placed around its middle.
-    fn standing(
-        &self,
-        i: &FontInfo,
-        rtl: bool,
-        text: &str,
-        fonts: &FontContext,
-    ) -> Vec<ShapedRun> {
-        let mut out = Vec::new();
-        let mut at = 0;
-        while let Some(c) = text[at..].chars().next() {
-            let rest = &text[at..];
-            if !i.letters.stands(c) {
-                let end = rest.find(|c| i.letters.stands(c)).unwrap_or(rest.len());
-                for mut r in self.shape_plain(i, rtl, &rest[..end], fonts) {
-                    for g in &mut r.glyphs {
-                        g.cluster += at as u32;
-                        if i.letters == Letters::Upright {
-                            r.advance += i.ascent + i.descent - g.x_advance;
-                            g.x_advance = i.ascent + i.descent;
-                        }
-                    }
-                    r.text_range = r.text_range.start + at..r.text_range.end + at;
-                    out.push(r);
-                }
-                at += end;
-                continue;
-            }
-            // What follows may belong to it.
-            let (mut end, mut joined) = (c.len_utf8(), false);
-            for c in rest[end..].chars() {
-                let mark = matches!(c as u32,
-                    0x300..=0x36F | 0x200D | 0x3099 | 0x309A | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF);
-                if !mark && !joined {
-                    break;
-                }
-                joined = c == '\u{200D}';
-                end += c.len_utf8();
-            }
-            let high = match Letters::Mixed.stands(c) {
-                true => i.size,
-                false => i.ascent + i.descent,
-            };
-            let plain = FontInfo {
-                letter_spacing: 0.0,
-                ..*i
-            };
-            let runs = self.shape_plain(&plain, false, &rest[..end], fonts);
-            let wide: f32 = runs.iter().map(|r| r.advance).sum();
-            let (mut pen, mut room) = (-wide / 2.0, high + i.letter_spacing);
-            for mut r in runs {
-                r.advance = room;
-                for g in &mut r.glyphs {
-                    g.x_offset += pen;
-                    pen += g.x_advance;
-                    g.x_advance = std::mem::take(&mut room);
-                    g.cluster = at as u32;
-                }
-                r.text_range = at..at + end;
-                out.push(r);
-            }
-            at += end;
-        }
-        out
     }
 
     fn shape_plain(
@@ -469,6 +404,7 @@ impl TextCache {
             },
             letter_spacing: i.letter_spacing,
             word_spacing: i.word_spacing,
+            orientation: i.letters.orientation(),
             ..Default::default()
         };
         fonts.shape_with(text, &self.requests[i.request as usize], size, &options)

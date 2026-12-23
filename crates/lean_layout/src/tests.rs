@@ -1706,14 +1706,24 @@ fn letters_in_vertical_lines() {
     let all = long("writing-mode:vertical-lr;text-orientation:upright", "ab c");
     let one = long("writing-mode:vertical-lr;text-orientation:upright", "a");
     assert_eq!(all.1, one.1 * 4.0);
-    // They are drawn one by one, turned back.
+    // Fonts without heights of their own give them the height of a line.
+    let tall = long("font:32px Helvetica;writing-mode:vertical-rl;text-orientation:upright", "ag");
+    assert_eq!(tall.1, 74.0);
+    // Combined letters take the place of one, and only in vertical lines.
+    let year = "平成<span style='text-combine-upright:all'>2026</span>年";
+    assert_eq!(long("writing-mode:vertical-rl", year).1, 64.0);
+    assert_eq!(long("writing-mode:vertical-rl;letter-spacing:2px", year).1, 72.0);
+    let plain = long("", "平成2026年").0;
+    assert_eq!(long("", year).0, plain);
+    // They are drawn together, turned back.
     let p = page("<div style='writing-mode:vertical-rl'>a日本</div>");
     let list = p.paint();
+    assert_eq!(list.text_runs().len(), 2);
     let turned = |c: &&lean_paint::Command| match c {
         lean_paint::Command::PushTransform(i) => list.transforms()[*i as usize].b < -0.9,
         _ => false,
     };
-    assert_eq!(list.commands().iter().filter(turned).count(), 2);
+    assert_eq!(list.commands().iter().filter(turned).count(), 1);
 }
 
 #[test]

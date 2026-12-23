@@ -11,6 +11,7 @@ use lean_paint::{FontContext, ShapedRun};
 use lean_sys::PageVec;
 
 use crate::text::{hash, TextCache};
+use crate::turn::Letters;
 
 /// Bytes of words kept; when full, the table starts over. Each byte costs
 /// five.
@@ -262,6 +263,15 @@ impl TextCache {
         sums: &mut Vec<f64>,
         fonts: &FontContext,
     ) -> bool {
+        if self.letters(info) == Letters::Combined {
+            let x = sums.last().copied().unwrap_or(0.0);
+            let wide = total(&self.shape_now(info, false, text, fonts));
+            sums.resize(sums.len() + text.len(), x);
+            if let Some(last) = sums.last_mut() {
+                *last = x + f64::from(wide);
+            }
+            return false;
+        }
         let mut tabs = false;
         let bytes = text.as_bytes();
         let splits = |b: u8| matches!(b, b' ' | b'\t' | b'\n');

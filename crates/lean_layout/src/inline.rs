@@ -539,10 +539,7 @@ impl Engine<'_> {
                             Some(v) if turn == Turn::LeftRight => atom.h - v,
                             Some(v) => v,
                             None if turn != Turn::None
-                                && Letters::of(
-                                    outer.text.writing_mode,
-                                    outer.text.text_orientation,
-                                ) != Letters::Along =>
+                                && Letters::of(&outer.text) != Letters::Along =>
                             {
                                 atom.h / 2.0
                             }
