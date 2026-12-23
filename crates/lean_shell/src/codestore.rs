@@ -117,13 +117,15 @@ impl Drop for SiteCode {
 }
 
 /// Removes data of a site, or of all with `None`: [`Client::clear_data`]. The
-/// code caches of scripts count as [`ClearWhat::Cache`].
+/// code caches of scripts count as [`ClearWhat::Cache`], the databases of pages as
+/// [`ClearWhat::Cookies`].
 ///
 /// # Errors
 ///
 /// Those of [`Client::clear_data`].
 pub fn clear_data(client: &Client, what: ClearWhat, site: Option<&str>) -> Result<(), ProfileError> {
-    client.clear_data(what, site)
+    client.clear_data(what, site)?;
+    crate::databases::clear(client.profile(), what, site).map_err(ProfileError::Io)
 }
 
 /// Bytes and number of the code caches in a profile.

@@ -128,6 +128,7 @@ impl PageLoader {
         let vp = opts.viewport;
         let cx = context(&final_url, vp);
         let mut services = Services::new(page, opts.image_decoded_budget);
+        services.profile = Some(self.client.profile().clone());
         services.code = SiteCode::open(self.client.profile(), services.page.security.origin());
         services.frames.launch = Some(Launch {
             client: self.client.clone(),

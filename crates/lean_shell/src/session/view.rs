@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_js::{FrameInit, NavigationKind, NavigationRequest};
+use lean_js::{Databases, FrameInit, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
@@ -597,6 +597,10 @@ impl JsHost for LiveHost {
         };
         let v = self.view.borrow();
         computed_value(v.styles.as_ref()?.get(node)?, property, border_box)
+    }
+
+    fn databases(&mut self) -> Option<std::sync::Arc<Databases>> {
+        self.shell.databases()
     }
 
     fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {

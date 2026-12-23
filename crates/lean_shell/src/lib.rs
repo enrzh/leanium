@@ -28,6 +28,7 @@ mod clock;
 mod codestore;
 mod computed;
 mod css;
+mod databases;
 mod engine;
 mod feed;
 mod fonts;
@@ -57,6 +58,7 @@ mod warm;
 
 pub use lean_js::use_lean_malloc;
 pub use codestore::clear_data;
+pub use databases::open_profile;
 pub use images::pick_image_source;
 pub use json::JsonObject;
 pub use loader::{style, PageLoader};

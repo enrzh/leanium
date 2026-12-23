@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
-use lean_js::FrameInit;
+use lean_js::{Databases, FrameInit};
+use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
@@ -186,6 +187,8 @@ pub(crate) struct Services {
     pub group: BroadcastGroup,
     /// Compiled scripts of earlier visits.
     pub code: Option<SiteCode>,
+    /// Where the databases of the page are.
+    pub profile: Option<Profile>,
     pub exceptions: usize,
     /// Uncaught errors by message, with counts.
     pub messages: HashMap<String, usize>,
@@ -296,6 +299,7 @@ impl Services {
             workers: 0,
             group: BroadcastGroup::default(),
             code: None,
+            profile: None,
             exceptions: 0,
             messages: HashMap::new(),
             layouts: 0,
@@ -903,6 +907,13 @@ impl JsHost for ShellHost {
             None
         };
         computed_value(self.services.borrow().boxes.styles.as_ref()?.get(node)?, property, border_box)
+    }
+
+    fn databases(&mut self) -> Option<Arc<Databases>> {
+        let services = self.services.borrow();
+        let security = &services.page.security;
+        let profile = services.profile.as_ref().filter(|_| !security.origin().is_opaque())?;
+        Some(crate::databases::of(profile, &security.origin().to_string(), &security.cache_site()))
     }
 
     fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
