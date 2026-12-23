@@ -45,6 +45,7 @@ mod paint_box;
 mod places;
 #[cfg(test)]
 mod random;
+mod skip;
 mod slices;
 mod table;
 #[cfg(test)]
@@ -64,6 +65,7 @@ use lean_style::{ComputedStyle, ContainerSize, ContainerType, RestyleResult, Sty
 pub use hit::{HitResult, ScrollBox, TextPosition};
 pub use lean_paint::{Point, Rect};
 pub use places::{BoxIndex, ElementBox};
+pub use skip::layout_near;
 pub use slices::Progress;
 pub use update::{Change, Updated};
 
@@ -260,7 +262,8 @@ pub fn layout_document(
     images: &dyn ImageResolver,
     viewport: Size,
 ) -> LayoutResult {
-    lay_out(doc, styles, fonts, images, viewport, false).0
+    let skips = Default::default();
+    lay_out(doc, styles, fonts, images, viewport, false, skips).0
 }
 
 /// A size that can be computed with.
@@ -281,8 +284,9 @@ pub(crate) fn lay_out(
     images: &dyn ImageResolver,
     viewport: Size,
     keep: bool,
+    skips: skip::Skips,
 ) -> (LayoutResult, engine::Memory) {
-    let mut page = build_boxes(doc, styles, images, clean(viewport));
+    let mut page = build_boxes(doc, styles, images, clean(viewport), skips);
     let memory = {
         let mut engine = engine::Engine::new(
             &mut page.tree,
@@ -308,8 +312,9 @@ pub(crate) fn build_boxes(
     styles: &StyleMap,
     images: &dyn ImageResolver,
     viewport: Size,
+    skips: skip::Skips,
 ) -> LayoutResult {
-    let built = build::build(doc, styles, images);
+    let built = build::build(doc, styles, images, skips);
     let mut tree = built.tree;
     if doc.quirks_mode() == lean_dom::QuirksMode::Quirks {
         (tree.root, tree.body) = (built.root, built.body);

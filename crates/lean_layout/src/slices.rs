@@ -98,7 +98,8 @@ impl Pending {
             Err(why) => why,
         };
         let scrolled = std::mem::take(&mut self.page.scrolled);
-        self.page = build_boxes(all.doc, all.map, all.images, viewport);
+        let skips = std::mem::take(&mut self.page.tree.skips);
+        self.page = build_boxes(all.doc, all.map, all.images, viewport, skips);
         self.page.index = Some(Box::new(Index::new(&self.page, all.doc)));
         let borders = |en: &mut crate::engine::Engine| en.collapse_borders(0);
         self.page.with_engine(all.doc, all.fonts, None, borders);

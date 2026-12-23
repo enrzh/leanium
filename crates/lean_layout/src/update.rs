@@ -22,7 +22,7 @@ use std::rc::Rc;
 use lean_dom::{Document, NodeId};
 use lean_paint::FontContext;
 use lean_style::{
-    BorderCollapse, ComputedStyle, Damage, Display, LengthOrAuto, Position, RestyleResult,
+    BorderCollapse, ComputedStyle, Contain, Damage, Display, LengthOrAuto, Position, RestyleResult,
     Size as Dim, StyleChange, StyleMap, WhiteSpace, WritingMode,
 };
 use lean_sys::PageVec;
@@ -255,7 +255,10 @@ pub fn update(r: &mut LayoutResult, all: &Inputs, changes: &[Change], viewport: 
     };
     let scrolled = std::mem::take(&mut r.scrolled);
     // A page that changes once will change again.
-    let (page, memory) = lay_out(all.doc, all.map, all.fonts, all.images, r.viewport, true);
+    let skips = std::mem::take(&mut r.tree.skips);
+    let (page, memory) = lay_out(
+        all.doc, all.map, all.fonts, all.images, r.viewport, true, skips,
+    );
     *r = page;
     let mut index = Index::new(r, all.doc);
     index.keep(memory, r.tree.boxes.len());
@@ -824,7 +827,7 @@ impl<'a> Update<'a> {
         if !known && !self.map.styles().iter().any(shows) {
             return;
         }
-        let new = build::build(self.doc, self.map, self.images);
+        let new = build::build(self.doc, self.map, self.images, self.r.tree.skips.clone());
         let mut counts = Counts::new(&new.shown);
         let old = Counts::new(&self.r.shown);
         let mut changed = Vec::new();
@@ -862,7 +865,8 @@ impl<'a> Update<'a> {
                 || self.nodes.ancestors(node).any(|n| self.done.contains(&n)))
     }
 
-    /// The node is in the document and in nothing with `display: none`.
+    /// The node is in the document and in nothing with `display: none`, or
+    /// whose content is left out.
     fn rendered(&self, node: NodeId) -> bool {
         let mut at = Some(node);
         while let Some(n) = at {
@@ -874,10 +878,22 @@ impl<'a> Update<'a> {
                 if st.is_none_or(|s| s.layout.display == Display::None) {
                     return false;
                 }
+                if n != node && st.is_some_and(|s| self.skips(s, n)) {
+                    return false;
+                }
             }
             at = self.nodes.parent(n);
         }
         false
+    }
+
+    /// Whether an element has a box without its content.
+    fn skips(&self, st: &ComputedStyle, n: NodeId) -> bool {
+        let left_out = self.r.tree.skips.skips(st, n.index() as u32);
+        left_out && {
+            let id = self.box_of(n);
+            id != NONE && crate::skip::can_skip(self.b(id).kind)
+        }
     }
 
     /// All boxes in and below a box.
@@ -951,6 +967,9 @@ impl<'a> Update<'a> {
             return Ok(());
         };
         if self.covered(node) || !self.rendered(parent) {
+            return Ok(());
+        }
+        if self.map.get(parent).is_some_and(|s| self.skips(s, parent)) {
             return Ok(());
         }
         let old = self.box_of(node);
@@ -1881,6 +1900,8 @@ impl<'a> Update<'a> {
             let st = self.st(x);
             let l = &st.layout;
             let climb = |why| Err(Stop::Climb(x, why));
+            // As high as if it were empty.
+            let sized = crate::skip::can_skip(b.kind) && st.contains().has(Contain::SIZE);
             if keyword_width(st) && !same_widths || has_columns(st) {
                 return climb("width by content or columns");
             }
@@ -1896,7 +1917,10 @@ impl<'a> Update<'a> {
                 stuck = false;
             } else if floats || d != 0.0 {
                 let margin = l.margin_bottom.resolve(0.0).unwrap_or(0.0);
-                stuck |= margin < 0.0 || l.height != Dim::Auto || l.max_height != Dim::None;
+                stuck |= margin < 0.0
+                    || l.height != Dim::Auto
+                    || l.max_height != Dim::None
+                    || sized;
             }
             if d != 0.0 {
                 let t = &self.r.tree;
@@ -1922,6 +1946,10 @@ impl<'a> Update<'a> {
                 match &l.height {
                     Dim::Length(v) if v.has_percent() => return climb("height in percent around"),
                     Dim::Length(_) if b.kind != Kind::Cell => {
+                        out.absorbed = Some(x);
+                        d = 0.0;
+                    }
+                    _ if sized => {
                         out.absorbed = Some(x);
                         d = 0.0;
                     }

@@ -166,6 +166,8 @@ struct Frame {
     ctx: bool,
     /// The content is in a box of its own that is turned.
     turned: bool,
+    /// Counters before this one are not changed inside.
+    fence: usize,
     /// Next ordinal and step, for lists.
     list: Option<(i32, i32)>,
 }
@@ -299,6 +301,7 @@ pub fn build_part(
         deco,
         ctx: false,
         turned: false,
+        fence: 0,
         list: None,
     });
     b.element(node, deco);
@@ -316,8 +319,14 @@ pub fn build_part(
     ok
 }
 
-pub fn build(doc: &Document, map: &StyleMap, images: &dyn ImageResolver) -> Built {
+pub fn build(
+    doc: &Document,
+    map: &StyleMap,
+    images: &dyn ImageResolver,
+    skips: crate::skip::Skips,
+) -> Built {
     let mut b = Builder::new(doc, map, images);
+    b.tree.skips = skips;
     b.styles = map.styles().to_vec();
     // Box 0 is the initial containing block.
     let mut initial = ComputedStyle::default();
@@ -577,7 +586,7 @@ impl<'a> Builder<'a> {
             self.enter(node, style, deco, false, list);
             return;
         }
-        let kind = box_kind(display);
+        let kind = box_kind(&st);
         let mut flags = 0;
         if html && tag == a::BUTTON {
             flags |= BUTTON | BFC;
@@ -645,6 +654,11 @@ impl<'a> Builder<'a> {
             let map = self.map;
             self.marker(node, map.marker(node), style, deco);
         }
+        if self.tree.skips.skips(&st, node.index() as u32) && crate::skip::can_skip(kind) {
+            self.close_ctx();
+            self.end_counters();
+            return;
+        }
         let turned = kind == Kind::Block && self.turns(&st, tag, html, is_root);
         if turned {
             let id = self.top().id;
@@ -688,7 +702,10 @@ impl<'a> Builder<'a> {
             false => self.doc.first_child(node),
             true => self.first_in_flat_tree(node),
         };
+        let outer = self.frames.last().map_or(0, |f| f.fence);
+        let apart = ctx && self.styles[style as usize].contains().has(Contain::STYLE);
         self.frames.push(Frame {
+            fence: if apart { self.counters.len() } else { outer },
             node,
             child,
             style,
@@ -734,6 +751,11 @@ impl<'a> Builder<'a> {
         if self.slots.last().is_some_and(|s| s.0 > depth) {
             self.slots.pop();
         }
+        self.end_counters();
+    }
+
+    fn end_counters(&mut self) {
+        let depth = self.frames.len();
         while self.counters.last().is_some_and(|c| c.depth > depth) {
             self.counters.pop();
         }
@@ -1516,7 +1538,7 @@ impl<'a> Builder<'a> {
         self.count(node, st);
         let boxed = st.layout.display != Display::Contents && self.ctx.len() < MAX_DEPTH;
         if boxed {
-            self.open(box_kind(st.layout.display), class_of(st), style, None, 0);
+            self.open(box_kind(st), class_of(st), style, None, 0);
             if st.layout.display == Display::ListItem {
                 self.marker(node, None, style, deco);
             }
@@ -1646,6 +1668,8 @@ impl<'a> Builder<'a> {
         }
         self.shown.counting.push(node.index() as u32);
         let depth = self.frames.len();
+        let fence = self.frames.last().map_or(0, |f| f.fence);
+        let fence = fence.min(self.counters.len());
         for c in st.rare.counter_reset.iter() {
             match self
                 .counters
@@ -1663,7 +1687,8 @@ impl<'a> Builder<'a> {
             }
         }
         for c in st.rare.counter_increment.iter() {
-            match self.counters.iter_mut().rev().find(|x| x.name == c.name) {
+            let inside = &mut self.counters[fence..];
+            match inside.iter_mut().rev().find(|x| x.name == c.name) {
                 Some(x) => x.value = x.value.saturating_add(c.value),
                 None => self.counters.push(Counter {
                     name: c.name.clone(),
@@ -1673,7 +1698,8 @@ impl<'a> Builder<'a> {
             }
         }
         for c in st.rare.counter_set.iter() {
-            match self.counters.iter_mut().rev().find(|x| x.name == c.name) {
+            let inside = &mut self.counters[fence..];
+            match inside.iter_mut().rev().find(|x| x.name == c.name) {
                 Some(x) => x.value = c.value,
                 None => self.counters.push(Counter {
                     name: c.name.clone(),
@@ -1920,8 +1946,8 @@ pub fn turned_content(b: &BoxRec, styles: &[Rc<ComputedStyle>]) -> bool {
     }
 }
 
-fn box_kind(d: Display) -> Kind {
-    match d {
+pub fn box_kind(st: &ComputedStyle) -> Kind {
+    match st.layout.display {
         Display::Inline => Kind::Inline,
         Display::Flex | Display::InlineFlex => Kind::Flex,
         Display::Grid | Display::InlineGrid => Kind::Grid,
@@ -1951,7 +1977,7 @@ pub fn class_of(st: &ComputedStyle) -> Class {
     }
     match l.display {
         Display::TableCaption => Class::Caption,
-        d => match box_kind(d) {
+        _ => match box_kind(st) {
             k @ (Kind::RowGroup | Kind::Row | Kind::Cell | Kind::Column | Kind::ColumnGroup) => {
                 Class::Part(k)
             }
@@ -2032,6 +2058,7 @@ pub fn same_boxes(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         && v.counter_increment == w.counter_increment
         && v.counter_set == w.counter_set
         && v.content == w.content
+        && v.content_visibility == w.content_visibility
         && crate::update::has_columns(a) == crate::update::has_columns(b)
 }
 

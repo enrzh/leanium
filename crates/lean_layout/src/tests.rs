@@ -1528,10 +1528,10 @@ fn details_and_summary() {
     assert!(p.out.node_rect(p.node("p")).is_none());
     // The triangle is a box in front of the text.
     let front = |p: &Page| p.paint().text_runs()[0].origin.x;
-    assert!((front(&p) - 0.84 * 16.0).abs() < 0.1, "{}", front(&p));
+    assert!((front(&p) - 1.0594 * 16.0).abs() < 0.1, "{}", front(&p));
     let p = page("<details open id=d><summary id=s>more</summary>text<p id=p>x</details>");
     assert_eq!(p.rect("p").y, 56.0);
-    assert!((front(&p) - 0.84 * 16.0).abs() < 0.1, "{}", front(&p));
+    assert!((front(&p) - 1.0594 * 16.0).abs() < 0.1, "{}", front(&p));
 }
 
 #[test]
@@ -2043,4 +2043,68 @@ fn pretty_lines_do_not_leave_one_word() {
 fn counters_can_be_set() {
     let p = page("<style>#q::before{content:counter(a)}</style><div style='counter-reset:a 5'><p style='counter-increment:a;counter-set:a 9'></p><p id=q></p></div>");
     assert_eq!(p.lines(), ["9"]);
+}
+
+#[test]
+fn hidden_content_has_no_boxes() {
+    let p = page(
+        "<style>p{height:100px;margin:0}</style>
+         <div id=a style='content-visibility:hidden;border:1px solid'><p id=x></p></div>
+         <div id=b style='content-visibility:hidden;contain-intrinsic-size:70px 30px;float:left'><p></p></div>
+         <span id=c style='content-visibility:hidden'><b id=y>not for these</b></span>
+         <div id=d style='contain:size;contain-intrinsic-size:auto 9px;display:inline-grid'><p></p></div>
+         <div id=e style='content-visibility:auto'><p></p></div>",
+    );
+    p.at("a", [0.0, 0.0, 800.0, 2.0]);
+    p.at("b", [0.0, 2.0, 70.0, 30.0]);
+    assert!(p.out.node_rect(p.node("x")).is_none());
+    assert!(p.out.node_rect(p.node("y")).is_some());
+    let d = p.rect("d");
+    assert_eq!((d.width, d.height), (9.0, 9.0));
+    assert_eq!(p.rect("e").height, 100.0);
+}
+
+#[test]
+fn only_what_is_near_is_laid_out() {
+    let style = "section{content-visibility:auto;contain-intrinsic-size:auto 100px}p{height:250px;margin:0}";
+    let section = |i| format!("<section id=s{i}><p id=p{i}></p></section>");
+    let html: String = (0..100).map(section).collect();
+    let html = format!("<!DOCTYPE html><style>body{{margin:0}}{style}</style><body>{html}");
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let styles = lean_style::compute_styles(&doc, &lean_style::StyleContext::new(800.0, 600.0));
+    let fonts = fonts();
+    let near = |y| Rect::new(0.0, y, 800.0, 600.0);
+    let size = Size::new(800.0, 600.0);
+    let out = layout_near(&doc, &styles, &fonts, &NoImages, size, near(0.0), &[]);
+    let mut p = Page { doc, out };
+    let shown = |p: &Page| {
+        let is = |i: &usize| p.out.node_rect(p.node(&format!("p{i}"))).is_some();
+        (0..100).filter(is).collect::<Vec<_>>()
+    };
+    let first = shown(&p);
+    assert!(first.len() < 8 && first.starts_with(&[0, 1, 2]), "{first:?}");
+    // Some were shown before those above them had their size.
+    let seen = (p.out.content_size().height - 10_000.0) / 150.0;
+    assert!(seen >= first.len() as f32 && seen < 8.0 && seen.fract() == 0.0);
+    use lean_style::ContentVisibility::Auto;
+    let by = |p: &Page, id: &str| p.out.skipped_by(&p.doc, &styles, p.node(id));
+    assert_eq!(by(&p, "p50"), Some((p.node("s50"), Auto)));
+    assert_eq!((by(&p, "s50"), by(&p, "p0")), (None, None));
+    // They remember how high they were.
+    let far = [p.node("p3")];
+    let doc = &p.doc;
+    p.out.show_near(doc, &styles, &fonts, &NoImages, near(8000.0), &far);
+    let seen = shown(&p);
+    assert!(seen.len() < 9 && seen[0] == 3 && seen[1] > 50, "{seen:?}");
+    assert_eq!(p.rect("s1").y, 250.0);
+    let doc = &p.doc;
+    let again = p.out.show_near(doc, &styles, &fonts, &NoImages, near(8000.0), &far);
+    assert_eq!(again, Updated::Nothing);
+}
+
+#[test]
+fn counters_stay_in_contained_boxes() {
+    let p = page("<style>body{counter-reset:a 5}i::before{content:counter(a)}i{display:block}b{counter-increment:a}</style>
+        <div style='contain:style'><b></b><i></i></div><i></i>");
+    assert_eq!(p.lines(), ["1", "5"]);
 }

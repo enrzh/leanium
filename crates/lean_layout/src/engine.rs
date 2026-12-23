@@ -554,7 +554,7 @@ impl<'a> Engine<'a> {
         let mut h = v(&l.height);
         if h.is_none() && self.contained(id, Contain::SIZE) && st.rare.aspect_ratio.ratio.is_none()
         {
-            h = Some(0.0);
+            h = Some(e.y() + self.empty_size(id).1);
         }
         let h = h.map(|h| h.min(max).max(min));
         (h, min, max.max(min))
@@ -563,7 +563,17 @@ impl<'a> Engine<'a> {
     /// Whether a box is as large as if it had no content.
     fn contained(&self, id: u32, how: Contain) -> bool {
         matches!(self.t.b(id).kind, Kind::Block | Kind::Flex | Kind::Grid)
-            && self.st(id).contains().has(how)
+            && (self.st(id).contains().has(how) || self.skips(id))
+    }
+
+    /// Whether the content is left out because of where it is.
+    fn skips(&self, id: u32) -> bool {
+        self.t.skips.on && self.t.skips.skips(self.st(id), self.t.b(id).node)
+    }
+
+    /// The size of the content of such a box.
+    fn empty_size(&self, id: u32) -> (f32, f32) {
+        self.t.skips.size(self.st(id), self.t.b(id).node)
     }
 
     /// Quirks mode: what percentage heights in a box without a height of its
@@ -745,7 +755,8 @@ impl<'a> Engine<'a> {
         let b = *self.t.b(id);
         let e = self.edges(id, 0.0).x();
         if self.contained(id, Contain::INLINE_SIZE) {
-            return (e, e);
+            let w = e + self.empty_size(id).0;
+            return (w, w);
         }
         let (min, max) = match b.kind {
             Kind::Replaced => {
@@ -933,7 +944,8 @@ impl<'a> Engine<'a> {
         }
         let (mut own, mut min, mut max) = self.heights(id, cb.h, &e);
         if std::mem::take(&mut self.natural) {
-            let empty = self.contained(id, Contain::SIZE).then(|| e.y());
+            let empty = self.contained(id, Contain::SIZE);
+            let empty = empty.then(|| e.y() + self.empty_size(id).1);
             (own, min, max) = (empty, e.y(), f32::INFINITY);
         }
         if own.is_none() && fixed.is_none() && !matches!(b.kind, Kind::Cell | Kind::Table) {

@@ -116,6 +116,10 @@ pub const PROPS: &[&str] = &[
     "columns:2;column-fill:auto;height:60px",
     "text-wrap:balance",
     "text-wrap:pretty",
+    "content-visibility:hidden",
+    "content-visibility:auto;contain-intrinsic-size:auto 40px auto 60px",
+    "content-visibility:auto;contain-intrinsic-height:auto 200px;display:grid",
+    "contain:size;contain-intrinsic-size:30px 50px",
     "translate:5px 9%",
     "rotate:9deg",
     "isolation:isolate",
@@ -527,6 +531,13 @@ impl Live {
         Updated::Nothing
     }
 
+    /// Scrolls to some place.
+    fn look(&mut self, y: f32, height: f32) {
+        let near = Rect::new(0.0, y, self.size.width, height);
+        let (doc, styles) = (&self.doc, &self.styles);
+        self.page.show_near(doc, styles, &fonts(), &Pictures, near, &[]);
+    }
+
     /// Finishes a layout that was interrupted.
     fn finish(&mut self) {
         let (doc, styles) = (&self.doc, &self.styles);
@@ -540,7 +551,9 @@ impl Live {
             return None;
         }
         let size = self.size;
-        let fresh = layout_document(&self.doc, &self.styles, &fonts(), &Pictures, size);
+        let skips = self.page.tree.skips.clone();
+        let (doc, styles) = (&self.doc, &self.styles);
+        let fresh = crate::lay_out(doc, styles, &fonts(), &Pictures, size, false, skips).0;
         let (a, b) = (self.page.content_size(), fresh.content_size());
         let mut rects = [HashMap::new(), HashMap::new()];
         for (p, out) in [&self.page, &fresh].into_iter().zip(&mut rects) {
@@ -899,6 +912,9 @@ fn random_updates(interrupted: bool) {
                 }
                 if step == 7 {
                     live.finish();
+                }
+                if seed % 3 == 1 && step > 1 {
+                    live.look(sizer.below(1500) as f32, 100.0 + sizer.below(300) as f32);
                 }
                 if let Some(d) = live.difference() {
                     let after = lean_dom::serialize(&live.doc, live.doc.root());

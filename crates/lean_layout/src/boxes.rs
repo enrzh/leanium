@@ -4,6 +4,8 @@ use lean_dom::NodeId;
 use lean_paint::ImageId;
 use lean_sys::{PageString, PageVec};
 
+use crate::skip::Skips;
+
 /// "No box" / "no index".
 pub const NONE: u32 = u32::MAX;
 
@@ -363,6 +365,7 @@ pub struct Tree {
     /// Elements without a box of their own whose `::before` or `::after` has
     /// one.
     pub loose: PageVec<u32>,
+    pub skips: Skips,
 }
 
 /// Appends and returns the position.
@@ -485,6 +488,7 @@ impl Tree {
             + bytes(&self.scrollers)
             + bytes(&self.indexes)
             + bytes(&self.loose)
+            + self.skips.memory()
     }
 
     pub fn shrink(&mut self) {
