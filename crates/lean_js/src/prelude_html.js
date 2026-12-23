@@ -103,6 +103,7 @@
   };
 
   const members = {
+    __proto__: null,
     HTMLAnchorElement(p) {
       links(p, 'href');
       string(p, 'target rel download type hreflang name ping referrerPolicy');

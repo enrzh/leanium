@@ -1365,12 +1365,14 @@
   });
   // Those that are not closed; they live as long as the connection.
   const sockets = new Map();
+  let socketParts;
   const onSocket = () => {
-    const [id, ...event] = native.socketEvent() ?? [];
+    const [id, ...event] = socketParts?.socketEvent() ?? [];
     const socket = sockets.get(id);
     if (socket) internals.socketEvent(socket, ...event);
   };
   lazy('WebSocket', () => {
+    socketParts = native.part(2);
     const wrong = (message) => { throw new DOMException(message, 'SyntaxError'); };
     class WebSocket extends EventTarget {
       #id = 0; #state = 0; #url; #asked; #protocol = ''; #extensions = ''; #binaryType = 'blob'; #unsent = 0;
@@ -1386,7 +1388,7 @@
         }
         this.#url = href;
         this.#asked = asked;
-        const id = native.openSocket(href, asked);
+        const id = socketParts.openSocket(href, asked);
         if (typeof id === 'string') later(() => this.#fail(0, id));
         else sockets.set(this.#id = id, this);
       }
@@ -1402,7 +1404,7 @@
         if (this.#state !== 0) return;
         if (protocol !== '' && !this.#asked.includes(protocol)) {
           // Nobody asked for it. The end follows as an event.
-          native.closeSocket(this.#id, false);
+          socketParts.closeSocket(this.#id, false);
           return;
         }
         this.#state = 1;
@@ -1434,7 +1436,7 @@
       get readyState() { return this.#state; }
       get protocol() { return this.#protocol; }
       get extensions() { return this.#extensions; }
-      get bufferedAmount() { return this.#unsent + native.unsent(this.#id); }
+      get bufferedAmount() { return this.#unsent + socketParts.unsent(this.#id); }
       get binaryType() { return this.#binaryType; }
       set binaryType(type) { if (type === 'blob' || type === 'arraybuffer') this.#binaryType = type; }
       send(data) {
@@ -1444,7 +1446,7 @@
         else if (data instanceof ArrayBuffer) data = new Uint8Array(data);
         else if (!ArrayBuffer.isView(data)) data = `${data}`;
         const open = this.#state === 1;
-        const size = native.sendSocket(open ? this.#id : 0, data);
+        const size = socketParts.sendSocket(open ? this.#id : 0, data);
         if (!open) this.#unsent += size;
       }
       close(code, reason = '') {
@@ -1455,11 +1457,11 @@
           }
         }
         reason = `${reason}`;
-        if (native.sendSocket(0, reason) > 123) wrong('the reason is too long');
+        if (socketParts.sendSocket(0, reason) > 123) wrong('the reason is too long');
         if (this.#state > 1) return;
         const opened = this.#state === 1;
         this.#state = 2;
-        native.closeSocket(this.#id, opened, code ?? (reason === '' ? undefined : 1000), reason);
+        socketParts.closeSocket(this.#id, opened, code ?? (reason === '' ? undefined : 1000), reason);
       }
     }
     states(WebSocket, 'CONNECTING OPEN CLOSING CLOSED');

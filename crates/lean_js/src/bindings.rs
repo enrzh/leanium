@@ -580,17 +580,14 @@ impl Templates {
         natives_into(s, natives);
         web::natives_into(s, natives);
         shadow::natives_into(s, natives);
-        crate::sockets::natives_into(s, natives);
         crate::streams::natives_into(s, natives);
-        crate::crypto::natives_into(s, natives);
         crate::layout::natives_into(s, natives);
-        crate::canvas::natives_into(s, natives);
         crate::frames::natives_into(s, natives);
         crate::files::natives_into(s, natives);
         crate::writing::natives_into(s, natives);
-        crate::idb::natives_into(s, natives);
         crate::events::natives_into(s, natives);
         crate::media::natives_into(s, natives);
+        crate::bindings::add_native(s, natives, "drawsCanvas", crate::canvas::draws_canvas);
         window_functions(s, global);
 
         let interfaces = [
@@ -781,7 +778,8 @@ fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s>
     i
 }
 
-/// Adds a function to the object only the prelude sees.
+/// Adds a function to the object only the prelude sees. It is no constructor,
+/// which would take an object for its prototype.
 pub(crate) fn add_native(
     s: &v8::PinScope<'_, '_, ()>,
     natives: v8::Local<v8::ObjectTemplate>,
@@ -790,19 +788,41 @@ pub(crate) fn add_native(
 ) {
     let callback = guarded(callback);
     snapshot::record_function(callback);
-    let f = v8::FunctionTemplate::new(s, callback);
+    let f = v8::FunctionTemplate::builder(callback)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(s);
     natives.set(js_name(s, name).into(), f.into());
+}
+
+/// `native.part(number)`: an object with functions that few pages use, so that
+/// the others do without them.
+fn native_part(scope: Scope, args: Args, mut rv: Ret) {
+    let natives = v8::ObjectTemplate::new(scope);
+    natives.set_internal_field_count(1);
+    match args.get(0).uint32_value(scope) {
+        Some(0) => crate::idb::natives_into(scope, natives),
+        Some(1) => crate::canvas::natives_into(scope, natives),
+        Some(2) => crate::sockets::natives_into(scope, natives),
+        _ => crate::crypto::natives_into(scope, natives),
+    }
+    if let Some(part) = natives.new_instance(scope) {
+        rv.set(part.into());
+    }
 }
 
 /// Functions only the prelude sees.
 fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
     use add_native as add;
     add(s, natives, "eventPath", event_path);
+    add(s, natives, "part", native_part);
     let class_token = ffi::quick(quick::class_token, guarded(class_token));
     snapshot::record_raw(class_token);
     natives.set(
         js_name(s, "classToken").into(),
-        v8::FunctionTemplate::new_raw(s, class_token).into(),
+        v8::FunctionTemplate::builder_raw(class_token)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(s)
+            .into(),
     );
     crate::ranges::natives_into(s, natives);
     add(s, natives, "nodeOf", create_xml_node);

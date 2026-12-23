@@ -50,8 +50,16 @@ fn bootstrap() -> String {
         assert!(source.is_ascii(), "{}: not all is ASCII", path.display());
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
         let source = source.trim_end().trim_end_matches(';');
-        script += &format!("    {name:?}:\n{source}\n    ,\n");
         let args: Vec<&str> = words.collect();
+        // V8 compiles a function in parentheses with the code around it, as it
+        // expects a call. One without arguments may never be called.
+        let start = source.lines().take_while(|line| line.trim_start().starts_with("//")).map(|line| line.len() + 1).sum();
+        let (comment, function) = source.split_at(start);
+        let inner = function.strip_prefix("(function").and_then(|rest| rest.strip_suffix(')'));
+        match inner {
+            Some(inner) if args.is_empty() => script += &format!("    {name:?}:\n{comment}function{inner}\n    ,\n"),
+            _ => script += &format!("    {name:?}:\n{source}\n    ,\n"),
+        }
         if !args.is_empty() {
             calls.push((name.clone(), args.join(" ")));
         }

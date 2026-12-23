@@ -7,12 +7,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::bindings::{guarded, Args, Ret, Scope};
+use crate::bindings::{Args, Ret, Scope};
 use crate::event_loop::Call;
 use crate::ffi;
 use crate::sockets::Ticket;
 use crate::state::Shared;
-use crate::strings::{js_name, js_str};
+use crate::strings::js_str;
 use crate::workers::{self, Order};
 
 /// The next part of a body.
@@ -89,12 +89,7 @@ pub(crate) fn accept(shared: &Shared, id: u32, piece: Piece, ticket: Option<Tick
 /// Adds the functions of this module to the object only the prelude sees.
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
     macro_rules! add {
-        ($($name:literal: $f:expr,)*) => {$({
-            let f = guarded($f);
-            crate::snapshot::record_function(f);
-            let f = v8::FunctionTemplate::new(s, f);
-            natives.set(js_name(s, $name).into(), f.into());
-        })*};
+        ($($name:literal: $f:expr,)*) => {$(crate::bindings::add_native(s, natives, $name, $f);)*};
     }
     add! {
         "nextPiece": next_piece,

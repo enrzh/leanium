@@ -495,6 +495,7 @@
   // Digests, HMAC, AES-GCM and the check of ECDSA signatures. Everything is
   // computed at once; the promises are for the look of it.
   const makeCrypto = () => {
+    const lent = native.part(3);
     const HASHES = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
     const CURVES = ['P-256', 'P-384'];
     const USAGES = { HMAC: ['sign', 'verify'], 'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'], ECDSA: ['verify'] };
@@ -574,12 +575,12 @@
       if (iv.length !== 12 && iv.length !== 16) fail('NotSupportedError', 'only vectors of 12 or 16 bytes are supported');
       const more = algorithm.additionalData === undefined ? new Uint8Array() : input(algorithm.additionalData);
       const bytes = internals.keyFor(key, 'AES-GCM', encrypt ? 'encrypt' : 'decrypt');
-      return (native.aesGcm(encrypt, bytes, iv, input(data), more) ?? fail('OperationError', 'the message is not authentic')).buffer;
+      return (lent.aesGcm(encrypt, bytes, iv, input(data), more) ?? fail('OperationError', 'the message is not authentic')).buffer;
     };
 
     class SubtleCrypto {
       constructor(key) { guard(key); }
-      async digest(algorithm, data) { return native.digest(hashOf(algorithm), input(data)).buffer; }
+      async digest(algorithm, data) { return lent.digest(hashOf(algorithm), input(data)).buffer; }
       async importKey(format, data, algorithm, extractable, usages) {
         const name = nameOf(Object.keys(USAGES), algorithm, 'algorithm');
         const all = usagesOf(name, usages);
@@ -606,7 +607,7 @@
         }
         const fits = point.length === 2 * size + 1 && point[0] === 4;
         // `null` for a point that is not on the curve.
-        if (!fits || native.ecdsaVerify(curve, 1, point, point, point) === null) fail('DataError', 'the key is not a point of the curve');
+        if (!fits || lent.ecdsaVerify(curve, 1, point, point, point) === null) fail('DataError', 'the key is not a point of the curve');
         return new CryptoKey(only, 'public', extractable, { name, namedCurve: CURVES[curve] }, all, point);
       }
       async exportKey(format, key) {
@@ -638,16 +639,16 @@
       async sign(algorithm, key, data) {
         nameOf(['HMAC'], algorithm, 'algorithm');
         const bytes = internals.keyFor(key, 'HMAC', 'sign');
-        return native.hmac(hashOf(key.algorithm.hash), bytes, input(data)).buffer;
+        return lent.hmac(hashOf(key.algorithm.hash), bytes, input(data)).buffer;
       }
       async verify(algorithm, key, signature, data) {
         const name = nameOf(['HMAC', 'ECDSA'], algorithm, 'algorithm');
         const bytes = internals.keyFor(key, name, 'verify');
         const given = input(signature);
         if (name === 'ECDSA') {
-          return native.ecdsaVerify(CURVES.indexOf(key.algorithm.namedCurve), hashOf(algorithm.hash), bytes, given, input(data));
+          return lent.ecdsaVerify(CURVES.indexOf(key.algorithm.namedCurve), hashOf(algorithm.hash), bytes, given, input(data));
         }
-        const right = native.hmac(hashOf(key.algorithm.hash), bytes, input(data));
+        const right = lent.hmac(hashOf(key.algorithm.hash), bytes, input(data));
         // Takes the same time wherever they differ.
         let different = right.length ^ given.length;
         for (let i = 0; i < right.length; i++) different |= right[i] ^ given[i];

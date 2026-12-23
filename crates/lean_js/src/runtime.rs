@@ -1548,6 +1548,17 @@ impl JsRuntime {
         });
     }
 
+    /// Everything in the V8 heap, as JSON in the format of `.heapsnapshot`
+    /// files, to see what takes the memory.
+    pub fn heap_snapshot(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        Entered::new(&mut self.isolate).0.take_heap_snapshot(|piece| {
+            out.extend_from_slice(piece);
+            true
+        });
+        out
+    }
+
     /// Heap statistics and the size of the binding tables.
     pub fn memory_usage(&mut self) -> JsMemory {
         let (heap, code) = {

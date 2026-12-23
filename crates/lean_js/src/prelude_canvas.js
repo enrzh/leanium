@@ -2,6 +2,7 @@
 
   // Few pages draw, so all of it is made on first use.
   const makeCanvas = () => {
+    const lent = native.part(1);
     // ----- the buffer -----
 
     // What is drawn goes into `buffer`: the number of an operation, then its
@@ -23,13 +24,13 @@
       const count = at;
       at = current = 0;
       others = [];
-      native.canvasFlush(buffer, count, list);
+      lent.canvasFlush(buffer, count, list);
     };
     // Starts an operation. The caller adds its numbers, at most twelve, and
     // must have converted them before, as that can run script.
     const put = (id, code) => {
       if (at > SIZE - 16 || others.length > 1000) flush();
-      if (at === 0) native.canvasPending();
+      if (at === 0) lent.canvasPending();
       if (current !== id) {
         buffer[at] = SELECT;
         buffer[at + 1] = current = id;
@@ -80,10 +81,10 @@
       text = `${text}`;
       let color = colors.get(text);
       if (color !== undefined) return color;
-      color = native.canvasColor(text);
+      color = lent.canvasColor(text);
       if (color === undefined) {
         if (!/^\s*currentcolor\s*$/i.test(text)) return undefined;
-        return native.canvasColor(element && native.computed(element, 'color') || '#000');
+        return lent.canvasColor(element && native.computed(element, 'color') || '#000');
       }
       if (colors.size >= 512) colors.clear();
       if (text.length < 100) colors.set(text, color);
@@ -200,7 +201,7 @@
     // Makes a canvas with part of a picture in it, which lives as long as
     // `owner`. Returns its number, or 0.
     const copyOf = (owner, image, x, y, w, h, width, height, flip) => {
-      const id = native.canvasOpen(owner, null, width, height);
+      const id = lent.canvasOpen(owner, null, width, height);
       if (id !== 0 && image) putImage(id, image, x, y, w, h, 0, flip ? height : 0, width, flip ? -height : height);
       return id;
     };
@@ -230,18 +231,18 @@
         // Keeps what it is made from alive until it is drawn.
         const holder = {};
         const open = (width, height) => {
-          const id = native.canvasOpen(holder, null, width, height);
+          const id = lent.canvasOpen(holder, null, width, height);
           if (id === 0) throw new DOMException('there is no canvas', 'InvalidStateError');
           return { element: null, id, width, height };
         };
         if (isA('Blob', source)) {
           image = open(0, 0);
-          const size = native.canvasDecode(image.id, internals.blobBytes(source));
+          const size = lent.canvasDecode(image.id, internals.blobBytes(source));
           if (size === undefined) throw new DOMException('the picture cannot be decoded', 'InvalidStateError');
           [image.width, image.height] = size;
         } else if (source instanceof the('ImageData')) {
           image = open(source.width, source.height);
-          native.canvasWrite(image.id, source.data, source.width, 0, 0, 0, 0, source.width, source.height);
+          lent.canvasWrite(image.id, source.data, source.width, 0, 0, 0, 0, source.width, source.height);
         } else {
           image = imageOf(source);
           if (image === null) {
@@ -326,7 +327,7 @@
       constructor(from) {
         if (from === undefined) return;
         if (typeof from === 'object' && from !== null && #parts in from) this.#parts.push(numbersOf(from));
-        else this.#parts.push(new Float64Array(native.canvasPath(`${from}`).buffer));
+        else this.#parts.push(new Float64Array(lent.canvasPath(`${from}`).buffer));
       }
       static {
         addToPath = (path, ...numbers) => {
@@ -354,7 +355,7 @@
       }
       addPath(path, transform) {
         const m = matrixOf(transform);
-        const added = new Float64Array(native.canvasPath(numbersOf(path), new Float64Array(m)).buffer);
+        const added = new Float64Array(lent.canvasPath(numbersOf(path), new Float64Array(m)).buffer);
         this.#parts = [numbersOf(this), added];
         this.#flat = null;
       }
@@ -501,7 +502,7 @@
     };
     const reset = (c) => {
       flush();
-      const [width, height] = native.canvasFits(c.id, c.canvas.width, c.canvas.height);
+      const [width, height] = lent.canvasFits(c.id, c.canvas.width, c.canvas.height);
       c.s = newState();
       c.stack = [];
       c.dirty = 0;
@@ -596,7 +597,7 @@
       constructor(key, canvas, options) {
         illegalKey(key);
         const element = canvas instanceof Element ? canvas : null;
-        const id = native.canvasOpen(this, element, canvas.width, canvas.height);
+        const id = lent.canvasOpen(this, element, canvas.width, canvas.height);
         this.#c = { id, canvas, element, s: newState(), stack: [], dirty: 0, options };
       }
       static { of = (context) => context.#c; }
@@ -777,7 +778,7 @@
         const c = this.#c;
         text = `${text}`.replace(/[\t\n\v\f\r]/g, ' ');
         const font = fontNumbers(c);
-        const numbers = native.canvasText(text, new Float64Array(font), c.s.font.families);
+        const numbers = lent.canvasText(text, new Float64Array(font), c.s.font.families);
         const { align, baseline } = c.s;
         // Start and end change places from right to left.
         return new TextMetrics(only, numbers ?? [0, 0, 0, 0, 0, 0, 0], align < 2 && font[9] ? 1 - align : align, baseline);
@@ -809,7 +810,7 @@
         const c = this.#c;
         if (c.dirty & MOVED) move(c);
         flush();
-        return native.canvasHit(c.id, x, y, how, stroke ? c.s.width : 0, path ? numbersOf(path) : undefined);
+        return lent.canvasHit(c.id, x, y, how, stroke ? c.s.width : 0, path ? numbersOf(path) : undefined);
       }
       isPointInPath(...args) { return this.#hit(args, false); }
       isPointInStroke(...args) { return this.#hit(args, true); }
@@ -844,8 +845,8 @@
         if (h < 0) [y, h] = [y + h, -h];
         const { id } = this.#c;
         flush();
-        if (native.canvasTainted(id)) throw new DOMException('the canvas has pixels of another origin', 'SecurityError');
-        const bytes = native.canvasRead(id, x, y, w, h);
+        if (lent.canvasTainted(id)) throw new DOMException('the canvas has pixels of another origin', 'SecurityError');
+        const bytes = lent.canvasRead(id, x, y, w, h);
         if (bytes === undefined) throw new RangeError('the area is too large');
         return new (the('ImageData'))(new Uint8ClampedArray(bytes.buffer), w, h);
       }
@@ -860,7 +861,7 @@
         width = Math.min(width, image.width - left);
         height = Math.min(height, image.height - top);
         flush();
-        native.canvasWrite(this.#c.id, image.data, image.width, x, y, left, top, width, height);
+        lent.canvasWrite(this.#c.id, image.data, image.width, x, y, left, top, width, height);
       }
     }
     const makeGradient = (kind, numbers, count) => {
@@ -902,9 +903,9 @@
       flush();
       let id = contexts.get(canvas)?.id;
       const owner = {};
-      id ??= native.canvasOpen(owner, null, canvas.width, canvas.height);
-      if (native.canvasTainted(id)) throw new DOMException('the canvas has pixels of another origin', 'SecurityError');
-      return native.canvasEncode(id, `${type ?? 'image/png'}`.toLowerCase(), quality);
+      id ??= lent.canvasOpen(owner, null, canvas.width, canvas.height);
+      if (lent.canvasTainted(id)) throw new DOMException('the canvas has pixels of another origin', 'SecurityError');
+      return lent.canvasEncode(id, `${type ?? 'image/png'}`.toLowerCase(), quality);
     };
     const blobOf = (file) => (file === undefined ? null : new (the('Blob'))(only, { bytes: file[1], type: file[0] }));
     class OffscreenCanvas extends EventTarget {

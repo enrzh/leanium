@@ -14,6 +14,9 @@
   const { apply, ownKeys } = Reflect;
   const { assign, defineProperty, defineProperties, create, getPrototypeOf, setPrototypeOf } = Object;
   const objectPrototype = Object.prototype;
+  // For V8, an object that has been a prototype has one shape of its own, and
+  // not one more for each of its properties, all of which stay.
+  create(native);
   // A page may replace the methods of every built-in, for its own document and
   // for others of its origin. So nothing that the page must not see, and no
   // decision that it must not change, may go through them: not through a method
@@ -103,6 +106,7 @@
   // ----- errors -----
 
   const codes = {
+    __proto__: null,
     IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4, InvalidCharacterError: 5,
     NoModificationAllowedError: 7, InvalidModificationError: 13, InvalidAccessError: 15, TypeMismatchError: 17, URLMismatchError: 21,
     NotFoundError: 8, NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11, SyntaxError: 12,
