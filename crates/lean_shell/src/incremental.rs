@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use lean_dom::{atoms as a, Atom, Document, NodeId};
 use lean_js::{DomChange, DomView};
 use lean_layout::Change;
-use lean_style::{compute_styles_with, Damage, RestyleResult, SheetSet, StyleChange, StyleContext, StyleMap};
+use lean_style::{compute_styles_with, Damage, Display, RestyleResult, SheetSet, StyleChange, StyleContext, StyleMap};
 
 use crate::shadow::{above, below, is_connected, Scoped};
 
@@ -123,6 +123,7 @@ fn style_changes<'c>(doc: &Document, all: impl Iterator<Item = &'c DomChange>) -
 /// that is so much that the page is better laid out as a whole.
 pub(crate) fn for_layout(
     doc: &Document,
+    styles: &StyleMap,
     changes: &[StyleChange],
     result: &RestyleResult,
     arrived: &[NodeId],
@@ -133,6 +134,23 @@ pub(crate) fn for_layout(
     let mut changes = Change::list(changes, result);
     // Those that `style_changes` adds for nodes that nothing is around.
     changes.retain(|c| !matches!(c, Change::Removed { parent, .. } if *parent == doc.root()));
+    // What is not displayed has no boxes, and nothing around it changes.
+    let mut unseen: HashSet<NodeId> = HashSet::new();
+    for c in &changes {
+        if let Change::Inserted(n) = *c {
+            if doc.is_element(n) && styles.get(n).is_some_and(|s| s.layout.display == Display::None) {
+                unseen.insert(n);
+            }
+        }
+    }
+    if !unseen.is_empty() {
+        changes.retain(|c| match *c {
+            Change::Style(n, _) | Change::Inserted(n) | Change::Content(n) | Change::Children(n) | Change::Named(n) => {
+                !unseen.contains(&n) && !above(doc, n).any(|n| unseen.contains(&n))
+            }
+            _ => true,
+        });
+    }
     changes.extend(arrived.iter().map(|n| Change::Content(*n)));
     // A drawing is one picture: whatever happens inside changes it.
     let mut drawings = HashSet::new();
@@ -235,7 +253,7 @@ impl Look {
         if let (Some(styles), Some(mut changes)) = (styles.as_mut(), self.told.replace(Vec::new())) {
             changes.extend(also);
             let result = styles.restyle(doc, cx, sheets, &changes);
-            let new = for_layout(doc, &changes, &result, &[]);
+            let new = for_layout(doc, styles, &changes, &result, &[]);
             self.behind = match (self.behind.take(), new) {
                 (Some(mut all), Some(new)) => {
                     // Those from before may be about nodes that are gone.

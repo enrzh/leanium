@@ -358,6 +358,20 @@ pub(crate) fn sheets_from_cache(
     (sheets, loader.complete.get())
 }
 
+/// Whether a sheet of the document may have an `@font-face` rule.
+pub(crate) fn names_fonts(doc: &Document, cache: &CssCache) -> bool {
+    let has = |text: &str| {
+        const RULE: &[u8] = b"font-face";
+        text.split('@').skip(1).any(|t| t.as_bytes().get(..RULE.len()).is_some_and(|t| t.eq_ignore_ascii_case(RULE)))
+    };
+    // An escaped name is as good as none here.
+    cache.values().flatten().any(|c| has(&c.text))
+        || doc
+            .descendants(doc.root())
+            .filter(|&n| doc.tag(n) == Some(a::STYLE))
+            .any(|n| doc.children(n).filter_map(|c| doc.text(c)).any(has))
+}
+
 /// Whether there is an element whose content is only for pages without
 /// scripts.
 pub(crate) fn has_noscript(doc: &Document) -> bool {

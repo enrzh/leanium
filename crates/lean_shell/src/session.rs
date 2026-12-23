@@ -2396,7 +2396,7 @@ impl<'a> PageSession<'a> {
                 return Some(v.arrived.iter().map(|n| Change::Content(*n)).collect());
             }
             let result = styles.restyle(doc, &cx, sheets.document, changes);
-            for_layout(doc, changes, &result, &v.arrived)
+            for_layout(doc, styles, changes, &result, &v.arrived)
         })
     }
 

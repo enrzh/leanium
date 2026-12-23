@@ -26,7 +26,7 @@ use crate::clock::Clock;
 use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
 use crate::computed::computed_value;
-use crate::css::{sheet_signature, sheets_from_cache, CssCache, FromCache};
+use crate::css::{names_fonts, sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
 use crate::frames::{windows, Frames, Place};
 use crate::images::{body_of, font_job, Asset};
@@ -337,9 +337,15 @@ impl Services {
             return;
         }
         self.unpack_sheets();
-        let (sheets, _) = sheets_from_cache(doc, cx, &self.css, &mut self.parsed, doc.scripting_enabled());
         self.canvas_fonts.signature = signature;
-        self.canvas_fonts.faces = sheets.font_faces(cx);
+        // Reading all sheets takes longer than what this is for, which most
+        // pages do not have.
+        self.canvas_fonts.faces = if names_fonts(doc, &self.css) {
+            let (sheets, _) = sheets_from_cache(doc, cx, &self.css, &mut self.parsed, doc.scripting_enabled());
+            sheets.font_faces(cx)
+        } else {
+            Vec::new()
+        };
     }
 
     /// Fetches the web fonts that a canvas needs for a text, and waits.
@@ -490,6 +496,11 @@ impl Services {
         }
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         let changes = boxes.look.for_layout();
+        if boxes.layout.is_some() && changes.as_ref().is_some_and(Vec::is_empty) {
+            // Observers ask after every change, also where nothing is seen.
+            boxes.layout_version = view.version;
+            return;
+        }
         let rebuilt = match (changes, &mut boxes.layout) {
             (Some(changes), Some(layout)) => {
                 let new = layout.update(doc, styles, fonts, &NoImages, &changes) == Updated::Rebuilt;
