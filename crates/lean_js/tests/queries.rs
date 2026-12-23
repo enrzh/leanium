@@ -131,3 +131,137 @@ fn answers_that_depend_on_more_than_the_tree() {
     }";
     assert_eq!(run(source), "false,false,true,true,40,0,false,false,40");
 }
+
+const FOREIGN: &str = "http://www.w3.org/2000/svg";
+
+#[test]
+fn lists_by_namespace_are_live() {
+    let result = run(&format!(
+        "const svg = '{FOREIGN}', html = document.documentElement.namespaceURI, out = [];
+         const root = document.body, add = (ns, name) => root.appendChild(document.createElementNS(ns, name));
+         const a = add(html, 'img'), b = add(svg, 'img'), c = add(null, 'img'), d = add('urn:x', 'p:img');
+         const of = (ns, name) => root.getElementsByTagNameNS(ns, name);
+         const lists = [of('*', 'img'), of(html, 'img'), of(svg, 'img'), of(null, 'img'), of('', 'img'),
+           of('urn:x', 'img'), of('urn:y', 'img'), of('*', '*'), of(svg, '*'), of('*', 'p:img'), of(html, 'IMG')];
+         const show = () => out.push(lists.map((l) => l.length).join(' '));
+         show();
+         const e = add(svg, 'img'); show();
+         add(html, 'IMG'); show();
+         b.remove(); d.remove(); show();
+         add('urn:y', 'y:img'); show();
+         out.push(lists.every((l) => l instanceof HTMLCollection), lists[2][0] === e, of(svg, 'img') === lists[2]);
+         out.push(document.getElementsByTagNameNS(svg, 'img')[0] === e);
+         out.push(root.getElementsByTagName('p:img').length, root.getElementsByTagName('img').length);
+         root.append(d);
+         out.push(root.getElementsByTagName('p:img')[0] === d, root.querySelectorAll('img').length, root.querySelectorAll('img').length);
+         out.join('; ')"
+    ));
+    assert_eq!(
+        result,
+        "4 1 1 1 1 1 0 4 1 0 0; 5 1 2 1 1 1 0 5 2 0 0; 5 1 2 1 1 1 0 6 2 0 1; 3 1 1 1 1 0 0 4 1 0 1; \
+         4 1 1 1 1 0 1 5 1 0 1; true; true; true; true; 0; 3; true; 5; 5"
+    );
+}
+
+#[test]
+fn the_document_collects_html_elements_only() {
+    let result = run(&format!(
+        "const svg = '{FOREIGN}', out = [], root = document.body;
+         root.innerHTML = '<img id=i name=n><form name=f></form><a id=l href=x></a><a id=t name=t></a><area id=r href><embed><script></script>';
+         for (const name of ['img', 'form', 'a', 'script', 'embed']) {{
+           const e = root.appendChild(document.createElementNS(svg, name));
+           e.setAttribute('href', 'x'); e.setAttribute('name', 'foreign'); e.id = 'svg-' + name;
+         }}
+         const names = ['images', 'forms', 'links', 'anchors', 'scripts', 'embeds', 'plugins', 'applets'];
+         const sizes = () => names.map((n) => document[n].length).join(' ');
+         out.push(sizes(), names.every((n) => document[n] instanceof HTMLCollection && document[n] === document[n]));
+         const {{ links, anchors, images }} = document;
+         out.push([...links].map((e) => e.id).join());
+         l.removeAttribute('href'); t.href = 'y'; t.removeAttribute('name'); l.name = 'q';
+         out.push([...links].map((e) => e.id).join(), [...anchors].map((e) => e.id).join());
+         root.append(document.createElement('img')); out.push(images.length);
+         root.innerHTML = '<a href=x name=y>'; out.push(sizes());
+         out.join('; ')"
+    ));
+    assert_eq!(result, "1 1 2 1 1 1 1 0; true; l,r; t,r; l; 2; 0 0 1 1 0 0 0 0");
+}
+
+#[test]
+fn collections_have_their_elements_by_name() {
+    let result = run(&format!(
+        "const out = [], root = document.body, c = root.children;
+         root.innerHTML = '<p id=x></p><p name=y></p><p id=x name=item></p><p id=length></p><p id=\"\" name=\"\"></p><p id=0></p>';
+         const foreign = root.appendChild(document.createElementNS('{FOREIGN}', 'g'));
+         foreign.setAttribute('name', 'z'); foreign.id = 'w';
+         out.push(c.x === c[0], c.y === c[1], c.w === foreign, c.z, c.namedItem('z'), c.namedItem('x') === c[0]);
+         out.push('x' in c, 'z' in c, '' in c, typeof c.item, c.length, c[0] === root.firstChild, c['0'] === root.firstChild);
+         out.push(Object.getOwnPropertyNames(c).join(), Object.keys(c).join());
+         const {{ writable, enumerable, configurable, value }} = Object.getOwnPropertyDescriptor(c, 'x');
+         out.push(writable, enumerable, configurable, value === c[0]);
+         const fails = (f) => {{ try {{ return f(); }} catch (e) {{ return e.name; }} }};
+         c.x = 1; delete c.x; c.own = 5;
+         out.push(c.x === c[0], c.own, fails(() => {{ 'use strict'; c.x = 1; }}), fails(() => {{ 'use strict'; delete c.x; }}));
+         out.push(fails(() => Object.defineProperty(c, 'x', {{ value: 1 }})), c.x === c[0]);
+         root.firstChild.id = 'v'; out.push(c.v === c[0], c.x === c[2]);
+         out.push(fails(() => HTMLCollection.prototype.x), Object.create(c).v === c[0]);
+         out.join('; ')"
+    ));
+    assert_eq!(
+        result,
+        "true; true; true; ; ; true; true; false; false; function; 7; true; true; \
+         0,1,2,3,4,5,6,x,y,item,length,w; 0,1,2,3,4,5,6; false; false; true; true; \
+         true; 5; TypeError; TypeError; TypeError; true; true; true; ; true"
+    );
+}
+
+#[test]
+fn labels_are_node_lists() {
+    let result = run(
+        "document.body.innerHTML = '<label for=i></label><label><input id=i></label>';
+         const { labels } = document.querySelector('input');
+         class X extends HTMLElement { static formAssociated = true; constructor() { super(); this.inner = this.attachInternals(); } }
+         customElements.define('x-x', X);
+         const own = document.body.appendChild(new X()).inner.labels;
+         [labels instanceof NodeList, labels.length, labels.item(1).localName, own instanceof NodeList, own.length].join()",
+    );
+    assert_eq!(result, "true,2,label,true,0");
+}
+
+#[test]
+fn lists_follow_the_attributes_they_are_for() {
+    let result = run(&format!(
+        "const out = [], root = document.body, xlink = 'http://www.w3.org/1999/xlink';
+         root.innerHTML = '<a id=a name=n class=c href=x></a><p id=b name=n></p><p id=c name=N></p>';
+         root.append(document.createElementNS('{FOREIGN}', 'g')); root.lastChild.setAttribute('name', 'n');
+         const n = document.getElementsByName('n'), byClass = document.getElementsByClassName('c'), {{ links }} = document;
+         const show = () => out.push([n, byClass, links].map((l) => [...l].map((e) => e.id).join('')).join('/'));
+         out.push(n instanceof NodeList, document.getElementsByName('n') === n, document.getElementsByName('').length);
+         show();
+         a.setAttributeNS(xlink, 'x:class', 'c'); a.setAttributeNS(xlink, 'x:href', 'y'); a.setAttributeNS(xlink, 'x:name', 'n'); show();
+         a.removeAttributeNS(xlink, 'class'); a.removeAttributeNS(xlink, 'href'); a.removeAttributeNS(xlink, 'name'); show();
+         c.setAttribute('name', 'n'); a.removeAttribute('name'); show();
+         const p = document.createElement('p'); p.id = 'd'; p.setAttribute('name', 'n'); root.prepend(p); show();
+         p.remove(); p.setAttribute('name', 'm'); show();
+         out.join('; ')"
+    ));
+    assert_eq!(result, "true; true; 0; ab/a/a; ab/a/a; ab/a/a; bc/a/a; dbc/a/a; bc/a/a");
+}
+
+/// None of these looks at the whole document again for each step.
+#[test]
+fn collections_stay_cheap() {
+    let result = run(
+        "const n = 20000, svg = 'http://www.w3.org/2000/svg';
+         document.body.innerHTML = '<a href=x name=y><img></a>'.repeat(n);
+         const start = Date.now(), images = document.images, g = document.getElementsByTagNameNS(svg, 'g');
+         let sum = 0;
+         for (let i = 0; i < n; i++) { document.body.append(document.createElementNS(svg, 'g')); sum += images.length + g.length; }
+         while (images.length) images[images.length - 1].remove();
+         const { links } = document, named = document.getElementsByName('y');
+         while (links.length) { links[links.length - 1].removeAttribute('href'); sum++; }
+         while (named.length) { named[0].name = 'z'; sum++; }
+         const time = Date.now() - start;
+         [sum, time < 5000 || time].join()",
+    );
+    assert_eq!(result, "600050000,true");
+}

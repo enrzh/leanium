@@ -492,3 +492,24 @@ fn the_embedder_has_a_way_of_its_own() {
     let private = std::mem::take(&mut host.0.borrow_mut().private);
     assert_eq!(private, ["probe: secret,<body>,1,null", "probe: secret,<p>,null", "probe: secret,1,null", "probe: secret,null,null"]);
 }
+
+#[test]
+fn selectors_know_what_plays() {
+    let (mut js, host) = player("<video src=a.mp4></video><p>");
+    // The source is looked at when script asks.
+    assert_eq!(run(&mut js, "v.paused"), "true");
+    assert_eq!(log(&mut js), "loadstart");
+    let id = host.0.borrow().players[0].id;
+    ready(&mut js, id);
+    let state = "[':playing', ':paused'].map((s) => `${v.matches(s)} ${document.querySelectorAll(s).length}`).join()";
+    check(
+        &mut js,
+        &[
+            (state, "false 0,true 1"),
+            ("settle(v.play()); document.querySelector('p').matches(':paused')", "false"),
+            (state, "true 1,false 0"),
+            ("v.pause(); 0", "0"),
+            (state, "false 0,true 1"),
+        ],
+    );
+}

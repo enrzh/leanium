@@ -70,7 +70,7 @@
         if (native.nodeKind(el) !== 1 || !/^(?:audio|video)$/.test(el.localName)) throw new TypeError('Illegal invocation');
         s = {
           turn: 0, network: EMPTY, ready: 0, id: 0, error: null, src: '', object: null,
-          paused: true, autoplaying: true, ended: false, seeking: false, selecting: false, position: 0,
+          paused: true, plays: false, autoplaying: true, ended: false, seeking: false, selecting: false, position: 0,
           startAt: 0, duration: NaN, rate: 1, defaultRate: 1, pitch: true, volume: 1,
           muted: el.hasAttribute('muted'), width: 0, height: 0, buffered: [], seekable: null, played: [],
           promises: [], due: new Set(), hasData: false, source: null, ticked: -Infinity, inside: false,
@@ -87,8 +87,11 @@
     };
     const hold = (el, s) => {
       const loads = s.selecting || (s.network === LOADS && s.ready < 4);
-      if (loads || s.seeking || (!s.paused && !s.ended && s.error === null)) busy.add(el);
+      const held = loads || s.seeking || (!s.paused && !s.ended && s.error === null);
+      if (held) busy.add(el);
       else busy.delete(el);
+      const plays = held && !s.paused;
+      if (s.plays !== plays) native.playing(el, s.plays = plays);
     };
 
     // Tasks of the element; those that wait are dropped when it loads again.

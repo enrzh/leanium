@@ -1321,14 +1321,7 @@
     if (!parent) return null;
     return parent.insertBefore(node, place === 0 ? element : element.nextSibling);
   };
-  const byNamespace = (root, ns, name) => {
-    const all = root.getElementsByTagName(name);
-    if (ns === '*') return all;
-    const wanted = ns === '' ? null : ns;
-    const fits = A.filter.call(all, (e) => e.namespaceURI === wanted);
-    // The live list, unless there are others in it.
-    return fits.length === all.length ? all : asList('HTMLCollection', fits);
-  };
+  const byNamespace = (root, ns, name) => native.byNamespace(root, `${ns ?? ''}`, `${name}`);
   for (const { prototype } of [Element, Document, DocumentFragment]) {
     define(prototype, { moveBefore(node, child) { native.moveBefore(this, node, child); } });
   }
@@ -1618,7 +1611,7 @@
         const root = this.#element.getRootNode();
         const byId = id && root.querySelectorAll ? [...root.querySelectorAll(`label[for="${CSS.escape(id)}"]`)] : [];
         const around = this.#element.closest('label');
-        return asList('NodeList', around && !byId.includes(around) ? [around, ...byId] : byId);
+        return native.nodeList(this.#element, around && !byId.includes(around) ? [around, ...byId] : byId);
       }
       get willValidate() { return !this.#inForm().hasAttribute('disabled'); }
       get validity() {
@@ -2749,14 +2742,15 @@
   for (const name of ['Event', 'UIEvent', 'MouseEvent']) legacyEvents[`${name.toLowerCase()}s`] = name;
   legacyEvents.htmlevents = 'Event';
   legacyEvents.textevent = 'TextEvent';
-  const list = (selector) => ({
-    get() { return this.querySelectorAll(selector); },
+  // By the numbers in `collections.rs`.
+  const list = (set) => ({
+    get() { return native.elementSet(this, set); },
     enumerable: true,
     configurable: true,
   });
   defineProperties(Document.prototype, {
-    forms: list('form'), images: list('img'), scripts: list('script'), embeds: list('embed'),
-    links: list('a[href], area[href]'), anchors: list('a[name]'),
+    images: list(0), forms: list(1), links: list(2), scripts: list(3), embeds: list(4), plugins: list(4),
+    anchors: list(5), applets: list(6),
   });
   define(Document.prototype, {
     // If the embedder has no cookies, they are kept for the lifetime of the
@@ -2849,7 +2843,7 @@
       }
       return node;
     },
-    getElementsByName(name) { return this.querySelectorAll(`[name="${CSS.escape(name)}"]`); },
+    getElementsByName(name) { return native.byName(this, `${name}`); },
     getElementsByTagNameNS(ns, name) { return byNamespace(this, ns, name); },
     getSelection,
     elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },

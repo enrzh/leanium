@@ -14,8 +14,8 @@
   lazy('StyleSheetList CSSRuleList FileList DataTransferItemList DOMRectList TouchList TextTrackList TextTrackCueList '
     + 'HTMLOptionsCollection HTMLFormControlsCollection RadioNodeList DOMStringList MediaList PluginArray '
     + 'MimeTypeArray SVGTransformList', listClass);
-  // For lists of nodes that no native code keeps.
-  makers.NodeList = listClass;
+  // Those of the window. Their lists are native, so none is made with `asList`.
+  assign(values, { NodeList, HTMLCollection });
   const asList = (name, array) => setPrototypeOf(array, the(name).prototype);
 
   // Interfaces of objects that only the engine makes. `what` is the parent, if

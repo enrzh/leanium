@@ -410,9 +410,15 @@ pub enum TopLayerKind {
 pub(crate) struct Live {
     top: RefCell<Vec<(NodeId, TopLayerKind)>>,
     focused: Cell<Option<NodeId>>,
+    /// Audio and video that is not paused. The prelude holds them meanwhile.
+    playing: RefCell<Vec<NodeId>>,
 }
 
 impl Live {
+    pub fn is_playing(&self, element: NodeId) -> bool {
+        self.playing.borrow().contains(&element)
+    }
+
     pub fn top(&self) -> Vec<(NodeId, TopLayerKind)> {
         self.top.borrow().clone()
     }
@@ -439,6 +445,7 @@ impl Live {
 
     pub fn clear(&self) {
         self.top.borrow_mut().clear();
+        self.playing.borrow_mut().clear();
         self.focused.set(None);
     }
 }
@@ -1308,7 +1315,21 @@ fn focused(scope: Scope, args: Args, mut rv: Ret) {
     }
 }
 
+/// `playing(element, on)`: whether an `<audio>` or `<video>` is not paused.
+fn set_playing(scope: Scope, args: Args, _rv: Ret) {
+    let Some(node) = node_arg(scope, args.get(0)) else {
+        return;
+    };
+    let state = ffi::shared(scope).state.borrow();
+    let playing = &mut *state.live.playing.borrow_mut();
+    playing.retain(|&n| n != node);
+    if args.get(1).is_true() {
+        playing.push(node);
+    }
+}
+
 pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
+    add_native(s, natives, "playing", set_playing);
     add_native(s, natives, "listened", listened);
     add_native(s, natives, "pointer", pointer);
     add_native(s, natives, "topLayer", top_layer);
