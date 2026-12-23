@@ -305,6 +305,7 @@ pub(crate) fn rasterize(
     let ts = Transform::from_row(scale.0, 0.0, 0.0, scale.1, dx - x as f32, dy - y as f32);
     resvg::render(&tree, ts, &mut pixmap.as_mut());
     Some(Pixels {
+        cut: None,
         width,
         height,
         data: pixmap.data().into(),

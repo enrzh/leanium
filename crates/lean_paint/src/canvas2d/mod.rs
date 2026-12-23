@@ -75,6 +75,7 @@ enum Data {
 
 fn copy(p: &Pixels) -> Pixels {
     Pixels {
+        cut: None,
         width: p.width,
         height: p.height,
         data: (&*p.data).into(),
@@ -133,6 +134,7 @@ impl Held {
         // What was compressed here cannot be damaged.
         self.data = match p.to_vec() {
             Ok(v) => Data::Live(Arc::new(Pixels {
+                cut: None,
                 width: self.width,
                 height: self.height,
                 data: v.as_slice().into(),
@@ -443,6 +445,7 @@ impl CanvasSurface {
             }
             let (width, height) = self.size();
             self.live = Some(Pixels {
+                cut: None,
                 width,
                 height,
                 data: PageVec::<u8>::zeroed(bytes),
@@ -588,7 +591,7 @@ impl CanvasSurface {
                 let size = res.images.natural(*image);
                 let pixels = size.and_then(|(w, h)| match res.images.is_vector(*image) {
                     true => res.images.drawing(*image, Request::whole(w, h)),
-                    false => res.images.pixels(*image, (w as f32, h as f32)),
+                    false => res.images.pixels(*image, (w as f32, h as f32).into()),
                 });
                 match pixels {
                     Some(pixels) if transform.is_finite() => Ink::Pattern(Rc::new(Pattern {
@@ -743,7 +746,7 @@ impl CanvasSurface {
                 None => return,
             }
         } else {
-            match res.images.pixels(id, need) {
+            match res.images.pixels(id, need.into()) {
                 Some(p) => (p, whole),
                 None => return,
             }
@@ -1135,6 +1138,7 @@ fn crop(p: &Pixels, area: &IRect) -> Pixels {
         data.extend_from_slice(&row[from..from + w]);
     }
     Pixels {
+        cut: None,
         width: area.width(),
         height: area.height(),
         data,
@@ -1178,6 +1182,7 @@ fn halve(p: &Pixels, area: &IRect, factor: u32) -> Pixels {
         }
     }
     Pixels {
+        cut: None,
         width,
         height,
         data,

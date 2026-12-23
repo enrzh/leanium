@@ -336,7 +336,7 @@ fn damage_and_hostile_files_do_not_panic_or_hang() {
             for data in [&good[..i], &flipped[..]] {
                 if let Some(index) = Index::open(data) {
                     let index = Arc::new(index);
-                    let mut a = Animation::new(data.to_vec().into(), index.clone(), Scale { num: 1, den: 2 });
+                    let mut a = Animation::new(data.to_vec().into(), index.clone(), Scale::new(1, 2));
                     for k in [index.frames.len() - 1, 0, index.frames.len() / 2] {
                         a.show(k);
                     }
@@ -388,7 +388,7 @@ fn reduced_canvas_has_the_size_of_the_scale() {
     let file = gif_file(&s, Some(0), true);
     let (_, mut a) = {
         let index = Arc::new(Index::open(&file).unwrap());
-        (index.clone(), Animation::new(file.clone().into(), index, Scale { num: 1, den: 2 }))
+        (index.clone(), Animation::new(file.clone().into(), index, Scale::new(1, 2)))
     };
     for k in 0..6 {
         a.show(k);
