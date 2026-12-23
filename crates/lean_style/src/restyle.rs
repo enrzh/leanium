@@ -676,10 +676,10 @@ impl StyleMap {
             *s = NONE;
             self.elements -= 1;
             if let Some(id) = NodeId::from_index(i).filter(|_| !self.pseudo.is_empty()) {
-                let [most, backdrop] = PseudoStyles::of(id, [NONE; PSEUDOS]);
+                let [most, seldom] = PseudoStyles::of(id, [NONE; PSEUDOS]);
                 pseudo.push(most);
-                if self.has_backdrops() {
-                    pseudo.push(backdrop);
+                if self.has_seldom() {
+                    pseudo.push(seldom);
                 }
             }
         }

@@ -20,6 +20,7 @@ use lean_paint::IntrinsicSize;
 use lean_sys::PageVec;
 
 use crate::boxes::*;
+use crate::letter::first_letter;
 use crate::nodes::Nodes;
 use crate::turn::{inner_style, is_inner, map_style, Turn};
 use crate::{ImageResolver, ResolvedImage};
@@ -186,6 +187,17 @@ struct Counter {
     depth: usize,
 }
 
+/// An open box whose first letter may have a style of its own.
+struct Letter {
+    /// The number of frames when its element is open.
+    depth: usize,
+    node: NodeId,
+    /// Not after there was something on the first line.
+    style: Option<Rc<ComputedStyle>>,
+    /// The first line of what is around is not in here.
+    fence: bool,
+}
+
 /// What building asks about a style again and again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Facts {
@@ -255,6 +267,11 @@ struct Builder<'a> {
     /// What was open around elements in the top layer that are open, and what
     /// was the first box in the initial containing block.
     stash: Vec<(Vec<Ctx>, u32)>,
+    /// Empty if there is no `::first-letter`.
+    letters: Vec<Letter>,
+    has_letters: bool,
+    /// Styles of first letters inside other elements, by both styles.
+    inner_letters: HashMap<(u32, u32), u32>,
 }
 
 /// The elements in the top layer that have a box there, topmost last. Others
@@ -383,6 +400,9 @@ impl<'a> Builder<'a> {
             raised: Vec::new(),
             lifted: Vec::new(),
             stash: Vec::new(),
+            letters: Vec::new(),
+            has_letters: map.has_first_letters(),
+            inner_letters: HashMap::new(),
         }
     }
 }
@@ -728,6 +748,9 @@ impl<'a> Builder<'a> {
         if display == Display::None {
             return;
         }
+        if self.has_letters && self.map.first_letter(node).is_some() {
+            self.tree.lettered.insert(node.index() as u32);
+        }
         let tag = self.doc.tag(node).unwrap_or(a::DIV);
         let html = self.doc.is_html_element(node);
         self.count(node, &st);
@@ -864,6 +887,9 @@ impl<'a> Builder<'a> {
             self.end_counters();
             return;
         }
+        if self.has_letters && kind != Kind::Inline {
+            self.letter(node, kind, class_of(&st));
+        }
         let mut boxes = 0;
         let mut inside = style;
         if turned {
@@ -927,6 +953,61 @@ impl<'a> Builder<'a> {
                 self.number(node, i);
             }
         }
+    }
+
+    /// A box was opened for an element: what `::first-letter` applies to in it.
+    fn letter(&mut self, node: NodeId, kind: Kind, class: Class) {
+        let holds_lines = matches!(kind, Kind::Block | Kind::Cell);
+        if !holds_lines && !matches!(class, Class::Oof | Class::Float) {
+            self.no_letter();
+        }
+        let style = self.map.first_letter(node);
+        let fence = !holds_lines || class != Class::Block;
+        if fence || style.is_some() {
+            self.letters.push(Letter {
+                depth: self.frames.len() + 1,
+                node,
+                style: style.filter(|_| holds_lines).cloned(),
+                fence,
+            });
+        }
+    }
+
+    /// The first line has something else in front of any letter.
+    fn no_letter(&mut self) {
+        for l in self.letters.iter_mut().rev() {
+            l.style = None;
+            if l.fence {
+                break;
+            }
+        }
+    }
+
+    /// The style for the first letter of a text in the style `inner`.
+    fn letter_style(&mut self, inner: u32) -> Option<u32> {
+        let fence = self.letters.iter().rposition(|l| l.fence).unwrap_or(0);
+        let mut open = self.letters[fence..].iter().rev();
+        let (node, st) = open.find_map(|l| Some((l.node, l.style.clone()?)))?;
+        let raw = self.intern(&st);
+        let direct = self
+            .frames
+            .last()
+            .is_some_and(|f| f.node == node && f.style == inner);
+        let style = match self.map.get(node) {
+            Some(block) if !direct && self.flow() == WritingMode::HorizontalTb => {
+                match self.inner_letters.get(&(raw, inner)) {
+                    Some(&i) => i,
+                    None => {
+                        let st = st.letter_inside(block, &self.styles[inner as usize]);
+                        let i = push_style(&mut self.styles, Rc::new(st));
+                        self.inner_letters.insert((raw, inner), i);
+                        i
+                    }
+                }
+            }
+            _ => raw,
+        };
+        Some(self.adapt(style, false))
     }
 
     /// How lines run around what comes next.
@@ -1064,6 +1145,9 @@ impl<'a> Builder<'a> {
         let depth = self.frames.len();
         if self.slots.last().is_some_and(|s| s.0 > depth) {
             self.slots.pop();
+        }
+        while self.letters.last().is_some_and(|l| l.depth > depth) {
+            self.letters.pop();
         }
         self.end_counters();
     }
@@ -1383,12 +1467,13 @@ impl<'a> Builder<'a> {
         // A context of its own, so that it does not disturb the open ones.
         let outer = std::mem::take(&mut self.ctx);
         self.ctx.push(Ctx::new(child, inner, Kind::Block));
-        self.text(text, inner, NONE, None);
+        self.text_run(text, inner, NONE, None, None);
         self.close_ctx();
         self.ctx = outer;
     }
 
     fn line_break(&mut self, node: NodeId, style: u32) {
+        self.no_letter();
         self.place(Class::Inline);
         let rec = self.record(Kind::Break, style, Some(node));
         self.link_top(rec);
@@ -1406,43 +1491,100 @@ impl<'a> Builder<'a> {
     }
 
     fn text(&mut self, text: &str, style: u32, deco: u32, node: Option<NodeId>) {
+        if !self.letters.is_empty() && text != "\u{200B}" {
+            if let Some(at) = first_letter(text) {
+                if let Some(letter) = self.letter_style(style) {
+                    return self.lettered(text, at, (style, letter), deco, node);
+                }
+            }
+        }
+        self.text_run(text, style, deco, node, None);
+    }
+
+    /// A text with a letter that has a style of its own.
+    fn lettered(
+        &mut self,
+        text: &str,
+        at: std::ops::Range<usize>,
+        (style, letter): (u32, u32),
+        deco: u32,
+        node: Option<NodeId>,
+    ) {
+        self.no_letter();
+        let run = |b: &mut Self, part: std::ops::Range<usize>, style, deco, before| {
+            let id = b.text_run(&text[part.clone()], style, deco, node, before);
+            if id != NONE && node.is_some() && part.end <= u32::MAX as usize {
+                let part = (part.start as u32, part.end as u32);
+                b.tree.pieces.insert(id, part);
+            }
+        };
+        run(self, 0..at.start, style, deco, None);
+        let st = self.st(letter);
+        let mut own = deco;
+        if class_of(&st) == Class::Float {
+            own = NONE;
+        }
+        if decorates(&st) {
+            let d = Deco {
+                parent: own,
+                style: letter,
+            };
+            own = push(&mut self.tree.decos, d);
+        }
+        self.open(box_kind(&st), class_of(&st), letter, None, 0);
+        run(self, at.clone(), letter, own, None);
+        self.close_ctx();
+        let before = text[at.clone()].chars().next_back();
+        run(self, at.end..text.len(), style, deco, before);
+    }
+
+    /// Adds a text box, unless nothing of the text shows. If `before` is
+    /// given, this character comes before it, wherever that is.
+    fn text_run(
+        &mut self,
+        text: &str,
+        style: u32,
+        deco: u32,
+        node: Option<NodeId>,
+        before: Option<char>,
+    ) -> u32 {
         if text.is_empty() {
-            return;
+            return NONE;
         }
         let st = self.styles[style as usize].text.clone();
         let ws = st.white_space;
         if text.bytes().all(is_space) {
             let c = &self.ctx[self.base()];
             if c.tableish() || c.flexish() {
-                return;
+                return NONE;
             }
             let kept = !collapses(ws) || (ws == WhiteSpace::PreLine && text.contains('\n'));
             let at_start = c.mode != Mode::Inline || c.buf.as_ref().is_none_or(|b| b.space);
             if at_start && !kept {
-                return;
+                return NONE;
             }
         }
         self.place(Class::Inline);
-        let Some(buf) = self.buf() else { return };
+        let Some(buf) = self.buf() else { return NONE };
         let start = buf.text.len();
         let changed;
         let text = match st.text_transform {
             TextTransform::None => text,
             t => {
-                changed = transform(text, t, buf.text.chars().next_back());
+                changed = transform(text, t, before.or(buf.text.chars().next_back()));
                 &changed
             }
         };
         append(buf, text, ws);
         let len = buf.text.len() - start;
         if len == 0 || start + len > u32::MAX as usize / 2 {
-            return;
+            return NONE;
         }
         let mut rec = BoxRec::new(Kind::Text, style, node);
         rec.first = start as u32;
         rec.aux = len as u32;
         rec.set_deco(deco);
-        self.link_top(rec);
+        self.link_top(rec)
     }
 
     /// Stores text that is not part of a line.
@@ -1546,6 +1688,7 @@ impl<'a> Builder<'a> {
         let i = self.place(class);
         let atomic = class == Class::Inline && rec.kind != Kind::Inline;
         if atomic {
+            self.no_letter();
             rec.flags |= ATOMIC | BFC;
         }
         let id = self.link(i, rec);
@@ -1861,6 +2004,14 @@ impl<'a> Builder<'a> {
         if st.layout.display == Display::None {
             return;
         }
+        if self.has_letters && matches!(class_of(st), Class::Oof | Class::Float) {
+            let letters = std::mem::take(&mut self.letters);
+            self.has_letters = false;
+            self.generated(node, which, st, deco);
+            self.letters = letters;
+            self.has_letters = true;
+            return;
+        }
         let raw = self.intern(st);
         self.count(node, st);
         let boxed = st.layout.display != Display::Contents && self.ctx.len() < MAX_DEPTH;
@@ -2125,6 +2276,13 @@ impl<'a> Builder<'a> {
 
     /// The marker of a list item; `own` is the style of its `::marker`.
     fn marker(&mut self, node: NodeId, own: Option<&Rc<ComputedStyle>>, style: u32, deco: u32) {
+        // It is not the first letter.
+        let letters = std::mem::take(&mut self.letters);
+        self.marker_box(node, own, style, deco);
+        self.letters = letters;
+    }
+
+    fn marker_box(&mut self, node: NodeId, own: Option<&Rc<ComputedStyle>>, style: u32, deco: u32) {
         let owner = self.list_of_item();
         let mut value = 1;
         let t = self.styles[style as usize].text.clone();

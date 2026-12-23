@@ -880,7 +880,8 @@ fn groups(s: &ComputedStyle) -> [usize; 5] {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Styled {
     pub element: u32,
-    /// `::before`, `::after`, `::marker` and `::backdrop`, or `NONE`.
+    /// `::before`, `::after`, `::marker`, `::backdrop` and `::first-letter`,
+    /// or `NONE`.
     pub pseudo: [u32; PSEUDOS],
 }
 
@@ -1270,15 +1271,39 @@ impl Styler {
             let (i, asked) = self.style([element, list | PSEUDO, NONE, NONE], lists);
             inside[which] = asked;
             self.names.copy(element, i);
+            if which == 4 {
+                return self.letter(i);
+            }
             match self.styles[i as usize].rare.content {
                 Content::Items(_) => i,
                 _ if which >= 2 => i,
                 _ => NONE,
             }
         };
-        let pseudo = [0, 1, 2, 3].map(&mut pseudo);
+        let pseudo = [0, 1, 2, 3, 4].map(&mut pseudo);
         self.containers.user(id, asked, inside);
         Styled { element, pseudo }
+    }
+
+    /// The style of a `::first-letter`: it is part of a line or floats.
+    fn letter(&mut self, style: u32) -> u32 {
+        let key = [style, NONE, NONE, NONE];
+        if let Some(&(i, _)) = self.results.get(&key) {
+            return i;
+        }
+        let own = self.styles[style as usize].clone();
+        let mut with = (*own).clone();
+        with.set(&Value::Display(match own.layout.float {
+            Float::None => Display::Inline,
+            _ => Display::Block,
+        }));
+        with.set(&Value::Position(Position::Static));
+        let i = match with == *own {
+            true => style,
+            false => self.add_like(style, with),
+        };
+        self.results.insert(key, (i, 0));
+        i
     }
 
     fn hint_block(&mut self, doc: &Document, id: NodeId) -> u32 {

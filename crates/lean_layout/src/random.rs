@@ -923,6 +923,11 @@ const BARS: &str = "<style>div{overflow:scroll} [style*=float]{overflow:auto;scr
     </style>";
 
 /// Boxes in areas of a grid, and where they would be without insets.
+const LETTERS: &str = "<style>div::first-letter,li::first-letter{color:red;font-size:2em}\
+    p:first-letter{float:left;font-size:30px;padding:2px;text-transform:uppercase}\
+    p+p::first-letter{float:none;margin:0 3px;text-decoration:underline;color:blue}\
+    b::first-letter{color:green} li:hover::first-letter,.a::first-letter{font-size:9px}</style>";
+
 const GRIDS: &str = "<style>div{display:grid;position:relative;grid:20px auto/1fr [a] 2fr 30px;gap:3px;\
     justify-items:end;align-content:center} b,p+p,[style*=float]{position:absolute;grid-area:1/a/3/span 2} \
     ul{display:grid;grid-template-columns:repeat(auto-fit,50px);direction:rtl;position:relative} \
@@ -1019,10 +1024,12 @@ fn random_updates(interrupted: bool) {
             };
             let raises = seed % 4 == 2 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let bars = seed % 4 == 0 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
+            let letters = seed % 9 == 7 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let grids = seed % 9 == 4 && !FOUND.contains(&seed) && !FOUND_LATER.contains(&seed);
             let mut live = Live::new(&format!(
-                "{doctype}{sheet}{counters}{}{}{}{}<body>{html}",
+                "{doctype}{sheet}{counters}{}{}{}{}{}<body>{html}",
                 if grids { GRIDS } else { "" },
+                if letters { LETTERS } else { "" },
                 sized(seed),
                 if raises { BACKDROPS } else { "" },
                 if bars { BARS } else { "" }

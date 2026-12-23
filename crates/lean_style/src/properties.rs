@@ -627,6 +627,21 @@ impl Default for ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// For the style of a `::first-letter` whose text is not directly in the
+    /// element it belongs to (`block`) but in one inside of it (`inner`): what
+    /// is inherited, and as in the element, comes from there instead.
+    pub fn letter_inside(&self, block: &Self, inner: &Self) -> ComputedStyle {
+        let mut own = Vec::new();
+        self.for_each_difference(block, |id| own.push(id));
+        let mut out = self.clone();
+        inner.for_each_difference(block, |id| {
+            if id.inherited() && !own.contains(&id) {
+                out.copy(id, inner);
+            }
+        });
+        out
+    }
+
     /// Whether inherited values are equal, apart from the container.
     pub(crate) fn same_text_but_container(&self, other: &Self) -> bool {
         let mut text = other.text.clone();

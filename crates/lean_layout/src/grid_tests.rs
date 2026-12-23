@@ -79,3 +79,21 @@ fn descendants_use_the_area() {
     );
     assert_eq!(p.at("x"), [100.0, 0.0, 50.0, 100.0]);
 }
+
+#[test]
+fn used_tracks_as_text() {
+    let grid = |style: &str| {
+        let p = page(
+            &format!("<div id=x style='width:100px;height:60px;display:grid;{style}'><p>"),
+            0.0,
+        );
+        [false, true].map(|rows| p.template("x", rows))
+    };
+    let some = |a: &str, b: &str| [a, b].map(|s| Some(s.to_owned()));
+    let two = "grid:[t] 1fr 20px/repeat(auto-fill,[a] 30px [b])";
+    let want = "[a] 30px [b a] 30px [b a] 30px [b]";
+    assert_eq!(grid(two), some(want, "[t] 40px 20px"));
+    assert_eq!(grid(&format!("{two};display:block")), [None, None]);
+    let vertical = "writing-mode:vertical-rl;grid:1fr 20px/1fr 1fr";
+    assert_eq!(grid(vertical), some("30px 30px", "80px 20px"));
+}

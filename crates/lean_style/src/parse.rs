@@ -3414,6 +3414,6 @@ pub(crate) fn grid_line(input: &mut Parser, cx: &Cx) -> Res<GridLine> {
         (true, None, Some(n)) => Ok(GridLine::Span(n as u32)),
         (true, Some(s), n) => Ok(GridLine::SpanNamed(s, n.unwrap_or(1) as u32)),
         (false, None, Some(n)) => Ok(GridLine::Line(n)),
-        (false, Some(s), n) => Ok(GridLine::Named(s, n.unwrap_or(1))),
+        (false, Some(s), n) => Ok(GridLine::Named(s, n.unwrap_or(0))),
     }
 }

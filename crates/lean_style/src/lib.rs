@@ -41,6 +41,7 @@ mod rules;
 mod scope;
 mod scoped;
 mod selector;
+mod serialize;
 mod shorthands;
 mod slots;
 mod state;
@@ -63,6 +64,7 @@ pub use properties::{
 pub use restyle::{Damage, RestyleResult, StyleChange};
 pub use scoped::{Adopted, ScopedSheets};
 pub use selector::{is_style_rule, supports_selector};
+pub use serialize::grid_value;
 pub use state::{ElementState, ElementStates};
 pub use stylesheet::{
     FontFace, FontSource, ImportRule, Keyframe, Keyframes, SheetOptions, Stylesheet,

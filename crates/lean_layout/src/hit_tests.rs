@@ -300,3 +300,25 @@ fn selections_have_rectangles() {
     assert!(two[1].x == 0.0 && (two[1].width - 5.0 * w).abs() < 0.1);
     assert!(rects(place("a", 3), place("a", 3)).is_empty());
 }
+
+#[test]
+fn first_letters_are_part_of_their_text() {
+    let p = page(
+        "<style>p{margin:0;font-size:20px} p::first-letter{font-size:60px;color:red}</style>
+         <p id=p>  \"Once upon</p>",
+    );
+    let text = p.doc.first_child(find(&p, "p")).unwrap();
+    let at = |offset| TextPosition { node: text, offset };
+    let place = |x| hit(&p, x, 20.0).text_offset.map(|t| (t.node, t.offset));
+    assert_eq!(place(1.0), Some((text, 2)));
+    let all = p.out.selection_rects(&p.doc, &fonts(), at(0), at(12));
+    assert_eq!(all.len(), 2, "{all:?}");
+    let letter = p.out.selection_rects(&p.doc, &fonts(), at(0), at(4));
+    assert_eq!(letter[..], all[..1]);
+    let rest = p.out.selection_rects(&p.doc, &fonts(), at(4), at(12));
+    assert_eq!(rest[..], all[1..]);
+    // The second character after the big ones.
+    let second = p.out.selection_rects(&p.doc, &fonts(), at(4), at(5))[0];
+    let x = second.x + second.width * 0.9;
+    assert_eq!(place(x), Some((text, 5)));
+}

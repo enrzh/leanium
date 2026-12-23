@@ -78,7 +78,8 @@ impl Lists {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Found {
     pub element: u32,
-    /// For `::before`, `::after`, `::marker` and `::backdrop`.
+    /// For `::before`, `::after`, `::marker`, `::backdrop` and
+    /// `::first-letter`.
     pub pseudo: [u32; PSEUDOS],
     /// The element has a `style` attribute or presentational hints.
     pub attrs: bool,
@@ -230,7 +231,7 @@ impl<'a> Matcher<'a> {
             element: self.number(0),
             pseudo: match self.ranks[1..].iter().all(Vec::is_empty) {
                 true => [0; PSEUDOS],
-                false => [1, 2, 3, 4].map(|list| self.number(list)),
+                false => [1, 2, 3, 4, 5].map(|list| self.number(list)),
             },
             attrs: others
                 && (doc.attr(id, atoms::STYLE).is_some()
@@ -466,6 +467,7 @@ impl<const FLAT: bool> Search<'_, '_, FLAT> {
                             Some(PseudoElement::Before) => 1,
                             Some(PseudoElement::After) => 2,
                             Some(PseudoElement::Backdrop) => 4,
+                            Some(PseudoElement::FirstLetter) => 5,
                             Some(_) => 3,
                         };
                         self.ranks[list].push(match FLAT {

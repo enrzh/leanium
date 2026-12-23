@@ -71,18 +71,18 @@ impl fmt::Debug for StyleMap {
 }
 
 /// How many pseudo-elements have a style.
-pub(crate) const PSEUDOS: usize = 4;
+pub(crate) const PSEUDOS: usize = 5;
 
-/// Set in the node of an entry for `::backdrop`, which so few elements have
-/// that the others do not keep room for it.
-const BACKDROP: u32 = 1 << 31;
+/// Set in the node of an entry for `::backdrop` and `::first-letter`, which so
+/// few elements have that the others do not keep room for them.
+const SELDOM: u32 = 1 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PseudoStyles {
-    /// The index of the node, with [`BACKDROP`] or not.
+    /// The index of the node, with [`SELDOM`] or not.
     node: u32,
-    /// `::before`, `::after` and `::marker`, or only `::backdrop`; each may
-    /// be `NONE`.
+    /// `::before`, `::after` and `::marker`, or `::backdrop` and
+    /// `::first-letter`; each may be `NONE`.
     pub styles: [u32; 3],
 }
 
@@ -90,15 +90,15 @@ impl PseudoStyles {
     /// The two entries for the pseudo-elements of a node.
     pub fn of(id: NodeId, all: [u32; PSEUDOS]) -> [Self; 2] {
         let node = id.index() as u32;
-        let [before, after, marker, backdrop] = all;
+        let [before, after, marker, backdrop, letter] = all;
         [
             PseudoStyles {
                 node,
                 styles: [before, after, marker],
             },
             PseudoStyles {
-                node: node | BACKDROP,
-                styles: [backdrop, NONE, NONE],
+                node: node | SELDOM,
+                styles: [backdrop, letter, NONE],
             },
         ]
     }
@@ -110,7 +110,7 @@ impl PseudoStyles {
 
     /// The index of the node.
     pub fn index(&self) -> usize {
-        (self.node & !BACKDROP) as usize
+        (self.node & !SELDOM) as usize
     }
 
     /// What entries are sorted by.
@@ -212,24 +212,28 @@ impl StyleMap {
         self.entry(id.index() as u32)
     }
 
-    /// Whether any element has a `::backdrop`; they come last.
-    pub(crate) fn has_backdrops(&self) -> bool {
-        self.pseudo.last().is_some_and(|p| p.node & BACKDROP != 0)
+    /// Whether any element has a `::backdrop` or a `::first-letter`; they
+    /// come last.
+    pub(crate) fn has_seldom(&self) -> bool {
+        self.pseudo.last().is_some_and(|p| p.node & SELDOM != 0)
+    }
+
+    /// Whether any element has a style for `::first-letter`.
+    pub fn has_first_letters(&self) -> bool {
+        let seldom = self.pseudo.iter().rev();
+        let mut seldom = seldom.take_while(|p| p.node & SELDOM != 0);
+        seldom.any(|p| p.styles[1] != NONE)
     }
 
     /// The styles of the pseudo-elements of an element.
     pub(crate) fn pseudos(&self, id: NodeId) -> [u32; PSEUDOS] {
         let [before, after, marker] = self.pseudo(id).map_or([NONE; 3], |p| p.styles);
-        let backdrop = match self.has_backdrops() {
-            true => self.entry(id.index() as u32 | BACKDROP),
+        let seldom = match self.has_seldom() {
+            true => self.entry(id.index() as u32 | SELDOM),
             false => None,
         };
-        [
-            before,
-            after,
-            marker,
-            backdrop.map_or(NONE, |p| p.styles[0]),
-        ]
+        let [backdrop, letter, _] = seldom.map_or([NONE; 3], |p| p.styles);
+        [before, after, marker, backdrop, letter]
     }
 
     /// The style of `::before`, if it generates content.
@@ -250,8 +254,18 @@ impl StyleMap {
 
     /// The style of the `::backdrop` of an element in the top layer.
     pub fn backdrop(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
-        match self.has_backdrops() {
+        match self.has_seldom() {
             true => self.at(self.pseudos(id)[3]),
+            false => None,
+        }
+    }
+
+    /// The style of `::first-letter`, if a rule applies to it. It inherits
+    /// from the element, which need not be a block container. Its `display`
+    /// is `inline`, or `block` with a `float`.
+    pub fn first_letter(&self, id: NodeId) -> Option<&Rc<ComputedStyle>> {
+        match self.has_seldom() {
+            true => self.at(self.pseudos(id)[4]),
             false => None,
         }
     }

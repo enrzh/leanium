@@ -1187,7 +1187,8 @@ pub enum GridLine {
     Line(i32),
     /// `span n`.
     Span(u32),
-    /// A named line or area edge, and which occurrence.
+    /// A named line, and which occurrence: negative counts from the end. 0 if
+    /// there is only the name; that may also be the edge of an area.
     Named(Rc<str>, i32),
     /// `span n name`.
     SpanNamed(Rc<str>, u32),

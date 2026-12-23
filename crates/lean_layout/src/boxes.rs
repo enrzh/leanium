@@ -1,6 +1,6 @@
 //! The box tree: one arena of small records addressed by `u32`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use lean_dom::NodeId;
@@ -401,6 +401,10 @@ pub struct Tree {
     pub tops: Vec<Top>,
     /// The tracks of grid containers, by box.
     pub grids: HashMap<u32, Rc<Tracks>>,
+    /// The elements that had a style for `::first-letter`, by arena index.
+    pub lettered: HashSet<u32>,
+    /// Text boxes that show only a part of their node, and which.
+    pub pieces: HashMap<u32, (u32, u32)>,
 }
 
 /// Appends and returns the position.
@@ -525,6 +529,8 @@ impl Tree {
             + bytes(&self.loose)
             + self.skips.memory()
             + self.tops.capacity() * size_of::<Top>()
+            + self.lettered.capacity() * 5
+            + self.pieces.capacity() * 13
             + self.grids.values().map(|g| track_bytes(g)).sum::<usize>()
     }
 

@@ -575,14 +575,15 @@ impl<'a> Update<'a> {
         let styled = changes.iter().filter(|c| matches!(c, Change::Style(..)));
         let few = live > LONG && styled.take(9).count() < 9;
         let mut paint = Vec::new();
-        let vertical = self.r.tree.turns || self.map.styles().iter().any(is_vertical);
+        let letters = !self.r.tree.lettered.is_empty() || self.map.has_first_letters();
+        let whole = letters || self.r.tree.turns || self.map.styles().iter().any(is_vertical);
         for c in changes {
             if matches!(c, Change::Style(n, _) if left.contains(n)) {
                 continue;
             }
-            if let (Change::Style(n, _), true) = (*c, vertical) {
+            if let (Change::Style(n, _), true) = (*c, whole) {
                 // The styles of boxes there are not those of the elements.
-                if let Some(top) = self.outermost_vertical(n)? {
+                if let Some(top) = self.built_at_once(n)? {
                     let own = top == n;
                     work.push((0, None, if own { *c } else { Change::Content(top) }));
                     continue;
@@ -608,7 +609,7 @@ impl<'a> Update<'a> {
         if (odd || self.r.shown.odd_quotes) && (moved.is_some() || !work.is_empty()) {
             return Err("open quotes");
         }
-        for w in work.iter_mut().filter(|_| vertical) {
+        for w in work.iter_mut().filter(|_| whole) {
             let n = match w.2 {
                 Change::Removed { parent, .. } => self.host_or(parent),
                 Change::Style(n, _)
@@ -617,7 +618,7 @@ impl<'a> Update<'a> {
                 | Change::Named(n)
                 | Change::Children(n) => n,
             };
-            match self.outermost_vertical(n)? {
+            match self.built_at_once(n)? {
                 // That is a change to the element around it.
                 Some(top) if top == n && !matches!(w.2, Change::Removed { .. }) => {}
                 Some(top) => (w.1, w.2) = (None, Change::Content(top)),
@@ -883,12 +884,19 @@ impl<'a> Update<'a> {
     }
 
     /// The outermost element around a node, or the node, whose lines are not
-    /// horizontal. All of it is built at once.
-    fn outermost_vertical(&self, node: NodeId) -> Result<Option<NodeId>, Why> {
-        let mut out = None;
+    /// horizontal or whose first letter has a style of its own. All of it is
+    /// built at once.
+    fn built_at_once(&self, node: NodeId) -> Result<Option<NodeId>, Why> {
+        let (mut out, mut vertical) = (None, None);
+        let letters = &self.r.tree.lettered;
+        let has_letters = self.map.has_first_letters();
         let mut at = Some(node);
         while let Some(n) = at {
             if self.map.get(n).is_some_and(is_vertical) {
+                (out, vertical) = (Some(n), Some(n));
+            } else if letters.contains(&(n.index() as u32))
+                || has_letters && self.map.first_letter(n).is_some()
+            {
                 out = Some(n);
             }
             at = self.parent(n);
@@ -896,9 +904,9 @@ impl<'a> Update<'a> {
         let page = |n: NodeId| {
             Some(n) == self.doc.document_element() || self.doc.tag(n) == Some(lean_dom::atoms::BODY)
         };
-        match out {
+        match vertical {
             Some(n) if page(n) => Err("vertical page"),
-            out => Ok(out),
+            _ => Ok(out),
         }
     }
 
@@ -1627,6 +1635,7 @@ impl<'a> Update<'a> {
         let t = &mut self.r.tree;
         let boxes = t.boxes.len();
         t.boxes.truncate(m.boxes);
+        t.pieces.retain(|id, _| (*id as usize) < m.boxes);
         t.text.truncate(m.text);
         t.ifcs.truncate(m.ifcs);
         t.lines.truncate(m.lines);
@@ -2416,8 +2425,10 @@ impl<'a> Update<'a> {
             let b = self.r.tree.m(id);
             b.extra |= DEAD;
             let b = *b;
-            if b.kind == Kind::Grid {
-                self.r.tree.grids.remove(&id);
+            match b.kind {
+                Kind::Grid => drop(self.r.tree.grids.remove(&id)),
+                Kind::Text => drop(self.r.tree.pieces.remove(&id)),
+                _ => {}
             }
             out |= b.has(ABS);
             if b.has(INLINE_KIDS) {

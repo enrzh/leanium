@@ -78,6 +78,27 @@ impl LayoutResult {
             .collect()
     }
 
+    /// The used value of `grid-template-columns`, or of `grid-template-rows`
+    /// if `rows` is set, as `getComputedStyle` gives it: the size of every
+    /// track in px, and the names of the lines. `None` if the element has no
+    /// grid box; then it is the computed value ([`lean_style::grid_value`]).
+    pub fn grid_template(&self, node: NodeId, rows: bool, index: &mut BoxIndex) -> Option<String> {
+        let own = self.boxes_of(node, index);
+        let mut id = *own.first()?;
+        // In other writing modes the grid is a box inside of the element's.
+        while self.tree.b(id).kind != Kind::Grid {
+            id = self.tree.b(id).first;
+            if id == NONE || !is_inner(&self.styles[self.tree.b(id).style as usize]) {
+                return None;
+            }
+        }
+        let tracks = self.tree.grids.get(&id)?;
+        Some(match rows {
+            true => tracks.grid_template_rows(1.0),
+            false => tracks.grid_template_columns(1.0),
+        })
+    }
+
     fn around(&self, boxes: impl Iterator<Item = u32>) -> Option<Rect> {
         boxes.map(|id| self.page_rect(id)).reduce(join)
     }

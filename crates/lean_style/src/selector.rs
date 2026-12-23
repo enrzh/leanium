@@ -214,6 +214,7 @@ pub(crate) enum PseudoElement {
     Marker,
     /// Only elements in the top layer have one.
     Backdrop,
+    FirstLetter,
     /// Parsed, not computed.
     Other,
 }
@@ -431,7 +432,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
     fn parse_pseudo_element(&self, name: &str) -> SelRes<PseudoElement> {
         const KNOWN: &[&str] = &[
             "first-line",
-            "first-letter",
             "placeholder",
             "selection",
             "file-selector-button",
@@ -454,6 +454,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("after") => PseudoElement::After,
             _ if is("marker") => PseudoElement::Marker,
             _ if is("backdrop") => PseudoElement::Backdrop,
+            _ if is("first-letter") => PseudoElement::FirstLetter,
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
             _ if name
@@ -1143,9 +1144,9 @@ fn in_range(lang: &str, range: &str) -> bool {
     })
 }
 
-/// The parent, or the slot an element is shown in, or the host.
-fn flat_parent(doc: &Document, id: NodeId) -> Option<NodeId> {
-    let up = doc.assigned_slot(id).or_else(|| doc.parent(id))?;
+/// The parent, or the host of the tree. Slots do not count.
+fn parent_or_host(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let up = doc.parent(id)?;
     match doc.is_shadow_root(up) {
         true => doc.shadow_host(up),
         false => Some(up),
@@ -1174,7 +1175,7 @@ fn heading_level(doc: &Document, id: NodeId) -> Option<i32> {
         if doc.attr_by_name(n, "headingreset").is_some() {
             break;
         }
-        at = flat_parent(doc, n);
+        at = parent_or_host(doc, n);
     }
     Some((own + offset).min(9))
 }
@@ -1212,10 +1213,7 @@ fn is_rtl(doc: &Document, id: NodeId) -> bool {
         {
             return false;
         }
-        at = doc.parent(n).and_then(|p| match doc.is_shadow_root(p) {
-            true => doc.shadow_host(p),
-            false => Some(p),
-        });
+        at = parent_or_host(doc, n);
     }
     false
 }

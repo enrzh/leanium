@@ -437,7 +437,7 @@ pub fn placement(l: &GridLine) -> GridPlacement<Name> {
         GridLine::Line(n) => GridPlacement::Line(line(*n).into()),
         GridLine::Span(n) => GridPlacement::Span(span(*n)),
         // 0 means "no number", which looks for an area of that name first.
-        GridLine::Named(name, 1) => GridPlacement::NamedLine(name.clone(), 0),
+        GridLine::Named(name, 0) => GridPlacement::NamedLine(name.clone(), 0),
         GridLine::Named(name, n) => GridPlacement::NamedLine(name.clone(), line(*n)),
         GridLine::SpanNamed(name, n) => GridPlacement::NamedSpan(name.clone(), span(*n)),
     }

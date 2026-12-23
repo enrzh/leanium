@@ -1600,7 +1600,7 @@ fn grid() {
     );
     assert_eq!(r.grid_row_start, GridLine::Line(1));
     assert_eq!(r.grid_column_start, GridLine::Span(2));
-    assert_eq!(r.grid_row_end, GridLine::Named("foo".into(), 1));
+    assert_eq!(r.grid_row_end, GridLine::Named("foo".into(), 0));
     assert_eq!(r.grid_column_end, GridLine::Auto);
     let s = inline("grid-template: 'h h' 2em 'n m' / 12.25rem minmax(0, 1fr)");
     let areas = s.rare.grid_template_areas.as_ref().unwrap();
@@ -2608,4 +2608,67 @@ fn attributes_of_all_kinds_are_found() {
         "bcdefg"
     );
     assert!(p.map.before(p.node("a")).is_some() && p.map.before(p.node("g")).is_none());
+}
+
+#[test]
+fn grid_values_as_text() {
+    let check = |property: &str, value: &str, want: &str| {
+        let html = format!("<div style='font-size:10px;{property}:{value}'>");
+        let doc = lean_dom::parse_html(html.as_bytes(), None);
+        let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+        let mut all = doc.descendants(doc.root());
+        let div = all
+            .find(|n| doc.tag(*n) == Some(lean_dom::atoms::DIV))
+            .unwrap();
+        let got = lean_style::grid_value(map.get(div).unwrap(), property);
+        assert_eq!(got.as_deref(), Some(want), "{property}: {value}");
+    };
+    let same = |property: &str, value: &str| check(property, value, value);
+    for v in [
+        "none",
+        "[a] 1px repeat(auto-fill, 2px [b] 3px) 4px [d]",
+        "minmax(4%, auto) fit-content(50%) minmax(min-content, 5fr)",
+        "calc(50% + 10px)",
+    ] {
+        same("grid-template-columns", v);
+    }
+    check("grid-template-rows", "[a b] 2em", "[a b] 20px");
+    same("grid-template-areas", "\"a a .\" \"b c c\"");
+    check("grid-auto-flow", "row dense", "dense");
+    same("grid-auto-rows", "1px 2fr");
+    same("grid-auto-columns", "auto");
+    check("grid-row-start", "span 1 i", "span i");
+    same("grid-row-start", "1 a");
+    same("grid-row-start", "a");
+    check("grid-row", "a", "a");
+    check("grid-row", "a / a", "a");
+    check("grid-row", "2 / auto", "2");
+    same("grid-column", "2 / span 3 k");
+    check("grid-area", "auto / i / auto / i", "auto / i");
+    same("grid-area", "auto / i / 2 j");
+}
+
+#[test]
+fn first_letter_styles() {
+    let html = "<style>p{font-size:10px;color:red} p::first-letter{font-size:3em;position:absolute}
+        i:first-letter{float:left} li::first-letter{display:none}</style><p><i></i><b></b><li>";
+    let doc = lean_dom::parse_html(html.as_bytes(), None);
+    let map = compute_styles(&doc, &StyleContext::new(800.0, 600.0));
+    let of = |tag| {
+        let mut all = doc.descendants(doc.root());
+        let n = all.find(|n| doc.tag(*n) == Some(tag)).unwrap();
+        map.first_letter(n)
+    };
+    assert!(map.has_first_letters());
+    let p = of(lean_dom::atoms::P).unwrap();
+    assert_eq!(p.text.font_size, 30.0);
+    assert_eq!(p.text.color, Rgba::rgb(255, 0, 0));
+    assert_eq!(p.layout.display, Display::Inline);
+    assert_eq!(p.layout.position, Position::Static);
+    let i = of(lean_dom::atoms::I).unwrap();
+    assert_eq!(i.layout.display, Display::Block);
+    assert!(of(lean_dom::atoms::B).is_none());
+    // `display` does not apply.
+    let li = of(lean_dom::atoms::LI).unwrap();
+    assert_eq!(li.layout.display, Display::Inline);
 }

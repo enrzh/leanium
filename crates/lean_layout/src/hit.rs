@@ -315,13 +315,24 @@ impl LayoutResult {
         let source = doc.text(node)?;
         let (start, end) = self.text_range(id)?;
         let shown = self.tree.text.get(start..end)?;
-        let all = pairs(shown, source, &self.styles[b.style as usize]);
+        let (from, piece) = self.piece(id, source);
+        let all = pairs(shown, piece, &self.styles[b.style as usize]);
         let i = all.partition_point(|p| p.0 < at.saturating_sub(start));
-        let mut offset = all.get(i).or(all.last())?.1.min(source.len());
+        let mut offset = (from + all.get(i).or(all.last())?.1).min(source.len());
         while !source.is_char_boundary(offset) {
             offset -= 1;
         }
         Some(TextPosition { node, offset })
+    }
+
+    /// What a text box shows of the text of its node, and where that starts.
+    fn piece<'s>(&self, id: u32, source: &'s str) -> (usize, &'s str) {
+        let all = (0, source);
+        let Some(&(a, b)) = self.tree.pieces.get(&id) else {
+            return all;
+        };
+        let part = source.get(a as usize..b as usize);
+        part.map_or(all, |p| (a as usize, p))
     }
 
     /// The rectangles that show a selection from one place to another, one or
@@ -342,20 +353,27 @@ impl LayoutResult {
         let ordered = from.node == to.node && from.offset > to.offset;
         let (mut from, mut to) = if ordered { (to, from) } else { (from, to) };
         let mut inside = false;
+        // The node where it ends; that may have several boxes, one after
+        // another.
+        let mut last = None;
         let mut look = |id: u32| {
             let node = self.tree.b(id).node;
-            let mut last = false;
+            if last.is_some_and(|l| l != node) {
+                return true;
+            }
             if ends.contains(&node) {
                 if !inside && node != from.node.index() as u32 {
                     std::mem::swap(&mut from, &mut to);
                 }
-                last = inside || from.node == to.node;
                 inside = true;
+                if node == to.node.index() as u32 {
+                    last = Some(node);
+                }
             }
             if inside {
                 self.selected(&mut p, doc, id, &from, &to, &mut out);
             }
-            last
+            false
         };
         if self.tree.tops.is_empty() {
             self.texts_until(look);
@@ -437,8 +455,9 @@ impl LayoutResult {
             }
             let text = doc.text(place.node).zip(t.text.get(start..stop));
             let Some((source, shown)) = text else { return };
-            let all = pairs(shown, source, st);
-            let i = all.partition_point(|p| p.1 < place.offset);
+            let (from, piece) = self.piece(id, source);
+            let all = pairs(shown, piece, st);
+            let i = all.partition_point(|p| from + p.1 < place.offset);
             let at = start + all.get(i).map_or(shown.len(), |p| p.0);
             if is_start {
                 first = at;

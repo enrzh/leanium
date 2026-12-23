@@ -850,7 +850,7 @@ fn slash(input: &mut Parser) -> bool {
 /// An omitted end line repeats a name and is `auto` otherwise.
 fn implied_line(start: &GridLine) -> GridLine {
     match start {
-        GridLine::Named(name, 1) => GridLine::Named(name.clone(), 1),
+        GridLine::Named(name, 0) => GridLine::Named(name.clone(), 0),
         _ => GridLine::Auto,
     }
 }

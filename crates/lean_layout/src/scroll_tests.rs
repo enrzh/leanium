@@ -41,6 +41,11 @@ impl Page {
         self.out.snap(None, p(from), p(to)).y
     }
 
+    pub fn template(&self, id: &str, rows: bool) -> Option<String> {
+        let index = &mut crate::BoxIndex::default();
+        self.out.grid_template(self.find(id), rows, index)
+    }
+
     pub fn at(&self, id: &str) -> [f32; 4] {
         let r = self.out.node_rect(self.find(id)).unwrap();
         [r.x, r.y, r.width, r.height]
