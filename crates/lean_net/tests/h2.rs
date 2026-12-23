@@ -206,12 +206,18 @@ async fn serve_h2(
             };
             track(&inflight, &peak);
             let reply = handler(&seen);
-            if !reply.delay.is_zero() {
-                tokio::time::sleep(reply.delay).await;
-            }
             let mut rb = http::Response::builder().status(reply.status);
             for (k, v) in &reply.headers {
+                // `x-send-103: <link value>` makes the server send an early hint first.
+                if k == "x-send-103" {
+                    let info = http::Response::builder().status(103).header("link", v.as_str()).body(()).unwrap();
+                    let _ = respond.send_informational(info);
+                    continue;
+                }
                 rb = rb.header(k.as_str(), v.as_str());
+            }
+            if !reply.delay.is_zero() {
+                tokio::time::sleep(reply.delay).await;
             }
             let resp = rb.body(()).unwrap();
             let end = reply.body.is_empty();
@@ -846,4 +852,72 @@ fn h2_streams_a_body_and_cancels_it() {
     // Only the stream ended; its connection serves the next request.
     assert_eq!(c.fetch(&Request::get(srv.url("/x"))).unwrap().body.len(), 400_000);
     assert_eq!(c.stats().h2_connections, 1);
+}
+
+// ---------------------------------------------------------------- stream control (idle timeout, cancel, early hints)
+
+#[test]
+fn h2_early_hints_arrive_before_the_final_head_and_priority_is_sent() {
+    let srv = start(Config::h2(|seen| {
+        let mut r = Reply::ok(seen.headers.iter().find(|(k, _)| k == "priority").map(|(_, v)| v.as_str()).unwrap_or("none").as_bytes());
+        r.headers.push(("x-send-103".into(), "</app.css>; rel=preload; as=style".into()));
+        r.delay = Duration::from_millis(300);
+        r
+    }));
+    let c = srv.client();
+    let hints = Arc::new(Mutex::new(Vec::<(Instant, Vec<(String, String)>)>::new()));
+    let h2c = hints.clone();
+    let mut req = Request::get(srv.url("/doc"));
+    req.priority = lean_net::Priority::Style;
+    req.early_hints = Some(lean_net::EarlyHints(Arc::new(move |h| h2c.lock().unwrap().push((Instant::now(), h.to_vec())))));
+    let began = Instant::now();
+    let mut head_at = None;
+    let mut body = Vec::new();
+    let f = c.fetch_streaming(&req, |_, _| { head_at = Some(Instant::now()); true }, |d| { body.extend_from_slice(d); true }).unwrap();
+    assert_eq!(f.protocol, NetProtocol::Http2);
+    let got = hints.lock().unwrap().clone();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].1, vec![("link".to_string(), "</app.css>; rel=preload; as=style".to_string())]);
+    assert!(got[0].0 - began < Duration::from_millis(250), "hint came late: {:?}", got[0].0 - began);
+    assert!(head_at.unwrap() - got[0].0 > Duration::from_millis(150), "the final head came right after the hint");
+    assert_eq!(body, b"u=1", "the priority header names the urgency");
+}
+
+#[test]
+fn h2_cancel_returns_quickly_while_waiting_for_the_head_and_in_a_quiet_body() {
+    let srv = start(Config::h2(|seen| {
+        let mut r = Reply::ok(&vec![7u8; 2000]);
+        if seen.path == "/stall" {
+            r.delay = Duration::from_secs(30);
+        }
+        r
+    }));
+    let c = srv.client();
+    for path in ["/stall", "/trickle"] {
+        let cancel = lean_net::CancelHandle::new();
+        let mut req = Request::get(srv.url(path));
+        req.cancel = Some(cancel.clone());
+        req.idle_timeout = lean_net::IdleTimeout::Never;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| {
+                let started = Instant::now();
+                let r = c.fetch_streaming(&req, |_, _| true, |_| { let _ = tx.send(()); true });
+                (r, started.elapsed())
+            });
+            if path == "/trickle" {
+                rx.recv_timeout(Duration::from_secs(5)).expect("first piece");
+            } else {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let t = Instant::now();
+            cancel.cancel();
+            let (r, _) = h.join().unwrap();
+            let took = t.elapsed();
+            assert!(matches!(r, Err(NetError::Cancelled)), "{path}: {r:?}");
+            assert!(took < Duration::from_millis(100), "{path}: cancel took {took:?}");
+        });
+    }
+    // The connection and the client are fine afterwards.
+    assert_eq!(c.fetch(&Request::get(srv.url("/after"))).unwrap().body.len(), 2000);
 }

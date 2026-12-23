@@ -204,6 +204,7 @@ mod body;
 mod cache;
 mod client;
 mod conn;
+mod ctl;
 mod cookies;
 mod data;
 mod decode;
@@ -214,8 +215,9 @@ mod profile;
 mod ws;
 
 pub use address::{AddressPolicy, AddressSpace};
-pub use client::{CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
+pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
 pub use conn::{NetStats, TestResolver};
+pub use ctl::{CancelHandle, EarlyHints};
 pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, MemoryCookieJar, SameSite};
 pub use error::NetError;
 pub use mime::{parse_content_type, sniff_mime};

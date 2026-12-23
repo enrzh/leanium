@@ -116,6 +116,8 @@ pub(crate) struct H2Request {
     pub read_timeout: Option<Duration>,
     /// Which addresses the request may contact.
     pub policy: AddressPolicy,
+    /// RFC 9218 urgency (0 first). Requests waiting for the connection to open go in this order.
+    pub urgency: u8,
 }
 
 pub(crate) struct H2Response {
@@ -194,6 +196,8 @@ async fn unless_cancelled<F: Future>(cancel: &Cancel, fut: F) -> Option<F::Outpu
 }
 
 struct ReqCmd {
+    /// Told about `103` responses, on the runtime thread.
+    hints: Option<crate::ctl::EarlyHints>,
     req: H2Request,
     target: Target,
     tx: mpsc::Sender<Msg>,
@@ -229,6 +233,13 @@ pub(crate) struct H2Body {
 const RELEASE_STEP: usize = 32 * 1024;
 
 impl H2Body {
+    /// The response is a stream: no overall deadline from here on, and `idle` as the longest quiet
+    /// time (`None`: for ever).
+    pub(crate) fn relax(&mut self, idle: Option<Duration>) {
+        self.deadline = None;
+        self.read_timeout = idle;
+    }
+
     fn release(&mut self) {
         if self.unreleased > 0 {
             let _ = self.flow.release_capacity(std::mem::take(&mut self.unreleased));
@@ -418,7 +429,13 @@ impl H2Manager {
             deadline,
             Some(Instant::now() + self.env.connect_timeout.unwrap_or(Duration::from_secs(30)) + read_timeout.unwrap_or(Duration::from_secs(60 * 60))),
         );
-        let cmd = ReqCmd { req, target: target.clone(), tx, cancel, tries: 0 };
+        let (cancel2, tx2) = (guard.0.clone(), tx.clone());
+        crate::ctl::on_cancel(move || {
+            // Stops the stream on the runtime, and wakes a reader blocked on the channel.
+            cancel2.cancel();
+            let _ = tx2.send(Msg::Fail(NetError::Cancelled));
+        });
+        let cmd = ReqCmd { hints: crate::ctl::hints(), req, target: target.clone(), tx, cancel, tries: 0 };
         inner.submit(cmd);
         match wait_for(&rx, head_limit) {
             Ok(Msg::Head { status, peer, headers, flow }) => Ok(H2Outcome::Response(H2Response {
@@ -759,6 +776,10 @@ impl Inner {
                 });
                 let (me, key) = (self.clone(), t.key.clone());
                 tokio::spawn(async move { me.reap_when_idle(key, id).await });
+                // Requests that waited for the connection go out most urgent first (stable: equal
+                // urgency keeps the order they were made in).
+                let mut queue = queue;
+                queue.sort_by_key(|c| c.req.urgency);
                 for c in queue {
                     self.submit(c);
                 }
@@ -910,7 +931,26 @@ impl Inner {
             send_body(&mut out, &cmd.req.body).await.map_err(|e| Fail::after_send(&e))?;
         }
         drop(out);
-        let resp = resp.await.map_err(|e| Fail::after_send(&e))?;
+        let mut resp = resp;
+        let resp = poll_fn(|cx| {
+            // `103 Early Hints` (and other interim heads) come before the final one.
+            if let Some(h) = &cmd.hints {
+                while let Poll::Ready(Some(Ok(info))) = resp.poll_informational(cx) {
+                    if info.status().as_u16() == 103 {
+                        let list: Vec<(String, String)> = info
+                            .headers()
+                            .iter()
+                            .take(64)
+                            .map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+                            .collect();
+                        (h.0)(&list);
+                    }
+                }
+            }
+            std::pin::Pin::new(&mut resp).poll(cx)
+        })
+        .await
+        .map_err(|e| Fail::after_send(&e))?;
         let (parts, mut recv) = resp.into_parts();
         let mut headers = Vec::with_capacity(parts.headers.len());
         for (k, v) in &parts.headers {

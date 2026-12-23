@@ -354,6 +354,8 @@ pub(crate) struct LeanTcpTransport {
     /// A request was written on this socket. From then on, waiting bytes mean the server
     /// is closing (TLS `close_notify`) or misbehaving, so the connection is not reusable.
     used: bool,
+    /// The fetch (see `ctl.rs`) that can cancel by shutting this socket down.
+    watched_by: u64,
 }
 
 impl std::fmt::Debug for LeanTcpTransport {
@@ -387,6 +389,12 @@ fn check_timeout(t: NextTimeout) -> Result<NextTimeout, UError> {
     }
 }
 
+/// What a read that was cancelled returns; `Client` turns any failure of a cancelled fetch into
+/// `NetError::Cancelled`.
+fn cancelled_io() -> UError {
+    UError::Io(io::Error::new(io::ErrorKind::ConnectionAborted, "cancelled"))
+}
+
 fn timed_out(e: &io::Error) -> bool {
     matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
 }
@@ -410,6 +418,13 @@ impl Transport for LeanTcpTransport {
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, UError> {
         let timeout = check_timeout(timeout.for_read())?;
+        if crate::ctl::active() {
+            // Registered before the flag is looked at: a `cancel()` in between still shuts us down.
+            crate::ctl::watch_socket(&self.stream, &mut self.watched_by);
+            if crate::ctl::cancelled() {
+                return Err(cancelled_io());
+            }
+        }
         set_timeout(&self.stream, &mut self.timeout_read, timeout.not_zero().map(|d| *d), TcpStream::set_read_timeout)?;
         let input = self.buffers.input_append_buf();
         let amount = loop {
@@ -474,7 +489,7 @@ impl<In: Transport> Connector<In> for HappyTcp {
             return Err(refused());
         }
         let buffers = LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-        Ok(Some(Either::B(LeanTcpTransport { stream, peer, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls(), used: false })))
+        Ok(Some(Either::B(LeanTcpTransport { stream, peer, buffers, timeout_read: None, timeout_write: None, tls_inside: details.needs_tls(), used: false, watched_by: 0 })))
     }
 }
 
@@ -925,11 +940,29 @@ impl Transport for Tracked {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UError> {
-        self.inner.transmit_output(amount, timeout)
+        let r = self.inner.transmit_output(amount, timeout);
+        if r.is_ok() {
+            crate::ctl::request_written();
+        }
+        r
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, UError> {
-        self.inner.await_input(timeout)
+        if !crate::ctl::active() {
+            return self.inner.await_input(timeout);
+        }
+        if crate::ctl::cancelled() {
+            return Err(cancelled_io());
+        }
+        let before = self.inner.buffers().input().len();
+        let r = self.inner.await_input(timeout);
+        if let Ok(true) = r {
+            let b = self.inner.buffers().input();
+            if b.len() > before {
+                crate::ctl::response_bytes(&b[before..]);
+            }
+        }
+        r
     }
 
     fn is_open(&mut self) -> bool {
@@ -1002,6 +1035,7 @@ pub(crate) fn tls_h1_transport(stream: TcpStream, conn: ClientConnection, config
         timeout_write: None,
         tls_inside: true,
         used: false,
+        watched_by: 0,
     };
     let sock = TransportAdapter::new(Box::new(tcp) as Boxed, Arc::new(UInstant::now));
     Box::new(LeanTlsTransport { buffers, stream: StreamOwned { conn, sock } })
@@ -1478,6 +1512,7 @@ mod tests {
             timeout_write: None,
             tls_inside,
             used: false,
+            watched_by: 0,
         };
         (t, server)
     }

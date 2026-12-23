@@ -13,6 +13,7 @@ use url::Url;
 use crate::address::{AddressPolicy, AddressSpace, PolicyGuard, Spaces};
 use crate::cache::{policy_with, vary_names, Cache, Lookup, Policy, Validators};
 use crate::profile::{ClearWhat, Profile, ProfileError};
+use crate::ctl::{CancelHandle, EarlyHints};
 use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
 use crate::cookies::CookieContext;
 use crate::h2conn::{H2Body, H2Outcome, H2Request};
@@ -243,6 +244,78 @@ pub struct Request {
     /// `false` for one-off partitions (a private context, an opaque origin) whose entries could
     /// never be hit again after a restart anyway; the in-memory cache still works.
     pub disk_cache: bool,
+    /// How long a quiet connection may stay silent while the response arrives. Default: the
+    /// client's [`ClientConfig::read_timeout`]. Anything else makes the request a *stream* (server
+    /// events, long polling): the overall [`timeout`](Self::timeout) then ends when the response
+    /// head has arrived (name resolution, connect, TLS and the wait for the head keep their
+    /// limits), and the body is only limited by this setting.
+    pub idle_timeout: IdleTimeout,
+    /// Lets another thread cancel this fetch. See [`CancelHandle`].
+    pub cancel: Option<CancelHandle>,
+    /// Told about `103 Early Hints` while the final response is still being prepared. See [`EarlyHints`].
+    pub early_hints: Option<EarlyHints>,
+    /// What the request is for; sent as an RFC 9218 `priority` header on HTTP/2. Default: nothing sent.
+    pub priority: Priority,
+}
+
+/// How long a connection may be silent while a response body is read. See [`Request::idle_timeout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdleTimeout {
+    /// The client's [`ClientConfig::read_timeout`], and the request's total timeout covers the body.
+    #[default]
+    Default,
+    /// A stream that may be quiet for ever (an `EventSource` between events).
+    Never,
+    /// A stream that is cut when nothing arrives for this long.
+    After(Duration),
+}
+
+/// What a request is for. Mapped to an RFC 9218 urgency (`u=0` most urgent, 7 least; `i` = may be
+/// interleaved with others) in a `priority` header of HTTP/2 requests, and used to order requests
+/// that wait for an HTTP/2 connection to open. HTTP/1.1 requests carry nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Priority {
+    /// Not stated: no header (the server's default, `u=3`).
+    #[default]
+    Default,
+    /// The page itself: `u=0`.
+    Document,
+    /// A style sheet: `u=1`.
+    Style,
+    /// A web font: `u=1`.
+    Font,
+    /// A script: `u=2`.
+    Script,
+    /// An image: `u=4, i`.
+    Image,
+    /// Prefetches, beacons, analytics: `u=6, i`.
+    Low,
+}
+
+impl Priority {
+    /// The value of the `priority` header, `None` for [`Priority::Default`].
+    pub fn header_value(self) -> Option<&'static str> {
+        match self {
+            Priority::Default => None,
+            Priority::Document => Some("u=0"),
+            Priority::Style | Priority::Font => Some("u=1"),
+            Priority::Script => Some("u=2"),
+            Priority::Image => Some("u=4, i"),
+            Priority::Low => Some("u=6, i"),
+        }
+    }
+
+    /// Urgency used to order waiting requests (lower first); `Default` is 3 as in RFC 9218.
+    pub(crate) fn urgency(self) -> u8 {
+        match self {
+            Priority::Default => 3,
+            Priority::Document => 0,
+            Priority::Style | Priority::Font => 1,
+            Priority::Script => 2,
+            Priority::Image => 4,
+            Priority::Low => 6,
+        }
+    }
 }
 
 impl Request {
@@ -262,6 +335,10 @@ impl Request {
             cache_partition: None,
             cache_mode: CacheMode::Default,
             disk_cache: true,
+            idle_timeout: IdleTimeout::Default,
+            cancel: None,
+            early_hints: None,
+            priority: Priority::Default,
         }
     }
 }
@@ -721,6 +798,8 @@ impl Client {
         }
         let (shadow, mut bg, key) = (self.shadow(), req.clone(), key.to_string());
         bg.cache_mode = CacheMode::NoCache;
+        bg.cancel = None;
+        bg.early_hints = None;
         bg.timeout = Some(bg.timeout.unwrap_or(Duration::from_secs(30)).min(Duration::from_secs(30)));
         let started = std::thread::Builder::new().name("lean-net-swr".into()).stack_size(256 * 1024).spawn({
             let key = key.clone();
@@ -787,6 +866,19 @@ impl Client {
     }
 
     fn fetch_into(&self, req: &Request, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {
+        if req.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(NetError::Cancelled);
+        }
+        let _scope = crate::ctl::Scope::enter(req.cancel.as_ref(), req.early_hints.as_ref());
+        let r = self.fetch_scoped(req, sink);
+        // A read that was cut by `cancel()` fails in whatever way its transport reports it.
+        match r {
+            Err(_) if req.cancel.as_ref().is_some_and(|c| c.is_cancelled()) => Err(NetError::Cancelled),
+            r => r,
+        }
+    }
+
+    fn fetch_scoped(&self, req: &Request, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {
         let url = Url::parse(req.url.trim())
             .map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let limit = req.max_response_bytes.unwrap_or(self.config.default_max_response_bytes);
@@ -1228,6 +1320,11 @@ impl Client {
                 wire_bytes += encoded;
                 add(&self.net.counters.wire_bytes, encoded);
                 size = read?;
+                // A body that ends because `cancel()` shut the socket down looks complete when it
+                // is close-delimited: never hand it on as a whole or put it in a cache.
+                if crate::ctl::cancelled() {
+                    return Err(NetError::Cancelled);
+                }
                 add(&self.net.counters.decoded_bytes, size as u64);
             }
             drop(hop.slot.take());
@@ -1317,6 +1414,7 @@ impl Client {
 
         // HTTP/2 first when the origin may speak it: no per-host connection limit there, the
         // peer's stream limit applies. `Fallback` means the server chose HTTP/1.1.
+        let stream_mode = fetch.idle_timeout != IdleTimeout::Default;
         let mut wire: Option<WireHead> = None;
         let mut space = None;
         // Declared before everything that owns the connection, so that on every path it is
@@ -1324,18 +1422,29 @@ impl Client {
         let mut slot: Option<GateGuard<'_>> = None;
         if let Some(target) = uri.as_ref().and_then(|u| self.net.h2_target(u)) {
             let h2 = self.net.h2.as_ref().ok_or_else(|| NetError::Protocol("h2 transport missing".into()))?;
+            let mut h2_headers = all.clone();
+            if let (Some(p), false) = (fetch.priority.header_value(), has("priority")) {
+                h2_headers.push(("priority".into(), p.into()));
+            }
             let req = H2Request {
                 method: method.to_string(),
                 url: url.as_str().to_string(),
-                headers: all.clone(),
+                headers: h2_headers,
+                urgency: fetch.priority.urgency(),
                 body: body.to_vec(),
                 deadline: deadline.or_else(|| timeout.map(|t| Instant::now() + t)),
                 read_timeout: self.config.read_timeout,
                 policy: fetch.addresses,
             };
             match h2.request(&target, req)? {
-                H2Outcome::Response(r) => {
+                H2Outcome::Response(mut r) => {
                     add(&self.net.counters.requests, 1);
+                    if stream_mode {
+                        r.body.relax(match fetch.idle_timeout {
+                            IdleTimeout::After(d) => Some(d),
+                            _ => None,
+                        });
+                    }
                     space = Some(r.peer.1);
                     wire = Some((r.status, r.headers, WireBody::H2(r.body), NetProtocol::Http2));
                 }
@@ -1361,17 +1470,38 @@ impl Client {
                 }
                 // Bodiless methods send no body headers; POST/PUT/PATCH always send a sized body.
                 let bodiless = body.is_empty() && matches!(method, "GET" | "HEAD" | "DELETE" | "OPTIONS");
+                // A stream has no total deadline once its head is there: the wait for the head is
+                // bounded by `recv_response`, the body by the idle limit (per read).
+                let head_wait = match (self.config.read_timeout, timeout) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let idle = match fetch.idle_timeout {
+                    IdleTimeout::After(d) => Some(d),
+                    IdleTimeout::Never => None,
+                    IdleTimeout::Default => self.config.read_timeout,
+                };
                 let response = if bodiless {
                     let request = b
                         .body(())
                         .map_err(|e| NetError::InvalidUrl(format!("bad request: {e}")))?;
-                    let request = self.agent.configure_request(request).timeout_global(timeout).build();
+                    let cfg = self.agent.configure_request(request);
+                    let request = if stream_mode {
+                        cfg.timeout_global(None).timeout_recv_response(head_wait).timeout_per_read(idle).build()
+                    } else {
+                        cfg.timeout_global(timeout).build()
+                    };
                     self.agent.run(request)
                 } else {
                     let request = b
                         .body(body)
                         .map_err(|e| NetError::InvalidUrl(format!("bad request: {e}")))?;
-                    let request = self.agent.configure_request(request).timeout_global(timeout).build();
+                    let cfg = self.agent.configure_request(request);
+                    let request = if stream_mode {
+                        cfg.timeout_global(None).timeout_recv_response(head_wait).timeout_per_read(idle).build()
+                    } else {
+                        cfg.timeout_global(timeout).build()
+                    };
                     self.agent.run(request)
                 }
                 .map_err(|e| if guard.blocked() { NetError::Blocked(ADDRESS_BLOCKED.into()) } else { map_ureq_error(&e) })?;

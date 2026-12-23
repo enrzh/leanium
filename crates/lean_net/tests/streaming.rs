@@ -230,3 +230,147 @@ fn local_schemes_use_the_callbacks_too() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+// ---------------------------------------------------------------- idle timeout, cancel, early hints
+
+fn quiet_config() -> ClientConfig {
+    ClientConfig { read_timeout: Some(Duration::from_millis(150)), default_timeout: Some(Duration::from_millis(600)), cache_budget_bytes: 0, ..ClientConfig::default() }
+}
+
+#[test]
+fn idle_timeout_never_lets_a_quiet_stream_live_and_after_cuts_it() {
+    use lean_net::IdleTimeout;
+    // 400 ms between the pieces; the default read timeout is 150 ms and the total 600 ms.
+    let url = trickle("Content-Type: text/event-stream\r\n", vec![b"data: 1\n\n".to_vec(), b"data: 2\n\n".to_vec(), b"data: 3\n\n".to_vec()]);
+    let c = Client::new(quiet_config());
+    let mut body = Vec::new();
+    let r = c.fetch_streaming(&Request::get(&url), |_, _| true, |d| { body.extend_from_slice(d); true });
+    assert!(matches!(r, Err(NetError::Timeout)), "default limits cut a quiet stream: {r:?}");
+
+    let mut req = Request::get(&url);
+    req.idle_timeout = IdleTimeout::Never;
+    let began = Instant::now();
+    let mut body = Vec::new();
+    c.fetch_streaming(&req, |_, _| true, |d| { body.extend_from_slice(d); true }).unwrap();
+    assert_eq!(body, b"data: 1\n\ndata: 2\n\ndata: 3\n\n");
+    assert!(began.elapsed() > Duration::from_millis(750), "the stream lasted past the 600 ms total timeout");
+
+    req.idle_timeout = IdleTimeout::After(Duration::from_millis(200));
+    let r = c.fetch_streaming(&req, |_, _| true, |_| true);
+    assert!(matches!(r, Err(NetError::Timeout)), "{r:?}");
+    req.idle_timeout = IdleTimeout::After(Duration::from_millis(900));
+    c.fetch_streaming(&req, |_, _| true, |_| true).unwrap();
+}
+
+#[test]
+fn a_stream_still_has_a_head_timeout() {
+    use lean_net::IdleTimeout;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in l.incoming().flatten() {
+            held.push(s); // accepts, never answers
+        }
+    });
+    let c = Client::new(quiet_config());
+    let mut req = Request::get(&url);
+    req.idle_timeout = IdleTimeout::Never;
+    let began = Instant::now();
+    let r = c.fetch_streaming(&req, |_, _| true, |_| true);
+    assert!(matches!(r, Err(NetError::Timeout)), "{r:?}");
+    assert!(began.elapsed() < Duration::from_millis(1000), "{:?}", began.elapsed());
+}
+
+/// Head and one piece, then silence for 30 s.
+fn stalling_server() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = s;
+                let _ = s.read(&mut [0; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hi\n\n");
+                std::thread::sleep(Duration::from_secs(30));
+            });
+        }
+    });
+    url
+}
+
+#[test]
+fn cancel_from_another_thread_ends_a_blocked_read_at_once_and_frees_the_slot() {
+    use lean_net::{CancelHandle, IdleTimeout};
+    let url = stalling_server();
+    let c = Client::new(ClientConfig { max_connections_per_host: 1, cache_budget_bytes: 0, ..ClientConfig::default() });
+    let mut best = Duration::MAX;
+    for _ in 0..5 {
+        let cancel = CancelHandle::new();
+        let mut req = Request::get(&url);
+        req.idle_timeout = IdleTimeout::Never;
+        req.cancel = Some(cancel.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let took = std::thread::scope(|sc| {
+            let h = sc.spawn(|| c.fetch_streaming(&req, |_, _| true, |_| { let _ = tx.send(()); true }));
+            rx.recv_timeout(Duration::from_secs(5)).expect("the first piece");
+            std::thread::sleep(Duration::from_millis(50)); // now it sits in a read
+            let t = Instant::now();
+            cancel.cancel();
+            let r = h.join().unwrap();
+            assert!(matches!(r, Err(NetError::Cancelled)), "{r:?}");
+            t.elapsed()
+        });
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        best = best.min(took);
+        // The only slot of the origin is free at once (a second fetch would wait for it).
+        assert_eq!(c.live_connections(), 0, "the connection is closed");
+    }
+    assert!(best <= Duration::from_millis(50), "best of 5: {best:?}");
+}
+
+#[test]
+fn cancel_before_and_after_a_fetch_is_harmless() {
+    use lean_net::CancelHandle;
+    let srv = serve(|_| http(200, &[("Content-Type", "text/plain")], b"ok"));
+    let c = Client::new(ClientConfig::default());
+    let cancel = CancelHandle::new();
+    let mut req = Request::get(srv.url("/"));
+    req.cancel = Some(cancel.clone());
+    assert_eq!(c.fetch(&req).unwrap().body, b"ok");
+    cancel.cancel(); // after: nothing to cancel, and the pooled connection is not touched
+    assert_eq!(c.fetch(&Request::get(srv.url("/"))).unwrap().body, b"ok");
+    assert_eq!(srv.conns(), 1, "the idle connection survived a late cancel");
+    assert!(matches!(c.fetch(&req), Err(NetError::Cancelled)), "a cancelled handle fails at once");
+}
+
+#[test]
+fn early_hints_reach_the_caller_before_the_final_head_on_http1() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut s = s;
+                let _ = s.read(&mut [0; 4096]);
+                let _ = s.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload; as=style\r\n\r\n");
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\nhi");
+            });
+        }
+    });
+    let c = Client::new(ClientConfig { cache_budget_bytes: 0, ..ClientConfig::default() });
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    let mut req = Request::get(&url);
+    req.early_hints = Some(lean_net::EarlyHints(Arc::new(move |h| s2.lock().unwrap().push((Instant::now(), h.to_vec())))));
+    let began = Instant::now();
+    let mut head_at = None;
+    let r = c.fetch_streaming(&req, |r, _| { assert_eq!(r.status, 200); head_at = Some(Instant::now()); true }, |_| true).unwrap();
+    assert_eq!(r.response.status, 200);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1, vec![("link".to_string(), "</a.css>; rel=preload; as=style".to_string())]);
+    assert!(seen[0].0 - began < Duration::from_millis(200));
+    assert!(head_at.unwrap() - seen[0].0 > Duration::from_millis(200));
+}
