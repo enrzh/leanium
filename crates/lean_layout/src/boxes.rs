@@ -250,6 +250,8 @@ pub struct Control {
 pub struct TableArea {
     pub y: f32,
     pub h: f32,
+    /// There are columns with boxes of their own.
+    pub columns: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -282,6 +284,8 @@ pub struct Deco {
 }
 
 /// Used borders of a box in the collapsing model: top, right, bottom, left.
+/// Those of tables are the halves that its width and height leave out, as
+/// the cells have the lines.
 #[derive(Clone, Copy, Debug)]
 pub struct CollapsedBorder {
     pub id: u32,

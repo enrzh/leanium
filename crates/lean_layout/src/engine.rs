@@ -428,11 +428,10 @@ impl<'a> Engine<'a> {
         };
         let b = self.t.b(id);
         if b.has(COLLAPSED) {
-            if let Some(c) = self.t.collapsed_border(id) {
-                e.border = c.width;
-            }
             if b.kind == Kind::Table {
-                e.padding = [0.0; 4];
+                e = Edges::default();
+            } else if let Some(c) = self.t.collapsed_border(id) {
+                e.border = c.width;
             }
         }
         if matches!(b.kind, Kind::Row | Kind::RowGroup) {
@@ -486,7 +485,9 @@ impl<'a> Engine<'a> {
             Dim::Auto | Dim::None => None,
             Dim::Length(_) => self.length(s, basis).map(|v| {
                 let bars = crate::finish::gutter(self.t, id, self.st(id));
-                Self::border_box(self.st(id), v, e.x(), bars[1] + bars[3])
+                let halves = self.outer_halves(id);
+                let edges = e.x() + halves[1] + halves[3];
+                Self::border_box(self.st(id), v, edges, bars[1] + bars[3])
             }),
             Dim::MinContent => Some(self.content_sizes(id).0),
             Dim::MaxContent => Some(self.content_sizes(id).1),
@@ -495,6 +496,16 @@ impl<'a> Engine<'a> {
                 Some(max.min(avail.max(min)))
             }
             Dim::Stretch => Some(avail.max(e.x())),
+        }
+    }
+
+    /// What a table in the collapsing model has around its content: half of
+    /// its outer borders (CSS 2.2 section 17.6.2).
+    fn outer_halves(&self, id: u32) -> [f32; 4] {
+        let b = self.t.b(id);
+        match b.kind == Kind::Table && b.has(COLLAPSED) {
+            true => self.t.collapsed_border(id).map_or([0.0; 4], |c| c.width),
+            false => [0.0; 4],
         }
     }
 
@@ -560,10 +571,11 @@ impl<'a> Engine<'a> {
             _ => basis,
         };
         let bars = crate::finish::gutter(self.t, id, st);
+        let halves = self.outer_halves(id);
         let v = |s| {
             self.length(s, basis).map(|v| match whole {
                 true => v.max(e.y()),
-                false => Self::border_box(st, v, e.y(), bars[0] + bars[2]),
+                false => Self::border_box(st, v, e.y() + halves[0] + halves[2], bars[0] + bars[2]),
             })
         };
         let max = v(&l.max_height).unwrap_or(f32::INFINITY);

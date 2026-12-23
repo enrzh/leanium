@@ -293,7 +293,7 @@ impl Painter<'_> {
 
     /// Whether most boxes of this style have nothing to paint themselves.
     #[inline]
-    fn is_blank(&mut self, style: u32) -> bool {
+    pub fn is_blank(&mut self, style: u32) -> bool {
         match self.blank.get(style as usize) {
             Some(Some(known)) => *known,
             Some(None) => {

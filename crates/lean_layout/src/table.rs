@@ -38,6 +38,9 @@ struct Column {
     /// A width in px was given.
     fixed: bool,
     percent: f32,
+    /// Padding and borders that the percentage does not count, for the fixed
+    /// layout.
+    edges: f32,
 }
 
 /// The slots of a table. Computed once per table.
@@ -50,6 +53,8 @@ pub struct Grid {
     captions: Vec<u32>,
     /// Boxes of `<col>`, with their first column and span.
     cols: Vec<(u32, u32, u32)>,
+    /// The same for `<colgroup>`.
+    col_groups: Vec<(u32, u32, u32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -95,11 +100,16 @@ impl Engine<'_> {
                 Kind::Row => groups[1].push(c),
                 Kind::Column => add_column(&mut g, c, self.t.span(c), &mut column),
                 Kind::ColumnGroup => {
+                    let at = column;
                     if b.first == NONE {
                         add_column(&mut g, c, self.t.span(c), &mut column);
+                        g.cols.pop();
                     }
                     for k in self.t.children(c) {
                         add_column(&mut g, k, self.t.span(k), &mut column);
+                    }
+                    if at < MAX_COLUMNS {
+                        g.col_groups.push((c, at, column - at));
                     }
                 }
                 _ => {}
@@ -184,7 +194,8 @@ impl Engine<'_> {
         let mut g = self.slots(id);
         let (gap, _) = self.spacing(id);
         let fixed = self.is_fixed(id);
-        for &(c, at, span) in &g.cols {
+        let empty = |c: &&(u32, u32, u32)| self.t.b(c.0).first == NONE;
+        for &(c, at, span) in g.cols.iter().chain(g.col_groups.iter().filter(empty)) {
             let w = &self.st(c).layout.width;
             let end = ((at + span) as usize).min(g.columns.len());
             for k in g.columns.get_mut(at as usize..end).unwrap_or_default() {
@@ -206,6 +217,7 @@ impl Engine<'_> {
             k.max = k.max.max(s.max);
             k.fixed |= s.fixed;
             k.percent = k.percent.max(s.percent);
+            k.edges = k.edges.max(s.edges);
         }
         wide.sort_by_key(|&i| g.cells[i].cols);
         for i in wide {
@@ -215,6 +227,10 @@ impl Engine<'_> {
             span_over(cols, s, gap * (c.cols - 1) as f32);
         }
         for k in &mut g.columns {
+            if fixed {
+                // What is inside does not matter (CSS 2.2 section 17.5.2.1).
+                k.min = if k.fixed && k.percent == 0.0 { k.max } else { 0.0 };
+            }
             k.max = k.max.max(k.min);
         }
         let g = Rc::new(g);
@@ -247,6 +263,9 @@ impl Engine<'_> {
         match &l.width {
             Dim::Length(v) if v.has_percent() => {
                 k.percent = finite(v.resolve(1.0)).clamp(0.0, 1.0);
+                if l.box_sizing == lean_style::BoxSizing::ContentBox {
+                    k.edges = e.x();
+                }
             }
             s => {
                 if let Some(w) = self.width_value(id, s, None, 0.0, &e) {
@@ -299,13 +318,43 @@ impl Engine<'_> {
         self.clamp_width(id, w, Some(basis), avail, e).max(min)
     }
 
+    /// Columns end in the middle of the lines between them, but here each line
+    /// belongs to the column in front of it. Moves the ends of the columns
+    /// that share the rest of a fixed layout accordingly.
+    fn share_lines(&self, g: &Grid, widths: &mut [f32]) {
+        let mut lines = vec![0.0f32; widths.len() + 1];
+        for c in g.cells.iter().take_while(|c| c.row == 0) {
+            let Some(b) = self.t.collapsed_border(c.id) else {
+                continue;
+            };
+            lines[(c.col + c.cols) as usize] = b.width[1];
+            if c.col == 0 {
+                lines[0] = -b.width[3];
+            }
+        }
+        let shares = |k: &Column| !k.fixed && k.percent == 0.0;
+        let n = g.columns.iter().filter(|k| shares(k)).count().max(1) as f32;
+        let more = |i: usize| (lines[i + 1] - lines[i]) / 2.0;
+        let columns = || (0..widths.len()).filter(|i| shares(&g.columns[*i]));
+        let mean = columns().map(more).sum::<f32>() / n;
+        let all: Vec<(usize, f32)> = columns().map(|i| (i, more(i) - mean)).collect();
+        if all.iter().all(|(i, d)| widths[*i] + d >= 0.0) {
+            for (i, d) in all {
+                widths[i] += d;
+            }
+        }
+    }
+
     pub fn layout_table(&mut self, id: u32, w: f32, h: Option<f32>, e: &Edges, full: bool) -> Laid {
         let g = self.grid(id);
         let (gx, gy) = self.spacing(id);
         let n = g.columns.len();
         let gaps = if n == 0 { 0.0 } else { gx * (n + 1) as f32 };
         let inner = (w - e.x() - gaps).max(0.0);
-        let widths = distribute(&g.columns, inner, self.is_fixed(id));
+        let mut widths = distribute(&g.columns, inner, self.is_fixed(id));
+        if self.is_fixed(id) && self.collapses(id) {
+            self.share_lines(&g, &mut widths);
+        }
         // Left edge of every column, and one more.
         let mut xs = Vec::with_capacity(n + 1);
         let mut x = e.left() + gx;
@@ -465,7 +514,8 @@ impl Engine<'_> {
                 _ => l.first.map_or(0.0, |v| bases[r] - v),
             };
             // Less is rounding, which must not decide about percentages.
-            if self.t.b(c.id).has(PCT_H) && ch > l.h + 0.01 {
+            let given = matches!(self.st(c.id).layout.height, Dim::Length(_));
+            if self.t.b(c.id).has(PCT_H) && (given || ch > l.h + 0.01) {
                 let l = self.layout_root(c.id, cw, Some(ch), Cb { w: cw, h: Some(ch) }, full);
                 let dy = match self.st(c.id).layout.vertical_align {
                     VerticalAlign::Middle => (ch - l.content) / 2.0,
@@ -494,7 +544,34 @@ impl Engine<'_> {
         let area = TableArea {
             y: area_y,
             h: bottom - area_y,
+            columns: !(g.cols.is_empty() && g.col_groups.is_empty()),
         };
+        if area.columns && full {
+            let last = ys.last().copied().unwrap_or(y) - gy;
+            let (top, h) = ys.first().map_or((y, 0.0), |t| (*t, (last - t).max(0.0)));
+            let reach = |at: u32, span: u32| {
+                let a = xs[(at as usize).min(n)];
+                let z = (xs[((at + span) as usize).min(n)] - gx).max(a);
+                (if rtl { w - z } else { a }, z - a)
+            };
+            for &(c, at, span) in &g.col_groups {
+                let (x, cw) = reach(at, span);
+                self.set_size(c, cw, h);
+                let b = self.t.m(c);
+                (b.x, b.y) = (x, top);
+            }
+            for &(c, at, span) in &g.cols {
+                let (x, cw) = reach(at, span);
+                self.set_size(c, cw, h);
+                let group = self.t.b(c).parent;
+                let from = match self.t.b(group).kind {
+                    Kind::ColumnGroup => (self.t.b(group).x, top),
+                    _ => (0.0, 0.0),
+                };
+                let b = self.t.m(c);
+                (b.x, b.y) = (x - from.0, top - from.1);
+            }
+        }
         let aux = self.t.b(id).aux;
         match self.t.tables.get_mut(aux as usize) {
             Some(t) => *t = area,
@@ -544,6 +621,20 @@ impl Engine<'_> {
             if rows.saturating_mul(cols) > 4_000_000 {
                 continue;
             }
+            // The columns and groups of columns, which have borders too.
+            let mut tracks = vec![(NONE, NONE); cols];
+            for &(c, at, span) in &g.cols {
+                let end = (at.saturating_add(span) as usize).min(cols);
+                let all = tracks.get_mut(at as usize..end).unwrap_or_default();
+                all.iter_mut().for_each(|t| t.0 = c);
+            }
+            for &(c, at, span) in &g.col_groups {
+                let end = (at.saturating_add(span) as usize).min(cols);
+                let all = tracks.get_mut(at as usize..end).unwrap_or_default();
+                all.iter_mut().for_each(|t| t.1 = c);
+            }
+            // The halves of the lines around the table.
+            let mut outer = [0.0f32; 4];
             let mut at = vec![NONE; rows * cols];
             for (i, c) in g.cells.iter().enumerate() {
                 for r in c.row..c.row + c.rows {
@@ -575,9 +666,21 @@ impl Engine<'_> {
                 if let Some(n) = cell(c.row, right) {
                     meet(1, n.id, 3);
                 }
-                if right as usize >= cols {
+                let ends = right as usize >= cols;
+                if ends {
                     meet(1, row.id, 1);
                     meet(1, row.group, 1);
+                }
+                let first = tracks[c.col as usize];
+                let last = tracks[right as usize - 1];
+                let next = tracks.get(right as usize).copied().unwrap_or((NONE, NONE));
+                meet(1, last.0, 1);
+                meet(1, next.0, 3);
+                if last.1 != next.1 {
+                    meet(1, last.1, 1);
+                    meet(1, next.1, 3);
+                }
+                if ends {
                     meet(1, id, 1);
                 }
                 if let Some(n) = cell(bottom, c.col) {
@@ -594,18 +697,35 @@ impl Engine<'_> {
                     }
                     None => {
                         meet(2, end.group, 2);
+                        meet(2, first.0, 2);
+                        meet(2, first.1, 2);
                         meet(2, id, 2);
                     }
                 }
                 if c.row == 0 {
                     meet(0, row.id, 0);
                     meet(0, row.group, 0);
+                    meet(0, first.0, 0);
+                    meet(0, first.1, 0);
                     meet(0, id, 0);
                 }
                 if c.col == 0 {
                     meet(3, row.id, 3);
                     meet(3, row.group, 3);
+                    meet(3, first.0, 3);
+                    meet(3, first.1, 3);
                     meet(3, id, 3);
+                }
+                let around = [
+                    c.row == 0,
+                    ends,
+                    bottom as usize >= rows,
+                    c.col == 0,
+                ];
+                for i in 0..4 {
+                    if around[i] {
+                        outer[i] = outer[i].max(sides[i].width / 2.0);
+                    }
                 }
                 if c.row > 0 {
                     sides[0].width = 0.0;
@@ -626,7 +746,7 @@ impl Engine<'_> {
             if !g.cells.is_empty() {
                 self.t.collapsed.push(CollapsedBorder {
                     id,
-                    width: [0.0; 4],
+                    width: outer,
                     from: [(id, 0); 4],
                 });
                 self.t.m(id).flags |= COLLAPSED;
@@ -774,7 +894,7 @@ fn distribute(cols: &[Column], w: f32, fixed: bool) -> Vec<f32> {
             .iter()
             .map(|k| {
                 if k.percent > 0.0 {
-                    k.percent * w
+                    k.percent * w + k.edges
                 } else {
                     k.max
                 }
