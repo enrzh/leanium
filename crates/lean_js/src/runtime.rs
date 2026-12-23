@@ -299,6 +299,7 @@ impl JsRuntime {
         let _ = shared.heap.interrupt.set(isolate.thread_safe_handle());
         isolate.set_promise_reject_callback(ffi::promise_rejected);
         ffi::watch_heap_limit(&mut isolate, &shared);
+        ffi::watch_code(&mut isolate, &shared);
         isolate.set_modify_code_generation_from_strings_callback(policy::may_generate);
         isolate.set_allow_wasm_code_generation_callback(ffi::allow_wasm);
         // The only thread must not block, nor serve as a clock.
@@ -363,16 +364,17 @@ impl JsRuntime {
             frames::each(scope, crate::canvas::finish);
             result
         };
-        let raised = self.shared.heap.limit_raised.take();
-        let out_of_memory = self.shared.heap.out_of_memory.take();
-        if out_of_memory.is_some() {
+        let heap = &self.shared.heap;
+        if let Some(limit) = heap.out_of_memory.get().or(heap.limit_raised.take()) {
+            // Still marked as full, so that this is not taken for a script that
+            // has filled it once more.
+            entered.0.low_memory_notification();
+            ffi::reset_heap_limit(entered.0, &self.shared, limit);
+        }
+        if self.shared.heap.out_of_memory.take().is_some() {
             // The script may have ended before it noticed; the next one has
             // nothing to do with it.
             entered.0.cancel_terminate_execution();
-        }
-        if let Some(limit) = out_of_memory.or(raised) {
-            entered.0.low_memory_notification();
-            ffi::reset_heap_limit(entered.0, &self.shared, limit);
         }
         result
     }

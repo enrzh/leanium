@@ -103,6 +103,8 @@ pub(crate) struct Heap {
     pub buffer_refused: Arc<AtomicBool>,
     /// The heap limit to restore after such a false alarm.
     pub limit_raised: Cell<Option<usize>>,
+    /// Whether the machine code is about to be looked at.
+    pub code_checked: Cell<bool>,
     /// The types of events that script has listened to, and whether it could
     /// prevent something.
     pub listened: RefCell<HashMap<String, bool>>,

@@ -93,6 +93,24 @@ where
     }
 }
 
+/// A method that throws if it gets fewer arguments than `N`.
+fn needing<const N: i32>(callback: impl Native) -> impl Native {
+    move |scope: &mut v8::PinScope,
+          args: v8::FunctionCallbackArguments,
+          rv: v8::ReturnValue<v8::Value>| {
+        if args.length() < N {
+            return lacks_arguments(scope, N, args.length());
+        }
+        callback(scope, args, rv);
+    }
+}
+
+#[cold]
+fn lacks_arguments(scope: &mut v8::PinScope, needed: i32, present: i32) {
+    let message = format!("at least {needed} arguments required, but only {present} present");
+    throw_type_error(scope, &message);
+}
+
 /// Like [`guarded`], for functions that make no wrapper.
 fn in_its_document<F>(
     callback: F,
@@ -129,6 +147,19 @@ struct Quicker<'a, 's, Q>(&'a Interface<'s>, Q);
 
 impl<'s, Q: Fn(Quick) -> Option<()> + Copy> Quicker<'_, 's, Q> {
     fn function(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        slow: impl Native,
+        length: i32,
+    ) -> v8::Local<'s, v8::FunctionTemplate> {
+        match length {
+            0 => self.raw(scope, slow, length),
+            1 => self.raw(scope, needing::<1>(slow), length),
+            _ => self.raw(scope, needing::<2>(slow), length),
+        }
+    }
+
+    fn raw(
         &self,
         scope: &v8::PinScope<'s, '_, ()>,
         slow: impl Native,
@@ -264,9 +295,11 @@ impl<'s> Interface<'s> {
         callback: impl Native,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
-        let callback = guarded(callback);
-        snapshot::record_function(callback);
-        self.build(scope, v8::FunctionTemplate::builder(callback), length)
+        match length {
+            0 => self.made(scope, guarded(callback), length),
+            1 => self.made(scope, guarded(needing::<1>(callback)), length),
+            _ => self.made(scope, guarded(needing::<2>(callback)), length),
+        }
     }
 
     fn unguarded(
@@ -275,7 +308,19 @@ impl<'s> Interface<'s> {
         callback: impl Native,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
-        let callback = in_its_document(callback);
+        match length {
+            0 => self.made(scope, in_its_document(callback), length),
+            1 => self.made(scope, in_its_document(needing::<1>(callback)), length),
+            _ => self.made(scope, in_its_document(needing::<2>(callback)), length),
+        }
+    }
+
+    fn made(
+        &self,
+        scope: &v8::PinScope<'s, '_, ()>,
+        callback: impl Native,
+        length: i32,
+    ) -> v8::Local<'s, v8::FunctionTemplate> {
         snapshot::record_function(callback);
         self.build(scope, v8::FunctionTemplate::builder(callback), length)
     }
@@ -2404,7 +2449,7 @@ fn get_elements_by_tag_name(scope: Scope, args: Args, rv: Ret) {
 /// `byNamespace(root, namespace, name)`: `getElementsByTagNameNS`.
 fn by_namespace(scope: Scope, args: Args, rv: Ret) {
     let Some(root) = node_arg(scope, args.get(0)) else {
-        return;
+        return throw_type_error(scope, "Illegal invocation");
     };
     let (Some(namespace), Some(name)) = (to_text(scope, args.get(1)), to_text(scope, args.get(2)))
     else {
@@ -2420,8 +2465,10 @@ fn by_namespace(scope: Scope, args: Args, rv: Ret) {
 
 /// `byName(root, name)`: `getElementsByName`.
 fn by_name(scope: Scope, args: Args, rv: Ret) {
-    let (Some(root), Some(name)) = (node_arg(scope, args.get(0)), to_text(scope, args.get(1)))
-    else {
+    let Some(root) = node_arg(scope, args.get(0)) else {
+        return throw_type_error(scope, "Illegal invocation");
+    };
+    let Some(name) = to_text(scope, args.get(1)) else {
         return;
     };
     let arg = {
