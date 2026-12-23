@@ -151,7 +151,7 @@ impl Pending {
                     let (t, styles) = (&mut page.tree, &page.styles);
                     let walk = walk.get_or_insert_with(|| finish::start(t, styles, true));
                     if let Some((_, scroll)) = walk.step(t, styles, STEP.max(least)) {
-                        page.content = finish::end(t, page.viewport, &scroll);
+                        page.content = finish::end(t, styles, page.viewport, &scroll);
                         *stage = Stage::End;
                     } else if ask() {
                         return false;

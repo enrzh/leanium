@@ -29,7 +29,7 @@ macro_rules! hash_fields {
         fn feed<H: Hasher>(&self, h: &mut H) { self.hash(h) }
     })*};
 }
-hash_fields!(bool, u16, u32, i32);
+hash_fields!(bool, u8, u16, u32, i32);
 
 macro_rules! summary_fields {
     ($($t:ty),* $(,)?) => {$(impl Field for $t {

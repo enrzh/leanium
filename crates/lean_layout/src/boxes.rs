@@ -315,6 +315,10 @@ pub struct Scroller {
     pub id: u32,
     pub w: f32,
     pub h: f32,
+    /// Where the content begins: zero, or less if its lines follow each other
+    /// to the left or up.
+    pub x: f32,
+    pub y: f32,
 }
 
 /// A row of neighbouring children of a box and how far up and down their
@@ -362,6 +366,8 @@ pub struct Tree {
     pub blends: bool,
     /// There is a box with `position: sticky`.
     pub sticky: bool,
+    /// Some lines are not horizontal; see `turn.rs`.
+    pub turns: bool,
     /// Elements without a box of their own whose `::before` or `::after` has
     /// one.
     pub loose: PageVec<u32>,

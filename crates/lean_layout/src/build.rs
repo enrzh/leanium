@@ -13,7 +13,7 @@ use lean_style::{
     Align, BackgroundImage, BorderStyle, ComputedStyle, Contain, ContainerType, Content,
     ContentItem, Direction, Display, Float, LengthOrAuto, LengthPercentage, ListStylePosition,
     ListStyleType, Overflow, Position, Quotes, Rgba, Size, StyleMap, TextStyle, TextTransform,
-    TransformOp, VerticalAlign, WhiteSpace, WritingMode, ZIndex,
+    VerticalAlign, WhiteSpace, WritingMode, ZIndex,
 };
 
 use lean_paint::IntrinsicSize;
@@ -21,6 +21,7 @@ use lean_sys::PageVec;
 
 use crate::boxes::*;
 use crate::nodes::Nodes;
+use crate::turn::{inner_style, is_inner, map_style, Turn};
 use crate::{ImageResolver, ResolvedImage};
 
 /// Deepest box nesting. Elements further down are laid out as if they were
@@ -164,8 +165,10 @@ struct Frame {
     deco: u32,
     /// Has a context to close.
     ctx: bool,
-    /// The content is in a box of its own that is turned.
-    turned: bool,
+    /// So many boxes were opened to turn the content.
+    turned: u8,
+    /// How lines run in it.
+    flow: WritingMode,
     /// Counters before this one are not changed inside.
     fence: usize,
     /// Next ordinal and step, for lists.
@@ -203,8 +206,8 @@ struct Builder<'a> {
     /// Something depends on what comes before the element, or the other way
     /// around, so it cannot be built alone.
     entangled: bool,
-    /// How many of the open elements turn their content.
-    turned: usize,
+    /// How lines run around the root element.
+    flow: WritingMode,
     depth: usize,
     ctx: Vec<Ctx>,
     frames: Vec<Frame>,
@@ -240,7 +243,7 @@ impl<'a> Builder<'a> {
             numbers: None,
             texts: None,
             entangled: false,
-            turned: 0,
+            flow: WritingMode::HorizontalTb,
             depth: 0,
             ctx: Vec::new(),
             frames: Vec::new(),
@@ -281,6 +284,8 @@ pub fn build_part(
         at = b.tree.b(at).parent;
     }
     let rec = *b.tree.b(p.parent);
+    // Everything in other spaces is built with the outermost element there.
+    b.entangled = Turn::inside(&b.styles[rec.style as usize]) != Turn::None;
     b.tree.m(p.parent).first = NONE;
     let mut ctx = Ctx::new(p.parent, rec.style, rec.kind);
     ctx.mode = Mode::Block;
@@ -300,7 +305,8 @@ pub fn build_part(
         style: rec.style,
         deco,
         ctx: false,
-        turned: false,
+        turned: 0,
+        flow: WritingMode::HorizontalTb,
         fence: 0,
         list: None,
     });
@@ -331,15 +337,30 @@ pub fn build(
     // Box 0 is the initial containing block.
     let mut initial = ComputedStyle::default();
     Rc::make_mut(&mut initial.layout).display = Display::Block;
+    b.flow = principal_mode(doc, map);
+    let turned = Turn::of(b.flow) != Turn::None;
+    let mut kind = Kind::Block;
+    if turned {
+        Rc::make_mut(&mut initial.text).writing_mode = b.flow;
+        kind = Kind::Flex;
+        b.tree.turns = true;
+    }
     b.styles.push(Rc::new(initial));
     let style = b.styles.len() as u32 - 1;
-    let mut rec = BoxRec::new(Kind::Block, style, None);
+    let mut rec = BoxRec::new(kind, style, None);
     rec.flags |= BFC;
     b.tree.boxes.push(rec);
-    b.ctx.push(Ctx::new(0, style, Kind::Block));
+    b.ctx.push(Ctx::new(0, style, kind));
+    if turned {
+        let inner = b.derive(style, INNER_BOX);
+        b.open(Kind::Block, Class::Block, inner, None, BFC);
+    }
     if let Some(root) = doc.document_element() {
         b.element(root, NONE);
         b.run(0);
+    }
+    if turned {
+        b.close_ctx();
     }
     b.close_ctx();
     b.shown.odd_quotes |= !b.quotes.is_empty();
@@ -354,6 +375,18 @@ pub fn build(
         derived: b.derived,
         shown: b.shown,
     }
+}
+
+/// How lines run on the page: as in the body, or else in the root element.
+fn principal_mode(doc: &Document, map: &StyleMap) -> WritingMode {
+    let Some(root) = doc.document_element() else {
+        return WritingMode::HorizontalTb;
+    };
+    let is_body = |n: &NodeId| doc.tag(*n) == Some(a::BODY) && doc.is_html_element(*n);
+    let body = doc.children(root).find(is_body);
+    let shown = |n: NodeId| map.get(n).filter(|s| s.layout.display != Display::None);
+    let of = body.and_then(shown).or_else(|| shown(root));
+    of.map_or(WritingMode::HorizontalTb, |s| s.text.writing_mode)
 }
 
 impl Ctx {
@@ -534,7 +567,8 @@ impl<'a> Builder<'a> {
             true => self.map.get(node).map(|st| self.intern(st)),
             false => self.map.style_index(node),
         };
-        let Some(style) = found else { return };
+        let Some(raw) = found else { return };
+        let style = self.adapt(raw, false);
         let st = self.st(style);
         let display = st.layout.display;
         if display == Display::None {
@@ -567,7 +601,7 @@ impl<'a> Builder<'a> {
             if self.map.before(node).is_some() || self.map.after(node).is_some() {
                 push(&mut self.tree.loose, node.index() as u32);
             }
-            self.enter(node, style, deco, false, list);
+            self.enter(node, (style, style), deco, false, list);
             return;
         }
         if html {
@@ -583,10 +617,19 @@ impl<'a> Builder<'a> {
         // Table columns only carry sizes.
         if self.ctx.len() + self.depth >= MAX_DEPTH {
             self.entangled |= self.part;
-            self.enter(node, style, deco, false, list);
+            self.enter(node, (style, style), deco, false, list);
             return;
         }
         let kind = box_kind(&st);
+        let turned = !is_root && self.turns(raw, kind);
+        let odd = is_odd(&st) || html && matches!(tag, a::BUTTON | a::FIELDSET | a::LEGEND);
+        let (style, st) = match turned && !odd {
+            true => {
+                let style = self.adapt(raw, true);
+                (style, self.st(style))
+            }
+            false => (style, st),
+        };
         let mut flags = 0;
         if html && tag == a::BUTTON {
             flags |= BUTTON | BFC;
@@ -659,10 +702,66 @@ impl<'a> Builder<'a> {
             self.end_counters();
             return;
         }
-        let turned = kind == Kind::Block && self.turns(&st, tag, html, is_root);
+        let mut boxes = 0;
+        let mut inside = style;
         if turned {
-            let id = self.top().id;
-            let b = self.tree.m(id);
+            (boxes, inside) = self.turn(raw, odd);
+        }
+        self.enter(node, (style, inside), deco, true, list);
+        if let Some(f) = self.frames.last_mut() {
+            f.turned = boxes;
+        }
+    }
+
+    /// How lines run around what comes next.
+    fn flow(&self) -> WritingMode {
+        self.frames.last().map_or(self.flow, |f| f.flow)
+    }
+
+    /// Whether the lines of an element run in another direction than those
+    /// around it.
+    fn turns(&self, style: u32, kind: Kind) -> bool {
+        let mode = self.styles[style as usize].text.writing_mode;
+        Turn::of(mode) != Turn::of(self.flow())
+            && matches!(
+                kind,
+                Kind::Block | Kind::Flex | Kind::Grid | Kind::Table | Kind::Cell
+            )
+    }
+
+    /// The style as it is where lines run as they do here. Unless the element
+    /// turns its content, that goes for its own ones, too.
+    fn adapt(&mut self, style: u32, turns: bool) -> u32 {
+        let (flow, t) = (self.flow(), &self.styles[style as usize].text);
+        let own = t.writing_mode;
+        if own == WritingMode::HorizontalTb && flow == own {
+            return style;
+        }
+        let around = Turn::of(flow);
+        let mode = match turns || Turn::of(own) == around {
+            true => own,
+            false => flow,
+        };
+        if around == Turn::None && mode == own && t.text_shadow.is_empty() {
+            return style;
+        }
+        let i = MODES.iter().position(|m| *m == mode).unwrap_or(0) as u8;
+        self.derive(style, MAPPED + around as u8 * 8 + i)
+    }
+
+    /// Opens the box for the content of the element whose box was just opened,
+    /// with lines in its own direction. If the element's box has other things
+    /// to do (`odd`), there is one more around it. Returns how many there are,
+    /// and the style for text.
+    fn turn(&mut self, raw: u32, odd: bool) -> (u8, u32) {
+        self.tree.turns = true;
+        let style = self.adapt(raw, true);
+        let id = self.top().id;
+        let b = self.tree.m(id);
+        if odd {
+            let lead = self.derive(style, LEAD);
+            self.open(Kind::Flex, Class::Block, lead, None, BFC);
+        } else {
             b.kind = Kind::Flex;
             b.flags |= BFC;
             if let Some(c) = self.ctx.last_mut() {
@@ -670,40 +769,32 @@ impl<'a> Builder<'a> {
                 own.node = c.node;
                 *c = own;
             }
-            let inner = match st.text.writing_mode {
-                WritingMode::SidewaysLr => TURNED_LEFT,
-                _ => TURNED,
-            };
-            let inner = self.derive(style, inner);
-            self.open(Kind::Block, Class::Block, inner, None, BFC);
         }
-        // Set before the generated content, which may need it.
-        self.turned += usize::from(turned);
-        self.enter(node, style, deco, true, list);
-        if let Some(f) = self.frames.last_mut() {
-            f.turned = turned;
-        }
+        let inner = self.derive(style, INNER_BOX);
+        let kind = box_kind(&self.styles[inner as usize]);
+        self.open(kind, Class::Block, inner, None, BFC);
+        (1 + u8::from(odd), inner)
     }
 
-    /// Whether the lines of a box are turned against those around it. The
-    /// content is laid out as if they were horizontal and turned as a whole.
-    fn turns(&mut self, st: &ComputedStyle, tag: lean_dom::Atom, html: bool, root: bool) -> bool {
-        if st.text.writing_mode == WritingMode::HorizontalTb {
-            return false;
-        }
-        // The outermost one counts, which a part of the page may not have.
-        self.entangled |= self.part;
-        let odd = html && matches!(tag, a::BODY | a::BUTTON | a::FIELDSET | a::LEGEND);
-        self.turned == 0 && !root && !odd && st.layout.display != Display::ListItem
-    }
-
-    fn enter(&mut self, node: NodeId, style: u32, deco: u32, ctx: bool, list: Option<(i32, i32)>) {
+    /// `own` is the style of the element's box, `style` the one of its content.
+    fn enter(
+        &mut self,
+        node: NodeId,
+        (own, style): (u32, u32),
+        deco: u32,
+        ctx: bool,
+        list: Option<(i32, i32)>,
+    ) {
         let child = match self.nodes.flat {
             false => self.doc.first_child(node),
             true => self.first_in_flat_tree(node),
         };
         let outer = self.frames.last().map_or(0, |f| f.fence);
-        let apart = ctx && self.styles[style as usize].contains().has(Contain::STYLE);
+        let flow = match ctx {
+            true => self.styles[style as usize].text.writing_mode,
+            false => self.flow(),
+        };
+        let apart = ctx && self.styles[own as usize].contains().has(Contain::STYLE);
         self.frames.push(Frame {
             fence: if apart { self.counters.len() } else { outer },
             node,
@@ -711,7 +802,8 @@ impl<'a> Builder<'a> {
             style,
             deco,
             ctx,
-            turned: false,
+            turned: 0,
+            flow,
             list,
         });
         let map = self.map;
@@ -739,8 +831,7 @@ impl<'a> Builder<'a> {
             self.generated(node, 1, st, deco);
         }
         if let Some(f) = self.frames.pop() {
-            if f.turned {
-                self.turned -= 1;
+            for _ in 0..f.turned {
                 self.close_ctx();
             }
             if f.ctx {
@@ -921,7 +1012,21 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Pictures are not turned, but what is their width here is the height.
+    fn along(&self, r: Replaced) -> Replaced {
+        if Turn::of(self.flow()) == Turn::None {
+            return r;
+        }
+        Replaced {
+            w: r.h,
+            h: r.w,
+            ratio: r.ratio.map(|q| 1.0 / q),
+            ..r
+        }
+    }
+
     fn replaced(&mut self, node: NodeId, style: u32, class: Class, r: Replaced) {
+        let r = self.along(r);
         let i = push(&mut self.tree.replaced, r);
         self.leaf(Kind::Replaced, i, node, style, class);
     }
@@ -1534,13 +1639,26 @@ impl<'a> Builder<'a> {
         if st.layout.display == Display::None {
             return;
         }
-        let style = self.intern(st);
+        let raw = self.intern(st);
         self.count(node, st);
         let boxed = st.layout.display != Display::Contents && self.ctx.len() < MAX_DEPTH;
+        let turned = boxed && self.turns(raw, box_kind(st));
+        let odd = is_odd(st);
+        let mut style = self.adapt(raw, turned && !odd);
+        let flow = self.flow();
+        let mut boxes = 0;
         if boxed {
-            self.open(box_kind(st), class_of(st), style, None, 0);
+            let st = self.st(style);
+            self.open(box_kind(&st), class_of(&st), style, None, 0);
             if st.layout.display == Display::ListItem {
                 self.marker(node, None, style, deco);
+            }
+            if turned {
+                (boxes, style) = self.turn(raw, odd);
+                let flow = self.styles[style as usize].text.writing_mode;
+                if let Some(f) = self.frames.last_mut() {
+                    f.flow = flow;
+                }
             }
         }
         self.place = (place_of(node, which), 0);
@@ -1556,6 +1674,7 @@ impl<'a> Builder<'a> {
                         video: false,
                         alt: (0, 0),
                     };
+                    let r = self.along(r);
                     let aux = push(&mut self.tree.replaced, r);
                     let inline = self.derive(style, INLINE);
                     let mut rec = BoxRec::new(Kind::Replaced, inline, None);
@@ -1567,7 +1686,10 @@ impl<'a> Builder<'a> {
                 self.text(&t, style, deco, None);
             }
         }
-        if boxed {
+        if let Some(f) = self.frames.last_mut() {
+            f.flow = flow;
+        }
+        for _ in 0..boxes + u8::from(boxed) {
             self.close_ctx();
         }
     }
@@ -1781,7 +1903,13 @@ impl<'a> Builder<'a> {
             .as_ref()
             .and_then(|u| self.images.url_image(u));
         let content = own.map(|st| st.rare.content.clone());
-        let ink = own.map_or(style, |st| self.intern(st));
+        let ink = match own {
+            Some(st) => {
+                let ink = self.intern(st);
+                self.adapt(ink, false)
+            }
+            None => style,
+        };
         let mut text = None;
         let variant = match &t.list_style_type {
             ListStyleType::DisclosureOpen => Some(OPENED),
@@ -1809,7 +1937,11 @@ impl<'a> Builder<'a> {
             text = Some(s);
             MarkerKind::Disc
         } else if let (Some(i), false) = (image, inside) {
-            MarkerKind::Image(i.id, i.size.width, i.size.height)
+            let (w, h) = (i.size.width, i.size.height);
+            match Turn::of(self.flow()) {
+                Turn::None => MarkerKind::Image(i.id, w, h),
+                _ => MarkerKind::Image(i.id, h, w),
+            }
         } else {
             match &t.list_style_type {
                 ListStyleType::None => return,
@@ -1929,21 +2061,41 @@ const GRAY: u8 = 5;
 /// The triangle of a closed and of an open `<summary>`.
 const CLOSED: u8 = 6;
 const OPENED: u8 = 7;
-/// Content with vertical lines, turned to the right or to the left.
-const TURNED: u8 = 8;
-const TURNED_LEFT: u8 = 9;
+/// See `turn::inner_style`: the box with turned content, and one around it.
+const INNER_BOX: u8 = 8;
+const LEAD: u8 = 9;
 /// Markers that are a part of the line.
 const DISC: u8 = 10;
 const CIRCLE: u8 = 11;
 const SQUARE: u8 = 12;
+/// The style itself, see `turn::map_style`; plus 8 times the space around it
+/// and the number of its mode.
+const MAPPED: u8 = 16;
+const MODES: [WritingMode; 5] = [
+    WritingMode::HorizontalTb,
+    WritingMode::VerticalRl,
+    WritingMode::VerticalLr,
+    WritingMode::SidewaysRl,
+    WritingMode::SidewaysLr,
+];
 
-/// The box with the content of one whose lines are turned; see `turns`.
+/// The box around one whose lines run in another direction; see `turn`.
+#[inline]
 pub fn turned_content(b: &BoxRec, styles: &[Rc<ComputedStyle>]) -> bool {
     b.kind == Kind::Flex && {
         let st = &styles[b.style as usize];
-        st.text.writing_mode != WritingMode::HorizontalTb
-            && !matches!(st.layout.display, Display::Flex | Display::InlineFlex)
+        (st.text.writing_mode != WritingMode::HorizontalTb || st.layout.turn != 0)
+            && !is_inner(st)
+            && Turn::inside(st) != Turn::around(st)
     }
+}
+
+/// Whether a box has other things to do than to turn its content.
+fn is_odd(st: &ComputedStyle) -> bool {
+    matches!(
+        st.layout.display,
+        Display::ListItem | Display::TableCell | Display::TableCaption
+    )
 }
 
 pub fn box_kind(st: &ComputedStyle) -> Kind {
@@ -2304,6 +2456,22 @@ pub fn derive(
         return i;
     }
     let parent = &styles[style as usize];
+    let special = match variant {
+        INNER_BOX => Some(inner_style(parent, false)),
+        LEAD => Some(inner_style(parent, true)),
+        MAPPED.. => Some(map_style(
+            parent,
+            Turn::from_bits((variant - MAPPED) / 8),
+            MODES[usize::from(variant % 8).min(4)],
+        )),
+        _ => None,
+    };
+    if let Some(st) = special {
+        let i = push_style(styles, Rc::new(st));
+        derived.insert((style, variant), i);
+        return i;
+    }
+    let inside = Turn::inside(parent);
     let mut st = parent.anonymous_child(match variant {
         CLOSED | OPENED | DISC | CIRCLE | SQUARE => Display::InlineBlock,
         TABLE => Display::Table,
@@ -2315,9 +2483,8 @@ pub fn derive(
     if variant == GRAY {
         Rc::make_mut(&mut st.text).color = Rgba::rgb(117, 117, 117);
     }
-    if matches!(variant, TURNED | TURNED_LEFT) {
-        let angle = if variant == TURNED { 90.0 } else { -90.0 };
-        Rc::make_mut(&mut st.rare).rotate = vec![TransformOp::Rotate(angle)].into();
+    if inside != Turn::None {
+        Rc::make_mut(&mut st.layout).turn = inside as u8;
     }
     if matches!(variant, CLOSED | OPENED) {
         triangle(&mut st, variant == OPENED);

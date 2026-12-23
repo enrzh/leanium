@@ -11,6 +11,7 @@ use lean_style::{ComputedStyle, FontStyle, FontSynthesis, FontVariantCaps, LineH
 use lean_sys::PageVec;
 
 use crate::boxes::NONE;
+use crate::turn::Letters;
 use crate::words::{Joins, Words};
 
 /// Bytes of shaped text kept while laying out and painting.
@@ -34,6 +35,11 @@ pub struct FontInfo {
     pub word_spacing: f32,
     /// Lowercase letters are shown as small capitals.
     pub small_caps: bool,
+    pub letters: Letters,
+    /// Where some letters stand upright, lines are aligned at the middle of the
+    /// letters, and all of the above is about that. This is how far the
+    /// baseline of the font is below.
+    pub drop: f32,
 }
 
 /// Size of small capitals.
@@ -48,7 +54,7 @@ impl FontInfo {
         let i = self;
         let f = f32::to_bits;
         [
-            i.request | u32::from(i.small_caps) << 31,
+            i.request | u32::from(i.small_caps) << 31 | (i.letters as u32) << 29,
             f(i.size),
             f(i.ascent),
             f(i.descent),
@@ -210,6 +216,14 @@ impl TextCache {
         self.infos[i as usize]
     }
 
+    pub fn of(&self, info: u32) -> FontInfo {
+        self.infos[info as usize]
+    }
+
+    pub fn letters(&self, info: u32) -> Letters {
+        self.infos[info as usize].letters
+    }
+
     fn measure(&mut self, t: &TextStyle, fonts: &FontContext) -> FontInfo {
         let request = request(t);
         let size = if t.font_size.is_finite() {
@@ -239,6 +253,12 @@ impl TextCache {
         } else {
             content
         };
+        let letters = Letters::of(t.writing_mode, t.text_orientation);
+        let (mut descent, mut drop) = (descent, 0.0);
+        if letters != Letters::Along {
+            drop = ascent - content / 2.0;
+            (ascent, descent) = (content / 2.0, content / 2.0);
+        }
         let above = ascent + ((line - content) / 2.0).floor();
         let space = fonts
             .shape(" ", &request, size)
@@ -256,16 +276,23 @@ impl TextCache {
             descent,
             above,
             below: line - above,
-            x_height: if m.x_height > 0.0 {
+            x_height: if letters != Letters::Along {
+                0.0
+            } else if m.x_height > 0.0 {
                 m.x_height
             } else {
                 size / 2.0
             },
-            space: space + t.word_spacing,
+            space: match letters {
+                Letters::Upright => content,
+                _ => space,
+            } + t.word_spacing,
             letter_spacing: t.letter_spacing,
             word_spacing: t.word_spacing,
             small_caps: t.font_variant_caps == FontVariantCaps::SmallCaps
                 && t.font_synthesis_small_caps == FontSynthesis::Auto,
+            letters,
+            drop,
         }
     }
 
@@ -278,6 +305,87 @@ impl TextCache {
         fonts: &FontContext,
     ) -> Vec<ShapedRun> {
         let i = &self.infos[info as usize];
+        let upright = i.letters == Letters::Upright;
+        if upright || i.letters != Letters::Along && text.chars().any(|c| i.letters.stands(c)) {
+            return self.standing(i, rtl, text, fonts);
+        }
+        self.shape_plain(i, rtl, text, fonts)
+    }
+
+    /// Shapes text with upright letters: each is a run of its own, whose glyphs
+    /// are placed around its middle.
+    fn standing(
+        &self,
+        i: &FontInfo,
+        rtl: bool,
+        text: &str,
+        fonts: &FontContext,
+    ) -> Vec<ShapedRun> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while let Some(c) = text[at..].chars().next() {
+            let rest = &text[at..];
+            if !i.letters.stands(c) {
+                let end = rest.find(|c| i.letters.stands(c)).unwrap_or(rest.len());
+                for mut r in self.shape_plain(i, rtl, &rest[..end], fonts) {
+                    for g in &mut r.glyphs {
+                        g.cluster += at as u32;
+                        if i.letters == Letters::Upright {
+                            r.advance += i.ascent + i.descent - g.x_advance;
+                            g.x_advance = i.ascent + i.descent;
+                        }
+                    }
+                    r.text_range = r.text_range.start + at..r.text_range.end + at;
+                    out.push(r);
+                }
+                at += end;
+                continue;
+            }
+            // What follows may belong to it.
+            let (mut end, mut joined) = (c.len_utf8(), false);
+            for c in rest[end..].chars() {
+                let mark = matches!(c as u32,
+                    0x300..=0x36F | 0x200D | 0x3099 | 0x309A | 0xFE00..=0xFE0F | 0x1F3FB..=0x1F3FF);
+                if !mark && !joined {
+                    break;
+                }
+                joined = c == '\u{200D}';
+                end += c.len_utf8();
+            }
+            let high = match Letters::Mixed.stands(c) {
+                true => i.size,
+                false => i.ascent + i.descent,
+            };
+            let plain = FontInfo {
+                letter_spacing: 0.0,
+                ..*i
+            };
+            let runs = self.shape_plain(&plain, false, &rest[..end], fonts);
+            let wide: f32 = runs.iter().map(|r| r.advance).sum();
+            let (mut pen, mut room) = (-wide / 2.0, high + i.letter_spacing);
+            for mut r in runs {
+                r.advance = room;
+                for g in &mut r.glyphs {
+                    g.x_offset += pen;
+                    pen += g.x_advance;
+                    g.x_advance = std::mem::take(&mut room);
+                    g.cluster = at as u32;
+                }
+                r.text_range = at..at + end;
+                out.push(r);
+            }
+            at += end;
+        }
+        out
+    }
+
+    fn shape_plain(
+        &self,
+        i: &FontInfo,
+        rtl: bool,
+        text: &str,
+        fonts: &FontContext,
+    ) -> Vec<ShapedRun> {
         if i.small_caps && text.chars().any(char::is_lowercase) {
             return self.small_caps(i, rtl, text, fonts);
         }

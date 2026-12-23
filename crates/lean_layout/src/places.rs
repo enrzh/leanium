@@ -5,7 +5,8 @@ use lean_paint::{Affine, FontContext, Rect};
 use lean_style::{Display, Float, Position, StyleMap};
 
 use crate::boxes::{self, Kind, NONE};
-use crate::finish::transform;
+use crate::finish::page_transform;
+use crate::turn::{is_inner, Turn};
 use crate::{paint, LayoutResult, Size, View};
 
 /// So many elements are looked for among all boxes before that is prepared.
@@ -78,11 +79,7 @@ impl LayoutResult {
     }
 
     fn around(&self, boxes: impl Iterator<Item = u32>) -> Option<Rect> {
-        let rect = |id: u32| {
-            let (b, (x, y)) = (self.tree.b(id), self.tree.offset_to(id, NONE));
-            Rect::new(x, y, b.w, b.h)
-        };
-        boxes.map(rect).reduce(join)
+        boxes.map(|id| self.page_rect(id)).reduce(join)
     }
 
     /// The border box of an element in page coordinates; for an element split
@@ -145,11 +142,10 @@ impl LayoutResult {
             if b.parent == NONE {
                 continue;
             }
-            let (_, y) = self.tree.offset_to(id, NONE);
-            let (left, _) = self.tree.offset_to(b.parent, NONE);
+            let (_, y) = self.tree.offset_to(id, b.parent);
             let e = painter.edges(b.parent);
             let width = (self.tree.b(b.parent).w - e.x()).max(0.0);
-            let r = Rect::new(left + e.left(), y, width, b.h);
+            let r = self.on_page(b.parent, Rect::new(e.left(), y, width, b.h), false);
             out = Some(out.map_or(r, |o| join(o, r)));
         }
         out
@@ -167,8 +163,13 @@ impl LayoutResult {
         let view = View::of(Rect::new(0.0, 0.0, 0.0, 0.0));
         let e = paint::painter(self, fonts, &view, None).edges(id);
         let b = self.tree.b(id);
+        let turn = Turn::around(&self.styles[b.style as usize]);
+        let e = turn.page_edges(&e);
         Some(ElementBox {
-            size: Size::new(b.w, b.h),
+            size: match turn {
+                Turn::None => Size::new(b.w, b.h),
+                _ => Size::new(b.h, b.w),
+            },
             border: e.border,
             padding: e.padding,
             is_inline: b.kind == Kind::Inline,
@@ -187,9 +188,8 @@ impl LayoutResult {
         while at != NONE {
             let b = self.tree.b(at);
             let st = &self.styles[b.style as usize];
-            if st.is_transformed() && b.kind != Kind::Inline {
-                let (x, y) = self.tree.offset_to(at, NONE);
-                all = transform(st, Rect::new(x, y, b.w, b.h)).concat(&all);
+            if st.is_transformed() && b.kind != Kind::Inline && !is_inner(st) {
+                all = page_transform(st, self.page_rect(at)).concat(&all);
                 turned = true;
             }
             at = b.parent;

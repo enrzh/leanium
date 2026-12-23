@@ -15,6 +15,7 @@ use crate::build::collapses;
 use crate::finish::scrolls;
 use crate::nodes::Nodes;
 use crate::paint::{run, Painter};
+use crate::turn::{is_inner, Turn};
 use crate::{LayoutResult, Size, View};
 
 /// What [`LayoutResult::hit_test`] found.
@@ -57,6 +58,9 @@ pub struct ScrollBox {
     /// Size of the content, at least that of `rect`.
     pub content: Size,
     /// The current offset.
+    /// Where lines follow each other to the left (`vertical-rl`), what is seen
+    /// first is on the right, and `x` goes from there to negative values; the
+    /// same for `y` where they go up.
     pub offset: Point,
     /// The user can scroll sideways and there is something to scroll to.
     pub scroll_x: bool,
@@ -419,7 +423,6 @@ impl LayoutResult {
         let Some(ifc) = t.ifcs.get(t.b(block).aux as usize) else {
             return;
         };
-        let corner = self.shown_at(block);
         for l in t
             .lines
             .get(ifc.line_start as usize..ifc.line_end as usize)
@@ -437,28 +440,10 @@ impl LayoutResult {
                 };
                 let (x, y) = (side(first), side(end));
                 let (left, right) = (x.min(y), x.max(y));
-                out.push(Rect::new(
-                    corner.x + f.x + left,
-                    corner.y + l.y,
-                    right - left,
-                    l.h,
-                ));
+                let own = Rect::new(f.x + left, l.y, right - left, l.h);
+                out.push(self.on_page(block, own, true));
             }
         }
-    }
-
-    /// The corner of a box in the page, with everything around it scrolled.
-    fn shown_at(&self, id: u32) -> Point {
-        let t = &self.tree;
-        let (x, y) = t.offset_to(id, NONE);
-        let mut out = Point::new(x, y);
-        let mut p = t.b(id).parent;
-        while p != NONE && !self.scrolled.is_empty() {
-            let s = self.scroll_of(p);
-            (out.x, out.y) = (out.x - s.x, out.y - s.y);
-            p = t.b(p).parent;
-        }
-        out
     }
 
     // ----- scrolling -----
@@ -482,7 +467,8 @@ impl LayoutResult {
         )
     }
 
-    /// How far a box is scrolled, within what it has.
+    /// How far a box is scrolled, within what it has, along and across the
+    /// lines around it.
     pub(crate) fn scroll_of(&self, id: u32) -> Point {
         let node = self.tree.b(id).node;
         let none = Point::new(0.0, 0.0);
@@ -493,10 +479,49 @@ impl LayoutResult {
             return none;
         };
         let port = self.port(id);
+        let want = self.turn_around(id).back().apply(*want);
         Point::new(
-            want.x.min(s.w - port.width).max(0.0),
-            want.y.min(s.h - port.height).max(0.0),
+            want.x.min(s.w - port.width).max(s.x),
+            want.y.min(s.h - port.height).max(s.y),
         )
+    }
+
+    fn turn_around(&self, id: u32) -> Turn {
+        Turn::around(&self.styles[self.tree.b(id).style as usize])
+    }
+
+    /// Where a part of a box is in the page: `r` is relative to its corner.
+    /// Only the transforms that vertical lines are made of count. With
+    /// `scrolled`, everything around the box is scrolled as it is.
+    pub(crate) fn on_page(&self, id: u32, r: Rect, scrolled: bool) -> Rect {
+        let t = &self.tree;
+        let scrolled = scrolled && !self.scrolled.is_empty();
+        if !t.turns && !scrolled {
+            let (x, y) = t.offset_to(id, NONE);
+            return Rect::new(r.x + x, r.y + y, r.width, r.height);
+        }
+        let (mut r, mut at) = (r, id);
+        while at != NONE {
+            let b = t.b(at);
+            let st = &self.styles[b.style as usize];
+            if is_inner(st) {
+                let own = Rect::new(0.0, 0.0, b.w, b.h);
+                r = crate::finish::page_transform(st, own).map_rect(&r);
+            }
+            (r.x, r.y) = (r.x + b.x, r.y + b.y);
+            at = t.frame_of(at);
+            if scrolled && at != NONE {
+                let s = self.scroll_of(at);
+                (r.x, r.y) = (r.x - s.x, r.y - s.y);
+            }
+        }
+        r
+    }
+
+    /// Where a box is in the page, see [`on_page`](Self::on_page).
+    pub(crate) fn page_rect(&self, id: u32) -> Rect {
+        let b = self.tree.b(id);
+        self.on_page(id, Rect::new(0.0, 0.0, b.w, b.h), false)
     }
 
     fn scroll_box(&self, id: u32) -> Option<ScrollBox> {
@@ -505,16 +530,26 @@ impl LayoutResult {
         let node = NodeId::from_index(b.node as usize).filter(|_| b.node != 0)?;
         let st = &self.styles[b.style as usize];
         let port = self.port(id);
-        let (x, y) = self.tree.offset_to(id, NONE);
         // One visible side of two becomes `auto`.
         let user = |o: Overflow| scrolls(st) && !matches!(o, Overflow::Hidden | Overflow::Clip);
+        let (w, h) = (s.w - s.x, s.h - s.y);
+        let mut content = Size::new(w, h);
+        let mut moves = (
+            user(st.layout.overflow_x) && w > port.width + 0.5,
+            user(st.layout.overflow_y) && h > port.height + 0.5,
+        );
+        let turn = self.turn_around(id);
+        if turn != Turn::None {
+            content = Size::new(h, w);
+            moves = (moves.1, moves.0);
+        }
         Some(ScrollBox {
             node,
-            rect: Rect::new(x + port.x, y + port.y, port.width, port.height),
-            content: Size::new(s.w, s.h),
-            offset: self.scroll_of(id),
-            scroll_x: user(st.layout.overflow_x) && s.w > port.width + 0.5,
-            scroll_y: user(st.layout.overflow_y) && s.h > port.height + 0.5,
+            rect: self.on_page(id, port, false),
+            content,
+            offset: turn.matrix().apply(self.scroll_of(id)),
+            scroll_x: moves.0,
+            scroll_y: moves.1,
         })
     }
 
@@ -537,7 +572,7 @@ impl LayoutResult {
             return Point::new(0.0, 0.0);
         };
         self.scrolled.insert(index, offset);
-        let now = self.scroll_of(id);
+        let now = self.turn_around(id).matrix().apply(self.scroll_of(id));
         if now == Point::new(0.0, 0.0) {
             self.scrolled.remove(&index);
         } else {

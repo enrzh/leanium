@@ -65,14 +65,14 @@ pub struct Laid {
 /// What the inside of a box depends on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Key {
-    w: f32,
-    h: Option<f32>,
-    min_h: f32,
-    max_h: f32,
+    pub w: f32,
+    pub h: Option<f32>,
+    pub min_h: f32,
+    pub max_h: f32,
     /// Basis of percentage padding, if there is any.
     basis: f32,
     /// What percentage heights inside refer to if `h` does not say.
-    through: Option<f32>,
+    pub through: Option<f32>,
 }
 
 /// The latest results for a box, at most [`MEMOS`].
@@ -511,7 +511,8 @@ impl<'a> Engine<'a> {
         let b = self.t.b(id);
         matches!(b.kind, Kind::Table | Kind::Replaced | Kind::Control)
             || b.has(BUTTON | FLOAT | ABS | ATOMIC)
-            || crate::build::turned_content(b, self.styles)
+            || self.crosses(id)
+            || self.holds_crossing(id)
     }
 
     /// Used border box width; `avail` is the containing block's width without
@@ -543,12 +544,18 @@ impl<'a> Engine<'a> {
         let l = &st.layout;
         // Cells count their edges in quirks mode.
         let whole = self.full_quirks && self.t.b(id).kind == Kind::Cell;
-        let v = |s| {
+        let v = |s: &_, basis| {
             self.length(s, basis).map(|v| match whole {
                 true => v.max(e.y()),
                 false => Self::border_box(st, v, e.y()),
             })
         };
+        // Lines that cross those outside of it can be as long as the window.
+        let basis = match basis {
+            None if self.crosses(id) => Some(self.window(id).1),
+            _ => basis,
+        };
+        let v = |s| v(s, basis);
         let max = v(&l.max_height).unwrap_or(f32::INFINITY);
         let min = v(&l.min_height).unwrap_or(0.0).max(e.y());
         let mut h = v(&l.height);
@@ -583,7 +590,7 @@ impl<'a> Engine<'a> {
             return None;
         }
         Some(match self.room_in_viewport(id) {
-            Some(h) => (h - self.edges(id, self.viewport.width).y()).max(0.0),
+            Some(h) => (h - self.edges(id, self.window(id).0).y()).max(0.0),
             None => around?,
         })
     }
@@ -598,12 +605,12 @@ impl<'a> Engine<'a> {
             let b = self.t.b(id);
             b.kind == Kind::Block && b.in_flow() && self.st(id).layout.height == Dim::Auto
         };
-        let w = self.viewport.width;
+        let w = self.window(root).0;
         let outer = |id: u32| {
             let m = self.margins(id, w);
             m[0] + m[2]
         };
-        let mut h = self.viewport.height - outer(root);
+        let mut h = self.window(root).1 - outer(root);
         if !open(root) || !open(id) {
             return None;
         }
@@ -921,6 +928,11 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        if self.crosses(id) {
+            if let Some(w) = self.turned_width(id, cb.h, None, e) {
+                return self.clamp_width(id, w, Some(cb.w), avail, e);
+            }
+        }
         self.fit_width(id, cb.w, avail, e)
     }
 
@@ -974,6 +986,7 @@ impl<'a> Engine<'a> {
         let relative = [p.top, p.right, p.bottom, p.left]
             .iter()
             .any(|v| v.has_percent());
+        let turned = crate::build::turned_content(&b, self.styles);
         let key = Key {
             w,
             h: def.filter(|_| sensitive),
@@ -985,11 +998,15 @@ impl<'a> Engine<'a> {
             },
             basis: if relative { cb.w } else { 0.0 },
             through: match def {
+                // How long vertical lines can get.
+                None if turned => cb.h,
                 None if b.has(PCT_H) => self.height_through(id, cb.h),
                 _ => None,
             },
         };
-        let keep = self.probing > 0 || b.has(PCT_H) || self.memory.all;
+        // Vertical lines are laid out more than once for each time that what is
+        // around them is.
+        let keep = self.probing > 0 || b.has(PCT_H) || self.memory.all || self.t.turns;
         let known = self
             .memory
             .memo
@@ -1144,6 +1161,9 @@ impl<'a> Engine<'a> {
 
     fn layout_inside(&mut self, id: u32, key: Key, e: &Edges, full: bool) -> Laid {
         let b = *self.t.b(id);
+        if crate::build::turned_content(&b, self.styles) {
+            return self.layout_turned(id, &key, e, full);
+        }
         match b.kind {
             Kind::Flex | Kind::Grid => {
                 return self.layout_flex(id, key.w, key.h, (key.min_h, key.max_h), key.basis, full);

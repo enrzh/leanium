@@ -15,6 +15,7 @@ use lean_style::{
 use crate::engine::{finite, Edges};
 use crate::paint::Painter;
 use crate::paint_box::{clip_area, color, intersect, place};
+use crate::turn::Turn;
 
 /// One layer of `background-*` or `mask-*`.
 struct Layer<'a> {
@@ -60,7 +61,29 @@ pub fn average(st: &ComputedStyle) -> Option<Color> {
 
 impl Painter<'_> {
     /// Background layer `i` inside of `clip`, for a box with border box `r`.
+    #[allow(clippy::too_many_arguments)]
     pub fn background_layer(
+        &mut self,
+        st: &ComputedStyle,
+        i: usize,
+        r: Rect,
+        e: &Edges,
+        clip: Rect,
+        corners: CornerRadii,
+    ) {
+        let turn = Turn::around(st);
+        if turn == Turn::None {
+            return self.page_layer(st, i, r, e, clip, corners);
+        }
+        self.list.push_transform(turn.back_about(r));
+        let clip = turn.about(r).map_rect(&clip);
+        let (r, e) = (turn.page_rect(r), turn.page_edges(e));
+        self.page_layer(st, i, r, &e, clip, turn.page_corners(corners));
+        self.list.pop_transform();
+    }
+
+    /// The same for a box as it is on the screen.
+    pub fn page_layer(
         &mut self,
         st: &ComputedStyle,
         i: usize,
@@ -210,6 +233,12 @@ impl Painter<'_> {
         if ink < 255 {
             self.list.push_opacity(f32::from(ink) / 255.0);
         }
+        let turn = Turn::around(st);
+        if turn != Turn::None {
+            self.list.push_transform(turn.back_about(r));
+        }
+        let (r, e) = (turn.page_rect(r), &turn.page_edges(e));
+        let corners = turn.page_corners(corners);
         for (i, image) in m.mask_image.iter().enumerate().rev() {
             if !is_url(image) {
                 continue;
@@ -227,6 +256,9 @@ impl Painter<'_> {
                 repeat: nth(&m.mask_repeat, i),
             };
             self.fill_layer(st, &layer, origin, clip, corners);
+        }
+        if turn != Turn::None {
+            self.list.pop_transform();
         }
         if ink < 255 {
             self.list.pop_layer();

@@ -16,6 +16,7 @@ use crate::boxes::*;
 use crate::engine::{finite, Cb, Engine, Lined};
 use crate::flow::Flow;
 use crate::text::FontInfo;
+use crate::turn::{Letters, Turn};
 
 const SHY: &str = "\u{AD}";
 
@@ -529,7 +530,26 @@ impl Engine<'_> {
                             Kind::Block => laid.last,
                             _ => laid.first,
                         };
-                        atom.base = base.map_or(atom.h, |v| v + m[0]);
+                        let outer = self.st(around);
+                        let turn = Turn::inside(outer);
+                        // Controls have no lines that are turned like these.
+                        let base = base.filter(|_| turn == Turn::None || k.kind != Kind::Control);
+                        atom.base = match base.map(|v| v + m[0]) {
+                            // Its lines are upside down for layout.
+                            Some(v) if turn == Turn::LeftRight => atom.h - v,
+                            Some(v) => v,
+                            None if turn != Turn::None
+                                && Letters::of(
+                                    outer.text.writing_mode,
+                                    outer.text.text_orientation,
+                                ) != Letters::Along =>
+                            {
+                                atom.h / 2.0
+                            }
+                            // As if there were a line at the end of its content.
+                            None if k.has(BUTTON) => atom.h - m[2] - e.bottom(),
+                            None => atom.h,
+                        };
                     } else {
                         item.glued = sticky && k.kind == Kind::Replaced;
                         (atom.min_w, atom.w) = self.contribution(at);
@@ -1533,6 +1553,7 @@ impl Engine<'_> {
                 }
                 Is::Abs => s.entries.push(Entry {
                     part: Part::Abs,
+                    level: k.level,
                     id: k.id,
                     x: pen,
                     ..Entry::NEW
@@ -1561,7 +1582,8 @@ impl Engine<'_> {
             // Only empty inline boxes are left.
             for e in s.entries.iter().filter(|e| e.fresh || e.part == Part::Abs) {
                 let b = self.t.m(e.id);
-                (b.x, b.y) = (l - cx.px, fl.y - cx.top);
+                let x = if s.rtl { r } else { l };
+                (b.x, b.y) = (x - cx.px, fl.y - cx.top);
                 if e.part == Part::Box {
                     (b.w, b.h) = (0.0, 0.0);
                 }
@@ -1617,10 +1639,18 @@ impl Engine<'_> {
             self.justify(s, base, slack);
         }
 
+        // Lines that follow each other to the right still have the upper side of
+        // their letters on the right.
+        let flips = self.t.turns && Turn::inside(self.st(cx.id)) == Turn::LeftRight;
         let frag_start = s.frags.len() as u32;
         for e in &s.entries {
             let x = x0 + e.x + e.dx - cx.px;
-            let y = group_y(e.group, &s.groups) + e.y + e.dy - cx.top;
+            let mut y = group_y(e.group, &s.groups) + e.y;
+            if flips {
+                let h = if e.part == Part::Text { 0.0 } else { e.h };
+                y = 2.0 * fl.y + height - y - h;
+            }
+            let y = y + e.dy - cx.top;
             match e.part {
                 Part::Text => s.frags.push(Frag {
                     id: e.id,
@@ -1669,7 +1699,10 @@ impl Engine<'_> {
             y: fl.y - cx.top,
             h: height,
         });
-        fl.baseline(baseline);
+        fl.baseline(match flips {
+            true => 2.0 * fl.y + height - baseline,
+            false => baseline,
+        });
         fl.y += height;
     }
 
@@ -1976,7 +2009,10 @@ fn vertical(
 /// Puts the pieces of a line into visual order.
 fn reorder(entries: &mut [Entry]) {
     let moves = |e: &Entry| matches!(e.part, Part::Text | Part::Space | Part::Atom);
-    let at: Vec<usize> = (0..entries.len()).filter(|&i| moves(&entries[i])).collect();
+    let placed = |e: &Entry| moves(e) || e.part == Part::Abs;
+    let at: Vec<usize> = (0..entries.len())
+        .filter(|&i| placed(&entries[i]))
+        .collect();
     let levels: Vec<u8> = at.iter().map(|&i| entries[i].level).collect();
     let mut x = 0.0;
     for v in visual_order(&levels) {

@@ -7,7 +7,6 @@ use std::rc::Rc;
 use lean_style::{
     Align, BoxSizing, ComputedStyle, Direction, FlexBasis, FlexDirection, FlexWrap, GridLine,
     GridRepeat, GridTrack, LengthOrAuto, LengthPercentage, Size as Dim, TrackBreadth, TrackSize,
-    WritingMode,
 };
 use taffy::{
     AlignContent, AlignItems, AvailableSpace, Baselines, Dimension, GridPlacement,
@@ -675,33 +674,6 @@ impl<'a> Engine<'a> {
     }
 
     /// Lays out the content of a flex or grid container of width `w`.
-    /// Lays out the content of a box with vertical lines and returns how long
-    /// these are and how much room they need across.
-    fn lay_turned(
-        &mut self,
-        id: u32,
-        h: Option<f32>,
-        limits: (f32, f32),
-        e: &Edges,
-        full: bool,
-    ) -> (f32, f32) {
-        let c = self.t.b(id).first;
-        if c == NONE {
-            return (h.map_or(0.0, |h| h - e.y()).max(0.0), 0.0);
-        }
-        let long = match h {
-            Some(h) => h - e.y(),
-            None => {
-                let (min, max) = self.content_sizes(c);
-                let room = max.min(self.viewport.height.max(min));
-                room.min(limits.1 - e.y()).max(limits.0 - e.y())
-            }
-        }
-        .max(0.0);
-        let cb = Cb { w: long, h: None };
-        (long, self.layout_root(c, long, None, cb, full).h)
-    }
-
     pub fn layout_flex(
         &mut self,
         id: u32,
@@ -713,23 +685,6 @@ impl<'a> Engine<'a> {
     ) -> Laid {
         let e = self.edges(id, basis);
         let cw = (w - e.x()).max(0.0);
-        if crate::build::turned_content(self.t.b(id), self.styles) {
-            let (long, wide) = self.lay_turned(id, h, limits, &e, full);
-            // Turned around its middle.
-            let first = match self.st(id).text.writing_mode {
-                WritingMode::VerticalRl | WritingMode::SidewaysRl => cw - wide / 2.0,
-                _ => wide / 2.0,
-            };
-            let c = self.t.b(id).first;
-            if c != NONE {
-                let b = self.t.m(c);
-                (b.x, b.y) = (e.left() + first - long / 2.0, e.top() + (long - wide) / 2.0);
-            }
-            return Laid {
-                h: long + e.y(),
-                ..Default::default()
-            };
-        }
         let ch = h.map(|h| (h - e.y()).max(0.0));
         for c in self.t.children(id).collect::<Vec<_>>() {
             if self.t.b(c).has(ABS) {
@@ -863,7 +818,13 @@ impl<'a> Engine<'a> {
                         _ => rw,
                     }
                 } else {
-                    let w = w.unwrap_or_else(|| {
+                    let turned = match w {
+                        None if self.crosses(id) => {
+                            self.turned_width(id, cb.h, known.height.map(finite), &e)
+                        }
+                        _ => None,
+                    };
+                    let w = w.or(turned).unwrap_or_else(|| {
                         let (min, max) = self.content_sizes(id);
                         max.min(avail.max(min))
                     });
@@ -889,10 +850,7 @@ impl<'a> Engine<'a> {
     pub fn flex_content_sizes(&mut self, id: u32) -> (f32, f32) {
         let e = self.edges(id, 0.0);
         if crate::build::turned_content(self.t.b(id), self.styles) {
-            let (h, min, max) = self.heights(id, None, &e);
-            self.tried += 1;
-            let (_, w) = self.lay_turned(id, h, (min, max), &e, false);
-            return (w + e.x(), w + e.x());
+            return self.turned_content_sizes(id, &e);
         }
         let list = self.flex_items(id);
         if self.t.b(id).kind == Kind::Grid {

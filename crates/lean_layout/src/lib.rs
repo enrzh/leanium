@@ -51,6 +51,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 mod text;
+mod turn;
 mod update;
 mod words;
 
@@ -358,6 +359,24 @@ impl LayoutResult {
         self.content
     }
 
+    /// Where a window begins to show the page: at the top left corner, unless
+    /// the lines of the page follow each other to the left (`vertical-rl`) or
+    /// up. The scroll offset that scripts see is the difference to this.
+    pub fn initial_scroll(&self) -> Point {
+        let first = self.tree.b(0).first;
+        let none = Point::new(0.0, 0.0);
+        if first == boxes::NONE || self.tree.b(0).kind != boxes::Kind::Flex {
+            return none;
+        }
+        let style = self.tree.b(first).style as usize;
+        let (c, v) = (self.content, self.viewport);
+        match turn::Turn::inside(&self.styles[style]) {
+            turn::Turn::RightLeft => Point::new((c.width - v.width).max(0.0), 0.0),
+            turn::Turn::Up => Point::new(0.0, (c.height - v.height).max(0.0)),
+            _ => none,
+        }
+    }
+
     /// Records the part of the page inside `visible`, given in page
     /// coordinates (the scroll offset and the viewport size). The list's
     /// origin is the top left corner of `visible`; `position: fixed` boxes
@@ -419,10 +438,16 @@ impl LayoutResult {
             }
             if let Some(node) = NodeId::from_index(b.node as usize).filter(|_| b.node != 0) {
                 let e = painter.edges(i as u32);
+                let (w, h) = ((b.w - e.x()).max(0.0), (b.h - e.y()).max(0.0));
+                let turn = turn::Turn::around(&self.styles[b.style as usize]);
+                let (width, height) = match turn {
+                    turn::Turn::None => (w, h),
+                    _ => (h, w),
+                };
                 out.push(ContainerSize {
                     node,
-                    width: (b.w - e.x()).max(0.0),
-                    height: (b.h - e.y()).max(0.0),
+                    width,
+                    height,
                 });
             }
         }

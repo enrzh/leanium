@@ -10,6 +10,7 @@ use crate::background::{nth, sampling};
 use crate::boxes::*;
 use crate::engine::{finite, Edges};
 use crate::paint::Painter;
+use crate::turn::Turn;
 
 const GRAY: Color = Color::rgb(140, 144, 151);
 /// Border of form controls in the user-agent style sheet.
@@ -346,13 +347,13 @@ impl Painter<'_> {
         }
         self.list.fill_rect(area, c.color);
         let st = self.st(c.source);
-        let root = self.t.b(0).first;
+        let root = crate::finish::root_box(self.t);
         let id = if root == NONE { c.source } else { root };
-        let b = self.t.b(id);
-        let r = Rect::new(b.x - self.origin.x, b.y - self.origin.y, b.w, b.h);
-        let e = self.edges(id);
+        let r = self.r.page_rect(id);
+        let r = Rect::new(r.x - self.origin.x, r.y - self.origin.y, r.width, r.height);
+        let e = Turn::around(self.st(id)).page_edges(&self.edges(id));
         for i in (0..st.visual.background_image.len()).rev() {
-            self.background_layer(st, i, r, &e, area, CornerRadii::ZERO);
+            self.page_layer(st, i, r, &e, area, CornerRadii::ZERO);
         }
     }
 
@@ -378,7 +379,8 @@ impl Painter<'_> {
             };
             let w = e.border[i as usize];
             let w = if thin { w.min(1.0) } else { w };
-            border_side(w, style, color(c, st), i)
+            let i = Turn::around(st).side(usize::from(i));
+            border_side(w, style, color(c, st), i as u8)
         });
         if sides.iter().any(|s| s.width > 0.0 && s.color.a > 0) {
             self.list.border(Border {
@@ -426,7 +428,21 @@ impl Painter<'_> {
         let Some(p) = self.t.replaced.get(b.aux as usize).copied() else {
             return;
         };
-        let e = self.edges(id);
+        let turn = Turn::around(st);
+        if turn == Turn::None {
+            let corners = radii(st, r);
+            return self.picture(id, r, &self.edges(id), corners, p);
+        }
+        // Pictures stay upright.
+        let (e, corners) = (self.edges(id), turn.page_corners(radii(st, r)));
+        self.list.push_transform(turn.back_about(r));
+        let p = Replaced { w: p.h, h: p.w, ..p };
+        self.picture(id, turn.page_rect(r), &turn.page_edges(&e), corners, p);
+        self.list.pop_transform();
+    }
+
+    fn picture(&mut self, id: u32, r: Rect, e: &Edges, corners: CornerRadii, p: Replaced) {
+        let st = self.st(id);
         let by = [e.top(), e.right(), e.bottom(), e.left()];
         let area = shrink(r, by);
         if area.width <= 0.0 || area.height <= 0.0 {
@@ -440,7 +456,7 @@ impl Painter<'_> {
             }
             return;
         };
-        let corners = inner_radii(radii(st, r), by);
+        let corners = inner_radii(corners, by);
         let (iw, ih) = (p.w.unwrap_or(area.width), p.h.unwrap_or(area.height));
         let k = (area.width / iw.max(0.01), area.height / ih.max(0.01));
         let scale = match st.rare.object_fit {
@@ -535,10 +551,13 @@ impl Painter<'_> {
                     self.list
                         .fill_rounded_rect(r, CornerRadii::uniform(2.5), accent);
                     // A check mark made of two bars.
+                    let around = Turn::around(st);
+                    let whole = around.back_about(r);
+                    let r = around.page_rect(r);
                     let k = r.width / 13.0;
                     let turn = lean_paint::Affine::translate(r.x + 5.4 * k, r.y + 9.6 * k)
                         .concat(&lean_paint::Affine::rotate_degrees(-45.0));
-                    self.list.push_transform(turn);
+                    self.list.push_transform(whole.concat(&turn));
                     let bar =
                         |x: f32, y: f32, w: f32, h: f32| Rect::new(x * k, y * k, w * k, h * k);
                     self.list.fill_rect(bar(0.0, -1.8, 8.0, 1.8), Color::WHITE);

@@ -1590,7 +1590,7 @@ fn vertical_lines_stand_on_their_side() {
     // As wide as its lines are high, and as high as the longest is long.
     let (a, s) = (p.rect("a"), p.rect("s"));
     assert_eq!(a.width, 2.0 * 20.0 + 6.0);
-    assert!((a.height - s.width - 4.0).abs() < 0.1, "{a:?} {s:?}");
+    assert!((a.height - s.height - 4.0).abs() < 0.1, "{a:?} {s:?}");
     // The first line is on the right.
     let at = |x: f32, y: f32| {
         let view = Rect::new(0.0, 0.0, 800.0, 600.0);
@@ -1604,6 +1604,182 @@ fn vertical_lines_stand_on_their_side() {
     assert_eq!(at(10.0, b.y + 95.0), Some(p.node("c")));
     let d = p.rect("d");
     assert!(d.width == 20.0 && d.height > 20.0, "{d:?}");
+}
+
+/// The four ways of vertical lines, as far from the left, or from the top for
+/// what is along the lines, as `[rl, lr, sideways-rl, sideways-lr]`.
+fn each_vertical(html: &str, id: &str, want: [[f32; 4]; 4]) {
+    let modes = ["vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"];
+    for (mode, want) in modes.iter().zip(want) {
+        let html = html.replace("MODE", &format!("writing-mode:{mode}"));
+        let r = page(&format!("<style>p{{margin:0}}</style>{html}")).rect(id);
+        assert_eq!([r.x, r.y, r.width, r.height], want, "{mode}: {id} in {html}");
+    }
+}
+
+#[test]
+fn blocks_in_vertical_flows() {
+    let html = "<div id=a style='MODE;width:200px;height:100px;padding:1px 2px 3px 4px'>\
+        <p id=b style='block-size:20px;margin-block:5px 7px'></p>\
+        <p id=c style='inline-size:50%;block-size:30px;margin-inline-start:10px'></p>\
+        <p id=d style='width:40px;height:20px;margin:auto'></p></div>";
+    each_vertical(html, "a", [[0.0, 0.0, 206.0, 104.0]; 4]);
+    let rl = [179.0, 1.0, 20.0, 100.0];
+    let lr = [9.0, 1.0, 20.0, 100.0];
+    each_vertical(html, "b", [rl, lr, rl, lr]);
+    let (rl, lr) = ([142.0, 11.0, 30.0, 50.0], [36.0, 11.0, 30.0, 50.0]);
+    each_vertical(html, "c", [rl, lr, rl, [36.0, 41.0, 30.0, 50.0]]);
+    let (rl, lr) = ([102.0, 41.0, 40.0, 20.0], [66.0, 41.0, 40.0, 20.0]);
+    each_vertical(html, "d", [rl, lr, rl, lr]);
+}
+
+#[test]
+fn boxes_with_vertical_lines_are_as_wide_as_those() {
+    // Without a height, lines are as long as they need to be.
+    let html = "<div id=a style='MODE'><p id=b style='inline-size:50px;block-size:30px'></p>\
+        <p id=c style='block-size:20px'></p></div><p id=d style='height:1px'></p>";
+    let (rl, lr) = ([20.0, 0.0, 30.0, 50.0], [0.0, 0.0, 30.0, 50.0]);
+    each_vertical(html, "b", [rl, lr, rl, lr]);
+    each_vertical(html, "a", [[0.0, 0.0, 50.0, 50.0]; 4]);
+    each_vertical(html, "d", [[0.0, 50.0, 800.0, 1.0]; 4]);
+    // They break at the end of the window, or where the container ends.
+    let long = "<div style='SIZE'><div id=a style='MODE;font:10px/20px sans-serif'>\
+        <i style='display:inline-block;inline-size:60px'></i>\
+        <i style='display:inline-block;inline-size:60px'></i></div></div>";
+    each_vertical(
+        &long.replace("SIZE", "height:100px"),
+        "a",
+        [[0.0, 0.0, 40.0, 100.0]; 4],
+    );
+    // Percentages of a height that is not known refer to the window.
+    let html = "<div id=a style='MODE;inline-size:50%'>x</div>";
+    let p = page(&html.replace("MODE", "writing-mode:vertical-rl"));
+    assert_eq!(p.rect("a").height, 300.0);
+}
+
+#[test]
+fn flex_and_grid_in_vertical_flows() {
+    let html = "<div style='MODE;display:flex;width:90px;height:100px;column-gap:10px'>\
+        <p id=a style='flex:1'></p><p id=b style='flex:2;align-self:end;block-size:20px'></p></div>";
+    let rl = [0.0, 0.0, 90.0, 30.0];
+    each_vertical(html, "a", [rl, rl, rl, [0.0, 70.0, 90.0, 30.0]]);
+    let (rl, lr) = ([0.0, 40.0, 20.0, 60.0], [70.0, 40.0, 20.0, 60.0]);
+    each_vertical(html, "b", [rl, lr, rl, [70.0, 0.0, 20.0, 60.0]]);
+    let html = "<div style='MODE;display:grid;width:90px;height:100px;gap:5px 10px;\
+        grid-template:20px 30px / 1fr 2fr'><p></p><p id=a></p><p id=b style='grid-column:1/3'></p></div>";
+    let (rl, lr) = ([70.0, 40.0, 20.0, 60.0], [0.0, 40.0, 20.0, 60.0]);
+    each_vertical(html, "a", [rl, lr, rl, [0.0, 0.0, 20.0, 60.0]]);
+    let (rl, lr) = ([35.0, 0.0, 30.0, 100.0], [25.0, 0.0, 30.0, 100.0]);
+    each_vertical(html, "b", [rl, lr, rl, lr]);
+    // As items, they are as wide as their lines.
+    let html = "<div style='display:flex;height:60px'><div id=a style='MODE'><p style='block-size:25px'></p>\
+        </div><p id=b style='flex:1'></p></div>";
+    each_vertical(html, "a", [[0.0, 0.0, 25.0, 60.0]; 4]);
+    each_vertical(html, "b", [[25.0, 0.0, 775.0, 60.0]; 4]);
+}
+
+#[test]
+fn absolute_boxes_in_vertical_flows() {
+    let html = "<div style='MODE;position:relative;width:200px;height:100px'>\
+        <p id=a style='position:absolute;top:10px;left:20px;width:30px;height:40px'></p>\
+        <p id=b style='position:absolute;inset-inline:10px 20px;inset-block-end:5px;block-size:15px'></p>\
+        <p id=c style='position:fixed;right:0;bottom:0;width:10px;height:20px'></p></div>";
+    each_vertical(html, "a", [[20.0, 10.0, 30.0, 40.0]; 4]);
+    let (rl, lr) = ([5.0, 10.0, 15.0, 70.0], [180.0, 10.0, 15.0, 70.0]);
+    each_vertical(html, "b", [rl, lr, rl, [180.0, 20.0, 15.0, 70.0]]);
+    each_vertical(html, "c", [[790.0, 580.0, 10.0, 20.0]; 4]);
+}
+
+#[test]
+fn letters_in_vertical_lines() {
+    let long = |css: &str, text: &str| {
+        let style = "font:16px/20px sans-serif;display:inline-block";
+        let p = page(&format!("<div id=a style='{style};{css}'>{text}</div>"));
+        let r = p.rect("a");
+        (r.width, r.height)
+    };
+    let flat = long("", "ab");
+    // Latin letters lie on their side, others stand upright.
+    let side = long("writing-mode:vertical-rl", "ab");
+    assert!(side.0 == 20.0 && (side.1 - flat.0).abs() < 0.1, "{side:?}");
+    assert_eq!(long("writing-mode:vertical-rl", "日本").1, 32.0);
+    let all = long("writing-mode:vertical-lr;text-orientation:upright", "ab c");
+    let one = long("writing-mode:vertical-lr;text-orientation:upright", "a");
+    assert_eq!(all.1, one.1 * 4.0);
+    // They are drawn one by one, turned back.
+    let p = page("<div style='writing-mode:vertical-rl'>a日本</div>");
+    let list = p.paint();
+    let turned = |c: &&lean_paint::Command| match c {
+        lean_paint::Command::PushTransform(i) => list.transforms()[*i as usize].b < -0.9,
+        _ => false,
+    };
+    assert_eq!(list.commands().iter().filter(turned).count(), 2);
+}
+
+#[test]
+fn vertical_pages() {
+    let body = |mode: &str, more: &str| {
+        page(&format!(
+            "<style>p,body{{margin:0}}</style><body style='writing-mode:{mode}'>\
+             <p id=a style='block-size:100px'></p><p id=b style='block-size:50px;height:30px'></p>{more}"
+        ))
+    };
+    // The page begins on the right.
+    let p = body("vertical-rl", "");
+    p.at("a", [700.0, 0.0, 100.0, 600.0]);
+    p.at("b", [650.0, 0.0, 50.0, 30.0]);
+    let at = |p: &Page| (p.out.content_size().width, p.out.initial_scroll().x);
+    assert_eq!(at(&p), (800.0, 0.0));
+    // Long ones, too: the coordinates are positive, and what is seen first is
+    // at the end.
+    let p = body("vertical-rl", "<p id=c style='block-size:900px'></p>");
+    assert_eq!(at(&p), (1050.0, 250.0));
+    p.at("a", [950.0, 0.0, 100.0, 600.0]);
+    p.at("c", [0.0, 0.0, 900.0, 600.0]);
+    let p = body("vertical-lr", "<p id=c style='block-size:900px'></p>");
+    assert_eq!(at(&p), (1050.0, 0.0));
+    p.at("a", [0.0, 0.0, 100.0, 600.0]);
+    // What the root element says does not count if there is a body.
+    let p = page("<html style='writing-mode:vertical-rl'><body style='writing-mode:horizontal-tb;margin:0'><p id=a style='height:9px;margin:0'>");
+    p.at("a", [0.0, 0.0, 800.0, 9.0]);
+}
+
+#[test]
+fn boxes_with_vertical_lines_scroll_to_the_left() {
+    let html = "<div id=a style='writing-mode:MODE;width:100px;height:50px;overflow:auto'>\
+        <p id=b style='margin:0;block-size:300px'></p></div>";
+    let mut p = page(&html.replace("MODE", "vertical-rl"));
+    let id = p.node("a");
+    let s = p.out.scroll_boxes()[0];
+    assert!(s.scroll_x && s.content.width == 300.0, "{s:?}");
+    p.out.scroll_to(id, Point::new(50.0, 0.0));
+    assert_eq!(p.out.scroll_boxes()[0].offset, Point::new(0.0, 0.0));
+    p.out.scroll_to(id, Point::new(-500.0, 0.0));
+    assert_eq!(p.out.scroll_boxes()[0].offset, Point::new(-200.0, 0.0));
+    let mut p = page(&html.replace("MODE", "vertical-lr"));
+    let id = p.node("a");
+    p.out.scroll_to(id, Point::new(500.0, 0.0));
+    assert_eq!(p.out.scroll_boxes()[0].offset, Point::new(200.0, 0.0));
+}
+
+#[test]
+fn absolute_boxes_stay_where_lines_begin() {
+    let p = page(
+        "<div style='direction:rtl;width:200px'><p style='margin:0'>\
+         <b style='display:inline-block;width:50px'></b><i id=a style='position:absolute;width:20px'>x</i></p>\
+         <p id=b style='position:absolute;width:30px'></p></div>",
+    );
+    assert_eq!((p.rect("a").x, p.rect("b").x), (130.0, 170.0));
+}
+
+#[test]
+fn buttons_without_text_stand_on_the_line() {
+    // As if their content were a line that ends at its lower edge.
+    let p = page(
+        "<div id=a style='font:10px/20px sans-serif'>x\
+         <button style='height:50px;padding:4px;border:2px solid'></button></div>",
+    );
+    assert_eq!(p.rect("a").height, 50.0);
 }
 
 #[test]

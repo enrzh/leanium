@@ -8,7 +8,9 @@ use lean_style::{BlendMode, ComputedStyle, FilterFunction, Position, TransformOp
 use lean_sys::PageVec;
 
 use crate::boxes::*;
+use crate::build::turned_content;
 use crate::paint_box::color;
+use crate::turn::{is_inner, Turn};
 use crate::Size;
 
 /// The background behind the page.
@@ -35,6 +37,17 @@ pub fn is_item(t: &Tree, id: u32) -> bool {
 
 /// The transform of a box whose border box is `r`.
 pub fn transform(st: &ComputedStyle, r: Rect) -> Affine {
+    let turn = Turn::around(st);
+    if turn == Turn::None || is_inner(st) {
+        return page_transform(st, r);
+    }
+    // It is about the screen, whatever the lines do.
+    let own = page_transform(st, turn.page_rect(r));
+    turn.back_about(r).concat(&own).concat(&turn.about(r))
+}
+
+/// The same as it is on the screen, where the border box is `r`.
+pub fn page_transform(st: &ComputedStyle, r: Rect) -> Affine {
     let origin = &st.rare.transform_origin;
     let (ox, oy) = (
         r.x + origin.x.resolve(r.width),
@@ -154,7 +167,7 @@ pub fn finish(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size, again:
     let mut walk = start(t, styles, again);
     loop {
         if let Some((_, scroll)) = walk.step(t, styles, u32::MAX) {
-            return end(t, viewport, &scroll);
+            return end(t, styles, viewport, &scroll);
         }
     }
 }
@@ -167,15 +180,25 @@ pub fn start(t: &mut Tree, styles: &[Rc<ComputedStyle>], again: bool) -> Walk {
         clear(t);
     }
     // The viewport itself scrolls: nothing is cut off at the root element.
-    let root = t.b(0).first;
+    let root = root_box(t);
     if root != NONE {
         t.m(root).flags &= !CLIP;
     }
     Walk::new(t, styles, 0, true)
 }
 
+/// The box of the root element.
+pub fn root_box(t: &Tree) -> u32 {
+    let first = t.b(0).first;
+    // With vertical lines there is a box in between.
+    match first != NONE && t.b(0).kind == Kind::Flex {
+        true => t.b(first).first,
+        false => first,
+    }
+}
+
 /// The last part of [`finish`]: what can be scrolled to is known.
-pub fn end(t: &mut Tree, viewport: Size, scroll: &Reach) -> Size {
+pub fn end(t: &mut Tree, styles: &[Rc<ComputedStyle>], viewport: Size, scroll: &Reach) -> Size {
     t.layers.sort_by_key(|l| (l.owner, l.z));
     t.indexes.sort_unstable_by_key(|i| i.0);
     t.scrollers.sort_unstable_by_key(|s| s.id);
@@ -186,9 +209,39 @@ pub fn end(t: &mut Tree, viewport: Size, scroll: &Reach) -> Size {
             0.0
         }
     };
+    // Pages whose lines follow each other to the left, or go up, begin at the
+    // other end. All of it is moved to where coordinates are positive.
+    let first = t.b(0).first;
+    let (mut left, mut up) = (0.0, 0.0);
+    let mut before = (0.0, 0.0);
+    if first != NONE && t.b(0).kind == Kind::Flex {
+        let b = *t.b(first);
+        let at = (
+            (viewport.width - b.w) / 2.0,
+            (viewport.height - b.h) / 2.0,
+        );
+        let mode = Turn::inside(&styles[b.style as usize]);
+        if mode == Turn::RightLeft {
+            left = clean(b.x - at.0 - scroll.0[0]);
+        }
+        if mode == Turn::Up {
+            up = clean(b.y - at.1 - scroll.0[1]);
+        }
+        // It may have been moved by an earlier call.
+        before = (b.x - at.0, b.y - at.1);
+        let k = t.m(first);
+        (k.x, k.y) = (at.0 + left, at.1 + up);
+        let up = up - before.1;
+        if up != 0.0 {
+            // These are relative to the first box, but for its own.
+            for l in t.layers.iter_mut().filter(|l| l.owner == 0) {
+                (l.top, l.bottom) = (l.top + up, l.bottom + up);
+            }
+        }
+    }
     Size::new(
-        clean(viewport.width.max(scroll.0[2])),
-        clean(viewport.height.max(scroll.0[3])),
+        clean(viewport.width.max(scroll.0[2] - before.0) + left),
+        clean(viewport.height.max(scroll.0[3] - before.1) + up),
     )
 }
 
@@ -306,7 +359,12 @@ impl Walk {
             if b.has(CLIP) || b.kind == Kind::Control {
                 if record && scrolls(st) && b.kind != Kind::Control {
                     let (w, h) = content_size(&b, st, &scroll);
-                    t.scrollers.push(Scroller { id: done.id, w, h });
+                    let (x, y) = match turned_content(&b, styles) {
+                        true => content_start(&b, st, &scroll),
+                        false => (0.0, 0.0),
+                    };
+                    let id = done.id;
+                    t.scrollers.push(Scroller { id, w, h, x, y });
                 }
                 ink = own_reach(&b, st, true);
                 scroll = own_reach(&b, st, false);
@@ -433,6 +491,27 @@ fn content_size(b: &BoxRec, st: &ComputedStyle, inside: &Reach) -> (f32, f32) {
     )
 }
 
+/// How far what a box scrolls begins to the left of it and above, if its lines
+/// follow each other that way: zero or less.
+fn content_start(b: &BoxRec, st: &ComputedStyle, inside: &Reach) -> (f32, f32) {
+    let m = Turn::around(st).back().concat(&Turn::inside(st).matrix());
+    let v = &st.visual;
+    let along = |reach: f32, edge: f32, padding: &lean_style::LengthPercentage| {
+        match reach < edge - 0.5 {
+            true => (reach - edge).max(-1e7) - padding.resolve(0.0),
+            false => 0.0,
+        }
+    };
+    let (mut x, mut y) = (0.0, 0.0);
+    if b.w > 0.0 && m.a.min(m.c) < 0.0 {
+        x = along(inside.0[0], v.border_left_width, &st.layout.padding_left);
+    }
+    if b.h > 0.0 && m.b.min(m.d) < 0.0 {
+        y = along(inside.0[1], v.border_top_width, &st.layout.padding_top);
+    }
+    (x, y)
+}
+
 /// The reach of a box after its transform.
 fn turned(r: Reach, st: &ComputedStyle, b: &BoxRec) -> Reach {
     let v = r.0;
@@ -517,7 +596,8 @@ fn open(t: &Tree, styles: &[Rc<ComputedStyle>], id: u32, context: u32) -> Open {
                 let size = styles[t.b(f.id).style as usize].text.font_size;
                 match f.kind {
                     FragKind::Text => {
-                        ink.add(f.x, f.y - size, f.x + f.w, f.y + size * 0.4);
+                        let below = if t.turns { size } else { size * 0.4 };
+                        ink.add(f.x, f.y - size, f.x + f.w, f.y + below);
                         scroll.add(f.x, l.y, f.x + f.w, l.y + l.h);
                     }
                     FragKind::Box => ink.add(f.x, f.y, f.x + f.w, f.y + f.h),

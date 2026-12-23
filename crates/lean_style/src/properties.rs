@@ -259,6 +259,9 @@ longhands! {
         "-lean-quirky-margins" quirky_margins: u16 = 0, QuirkyMargins, p::ua_number;
         /// For `display: contents`: its children are flex or grid items.
         "-lean-holds-items" holds_items: bool = false, HoldsItems, internal;
+        /// For layout, which swaps sides and sizes where lines are vertical:
+        /// what it did. Always 0 in a [`StyleMap`](crate::StyleMap).
+        "-lean-turn" turn: u8 = 0, Turn, internal;
     }
 
     /// Borders and backgrounds.

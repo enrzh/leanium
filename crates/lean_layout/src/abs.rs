@@ -1,9 +1,13 @@
 //! Absolutely positioned boxes (CSS 2.2 sections 10.3.7 and 10.6.4).
 
-use lean_style::{Align, FlexDirection, LengthOrAuto, Position, Size as Dim};
+use lean_style::{Align, Direction, FlexDirection, LengthOrAuto, Position, Size as Dim};
+
+use lean_paint::{Affine, Rect};
 
 use crate::boxes::*;
 use crate::engine::{Cb, Engine};
+use crate::finish::page_transform;
+use crate::turn::{around_middle, is_inner};
 
 /// A containing block: its corner relative to the border box of the frame of
 /// the positioned box, and its size.
@@ -46,12 +50,15 @@ impl Engine<'_> {
         let mut c = self.t.b(id).parent;
         while c != NONE {
             let st = self.st(c);
-            let holds = st.holds_fixed() && self.t.b(c).kind != Kind::Inline
+            let holds = st.holds_fixed() && self.t.b(c).kind != Kind::Inline && !is_inner(st)
                 || !fixed && st.layout.position != Position::Static;
             if holds {
                 break;
             }
             c = self.t.b(c).parent;
+        }
+        if self.t.turns {
+            return self.turned_area(frame, c);
         }
         if c == NONE {
             let (x, y) = self.t.offset_to(frame, NONE);
@@ -79,6 +86,47 @@ impl Engine<'_> {
             y: e[0] - y,
             w: (b.w - e[1] - e[3]).max(0.0),
             h: (b.h - e[0] - e[2]).max(0.0),
+        }
+    }
+
+    /// The containing block `c` as it is among the lines in `frame`.
+    fn turned_area(&self, frame: u32, c: u32) -> Area {
+        let (outer, mut r) = match c {
+            NONE => {
+                let v = self.viewport;
+                (NONE, Rect::new(0.0, 0.0, v.width, v.height))
+            }
+            _ if self.t.b(c).kind == Kind::Inline => {
+                let b = self.t.b(c);
+                (self.t.frame_of(c), Rect::new(b.x, b.y, b.w, b.h))
+            }
+            _ => {
+                let (b, e) = (self.t.b(c), self.edges(c, 0.0).border);
+                let (w, h) = (b.w - e[1] - e[3], b.h - e[0] - e[2]);
+                (c, Rect::new(e[3], e[0], w.max(0.0), h.max(0.0)))
+            }
+        };
+        let mut path = Vec::new();
+        let mut at = frame;
+        while at != outer && at != NONE {
+            path.push(at);
+            at = self.t.frame_of(at);
+        }
+        for id in path.into_iter().rev() {
+            let (b, st) = (self.t.b(id), self.st(id));
+            (r.x, r.y) = (r.x - b.x, r.y - b.y);
+            if is_inner(st) {
+                let m = page_transform(st, Rect::new(0.0, 0.0, b.w, b.h));
+                // These only swap and mirror, so the way back is as simple.
+                let m = Affine::new(m.a, m.c, m.b, m.d, 0.0, 0.0);
+                r = around_middle(m, Rect::new(0.0, 0.0, b.w, b.h)).map_rect(&r);
+            }
+        }
+        Area {
+            x: r.x,
+            y: r.y,
+            w: r.width,
+            h: r.height,
         }
     }
 
@@ -134,7 +182,14 @@ impl Engine<'_> {
                 if b.kind == Kind::Replaced {
                     self.replaced_size(id, Some(area.w), Some(area.h), avail).0
                 } else {
-                    self.fit_width(id, area.w, avail, &e)
+                    let turned = match self.crosses(id) {
+                        true => self.turned_width(id, Some(area.h), fixed, &e),
+                        false => None,
+                    };
+                    match turned {
+                        Some(w) => self.clamp_width(id, w, Some(area.w), avail, &e),
+                        None => self.fit_width(id, area.w, avail, &e),
+                    }
                 }
             }
         };
@@ -179,10 +234,12 @@ impl Engine<'_> {
     /// properties: a factor for the free space, and the container's size.
     #[allow(clippy::type_complexity)]
     fn static_alignment(&self, id: u32) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
-        let p = self.t.b(id).parent;
+        let p = self.t.frame_of(id);
         let b = self.t.b(p);
         if !matches!(b.kind, Kind::Flex | Kind::Grid) {
-            return (None, None);
+            // It ends there where lines begin on the right.
+            let rtl = self.st(p).text.direction == Direction::Rtl;
+            return (rtl.then_some((1.0, 0.0)), None);
         }
         let e = self.edges(p, 0.0);
         let (w, h) = (b.w - e.x(), b.h - e.y());

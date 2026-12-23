@@ -432,6 +432,10 @@ const EFFECTS: &[&str] = &[
     "mask:none",
     "filter:grayscale(1);position:relative",
     "writing-mode:vertical-rl",
+    "writing-mode:vertical-lr;text-orientation:upright",
+    "writing-mode:sideways-lr",
+    "writing-mode:vertical-lr;display:flex;inline-size:80px",
+    "writing-mode:vertical-rl;display:grid;block-size:90px;overflow:auto",
     "writing-mode:horizontal-tb",
 ];
 
@@ -814,6 +818,7 @@ fn sized(seed: u64) -> &'static str {
     match seed % 8 {
         1 => "<style>html,body{height:100%} li{height:5vh} p+p{width:50vw} b{margin-left:3vmin}</style>",
         3 => "<style>div>div{height:40%} span{min-width:10vw} @media (min-width:600px){p{padding:5px} b{display:block}}</style>",
+        6 => "<style>body{writing-mode:vertical-rl} p{writing-mode:horizontal-tb;margin-block:5px} b{position:relative;inset-inline-start:2px}</style>",
         5 => "<style>body{min-height:100vh;display:flex;flex-direction:column} div{max-height:50vh;writing-mode:vertical-rl}</style>",
         _ => "",
     }

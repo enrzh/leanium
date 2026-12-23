@@ -4,7 +4,7 @@
 use std::cell::RefMut;
 
 use lean_paint::{
-    BlendMode, Color, CornerRadii, Decoration, DecorationLines, DisplayList, Filter, FontContext,
+    Affine, BlendMode, Color, CornerRadii, Decoration, DecorationLines, DisplayList, Filter, FontContext,
     LineStyle, Point, PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
@@ -15,10 +15,11 @@ use lean_style::{
 use crate::background::average;
 use crate::boxes::*;
 use crate::engine::{deep, finite, Edges};
-use crate::finish::{is_item, stacks, transform};
+use crate::finish::{is_item, page_transform, stacks, transform};
 use crate::hit::Probe;
 use crate::paint_box::{color, inner_radii, intersect, radii, Ends, WHOLE};
 use crate::text::{FontInfo, TextCache};
+use crate::turn::{is_inner, Letters, Turn};
 use crate::{LayoutResult, StickyBox, View};
 
 /// Lines are looked up by position; glyphs may stick out by this much.
@@ -128,6 +129,7 @@ fn snap(v: f32) -> f32 {
 
 /// The filters of a style for the painter.
 fn filters(list: &[FilterFunction], st: &ComputedStyle) -> Vec<Filter> {
+    let back = Turn::around(st).back();
     let one = |f: &FilterFunction| {
         Some(match *f {
             FilterFunction::Blur(v) => Filter::Blur(v),
@@ -137,7 +139,7 @@ fn filters(list: &[FilterFunction], st: &ComputedStyle) -> Vec<Filter> {
                 blur,
                 color: c,
             } => Filter::DropShadow {
-                offset: Point::new(x, y),
+                offset: back.apply(Point::new(x, y)),
                 sigma: blur,
                 color: color(c, st),
             },
@@ -284,6 +286,42 @@ impl<'a> Painter<'a> {
         let Some(shape) = st.rare.clip_path.as_deref() else {
             return false;
         };
+        let turn = Turn::around(st);
+        if turn == Turn::None {
+            return self.enter_shape(shape, r);
+        }
+        if let Some(p) = &mut self.probe {
+            let point = p.point;
+            p.point = turn.about(r).apply(point);
+            let shaped = self.enter_shape(shape, turn.page_rect(r));
+            if let Some(p) = &mut self.probe {
+                p.point = point;
+            }
+            return shaped;
+        }
+        self.list.push_transform(turn.back_about(r));
+        let shaped = self.enter_shape(shape, turn.page_rect(r));
+        if shaped {
+            self.list.push_transform(turn.about(r));
+        } else {
+            self.list.pop_transform();
+        }
+        shaped
+    }
+
+    /// Ends what [`clip_path`](Self::clip_path) began.
+    fn leave_shape(&mut self, id: u32) {
+        let turned = self.probe.is_none() && Turn::around(self.st(id)) != Turn::None;
+        if turned {
+            self.list.pop_transform();
+        }
+        self.unclip();
+        if turned {
+            self.list.pop_transform();
+        }
+    }
+
+    fn enter_shape(&mut self, shape: &ClipPath, r: Rect) -> bool {
         let (area, round) = match shape {
             ClipPath::Inset(by, corners) => {
                 let across = |i: usize| finite(by[i].resolve(r.width));
@@ -411,8 +449,7 @@ impl<'a> Painter<'a> {
             if !self.fixed {
                 return;
             }
-            let (x, y) = self.t.offset_to(id, NONE);
-            (x + self.port.x, y + self.port.y)
+            self.pinned_at(id, l.owner, x, y)
         } else {
             let (dx, dy) = self.t.offset_to(id, l.owner);
             (x + dx, y + dy)
@@ -448,9 +485,15 @@ impl<'a> Painter<'a> {
         if let (Some(c), true) = (&st.rare.clip, b.has(ABS)) {
             let v = |l: &lean_style::LengthOrAuto, auto: f32| l.resolve(0.0).unwrap_or(auto);
             let (left, top) = (v(&c.left, 0.0), v(&c.top, 0.0));
-            let (right, bottom) = (v(&c.right, r.width), v(&c.bottom, r.height));
+            let turn = Turn::around(st);
+            let on_page = turn.page_rect(r);
+            let (right, bottom) = (v(&c.right, on_page.width), v(&c.bottom, on_page.height));
             let (w, h) = ((right - left).max(0.0), (bottom - top).max(0.0));
-            let area = Rect::new(r.x + left, r.y + top, w, h);
+            let area = Rect::new(on_page.x + left, on_page.y + top, w, h);
+            let area = match turn {
+                Turn::None => area,
+                _ => turn.back_about(r).map_rect(&area),
+            };
             match &mut self.probe {
                 Some(p) => p.enter(area),
                 None => self.list.push_clip_rect(area),
@@ -495,10 +538,20 @@ impl<'a> Painter<'a> {
             }
             // The transform goes around the mask, and that around the filter.
             let mut inner = 0;
+            let around = Turn::around(st);
+            let mut masked = false;
             if b.kind != Kind::Inline && !st.rare.mask_image.is_empty() {
                 let e = self.edges(id);
-                inner += u32::from(self.push_mask(st, r, &e));
+                if around != Turn::None {
+                    self.list.push_transform(around.back_about(r));
+                }
+                masked = self.push_mask(st, around.page_rect(r), &around.page_edges(&e));
+                if around != Turn::None {
+                    self.list.push_transform(around.about(r));
+                }
             }
+            let turned = around != Turn::None && b.kind != Kind::Inline
+                && !st.rare.mask_image.is_empty();
             if !st.rare.filter.is_empty() {
                 let filters = filters(&st.rare.filter, st);
                 if !filters.is_empty() {
@@ -510,6 +563,15 @@ impl<'a> Painter<'a> {
             self.atomic(id, x, y);
             for _ in 0..inner {
                 self.list.pop_layer();
+            }
+            if turned {
+                self.list.pop_transform();
+            }
+            if masked {
+                self.list.pop_layer();
+            }
+            if turned {
+                self.list.pop_transform();
             }
             self.visible = visible;
             if turn.is_some() {
@@ -577,7 +639,7 @@ impl<'a> Painter<'a> {
         let mut p = self.t.b(id).parent;
         while p != NONE && p != owner {
             let st = self.st(p);
-            let turns = st.holds_fixed();
+            let turns = st.holds_fixed() && !is_inner(st);
             let holds = match position {
                 Position::Absolute => st.layout.position != Position::Static || turns,
                 Position::Fixed => turns,
@@ -599,6 +661,9 @@ impl<'a> Painter<'a> {
         let mut port = self.port;
         let mut p = t.frame_of(id);
         while p != NONE && !(t.b(p).has(CLIP) && crate::finish::scrolls(self.st(p))) {
+            if is_inner(self.st(p)) {
+                return Point::new(0.0, 0.0);
+            }
             p = t.frame_of(p);
         }
         if p != NONE {
@@ -747,12 +812,37 @@ impl<'a> Painter<'a> {
         }
         let mut p = self.t.b(id).parent;
         while p != NONE {
-            if self.st(p).holds_fixed() && self.t.b(p).kind != Kind::Inline {
+            let st = self.st(p);
+            if st.holds_fixed() && self.t.b(p).kind != Kind::Inline && !is_inner(st) {
                 return false;
             }
             p = self.t.b(p).parent;
         }
         true
+    }
+
+    /// Where a box that is fixed to the viewport is, for an owner at `x`, `y`.
+    fn pinned_at(&self, id: u32, owner: u32, x: f32, y: f32) -> (f32, f32) {
+        let (mut turn, mut at) = (Affine::IDENTITY, id);
+        let mut turned = false;
+        while at != NONE && self.t.turns {
+            let st = self.st(at);
+            if at != id && is_inner(st) {
+                let m = page_transform(st, Rect::new(0.0, 0.0, 0.0, 0.0));
+                turn = m.concat(&turn);
+                turned = true;
+            }
+            at = self.t.frame_of(at);
+        }
+        if !turned {
+            let (x, y) = self.t.offset_to(id, NONE);
+            return (x + self.port.x, y + self.port.y);
+        }
+        // It was laid out for a window at the top of the page.
+        let by = Point::new(self.port.x + self.origin.x, self.port.y + self.origin.y);
+        let by = Affine::new(turn.a, turn.c, turn.b, turn.d, 0.0, 0.0).apply(by);
+        let (dx, dy) = self.t.offset_to(id, owner);
+        (x + dx + by.x, y + dy + by.y)
     }
 
     /// Clipping boxes between a layer and its stacking context that apply to
@@ -774,9 +864,10 @@ impl<'a> Painter<'a> {
                 let st = self.st(p);
                 let holds = match position {
                     Position::Absolute => {
-                        st.layout.position != Position::Static || st.holds_fixed()
+                        st.layout.position != Position::Static
+                            || st.holds_fixed() && !is_inner(st)
                     }
-                    Position::Fixed => st.holds_fixed(),
+                    Position::Fixed => st.holds_fixed() && !is_inner(st),
                     _ => true,
                 };
                 if p == frame {
@@ -811,7 +902,7 @@ impl<'a> Painter<'a> {
             let layers = self.layers(id);
             if clip && layers.is_empty() && intersect(r, self.visible).is_none() {
                 if shaped {
-                    self.unclip();
+                    self.leave_shape(id);
                 }
                 return;
             }
@@ -838,7 +929,7 @@ impl<'a> Painter<'a> {
                 self.outline(id, r);
             }
             if shaped {
-                self.unclip();
+                self.leave_shape(id);
             }
         });
     }
@@ -1043,12 +1134,19 @@ impl<'a> Painter<'a> {
             return;
         };
         let info = self.texts.index(b.style, &self.r.styles, self.fonts);
+        let font = self.font(b.style);
+        let flips = t.turns && Turn::inside(st) == Turn::LeftRight;
         if self.probe.is_some() {
-            let font = self.font(b.style);
-            let r = Rect::new(x, y - font.ascent, f.w, font.ascent + font.descent);
+            let above = if flips { font.descent } else { font.ascent };
+            let r = Rect::new(x, y - above, f.w, font.ascent + font.descent);
             return self.touch(f.id, r, Some((*f, x)));
         }
         let y = snap(y);
+        if flips {
+            self.list.push_transform(mirror(y));
+        }
+        // The baseline of the font.
+        let y = y + font.drop;
         let fade = self.inline_opacity(f.id);
         let dim = |mut c: Color| {
             c.a = (f32::from(c.a) * fade).round() as u8;
@@ -1109,6 +1207,9 @@ impl<'a> Painter<'a> {
                 x += r.advance;
             }
         }
+        if flips {
+            self.list.pop_transform();
+        }
     }
 
     /// The color for see-through text in front of a background that is cut
@@ -1140,6 +1241,10 @@ impl<'a> Painter<'a> {
         c: Color,
         d: Option<Decoration>,
     ) -> f32 {
+        let letters = self.texts.letters(info);
+        if letters != Letters::Along && text.chars().any(|c| letters.stands(c)) {
+            return self.standing(info, text, f, Point::new(x, y), c, d);
+        }
         if !f.rtl {
             return self.line_of_words(info, text, f.h, Point::new(x, y), c, d);
         }
@@ -1173,6 +1278,92 @@ impl<'a> Painter<'a> {
             x += width;
         }
         x
+    }
+
+    /// Draws text with upright letters.
+    fn standing(
+        &mut self,
+        info: u32,
+        text: &str,
+        f: &Frag,
+        at: Point,
+        c: Color,
+        d: Option<Decoration>,
+    ) -> f32 {
+        let font = self.texts.of(info);
+        let middle = at.y - font.drop;
+        // Runs with their place and first character.
+        let mut runs: Vec<(f32, crate::text::Shaped, usize, char)> = Vec::new();
+        let mut pen = 0.0;
+        let mut add = |all: crate::text::Shaped, i: usize, text: &str, pen: &mut f32| {
+            let from = text.get(all[i].text_range.start..);
+            let first = from.and_then(|t| t.chars().next()).unwrap_or(' ');
+            let wide = all[i].advance;
+            runs.push((*pen, all, i, first));
+            *pen += wide;
+        };
+        if f.rtl {
+            let all = self.texts.shape(info, true, text, self.fonts);
+            for i in (0..all.len()).rev() {
+                add(all.clone(), i, text, &mut pen);
+            }
+        } else {
+            let (mut rest, mut before) = (text, None);
+            while !rest.is_empty() {
+                let word = match rest.find(' ') {
+                    Some(0) => {
+                        rest = &rest[1..];
+                        let next = rest.chars().next();
+                        pen += self.texts.gap(info, before, next, self.fonts) + f.h;
+                        before = Some(' ');
+                        continue;
+                    }
+                    n => &rest[..n.unwrap_or(rest.len())],
+                };
+                rest = &rest[word.len()..];
+                before = word.chars().next_back();
+                let all = self.texts.shape(info, false, word, self.fonts);
+                for i in 0..all.len() {
+                    add(all.clone(), i, word, &mut pen);
+                }
+            }
+        }
+        if let (Some(d), Some((_, all, i, _))) = (d, runs.first()) {
+            let none = std::iter::empty::<PositionedGlyph>();
+            let r = &all[*i];
+            self.list
+                .text_run(r.font_id, r.size_px, c, at, pen, none, Some(d));
+        }
+        for (x, all, i, first) in runs {
+            let r = &all[i];
+            if !font.letters.stands(first) {
+                self.list.shaped_run(r, Point::new(at.x + x, at.y), c, None);
+                continue;
+            }
+            // Fonts have other forms of these for vertical lines, where they
+            // are at the upper right.
+            let (mut dx, mut down) = (0.0, font.drop);
+            if Letters::Mixed.stands(first) {
+                down = 0.38 * font.size;
+                if matches!(first, '\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}') {
+                    (dx, down) = (0.6 * font.size, down - 0.6 * font.size);
+                }
+            }
+            let high = (r.advance - font.letter_spacing).max(0.0);
+            let place = Affine::translate(at.x + x + high / 2.0, middle);
+            self.list
+                .push_transform(place.concat(&Turn::RightLeft.back()));
+            let glyphs = r.glyphs.iter().map(|g| PositionedGlyph {
+                x: g.x_offset,
+                y: g.y_offset,
+                id: g.id,
+            });
+            let origin = Point::new(dx, down);
+            self.list
+                .text_run(r.font_id, r.size_px, c, origin, 0.0, glyphs, None);
+            self.list.pop_transform();
+        }
+        at.x + pen
     }
 
     /// Draws left-to-right text from the same pieces it was measured in (see
@@ -1258,6 +1449,19 @@ impl<'a> Painter<'a> {
     // ----- list markers -----
 
     fn marker(&mut self, id: u32, x: f32, y: f32) {
+        let flips = self.t.turns && Turn::inside(self.st(id)) == Turn::LeftRight;
+        if !flips {
+            return self.marker_at(id, x, y);
+        }
+        let marks = &self.t.markers;
+        let own = marks.binary_search_by_key(&id, |m| m.id);
+        let base = own.map_or(0.0, |i| marks[i].baseline);
+        self.list.push_transform(mirror(snap(y + base)));
+        self.marker_at(id, x, y);
+        self.list.pop_transform();
+    }
+
+    fn marker_at(&mut self, id: u32, x: f32, y: f32) {
         let t = self.t;
         let st = self.st(id);
         let Ok(i) = t.markers.binary_search_by_key(&id, |m| m.id) else {
@@ -1272,8 +1476,9 @@ impl<'a> Painter<'a> {
         let base = snap(y + m.baseline);
         let style = if m.style == NONE { b.style } else { m.style };
         let font = self.font(style);
+        let base = base + font.drop;
         let ink = color(lean_style::Color::Current, &self.r.styles[style as usize]);
-        let (off, d, up) = crate::build::bullet(font.ascent);
+        let (off, d, up) = crate::build::bullet(font.ascent + font.drop);
         let beside = |w: f32, gap: f32| if rtl { x + b.w + gap } else { x - gap - w };
         let shape = Rect::new(
             snap(beside(d, off + 7.0 - d)),
@@ -1313,10 +1518,24 @@ impl<'a> Painter<'a> {
             }
             MarkerKind::Image(image, w, h) => {
                 let r = Rect::new(beside(w, 7.0), base - h, w, h);
+                let turn = Turn::inside(st);
+                if turn != Turn::None {
+                    let turn = if turn == Turn::LeftRight { Turn::RightLeft } else { turn };
+                    self.list.push_transform(turn.back_about(r));
+                    let r = turn.page_rect(r);
+                    self.list.image(image, r, None, Sampling::default());
+                    self.list.pop_transform();
+                    return;
+                }
                 self.list.image(image, r, None, Sampling::default());
             }
         }
     }
+}
+
+/// Turns what is drawn at height `y` upside down.
+fn mirror(y: f32) -> Affine {
+    Affine::new(1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * y)
 }
 
 fn decoration(st: &ComputedStyle, dim: &dyn Fn(Color) -> Color) -> Decoration {

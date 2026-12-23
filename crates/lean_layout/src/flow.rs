@@ -455,8 +455,10 @@ impl Engine<'_> {
             };
             if b.has(ABS) {
                 let y = fl.inner_y();
+                let rtl = self.st(id).text.direction == Direction::Rtl;
+                let x = if rtl { cx + cw } else { cx };
                 let k = self.t.m(c);
-                (k.x, k.y) = (cx - px, y);
+                (k.x, k.y) = (x - px, y);
             } else if b.has(FLOAT) {
                 self.place_float(c, fl, px, cx, cw, ch, None, full);
             } else if b.extra & LEGEND == 0 {

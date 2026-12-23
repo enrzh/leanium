@@ -219,6 +219,10 @@ enum Stop {
     Page(Why),
 }
 
+fn is_vertical(st: &Rc<ComputedStyle>) -> bool {
+    st.text.writing_mode != WritingMode::HorizontalTb
+}
+
 /// A few words for whoever wonders why updates are slow.
 pub type Why = &'static str;
 
@@ -463,6 +467,9 @@ impl<'a> Update<'a> {
         if self.r.flat != self.map.is_flat() {
             return Err("first shadow tree");
         }
+        if self.b(0).kind == Kind::Flex {
+            return Err("vertical page");
+        }
         let first = self.r.index.is_none();
         if first {
             self.r.index = Some(Box::new(Index::new(self.r, self.doc)));
@@ -539,7 +546,16 @@ impl<'a> Update<'a> {
         let styled = changes.iter().filter(|c| matches!(c, Change::Style(..)));
         let few = live > LONG && styled.take(9).count() < 9;
         let mut paint = Vec::new();
+        let vertical = self.r.tree.turns || self.map.styles().iter().any(is_vertical);
         for c in changes {
+            if let (Change::Style(n, _), true) = (*c, vertical) {
+                // The styles of boxes there are not those of the elements.
+                if let Some(top) = self.outermost_vertical(n)? {
+                    let own = top == n;
+                    work.push((0, None, if own { *c } else { Change::Content(top) }));
+                    continue;
+                }
+            }
             match *c {
                 Change::Removed { .. } => {}
                 Change::Named(n) if self.is_placed_right(n) => {}
@@ -559,6 +575,22 @@ impl<'a> Update<'a> {
         self.count_again(&mut work);
         if (odd || self.r.shown.odd_quotes) && !work.is_empty() {
             return Err("open quotes");
+        }
+        for w in work.iter_mut().filter(|_| vertical) {
+            let n = match w.2 {
+                Change::Removed { parent, .. } => self.host_or(parent),
+                Change::Style(n, _)
+                | Change::Inserted(n)
+                | Change::Content(n)
+                | Change::Named(n)
+                | Change::Children(n) => n,
+            };
+            match self.outermost_vertical(n)? {
+                // That is a change to the element around it.
+                Some(top) if top == n && !matches!(w.2, Change::Removed { .. }) => {}
+                Some(top) => (w.1, w.2) = (None, Change::Content(top)),
+                None => {}
+            }
         }
         // What is further out covers what is inside.
         for w in &mut work {
@@ -593,7 +625,7 @@ impl<'a> Update<'a> {
             return Ok(());
         }
         if self.old != self.r.viewport {
-            self.forget_viewport(self.old);
+            self.forget_viewport();
         }
         self.again &= self.out == Updated::Relaid;
         if self.again && self.st(self.r.root.0).rare.aspect_ratio.ratio.is_some() {
@@ -616,6 +648,27 @@ impl<'a> Update<'a> {
             r.content = finish::finish(&mut r.tree, &r.styles, r.viewport, true);
         }
         r.complete(self.old != r.viewport);
+    }
+
+    /// The outermost element around a node, or the node, whose lines are not
+    /// horizontal. All of it is built at once.
+    fn outermost_vertical(&self, node: NodeId) -> Result<Option<NodeId>, Why> {
+        let mut out = None;
+        let mut at = Some(node);
+        while let Some(n) = at {
+            if self.map.get(n).is_some_and(is_vertical) {
+                out = Some(n);
+            }
+            at = self.nodes.parent(n);
+        }
+        let page = |n: NodeId| {
+            Some(n) == self.doc.document_element()
+                || self.doc.tag(n) == Some(lean_dom::atoms::BODY)
+        };
+        match out {
+            Some(n) if page(n) => Err("vertical page"),
+            out => Ok(out),
+        }
     }
 
     /// Whether an element has a box, if its id is why it should.
@@ -684,7 +737,7 @@ impl<'a> Update<'a> {
 
     /// Forgets the few things that refer to the window without it being part
     /// of what is known about them.
-    fn forget_viewport(&mut self, old: Size) {
+    fn forget_viewport(&mut self) {
         if self.doc.quirks_mode() == lean_dom::QuirksMode::Quirks {
             // Both fill it.
             let (root, body) = self.r.root;
@@ -692,14 +745,10 @@ impl<'a> Update<'a> {
                 self.forget(id);
             }
         }
-        if old.height == self.r.viewport.height {
+        if !self.r.tree.turns {
             return;
         }
-        // Vertical lines are as long as the window is high.
-        let turned = |s: &Rc<ComputedStyle>| s.text.writing_mode != WritingMode::HorizontalTb;
-        if !self.r.styles.iter().any(turned) {
-            return;
-        }
+        // Lines that cross others are as long as the window is high or wide.
         for id in 0..self.r.tree.boxes.len() as u32 {
             let b = self.b(id);
             if b.extra & DEAD == 0 && build::turned_content(b, &self.r.styles) {
