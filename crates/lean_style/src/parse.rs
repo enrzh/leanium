@@ -3180,10 +3180,12 @@ fn align(input: &mut Parser, allowed: impl Fn(Align) -> bool) -> Res<Align> {
             None => return err(),
         }
     };
-    if !allowed(a) || guarded && a.safe().is_none() {
-        return err();
+    match a.guarded(safe) {
+        _ if !allowed(a) => err(),
+        Some(with) if guarded => Ok(with),
+        None if guarded => err(),
+        _ => Ok(a),
     }
-    Ok(a.safe().filter(|_| safe).unwrap_or(a))
 }
 
 fn is_space(a: Align) -> bool {
@@ -3204,6 +3206,10 @@ pub(crate) fn align_items(input: &mut Parser, _: &Cx) -> Res<Align> {
 }
 
 pub(crate) fn align_self(input: &mut Parser, _: &Cx) -> Res<Align> {
+    if try_word(input, "anchor-center") {
+        // Without an anchor it is the same.
+        return Ok(Align::Center);
+    }
     align(input, |a| !is_space(a))
 }
 

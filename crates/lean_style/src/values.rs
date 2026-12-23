@@ -265,12 +265,17 @@ keywords! {
     /// for `*-self`, the `Space*` values only for `*-content`.
     Align {
         Auto = "auto", Normal = "normal", Stretch = "stretch", Start = "start", End = "end",
-        FlexStart = "flex-start" | "flow-start", FlexEnd = "flex-end" | "flow-end", SelfStart = "self-start", SelfEnd = "self-end",
+        FlexStart = "flex-start", FlexEnd = "flex-end", FlowStart = "flow-start", FlowEnd = "flow-end", SelfStart = "self-start", SelfEnd = "self-end",
         Center = "center", Left = "left", Right = "right", Baseline = "baseline", LastBaseline = "last baseline",
         SpaceBetween = "space-between", SpaceAround = "space-around", SpaceEvenly = "space-evenly",
         SafeStart = "safe start", SafeEnd = "safe end", SafeFlexStart = "safe flex-start",
         SafeFlexEnd = "safe flex-end", SafeSelfStart = "safe self-start", SafeSelfEnd = "safe self-end",
         SafeCenter = "safe center", SafeLeft = "safe left", SafeRight = "safe right",
+        SafeFlowStart = "safe flow-start", SafeFlowEnd = "safe flow-end",
+        UnsafeStart = "unsafe start", UnsafeEnd = "unsafe end", UnsafeFlexStart = "unsafe flex-start",
+        UnsafeFlexEnd = "unsafe flex-end", UnsafeSelfStart = "unsafe self-start", UnsafeSelfEnd = "unsafe self-end",
+        UnsafeCenter = "unsafe center", UnsafeLeft = "unsafe left", UnsafeRight = "unsafe right",
+        UnsafeFlowStart = "unsafe flow-start", UnsafeFlowEnd = "unsafe flow-end",
     }
     /// `object-fit`.
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down", }
@@ -458,32 +463,62 @@ impl CalcNode {
     }
 }
 
-/// Positions, and what they are with `safe` in front.
-const SAFE: [(Align, Align); 9] = [
-    (Align::Start, Align::SafeStart),
-    (Align::End, Align::SafeEnd),
-    (Align::FlexStart, Align::SafeFlexStart),
-    (Align::FlexEnd, Align::SafeFlexEnd),
-    (Align::SelfStart, Align::SafeSelfStart),
-    (Align::SelfEnd, Align::SafeSelfEnd),
-    (Align::Center, Align::SafeCenter),
-    (Align::Left, Align::SafeLeft),
-    (Align::Right, Align::SafeRight),
+/// Positions, and what they are with `safe` and with `unsafe` in front.
+const GUARDED: [[Align; 3]; 11] = [
+    [Align::Start, Align::SafeStart, Align::UnsafeStart],
+    [Align::End, Align::SafeEnd, Align::UnsafeEnd],
+    [
+        Align::FlexStart,
+        Align::SafeFlexStart,
+        Align::UnsafeFlexStart,
+    ],
+    [Align::FlexEnd, Align::SafeFlexEnd, Align::UnsafeFlexEnd],
+    [
+        Align::SelfStart,
+        Align::SafeSelfStart,
+        Align::UnsafeSelfStart,
+    ],
+    [Align::SelfEnd, Align::SafeSelfEnd, Align::UnsafeSelfEnd],
+    [Align::Center, Align::SafeCenter, Align::UnsafeCenter],
+    [Align::Left, Align::SafeLeft, Align::UnsafeLeft],
+    [Align::Right, Align::SafeRight, Align::UnsafeRight],
+    [
+        Align::FlowStart,
+        Align::SafeFlowStart,
+        Align::UnsafeFlowStart,
+    ],
+    [Align::FlowEnd, Align::SafeFlowEnd, Align::UnsafeFlowEnd],
 ];
 
 impl Align {
-    /// The value without `safe`, and whether that was there: then what is too
-    /// large is aligned to the start, so that nothing of it is out of reach.
+    /// The value without `safe` or `unsafe`, and whether the first was there:
+    /// then what is too large is aligned to the start, so that nothing of it is
+    /// out of reach. `flow-start` and `flow-end` are `flex-start` and
+    /// `flex-end`, as they do the same.
     pub fn safety(self) -> (Align, bool) {
-        match SAFE.iter().find(|s| s.1 == self) {
-            Some(s) => (s.0, true),
+        let (a, safe) = match GUARDED.iter().find(|g| g[1..].contains(&self)) {
+            Some(g) => (g[0], g[1] == self),
             None => (self, false),
-        }
+        };
+        let a = match a {
+            Align::FlowStart => Align::FlexStart,
+            Align::FlowEnd => Align::FlexEnd,
+            a => a,
+        };
+        (a, safe)
     }
 
-    /// The value with `safe` in front. `None` where that makes no sense.
-    pub(crate) fn safe(self) -> Option<Align> {
-        SAFE.iter().find(|s| s.0 == self).map(|s| s.1)
+    /// Whether `unsafe` is in front: it is aligned as asked for, even if parts
+    /// of it are out of reach then.
+    pub fn is_unsafe(self) -> bool {
+        GUARDED.iter().any(|g| g[2] == self)
+    }
+
+    /// The value with `safe` or `unsafe` in front. `None` where that makes no
+    /// sense.
+    pub(crate) fn guarded(self, safe: bool) -> Option<Align> {
+        let g = GUARDED.iter().find(|g| g[0] == self)?;
+        Some(if safe { g[1] } else { g[2] })
     }
 }
 
