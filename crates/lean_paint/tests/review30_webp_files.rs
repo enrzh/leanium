@@ -93,6 +93,33 @@ fn cut_off_files_show_their_top() {
     }
 }
 
+/// What comes before the cut still counts, as it does in a whole file.
+#[test]
+fn cut_off_files_keep_their_orientation() {
+    let (w, h) = (30, 12);
+    let file = |exif: &[u8], cut: usize| {
+        let mut f = extended(&lossy(w, h, 70), w, h);
+        f.truncate(f.len() - 14);
+        f.extend(b"EXIF");
+        f.extend((exif.len() as u32).to_le_bytes());
+        f.extend(exif);
+        f.extend(b"XMP \x02\0\0\0ab");
+        // Exif data and XMP are announced.
+        f[20] = 0x0c;
+        let len = f.len() as u32 - 8;
+        f[4..8].copy_from_slice(&len.to_le_bytes());
+        f.truncate(f.len() - cut);
+        f
+    };
+    // Little-endian TIFF with one entry: orientation 6, a quarter turn.
+    let turned = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let whole = draw(&file(turned, 0), (h, w)).unwrap();
+    assert_eq!(whole.0, (h, w));
+    assert!(draw(&file(turned, 5), (h, w)).unwrap() == whole);
+    // Without all of the Exif data it is not used.
+    assert_eq!(draw(&file(turned, 12), (w, h)).unwrap().0, (w, h));
+}
+
 #[test]
 fn changed_files_never_panic() {
     let n: usize = std::env::var("REVIEW30_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
@@ -152,4 +179,28 @@ fn a_larger_copy_of_a_file_changes_the_small_one() {
     let mut same = old.clone();
     same.image(id, Rect::new(40.0, 0.0, 16.0, 16.0), None, Sampling::Smooth);
     assert!(same.changed_area(&old).unwrap().x >= 39.0);
+}
+
+/// Another place of the larger one, where rounding to whole pixels gives it
+/// another size, must not change the small one, or the area has it as well.
+#[test]
+fn a_copy_that_moves_by_a_part_of_a_pixel_changes_no_other() {
+    let images = ImageStore::default();
+    let fonts = FontContext::without_system_fonts(FontBudget::default());
+    let rgb: Vec<u8> = (0..128 * 128 * 3u32).map(|i| (i.wrapping_mul(i).wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let mut file = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_raw(128, 128, rgb).unwrap().write_to(&mut file, image::ImageFormat::Png).unwrap();
+    let id = images.add(file.into_inner()).unwrap();
+    for (width, x) in [(64.4, 40.3), (63.6, 40.2), (32.5, 40.5)] {
+        let list = |x| {
+            let mut l = DisplayList::new();
+            l.image(id, Rect::new(0.0, 0.0, 16.0, 16.0), None, Sampling::Smooth);
+            l.image(id, Rect::new(x, 40.0, width, width), None, Sampling::Smooth);
+            l
+        };
+        let (old, new) = (list(40.0), list(x));
+        let small = |l| render(l, &images, &fonts, 16, 16, 1.0, Color::WHITE).unwrap().data().to_vec();
+        let area = new.changed_area(&old).unwrap();
+        assert!(small(&old) == small(&new) || area.x < 16.0, "{width}: {area:?}");
+    }
 }
