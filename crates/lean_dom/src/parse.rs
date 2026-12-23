@@ -215,15 +215,60 @@ pub struct HtmlParser {
 impl HtmlParser {
     /// A parser for one document.
     pub fn new(options: &ParseOptions<'_>, limits: &ParseLimits) -> HtmlParser {
+        HtmlParser::with(options, limits, false)
+    }
+
+    /// A parser for text that is Unicode already: feed it as UTF-8. The
+    /// encoding hint, a byte order mark and `<meta charset>` have no effect.
+    pub(crate) fn for_text(options: &ParseOptions<'_>, limits: &ParseLimits) -> HtmlParser {
+        let mut parser = HtmlParser::with(options, limits, false);
+        parser.decoder = Some(encoding_rs::UTF_8.new_decoder_without_bom_handling());
+        parser
+    }
+
+    /// A parser for the document of an `<iframe srcdoc>`. Feed it the value of
+    /// the attribute as UTF-8 and close it; `<meta charset>` and
+    /// [`ParseOptions::encoding_hint`] have no effect. The document is in
+    /// standards mode whatever its doctype is, also without one.
+    ///
+    /// Everything else about such a document is up to the caller, and comes
+    /// from the document with the `<iframe>`, the container:
+    /// - its URL is `about:srcdoc` (`location.href`, `document.URL`);
+    /// - its *about base URL* is the base URL of the container at the time of
+    ///   the navigation, and stays that: relative URLs are resolved against it
+    ///   until the document has a `<base href>`, which is resolved against it
+    ///   itself. `about:srcdoc` is never a base;
+    /// - its origin is that of the container, unless the frame has `sandbox`
+    ///   without `allow-same-origin`;
+    /// - referrer policy and content security policies are copied from the
+    ///   container; `document.referrer` is as for any navigation;
+    /// - declarative shadow roots are on, as for all pages: call
+    ///   [`HtmlParser::allow_shadow_roots`].
+    ///
+    /// ```
+    /// use lean_dom::{HtmlParser, ParseLimits, ParseOptions, QuirksMode};
+    /// let mut parser = HtmlParser::for_srcdoc(&ParseOptions::default(), &ParseLimits::default());
+    /// parser.feed("<p>Grüße".as_bytes());
+    /// assert_eq!(parser.finish().quirks_mode(), QuirksMode::NoQuirks);
+    /// ```
+    pub fn for_srcdoc(options: &ParseOptions<'_>, limits: &ParseLimits) -> HtmlParser {
+        let mut parser = HtmlParser::with(options, limits, true);
+        parser.decoder = Some(encoding_rs::UTF_8.new_decoder_without_bom_handling());
+        parser
+    }
+
+    fn with(options: &ParseOptions<'_>, limits: &ParseLimits, srcdoc: bool) -> HtmlParser {
         let mut doc = Document::new();
         doc.set_max_depth(limits.max_depth);
         doc.set_scripting_enabled(options.scripting);
         doc.share_repeated_values(true);
-        let sink = Sink::new(doc, NodeId::DOCUMENT, None, limits);
+        let mut sink = Sink::new(doc, NodeId::DOCUMENT, None, limits);
+        sink.srcdoc = srcdoc;
         let builder = TreeBuilder::new(
             sink,
             TreeBuilderOpts {
                 scripting_enabled: options.scripting,
+                iframe_srcdoc: srcdoc,
                 ..Default::default()
             },
         );
@@ -736,7 +781,7 @@ impl TextParser {
     }
 }
 
-fn floor_char_boundary(s: &str, mut i: usize) -> usize {
+pub(crate) fn floor_char_boundary(s: &str, mut i: usize) -> usize {
     if i >= s.len() {
         return s.len();
     }

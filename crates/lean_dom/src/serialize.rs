@@ -98,7 +98,7 @@ fn first_inside(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.first_child(doc.template_contents(id).unwrap_or(id))
 }
 
-fn is_void(doc: &Document, id: NodeId) -> bool {
+pub(crate) fn is_void(doc: &Document, id: NodeId) -> bool {
     use atoms::*;
     doc.is_html_element(id)
         && doc.tag(id).is_some_and(|t| {

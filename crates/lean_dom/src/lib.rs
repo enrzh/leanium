@@ -132,13 +132,8 @@
 //!   embedder looks for `<iframe>` elements below it (also in shadow trees)
 //!   while it is still alive: for removals use [`Document::detach`], not
 //!   [`Document::remove`]. Moving an `<iframe>` reloads it.
-//! - *`srcdoc`.* The attribute's value is parsed by an [`HtmlParser`] with
-//!   `encoding_hint: Some("utf-8")`. One thing is missing: a `srcdoc` document
-//!   without a doctype is in no-quirks mode. That is `html5ever`'s
-//!   `TreeBuilderOpts::iframe_srcdoc`; the entry point would be
-//!   `HtmlParser::for_srcdoc(&ParseOptions, &ParseLimits) -> HtmlParser`, with
-//!   everything else (streaming, scripts, limits) unchanged. Its base URL and
-//!   origin are those of the container, which the embedder knows.
+//! - *`srcdoc`.* The attribute's value goes to [`HtmlParser::for_srcdoc`],
+//!   which says what the embedder has to take from the container.
 //! - *Limits.* [`ParseLimits`] are per document; the embedder has to cap the
 //!   number of frames and how deep they nest, and should share one budget of
 //!   nodes among the frames of a page.
@@ -146,6 +141,26 @@
 //! - *Style and layout* treat the element as replaced; the nested document is
 //!   laid out on its own with the content box as its viewport. Events do not
 //!   cross, so event paths need no change.
+//!
+//! # XML
+//!
+//! [`parse_xml`] is for documents that come with an XML type
+//! ([`DocumentType::from_mime`]); it reads them at once, so scripts in them run
+//! afterwards, in document order. [`parse_document`] is `DOMParser`,
+//! [`serialize_xml`] `XMLSerializer`. In a document for which
+//! [`Document::is_html_document`] is false, `innerHTML` is
+//! [`Document::parse_xml_fragment`] and [`serialize_xml_checked`].
+//!
+//! # Ranges, iterators and walkers
+//!
+//! Live ranges ([`Document::create_range`]), node iterators
+//! ([`Document::create_node_iterator`]) and the selection
+//! ([`Document::selection`]) belong to the document, which keeps them right
+//! when nodes move or go away. Who makes them must drop them, for instance
+//! when the wrapper of a script is collected. Change parts of a text with
+//! [`Document::replace_data`], not [`Document::set_text`], or their points in
+//! it are lost. Filters are asked by the caller; see [`TreeWalk`] and
+//! [`IteratorWalk`].
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -164,6 +179,8 @@ mod sink;
 mod storage;
 mod tokenizer;
 mod walk;
+mod xml;
+mod xml_write;
 
 pub use atom::{atoms, Atom};
 pub use document::{
@@ -184,5 +201,10 @@ pub use shadow::{
     ShadowRootMode, SlotAssignment,
 };
 pub use walk::{position, Filter, Go, Step, TreeWalk};
+pub use xml::{
+    parse_document, parse_document_limited, parse_xml, parse_xml_text, DocumentType, XmlDocument,
+    XmlError,
+};
+pub use xml_write::{serialize_xml, serialize_xml_checked, NotWellFormed};
 #[doc(hidden)]
 pub use tokenizer::{tokenize_for_tests, TestToken};

@@ -613,9 +613,13 @@ impl Document {
 
     /// True for HTML documents, where type selectors and attribute names match
     /// HTML elements ASCII case-insensitively (their names are stored
-    /// lowercase). Always true today; there is no XML parser.
+    /// lowercase). False for what [`parse_xml`](crate::parse_xml) makes.
     pub fn is_html_document(&self) -> bool {
         self.html
+    }
+
+    pub(crate) fn set_html_document(&mut self, html: bool) {
+        self.html = html;
     }
 
     /// Whether the document was parsed with scripting enabled (this decides

@@ -785,10 +785,9 @@ impl Document {
             s.changed = false;
         }
         for s in signals {
-            // One that was signaled when it happened is not news.
-            if !self.shadow.as_ref().is_some_and(|x| x.signaled.contains(&s)) {
-                self.signal(s);
-            }
+            // Also if it is waiting for its `slotchange` event: who reads the
+            // log may have done so since it was signaled.
+            self.signal(s);
         }
     }
 

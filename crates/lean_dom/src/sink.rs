@@ -62,6 +62,8 @@ pub(crate) struct Sink {
     pub dropped: Cell<bool>,
     /// The `<body>` that a `<frameset>` replaced.
     pub replaced: Cell<Option<NodeId>>,
+    /// An `<iframe srcdoc>` document, which has no quirks.
+    pub srcdoc: bool,
     /// Whether `<template shadowrootmode>` makes a shadow root.
     pub shadow_roots: bool,
     /// The shadow root for each template that stands for one while it is
@@ -123,6 +125,7 @@ impl Sink {
             dropped: Cell::new(false),
             replaced: Cell::new(None),
             shadow_roots: false,
+            srcdoc: false,
             declared: RefCell::default(),
             target: RefCell::default(),
             selected_content: Cell::new(false),
@@ -326,7 +329,7 @@ impl TreeSink for Sink {
     }
 
     fn set_quirks_mode(&self, mode: ParserQuirks) {
-        if self.root != NodeId::DOCUMENT {
+        if self.root != NodeId::DOCUMENT || self.srcdoc {
             return;
         }
         self.doc.borrow_mut().set_quirks_mode(match mode {
