@@ -12,7 +12,7 @@ tools/lt wpt report DIR                # write summary.md again
 tools/lt wpt list [--filter PATH]      # what would run, and what cannot and why
 ```
 
-`BASELINE.md` is the summary of the first run: the directories, and the most frequent causes of failure in each.
+`BASELINE.md` is the summary of the first run, with a list of what to do first: the directories, and the most frequent causes of failure in each.
 
 ## Setup, once
 
@@ -53,6 +53,7 @@ tools/lt wpt run /Volumes/Predator/Caches/leanium-wpt/BRANCH --leanium NEW --fil
 tools/lt wpt compare /Volumes/Predator/Caches/leanium-wpt/2026-12-23 /Volumes/Predator/Caches/leanium-wpt/BRANCH
 ```
 
+Everything takes more than two hours, most of it for `encoding`, whose form tests wait for 30 s each; so give a filter.
 A run of a part compares with a whole one: tests that are in one of the two only are counted, not judged. Worse is
 what passed and now fails, times out or is missing; a subtest that is new and fails is not. Run what is reported
 once more (`--filter` takes single files) before believing it: some tests depend on time.
@@ -85,7 +86,7 @@ once more (`--filter` takes single files) before believing it: some tests depend
 
 | What | Needs |
 |---|---|
-| `.https.`, `.h2.`, `?wss`, `?wpt_flags=h2` | trust in WPT's certificate authority, `--ca-file tools/certs/cacert.pem` |
+| `.https.`, `.h2.`, `?wss`, `?wpt_flags=h2`, `?wpt_flags=websocket-h3` | trust in WPT's certificate authority, `--ca-file tools/certs/cacert.pem` |
 | `.sub.` files with `{{domains[www]}}` and the like | names: `--host-map NAME=IP`, or `*.localhost` as this machine |
 | shared and service workers, shadow realms | the engine has none |
 | visual, manual and print tests | a person or paper |

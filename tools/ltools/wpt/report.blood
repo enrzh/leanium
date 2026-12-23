@@ -37,7 +37,13 @@ priv fn root_of(roots: Vec<str>, url: str) -> str {
 }
 
 /// What a message says: check-layout-th.js quotes the markup and names the difference in the last line.
+/// A rejected promise is told as a quoted string, which would hide what went wrong.
 pub fn gist(message: str) -> str {
+    let mark = "Unhandled rejection with value: object \""
+    if message.contains(mark) {
+        let told = std.text.split(message, mark)[1].clone()
+        return "rejected: ${told.strip_suffix("\"") ?? told}"
+    }
     let lines = [std.text.trim(l) for l in std.text.lines(message) if std.text.trim(l).len() > 0]
     if lines.len() > 1 && lines[0].ends_with(":") { "${lines[0]} ${lines[lines.len() - 1]}" } else { message.clone() }
 }

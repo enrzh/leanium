@@ -58,6 +58,7 @@ test "script tests" {
     assert found("url/b.worker.js", "").tests[0].url == "url/b.worker.html"
     assert found("url/b.js", "").tests.len() == 0
     assert found("websockets/a.any.js", "// META: variant=?wss\n").skipped[0].why == NEEDS_TLS
+    assert found("websockets/a.any.js", "// META: variant=?wpt_flags=websocket-h3\n").skipped[0].why == NEEDS_TLS
 }
 
 test "what the page told" {
@@ -83,6 +84,7 @@ test "causes without what differs" {
     assert cause_of("assert_equals: h1 expected \"a\\\"b\" but got 3.5\nmore") == "assert_equals: h1 expected \"…\" but got N"
     assert cause_of("assert_throws_dom: function \"() => {\n x }\" did not throw") == "assert_throws_dom: function \"…\" did not throw"
     assert gist("assert_equals: \n<div a=\"1\">\n</div>\nwidth expected 5 but got 0") == "assert_equals: width expected 5 but got 0"
+    assert gist("promise_test: Unhandled rejection with value: object \"TypeError: x is null\"") == "rejected: TypeError: x is null"
     assert gist("one\ntwo") == "one\ntwo"
     assert area_of("css/x", "css/x/sub/a.html") == "sub/" && area_of("css/x", "css/x/a-b-c.html") == "a-b-*" && area_of("css/x", "css/x/a-1.html") == "a*"
 }

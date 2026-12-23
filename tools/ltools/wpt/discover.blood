@@ -305,7 +305,7 @@ pub fn any_pages(global: str) -> (Vec<str>, Vec<str>) {
 /// Why a page cannot be loaded over plain HTTP from two host names, if so.
 priv fn obstacle(n: Name, variant: str, content: [u8]) -> Option<str> {
     if n.flags.contains("https") || n.flags.contains("h2") || n.flags.contains("serviceworker") { return .Some(NEEDS_TLS) }
-    if variant.contains("wss") || variant.contains("wpt_flags=h") { return .Some(NEEDS_TLS) }
+    if variant.contains("wss") || variant.contains("wpt_flags=h") || variant.contains("websocket-h3") { return .Some(NEEDS_TLS) }
     if n.flags.contains("sub") {
         for word in ["{{domains[", "{{hosts["] {
             let mark: [u8] = word
@@ -321,7 +321,7 @@ priv fn obstacle(n: Name, variant: str, content: [u8]) -> Option<str> {
     .None
 }
 
-pub const NEEDS_TLS: str = "needs HTTPS, WSS or HTTP/2 with WPT's certificate"
+pub const NEEDS_TLS: str = "needs HTTPS, WSS, HTTP/2 or HTTP/3 with WPT's certificate"
 pub const NEEDS_HOSTS: str = "needs subdomains"
 pub const NEEDS_EYES: str = "to be judged by eye or by hand"
 pub const NEEDS_PRINT: str = "print"
