@@ -175,8 +175,12 @@ impl Look {
     /// Notes what script did since the last time. `scoped` knows what happened
     /// to shadow trees. Returns that.
     pub fn gather(&mut self, view: &DomView, scoped: &mut Scoped) -> Vec<StyleChange> {
-        let news = scoped.news(view.document, Some(view));
+        let news = scoped.news(view);
         self.gather_records(view);
+        if news.is_none() {
+            self.told = None;
+        }
+        let news = news.unwrap_or_default();
         news.iter().for_each(|n| self.tell(n.clone()));
         news
     }

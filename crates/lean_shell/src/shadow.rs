@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::iter::successors;
 
 use lean_dom::{Atom, Document, NodeId};
-use lean_js::DomView;
+use lean_js::{DomView, ShadowChange};
 use lean_style::{Adopted, ElementStates, ScopedSheets, SheetSet, StyleChange, StyleContext, StylesheetLoader};
 
 /// Whether a node is in the document, or in a shadow tree of it.
@@ -90,7 +90,8 @@ pub(crate) struct Scoped {
     /// They were collected, and nothing has happened since that no change
     /// tells.
     known: bool,
-    seen: Seen,
+    /// The version of the document whose news were told.
+    at: Option<u64>,
 }
 
 impl Scoped {
@@ -105,9 +106,40 @@ impl Scoped {
     }
 
     /// What happened to shadow trees and custom elements since the last call
-    /// that no record of `lean_js` tells.
-    pub fn news(&mut self, doc: &Document, view: Option<&DomView>) -> Vec<StyleChange> {
-        self.seen.news(doc, view)
+    /// that shows in no attribute or child list. `None` if that is too much.
+    pub fn news(&mut self, view: &DomView) -> Option<Vec<StyleChange>> {
+        let Some(at) = self.at.replace(view.version) else {
+            self.known = false;
+            return Some(Vec::new());
+        };
+        if at == view.version {
+            return Some(Vec::new());
+        }
+        let Some(all) = view.shadow_changes_since(at) else {
+            self.known = false;
+            return None;
+        };
+        let doc = view.document;
+        let (mut out, mut names, mut slots) = (Vec::new(), HashSet::new(), HashSet::new());
+        for change in all {
+            match *change {
+                ShadowChange::Attached { host, .. } if is_connected(doc, host) => {
+                    out.push(StyleChange::ShadowAttached { host });
+                }
+                ShadowChange::SlotChanged { slot } if slots.insert(slot) && is_connected(doc, slot) => {
+                    out.push(StyleChange::SlotChanged { slot });
+                }
+                ShadowChange::Defined { name } => drop(names.insert(name)),
+                // The version of all adopted sheets tells of those.
+                _ => {}
+            }
+        }
+        if !names.is_empty() {
+            let named = |n: &NodeId| doc.tag(*n).is_some_and(|t| names.contains(&t)) && is_custom(doc, *n);
+            let now = below(doc, doc.root()).filter(|n| named(n) && view.is_defined(*n));
+            out.extend(now.map(|node| StyleChange::Defined { node }));
+        }
+        Some(out)
     }
 
     /// Brings the sheets up to date with the document after some changes, which
@@ -171,89 +203,19 @@ pub(crate) fn adopted_texts(doc: &Document, view: &DomView) -> AdoptedTexts {
 
 /// The custom elements that have no definition.
 pub(crate) fn undefined(doc: &Document, view: &DomView) -> HashSet<NodeId> {
-    below(doc, doc.root()).filter(|n| custom_name(doc, *n).is_some() && !view.is_defined(*n)).collect()
+    below(doc, doc.root()).filter(|n| is_custom(doc, *n) && !view.is_defined(*n)).collect()
 }
 
-/// The name of an element that can be defined, and whether it is the value of
-/// `is`.
-fn custom_name(doc: &Document, node: NodeId) -> Option<(Atom, Box<str>)> {
-    let tag = doc.tag(node).filter(|_| doc.is_html_element(node))?;
-    let is = doc.attr_by_name(node, "is").unwrap_or("");
-    (doc.atom_str(tag).contains('-') || !is.is_empty()).then(|| (tag, is.into()))
-}
-
-/// The shadow roots, slots and definitions that were there.
-///
-/// SEAM: goes away with `DomView::shadow_changes_since`, which `lean_js` is
-/// going to have.
-#[derive(Default)]
-struct Seen {
-    /// The version of the document, if script has it.
-    version: Option<u64>,
-    /// Hosts and their shadow roots, in the order of their numbers.
-    hosts: Vec<(NodeId, NodeId)>,
-    /// Slots and a hash of what they show, in the same order.
-    slots: Vec<(NodeId, u64)>,
-    definitions: usize,
-    defined: HashSet<(Atom, Box<str>)>,
-}
-
-impl Seen {
-    fn news(&mut self, doc: &Document, view: Option<&DomView>) -> Vec<StyleChange> {
-        let mut out = Vec::new();
-        let version = view.map(|v| v.version);
-        if version.is_some() && version == self.version {
-            return out;
-        }
-        self.version = version;
-        if let Some(view) = view.filter(|v| v.definitions() != self.definitions) {
-            self.definitions = view.definitions();
-            let mut new = HashSet::new();
-            for n in below(doc, doc.root()) {
-                let Some(name) = custom_name(doc, n) else { continue };
-                if !self.defined.contains(&name) && view.is_defined(n) {
-                    out.push(StyleChange::Defined { node: n });
-                    new.insert(name);
-                }
-            }
-            self.defined.extend(new);
-        }
-        if !doc.has_shadow_roots() {
-            return out;
-        }
-        let (mut hosts, mut slots) = (Vec::with_capacity(self.hosts.len()), Vec::with_capacity(self.slots.len()));
-        let mut old_hosts = self.hosts.iter().copied().peekable();
-        let mut old_slots = self.slots.iter().copied().peekable();
-        for n in (1..doc.node_capacity()).filter_map(NodeId::from_index).filter(|n| doc.is_alive(*n)) {
-            if let Some(root) = doc.shadow_root(n) {
-                hosts.push((n, root));
-                while old_hosts.next_if(|h| h.0.index() < n.index()).is_some() {}
-                if old_hosts.next_if(|h| h.0 == n) != Some((n, root)) && doc.is_connected(n) {
-                    out.push(StyleChange::ShadowAttached { host: n });
-                }
-            }
-            if doc.is_slot(n) && doc.containing_shadow_root(n).is_some() {
-                // Numbers of nodes are small.
-                let mix = |h: u64, n: &NodeId| (h.rotate_left(5) ^ n.index() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let shows = doc.assigned_nodes(n).iter().fold(0, mix);
-                slots.push((n, shows));
-                while old_slots.next_if(|s| s.0.index() < n.index()).is_some() {}
-                // A new slot comes with its tree.
-                if old_slots.next_if(|s| s.0 == n).is_some_and(|s| s.1 != shows) && doc.is_connected(n) {
-                    out.push(StyleChange::SlotChanged { slot: n });
-                }
-            }
-        }
-        drop((old_hosts, old_slots));
-        (self.hosts, self.slots) = (hosts, slots);
-        out
-    }
+/// Whether an element can be defined.
+fn is_custom(doc: &Document, node: NodeId) -> bool {
+    let named = |tag: Atom| doc.atom_str(tag).contains('-') || doc.attr_by_name(node, "is").is_some_and(|v| !v.is_empty());
+    doc.is_html_element(node) && doc.tag(node).is_some_and(named)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lean_dom::{HtmlParser, ParseLimits, ParseOptions, ShadowRootInit};
+    use lean_dom::{HtmlParser, ParseLimits, ParseOptions};
 
     fn parse(html: &str) -> Document {
         let mut parser = HtmlParser::new(&ParseOptions::default(), &ParseLimits::default());
@@ -282,20 +244,5 @@ mod tests {
             true
         });
         assert_eq!(ids(shown), "h in s after");
-    }
-
-    #[test]
-    fn news_are_told_once() {
-        let mut doc = parse("<body><div id=h><template shadowrootmode=open><slot></slot></template><b>x</b></div><i></i>");
-        let mut seen = Seen::default();
-        assert_eq!(seen.news(&doc, None).len(), 1);
-        assert_eq!(seen.news(&doc, None), []);
-        let find = |doc: &Document, tag: &str| below(doc, doc.root()).find(|n| doc.tag_name(*n) == Some(tag)).unwrap();
-        let (b, i, slot) = (find(&doc, "b"), find(&doc, "i"), find(&doc, "slot"));
-        doc.set_attr(b, "slot", "other").unwrap();
-        doc.attach_shadow(b, ShadowRootInit::default()).unwrap_err();
-        assert_eq!(seen.news(&doc, None), [StyleChange::SlotChanged { slot }]);
-        doc.remove(i).unwrap();
-        assert_eq!(seen.news(&doc, None), []);
     }
 }

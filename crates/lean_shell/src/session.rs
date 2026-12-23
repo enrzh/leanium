@@ -1123,7 +1123,7 @@ impl<'a> PageSession<'a> {
             self.engine.view(|doc, view| {
                 if !too_deep(doc) {
                     services.refresh_sheets(&v.cx, doc);
-                    services.scoped.news(doc, view);
+                    view.map(|v| services.scoped.news(v));
                     services.follow_scopes(&v.cx, doc, view, v.look.told().filter(|_| followed));
                     let defined = |n| view.is_some_and(|v| v.is_defined(n));
                     let sheets = services.sheets(&defined);
@@ -1706,10 +1706,16 @@ impl<'a> PageSession<'a> {
             // No record tells of these.
             let (services, view) = (&self.services, &self.view);
             let (version, news) = l.js_mut().with_view(|dom| {
-                let news = services.borrow_mut().scoped.news(dom.document, Some(dom));
-                news.iter().for_each(|n| view.borrow_mut().look.tell(n.clone()));
+                let news = services.borrow_mut().scoped.news(dom);
+                let look = &mut view.borrow_mut().look;
+                match &news {
+                    Some(news) => news.iter().for_each(|n| look.tell(n.clone())),
+                    None => look.forget(),
+                }
                 (dom.adopted_version(), news)
             });
+            self.pending.all |= news.is_none();
+            let news = news.unwrap_or_default();
             self.pending.sheets |= std::mem::replace(&mut self.adopted, version) != version;
             if !news.is_empty() {
                 self.pending.changes.extend(news);
@@ -1972,18 +1978,12 @@ impl<'a> PageSession<'a> {
             let sheets_changed = (look || pending.size) && services.refresh_sheets(&v.cx, doc);
             // Scripts had this computed, perhaps before the last change.
             let stale = version.is_none() || v.style_version != version || sheets_changed;
-            let mut news = Vec::new();
+            let changes = &pending.changes;
             if !v.computed {
-                if view.is_none() {
-                    news = services.scoped.news(doc, None);
-                    news.extend(pending.changes.iter().cloned());
-                }
-                let changes = if view.is_none() { &news } else { &pending.changes };
                 services.follow_scopes(&v.cx, doc, view, Some(&changes[..]).filter(|_| !pending.all));
             } else if stale {
                 services.follow_scopes(&v.cx, doc, view, v.look.told());
             }
-            let changes = if view.is_none() { &news } else { &pending.changes };
             if done && !services.depend_on_media() {
                 // Nobody will ask for the texts again.
                 services.css = Default::default();

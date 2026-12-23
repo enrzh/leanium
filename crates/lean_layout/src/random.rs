@@ -616,6 +616,14 @@ fn mutate_at(
 ) -> Vec<StyleChange> {
     let element = doc.is_element(node);
     let tag = doc.tag(node);
+    if element && rng.below(12) == 0 {
+        let c = StyleChange::attribute(doc, node, "id");
+        match doc.id(node) {
+            Some(_) => drop(doc.remove_attr(node, "id")),
+            None => doc.set_attr(node, "id", "x").unwrap(),
+        }
+        return vec![c];
+    }
     if tag == Some(lean_dom::atoms::INPUT) && rng.below(2) == 0 {
         let name = ["value", "value", "value", "placeholder", "size", "type"][rng.below(6)];
         let c = StyleChange::attribute(doc, node, name);

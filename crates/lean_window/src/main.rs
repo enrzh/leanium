@@ -565,31 +565,8 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
-/// Has the allocator of macOS give freed memory back instead of keeping it:
-/// without that, ten tabs take 160 MB instead of 90, and 85 stay when all but
-/// one are closed. It only looks at the environment, and before `main`, so the
-/// process starts itself again.
-#[cfg(target_os = "macos")]
-fn save_memory() {
-    use std::os::unix::process::CommandExt;
-    const SAVE: &str = "MallocSpaceEfficient";
-    if std::env::var_os(SAVE).is_some() {
-        return;
-    }
-    if let Ok(program) = std::env::current_exe() {
-        let mut args = std::env::args_os();
-        let mut again = std::process::Command::new(program);
-        if let Some(name) = args.next() {
-            again.arg0(name);
-        }
-        // Returns only if that failed, and then it goes on as it is.
-        let _ = again.args(args).env(SAVE, "1").exec();
-    }
-}
-
 fn main() -> ExitCode {
-    #[cfg(target_os = "macos")]
-    save_memory();
+    lean_shell::use_lean_malloc();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) if e.is_empty() => {

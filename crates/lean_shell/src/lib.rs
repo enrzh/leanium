@@ -51,6 +51,7 @@ pub mod sys;
 mod urls;
 mod warm;
 
+pub use lean_js::use_lean_malloc;
 pub use codestore::clear_data;
 pub use images::pick_image_source;
 pub use json::JsonObject;
