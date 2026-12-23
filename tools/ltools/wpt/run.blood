@@ -61,7 +61,7 @@ priv fn ports_of(mut child: std.sys.IoChild) -> std.json.Value fails { ltools.Fa
 }
 
 /// `:54321` and `:{{ports[http][0]}}`, as WPT itself writes it.
-priv fn stand_ins(ports: std.json.Value) -> Vec<(str, str)> {
+pub fn stand_ins(ports: std.json.Value) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for scheme in ltools.js.keys(ports, "") {
         if ltools.js.at(ports, scheme) is .Some(list) {

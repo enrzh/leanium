@@ -102,3 +102,8 @@ test "what is worse and what is better" {
     let lines = std.text.lines(table(bad))
     assert lines[2] == "| dom | 1 | 0 | 2 | 0 | 0.0 | 1 | 0 | 0 |"
 }
+
+test "ports have names that are the same in every run" {
+    let ports = std.json.Value.parse("{\"http\":[4001,4002],\"ws\":[4003]}") ?? ltools.js.nil()
+    assert stand_ins(ports) == [(":4001", ":{{ports[http][0]}}"), (":4002", ":{{ports[http][1]}}"), (":4003", ":{{ports[ws][0]}}")]
+}

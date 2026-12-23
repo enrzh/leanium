@@ -76,6 +76,7 @@ pub fn push(mut a: std.json.Value, move value: std.json.Value) {
 /// The member at the dotted `path`, or `.None` when a step is missing or `null`.
 pub fn at(v: std.json.Value, path: str) -> Option<view std.json.Value> from { v } {
     let here: view std.json.Value = v
+    if path.len() == 0 { return .Some(here) }
     for key in std.text.split_views(path, ".") {
         let .Some(next) = here.get_view(key) else { return .None }
         here = next
