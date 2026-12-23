@@ -46,6 +46,15 @@ pub struct JsLimits {
     pub canvas_path: usize,
     /// Frames at a time, at all levels together.
     pub frames: usize,
+    /// Bytes in all IndexedDB databases of an origin that the host keeps.
+    pub databases: usize,
+    /// The same for those that are in memory.
+    pub databases_in_memory: usize,
+    /// Bytes of changes that a transaction may collect before it commits, large
+    /// values not included.
+    pub transaction: usize,
+    /// Bytes of one value in a database.
+    pub database_value: usize,
 }
 
 impl Default for JsLimits {
@@ -68,6 +77,10 @@ impl Default for JsLimits {
             canvas_total_pixels: 1 << 27,
             canvas_path: 1 << 20,
             frames: 500,
+            databases: 1 << 30,
+            databases_in_memory: 128 << 20,
+            transaction: 256 << 20,
+            database_value: 256 << 20,
         }
     }
 }

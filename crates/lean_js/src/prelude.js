@@ -2,7 +2,7 @@
 // events, observers, storage, location, console. Runs once per context, before
 // any page script. `native` holds the functions of bindings.rs and web.rs.
 //
-// This is the first of nine parts that runtime.rs joins into one function:
+// This is the first of ten parts that runtime.rs joins into one function:
 // prelude.js (events, window), prelude_dom.js, prelude_html.js (interfaces per
 // tag), prelude_net.js (URL, fetch, encodings), prelude_more.js, prelude_work.js
 // (messages, workers), prelude_canvas.js, prelude_frames.js and prelude_end.js. Classes that not every page uses sit
@@ -240,6 +240,7 @@
       SubmitEvent: ['Event', { submitter: null }],
       FormDataEvent: ['Event', { formData: null }],
       ToggleEvent: ['Event', { oldState: '', newState: '' }],
+      IDBVersionChangeEvent: ['Event', { oldVersion: 0, newVersion: null }],
       CloseEvent: ['Event', { wasClean: false, code: 0, reason: '' }],
       MediaQueryListEvent: ['Event', { media: '', matches: false }],
       BeforeUnloadEvent: ['Event', {}],
@@ -251,7 +252,7 @@
     + 'InputEvent CompositionEvent TouchEvent AnimationEvent TransitionEvent ClipboardEvent '
     + 'ProgressEvent MessageEvent ErrorEvent PromiseRejectionEvent PopStateEvent '
     + 'HashChangeEvent PageTransitionEvent StorageEvent SubmitEvent FormDataEvent ToggleEvent '
-    + 'CloseEvent MediaQueryListEvent BeforeUnloadEvent SecurityPolicyViolationEvent', (name) => {
+    + 'CloseEvent MediaQueryListEvent BeforeUnloadEvent SecurityPolicyViolationEvent IDBVersionChangeEvent', (name) => {
     const [parent, fields] = (eventTable ??= makeEventTable())[name];
     return eventClass(name, the(parent), fields);
   });
@@ -320,6 +321,8 @@
     } else if (apply(value, target, [event]) === false) event.preventDefault();
   };
 
+  // How many listeners have thrown.
+  let thrown = 0;
   const invoke = (event, target, type, capture, I) => {
     if (!capture) syncHandler(target, type);
     const list = registry.get(target)?.[type];
@@ -336,6 +339,7 @@
         else if (typeof cb === 'function') apply(cb, target, [event]);
         else cb.handleEvent(event);
       } catch (e) {
+        thrown++;
         native.report(e);
       }
       I.passive(event, false);
@@ -351,14 +355,15 @@
   };
 
   // `I` are the internals of the document that has made the event.
-  const dispatch = (target, event, trusted, I = internals) => {
+  // `around` is the way to the root for a target that is no node but has one.
+  const dispatch = (target, event, trusted, I = internals, around = undefined) => {
     const type = event.type;
     let nodes = native.eventPath(target, 'on' + type);
     if (nodes === false) {
       nodes = dispatchAround(target, event, trusted, I);
       if (typeof nodes === 'boolean') return nodes;
     }
-    const path = nodes ?? [target];
+    const path = nodes ?? around ?? [target];
     // The window sees every event of the document except `load`.
     if (nodes !== undefined && type !== 'load') {
       const last = nodes[nodes.length - 1];
@@ -458,7 +463,7 @@
       if (I.busy(event)) {
         throw new DOMException('the event is already being dispatched', 'InvalidStateError');
       }
-      return dispatch(this ?? window, event, false, I);
+      return dispatch(this ?? window, event, false, I, internals.idbPath?.(this));
     },
   });
 
@@ -1051,7 +1056,8 @@
       constructor(key) { guard(key); }
       async estimate() {
         const usage = [localStorage, sessionStorage].reduce((n, s) => n + storedBy(s) * 2, 0);
-        return { usage, quota: 20_000_000 };
+        const [used, most] = native.idbUsage(0);
+        return { usage: usage + used, quota: 20_000_000 + most };
       }
       async persist() { return false; }
       async persisted() { return false; }

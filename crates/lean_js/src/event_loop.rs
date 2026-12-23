@@ -370,6 +370,7 @@ fn run_mail(scope: &mut v8::PinScope, mail: Mail) {
         Mail::Broadcast(id, data) => messages::deliver_broadcast(scope, id, &data),
         Mail::Report(worker, report) => workers::on_report(scope, worker, report),
         Mail::Order(order) => workers::on_order(scope, order),
+        Mail::Database => crate::idb::run(scope),
         Mail::Frame => return,
     }
     checkpoint(scope);
@@ -455,10 +456,23 @@ fn microtasks(scope: &mut v8::PinScope) {
             break;
         }
         let mut more = false;
-        frames::each(scope, |scope| more |= tell_observers(scope));
-        if !more {
+        let mut settle = false;
+        frames::each(scope, |scope| {
+            more |= tell_observers(scope);
+            settle |= ffi::shared(scope).settle.get();
+        });
+        if more {
+            continue;
+        }
+        if !settle {
             break;
         }
+        // Transactions of databases take no more requests now.
+        frames::each(scope, |scope| {
+            if ffi::shared(scope).settle.replace(false) {
+                messages::tell(scope, messages::Event::Settled, 0, &[]);
+            }
+        });
     }
 }
 

@@ -51,6 +51,9 @@ pub(crate) struct Shared {
     pub ports: RefCell<Ports>,
     pub workers: RefCell<Workers>,
     pub sockets: RefCell<Sockets>,
+    pub idb: RefCell<crate::idb::Idb>,
+    /// Whether transactions wait for the end of the microtasks.
+    pub settle: Cell<bool>,
     /// Set in the runtime of a worker.
     pub inside: Option<Rc<Inside>>,
     /// The heap is that of the page and all its frames.

@@ -32,6 +32,13 @@
 //! those of its origin at once. [`JsRuntime::in_frame`] calls the methods of
 //! the runtime for one of them. Windows of other origins are proxies that show
 //! what the HTML standard lists and nothing else.
+//!
+//! # Databases
+//!
+//! IndexedDB keeps what script stores in a [`Databases`], which an embedder
+//! makes from a [`DatabaseBackend`]: for each database an ordered map of bytes
+//! that can read, go through a range and make a list of changes at once. The
+//! rest, from versions to indexes, is done here.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
@@ -43,6 +50,7 @@ mod codecache;
 mod collect;
 mod collections;
 mod crypto;
+mod databases;
 mod error;
 mod event_loop;
 mod fastmap;
@@ -50,6 +58,7 @@ mod ffi;
 mod frames;
 mod host;
 mod html;
+mod idb;
 mod layout;
 mod limits;
 mod markup;
@@ -82,6 +91,7 @@ pub use canvas::{
 pub use canvas_path::{CanvasPath, PathVerb};
 pub use timing::{PerformanceRecord, RequestTiming};
 pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
+pub use databases::{DatabaseBackend, DatabaseStore, Databases, StoreChange, StoreError};
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};
 pub use frames::{FrameId, FrameInit, FrameOrigin, Sandbox};

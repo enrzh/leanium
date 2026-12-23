@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use crate::databases::Databases;
 use crate::event_loop::Activity;
 use crate::ffi::{self, MovedStore};
 use crate::runtime::MemoryPressure;
@@ -54,6 +55,8 @@ pub(crate) enum Mail {
     Order(Order),
     /// To the page: there is something for one of its frames.
     Frame,
+    /// Something has happened to a database, or there is a request to answer.
+    Database,
 }
 
 #[derive(Default)]
@@ -220,12 +223,30 @@ pub(crate) struct OnTheWay {
 #[derive(Default)]
 pub(crate) struct Family {
     links: Mutex<Vec<Weak<Link>>>,
+    /// By origin.
+    databases: Mutex<HashMap<String, Arc<Databases>>>,
 }
 
 impl Family {
+    /// The databases of an origin; `ask` is for those of the host.
+    pub fn databases(
+        &self,
+        origin: &str,
+        ask: impl FnOnce() -> Option<Arc<Databases>>,
+    ) -> Arc<Databases> {
+        let mut all = lock(&self.databases);
+        if let Some(found) = all.get(origin) {
+            return found.clone();
+        }
+        let found = ask().unwrap_or_else(Databases::in_memory);
+        all.insert(origin.to_owned(), found.clone());
+        found
+    }
+
     /// Drops all messages on their way. A port in a message that waits at a
     /// port in a message can keep itself alive; this ends that.
     pub fn end(&self) {
+        lock(&self.databases).clear();
         let links = std::mem::take(&mut *lock(&self.links));
         for link in links.iter().filter_map(Weak::upgrade) {
             for side in &link.sides {
@@ -685,6 +706,9 @@ pub(crate) enum Event {
     Window = 6,
     /// Back to an entry of the session history.
     History = 7,
+    /// See `idb.rs`: there is something to do, and the microtasks are done.
+    Database = 8,
+    Settled = 9,
 }
 
 /// Calls the hook `receive`; returns whether it answered `true`.

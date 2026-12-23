@@ -510,6 +510,7 @@ impl Templates {
         crate::layout::natives_into(s, natives);
         crate::canvas::natives_into(s, natives);
         crate::frames::natives_into(s, natives);
+        crate::idb::natives_into(s, natives);
         window_functions(s, global);
 
         let interfaces = [
@@ -917,7 +918,7 @@ fn require(scope: &mut v8::PinScope, node: Option<NodeId>, index: i32) -> Option
 
 // ----- errors -----
 
-fn throw_type_error(scope: &v8::PinScope, message: &str) {
+pub(crate) fn throw_type_error(scope: &v8::PinScope, message: &str) {
     let message = js_str(scope, message);
     let error = v8::Exception::type_error(scope, message);
     scope.throw_exception(error);

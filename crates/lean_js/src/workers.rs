@@ -413,6 +413,7 @@ pub(crate) fn create(
         let id = workers.last;
         (id, workers.ask(id, kind, url))
     };
+    shared.share_databases();
     let known = source.is_some();
     let answer = {
         let request = WorkerRequest {

@@ -6,6 +6,7 @@
   const listClass = (name) => {
     const cls = illegal(name, Array);
     define(cls.prototype, { item(i) { return this[i] ?? null; } });
+    if (name === 'DOMStringList') define(cls.prototype, { contains(s) { return this.includes(`${s}`); } });
     // `map` and the like return plain arrays.
     defineProperty(cls, Symbol.species, { value: Array });
     return cls;

@@ -467,6 +467,8 @@
           fireMessage(window, { data: unpack(value, ports), ports }, { origin, source: viewOf(source) });
           return;
         }
+        case 8: return internals.idbWork !== undefined && internals.idbWork();
+        case 9: return internals.idbSettle();
         case 7: return restored(args[0] === null ? null : unpack(args[0], []), args[1]);
         default: {
           const worker = workers.get(id);
@@ -490,7 +492,9 @@
       + 'XMLHttpRequestEventTarget XMLHttpRequestUpload WebSocket EventSource ImageData DOMRect DOMRectReadOnly '
       + 'DOMPoint DOMPointReadOnly DOMMatrix DOMMatrixReadOnly DOMQuad reportError origin isSecureContext '
       + 'crossOriginIsolated event onerror onmessage onmessageerror onunhandledrejection onrejectionhandled '
-      + 'onlanguagechange onoffline ononline';
+      + 'onlanguagechange onoffline ononline indexedDB IDBFactory IDBRequest IDBOpenDBRequest IDBDatabase '
+      + 'IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord '
+      + 'IDBVersionChangeEvent DOMStringList';
     const enterWorker = (port, name) => {
       const keep = new Set(workerNames.split(' '));
       for (const key of languageNames) keep.add(key);
@@ -548,7 +552,7 @@
     };
     return {
       structuredClone, MessagePort, MessageChannel, makeBroadcastChannel, makeWorker, makeSharedWorker,
-      clone, pack, postTo, transferOf, fireMessage, receive, enterWorker,
+      clone, pack, unpack, postTo, transferOf, fireMessage, receive, enterWorker,
     };
   };
   let workParts;

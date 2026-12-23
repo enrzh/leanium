@@ -1,12 +1,13 @@
 //! What the runtime needs from its embedder.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use lean_dom::{Document, NodeId};
 
 use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
 use crate::codecache::{CodeCache, CodeCacheKey};
+use crate::databases::Databases;
 use crate::error::JsError;
 use crate::frames::{FrameId, FrameInit};
 use crate::messages::{BroadcastGroup, Waker};
@@ -858,6 +859,16 @@ pub trait JsHost {
     /// Measures a line of text. Without it, script gets an estimate.
     fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
         let _ = (text, font);
+        None
+    }
+
+    /// The databases (IndexedDB) of the document this host belongs to, asked for
+    /// when script first uses them or starts a worker. All documents and tabs
+    /// with the same origin below the same top-level site get the same object;
+    /// for others, or a private window, it must be another one. Workers use
+    /// those of their page. With `None`, there are databases in memory that are
+    /// gone with the page.
+    fn databases(&mut self) -> Option<Arc<Databases>> {
         None
     }
 

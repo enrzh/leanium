@@ -42,6 +42,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_more.js"),
         include_str!("prelude_work.js"),
         include_str!("prelude_canvas.js"),
+        include_str!("prelude_idb.js"),
         include_str!("prelude_frames.js"),
         include_str!("prelude_end.js"),
     )
@@ -527,6 +528,8 @@ impl JsRuntime {
             let workers = shared.workers.borrow();
             sum.tasks +=
                 queues.tasks.len() + usize::from(modules.dynamic_ready) + shared.mail.len();
+            // Others may wait for them to end.
+            sum.tasks += shared.idb.borrow().transactions();
             sum.fetches += queues.requests() + workers.fetches();
             sum.resources += state.requests.len() + modules.loading();
             sum.timers += queues.timers_within(end, within_ms) + workers.timers(within);
@@ -1561,6 +1564,8 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
 fn end_messages(shared: &Shared) {
     shared.workers.borrow_mut().end_all();
     sockets::end_all(shared);
+    shared.idb.borrow_mut().clear();
+    shared.settle.set(false);
     let ports = &mut *shared.ports.borrow_mut();
     ports.clear(&shared.mail);
     if shared.inside.is_none() && shared.place.is_main() {
@@ -1656,6 +1661,8 @@ pub(crate) fn shared_parts(
         ports: RefCell::new(Ports::new(family)),
         workers: RefCell::new(Workers::new(config)),
         sockets: RefCell::default(),
+        idb: RefCell::default(),
+        settle: Cell::new(false),
         inside,
         heap,
         context: RefCell::default(),
