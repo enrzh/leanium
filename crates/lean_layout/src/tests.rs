@@ -97,7 +97,11 @@ impl Page {
             if let Some(n) = self.doc.descendants(tree).find(named) {
                 return n;
             }
-            trees.extend(self.doc.descendants(tree).filter_map(|n| self.doc.shadow_root(n)));
+            trees.extend(
+                self.doc
+                    .descendants(tree)
+                    .filter_map(|n| self.doc.shadow_root(n)),
+            );
         }
         panic!("no element {id}")
     }
@@ -926,7 +930,11 @@ fn boxes_follow_the_flat_tree() {
              <p id=top>top</p><slot name=n></slot><p id=mid>mid</p><slot><i id=none>fallback</i></slot><slot name=empty><i id=some>fallback</i></slot></template>
              <u>light</u><b slot=n id=n>named</b><b slot=missing id=lost>lost</b></div>"
         ));
-        assert_eq!(p.lines(), ["top", "named", "mid", "lightfallback"], "{mode}");
+        assert_eq!(
+            p.lines(),
+            ["top", "named", "mid", "lightfallback"],
+            "{mode}"
+        );
         p.at("top", [0.0, 0.0, 800.0, 20.0]);
         p.at("n", [0.0, 20.0, 800.0, 30.0]);
         p.at("mid", [0.0, 50.0, 800.0, 20.0]);
@@ -983,7 +991,8 @@ fn hosts_nested_10000_deep() {
     let sheets = lean_style::collect_sheets(&doc, &cx);
     let mut scoped = lean_style::ScopedSheets::new();
     scoped.collect(&doc, &cx, None);
-    let mut styles = lean_style::compute_styles_with(&doc, &cx.clone().with_shadow(&scoped), &sheets);
+    let mut styles =
+        lean_style::compute_styles_with(&doc, &cx.clone().with_shadow(&scoped), &sheets);
     let size = Size::new(800.0, 600.0);
     let mut out = layout_document(&doc, &styles, &fonts(), &Pictures, size);
     let all = Rect::new(0.0, 0.0, 800.0, 600.0);
@@ -1002,7 +1011,13 @@ fn hosts_nested_10000_deep() {
     ];
     scoped.update(&doc, &cx, &changes, None);
     let result = styles.restyle(&doc, &cx.clone().with_shadow(&scoped), &sheets, &changes);
-    out.update(&doc, &styles, &fonts(), &Pictures, &Change::list(&changes, &result));
+    out.update(
+        &doc,
+        &styles,
+        &fonts(),
+        &Pictures,
+        &Change::list(&changes, &result),
+    );
     out.display_list(&fonts(), all);
 }
 

@@ -168,8 +168,14 @@ impl Index {
             }
         }
         for &n in &t.loose {
-            if let Some(n) = self.nodes.get_mut(n as usize).filter(|n| **n == NONE) {
-                *n = HOLLOW;
+            // Those around it that have no box either go with it.
+            let mut at = NodeId::from_index(n as usize);
+            while let Some(n) = at {
+                match self.nodes.get_mut(n.index()) {
+                    Some(n) if *n == NONE => *n = HOLLOW,
+                    _ => break,
+                }
+                at = nodes.parent(n);
             }
         }
     }

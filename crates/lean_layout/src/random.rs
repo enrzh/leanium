@@ -1135,6 +1135,39 @@ fn updates_drop_generated_content() {
     }
 }
 
+/// A slot goes, and with it the generated text of what was assigned to it.
+#[test]
+fn updates_drop_generated_content_of_slotted_nodes() {
+    let mut l = Live::new(
+        "<!DOCTYPE html><div style='display:grid'><template shadowrootmode=open><style>\
+         ::slotted(*)::after{content:'after'}</style><p>x</p><slot><b></b></slot><p>y</p></template>\
+         <i style='display:contents'></i></div><p>more",
+    );
+    let changes = |l: &mut Live, f: &dyn Fn(&mut Document, NodeId) -> StyleChange| {
+        let host = l
+            .doc
+            .descendants(l.doc.root())
+            .find(|n| l.doc.shadow_root(*n).is_some());
+        let root = l.doc.shadow_root(host.unwrap()).unwrap();
+        l.change(|doc| vec![f(doc, root)]);
+        assert_eq!(l.difference(), None);
+    };
+    // The second time, the update knows the page.
+    changes(&mut l, &|doc, root| {
+        let p = doc.last_child(root).unwrap();
+        let text = doc.create_text("z");
+        doc.append_child(p, text).unwrap();
+        StyleChange::Inserted { node: text }
+    });
+    changes(&mut l, &|doc, root| {
+        let named = |n: &NodeId| doc.tag(*n) == Some(lean_dom::atoms::SLOT);
+        let slot = doc.children(root).find(named).unwrap();
+        let c = StyleChange::removed(doc, slot).unwrap();
+        doc.detach(slot).unwrap();
+        c
+    });
+}
+
 /// Text in the middle of a legend changes its width.
 #[test]
 fn updates_make_legends_wider() {

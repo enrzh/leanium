@@ -49,7 +49,8 @@ fn crosses_shadow_boundaries() {
         let host = find(&p, "host");
         let root = p.doc.shadow_root(host).unwrap();
         let mut all = p.doc.descendants(root).chain(p.doc.descendants(host));
-        all.find(|n| p.doc.attr_by_name(*n, "id") == Some(id)).unwrap()
+        all.find(|n| p.doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
     };
     // The innermost element, whatever tree it is in, and the link around it.
     for (y, id) in [(10.0, "in"), (45.0, "light"), (75.0, "low")] {
