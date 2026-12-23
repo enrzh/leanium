@@ -302,6 +302,17 @@ fn baselines_in_the_middle_of_vertical_lines() {
     assert_eq!(at(html)[0], 35.0);
 }
 
+/// Gaps of a subgrid that are wider than the tracks take no room from outside.
+#[test]
+fn a_subgrid_with_wide_gaps_is_as_wide_as_its_tracks() {
+    let html = "<div style='display:grid;width:400px;grid-template-columns:repeat(10,1fr)'>\
+         <div style='display:grid;grid-column:1/-1;grid-template-columns:subgrid;gap:100px'>\
+         <p id=x style='margin:0;height:50px;grid-column:1/-1'></p></div></div>";
+    assert_eq!(at(html), [0.0, 0.0, 400.0, 50.0]);
+    let one = html.replace("1/-1'></p>", "2/6'></p>");
+    assert_eq!(at(&one)[0], 90.0);
+}
+
 #[test]
 fn table_parts_in_a_line_get_a_table() {
     let html = "<span><b style='display:table-cell;width:30px;height:10px'></b>\

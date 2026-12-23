@@ -869,8 +869,10 @@ impl Engine<'_> {
         for (all, own) in names.iter_mut().zip(own_names(own, n)) {
             all.extend(own);
         }
+        // Less than nothing where the gap is wider than the track, so that all
+        // of them together are as wide as outside.
         Lines {
-            sizes: sizes.into_iter().map(|s| finite(s).max(0.0)).collect(),
+            sizes: sizes.into_iter().map(finite).collect(),
             gap,
             names,
         }
@@ -1021,12 +1023,12 @@ impl Engine<'_> {
     }
 
     /// Stand-ins for a subgrid without items: its edges are in the first and
-    /// the last track, and its gaps between all of them.
+    /// the last track. Its gaps are only beside items (CSS Grid 2 section 9).
     fn bare(&self, id: u32, at: (usize, usize), ends: Ends, axis: usize, to: &mut Ghosts) {
-        let (own, more) = (self.ends(id, axis), self.wider(id, axis).max(0.0));
+        let own = self.ends(id, axis);
         for i in at.0..at.1 {
-            let first = if i == at.0 { own.0 + ends.0 } else { more };
-            let last = if i + 1 == at.1 { own.1 + ends.1 } else { more };
+            let first = if i == at.0 { own.0 + ends.0 } else { 0.0 };
+            let last = if i + 1 == at.1 { own.1 + ends.1 } else { 0.0 };
             let v = first + last;
             let ghost = match axis {
                 0 => Ghost { min: v, max: v, height: 0.0, shrinks: false },
