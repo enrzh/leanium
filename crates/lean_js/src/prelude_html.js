@@ -64,9 +64,12 @@
     },
     deleteRow(index) { this.rows[index < 0 ? this.rows.length - 1 : index]?.remove(); },
   };
+  // 1 if it loads, 0 if nobody knows, see `ImageState`.
+  const pictureState = (image) => mediaParts?.pictureState(image) ?? native.player(0, image);
   const requestImage = (image) => {
-    // Pictures are fetched after scripts, when the page is drawn. Script that
-    // waits for one goes on as if it had arrived.
+    if (pictureState(image) === 1) return;
+    // The host does not say when it has the picture. Script that waits for one
+    // goes on as if it had arrived.
     later(() => { if (image.getAttribute('src')) dispatch(image, new Event('load'), true); });
   };
 
@@ -153,6 +156,8 @@
         function set(v) { this.setAttribute(name, v | 0); });
       size('width', 0);
       size('height', 1);
+      const natural = (image, axis) => native.imageSize(image)?.[axis]
+        ?? (pictureState(image) === 0 && parseInt(image.getAttribute(['width', 'height'][axis]), 10) || 0);
       define(p, {
         get src() {
           const v = this.getAttribute('src');
@@ -163,12 +168,12 @@
           requestImage(this);
         },
         get currentSrc() { return this.src; },
-        get complete() { return true; },
-        get naturalWidth() { return native.imageSize(this)?.[0] ?? (parseInt(this.getAttribute('width'), 10) || 0); },
-        get naturalHeight() { return native.imageSize(this)?.[1] ?? (parseInt(this.getAttribute('height'), 10) || 0); },
+        get complete() { return pictureState(this) !== 1; },
+        get naturalWidth() { return natural(this, 0); },
+        get naturalHeight() { return natural(this, 1); },
         get x() { return boxOf(this).left; },
         get y() { return boxOf(this).top; },
-        async decode() {},
+        decode() { return media().decodePicture(this); },
       });
     },
     HTMLIFrameElement(p) {
@@ -183,35 +188,18 @@
     HTMLObjectElement(p) { links(p, 'data'); string(p, 'type name width height'); },
     HTMLMediaElement(p) {
       links(p, 'src');
-      string(p, 'preload');
       nullable(p, 'crossOrigin');
       bool(p, 'autoplay loop controls defaultMuted=muted');
-      const values = new WeakMap();
-      for (const [name, initialValue] of [['currentTime', 0], ['volume', 1], ['muted', false],
-        ['playbackRate', 1], ['defaultPlaybackRate', 1]]) {
-        accessor(p, name, function get() { return values.get(this)?.[name] ?? initialValue; },
-          function set(v) { values.set(this, { ...values.get(this), [name]: v }); });
-      }
-      define(p, {
-        get currentSrc() { return this.src; },
-        get paused() { return true; },
-        get ended() { return false; },
-        get seeking() { return false; },
-        get duration() { return NaN; },
-        get readyState() { return 0; },
-        get networkState() { return 0; },
-        get error() { return null; },
-        canPlayType() { return ''; },
-        load() {},
-        pause() {},
-        async play() { throw new DOMException('media playback is not supported', 'NotSupportedError'); },
-      });
+      // The rest is in `prelude_media.js`.
     },
     HTMLVideoElement(p) {
       number(p, 'width height');
       links(p, 'poster');
       bool(p, 'playsInline');
-      define(p, { get videoWidth() { return 0; }, get videoHeight() { return 0; } });
+      define(p, {
+        get videoWidth() { return media().stateOf(this).width; },
+        get videoHeight() { return media().stateOf(this).height; },
+      });
     },
     HTMLSourceElement(p) { links(p, 'src'); string(p, 'srcset sizes media type'); },
     HTMLTrackElement(p) { links(p, 'src'); string(p, 'kind label srclang'); },
@@ -536,5 +524,6 @@
     if (isDefault || selected) e.setAttribute('selected', '');
   });
   factory('Audio', 'audio', 'HTMLAudioElement', (e, src) => {
+    e.setAttribute('preload', 'auto');
     if (src !== undefined) e.src = src;
   });

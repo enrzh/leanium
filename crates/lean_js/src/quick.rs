@@ -219,7 +219,12 @@ pub(crate) fn set_attribute(q: Quick) -> Answer {
     }
     let old = attribute(q, state)??;
     let same = state.strings.known_value(old)?;
-    (same.word(&q) == q.arg(1)?).then_some(())
+    if same.word(&q) != q.arg(1)? {
+        return None;
+    }
+    // What an element loads is loaded again.
+    let name = state.strings.known_atom(&q, q.arg(0)?)?;
+    (!crate::media::is_source(state.doc.tag(q.node()?), name)).then_some(())
 }
 
 #[inline(always)]

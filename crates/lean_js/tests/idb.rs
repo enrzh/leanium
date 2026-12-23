@@ -124,6 +124,11 @@ impl Page {
         }
     }
 
+    fn run(&mut self, body: &str) -> String {
+        self.start(body);
+        self.end()
+    }
+
     #[track_caller]
     fn check(&mut self, body: &str) {
         self.start(body);
@@ -1032,6 +1037,42 @@ fn pages_share_databases() {
     // A page that is gone is in nobody's way.
     drop(a);
     assert_eq!(b.end(), "ok");
+}
+
+#[test]
+fn frozen_pages_do_not_block() {
+    use lean_js::Activity;
+    let all = Databases::in_memory();
+    let (mut a, mut b) = (Page::on(&all), Page::on(&all));
+    let keep = "globalThis.db = await open('d', 1, (db) => { db.createObjectStore('s'); });
+        globalThis.log = [];
+        db.onversionchange = (e) => { log.push(`change ${e.newVersion}`); };
+        db.onclose = () => { log.push('close'); };";
+    let write = "const tx = db.transaction('s', 'readwrite'); tx.objectStore('s').put(1, 1); return done(tx)";
+    assert_eq!(a.run(keep), "ok");
+    // Nothing happens meanwhile: the connection goes on.
+    a.js.set_activity(Activity::Frozen);
+    a.js.set_activity(Activity::Active);
+    assert_eq!(a.run(write), "complete");
+    // Another one is not in the way either.
+    a.js.set_activity(Activity::Frozen);
+    assert_eq!(b.run("const db = await open('d', 1); db.close();"), "ok");
+    a.js.set_activity(Activity::Active);
+    assert_eq!(a.run(write), "complete");
+    assert_eq!(a.run("return `${log}`"), "");
+    // An upgrade does not wait for a frozen page, which finds out later.
+    a.js.set_activity(Activity::Frozen);
+    assert_eq!(b.run("const db = await open('d', 2); db.close(); return `${db.version}`"), "2");
+    a.js.set_activity(Activity::Active);
+    assert_eq!(a.run("await tick(1); return `${log} ${nameOf(() => db.transaction('s'))}`"), "close InvalidStateError");
+    // Nor does a deletion.
+    assert_eq!(a.run(&keep.replace("'d', 1", "'d', 2")), "ok");
+    a.js.set_activity(Activity::Frozen);
+    assert_eq!(b.run("await drop('d')"), "ok");
+    // Script that the host runs all the same.
+    assert_eq!(a.run("return nameOf(() => db.transaction('s'))"), "InvalidStateError");
+    a.js.set_activity(Activity::Active);
+    assert_eq!(a.run("await tick(1); return `${log}`"), "close");
 }
 
 #[test]

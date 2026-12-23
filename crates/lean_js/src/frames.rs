@@ -1180,17 +1180,41 @@ fn kin_of<'s>(
     Some(v8::Local::new(scope, found))
 }
 
-/// `kin()`: that of any other document of this origin.
-fn kin(scope: Scope, _args: Args, mut rv: Ret) {
+/// What `document.referrer` says if the host does not know: a document in a
+/// frame comes from the one around it. One of another origin is not told, as
+/// that one may have a policy against it.
+pub(crate) fn referrer(shared: &Shared) -> String {
+    let above = shared.place.frames.get().and_then(|f| f.get(shared.place.parent));
+    let above = above.filter(|a| !shared.place.is_main() && a.same_origin(shared));
+    let from = above.and_then(|a| url::Url::parse(&a.state.borrow().url).ok());
+    let Some(mut from) = from.filter(|u| matches!(u.scheme(), "http" | "https")) else {
+        return String::new();
+    };
+    from.set_fragment(None);
+    let _ = from.set_username("");
+    let _ = from.set_password(None);
+    from.into()
+}
+
+/// `kin()`: that of any other document of this origin; `kin(true)`: a list of
+/// all of them.
+fn kin(scope: Scope, args: Args, mut rv: Ret) {
     let Some((frames, home)) = here(scope).filter(|(frames, _)| frames.len() > 1) else {
         return;
     };
+    let mut all = Vec::new();
     for other in frames.list(true) {
         if !Rc::ptr_eq(&other, &home) && other.same_origin(&home) {
             if let Some(found) = kin_of(scope, &other) {
-                return rv.set(found);
+                if !args.get(0).is_true() {
+                    return rv.set(found);
+                }
+                all.push(found);
             }
         }
+    }
+    if args.get(0).is_true() {
+        rv.set(v8::Array::new_with_elements(scope, &all).into());
     }
 }
 

@@ -226,12 +226,12 @@
   // documents of one origin know of each other.
   let own;
   const kin = (id) => id !== undefined ? viewOf(id)
-    : own ??= { the, internals, registry, handlers, viewIds };
+    : own ??= { the, internals, registry, handlers, viewIds, stores };
   // Called when this document has its place.
   const settle = () => {
     ownFrame = native.frameSelf();
     const other = native.kin();
-    if (other !== undefined) ({ registry, handlers, viewIds } = other);
+    if (other !== undefined) ({ registry, handlers, viewIds, stores } = other);
     viewIds.set(window, ownFrame);
   };
 

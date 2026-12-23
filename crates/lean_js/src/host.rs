@@ -11,6 +11,7 @@ use crate::databases::Databases;
 use crate::error::JsError;
 use crate::events::{Live, TopLayerKind};
 use crate::frames::{FrameId, FrameInit};
+use crate::media::{ImageRequest, ImageState, MediaId, MediaRequest, MediaSessionInfo, MediaSupport};
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
 use crate::node::TreeIndex;
@@ -761,6 +762,110 @@ pub trait JsHost {
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
         let _ = node;
         None
+    }
+
+    /// Script has set `src` or `srcset` of an `<img>`, which need not be in the
+    /// document: `new Image()`. A host that fetches the picture now, or has it
+    /// already, returns true and calls
+    /// [`JsRuntime::image_done`](crate::JsRuntime::image_done) for the last
+    /// request of the element, but not from here. Until then, `complete` is
+    /// false. With false, `src` of a picture seems to have loaded at once.
+    ///
+    /// Of pictures in markup the host hears by itself.
+    fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {
+        let _ = (view, request);
+        false
+    }
+
+    /// How far the picture of an `<img>` is, for `complete` and `decode()`.
+    /// `None` if the host does not keep track. If it is
+    /// [`Loading`](ImageState::Loading),
+    /// [`JsRuntime::image_done`](crate::JsRuntime::image_done) is to follow.
+    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
+        let _ = node;
+        None
+    }
+
+    /// Script has set the `src` of an `<iframe>` in the document to what it was
+    /// already, which loads it again. A new value shows in the
+    /// [mutations](crate::JsRuntime::take_mutations).
+    fn frame_source_set(&mut self, view: &DomView, element: NodeId) {
+        let _ = (view, element);
+    }
+
+    /// `document.referrer`: the URL that was sent as the referrer when the
+    /// document was fetched. `None` if the host does not know: it is empty
+    /// then, and in a frame the URL of the document around it if that has the
+    /// same origin.
+    fn referrer(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Whether the host can play a type, such as `video/mp4;
+    /// codecs="avc1.42E01E"`.
+    fn can_play_type(&mut self, mime: &str) -> MediaSupport {
+        let _ = mime;
+        MediaSupport::No
+    }
+
+    /// Whether an `<audio>` or `<video>` may begin to play without the user:
+    /// from `autoplay` or `play()`. `silent` if it is muted. If not, `play()`
+    /// fails with a `NotAllowedError`.
+    fn media_may_play(&mut self, view: &DomView, element: NodeId, silent: bool) -> bool {
+        let _ = (view, element, silent);
+        true
+    }
+
+    /// An `<audio>` or `<video>` needs a player. It is paused, at the
+    /// beginning and at full volume until the host is told otherwise. What the
+    /// player does goes to
+    /// [`JsRuntime::media_update`](crate::JsRuntime::media_update), but not from
+    /// here. Returns false if it cannot play this, which is an error with the
+    /// code `MEDIA_ERR_SRC_NOT_SUPPORTED` for the page.
+    fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
+        let _ = (view, request);
+        false
+    }
+
+    /// Play from the current position as soon as possible.
+    fn media_play(&mut self, id: MediaId) {
+        let _ = id;
+    }
+
+    /// Stop, but stay there.
+    fn media_pause(&mut self, id: MediaId) {
+        let _ = id;
+    }
+
+    /// Go to a time in seconds, then report
+    /// [`MediaUpdate::Seeked`](crate::MediaUpdate::Seeked). It plays on if it
+    /// did.
+    fn media_seek(&mut self, id: MediaId, seconds: f64) {
+        let _ = (id, seconds);
+    }
+
+    /// How fast to play, from 0 to 16, and whether the pitch stays the same.
+    fn media_rate(&mut self, id: MediaId, rate: f64, keeps_pitch: bool) {
+        let _ = (id, rate, keeps_pitch);
+    }
+
+    /// How loud to play, from 0 to 1.
+    fn media_volume(&mut self, id: MediaId, volume: f64) {
+        let _ = (id, volume);
+    }
+
+    /// The player is not needed any more: the element loads something else or is
+    /// gone, or the document is. When the runtime is dropped, the host goes with
+    /// it and hears nothing.
+    fn media_close(&mut self, id: MediaId) {
+        let _ = id;
+    }
+
+    /// What the page says it plays has changed, for the controls of the system.
+    /// Their buttons go to
+    /// [`JsRuntime::media_session_action`](crate::JsRuntime::media_session_action).
+    fn media_session(&mut self, info: &MediaSessionInfo) {
+        let _ = info;
     }
 
     /// Milliseconds until the host has something to do for the page: the next

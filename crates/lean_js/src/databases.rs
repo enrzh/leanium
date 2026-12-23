@@ -370,6 +370,23 @@ impl Drop for Handle {
     }
 }
 
+/// What a connection was to, while its page is frozen. The database is not kept
+/// open for it.
+pub(crate) struct Detached {
+    all: Arc<Databases>,
+    name: String,
+    version: u64,
+    description: Arc<str>,
+}
+
+impl Detached {
+    /// The database again, if it is still the same one.
+    pub fn attach(&self, connection: u32, mail: &Arc<Mailbox>) -> Option<Handle> {
+        let database = self.all.database(&self.name).ok()?;
+        database.attach(connection, self, mail).then_some(database)
+    }
+}
+
 /// A database that someone uses, or waits for.
 pub(crate) struct Database {
     name: String,
@@ -736,6 +753,53 @@ impl Handle {
         }
         inner.sweep();
         inner.poke();
+    }
+
+    /// Takes a connection out for a while, so that others can change or delete
+    /// the database without it. Returns what [`Handle::attach`] needs; `None`
+    /// if the connection still has something to do.
+    pub fn detach(&self, connection: u32) -> Option<Detached> {
+        let inner = &mut *lock(&self.inner);
+        if inner.transactions.iter().any(|t| t.connection == connection) {
+            return None;
+        }
+        let at = inner.connections.iter().position(|c| c.id == connection)?;
+        inner.connections.remove(at);
+        inner.poke();
+        Some(Detached {
+            all: self.all.clone(),
+            name: self.name.clone(),
+            version: inner.version,
+            description: inner.description.clone(),
+        })
+    }
+
+    /// Whether the connection is there again: not if the database is another
+    /// one by now.
+    fn attach(&self, connection: u32, was: &Detached, mail: &Arc<Mailbox>) -> bool {
+        let inner = &mut *lock(&self.inner);
+        let head = inner.requests.front();
+        let stage = head.map_or(Stage::Waiting, |r| r.stage);
+        if inner.version != was.version
+            || inner.description != was.description
+            || stage == Stage::Upgrading
+        {
+            return false;
+        }
+        // The others have been told already.
+        let told = stage != Stage::Waiting;
+        let wanted = head.and_then(|r| r.version).unwrap_or(0);
+        inner.connections.push(Connection {
+            id: connection,
+            mail: mail.clone(),
+            closing: false,
+            notice: told.then_some((was.version, wanted)),
+            asked: told,
+        });
+        if told {
+            inner.poke();
+        }
+        true
     }
 
     pub fn begin(

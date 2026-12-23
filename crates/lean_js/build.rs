@@ -21,8 +21,48 @@ fn main() {
             hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
     }
+    for b in bootstrap().bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=LEAN_JS_SOURCE_HASH={hash:016x}");
+}
+
+/// Makes a part of the prelude of the files in `bootstrap.list`, and a list of
+/// their names. Returns what the snapshot depends on.
+fn bootstrap() -> String {
+    let list_path = "bootstrap.list";
+    println!("cargo:rerun-if-changed={list_path}");
+    let list = fs::read_to_string(list_path).expect(list_path);
+    let mut script = String::from("\n  const bootstraps = {\n    __proto__: null,\n");
+    let mut names = Vec::new();
+    let mut calls = Vec::new();
+    for line in list.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let path = Path::new(words.next().unwrap_or_default());
+        println!("cargo:rerun-if-changed={}", path.display());
+        let source = fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("{list_path}: {}: {e}", path.display()));
+        // The prelude is a string of one byte per character.
+        assert!(source.is_ascii(), "{}: not all is ASCII", path.display());
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let source = source.trim_end().trim_end_matches(';');
+        script += &format!("    {name:?}:\n{source}\n    ,\n");
+        let args: Vec<&str> = words.collect();
+        if !args.is_empty() {
+            calls.push((name.clone(), args.join(" ")));
+        }
+        names.push(name);
+    }
+    script += "  };\n";
+    let out = std::env::var("OUT_DIR").unwrap();
+    fs::write(Path::new(&out).join("bootstrap.js"), &script).unwrap();
+    let lists = format!("(&{names:?}, &{calls:?})");
+    fs::write(Path::new(&out).join("bootstrap.rs"), &lists).unwrap();
+    script + &lists
 }
 
 fn collect(dir: &Path, out: &mut Vec<std::path::PathBuf>) {

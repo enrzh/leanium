@@ -301,6 +301,18 @@ fn rehearse(mode: JsMode) -> Result<Rc<[u8]>, JsError> {
     if result != crate::JsValue::Bool(true) {
         return Err(JsError::new(JsErrorKind::Config, "the rehearsal did not get to its end"));
     }
+    for (name, args) in crate::runtime::REHEARSED {
+        let args: Vec<crate::JsValue> = args
+            .split(' ')
+            .map(|word| match (word, word.parse()) {
+                ("null", _) => crate::JsValue::Null,
+                ("true" | "false", _) => crate::JsValue::Bool(word == "true"),
+                (_, Ok(number)) => crate::JsValue::Number(number),
+                _ => crate::JsValue::String(word.to_owned()),
+            })
+            .collect();
+        js.bootstrap(name, &args)?;
+    }
     js.fire_load();
     js.run_until_idle(std::time::Duration::from_millis(100));
     js.run_animation_frame();

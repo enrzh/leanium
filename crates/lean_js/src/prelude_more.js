@@ -22,7 +22,7 @@
   // that is not Object.
   values.EventTarget = EventTarget;
   for (const [names, parent] of [
-    ['ResizeObserverEntry ResizeObserverSize ValidityState IdleDeadline TimeRanges MediaError Touch '
+    ['ResizeObserverEntry ResizeObserverSize ValidityState IdleDeadline TimeRanges Touch '
       + 'AbstractRange UserActivation PerformanceEntry '
       + 'PerformanceObserverEntryList PerformanceTiming PerformanceNavigation PerformanceServerTiming'],
     ['Animation Screen ScreenOrientation VisualViewport', 'EventTarget'],
@@ -198,11 +198,6 @@
     return track;
   };
   const addedTracks = new WeakMap();
-  const emptyRanges = () => {
-    const end = () => { throw new DOMException('the index is out of range', 'IndexSizeError'); };
-    return as('TimeRanges', { length: 0, start: end, end });
-  };
-
   const extend = (name, more) => {
     const before = members[name];
     members[name] = (p) => {
@@ -213,7 +208,6 @@
   extend('HTMLMediaElement', (p) => {
     constants(p.constructor, 'HAVE_NOTHING HAVE_METADATA HAVE_CURRENT_DATA HAVE_FUTURE_DATA HAVE_ENOUGH_DATA');
     constants(p.constructor, 'NETWORK_EMPTY NETWORK_IDLE NETWORK_LOADING NETWORK_NO_SOURCE');
-    const streams = new WeakMap();
     define(p, {
       get textTracks() {
         const list = [...this.querySelectorAll('track')].map(trackOf).concat(addedTracks.get(this) ?? []);
@@ -230,12 +224,6 @@
         addedTracks.set(this, [...addedTracks.get(this) ?? [], track]);
         return track;
       },
-      get buffered() { return emptyRanges(); },
-      get played() { return emptyRanges(); },
-      get seekable() { return emptyRanges(); },
-      get srcObject() { return streams.get(this) ?? null; },
-      set srcObject(v) { streams.set(this, v); },
-      preservesPitch: true,
     });
   });
   extend('HTMLTrackElement', (p) => {

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::bindings::{add_native, throw_dom, throw_type_error, Args, Ret, Scope};
-use crate::databases::{Databases, Entry, Fail, Handle, Progress, Room, Source, Transaction};
+use crate::databases::{Databases, Detached, Entry, Fail, Handle, Progress, Room, Source, Transaction};
 use crate::ffi;
 use crate::messages;
 use crate::state::Shared;
@@ -35,13 +35,47 @@ pub(crate) struct Idb {
     requests: Vec<(u32, Handle)>,
     connections: HashMap<u32, Handle>,
     transactions: HashMap<u32, Transaction>,
+    /// Connections that are taken out while the page is frozen.
+    detached: HashMap<u32, Detached>,
+    /// Those that could not come back, until script is told.
+    lost: Vec<u32>,
 }
 
 impl Idb {
+    /// Takes the connections out that do nothing, as script cannot answer a
+    /// `versionchange` event for now and would keep others waiting.
+    pub fn detach(&mut self) {
+        let detached = &mut self.detached;
+        self.connections.retain(|&id, database| {
+            let gone = database.detach(id);
+            let stays = gone.is_none();
+            detached.extend(gone.map(|gone| (id, gone)));
+            stays
+        });
+    }
+
+    /// Puts them back. Script gets the event `close` for each that is lost, as
+    /// the database was changed or deleted meanwhile.
+    pub fn attach(&mut self, mail: &Arc<messages::Mailbox>) {
+        for (id, gone) in std::mem::take(&mut self.detached) {
+            match gone.attach(id, mail) {
+                Some(database) => {
+                    self.connections.insert(id, database);
+                }
+                None => self.lost.push(id),
+            }
+        }
+        if !self.lost.is_empty() {
+            mail.push(messages::Mail::Database);
+        }
+    }
+
     /// Ends everything, as the document goes away.
     pub fn clear(&mut self) {
         // Aborted before anyone hears that the connection is gone.
         self.transactions.clear();
+        self.detached.clear();
+        self.lost.clear();
         for (id, database) in self.connections.drain() {
             database.close(id);
         }
@@ -437,6 +471,7 @@ fn open(scope: Scope, args: Args, mut rv: Ret) {
 ///   version and the transaction
 /// - 4, connection, old version, new version: `versionchange`
 /// - 5, transaction: may start
+/// - 6, connection: lost
 fn poll(scope: Scope, _args: Args, mut rv: Ret) {
     let shared = ffi::shared(scope);
     let mut events: Vec<v8::Local<v8::Value>> = Vec::new();
@@ -503,6 +538,13 @@ fn poll(scope: Scope, _args: Args, mut rv: Ret) {
         events.push(v8::Array::new_with_elements(scope, &list).into());
     }
     let idb = &mut *shared.idb.borrow_mut();
+    for id in idb.lost.drain(..) {
+        let list = [
+            v8::Integer::new(scope, 6).into(),
+            v8::Integer::new_from_unsigned(scope, id).into(),
+        ];
+        events.push(v8::Array::new_with_elements(scope, &list).into());
+    }
     let mut connections: Vec<_> = idb.connections.iter().collect();
     connections.sort_unstable_by_key(|(id, _)| **id);
     for (&id, database) in connections {
@@ -554,8 +596,9 @@ fn acknowledge(scope: Scope, args: Args, _rv: Ret) {
 /// `idbClose(connection)`. What runs on it goes on to its end.
 fn close(scope: Scope, args: Args, _rv: Ret) {
     let id = id(scope, &args);
-    let database = ffi::shared(scope).idb.borrow_mut().connections.remove(&id);
-    if let Some(database) = database {
+    let idb = &mut *ffi::shared(scope).idb.borrow_mut();
+    idb.detached.remove(&id);
+    if let Some(database) = idb.connections.remove(&id) {
         database.close(id);
     }
 }
@@ -611,10 +654,16 @@ fn begin(scope: Scope, args: Args, mut rv: Ret) {
             "too many transactions are waiting",
         );
     }
+    if idb.detached.contains_key(&id) {
+        // The host runs script of a frozen page.
+        idb.attach(&shared.mail);
+    }
     if let Some(database) = idb.connections.get(&id) {
         let t = database.begin(id, stores, args.get(2).is_true(), &shared.mail);
         rv.set_uint32(t.id());
         idb.transactions.insert(t.id(), t);
+    } else {
+        throw_dom(scope, "InvalidStateError", "the connection is closed");
     }
 }
 

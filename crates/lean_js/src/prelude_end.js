@@ -199,7 +199,8 @@
     recorded,
     the,
     kin,
-    (call, ...args) => onHost[call](...args),
+    // 12 is a function of `bootstrap.list`; those from 6 are made when needed.
+    (call, ...args) => (call === 12 ? bootstraps[args.shift()] : onHost[call] ?? media().host[call - 6])(...args),
   );
   if (startUrl !== 'about:snapshot') finish();
 })

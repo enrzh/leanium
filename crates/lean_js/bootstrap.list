@@ -1,0 +1,19 @@
+# Functions that the startup snapshot holds ready for each document, so that
+# what an embedder runs before any script of a page needs neither parsing nor
+# compiling: see "Bootstrap" in the documentation of the crate.
+#
+# Each line has the path of a file, relative to this one, and what
+# `JsRuntime::bootstrap` finds it by is the name of the file without `.js`. The
+# file has one expression in ASCII, which is a function:
+#
+#     (function (secret, id) { ... })
+#
+# Words after the path are arguments (numbers, `null`,
+# `true`, `false` or text). With them, the function
+# is called once while the snapshot is made, in a page of its own, and what it
+# uses is there compiled as well. That makes every page a little larger: use it
+# for what every page runs.
+#
+# Make the snapshots again after a change here or in one of the files.
+
+src/bootstrap_probe.js 1

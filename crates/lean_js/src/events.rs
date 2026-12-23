@@ -14,6 +14,7 @@ use crate::bindings::{add_native, node_arg, throw_dom, wrap, Args, Ret, Scope};
 use crate::event_loop;
 use crate::ffi;
 use crate::layout::parent;
+use crate::media::MediaId;
 use crate::mutation::ShadowChange;
 use crate::runtime::JsRuntime;
 use crate::state::State;
@@ -518,10 +519,12 @@ pub enum FormValue {
 
 // ----- calls of the prelude -----
 
-enum Arg<'a> {
+pub(crate) enum Arg<'a> {
     Nothing,
     Window,
     Node(NodeId),
+    /// The element of a player.
+    Player(MediaId),
     Text(&'a str),
     Number(f64),
     Flag(bool),
@@ -547,6 +550,10 @@ impl Arg<'_> {
                     None => v8::null(scope).into(),
                 }
             }
+            Arg::Player(id) => match crate::media::element_of(scope, *id) {
+                Some(object) => object.into(),
+                None => v8::null(scope).into(),
+            },
             Arg::Text(s) => js_str(scope, s).into(),
             Arg::Number(n) => v8::Number::new(scope, *n).into(),
             Arg::Flag(b) => v8::Boolean::new(scope, *b).into(),
@@ -559,7 +566,7 @@ impl Arg<'_> {
 }
 
 #[derive(Debug)]
-enum Answer {
+pub(crate) enum Answer {
     Nothing,
     Flag(bool),
     Text(String),
@@ -602,20 +609,27 @@ impl Answer {
         }
     }
 
-    fn is_true(&self) -> bool {
+    pub fn is_true(&self) -> bool {
         matches!(self, Answer::Flag(true))
     }
 }
 
 /// The functions in `onHost` of `prelude_events.js`.
 #[derive(Clone, Copy)]
-enum Call {
+pub(crate) enum Call {
     Event = 0,
     Focus = 1,
     FormState = 2,
     CloseRequest = 3,
     LightDismiss = 4,
     Activate = 5,
+    PictureAsked = 6,
+    PictureDone = 7,
+    MediaSource = 8,
+    MediaUpdate = 9,
+    MediaControl = 10,
+    SessionAction = 11,
+    Bootstrap = 12,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -742,29 +756,34 @@ impl EventData {
     }
 }
 
+/// Calls one of the functions in `onHost`, with nothing borrowed. What it throws
+/// is reported.
+pub(crate) fn call_prelude(scope: &mut v8::PinScope, call: Call, args: &[Arg]) -> Answer {
+    let hook = ffi::shared(scope).state.borrow().hooks.host.clone();
+    let Some(hook) = hook else {
+        return Answer::Nothing;
+    };
+    let mut list = vec![v8::Integer::new(scope, call as i32).into()];
+    list.extend(args.iter().map(|a| a.make(scope)));
+    crate::html::complete(scope);
+    v8::tc_scope!(let tc, scope);
+    let hook = v8::Local::new(tc, &hook);
+    let this = v8::undefined(tc).into();
+    match hook.call(tc, this, &list) {
+        Some(value) => Answer::read(tc, value, true),
+        None => {
+            let thrown = event_loop::caught(tc);
+            event_loop::report(tc, thrown);
+            Answer::Nothing
+        }
+    }
+}
+
 impl JsRuntime {
-    fn call_host(&mut self, call: Call, args: &[Arg]) -> Answer {
+    pub(crate) fn call_host(&mut self, call: Call, args: &[Arg]) -> Answer {
         self.with_scope(|scope| {
             crate::html::complete(scope);
-            let hook = ffi::shared(scope).state.borrow().hooks.host.clone();
-            let Some(hook) = hook else {
-                return Answer::Nothing;
-            };
-            let mut list = vec![v8::Integer::new(scope, call as i32).into()];
-            list.extend(args.iter().map(|a| a.make(scope)));
-            let answer = {
-                v8::tc_scope!(let tc, scope);
-                let hook = v8::Local::new(tc, &hook);
-                let this = v8::undefined(tc).into();
-                match hook.call(tc, this, &list) {
-                    Some(value) => Answer::read(tc, value, true),
-                    None => {
-                        let thrown = event_loop::caught(tc);
-                        event_loop::report(tc, thrown);
-                        Answer::Nothing
-                    }
-                }
-            };
+            let answer = call_prelude(scope, call, args);
             event_loop::checkpoint(scope);
             answer
         })

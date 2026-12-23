@@ -73,6 +73,12 @@
         waiting.delete(id);
         if (tx !== undefined) T.start(tx);
       },
+      6: (id) => {
+        const db = connections.get(id);
+        if (db === undefined) return;
+        db.close();
+        fire(db, new Event('close'));
+      },
     };
     // Does one thing. Returns whether there is more.
     internals.idbWork = () => {

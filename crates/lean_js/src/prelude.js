@@ -2,11 +2,12 @@
 // events, observers, storage, location, console. Runs once per context, before
 // any page script. `native` holds the functions of bindings.rs and web.rs.
 //
-// This is the first of eleven parts that runtime.rs joins into one function:
+// This is the first of thirteen parts that runtime.rs joins into one function:
 // prelude.js (events, window), prelude_dom.js, prelude_html.js (interfaces per
 // tag), prelude_net.js (URL, fetch, encodings), prelude_more.js, prelude_work.js
 // (messages, workers), prelude_canvas.js, prelude_idb.js, prelude_events.js,
-// prelude_frames.js and prelude_end.js. Classes that not every page uses sit
+// prelude_media.js, prelude_frames.js, what `bootstrap.list` names, and
+// prelude_end.js. Classes that not every page uses sit
 // behind `lazy` or `section`, so that a page pays only for those it touches.
 (function (native, window) {
   'use strict';
@@ -46,6 +47,8 @@
   const isA = (name, value) => values[name] !== undefined && value instanceof values[name];
   // Gives an object the prototype of a lazy interface.
   const as = (name, object) => setPrototypeOf(object, the(name).prototype);
+  // A part of a string keeps all of it in memory. A name of a property does not.
+  const copied = (text) => ownKeys({ [text]: 0 })[0];
   const define = (target, members) => {
     for (const key of ownKeys(members)) {
       const d = Object.getOwnPropertyDescriptor(members, key);
@@ -529,17 +532,6 @@
   });
 
   // `on*` properties. One accessor pair per event, shared by all targets.
-  const handlerNames = ('abort animationcancel animationend animationiteration animationstart '
-    + 'auxclick command beforeinput beforetoggle blur cancel canplay canplaythrough change click close '
-    + 'contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
-    + 'drop durationchange emptied ended error focus formdata gotpointercapture input invalid '
-    + 'keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown '
-    + 'mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing '
-    + 'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover '
-    + 'pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked '
-    + 'seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate '
-    + 'toggle touchcancel touchend touchmove touchstart transitioncancel transitionend '
-    + 'transitionrun transitionstart volumechange waiting wheel').split(' ');
   const handlerAccessor = (type) => ({
     get() {
       const target = this ?? window;
@@ -556,13 +548,28 @@
     configurable: true,
   });
   const defineHandlers = (targets, types) => {
-    for (const type of types) {
+    for (let type of types) {
+      type = copied(type);
       const accessor = handlerAccessor(type);
       for (const target of targets) defineProperty(target, 'on' + type, accessor);
     }
   };
-  defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
-  defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
+  {
+    // In a block of its own, so that the list goes.
+    const handlerNames = ('abort animationcancel animationend animationiteration animationstart '
+      + 'auxclick command beforeinput beforetoggle blur cancel canplay canplaythrough change click close '
+      + 'contextmenu copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart '
+      + 'drop durationchange emptied ended error focus formdata gotpointercapture input invalid '
+      + 'keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown '
+      + 'mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing '
+      + 'pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover '
+      + 'pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked '
+      + 'seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate '
+      + 'toggle touchcancel touchend touchmove touchstart transitioncancel transitionend '
+      + 'transitionrun transitionstart volumechange waiting wheel').split(' ');
+    defineHandlers([HTMLElement.prototype, SVGElement.prototype, Document.prototype, window], handlerNames);
+    defineHandlers([window], [...windowEvents].filter((type) => !handlerNames.includes(type)));
+  }
   defineHandlers([Document.prototype], ['readystatechange', 'visibilitychange', 'fullscreenchange']);
 
   section('AbortSignal AbortController', () => {
@@ -920,6 +927,7 @@
       get userActivation() { return as('UserActivation', { hasBeenActive: false, isActive: false }); }
       get pdfViewerEnabled() { return false; }
       javaEnabled() { return false; }
+      get mediaSession() { the('MediaSession'); return values.mediaSession; }
       get storage() { the('StorageManager'); return values.storageManager; }
       sendBeacon(url, data = null) { return net().beacon(url, data); }
       vibrate() { return false; }
@@ -1082,41 +1090,95 @@
 
   // ----- storage -----
 
+  // What the areas hold: `local` and `session`, each with its items and their
+  // length. Documents of one origin share it, see `prelude_frames.js`.
+  let stores = {};
+  // Another document of this origin has changed an area.
+  internals.stored = (name, key, oldValue, newValue, url) => {
+    if (!heard.storage && !document.body?.hasAttribute('onstorage')) return;
+    native.task(() => dispatch(window, new (the('StorageEvent'))('storage',
+      { key, oldValue, newValue, url, storageArea: the(name) }), true));
+  };
   const storageParts = () => {
-    let storedBy;
+    const areas = new WeakMap();
+    const areaOf = (storage) => areas.get(storage) ?? guard(storage);
+    const tellOthers = (name, ...change) => {
+      for (const other of native.kin(true) ?? []) other.internals.stored(name, ...change, href);
+    };
     class Storage {
-      #items = new Map();
-      #bytes = 0;
-      static { storedBy = (s) => s.#bytes; }
       constructor(key) { guard(key); }
-      get length() { return this.#items.size; }
-      key(i) { return [...this.#items.keys()][i] ?? null; }
-      getItem(k) { return this.#items.get(`${k}`) ?? null; }
+      get length() { return areaOf(this).items.size; }
+      key(i) { return [...areaOf(this).items.keys()][i] ?? null; }
+      getItem(k) { return areaOf(this).items.get(`${k}`) ?? null; }
       setItem(k, v) {
+        const area = areaOf(this);
         k = `${k}`;
         v = `${v}`;
-        const old = this.#items.get(k);
-        const grown = this.#bytes + v.length + (old === undefined ? k.length : -old.length);
+        const old = area.items.get(k);
+        if (old === v) return;
+        const grown = area.length + v.length + (old === undefined ? k.length : -old.length);
         if (grown > 5_000_000) throw new DOMException('the quota has been exceeded', 'QuotaExceededError');
-        this.#bytes = grown;
-        this.#items.set(k, v);
+        area.length = grown;
+        area.items.set(k, v);
+        tellOthers(area.name, k, old ?? null, v);
       }
       removeItem(k) {
+        const area = areaOf(this);
         k = `${k}`;
-        const old = this.#items.get(k);
+        const old = area.items.get(k);
         if (old === undefined) return;
-        this.#bytes -= k.length + old.length;
-        this.#items.delete(k);
+        area.length -= k.length + old.length;
+        area.items.delete(k);
+        tellOthers(area.name, k, old, null);
       }
-      clear() { this.#items.clear(); this.#bytes = 0; }
+      clear() {
+        const area = areaOf(this);
+        if (area.items.size === 0) return;
+        area.items.clear();
+        area.length = 0;
+        tellOthers(area.name, null, null, null);
+      }
     }
     tag(Storage);
-    const localStorage = new Storage(only);
-    const sessionStorage = new Storage(only);
+    // Items are properties too, unless a method has the name.
+    const isItem = (target, key) => typeof key === 'string' && !(key in target) && areas.get(target).items.has(key);
+    const asProperties = {
+      get: (target, key, receiver) => (isItem(target, key) ? receiver.getItem(key) : Reflect.get(target, key, receiver)),
+      set(target, key, value, receiver) {
+        if (typeof key === 'symbol' || key in target) return Reflect.set(target, key, value, receiver);
+        receiver.setItem(key, value);
+        return true;
+      },
+      has: (target, key) => key in target || isItem(target, key),
+      deleteProperty(target, key) {
+        if (isItem(target, key)) areas.get(target).storage.removeItem(key);
+        return Reflect.deleteProperty(target, key);
+      },
+      ownKeys: (target) => [...new Set([...areas.get(target).items.keys(), ...ownKeys(target)])],
+      getOwnPropertyDescriptor: (target, key) => (isItem(target, key)
+        ? { value: areas.get(target).items.get(key), writable: true, enumerable: true, configurable: true }
+        : Reflect.getOwnPropertyDescriptor(target, key)),
+      defineProperty(target, key, d) {
+        if (typeof key === 'symbol' || key in target || !('value' in d)) return Reflect.defineProperty(target, key, d);
+        areas.get(target).storage.setItem(key, d.value);
+        return true;
+      },
+    };
+    const open = (name) => {
+      const area = (stores[name] ??= { name, items: new Map(), length: 0 });
+      const target = new Storage(only);
+      const storage = new Proxy(target, asProperties);
+      areas.set(storage, area);
+      // The proxy belongs to this document, unlike the area.
+      areas.set(target, { items: area.items, storage });
+      return storage;
+    };
+    const localStorage = open('localStorage');
+    const sessionStorage = open('sessionStorage');
     class StorageManager {
       constructor(key) { guard(key); }
       async estimate() {
-        const usage = [localStorage, sessionStorage].reduce((n, s) => n + storedBy(s) * 2, 0);
+        const usage = [localStorage, sessionStorage].reduce((n, s) => n + areaOf(s).length * 2, 0);
         const [used, most] = native.idbUsage(0);
         return { usage: usage + used, quota: 20_000_000 + most };
       }

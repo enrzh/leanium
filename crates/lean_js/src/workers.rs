@@ -768,7 +768,7 @@ fn guard(
 }
 
 /// Asks the prelude for a blob of the page.
-fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<(String, Vec<u8>)> {
+pub(crate) fn find_blob(scope: &mut v8::PinScope, url: &str) -> Option<(String, Vec<u8>)> {
     let hook = ffi::shared(scope).state.borrow().hooks.blob.clone()?;
     v8::tc_scope!(let tc, scope);
     let hook = v8::Local::new(tc, hook);

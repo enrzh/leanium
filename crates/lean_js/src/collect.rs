@@ -64,6 +64,7 @@ pub(crate) fn collect_all(scope: &mut v8::PinScope, all: &[Rc<Shared>]) {
 /// After the GC: frees the trees that nothing holds.
 fn finish(scope: &mut v8::PinScope, shared: &Shared, candidates: Vec<Candidate>) {
     crate::canvas::sweep(shared);
+    crate::media::sweep(shared);
     let state = &mut *shared.state.borrow_mut();
     let freed = state.collections.sweep();
     scope.adjust_amount_of_external_allocated_memory(-freed);

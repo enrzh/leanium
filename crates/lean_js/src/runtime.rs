@@ -45,11 +45,20 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_canvas.js"),
         include_str!("prelude_idb.js"),
         include_str!("prelude_events.js"),
+        include_str!("prelude_media.js"),
         include_str!("prelude_frames.js"),
+        include_str!(concat!(env!("OUT_DIR"), "/bootstrap.js")),
         include_str!("prelude_end.js"),
     )
     .as_bytes(),
 );
+
+/// Names, and those to rehearse with their arguments.
+type BootstrapLists = (&'static [&'static str], &'static [(&'static str, &'static str)]);
+/// What `build.rs` found in `bootstrap.list`.
+static LISTED: BootstrapLists = include!(concat!(env!("OUT_DIR"), "/bootstrap.rs"));
+pub(crate) static BOOTSTRAPS: &[&str] = LISTED.0;
+pub(crate) static REHEARSED: &[(&str, &str)] = LISTED.1;
 
 /// Settings of a [`JsRuntime`].
 #[derive(Clone, Debug)]
@@ -504,10 +513,21 @@ impl JsRuntime {
     /// replaced. The same goes for the page's workers. [`JsRuntime::next_timer_due`] and
     /// [`JsRuntime::run_until_idle`] take it into account, so an embedder that
     /// sleeps until then needs to do nothing else.
+    ///
+    /// A frozen page gives up its connections to databases that do nothing, so
+    /// that other pages can upgrade or delete them. They are there again
+    /// afterwards; if the database was changed meanwhile, script gets the event
+    /// `close` instead.
     pub fn set_activity(&mut self, activity: Activity) {
         for shared in self.covered(false) {
             shared.queues.borrow_mut().set_activity(activity);
             shared.workers.borrow().set_activity(activity);
+            let idb = &mut *shared.idb.borrow_mut();
+            if activity == Activity::Frozen {
+                idb.detach();
+            } else {
+                idb.attach(&shared.mail);
+            }
         }
     }
 
@@ -551,6 +571,7 @@ impl JsRuntime {
                 let time = crate::bindings::coarse(event_loop::now(scope) - origin);
                 event_loop::run_frame(scope, time);
                 crate::canvas::sweep(ffi::shared(scope));
+                crate::media::sweep(ffi::shared(scope));
             });
         });
     }
@@ -1521,6 +1542,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     let shared = ffi::shared(scope);
     shared.queues.borrow_mut().clear();
     end_messages(shared);
+    crate::media::clear(shared);
     let state = &mut *shared.state.borrow_mut();
     for wrapper in state.wrappers.drain() {
         // Field 0 becomes "no node", which every callback checks.
@@ -1667,6 +1689,7 @@ pub(crate) fn shared_parts(
         sockets: RefCell::default(),
         idb: RefCell::default(),
         pointers: RefCell::default(),
+        players: RefCell::default(),
         settle: Cell::new(false),
         inside,
         heap,
@@ -1965,7 +1988,7 @@ fn eval(scope: &mut v8::PinScope, source: &str, url: &str) -> Result<JsValue, Js
     }
 }
 
-fn to_value(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> JsValue {
+pub(crate) fn to_value(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> JsValue {
     if value.is_undefined() {
         JsValue::Undefined
     } else if value.is_null() {

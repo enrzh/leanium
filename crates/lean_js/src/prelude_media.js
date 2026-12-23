@@ -1,0 +1,615 @@
+
+  // ===== prelude_media.js: pictures, audio and video, what plays =====
+
+  // Goes by the section on media elements of the HTML standard. The host has
+  // the player: it is told what to do and says what has happened, see `media.rs`.
+  const makeMedia = () => {
+    // ----- pictures -----
+
+    // `<img>` -> what script waits for, while the host loads the picture or
+    // afterwards. Those under way are kept, as their events are still to come.
+    const pictures = new WeakMap();
+    const coming = new Set();
+    const LOADING = 1;
+    const BROKEN = 3;
+    // 0 if nobody knows.
+    const pictureState = (image) => {
+      const own = pictures.get(image)?.state;
+      return own === LOADING ? own : native.player(0, image) || own || 0;
+    };
+    const awaitPicture = (image) => {
+      for (const { no } of pictures.get(image)?.waiting ?? []) no(badPicture());
+      const entry = { state: LOADING, waiting: [] };
+      pictures.set(image, entry);
+      coming.add(image);
+      return entry;
+    };
+    const badPicture = () => new DOMException('the picture cannot be decoded', 'EncodingError');
+    const decodePicture = (image) => new Promise((yes, no) => {
+      const state = pictureState(image);
+      if (state === BROKEN) no(badPicture());
+      else if (state !== LOADING) yes();
+      else {
+        let entry = pictures.get(image);
+        if (entry?.state !== LOADING) {
+          // One of the markup.
+          native.player(0, image, true);
+          entry = awaitPicture(image);
+        }
+        entry.waiting.push({ yes, no });
+      }
+    });
+    // From the host: whether it loads what script has set.
+    const pictureAsked = (image, taken) => {
+      if (taken) return void awaitPicture(image);
+      for (const { no } of pictures.get(image)?.waiting ?? []) no(badPicture());
+      pictures.delete(image);
+      coming.delete(image);
+    };
+    const pictureDone = (image, loaded) => {
+      const entry = pictures.get(image);
+      if (entry !== undefined) {
+        entry.state = loaded ? 2 : BROKEN;
+        for (const { yes, no } of entry.waiting.splice(0)) if (loaded) yes(); else no(badPicture());
+        coming.delete(image);
+      }
+      dispatch(image, new Event(loaded ? 'load' : 'error'), true);
+    };
+
+    // ----- the element -----
+
+    const [EMPTY, IDLE, LOADS, NO_SOURCE] = [0, 1, 2, 3];
+    const [CLOSE, PLAY, PAUSE, SEEK, RATE, VOLUME] = [6, 7, 8, 9, 10, 11];
+    const states = new WeakMap();
+    // Those that play or load, which go on when script has lost them.
+    const busy = new Set();
+    // `untouched`: whether what the markup asks for is loaded.
+    const stateOf = (el, untouched = true) => {
+      let s = states.get(el);
+      if (s === undefined) {
+        if (native.nodeKind(el) !== 1 || !/^(?:audio|video)$/.test(el.localName)) throw new TypeError('Illegal invocation');
+        s = {
+          turn: 0, network: EMPTY, ready: 0, id: 0, error: null, src: '', object: null,
+          paused: true, autoplaying: true, ended: false, seeking: false, selecting: false, position: 0,
+          startAt: 0, duration: NaN, rate: 1, defaultRate: 1, pitch: true, volume: 1,
+          muted: el.hasAttribute('muted'), width: 0, height: 0, buffered: [], seekable: null, played: [],
+          promises: [], due: new Set(), hasData: false, source: null, ticked: -Infinity, inside: false,
+        };
+        states.set(el, s);
+        if (untouched && (el.hasAttribute('src') || firstSource(el.firstElementChild) !== null)) select(el, s);
+      }
+      return s;
+    };
+    const tell = (s, what, ...args) => { if (s.id !== 0) native.player(what, s.id, ...args); };
+    const close = (s) => {
+      tell(s, CLOSE);
+      s.id = 0;
+    };
+    const hold = (el, s) => {
+      const loads = s.selecting || (s.network === LOADS && s.ready < 4);
+      if (loads || s.seeking || (!s.paused && !s.ended && s.error === null)) busy.add(el);
+      else busy.delete(el);
+    };
+
+    // Tasks of the element; those that wait are dropped when it loads again.
+    const queue = (s, f) => {
+      const { turn } = s;
+      native.task(() => { if (s.turn === turn) f(); });
+    };
+    const send = (el, type) => dispatch(el, new Event(type), true);
+    const event = (el, s, type) => queue(s, () => send(el, type));
+    // Settles what `play()` has returned so far, in a task after `before`.
+    const settlePlays = (s, error, before) => {
+      const plays = { list: s.promises.splice(0), error };
+      s.due.add(plays);
+      queue(s, () => {
+        before?.();
+        finish(s, plays);
+      });
+    };
+    const finish = (s, plays) => {
+      s.due.delete(plays);
+      for (const { yes, no } of plays.list.splice(0)) if (plays.error) no(plays.error); else yes();
+    };
+    const aborted = (why) => new DOMException(`play() was interrupted by ${why}`, 'AbortError');
+    const unplayable = () => new DOMException('the element has no source that can be played', 'NotSupportedError');
+
+    // ----- choosing the source -----
+
+    const firstSource = (n) => {
+      while (n !== null && n.localName !== 'source') n = n.nextElementSibling;
+      return n;
+    };
+    const select = (el, s) => {
+      s.network = NO_SOURCE;
+      s.selecting = true;
+      hold(el, s);
+      const { turn } = s;
+      (async () => {
+        await undefined;
+        if (s.turn !== turn) return;
+        s.selecting = false;
+        const src = el.getAttribute('src');
+        const first = firstSource(el.firstElementChild);
+        s.source = null;
+        if (s.object === null && src === null && first === null) {
+          s.network = EMPTY;
+          return hold(el, s);
+        }
+        s.network = LOADS;
+        event(el, s, 'loadstart');
+        if (s.object === null && src === null) trySources(el, s, first);
+        else {
+          const url = s.object !== null ? '' : src === '' ? null : native.resolve(src);
+          if (url === null || !open(el, s, url, '')) unsupported(el, s);
+        }
+        hold(el, s);
+      })();
+    };
+    const open = (el, s, url, type) => {
+      s.src = url;
+      const preload = el.hasAttribute('autoplay') || !s.paused ? 2 : ['none', 'metadata', 'auto'].indexOf(el.preload);
+      const blob = s.object === null ? undefined : internals.blobBytes(s.object);
+      s.id = native.player(1, el, url, type || (s.object?.type ?? ''), preload, blob);
+      if (s.id === 0) return false;
+      if (s.rate !== 1 || !s.pitch) tell(s, RATE, s.rate, s.pitch);
+      if (s.muted || s.volume !== 1) tell(s, VOLUME, s.muted ? 0 : s.volume);
+      if (!s.paused) tell(s, PLAY);
+      return true;
+    };
+    const trySources = (el, s, n) => {
+      for (; n !== null; n = firstSource(n.nextElementSibling)) {
+        s.source = n;
+        const src = n.getAttribute('src');
+        const type = n.getAttribute('type') ?? '';
+        const url = src ? native.resolve(src) : null;
+        if (url !== null && (type === '' || native.player(2, type) > 0) && open(el, s, url, type)) return;
+        const failed = n;
+        queue(s, () => send(failed, 'error'));
+      }
+      // Until script adds one.
+      s.network = NO_SOURCE;
+      settlePlays(s, unplayable());
+    };
+    const unsupported = (el, s, message = 'the source cannot be played') => {
+      close(s);
+      settlePlays(s, unplayable(), () => {
+        s.error = as('MediaError', { code: 4, message });
+        s.network = NO_SOURCE;
+        hold(el, s);
+        send(el, 'error');
+      });
+    };
+    const load = (el, s) => {
+      s.turn++;
+      for (const plays of s.due) finish(s, plays);
+      const { network } = s;
+      if (network === LOADS || network === IDLE) event(el, s, 'abort');
+      close(s);
+      if (network !== EMPTY) {
+        event(el, s, 'emptied');
+        if (!s.paused) {
+          s.paused = true;
+          finish(s, { list: s.promises.splice(0), error: aborted('a new load') });
+        }
+        if (s.position !== 0) event(el, s, 'timeupdate');
+        if (!Number.isNaN(s.duration)) event(el, s, 'durationchange');
+      }
+      if (s.rate !== s.defaultRate) event(el, s, 'ratechange');
+      Object.assign(s, {
+        ready: 0, error: null, seeking: false, ended: false, position: 0, startAt: 0, duration: NaN,
+        rate: s.defaultRate, autoplaying: true, hasData: false, width: 0, height: 0, buffered: [],
+        seekable: null, played: [],
+      });
+      select(el, s);
+    };
+
+    // ----- playing -----
+
+    const notifyPlaying = (el, s) => settlePlays(s, null, () => send(el, 'playing'));
+    const begin = (el, s) => {
+      s.paused = false;
+      s.inside = el.isConnected;
+      event(el, s, 'play');
+    };
+    const start = (el, s) => {
+      if (s.network === EMPTY) select(el, s);
+      else if (s.network === NO_SOURCE && s.source !== null && !s.selecting) {
+        const next = firstSource(s.source.nextElementSibling);
+        if (next !== null) {
+          s.network = LOADS;
+          trySources(el, s, next);
+        } else settlePlays(s, unplayable());
+      }
+      if (s.ended) seek(el, s, 0);
+      if (s.paused) {
+        begin(el, s);
+        if (s.ready >= 3) notifyPlaying(el, s);
+        else event(el, s, 'waiting');
+        tell(s, PLAY);
+      } else if (s.ready >= 3) settlePlays(s, null);
+      s.autoplaying = false;
+      hold(el, s);
+    };
+    const stop = (el, s) => {
+      s.autoplaying = false;
+      if (s.paused) return;
+      s.paused = true;
+      settlePlays(s, aborted('pause()'), () => {
+        send(el, 'timeupdate');
+        send(el, 'pause');
+      });
+      tell(s, PAUSE);
+      hold(el, s);
+    };
+    const seek = (el, s, time) => {
+      if (s.ready === 0) {
+        s.startAt = time;
+        return;
+      }
+      s.ended = false;
+      s.seeking = true;
+      if (time > s.duration) time = s.duration;
+      time = Math.max(0, time);
+      s.position = time;
+      s.ticked = -Infinity;
+      event(el, s, 'seeking');
+      tell(s, SEEK, time);
+      hold(el, s);
+    };
+    const become = (el, s, ready) => {
+      const before = s.ready;
+      if (ready === before || s.id === 0) return;
+      s.ready = ready;
+      if (before === 0) event(el, s, 'loadedmetadata');
+      if (before < 2 && ready >= 2 && !s.hasData) {
+        s.hasData = true;
+        event(el, s, 'loadeddata');
+      }
+      if (before >= 3 && ready < 3) {
+        if (!s.paused && !s.ended) {
+          event(el, s, 'timeupdate');
+          event(el, s, 'waiting');
+        }
+        return;
+      }
+      if (before < 3 && ready >= 3) {
+        event(el, s, 'canplay');
+        if (!s.paused) notifyPlaying(el, s);
+      }
+      if (ready < 4) return;
+      event(el, s, 'canplaythrough');
+      if (s.autoplaying && s.paused && el.hasAttribute('autoplay') && native.player(3, el, s.muted || s.volume === 0)) {
+        begin(el, s);
+        notifyPlaying(el, s);
+        tell(s, PLAY);
+      }
+    };
+    const duration = (el, s, value) => {
+      if (Object.is(value, s.duration)) return;
+      s.duration = value;
+      event(el, s, 'durationchange');
+      if (s.position > value) seek(el, s, value);
+    };
+    const size = (el, s, width, height) => {
+      if (width === s.width && height === s.height) return;
+      [s.width, s.height] = [width, height];
+      event(el, s, 'resize');
+    };
+    const pairs = (list) => {
+      const out = [];
+      for (let i = 0; i + 1 < list.length; i += 2) out.push([list[i], list[i + 1]]);
+      return out;
+    };
+    // By the numbers in `media_update`.
+    const updates = [
+      function metadata(el, s, seconds, width, height) {
+        duration(el, s, seconds);
+        size(el, s, width, height);
+        become(el, s, Math.max(1, s.ready));
+        if (s.startAt > 0) seek(el, s, s.startAt);
+        s.startAt = 0;
+      },
+      become,
+      function time(el, s, at) {
+        if (s.seeking || s.ready === 0) return;
+        if (!s.paused && at > s.position) {
+          const last = s.played.find((r) => r[0] <= s.position && r[1] >= s.position);
+          if (last === undefined) s.played.push([s.position, at]);
+          else last[1] = Math.max(last[1], at);
+        }
+        s.position = at;
+        if (s.inside && !el.isConnected) {
+          s.inside = false;
+          return stop(el, s);
+        }
+        const now = native.now();
+        if (now - s.ticked < 250) return;
+        s.ticked = now;
+        event(el, s, 'timeupdate');
+      },
+      duration,
+      size,
+      function buffered(el, s, ...list) {
+        s.buffered = pairs(list);
+        event(el, s, 'progress');
+      },
+      function seekable(el, s, ...list) { s.seekable = pairs(list); },
+      function network(el, s, what) {
+        if (what === 2) return event(el, s, 'stalled');
+        const next = what === 0 ? IDLE : LOADS;
+        if (next === s.network) return;
+        s.network = next;
+        if (next === IDLE) event(el, s, 'suspend');
+      },
+      function seeked(el, s, at) {
+        if (!s.seeking) return;
+        s.position = at;
+        s.seeking = false;
+        event(el, s, 'timeupdate');
+        event(el, s, 'seeked');
+      },
+      function ended(el, s) {
+        if (s.ended || s.seeking || s.ready === 0) return;
+        if (Number.isFinite(s.duration)) updates[2](el, s, s.duration);
+        if (el.hasAttribute('loop')) return seek(el, s, 0);
+        s.ended = true;
+        event(el, s, 'timeupdate');
+        queue(s, () => {
+          if (!s.ended) return;
+          if (!s.paused) {
+            s.paused = true;
+            send(el, 'pause');
+            finish(s, { list: s.promises.splice(0), error: aborted('the end') });
+          }
+          send(el, 'ended');
+        });
+      },
+      function error(el, s, code, message) {
+        if (s.ready === 0) {
+          close(s);
+          if (s.source === null) return unsupported(el, s, message);
+          const failed = s.source;
+          queue(s, () => send(failed, 'error'));
+          return trySources(el, s, firstSource(failed.nextElementSibling));
+        }
+        close(s);
+        s.error = as('MediaError', { code, message });
+        s.network = IDLE;
+        event(el, s, 'error');
+      },
+    ];
+    const volume = (el, s) => {
+      event(el, s, 'volumechange');
+      tell(s, VOLUME, s.muted ? 0 : s.volume);
+    };
+    const finite = (v) => {
+      v = Number(v);
+      if (!Number.isFinite(v)) throw new TypeError('the value is not a finite number');
+      return v;
+    };
+    const rate = (v) => {
+      v = finite(v);
+      if (v < 0 || v > 16) throw new DOMException('the playback rate is not supported', 'NotSupportedError');
+      return v;
+    };
+    const ranges = (list) => {
+      const at = (which) => (i) => {
+        if (!(i >>> 0 < list.length)) throw new DOMException('the index is out of range', 'IndexSizeError');
+        return list[i >>> 0][which];
+      };
+      return as('TimeRanges', { length: list.length, start: at(0), end: at(1) });
+    };
+    const members = {
+      get currentSrc() { return stateOf(this).src; },
+      get srcObject() { return stateOf(this).object; },
+      set srcObject(v) {
+        if (v !== null && v !== undefined && !isA('Blob', v)) throw new TypeError('the object cannot be played');
+        const s = stateOf(this, false);
+        s.object = v ?? null;
+        load(this, s);
+      },
+      get networkState() { return stateOf(this).network; },
+      get readyState() { return stateOf(this).ready; },
+      get error() { return stateOf(this).error; },
+      get paused() { return stateOf(this).paused; },
+      get ended() { return stateOf(this).ended; },
+      get seeking() { return stateOf(this).seeking; },
+      get duration() { return stateOf(this).duration; },
+      get currentTime() {
+        const s = stateOf(this);
+        return s.ready === 0 ? s.startAt : s.position;
+      },
+      set currentTime(v) { seek(this, stateOf(this), finite(v)); },
+      fastSeek(v) { seek(this, stateOf(this), finite(v)); },
+      get volume() { return stateOf(this).volume; },
+      set volume(v) {
+        v = finite(v);
+        if (v < 0 || v > 1) throw new DOMException('the volume is not between 0 and 1', 'IndexSizeError');
+        const s = stateOf(this);
+        if (s.volume === v) return;
+        s.volume = v;
+        volume(this, s);
+      },
+      get muted() { return stateOf(this).muted; },
+      set muted(v) {
+        const s = stateOf(this);
+        if (s.muted === !!v) return;
+        s.muted = !!v;
+        volume(this, s);
+      },
+      get playbackRate() { return stateOf(this).rate; },
+      set playbackRate(v) {
+        const s = stateOf(this);
+        v = rate(v);
+        if (s.rate === v) return;
+        s.rate = v;
+        event(this, s, 'ratechange');
+        tell(s, RATE, v, s.pitch);
+      },
+      get defaultPlaybackRate() { return stateOf(this).defaultRate; },
+      set defaultPlaybackRate(v) {
+        const s = stateOf(this);
+        v = rate(v);
+        if (s.defaultRate === v) return;
+        s.defaultRate = v;
+        event(this, s, 'ratechange');
+      },
+      get preservesPitch() { return stateOf(this).pitch; },
+      set preservesPitch(v) {
+        const s = stateOf(this);
+        s.pitch = !!v;
+        tell(s, RATE, s.rate, s.pitch);
+      },
+      get buffered() { return ranges(stateOf(this).buffered); },
+      get played() { return ranges(stateOf(this).played.sort((a, b) => a[0] - b[0])); },
+      get seekable() {
+        const s = stateOf(this);
+        return ranges(s.seekable ?? (s.ready > 0 && Number.isFinite(s.duration) ? [[0, s.duration]] : []));
+      },
+      get preload() {
+        const v = this.getAttribute('preload')?.toLowerCase();
+        return v === 'none' || v === 'auto' ? v : v === '' ? 'auto' : 'metadata';
+      },
+      set preload(v) { this.setAttribute('preload', v); },
+      canPlayType(type) { return ['', 'maybe', 'probably'][native.player(2, `${type}`)]; },
+      load() { load(this, stateOf(this, false)); },
+      play() {
+        return new Promise((yes, no) => {
+          const s = stateOf(this);
+          if (s.error?.code === 4) return no(unplayable());
+          if (s.paused && !native.player(3, this, s.muted || s.volume === 0)) {
+            return no(new DOMException('play() needs a gesture of the user first', 'NotAllowedError'));
+          }
+          s.promises.push({ yes, no });
+          start(this, s);
+        });
+      },
+      pause() {
+        const s = stateOf(this);
+        if (s.network === EMPTY) select(this, s);
+        stop(this, s);
+      },
+    };
+    // The rest of `onHost`, by the numbers of `Call` in events.rs, from 6.
+    const host = [
+      pictureAsked,
+      pictureDone,
+      (el) => load(el, stateOf(el, false)),
+      (el, what, ...args) => {
+        const s = stateOf(el);
+        updates[what](el, s, ...args);
+        hold(el, s);
+      },
+      // By the numbers in `media_control`.
+      (el, what, value) => {
+        const s = stateOf(el);
+        if (what === 1) start(el, s);
+        else if (what === 2) stop(el, s);
+        else if (what === 3) seek(el, s, value);
+        else if (what === 4) el.volume = value;
+        else if (what === 5) el.muted = value;
+      },
+      (action, seekTime, seekOffset) => {
+        const details = {};
+        if (seekTime !== null) details.seekTime = seekTime;
+        if (seekOffset !== null) details.seekOffset = seekOffset;
+        return internals.sessionAction?.(action, details) ?? false;
+      },
+    ];
+    return { host, members, stateOf, pictureState, decodePicture };
+  };
+  let mediaParts;
+  const media = () => (mediaParts ??= makeMedia());
+  extend('HTMLMediaElement', (p) => {
+    define(p, media().members);
+  });
+
+  section('MediaError MediaSession MediaMetadata', () => {
+    const MediaError = illegal('MediaError');
+    constants(MediaError, '- MEDIA_ERR_ABORTED MEDIA_ERR_NETWORK MEDIA_ERR_DECODE MEDIA_ERR_SRC_NOT_SUPPORTED');
+    let session = null;
+    let told = true;
+    let shown = null;
+    let state = 'none';
+    let position = null;
+    const handlers = new Map();
+    const tell = () => {
+      if (!told) return;
+      told = false;
+      native.task(() => {
+        told = true;
+        const { title = '', artist = '', album = '', artwork = [] } = shown ?? {};
+        native.player(4, title, artist, album, artwork.flatMap((a) => [a.src, a.sizes, a.type]),
+          ['none', 'paused', 'playing'].indexOf(state), [...handlers.keys()], position ?? []);
+      });
+    };
+    class MediaMetadata {
+      #title; #artist; #album; #artwork;
+      constructor(init) {
+        this.#title = `${init?.title ?? ''}`;
+        this.#artist = `${init?.artist ?? ''}`;
+        this.#album = `${init?.album ?? ''}`;
+        this.artwork = init?.artwork ?? [];
+      }
+      get title() { return this.#title; }
+      set title(v) { this.#title = `${v}`; this.#changed(); }
+      get artist() { return this.#artist; }
+      set artist(v) { this.#artist = `${v}`; this.#changed(); }
+      get album() { return this.#album; }
+      set album(v) { this.#album = `${v}`; this.#changed(); }
+      get artwork() { return this.#artwork; }
+      set artwork(v) {
+        this.#artwork = Object.freeze([...v].map((a) => {
+          const src = native.resolve(`${a.src}`);
+          if (src === null) throw new TypeError(`'${a.src}' is not a valid URL`);
+          return Object.freeze({ src, sizes: `${a.sizes ?? ''}`, type: `${a.type ?? ''}` });
+        }));
+        this.#changed();
+      }
+      #changed() { if (shown === this) tell(); }
+    }
+    tag(MediaMetadata);
+    const actions = ['play', 'pause', 'stop', 'seekbackward', 'seekforward', 'seekto', 'previoustrack', 'nexttrack', 'skipad'];
+    class MediaSession {
+      constructor(key) { guard(key); }
+      get metadata() { return shown; }
+      set metadata(v) {
+        if (v !== null && !(v instanceof MediaMetadata)) throw new TypeError('the value is not a MediaMetadata');
+        shown = v;
+        tell();
+      }
+      get playbackState() { return state; }
+      set playbackState(v) {
+        if (!['none', 'paused', 'playing'].includes(`${v}`)) return;
+        state = `${v}`;
+        tell();
+      }
+      setActionHandler(action, handler) {
+        action = `${action}`;
+        if (!actions.includes(action)) throw new TypeError(`'${action}' is not a valid action`);
+        if (handler === null || handler === undefined) handlers.delete(action);
+        else handlers.set(action, callbackArg(handler) ?? handler);
+        tell();
+      }
+      setPositionState(v) {
+        if (v?.duration === undefined) position = null;
+        else {
+          const [duration, rate, at] = [Number(v.duration), Number(v.playbackRate ?? 1), Number(v.position ?? 0)];
+          if (!(duration >= 0 && at >= 0 && at <= duration) || rate === 0 || !Number.isFinite(rate)) {
+            throw new TypeError('the position is not valid');
+          }
+          position = [duration, rate, at];
+        }
+        tell();
+      }
+    }
+    tag(MediaSession);
+    session = new MediaSession(only);
+    internals.sessionAction = (action, details) => {
+      const handler = handlers.get(action);
+      handler?.({ action, ...details });
+      return handler !== undefined;
+    };
+    return { MediaError, MediaSession, MediaMetadata, mediaSession: session };
+  });

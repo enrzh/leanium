@@ -47,6 +47,25 @@
 //! makes from a [`DatabaseBackend`]: for each database an ordered map of bytes
 //! that can read, go through a range and make a list of changes at once. The
 //! rest, from versions to indexes, is done here.
+//!
+//! # Pictures, audio and video
+//!
+//! A host that fetches pictures for script takes them from
+//! [`JsHost::load_image`] and answers with [`JsRuntime::image_done`]. One that
+//! plays sound and films gives out players in [`JsHost::media_open`], does what
+//! it is told ([`JsHost::media_play`] and the like) and reports with
+//! [`JsRuntime::media_update`]; the states and events that the HTML standard
+//! has for `<audio>` and `<video>` follow from that here.
+//!
+//! # Bootstrap
+//!
+//! What an embedder evaluates in every document before the scripts of the page
+//! costs parsing and compiling each time. The files listed in `bootstrap.list`
+//! of this crate become a part of the built-in JavaScript, and so of the
+//! startup snapshot, instead: each holds a function, which
+//! [`JsRuntime::bootstrap`] calls with what differs from page to page, such as
+//! a secret. It runs in strict mode and in the scope of the built-in
+//! JavaScript, so it should take what it needs from `globalThis`.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
@@ -71,6 +90,7 @@ mod idb;
 mod layout;
 mod limits;
 mod markup;
+mod media;
 mod messages;
 mod modules;
 mod mutation;
@@ -117,6 +137,11 @@ pub use host::{
 };
 pub use limits::JsLimits;
 pub use markup::estimate as estimate_markup;
+pub use media::{
+    BlobData, ImageRequest, ImageState, MediaArtwork, MediaControl, MediaFailure, MediaId,
+    MediaPlayback, MediaPreload, MediaReadiness, MediaRequest, MediaSessionInfo, MediaSupport,
+    MediaUpdate,
+};
 pub use messages::{BroadcastGroup, Waker};
 pub use modules::ModuleScript;
 pub use mutation::{DomChange, MutationRecord, Mutations, ShadowChange};

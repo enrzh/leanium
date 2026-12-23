@@ -512,6 +512,7 @@ impl Templates {
         crate::frames::natives_into(s, natives);
         crate::idb::natives_into(s, natives);
         crate::events::natives_into(s, natives);
+        crate::media::natives_into(s, natives);
         window_functions(s, global);
 
         let interfaces = [
@@ -1634,6 +1635,7 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
     let Some(value) = to_js_string(scope, args.get(1)) else {
         return;
     };
+    let mut source = None;
     let valid = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let State { doc, strings, .. } = state;
@@ -1675,11 +1677,17 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
                     state.set_attribute(node, name, value)
                 }
             });
-            if state.strings.same_attribute {
+            let same = state.strings.same_attribute;
+            if crate::media::is_source(state.doc.tag(node), name) {
+                source = Some((name, same));
+            }
+            if same {
                 if let Some(old) = state.doc.attr(node, name) {
                     state.strings.keep(scope, old, value);
                 }
-                return;
+                if source.is_none() {
+                    return;
+                }
             }
         }
         name.is_some()
@@ -1692,6 +1700,9 @@ fn set_attribute(scope: Scope, args: Args, _rv: Ret) {
         );
     }
     settle(scope);
+    if let Some((name, same)) = source {
+        crate::media::source_set(scope, node, name, same);
+    }
 }
 
 fn valid_attribute_name(name: &str) -> bool {
