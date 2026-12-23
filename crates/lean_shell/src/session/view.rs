@@ -19,6 +19,7 @@ use lean_style::{
 
 use super::forms::takes_text;
 use super::glide::Glides;
+use super::play::Plays;
 use crate::canvas::{self, SharedCanvases};
 use crate::computed::{computed_value, tracks};
 use crate::frames::{Whom, TOP};
@@ -134,6 +135,8 @@ pub(crate) struct View {
     /// Whether something that gets the focus shows it (`:focus-visible`). Not
     /// after the pointer has given it to something, until a key is pressed.
     pub shows_focus: bool,
+    /// Pictures that move.
+    pub(super) plays: Plays,
     /// Elements whose picture has arrived since the last layout.
     pub arrived: Vec<NodeId>,
     pub fonts: Option<FontContext>,

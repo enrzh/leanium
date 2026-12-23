@@ -1238,3 +1238,49 @@ fn scrolling_has_an_end() {
         assert_eq!(p.eval("log.join()"), "", "what is gone is not told");
     });
 }
+
+/// Animated pictures move where they are in sight, and nowhere else; then they
+/// do not even wake anybody.
+#[test]
+fn pictures_move_in_sight() {
+    // Two pictures of one pixel, 50 ms each, for ever.
+    let mut gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\x00\xff!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00".to_vec();
+    for code in [b"\x44", b"\x4c"] {
+        gif.extend(b"!\xf9\x04\x00\x05\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02");
+        gif.extend(code);
+        gif.extend(b"\x01\x00");
+    }
+    gif.push(b';');
+    let coded: String = gif.iter().map(|b| format!("%{b:02x}")).collect();
+    let html = format!("<div style='height:900px'></div><img id=i width=40 height=40 src='data:image/gif,{coded}'><div style='height:900px'></div><script>0</script>");
+    with(&html, |p| {
+        let moves = |p: &mut Page| {
+            let (end, mut n) = (Instant::now() + Duration::from_millis(400), 0);
+            while Instant::now() < end {
+                p.settle();
+                n += p.s.take_canvas_damage().len();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            n
+        };
+        assert_eq!(p.eval("i.naturalWidth"), "1");
+        assert_eq!(moves(p), 0, "it is further down");
+        let soon = |p: &Page| p.s.wake_at(Instant::now()).is_some_and(|t| t < Instant::now() + Duration::from_secs(1));
+        assert!(!soon(p));
+        p.send(Command::Scroll(0.0, 700.0));
+        let n = moves(p);
+        assert!((3..=9).contains(&n), "{n}");
+        assert!(soon(p));
+        let layouts = p.s.rebuilt();
+        moves(p);
+        assert_eq!(p.s.rebuilt(), layouts);
+        p.s.command(Command::Visible(false), Instant::now());
+        assert_eq!(moves(p), 0);
+        assert!(!soon(p));
+        p.s.command(Command::Visible(true), Instant::now());
+        assert!(moves(p) > 2, "it goes on");
+        p.send(Command::Scroll(0.0, 0.0));
+        moves(p);
+        assert_eq!(moves(p), 0);
+    });
+}

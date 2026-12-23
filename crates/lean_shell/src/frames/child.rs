@@ -423,6 +423,7 @@ impl Page {
             self.session.run(now);
         }
         let paints = state.visible && self.shown;
+        self.session.set_playing(paints);
         if paints && now >= self.frame_at && (self.session.wants_animation() || self.session.is_dirty()) {
             self.frame_at = now + FRAME;
             self.session.animate();

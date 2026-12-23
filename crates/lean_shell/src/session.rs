@@ -35,6 +35,7 @@ mod input;
 pub(crate) use input::content_box;
 mod keys;
 mod order;
+mod play;
 mod sheets;
 pub(crate) mod view;
 
@@ -1059,6 +1060,7 @@ impl<'a> PageSession<'a> {
             states_changed: Vec::new(),
             states_told: Vec::new(),
             shows_focus: true,
+            plays: Default::default(),
             arrived: Vec::new(),
             fonts,
             images: Images {
@@ -1724,6 +1726,7 @@ impl<'a> PageSession<'a> {
         if self.visible && !self.parked && matches!(self.engine, Engine::Live(_)) {
             add(self.view.borrow().glides.due());
         }
+        add(self.plays_at());
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -1818,16 +1821,22 @@ impl<'a> PageSession<'a> {
     /// Whether [`take_canvas_damage`](Self::take_canvas_damage) may have
     /// something.
     pub fn has_drawn(&self) -> bool {
-        self.view.borrow().images.canvases.borrow().is_drawn()
+        let v = self.view.borrow();
+        let drawn = v.images.canvases.borrow().is_drawn();
+        drawn || !v.plays.damage.is_empty()
     }
 
-    /// What scripts have drawn on canvases since the last call, in pixels of
-    /// each: the pictures in [`paint`](Self::paint) have changed without a new
+    /// What scripts have drawn on canvases since the last call, and where
+    /// pictures have moved, in pixels of each: the pictures in [`paint`](Self::paint) have changed without a new
     /// layout.
     pub fn take_canvas_damage(&mut self) -> Vec<(lean_paint::ImageId, lean_paint::DeviceRect)> {
-        let v = self.view.borrow();
+        let v = &mut *self.view.borrow_mut();
+        let mut out = std::mem::take(&mut v.plays.damage);
         let canvases = &mut *v.images.canvases.borrow_mut();
-        if canvases.is_drawn() { canvases.take_damage() } else { Vec::new() }
+        if canvases.is_drawn() {
+            out.append(&mut canvases.take_damage());
+        }
+        out
     }
 
     /// The images that stand for `<iframe>` elements which look different since
@@ -1971,6 +1980,7 @@ impl<'a> PageSession<'a> {
         if !self.visible && now >= self.freeze_at(now) {
             return self.freeze();
         }
+        self.play(now);
         let mut arrived = false;
         let was_parsing = self.is_parsing();
         self.unread = false;
@@ -2760,6 +2770,7 @@ impl<'a> PageSession<'a> {
             services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
+            let mut brought = Vec::new();
             self.engine.doc(|doc| {
                 let rules = styles.font_faces();
                 if opts.load_fonts && rules.iter().any(|r| !assets.faces.contains(r)) {
@@ -2786,6 +2797,7 @@ impl<'a> PageSession<'a> {
                         // Script may have loaded it already.
                         if let Some(image) = pictures.by_url.get(&canvas::key(&key, request.mode == crate::security::RequestMode::Cors)) {
                             images.by_url.insert(key.clone(), Some(*image));
+                            brought.push(image.id);
                         }
                     }
                     if !images.by_url.contains_key(&key) {
@@ -2816,6 +2828,7 @@ impl<'a> PageSession<'a> {
                     }
                 }
             });
+            brought.into_iter().for_each(|id| v.may_play(id));
         }
         let mut blobs = Vec::new();
         jobs.retain(|(asset, job)| match asset {
@@ -2928,6 +2941,7 @@ impl<'a> PageSession<'a> {
             v.look.relayout();
         }
         v.images.by_url.insert(url, Some(image));
+        v.may_play(image.id);
         // A layout made for a script lacks the picture.
         v.layout_version = None;
     }
@@ -3059,6 +3073,7 @@ impl<'a> PageSession<'a> {
         }
         self.visible = on;
         self.view.borrow_mut().glides.allowed = on;
+        self.set_playing(on);
         self.frozen = false;
         self.hidden_since = now;
         self.set_activity(if on && !self.parked { Activity::Active } else { self.hidden_activity() });
@@ -3126,7 +3141,8 @@ impl<'a> PageSession<'a> {
             Reliever::Images => {
                 let store = &v.images.store;
                 let canvases = if all { v.images.canvases.borrow_mut().trim() } else { 0 };
-                canvases + store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
+                let scratch = if critical { lean_paint::release_scratch() } else { 0 };
+                scratch + canvases + store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
             }
             Reliever::Layout => {
                 let live = matches!(self.engine, Engine::Live(_));
