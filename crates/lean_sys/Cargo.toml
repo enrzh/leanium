@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 libc = "0.2"
+# Packs frozen arrays (MIT, safe Rust; the same build `lean_mem` uses).
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 # Optional allocator (MIT). Off by default; see the `mimalloc` feature.
 mimalloc = { version = "0.1", optional = true, default-features = false }
 libmimalloc-sys = { version = "0.1", optional = true, default-features = false, features = ["extended"] }

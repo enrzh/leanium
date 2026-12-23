@@ -120,6 +120,26 @@ unsafe fn renew(_at: *mut u8, _bytes: usize) -> bool {
     false
 }
 
+/// Makes the bytes at `at` ordinary initialised memory without changing them.
+///
+/// The padding of records is not initialised as far as the compiler knows, and
+/// reading it as `u8` would be undefined. Assembly works on the machine's
+/// memory, where every byte has a value: this block stands for one that reads
+/// each byte and writes the same value back. Being opaque, it may also be the
+/// place where the provenance of pointers in the records is exposed (before
+/// packing) and picked up again (after unpacking).
+fn settle(at: *mut u8, bytes: usize) {
+    #[cfg(not(miri))]
+    // SAFETY: the block has no instructions, so it cannot break anything; the
+    // options say only that it leaves the stack and the flags alone.
+    unsafe {
+        std::arch::asm!("/* {0} {1} */", in(reg) at, in(reg) bytes, options(nostack, preserves_flags));
+    }
+    // Miri has no assembly; its tests use records without padding.
+    #[cfg(miri)]
+    let _ = (at, bytes);
+}
+
 /// A `Vec` for plain data that owns whole pages once it is larger than
 /// [`HEAP_LIMIT`]. See the [module documentation](self).
 ///
@@ -325,6 +345,82 @@ impl<T: Copy> PageVec<T> {
                 self.high = self.len;
             }
         }
+    }
+
+    /// Tells the system that this memory will not be used for a while, so that
+    /// it can move it out first. The contents stay; the next access reads them
+    /// back. Returns whether the system took the hint.
+    ///
+    /// Linux: `MADV_PAGEOUT` (5.4 and later; to swap or zram at once), else
+    /// `MADV_COLD`. macOS has the call, but it answers `ENOTSUP` to ordinary
+    /// programs, and pages in its own compressor still count in full in the
+    /// footprint: there, [freeze](crate::Freeze) instead.
+    pub fn page_out(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.mapped != 0 && self.len != 0 {
+            let bytes = round_up(self.len * Self::SIZE).unwrap_or(0).min(self.mapped);
+            return [libc::MADV_PAGEOUT, libc::MADV_COLD].into_iter().any(|advice| {
+                // SAFETY: whole pages of our own mapping. Both hints leave the
+                // contents of the memory as they are.
+                unsafe { libc::madvise(self.ptr.as_ptr().cast(), bytes, advice) == 0 }
+            });
+        }
+        false
+    }
+
+    /// The contents as bytes. Needs `&mut self` because padding is written.
+    pub(crate) fn raw_bytes(&mut self) -> &[u8] {
+        let bytes = self.len * Self::SIZE;
+        let at = self.ptr.as_ptr().cast::<u8>();
+        settle(at, bytes);
+        // SAFETY: the first `len` elements, `bytes` in all, are allocated and
+        // borrowed exclusively. `settle` made their padding defined, so each
+        // byte is a valid `u8`. A `Copy` type has no interior mutability, so
+        // nothing changes them while the result is borrowed.
+        unsafe { std::slice::from_raw_parts(at, bytes) }
+    }
+
+    /// Empties the array and gives its memory back. A mapping keeps its
+    /// address range, so that [`refill`](Self::refill) puts the elements back
+    /// where they were.
+    pub(crate) fn vacate(&mut self) {
+        self.truncate(0);
+        if self.mapped == 0 {
+            *self = Self::new();
+            return;
+        }
+        let used = round_up(self.high * Self::SIZE).unwrap_or(self.mapped).min(self.mapped);
+        // SAFETY: whole pages of our mapping, which holds no element any more.
+        if used > 0 && unsafe { renew(self.ptr.as_ptr().cast(), used) } {
+            self.high = 0;
+        }
+    }
+
+    /// Replaces the contents by `n` elements whose bytes `fill` writes. If
+    /// `fill` returns false the array is empty afterwards.
+    ///
+    /// # Safety
+    /// When `fill` returns true, the bytes must be those of `n` valid elements,
+    /// as [`raw_bytes`](Self::raw_bytes) gave them.
+    pub(crate) unsafe fn refill(&mut self, n: usize, fill: impl FnOnce(&mut [u8]) -> bool) -> bool {
+        self.clear();
+        if n > self.cap {
+            self.set_capacity(n);
+        }
+        let (at, bytes) = (self.ptr.as_ptr().cast::<u8>(), n * Self::SIZE);
+        if self.mapped == 0 || self.high != 0 {
+            // SAFETY: `n <= cap`, so the block has room for `bytes`.
+            unsafe { at.write_bytes(0, bytes) };
+        }
+        self.high = self.high.max(n);
+        // SAFETY: allocated (as above), borrowed exclusively, and initialised:
+        // zeroed here, or pages of the mapping that were never written.
+        if !fill(unsafe { std::slice::from_raw_parts_mut(at, bytes) }) {
+            return false;
+        }
+        settle(at, bytes);
+        self.len = n;
+        true
     }
 
     #[cold]
@@ -595,6 +691,15 @@ impl PageString {
     /// Bytes of memory held; see [`PageVec::bytes`].
     pub fn bytes_held(&self) -> usize {
         self.buf.bytes()
+    }
+
+    /// See [`PageVec::page_out`].
+    pub fn page_out(&self) -> bool {
+        self.buf.page_out()
+    }
+
+    pub(crate) fn buffer(&mut self) -> &mut PageVec<u8> {
+        &mut self.buf
     }
 
     /// See [`PageVec::shrink_to_fit`].

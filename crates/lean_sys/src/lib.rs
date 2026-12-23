@@ -6,6 +6,7 @@
 //! - [`OsPressure`] reads the OS memory-pressure signal and the footprint.
 //! - [`PageVec`] and [`PageString`] are growable arrays that own whole pages
 //!   and unmap them when dropped.
+//! - [`Freeze`] and [`Frozen`] pack those arrays while a document is not used.
 //! - [`available_parallelism`] is a thread-count helper.
 //!
 //! Every `unsafe` block carries a `SAFETY` comment and is exercised by the
@@ -13,8 +14,10 @@
 //! (`false`, zeros, `None`).
 #![warn(missing_docs)]
 
+mod frozen;
 mod pages;
 mod pressure;
+pub use frozen::{Arena, Freeze, Frozen, FrozenArenas, ThawError};
 pub use pages::{page_size, PageString, PageVec, HEAP_LIMIT};
 pub use pressure::{OsPressure, OsPressureConfig, PressureLevel};
 

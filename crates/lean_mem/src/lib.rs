@@ -61,30 +61,50 @@
 //!   `PageVec` is a heap block, above it is rounded up to pages (16 KB on
 //!   macOS) and reserves address space.
 //!
-//! # What a crate must expose to be frozen and thawed
+//! # Freezing a document in memory
 //!
-//! [`tree`] freezes a document through `lean_dom`'s public API today, but thawing
-//! replays every mutation and renumbers nodes. For a thaw that is fast and keeps
-//! `NodeId`s valid (JS wrappers, style and layout tables, focus and selection
-//! refer to them), `lean_dom` has to write and read its stores directly:
+//! [`Freeze`], [`Frozen`] and [`FrozenArenas`] (from `lean_sys`) pack all page-backed
+//! arrays of an owner into one block and put them back at the same addresses,
+//! so that ids, offsets and spans need no fix-ups. The owner names its arrays:
 //!
-//! | store in `Document` | record | as columns |
-//! |---|---|---|
-//! | `nodes` | 32 bytes | `parent`, `first`, `last`, `prev`, `next` as [`Column::DeltaPrev`]; `kind`, `ns`, `flags`, `b` as [`Column::Varint`]; `a` as `DeltaPrev` |
-//! | `free`, `live` | two `u32` | plain values (or rebuild the free list, as `shrink_to_fit` does) |
-//! | `elements`, `free_elements` | 16 and 4 bytes | one column per field |
-//! | `attrs`, `classes` (`data` of each `SlicePool`) | 8 and 4 bytes | one column per field |
-//! | `attrs.free`, `classes.free` | `u32` lists | one column per capacity class |
-//! | `values`, `text` (`buf` and `dead` of the `ValueArena` and the `StrArena`) | bytes | [`SectionWriter::bytes`] and one value |
-//! | `interner.text`, `interner.ends` | bytes, `u32` | bytes and `DeltaPrev`; the hash table is rebuilt, because its hasher is keyed per process |
-//! | `doctypes`, `templates` | rare maps | key column and values, sorted by key |
-//! | `quirks`, `html`, `scripting` | flags | one byte each |
+//! ```ignore
+//! // lean_dom, document.rs. `arena()` returns `&mut self.buf` or `&mut self.data`.
+//! impl lean_sys::Freeze for Document {
+//!     fn arenas(&mut self, visit: &mut dyn FnMut(&mut dyn lean_sys::Arena)) {
+//!         visit(&mut self.nodes);
+//!         visit(&mut self.elements);
+//!         visit(&mut self.free_elements);
+//!         visit(self.attrs.arena());     // SlicePool::arena -> &mut PageVec<T>
+//!         visit(self.classes.arena());
+//!         visit(self.values.arena());    // ValueArena::arena -> &mut PageString
+//!         visit(self.text.arena());      // StrArena::arena -> &mut PageString
+//!         self.interner.arenas(visit);   // text, ends, table.slots
+//!     }
+//! }
+//! ```
 //!
-//! Static atoms are indices into a table compiled into `lean_dom`. The section
-//! version must change whenever that table does, or a snapshot written by
-//! another build would resolve to wrong names. Because a snapshot may be
-//! damaged, the reader has to check every index against the length of the store
-//! it points into, and spans against UTF-8 boundaries, before building a `Document`.
+//! `lean_layout`'s `LayoutResult` does the same with the arrays of its `Tree`.
+//! `StyleMap` gains next to nothing: its bulk are `Rc`s on the heap.
+//!
+//! Measured with such a patch (Apple M6, release, medians; `examples/freeze.rs`
+//! shows about the same with copies of the stores):
+//!
+//! | | before | frozen | freeze | thaw |
+//! |---|---|---|---|---|
+//! | Wikipedia article, 7.7k nodes: document | 0.62 MB | 0.20 MB | 1.1 ms | 0.35 ms |
+//! | the same: layout | 0.47 MB | 0.16 MB | 0.9 ms | 0.3 ms (laying out: 40 ms, fonts cold) |
+//! | GitHub repository, 3.1k nodes: document | 0.37 MB | 0.13 MB | 0.8 ms | 0.2 ms |
+//! | 100k paragraphs, 248k nodes: document | 13.7 MB | 4.0 MB | 15 ms | 3.5 to 4.4 ms |
+//! | the same: layout | 23.2 MB | 6.0 MB | 18 ms | 5 ms |
+//!
+//! While it is frozen a document must not be reached by anything: scripts,
+//! timers, the collection of wrappers, hit tests. [`Frozen`] owns it and so
+//! guarantees that; if it is shared (`Rc<RefCell<Document>>`), swap in an empty
+//! one with `std::mem::take` or use [`FrozenArenas`] in place, where a read
+//! finds nothing or panics on an index.
+//!
+//! For a snapshot that outlives the process, [`SnapshotWriter`] and [`tree`]
+//! exist; static atoms and node ids make that a different, slower format.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -109,7 +129,7 @@ pub use compact::{compact_ids, IdRemap};
 pub use compressed::{BytesRef, CompressedBytes, CompressedStr, HotBlocks, StrRef, DEFAULT_CHUNK};
 pub use dedup::{DedupStats, SpanRemap, StrPool, StrSpan};
 pub use error::MemError;
-pub use lean_sys::{PageString, PageVec};
+pub use lean_sys::{Arena, Freeze, Frozen, FrozenArenas, PageString, PageVec, ThawError};
 pub use pressure::{
     FootprintSource, HandlerId, MemoryPressure, PressureConfig, PressureController, PressureSource,
     ReclaimAction, ReclaimReport, ReclaimStage, Reclaimable, Reclaimed, StepBudget, Visibility,
