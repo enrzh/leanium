@@ -103,7 +103,9 @@ pub type WsWake = Arc<dyn Fn() + Send + Sync>;
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_HEADERS: usize = 100;
+/// Largest read buffer of a socket; it starts at `READ_START` and doubles while reads fill it.
 const READ_BUF: usize = 16 * 1024;
+const READ_START: usize = 4 * 1024;
 const DEFLATE_MIN: usize = 128;
 const DEFLATE_MAX: usize = 1 << 20;
 const MAX_CONTROL: usize = 125;
@@ -1165,7 +1167,9 @@ fn parse_frame_head(b: &[u8], deflate: bool) -> Result<Option<FrameHead>, &'stat
 // ------------------------------------------------------------------------------------ deflate
 
 struct Inflater {
-    d: flate2::Decompress,
+    /// Created at the first compressed message (about 40 KiB) and, without context takeover,
+    /// dropped after each one: a quiet socket holds no inflater.
+    d: Option<flate2::Decompress>,
     context_takeover: bool,
 }
 
@@ -1176,7 +1180,7 @@ enum InflateError {
 
 impl Inflater {
     fn new(context_takeover: bool) -> Inflater {
-        Inflater { d: flate2::Decompress::new(false), context_takeover }
+        Inflater { d: None, context_takeover }
     }
 
     /// Inflates one message (RFC 7692 7.2.2); the output is at most `max` bytes.
@@ -1186,6 +1190,7 @@ impl Inflater {
         data.extend_from_slice(&[0, 0, 0xff, 0xff]);
         let mut out: Vec<u8> = Vec::with_capacity((input.len() * 3).clamp(256, 64 * 1024).min(max + 1));
         let mut rest = &data[..];
+        let d = self.d.get_or_insert_with(|| flate2::Decompress::new(false));
         loop {
             if out.len() > max {
                 return Err(InflateError::TooBig);
@@ -1193,15 +1198,15 @@ impl Inflater {
             if out.capacity() - out.len() < 1024 {
                 out.reserve_exact(64 * 1024.min(max + 1 - out.len()).max(1024));
             }
-            let (before_in, before_out) = (self.d.total_in(), self.d.total_out());
+            let (before_in, before_out) = (d.total_in(), d.total_out());
             let room = out.capacity() - out.len();
-            match self.d.decompress_vec(rest, &mut out, flate2::FlushDecompress::Sync) {
+            match d.decompress_vec(rest, &mut out, flate2::FlushDecompress::Sync) {
                 Ok(flate2::Status::StreamEnd) => break,
                 Ok(_) => {}
                 Err(_) => return Err(InflateError::Corrupt),
             }
-            let used = (self.d.total_in() - before_in) as usize;
-            let made = (self.d.total_out() - before_out) as usize;
+            let used = (d.total_in() - before_in) as usize;
+            let made = (d.total_out() - before_out) as usize;
             rest = &rest[used..];
             if rest.is_empty() && made < room {
                 break;
@@ -1214,7 +1219,7 @@ impl Inflater {
             return Err(InflateError::TooBig);
         }
         if !self.context_takeover {
-            self.d.reset(false);
+            self.d = None;
         }
         Ok(out)
     }
@@ -1463,6 +1468,10 @@ impl<R: AsyncRead + Unpin> Rx<R> {
             match w {
                 Wake::Data(k) => {
                     self.end += k;
+                    if self.end == self.buf.len() && self.buf.len() < READ_BUF {
+                        let n = (self.buf.len() * 2).min(READ_BUF);
+                        self.buf.resize(n, 0);
+                    }
                     self.last_rx = tokio::time::Instant::now();
                     self.ping_out = false;
                 }
@@ -1506,7 +1515,7 @@ struct Assembly {
 }
 
 async fn read_loop(inner: &Arc<Inner>, rd: tokio::io::ReadHalf<Box<dyn Stream>>, leftover: Vec<u8>, deflate: Option<DeflateParams>) -> Result<Finish, NetError> {
-    let mut rx = Rx { r: rd, buf: vec![0u8; READ_BUF.max(leftover.len())], pos: 0, end: leftover.len(), last_rx: tokio::time::Instant::now(), ping_out: false };
+    let mut rx = Rx { r: rd, buf: vec![0u8; READ_START.max(leftover.len())], pos: 0, end: leftover.len(), last_rx: tokio::time::Instant::now(), ping_out: false };
     rx.buf[..leftover.len()].copy_from_slice(&leftover);
     drop(leftover);
     let mut inflater: Option<Inflater> = deflate.map(|p| Inflater::new(!p.server_no_context_takeover));

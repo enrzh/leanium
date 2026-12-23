@@ -1,0 +1,27 @@
+# examples/memprobe.rs, release, macOS, 2026-12-23. Heap bytes held by the client (counting allocator).
+## before (main e33e01e + stream control)
+Client::new (no connection)                                5.3 KiB
+HTTP/1.1 plain: one request in flight                     53.5 KiB
+HTTP/1.1 plain: one idle connection                       49.9 KiB
+HTTP/1.1 TLS: one request in flight                      109.0 KiB
+HTTP/1.1 TLS: one idle connection                        105.3 KiB
+HTTP/2: one idle connection                               43.9 KiB
+HTTP/2: one stream in flight (connection existing)        52.4 KiB  (connection reopened: 43.9 + 8.5)
+HTTP/2: 50 streams in flight                               9.2 KiB each
+WebSocket: first socket (runtime thread included)         67.6 KiB
+WebSocket: each further idle socket                       24.6 KiB
+## after
+Client::new (no connection)                                5.3 KiB   (5.3 KiB each)
+HTTP/1.1 plain: one request in flight (body read blocked)      13.5 KiB   (13.5 KiB each)
+HTTP/1.1 plain: 20 requests in flight                    253.0 KiB   (12.6 KiB each)
+HTTP/1.1 plain: one idle connection                        1.9 KiB   (1.9 KiB each)
+HTTP/1.1 plain: 6 idle connections                         9.7 KiB   (1.6 KiB each)
+HTTP/1.1 TLS: one request in flight                       29.0 KiB   (29.0 KiB each)
+HTTP/1.1 TLS: 20 requests in flight                      558.4 KiB   (27.9 KiB each)
+HTTP/1.1 TLS: one idle connection                          9.3 KiB   (9.3 KiB each)
+HTTP/1.1 TLS: 6 idle connections                          55.2 KiB   (9.2 KiB each)
+HTTP/2: one idle connection (after 1 request)             43.9 KiB   (43.9 KiB each)
+HTTP/2: one stream in flight (connection existing)        52.4 KiB   (52.4 KiB each)
+HTTP/2: 50 streams in flight (connection existing)       458.7 KiB   (9.2 KiB each)
+WebSocket: one idle open socket (runtime thread included)      47.6 KiB   (47.6 KiB each)
+WebSocket: 10 more idle open sockets                     125.7 KiB   (12.6 KiB each)
