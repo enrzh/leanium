@@ -109,8 +109,8 @@ pub struct Downloads {
     waker: Waker,
     /// Something has changed since [`has_news`](Self::has_news) was asked.
     news: Arc<AtomicBool>,
-    /// The click or key press that has started the last one.
-    used: Option<Instant>,
+    /// The clicks and key presses that have started one each.
+    used: Vec<Instant>,
 }
 
 impl Drop for Downloads {
@@ -125,10 +125,20 @@ impl Drop for Downloads {
     }
 }
 
+/// How many clicks are remembered. Answers may come long after their click, and
+/// out of order.
+const MAX_USED: usize = 64;
+
+/// Whether two instants are of one click or key press: a frame and the page
+/// around it hear of it one after the other.
+fn same_touch(a: Instant, b: Instant) -> bool {
+    a.max(b) - a.min(b) < Duration::from_millis(50)
+}
+
 impl Downloads {
     /// Files go to `dir`; without one, nothing is saved.
     pub fn new(dir: Option<PathBuf>, client: Arc<Client>, session: SessionOptions, waker: Waker) -> Downloads {
-        Downloads { dir, items: Vec::new(), client, session, waker, news: Arc::default(), used: None }
+        Downloads { dir, items: Vec::new(), client, session, waker, news: Arc::default(), used: Vec::new() }
     }
 
     /// Whether the list looks different than when this was last asked.
@@ -168,9 +178,12 @@ impl Downloads {
     }
 
     fn put(&mut self, source: Source, (name, by_user, touched): (String, bool, Option<Instant>)) {
-        let agreed = by_user || touched.is_some() && touched != self.used;
+        let agreed = by_user || touched.is_some_and(|at| !self.used.iter().any(|&u| same_touch(u, at)));
         if agreed {
-            self.used = touched.or(self.used);
+            self.used.extend(touched);
+            if self.used.len() > MAX_USED {
+                self.used.remove(0);
+            }
         } else {
             let waiting = self.items.iter().filter(|i| matches!(i.lock().stage, Stage::Waiting(_))).count();
             if waiting >= MAX_WAITING {
