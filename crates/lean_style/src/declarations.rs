@@ -10,6 +10,7 @@ use cssparser::{
 use crate::media::StyleQuery;
 use crate::parse::{err, Cx, Env, Res};
 use crate::properties::{PropertyId, TextStyle, Value};
+use crate::rules::{FastMap, PageSet};
 use crate::shorthands::{parse_property, Property};
 use crate::vars::{has_substitution, CustomValue};
 
@@ -41,7 +42,7 @@ impl Wide {
 #[derive(Debug)]
 pub(crate) struct Late {
     pub property: Property,
-    pub text: Box<str>,
+    pub text: Rc<str>,
     pub has_var: bool,
     /// It is a logical property.
     pub logical: bool,
@@ -57,8 +58,11 @@ pub(crate) enum Decl {
     /// With whether the property is a logical one.
     Wide(PropertyId, Wide, bool),
     Late(PropertyId, Rc<Late>),
-    Custom(Rc<(Box<str>, CustomValue)>),
+    Custom(Rc<Custom>),
 }
+
+/// A custom property by its name.
+pub(crate) type Custom = (Rc<str>, CustomValue);
 
 /// The declarations of one rule or `style` attribute.
 #[derive(Debug, Default)]
@@ -74,16 +78,19 @@ impl Block {
     /// Approximate bytes, without what the values point to except the text of
     /// custom properties and of those that are resolved later.
     pub fn bytes(&self) -> usize {
+        // A sheet has the same names, values and declarations again and again.
+        fn part<T: ?Sized>(of: &Rc<T>, bytes: usize) -> usize {
+            (16 + bytes) / Rc::strong_count(of)
+        }
         let text = |d: &Decl| match d {
             Decl::Custom(c) => {
                 let value = match &c.1 {
-                    CustomValue::Text(t) => t.len(),
+                    CustomValue::Text(t) => part(t, t.len()),
                     _ => 0,
                 };
-                size_of::<(Box<str>, CustomValue)>() + c.0.len() + value
+                part(c, size_of::<Custom>() + part(&c.0, c.0.len()) + value)
             }
-            // One text for all longhands of a shorthand.
-            Decl::Late(_, l) => (size_of::<Late>() + l.text.len()) / Rc::strong_count(l).max(1),
+            Decl::Late(_, l) => part(l, size_of::<Late>() + part(&l.text, l.text.len())),
             _ => 0,
         };
         size_of::<Block>()
@@ -102,6 +109,43 @@ impl Block {
     }
 }
 
+/// The texts and declarations of a sheet so far. Those with the same text are
+/// kept once.
+#[derive(Default)]
+struct Shared {
+    texts: PageSet<Rc<str>>,
+    /// By the addresses of name and text. 0 is `initial`, 1 `inherit`.
+    customs: FastMap<(usize, usize), Rc<Custom>>,
+    lates: FastMap<(Property, bool, usize), Rc<Late>>,
+}
+
+impl Shared {
+    fn text(&mut self, text: &str) -> Rc<str> {
+        if let Some(known) = self.texts.get(text) {
+            return known.clone();
+        }
+        let new: Rc<str> = text.into();
+        self.texts.insert(new.clone());
+        new
+    }
+
+    fn custom(&mut self, name: &str, value: Option<Wide>, text: &str) -> Rc<Custom> {
+        let name = self.text(name);
+        let (value, key) = match value {
+            Some(Wide::Initial) => (CustomValue::Initial, 0),
+            Some(_) => (CustomValue::Inherit, 1),
+            None => {
+                let text = self.text(text);
+                let key = Rc::as_ptr(&text).addr();
+                (CustomValue::Text(text), key)
+            }
+        };
+        let key = (Rc::as_ptr(&name).addr(), key);
+        let new = || Rc::new((name, value));
+        self.customs.entry(key).or_insert_with(new).clone()
+    }
+}
+
 /// Collects declarations into a [`Block`].
 pub(crate) struct BlockBuilder {
     pub env: Rc<Env>,
@@ -109,6 +153,8 @@ pub(crate) struct BlockBuilder {
     important: Vec<Decl>,
     values: Vec<Value>,
     initial: TextStyle,
+    /// For a sheet: what may come again.
+    shared: Shared,
     /// Whether to fill `dropped`.
     pub collect_dropped: bool,
     /// Declarations that are not understood: whether the name is known, name
@@ -124,6 +170,7 @@ impl BlockBuilder {
             important: vec![],
             values: vec![],
             initial: TextStyle::default(),
+            shared: Shared::default(),
             collect_dropped: false,
             dropped: vec![],
         }
@@ -185,12 +232,7 @@ impl BlockBuilder {
             if name.len() == 2 {
                 return false;
             }
-            let value = match wide {
-                Some(Wide::Initial) => CustomValue::Initial,
-                Some(_) => CustomValue::Inherit,
-                None => CustomValue::Text(text.into()),
-            };
-            out.push(Decl::Custom(Rc::new((name.into(), value))));
+            out.push(Decl::Custom(self.shared.custom(name, wide, text)));
             return true;
         };
         if text.is_empty() {
@@ -215,12 +257,16 @@ impl BlockBuilder {
                 return true;
             }
         }
-        let late = Rc::new(Late {
-            property,
-            text: text.into(),
-            has_var,
-            logical,
-            env: self.env.clone(),
+        let text = self.shared.text(text);
+        let key = (property, logical, Rc::as_ptr(&text).addr());
+        let late = self.shared.lates.entry(key).or_insert_with(|| {
+            Rc::new(Late {
+                property,
+                text,
+                has_var,
+                logical,
+                env: self.env.clone(),
+            })
         });
         property.for_each_longhand(|id| out.push(Decl::Late(id, late.clone())));
         true

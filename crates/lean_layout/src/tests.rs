@@ -2404,3 +2404,109 @@ fn vertical_boxes_without_content_are_as_large_as_told() {
     assert_eq!(size("b"), (50.0, 70.0));
     assert_eq!(size("c"), (0.0, 0.0));
 }
+
+/// An atom has to fit beside floats that start further down.
+#[test]
+fn high_boxes_beside_low_floats() {
+    let atom = "<b style='display:inline-block;width:100px;height:50px;vertical-align:top'";
+    let p = page(&format!(
+        "<div style='width:400px'><div style='float:left;width:250px;height:75px'></div>\
+         <div style='float:right;width:250px;height:75px'></div>{atom}></b> {atom} id=x></b></div>"
+    ));
+    p.at("x", [0.0, 75.0, 100.0, 50.0]);
+}
+
+#[test]
+fn collapsed_rows_take_no_space() {
+    let p = page(
+        "<table style='border-spacing:10px'><tr style='visibility:collapse'><td>a\
+         <tr id=x><td style='height:40px;padding:0;width:30px'></table>",
+    );
+    p.at("x", [10.0, 10.0, 30.0, 40.0]);
+}
+
+#[test]
+fn text_indent_from_the_right() {
+    let p = page(
+        "<div style='direction:rtl;text-indent:50px;width:200px'>\
+         <b id=x style='display:inline-block;width:20px;height:9px'></b></div>",
+    );
+    assert_eq!(p.rect("x").x, 130.0);
+}
+
+/// Without a `viewBox` only the attributes say how large it is.
+#[test]
+fn natural_sizes_of_svg() {
+    let of = |attrs: &str, style: &str| {
+        let p = page(&format!(
+            "<div style='{style}'><svg id=x style='display:block' {attrs}></svg></div>"
+        ));
+        let r = p.rect("x");
+        [r.width, r.height]
+    };
+    assert_eq!(of("", ""), [300.0, 150.0]);
+    assert_eq!(of("viewBox='0 0 4 1'", "width:80px"), [80.0, 20.0]);
+    assert_eq!(of("viewBox='0 0 4 1'", "width:max-content"), [0.0, 0.0]);
+    assert_eq!(
+        of("viewBox='0 0 4 1' height=40", "width:80px"),
+        [160.0, 40.0]
+    );
+}
+
+/// Blocks that are taken out of a line would have been below it, floats only
+/// stick out of their block where nothing is in the way.
+#[test]
+fn blocks_out_of_lines_and_wide_floats() {
+    let page = |body: &str| page(&format!("<style>body{{margin:0}}</style>{body}"));
+    let out = |tag: &str| {
+        page(&format!(
+            "<div style='width:200px;font:10px/20px serif'>ab\
+             <{tag} id=x style='position:absolute;width:5px;height:5px'></{tag}></div>"
+        ))
+    };
+    out("div").at("x", [0.0, 20.0, 5.0, 5.0]);
+    let r = out("span").rect("x");
+    assert!(r.x > 0.0 && r.y == 0.0, "{r:?}");
+    for side in ["left", "right"] {
+        let p = page(&format!(
+            "<div style='display:flow-root;width:500px'>\
+             <div style='float:{side};width:50px;height:30px'></div>\
+             <div style='margin-{side}:100px'>\
+             <div id=x style='float:left;width:475px;height:10px'></div></div></div>"
+        ));
+        let left = if side == "left" { 100.0 } else { 0.0 };
+        p.at("x", [left, 30.0, 475.0, 10.0]);
+    }
+}
+
+/// Pictures with a ratio and no size of their own do not vanish in flex
+/// containers.
+#[test]
+fn svg_without_a_size_as_flex_item() {
+    let of = |text: &str, svg: &str| {
+        let r = page(&format!(
+            "<style>body{{margin:0}}</style><div style='display:flex;width:100px;\
+             align-items:flex-start'>{text}<svg id=x viewBox='0 0 2 2' style='{svg}'></svg></div>"
+        ))
+        .rect("x");
+        [r.width, r.height]
+    };
+    assert_eq!(of("", ""), [100.0, 100.0]);
+    assert_eq!(of("", "max-height:40px"), [40.0, 40.0]);
+    assert_eq!(of("<b style='width:20px;flex:none'></b>", ""), [80.0, 80.0]);
+}
+
+/// Columns of vertical text run to the left or right.
+#[test]
+fn sides_in_columns_of_vertical_text() {
+    for mode in ["vertical-rl", "vertical-lr", "sideways-lr"] {
+        for (side, x) in [("left", 0.0), ("right", 50.0)] {
+            page(&format!(
+                "<style>body{{margin:0}}</style><div style='display:flex;flex-direction:column;\
+                 width:100px;writing-mode:{mode};justify-content:{side}'>\
+                 <div id=x style='width:50px;height:50px'></div></div>"
+            ))
+            .at("x", [x, 0.0, 50.0, 50.0]);
+        }
+    }
+}

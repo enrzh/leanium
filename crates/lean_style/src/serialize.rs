@@ -32,6 +32,8 @@ fn calc(node: &CalcNode) -> String {
         CalcNode::Scale(f, n) => format!("{} * ({})", number(*f), calc(n)),
         CalcNode::Min(v) => format!("min({})", all(v, ", ", calc)),
         CalcNode::Max(v) => format!("max({})", all(v, ", ", calc)),
+        CalcNode::Within(Within::FitContent, l) => format!("fit-content({})", length(l)),
+        CalcNode::Within(Within::Stretch, l) => format!("stretch({})", length(l)),
     }
 }
 
@@ -40,7 +42,7 @@ fn length(l: &LengthPercentage) -> String {
         LengthPercentage::Px(v) => format!("{}px", number(*v)),
         LengthPercentage::Percent(f) => format!("{}%", number(f * 100.0)),
         LengthPercentage::Calc(n) => match &**n {
-            n @ (CalcNode::Min(_) | CalcNode::Max(_)) => calc(n),
+            n @ (CalcNode::Min(_) | CalcNode::Max(_) | CalcNode::Within(..)) => calc(n),
             n => format!("calc({})", calc(n)),
         },
     }
@@ -180,7 +182,10 @@ pub fn grid_value(style: &ComputedStyle, property: &str) -> Option<String> {
                 Some(true) => "row",
                 Some(false) => "column",
             });
-            for (yes, word) in [(d.fill_reverse, " fill-reverse"), (d.track_reverse, " track-reverse")] {
+            for (yes, word) in [
+                (d.fill_reverse, " fill-reverse"),
+                (d.track_reverse, " track-reverse"),
+            ] {
                 out += if yes { word } else { "" };
             }
             out

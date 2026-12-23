@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use lean_style::{
-    BorderCollapse, BorderStyle, CaptionSide, Direction, Display, Size as Dim, TableLayout,
-    VerticalAlign,
+    BorderCollapse, BorderStyle, CaptionSide, Direction, Display, LengthPercentage, Size as Dim,
+    TableLayout, VerticalAlign, Visibility,
 };
 
 use lean_sys::PageVec;
@@ -196,10 +196,21 @@ impl Engine<'_> {
         let fixed = self.is_fixed(id);
         let empty = |c: &&(u32, u32, u32)| self.t.b(c.0).first == NONE;
         for &(c, at, span) in g.cols.iter().chain(g.col_groups.iter().filter(empty)) {
-            let w = &self.st(c).layout.width;
+            let l = &self.st(c).layout;
+            let px = |s: &Dim| match s {
+                Dim::Length(v) => v.to_px().map(finite),
+                _ => None,
+            };
+            let (min, max) = (px(&l.min_width).unwrap_or(0.0), px(&l.max_width));
+            let limit = |v: f32| v.min(max.unwrap_or(f32::INFINITY)).max(min);
+            let w = match px(&l.width) {
+                Some(v) => &Dim::Length(LengthPercentage::Px(limit(v))),
+                None => &l.width,
+            };
             let end = ((at + span) as usize).min(g.columns.len());
             for k in g.columns.get_mut(at as usize..end).unwrap_or_default() {
                 apply_width(k, w, 0.0);
+                (k.min, k.max) = (k.min.max(min), k.max.max(min));
             }
         }
         let mut wide = Vec::new();
@@ -229,7 +240,11 @@ impl Engine<'_> {
         for k in &mut g.columns {
             if fixed {
                 // What is inside does not matter (CSS 2.2 section 17.5.2.1).
-                k.min = if k.fixed && k.percent == 0.0 { k.max } else { 0.0 };
+                k.min = if k.fixed && k.percent == 0.0 {
+                    k.max
+                } else {
+                    0.0
+                };
             }
             k.max = k.max.max(k.min);
         }
@@ -298,7 +313,16 @@ impl Engine<'_> {
             }
         }
         let plain: f32 = g.columns.iter().map(|k| k.max).sum();
-        if percent >= 1.0 && others > 0.0 {
+        let parent = self.t.b(id).parent;
+        let l = &self.st(id).layout;
+        let part = matches!(&l.width, Dim::Length(v) if v.has_percent());
+        if part && l.table_layout == TableLayout::Fixed {
+            // It takes what there is, whatever is in it.
+            max = 1e6;
+        } else if parent != NONE && matches!(self.t.b(parent).kind, Kind::Flex | Kind::Grid) {
+            // There it would ask for all the room, whatever it needs.
+            max = 0.0;
+        } else if percent >= 1.0 && others > 0.0 {
             max = 1e6;
         } else if percent > 0.0 && percent < 1.0 {
             max = max.max(others / (1.0 - percent));
@@ -406,7 +430,9 @@ impl Engine<'_> {
             let l = self.layout_root(c.id, cw, None, Cb { w: cw, h: None }, full);
             let r = c.row as usize;
             // Cells without a line are not aligned with others.
-            let base = l.first.filter(|_| aligns_baseline(&self.st(c.id).layout.vertical_align));
+            let base = l
+                .first
+                .filter(|_| aligns_baseline(&self.st(c.id).layout.vertical_align));
             if let Some(base) = base {
                 bases[r] = bases[r].max(base);
                 if c.rows == 1 {
@@ -469,12 +495,22 @@ impl Engine<'_> {
             rows.zip(some).for_each(|((h, _), v)| *h = v);
         }
 
+        // Rows that are collapsed take no space.
+        let gone = |r: &Row| {
+            let v = |id: u32| self.st(id).text.visibility == Visibility::Collapse;
+            v(r.id) || r.group != NONE && v(r.group)
+        };
+        let gone: Vec<bool> = g.rows.iter().map(gone).collect();
+        for (h, _) in heights.iter_mut().zip(&gone).filter(|r| *r.1) {
+            *h = 0.0;
+        }
+
         // Positions.
         let mut ys = Vec::with_capacity(heights.len() + 1);
         y += e.top() + if heights.is_empty() { 0.0 } else { gy };
-        for v in &heights {
+        for (v, gone) in heights.iter().zip(&gone) {
             ys.push(y);
-            y += v + gy;
+            y += if *gone { 0.0 } else { v + gy };
         }
         ys.push(y);
         let row_x = e.left() + gx;
@@ -488,7 +524,7 @@ impl Engine<'_> {
                     end += 1;
                 }
                 let top = ys[i];
-                self.set_size(group, row_w, ys[end] - gy - top);
+                self.set_size(group, row_w, (ys[end] - gy - top).max(0.0));
                 let b = self.t.m(group);
                 (b.x, b.y) = (row_x, top);
             }
@@ -506,7 +542,7 @@ impl Engine<'_> {
         for (c, l) in g.cells.iter().zip(&laid) {
             let (x, cw) = span_x(c);
             let r = c.row as usize;
-            let ch = ys[r + c.rows as usize] - gy - ys[r];
+            let ch = (ys[r + c.rows as usize] - gy - ys[r]).max(0.0);
             let dy = match self.st(c.id).layout.vertical_align {
                 VerticalAlign::Top => 0.0,
                 VerticalAlign::Middle => (ch - l.content) / 2.0,
@@ -580,27 +616,32 @@ impl Engine<'_> {
                 self.t.m(id).aux = i;
             }
         }
-        let first = match (ys.first(), bases.first()) {
-            (Some(y), Some(b)) if *b > 0.0 => Some(y + b),
-            (Some(y), Some(_)) => {
-                // No cell aligns to the baseline: use the first cell's line,
-                // or the lower edge of cells without any.
-                let mut row = g.cells.iter().zip(&laid).filter(|(c, _)| c.row == 0);
-                let line = row.clone().next().and_then(|(_, l)| l.first);
-                let lowest = || {
-                    let aligned = |id: u32| aligns_baseline(&self.st(id).layout.vertical_align);
-                    row.any(|(c, _)| aligned(c.id)).then(|| heights[0])
-                };
-                line.or_else(lowest).map(|v| y + v)
+        let baseline = |r: usize, table: &Self| {
+            let (y, base) = (*ys.get(r)?, *bases.get(r)?);
+            if base > 0.0 {
+                return Some(y + base);
             }
-            _ => None,
+            // No cell aligns to the baseline: use the first cell's line, or the
+            // lowest content edge of cells without any.
+            let row = || {
+                g.cells
+                    .iter()
+                    .zip(&laid)
+                    .filter(|(c, _)| c.row as usize == r)
+            };
+            let (_, first) = row().next()?;
+            let edge = |id: u32| table.t.b(id).h - table.edges(id, w).bottom();
+            let lowest = || row().map(|(c, _)| edge(c.id)).fold(0.0, f32::max);
+            Some(y + first.first.unwrap_or_else(lowest))
         };
+        let first = baseline(0, self);
+        let last = heights.len().checked_sub(1).and_then(|r| baseline(r, self));
         let mut y = bottom;
         caption(CaptionSide::Bottom, &mut y, self);
         Laid {
             h: y,
             first,
-            last: first,
+            last,
             ..Default::default()
         }
     }
@@ -716,12 +757,7 @@ impl Engine<'_> {
                     meet(3, first.1, 3);
                     meet(3, id, 3);
                 }
-                let around = [
-                    c.row == 0,
-                    ends,
-                    bottom as usize >= rows,
-                    c.col == 0,
-                ];
+                let around = [c.row == 0, ends, bottom as usize >= rows, c.col == 0];
                 for i in 0..4 {
                     if around[i] {
                         outer[i] = outer[i].max(sides[i].width / 2.0);

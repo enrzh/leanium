@@ -314,6 +314,9 @@ longhands! {
         "-lean-quirky-margins" quirky_margins: u16 = 0, QuirkyMargins, p::ua_number;
         /// For `display: contents`: its children are flex or grid items.
         "-lean-holds-items" holds_items: bool = false, HoldsItems, internal;
+        /// An absolutely positioned box that would be in a line if it was not
+        /// taken out of the flow.
+        "-lean-from-line" from_line: bool = false, FromLine, internal;
         /// The element is in the top layer, or this is its `::backdrop`; what
         /// `overlay: auto` stands for in CSS. Only the built-in sheet sets it.
         "-lean-overlay" overlay: bool = false, Overlay, p::ua_flag;
@@ -395,6 +398,8 @@ longhands! {
         "flex-direction" flex_direction: FlexDirection = FlexDirection::Row, FlexDirection, p::flex_direction;
         /// Wrapping.
         "flex-wrap" flex_wrap: FlexWrap = FlexWrap::Nowrap, FlexWrap, p::flex_wrap;
+        /// How many lines there are at least with `flex-wrap: balance`.
+        "flex-line-count" flex_line_count: u16 = 1, FlexLineCount, p::line_count;
         /// Grow factor.
         "flex-grow" flex_grow: f32 = 0.0, FlexGrow, p::positive_number;
         /// Shrink factor.
@@ -645,6 +650,21 @@ impl ComputedStyle {
         inner.for_each_difference(block, |id| {
             if id.inherited() && !own.contains(&id) {
                 out.copy(id, inner);
+            }
+        });
+        out
+    }
+
+    /// For the style on the first line of a `block` of what is inside of it
+    /// with the style `inner`, or for the block itself. This is the style of
+    /// `::first-line`: what is inherited comes from there.
+    pub fn on_first_line(&self, block: &Self, inner: &Self) -> ComputedStyle {
+        let mut out = inner.clone();
+        let mut own = Vec::new();
+        inner.for_each_difference(block, |id| own.push(id));
+        self.for_each_difference(block, |id| {
+            if id.inherited() && !own.contains(&id) {
+                out.copy(id, self);
             }
         });
         out

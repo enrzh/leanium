@@ -148,7 +148,11 @@ impl Index {
     /// Keeps what a layout found out, unless it is out of proportion.
     fn keep(&mut self, memory: Memory, boxes: usize) {
         self.memory = match memory.bytes() > boxes * MOST {
-            true => Memory::keeping(),
+            true => {
+                let mut new = Memory::keeping();
+                new.given = memory.given;
+                new
+            }
             false => memory,
         };
     }
@@ -416,7 +420,9 @@ fn has_percent_padding(st: &ComputedStyle) -> bool {
 
 fn keyword_width(st: &ComputedStyle) -> bool {
     let l = &st.layout;
-    let key = |s: &Dim| matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent);
+    let key = |s: &Dim| {
+        matches!(s, Dim::MinContent | Dim::MaxContent | Dim::FitContent) || s.within().is_some()
+    };
     key(&l.width) || key(&l.min_width) || key(&l.max_width)
 }
 
@@ -575,7 +581,9 @@ impl<'a> Update<'a> {
         let styled = changes.iter().filter(|c| matches!(c, Change::Style(..)));
         let few = live > LONG && styled.take(9).count() < 9;
         let mut paint = Vec::new();
-        let letters = !self.r.tree.lettered.is_empty() || self.map.has_first_letters();
+        let letters = !self.r.tree.lettered.is_empty()
+            || self.map.has_first_letters()
+            || self.map.has_first_lines();
         let whole = letters || self.r.tree.turns || self.map.styles().iter().any(is_vertical);
         for c in changes {
             if matches!(c, Change::Style(n, _) if left.contains(n)) {
@@ -785,6 +793,7 @@ impl<'a> Update<'a> {
                 let gone = Change::Removed { node, parent };
                 work.push((0, Some((parent, id)), gone));
             } else if self.index().nodes.get(node.index()) == Some(&HOLLOW)
+                || self.leaves_space(node, parent)
                 // Its former children are not known as such any more, nor are
                 // those of what is in it if nothing was known until now.
                 || fresh.contains(&node)
@@ -802,6 +811,18 @@ impl<'a> Update<'a> {
         }
         self.r.tree.tops = kept;
         (left, moved)
+    }
+
+    /// Whether a space in a node without a box may be shown next to parts of a
+    /// table. Nothing tells whose it is.
+    fn leaves_space(&self, node: NodeId, parent: NodeId) -> bool {
+        let p = self.box_of(parent);
+        let apart = |k: Kind| matches!(k, Kind::Block | Kind::Cell | Kind::Flex | Kind::Grid);
+        if p < HOLLOW && apart(self.b(p).kind) {
+            return false;
+        }
+        let mut inside = self.nodes.descendants(node);
+        inside.any(|n| self.doc.text(n).is_some_and(|t| !t.is_empty()))
     }
 
     /// Whether numbers or counters of others may depend on a box in the top
@@ -884,18 +905,20 @@ impl<'a> Update<'a> {
     }
 
     /// The outermost element around a node, or the node, whose lines are not
-    /// horizontal or whose first letter has a style of its own. All of it is
+    /// horizontal or whose first letter or line has a style of its own. All of it is
     /// built at once.
     fn built_at_once(&self, node: NodeId) -> Result<Option<NodeId>, Why> {
         let (mut out, mut vertical) = (None, None);
         let letters = &self.r.tree.lettered;
         let has_letters = self.map.has_first_letters();
+        let has_lines = self.map.has_first_lines();
         let mut at = Some(node);
         while let Some(n) = at {
             if self.map.get(n).is_some_and(is_vertical) {
                 (out, vertical) = (Some(n), Some(n));
             } else if letters.contains(&(n.index() as u32))
                 || has_letters && self.map.first_letter(n).is_some()
+                || has_lines && self.map.first_line(n).is_some()
             {
                 out = Some(n);
             }
@@ -981,6 +1004,12 @@ impl<'a> Update<'a> {
             // Both fill it.
             let (root, body) = self.r.root;
             for id in [body, root].into_iter().filter(|id| *id != NONE) {
+                self.forget(id);
+            }
+        }
+        // So may the widths of boxes that have a part of its height.
+        for id in self.index().memory.tall() {
+            if (id as usize) < self.r.tree.boxes.len() && self.b(id).extra & DEAD == 0 {
                 self.forget(id);
             }
         }
@@ -1636,6 +1665,7 @@ impl<'a> Update<'a> {
         let boxes = t.boxes.len();
         t.boxes.truncate(m.boxes);
         t.pieces.retain(|id, _| (*id as usize) < m.boxes);
+        t.leads.retain(|id, _| (*id as usize) < m.boxes);
         t.text.truncate(m.text);
         t.ifcs.truncate(m.ifcs);
         t.lines.truncate(m.lines);
@@ -1856,6 +1886,7 @@ impl<'a> Update<'a> {
                 v.border_left_width,
             ],
             padding: [pad.top, pad.right, pad.bottom, pad.left].map(px),
+            basis: 0.0,
         };
         if b.has(COLLAPSED) {
             if let Some(c) = self.r.tree.collapsed_border(p) {
@@ -2255,8 +2286,12 @@ impl<'a> Update<'a> {
                 if has_percent_padding(st) || st.rare.aspect_ratio.ratio.is_some() {
                     return climb("padding or ratio");
                 }
+                if build::content_limits(st) {
+                    return climb("limits by content");
+                }
                 match &l.height {
                     Dim::Length(v) if v.has_percent() => return climb("height in percent around"),
+                    Dim::Stretch => return climb("height in percent around"),
                     Dim::Length(_) if b.kind != Kind::Cell => {
                         out.absorbed = Some(x);
                         d = 0.0;
@@ -2266,7 +2301,10 @@ impl<'a> Update<'a> {
                         d = 0.0;
                     }
                     _ => {
-                        let percent = |s: &Dim| matches!(s, Dim::Length(v) if v.has_percent());
+                        let percent = |s: &Dim| match s {
+                            Dim::Length(v) => v.has_percent(),
+                            s => *s == Dim::Stretch,
+                        };
                         if percent(&l.min_height) || percent(&l.max_height) || b.has(PCT_H) {
                             return climb("minimum in percent");
                         }
@@ -3086,6 +3124,7 @@ impl LayoutResult {
         );
         en.pace = pace.map(|p| Pace::new(p.ask, p.least));
         en.memory = std::mem::take(&mut index.memory);
+        en.memory.forget_tall();
         let out = f(&mut en);
         index.memory = std::mem::take(&mut en.memory);
         out

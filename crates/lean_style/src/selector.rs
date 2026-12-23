@@ -216,6 +216,7 @@ pub(crate) enum PseudoElement {
     /// Only elements in the top layer have one.
     Backdrop,
     FirstLetter,
+    FirstLine,
     /// Parsed, not computed.
     Other,
 }
@@ -336,8 +337,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             "optional",
             "valid",
             "invalid",
-            "user-valid",
-            "user-invalid",
             "in-range",
             "out-of-range",
             "read-only",
@@ -367,6 +366,8 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("focus") => PseudoClass::Is(ElementState::FOCUS),
             _ if is("focus-visible") => PseudoClass::Is(ElementState::FOCUS_VISIBLE),
             _ if is("focus-within") => PseudoClass::Is(ElementState::FOCUS_WITHIN),
+            _ if is("user-valid") => PseudoClass::Is(ElementState::USER_VALID),
+            _ if is("user-invalid") => PseudoClass::Is(ElementState::USER_INVALID),
             _ if is("target") => PseudoClass::Is(ElementState::TARGET),
             _ if is("checked") => PseudoClass::Checked,
             _ if is("disabled") => PseudoClass::Disabled(true),
@@ -432,7 +433,6 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
 
     fn parse_pseudo_element(&self, name: &str) -> SelRes<PseudoElement> {
         const KNOWN: &[&str] = &[
-            "first-line",
             "placeholder",
             "selection",
             "file-selector-button",
@@ -456,6 +456,7 @@ impl<'i> selectors::Parser<'i> for SelectorParser<'_> {
             _ if is("marker") => PseudoElement::Marker,
             _ if is("backdrop") => PseudoElement::Backdrop,
             _ if is("first-letter") => PseudoElement::FirstLetter,
+            _ if is("first-line") => PseudoElement::FirstLine,
             _ if KNOWN.iter().any(|s| is(s)) => PseudoElement::Other,
             // Unknown `-webkit-` pseudo-elements are valid and match nothing.
             _ if name

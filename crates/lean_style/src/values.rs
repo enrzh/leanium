@@ -389,6 +389,14 @@ impl Display {
         }
     }
 
+    pub(crate) fn is_in_line(self) -> bool {
+        use Display::*;
+        matches!(
+            self,
+            Inline | InlineBlock | InlineFlex | InlineGrid | InlineGridLanes | InlineTable
+        )
+    }
+
     pub(crate) fn blockifies_children(self) -> bool {
         use Display::*;
         matches!(
@@ -416,6 +424,18 @@ pub enum CalcNode {
     Min(Vec<CalcNode>),
     /// `max()`.
     Max(Vec<CalcNode>),
+    /// `fit-content()` or `stretch()` around the only term of a [`Size`]; see
+    /// [`Size::within`].
+    Within(Within, LengthPercentage),
+}
+
+/// The functions among sizes. Both take the room there is supposed to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Within {
+    /// `fit-content()`: the size of the content, but no more than that.
+    FitContent,
+    /// `stretch()`: all of that, margins included.
+    Stretch,
 }
 
 impl CalcNode {
@@ -433,6 +453,7 @@ impl CalcNode {
                 .iter()
                 .map(|n| n.resolve(basis))
                 .fold(f32::NEG_INFINITY, f32::max),
+            CalcNode::Within(_, l) => l.resolve(basis),
         }
     }
 }
@@ -569,6 +590,18 @@ pub enum Size {
 }
 
 impl Size {
+    /// The function and its argument, if the size is one of [`Within`].
+    #[inline]
+    pub fn within(&self) -> Option<(Within, &LengthPercentage)> {
+        let Size::Length(LengthPercentage::Calc(n)) = self else {
+            return None;
+        };
+        match &**n {
+            CalcNode::Within(f, l) => Some((*f, l)),
+            _ => None,
+        }
+    }
+
     /// The px value for a basis, if this is a length or percentage.
     pub fn resolve(&self, basis: f32) -> Option<f32> {
         match self {
@@ -592,10 +625,12 @@ impl Field for Size {
 pub enum FlexBasis {
     /// `auto`: use `width`/`height`.
     Auto,
-    /// `content` and the intrinsic size keywords.
+    /// `content`.
     Content,
     /// A length or percentage.
     Length(LengthPercentage),
+    /// The size keywords and functions: never `Auto`, `None` or a plain length.
+    Size(Rc<Size>),
 }
 
 /// `z-index`.

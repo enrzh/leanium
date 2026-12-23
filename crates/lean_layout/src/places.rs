@@ -93,10 +93,13 @@ impl LayoutResult {
                 return None;
             }
         }
-        if let Some(shared) = self.tree.shared.get(&id) {
-            let st = &self.styles[self.tree.b(id).style as usize];
-            if let Some(text) = crate::subgrid::template_text(shared, st, rows) {
-                return Some(text);
+        let st = &self.styles[self.tree.b(id).style as usize];
+        // The tracks may be from before the style changed.
+        if crate::subgrid::asks(st)[rows as usize] {
+            let shared = self.tree.shared.get(&id);
+            let text = shared.and_then(|s| crate::subgrid::template_text(s, st, rows));
+            if text.is_some() {
+                return text;
             }
         }
         let tracks = self.tree.grids.get(&id)?;
@@ -106,7 +109,6 @@ impl LayoutResult {
             (Tracks::Lanes(t), true) => t.grid_template_rows(1.0),
             (Tracks::Lanes(t), false) => t.grid_template_columns(1.0),
         };
-        let st = &self.styles[self.tree.b(id).style as usize];
         if crate::subgrid::reversed_tracks(st) != Some(rows as usize) {
             return Some(text);
         }

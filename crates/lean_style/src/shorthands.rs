@@ -11,7 +11,7 @@ use crate::values::*;
 use PropertyId as P;
 
 /// A property an author can write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Property {
     Long(PropertyId),
     Short(Shorthand),
@@ -19,7 +19,7 @@ pub(crate) enum Property {
 
 macro_rules! shorthands {
     ($($Id:ident $name:literal $(| $alias:literal)* => [$($long:ident),* $(,)?];)*) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub(crate) enum Shorthand { All, $($Id,)* }
 
         impl Shorthand {

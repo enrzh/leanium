@@ -6,9 +6,8 @@ use std::rc::Rc;
 
 use lean_style::{
     Align, BoxSizing, ComputedStyle, Direction, Display, FitTolerance, FlexBasis, FlexDirection,
-    FlexWrap, GridLanesPack, GridLine,
-    GridRepeat, GridTrack, LengthOrAuto, LengthPercentage, Overflow, Size as Dim, TrackBreadth,
-    TrackSize,
+    FlexWrap, GridLanesPack, GridLine, GridRepeat, GridTrack, LengthOrAuto, LengthPercentage,
+    Overflow, Size as Dim, TrackBreadth, TrackSize, Visibility, Within,
 };
 use taffy::{
     AlignContent, AlignItems, AlignmentSafety, AvailableSpace, Baselines, Dimension, GridPlacement,
@@ -22,8 +21,10 @@ use lean_sys::PageVec;
 use crate::boxes::*;
 use crate::engine::{finite, Cb, Edges, Engine, Laid};
 use crate::subgrid::{
-    may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found, Ghost, Shared,
+    may_stretch, mirror_align, mirrored, reverse_lines, reverse_tracks, reversed_tracks, Found,
+    Ghost, Shared,
 };
+use crate::turn::Turn;
 
 pub type Name = Rc<str>;
 pub type Style = taffy::Style<Name>;
@@ -389,6 +390,23 @@ fn lpa(l: &LengthOrAuto, basis: Option<f32>) -> Lpa {
     }
 }
 
+/// `left` and `right` as `start` or `end`, by whether that is where the axis
+/// starts.
+fn side(a: Align, left: bool, right: bool) -> Align {
+    let (to, safe) = a.safety();
+    let start = match to {
+        Align::Left => left,
+        Align::Right => right,
+        _ => return a,
+    };
+    match (start, safe) {
+        (true, false) => Align::Start,
+        (true, true) => Align::SafeStart,
+        (false, false) => Align::End,
+        (false, true) => Align::SafeEnd,
+    }
+}
+
 pub fn items(a: Align) -> AlignItems {
     let (a, safe) = a.safety();
     let to = match a {
@@ -528,6 +546,82 @@ fn template(
     (tracks, names)
 }
 
+/// Whether flexible rows do not even fill the height once.
+fn thin_rows(st: &ComputedStyle) -> bool {
+    fn sum(list: &[GridTrack]) -> f32 {
+        let part = |t: &GridTrack| match t {
+            GridTrack::Size(TrackSize::Breadth(TrackBreadth::Fr(v)))
+            | GridTrack::Size(TrackSize::MinMax(_, TrackBreadth::Fr(v))) => *v,
+            GridTrack::Repeat(GridRepeat::Count(n), l) => sum(l) * f32::from(*n),
+            _ => 0.0,
+        };
+        list.iter().map(part).sum()
+    }
+    let v = sum(&st.rare.grid_template_rows);
+    v > 0.0 && v < 1.0
+}
+
+/// Whether as many tracks are repeated as there is room for.
+pub fn repeats(list: &[GridTrack]) -> bool {
+    let auto = |t: &GridTrack| {
+        matches!(
+            t,
+            GridTrack::Repeat(GridRepeat::AutoFill | GridRepeat::AutoFit, _)
+        )
+    };
+    list.iter().any(auto)
+}
+
+/// A size without the keywords for sizes of the content.
+fn plain(s: &Dim) -> Dim {
+    match s {
+        Dim::Length(_) if s.within().is_none() => s.clone(),
+        _ => Dim::Auto,
+    }
+}
+
+/// Tracks that refer to a size that is not known behave as `auto`, which
+/// `taffy` only half does.
+fn open_tracks(list: &mut [GridTemplateComponent<Name>], auto: &mut [TrackSizingFunction]) {
+    let open = |t: &mut TrackSizingFunction| {
+        if t.min.uses_percentage() {
+            t.min = MinTrackSizingFunction::auto();
+        }
+        if t.max.uses_percentage() {
+            t.max = match t.max.is_intrinsic() {
+                true => MaxTrackSizingFunction::max_content(),
+                false => MaxTrackSizingFunction::auto(),
+            };
+        }
+    };
+    for t in list {
+        match t {
+            GridTemplateComponent::Single(t) => open(t),
+            GridTemplateComponent::Repeat(r) => r.tracks.iter_mut().for_each(open),
+        }
+    }
+    auto.iter_mut().for_each(open);
+}
+
+/// Whether rows of a grid or the gaps between them refer to its height.
+fn parts_of_height(st: &ComputedStyle) -> bool {
+    let part = |b: &TrackBreadth| matches!(b, TrackBreadth::Length(l) if l.has_percent());
+    let size = |t: &TrackSize| match t {
+        TrackSize::Breadth(b) => part(b),
+        TrackSize::MinMax(a, b) => part(a) || part(b),
+        TrackSize::FitContent(l) => l.has_percent(),
+    };
+    let track = |t: &GridTrack| match t {
+        GridTrack::Size(t) => size(t),
+        GridTrack::Repeat(_, l) => l.iter().any(|t| matches!(t, GridTrack::Size(t) if size(t))),
+        _ => false,
+    };
+    let r = &st.rare;
+    r.grid_template_rows.iter().any(track)
+        || r.grid_auto_rows.iter().any(size)
+        || r.row_gap.has_percent()
+}
+
 fn any_size() -> GridTemplateComponent<Name> {
     GridTemplateComponent::Single(MinMax {
         min: MinTrackSizingFunction::auto(),
@@ -574,6 +668,11 @@ impl<'a> Engine<'a> {
         v
     }
 
+    /// Whether an item of a flex container only leaves the height of its line.
+    pub fn collapsed(&self, id: u32) -> bool {
+        self.st(id).text.visibility == Visibility::Collapse
+    }
+
     fn container_style(&self, id: u32, w: Option<f32>, h: Option<f32>, e: &Edges) -> Style {
         self.container_with(id, w, h, e, self.shared(id).map(|s| &**s))
     }
@@ -590,13 +689,14 @@ impl<'a> Engine<'a> {
         let st = self.st(id);
         let r = &st.rare;
         let [mx, my] = mirrored(st);
+        let rtl = st.text.direction == Direction::Rtl;
         let px = |mut v: [f32; 4]| {
             swap_sides(&mut v, [mx, my]);
             taffy::Rect {
-            top: Lp::length(v[0]),
-            right: Lp::length(v[1]),
-            bottom: Lp::length(v[2]),
-            left: Lp::length(v[3]),
+                top: Lp::length(v[0]),
+                right: Lp::length(v[1]),
+                bottom: Lp::length(v[2]),
+                left: Lp::length(v[3]),
             }
         };
         let mut s = Style {
@@ -609,7 +709,22 @@ impl<'a> Engine<'a> {
             align_items: items(mirror_align(r.align_items, my)),
             justify_items: items(mirror_align(r.justify_items, mx)),
             align_content: content(mirror_align(r.align_content, my)),
-            justify_content: content(mirror_align(r.justify_content, mx)),
+            justify_content: content(mirror_align(
+                match self.t.b(id).kind != Kind::Grid
+                    && matches!(
+                        r.flex_direction,
+                        FlexDirection::Column | FlexDirection::ColumnReverse
+                    ) {
+                    // Columns only run to a side if lines are vertical.
+                    true => {
+                        let to = Turn::inside(st);
+                        let left = to != Turn::RightLeft;
+                        side(r.justify_content, left, !left || to == Turn::None)
+                    }
+                    false => side(r.justify_content, !rtl, rtl),
+                },
+                mx,
+            )),
             gap: taffy::Size {
                 width: lp(&r.column_gap, w),
                 height: lp(&r.row_gap, h),
@@ -627,6 +742,7 @@ impl<'a> Engine<'a> {
                 FlexWrap::Balance => taffy::FlexWrap::Balance,
                 FlexWrap::BalanceReverse => taffy::FlexWrap::BalanceReverse,
             },
+            flex_line_count: r.flex_line_count,
             ..Style::DEFAULT
         };
         if self.t.b(id).kind == Kind::Grid {
@@ -639,7 +755,11 @@ impl<'a> Engine<'a> {
                 if !may_stretch(list) {
                     // Tracks that do not stretch are at the start, unless there
                     // are too many: then the first ones are what is seen.
-                    let to = if axis == 0 { &mut s.justify_content } else { &mut s.align_content };
+                    let to = if axis == 0 {
+                        &mut s.justify_content
+                    } else {
+                        &mut s.align_content
+                    };
                     if *to == AlignContent::NORMAL {
                         *to = AlignContent::END.with_safety(AlignmentSafety::Safe);
                     }
@@ -659,7 +779,9 @@ impl<'a> Engine<'a> {
                 (true, false) => taffy::GridAutoFlow::Column,
                 (true, true) => taffy::GridAutoFlow::ColumnDense,
             };
-            if st.layout.display == Display::GridLanes || st.layout.display == Display::InlineGridLanes {
+            if st.layout.display == Display::GridLanes
+                || st.layout.display == Display::InlineGridLanes
+            {
                 s.display = taffy::Display::GridLanes;
                 s.grid_lanes_direction = match crate::subgrid::lanes_are_rows(st) {
                     true => taffy::GridLanesDirection::Row,
@@ -692,10 +814,15 @@ impl<'a> Engine<'a> {
                 column_count: cut(a.columns),
             });
             if let (Some(axis), Some(a)) = (back, &mut s.grid_template_areas) {
-                let last = 2 + if axis == 0 { a.column_count } else { a.row_count };
+                let last = 2 + if axis == 0 {
+                    a.column_count
+                } else {
+                    a.row_count
+                };
                 for k in &mut a.areas {
                     if axis == 0 {
-                        (k.column_start, k.column_end) = (last - k.column_end, last - k.column_start);
+                        (k.column_start, k.column_end) =
+                            (last - k.column_end, last - k.column_start);
                     } else {
                         (k.row_start, k.row_end) = (last - k.row_end, last - k.row_start);
                     }
@@ -742,6 +869,69 @@ impl<'a> Engine<'a> {
         s
     }
 
+    /// Whether an item starts at the left or top along an axis of its
+    /// container, which may have other lines than it.
+    pub fn starts_first(&self, id: u32, axis: usize) -> bool {
+        let st = self.st(id);
+        let ltr = st.text.direction == Direction::Ltr;
+        let (around, inside) = (Turn::around(st), Turn::inside(st));
+        if (around, inside) == (Turn::None, Turn::None) {
+            return axis == 1 || ltr;
+        }
+        let m = around.back().concat(&inside.matrix());
+        match (axis, around.crosses(inside)) {
+            (0, false) => (m.a > 0.0) == ltr,
+            (0, true) => m.c > 0.0,
+            (_, false) => m.d > 0.0,
+            (_, true) => (m.b > 0.0) == ltr,
+        }
+    }
+
+    /// `justify-self` and `align-self`, with the sides that are not those of the
+    /// container as `start` or `end`.
+    fn own_sides(&self, id: u32, grid: bool) -> [Align; 2] {
+        let r = &self.st(id).rare;
+        let mut out = [r.justify_self, r.align_self];
+        let p = match self.t.b(id).parent {
+            NONE => return out,
+            p => self.st(p),
+        };
+        let from = [p.rare.justify_items, p.rare.align_items];
+        let column = !grid
+            && matches!(
+                p.rare.flex_direction,
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            );
+        for (k, a) in out.iter_mut().enumerate() {
+            let special = |a: Align| {
+                let (a, safe) = a.safety();
+                let odd = matches!(
+                    a,
+                    Align::Left | Align::Right | Align::SelfStart | Align::SelfEnd
+                );
+                odd.then_some((a, safe))
+            };
+            let used = if *a == Align::Auto { from[k] } else { *a };
+            let Some((to, safe)) = special(used) else {
+                continue;
+            };
+            let axis = if column { 0 } else { k };
+            let rtl = axis == 0 && p.text.direction == Direction::Rtl;
+            let start = match to {
+                Align::Left => !rtl,
+                Align::Right => rtl || axis == 1,
+                to => (self.starts_first(id, axis) != rtl) == (to == Align::SelfStart),
+            };
+            *a = match (start, safe) {
+                (true, false) => Align::Start,
+                (true, true) => Align::SafeStart,
+                (false, false) => Align::End,
+                (false, true) => Align::SafeEnd,
+            };
+        }
+        out
+    }
+
     pub fn item_style(&mut self, id: u32, grid: bool, w: Option<f32>, h: Option<f32>) -> Style {
         let st = self.st(id);
         let b = *self.t.b(id);
@@ -754,19 +944,57 @@ impl<'a> Engine<'a> {
             false => [0.0; 4],
         };
         // Keywords become lengths; intrinsic sizes include the edges.
+        let functions = [
+            &l.width,
+            &l.height,
+            &l.min_width,
+            &l.min_height,
+            &l.max_width,
+            &l.max_height,
+        ];
+        let outside = match functions
+            .iter()
+            .any(|s| matches!(s, Dim::FitContent) || s.within().is_some())
+            || matches!(r.flex_basis, FlexBasis::Size(_))
+        {
+            true => self.margins(id, w.unwrap_or(0.0)),
+            false => [0.0; 4],
+        };
+        let row = self.lies(b.parent);
+        let crosses = self.crosses(id);
         let mut keyword = |s: &Dim| -> Option<f32> {
             let v = match s {
                 Dim::MinContent => self.content_sizes(id).0,
                 Dim::MaxContent => self.content_sizes(id).1,
+                Dim::Length(_) => match s.within()?.0 {
+                    Within::FitContent => self.width_value(id, s, w, 0.0, &e)?,
+                    Within::Stretch => return None,
+                },
                 Dim::FitContent => {
                     let (min, max) = self.content_sizes(id);
-                    max.min(w.unwrap_or(max).max(min))
+                    let room = w.map(|w| w - outside[1] - outside[3]);
+                    max.min(room.unwrap_or(max).max(min))
                 }
                 _ => return None,
             };
             Some(if content_box { (v - e.x()).max(0.0) } else { v })
         };
+        // `stretch()` for the size with these margins.
+        let filled = |s: &Dim, b: Option<f32>, m: f32, e: f32| {
+            let (Within::Stretch, v) = s.within()? else {
+                return None;
+            };
+            let v = finite(v.to_px().or(b.map(|b| v.resolve(b)))?).max(0.0) - m;
+            Some(if content_box {
+                (v - e).max(0.0)
+            } else {
+                v.max(e)
+            })
+        };
         let mut width = |s: &Dim| match s {
+            s if s.within().is_some() => filled(s, w, outside[1] + outside[3], e.x())
+                .or_else(|| keyword(s))
+                .map_or(Dimension::auto(), Dimension::length),
             Dim::Length(v) => match length(v, w) {
                 (true, v) => Dimension::percent(v.max(0.0)),
                 (false, v) => Dimension::length((v - bars[1] - bars[3]).max(0.0)),
@@ -775,6 +1003,17 @@ impl<'a> Engine<'a> {
             s => keyword(s).map_or(Dimension::auto(), Dimension::length),
         };
         let size_w = width(&l.width);
+        let basis = match &r.flex_basis {
+            FlexBasis::Size(_) if row && !grid && crosses => Some(Dimension::content()),
+            FlexBasis::Size(s) if row && !grid => Some(match &**s {
+                Dim::Stretch => w.map_or(Dimension::content(), |w| {
+                    let v = w - outside[1] - outside[3];
+                    Dimension::length(if content_box { v - e.x() } else { v }.max(0.0))
+                }),
+                s => width(s),
+            }),
+            _ => None,
+        };
         let limit = |d: Dimension, s: &Dim| match (s, d.into_option()) {
             (Dim::Length(LengthPercentage::Percent(p)), _) => Lpa::percent(p.max(0.0)),
             (_, Some(v)) => Lpa::length(v),
@@ -784,7 +1023,18 @@ impl<'a> Engine<'a> {
             Dim::Auto | Dim::None | Dim::Stretch => Lpa::auto(),
             s => limit(width(s), s),
         });
+        let mut limits = limits;
+        if b.kind == Kind::Table && !grid && row {
+            // Columns do not get narrower than their content.
+            let least = self.content_sizes(id).0;
+            let own = self.length(&l.min_width, w).unwrap_or(0.0);
+            let inner = if content_box { least - e.x() } else { least };
+            limits[0] = Lpa::length(own.max(inner).max(0.0));
+        }
         let height = |s: &Dim| match s {
+            s if s.within().is_some() => {
+                filled(s, h, outside[0] + outside[2], e.y()).map(|v| (false, v))
+            }
             Dim::Length(LengthPercentage::Px(v)) => {
                 Some((false, (finite(*v) - bars[0] - bars[2]).max(0.0)))
             }
@@ -800,7 +1050,11 @@ impl<'a> Engine<'a> {
         let size_h = match height(&l.height) {
             Some((true, v)) => Dimension::percent(v),
             Some((false, v)) => Dimension::length(v),
-            None => Dimension::auto(),
+            None => match &l.height {
+                Dim::Stretch => Dimension::stretch(),
+                Dim::MinContent | Dim::MaxContent | Dim::FitContent => Dimension::max_content(),
+                _ => Dimension::auto(),
+            },
         };
         let (m, p) = (st.margin(), st.padding());
         let natural = self
@@ -814,8 +1068,23 @@ impl<'a> Engine<'a> {
         } else {
             r.aspect_ratio.ratio
         };
+        // Limits of one size say nothing about the other if that is given.
+        let given = |d: &Dimension| d.into_option().is_some();
+        let both = given(&size_w) && given(&size_h);
+        // Nor does it have a ratio if it is told to fill its area.
+        let fills = grid && ratio.is_some() && b.parent != NONE && {
+            let p = &self.st(b.parent).rare;
+            let to = |own: Align, all: Align| if own == Align::Auto { all } else { own };
+            to(r.justify_self, p.justify_items) == Align::Stretch
+                && to(r.align_self, p.align_items) == Align::Stretch
+                && l.width == Dim::Auto
+                && l.height == Dim::Auto
+                && ![m.top, m.right, m.bottom, m.left].contains(&&LengthOrAuto::Auto)
+        };
+        let ratio = ratio.filter(|_| !both && !fills);
         let align = |a: Align| (a != Align::Auto).then(|| items(a));
-        let field = matches!(b.kind, Kind::Replaced | Kind::Control);
+        let [justify, own] = self.own_sides(id, grid);
+        let field = b.kind == Kind::Control || b.kind == Kind::Replaced && natural.is_none();
         let mut s = Style {
             item_is_table: b.kind == Kind::Table,
             item_is_replaced: b.kind == Kind::Replaced,
@@ -872,8 +1141,8 @@ impl<'a> Engine<'a> {
                 bottom: Lp::length(e.border[2]),
                 left: Lp::length(e.border[3]),
             },
-            align_self: align(r.align_self),
-            justify_self: align(r.justify_self),
+            align_self: align(own),
+            justify_self: align(justify),
             flex_grow: finite(r.flex_grow),
             flex_shrink: finite(r.flex_shrink),
             ..Style::DEFAULT
@@ -885,11 +1154,19 @@ impl<'a> Engine<'a> {
             };
             if mx {
                 std::mem::swap(&mut s.margin.left, &mut s.margin.right);
-                s.justify_self = align(mirror_align(r.justify_self, true));
+                s.justify_self = align(mirror_align(justify, true));
             }
             if my {
                 std::mem::swap(&mut s.margin.top, &mut s.margin.bottom);
-                s.align_self = align(mirror_align(r.align_self, true));
+                s.align_self = align(mirror_align(own, true));
+            }
+            // Such margins take the room there is; an item that is too large
+            // sticks out at the end.
+            if s.margin.left.is_auto() || s.margin.right.is_auto() {
+                s.justify_self = Some(AlignItems::START);
+            }
+            if s.margin.top.is_auto() || s.margin.bottom.is_auto() {
+                s.align_self = Some(AlignItems::START);
             }
             s.grid_row = Line {
                 start: placement(&r.grid_row_start),
@@ -910,6 +1187,13 @@ impl<'a> Engine<'a> {
             s.flex_basis = match &r.flex_basis {
                 FlexBasis::Auto => Dimension::auto(),
                 FlexBasis::Content => Dimension::content(),
+                FlexBasis::Size(s) => match basis {
+                    Some(b) if !b.is_auto() => b,
+                    _ => match height(s) {
+                        Some((_, v)) => Dimension::length(v),
+                        None => Dimension::content(),
+                    },
+                },
                 FlexBasis::Length(v) => match length(v, w) {
                     (true, v) => Dimension::percent(v.max(0.0)),
                     (false, v) => Dimension::length(v.max(0.0)),
@@ -939,11 +1223,35 @@ impl<'a> Engine<'a> {
         &mut self,
         id: u32,
         w: f32,
-        h: Option<f32>,
+        mut h: Option<f32>,
         limits: (f32, f32),
         basis: f32,
         full: bool,
     ) -> Laid {
+        if h.is_none() && self.t.b(id).kind == Kind::Grid && parts_of_height(self.st(id)) {
+            // Such rows are as high as their content first, and then refer to
+            // the height that comes from that.
+            self.open = true;
+            h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
+        }
+        if h.is_none() && self.t.b(id).kind == Kind::Grid && thin_rows(self.st(id)) {
+            // Fractions that are less than one together refer to the height
+            // that comes from them.
+            h = Some(self.layout_flex_once(id, w, None, limits, basis, false).h);
+        }
+        self.layout_flex_once(id, w, h, limits, basis, full)
+    }
+
+    fn layout_flex_once(
+        &mut self,
+        id: u32,
+        w: f32,
+        h: Option<f32>,
+        mut limits: (f32, f32),
+        basis: f32,
+        full: bool,
+    ) -> Laid {
+        let whole = std::mem::take(&mut self.whole);
         let e = self.edges(id, basis);
         let cw = (w - e.x()).max(0.0);
         let ch = h.map(|h| (h - e.y()).max(0.0));
@@ -953,8 +1261,28 @@ impl<'a> Engine<'a> {
                 (b.x, b.y) = (e.left(), e.top());
             }
         }
-        let list = self.flex_items(id);
+        let mut list = self.flex_items(id);
         let grid = self.t.b(id).kind == Kind::Grid;
+        // Struts (CSS Flexbox 1 section 4.4): collapsed items with the size
+        // they have before they collapse.
+        let mut struts: Vec<(u32, f32, f32)> = Vec::new();
+        if !grid && !whole && list.iter().any(|c| self.collapsed(*c)) {
+            self.whole = true;
+            let laid = self.layout_flex_once(id, w, h, limits, basis, false);
+            let gone = list.iter().filter(|c| self.collapsed(**c));
+            struts = gone.map(|c| (*c, self.t.b(*c).w, self.t.b(*c).h)).collect();
+            if self.st(id).rare.flex_wrap == FlexWrap::Nowrap {
+                list.retain(|c| !self.collapsed(*c));
+                if self.lies(id) && h.is_none() {
+                    limits.0 = limits.0.max(laid.h);
+                }
+                for &(c, w, h) in &struts {
+                    let b = self.t.m(c);
+                    (b.x, b.y) = (e.left(), e.top());
+                    self.layout_root(c, w, Some(h), Cb { w: cw, h: ch }, full);
+                }
+            }
+        }
         if grid && self.huge(&list) {
             let mut fl = crate::flow::Flow::new(e.top());
             self.flow_inside(id, &mut fl, 0.0, e.left(), cw, ch, full);
@@ -966,7 +1294,11 @@ impl<'a> Engine<'a> {
                 ..Default::default()
             };
         }
+        let vague = h.is_some() && limits.0 < 0.0;
         let mut style = self.container_style(id, Some(cw), ch, &e);
+        if std::mem::take(&mut self.open) {
+            open_tracks(&mut style.grid_template_rows, &mut style.grid_auto_rows);
+        }
         if h.is_none() {
             style.min_size.height = Lpa::length(limits.0);
             if limits.1.is_finite() {
@@ -983,9 +1315,30 @@ impl<'a> Engine<'a> {
                     None => grid && self.odd_baseline(c),
                     Some(axis) => self.odd_flex_baseline(c, axis),
                 };
-            let mut s = self.item_style(c, grid, Some(cw), ch);
+            let mut s = self.item_style(c, grid, Some(cw), ch.filter(|_| !vague));
             if loose {
                 s.align_self = Some(AlignItems::START);
+            }
+            if let Some(strut) = struts.iter().find(|s| s.0 == c) {
+                let zero = taffy::LengthPercentageAuto::length(0.0);
+                s = Style {
+                    flex_basis: Dimension::length(0.0),
+                    size: match self.lies(id) {
+                        true => taffy::Size {
+                            width: Dimension::length(0.0),
+                            height: Dimension::length(strut.2),
+                        },
+                        false => taffy::Size {
+                            width: Dimension::length(strut.1),
+                            height: Dimension::length(0.0),
+                        },
+                    },
+                    min_size: taffy::Size {
+                        width: zero,
+                        height: zero,
+                    },
+                    ..Style::DEFAULT
+                };
             }
             if grid && self.takes(c) != [false; 2] {
                 self.subgrid_span(c, &mut s);
@@ -1003,7 +1356,7 @@ impl<'a> Engine<'a> {
             },
             known_dimensions_are_definite: taffy::Size {
                 width: true,
-                height: true,
+                height: !vague,
             },
             parent_size: taffy::Size {
                 width: Some(basis),
@@ -1029,9 +1382,39 @@ impl<'a> Engine<'a> {
             lead = self.align_odd_flex(id, axis, &style, &mut items, input);
         }
         let dry = std::mem::replace(&mut self.dry, !full);
+        let r = &self.st(id).rare;
+        // `taffy` takes the first item even if that is at the other end.
+        let back = !grid
+            && (matches!(
+                r.flex_direction,
+                FlexDirection::RowReverse | FlexDirection::ColumnReverse
+            ) || matches!(
+                r.flex_wrap,
+                FlexWrap::WrapReverse | FlexWrap::BalanceReverse
+            ));
+        let watched = (
+            std::mem::replace(&mut self.watched, if back { id } else { NONE }),
+            std::mem::take(&mut self.seen),
+        );
         let out = self.run_taffy(id, style, items, grid, input);
+        self.watched = watched.0;
+        let seen = std::mem::replace(&mut self.seen, watched.1);
         self.dry = dry;
         let mut first = out.baselines.first.map(finite);
+        if back && !odd {
+            if let Some((c, _)) = self.lead_of_flex(id, false) {
+                let b = self.t.b(c);
+                let line = seen.iter().rev().find(|s| s.0 == c).and_then(|s| s.1);
+                let line = line.map(|v| {
+                    if b.has(CLIP) {
+                        v.clamp(0.0, b.h.max(0.0))
+                    } else {
+                        v
+                    }
+                });
+                first = Some(b.y + line.unwrap_or(b.h));
+            }
+        }
         if let Some((c, distance)) = lead {
             first = Some(self.t.b(c).y + distance);
         }
@@ -1137,8 +1520,18 @@ impl<'a> Engine<'a> {
                     false => None,
                 };
                 if self.t.b(id).kind == Kind::Replaced {
+                    let across = input.axis == RequestedAxis::Horizontal;
+                    self.ignore = u8::from(!own && across);
+                    // Without a natural size it is as wide as its container.
+                    let avail = match input.available_space.width {
+                        AvailableSpace::Definite(_) => avail,
+                        _ => basis.map_or(avail, |b| (b - m[1] - m[3]).max(0.0)),
+                    };
                     let (rw, rh) = self.replaced_size(id, basis, cb.h, avail);
-                    match known.height {
+                    let ratio = self.st(id).rare.aspect_ratio.ratio.is_some()
+                        || (self.t.replaced.get(self.t.b(id).aux as usize))
+                            .is_some_and(|r| r.ratio.is_some());
+                    match known.height.filter(|_| ratio) {
                         // The natural ratio carries over a given height.
                         Some(h) if w.is_none() && rh > e.y() => {
                             (finite(h) - e.y()).max(0.0) * (rw - e.x()) / (rh - e.y()) + e.x()
@@ -1153,7 +1546,7 @@ impl<'a> Engine<'a> {
                         _ => None,
                     };
                     let w = w.or(turned).unwrap_or_else(|| {
-                        let (min, max) = self.content_sizes(id);
+                        let (min, max) = self.content_sizes_in(id, &e);
                         max.min(avail.max(min))
                     });
                     match own {
@@ -1163,14 +1556,22 @@ impl<'a> Engine<'a> {
                 }
             }
         };
-        let w = finite(w).max(0.0);
+        let mut w = finite(w).max(0.0);
+        if self.t.b(id).kind == Kind::Table {
+            w = w.max(self.content_sizes_in(id, &e).0);
+        }
         let place = input.run_mode == RunMode::PerformLayout;
         let full = place && !self.dry;
         if !place && input.axis == RequestedAxis::Horizontal {
             return output(w, 0.0, None, None);
         }
         self.natural = !own && known.height.is_none();
+        self.vague = known.height.is_some() && !input.known_dimensions_are_definite.height;
+        let watched = self.watched;
         let laid = self.layout_root(id, w, known.height.map(finite), cb, full);
+        if place && watched != NONE && self.t.b(id).parent == watched {
+            self.seen.push((id, laid.first));
+        }
         output(w, laid.h, laid.first, laid.last)
     }
 
@@ -1180,7 +1581,10 @@ impl<'a> Engine<'a> {
         if crate::build::turned_content(self.t.b(id), self.styles) {
             return self.turned_content_sizes(id, &e);
         }
-        let list = self.flex_items(id);
+        let mut list = self.flex_items(id);
+        if self.t.b(id).kind == Kind::Flex {
+            list.retain(|c| !self.collapsed(*c));
+        }
         if self.t.b(id).kind == Kind::Grid {
             if self.huge(&list) {
                 let mut out = (0.0f32, 0.0f32);
@@ -1191,7 +1595,12 @@ impl<'a> Engine<'a> {
                 return (out.0 + e.x(), out.1 + e.x());
             }
             self.tried += 1;
-            let style = self.container_style(id, None, None, &e);
+            let mut style = self.container_style(id, None, None, &e);
+            let high = self.count_repeats(id, &mut style, &e);
+            open_tracks(
+                &mut style.grid_template_columns,
+                &mut style.grid_auto_columns,
+            );
             let mut items = Items::default();
             let mut odd = false;
             for &c in &list {
@@ -1203,7 +1612,12 @@ impl<'a> Engine<'a> {
                 items.push(c, s);
             }
             let mut style = style;
+            let known_dimensions = taffy::Size {
+                width: None,
+                height: high,
+            };
             let input = LayoutInput {
+                known_dimensions,
                 axis: RequestedAxis::Both,
                 available_space: taffy::Size {
                     width: AvailableSpace::MaxContent,
@@ -1223,6 +1637,7 @@ impl<'a> Engine<'a> {
                     run_mode: RunMode::ComputeSize,
                     sizing_mode: SizingMode::ContentSize,
                     axis: RequestedAxis::Horizontal,
+                    known_dimensions,
                     available_space: taffy::Size {
                         width: space,
                         height: AvailableSpace::MaxContent,
@@ -1248,13 +1663,19 @@ impl<'a> Engine<'a> {
         let one_line = row && r.flex_wrap == FlexWrap::Nowrap;
         let align = r.align_items;
         // The height of the line, if it does not depend on the content.
-        let line = self.heights(id, None, &e).0.filter(|_| one_line);
+        let line = match one_line {
+            true => self.known_heights(id, &e).0,
+            false => None,
+        };
         let line = line.map(|h| (h - e.y()).max(0.0));
         let (mut widest, mut sum) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
         for &c in &list {
             let (mut a, mut z) = self.contribution(c);
             if let Some(w) = line.and_then(|h| self.stretched_width(c, h, align)) {
                 (a, z) = (w, w);
+            }
+            if row {
+                (a, z) = self.by_basis(c, (a, z));
             }
             if self.t.b(c).has(CLIP) && self.st(c).layout.width == Dim::Auto {
                 // Scroll containers can shrink to nothing.
@@ -1266,12 +1687,160 @@ impl<'a> Engine<'a> {
             widest = (widest.0.max(a), widest.1.max(z));
             sum = (sum.0 + a, sum.1 + z);
         }
+        let (high, most) = match row || r.flex_wrap == FlexWrap::Nowrap {
+            true => (None, f32::INFINITY),
+            false => {
+                let (high, _, most) = self.known_heights(id, &e);
+                (high, most)
+            }
+        };
+        let lines = r.flex_wrap == FlexWrap::Balance && r.flex_line_count > 1;
+        if high.is_some() || most.is_finite() || lines {
+            let max = self.columns_width(id, &list, high, most, &e);
+            return (widest.0 + e.x(), max.max(widest.0 + e.x()));
+        }
         let (min, max) = match (row, r.flex_wrap) {
             (false, _) => widest,
             (true, FlexWrap::Nowrap) => (sum.0 + gaps, sum.1 + gaps),
             (true, _) => (widest.0, sum.1 + gaps),
         };
         (min + e.x(), max + e.x())
+    }
+
+    /// Limits of the size decide how often tracks of a grid are repeated.
+    /// Gives the height if that matters and is known.
+    fn count_repeats(&mut self, id: u32, style: &mut Style, e: &Edges) -> Option<f32> {
+        let st = self.st(id);
+        if repeats(&st.rare.grid_template_columns) {
+            let basis = self.repeat_basis;
+            let l = &st.layout;
+            let mut min = self.width_value(id, &plain(&l.min_width), basis, 0.0, e);
+            let max = self.width_value(id, &plain(&l.max_width), basis, 0.0, e);
+            if let (None, Some(q)) = (min, st.rare.aspect_ratio.ratio) {
+                let (_, h, _) = self.known_heights(id, e);
+                if h > e.y() && q.is_finite() {
+                    min = Some(finite((h - e.y()) * q) + e.x());
+                }
+            }
+            if let Some(v) = min {
+                style.min_size.width = Lpa::length(v);
+            }
+            if let Some(v) = max {
+                style.max_size.width = Lpa::length(v);
+            }
+        }
+        if !repeats(&st.rare.grid_template_rows) {
+            return None;
+        }
+        let (h, min, max) = self.known_heights(id, e);
+        style.min_size.height = Lpa::length(min);
+        if max.is_finite() {
+            style.max_size.height = Lpa::length(max);
+        }
+        h
+    }
+
+    /// The width of a container whose items fill columns of a known height.
+    fn columns_width(
+        &mut self,
+        id: u32,
+        list: &[u32],
+        high: Option<f32>,
+        most: f32,
+        e: &Edges,
+    ) -> f32 {
+        self.tried += 1;
+        let inner = high.map(|h| (h - e.y()).max(0.0));
+        let mut style = self.container_style(id, None, inner, e);
+        if most.is_finite() {
+            style.max_size.height = Lpa::length(most);
+        }
+        let mut items = Items::default();
+        for &c in list {
+            let s = self.item_style(c, false, None, inner);
+            items.push(c, s);
+        }
+        let input = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            sizing_mode: SizingMode::ContentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: taffy::Size {
+                width: None,
+                height: high,
+            },
+            known_dimensions_are_definite: taffy::Size {
+                width: false,
+                height: high.is_some(),
+            },
+            available_space: taffy::Size {
+                width: AvailableSpace::MaxContent,
+                height: match most.is_finite() {
+                    true => AvailableSpace::Definite(most),
+                    false => AvailableSpace::MaxContent,
+                },
+            },
+            ..LayoutInput::HIDDEN
+        };
+        self.run_taffy(id, style, items, false, input).size.width
+    }
+
+    /// Whether the items of a flex container are next to each other.
+    fn lies(&self, id: u32) -> bool {
+        id != NONE
+            && matches!(
+                self.st(id).rare.flex_direction,
+                FlexDirection::Row | FlexDirection::RowReverse
+            )
+    }
+
+    /// What an item adds to the width of its container: items that cannot
+    /// shrink are at least as wide as their flex basis, and those that cannot
+    /// grow at most.
+    fn by_basis(&mut self, id: u32, (min, max): (f32, f32)) -> (f32, f32) {
+        let st = self.st(id);
+        let r = &st.rare;
+        let (grows, shrinks) = (r.flex_grow > 0.0, r.flex_shrink > 0.0);
+        let basis = match &r.flex_basis {
+            FlexBasis::Length(l) => l.to_px(),
+            _ => None,
+        };
+        if grows && shrinks || basis.is_none() && shrinks {
+            return (min, max);
+        }
+        let m = self.margins(id, 0.0);
+        let m = m[1] + m[3];
+        let bases = match basis {
+            Some(v) => {
+                let e = self.edges(id, 0.0);
+                let v = Self::border_box(st, finite(v), e.x(), 0.0);
+                let v = self.clamp_width(id, v, None, f32::MAX, &e) + m;
+                (v, v)
+            }
+            None => (min, max),
+        };
+        let fit = |v: f32, base: f32| {
+            let v = if grows { v } else { v.min(base) };
+            if shrinks {
+                v
+            } else {
+                v.max(base)
+            }
+        };
+        let (min, max) = (fit(min, bases.0), fit(max, bases.1));
+        if basis.is_none() {
+            return (min, max);
+        }
+        let e = self.edges(id, 0.0);
+        let mut least = 0.0;
+        if st.layout.min_width == Dim::Auto && !self.t.b(id).has(CLIP) {
+            // Nor do they get narrower than their content.
+            least = self.content_sizes(id).0;
+            if let Some(w) = self.width_value(id, &plain(&st.layout.width), None, 0.0, &e) {
+                least = least.min(w);
+            }
+        }
+        let mut within = |v: f32| self.clamp_width(id, (v - m).max(least), None, 0.0, &e) + m;
+        (within(min), within(max))
     }
 
     /// The width with margins of an item with an `aspect-ratio` that is as high

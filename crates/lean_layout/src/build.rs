@@ -20,6 +20,7 @@ use lean_paint::IntrinsicSize;
 use lean_sys::PageVec;
 
 use crate::boxes::*;
+use crate::leads::{find_leads, Head};
 use crate::letter::first_letter;
 use crate::nodes::Nodes;
 use crate::turn::{inner_style, is_inner, map_style, Turn};
@@ -159,6 +160,8 @@ struct Ctx {
     split: bool,
     node: Option<NodeId>,
     buf: Option<Buf>,
+    /// The space in front of a box out of the flow, for what follows it.
+    gap: Option<(u32, u32)>,
 }
 
 struct Frame {
@@ -270,6 +273,11 @@ struct Builder<'a> {
     /// Empty if there is no `::first-letter`.
     letters: Vec<Letter>,
     has_letters: bool,
+    /// A space between parts of a table and what comes next: style, decoration.
+    gap: Option<(u32, u32)>,
+    has_first_lines: bool,
+    /// The boxes whose first line has a style of its own, outer ones first.
+    heads: Vec<Head>,
     /// Styles of first letters inside other elements, by both styles.
     inner_letters: HashMap<(u32, u32), u32>,
 }
@@ -402,6 +410,9 @@ impl<'a> Builder<'a> {
             stash: Vec::new(),
             letters: Vec::new(),
             has_letters: map.has_first_letters(),
+            gap: None,
+            has_first_lines: map.has_first_lines(),
+            heads: Vec::new(),
             inner_letters: HashMap::new(),
         }
     }
@@ -464,6 +475,7 @@ pub fn build_part(
     });
     b.element(node, deco);
     b.run(1);
+    find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.entangled |= b.shown.odd_quotes || !b.quotes.is_empty();
     let mut ok = !b.entangled && b.ctx.len() == 1;
     if p.atomic {
@@ -530,6 +542,7 @@ pub fn build(
         b.tree.tops.push(Top { node, id, behind });
     }
     link_tops(&mut b.tree);
+    find_leads(&mut b.tree, &mut b.styles, &b.heads);
     b.shown.odd_quotes |= !b.quotes.is_empty();
     let mut images = HashMap::new();
     style_images(&b.styles, b.images, &mut images);
@@ -569,6 +582,7 @@ impl Ctx {
             split: false,
             node: None,
             buf: None,
+            gap: None,
         }
     }
     fn tableish(&self) -> bool {
@@ -642,9 +656,23 @@ pub fn passes_height(b: &BoxRec, styles: &[Rc<ComputedStyle>], quirks: bool) -> 
             && styles[b.style as usize].layout.height == Size::Auto
 }
 
+/// Whether the content limits the height, even a given one.
+pub fn content_limits(st: &ComputedStyle) -> bool {
+    let key = |s: &Size| matches!(s, Size::MinContent | Size::MaxContent | Size::FitContent);
+    key(&st.layout.min_height) || key(&st.layout.max_height)
+}
+
 pub fn percent_height(st: &ComputedStyle) -> bool {
-    let p = |s: &Size| matches!(s, Size::Length(l) if l.has_percent());
-    p(&st.layout.height) || p(&st.layout.min_height) || p(&st.layout.max_height)
+    let p = |s: &Size| match s {
+        Size::Length(l) => l.has_percent(),
+        s => matches!(s, Size::Stretch),
+    };
+    let i = |v: &LengthOrAuto| matches!(v, LengthOrAuto::Length(l) if l.has_percent());
+    let moved = st.layout.position == Position::Relative;
+    p(&st.layout.height)
+        || p(&st.layout.min_height)
+        || p(&st.layout.max_height)
+        || moved && (i(st.inset().top) || i(st.inset().bottom))
 }
 
 fn has_side_edges(st: &ComputedStyle) -> bool {
@@ -656,7 +684,9 @@ fn has_edge(st: &ComputedStyle, start: bool) -> bool {
     let zero = LengthOrAuto::Length(LengthPercentage::ZERO);
     let (l, v) = (&*st.layout, &*st.visual);
     if start == (st.text.direction == lean_style::Direction::Ltr) {
-        v.border_left_width > 0.0 || l.padding_left != LengthPercentage::ZERO || l.margin_left != zero
+        v.border_left_width > 0.0
+            || l.padding_left != LengthPercentage::ZERO
+            || l.margin_left != zero
     } else {
         v.border_right_width > 0.0
             || l.padding_right != LengthPercentage::ZERO
@@ -764,7 +794,9 @@ impl<'a> Builder<'a> {
         if display == Display::None {
             return;
         }
-        if self.has_letters && self.map.first_letter(node).is_some() {
+        if self.has_letters && self.map.first_letter(node).is_some()
+            || self.has_first_lines && self.map.first_line(node).is_some()
+        {
             self.tree.lettered.insert(node.index() as u32);
         }
         let tag = self.doc.tag(node).unwrap_or(a::DIV);
@@ -910,6 +942,18 @@ impl<'a> Builder<'a> {
         let mut inside = style;
         if turned {
             (boxes, inside) = self.turn(raw, odd);
+        }
+        let line = match self.has_first_lines {
+            true => self.map.first_line(node),
+            false => None,
+        };
+        if let Some(line) = line {
+            let id = self.top().id;
+            if id != NONE && matches!(self.tree.b(id).kind, Kind::Block | Kind::Cell) {
+                let line = self.intern(line);
+                let line = self.adapt(line, false);
+                self.heads.push(Head { id, line });
+            }
         }
         self.enter(node, (style, inside), deco, true, list);
         if let Some(f) = self.frames.last_mut() {
@@ -1079,7 +1123,7 @@ impl<'a> Builder<'a> {
             b.flags |= BFC;
             if let Some(c) = self.ctx.last_mut() {
                 let mut own = Ctx::new(id, style, Kind::Flex);
-                own.node = c.node;
+                (own.node, own.gap) = (c.node, c.gap);
                 *c = own;
             }
         }
@@ -1191,7 +1235,23 @@ impl<'a> Builder<'a> {
                 return false;
             }
             let mut r = self.natural(node, None, None);
-            if let Some(v) = self.doc.attr(node, a::VIEW_BOX) {
+            // Not the size of the picture, which may have been drawn for the
+            // size of the box.
+            let px = |n| {
+                let v = self.doc.attr(node, n)?.trim();
+                let v = v.strip_suffix("px").unwrap_or(v);
+                v.parse::<f32>().ok().filter(|v| *v >= 0.0 && v.is_finite())
+            };
+            (r.w, r.h) = (px(a::WIDTH), px(a::HEIGHT));
+            r.ratio = match (r.w, r.h) {
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+                _ => None,
+            };
+            if let Some(v) = self
+                .doc
+                .attr(node, a::VIEW_BOX)
+                .filter(|_| r.ratio.is_none())
+            {
                 let mut n = v
                     .split(|c: char| c.is_ascii_whitespace() || c == ',')
                     .filter(|s| !s.is_empty())
@@ -1202,7 +1262,7 @@ impl<'a> Builder<'a> {
                 }
             }
             if r.ratio.is_none() {
-                (r.w, r.h) = (Some(300.0), Some(150.0));
+                (r.w, r.h) = (r.w.or(Some(300.0)), r.h.or(Some(150.0)));
             }
             self.replaced(node, style, class, r);
             return true;
@@ -1235,6 +1295,9 @@ impl<'a> Builder<'a> {
             }
             a::VIDEO | a::IFRAME | a::EMBED => {
                 let mut r = self.natural(node, Some(300.0), Some(150.0));
+                if tag == a::IFRAME {
+                    r.ratio = None;
+                }
                 r.video = tag == a::VIDEO;
                 self.replaced(node, style, class, r);
             }
@@ -1295,18 +1358,38 @@ impl<'a> Builder<'a> {
 
     fn natural(&self, node: NodeId, w: Option<f32>, h: Option<f32>) -> Replaced {
         let image = self.images.element_image(self.doc, node);
-        let (w, h) = match image {
-            Some(i) => (Some(i.size.width.max(0.0)), Some(i.size.height.max(0.0))),
-            None => (w, h),
-        };
+        if let Some(i) = image {
+            return self.picture(i);
+        }
         Replaced {
-            image: image.map(|i| i.id),
+            image: None,
             w,
             h,
             ratio: match (w, h) {
                 (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
                 _ => None,
             },
+            broken: false,
+            video: false,
+            alt: (0, 0),
+        }
+    }
+
+    /// A picture may have only some of the natural dimensions.
+    fn picture(&self, i: ResolvedImage) -> Replaced {
+        let (w, h) = (i.size.width.max(0.0), i.size.height.max(0.0));
+        let known = self.images.intrinsic_size(i.id).unwrap_or(IntrinsicSize {
+            width: Some(w),
+            height: Some(h),
+            ratio: Some(w / h),
+        });
+        let good = |q: &f32| q.is_finite() && *q > 0.0;
+        // The sizes themselves may be those of a denser picture.
+        Replaced {
+            image: Some(i.id),
+            w: known.width.map(|_| w),
+            h: known.height.map(|_| h),
+            ratio: known.ratio.filter(good),
             broken: false,
             video: false,
             alt: (0, 0),
@@ -1571,7 +1654,12 @@ impl<'a> Builder<'a> {
         let ws = st.white_space;
         if text.bytes().all(is_space) {
             let c = &self.ctx[self.base()];
-            if c.tableish() || c.flexish() {
+            if c.tableish() {
+                // It shows in front of what is not a part of the table.
+                self.gap = Some((style, deco));
+                return NONE;
+            }
+            if c.flexish() {
                 return NONE;
             }
             let kept = !collapses(ws) || (ws == WhiteSpace::PreLine && text.contains('\n'));
@@ -1733,6 +1821,7 @@ impl<'a> Builder<'a> {
             rec.flags |= CAPTION;
         }
         ctx.id = self.add(rec, class);
+        ctx.gap = self.gap.take();
         self.ctx.push(ctx);
     }
 
@@ -1772,6 +1861,43 @@ impl<'a> Builder<'a> {
     /// Prepares the open boxes for a child of the class and returns the index
     /// of the one that takes it.
     fn place(&mut self, class: Class) -> usize {
+        let b = self.make_room(class);
+        if class != Class::Oof {
+            self.gap = None;
+        }
+        b
+    }
+
+    /// Adds the space that was in front of the inline content that follows to
+    /// context `i`.
+    fn fill_gap(&mut self, i: usize) {
+        let Some((style, deco)) = self.gap.take() else {
+            return;
+        };
+        let ws = self.styles[style as usize].text.white_space;
+        if self.ctx[i].kind != Kind::Inline {
+            self.start_inline(i);
+        }
+        let mut bufs = self.ctx[..=i].iter_mut().rev();
+        let Some(buf) = bufs.find_map(|c| c.buf.as_mut()) else {
+            return;
+        };
+        if collapses(ws) && buf.space {
+            return;
+        }
+        let start = buf.text.len();
+        append(buf, " ", ws);
+        let len = buf.text.len() - start;
+        if len == 0 || start > u32::MAX as usize / 2 {
+            return;
+        }
+        let mut rec = BoxRec::new(Kind::Text, style, None);
+        (rec.first, rec.aux) = (start as u32, len as u32);
+        rec.set_deco(deco);
+        self.link(i, rec);
+    }
+
+    fn make_room(&mut self, class: Class) -> usize {
         // Each round opens or closes an anonymous box; the longest chain is
         // table, row, cell.
         let out = matches!(class, Class::Oof | Class::Float);
@@ -1814,6 +1940,11 @@ impl<'a> Builder<'a> {
                 };
                 if anon && b > 0 && leave {
                     self.close_at(b);
+                    let c = &self.ctx[b - 1];
+                    let inline = c.kind == Kind::Inline && c.id != NONE;
+                    if kind == Kind::Table && class == Class::Inline && inline {
+                        self.fill_gap(b - 1);
+                    }
                 } else {
                     self.push_anon(
                         b,
@@ -1823,6 +1954,9 @@ impl<'a> Builder<'a> {
                             Kind::Row
                         },
                     );
+                    if kind == Kind::Row && class == Class::Inline {
+                        self.fill_gap(b + 1);
+                    }
                 }
                 continue;
             }
@@ -1879,7 +2013,9 @@ impl<'a> Builder<'a> {
                 continue;
             }
             // The beginning of an inline box stays in front of the block.
-            let begins = |c: &Ctx| c.id == NONE && !c.split && has_edge(&self.styles[c.style as usize], true);
+            let begins = |c: &Ctx| {
+                c.id == NONE && !c.split && has_edge(&self.styles[c.style as usize], true)
+            };
             if self.ctx[b + 1..].iter().any(begins) {
                 self.materialize(b);
                 continue;
@@ -2028,6 +2164,9 @@ impl<'a> Builder<'a> {
                 // `place` may have opened an anonymous block below.
             }
         }
+        if self.top().kind != Kind::Inline {
+            self.gap = self.top().gap;
+        }
         self.close_at(self.ctx.len() - 1);
     }
 
@@ -2078,19 +2217,15 @@ impl<'a> Builder<'a> {
             }
         }
         self.place = (place_of(node, which), 0);
+        // Strings side by side are one text, so that letters fit together.
+        let mut text = String::new();
         for item in items.clone().iter() {
             if let ContentItem::Url(url) = item {
+                if !text.is_empty() {
+                    self.text(&std::mem::take(&mut text), style, deco, None);
+                }
                 if let Some(i) = self.images.url_image(url) {
-                    let r = Replaced {
-                        image: Some(i.id),
-                        w: Some(i.size.width),
-                        h: Some(i.size.height),
-                        ratio: (i.size.height > 0.0).then(|| i.size.width / i.size.height),
-                        broken: false,
-                        video: false,
-                        alt: (0, 0),
-                    };
-                    let r = self.along(r);
+                    let r = self.along(self.picture(i));
                     let aux = push(&mut self.tree.replaced, r);
                     let inline = self.derive(style, INLINE);
                     let mut rec = BoxRec::new(Kind::Replaced, inline, None);
@@ -2099,8 +2234,11 @@ impl<'a> Builder<'a> {
                 }
             } else {
                 let t = self.content_text(node, style, item);
-                self.text(&t, style, deco, None);
+                text.push_str(&t);
             }
+        }
+        if !text.is_empty() {
+            self.text(&text, style, deco, None);
         }
         if let Some(f) = self.frames.last_mut() {
             f.flow = flow;
@@ -2685,6 +2823,7 @@ pub fn same_boxes(a: &ComputedStyle, b: &ComputedStyle) -> bool {
 }
 
 /// Appends text with its white space processed.
+#[inline(always)]
 fn append(buf: &mut Buf, text: &str, ws: WhiteSpace) {
     let out = &mut buf.text;
     if !collapses(ws) {

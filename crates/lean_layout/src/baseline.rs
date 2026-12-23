@@ -6,7 +6,7 @@
 //! aligned to its start or end.
 
 use lean_style::{Align, Direction, FlexDirection, FlexWrap, LengthOrAuto, Size, TextOrientation};
-use taffy::{AlignItems, LengthPercentageAuto, LayoutInput};
+use taffy::{AlignItems, LayoutInput, LengthPercentageAuto};
 
 use crate::boxes::*;
 use crate::engine::{Cb, Engine};
@@ -30,11 +30,19 @@ impl Engine<'_> {
         let r = &self.st(id).rare;
         let parent = self.t.b(id).parent;
         let justify = axis == 0 && self.t.b(parent).kind == Kind::Grid;
-        let own = if justify { r.justify_self } else { r.align_self };
+        let own = if justify {
+            r.justify_self
+        } else {
+            r.align_self
+        };
         let own = match own {
             Align::Auto => {
                 let r = &self.st(parent).rare;
-                if justify { r.justify_items } else { r.align_items }
+                if justify {
+                    r.justify_items
+                } else {
+                    r.align_items
+                }
             }
             a => a,
         };
@@ -67,7 +75,10 @@ impl Engine<'_> {
     /// baseline, if all of them are in one line.
     pub fn flex_cross_axis(&self, id: u32) -> Option<usize> {
         let r = &self.st(id).rare;
-        let row = matches!(r.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let row = matches!(
+            r.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
         (r.flex_wrap == FlexWrap::Nowrap).then_some(row as usize)
     }
 
@@ -84,22 +95,78 @@ impl Engine<'_> {
             self.measure_flex(id, style.clone(), items.clone(), input);
         }
         self.align_baselines(axis, |_| Some((0, 1)), items);
-        let list: Vec<u32> = items.iter().map(|i| i.0).collect();
-        let shared = |c: &&u32| axis == 1 && self.to_baseline(**c, 1) == Some(false);
-        let c = *list.iter().find(shared).or(list.first())?;
-        let (v, start) = self.baseline_of(c, 1, false);
+        let (c, last) = self.lead_of_flex(id, false)?;
+        let (v, start) = self.baseline_of(c, 1, last);
         Some((c, if start { v } else { self.t.b(c).h - v }))
     }
 
     /// The last baseline of a flex container that is laid out.
     fn last_in_flex(&mut self, id: u32) -> Option<f32> {
-        let axis = self.flex_cross_axis(id)?;
-        let list = self.flex_items(id);
-        let shared = |c: &&u32| axis == 1 && self.to_baseline(**c, 1) == Some(true);
-        let c = *list.iter().rev().find(shared).or(list.last())?;
+        let (c, last) = self.lead_of_flex(id, true)?;
         let b = *self.t.b(c);
-        let (v, start) = self.baseline_of(c, 1, true);
+        let (v, start) = self.baseline_of(c, 1, last);
         Some(b.y + if start { v } else { b.h - v })
+    }
+
+    /// The item of a flex container that is laid out which has the container's
+    /// first or last baseline, and which one of its own that is: one that
+    /// shares a baseline in the line at that end, or the one at the end.
+    pub fn lead_of_flex(&self, id: u32, last: bool) -> Option<(u32, bool)> {
+        let r = &self.st(id).rare;
+        let row = matches!(
+            r.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
+        let back = matches!(
+            r.flex_direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        let up = matches!(
+            r.flex_wrap,
+            FlexWrap::WrapReverse | FlexWrap::BalanceReverse
+        );
+        let rtl = row && self.st(id).text.direction == Direction::Rtl;
+        let mut list = self.flex_items(id);
+        list.retain(|c| !self.collapsed(*c));
+        if r.flex_wrap != FlexWrap::Nowrap {
+            // A line ends where the next item is further back.
+            let at = |c: u32| {
+                let b = self.t.b(c);
+                if row {
+                    (b.x, b.y)
+                } else {
+                    (b.y, b.x)
+                }
+            };
+            let ends = |a: u32, b: u32| {
+                let (a, b) = (at(a), at(b));
+                let on = if back != rtl { a.0 - b.0 } else { b.0 - a.0 };
+                on < 0.0 || on == 0.0 && a.1 != b.1
+            };
+            let cuts = 1..list.len();
+            let mut cuts = cuts.filter(|&i| ends(list[i - 1], list[i]));
+            list = match last != up {
+                false => list[..cuts.next().unwrap_or(list.len())].to_vec(),
+                true => list[cuts.next_back().unwrap_or(0)..].to_vec(),
+            };
+        }
+        if back != last {
+            list.reverse();
+        }
+        self.lead_of(&list, last, row)
+    }
+
+    /// The box among those at one end that has the baseline there; the first
+    /// one is at the very end.
+    fn lead_of(&self, list: &[u32], last: bool, shared: bool) -> Option<(u32, bool)> {
+        let on = |last: bool| {
+            let mut found = list.iter().filter(|_| shared);
+            let c = found.find(|c| self.to_baseline(**c, 1) == Some(last));
+            c.map(|c| (*c, last))
+        };
+        on(last)
+            .or_else(|| on(!last))
+            .or(list.first().map(|c| (*c, last)))
     }
 
     fn holds_turned(&self, id: u32) -> bool {
@@ -107,10 +174,10 @@ impl Engine<'_> {
         Turn::around(st) != Turn::None || self.crosses(id)
     }
 
-    /// Where the first or last baseline of an item is along an axis: the
+    /// Where the first or last baseline in an item is along an axis: the
     /// distance from the start or end of its border box, and whether it is
     /// the start of the grid's axis.
-    fn baseline_of(&mut self, id: u32, axis: usize, last: bool) -> (f32, bool) {
+    fn line_of(&mut self, id: u32, axis: usize, last: bool) -> Option<(f32, bool)> {
         let e = self.edges(id, 0.0);
         let b = *self.t.b(id);
         let (around, inside) = (Turn::around(self.st(id)), Turn::inside(self.st(id)));
@@ -132,16 +199,9 @@ impl Engine<'_> {
                 let v = if last { laid.h - v } else { v };
                 let start = forward != last;
                 let edge = if start { e.left() } else { e.right() };
-                return (v + edge, start);
+                return Some((v + edge, start));
             }
         }
-        let size = match axis {
-            0 => match self.st(id).layout.width {
-                Size::Length(_) => self.outer_sizes(id).1,
-                _ => self.contribution(id).1 - self.margins(id, 0.0)[1] - self.margins(id, 0.0)[3],
-            },
-            _ => b.h,
-        };
         let turned = crate::build::turned_content(&b, self.styles);
         if axis == 1 && !crossing && turned && b.first != NONE {
             let (w, h) = ((b.w - e.x()).max(0.0), (b.h - e.y()).max(0.0));
@@ -151,10 +211,14 @@ impl Engine<'_> {
             if let Some(v) = if last { laid.last } else { laid.first } {
                 let v = if last { h - v } else { v };
                 let start = forward != last;
-                return (v + if start { e.top() } else { e.bottom() }, start);
+                return Some((v + if start { e.top() } else { e.bottom() }, start));
             }
         } else if axis == 1 && !crossing {
-            let laid = self.layout_root(id, b.w, Some(b.h), Cb { w: b.w, h: None }, false);
+            // The height of a table is that without its captions.
+            let h = (b.kind != Kind::Table).then_some(b.h);
+            // A result that is only remembered does not say where the items are.
+            let placed = last && matches!(b.kind, Kind::Grid | Kind::Flex);
+            let laid = self.layout_root(id, b.w, h, Cb { w: b.w, h: None }, placed);
             let line = match last {
                 true if b.kind == Kind::Grid => self.last_in_grid(id).or(laid.last),
                 true if b.kind == Kind::Flex => self.last_in_flex(id).or(laid.last),
@@ -163,10 +227,31 @@ impl Engine<'_> {
             };
             if let Some(v) = line {
                 // Boxes that scroll have none outside of them.
-                let v = if b.has(CLIP) { v.clamp(0.0, b.h.max(0.0)) } else { v };
-                return (if last { b.h - v } else { v }, !last);
+                let v = if b.has(CLIP) {
+                    v.clamp(0.0, b.h.max(0.0))
+                } else {
+                    v
+                };
+                return Some((if last { b.h - v } else { v }, !last));
             }
         }
+        None
+    }
+
+    /// The same, or what counts as its baseline if there is none in it.
+    fn baseline_of(&mut self, id: u32, axis: usize, last: bool) -> (f32, bool) {
+        if let Some(found) = self.line_of(id, axis, last) {
+            return found;
+        }
+        let b = *self.t.b(id);
+        let around = Turn::around(self.st(id));
+        let size = match axis {
+            0 => match self.st(id).layout.width {
+                Size::Length(_) => self.outer_sizes(id).1,
+                _ => self.contribution(id).1 - self.margins(id, 0.0)[1] - self.margins(id, 0.0)[3],
+            },
+            _ => b.h,
+        };
         // Without one it is an edge of the box, or its middle where the lines
         // of the container are vertical and hold upright text.
         let outer = self.st(b.parent);
@@ -182,10 +267,34 @@ impl Engine<'_> {
 
     /// The last baseline of a grid that is laid out: that of its last row.
     fn last_in_grid(&mut self, id: u32) -> Option<f32> {
-        if self.crosses(id) || is_lanes(self.st(id)) {
+        if self.crosses(id) {
             return None;
         }
         let list = self.flex_items(id);
+        if is_lanes(self.st(id)) {
+            // Lanes end anywhere: the lowest line of the items at their ends,
+            // or else what stands for one.
+            let rows = lanes_are_rows(self.st(id));
+            let ends = |c: &u32| {
+                let b = self.t.b(*c);
+                let under = |o: &u32| {
+                    let o = self.t.b(*o);
+                    o.y >= b.y + b.h && o.x < b.x + b.w && b.x < o.x + o.w
+                };
+                rows || !list.iter().any(under)
+            };
+            let ends: Vec<u32> = list.iter().copied().filter(ends).collect();
+            let (mut low, mut edge) = (None::<f32>, None::<f32>);
+            for c in ends {
+                let line = self.line_of(c, 1, true);
+                let (v, start) = line.unwrap_or_else(|| self.baseline_of(c, 1, true));
+                let b = self.t.b(c);
+                let v = b.y + if start { v } else { b.h - v };
+                let to = if line.is_some() { &mut low } else { &mut edge };
+                *to = Some(to.map_or(v, |l| l.max(v)));
+            }
+            return low.or(edge);
+        }
         let mut items = Items::default();
         for &c in &list {
             let mut s = self.item_style(c, true, None, None);
@@ -207,12 +316,14 @@ impl Engine<'_> {
         };
         let found = self.find_slots(id, &style, &items, input, shared.as_deref());
         let end = found.slots.iter().map(|s| s.rows.1).max()?;
-        let row = list.iter().zip(&found.slots).filter(|(_, s)| s.rows.1 == end);
-        let row: Vec<u32> = row.map(|(c, _)| *c).collect();
-        let on_line = row.iter().rev().find(|c| self.to_baseline(**c, 1) == Some(true));
-        let c = *on_line.or(row.last())?;
+        let row = list
+            .iter()
+            .zip(&found.slots)
+            .filter(|(_, s)| s.rows.1 == end);
+        let row: Vec<u32> = row.rev().map(|(c, _)| *c).collect();
+        let (c, last) = self.lead_of(&row, true, true)?;
         let b = *self.t.b(c);
-        let (v, start) = self.baseline_of(c, 1, true);
+        let (v, start) = self.baseline_of(c, 1, last);
         Some(b.y + if start { v } else { b.h - v })
     }
 
@@ -247,7 +358,11 @@ impl Engine<'_> {
                 _ => m[2],
             };
             let track = if start { at.0 } else { at.1 - 1 };
-            all.push(Member { index, group: (track, start), distance });
+            all.push(Member {
+                index,
+                group: (track, start),
+                distance,
+            });
         }
         if all.is_empty() {
             return false;
@@ -258,7 +373,10 @@ impl Engine<'_> {
             *v = m.distance.max(*v);
         }
         let mut next = all.iter().peekable();
-        let edges: Vec<[f32; 4]> = all.iter().map(|m| self.margins(list[m.index], 0.0)).collect();
+        let edges: Vec<[f32; 4]> = all
+            .iter()
+            .map(|m| self.margins(list[m.index], 0.0))
+            .collect();
         let rtl = list.first().is_some_and(|c| {
             let parent = self.t.b(*c).parent;
             self.st(parent).text.direction == Direction::Rtl
@@ -325,12 +443,11 @@ impl Engine<'_> {
         self.align_baselines(1, |i| found.slots.get(i).map(|s| s.rows), items);
         let first = found.slots.iter().map(|s| s.rows.0).min()?;
         let list: Vec<u32> = items.iter().map(|i| i.0).collect();
-        let mut row = (list.iter().zip(&found.slots))
-            .filter(|(c, s)| s.rows.0 == first && **c < GHOSTS)
-            .map(|(c, _)| *c);
-        let any = row.clone().next();
-        let c = row.find(|c| self.to_baseline(*c, 1) == Some(false)).or(any)?;
-        let (v, start) = self.baseline_of(c, 1, false);
+        let row =
+            (list.iter().zip(&found.slots)).filter(|(c, s)| s.rows.0 == first && **c < GHOSTS);
+        let row: Vec<u32> = row.map(|(c, _)| *c).collect();
+        let (c, last) = self.lead_of(&row, false, true)?;
+        let (v, start) = self.baseline_of(c, 1, last);
         Some((c, if start { v } else { self.t.b(c).h - v }))
     }
 }

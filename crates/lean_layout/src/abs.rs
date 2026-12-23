@@ -216,9 +216,22 @@ impl Engine<'_> {
         let [mx, my] = crate::subgrid::mirrored(self.st(area.grid));
         let (w, h) = (self.t.b(area.grid).w, self.t.b(area.grid).h);
         let turn = |r: taffy::Rect<f32>| {
-            let (left, right) = if mx { (w - r.right, w - r.left) } else { (r.left, r.right) };
-            let (top, bottom) = if my { (h - r.bottom, h - r.top) } else { (r.top, r.bottom) };
-            taffy::Rect { left, right, top, bottom }
+            let (left, right) = if mx {
+                (w - r.right, w - r.left)
+            } else {
+                (r.left, r.right)
+            };
+            let (top, bottom) = if my {
+                (h - r.bottom, h - r.top)
+            } else {
+                (r.top, r.bottom)
+            };
+            taffy::Rect {
+                left,
+                right,
+                top,
+                bottom,
+            }
         };
         let around = turn(around);
         let line = |start, end| taffy::Line { start, end };
@@ -306,12 +319,13 @@ impl Engine<'_> {
             matches!(b.kind, Kind::Replaced | Kind::Control | Kind::Table) || b.has(BUTTON);
 
         // Between two insets it is aligned if it does not fill the room.
-        let own_rtl = f32::from(st.text.direction == Direction::Rtl);
+        let own_x = f32::from(!self.starts_first(id, 0));
+        let own_y = f32::from(!self.starts_first(id, 1));
         let from = f32::from(area.rtl);
         let given = |a: Align| !matches!(a, Align::Auto | Align::Normal | Align::Stretch);
         let (jself, aself) = (st.rare.justify_self, st.rare.align_self);
-        let between_x = given(jself).then(|| share(jself, from, from, own_rtl, true));
-        let between_y = given(aself).then(|| share(aself, 0.0, 0.0, 0.0, false));
+        let between_x = given(jself).then(|| share(jself, from, from, own_x, true));
+        let between_y = given(aself).then(|| share(aself, 0.0, 0.0, own_y, false));
 
         let auto_h = st.layout.height == Dim::Auto;
         let mut fixed = match (t, bottom) {
@@ -357,7 +371,16 @@ impl Engine<'_> {
                     };
                     match turned {
                         Some(w) => self.clamp_width(id, w, Some(area.w), avail, &e),
-                        None => self.fit_width(id, area.w, avail, &e),
+                        None => {
+                            if b.has(PCT_H) {
+                                self.memory.forget_tall();
+                                match fixed.or(self.heights(id, Some(area.h), &e).0) {
+                                    Some(h) => self.memory.given.insert(id, h),
+                                    None => self.memory.given.remove(&id),
+                                };
+                            }
+                            self.fit_width(id, area.w, avail, &e)
+                        }
                     }
                 }
             }
@@ -430,7 +453,8 @@ impl Engine<'_> {
             true => (area.w, area.h),
             false => (b.w - e.x(), b.h - e.y()),
         };
-        let own_start = f32::from(self.st(id).text.direction == Direction::Rtl);
+        let own_start = f32::from(!self.starts_first(id, 0));
+        let own_top = f32::from(!self.starts_first(id, 1));
         let (c, own) = (&self.st(p).rare, &self.st(id).rare);
         let or = |a: Align, b: Align| if a == Align::Auto { b } else { a };
         let cross = or(own.align_self, c.align_items);
@@ -440,7 +464,7 @@ impl Engine<'_> {
             let from = if mx { 1.0 - start } else { start };
             return (
                 Some((share(main, start, from, own_start, true), w)),
-                Some((share(cross, 0.0, f32::from(my), 0.0, false), h)),
+                Some((share(cross, 0.0, f32::from(my), own_top, false), h)),
             );
         }
         let main = c.justify_content;
@@ -452,7 +476,7 @@ impl Engine<'_> {
         let row = |reverse| {
             (
                 Some((share(main, start, turn(start, reverse), start, true), w)),
-                Some((share(cross, 0.0, turn(0.0, back), 0.0, false), h)),
+                Some((share(cross, 0.0, turn(0.0, back), own_top, false), h)),
             )
         };
         let column = |reverse| {

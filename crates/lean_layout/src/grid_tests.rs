@@ -185,7 +185,10 @@ fn subgrids_take_tracks() {
     let last = "<div id=x style='grid-area:2/2'></div>";
     assert_eq!(sub("", last), [130.0, 40.0, 70.0, 40.0]);
     // Its edges are in the first and last track.
-    assert_eq!(sub("padding:3px;border:1px solid", last), [130.0, 40.0, 66.0, 36.0]);
+    assert_eq!(
+        sub("padding:3px;border:1px solid", last),
+        [130.0, 40.0, 66.0, 36.0]
+    );
     // A gap of its own has its middle where that of the other grid is.
     assert_eq!(sub("gap:20px", last), [135.0, 45.0, 65.0, 35.0]);
     assert_eq!(sub("direction:rtl", last), [60.0, 40.0, 60.0, 40.0]);
@@ -233,7 +236,10 @@ fn areas_of_boxes_deeper_in_a_grid() {
          <div style='padding:3px'><b id=x style='position:absolute;grid-area:2/2/3/3;inset:0'></b></div></div>";
     let plain = at(html);
     assert_eq!(plain, [40.0, 20.0, 50.0, 30.0]);
-    assert_eq!(at(&format!("{html}<p style='writing-mode:vertical-rl'>")), plain);
+    assert_eq!(
+        at(&format!("{html}<p style='writing-mode:vertical-rl'>")),
+        plain
+    );
 }
 
 #[test]
@@ -250,9 +256,18 @@ fn lanes_run_backwards() {
     assert_eq!(of("fill-reverse", ""), [12.0, 74.0, 36.0, 20.0]);
     // The last track comes first. All are where they were, and so is `start`.
     assert_eq!(of("track-reverse", ""), [62.0, 6.0, 46.0, 20.0]);
-    assert_eq!(of("track-reverse", "width:10px;justify-self:start"), [62.0, 6.0, 10.0, 20.0]);
-    assert_eq!(of("track-reverse", "width:10px;justify-self:flow-start"), [98.0, 6.0, 10.0, 20.0]);
-    assert_eq!(of("track-reverse", "grid-column:1"), [12.0, 6.0, 36.0, 20.0]);
+    assert_eq!(
+        of("track-reverse", "width:10px;justify-self:start"),
+        [62.0, 6.0, 10.0, 20.0]
+    );
+    assert_eq!(
+        of("track-reverse", "width:10px;justify-self:flow-start"),
+        [98.0, 6.0, 10.0, 20.0]
+    );
+    assert_eq!(
+        of("track-reverse", "grid-column:1"),
+        [12.0, 6.0, 36.0, 20.0]
+    );
 }
 
 #[test]
@@ -295,7 +310,8 @@ fn baselines_in_flex_containers() {
 /// The middle of vertical lines is that of their height, whatever the font.
 #[test]
 fn baselines_in_the_middle_of_vertical_lines() {
-    let html = "<div style='display:flex;align-items:last baseline;width:200px;writing-mode:vertical-rl'>\
+    let html =
+        "<div style='display:flex;align-items:last baseline;width:200px;writing-mode:vertical-rl'>\
          <div style='margin-left:20px;padding-left:20px;font-size:20px;line-height:20px;\
          align-self:first baseline;writing-mode:vertical-lr'>a<br>b</div>\
          <div id=x style='font-size:30px;line-height:30px'>a<br>b</div></div>";
@@ -318,4 +334,208 @@ fn table_parts_in_a_line_get_a_table() {
     let html = "<span><b style='display:table-cell;width:30px;height:10px'></b>\
                 <b id=x style='display:table-cell;width:30px;height:10px'></b></span>";
     assert_eq!(at(html), [30.0, 4.0, 30.0, 10.0]);
+}
+
+/// Tracks repeated for a limit of the size count in the size of the content.
+#[test]
+fn repeated_tracks_in_the_size_of_the_content() {
+    let of = |style: &str| {
+        let html = format!(
+            "<div style='width:600px;height:250px'><div id=x style='display:grid;\
+             grid:repeat(auto-fill,50px)/repeat(auto-fill,100px);{style}'></div></div>"
+        );
+        let r = at(&html);
+        [r[2], r[3]]
+    };
+    assert_eq!(
+        of("float:left;min-width:250px;min-height:80px"),
+        [300.0, 100.0]
+    );
+    assert_eq!(of("width:min-content;max-width:50%"), [300.0, 50.0]);
+    assert_eq!(of("width:max-content;max-width:350px"), [300.0, 50.0]);
+}
+
+/// The width of what is inside follows from the height by a ratio.
+#[test]
+fn heights_make_widths_by_ratio() {
+    let image = "<canvas width=20 height=10 style='height:100%'></canvas>";
+    let of = |style: &str, inside: &str| {
+        at(&format!(
+            "<div style='width:400px'><div id=x style='{style}'>{inside}</div></div>"
+        ))[2]
+    };
+    let grid = "display:grid;width:min-content;height:100px;grid-template-rows:50px";
+    let item = format!("<div style='height:100%'>{image}</div>");
+    assert_eq!(of(grid, &item), 100.0);
+    let flex = "height:100px;width:min-content";
+    let ratio = "<div style='display:flex;height:100%'><div style='aspect-ratio:1/1'></div></div>";
+    assert_eq!(of(flex, ratio), 100.0);
+}
+
+/// What flex items that cannot shrink or grow add to their container.
+#[test]
+fn flex_bases_in_the_size_of_the_content() {
+    let two = "<div style='float:left;width:50px;height:9px'></div>".repeat(2);
+    let of = |style: &str, item: &str| {
+        at(&format!(
+            "<div id=x style='display:flex;{style}'><div style='{item}'>{two}</div></div>"
+        ))[2]
+    };
+    assert_eq!(of("width:min-content", "flex:0 0 auto"), 50.0);
+    assert_eq!(of("width:max-content", "flex:0 0 auto"), 100.0);
+    assert_eq!(of("width:max-content", "flex:0 0 70px"), 70.0);
+    assert_eq!(
+        of("width:max-content", "flex:0 0 0px;border:5px solid"),
+        60.0
+    );
+    assert_eq!(of("width:max-content", "flex:0 0 0px;min-width:0"), 0.0);
+}
+
+/// Sizes that are given do not limit each other by the ratio, and an item
+/// shrinks to what the other size makes of it.
+#[test]
+fn pictures_as_flex_items() {
+    let of = |around: &str, style: &str| {
+        let r = at(&format!(
+            "<div style='display:flex;{around}'><canvas id=x width=10 height=10 style='{style}'>\
+             </canvas></div>"
+        ));
+        [r[2], r[3]]
+    };
+    assert_eq!(
+        of("width:200px", "width:13px;height:20px;min-width:150px"),
+        [150.0, 20.0]
+    );
+    assert_eq!(of("width:1px", "width:100px;height:30px"), [30.0, 30.0]);
+    let column = "flex-direction:column;height:1px";
+    assert_eq!(of(column, "width:30px;height:100px"), [30.0, 30.0]);
+}
+
+#[test]
+fn heights_by_content_do_not_stretch() {
+    let html = "<div style='display:grid;height:100px;width:100px'>\
+                <div id=x style='height:max-content'></div></div>";
+    assert_eq!(at(html), [0.0, 0.0, 100.0, 0.0]);
+}
+
+/// Two rows of 0.4 fr are 40px high each, and then have 80px to share.
+#[test]
+fn small_fractions_of_the_height() {
+    let html = "<div id=x style='display:grid;grid-template-rows:repeat(2,minmax(0,.4fr))'>\
+                <p style='margin:0;height:100px;grid-row:2'></p></div>";
+    assert_eq!(at(html)[3], 80.0);
+    assert_eq!(
+        at(&html.replace("id=x", "").replace("<p ", "<p id=x "))[1],
+        32.0
+    );
+}
+
+/// Its own sizes do not matter in an axis in which a subgrid takes tracks.
+#[test]
+fn subgrids_fill_their_tracks() {
+    for css in [
+        "width:50px",
+        "width:150px",
+        "max-width:50px",
+        "min-width:150px",
+    ] {
+        for lanes in ["", "-lanes"] {
+            let html = format!(
+                "<div style='display:inline-grid;grid-template:100px/100px'><div id=x \
+                 style='display:grid{lanes};grid-template-columns:subgrid;{css};\
+                 justify-self:baseline'></div></div>"
+            );
+            assert_eq!(at(&html), [0.0, 0.0, 100.0, 100.0], "{css} {lanes}");
+        }
+    }
+}
+
+/// Automatic margins do not become negative.
+#[test]
+fn large_items_with_automatic_margins() {
+    for css in [
+        "margin-left:auto;justify-self:end",
+        "margin-top:auto;align-self:end",
+    ] {
+        let html = format!(
+            "<div style='display:grid;grid-template:50px/50px'>\
+             <div id=x style='width:100px;height:100px;{css}'></div></div>"
+        );
+        assert_eq!(at(&html), [0.0, 0.0, 100.0, 100.0], "{css}");
+    }
+}
+
+/// The last baseline of lanes is one of those at their ends, if they have one.
+#[test]
+fn last_baselines_of_lanes() {
+    let at = |last: &str| {
+        at(&format!(
+            "<style>p{{margin:0;font:10px/20px serif}}</style>\
+             <div style='display:flex;align-items:last baseline'><p id=x>a</p>\
+             <div style='display:grid-lanes;grid-template-columns:50px 50px'>\
+             <p style='height:30px'>a</p><p style='height:80px'>a</p>\
+             <p style='height:60px'>{last}</p></div></div>"
+        ))[1]
+    };
+    assert_eq!((at("a"), at("")), (30.0, 0.0));
+}
+/// Collapsed items leave the height of the line and nothing else.
+#[test]
+fn collapsed_flex_items() {
+    let gone = "<p style='visibility:collapse;width:20px;height:40px;margin:0'></p>";
+    let item = "<p id=x style='width:30px;margin:0'></p>";
+    let boxed = |inner: &str| {
+        format!("<div style='display:flex;float:left;gap:10px;align-items:stretch'>{inner}</div>")
+    };
+    for inner in [format!("{gone}{item}"), format!("{item}{gone}")] {
+        assert_eq!(at(&boxed(&inner)), [0.0, 0.0, 30.0, 40.0]);
+        let outer = boxed(&inner)
+            .replace("id=x", "")
+            .replace("<div", "<div id=x");
+        assert_eq!(at(&outer), [0.0, 0.0, 30.0, 40.0]);
+    }
+}
+
+/// The width follows the height of a picture, whatever is beside it.
+#[test]
+fn pictures_as_high_as_their_block() {
+    let html = "<div style='height:200px;width:300px'><div></div>\
+                <canvas id=x width=100 height=100 style='height:100%'></canvas></div>";
+    assert_eq!(at(html), [0.0, 0.0, 200.0, 200.0]);
+}
+
+/// Items of a subgrid stay in its tracks, whatever lines they ask for.
+#[test]
+fn lines_that_a_subgrid_does_not_have() {
+    for inner in ["grid", "grid-lanes"] {
+        for (lines, y, h) in [
+            ("missing / span 2", 90.0, 40.0),
+            ("missing -1 / span 2", 0.0, 20.0),
+            ("a 8 / span 2", 90.0, 40.0),
+            ("span 2 / a -8", 0.0, 20.0),
+            ("2 / span a 8", 20.0, 110.0),
+            ("span a 8 / 3", 0.0, 50.0),
+            ("span a / a 8", 90.0, 40.0),
+            ("span b / b 8", 0.0, 130.0),
+        ] {
+            let html = format!(
+                "<div style='display:grid;grid-template-rows:10px 20px 30px [a] 40px 40px 50px'>\
+                 <div style='display:{inner};grid-template-rows:subgrid;grid-row:2/6'>\
+                 <p id=x style='margin:0;grid-row:{lines}'></p></div></div>"
+            );
+            let r = at(&html);
+            assert_eq!((r[1] - 10.0, r[3]), (y, h), "{inner} {lines}");
+        }
+    }
+}
+
+/// Boxes out of flow find the names of lanes that have subgrids.
+#[test]
+fn names_of_lanes_around_subgrids() {
+    let html = "<div style='position:relative;width:200px;height:200px;display:grid-lanes;\
+                grid-template-rows:20px 40px [a] 60px [a] 30px'>\
+                <div style='display:grid-lanes;grid-template-rows:subgrid;grid-row:2/4'>\
+                <p id=x style='margin:0;position:absolute;top:0;bottom:0;grid-row:a/a 2'></p></div></div>";
+    let r = at(html);
+    assert_eq!((r[1], r[3]), (60.0, 60.0));
 }

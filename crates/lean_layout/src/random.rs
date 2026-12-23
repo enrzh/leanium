@@ -125,6 +125,25 @@ pub const PROPS: &[&str] = &[
     "isolation:isolate",
     "filter:blur(1px)",
     "height:40px;aspect-ratio:2",
+    "height:100%",
+    "visibility:collapse",
+    "flex-basis:min-content;flex-shrink:0",
+    "display:flex;flex-wrap:balance;flex-line-count:2",
+    "text-indent:-20px",
+    "display:grid;grid-template-columns:repeat(auto-fill,30px);min-width:50%",
+    "display:inline-grid;grid-template-rows:repeat(auto-fill,30px);grid-auto-flow:column;max-height:50%",
+    "position:relative;top:50%",
+    "display:flex;flex-flow:column wrap;height:60px",
+    "flex:0 0 50px",
+    "flex:1 0 min-content",
+    "height:20px;min-height:min-content",
+    "height:200px;max-height:max-content",
+    "height:stretch",
+    "height:stretch(80%);margin:3px",
+    "min-height:stretch(20px)",
+    "width:fit-content(50%)",
+    "max-width:fit-content(40px)",
+    "width:stretch(60%)",
     "position:absolute;inset:0;aspect-ratio:3",
     "list-style:inside decimal;display:list-item",
 ];
@@ -928,6 +947,12 @@ const LETTERS: &str = "<style>div::first-letter,li::first-letter{color:red;font-
     p+p::first-letter{float:none;margin:0 3px;text-decoration:underline;color:blue}\
     b::first-letter{color:green} li:hover::first-letter,.a::first-letter{font-size:9px}</style>";
 
+const FIRST_LINES: &str =
+    "<style>div::first-line,li::first-line{color:red;font-size:2em;background:lime}\
+    p:first-line{font-size:30px;text-transform:uppercase;letter-spacing:2px}\
+    p+p::first-line{text-decoration:underline;line-height:40px;color:blue}\
+    td::first-line{font-weight:bold} li:hover::first-line,.a::first-line{font-size:9px}</style>";
+
 const GRIDS: &str = "<style>div{display:grid;position:relative;grid:20px auto/1fr [a] 2fr 30px;gap:3px;\
     justify-items:end;align-content:center} b,p+p,[style*=float]{position:absolute;grid-area:1/a/3/span 2} \
     ul{display:grid;grid-template-columns:repeat(auto-fit,50px);direction:rtl;position:relative} \
@@ -1009,9 +1034,10 @@ fn random_updates(interrupted: bool) {
     let first: u64 = first.unwrap_or(1);
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
-    // The last ones were about the room for scrollbars and about aligned
-    // content.
-    let last = [41_060_964, 71_092_858];
+    // The last ones were about the room for scrollbars, about aligned
+    // content, about last baselines of grids inside of grids and about widths
+    // that depend on the height of the window.
+    let last = [41_060_964, 71_092_858, 2_868_924, 9_258_531];
     let known = FOUND.into_iter().chain(FOUND_LATER).chain(last);
     let known = known.filter(|_| rounds.is_none());
     for seed in known.chain(first..first + rounds.unwrap_or(150)) {
@@ -1052,6 +1078,7 @@ fn random_updates(interrupted: bool) {
                 1 => SUBGRIDS,
                 2 => LANES,
                 3 => BASELINES,
+                5 | 8 => FIRST_LINES,
                 _ => "",
             };
             let mut live = Live::new(&format!(
@@ -1275,8 +1302,8 @@ fn shadow_updates_equal_full_layout() {
     let mut kinds = [0; 4];
     let mut failed = Vec::new();
     // These went wrong once: slots and hosts that enter the top layer while
-    // what is in them changes.
-    for seed in (first..first + rounds).chain([5_058_511, 23_074_300]) {
+    // what is in them changes, or with a space between parts of a table.
+    for seed in (first..first + rounds).chain([5_058_511, 23_074_300, 2_871_481]) {
         let start = seed.wrapping_mul(0x9E37_79B9);
         let mut rng = Random(start);
         let props = if seed % 3 > 0 { &PROPS[..12] } else { PROPS };
@@ -1710,4 +1737,37 @@ fn updates_do_not_pile_up() {
     assert!(now < fresh + (1 << 20), "{fresh} -> {now} bytes");
     l.page.release_caches();
     assert!(l.page.memory_usage() < now);
+}
+
+/// A grid that was a subgrid has its own tracks, and spaces in a table stay
+/// what they were when only boxes after them change.
+#[test]
+fn updates_of_former_subgrids_and_spaces_in_tables() {
+    let grid = "<!DOCTYPE html><div style='display:inline-grid'><p>x</p>\
+                <ul id=x style='display:grid;grid:subgrid/subgrid;grid-column:span 3'>word</ul>\
+                <p style='width:450px'>some</p></div>";
+    let table = "<!DOCTYPE html><pre><p style='display:table;float:left'> \
+                 <b style='position:absolute'>x</b><i id=x></i><b>word</b></p></pre>";
+    for (html, style) in [
+        (
+            grid,
+            "display:grid;grid-template-columns:repeat(auto-fill,30px);min-width:50%",
+        ),
+        (table, "display:none"),
+        (table, "display:block"),
+        (table, "position:absolute"),
+    ] {
+        let mut l = Live::new(html);
+        let root = l.doc.document_element().unwrap();
+        let mut all = l.doc.descendants(root);
+        let x = all
+            .find(|n| l.doc.attr(*n, lean_dom::atoms::ID) == Some("x"))
+            .unwrap();
+        l.change(|doc| {
+            let c = StyleChange::attribute(doc, x, "style");
+            doc.set_attr(x, "style", style).unwrap();
+            vec![c]
+        });
+        assert_eq!(l.difference(), None, "{style} in {html}");
+    }
 }

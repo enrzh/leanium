@@ -211,6 +211,8 @@ pub struct Flow {
     pub floats: Floats,
     pub first: Option<f32>,
     pub last: Option<f32>,
+    /// All baselines, if someone asks for them.
+    pub lines: Option<Vec<f32>>,
     /// Quirks mode: only margins since the start of the body or a cell.
     pub start: bool,
     /// The pending margins are those of a box with clearance, so they do not
@@ -266,6 +268,7 @@ impl Flow {
             flow: Flow {
                 tops: Vec::new(),
                 floats: self.floats.clone(),
+                lines: self.lines.clone(),
                 ..*self
             },
             known: self.tops.iter().take_while(|t| !t.is_nan()).count(),
@@ -291,6 +294,7 @@ impl Flow {
             floats: Floats::default(),
             first: None,
             last: None,
+            lines: None,
             start: false,
             cleared: false,
             near: (false, false),
@@ -361,6 +365,9 @@ impl Flow {
     pub fn baseline(&mut self, y: f32) {
         self.first = self.first.or(Some(y));
         self.last = Some(y);
+        if let Some(l) = &mut self.lines {
+            l.push(y);
+        }
     }
 }
 
@@ -629,11 +636,8 @@ impl Engine<'_> {
             let top = fl.top();
             let k = self.t.m(id);
             (k.x, k.y) = (x - px, y - top);
-            if let Some(v) = laid.first {
-                fl.first = fl.first.or(Some(y + v));
-            }
-            if let Some(v) = laid.last {
-                fl.last = Some(y + v);
+            for v in [laid.first, laid.last].into_iter().flatten() {
+                fl.baseline(y + v);
             }
             if b.has(MARKER) {
                 self.set_marker(id, laid.first);
@@ -680,7 +684,15 @@ impl Engine<'_> {
         if fl.cleared && !fl.top().is_nan() && min <= e.y() {
             fl.settle();
         }
-        if let Some(d) = def {
+        if let Some(mut d) = def {
+            if crate::build::content_limits(st) {
+                let inside = if fl.top().is_nan() {
+                    0.0
+                } else {
+                    fl.y - fl.top()
+                };
+                d = self.limit_by_content(id, d, inside + e.bottom());
+            }
             if fl.top().is_nan() && d > 0.0 {
                 fl.settle();
             }
@@ -843,7 +855,13 @@ impl Engine<'_> {
         loop {
             let (a, z) = fl.floats.space(y, mh.max(1.0));
             (l, r) = (cx.max(a), (cx + cw).min(z));
-            if mw <= r - l + 0.01 || (l <= cx && r >= cx + cw) {
+            // Without a float before it, it may stick out of the block, but
+            // not into one that is on the other side.
+            let out = match st.layout.float != Float::Right {
+                true => a == f32::NEG_INFINITY && cx + mw <= z + 0.01,
+                false => z == f32::INFINITY && cx + cw - mw >= a - 0.01,
+            };
+            if mw <= r - l + 0.01 || out || (a, z) == (f32::NEG_INFINITY, f32::INFINITY) {
                 break;
             }
             match fl.floats.below(y) {

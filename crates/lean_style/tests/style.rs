@@ -1256,7 +1256,7 @@ fn logical_properties_follow_the_direction() {
 fn element_states() {
     let html = "<!doctype html><style>\
         #a:hover, #a:focus, i:active { color: red } div:focus-within { top: 1px } a:focus-visible { left: 1px }\
-        :target { right: 1px } :visited { color: blue } :checked { width: 5px } :disabled { height: 6px } :enabled { height: 7px }</style>\
+        :user-valid { top: 2px } :user-invalid { top: 3px } :target { right: 1px } :visited { color: blue } :checked { width: 5px } :disabled { height: 6px } :enabled { height: 7px }</style>\
         <div id=d><a id=a href=x>l<i id=i></i></a></div><input id=c1 type=checkbox checked><input id=c2 type=radio>\
         <input id=t checked><fieldset disabled id=f><legend id=l1><input id=in1></legend><legend><input id=in2></legend><button id=bt></button></fieldset>\
         <select><optgroup disabled><option id=o1><option id=o2 selected></select><p id=p disabled>";
@@ -1286,6 +1286,13 @@ fn element_states() {
     assert_eq!(style(&states, "a").layout.left, px(1.0));
     states.set_target(Some(node("p")));
     assert_eq!(style(&states, "p").layout.right, px(1.0));
+    assert_eq!(style(&states, "c2").layout.top, LengthOrAuto::Auto);
+    for (valid, top) in [(Some(true), 2.0), (Some(false), 3.0)] {
+        assert!(states.set_user_validity(node("c2"), valid).is_some());
+        assert_eq!(style(&states, "c2").layout.top, px(top));
+    }
+    assert!(states.set_user_validity(node("c2"), None).is_some());
+    assert_eq!(style(&states, "c2").layout.top, LengthOrAuto::Auto);
 
     assert_eq!(style(&states, "c1").layout.width, len(5.0));
     assert_eq!(style(&states, "c2").layout.width, len(13.0));
@@ -2693,4 +2700,33 @@ fn safe_alignment() {
     // Nonsense.
     assert_eq!(of("safe baseline"), Align::Center);
     assert_eq!(of("safe"), Align::Center);
+}
+
+#[test]
+fn sizes_by_function_and_by_font() {
+    let r = inline("width: stretch; min-width: fit-content(30px); max-width: fit-content(50%); flex-basis: max-content");
+    assert_eq!(r.layout.width, Size::Stretch);
+    for (size, len) in [(&r.layout.min_width, 30.0), (&r.layout.max_width, 100.0)] {
+        let (_, l) = size.within().unwrap();
+        assert_eq!(l.resolve(200.0), len);
+    }
+    assert!(matches!(&r.rare.flex_basis, FlexBasis::Size(s) if **s == Size::MaxContent));
+    assert_eq!(
+        inline("flex-basis: content").rare.flex_basis,
+        FlexBasis::Content
+    );
+    assert_eq!(inline("flex-line-count: 3").rare.flex_line_count, 3);
+    for bad in ["0", "-1", "1.5", "auto"] {
+        let r = inline(&format!("flex-line-count: 2; flex-line-count: {bad}"));
+        assert_eq!(r.rare.flex_line_count, 2, "{bad}");
+    }
+}
+
+/// Only what would stand in a line remembers that it was taken out of one.
+#[test]
+fn boxes_taken_out_of_lines() {
+    let of = |decls: &str| inline(decls).layout.from_line;
+    assert!(of("position: absolute; display: inline"));
+    assert!(!of("position: absolute; display: block"));
+    assert!(!of("display: inline"));
 }

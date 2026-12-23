@@ -7,7 +7,7 @@ use crate::containers::{Question, UNITS};
 use crate::declarations::{Block, Decl, Late, Wide};
 use crate::engine::Styler;
 use crate::map::NONE;
-use crate::parse::{is_monospace, zero_advance, Cx};
+use crate::parse::{font_units, is_monospace, Cx};
 use crate::properties::*;
 use crate::rules::{Origin, PageMap};
 use crate::scope::OWN_CONTEXT;
@@ -172,7 +172,7 @@ impl Styler {
         let mut rest = Resolver::new(&cascade, parent_style, &style.custom, is_root);
         rest.explicit = Some(&explicit);
         rest.values.em = size;
-        rest.values.zero = zero_advance(&style.text.font_family);
+        rest.values.zero = font_units(&style.text.font_family);
         if is_root {
             rest.values.rem = size;
         }
@@ -320,7 +320,7 @@ impl<'s> Cascade<'s> {
                 let mut declared = PageMap::default();
                 for d in self.custom.iter().flat_map(|d| d.iter()) {
                     if let Decl::Custom(c) = d {
-                        declared.insert(&*c.0, &c.1);
+                        declared.insert(&*c.0, &**c);
                     }
                 }
                 let mut names = Names::default();
@@ -442,7 +442,7 @@ impl<'c, 's> Resolver<'c, 's> {
         let medium = styler.initial.text.font_size;
         let values = Cx {
             em: parent.text.font_size,
-            zero: zero_advance(&parent.text.font_family),
+            zero: font_units(&parent.text.font_family),
             rem: if is_root {
                 medium
             } else {
@@ -636,8 +636,12 @@ fn adjust(s: &mut ComputedStyle, is_root: bool, parent: &ComputedStyle) {
         Display::Inline if s.text.writing_mode != parent.text.writing_mode => Display::InlineBlock,
         d => d,
     };
+    let from_line = out_of_flow && l.display.is_in_line();
     if display != l.display {
         s.set(&Value::Display(display));
+    }
+    if from_line {
+        s.set(&Value::FromLine(true));
     }
     // `visible` and `clip` cannot be combined with a scrolling axis.
     let (x, y) = (s.layout.overflow_x, s.layout.overflow_y);
