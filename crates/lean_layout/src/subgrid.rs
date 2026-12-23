@@ -115,7 +115,14 @@ fn keep_inside(line: &mut Line<taffy::GridPlacement<Name>>, lines: &Lines, areas
     let other = |l: &At<Name>, from: i32, step: i32| match l {
         At::Span(k) => Some(from + *k as i32 * step),
         At::Auto => Some(from + step),
-        At::NamedSpan(name, k) => Some(along(name, *k as i32, from.clamp(0, n), step)),
+        At::NamedSpan(name, k) => {
+            // Without any such line there is nothing to count beyond the edges.
+            let from = match (0..=n).any(|i| has(i, name)) {
+                true => from,
+                false => from.clamp(0, n),
+            };
+            Some(along(name, *k as i32, from, step))
+        }
         _ => None,
     };
     let (a, z) = match (index(&line.start, "start"), index(&line.end, "end")) {

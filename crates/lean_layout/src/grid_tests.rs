@@ -515,7 +515,8 @@ fn lines_that_a_subgrid_does_not_have() {
             ("span 2 / a -8", 0.0, 20.0),
             ("2 / span a 8", 20.0, 110.0),
             ("span a 8 / 3", 0.0, 50.0),
-            ("span a / a 8", 50.0, 80.0),
+            ("span a / a 8", 90.0, 40.0),
+            ("span b / b 8", 0.0, 130.0),
         ] {
             let html = format!(
                 "<div style='display:grid;grid-template-rows:10px 20px 30px [a] 40px 40px 50px'>\
