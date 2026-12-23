@@ -2189,3 +2189,71 @@ fn language_is_inherited() {
     assert_eq!([lang("a"), lang("b"), lang("c")], [Some("de".into()), None, Some("ja".into())]);
     assert_eq!(p.style("c").layout.width, inline("").layout.width);
 }
+
+#[test]
+fn logical_properties_follow_the_writing_mode() {
+    // CSS Writing Modes 4, section 6.4: the sides of block-start, block-end,
+    // inline-start and inline-end; T, R, B and L are 1, 2, 3 and 4.
+    let table = [
+        ("horizontal-tb", "ltr", [1, 3, 4, 2]),
+        ("horizontal-tb", "rtl", [1, 3, 2, 4]),
+        ("vertical-rl", "ltr", [2, 4, 1, 3]),
+        ("vertical-rl", "rtl", [2, 4, 3, 1]),
+        ("sideways-rl", "ltr", [2, 4, 1, 3]),
+        ("sideways-rl", "rtl", [2, 4, 3, 1]),
+        ("vertical-lr", "ltr", [4, 2, 1, 3]),
+        ("vertical-lr", "rtl", [4, 2, 3, 1]),
+        ("sideways-lr", "ltr", [4, 2, 3, 1]),
+        ("sideways-lr", "rtl", [4, 2, 1, 3]),
+    ];
+    for (mode, direction, sides) in table {
+        let set = |property: &str, value: &str| {
+            let physical = ["", "top", "right", "bottom", "left"];
+            let names = ["block-start", "block-end", "inline-start", "inline-end"];
+            let logical: String = (names.iter().zip(1..))
+                .map(|(n, i)| format!("{};", property.replace('@', n).replace('#', &value.replace('N', &i.to_string()))))
+                .collect();
+            let other: String = (sides.iter().zip(1..))
+                .map(|(&s, i)| format!("{};", property.replace('@', physical[s]).replace('#', &value.replace('N', &i.to_string()))))
+                .collect();
+            let flow = format!("writing-mode: {mode}; direction: {direction};");
+            assert_eq!(inline(&format!("{flow}{logical}")), inline(&format!("{flow}{other}")), "{flow} {property} {value}");
+        };
+        for value in ["Npx", "Nem", "calc(var(--x, N) * 1px)"] {
+            set("margin-@: #", value);
+            set("padding-@: #", value);
+            set("border-@: # solid", value);
+        }
+        set("border-@-color: rgb(#, 0, 0)", "N");
+        let flow = format!("writing-mode: {mode}; direction: {direction};");
+        let both = |a: &str, b: &str| assert_eq!(inline(&format!("{flow}{a}")), inline(&format!("{flow}{b}")), "{flow} {a}");
+        let vertical = mode != "horizontal-tb";
+        let (w, h) = if vertical { ("height", "width") } else { ("width", "height") };
+        both("inline-size: 1em; min-block-size: 2px; max-inline-size: 3px", &format!("{w}: 1em; min-{h}: 2px; max-{w}: 3px"));
+        let (x, y) = if vertical { ("y", "x") } else { ("x", "y") };
+        both("overflow-inline: scroll; overflow-block: hidden", &format!("overflow-{x}: scroll; overflow-{y}: hidden"));
+        both("contain-intrinsic-inline-size: 5px", &format!("contain-intrinsic-{w}: 5px"));
+        both("width: 100vi; height: 100vb", if vertical { "width: 100vh; height: 100vw" } else { "width: 100vw; height: 100vh" });
+        // A corner is between the two sides its name says.
+        let name = |a: usize, b: usize| {
+            let n = ["", "top", "right", "bottom", "left"];
+            let (a, b) = if a % 2 == 1 { (a, b) } else { (b, a) };
+            format!("border-{}-{}-radius", n[a], n[b])
+        };
+        for (logical, a, b) in [("start-start", 0, 2), ("start-end", 0, 3), ("end-start", 1, 2), ("end-end", 1, 3)] {
+            both(&format!("border-{logical}-radius: 7px 8px"), &format!("{}: 7px 8px", name(sides[a], sides[b])));
+        }
+        both("margin: 1px; margin-block-start: 2px; margin: 3px", "margin: 3px");
+    }
+}
+
+#[test]
+fn lines_of_another_kind_need_a_block() {
+    let p = Page::new("<p><b id=a style='writing-mode: vertical-rl'>x <i id=b>y</i></b><b id=c style='writing-mode: horizontal-tb'>z</b>");
+    let display = |id: &str| p.style(id).layout.display;
+    assert_eq!([display("a"), display("b"), display("c")], [Display::InlineBlock, Display::Inline, Display::Inline]);
+    // The margins of the built-in sheet are logical.
+    let p = Page::new("<div style='writing-mode: vertical-lr'><p id=p>");
+    let l = &p.style("p").layout;
+    assert_eq!((l.margin_top.clone(), l.margin_left.clone()), (LengthOrAuto::Length(LengthPercentage::ZERO), LengthOrAuto::Length(PX(16.0))));
+}

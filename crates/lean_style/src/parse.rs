@@ -51,6 +51,8 @@ pub(crate) struct Cx<'a> {
     /// A length refers to `viewport`.
     pub sees_viewport: Cell<bool>,
     /// The font size derives from a keyword / from the parent's size.
+    /// Lines run from top to bottom, or the other way: `vi` is about the height.
+    pub vertical: bool,
     pub size_keyword: Cell<bool>,
     pub size_relative: Cell<bool>,
     /// What the names in a relative colour stand for.
@@ -103,6 +105,7 @@ impl<'a> Cx<'a> {
             parent,
             dark: false,
             body_color: None,
+            vertical: false,
             dependent: Cell::new(false),
             measures: Cell::new(false),
             sees_viewport: Cell::new(false),
@@ -124,6 +127,7 @@ impl<'a> Cx<'a> {
             medium: self.medium,
             dark: self.dark,
             body_color: self.body_color,
+            vertical: self.vertical,
             ..Cx::probe(self.env, self.parent)
         }
     }
@@ -194,9 +198,9 @@ impl<'a> Cx<'a> {
                 _ => return None,
             };
             let a = |s: &str| axis.eq_ignore_ascii_case(s.as_bytes());
-            let base = if a("w") || a("i") {
+            let base = if a("w") || a(["i", "b"][self.vertical as usize]) {
                 vw
-            } else if a("h") || a("b") {
+            } else if a("h") || a(["b", "i"][self.vertical as usize]) {
                 vh
             } else if a("min") {
                 vw.min(vh)

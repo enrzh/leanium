@@ -49,12 +49,6 @@ shorthands! {
     BorderWidth "border-width" => [BorderTopWidth, BorderRightWidth, BorderBottomWidth, BorderLeftWidth];
     BorderStyle "border-style" => [BorderTopStyle, BorderRightStyle, BorderBottomStyle, BorderLeftStyle];
     BorderColor "border-color" => [BorderTopColor, BorderRightColor, BorderBottomColor, BorderLeftColor];
-    MarginInlineRtl "-lean-rtl-margin-inline" => [MarginRight, MarginLeft];
-    PaddingInlineRtl "-lean-rtl-padding-inline" => [PaddingRight, PaddingLeft];
-    InsetInlineRtl "-lean-rtl-inset-inline" => [Right, Left];
-    BorderInlineWidthRtl "-lean-rtl-border-inline-width" => [BorderRightWidth, BorderLeftWidth];
-    BorderInlineStyleRtl "-lean-rtl-border-inline-style" => [BorderRightStyle, BorderLeftStyle];
-    BorderInlineColorRtl "-lean-rtl-border-inline-color" => [BorderRightColor, BorderLeftColor];
     BorderInlineWidth "border-inline-width" => [BorderLeftWidth, BorderRightWidth];
     BorderInlineStyle "border-inline-style" => [BorderLeftStyle, BorderRightStyle];
     BorderInlineColor "border-inline-color" => [BorderLeftColor, BorderRightColor];
@@ -115,7 +109,7 @@ shorthands! {
 }
 
 /// Other names for longhands. Logical properties map to their physical
-/// counterparts in horizontal left-to-right text; see also [`RTL_TWINS`].
+/// counterparts in horizontal left-to-right text; see [`Flow`].
 const ALIASES: &[(&str, PropertyId)] = &[
     ("word-wrap", P::OverflowWrap),
     ("grid-row-gap", P::RowGap),
@@ -126,6 +120,10 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("-webkit-column-break-after", P::BreakAfter),
     ("-webkit-column-break-inside", P::BreakInside),
     ("line-clamp", P::LineClamp),
+    ("-webkit-margin-start", P::MarginLeft),
+    ("-webkit-margin-end", P::MarginRight),
+    ("-webkit-padding-start", P::PaddingLeft),
+    ("-webkit-padding-end", P::PaddingRight),
     ("inline-size", P::Width),
     ("block-size", P::Height),
     ("min-inline-size", P::MinWidth),
@@ -160,43 +158,144 @@ const ALIASES: &[(&str, PropertyId)] = &[
     ("border-start-end-radius", P::BorderTopRightRadius),
     ("border-end-end-radius", P::BorderBottomRightRadius),
     ("border-end-start-radius", P::BorderBottomLeftRadius),
+    ("overflow-inline", P::OverflowX),
+    ("overflow-block", P::OverflowY),
+    ("contain-intrinsic-inline-size", P::ContainIntrinsicWidth),
+    ("contain-intrinsic-block-size", P::ContainIntrinsicHeight),
     ("font-width", P::FontStretch),
     ("-moz-tab-size", P::TabSize),
     ("-moz-appearance", P::Appearance),
 ];
 
-/// Logical properties that set other sides in right-to-left text, and the
-/// property they correspond to there.
-const RTL_TWINS: &[(&str, Property)] = {
-    use Property::{Long, Short};
-    use Shorthand as S;
-    &[
-        ("margin-inline", Short(S::MarginInlineRtl)),
-        ("margin-inline-start", Long(P::MarginRight)),
-        ("margin-inline-end", Long(P::MarginLeft)),
-        ("padding-inline", Short(S::PaddingInlineRtl)),
-        ("padding-inline-start", Long(P::PaddingRight)),
-        ("padding-inline-end", Long(P::PaddingLeft)),
-        ("inset-inline", Short(S::InsetInlineRtl)),
-        ("inset-inline-start", Long(P::Right)),
-        ("inset-inline-end", Long(P::Left)),
-        ("border-inline-width", Short(S::BorderInlineWidthRtl)),
-        ("border-inline-style", Short(S::BorderInlineStyleRtl)),
-        ("border-inline-color", Short(S::BorderInlineColorRtl)),
-        ("border-inline-start", Short(S::BorderRight)),
-        ("border-inline-end", Short(S::BorderLeft)),
-        ("border-inline-start-width", Long(P::BorderRightWidth)),
-        ("border-inline-end-width", Long(P::BorderLeftWidth)),
-        ("border-inline-start-style", Long(P::BorderRightStyle)),
-        ("border-inline-end-style", Long(P::BorderLeftStyle)),
-        ("border-inline-start-color", Long(P::BorderRightColor)),
-        ("border-inline-end-color", Long(P::BorderLeftColor)),
-        ("border-start-start-radius", Long(P::BorderTopRightRadius)),
-        ("border-start-end-radius", Long(P::BorderTopLeftRadius)),
-        ("border-end-end-radius", Long(P::BorderBottomLeftRadius)),
-        ("border-end-start-radius", Long(P::BorderBottomRightRadius)),
-    ]
-};
+/// The other shorthands whose name says a side of the text, not of the box.
+const LOGICAL_SHORTHANDS: &[&str] = &[
+    "margin-inline", "margin-block", "padding-inline", "padding-block", "inset-inline",
+    "inset-block", "border-inline", "border-block", "border-inline-width", "border-inline-style",
+    "border-inline-color", "border-block-width", "border-block-style", "border-block-color",
+    "border-inline-start", "border-inline-end", "border-block-start", "border-block-end",
+];
+
+/// How text runs on an element: what decides which sides its logical
+/// properties set.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Flow {
+    pub mode: WritingMode,
+    pub direction: Direction,
+}
+
+impl Flow {
+    /// The property to set for one that is written for horizontal text from
+    /// left to right.
+    pub fn physical(self, id: PropertyId) -> PropertyId {
+        use WritingMode::*;
+        let rtl = self.direction == Direction::Rtl;
+        if self.mode == HorizontalTb && !rtl {
+            return id;
+        }
+        // The sides 0 to 3 are top, right, bottom and left.
+        let start = match self.mode {
+            HorizontalTb => 3,
+            VerticalRl | SidewaysRl | VerticalLr => 0,
+            SidewaysLr => 2,
+        };
+        let inline = if rtl { (start + 2) % 4 } else { start };
+        let block = match self.mode {
+            HorizontalTb => 0,
+            VerticalRl | SidewaysRl => 1,
+            VerticalLr | SidewaysLr => 3,
+        };
+        let side = |s: usize| match s {
+            0 => block,
+            1 => (inline + 2) % 4,
+            2 => (block + 2) % 4,
+            _ => inline,
+        };
+        if let Some((g, s)) = place(SIDES, id) {
+            return SIDES[g][side(s)];
+        }
+        if let Some((g, s)) = place(CORNERS, id) {
+            // A corner is where the side with its number begins, clockwise.
+            let (a, b) = match s {
+                0 => (block, inline),
+                1 => (block, side(1)),
+                2 => (side(2), side(1)),
+                _ => (side(2), inline),
+            };
+            let corner = match (a.min(b), a.max(b)) {
+                (0, 3) => 0,
+                (0, _) => 1,
+                (1, _) => 2,
+                _ => 3,
+            };
+            return CORNERS[g][corner];
+        }
+        match place(AXES, id) {
+            Some((g, s)) if self.mode != HorizontalTb => AXES[g][1 - s],
+            _ => id,
+        }
+    }
+}
+
+fn place<const N: usize>(groups: &[[PropertyId; N]], id: PropertyId) -> Option<(usize, usize)> {
+    let find = |(g, ids): (usize, &[PropertyId; N])| Some((g, ids.iter().position(|&i| i == id)?));
+    groups.iter().enumerate().find_map(find)
+}
+
+const SIDES: &[[PropertyId; 4]] = &[
+    [P::MarginTop, P::MarginRight, P::MarginBottom, P::MarginLeft],
+    [P::PaddingTop, P::PaddingRight, P::PaddingBottom, P::PaddingLeft],
+    [P::Top, P::Right, P::Bottom, P::Left],
+    [P::BorderTopWidth, P::BorderRightWidth, P::BorderBottomWidth, P::BorderLeftWidth],
+    [P::BorderTopStyle, P::BorderRightStyle, P::BorderBottomStyle, P::BorderLeftStyle],
+    [P::BorderTopColor, P::BorderRightColor, P::BorderBottomColor, P::BorderLeftColor],
+];
+const CORNERS: &[[PropertyId; 4]] = &[[
+    P::BorderTopLeftRadius,
+    P::BorderTopRightRadius,
+    P::BorderBottomRightRadius,
+    P::BorderBottomLeftRadius,
+]];
+const AXES: &[[PropertyId; 2]] = &[
+    [P::Width, P::Height],
+    [P::MinWidth, P::MinHeight],
+    [P::MaxWidth, P::MaxHeight],
+    [P::OverflowX, P::OverflowY],
+    [P::ContainIntrinsicWidth, P::ContainIntrinsicHeight],
+];
+
+impl Value {
+    /// The same value for another property of the same kind.
+    pub(crate) fn moved(self, to: PropertyId) -> Value {
+        macro_rules! kinds {
+            ($($($id:ident)|+;)*) => {
+                match self {
+                    $($(Value::$id(v))|+ => match to {
+                        $(P::$id => Value::$id(v),)+
+                        _ => unreachable!("a property of another kind"),
+                    },)*
+                    v => v,
+                }
+            };
+        }
+        if self.id() == to {
+            return self;
+        }
+        kinds! {
+            MarginTop | MarginRight | MarginBottom | MarginLeft;
+            PaddingTop | PaddingRight | PaddingBottom | PaddingLeft;
+            Top | Right | Bottom | Left;
+            BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth;
+            BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle;
+            BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor;
+            BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius;
+            Width | Height;
+            MinWidth | MinHeight;
+            MaxWidth | MaxHeight;
+            OverflowX | OverflowY;
+            ContainIntrinsicWidth | ContainIntrinsicHeight;
+        }
+    }
+}
 
 /// Longhands that also exist with a `-webkit-` prefix.
 const PREFIXED: &[PropertyId] = &[
@@ -249,7 +348,12 @@ const PREFIXED: &[PropertyId] = &[
 impl Property {
     /// Looks a name up, ASCII case-insensitively.
     pub fn from_name(name: &str) -> Option<Property> {
-        static TABLE: OnceLock<HashMap<String, Property>> = OnceLock::new();
+        Property::look_up(name).map(|p| p.0)
+    }
+
+    /// Also tells whether it is a logical property, see [`Flow`].
+    pub fn look_up(name: &str) -> Option<(Property, bool)> {
+        static TABLE: OnceLock<HashMap<String, (Property, bool)>> = OnceLock::new();
         let table = TABLE.get_or_init(|| {
             // The value of the exception is only valid in the built-in sheet.
             let long = P::ALL
@@ -271,10 +375,13 @@ impl Property {
             t.extend(
                 Shorthand::NAMES
                     .iter()
-                    .filter(|(n, _)| !n.starts_with("-lean-"))
                     .map(|&(n, s)| (n.to_owned(), Property::Short(s))),
             );
-            t
+            let logical = |n: String, p| {
+                let logical = Property::is_logical(&n);
+                (n, (p, logical))
+            };
+            t.into_iter().map(|(n, p)| logical(n, p)).collect()
         });
         match table.get(name) {
             Some(p) => Some(*p),
@@ -285,15 +392,14 @@ impl Property {
         }
     }
 
-    /// What a logical property means in right-to-left text, if that differs.
-    pub fn rtl_twin(name: &str) -> Option<Property> {
-        if !name.contains(['-']) {
-            return None;
-        }
-        RTL_TWINS
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|t| t.1)
+    /// Whether a name, in lower case, is that of a logical property.
+    fn is_logical(name: &str) -> bool {
+        // All names of these contain one of the words; that `ALIASES` maps
+        // them makes a logical name differ from those of the longhands.
+        let word = |w| name.split('-').any(|n| n == w);
+        LOGICAL_SHORTHANDS.contains(&name)
+            || ALIASES.iter().any(|a| a.0 == name)
+                && (word("inline") || word("block") || word("start") || word("end"))
     }
 
     /// The longhands this property sets.
@@ -417,12 +523,6 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
         }
         // One or two values.
         S::MarginInline
-        | S::MarginInlineRtl
-        | S::PaddingInlineRtl
-        | S::InsetInlineRtl
-        | S::BorderInlineWidthRtl
-        | S::BorderInlineStyleRtl
-        | S::BorderInlineColorRtl
         | S::MarginBlock
         | S::PaddingInline
         | S::PaddingBlock

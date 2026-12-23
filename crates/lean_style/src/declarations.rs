@@ -43,18 +43,21 @@ pub(crate) struct Late {
     pub property: Property,
     pub text: Box<str>,
     pub has_var: bool,
+    /// It is a logical property.
+    pub logical: bool,
     pub env: Rc<Env>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum Decl {
     Value(Value),
-    Wide(PropertyId, Wide),
+    /// The value of a logical property, under the name it has in horizontal
+    /// text from left to right. See [`crate::shorthands::Flow`].
+    Logical(Value),
+    /// With whether the property is a logical one.
+    Wide(PropertyId, Wide, bool),
     Late(PropertyId, Rc<Late>),
     Custom(Rc<(Box<str>, CustomValue)>),
-    /// A logical property: what it means in left-to-right and in
-    /// right-to-left text.
-    Flow(Rc<(Decl, Decl)>),
 }
 
 /// The declarations of one rule or `style` attribute.
@@ -154,60 +157,16 @@ impl BlockBuilder {
             return false;
         };
         let custom = name.starts_with("--");
-        let property = Property::from_name(name);
-        if let Some(rtl) = property.and_then(|_| Property::rtl_twin(name)) {
-            return self.add_flow(property, rtl, text, important);
-        }
+        let (property, logical) = match Property::look_up(name) {
+            Some((p, logical)) => (Some(p), logical),
+            None => (None, false),
+        };
         if property.is_none() && !custom {
             // Only in sheets: a drawing has its own attributes at hand.
             let paint = paint_property(name).filter(|_| self.collect_dropped && !text.is_empty());
-            return paint.is_some_and(|p| self.add_property(None, p, text, important));
+            return paint.is_some_and(|p| self.add_property(None, p, text, important, false));
         }
-        self.add_property(property, name, text, important)
-    }
-
-    /// Adds a property whose sides depend on the direction.
-    fn add_flow(
-        &mut self,
-        ltr: Option<Property>,
-        rtl: Property,
-        text: &str,
-        important: bool,
-    ) -> bool {
-        let list = |b: &mut Self| match important {
-            true => b.important.len(),
-            false => b.normal.len(),
-        };
-        let start = list(self);
-        if !self.add_property(ltr, "", text, important) {
-            return false;
-        }
-        let middle = list(self);
-        if !self.add_property(Some(rtl), "", text, important) {
-            return false;
-        }
-        let out = match important {
-            true => &mut self.important,
-            false => &mut self.normal,
-        };
-        let second = out.split_off(middle);
-        let first = out.split_off(start);
-        // `margin-inline: 0` and the like mean the same either way.
-        let value = |d: &Decl| match d {
-            Decl::Value(v) => Some(v.clone()),
-            _ => None,
-        };
-        let same = |d: &Decl| match value(d) {
-            Some(v) => second.iter().any(|o| value(o).as_ref() == Some(&v)),
-            None => false,
-        };
-        if first.iter().all(same) {
-            out.extend(first);
-        } else {
-            let pairs = first.into_iter().zip(second);
-            out.extend(pairs.map(|p| Decl::Flow(Rc::new(p))));
-        }
-        true
+        self.add_property(property, name, text, important, logical)
     }
 
     fn add_property(
@@ -216,6 +175,7 @@ impl BlockBuilder {
         name: &str,
         text: &str,
         important: bool,
+        logical: bool,
     ) -> bool {
         let out = if important {
             &mut self.important
@@ -239,7 +199,7 @@ impl BlockBuilder {
             return false;
         }
         if let Some(w) = wide {
-            property.for_each_longhand(|id| out.push(Decl::Wide(id, w)));
+            property.for_each_longhand(|id| out.push(Decl::Wide(id, w, logical)));
             return true;
         }
         let has_var = has_substitution(text);
@@ -250,7 +210,10 @@ impl BlockBuilder {
                 return false;
             }
             if !cx.dependent.get() {
-                out.extend(self.values.drain(..).map(Decl::Value));
+                out.extend(self.values.drain(..).map(match logical {
+                    true => Decl::Logical,
+                    false => Decl::Value,
+                }));
                 return true;
             }
         }
@@ -258,6 +221,7 @@ impl BlockBuilder {
             property,
             text: text.into(),
             has_var,
+            logical,
             env: self.env.clone(),
         });
         property.for_each_longhand(|id| out.push(Decl::Late(id, late.clone())));

@@ -15,22 +15,22 @@ listing, main, p, plaintext, pre, search, xmp, article, aside, h1, h2, h3, h4, h
 section, dir, dd, dl, dt, menu, ol, ul, details, summary, fieldset, optgroup, option, frameset, frame { display: block }
 slot { display: contents }
 
-blockquote, figure, listing, p, plaintext, pre, xmp { margin-top: 1em; margin-bottom: 1em }
-blockquote, figure { margin-left: 40px; margin-right: 40px }
+blockquote, figure, listing, p, plaintext, pre, xmp { margin-block: 1em }
+blockquote, figure { margin-inline: 40px }
 address { font-style: italic }
 listing, plaintext, pre, xmp { font-family: monospace; white-space: pre }
 center { text-align: -webkit-center }
 
-h1 { font-size: 2em; margin-top: .67em; margin-bottom: .67em; font-weight: bold }
-h2 { font-size: 1.5em; margin-top: .83em; margin-bottom: .83em; font-weight: bold }
-h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; font-weight: bold }
-h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-weight: bold }
-h5 { font-size: .83em; margin-top: 1.67em; margin-bottom: 1.67em; font-weight: bold }
-h6 { font-size: .67em; margin-top: 2.33em; margin-bottom: 2.33em; font-weight: bold }
+h1 { font-size: 2em; margin-block: .67em; font-weight: bold }
+h2 { font-size: 1.5em; margin-block: .83em; font-weight: bold }
+h3 { font-size: 1.17em; margin-block: 1em; font-weight: bold }
+h4 { margin-block: 1.33em; font-weight: bold }
+h5 { font-size: .83em; margin-block: 1.67em; font-weight: bold }
+h6 { font-size: .67em; margin-block: 2.33em; font-weight: bold }
 
-dir, dl, menu, ol, ul { margin-top: 1em; margin-bottom: 1em }
+dir, dl, menu, ol, ul { margin-block: 1em }
 :is(dir, dl, menu, ol, ul) dir, :is(dir, dl, menu, ol, ul) dl, :is(dir, dl, menu, ol, ul) menu,
-:is(dir, dl, menu, ol, ul) ol, :is(dir, dl, menu, ol, ul) ul { margin-top: 0; margin-bottom: 0 }
+:is(dir, dl, menu, ol, ul) ol, :is(dir, dl, menu, ol, ul) ul { margin-block: 0 }
 dd { margin-inline-start: 40px }
 dir, menu, ol, ul { padding-inline-start: 40px }
 ol { list-style-type: decimal }
@@ -73,9 +73,9 @@ q::before { content: open-quote }
 q::after { content: close-quote }
 rt { font-size: 50%; text-align: start }
 
-hr { color: gray; border: 1px inset #eee; margin: .5em auto; overflow: hidden }
-fieldset { margin-left: 2px; margin-right: 2px; border: 1px solid #c4c8ce; padding: .35em .75em .625em; min-width: min-content }
-legend { padding-left: 2px; padding-right: 2px }
+hr { color: gray; border: 1px inset #eee; margin-block: .5em; margin-inline: auto; overflow: hidden }
+fieldset { margin-inline: 2px; border: 1px solid #c4c8ce; padding-block: .35em .625em; padding-inline: .75em; min-inline-size: min-content }
+legend { padding-inline: 2px }
 img, video, canvas, svg, iframe, embed, object { display: inline }
 iframe { border: 1px solid #c4c8ce }
 video { object-fit: contain }

@@ -12,7 +12,7 @@ use crate::parse::{is_monospace, zero_advance, Cx};
 use crate::properties::*;
 use crate::rules::Origin;
 use crate::scope::OWN_CONTEXT;
-use crate::shorthands::{parse_property, Property, Shorthand};
+use crate::shorthands::{parse_property, Flow, Property, Shorthand};
 use crate::values::*;
 use crate::vars::{self, CustomProperties, Names};
 use PropertyId as P;
@@ -106,17 +106,28 @@ impl Styler {
             }
         });
 
-        // The direction decides which sides logical properties set. It nearly
-        // always is the parent's, so try that first.
-        let guess = parent_style.text.direction;
+        // How text runs decides which sides logical properties set. It nearly
+        // always is as in the parent, so try that first.
+        let guess = Flow {
+            mode: parent_style.text.writing_mode,
+            direction: parent_style.text.direction,
+        };
         let mut cascade = Cascade::new(self, &matched, guess);
-        if cascade.has_flow {
+        let turns = |id: P| cascade.winners[id as usize].is_some();
+        if turns(P::WritingMode) || cascade.has_flow && turns(P::Direction) {
             let vars = cascade.variables(parent_style);
             let mut resolver = Resolver::new(&cascade, parent_style, &vars, is_root);
-            let own = match resolver.settle(P::Direction) {
-                None | Some(Settled::Inherit) => guess,
-                Some(Settled::Value(Value::Direction(d))) => d,
-                Some(_) => Direction::Ltr,
+            let own = Flow {
+                direction: match resolver.settle(P::Direction) {
+                    None | Some(Settled::Inherit) => guess.direction,
+                    Some(Settled::Value(Value::Direction(d))) => d,
+                    Some(_) => Direction::Ltr,
+                },
+                mode: match resolver.settle(P::WritingMode) {
+                    None | Some(Settled::Inherit) => guess.mode,
+                    Some(Settled::Value(Value::WritingMode(m))) => m,
+                    Some(_) => WritingMode::HorizontalTb,
+                },
             };
             names.add_all(&cascade.names.get());
             if own != guess {
@@ -212,8 +223,8 @@ struct Cascade<'s> {
     styler: &'s Styler,
     matched: Vec<Matched<'s>>,
     /// What logical properties are resolved with.
-    direction: Direction,
-    /// A logical property depends on the direction.
+    flow: Flow,
+    /// There is a logical property.
     has_flow: bool,
     /// By property: which match won, and its declaration.
     winners: [Option<(Matched<'s>, &'s Decl)>; PROPERTY_COUNT],
@@ -224,31 +235,25 @@ struct Cascade<'s> {
     names: Cell<Names>,
 }
 
-fn decl_id(d: &Decl) -> Option<PropertyId> {
-    match d {
-        Decl::Value(v) => Some(v.id()),
-        Decl::Wide(id, _) | Decl::Late(id, _) => Some(*id),
-        Decl::Custom(_) | Decl::Flow(_) => None,
-    }
-}
-
-/// The declaration to use where a logical property has one per direction.
-fn directed(d: &Decl, direction: Direction) -> &Decl {
-    match d {
-        Decl::Flow(both) => match direction {
-            Direction::Ltr => &both.0,
-            Direction::Rtl => &both.1,
-        },
-        d => d,
-    }
+/// The property a declaration sets, and whether it depended on the flow.
+fn decl_id(d: &Decl, flow: Flow) -> Option<(PropertyId, bool)> {
+    let (id, logical) = match d {
+        Decl::Value(v) => return Some((v.id(), false)),
+        Decl::Logical(v) => (v.id(), true),
+        Decl::Wide(id, _, logical) => (*id, *logical),
+        Decl::Late(id, late) => (*id, late.logical),
+        Decl::Custom(_) => return None,
+    };
+    let id = if logical { flow.physical(id) } else { id };
+    Some((id, logical))
 }
 
 impl<'s> Cascade<'s> {
-    fn new(styler: &'s Styler, matched: &[Matched<'s>], direction: Direction) -> Self {
+    fn new(styler: &'s Styler, matched: &[Matched<'s>], flow: Flow) -> Self {
         let mut c = Cascade {
             styler,
             matched: matched.to_vec(),
-            direction,
+            flow,
             has_flow: false,
             winners: [None; PROPERTY_COUNT],
             touched: Vec::new(),
@@ -281,10 +286,9 @@ impl<'s> Cascade<'s> {
     fn take(&mut self, m: &Matched<'s>, decls: &'s [Decl]) {
         let mut custom = false;
         for d in decls {
-            self.has_flow |= matches!(d, Decl::Flow(_));
-            let d = directed(d, self.direction);
-            match decl_id(d) {
-                Some(id) => {
+            match decl_id(d, self.flow) {
+                Some((id, logical)) => {
+                    self.has_flow |= logical;
                     if self.winners[id as usize].replace((*m, d)).is_none() {
                         self.touched.push(id);
                     }
@@ -340,10 +344,8 @@ impl<'s> Cascade<'s> {
     ) -> Option<(Matched<'s>, &'s Decl)> {
         self.matched.iter().rev().filter(|m| keep(m)).find_map(|m| {
             let mut decls = m.block.normal().iter().rev();
-            let d = decls
-                .by_ref()
-                .map(|d| directed(d, self.direction))
-                .find(|d| decl_id(d) == Some(id))?;
+            let is_it = |d: &&Decl| decl_id(d, self.flow).is_some_and(|d| d.0 == id);
+            let d = decls.find(is_it)?;
             Some((*m, d))
         })
     }
@@ -380,7 +382,7 @@ impl<'s> Cascade<'s> {
         for (id, width, line) in sides {
             let unset = match self.winners[id as usize] {
                 None => true,
-                Some((_, Decl::Wide(_, w))) => *w != Wide::Inherit,
+                Some((_, Decl::Wide(_, w, _))) => *w != Wide::Inherit,
                 _ => false,
             };
             // Whole device pixels, but at least one.
@@ -454,6 +456,7 @@ impl<'c, 's> Resolver<'c, 's> {
             medium,
             dark: styler.dark,
             body_color: styler.body_color,
+            vertical: cascade.flow.mode != WritingMode::HorizontalTb,
             ..Cx::probe(&styler.attr_env, &parent.text)
         };
         Resolver {
@@ -493,18 +496,19 @@ impl<'c, 's> Resolver<'c, 's> {
             let (m, decl) = winner;
             let wide = match decl {
                 Decl::Value(v) => return Some(Settled::Value(v.clone())),
-                Decl::Wide(_, w) => *w,
-                Decl::Late(_, late) => match self.parse_late(late) {
+                Decl::Logical(v) => return Some(Settled::Value(v.clone().moved(id))),
+                Decl::Wide(_, w, _) => *w,
+                Decl::Late(own, late) => match self.parse_late(late) {
                     LateResult::Values(v) => {
-                        return Some(match v.iter().find(|v| v.id() == id) {
-                            Some(v) => Settled::Value(v.clone()),
+                        return Some(match v.iter().find(|v| v.id() == *own) {
+                            Some(v) => Settled::Value(v.clone().moved(id)),
                             None => unset,
                         })
                     }
                     LateResult::Wide(w) => *w,
                     LateResult::Invalid => return Some(unset),
                 },
-                Decl::Custom(_) | Decl::Flow(_) => return None,
+                Decl::Custom(_) => return None,
             };
             let next = match wide {
                 Wide::Initial => return Some(Settled::Initial),
@@ -620,6 +624,8 @@ fn adjust(s: &mut ComputedStyle, is_root: bool, parent: &ComputedStyle) {
         // The root cannot be removed from the box tree by `contents`.
         Display::Contents if is_root => Display::Block,
         d if blockify => d.blockified(),
+        // Lines of another kind need a box of their own.
+        Display::Inline if s.text.writing_mode != parent.text.writing_mode => Display::InlineBlock,
         d => d,
     };
     if display != l.display {
