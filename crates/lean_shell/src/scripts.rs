@@ -527,6 +527,8 @@ pub(crate) struct DriverInput {
     pub host: Box<dyn JsHost>,
     /// The engine of the document around it, if it has the same origin.
     pub around: Option<Js>,
+    /// That has the document already, and `document` is not used.
+    pub adopts: bool,
     /// What runs before the scripts of the document.
     pub hooks: Vec<Hook>,
 }
@@ -547,7 +549,7 @@ pub(crate) fn run_scripts(
     let host = ShellHost::new(services.clone(), clock, cx.clone(), console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
     let host = Box::new(host);
-    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host, around: None, hooks: Vec::new() })?;
+    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host, around: None, adopts: false, hooks: Vec::new() })?;
     d.page();
     d.finish(max_depth)
 }
@@ -595,7 +597,7 @@ impl Driver {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
     fn start(input: DriverInput) -> Result<Driver, Box<Failed>> {
-        let DriverInput { document, mut loading, page_url, opts, services, clock, host, around, mut hooks } = input;
+        let DriverInput { document, mut loading, page_url, opts, services, clock, host, around, adopts, mut hooks } = input;
         let security = services.borrow().page.security.clone();
         let vp = opts.viewport;
         let config = JsConfig {
@@ -623,7 +625,10 @@ impl Driver {
         // As a document in another one has the origin of that.
         let inner = base_url.is_some();
         let windows = || Windows::new(seat.group.clone(), seat.me);
-        let made = if let Some(js) = around {
+        let made = if let Some(js) = around.as_ref().filter(|_| adopts) {
+            let frame = js.page(|rt| js.windows().borrow_mut().adopt(rt, seat.me, host));
+            frame.map(|f| js.of(f)).map_err(|why| Box::new((why, Document::new())))
+        } else if let Some(js) = around {
             let init = FrameInit {
                 // Which the caller has compared.
                 origin: FrameOrigin::Parent,
@@ -683,7 +688,8 @@ impl Driver {
         let mut d = Driver {
             observed: 0,
             guest: is_guest,
-            seen: js.ran(),
+            // What others have done to it is news.
+            seen: if adopts { u64::MAX } else { js.ran() },
             hooks: Vec::new(),
             js,
             clock,

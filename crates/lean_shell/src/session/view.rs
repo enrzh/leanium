@@ -751,6 +751,10 @@ impl JsHost for LiveHost {
         self.shell.databases()
     }
 
+    fn empty_frame_inserted(&mut self, view: &DomView, element: NodeId) -> bool {
+        self.shell.empty_frame_inserted(view, element)
+    }
+
     fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
         self.shell.open_frame(view, element)
     }

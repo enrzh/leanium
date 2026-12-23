@@ -445,7 +445,7 @@ fn nothing_goes_on_after_a_frame_has_left() {
         const again = () => fetch('/data').then(() => { parent.fetched = (parent.fetched ?? 0) + 1; again() }); again();
         const w = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(1), 1)'])));
         w.onmessage = () => { parent.worked = (parent.worked ?? 0) + 1 };
-        const channel = new BroadcastChannel('c'); channel.onmessage = () => parent.heard.push('still there');
+        const channel = new BroadcastChannel('c'); channel.onmessage = () => parent.note('still there');
         parent.old = { set: (f) => setTimeout(f, 1), doc: document };
         </script>";
     let top = "<iframe id=f src=/busy></iframe><script>var ticks, framed, fetched, worked, old</script>";
@@ -517,4 +517,72 @@ fn script_can_measure_an_empty_frame() {
         d.body.style.margin = 0; d.body.append(e); const r = e.getBoundingClientRect();
         [r.left, r.width, e.offsetHeight, f.contentWindow.getComputedStyle(e).marginLeft, f.contentWindow.innerWidth].join() }";
     visit(top, vec![], |p, _| assert_eq!(p.eval(measure), "10,180,30,10px,200"));
+}
+
+/// An empty frame that script fills is a document like others: it is seen, has
+/// pictures, scripts, style sheets and forms, and takes input.
+#[test]
+fn a_frame_that_script_fills_is_a_document() {
+    let fill = "<iframe id=f width=200 height=100 onload='heard.push(\"load\")'></iframe><script>
+        window.note = (t) => heard.push(t); const inside = `<link rel=stylesheet href=/css><body><img src=/pic width=9 height=9><script src=/js></` + `script>
+            <input id=i style='position:absolute;left:10px;top:40px;width:100px' oninput='parent.note(\"value \" + value)'>
+            <form action=/sent target=_self><button id=b style='position:absolute;left:150px;top:0;width:40px;height:30px'>b</button></form>`;";
+    let write = "f.contentDocument.write(inside); f.contentDocument.close();";
+    // Scripts that come with `innerHTML` do not run.
+    let append = "f.contentDocument.body.innerHTML = inside;
+        f.contentDocument.head.append(Object.assign(f.contentDocument.createElement('script'), { src: '/js' }));";
+    let routes = || -> Routes {
+        vec![
+            ("/css", "body{margin:0;background:lime}".into()),
+            ("/js", "parent.note('script ' + (document.defaultView === window))".into()),
+            ("/sent?", "<body style='background:blue'>".into()),
+        ]
+    };
+    for (how, loads) in [(write, 2), (append, 1)] {
+        let top = format!("{fill}{how}</script>");
+        // Style sheets need another type than this server gives.
+        let (p, hits) = shot(&format!("{fill}{how}f.contentDocument.body.style.background = 'red'</script>"), routes(), true);
+        assert_eq!((color(&p, 100, 80), color(&p, 250, 80)), (RED, WHITE), "{how}");
+        let asked = |hits: &Hits, path| hits.lock().unwrap().get(path).copied().unwrap_or(0);
+        assert_eq!(["/pic", "/js", "/css"].map(|path| asked(&hits, path)), [1; 3], "{how}");
+        visit(&top, routes(), |p, hits| {
+            p.wait("the script", |p| p.eval("heard.join()").contains("script true"));
+            p.wait("the picture", |_| asked(hits, "/pic") == 1);
+            for _ in 0..20 {
+                p.run();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(p.eval("heard.filter(h => h === 'load').length"), loads.to_string(), "{how}");
+            assert_eq!((asked(hits, "/js"), asked(hits, "/css")), (1, 1));
+            p.eval("f.contentDocument.body.style.background = 'red', 0");
+            p.turns(100, 80, RED);
+            p.click(20.0, 50.0);
+            p.key(Key::Text("x".into()));
+            p.hears("value x");
+            p.click(160.0, 10.0);
+            p.turns(100, 80, BLUE);
+            p.hears("load");
+            assert!(!p.1.iter().any(|u| matches!(u, Update::Navigate { .. })));
+            // Another one, and it is gone again while it is filled.
+            p.eval("{ const g = document.createElement('iframe'); document.body.append(g); g.contentDocument.body.innerHTML = '<img src=/late>'; g.contentWindow.setTimeout(() => g.remove(), 30) } 0");
+            for _ in 0..30 {
+                p.run();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(p.eval("frames.length"), "1");
+        });
+    }
+}
+
+/// `load` of an empty frame comes at once.
+#[test]
+fn an_empty_frame_is_loaded_when_it_is_inserted() {
+    visit("<p>", Vec::new(), |p, _| {
+        let js = "{ const g = document.createElement('iframe'); g.onload = () => heard.push('now'); document.body.append(g); heard.push('then') } heard.join()";
+        assert_eq!(p.eval(js), "now,then");
+        for _ in 0..10 {
+            p.run();
+        }
+        assert_eq!(p.eval("heard.join()"), "now,then");
+    });
 }

@@ -1,19 +1,23 @@
 //! An empty document (`about:blank`) that script of the page around it fills.
-//! It has no session of its own, but script can measure what is in it.
+//! It has no session of its own at first, but script can measure what is in it.
+//! Once there is something, it gets one: see [`Frames::adopt`](super::Frames::adopt).
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use lean_dom::NodeId;
+use lean_dom::{Document, NodeId};
 use lean_js::{
     CanvasFont, CanvasTextMetrics, ClipArea, ContentCheck, DomView, ElementLayout, FrameInit, FrameOrigin, JsHost, LogLevel,
     NavigationRequest, ScrollBehavior, ScrollBox, ScrollIntoView,
 };
 use lean_style::StyleContext;
 
+use super::relay::Relay;
 use super::windows::Desk;
 use super::Whom;
 use crate::script_host::{Services, ShellHost};
+use crate::security::PageSecurity;
 
 /// Pixels of its pictures; nobody loads any.
 const DECODED: usize = 1 << 20;
@@ -32,6 +36,19 @@ pub(crate) struct Blank {
     shell: Option<ShellHost>,
     desk: Rc<RefCell<Desk>>,
     me: Whom,
+    /// What the session gets that will follow. `None` without an origin.
+    legacy: Option<Rc<RefCell<Legacy>>>,
+}
+
+/// Forms with the buttons that submit them.
+pub(crate) type Forms = Vec<(NodeId, Option<NodeId>)>;
+
+/// What an empty document leaves to its session.
+pub(super) struct Legacy {
+    /// Its policies, with those that script has written into it.
+    pub page: Arc<PageSecurity>,
+    /// The forms that script has submitted.
+    pub forms: Forms,
 }
 
 impl Blank {
@@ -50,7 +67,13 @@ impl Blank {
 pub(crate) fn blank(origin: Option<Origin>, desk: Rc<RefCell<Desk>>, me: Whom) -> FrameInit {
     let viewport = origin.as_ref().map(|o| (o.cx.viewport.0 as u32, o.cx.viewport.1 as u32));
     let page = origin.as_ref().map(|o| o.page.security.clone());
-    let host = Blank { origin, shell: None, desk, me };
+    let legacy = page.as_ref().map(|page| Rc::new(RefCell::new(Legacy { page: page.clone(), forms: Forms::new() })));
+    let host: Box<dyn JsHost> = Box::new(Blank { origin, shell: None, desk: desk.clone(), me, legacy: legacy.clone() });
+    let host = Rc::new(RefCell::new(host));
+    if let Some(legacy) = legacy {
+        desk.borrow_mut().note_blank(me, &host, legacy);
+    }
+    let host = Relay(host);
     let document = lean_dom::parse_html(b"", None);
     let init = FrameInit { viewport, ..FrameInit::new(Box::new(host), document, "about:blank") };
     let Some(page) = page else { return init };
@@ -68,6 +91,16 @@ impl JsHost for Blank {
         true
     }
 
+    fn submit_form(&mut self, _: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+        let Some(legacy) = &self.legacy else { return true };
+        let forms = &mut legacy.borrow_mut().forms;
+        // Only the last one of a task counts anyway.
+        if forms.len() < 10 {
+            forms.push((form, submitter));
+        }
+        true
+    }
+
     fn styles_shadow_trees(&mut self) -> bool {
         self.origin.is_some() || self.shell.is_some()
     }
@@ -78,6 +111,22 @@ impl JsHost for Blank {
 
     fn allows(&mut self, check: &ContentCheck) -> bool {
         self.shell().is_some_and(|s| s.allows(check))
+    }
+
+    fn element_nonce(&mut self, node: NodeId, nonce: &str) {
+        if let Some(shell) = self.shell() {
+            shell.element_nonce(node, nonce);
+        }
+    }
+
+    fn meta_changed(&mut self, document: &Document) {
+        if let Some(shell) = self.shell() {
+            shell.meta_changed(document);
+            let page = shell.services.borrow().page.security.clone();
+            if let Some(legacy) = &self.legacy {
+                legacy.borrow_mut().page = page;
+            }
+        }
     }
 
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {

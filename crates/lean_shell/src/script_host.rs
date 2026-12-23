@@ -1258,6 +1258,12 @@ impl JsHost for ShellHost {
         Some(crate::databases::of(profile, &security.origin().to_string(), &security.cache_site()))
     }
 
+    fn empty_frame_inserted(&mut self, _: &DomView, element: NodeId) -> bool {
+        let frames = &mut self.services.borrow_mut().frames;
+        frames.stale = true;
+        frames.tell_empty(element)
+    }
+
     fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
         // Those of the shell show up with the next look at the document.
         self.services.borrow_mut().frames.stale = true;
