@@ -4,6 +4,8 @@
 //! the receiver before a callback runs, and the receiver's internal field
 //! gives the `NodeId` without a table lookup.
 
+use std::rc::Rc;
+
 use lean_dom::{atoms, DomError, Namespace, NodeId, NodeKind};
 
 use crate::collect::maybe_collect;
@@ -22,7 +24,7 @@ use crate::quick;
 use crate::scripts::settle;
 use crate::shadow;
 use crate::snapshot;
-use crate::selector::{Lookup, SelectorList};
+use crate::selector::{Lookup, Place, SelectorList};
 use crate::state::State;
 use crate::strings::{js_name, js_str, to_js_string, to_text, with_str, VALID_NAMES};
 use crate::web;
@@ -1820,7 +1822,11 @@ fn with_selector<R>(
             ..
         } = state;
         with_str(scope, source, |s| selectors.get(s, doc, &index.custom, live))
-            .map(|list| f(state, &list))
+            .map(|list| {
+                let versions = (state.index.tree_version, state.version);
+                state.memo.begin(versions.0, versions.1, list.volatile);
+                f(state, &list)
+            })
     };
     match result {
         Ok(r) => Some(r),
@@ -1832,12 +1838,21 @@ fn with_selector<R>(
 }
 
 /// The first or all elements below `root` that match.
-fn select(
-    state: &mut State,
-    list: &SelectorList,
-    root: NodeId,
-    all: bool,
-) -> Vec<NodeId> {
+fn select(state: &mut State, list: &SelectorList, root: NodeId, all: bool) -> Rc<[NodeId]> {
+    if let Some(found) = state.memo.found(list.number, root).filter(|_| all) {
+        return found;
+    }
+    if list.asked.get() == Some(root) {
+        // Script asks this repeatedly. For names there are lists that follow
+        // the changes in between.
+        if let Some((kind, name)) = list.as_name() {
+            let name = state.doc.atom_str(name).to_owned();
+            let arg = Collections::arg(&mut state.collections, &mut state.doc, &name);
+            return collections::with_nodes(state, Key { root, kind, arg }, |n| {
+                if all { n } else { &n[..n.len().min(1)] }.into()
+            });
+        }
+    }
     let mut found = Vec::new();
     let known = list.has_id() && state.indexes_ids_of(root);
     let ids = |id| match state.index.known_id(id).filter(|_| known) {
@@ -1845,10 +1860,17 @@ fn select(
         Some(None) => Lookup::Nobody,
         Some(Some(only)) => Lookup::Only(only),
     };
-    list.search(&state.doc, root, ids, |n| {
+    list.search(&state.doc, &state.memo, root, ids, |n| {
         found.push(n);
         all
     });
+    let found: Rc<[NodeId]> = found.into();
+    if all || found.is_empty() {
+        if all && !list.volatile && list.asked.get() == Some(root) {
+            state.memo.keep_found(list.number, root, &found);
+        }
+        list.asked.set(Some(root));
+    }
     found
 }
 
@@ -1856,7 +1878,7 @@ fn query_selector(scope: Scope, args: Args, mut rv: Ret) {
     let Some(root) = this(&args) else { return };
     let found = with_selector(scope, &args, |state, list| match list.as_id() {
         Some(id) if root == state.doc.root() => state.element_by_id(id),
-        _ => select(state, list, root, false).pop(),
+        _ => select(state, list, root, false).first().copied(),
     });
     if let Some(found) = found {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
@@ -1895,7 +1917,12 @@ fn query_selector_all(scope: Scope, args: Args, mut rv: Ret) {
 fn matches(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     if let Some(hit) = with_selector(scope, &args, |state, list| {
-        list.matches(&state.doc, node, node)
+        let place = Place {
+            doc: &state.doc,
+            scope: node,
+            memo: &state.memo,
+        };
+        list.matches(&place, node)
     }) {
         rv.set_bool(hit);
     }
@@ -1905,10 +1932,13 @@ fn closest(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = this(&args) else { return };
     let found = with_selector(scope, &args, |state, list| {
         let doc = &state.doc;
-        let found = std::iter::once(node)
-            .chain(doc.ancestors(node))
-            .find(|&n| doc.is_element(n) && list.matches(doc, n, node));
-        found
+        let place = Place {
+            doc,
+            scope: node,
+            memo: &state.memo,
+        };
+        let mut around = std::iter::once(node).chain(doc.ancestors(node));
+        around.find(|&n| doc.is_element(n) && list.matches(&place, n))
     });
     if let Some(found) = found {
         let state = &mut *ffi::shared(scope).state.borrow_mut();

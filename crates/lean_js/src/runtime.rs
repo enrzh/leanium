@@ -1488,6 +1488,7 @@ impl JsRuntime {
                 let state = &mut *ffi::shared(scope).state.borrow_mut();
                 state.log.reset();
                 state.selectors.clear();
+                state.memo.clear();
                 state.strings.clear(scope);
                 state.collections.drop_caches(scope);
                 state.scratch = Vec::new();
@@ -1515,6 +1516,7 @@ impl JsRuntime {
             wrapper_table += state.wrappers.bytes()
                 + state.index.bytes()
                 + state.collections.bytes()
+                + state.memo.bytes()
                 + state.log.heap_bytes()
                 + state.layout.bytes();
         }
@@ -1551,6 +1553,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     }
     state.collections.clear(scope);
     state.selectors.clear();
+    state.memo.clear();
     state.strings.clear(scope);
     state.index.invalidate();
     state.mutations = Mutations::default();

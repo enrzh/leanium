@@ -91,6 +91,7 @@ mod layout;
 mod limits;
 mod markup;
 mod media;
+mod memo;
 mod messages;
 mod modules;
 mod mutation;

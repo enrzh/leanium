@@ -331,7 +331,11 @@ pub(crate) fn run_one(scope: &mut v8::PinScope) -> bool {
         return false;
     }
     let now = now(scope);
-    shared.state.borrow_mut().created = 0;
+    {
+        let state = &mut *shared.state.borrow_mut();
+        state.created = 0;
+        state.memo.rest();
+    }
     if shared.modules.borrow().dynamic_ready {
         crate::modules::settle_dynamic(scope);
         checkpoint(scope);

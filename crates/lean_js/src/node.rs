@@ -374,12 +374,14 @@ impl State {
         let old_parent = self.doc.parent(child);
         let old_siblings = (self.doc.prev_sibling(child), self.doc.next_sibling(child));
         self.doc.insert_before(parent, child, reference)?;
-        if !fragment {
-            let before = self.index.tree_version;
-            self.collections
-                .child_moved(&self.doc, before, child, old_parent, Some(parent));
+        if fragment {
+            // From the end, so that each finds its next sibling in the lists.
+            for &n in moved.iter().rev() {
+                self.child_moved(n, Some(child), Some(parent));
+            }
+        } else {
+            self.child_moved(child, old_parent, Some(parent));
         }
-        self.index.tree_version += 1;
         if self.observers.active() {
             let nodes = if fragment { moved.clone() } else { vec![child] };
             if let Some(old) = old_parent {
@@ -403,6 +405,15 @@ impl State {
             self.inserted(old_parent, parent, child);
         }
         Ok(())
+    }
+
+    /// Keeps what is known about lists of nodes in step.
+    fn child_moved(&mut self, child: NodeId, from: Option<NodeId>, to: Option<NodeId>) {
+        let before = self.index.tree_version;
+        self.collections
+            .child_moved(&self.doc, before, child, from, to);
+        self.memo.child_moved(&self.doc, before, child, from, to);
+        self.index.tree_version += 1;
     }
 
     /// Bookkeeping after `child` moved from `old` to `parent`.
@@ -467,10 +478,7 @@ impl State {
         }
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
-        let before = self.index.tree_version;
-        self.collections
-            .child_moved(&self.doc, before, child, Some(parent), None);
-        self.index.tree_version += 1;
+        self.child_moved(child, Some(parent), None);
         self.record(MutationRecord::ChildRemoved { parent, child });
         if self.index.bit(child) {
             self.index
@@ -523,6 +531,8 @@ impl State {
 
     /// Forgets all about nodes that are about to go.
     pub fn let_go(&mut self, nodes: &[NodeId]) {
+        self.collections.freed(nodes);
+        self.memo.freed(nodes);
         for &node in nodes {
             self.record(MutationRecord::Freed { node });
             if let Some(parsing) = &mut self.parsing {
@@ -651,8 +661,9 @@ impl State {
         self.index.ensure(&self.doc, &mut self.wrappers);
         let old_id = self.doc.id(el);
         self.before_attribute(el, name);
+        let lists = self.lists_with(el, name);
         self.doc.set_attr_ns(el, Namespace::None, name, value)?;
-        self.attribute_changed(el, name, old_id);
+        self.attribute_changed(el, name, old_id, lists);
         Ok(())
     }
 
@@ -663,8 +674,9 @@ impl State {
             return Ok(());
         }
         self.before_attribute(el, name);
+        let lists = self.lists_with(el, name);
         if self.doc.remove_attr_ns(el, Namespace::None, name)? {
-            self.attribute_changed(el, name, old_id);
+            self.attribute_changed(el, name, old_id, lists);
         }
         Ok(())
     }
@@ -701,8 +713,20 @@ impl State {
         self.observers.attribute(&self.doc, el, name, old);
     }
 
-    fn attribute_changed(&mut self, el: NodeId, name: Atom, old_id: Option<Atom>) {
+    /// Which collections by class name an element is in, before its attribute
+    /// changes.
+    fn lists_with(&self, el: NodeId, name: Atom) -> u32 {
         if name == atoms::CLASS {
+            self.collections.with_class(&self.doc, el)
+        } else {
+            0
+        }
+    }
+
+    fn attribute_changed(&mut self, el: NodeId, name: Atom, old_id: Option<Atom>, lists: u32) {
+        if name == atoms::CLASS {
+            let before = self.index.class_version;
+            self.collections.class_changed(&self.doc, before, el, lists);
             self.index.class_version += 1;
         } else if name == atoms::ID && self.index.bit(el) && !in_shadow_tree(&self.doc, el) {
             if let Some(old) = old_id {

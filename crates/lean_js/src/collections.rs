@@ -6,7 +6,9 @@
 //! loops cost O(1) per access. Static lists (`querySelectorAll`) own their ids
 //! and create wrappers only for the entries script looks at.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::fastmap::FastMap;
 
@@ -14,6 +16,7 @@ use lean_dom::{Atom, Document, NodeId};
 
 use crate::ffi::{self, Slot};
 use crate::node::TreeIndex;
+use crate::selector;
 use crate::state::State;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,19 +81,274 @@ impl Key {
     }
 }
 
+/// The ids of a list. Taking the first ones out costs nothing, which loops of
+/// the kind `while (list.length) list[0].remove()` count on.
+#[derive(Default)]
+struct Ids {
+    all: Vec<NodeId>,
+    skip: usize,
+}
+
+impl std::ops::Deref for Ids {
+    type Target = [NodeId];
+    #[inline]
+    fn deref(&self) -> &[NodeId] {
+        &self.all[self.skip..]
+    }
+}
+
+impl Ids {
+    fn new(all: Vec<NodeId>) -> Ids {
+        Ids { all, skip: 0 }
+    }
+
+    /// Where a node is, looking at the ends first.
+    fn place(&self, node: NodeId) -> Option<usize> {
+        match self.last() {
+            Some(&last) if last == node => Some(self.len() - 1),
+            _ => position(self, node),
+        }
+    }
+
+    fn remove(&mut self, at: usize, count: usize) {
+        if at == 0 {
+            self.skip += count;
+        } else {
+            let at = self.skip + at;
+            self.all.drain(at..at + count);
+        }
+    }
+
+    fn insert(&mut self, at: usize, new: &[NodeId]) {
+        if at == self.len() {
+            self.all.extend_from_slice(new);
+        } else if self.skip >= new.len() && at == 0 {
+            self.skip -= new.len();
+            self.all[self.skip..self.skip + new.len()].copy_from_slice(new);
+        } else {
+            let at = self.skip + at;
+            self.all.splice(at..at, new.iter().copied());
+        }
+    }
+}
+
+/// What a collection by name is about.
+enum Wanted {
+    /// The name as written, and lowercased for HTML elements.
+    Tag(Atom, Option<Atom>),
+    Everything,
+    Classes(Box<[Atom]>),
+    Nothing,
+}
+
+impl Wanted {
+    fn of(doc: &Document, args: &[Atom], key: Key) -> Wanted {
+        let Some(&name) = args.get(key.arg as usize) else {
+            return Wanted::Nothing;
+        };
+        let text = doc.atom_str(name);
+        match key.kind {
+            Kind::Tag if text == "*" => Wanted::Everything,
+            Kind::Tag => Wanted::Tag(name, doc.atom(&text.to_ascii_lowercase())),
+            Kind::Class => {
+                // `Collections::arg` interned every name.
+                let names = text.split_ascii_whitespace();
+                let all: Box<[Atom]> = names.filter_map(|name| doc.atom(name)).collect();
+                if all.is_empty() {
+                    Wanted::Nothing
+                } else {
+                    Wanted::Classes(all)
+                }
+            }
+            _ => Wanted::Nothing,
+        }
+    }
+
+    #[inline]
+    fn fits(&self, doc: &Document, n: NodeId) -> bool {
+        match self {
+            Wanted::Tag(exact, lower) => doc.tag(n).is_some_and(|t| {
+                if doc.is_html_element(n) {
+                    Some(t) == *lower
+                } else {
+                    t == *exact
+                }
+            }),
+            Wanted::Everything => doc.is_element(n),
+            Wanted::Classes(all) => {
+                doc.is_element(n) && all.iter().all(|&c| selector::has_class(doc, n, c))
+            }
+            Wanted::Nothing => false,
+        }
+    }
+}
+
 struct Snapshot {
     key: Key,
     tree_version: u64,
     class_version: u64,
-    nodes: Vec<NodeId>,
+    nodes: Ids,
+    wanted: Wanted,
+    /// Nodes that were looked at to make it.
+    cost: usize,
+    /// Nodes that were looked at since script last read it, to keep it right.
+    /// More than `cost` is not worth it.
+    work: Cell<usize>,
 }
 
 impl Snapshot {
+    fn new(doc: &Document, args: &[Atom], key: Key, index: &TreeIndex) -> Snapshot {
+        let mut wanted = Wanted::Nothing;
+        let mut cost = 0;
+        let nodes = match key.kind {
+            Kind::ChildNodes => doc.children(key.root).collect(),
+            Kind::Children => {
+                let children = doc.children(key.root);
+                children.filter(|&n| doc.is_element(n)).collect()
+            }
+            Kind::Tag | Kind::Class => {
+                wanted = Wanted::of(doc, args, key);
+                let all = doc.descendants(key.root).inspect(|_| cost += 1);
+                all.filter(|&n| wanted.fits(doc, n)).collect()
+            }
+            Kind::Static => Vec::new(),
+        };
+        Snapshot {
+            key,
+            tree_version: index.tree_version,
+            class_version: index.class_version,
+            nodes: Ids::new(nodes),
+            wanted,
+            cost: cost.max(64),
+            work: Cell::new(0),
+        }
+    }
+
     #[inline]
     fn is_fresh(&self, key: Key, index: &TreeIndex) -> bool {
         self.key == key
             && self.tree_version == index.tree_version
             && (key.kind != Kind::Class || self.class_version == index.class_version)
+    }
+
+    /// Notes work; false if there was too much.
+    #[inline]
+    fn may_work(&self, steps: usize) -> bool {
+        self.work.set(self.work.get() + steps);
+        self.work.get() <= self.cost
+    }
+
+    /// For collections by name: applies the move of one node, if that
+    /// is cheaper than to look at everything again.
+    fn follow_named(
+        &mut self,
+        doc: &Document,
+        child: NodeId,
+        from: Option<NodeId>,
+        to: Option<NodeId>,
+    ) -> bool {
+        let mut found = Vec::new();
+        for n in std::iter::once(child).chain(doc.descendants(child)) {
+            if !self.may_work(1) {
+                return false;
+            }
+            if self.wanted.fits(doc, n) {
+                found.push(n);
+            }
+        }
+        let Some(&first) = found.first() else {
+            return true;
+        };
+        let inside = |n: Option<NodeId>| n.is_some_and(|n| selector::contains(doc, self.key.root, n));
+        let (was, is) = (inside(from), inside(to));
+        if was {
+            let Some(at) = self.nodes.place(first) else {
+                return false;
+            };
+            if self.nodes.get(at..at + found.len()) != Some(&found[..]) {
+                return false;
+            }
+            self.nodes.remove(at, found.len());
+        }
+        if is {
+            let Some(at) = self.gap(doc, child, false) else {
+                return false;
+            };
+            self.nodes.insert(at, &found);
+        }
+        self.may_work(usize::from(was || is) * self.nodes.len() / 32)
+    }
+
+    /// The same for an element that now has other classes; `was` tells whether
+    /// it was in the collection.
+    fn follow_class(&mut self, doc: &Document, element: NodeId, was: bool) -> bool {
+        let is = self.wanted.fits(doc, element);
+        if was == is || !selector::contains(doc, self.key.root, element) || element == self.key.root {
+            return true;
+        }
+        let at = if was {
+            self.nodes.place(element)
+        } else {
+            self.gap(doc, element, true)
+        };
+        match at {
+            Some(at) if was => self.nodes.remove(at, 1),
+            Some(at) => self.nodes.insert(at, &[element]),
+            None => return false,
+        }
+        self.may_work(self.nodes.len() / 32)
+    }
+
+    /// Where the matches in the subtree of `top` belong, or only `top` itself:
+    /// looks for the nearest entry in both directions.
+    fn gap(&self, doc: &Document, top: NodeId, only: bool) -> Option<usize> {
+        let root = self.key.root;
+        let mut before = Some(top);
+        let mut below = doc.first_child(top).filter(|_| only);
+        let mut after = top;
+        loop {
+            if let Some(n) = before {
+                let n = match doc.prev_sibling(n) {
+                    Some(mut n) => {
+                        while let Some(last) = doc.last_child(n) {
+                            n = last;
+                        }
+                        n
+                    }
+                    None => doc.parent(n)?,
+                };
+                if n == root {
+                    return Some(0);
+                }
+                if self.wanted.fits(doc, n) {
+                    if let Some(at) = self.nodes.place(n) {
+                        return Some(at + 1);
+                    }
+                    // One that comes with this one and is not in the list yet.
+                    before = None;
+                } else {
+                    before = Some(n);
+                }
+            }
+            let next = below.or_else(|| {
+                let mut at = after;
+                while at != root {
+                    if let next @ Some(_) = doc.next_sibling(at) {
+                        return next;
+                    }
+                    at = doc.parent(at)?;
+                }
+                None
+            });
+            match next {
+                None => return Some(self.nodes.len()),
+                Some(n) if self.wanted.fits(doc, n) => return self.nodes.place(n),
+                Some(n) => (after, below) = (n, doc.first_child(n)),
+            }
+            if !self.may_work(2) {
+                return None;
+            }
+        }
     }
 }
 
@@ -112,6 +370,13 @@ fn position(nodes: &[NodeId], node: NodeId) -> Option<usize> {
 const MAX_FOLLOWED: usize = 4096;
 
 impl Snapshot {
+    /// Script reads the list.
+    #[inline]
+    fn read(&self) -> &[NodeId] {
+        self.work.set(0);
+        &self.nodes
+    }
+
     /// Applies the move of one node, if that is cheap.
     fn follow(
         &mut self,
@@ -123,7 +388,7 @@ impl Snapshot {
         let elements = match self.key.kind {
             Kind::ChildNodes => false,
             Kind::Children => true,
-            _ => return false,
+            _ => return self.follow_named(doc, child, from, to),
         };
         let root = Some(self.key.root);
         if (from != root && to != root) || (elements && !doc.is_element(child)) {
@@ -140,7 +405,7 @@ impl Snapshot {
             let Some(at) = place(nodes, child) else {
                 return false;
             };
-            nodes.remove(at);
+            nodes.remove(at, 1);
         }
         if to == root {
             let next = if elements {
@@ -149,12 +414,12 @@ impl Snapshot {
                 doc.next_sibling(child)
             };
             match next {
-                None => nodes.push(child),
+                None => nodes.insert(nodes.len(), &[child]),
                 Some(next) => {
                     let Some(at) = place(nodes, next) else {
                         return false;
                     };
-                    nodes.insert(at, child);
+                    nodes.insert(at, &[child]);
                 }
             }
         }
@@ -173,7 +438,7 @@ struct Cursor {
 
 struct StaticList {
     object: v8::Weak<v8::Object>,
-    nodes: Box<[NodeId]>,
+    nodes: Rc<[NodeId]>,
 }
 
 const SNAPSHOTS: usize = 8;
@@ -284,6 +549,50 @@ impl Collections {
         }
     }
 
+    /// A bit for each collection by class name that has the element and is up
+    /// to date.
+    pub fn with_class(&self, doc: &Document, element: NodeId) -> u32 {
+        let mut bits = 0;
+        for (i, s) in self.snapshots.iter().enumerate() {
+            if s.key.kind == Kind::Class && s.wanted.fits(doc, element) {
+                bits |= 1 << i;
+            }
+        }
+        bits
+    }
+
+    /// Keeps collections by class name in step when an element got other
+    /// classes, which took them from version `before` to the next. `lists` is
+    /// what [`Collections::with_class`] said before.
+    pub fn class_changed(&mut self, doc: &Document, before: u64, element: NodeId, lists: u32) {
+        for (i, s) in self.snapshots.iter_mut().enumerate() {
+            if s.key.kind == Kind::Class
+                && s.class_version == before
+                && s.follow_class(doc, element, lists >> i & 1 != 0)
+            {
+                s.class_version = before + 1;
+            }
+        }
+    }
+
+    /// Nodes are about to be freed; others may get their ids.
+    #[inline]
+    pub fn freed(&mut self, nodes: &[NodeId]) {
+        let gone = |n: NodeId| match nodes {
+            [only] => *only == n,
+            _ => nodes.contains(&n),
+        };
+        if self.snapshots.iter().any(|s| gone(s.key.root)) {
+            self.snapshots.retain(|s| !gone(s.key.root));
+        }
+        if self.length.is_some_and(|l| gone(l.0.root)) {
+            self.length = None;
+        }
+        if self.cursor.is_some_and(|c| gone(c.key.root) || gone(c.node)) {
+            self.cursor = None;
+        }
+    }
+
     fn object_slot(key: Key) -> usize {
         (key.root.index().wrapping_mul(5) + key.kind as usize + (key.arg as usize) * 7) % OBJECTS
     }
@@ -313,20 +622,17 @@ impl Collections {
 
     /// Takes over the ids of a new list. Returns by how much the memory held
     /// for lists changed, for V8's accounting.
-    pub fn attach(&mut self, id: u32, object: v8::Weak<v8::Object>, nodes: Vec<NodeId>) -> i64 {
-        let mut change = std::mem::size_of_val(nodes.as_slice()) as i64;
+    pub fn attach(&mut self, id: u32, object: v8::Weak<v8::Object>, nodes: Rc<[NodeId]>) -> i64 {
+        let mut change = std::mem::size_of_val(&*nodes) as i64;
         if self.lists.len() >= self.sweep_at.max(64) || self.list_bytes >= self.sweep_bytes {
             change -= self.sweep();
             self.sweep_at = self.lists.len() * 2;
             self.sweep_bytes = self.list_bytes * 2 + (4 << 20);
         }
-        self.list_bytes += std::mem::size_of_val(nodes.as_slice());
+        self.list_bytes += std::mem::size_of_val(&*nodes);
         self.lists.insert(
             id,
-            StaticList {
-                object,
-                nodes: nodes.into_boxed_slice(),
-            },
+            StaticList { object, nodes },
         );
         change
     }
@@ -360,7 +666,7 @@ impl Collections {
         let ids = |n: usize| n * std::mem::size_of::<NodeId>();
         self.snapshots
             .iter()
-            .map(|s| ids(s.nodes.capacity()))
+            .map(|s| ids(s.nodes.all.capacity()))
             .sum::<usize>()
             + self.list_bytes
             + self.lists.capacity() * (std::mem::size_of::<(u32, StaticList)>() + 1)
@@ -379,7 +685,7 @@ pub(crate) fn with_nodes<R>(state: &mut State, key: Key, f: impl FnOnce(&[NodeId
         return f(c.lists.get(&key.arg).map_or(&[], |l| &l.nodes));
     }
     if let Some(hit) = c.snapshots.iter().find(|s| s.is_fresh(key, index)) {
-        return f(&hit.nodes);
+        return f(hit.read());
     }
     // Reuse the slot of an outdated snapshot of the same collection.
     let slot = match c.snapshots.iter().position(|s| s.key == key) {
@@ -389,12 +695,7 @@ pub(crate) fn with_nodes<R>(state: &mut State, key: Key, f: impl FnOnce(&[NodeId
             c.next_snapshot.min(c.snapshots.len())
         }
     };
-    let snapshot = Snapshot {
-        key,
-        tree_version: index.tree_version,
-        class_version: index.class_version,
-        nodes: compute(doc, &c.args, key),
-    };
+    let snapshot = Snapshot::new(doc, &c.args, key, index);
     if slot == c.snapshots.len() {
         c.snapshots.push(snapshot);
     } else {
@@ -522,57 +823,6 @@ pub(crate) fn known_length(state: &State, key: Key) -> Option<usize> {
             .snapshots
             .iter()
             .find(|s| s.is_fresh(key, &state.index))
-            .map(|s| s.nodes.len()),
+            .map(|s| s.read().len()),
     }
-}
-
-fn compute(doc: &Document, args: &[Atom], key: Key) -> Vec<NodeId> {
-    let arg = || args.get(key.arg as usize).copied();
-    match key.kind {
-        Kind::ChildNodes => doc.children(key.root).collect(),
-        Kind::Children => doc
-            .children(key.root)
-            .filter(|&n| doc.is_element(n))
-            .collect(),
-        Kind::Tag => arg().map_or_else(Vec::new, |a| by_tag(doc, key.root, a)),
-        Kind::Class => arg().map_or_else(Vec::new, |a| by_class(doc, key.root, a)),
-        Kind::Static => Vec::new(),
-    }
-}
-
-fn by_tag(doc: &Document, root: NodeId, exact: Atom) -> Vec<NodeId> {
-    let name = doc.atom_str(exact);
-    let all = name == "*";
-    let lower = doc.atom(&name.to_ascii_lowercase());
-    doc.descendants(root)
-        .filter(|&n| {
-            doc.tag(n).is_some_and(|t| {
-                all || if doc.is_html_element(n) {
-                    Some(t) == lower
-                } else {
-                    t == exact
-                }
-            })
-        })
-        .collect()
-}
-
-fn by_class(doc: &Document, root: NodeId, names: Atom) -> Vec<NodeId> {
-    // `Collections::arg` interned every name.
-    let wanted: Vec<Atom> = doc
-        .atom_str(names)
-        .split_ascii_whitespace()
-        .filter_map(|name| doc.atom(name))
-        .collect();
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-    doc.descendants(root)
-        .filter(|&n| {
-            doc.is_element(n)
-                && wanted
-                    .iter()
-                    .all(|&c| crate::selector::has_class(doc, n, c))
-        })
-        .collect()
 }

@@ -173,6 +173,8 @@ pub(crate) struct State {
     pub strings: StringCaches,
     pub collections: Collections,
     pub selectors: SelectorCache,
+    /// What matching them found out about the document.
+    pub memo: crate::memo::Memo,
     /// Functions the prelude hands back to native code.
     pub hooks: Hooks,
     /// Detached wrappers that trigger the next collection pass.
@@ -317,6 +319,7 @@ impl State {
             strings: StringCaches::new(),
             collections: Collections::default(),
             selectors: SelectorCache::default(),
+            memo: Default::default(),
             hooks: Hooks::default(),
             collect_at: MIN_COLLECT,
             sheets: AdoptedSheets::default(),

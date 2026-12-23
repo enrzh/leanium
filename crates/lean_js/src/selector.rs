@@ -7,19 +7,46 @@
 //! attributes. States that need a user, such as `:hover`, never match. Anything
 //! else is a parse error, which script sees as a `SyntaxError`.
 
+use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use lean_dom::{Atom, Document, NodeId, QuirksMode};
 
 use crate::events::Live;
 use crate::fastmap::FastSet;
+use crate::memo::{Memo, NEAR};
 
 /// Nesting limit for `:not(:is(...))`.
 const MAX_DEPTH: usize = 16;
 
 /// A parsed selector list. Its atoms belong to one document.
 #[derive(Debug)]
-pub(crate) struct SelectorList(Vec<Complex>);
+pub(crate) struct SelectorList {
+    all: Vec<Complex>,
+    /// Identifies the list in [`Memo`].
+    pub number: u32,
+    /// Whether matches depend on more than the document: on `:scope`, or on
+    /// what has the focus.
+    pub volatile: bool,
+    /// Where script has asked for all matches before, or for one in vain.
+    pub asked: Cell<Option<NodeId>>,
+}
+
+/// Numbers for the parts of selectors that [`Memo`] has answers for.
+fn numbers(count: usize) -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(count as u32, Ordering::Relaxed)
+}
+
+/// The document an element is matched in, and what is known about it.
+#[derive(Clone, Copy)]
+pub(crate) struct Place<'a> {
+    pub doc: &'a Document,
+    /// What `:scope` refers to.
+    pub scope: NodeId,
+    pub memo: &'a Memo,
+}
 
 /// Compounds in source order; `combinators[i]` sits between compound `i` and
 /// `i + 1`.
@@ -27,6 +54,8 @@ pub(crate) struct SelectorList(Vec<Complex>);
 struct Complex {
     compounds: Vec<Vec<Simple>>,
     combinators: Vec<Combinator>,
+    /// The number of the first compound; the others follow.
+    number: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +148,7 @@ struct Parser<'a, 'd> {
     doc: &'d mut Document,
     custom: &'d FastSet<Atom>,
     live: &'d Rc<Live>,
+    volatile: bool,
 }
 
 /// Parses a selector list, interning its names in `doc`. `custom` has the names
@@ -136,6 +166,7 @@ pub(crate) fn parse(
         doc,
         custom,
         live,
+        volatile: false,
     };
     match p.list(0) {
         Some(list) if p.pos == src.len() => Ok(list),
@@ -172,8 +203,19 @@ impl Parser<'_, '_> {
             self.space();
             list.push(self.complex(depth)?);
             if !self.eat(b',') {
-                return Some(SelectorList(list));
+                return Some(self.made(list));
             }
+        }
+    }
+
+    fn made(&self, all: Vec<Complex>) -> SelectorList {
+        SelectorList {
+            all,
+            number: numbers(1),
+            // Inner lists may be marked for what came before them, which is
+            // of no matter: only the whole one is asked.
+            volatile: self.volatile,
+            asked: Cell::new(None),
         }
     }
 
@@ -198,6 +240,7 @@ impl Parser<'_, '_> {
             compounds.push(self.compound(depth)?);
         }
         Some(Complex {
+            number: numbers(compounds.len()),
             compounds,
             combinators,
         })
@@ -243,7 +286,10 @@ impl Parser<'_, '_> {
         let name = self.ident()?.to_ascii_lowercase();
         let simple = match name.as_str() {
             "root" => Simple::Root,
-            "scope" => Simple::Scope,
+            "scope" => {
+                self.volatile = true;
+                Simple::Scope
+            }
             "empty" => Simple::Empty,
             "first-child" => Simple::FirstChild,
             "last-child" => Simple::LastChild,
@@ -307,7 +353,7 @@ impl Parser<'_, '_> {
                         return None;
                     }
                     let complex = self.complex(depth + 1)?;
-                    list.push((combinator, SelectorList(vec![complex])));
+                    list.push((combinator, self.made(vec![complex])));
                     if self.eat(b')') {
                         break Simple::Has(list);
                     }
@@ -332,6 +378,7 @@ impl Parser<'_, '_> {
             | "invalid" | "user-invalid" | "autofill" | "fullscreen" | "host" | "playing" => Simple::Never,
             _ => return None,
         };
+        self.volatile |= matches!(simple, Simple::Live(..));
         out.push(simple);
         Some(())
     }
@@ -480,9 +527,17 @@ impl Nth {
         }
     }
 
-    fn matches(self, doc: &Document, el: NodeId) -> bool {
+    // Not inlined, like the others that take long: it would only make room on
+    // the stack for all the selectors that do without.
+    #[inline(never)]
+    fn matches(self, cx: &Place, el: NodeId) -> bool {
+        let (doc, memo) = (cx.doc, cx.memo);
         let mut position = 1i32;
+        if let Some(place) = memo.place(doc, el, self.of_type) {
+            return self.fits(place);
+        }
         let mut cur = el;
+        let mut steps = 0;
         loop {
             let next = if self.from_end {
                 doc.next_element_sibling(cur)
@@ -493,12 +548,27 @@ impl Nth {
             cur = n;
             let same = doc.tag(n) == doc.tag(el) && doc.namespace(n) == doc.namespace(el);
             position += (!self.of_type || same) as i32;
+            if self.a == 0 && position > self.b {
+                return false;
+            }
+            steps += 1;
+            if steps % NEAR == 0 && memo.walked(NEAR) {
+                return self.fits(memo.find_place(doc, el, self.of_type));
+            }
         }
+        self.has(position)
+    }
+
+    fn fits(self, (start, end): (u32, u32)) -> bool {
+        self.has(if self.from_end { end } else { start } as i32)
+    }
+
+    fn has(self, position: i32) -> bool {
         let offset = position.saturating_sub(self.b);
         if self.a == 0 {
             offset == 0
         } else {
-            offset % self.a == 0 && offset / self.a >= 0
+            offset.wrapping_rem(self.a) == 0 && offset.wrapping_div(self.a) >= 0
         }
     }
 }
@@ -569,39 +639,119 @@ fn is_disabled(doc: &Document, el: NodeId) -> bool {
                 .any(|n| doc.tag(n) == Some(a::FIELDSET) && doc.attr(n, a::DISABLED).is_some()))
 }
 
+const NO: u32 = 0;
+const YES: u32 = 1;
+
 /// Whether something in the given relation to `el` matches.
-fn has_related(
-    doc: &Document,
-    el: NodeId,
-    scope: NodeId,
-    combinator: Combinator,
-    list: &SelectorList,
-) -> bool {
-    let test = |n: NodeId| doc.is_element(n) && list.matches(doc, n, scope);
+#[inline(never)]
+fn has_related(cx: &Place, el: NodeId, combinator: Combinator, list: &SelectorList) -> bool {
+    let doc = cx.doc;
+    let test = |n: NodeId| doc.is_element(n) && list.matches(cx, n);
     // The rest may contain more combinators, whose left ends must not leave
     // the relation; for the common single compound this is exact.
     match combinator {
-        Combinator::Descendant => doc.descendants(el).any(test),
-        Combinator::Child => {
-            let single = list.0.iter().all(|c| c.compounds.len() == 1);
-            if single {
-                doc.children(el).any(test)
-            } else {
-                doc.descendants(el).any(test)
+        Combinator::Child if list.all.iter().all(|c| c.compounds.len() == 1) => {
+            let question = (list.number, el);
+            if let Some(answer) = cx.memo.answer(question) {
+                return answer == YES;
             }
+            let mut steps = 0;
+            let hit = doc.children(el).inspect(|_| steps += 1).any(test);
+            if steps > NEAR {
+                cx.memo.remember(question, if hit { YES } else { NO });
+            }
+            hit
         }
+        Combinator::Descendant | Combinator::Child => has_below(cx, el, list),
         Combinator::Next => doc.next_element_sibling(el).is_some_and(test),
         Combinator::Later => {
+            let parent = doc.parent(el);
+            let known = |last: u32| last > cx.memo.find_place(doc, el, false).0;
+            if let Some(last) = parent.and_then(|p| cx.memo.answer((list.number, p))) {
+                return known(last);
+            }
             let mut cur = doc.next_element_sibling(el);
+            let mut steps = 0;
             while let Some(n) = cur {
                 if test(n) {
                     return true;
                 }
                 cur = doc.next_element_sibling(n);
+                steps += 1;
+                let Some(parent) = parent.filter(|_| steps % NEAR == 0 && cx.memo.walked(NEAR))
+                else {
+                    continue;
+                };
+                // The last one that matches is what counts for all siblings.
+                let mut last = doc.last_element_child(parent);
+                while let Some(n) = last.filter(|&n| !test(n)) {
+                    last = doc.prev_element_sibling(n);
+                    steps += 1;
+                }
+                let last = last.map_or(0, |n| cx.memo.find_place(doc, n, false).0);
+                cx.memo.remember_walk((list.number, parent), last, steps);
+                return known(last);
             }
             false
         }
     }
+}
+
+/// Whether something below `el` matches. Subtrees that were searched before
+/// are not searched again.
+fn has_below(cx: &Place, el: NodeId, list: &SelectorList) -> bool {
+    let (doc, memo) = (cx.doc, cx.memo);
+    let answer = |n: NodeId| memo.answer((list.number, n));
+    if let Some(answer) = answer(el) {
+        return answer == YES;
+    }
+    let mut steps = 0;
+    let mut next = doc.first_child(el);
+    let mut at = el;
+    let hit = 'search: loop {
+        while let Some(n) = next {
+            at = n;
+            steps += 1;
+            if doc.is_element(n) && list.matches(cx, n) {
+                // For the parent and all around it.
+                at = doc.parent(n).unwrap_or(el);
+                break 'search true;
+            }
+            next = match answer(n) {
+                Some(NO) => None,
+                Some(_) => break 'search true,
+                None => doc.first_child(n),
+            };
+        }
+        // Nothing below `at`.
+        loop {
+            if at == el {
+                break 'search false;
+            }
+            next = doc.next_sibling(at);
+            if next.is_some() {
+                break;
+            }
+            let Some(parent) = doc.parent(at) else {
+                break 'search false;
+            };
+            at = parent;
+            if steps > NEAR && at != el {
+                memo.remember((list.number, at), NO);
+            }
+        }
+    };
+    if steps > NEAR {
+        if hit {
+            while at != el {
+                memo.remember((list.number, at), YES);
+                let Some(parent) = doc.parent(at) else { break };
+                at = parent;
+            }
+        }
+        memo.remember((list.number, el), if hit { YES } else { NO });
+    }
+    hit
 }
 
 // ----- matching -----
@@ -620,7 +770,7 @@ enum Outcome {
 impl SelectorList {
     /// The id, if the whole selector is a single `#id`.
     pub fn as_id(&self) -> Option<Atom> {
-        match self.0.as_slice() {
+        match self.all.as_slice() {
             [c] if c.compounds.len() == 1 => match c.compounds[0].as_slice() {
                 [Simple::Id(id)] => Some(*id),
                 _ => None,
@@ -629,15 +779,31 @@ impl SelectorList {
         }
     }
 
-    /// Whether the element matches. `scope` is what `:scope` refers to.
-    pub fn matches(&self, doc: &Document, el: NodeId, scope: NodeId) -> bool {
-        self.0.iter().any(|c| c.matches(doc, el, scope))
+    /// The name, if the whole selector is one class or one type.
+    pub fn as_name(&self) -> Option<(crate::collections::Kind, Atom)> {
+        use crate::collections::Kind;
+        let [c] = self.all.as_slice() else {
+            return None;
+        };
+        match c.compounds.as_slice() {
+            [compound] => match compound.as_slice() {
+                [Simple::Class(class)] => Some((Kind::Class, *class)),
+                [Simple::Type(exact, _)] => Some((Kind::Tag, *exact)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether the element matches.
+    pub fn matches(&self, cx: &Place, el: NodeId) -> bool {
+        self.all.iter().any(|c| c.matches(cx, el))
     }
 
     /// Whether [`search`](SelectorList::search) will ask for ids.
     pub fn has_id(&self) -> bool {
         let is_id = |s: &Simple| matches!(s, Simple::Id(_));
-        self.0
+        self.all
             .iter()
             .any(|c| c.compounds.iter().flatten().any(is_id))
     }
@@ -648,11 +814,17 @@ impl SelectorList {
     pub fn search(
         &self,
         doc: &Document,
+        memo: &Memo,
         root: NodeId,
         mut ids: impl FnMut(Atom) -> Lookup,
         mut found: impl FnMut(NodeId) -> bool,
     ) {
-        if let [c] = self.0.as_slice() {
+        let cx = Place {
+            doc,
+            scope: root,
+            memo,
+        };
+        if let [c] = self.all.as_slice() {
             if let ([compound], true) = (c.compounds.as_slice(), c.combinators.is_empty()) {
                 if let [Simple::Type(exact, lower)] = compound.as_slice() {
                     let (exact, lower) = (*exact, *lower);
@@ -671,7 +843,7 @@ impl SelectorList {
         }
         if !self.has_id() {
             walk(doc, root, |n| {
-                doc.tag(n).is_none() || !self.matches(doc, n, root) || found(n)
+                doc.tag(n).is_none() || !self.matches(&cx, n) || found(n)
             });
             return;
         }
@@ -679,11 +851,11 @@ impl SelectorList {
         // most selectors with one need no look at the rest of the document.
         let mut area = None;
         let mut live = 0;
-        let dead = |place: &Place| matches!(place, Place::Nowhere);
-        let places: Vec<Place> = if doc.quirks_mode() == QuirksMode::Quirks {
+        let dead = |place: &Area| matches!(place, Area::Nowhere);
+        let places: Vec<Area> = if doc.quirks_mode() == QuirksMode::Quirks {
             Vec::new()
         } else {
-            self.0.iter().map(|c| c.place(&mut ids)).collect()
+            self.all.iter().map(|c| c.place(&mut ids)).collect()
         };
         for place in &places {
             if !dead(place) {
@@ -695,21 +867,21 @@ impl SelectorList {
             return;
         }
         let test = |n: NodeId| {
-            self.0
+            self.all
                 .iter()
                 .enumerate()
-                .any(|(i, c)| !places.get(i).is_some_and(dead) && c.matches(doc, n, root))
+                .any(|(i, c)| !places.get(i).is_some_and(dead) && c.matches(&cx, n))
         };
         match area.filter(|_| live == 1) {
-            Some(&Place::At(e)) => {
+            Some(&Area::At(e)) => {
                 if e != root && contains(doc, root, e) && test(e) {
                     found(e);
                 }
             }
-            Some(&Place::Below(e)) if e == root || contains(doc, root, e) => {
+            Some(&Area::Below(e)) if e == root || contains(doc, root, e) => {
                 walk(doc, e, |n| doc.tag(n).is_none() || !test(n) || found(n));
             }
-            Some(&Place::Below(e)) if !contains(doc, e, root) => {}
+            Some(&Area::Below(e)) if !contains(doc, e, root) => {}
             _ => walk(doc, root, |n| doc.tag(n).is_none() || !test(n) || found(n)),
         }
     }
@@ -726,7 +898,7 @@ pub(crate) enum Lookup {
 
 /// Where the elements are that a selector can match.
 #[derive(Clone, Copy, Debug)]
-enum Place {
+enum Area {
     Anywhere,
     Nowhere,
     At(NodeId),
@@ -757,20 +929,20 @@ fn walk(doc: &Document, root: NodeId, mut f: impl FnMut(NodeId) -> bool) {
     }
 }
 
-fn contains(doc: &Document, root: NodeId, node: NodeId) -> bool {
+pub(crate) fn contains(doc: &Document, root: NodeId, node: NodeId) -> bool {
     root == node || doc.ancestors(node).any(|n| n == root)
 }
 
 impl Complex {
     #[inline(always)]
-    fn matches(&self, doc: &Document, el: NodeId, scope: NodeId) -> bool {
+    fn matches(&self, cx: &Place, el: NodeId) -> bool {
         let last = self.compounds.len() - 1;
-        matches_compound(&self.compounds[last], doc, el, scope)
-            && matches_left(self, last, doc, el, scope) == Outcome::Match
+        matches_compound(&self.compounds[last], cx, el)
+            && matches_left(self, last, cx, el) == Outcome::Match
     }
 
-    fn place(&self, ids: &mut impl FnMut(Atom) -> Lookup) -> Place {
-        let mut place = Place::Anywhere;
+    fn place(&self, ids: &mut impl FnMut(Atom) -> Lookup) -> Area {
+        let mut place = Area::Anywhere;
         let mut inside = true;
         for (i, compound) in self.compounds.iter().enumerate().rev() {
             if let Some(combinator) = self.combinators.get(i) {
@@ -779,12 +951,12 @@ impl Complex {
             for simple in compound {
                 let Simple::Id(id) = simple else { continue };
                 match ids(*id) {
-                    Lookup::Nobody => return Place::Nowhere,
-                    Lookup::Only(e) if matches!(place, Place::Anywhere) && inside => {
+                    Lookup::Nobody => return Area::Nowhere,
+                    Lookup::Only(e) if matches!(place, Area::Anywhere) && inside => {
                         place = if i + 1 == self.compounds.len() {
-                            Place::At(e)
+                            Area::At(e)
                         } else {
-                            Place::Below(e)
+                            Area::Below(e)
                         };
                     }
                     _ => {}
@@ -796,45 +968,128 @@ impl Complex {
 }
 
 /// Matches everything left of compound `at`, which already matches `el`.
-fn matches_left(c: &Complex, at: usize, doc: &Document, el: NodeId, scope: NodeId) -> Outcome {
+fn matches_left(c: &Complex, at: usize, cx: &Place, el: NodeId) -> Outcome {
     if at == 0 {
         return Outcome::Match;
     }
+    let doc = cx.doc;
     let left = &c.compounds[at - 1];
     let try_at = |n: NodeId| {
-        if matches_compound(left, doc, n, scope) {
-            matches_left(c, at - 1, doc, n, scope)
+        if matches_compound(left, cx, n) {
+            matches_left(c, at - 1, cx, n)
         } else {
             Outcome::Fail
         }
     };
+    let number = c.number.wrapping_add(at as u32);
     match c.combinators[at - 1] {
         Combinator::Child => doc.parent_element(el).map_or(Outcome::FailAll, try_at),
         Combinator::Next => doc.prev_element_sibling(el).map_or(Outcome::Fail, try_at),
         Combinator::Descendant => {
             let mut cur = el;
-            while let Some(p) = doc.parent_element(cur) {
+            for _ in 0..NEAR {
+                let Some(p) = doc.parent_element(cur) else {
+                    return Outcome::FailAll;
+                };
                 match try_at(p) {
                     Outcome::Fail => cur = p,
                     done => return done,
                 }
             }
-            Outcome::FailAll
+            matches_far(number, cx, cur, &try_at)
         }
-        Combinator::Later => {
-            let mut cur = el;
-            while let Some(p) = doc.prev_element_sibling(cur) {
-                match try_at(p) {
-                    Outcome::Fail => cur = p,
-                    done => return done,
+        Combinator::Later => matches_earlier(number, cx, el, &try_at),
+    }
+}
+
+/// Whether an ancestor of `far` matches. The answer holds for all that is
+/// passed on the way.
+#[inline(never)]
+fn matches_far(
+    number: u32,
+    cx: &Place,
+    far: NodeId,
+    try_at: &dyn Fn(NodeId) -> Outcome,
+) -> Outcome {
+    let (doc, memo) = (cx.doc, cx.memo);
+    let mut cur = far;
+    let mut answer = Outcome::FailAll;
+    loop {
+        match memo.answer((number, cur)) {
+            Some(YES) => answer = Outcome::Match,
+            Some(_) => {}
+            None => {
+                if let Some(p) = doc.parent_element(cur) {
+                    match try_at(p) {
+                        Outcome::Fail => {
+                            cur = p;
+                            continue;
+                        }
+                        done => answer = done,
+                    }
                 }
             }
-            Outcome::Fail
+        }
+        break;
+    }
+    let end = cur;
+    cur = far;
+    loop {
+        memo.remember((number, cur), if answer == Outcome::Match { YES } else { NO });
+        match doc.parent_element(cur) {
+            Some(p) if cur != end => cur = p,
+            _ => return answer,
         }
     }
 }
 
-fn matches_compound(simples: &[Simple], doc: &Document, el: NodeId, scope: NodeId) -> bool {
+/// Whether an earlier sibling of `el` matches.
+#[inline(never)]
+fn matches_earlier(
+    number: u32,
+    cx: &Place,
+    el: NodeId,
+    try_at: &dyn Fn(NodeId) -> Outcome,
+) -> Outcome {
+    let (doc, memo) = (cx.doc, cx.memo);
+    let parent = doc.parent(el);
+    let known = |first: u32| {
+        if first < memo.find_place(doc, el, false).0 {
+            Outcome::Match
+        } else {
+            Outcome::Fail
+        }
+    };
+    if let Some(first) = parent.and_then(|p| memo.answer((number, p))) {
+        return known(first);
+    }
+    let mut cur = el;
+    let mut steps = 0;
+    while let Some(p) = doc.prev_element_sibling(cur) {
+        match try_at(p) {
+            Outcome::Fail => cur = p,
+            done => return done,
+        }
+        steps += 1;
+        let Some(parent) = parent.filter(|_| steps % NEAR == 0 && memo.walked(NEAR))
+        else {
+            continue;
+        };
+        // The first one that matches is what counts for all siblings.
+        let mut first = doc.first_element_child(parent);
+        while let Some(n) = first.filter(|&n| try_at(n) != Outcome::Match) {
+            first = doc.next_element_sibling(n);
+            steps += 1;
+        }
+        let first = first.map_or(u32::MAX, |n| memo.find_place(doc, n, false).0);
+        memo.remember_walk((number, parent), first, steps);
+        return known(first);
+    }
+    Outcome::Fail
+}
+
+fn matches_compound(simples: &[Simple], cx: &Place, el: NodeId) -> bool {
+    let &Place { doc, scope, .. } = cx;
     simples.iter().all(|s| match s {
         Simple::Type(exact, lower) => {
             let name = if doc.is_html_element(el) {
@@ -858,12 +1113,12 @@ fn matches_compound(simples: &[Simple], doc: &Document, el: NodeId, scope: NodeI
         Simple::Empty => doc.is_empty(el),
         Simple::FirstChild => doc.prev_element_sibling(el).is_none(),
         Simple::LastChild => doc.next_element_sibling(el).is_none(),
-        Simple::Not(list) => !list.matches(doc, el, scope),
-        Simple::Is(list) => list.matches(doc, el, scope),
-        Simple::Nth(nth) => nth.matches(doc, el),
+        Simple::Not(list) => !list.matches(cx, el),
+        Simple::Is(list) => list.matches(cx, el),
+        Simple::Nth(nth) => nth.matches(cx, el),
         Simple::Has(list) => list
             .iter()
-            .any(|(c, rest)| has_related(doc, el, scope, *c, rest)),
+            .any(|(c, rest)| has_related(cx, el, *c, rest)),
         Simple::State(state) => state.matches(doc, el),
         Simple::Defined(custom) => is_defined(doc, el, custom),
         Simple::Never => false,
@@ -940,7 +1195,7 @@ mod tests {
         let list = parse(selector, &mut doc, &FastSet::default(), &Rc::default()).unwrap();
         let all = |list: &SelectorList, ids: &dyn Fn(Atom) -> Lookup| {
             let mut found = Vec::new();
-            list.search(&doc, doc.root(), ids, |n| {
+            list.search(&doc, &Memo::default(), doc.root(), ids, |n| {
                 found.push(n);
                 true
             });
@@ -1047,6 +1302,6 @@ mod tests {
             &Rc::default(),
         )
         .unwrap();
-        list.search(&doc, doc.root(), |_| Lookup::Unknown, |_| panic!("a match"));
+        list.search(&doc, &Memo::default(), doc.root(), |_| Lookup::Unknown, |_| panic!("a match"));
     }
 }
