@@ -112,6 +112,8 @@ pub(crate) struct Status {
     pub most: (f32, f32),
     /// The wheel may be for something in it.
     pub wheel: bool,
+    /// Its document has a layout, so that the above can be believed.
+    pub laid: bool,
     pub editing: bool,
     /// It must not be thrown away.
     pub held: bool,

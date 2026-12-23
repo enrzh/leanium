@@ -458,6 +458,15 @@ fn icon(cursor: Cursor) -> CursorIcon {
     css.parse().unwrap_or(CursorIcon::Default)
 }
 
+/// The sign of a key alone, whatever is held with it.
+fn bare_key(event: &winit::event::KeyEvent) -> Option<Key> {
+    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
+    match event.key_without_modifiers() {
+        WinitKey::Character(c) => Some(Key::Text(c.to_string())),
+        _ => None,
+    }
+}
+
 fn key_of(key: &WinitKey) -> Option<Key> {
     Some(match key {
         WinitKey::Character(c) => Key::Text(c.to_string()),
@@ -476,6 +485,10 @@ fn key_of(key: &WinitKey) -> Option<Key> {
             NamedKey::End => Key::End,
             NamedKey::PageUp => Key::PageUp,
             NamedKey::PageDown => Key::PageDown,
+            NamedKey::Shift => Key::Shift,
+            NamedKey::Control => Key::Control,
+            NamedKey::Alt => Key::Alt,
+            NamedKey::Super => Key::Meta,
             NamedKey::F5 => Key::F(5),
             NamedKey::F12 => Key::F(12),
             _ => return None,
@@ -534,7 +547,11 @@ impl ApplicationHandler<Wake> for App {
                     .text
                     .as_ref()
                     .filter(|t| !t.chars().any(char::is_control));
+                // With Control and Option it is the key that counts, not the
+                // sign it would write (`accesskey`).
+                let bare = (self.mods.ctrl && self.mods.alt).then(|| bare_key(&event)).flatten();
                 let key = match (&event.logical_key, typed) {
+                    _ if bare.is_some() => bare,
                     (WinitKey::Character(_) | WinitKey::Dead(_), Some(t))
                         if !self.mods.primary() =>
                     {
@@ -615,6 +632,8 @@ fn main() -> ExitCode {
         }
     };
     let mut args = args;
+    // It takes a moment, which nothing has to wait for this way.
+    lean_paint::find_fonts();
     args.options.profile = match open_profile(&args) {
         Ok(p) => p,
         Err(e) => {

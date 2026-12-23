@@ -2557,6 +2557,9 @@ impl Browser {
             }
             return;
         }
+        if key.is_modifier() && !s.live.listens.keys {
+            return;
+        }
         // Scrolling does not wait for a page that has no use for keys.
         if !s.live.listens.keys && s.heard >= s.acting && *key != Key::Tab {
             return self.scroll_key(key, mods, now);
@@ -2566,6 +2569,7 @@ impl Browser {
         s.acting = s.page.send(Command::Key { key: key.clone(), mods, down: true, paste });
         match key {
             Key::Escape => self.act(now),
+            _ if key.is_modifier() => {}
             _ => self.touch(now),
         }
     }

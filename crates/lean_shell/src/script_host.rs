@@ -14,12 +14,12 @@ use lean_net::Profile;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
-    WorkerRequest, WorkerScriptKind, WriteOutcome,
+    WorkerRequest, WorkerScriptKind, TopLayerKind, WriteOutcome,
 };
 use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
 use lean_paint::{unpack_font, FontContext, ImageStore, Point};
-use lean_style::{Adopted, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
+use lean_style::{Adopted, ElementState, ElementStates, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap, Url};
 
 use crate::canvas::{self, CanvasFonts, Canvases, Pictures, SharedCanvases, DRAW_WAIT};
 use crate::clock::Clock;
@@ -586,6 +586,13 @@ impl Services {
         self.complete && self.scopes_complete && (self.scoped_arrivals == self.arrivals || !doc.has_shadow_roots()) && self.sign(doc) == self.signature
     }
 
+    fn tell_states(&mut self, changes: Vec<StyleChange>) {
+        if !changes.is_empty() {
+            self.states_changed.extend(changes);
+            (self.boxes.style_version, self.boxes.layout_version) = (u64::MAX, u64::MAX);
+        }
+    }
+
     /// What is taken out of the document loses the focus, which nobody is told.
     pub fn follow_focus(&mut self, doc: &Document) {
         if self.focused.take_if(|n| !doc.is_connected(*n)).is_some() {
@@ -647,15 +654,24 @@ impl Services {
                 let why = if layout.is_none() { "first layout" } else { "too many changes to tell" };
                 debug_assert!(layout.is_none() || changes.is_none());
                 let size = Size { width: cx.viewport.0, height: cx.viewport.1 };
-                let mut new = lean_layout::layout_document(doc, styles, fonts, &shown, size);
-                self.scrolls.retain(|node, at| {
-                    *at = new.scroll_to(*node, *at);
-                    *at != Point::new(0.0, 0.0)
-                });
-                *layout = Some(new);
+                *layout = Some(lean_layout::layout_document(doc, styles, fonts, &shown, size));
                 Some(why)
             }
         };
+        if let Some(layout) = &mut boxes.layout {
+            // Elements stay scrolled as far as they reach.
+            let scrolled = &mut self.scrolled;
+            self.scrolls.retain(|&node, at| {
+                if layout.node_rect(node).is_none() {
+                    return true;
+                }
+                let old = std::mem::replace(at, layout.scroll_to(node, *at));
+                if *at != old && !scrolled.contains(&Some(node)) {
+                    scrolled.push(Some(node));
+                }
+                *at != Point::default()
+            });
+        }
         if let Some(why) = rebuilt {
             *self.rebuilt.entry(why).or_default() += 1;
         }
@@ -785,6 +801,12 @@ impl Services {
     }
 }
 
+/// The top layer as `lean_style` wants to have it.
+pub(crate) fn raised(top: &[(NodeId, TopLayerKind)]) -> Vec<(NodeId, ElementState)> {
+    let state = |kind| if kind == TopLayerKind::Modal { ElementState::MODAL } else { ElementState::POPOVER_OPEN };
+    top.iter().map(|&(node, kind)| (node, state(kind))).collect()
+}
+
 pub(crate) struct ShellHost {
     pub services: Rc<RefCell<Services>>,
     /// Those of `services`.
@@ -878,7 +900,9 @@ impl Scrolls for Services {
 
     fn scroll_element(&mut self, node: NodeId, to: Point) {
         let Some(layout) = &mut self.boxes.layout else { return };
+        let old = self.scrolls.get(&node).copied().unwrap_or_default();
         let now = layout.scroll_to(node, to);
+        let now = layout.scroll_to(node, layout.snap(Some(node), old, now));
         if self.scrolls.insert(node, now).unwrap_or_default() != now && !self.scrolled.contains(&Some(node)) {
             self.scrolled.push(Some(node));
         }
@@ -888,6 +912,10 @@ impl Scrolls for Services {
     }
 
     fn scroll_page(&mut self, to: (f32, f32)) {
+        let to = self.boxes.layout.as_ref().map_or(to, |l| {
+            let at = l.snap(None, Point::new(self.scroll.0, self.scroll.1), Point::new(to.0, to.1));
+            (at.x, at.y)
+        });
         if std::mem::replace(&mut self.scroll, to) != to && !self.scrolled.contains(&None) {
             self.scrolled.push(None);
         }
@@ -1201,10 +1229,13 @@ impl JsHost for ShellHost {
         // Nobody has used a pointer, so the focus is to be seen.
         services.focused = element;
         let changes = services.states.set_focused(view.document, element, true);
-        if !changes.is_empty() {
-            services.states_changed.extend(changes);
-            (services.boxes.style_version, services.boxes.layout_version) = (u64::MAX, u64::MAX);
-        }
+        services.tell_states(changes);
+    }
+
+    fn top_layer_changed(&mut self, _: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        let services = &mut *self.services.borrow_mut();
+        let changes = services.states.set_top_layer(&raised(top));
+        services.tell_states(changes);
     }
 
     fn image_is_readable(&mut self, node: NodeId) -> bool {

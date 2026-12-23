@@ -235,7 +235,7 @@ impl PageSession<'_> {
         // One movement stays with what it began to scroll.
         let inside = match going {
             Some(target) => target == Some(node),
-            None => able || status.wheel,
+            None => able || status.wheel || !status.laid,
         };
         if !inside {
             if !self.wheel_inside(node, delta, now) {
@@ -321,6 +321,10 @@ impl PageSession<'_> {
             Engine::Live(l) => l.loaded(),
             Engine::Still(_) => self.loading.is_none() && !frames,
         }
+    }
+
+    pub(crate) fn is_laid(&self) -> bool {
+        self.view.borrow().layout.is_some()
     }
 
     pub(super) fn is_framed(&self) -> bool {

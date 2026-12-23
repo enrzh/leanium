@@ -23,6 +23,7 @@
 //! `lean_js` offers no hooks for typed input events, navigation and history
 //! yet. `session/bridge.js` adds them; see there.
 
+mod again;
 mod driver;
 mod edit;
 pub(crate) mod files;
@@ -34,6 +35,8 @@ mod hit;
 mod input;
 pub(crate) use input::content_box;
 mod keys;
+mod order;
+mod play;
 mod sheets;
 pub(crate) mod view;
 
@@ -50,7 +53,7 @@ use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, Mut
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
-use lean_paint::{FontContext, ImageStore, Rect};
+use lean_paint::{FontContext, ImageStore, Point, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
 pub(crate) use driver::drive;
@@ -155,7 +158,7 @@ impl Command {
     pub(crate) fn is_activation(&self) -> bool {
         match self {
             Command::Mouse { kind, .. } => matches!(kind, MouseKind::Down(_)),
-            Command::Key { key, down, .. } => *down && *key != Key::Escape,
+            Command::Key { key, down, .. } => *down && *key != Key::Escape && !key.is_modifier(),
             Command::Compose { .. } => true,
             _ => false,
         }
@@ -906,6 +909,8 @@ pub struct PageSession<'a> {
     engine: Engine,
     /// The document while it is not complete; a script engine takes it over.
     loading: Option<Loading>,
+    /// Whether it leads elsewhere by itself.
+    again: again::Again,
     /// The engine could not be started.
     no_engine: bool,
     /// `document.referrer`.
@@ -1056,6 +1061,9 @@ impl<'a> PageSession<'a> {
             shown: (false, false),
             touched: None,
             states_changed: Vec::new(),
+            states_told: Vec::new(),
+            shows_focus: true,
+            plays: Default::default(),
             arrived: Vec::new(),
             fonts,
             images: Images {
@@ -1091,6 +1099,7 @@ impl<'a> PageSession<'a> {
         Some(PageSession {
             engine: Engine::Still(Box::new(document)),
             loading: Some(loading),
+            again: Default::default(),
             no_engine: false,
             referrer: referrer.clone(),
             unread: false,
@@ -1224,13 +1233,13 @@ impl<'a> PageSession<'a> {
     fn free(self) -> PageSession<'static> {
         let failures = Failures { errors: None, services: self.services.clone() };
         let PageSession {
-            engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
+            engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
-            engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
+            engine, loading, again, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
             observed, parked, exit, inputs, _failures: failures,
@@ -1718,6 +1727,11 @@ impl<'a> PageSession<'a> {
         if self.unread || self.has_frame_news() {
             add(Some(now));
         }
+        if self.visible && !self.parked && matches!(self.engine, Engine::Live(_)) {
+            add(self.view.borrow().glides.due());
+        }
+        add(self.plays_at());
+        add(self.again_at(now));
         if self.visible && self.is_held(now) && self.is_outdated() {
             add(Some(self.pace.next));
         }
@@ -1812,16 +1826,22 @@ impl<'a> PageSession<'a> {
     /// Whether [`take_canvas_damage`](Self::take_canvas_damage) may have
     /// something.
     pub fn has_drawn(&self) -> bool {
-        self.view.borrow().images.canvases.borrow().is_drawn()
+        let v = self.view.borrow();
+        let drawn = v.images.canvases.borrow().is_drawn();
+        drawn || !v.plays.damage.is_empty()
     }
 
-    /// What scripts have drawn on canvases since the last call, in pixels of
-    /// each: the pictures in [`paint`](Self::paint) have changed without a new
+    /// What scripts have drawn on canvases since the last call, and where
+    /// pictures have moved, in pixels of each: the pictures in [`paint`](Self::paint) have changed without a new
     /// layout.
     pub fn take_canvas_damage(&mut self) -> Vec<(lean_paint::ImageId, lean_paint::DeviceRect)> {
-        let v = self.view.borrow();
+        let v = &mut *self.view.borrow_mut();
+        let mut out = std::mem::take(&mut v.plays.damage);
         let canvases = &mut *v.images.canvases.borrow_mut();
-        if canvases.is_drawn() { canvases.take_damage() } else { Vec::new() }
+        if canvases.is_drawn() {
+            out.append(&mut canvases.take_damage());
+        }
+        out
     }
 
     /// The images that stand for `<iframe>` elements which look different since
@@ -1965,6 +1985,7 @@ impl<'a> PageSession<'a> {
         if !self.visible && now >= self.freeze_at(now) {
             return self.freeze();
         }
+        self.play(now);
         let mut arrived = false;
         let was_parsing = self.is_parsing();
         self.unread = false;
@@ -1995,6 +2016,7 @@ impl<'a> PageSession<'a> {
         self.follow_frames();
         arrived |= self.receive_assets(Duration::ZERO);
         self.use_fonts(false);
+        self.go_again(now);
         // The longer nothing comes, the less often it is worth looking.
         self.poll = if arrived { Duration::from_millis(2) } else { (self.poll * 2).min(self.longest_poll()) };
         self.poll_at = Instant::now() + self.poll;
@@ -2013,7 +2035,7 @@ impl<'a> PageSession<'a> {
             v.glide(now);
         }
         self.page_moved();
-        self.tell_scrolled();
+        self.tell_scrolled(Instant::now());
         if let Engine::Live(l) = &mut self.engine {
             l.animation_frame();
         }
@@ -2046,6 +2068,7 @@ impl<'a> PageSession<'a> {
             self.follow_security();
             self.follow_opening();
             self.absorb(mutations);
+            self.pending.changes.append(&mut self.view.borrow_mut().states_told);
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();
                 (std::mem::take(&mut v.messages), std::mem::take(&mut v.console))
@@ -2318,6 +2341,7 @@ impl<'a> PageSession<'a> {
                         v.states.remove(node);
                         v.images.by_node.remove(&node);
                         v.scrolls.remove(&node);
+                        v.glides.forget(node);
                     }
                 }
             }
@@ -2752,6 +2776,7 @@ impl<'a> PageSession<'a> {
             services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
+            let mut brought = Vec::new();
             self.engine.doc(|doc| {
                 let rules = styles.font_faces();
                 if opts.load_fonts && rules.iter().any(|r| !assets.faces.contains(r)) {
@@ -2778,6 +2803,7 @@ impl<'a> PageSession<'a> {
                         // Script may have loaded it already.
                         if let Some(image) = pictures.by_url.get(&canvas::key(&key, request.mode == crate::security::RequestMode::Cors)) {
                             images.by_url.insert(key.clone(), Some(*image));
+                            brought.push(image.id);
                         }
                     }
                     if !images.by_url.contains_key(&key) {
@@ -2808,6 +2834,7 @@ impl<'a> PageSession<'a> {
                     }
                 }
             });
+            brought.into_iter().for_each(|id| v.may_play(id));
         }
         let mut blobs = Vec::new();
         jobs.retain(|(asset, job)| match asset {
@@ -2920,6 +2947,7 @@ impl<'a> PageSession<'a> {
             v.look.relayout();
         }
         v.images.by_url.insert(url, Some(image));
+        v.may_play(image.id);
         // A layout made for a script lacks the picture.
         v.layout_version = None;
     }
@@ -3024,7 +3052,14 @@ impl<'a> PageSession<'a> {
             self.load_near();
             return self.place_frames();
         }
-        let old = std::mem::replace(&mut self.view.borrow_mut().scroll, (x, y));
+        let old = {
+            let v = &mut *self.view.borrow_mut();
+            let old = std::mem::replace(&mut v.scroll, (x, y));
+            if old != (x, y) {
+                v.glides.moved(None, Point::new(old.0, old.1), Instant::now() + glide::REST);
+            }
+            old
+        };
         self.show_near();
         self.page_moved();
         self.load_near();
@@ -3044,6 +3079,7 @@ impl<'a> PageSession<'a> {
         }
         self.visible = on;
         self.view.borrow_mut().glides.allowed = on;
+        self.set_playing(on);
         self.frozen = false;
         self.hidden_since = now;
         self.set_activity(if on && !self.parked { Activity::Active } else { self.hidden_activity() });
@@ -3111,7 +3147,8 @@ impl<'a> PageSession<'a> {
             Reliever::Images => {
                 let store = &v.images.store;
                 let canvases = if all { v.images.canvases.borrow_mut().trim() } else { 0 };
-                canvases + store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
+                let scratch = if critical { lean_paint::release_scratch() } else { 0 };
+                scratch + canvases + store.trim_decoded(if critical { 0 } else { store.memory_usage().decoded_bytes / 4 })
             }
             Reliever::Layout => {
                 let live = matches!(self.engine, Engine::Live(_));

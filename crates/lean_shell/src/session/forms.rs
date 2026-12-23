@@ -14,6 +14,7 @@ use lean_net::UploadBody;
 use lean_style::Url;
 
 use super::files::{Chosen, Held, Made, PickedFile};
+use crate::shadow::{above, around, below};
 use crate::urls::encode;
 
 /// What a form sends with POST.
@@ -117,6 +118,17 @@ pub(crate) fn text_kind(doc: &Document, node: NodeId) -> Option<TextKind> {
         "checkbox" | "radio" | "submit" | "reset" | "button" | "file" | "image" | "hidden" | "range" | "color" => None,
         _ => Some(TextKind::Line),
     }
+}
+
+/// Whether an element is an editing host.
+pub(crate) fn is_editable(doc: &Document, node: NodeId) -> bool {
+    let value = doc.attr_by_name(node, "contenteditable").filter(|_| html(doc, node).is_some());
+    value.is_some_and(|v| ["", "true", "plaintext-only"].iter().any(|k| v.eq_ignore_ascii_case(k)))
+}
+
+/// Whether one types into an element, so that it always shows its focus.
+pub(crate) fn takes_text(doc: &Document, node: NodeId) -> bool {
+    text_kind(doc, node).is_some() || is_editable(doc, node)
 }
 
 pub(crate) fn is_checkable(doc: &Document, node: NodeId) -> bool {
@@ -451,16 +463,44 @@ pub(crate) fn is_focusable(doc: &Document, node: NodeId) -> bool {
         Some(a::BUTTON | a::SELECT | a::TEXTAREA | a::IFRAME) => true,
         Some(a::INPUT) => input_type(doc, node).is_some_and(|t| t != "hidden"),
         Some(a::A | a::AREA) => doc.attr(node, a::HREF).is_some(),
-        Some(_) => doc.tag_name(node).is_some_and(|t| t == "summary"),
+        Some(_) => doc.tag_name(node).is_some_and(|t| t == "summary") || is_editable(doc, node),
         None => false,
     }
+}
+
+/// What `tabindex` says.
+pub(crate) fn given_tab_index(doc: &Document, node: NodeId) -> Option<i32> {
+    doc.attr_by_name(node, "tabindex")?.trim().parse().ok()
+}
+
+/// What takes the focus if the pointer presses `node`: the innermost element
+/// around it that does, or what a host lets have it (`delegatesFocus`). `now`
+/// has it, and keeps it if it is in such a host.
+pub(crate) fn focus_at(doc: &Document, node: NodeId, now: Option<NodeId>, shown: &dyn Fn(NodeId) -> bool) -> Option<NodeId> {
+    std::iter::once(node).chain(around(doc, node)).filter(|&n| doc.is_element(n)).find_map(|n| {
+        let Some(root) = delegating(doc, n) else { return (is_focusable(doc, n) && shown(n)).then_some(n) };
+        if let Some(now) = now.filter(|&now| above(doc, now).any(|a| a == root)) {
+            return Some(now);
+        }
+        let mut can = below(doc, root).filter(|&n| doc.is_element(n) && delegating(doc, n).is_none() && is_focusable(doc, n) && shown(n));
+        let wants = |&n: &NodeId| doc.attr_by_name(n, "autofocus").is_some();
+        let first = can.next()?;
+        Some(if wants(&first) { first } else { can.find(wants).unwrap_or(first) })
+    })
+}
+
+/// The shadow root of a host that gives the focus away.
+fn delegating(doc: &Document, node: NodeId) -> Option<NodeId> {
+    doc.shadow_root(node).filter(|&r| doc.shadow_root_info(r).is_some_and(|i| i.init.delegates_focus))
 }
 
 /// The position of an element in the order of the Tab key, `None` if the key
 /// skips it. Positive values come first.
 pub(crate) fn tab_index(doc: &Document, node: NodeId) -> Option<i32> {
-    let given = doc.attr_by_name(node, "tabindex").and_then(|t| t.trim().parse::<i32>().ok());
-    match given {
+    if is_disabled(doc, node) {
+        return None;
+    }
+    match given_tab_index(doc, node) {
         Some(n) => (n >= 0).then_some(n),
         None => is_focusable(doc, node).then_some(0),
     }
