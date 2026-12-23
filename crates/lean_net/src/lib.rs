@@ -25,7 +25,8 @@
 //!   waits for one still being set up rather than opening its own.
 //! * [`Client::preconnect_for`]: the same with a budget (at most
 //!   [`ClientConfig::max_preconnect_origins`] origins per partition per 30 s; the rest are counted in
-//!   [`NetStats::preconnects_refused`]), for `<link rel=preconnect>` and navigation start.
+//!   [`NetStats::preconnects_refused`]), for `<link rel=preconnect>` and navigation start;
+//!   [`Client::preconnect_many_for`] warms several connections.
 //! * Long-lived streams (EventSource): [`Request::idle_timeout`] ([`IdleTimeout::Never`] keeps the
 //!   connect and head timeouts and only lifts the one for quiet reads), [`Request::cancel`] with a
 //!   [`CancelHandle`] (`cancel()` from any thread ends a blocked read within a few ms with
@@ -50,8 +51,11 @@
 //!   `lean_shell` builds `Response` values with struct literals.)
 //! * [`Client::fetch_streaming`]: hands the decoded body over while it arrives and keeps it
 //!   only if the cache wants it, in pages that go back to the system when the entry goes.
-//! * [`MemoryCookieJar`]: RFC 6265bis cookies; plug it in with
-//!   [`ClientConfig::cookie_jar`]. The cache works with a jar (`Vary: Cookie` is honoured).
+//! * [`Fetched::timing`]: the time line of the request (DNS, connect, TLS, request, first byte,
+//!   end), its sizes, and whether the connection was reused, for `PerformanceResourceTiming`.
+//! * [`MemoryCookieJar`]: RFC 6265bis cookies; plug it in with [`ClientConfig::cookie_jar`].
+//!   [`Request::cookie_partition`] says which part of it a request sees (first or third party, under
+//!   which top-level site). The cache works with a jar (`Vary: Cookie` is honoured).
 //! * Cache: `max-age`/`Expires`, heuristic freshness (10 % of age, at most a day),
 //!   `ETag`/`Last-Modified` revalidation, `Vary`, `no-cache`/`must-revalidate`/`no-store`,
 //!   `immutable`, and `stale-while-revalidate` (memory tier: the stale entry is served at once and
@@ -133,8 +137,9 @@
 //!   because upgrading must also protect the user's later top-level visits.
 //! * Cookies: `Set-Cookie` headers over 16 KiB are refused unparsed, name plus value at most 4096
 //!   bytes, 50 cookies per cookie domain and 180 per registrable domain, evicted expired first,
-//!   then least recently used within the offending scope. `Partitioned` cookies need `Secure` and,
-//!   as the jar has no partition key, are accepted only from same-site contexts.
+//!   then least recently used within the offending scope. `Partitioned` cookies need `Secure`, live
+//!   under one top-level site ([`CookiePartition`]; all limits count per partition, and a site gets
+//!   10 KiB there), and are refused from cross-site requests that name no top-level site.
 //! * Response heads: at most 64 KiB and 128 header lines on HTTP/1.1, 256 KiB on HTTP/2.
 //!   Decoded bodies are limited by size and, past 16 MiB, by expansion ratio (1000:1); at most
 //!   four stacked `Content-Encoding` layers.
@@ -211,8 +216,8 @@
 //!
 //!
 //! Proxies other than environment CONNECT proxies (a WebSocket refuses to connect when one is
-//! configured), HTTP/3 (see the note above) and cookie partitioning are out of scope here.
-//! Partitioned by the top-level site: the response cache (both tiers), the blob store and HSTS
+//! configured), and HTTP/3 (see the note above) are out of scope here.
+//! Partitioned by the top-level site: the response cache (both tiers), cookies, the blob store and HSTS
 //! recording (first-party responses only). Not partitioned: HTTP/1.1 and HTTP/2 connections, TLS
 //! session tickets and the DNS cache are shared by all partitions, because the connection carries
 //! no credentials (cookies and `Authorization` are per request); a partitioned pool would multiply sockets and handshakes for no change in
@@ -233,14 +238,16 @@ mod h2conn;
 mod h2guard;
 mod mime;
 mod profile;
+mod timing;
 mod ws;
 
 pub use address::{AddressPolicy, AddressSpace};
 pub use client::{IdleTimeout, Priority, CacheMode, CacheOutcome, Client, ClientConfig, CookieJar, Fetched, NetProtocol, RedirectMode, Request, RequestCookies, Response, MAX_REDIRECTS};
 pub use conn::{NetStats, TestResolver};
 pub use ctl::{CancelHandle, EarlyHints};
-pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, MemoryCookieJar, SameSite};
+pub use cookies::{is_public_suffix, registrable_domain, CookieContext, CookieInfo, CookiePartition, MemoryCookieJar, SameSite};
 pub use error::NetError;
 pub use mime::{parse_content_type, sniff_mime};
+pub use timing::{ResourceTiming, Span};
 pub use ws::{WebSocket, WsCloseError, WsEvent, WsFlushed, WsLimits, WsRequest, WsSendError, WsState, WsWake};
 pub use profile::{BlobLimits, BlobUsage, ClearWhat, DiskUsage, OnLocked, Profile, ProfileError, ProfileMode, ProfileOptions, ProfileStats};

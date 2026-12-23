@@ -338,9 +338,16 @@ fn h2_basic_get_reports_protocol_and_counters() {
     let s = c.stats();
     assert_eq!((s.h2_connections, s.h2_streams, s.tls_handshakes, s.connections_opened), (1, 1, 1, 1));
     assert_eq!(s.requests, 1);
+    let t = &f.timing;
+    let (dns, connect) = (t.dns.unwrap(), t.connect.unwrap());
+    let order = [t.start, t.fetch_start, dns.0, dns.1, connect.0, t.tls_start.unwrap(), connect.1, t.request_start.unwrap(), t.request_sent.unwrap(), t.response_start.unwrap(), t.end];
+    assert!(order.windows(2).all(|w| w[0] <= w[1]) && !t.reused, "{t:?}");
+    assert_eq!((t.encoded_body_size, t.decoded_body_size), (12, 12));
+    assert_eq!(f.protocol.alpn(), "h2");
     // The second request reuses the connection.
     let f = c.fetch_detailed(&Request::get(srv.url("/y"))).unwrap();
     assert_eq!(f.protocol, NetProtocol::Http2);
+    assert!(f.timing.reused && f.timing.connect.is_none() && f.timing.request_start.is_some(), "{:?}", f.timing);
     assert_eq!(srv.accepted.load(Ordering::SeqCst), 1);
     assert_eq!(c.stats().h2_streams, 2);
 }

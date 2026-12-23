@@ -28,6 +28,7 @@ use ureq::unversioned::transport::{
 use ureq::Error as UError;
 
 use crate::address::{permitted, use_peer, AddressPolicy, PolicyGuard, Spaces};
+use crate::timing::{note, Span};
 
 /// Counters of the connection layer. All values are totals since the client was created.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -567,28 +568,38 @@ pub(crate) struct DialEnv<'a> {
     pub happy_delay: Duration,
 }
 
+/// A TCP connection from [`dial`], with when it was made.
+pub(crate) struct Dialed {
+    pub stream: TcpStream,
+    pub permit: ConnPermit,
+    pub dns: Span,
+    pub tcp: Span,
+}
+
 /// Opens a TCP connection to the host of `uri` for the permit key `key`: takes a permit (waiting
 /// for one up to the connect timeout), resolves the name through the shared cache, drops the
 /// addresses `policy` does not allow, and connects (happy eyeballs). The permit comes first and
 /// lives as long as the returned socket should. Blocking: call it off the async threads.
-pub(crate) fn dial(env: &DialEnv<'_>, key: &str, uri: &Uri, policy: AddressPolicy) -> Result<(TcpStream, ConnPermit), crate::NetError> {
+pub(crate) fn dial(env: &DialEnv<'_>, key: &str, uri: &Uri, policy: AddressPolicy) -> Result<Dialed, crate::NetError> {
     use crate::NetError;
     let permit = env.limits.reserve_wait(key, env.connect_timeout.unwrap_or(Duration::from_secs(30))).ok_or(NetError::Timeout)?;
+    let looked_up = Instant::now();
     let addrs = env.resolver.resolve(uri, env.ucfg, background_timeout(env.connect_timeout)).map_err(|e| crate::client::map_ureq_error(&e))?;
     let allowed: Vec<SocketAddr> = addrs.iter().copied().filter(|a| policy.allows(env.spaces.of(*a))).collect();
     if allowed.is_empty() && !addrs.is_empty() {
         return Err(NetError::Blocked(crate::client::ADDRESS_BLOCKED.into()));
     }
     let started = Instant::now();
-    let s = connect_happy(&allowed, env.connect_timeout, env.happy_delay, true).map_err(|e| {
+    let stream = connect_happy(&allowed, env.connect_timeout, env.happy_delay, true).map_err(|e| {
         if e.kind() == io::ErrorKind::TimedOut {
             NetError::Timeout
         } else {
             NetError::Connect(e.to_string())
         }
     })?;
-    add(&env.counters.tcp_micros, micros(started.elapsed()));
-    Ok((s, permit))
+    let done = Instant::now();
+    add(&env.counters.tcp_micros, micros(done - started));
+    Ok(Dialed { stream, permit, dns: (looked_up, started), tcp: (started, done) })
 }
 
 // ---------------------------------------------------------------- TLS
@@ -724,6 +735,7 @@ impl<In: Transport> Connector<In> for LeanTls {
         let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
         let name = ServerName::try_from(host.to_string()).map_err(|_| UError::Tls("invalid DNS name"))?;
         let t = Instant::now();
+        note(|m| m.tls_start = Some(t));
         let mut conn = ClientConnection::new(cfg, name)?;
         let mut sock = TransportAdapter::new(transport.boxed(), details.current_time.clone());
         sock.set_timeout(details.timeout);
@@ -1205,22 +1217,37 @@ impl Transport for Tracked {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), UError> {
+        let begun = Instant::now();
         let r = self.inner.transmit_output(amount, timeout);
         if r.is_ok() {
+            note(|m| {
+                m.request_start.get_or_insert(begun);
+                m.request_sent = Some(Instant::now());
+            });
             crate::ctl::request_written();
         }
         r
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, UError> {
+        let first = |r: &Result<bool, UError>| {
+            if matches!(r, Ok(true)) {
+                note(|m| {
+                    m.first_byte.get_or_insert_with(Instant::now);
+                });
+            }
+        };
         if !crate::ctl::active() {
-            return self.inner.await_input(timeout);
+            let r = self.inner.await_input(timeout);
+            first(&r);
+            return r;
         }
         if crate::ctl::cancelled() {
             return Err(cancelled_io());
         }
         let before = self.inner.buffers().input().len();
         let r = self.inner.await_input(timeout);
+        first(&r);
         if let Ok(true) = r {
             let b = self.inner.buffers().input();
             if b.len() > before {
@@ -1693,7 +1720,9 @@ pub(crate) struct SharedResolver(pub(crate) Arc<CachingResolver>);
 
 impl Resolver for SharedResolver {
     fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, UError> {
+        let started = Instant::now();
         let all = self.0.resolve(uri, config, timeout)?;
+        note(|m| m.dns = Some((started, Instant::now())));
         let mut allowed = self.empty();
         all.iter().filter(|a| permitted(**a)).for_each(|a| allowed.push(*a));
         if allowed.is_empty() && !all.is_empty() {
@@ -1718,10 +1747,16 @@ impl Connector<()> for LeanConnector {
                 if fresh {
                     add(&self.0.counters.preconnect_hits, 1);
                 }
+                note(|m| {
+                    m.dns = None;
+                    m.reused = true;
+                });
                 Ok(Some(self.0.track(t, permit)))
             }
             Acquired::Open(permit) => {
+                let started = Instant::now();
                 let raw = self.0.open_raw(details)?;
+                note(|m| m.connect = Some((started, Instant::now())));
                 Ok(Some(self.0.track(raw, permit)))
             }
         }

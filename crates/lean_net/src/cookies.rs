@@ -12,7 +12,11 @@
 //! * [`CookieJar::cookies_for`] has no information about the initiating site, so
 //!   the trait path treats every request as same-site. Callers that know better use
 //!   [`MemoryCookieJar::cookie_header`] with a [`CookieContext`].
-//! * Cookies are not partitioned; third-party cookie policy is the embedder's job.
+//! * Third-party cookie policy is the embedder's job; what it needs is here: every cookie may
+//!   carry a partition (the top-level site it was set under, [`CookieInfo::partition`]), and a
+//!   [`CookiePartition`] says which part of the jar a request sees. `Partitioned` cookies (CHIPS)
+//!   are always keyed that way. There is no "ancestor bit": `a.com` inside `b.com` inside `a.com`
+//!   shares the partition of `a.com`, unless the embedder treats it as a third party.
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -31,6 +35,9 @@ const MAX_PER_DOMAIN: usize = 50;
 /// Cookies kept per registrable domain (site): subdomains cannot multiply the per-domain limit
 /// to push the cookies of other sites out of the jar.
 const MAX_PER_SITE: usize = 180;
+/// Bytes of partitioned cookies one site may keep under one top-level site (the CHIPS proposal's
+/// limit): an embedded site could otherwise multiply its share of the jar by the pages it is on.
+const MAX_PARTITION_BYTES: usize = 10 * 1024;
 /// Longest `Set-Cookie` header looked at, in bytes (name and value 4096, the attributes the rest).
 /// A longer one is refused without being parsed, whatever it contains.
 const MAX_SET_COOKIE: usize = 16 * 1024;
@@ -80,6 +87,96 @@ pub struct CookieInfo {
     pub same_site: SameSite,
     /// Expiry; `None` for a session cookie.
     pub expires: Option<SystemTime>,
+    /// The top-level site (`https://example.com`) this cookie exists under, for cookies set with
+    /// `Partitioned` or by a third party whose cookies are partitioned; `None` for ordinary ones.
+    pub partition: Option<String>,
+}
+
+/// Which cookies take part, by the top-level site of the page a request belongs to.
+///
+/// | | ordinary cookies | `Partitioned` cookies (CHIPS) |
+/// |---|---|---|
+/// | [`first_party`](Self::first_party) | shared, as ever | those of this top-level site |
+/// | [`third_party`](Self::third_party) | only those set under this top-level site | those of this top-level site |
+/// | [`top_level`](Self::top_level) | shared | those of the requested URL's own site |
+///
+/// So a third-party frame gets a cookie jar of its own per top-level site with `third_party`, and
+/// a `Partitioned` cookie that `b.com` sets inside `a.com` is never seen inside `c.com` with any.
+/// Only the scheme and the registrable domain of a site count, and a partition key of the cache
+/// (`https://a.com|frame|...`) is read up to its first `|`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CookiePartition(Part);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Part {
+    TopLevel,
+    FirstParty(String),
+    ThirdParty(String),
+}
+
+impl CookiePartition {
+    /// For the navigation of a page itself: each redirect hop is its own top-level site.
+    pub fn top_level() -> CookiePartition {
+        CookiePartition(Part::TopLevel)
+    }
+
+    /// For requests that may use ordinary cookies on a page of `top_level_site`.
+    pub fn first_party(top_level_site: &str) -> CookiePartition {
+        CookiePartition(Part::FirstParty(partition_key(top_level_site)))
+    }
+
+    /// For third parties on a page of `top_level_site`: every cookie they set is kept for this
+    /// site only, whether or not it says `Partitioned`.
+    pub fn third_party(top_level_site: &str) -> CookiePartition {
+        CookiePartition(Part::ThirdParty(partition_key(top_level_site)))
+    }
+
+    /// Whether ordinary cookies are out of reach ([`third_party`](Self::third_party)).
+    pub fn is_third_party(&self) -> bool {
+        matches!(self.0, Part::ThirdParty(_))
+    }
+
+    /// The top-level site in the form [`CookieInfo::partition`] has, for a request to `url`.
+    pub fn key(&self, url: &Url) -> String {
+        match &self.0 {
+            Part::TopLevel => partition_key(url.as_str()),
+            Part::FirstParty(k) | Part::ThirdParty(k) => k.clone(),
+        }
+    }
+
+    fn view(&self, url: &Url) -> View {
+        View { key: Some(self.key(url)), ordinary: !self.is_third_party() }
+    }
+}
+
+/// `scheme://registrable-domain` of a URL, an origin or a cache partition key. What is none of
+/// these (an opaque name) stands for itself.
+fn partition_key(site: &str) -> String {
+    let s = site.split('|').next().unwrap_or("").trim();
+    match Url::parse(s).ok().and_then(|u| host_of(&u).map(|h| (u.scheme().to_string(), h))) {
+        Some((scheme, h)) => format!("{scheme}://{}", registrable_domain(&h).unwrap_or(&h)),
+        None => s.to_ascii_lowercase(),
+    }
+}
+
+/// The part of the jar an operation works on.
+struct View {
+    /// Partition whose cookies are visible, and that new partitioned cookies get. `None`: none are,
+    /// and `Partitioned` cookies are refused.
+    key: Option<String>,
+    /// Cookies without a partition are visible, and new ones without `Partitioned` become such.
+    ordinary: bool,
+}
+
+impl View {
+    /// What a request sees whose top-level site nobody told us: its own site if it is same-site.
+    fn unknown(url: &Url, ctx: CookieContext) -> View {
+        View { key: (ctx == CookieContext::SameSite).then(|| partition_key(url.as_str())), ordinary: true }
+    }
+
+    fn sees(&self, c: &CookieInfo) -> bool {
+        if c.partition.is_none() { self.ordinary } else { c.partition == self.key }
+    }
 }
 
 struct Stored {
@@ -152,16 +249,16 @@ impl MemoryCookieJar {
     /// and what does not fit the limits are skipped. Does not call the change hook.
     pub(crate) fn load_bulk(&self, items: Vec<CookieInfo>, now: SystemTime) {
         let mut j = self.jar();
-        let mut per_domain: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut per_domain: std::collections::HashMap<(Option<String>, String), usize> = std::collections::HashMap::new();
         for info in items {
             if expired(&info, now) || info.expires.is_none() || info.name.is_empty() {
                 continue;
             }
-            let n = per_domain.entry(info.domain.clone()).or_insert(0);
+            let n = per_domain.entry((info.partition.clone(), info.domain.clone())).or_insert(0);
             if *n >= MAX_PER_DOMAIN {
                 continue;
             }
-            let cost = info.name.len() + info.value.len() + info.domain.len() + info.path.len() + 96;
+            let cost = cost_of(&info);
             if j.used + cost > j.budget || j.cookies.len() >= j.max_count {
                 continue;
             }
@@ -183,14 +280,17 @@ impl MemoryCookieJar {
         v.into_iter().map(|c| c.info.clone()).collect()
     }
 
-    /// Removes the cookies of `site` (a registrable domain, also matching its subdomains).
+    /// Removes the cookies of `site` (a registrable domain, also matching its subdomains), and what
+    /// others stored under it as the top-level site.
     pub(crate) fn remove_site(&self, site: &str) {
         let mut j = self.jar();
         let mut removed_persistent = false;
         let mut used = j.used;
         j.cookies.retain(|c| {
             let d = c.info.domain.trim_start_matches('.');
-            let hit = d == site || d.ends_with(&format!(".{site}"));
+            let hit = d == site
+                || d.ends_with(&format!(".{site}"))
+                || c.info.partition.as_deref().is_some_and(|p| crate::profile::site_of_key(p) == site);
             if hit {
                 used -= c.cost;
                 removed_persistent |= c.info.expires.is_some();
@@ -249,10 +349,21 @@ impl MemoryCookieJar {
         self.header_at(url, ctx, false, SystemTime::now())
     }
 
+    /// The `Cookie` header value for a request on a page with a known top-level site.
+    pub fn cookie_header_in(&self, url: &Url, ctx: CookieContext, partition: &CookiePartition) -> Option<String> {
+        self.header_view(url, ctx, false, &partition.view(url), SystemTime::now())
+    }
+
     /// What `document.cookie` would return: like [`cookie_header`](Self::cookie_header)
     /// for a same-site context, without `HttpOnly` cookies.
     pub fn cookies_for_script(&self, url: &Url) -> Option<String> {
         self.header_at(url, CookieContext::SameSite, true, SystemTime::now())
+    }
+
+    /// [`cookies_for_script`](Self::cookies_for_script) for a document in a frame: `ctx` is
+    /// [`CookieContext::CrossSiteSubresource`] when an ancestor is of another site.
+    pub fn cookies_for_script_in(&self, url: &Url, ctx: CookieContext, partition: &CookiePartition) -> Option<String> {
+        self.header_view(url, ctx, true, &partition.view(url), SystemTime::now())
     }
 
     /// `document.cookie = value`: like a `Set-Cookie` header but cookies with the
@@ -261,8 +372,19 @@ impl MemoryCookieJar {
         self.store_at(url, set_cookie, true, SystemTime::now())
     }
 
+    /// [`set_from_script`](Self::set_from_script) for a document in a frame, see
+    /// [`cookies_for_script_in`](Self::cookies_for_script_in).
+    pub fn set_from_script_in(&self, url: &Url, set_cookie: &str, ctx: CookieContext, partition: &CookiePartition) -> bool {
+        self.store_view(url, set_cookie, true, ctx, &partition.view(url), SystemTime::now())
+    }
+
     /// Store one `Set-Cookie` value as if received at `now`. Returns whether it was accepted.
     pub fn store_at(&self, url: &Url, set_cookie: &str, from_script: bool, now: SystemTime) -> bool {
+        let ctx = CookieContext::SameSite;
+        self.store_view(url, set_cookie, from_script, ctx, &View::unknown(url, ctx), now)
+    }
+
+    fn store_view(&self, url: &Url, set_cookie: &str, from_script: bool, ctx: CookieContext, view: &View, now: SystemTime) -> bool {
         let Some(parsed) = parse_set_cookie(set_cookie, url, now) else { return false };
         if from_script && parsed.http_only {
             return false;
@@ -271,9 +393,20 @@ impl MemoryCookieJar {
         if parsed.secure && !secure_origin {
             return false;
         }
+        // RFC 6265bis section 5.7: a cross-site sub-resource sets `SameSite=None` cookies only.
+        if ctx == CookieContext::CrossSiteSubresource && parsed.same_site != SameSite::None {
+            return false;
+        }
+        let partition = if parsed.partitioned || !view.ordinary {
+            // Without a top-level site it would become global third-party state.
+            let Some(k) = &view.key else { return false };
+            Some(k.clone())
+        } else {
+            None
+        };
         let mut j = self.jar();
         let same = |c: &Stored| {
-            c.info.name == parsed.name && c.info.domain == parsed.domain && c.info.host_only == parsed.host_only && c.info.path == parsed.path
+            c.info.partition == partition && c.info.name == parsed.name && c.info.domain == parsed.domain && c.info.host_only == parsed.host_only && c.info.path == parsed.path
         };
         let existing = j.cookies.iter().position(same);
         let mut dirty = parsed.expires.is_some();
@@ -307,6 +440,7 @@ impl MemoryCookieJar {
             http_only: parsed.http_only,
             same_site: parsed.same_site,
             expires: parsed.expires,
+            partition: partition.clone(),
         };
         if expired(&info, now) {
             drop(j);
@@ -315,7 +449,7 @@ impl MemoryCookieJar {
             }
             return true; // accepted: it deleted the cookie
         }
-        let cost = info.name.len() + info.value.len() + info.domain.len() + info.path.len() + 96;
+        let cost = cost_of(&info);
         if j.budget == 0 || cost > j.budget / 2 {
             drop(j);
             if dirty {
@@ -328,19 +462,25 @@ impl MemoryCookieJar {
         j.used += cost;
         let domain = info.domain.clone();
         j.cookies.push(Stored { info, created, last_access, cost });
-        // Per-domain limit.
-        while j.cookies.iter().filter(|c| c.info.domain == domain).count() > MAX_PER_DOMAIN {
-            dirty |= evict_one(&mut j, now, Some(&domain));
+        // Per-domain limit (of this partition, like the next two).
+        let in_domain = |c: &Stored| c.info.domain == domain && c.info.partition == partition;
+        while j.cookies.iter().filter(|c| in_domain(c)).count() > MAX_PER_DOMAIN {
+            dirty |= evict_scoped(&mut j, now, &in_domain);
         }
         // Per registrable domain.
         let site = registrable_domain(&domain).unwrap_or(&domain).to_string();
-        let in_site = |c: &Stored| registrable_domain(&c.info.domain).unwrap_or(&c.info.domain) == site;
-        while j.cookies.iter().filter(|c| in_site(c)).count() > MAX_PER_SITE {
+        let in_site = |c: &Stored| c.info.partition == partition && registrable_domain(&c.info.domain).unwrap_or(&c.info.domain) == site;
+        let max_bytes = if partition.is_some() { MAX_PARTITION_BYTES } else { usize::MAX };
+        loop {
+            let (n, bytes) = j.cookies.iter().filter(|c| in_site(c)).fold((0, 0usize), |(n, b), c| (n + 1, b + c.cost));
+            if n <= MAX_PER_SITE && bytes <= max_bytes {
+                break;
+            }
             dirty |= evict_scoped(&mut j, now, &in_site);
         }
         // Total count and byte budget.
         while (j.used > j.budget || j.cookies.len() > j.max_count) && !j.cookies.is_empty() {
-            dirty |= evict_one(&mut j, now, None);
+            dirty |= evict_scoped(&mut j, now, &|_| true);
         }
         drop(j);
         if dirty {
@@ -350,6 +490,10 @@ impl MemoryCookieJar {
     }
 
     fn header_at(&self, url: &Url, ctx: CookieContext, script: bool, now: SystemTime) -> Option<String> {
+        self.header_view(url, ctx, script, &View::unknown(url, ctx), now)
+    }
+
+    fn header_view(&self, url: &Url, ctx: CookieContext, script: bool, view: &View, now: SystemTime) -> Option<String> {
         if !matches!(url.scheme(), "http" | "https") {
             return None;
         }
@@ -365,7 +509,7 @@ impl MemoryCookieJar {
         for (i, c) in j.cookies.iter().enumerate() {
             let k = &c.info;
             let domain_ok = if k.host_only { host == k.domain } else { domain_match(&host, &k.domain, is_ip) };
-            if !domain_ok || !path_match(path, &k.path) || (k.secure && !https) || (script && k.http_only) {
+            if !view.sees(k) || !domain_ok || !path_match(path, &k.path) || (k.secure && !https) || (script && k.http_only) {
                 continue;
             }
             let site_ok = matches!(
@@ -407,18 +551,20 @@ impl CookieJar for MemoryCookieJar {
     }
 
     fn store_in(&self, url: &Url, set_cookie: &[String], ctx: CookieContext) {
-        let now = SystemTime::now();
+        let (now, view) = (SystemTime::now(), View::unknown(url, ctx));
         for sc in set_cookie {
-            // RFC 6265bis section 5.7: a cross-site sub-resource sets `SameSite=None` cookies only.
-            if ctx == CookieContext::CrossSiteSubresource
-                && parse_set_cookie(sc, url, now).is_none_or(|p| p.same_site != SameSite::None)
-            {
-                continue;
-            }
-            if ctx != CookieContext::SameSite && parse_set_cookie(sc, url, now).is_some_and(|p| p.partitioned) {
-                continue;
-            }
-            self.store_at(url, sc, false, now);
+            self.store_view(url, sc, false, ctx, &view, now);
+        }
+    }
+
+    fn cookies_partitioned(&self, url: &Url, ctx: CookieContext, partition: &CookiePartition) -> Option<String> {
+        self.cookie_header_in(url, ctx, partition)
+    }
+
+    fn store_partitioned(&self, url: &Url, set_cookie: &[String], ctx: CookieContext, partition: &CookiePartition) {
+        let (now, view) = (SystemTime::now(), partition.view(url));
+        for sc in set_cookie {
+            self.store_view(url, sc, false, ctx, &view, now);
         }
     }
 
@@ -445,12 +591,13 @@ fn expired(c: &CookieInfo, now: SystemTime) -> bool {
     c.expires.is_some_and(|e| e <= now)
 }
 
-/// Drop one cookie: an expired one first, else the least recently used (restricted to
-/// `domain` if given).
-fn evict_one(j: &mut Jar, now: SystemTime, domain: Option<&str>) -> bool {
-    evict_scoped(j, now, &|c: &Stored| domain.is_none_or(|d| c.info.domain == d))
+/// What a cookie counts against the budgets.
+fn cost_of(c: &CookieInfo) -> usize {
+    c.name.len() + c.value.len() + c.domain.len() + c.path.len() + c.partition.as_ref().map_or(0, String::len) + 96
 }
 
+/// Drop one cookie of a scope: an expired one first, else the least recently used. Returns whether
+/// it had an expiry.
 fn evict_scoped(j: &mut Jar, now: SystemTime, in_scope: &dyn Fn(&Stored) -> bool) -> bool {
     let victim = j
         .cookies
@@ -528,9 +675,7 @@ struct Parsed {
     http_only: bool,
     same_site: SameSite,
     expires: Option<SystemTime>,
-    /// `Partitioned` (CHIPS). There is no partition key in this jar, so such a cookie is stored
-    /// for same-site requests only (where the partition would be its own site) and refused when
-    /// it arrives in a cross-site context instead of becoming global third-party state.
+    /// `Partitioned` (CHIPS).
     partitioned: bool,
 }
 
@@ -971,7 +1116,7 @@ mod tests {
         assert_eq!((same("d"), same("e")), (Some(SameSite::Lax), Some(SameSite::Lax)));
         // Many attributes of the same kind: the last one wins, nothing breaks.
         assert!(jar.store_at(&url, "g=1; Path=/a; Path=/b; Max-Age=5; Max-Age=999999999999999999999999", false, t(NOW)));
-        // Partitioned needs Secure, and has no partition key here: same-site only.
+        // Partitioned needs Secure, and (with no top-level site given) a same-site request.
         assert!(!jar.store_at(&url, "p=1; Partitioned", false, t(NOW)));
         let all = ["p=1; Secure; SameSite=None; Partitioned".to_string()];
         jar.store_in(&url, &all, CookieContext::CrossSiteSubresource);
@@ -979,6 +1124,53 @@ mod tests {
         assert!(same("p").is_none(), "a partitioned cookie from a cross-site context must not become global");
         jar.store_in(&url, &all, CookieContext::SameSite);
         assert_eq!(same("p"), Some(SameSite::None));
+    }
+
+    #[test]
+    fn partitioned_cookies_exist_under_one_top_level_site() {
+        use CookieContext::{CrossSiteSubresource as Cross, SameSite as Same};
+        let jar = MemoryCookieJar::new();
+        let b = u("https://widget.b.com/");
+        let (a, c) = (CookiePartition::first_party("https://www.a.com|https://widget.b.com|x"), CookiePartition::first_party("https://c.com/page"));
+        jar.store_partitioned(&b, &["p=1; Secure; SameSite=None; Partitioned".into(), "g=1; Secure; SameSite=None".into()], Cross, &a);
+        assert_eq!(jar.cookies_partitioned(&b, Cross, &a).as_deref(), Some("p=1; g=1"));
+        assert_eq!(jar.cookies_partitioned(&b, Cross, &c).as_deref(), Some("g=1"));
+        assert_eq!(jar.cookies_in(&b, Same).as_deref(), Some("g=1"), "b.com as the page itself is another partition");
+        assert_eq!(jar.cookies_partitioned(&b, Same, &CookiePartition::top_level()).as_deref(), Some("g=1"));
+        assert_eq!(jar.snapshot()[0].partition.as_deref(), Some("https://a.com"));
+        // The scheme belongs to the site; the same name under two partitions is two cookies.
+        assert_eq!(jar.cookies_partitioned(&b, Cross, &CookiePartition::first_party("http://a.com")).as_deref(), Some("g=1"));
+        jar.store_partitioned(&b, &["p=2; Secure; SameSite=None; Partitioned".into()], Cross, &c);
+        assert_eq!(jar.cookies_partitioned(&b, Cross, &a).as_deref(), Some("p=1; g=1"));
+        assert_eq!(jar.cookies_partitioned(&b, Cross, &c).as_deref(), Some("g=1; p=2"));
+        // Clearing the top-level site takes what others kept under it; clearing b.com takes all of it.
+        jar.remove_site("a.com");
+        assert_eq!(jar.cookies_partitioned(&b, Cross, &a).as_deref(), Some("g=1"));
+        jar.remove_site("b.com");
+        assert!(jar.is_empty());
+    }
+
+    #[test]
+    fn third_parties_get_a_jar_per_top_level_site() {
+        let jar = MemoryCookieJar::new();
+        let b = u("https://b.com/");
+        assert!(jar.set_from_script(&b, "own=1"));
+        let (a, c) = (CookiePartition::third_party("https://a.com"), CookiePartition::third_party("https://c.com"));
+        // The frame's own requests are same-site for the frame: any cookie works, none leaks.
+        jar.store_partitioned(&b, &["sid=a".into()], CookieContext::SameSite, &a);
+        assert!(jar.set_from_script_in(&b, "js=1", CookieContext::SameSite, &a));
+        assert!(!jar.set_from_script_in(&b, "lax=1", CookieContext::CrossSiteSubresource, &a));
+        assert_eq!(jar.cookies_for_script_in(&b, CookieContext::SameSite, &a).as_deref(), Some("sid=a; js=1"));
+        assert_eq!(jar.cookies_for_script_in(&b, CookieContext::SameSite, &c), None);
+        assert_eq!(jar.cookies_for_script(&b).as_deref(), Some("own=1"));
+        assert!(a.is_third_party() && !CookiePartition::top_level().is_third_party());
+        // Its share of the jar is bounded per top-level site.
+        for i in 0..200 {
+            jar.store_partitioned(&u(&format!("https://s{i}.b.com/")), &[format!("n{i}={}", "x".repeat(500))], CookieContext::SameSite, &a);
+        }
+        let bytes: usize = jar.snapshot().iter().filter(|c| c.partition.is_some()).map(cost_of).sum();
+        assert!(bytes <= MAX_PARTITION_BYTES, "{bytes}");
+        assert_eq!(jar.cookies_for(&b).as_deref(), Some("own=1"));
     }
 
     #[test]

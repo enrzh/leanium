@@ -15,11 +15,12 @@ use crate::cache::{policy_with, vary_names, Cache, Lookup, Policy, Validators};
 use crate::profile::{ClearWhat, Profile, ProfileError};
 use crate::ctl::{CancelHandle, EarlyHints};
 use crate::conn::{add, origin_key, Counters, LeanConnector, NetStats, Shared, SharedOpts, TestResolver};
-use crate::cookies::CookieContext;
+use crate::cookies::{CookieContext, CookiePartition};
 use crate::h2conn::{H2Body, H2Outcome, H2Request};
 use crate::body::{Stored, CHUNK};
 use crate::decode::{read_chunks, wrap_decoders, SNIFF};
 use crate::mime::{parse_content_type, sniff_mime};
+use crate::timing::{Marks, Recorder, ResourceTiming, Timer};
 use crate::NetError;
 
 /// Request header sent when the caller does not set `Accept-Encoding`.
@@ -48,6 +49,48 @@ pub trait CookieJar: Send + Sync {
     fn store_in(&self, url: &Url, set_cookie: &[String], ctx: CookieContext) {
         if ctx == CookieContext::SameSite {
             self.store(url, set_cookie);
+        }
+    }
+    /// Like [`cookies_in`](Self::cookies_in) on a page whose top-level site is known. A jar that
+    /// does not implement it knows no partitions: it has nothing for third parties whose cookies
+    /// are partitioned, and answers everybody else as before.
+    fn cookies_partitioned(&self, url: &Url, ctx: CookieContext, partition: &CookiePartition) -> Option<String> {
+        if partition.is_third_party() { None } else { self.cookies_in(url, ctx) }
+    }
+    /// Like [`store_in`](Self::store_in) on a page whose top-level site is known.
+    fn store_partitioned(&self, url: &Url, set_cookie: &[String], ctx: CookieContext, partition: &CookiePartition) {
+        if !partition.is_third_party() {
+            self.store_in(url, set_cookie, ctx);
+        }
+    }
+}
+
+/// The cookies of a request, by what it says about its page. Without an explicit partition the
+/// top-level site is that of the cache partition; without either the jar is on its own.
+pub(crate) struct CookieView<'a> {
+    pub mode: RequestCookies,
+    pub partition: Option<&'a CookiePartition>,
+    pub cache_partition: Option<&'a str>,
+}
+
+impl CookieView<'_> {
+    fn partition(&self) -> Option<CookiePartition> {
+        self.partition.cloned().or_else(|| self.cache_partition.filter(|p| p.starts_with("http")).map(CookiePartition::first_party))
+    }
+
+    pub(crate) fn get(&self, jar: &Option<Arc<dyn CookieJar>>, url: &Url) -> Option<String> {
+        let (jar, ctx) = (jar.as_ref()?, self.mode.context()?);
+        match self.partition() {
+            Some(p) => jar.cookies_partitioned(url, ctx, &p),
+            None => jar.cookies_in(url, ctx),
+        }
+    }
+
+    pub(crate) fn store(&self, jar: &Option<Arc<dyn CookieJar>>, url: &Url, set_cookie: &[String]) {
+        let (Some(jar), Some(ctx), false) = (jar, self.mode.context(), set_cookie.is_empty()) else { return };
+        match self.partition() {
+            Some(p) => jar.store_partitioned(url, set_cookie, ctx, &p),
+            None => jar.store_in(url, set_cookie, ctx),
         }
     }
 }
@@ -251,6 +294,11 @@ pub struct Request {
     /// Addresses the request may contact. Default: all. A response that is refused for this
     /// is a [`NetError::Blocked`], and the address was not contacted.
     pub addresses: AddressPolicy,
+    /// The page the request belongs to, for the cookie jar. Default (`None`): ordinary cookies as
+    /// ever, and `Partitioned` ones under the top-level site that `cache_partition` begins with.
+    /// Use [`CookiePartition::top_level`] to navigate the page itself and
+    /// [`CookiePartition::third_party`] for frames whose cookies must stay on this page's site.
+    pub cookie_partition: Option<CookiePartition>,
     /// Only cache entries stored with the same value answer this request.
     pub cache_partition: Option<String>,
     /// How the request uses the cache. Default: [`CacheMode::Default`].
@@ -347,6 +395,7 @@ impl Request {
             redirects: RedirectMode::Follow,
             cookies: RequestCookies::Send(CookieContext::SameSite),
             addresses: AddressPolicy::Any,
+            cookie_partition: None,
             cache_partition: None,
             cache_mode: CacheMode::Default,
             disk_cache: true,
@@ -405,6 +454,21 @@ pub enum NetProtocol {
     Http1,
     /// HTTP/2 (over TLS, negotiated with ALPN).
     Http2,
+    /// HTTP/3 (over QUIC); only in builds with the `http3` feature.
+    Http3,
+}
+
+impl NetProtocol {
+    /// The ALPN identifier, which is what `PerformanceResourceTiming.nextHopProtocol` shows;
+    /// empty for [`NetProtocol::None`].
+    pub fn alpn(self) -> &'static str {
+        match self {
+            NetProtocol::None => "",
+            NetProtocol::Http1 => "http/1.1",
+            NetProtocol::Http2 => "h2",
+            NetProtocol::Http3 => "h3",
+        }
+    }
 }
 
 /// A response plus how it was obtained. See [`Client::fetch_detailed`].
@@ -428,6 +492,8 @@ pub struct Fetched {
     /// names (not addresses) behind a proxy.
     /// Cache hits report where the stored response came from.
     pub address_space: Option<AddressSpace>,
+    /// When each phase happened, sizes, and whether the connection was reused.
+    pub timing: ResourceTiming,
 }
 
 /// Largest response head accepted on HTTP/1.1 (status line and all header lines). HTTP/2 has its
@@ -556,6 +622,7 @@ struct Hop<'a> {
     set_cookies: Vec<String>,
     wire_bytes: u64,
     protocol: NetProtocol,
+    marks: Marks,
     space: Option<AddressSpace>,
     /// The decoded body; `None` if there is none to read.
     body: Option<Box<dyn Read>>,
@@ -756,6 +823,13 @@ impl Client {
     /// connections themselves are not partitioned (see the crate documentation). Returns whether
     /// the origin was accepted.
     pub fn preconnect_for(&self, url: &str, partition: Option<&str>, addresses: AddressPolicy) -> bool {
+        self.preconnect_many_for(url, 1, partition, addresses)
+    }
+
+    /// [`preconnect_for`](Self::preconnect_for) that keeps up to `connections` connections warm,
+    /// as [`preconnect_many`](Self::preconnect_many) does. The budget counts origins, and the
+    /// connections to one origin are limited by [`ClientConfig::max_connections_per_host`].
+    pub fn preconnect_many_for(&self, url: &str, connections: usize, partition: Option<&str>, addresses: AddressPolicy) -> bool {
         let Ok(u) = Url::parse(url.trim()) else { return false };
         let u = self.profile.hsts_upgrade(&u).unwrap_or(u);
         if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
@@ -782,7 +856,7 @@ impl Client {
                 list.push((origin, now));
             }
         }
-        self.warm(url, 1, addresses);
+        self.warm(url, connections, addresses);
         true
     }
 
@@ -951,6 +1025,10 @@ impl Client {
         let url = Url::parse(req.url.trim())
             .map_err(|e| NetError::InvalidUrl(format!("{}: {e}", req.url)))?;
         let limit = req.max_response_bytes.unwrap_or(self.config.default_max_response_bytes);
+        let mut timer = Timer::new();
+        if matches!(url.scheme(), "http" | "https") {
+            return self.fetch_http(req, url, limit, sink, &mut timer);
+        }
         let local = |(response, size): (Response, usize)| Fetched {
             decoded_bytes: size as u64,
             response,
@@ -958,9 +1036,9 @@ impl Client {
             cache: CacheOutcome::Network,
             protocol: NetProtocol::None,
             address_space: None,
+            timing: timer.finish((0, size as u64, size as u64)),
         };
         match url.scheme() {
-            "http" | "https" => self.fetch_http(req, url, limit, sink),
             "data" => {
                 let mut r = self.fetch_data(&url, limit)?;
                 let body = std::mem::take(&mut r.body);
@@ -1137,11 +1215,12 @@ impl Client {
     }
 
     /// Answers from a stored response.
-    fn serve_cached(&self, sink: &mut Sink<'_>, mut r: Stored, start: &Url, space: Option<AddressSpace>) -> Result<Fetched, NetError> {
+    fn serve_cached(&self, sink: &mut Sink<'_>, mut r: Stored, start: &Url, space: Option<AddressSpace>, timer: &Timer) -> Result<Fetched, NetError> {
         r.head.final_url = with_fragment_of(&r.head.final_url, start);
         add(&self.net.counters.cache_hits, 1);
         sink.whole(&r.head, space, &r.body)?;
-        Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r.head, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None, address_space: space })
+        let size = r.body.len() as u64;
+        Ok(Fetched { decoded_bytes: size, response: r.head, wire_bytes: 0, cache: CacheOutcome::Hit, protocol: NetProtocol::None, address_space: space, timing: timer.finish((0, size, size)) })
     }
 
     /// Value of request header `name` as this client would send it (for `Vary` matching).
@@ -1160,10 +1239,10 @@ impl Client {
     }
 
     fn cookies(&self, req: &Request, url: &Url) -> Option<String> {
-        self.config.cookie_jar.as_ref()?.cookies_in(url, req.cookies.context()?)
+        cookie_view(req).get(&self.config.cookie_jar, url)
     }
 
-    fn fetch_http(&self, req: &Request, start: Url, limit: usize, sink: &mut Sink<'_>) -> Result<Fetched, NetError> {
+    fn fetch_http(&self, req: &Request, start: Url, limit: usize, sink: &mut Sink<'_>, timer: &mut Timer) -> Result<Fetched, NetError> {
         // HSTS: a known host is never contacted over plain http (also the cache key is the https one).
         let start = self.profile.hsts_upgrade(&start).unwrap_or(start);
         let method = req.method.to_ascii_uppercase();
@@ -1225,14 +1304,14 @@ impl Client {
             }
             let serve_stale = matches!(mode, CacheMode::ForceCache | CacheMode::OnlyIfCached);
             match found {
-                Lookup::Fresh(r) if r.body.len() <= limit => return self.serve_cached(sink, r, &start, space),
-                Lookup::Stale { response, .. } if serve_stale && response.body.len() <= limit => return self.serve_cached(sink, response, &start, space),
+                Lookup::Fresh(r) if r.body.len() <= limit => return self.serve_cached(sink, r, &start, space, timer),
+                Lookup::Stale { response, .. } if serve_stale && response.body.len() <= limit => return self.serve_cached(sink, response, &start, space, timer),
                 // Only an entry stored for exactly this URL can be revalidated here: validators
                 // belong to the final URL of a redirect chain, not to its first hop.
                 // Within `stale-while-revalidate`: answer now from memory, refresh behind the scenes.
                 Lookup::Stale { response, swr_ok: true, .. } if mode == CacheMode::Default && response.head.final_url == plain_url && response.body.len() <= limit => {
                     self.revalidate_in_background(req, &cache_key);
-                    return self.serve_cached(sink, response, &start, space);
+                    return self.serve_cached(sink, response, &start, space, timer);
                 }
                 Lookup::Stale { response, validators, .. } if response.head.final_url == plain_url => stale = Some(validators),
                 _ => {}
@@ -1275,11 +1354,8 @@ impl Client {
             let mut hop = self.open_hop(req, &url, &method, &hop_headers, &body, hop_timeout, deadline, limit)?;
             wire_bytes += hop.wire_bytes;
             protocol = hop.protocol;
-            if let (Some(jar), Some(ctx)) = (&self.config.cookie_jar, req.cookies.context()) {
-                if !hop.set_cookies.is_empty() {
-                    jar.store_in(&url, &hop.set_cookies, ctx);
-                }
-            }
+            timer.hop(hop.marks);
+            cookie_view(req).store(&self.config.cookie_jar, &url, &hop.set_cookies);
             // HSTS is recorded (and deleted) by first-party responses only: a response whose host
             // is not the site of the request's partition (a third party embedded in a page) may not
             // plant state that another site can later read back by watching which `http://` hosts
@@ -1309,10 +1385,11 @@ impl Client {
                     }
                     r.head.final_url = with_fragment_of(&r.head.final_url, &start);
                     add(&self.net.counters.cache_revalidated, 1);
-                    let space = hop.space;
+                    let (space, head_bytes, size) = (hop.space, hop.wire_bytes, r.body.len() as u64);
                     drop(hop);
                     sink.whole(&r.head, space, &r.body)?;
-                    return Ok(Fetched { decoded_bytes: r.body.len() as u64, response: r.head, wire_bytes, cache: CacheOutcome::Revalidated, protocol, address_space: space });
+                    let timing = timer.finish((head_bytes, size, size));
+                    return Ok(Fetched { decoded_bytes: size, response: r.head, wire_bytes, cache: CacheOutcome::Revalidated, protocol, address_space: space, timing });
                 }
                 // The entry vanished meanwhile (evicted): fetch again without validators.
                 stale = None;
@@ -1357,6 +1434,7 @@ impl Client {
                     if *seen > 2 {
                         return Err(NetError::TooManyRedirects);
                     }
+                    timer.redirected();
                     continue;
                 }
             }
@@ -1370,7 +1448,7 @@ impl Client {
             if begun {
                 go_on((sink.head)(&hop.head, hop.space, hop.announced))?;
             }
-            let mut size = 0;
+            let (mut size, mut encoded) = (0, 0);
             if let Some(mut body) = hop.body.take() {
                 let counted = hop.counted.clone();
                 let first = if begun { 0 } else { SNIFF };
@@ -1385,7 +1463,7 @@ impl Client {
                     }
                     go_on((sink.data)(d))
                 });
-                let encoded = counted.load(Ordering::Relaxed);
+                encoded = counted.load(Ordering::Relaxed);
                 wire_bytes += encoded;
                 add(&self.net.counters.wire_bytes, encoded);
                 size = read?;
@@ -1401,6 +1479,7 @@ impl Client {
                 hop.sniffed(&[], url.path());
                 go_on((sink.head)(&hop.head, hop.space, 0))?;
             }
+            let timing = timer.finish((hop.wire_bytes + encoded, encoded, size as u64));
             let (resp, space) = (hop.head, hop.space);
             if let (Some(p), Some(mut body)) = (policy, kept) {
                 body.shrink_to_fit();
@@ -1422,7 +1501,7 @@ impl Client {
                 cache.insert(&cache_key, stored, p, vary, Instant::now());
                 cache.set_space(&cache_key, space);
             }
-            return Ok(Fetched { decoded_bytes: size as u64, response: resp, wire_bytes, cache: CacheOutcome::Network, protocol, address_space: space });
+            return Ok(Fetched { decoded_bytes: size as u64, response: resp, wire_bytes, cache: CacheOutcome::Network, protocol, address_space: space, timing });
         }
     }
 
@@ -1486,6 +1565,7 @@ impl Client {
         let stream_mode = fetch.idle_timeout != IdleTimeout::Default;
         let mut wire: Option<WireHead> = None;
         let mut space = None;
+        let mut marks = Marks::default();
         // Declared before everything that owns the connection, so that on every path it is
         // released after all of them.
         let mut slot: Option<GateGuard<'_>> = None;
@@ -1515,6 +1595,7 @@ impl Client {
                         });
                     }
                     space = Some(r.peer.1);
+                    marks = r.marks;
                     wire = Some((r.status, r.headers, WireBody::H2(r.body), NetProtocol::Http2));
                 }
                 H2Outcome::Fallback => {}
@@ -1533,6 +1614,7 @@ impl Client {
                 // The proxy is where the user put it; only its targets are restricted, above.
                 let policy = if proxied { AddressPolicy::Any } else { fetch.addresses };
                 let guard = PolicyGuard::new(policy, &self.spaces);
+                let recorder = Recorder::start();
                 let mut b = ureq::http::Request::builder().method(method).uri(url.as_str());
                 for (k, v) in &all {
                     b = b.header(k.as_str(), v.as_str());
@@ -1576,6 +1658,7 @@ impl Client {
                 .map_err(|e| if guard.blocked() { NetError::Blocked(ADDRESS_BLOCKED.into()) } else { map_ureq_error(&e) })?;
                 // Behind a proxy the address is unknown unless the URL names it.
                 space = if proxied { literal_space(url) } else { guard.peer().map(|p| self.spaces.of(p)) };
+                marks = recorder.marks();
                 let (parts, ubody) = response.into_parts();
                 let hs = parts
                     .headers
@@ -1633,6 +1716,7 @@ impl Client {
             set_cookies,
             wire_bytes,
             protocol,
+            marks,
             space,
             announced: if decoded.is_some() { announced } else { 0 },
             body: decoded,
@@ -1640,6 +1724,10 @@ impl Client {
             slot,
         })
     }
+}
+
+fn cookie_view(req: &Request) -> CookieView<'_> {
+    CookieView { mode: req.cookies, partition: req.cookie_partition.as_ref(), cache_partition: req.cache_partition.as_deref() }
 }
 
 /// Whether a response from `url` is first-party for the request partition `partition` (the

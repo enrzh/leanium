@@ -305,6 +305,36 @@ fn cookies_omitted_when_asked() {
 }
 
 #[test]
+fn an_explicit_cookie_header_replaces_the_jar_and_the_partition_is_respected() {
+    let u = |a: &SocketAddr| url::Url::parse(&format!("http://{a}/chat")).unwrap();
+    let jar = Arc::new(lean_net::MemoryCookieJar::new());
+    let c = Client::new(ClientConfig { cookie_jar: Some(jar.clone()), ..ClientConfig::default() });
+    let run = |edit: &dyn Fn(&mut WsRequest)| {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let s2 = seen.clone();
+        let (addr, h) = serve1(move |mut s| {
+            *s2.lock().unwrap() = accept(&mut s, "Set-Cookie: made=1\r\n");
+        });
+        let mut req = WsRequest::new(format!("ws://{addr}/chat"));
+        edit(&mut req);
+        jar.store_at(&u(&addr), "pre=1", false, std::time::SystemTime::now());
+        let ws = c.websocket(req, None).unwrap();
+        expect_open(&ws);
+        h.join().unwrap();
+        let head = seen.lock().unwrap().clone();
+        header(&head, "cookie").map(str::to_string)
+    };
+    assert_eq!(run(&|r| r.cookie_header = Some("mine=2; x=3".into())), Some("mine=2; x=3".into()));
+    assert_eq!(run(&|r| r.cookie_header = Some(String::new())), None);
+    jar.clear();
+    let third = lean_net::CookiePartition::third_party("https://top.example");
+    assert_eq!(run(&|r| r.cookie_partition = Some(third.clone())), None, "the ordinary cookie is out of reach");
+    assert_eq!(run(&|r| r.cookie_partition = Some(third.clone())), Some("made=1".into()), "what it set itself is not");
+    let bad = WsRequest { cookie_header: Some("a=1\r\nX: y".into()), ..WsRequest::new("ws://127.0.0.1:1/") };
+    assert!(matches!(c.websocket(bad, None), Err(NetError::InvalidUrl(_))));
+}
+
+#[test]
 fn wake_callback_fires_on_empty_to_non_empty_and_may_call_try_recv() {
     let (addr, srv) = serve1(|mut s| {
         accept(&mut s, "");

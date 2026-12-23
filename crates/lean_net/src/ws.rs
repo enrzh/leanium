@@ -93,8 +93,8 @@ use tokio::task::AbortHandle;
 use url::Url;
 
 use crate::address::AddressPolicy;
-use crate::client::{Client, RequestCookies};
-use crate::cookies::CookieContext;
+use crate::client::{Client, CookieView, RequestCookies};
+use crate::cookies::{CookieContext, CookiePartition};
 use crate::NetError;
 
 /// Callback that tells the host that [`WebSocket::try_recv`] has something. See the module documentation of `ws.rs`.
@@ -162,6 +162,12 @@ pub struct WsRequest {
     pub headers: Vec<(String, String)>,
     /// Whether and in which context cookies take part, as for [`Request::cookies`](crate::Request::cookies).
     pub cookies: RequestCookies,
+    /// The page the socket belongs to, as for [`Request::cookie_partition`](crate::Request::cookie_partition).
+    pub cookie_partition: Option<CookiePartition>,
+    /// The value of the `Cookie` header, for callers with cookies of their own; the jar is then not
+    /// asked (`Some("")`: no header). Cookies of the response still go to the jar as `cookies`
+    /// says. Default `None`: the jar decides.
+    pub cookie_header: Option<String>,
     /// Addresses the socket may contact.
     pub addresses: AddressPolicy,
     /// Top-level site; HSTS is only recorded from first-party responses, as for fetches.
@@ -203,6 +209,8 @@ impl WsRequest {
             origin: None,
             headers: Vec::new(),
             cookies: RequestCookies::Send(CookieContext::SameSite),
+            cookie_partition: None,
+            cookie_header: None,
             addresses: AddressPolicy::Any,
             cache_partition: None,
             deflate: true,
@@ -670,6 +678,9 @@ impl Client {
                 return Err(NetError::InvalidUrl("bad Origin".into()));
             }
         }
+        if req.cookie_header.as_deref().is_some_and(bad) {
+            return Err(NetError::InvalidUrl("bad Cookie".into()));
+        }
         for (k, v) in &req.headers {
             let l = k.to_ascii_lowercase();
             let forbidden = l == "host" || l == "upgrade" || l == "connection" || l.starts_with("sec-websocket-") || l == "cookie" || l == "content-length" || l == "transfer-encoding" || l == "origin";
@@ -701,6 +712,8 @@ impl Client {
             origin: req.origin.clone(),
             headers: req.headers.clone(),
             cookies: req.cookies,
+            cookie_partition: req.cookie_partition.clone(),
+            cookie_header: req.cookie_header.clone(),
             addresses: req.addresses,
             partition: req.cache_partition.clone(),
             deflate: req.deflate,
@@ -727,6 +740,8 @@ struct Plan {
     origin: Option<String>,
     headers: Vec<(String, String)>,
     cookies: RequestCookies,
+    cookie_partition: Option<CookiePartition>,
+    cookie_header: Option<String>,
     addresses: AddressPolicy,
     partition: Option<String>,
     deflate: bool,
@@ -933,13 +948,13 @@ async fn serve(inner: &Arc<Inner>, plan: Plan, env: WsEnv) -> Result<Finish, Net
         .map_err(|_| NetError::InvalidUrl("bad host".into()))?;
     let (key, policy, net) = (plan.key.clone(), plan.addresses, env.net.clone());
     let dial = tokio::task::spawn_blocking(move || crate::conn::dial(&net.dial_env(), &key, &uri, policy));
-    let (std_tcp, permit) = match timeout_at(deadline, dial).await {
+    let dialed = match timeout_at(deadline, dial).await {
         Err(_) => return Err(NetError::Timeout),
         Ok(Err(e)) => return Err(NetError::Connect(format!("connect task failed: {e}"))),
         Ok(Ok(r)) => r?,
     };
     // The permit lives as long as this future: until the socket is closed or the handle dropped.
-    let _permit = permit;
+    let (std_tcp, _permit) = (dialed.stream, dialed.permit);
     std_tcp.set_nonblocking(true).map_err(|e| NetError::Connect(e.to_string()))?;
     let tcp = tokio::net::TcpStream::from_std(std_tcp).map_err(|e| NetError::Connect(e.to_string()))?;
     let mut stream: Box<dyn Stream> = if plan.secure {
@@ -960,9 +975,10 @@ async fn serve(inner: &Arc<Inner>, plan: Plan, env: WsEnv) -> Result<Finish, Net
     OsRng.fill_bytes(&mut key_bytes);
     let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
     let deflate_offer = plan.deflate;
-    let cookie = match (&env.jar, plan.cookies.context()) {
-        (Some(j), Some(ctx)) => j.cookies_in(&plan.http_url, ctx),
-        _ => None,
+    let cookies = CookieView { mode: plan.cookies, partition: plan.cookie_partition.as_ref(), cache_partition: plan.partition.as_deref() };
+    let cookie = match &plan.cookie_header {
+        Some(c) => Some(c.clone()).filter(|c| !c.is_empty()),
+        None => cookies.get(&env.jar, &plan.http_url),
     };
     let mut req = format!("GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n", plan.target, plan.host_header);
     if !plan.protocols.is_empty() {
@@ -1014,11 +1030,7 @@ async fn serve(inner: &Arc<Inner>, plan: Plan, env: WsEnv) -> Result<Finish, Net
     }
     let leftover = head[end + 4..].to_vec();
     let accepted = parse_head(&head[..end], &key, &plan.protocols, deflate_offer)?;
-    if let (Some(j), Some(ctx)) = (&env.jar, plan.cookies.context()) {
-        if !accepted.set_cookies.is_empty() {
-            j.store_in(&plan.http_url, &accepted.set_cookies, ctx);
-        }
-    }
+    cookies.store(&env.jar, &plan.http_url, &accepted.set_cookies);
     if plan.secure && crate::client::first_party(plan.partition.as_deref(), &plan.http_url) {
         if let Some(v) = &accepted.hsts {
             env.profile.hsts_note(&plan.http_url, v);

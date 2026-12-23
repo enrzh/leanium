@@ -52,7 +52,8 @@ use ureq::config::Config;
 use ureq::http::Uri;
 
 use crate::address::{AddressPolicy, AddressSpace, Spaces};
-use crate::conn::{add, lock, micros, CachingResolver, ConnPermit, Counters, LeanTls, Limits};
+use crate::conn::{add, lock, micros, CachingResolver, ConnPermit, Counters, Dialed, LeanTls, Limits};
+use crate::timing::{Marks, Span};
 use crate::NetError;
 
 /// How long an `http/1.1` verdict about an origin is trusted before probing for h2 again.
@@ -126,6 +127,7 @@ pub(crate) struct H2Response {
     pub peer: (SocketAddr, AddressSpace),
     /// Header names are lower case; duplicates (`set-cookie`) are separate entries.
     pub headers: Vec<(String, String)>,
+    pub marks: Marks,
     pub body: H2Body,
 }
 
@@ -137,8 +139,17 @@ pub(crate) enum H2Outcome {
 
 // ---------------------------------------------------------------- messages and cancellation
 
+struct Head {
+    status: u16,
+    peer: SocketAddr,
+    headers: Vec<(String, String)>,
+    marks: Marks,
+    flow: h2::FlowControl,
+}
+
 enum Msg {
-    Head { status: u16, peer: SocketAddr, headers: Vec<(String, String)>, flow: h2::FlowControl },
+    /// Boxed: a channel allocates room for 31 messages at a time, and there is one head.
+    Head(Box<Head>),
     /// A chunk, and whether its window was already given back (see `HIGH_WATER`).
     Data(Bytes, bool),
     Done,
@@ -203,6 +214,8 @@ struct ReqCmd {
     tx: mpsc::Sender<Msg>,
     cancel: Arc<Cancel>,
     tries: u8,
+    /// The request waited for the connection to open.
+    waited: bool,
 }
 
 impl ReqCmd {
@@ -298,7 +311,7 @@ impl Read for H2Body {
                     self.done = true;
                     return Err(io::Error::other(e));
                 }
-                Ok(Msg::Head { .. } | Msg::Fallback) => {
+                Ok(Msg::Head(_) | Msg::Fallback) => {
                     self.done = true;
                     return Err(io::Error::other(NetError::Protocol("unexpected message in h2 body".into())));
                 }
@@ -435,14 +448,15 @@ impl H2Manager {
             cancel2.cancel();
             let _ = tx2.send(Msg::Fail(NetError::Cancelled));
         });
-        let cmd = ReqCmd { hints: crate::ctl::hints(), req, target: target.clone(), tx, cancel, tries: 0 };
+        let cmd = ReqCmd { hints: crate::ctl::hints(), req, target: target.clone(), tx, cancel, tries: 0, waited: false };
         inner.submit(cmd);
         match wait_for(&rx, head_limit) {
-            Ok(Msg::Head { status, peer, headers, flow }) => Ok(H2Outcome::Response(H2Response {
-                status,
-                peer: (peer, self.env.spaces.of(peer)),
-                headers,
-                body: H2Body { rx, cur: Bytes::new(), done: false, deadline, read_timeout, flow, unreleased: 0, _cancel: guard },
+            Ok(Msg::Head(h)) => Ok(H2Outcome::Response(H2Response {
+                status: h.status,
+                peer: (h.peer, self.env.spaces.of(h.peer)),
+                headers: h.headers,
+                marks: h.marks,
+                body: H2Body { rx, cur: Bytes::new(), done: false, deadline, read_timeout, flow: h.flow, unreleased: 0, _cancel: guard },
             })),
             Ok(Msg::Fallback) => Ok(H2Outcome::Fallback),
             Ok(Msg::Fail(e)) => Err(e),
@@ -492,10 +506,19 @@ fn thread_start(htx: mpsc::Sender<tokio::runtime::Handle>, sd_rx: tokio::sync::o
 
 type SendReq = h2::client::SendRequest<Bytes>;
 
+/// When a connection was set up.
+#[derive(Clone, Copy)]
+struct Setup {
+    dns: Span,
+    connect: Span,
+    tls_start: Instant,
+}
+
 struct Session {
     id: u64,
     send: SendReq,
     peer: SocketAddr,
+    setup: Setup,
     active: usize,
     idle_since: Option<Instant>,
 }
@@ -628,7 +651,7 @@ fn build_request(cmd: &ReqCmd) -> Result<http::Request<()>, NetError> {
 impl Inner {
     /// Hand a request to its origin: send it on the live connection, or queue it and make sure
     /// one is being opened. Callable from any thread.
-    fn submit(self: &Arc<Self>, cmd: ReqCmd) {
+    fn submit(self: &Arc<Self>, mut cmd: ReqCmd) {
         if cmd.dead() {
             return;
         }
@@ -644,9 +667,13 @@ impl Inner {
             s.active += 1;
             s.idle_since = None;
             self.env.counters.h2_peak_streams.fetch_max(s.active as u64, Ordering::Relaxed);
+            let mut marks = Marks { reused: !cmd.waited, ..Marks::default() };
+            if cmd.waited {
+                (marks.dns, marks.connect, marks.tls_start) = (Some(s.setup.dns), Some(s.setup.connect), Some(s.setup.tls_start));
+            }
             let (id, send, peer) = (s.id, s.send.clone(), s.peer);
             drop(st);
-            self.spawn_stream(id, send, peer, cmd);
+            self.spawn_stream(id, send, peer, marks, cmd);
             return;
         }
         if o.queue.len() >= MAX_QUEUED {
@@ -654,14 +681,15 @@ impl Inner {
             return;
         }
         let (target, policy) = (cmd.target.clone(), cmd.req.policy);
+        cmd.waited = true;
         o.queue.push(cmd);
         drop(st);
         self.ensure_connecting(&target, policy);
     }
 
-    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, cmd: ReqCmd) {
+    fn spawn_stream(self: &Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, marks: Marks, cmd: ReqCmd) {
         let me = self.clone();
-        self.handle.spawn(async move { me.run_stream(id, send, peer, cmd).await });
+        self.handle.spawn(async move { me.run_stream(id, send, peer, marks, cmd).await });
     }
 
     /// Start a connection attempt for the origin, to an address `policy` allows, unless a
@@ -687,7 +715,7 @@ impl Inner {
     }
 
     /// DNS (shared cache) and TCP (happy eyeballs) on the connecting thread.
-    fn dial(&self, t: &Target, policy: AddressPolicy) -> Result<(StdTcp, ConnPermit), NetError> {
+    fn dial(&self, t: &Target, policy: AddressPolicy) -> Result<Dialed, NetError> {
         let env = &self.env;
         let d = crate::conn::DialEnv {
             limits: &env.limits,
@@ -722,17 +750,22 @@ impl Inner {
         }
     }
 
-    async fn on_connected(self: Arc<Self>, t: Target, dialed: Result<(StdTcp, ConnPermit), NetError>) {
+    async fn on_connected(self: Arc<Self>, t: Target, dialed: Result<Dialed, NetError>) {
         let result = match dialed {
-            Ok((std, permit)) => match std.peer_addr() {
-                Ok(peer) => self.handshake(&t, std).await.map(|c| (c, peer, permit)),
+            Ok(d) => match d.stream.peer_addr() {
+                Ok(peer) => {
+                    let (permit, dns, begun, tls_start) = (d.permit, d.dns, d.tcp.0, Instant::now());
+                    let r = self.handshake(&t, d.stream).await;
+                    let setup = Setup { dns, connect: (begun, Instant::now()), tls_start };
+                    r.map(|c| (c, peer, permit, setup))
+                }
                 Err(e) => Err(NetError::Connect(e.to_string())),
             },
             Err(e) => Err(e),
         };
         match result {
             Err(e) => self.connection_failed(&t.key, e),
-            Ok((Connected::H1(tls), _, permit)) => {
+            Ok((Connected::H1(tls), _, permit, _)) => {
                 self.protos.set(&t.key, Proto::H1);
                 add(&self.env.counters.alpn_http1, 1);
                 let (tcp, conn) = tls.into_inner();
@@ -755,7 +788,7 @@ impl Inner {
                     let _ = c.tx.send(Msg::Fallback);
                 }
             }
-            Ok((Connected::H2(send, conn), peer, permit)) => {
+            Ok((Connected::H2(send, conn), peer, permit, setup)) => {
                 self.protos.set(&t.key, Proto::H2);
                 add(&self.env.counters.h2_connections, 1);
                 let (id, queue) = {
@@ -763,7 +796,7 @@ impl Inner {
                     st.next_id += 1;
                     let id = st.next_id;
                     let o = st.origins.entry(t.key.clone()).or_default();
-                    o.session = Some(Session { id, send, peer, active: 0, idle_since: Some(Instant::now()) });
+                    o.session = Some(Session { id, send, peer, setup, active: 0, idle_since: Some(Instant::now()) });
                     o.connecting = false;
                     (id, std::mem::take(&mut o.queue))
                 };
@@ -900,10 +933,10 @@ impl Inner {
         }
     }
 
-    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, mut cmd: ReqCmd) {
+    async fn run_stream(self: Arc<Self>, id: u64, send: SendReq, peer: SocketAddr, marks: Marks, mut cmd: ReqCmd) {
         add(&self.env.counters.h2_streams, 1);
         let cancel = cmd.cancel.clone();
-        let outcome = unless_cancelled(&cancel, self.stream_inner(id, send, peer, &cmd)).await;
+        let outcome = unless_cancelled(&cancel, self.stream_inner(id, send, peer, marks, &cmd)).await;
         self.stream_done(&cmd.target.key, id);
         let Some(Err(f)) = outcome else { return };
         if f.kill {
@@ -921,16 +954,18 @@ impl Inner {
 
     /// One attempt. `Err` means nothing was handed to the caller yet; once the head went out,
     /// later failures are reported through the channel and this returns `Ok`.
-    async fn stream_inner(&self, id: u64, send: SendReq, peer: SocketAddr, cmd: &ReqCmd) -> Result<(), Fail> {
+    async fn stream_inner(&self, id: u64, send: SendReq, peer: SocketAddr, mut marks: Marks, cmd: &ReqCmd) -> Result<(), Fail> {
         let send = send.ready().await;
         let mut send = send.map_err(|e| Fail::before_send(&e))?;
         let req = build_request(cmd).map_err(Fail::never)?;
         let has_body = !cmd.req.body.is_empty();
+        marks.request_start = Some(Instant::now());
         let (resp, mut out) = send.send_request(req, !has_body).map_err(|e| Fail::at_send(&e))?;
         if has_body {
             send_body(&mut out, &cmd.req.body).await.map_err(|e| Fail::after_send(&e))?;
         }
         drop(out);
+        marks.request_sent = Some(Instant::now());
         let mut resp = resp;
         let mut hinted = 0u8;
         let resp = poll_fn(|cx| {
@@ -953,13 +988,14 @@ impl Inner {
         })
         .await
         .map_err(|e| Fail::after_send(&e))?;
+        marks.first_byte = Some(Instant::now());
         let (parts, mut recv) = resp.into_parts();
         let mut headers = Vec::with_capacity(parts.headers.len());
         for (k, v) in &parts.headers {
             headers.push((k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned()));
         }
         let mut flow = recv.flow_control().clone();
-        if cmd.tx.send(Msg::Head { status: parts.status.as_u16(), peer, headers, flow: flow.clone() }).is_err() {
+        if cmd.tx.send(Msg::Head(Box::new(Head { status: parts.status.as_u16(), peer, headers, marks, flow: flow.clone() }))).is_err() {
             return Ok(());
         }
         loop {

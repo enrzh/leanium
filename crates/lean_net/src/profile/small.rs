@@ -10,6 +10,8 @@ use crate::{CookieInfo, SameSite};
 const COOKIE_MAGIC: &[u8; 4] = b"LNCK";
 const PROTO_MAGIC: &[u8; 4] = b"LNPR";
 const VERSION: u32 = 1;
+/// Version 2 added the partition of each cookie; version 1 files are still read.
+const COOKIE_VERSION: u32 = 2;
 const MAX_FIELD: usize = 8 * 1024;
 
 fn secs(t: SystemTime) -> u64 {
@@ -34,14 +36,16 @@ pub(crate) fn encode_cookies(cookies: &[CookieInfo]) -> Vec<u8> {
         };
         w.u8(u8::from(c.host_only) | u8::from(c.secure) << 1 | u8::from(c.http_only) << 2 | ss << 3);
         w.u64(c.expires.map_or(0, secs));
+        // Empty: not partitioned.
+        w.str(c.partition.as_deref().unwrap_or(""));
     }
-    seal(COOKIE_MAGIC, VERSION, &w.0)
+    seal(COOKIE_MAGIC, COOKIE_VERSION, &w.0)
 }
 
 /// Decodes a cookie file; damaged or foreign data gives no cookies. At most `max` are read.
 pub(crate) fn decode_cookies(data: &[u8], max: usize) -> Vec<CookieInfo> {
     let mut out = Vec::new();
-    let Some((VERSION, payload)) = unseal(COOKIE_MAGIC, data) else { return out };
+    let Some((version @ 1..=COOKIE_VERSION, payload)) = unseal(COOKIE_MAGIC, data) else { return out };
     let mut r = Rd::new(payload);
     let Some(n) = r.varint() else { return out };
     for _ in 0..n.min(max as u64) {
@@ -49,6 +53,12 @@ pub(crate) fn decode_cookies(data: &[u8], max: usize) -> Vec<CookieInfo> {
             (r.str(MAX_FIELD), r.str(MAX_FIELD), r.str(MAX_FIELD), r.str(MAX_FIELD), r.u8(), r.u64())
         else {
             break;
+        };
+        let partition = if version >= 2 {
+            let Some(p) = r.str(MAX_FIELD) else { break };
+            (!p.is_empty()).then_some(p)
+        } else {
+            None
         };
         let same_site = match flags >> 3 & 3 {
             0 => SameSite::Strict,
@@ -66,6 +76,7 @@ pub(crate) fn decode_cookies(data: &[u8], max: usize) -> Vec<CookieInfo> {
             same_site,
             // A valid checksum does not make the number sane: no cookie lives longer than 400 days.
             expires: Some(UNIX_EPOCH.checked_add(Duration::from_secs(exp.min(unix_now().saturating_add(400 * 86_400)))).unwrap_or(UNIX_EPOCH)),
+            partition,
         });
     }
     out
@@ -144,7 +155,24 @@ mod tests {
             http_only: true,
             same_site: SameSite::None,
             expires: exp.map(|e| UNIX_EPOCH + Duration::from_secs(e)),
+            partition: None,
         }
+    }
+
+    #[test]
+    fn partitions_are_kept_and_files_of_version_1_still_read() {
+        let mut p = c("p", Some(5_000));
+        p.partition = Some("https://a.example".into());
+        assert_eq!(decode_cookies(&encode_cookies(&[p.clone(), c("q", Some(5_000))]), 9), vec![p, c("q", Some(5_000))]);
+        let mut w = Wr::new();
+        w.varint(1);
+        for s in ["n", "v", "example.com", "/"] {
+            w.str(s);
+        }
+        w.u8(1);
+        w.u64(5_000);
+        let old = decode_cookies(&seal(COOKIE_MAGIC, 1, &w.0), 9);
+        assert_eq!((old.len(), old[0].partition.clone()), (1, None));
     }
 
     #[test]
@@ -157,7 +185,8 @@ mod tests {
             }
             w.u8(0);
             w.u64(exp);
-            let data = seal(COOKIE_MAGIC, VERSION, &w.0);
+            w.str("");
+            let data = seal(COOKIE_MAGIC, COOKIE_VERSION, &w.0);
             let got = decode_cookies(&data, 10);
             for c in got {
                 let e = c.expires.unwrap();

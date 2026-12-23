@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use lean_net::{Client, ClientConfig, CookieJar, MemoryCookieJar, Request};
+use lean_net::{Client, ClientConfig, CookieContext, CookieJar, CookiePartition, MemoryCookieJar, Request, RequestCookies};
 use std::sync::Arc;
 
 fn client_with_jar() -> (Client, Arc<MemoryCookieJar>) {
@@ -120,4 +120,25 @@ fn jar_trait_hook_sees_every_hop() {
     let c = Client::new(ClientConfig { cookie_jar: Some(spy.clone()), ..ClientConfig::default() });
     c.fetch(&Request::get(srv.url("/a"))).unwrap();
     assert_eq!(*spy.0.lock().unwrap(), vec!["get /a", "store /a x=1", "get /b"]);
+}
+
+#[test]
+fn frames_on_two_sites_do_not_share_partitioned_cookies() {
+    let srv = serve(|r| match r.path.as_str() {
+        "/set" => http(200, &[("Set-Cookie", "k=v; Path=/")], b""),
+        _ => echo_cookie(r),
+    });
+    let (c, jar) = client_with_jar();
+    let get = |path: &str, partition: CookiePartition| {
+        let req = Request { cookie_partition: Some(partition), cookies: RequestCookies::Send(CookieContext::SameSite), ..Request::get(srv.url(path)) };
+        c.fetch(&req).unwrap().body
+    };
+    let on = |site: &str| CookiePartition::third_party(site);
+    get("/set", on("https://a.example"));
+    assert_eq!(get("/echo", on("https://www.a.example")), b"k=v");
+    assert_eq!(get("/echo", on("https://b.example")), b"-");
+    assert_eq!(get("/echo", CookiePartition::first_party("https://a.example")), b"k=v", "the same partition of the jar");
+    assert_eq!(get("/echo", CookiePartition::top_level()), b"-");
+    assert_eq!(c.fetch(&Request::get(srv.url("/echo"))).unwrap().body, b"-");
+    assert_eq!(jar.snapshot()[0].partition.as_deref(), Some("https://a.example"));
 }
