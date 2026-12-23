@@ -637,6 +637,14 @@ impl<'a> Engine<'a> {
         let st = self.st(id);
         let l = &st.layout;
         // Cells count their edges in quirks mode.
+        let none = |s: &Dim| matches!(s, Dim::Auto | Dim::None);
+        if none(&l.height)
+            && none(&l.min_height)
+            && none(&l.max_height)
+            && !self.contained(id, Contain::SIZE)
+        {
+            return (None, e.y().max(0.0), f32::INFINITY);
+        }
         let whole = self.full_quirks && self.t.b(id).kind == Kind::Cell;
         // Lines that cross those outside of it can be as long as the window.
         let basis = match basis {
@@ -646,9 +654,6 @@ impl<'a> Engine<'a> {
         let bars = crate::finish::gutter(self.t, id, st);
         let halves = self.outer_halves(id);
         let v = |s: &Dim| {
-            if matches!(s, Dim::Auto | Dim::None) {
-                return None;
-            }
             if let Some(h) = self.stretched_height(id, s, basis, e) {
                 return Some(h);
             }
