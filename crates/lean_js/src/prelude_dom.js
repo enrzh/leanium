@@ -576,6 +576,34 @@
   const isViewport = (element) => element === document.documentElement
     || (element === document.body && document.compatMode === 'BackCompat');
 
+  // ----- scrolling -----
+
+  // What native code calls the element: null is the viewport.
+  const scrolled = (element) => (isViewport(element) ? null : element);
+  const clientBox = (element, field) => {
+    const value = native.scrollBox(scrolled(element))?.[field];
+    return value === undefined ? undefined : Math.round(value);
+  };
+  const behaviors = ['auto', 'instant', 'smooth'];
+  const aligns = ['start', 'center', 'end', 'nearest'];
+  // With `args` as of `scrollTo` and `scrollBy`.
+  const scroll = (target, relative, args) => {
+    if (args.length === 0) return;
+    let [x, y] = args;
+    let behavior;
+    if (args.length === 1) {
+      if (typeof x !== 'object' && x !== undefined) throw new TypeError('the options are not an object');
+      ({ left: x, top: y, behavior } = x ?? {});
+    }
+    const now = native.scrollBox(target);
+    if (now === undefined) return;
+    const place = (v, at) => {
+      if (v === undefined) return at;
+      return (Number.isFinite(v = Number(v)) ? v : 0) + (relative ? at : 0);
+    };
+    native.scrollTo(target, place(x, now[0]), place(y, now[1]), behaviors.indexOf(`${behavior}`));
+  };
+
   // ----- attributes as objects -----
 
   class Attr {
@@ -896,18 +924,39 @@
       const r = native.rect(this);
       return asList('DOMRectList', r === undefined ? [] : [new DOMRect(...r)]);
     },
-    get clientWidth() { return isViewport(this) ? innerWidth : Math.round(boxOf(this).width); },
-    get clientHeight() { return isViewport(this) ? innerHeight : Math.round(boxOf(this).height); },
-    get clientTop() { return 0; },
-    get clientLeft() { return 0; },
-    get scrollWidth() { return Math.max(Math.round(boxOf(this).width), isViewport(this) ? innerWidth : 0); },
-    get scrollHeight() { return Math.max(Math.round(boxOf(this).height), isViewport(this) ? innerHeight : 0); },
-    get scrollTop() { return 0; },
-    set scrollTop(v) {},
-    get scrollLeft() { return 0; },
-    set scrollLeft(v) {},
-    scroll() {}, scrollTo() {}, scrollBy() {}, scrollIntoView() {}, scrollIntoViewIfNeeded() {},
-    checkVisibility() { return native.rect(this) !== undefined; },
+    get clientWidth() { return clientBox(this, 6) ?? (isViewport(this) ? innerWidth : Math.round(boxOf(this).width)); },
+    get clientHeight() { return clientBox(this, 7) ?? (isViewport(this) ? innerHeight : Math.round(boxOf(this).height)); },
+    get clientTop() { return clientBox(this, 5) ?? 0; },
+    get clientLeft() { return clientBox(this, 4) ?? 0; },
+    get scrollWidth() {
+      return clientBox(this, 2) ?? Math.max(Math.round(boxOf(this).width), isViewport(this) ? innerWidth : 0);
+    },
+    get scrollHeight() {
+      return clientBox(this, 3) ?? Math.max(Math.round(boxOf(this).height), isViewport(this) ? innerHeight : 0);
+    },
+    get scrollTop() { return native.scrollBox(scrolled(this))?.[1] ?? 0; },
+    set scrollTop(v) { scroll(scrolled(this), false, [undefined, v]); },
+    get scrollLeft() { return native.scrollBox(scrolled(this))?.[0] ?? 0; },
+    set scrollLeft(v) { scroll(scrolled(this), false, [v, undefined]); },
+    scroll(...args) { scroll(scrolled(this), false, args); },
+    scrollTo(...args) { scroll(scrolled(this), false, args); },
+    scrollBy(...args) { scroll(scrolled(this), true, args); },
+    scrollIntoView(how) {
+      const { block = how === false ? 'end' : 'start', inline = 'nearest', behavior } = Object(how);
+      native.scrollIntoView(this, aligns.indexOf(`${block}`), aligns.indexOf(`${inline}`), behaviors.indexOf(`${behavior}`));
+    },
+    scrollIntoViewIfNeeded() { native.scrollIntoView(this, 3, 3, 0); },
+    checkVisibility(options) {
+      if (native.rect(this) === undefined) return false;
+      if ((options?.visibilityProperty || options?.checkVisibilityCSS)
+        && /^(hidden|collapse)$/.test(native.computed(this, 'visibility'))) return false;
+      if (options?.opacityProperty || options?.checkOpacity) {
+        for (let e = this; e; e = e.assignedSlot ?? e.parentElement ?? e.getRootNode().host) {
+          if (Number(native.computed(e, 'opacity') ?? 1) === 0) return false;
+        }
+      }
+      return true;
+    },
     get prefix() { return null; },
     get shadowRoot() { return native.shadowRoot(this, false); },
     attachShadow(init) { return attachShadow(this, init); },
@@ -1276,65 +1325,190 @@
     }
   };
 
-  // Intersection and resize observers report each target once, in a task of
-  // their own. Nothing scrolls or resizes afterwards.
-  const onceObserver = (name, makeEntry, extra = {}) => {
-    const cls = {
-      [name]: class {
-        #callback; #targets = new Set(); #seen = new WeakSet(); #waiting = []; #options;
-        constructor(callback, options) {
-          this.#callback = callbackArg(callback);
-          this.#options = options;
-        }
-        observe(target) {
-          if (!(target instanceof Element)) throw new TypeError("parameter 1 is not of type 'Element'");
-          this.#targets.add(target);
-          if (this.#seen.has(target)) return;
-          this.#seen.add(target);
-          if (this.#waiting.push(target) === 1) later(() => this.#deliver());
-        }
-        #deliver() {
-          const entries = this.takeRecords();
-          if (entries.length) apply(this.#callback, this, [entries, this]);
-        }
-        takeRecords() {
-          const waiting = this.#waiting;
-          this.#waiting = [];
-          return waiting.filter((t) => this.#targets.has(t)).map(makeEntry);
-        }
-        unobserve(target) { this.#targets.delete(target); }
-        disconnect() { this.#targets.clear(); }
-        get root() { return this.#options?.root ?? null; }
-        get rootMargin() { return this.#options?.rootMargin ?? '0px 0px 0px 0px'; }
-        get thresholds() { return [this.#options?.threshold ?? 0].flat(); }
-      },
-    }[name];
-    tag(cls, name);
-    expose(name, cls);
+  // Observers of layout. Native code decides what is new and calls `onLayout`;
+  // it also knows which targets there are, so that none is kept from being
+  // collected. With a host that knows no layout, each is reported once, in a
+  // task of its own.
+  const watchers = new Map(); // id -> function that takes entries
+  let lastWatcher = 0;
+  let sweepWatchers = 64;
+  const onLayout = (id, list) => watchers.get(id)?.(list);
+  const watching = (id, receive) => {
+    if (watchers.has(id)) return;
+    if (watchers.size >= sweepWatchers) {
+      // All targets of some may have been freed.
+      for (const old of watchers.keys()) if (!native.watches(old)) watchers.delete(old);
+      sweepWatchers = Math.max(64, watchers.size * 2);
+    }
+    watchers.set(id, receive);
   };
+  const unwatch = (id, target) => {
+    native.unwatch(id, target);
+    if (!native.watches(id)) watchers.delete(id);
+  };
+  const reportOnce = (make, deliver) => {
+    const targets = new Set();
+    const seen = new WeakSet();
+    let waiting = [];
+    return {
+      add(target) {
+        targets.add(target);
+        if (seen.has(target)) return;
+        seen.add(target);
+        if (waiting.push(target) === 1) later(deliver);
+      },
+      remove(target) {
+        if (target) targets.delete(target);
+        else targets.clear();
+      },
+      take() {
+        const list = waiting.filter((t) => targets.has(t)).map(make);
+        waiting = [];
+        return list;
+      },
+    };
+  };
+  const needElement = (target) => {
+    if (!(target instanceof Element)) throw new TypeError("parameter 1 is not of type 'Element'");
+  };
+  const parseMargin = (text) => {
+    const sides = `${text ?? '0px'}`.trim().split(/\s+/).map((side) => {
+      const m = side === '' ? [0, 0, 'px'] : /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/i.exec(side);
+      if (m === null) throw new DOMException('a margin must be given in pixels or percent', 'SyntaxError');
+      return [Number(m[1]), m[2].toLowerCase()];
+    });
+    if (sides.length > 4) throw new DOMException('a margin has at most four sides', 'SyntaxError');
+    const [top, right = top, bottom = top, left = right] = sides;
+    return [top, right, bottom, left];
+  };
+  const showMargin = (sides) => sides.map((side) => side.join('')).join(' ');
   class IntersectionObserverEntry {
-    constructor(target) {
+    constructor(key, target, time, isIntersecting, ratio, bounds, part, root) {
+      guard(key);
       this.target = target;
-      this.isIntersecting = this.isVisible = true;
-      this.intersectionRatio = 1;
-      this.boundingClientRect = this.intersectionRect = boxOf(target);
-      this.rootBounds = new DOMRect(0, 0, innerWidth, innerHeight);
-      this.time = native.now();
+      this.time = time;
+      this.isIntersecting = isIntersecting;
+      this.isVisible = false;
+      this.intersectionRatio = ratio;
+      this.boundingClientRect = bounds;
+      this.intersectionRect = part;
+      this.rootBounds = root;
     }
   }
   // Pages look for these on the prototype to see whether they are supported.
   define(IntersectionObserverEntry.prototype, { isIntersecting: false, intersectionRatio: 0 });
   tag(IntersectionObserverEntry);
   expose('IntersectionObserverEntry', IntersectionObserverEntry);
-  onceObserver('IntersectionObserver', (t) => new IntersectionObserverEntry(t));
-  onceObserver('ResizeObserver', (target) => {
-    const { width, height } = boxOf(target);
-    const size = [{ inlineSize: width, blockSize: height }];
+  class IntersectionObserver {
+    #id = ++lastWatcher; #callback; #root; #margin; #scrollMargin; #thresholds; #records = []; #once = null;
+    constructor(callback, options) {
+      this.#callback = callbackArg(callback);
+      const root = options?.root ?? null;
+      if (root !== null && !(root instanceof Element) && root !== document) {
+        throw new TypeError("'root' is neither an element nor the document");
+      }
+      this.#root = root;
+      this.#margin = parseMargin(options?.rootMargin);
+      this.#scrollMargin = parseMargin(options?.scrollMargin);
+      const thresholds = options?.threshold ?? 0;
+      const list = typeof thresholds === 'object' ? Array.from(thresholds, Number) : [Number(thresholds)];
+      if (!list.every(Number.isFinite)) throw new TypeError('a threshold is not a finite number');
+      if (!list.every((t) => t >= 0 && t <= 1)) throw new RangeError('a threshold must be between 0 and 1');
+      this.#thresholds = Object.freeze(list.length ? list.sort((a, b) => a - b) : [0]);
+    }
+    observe(target) {
+      needElement(target);
+      const margins = [...this.#margin, ...this.#scrollMargin].flatMap(([value, unit]) => [value, unit === '%' ? 1 : 0]);
+      if (native.watchSight(this.#id, target, this.#root, margins, this.#thresholds)) {
+        watching(this.#id, (list) => {
+          for (const [node, time, on, ratio, ...r] of list) {
+            const record = new IntersectionObserverEntry(only, node, time, on !== 0, ratio,
+              new DOMRectReadOnly(r[0], r[1], r[2], r[3]), new DOMRectReadOnly(r[4], r[5], r[6], r[7]),
+              new DOMRectReadOnly(r[8], r[9], r[10], r[11]));
+            if (this.#records.push(record) === 1) native.task(() => this.#deliver());
+          }
+        });
+        return;
+      }
+      this.#once ??= reportOnce((t) => {
+        const box = boxOf(t);
+        return new IntersectionObserverEntry(only, t, native.now(), true, 1, box, box,
+          new DOMRectReadOnly(0, 0, innerWidth, innerHeight));
+      }, () => this.#deliver());
+      this.#once.add(target);
+    }
+    #deliver() {
+      const records = this.takeRecords();
+      if (records.length) apply(this.#callback, this, [records, this]);
+    }
+    takeRecords() {
+      const records = this.#once?.take() ?? this.#records;
+      this.#records = [];
+      return records;
+    }
+    unobserve(target) {
+      needElement(target);
+      this.#once?.remove(target);
+      unwatch(this.#id, target);
+    }
+    disconnect() {
+      this.#once?.remove();
+      this.#records = [];
+      unwatch(this.#id);
+    }
+    get root() { return this.#root; }
+    get rootMargin() { return showMargin(this.#margin); }
+    get scrollMargin() { return showMargin(this.#scrollMargin); }
+    get thresholds() { return this.#thresholds; }
+    get delay() { return 0; }
+    get trackVisibility() { return false; }
+  }
+  tag(IntersectionObserver);
+  expose('IntersectionObserver', IntersectionObserver);
+  const resizeEntry = (target, [left, top, width, height], border, vertical) => {
+    const size = (w, h) => Object.freeze([as('ResizeObserverSize',
+      vertical ? { inlineSize: h, blockSize: w } : { inlineSize: w, blockSize: h })]);
     return as('ResizeObserverEntry', {
-      target, contentRect: new DOMRect(0, 0, width, height),
-      borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size,
+      target, contentRect: new DOMRectReadOnly(left, top, width, height),
+      borderBoxSize: Object.freeze([as('ResizeObserverSize', { inlineSize: border[0], blockSize: border[1] })]),
+      contentBoxSize: size(width, height),
+      devicePixelContentBoxSize: size(Math.round(width * pixelRatio), Math.round(height * pixelRatio)),
     });
-  });
+  };
+  const resizeBoxes = ['content-box', 'border-box', 'device-pixel-content-box'];
+  class ResizeObserver {
+    #id = ++lastWatcher; #callback; #once = null;
+    constructor(callback) { this.#callback = callbackArg(callback); }
+    observe(target, options) {
+      needElement(target);
+      const box = resizeBoxes.indexOf(`${options?.box ?? 'content-box'}`);
+      if (box < 0) throw new TypeError(`'${options.box}' is not a box`);
+      if (native.watchSize(this.#id, target, box)) {
+        watching(this.#id, (list) => this.#deliver(list.map(([node, x, y, w, h, inline, block, vertical]) =>
+          resizeEntry(node, [x, y, w, h], [inline, block], vertical !== 0))));
+        return;
+      }
+      this.#once ??= reportOnce((t) => {
+        const { width, height } = boxOf(t);
+        return resizeEntry(t, [0, 0, width, height], [width, height], false);
+      }, () => this.#deliver(this.#once.take()));
+      this.#once.add(target);
+    }
+    #deliver(entries) {
+      if (entries.length) apply(this.#callback, this, [entries, this]);
+    }
+    unobserve(target) {
+      needElement(target);
+      this.#once?.remove(target);
+      unwatch(this.#id, target);
+    }
+    disconnect() {
+      this.#once?.remove();
+      unwatch(this.#id);
+    }
+  }
+  tag(ResizeObserver);
+  expose('ResizeObserver', ResizeObserver);
   class PerformanceObserver {
     #callback; #types = new Set(); #records = [];
     constructor(callback) { this.#callback = callbackArg(callback); }

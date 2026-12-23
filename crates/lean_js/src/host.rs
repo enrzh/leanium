@@ -3,13 +3,13 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use lean_dom::{Atom, Document, NodeId};
+use lean_dom::{Document, NodeId};
 
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::error::JsError;
-use crate::fastmap::FastSet;
 use crate::messages::{BroadcastGroup, Waker};
 use crate::mutation::{ChangeLog, DomChange, ShadowChange};
+use crate::node::TreeIndex;
 use crate::shadow::AdoptedSheets;
 use crate::sockets::{SocketMessage, SocketRequest};
 use crate::workers::WorkerRequest;
@@ -235,7 +235,7 @@ pub struct DomView<'a> {
     /// stay valid until it changes.
     pub version: u64,
     pub(crate) log: &'a ChangeLog,
-    pub(crate) custom: &'a FastSet<Atom>,
+    pub(crate) index: &'a TreeIndex,
     pub(crate) sheets: &'a AdoptedSheets,
 }
 
@@ -244,7 +244,7 @@ impl DomView<'_> {
     /// a custom element that has no definition yet. See
     /// [`ShadowChange::Defined`] and [`definitions`](DomView::definitions).
     pub fn is_defined(&self, element: NodeId) -> bool {
-        crate::selector::is_defined(self.document, element, self.custom)
+        crate::selector::is_defined(self.document, element, &self.index.custom)
     }
 
     /// The `adoptedStyleSheets` of a shadow root in order: a number that names
@@ -264,7 +264,7 @@ impl DomView<'_> {
     /// [`is_defined`](DomView::is_defined) has changed for some elements if it
     /// has.
     pub fn definitions(&self) -> usize {
-        self.custom.len()
+        self.index.custom.len()
     }
 
     /// What script changed after `version`, that of an earlier view, oldest
@@ -311,6 +311,80 @@ pub enum WriteOutcome {
     /// and calls [`document_write`](JsHost::document_write) again with empty
     /// markup.
     Script(NodeId),
+}
+
+/// The boxes of an element, in CSS px; see [`JsHost::element_layout`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElementLayout {
+    /// What `getBoundingClientRect` says: x, y, width and height of the border
+    /// box, transforms included, from the corner of the viewport.
+    pub bounds: [f64; 4],
+    /// Inline and block size of the border box, without transforms.
+    pub border_size: [f64; 2],
+    /// The content box, without transforms: left and top padding, then width
+    /// and height.
+    pub content: [f64; 4],
+    /// Whether lines run from top to bottom, so that the height is the inline
+    /// size.
+    pub vertical: bool,
+}
+
+/// See [`JsHost::clip_area`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClipArea {
+    /// x, y, width and height of what is shown, usually the padding box less
+    /// scroll bars, in the coordinates of [`ElementLayout::bounds`].
+    pub area: [f64; 4],
+    /// Whether the content can be scrolled.
+    pub scrolls: bool,
+}
+
+/// See [`JsHost::scroll_box`]. All in CSS px.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollBox {
+    /// `scrollLeft` and `scrollTop`
+    pub offset: [f64; 2],
+    /// `scrollWidth` and `scrollHeight`
+    pub content: [f64; 2],
+    /// `clientLeft`, `clientTop`, `clientWidth` and `clientHeight`
+    pub client: [f64; 4],
+}
+
+/// The `behavior` of scrolling by script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollBehavior {
+    /// As the CSS property `scroll-behavior` says.
+    #[default]
+    Auto,
+    /// At once.
+    Instant,
+    /// With an animation.
+    Smooth,
+}
+
+/// Where in what scrolls it an element ends up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrollAlign {
+    /// At the start.
+    #[default]
+    Start,
+    /// In the middle.
+    Center,
+    /// At the end.
+    End,
+    /// Wherever is closest: nowhere else, if it is seen already.
+    Nearest,
+}
+
+/// The options of `scrollIntoView`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollIntoView {
+    /// Along the block axis, usually vertical.
+    pub block: ScrollAlign,
+    /// Along the inline axis.
+    pub inline: ScrollAlign,
+    /// How to get there.
+    pub behavior: ScrollBehavior,
 }
 
 /// Services the embedder provides to scripts.
@@ -540,6 +614,69 @@ pub trait JsHost {
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
         let _ = (view, node);
         None
+    }
+
+    /// Whether the host calls
+    /// [`JsRuntime::deliver_layout`](crate::JsRuntime::deliver_layout) with
+    /// each frame, and answers the questions about boxes below. While it does
+    /// not, `IntersectionObserver` and `ResizeObserver` report each target
+    /// once, as fully visible.
+    fn observes_layout(&mut self) -> bool {
+        false
+    }
+
+    /// The boxes of an element, with styles and layout as of `view`. `None` if
+    /// it has none, as with `display: none`.
+    fn element_layout(&mut self, view: &DomView, node: NodeId) -> Option<ElementLayout> {
+        let _ = (view, node);
+        None
+    }
+
+    /// The next element that clips `node` because of its `overflow`,
+    /// `clip-path` or paint containment, along the chain of containing blocks:
+    /// a `position: fixed` element has none, and an absolutely positioned one
+    /// leaves out those between it and what it is positioned in. Not the
+    /// viewport, nor the element whose `overflow` the viewport has taken.
+    fn clipping_ancestor(&mut self, view: &DomView, node: NodeId) -> Option<NodeId> {
+        let _ = (view, node);
+        None
+    }
+
+    /// How an element clips its content; `None` if it does not.
+    fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
+        let _ = (view, node);
+        None
+    }
+
+    /// The scroll position and sizes of an element, or of the viewport, for
+    /// `None`. For an element that does not scroll, the offset is 0. `None`
+    /// makes script guess from [`layout_rect`](JsHost::layout_rect).
+    fn scroll_box(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        let _ = (view, node);
+        None
+    }
+
+    /// Script scrolls an element, or the viewport, for `None`. The host limits
+    /// `to`, which is finite, to what there is, and answers with the result in
+    /// [`scroll_box`](JsHost::scroll_box) at once, also while script goes on;
+    /// only [smooth](ScrollBehavior::Smooth) scrolling takes time. With the
+    /// next frame it fires `scroll`, with
+    /// [`JsRuntime::dispatch_event`](crate::JsRuntime::dispatch_event): at the
+    /// element, or at the document with `bubbles`.
+    fn scroll_to(
+        &mut self,
+        view: &DomView,
+        node: Option<NodeId>,
+        to: [f64; 2],
+        behavior: ScrollBehavior,
+    ) {
+        let _ = (view, node, to, behavior);
+    }
+
+    /// Script wants an element to be seen: scrolls all that scrolls it, from
+    /// the innermost one to the viewport.
+    fn scroll_into_view(&mut self, view: &DomView, node: NodeId, how: ScrollIntoView) {
+        let _ = (view, node, how);
     }
 
     /// The value of a CSS property for `getComputedStyle`. `None` reads as

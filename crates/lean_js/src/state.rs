@@ -16,6 +16,7 @@ use crate::fastmap::FastSet;
 use crate::ffi::{self, Slot};
 use crate::host::JsHost;
 use crate::html::Interfaces;
+use crate::layout::LayoutObservers;
 use crate::limits::JsLimits;
 use crate::messages::{Mailbox, Ports};
 use crate::modules::ModuleMap;
@@ -115,6 +116,7 @@ pub(crate) struct State {
     /// The latest changes with old values, for hosts that ask during a script.
     pub log: ChangeLog,
     pub observers: Observers,
+    pub layout: LayoutObservers,
     /// Slots with other nodes that script has to hear of still.
     pub slot_signals: Vec<NodeId>,
     /// The script element that runs, for `document.currentScript`.
@@ -196,6 +198,8 @@ pub(crate) struct Hooks {
     pub socket: Option<v8::Global<v8::Function>>,
     /// `()`: there is more of a body, see `streams::arrived`.
     pub arrived: Option<v8::Global<v8::Function>>,
+    /// `(id, entries)`: news for an observer, see `layout::tell`.
+    pub layout: Option<v8::Global<v8::Function>>,
 }
 
 impl Hooks {
@@ -225,6 +229,7 @@ impl Hooks {
             blob: function(12),
             socket: function(13),
             arrived: function(14),
+            layout: function(15),
         }
     }
 }
@@ -245,6 +250,7 @@ impl State {
             version: 0,
             log: ChangeLog::default(),
             observers: Observers::default(),
+            layout: LayoutObservers::default(),
             slot_signals: Vec::new(),
             current_script: None,
             running: Vec::new(),
@@ -315,7 +321,7 @@ impl State {
         self.log.show(self.version);
         crate::host::DomView {
             document: &self.doc,
-            custom: &self.index.custom,
+            index: &self.index,
             sheets: &self.sheets,
             version: self.version,
             log: &self.log,

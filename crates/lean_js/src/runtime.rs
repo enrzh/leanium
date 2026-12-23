@@ -487,6 +487,35 @@ impl JsRuntime {
         });
     }
 
+    /// Tells `ResizeObserver`s and `IntersectionObserver`s what is new, asking
+    /// the host for the boxes of their targets with
+    /// [`JsHost::element_layout`]. Call it once per frame, after
+    /// [`run_animation_frame`](JsRuntime::run_animation_frame) and before
+    /// painting; the host brings styles and layout up to date when it is asked.
+    /// Afterwards, layout may be out of date again, as resize observers have
+    /// run. Those for intersections run in a task of their own.
+    ///
+    /// Costs nothing on a page without such observers, else a question for each
+    /// target and for each element that clips one.
+    pub fn deliver_layout(&mut self) {
+        if self.shared.state.borrow().layout.active() && self.activity() == Activity::Active {
+            self.with_scope(crate::layout::deliver);
+        }
+    }
+
+    /// Whether something observed waits for its first report, or for another
+    /// round, so that a frame is needed although nothing was changed.
+    pub fn wants_layout_delivery(&self) -> bool {
+        self.shared.state.borrow().layout.due()
+    }
+
+    /// Whether the page observes layout: then
+    /// [`deliver_layout`](JsRuntime::deliver_layout) has to be called after
+    /// scrolling as well.
+    pub fn observes_layout(&self) -> bool {
+        self.shared.state.borrow().layout.active()
+    }
+
     /// Queues the settling of a `fetch()` promise as a task.
     ///
     /// `id` is the one of the [`FetchRequest`](crate::FetchRequest); unknown
@@ -875,6 +904,7 @@ impl JsRuntime {
             state.mutations = Mutations::default();
             state.changed_unseen();
             state.observers = Default::default();
+            state.layout = Default::default();
             state.slot_signals = Vec::new();
             state.current_script = None;
             state.running.clear();
@@ -1146,7 +1176,8 @@ impl JsRuntime {
             wrapper_table: state.wrappers.bytes()
                 + state.index.bytes()
                 + state.collections.bytes()
-                + state.log.heap_bytes(),
+                + state.log.heap_bytes()
+                + state.layout.bytes(),
             worker_heaps: workers.iter().map(WorkerHandle::heap).sum(),
         }
     }

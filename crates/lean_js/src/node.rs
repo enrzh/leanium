@@ -510,6 +510,11 @@ impl State {
             self.policy.forget(node);
             self.sheets.forget(node);
         }
+        if self.layout.active() {
+            for &node in nodes {
+                self.layout.freed(node);
+            }
+        }
         if !self.slot_signals.is_empty() {
             self.slot_signals.retain(|slot| !nodes.contains(slot));
         }

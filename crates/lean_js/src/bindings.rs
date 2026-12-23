@@ -479,6 +479,7 @@ impl Templates {
         crate::sockets::natives_into(s, natives);
         crate::streams::natives_into(s, natives);
         crate::crypto::natives_into(s, natives);
+        crate::layout::natives_into(s, natives);
         window_functions(s, global);
 
         let interfaces = [
@@ -655,19 +656,22 @@ fn collection<'s>(scope: &v8::PinScope<'s, '_, ()>, name: &str) -> Interface<'s>
     i
 }
 
+/// Adds a function to the object only the prelude sees.
+pub(crate) fn add_native(
+    s: &v8::PinScope<'_, '_, ()>,
+    natives: v8::Local<v8::ObjectTemplate>,
+    name: &str,
+    callback: impl Native,
+) {
+    let callback = guarded(callback);
+    snapshot::record_function(callback);
+    let f = v8::FunctionTemplate::new(s, callback);
+    natives.set(js_name(s, name).into(), f.into());
+}
+
 /// Functions only the prelude sees.
 fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTemplate>) {
-    fn add(
-        s: &v8::PinScope<'_, '_, ()>,
-        natives: v8::Local<v8::ObjectTemplate>,
-        name: &str,
-        callback: impl Native,
-    ) {
-        let callback = guarded(callback);
-        snapshot::record_function(callback);
-        let f = v8::FunctionTemplate::new(s, callback);
-        natives.set(js_name(s, name).into(), f.into());
-    }
+    use add_native as add;
     add(s, natives, "eventPath", event_path);
     let class_token = ffi::quick(quick::class_token, guarded(class_token));
     snapshot::record_raw(class_token);

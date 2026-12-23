@@ -39,14 +39,16 @@
     window, self: window, frames: window, parent: window, top: window, length: 0,
     navigator: new Navigator(only), performance, fetch, history: new History(only),
     customElements: new CustomElementRegistry(only),
-    scrollX: 0, scrollY: 0, pageXOffset: 0, pageYOffset: 0,
     screenX: 0, screenY: 0, screenLeft: 0, screenTop: 0,
     localStorage: new Storage(only), sessionStorage: new Storage(only),
     crossOriginIsolated: false,
     closed: false, opener: null, frameElement: null, name: '', status: '',
     getComputedStyle, getSelection, CSS,
     matchMedia: (media) => new MediaQueryList(only, `${media}`),
-    scrollTo() {}, scrollBy() {}, scroll() {}, focus() {}, blur() {}, print() {}, stop() {}, close() {},
+    scrollTo(...args) { scroll(null, false, args); },
+    scroll(...args) { scroll(null, false, args); },
+    scrollBy(...args) { scroll(null, true, args); },
+    focus() {}, blur() {}, print() {}, stop() {}, close() {},
     moveTo() {}, resizeTo() {}, moveBy() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {},
     open() { native.log(3, 'window.open is not supported'); return null; },
     alert(m) { native.log(2, `alert: ${m}`); },
@@ -80,6 +82,15 @@
     },
     cancelIdleCallback(id) { clearTimeout(id); },
   });
+  for (const [name, axis] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {
+    defineProperty(window, name, {
+      get: () => native.scrollBox(null)?.[axis] ?? 0,
+      // Pages may put something else there.
+      set(value) { defineProperty(window, name, { value, writable: true }); },
+      enumerable: true,
+      configurable: true,
+    });
+  }
   // What depends on the page's URL and the embedder's settings. A context from
   // a snapshot is made without them and gets them from `configure`.
   const applyEnvironment = () => define(window, {
@@ -158,6 +169,7 @@
     },
     onSocket,
     onArrived,
+    onLayout,
   );
   if (startUrl !== 'about:blank') finish();
 })

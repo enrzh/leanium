@@ -37,6 +37,7 @@ mod fastmap;
 mod ffi;
 mod host;
 mod html;
+mod layout;
 mod limits;
 mod markup;
 mod messages;
@@ -64,9 +65,10 @@ pub use codecache::{CodeCache, CodeCacheKey, CodeCacheStats};
 pub use error::{JsError, JsErrorKind};
 pub use event_loop::{Activity, IdleState, Pending};
 pub use host::{
-    ConsoleHost, ContentCheck, ContentKind, DomView, FetchCache, FetchCredentials, FetchMode,
-    FetchOptions, FetchRedirect, FetchRequest, FetchResponse, FetchWorker, JsHost, LogLevel, ResponseInfo,
-    ResponseKind, WriteOutcome,
+    ClipArea, ConsoleHost, ContentCheck, ContentKind, DomView, ElementLayout, FetchCache,
+    FetchCredentials, FetchMode, FetchOptions, FetchRedirect, FetchRequest, FetchResponse,
+    FetchWorker, JsHost, LogLevel, ResponseInfo, ResponseKind, ScrollAlign, ScrollBehavior,
+    ScrollBox, ScrollIntoView, WriteOutcome,
 };
 pub use limits::JsLimits;
 pub use markup::estimate as estimate_markup;
