@@ -16,6 +16,7 @@ use lean_js::BlobData;
 use lean_style::Url;
 
 use crate::bars::Bar;
+use crate::download::Save;
 use crate::options::Viewport;
 use crate::security::Embedding;
 use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
@@ -85,6 +86,9 @@ pub(crate) enum News {
     Hover(Cursor, Option<String>),
     /// In coordinates of its viewport.
     Popup(Option<Popup>),
+    /// It wants files from the user: the number of the question, and whether it
+    /// may be several.
+    Files(u64, bool),
     Clipboard(String),
     /// A key that nobody wanted.
     Key(Key, Mods),
@@ -92,6 +96,8 @@ pub(crate) enum News {
     Out(bool),
     /// A new tab.
     Open(Navigation),
+    /// Something to be saved.
+    Save(Save),
     Console(String),
 }
 

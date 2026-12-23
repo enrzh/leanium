@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use lean_dom::{Document, NodeId};
 
+use crate::files::{ChosenFile, InputFile};
 use crate::canvas::{CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics};
 use crate::codecache::{CodeCache, CodeCacheKey};
 use crate::databases::Databases;
@@ -660,6 +661,36 @@ pub trait JsHost {
     fn told(&mut self, view: &DomView, name: &str, values: &[HostArg]) -> JsValue {
         let _ = (view, name, values);
         JsValue::Undefined
+    }
+
+    /// The files in an `<input type=file>` that the user has chosen there.
+    /// Empty if there are none, also after the user has taken them back or has
+    /// reset the form. `None` if the host does not know better than script:
+    /// what [`files_set`](JsHost::files_set) said last still holds, or there
+    /// never was anything. The same files must have the same numbers each time.
+    /// Script gets no path, only what is in here. The host fires `input` and
+    /// `change` itself. The default knows no files.
+    fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        let _ = (view, input);
+        None
+    }
+
+    /// Fills `into` with the bytes of a chosen file from `start` on. Returns
+    /// whether that worked; it must not if the file is gone or no longer the one
+    /// that was chosen. Script may read a file as long as the document is there,
+    /// also when no control has it any more. Script waits for this.
+    fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
+        let _ = (id, start, into);
+        false
+    }
+
+    /// Script has put these files into an `<input type=file>` in the place of
+    /// what was there: none after `input.value = ''` and `form.reset()`, others
+    /// after `input.files = list`. The form sends them and nothing else. From
+    /// now on [`chosen_files`](JsHost::chosen_files) is `None` for the control,
+    /// until the user chooses again or resets the form.
+    fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
+        let _ = (view, input, files);
     }
 
     /// Receives `console` output.

@@ -1056,3 +1056,26 @@ fn backdrops_follow_names_only_they_use() {
     assert_eq!(z(&mut doc, o, "class", "y"), "Index(5)");
     assert_eq!(z(&mut doc, o, "class", ""), "Index(4)");
 }
+
+/// A map that is used for another document, as by a frame whose own one is gone,
+/// keeps nothing of the first if that is seen to be larger.
+#[test]
+fn a_smaller_document_is_styled_from_scratch() {
+    let large = "<html><body>".to_owned() + &"<p class=a style='color: red'>text".repeat(20);
+    let large = parse_html(large.as_bytes(), None);
+    let small = parse_html(b"<html><body><b id=x>text</b><i>more", None);
+    let (cx, sheets) = (context(), SheetSet::default());
+    for next in [&small, &Document::new()] {
+        let mut map = compute_styles_with(&large, &cx, &sheets);
+        map.restyle(&large, &cx, &sheets, &[]);
+        assert_eq!(large.document_element().map(|n| n.index()), small.document_element().map(|n| n.index()));
+        let result = map.restyle(next, &cx, &sheets, &[]);
+        assert!(result.full);
+        let fresh = compute_styles_with(next, &cx, &sheets);
+        assert_eq!(map.element_count(), fresh.element_count());
+        for i in 0..large.node_capacity() {
+            let Some(n) = NodeId::from_index(i) else { continue };
+            assert!(alike(map.get(n), fresh.get(n)), "{i}");
+        }
+    }
+}

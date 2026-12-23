@@ -9,6 +9,7 @@ use lean_paint::{
     ImageStore, Point, Rect,
 };
 
+use crate::downloads::{Act, Row};
 use crate::tiles::to_argb;
 use crate::urlbar::LineEdit;
 
@@ -25,7 +26,8 @@ pub const ROW: f32 = 22.0;
 const TEXT: f32 = 13.0;
 const TAB_MAX: f32 = 220.0;
 const NEW_TAB: f32 = 34.0;
-const BUTTON: f32 = 32.0;
+/// Width of a button of the toolbar.
+pub(crate) const BUTTON: f32 = 32.0;
 const URL_X: f32 = 8.0 + 3.0 * BUTTON + 8.0;
 
 const STRIP: Color = Color::rgb(222, 225, 230);
@@ -53,6 +55,8 @@ pub enum Zone {
     Reload,
     /// The address field.
     UrlBar,
+    /// Opens the list of downloads.
+    Downloads,
 }
 
 /// What the toolbar shows.
@@ -73,6 +77,8 @@ pub struct State<'a> {
     pub focused: bool,
     /// What the pointer is over.
     pub hover: Option<Zone>,
+    /// There are downloads to list.
+    pub downloads: bool,
 }
 
 fn tab_width(width: f32, count: usize) -> f32 {
@@ -111,6 +117,47 @@ pub fn zone_at(width: f32, tabs: usize, x: f32, y: f32) -> Option<Zone> {
         b if b < 3.0 => Some(Zone::Reload),
         _ => (x >= URL_X && x < width - 8.0).then_some(Zone::UrlBar),
     }
+}
+
+/// Whether the button for the downloads is at a point.
+pub(crate) fn on_downloads(width: f32, x: f32, y: f32) -> bool {
+    (TABS..HEIGHT).contains(&y) && (width - 4.0 - BUTTON..width - 4.0).contains(&x)
+}
+
+/// Entries of the list of downloads in sight.
+const LISTED: usize = 8;
+const LIST_WIDTH: f32 = 380.0;
+const LIST_ROW: f32 = 46.0;
+const LIST_BUTTON: f32 = 62.0;
+
+/// Something in the list of downloads that can be clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListPart {
+    Act(usize, Act),
+    Folder,
+}
+
+/// The size of the list of downloads.
+pub(crate) fn list_size(rows: usize) -> (f32, f32) {
+    (LIST_WIDTH, rows.min(LISTED) as f32 * LIST_ROW + 32.0)
+}
+
+fn act_rect(row: usize, act: usize, acts: usize) -> Rect {
+    Rect::new(LIST_WIDTH - 8.0 - (acts - act) as f32 * LIST_BUTTON, row as f32 * LIST_ROW + 10.0, LIST_BUTTON - 4.0, 26.0)
+}
+
+/// What is at a point of the list.
+pub(crate) fn list_part(rows: &[Row], x: f32, y: f32) -> Option<ListPart> {
+    let row = (y / LIST_ROW) as usize;
+    let Some(r) = rows.get(row).filter(|_| row < LISTED) else {
+        return (x < 120.0).then_some(ListPart::Folder);
+    };
+    let hit = |i: &usize| {
+        let b = act_rect(row, *i, r.acts.len());
+        (b.x..b.right()).contains(&x) && (b.y..b.bottom()).contains(&y)
+    };
+    let i = (0..r.acts.len()).find(hit)?;
+    Some(ListPart::Act(row, r.acts[i]))
 }
 
 /// Draws the toolbar and keeps its pixels.
@@ -244,7 +291,16 @@ impl Toolbar {
             self.centered(&mut l, icon, 18.0, r, if on { INK } else { FAINT });
         }
 
-        let field = Rect::new(URL_X, TABS + 5.0, (w - URL_X - 8.0).max(0.0), 30.0);
+        let mut end = w - 8.0;
+        if s.downloads {
+            end -= BUTTON;
+            let r = Rect::new(end + 5.0, TABS + 5.0, 30.0, 30.0);
+            if s.hover == Some(Zone::Downloads) {
+                l.fill_rounded_rect(r, CornerRadii::uniform(15.0), HOVER);
+            }
+            self.centered(&mut l, "↓", 18.0, r, INK);
+        }
+        let field = Rect::new(URL_X, TABS + 5.0, (end - URL_X).max(0.0), 30.0);
         if s.focused {
             l.fill_rounded_rect(field, CornerRadii::uniform(15.0), ACCENT);
             let inner = Rect::new(
@@ -350,6 +406,37 @@ impl Toolbar {
         }
     }
 
+    /// Draws the list of downloads. Returns the pixels and their size.
+    pub(crate) fn downloads(&self, rows: &[Row], scale: f32) -> (PageVec<u32>, (u32, u32)) {
+        let (width, height) = list_size(rows.len());
+        let mut l = DisplayList::new();
+        l.fill_rounded_rect(Rect::new(0.0, 0.0, width, height), CornerRadii::uniform(8.0), FAINT);
+        l.fill_rounded_rect(Rect::new(1.0, 1.0, width - 2.0, height - 2.0), CornerRadii::uniform(7.0), SURFACE);
+        for (i, r) in rows.iter().take(LISTED).enumerate() {
+            let y = i as f32 * LIST_ROW;
+            let room = width - 24.0 - r.acts.len() as f32 * LIST_BUTTON;
+            l.push_clip_rect(Rect::new(12.0, y, room, LIST_ROW));
+            self.text(&mut l, &r.name, TEXT, 12.0, y + 15.0, INK);
+            self.text(&mut l, &r.state, 11.0, 12.0, y + 31.0, FAINT);
+            l.pop_clip();
+            if let Some(part) = r.part {
+                l.fill_rect(Rect::new(12.0, y + 40.0, room, 3.0), FIELD);
+                l.fill_rect(Rect::new(12.0, y + 40.0, room * part, 3.0), ACCENT);
+            }
+            for (k, act) in r.acts.iter().enumerate() {
+                let b = act_rect(i, k, r.acts.len());
+                l.fill_rounded_rect(b, CornerRadii::uniform(13.0), FIELD);
+                self.centered(&mut l, act.label(), 12.0, b, INK);
+            }
+        }
+        self.text(&mut l, "Open folder", TEXT, 12.0, height - 16.0, ACCENT);
+        let (w, h) = ((width * scale).ceil() as u32, (height * scale).ceil() as u32);
+        match render(&l, &self.images, &self.fonts, w, h, scale, Color::TRANSPARENT) {
+            Ok(p) => (to_argb(p.data()), (w, h)),
+            Err(_) => (PageVec::new(), (0, 0)),
+        }
+    }
+
     /// Draws lines of text on a dark panel. Returns the pixels and their size.
     pub fn panel(&self, lines: &[String], scale: f32) -> (PageVec<u32>, (u32, u32)) {
         let width = lines.iter().map(|l| self.width_of(l)).fold(0.0, f32::max) + 20.0;
@@ -422,6 +509,7 @@ mod tests {
             edit: &edit,
             focused: true,
             hover: None,
+            downloads: true,
         };
         t.draw(&state, 1600, 2.0);
         let (pixels, size) = t.pixels();

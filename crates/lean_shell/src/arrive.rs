@@ -1,12 +1,13 @@
 //! A document on its way from the network: its bytes, and its text.
 
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use encoding_rs::{Decoder, Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252, X_USER_DEFINED};
 use lean_dom::{atoms as a, DocumentType};
-use lean_net::{AddressSpace, CacheMode, CancelHandle, Client, Response};
+use lean_net::{compute_mime, is_download, AddressSpace, CacheMode, CancelHandle, Client, Request, Response, SNIFF_LENGTH};
 use lean_style::Url;
 
 use crate::pool::Wake;
@@ -25,9 +26,56 @@ const FIRST_BYTES: usize = 16 << 10;
 const FIRST_GAP: Duration = Duration::from_millis(20);
 
 enum Message {
-    Head(Box<Response>, Option<AddressSpace>),
+    Head(Box<Head>),
     Data(Vec<u8>),
     End(Result<(), String>),
+}
+
+/// The bytes that decide whether an answer is a page are waited for this long.
+const LOOK: Duration = Duration::from_secs(1);
+/// Bytes of a file that wait for the disk.
+const AHEAD: usize = 1 << 20;
+
+/// The answer to a request for a document, without its body.
+pub(crate) struct Head {
+    pub response: Response,
+    pub space: Option<AddressSpace>,
+    /// The size of the body, if the server has told it.
+    pub total: Option<u64>,
+    /// What was asked for last, after redirects.
+    pub request: Request,
+    /// It is not to be shown, but saved.
+    pub is_file: bool,
+}
+
+/// Keeps the network from running away from the disk. A page has its limit
+/// instead.
+#[derive(Default)]
+struct Flow {
+    is_file: AtomicBool,
+    waiting: Mutex<usize>,
+    room: Condvar,
+}
+
+impl Flow {
+    fn waiting(&self) -> MutexGuard<'_, usize> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Bytes have been sent on. Waits until there is room for more.
+    fn sent(&self, bytes: usize, cancel: &CancelHandle) {
+        let mut waiting = self.waiting();
+        *waiting += bytes;
+        while self.is_file.load(Ordering::Acquire) && *waiting > AHEAD && !cancel.is_cancelled() {
+            waiting = self.room.wait_timeout(waiting, Duration::from_millis(100)).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    fn taken(&self, bytes: usize) {
+        let mut waiting = self.waiting();
+        *waiting = waiting.saturating_sub(bytes);
+        self.room.notify_one();
+    }
 }
 
 /// How a document is read.
@@ -39,16 +87,41 @@ pub(crate) enum Kind {
     Srcdoc,
     /// XHTML, SVG and other XML.
     Xml,
+    /// Text without markup.
+    Text,
+}
+
+/// The type of a file that begins like HTML, but whose name says XML.
+fn xml_by_name(url: &str) -> Option<&'static str> {
+    let path = url.strip_prefix("file:")?.split(['?', '#']).next()?;
+    match path.rsplit('/').next()?.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "xhtml" | "xht" => Some("application/xhtml+xml"),
+        "xml" => Some("application/xml"),
+        _ => None,
+    }
 }
 
 impl Kind {
     /// The kind for a MIME type. What is neither is read as HTML.
     pub fn of(mime: &str) -> Kind {
         match DocumentType::from_mime(mime) {
-            None | Some(DocumentType::Html) => Kind::Html,
+            Some(DocumentType::Html) => Kind::Html,
             Some(_) => Kind::Xml,
+            None if is_text(mime) => Kind::Text,
+            None => Kind::Html,
         }
     }
+
+    /// Whether there is a way to show it.
+    fn shows(mime: &str) -> bool {
+        DocumentType::from_mime(mime).is_some() || is_text(mime)
+    }
+}
+
+/// Whether a type is shown as the text that it is.
+fn is_text(mime: &str) -> bool {
+    let mime = mime.trim().to_ascii_lowercase();
+    mime.starts_with("text/") || mime.ends_with("+json") || matches!(&*mime, "application/json" | "application/javascript" | "application/x-javascript")
 }
 
 /// What is asked for.
@@ -64,6 +137,8 @@ pub(crate) struct Ask<'a> {
     pub timeout: Duration,
     pub max_bytes: usize,
     pub cache_mode: CacheMode,
+    /// It is to be saved, whatever it is.
+    pub saves: bool,
     /// Takes what the server announces before it answers.
     pub ahead: Ahead,
 }
@@ -79,37 +154,63 @@ pub(crate) struct Incoming {
     wake: Wake,
     thread: Option<JoinHandle<()>>,
     cancel: CancelHandle,
+    flow: Arc<Flow>,
 }
 
 impl Incoming {
-    /// Sends for a document and waits for its head.
-    pub fn open(client: &Arc<Client>, ask: Ask) -> Result<(Response, Option<AddressSpace>, Incoming), String> {
+    /// Sends for a document and waits for its head, and for as much of its body
+    /// as it takes to tell whether it is one.
+    pub fn open(client: &Arc<Client>, ask: Ask) -> Result<(Head, Incoming), String> {
         let (tx, messages) = mpsc::channel();
         let wake = Wake::default();
         let (client, theirs) = (client.clone(), wake.clone());
         let (url, initiator, post) = (ask.url.clone(), ask.initiator.cloned(), ask.post.cloned());
-        let limits = (ask.timeout, ask.max_bytes, ask.cache_mode);
+        let limits = (ask.timeout, ask.cache_mode);
         let (frame, cancel, ahead) = (ask.frame.cloned(), ask.cancel, ask.ahead);
-        let theirs_to_end = cancel.clone();
+        let (theirs_to_end, saves, flow) = (cancel.clone(), ask.saves, Arc::<Flow>::default());
+        let (max_bytes, until, their_flow) = (ask.max_bytes, Instant::now() + ask.timeout, flow.clone());
         let thread = std::thread::spawn(move || {
             let send = |m| {
                 let sent = tx.send(m).is_ok();
                 theirs.wake();
                 sent
             };
-            let mut sink = |piece: Piece| {
-                send(match piece {
-                    Piece::Head(head, space) => Message::Head(Box::new(head), space),
-                    Piece::Data(data) => Message::Data(data.to_vec()),
-                })
+            let (mut size, mut refused) = (0, None);
+            let mut sink = |piece: Piece| match piece {
+                Piece::Head { response, space, total, request } => {
+                    send(Message::Head(Box::new(Head { response, space, total, request, is_file: false })))
+                }
+                Piece::Data(data) => {
+                    size += data.len();
+                    // A file may be of any size and take as long as it likes.
+                    if !their_flow.is_file.load(Ordering::Acquire) {
+                        if size > max_bytes {
+                            refused = Some(format!("response larger than {max_bytes} bytes"));
+                        } else if Instant::now() > until {
+                            refused = Some("timed out".to_owned());
+                        }
+                    }
+                    refused.is_none() && send(Message::Data(data.to_vec())) && {
+                        their_flow.sent(data.len(), &theirs_to_end);
+                        true
+                    }
+                }
             };
-            let end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_ref(), limits, &theirs_to_end, &ahead, &mut sink);
+            let mut end = fetch_document(&client, &url, initiator.as_ref(), frame.as_ref(), post.as_ref(), limits, saves, &theirs_to_end, &ahead, &mut sink);
+            if let Some(why) = refused {
+                end = Err(why);
+            }
             send(Message::End(end));
         });
         match messages.recv() {
-            Ok(Message::Head(head, space)) => {
-                let kind = Kind::of(&head.mime);
-                Ok((*head, space, Incoming { kind, messages, bytes: Vec::new(), end: None, wake, thread: Some(thread), cancel }))
+            Ok(Message::Head(head)) => {
+                let mut incoming = Incoming { kind: Kind::Html, messages, bytes: Vec::new(), end: None, wake, thread: Some(thread), cancel, flow };
+                let mut head = *head;
+                incoming.judge(&mut head, saves)?;
+                if !head.is_file && head.total.is_some_and(|t| t > max_bytes as u64) {
+                    return Err(format!("response larger than {max_bytes} bytes"));
+                }
+                Ok((head, incoming))
             }
             Ok(Message::End(Err(e))) => {
                 let _ = thread.join();
@@ -129,7 +230,61 @@ impl Incoming {
             wake: Wake::default(),
             thread: None,
             cancel: CancelHandle::new(),
+            flow: Arc::default(),
         }
+    }
+
+    /// Decides whether an answer is shown, and how.
+    fn judge(&mut self, head: &mut Head, saves: bool) -> Result<(), String> {
+        let r = &head.response;
+        let from_web = r.final_url.starts_with("http");
+        // Elsewhere there is no header, but a name.
+        if let Some(mime) = xml_by_name(&r.final_url) {
+            head.response.mime = mime.to_owned();
+        }
+        let r = &head.response;
+        let said = r.header("content-type").or(Some(&*r.mime).filter(|m| !from_web && !m.is_empty())).map(str::to_owned);
+        let nosniff = r.header("x-content-type-options").is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"));
+        let plain = said.is_some() && (nosniff || DocumentType::from_mime(&r.mime).is_some());
+        if !plain {
+            let until = Instant::now() + LOOK;
+            while self.end.is_none() && self.bytes.len() < SNIFF_LENGTH {
+                match self.messages.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(m) => self.note(m),
+                    Err(_) => break,
+                }
+            }
+        }
+        let mime = compute_mime(said.as_deref(), nosniff, &self.bytes);
+        self.kind = Kind::of(&mime);
+        let good = (200..300).contains(&r.status);
+        if saves || is_download(r.header("content-disposition").filter(|_| good), &mime, Kind::shows) {
+            if !good {
+                return Err(format!("HTTP {}", r.status));
+            }
+            head.is_file = true;
+            self.flow.is_file.store(true, Ordering::Release);
+        }
+        head.response.mime = mime;
+        Ok(())
+    }
+
+    /// Ends the transfer from outside.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.cancel.clone()
+    }
+
+    /// Waits for the next bytes of a file. `None` at its end.
+    pub fn next_piece(&mut self) -> Option<Vec<u8>> {
+        while self.bytes.is_empty() && self.end.is_none() {
+            match self.messages.recv() {
+                Ok(m) => self.note(m),
+                Err(_) => self.end = Some(Err("the request was given up".into())),
+            }
+        }
+        let bytes = std::mem::take(&mut self.bytes);
+        self.flow.taken(bytes.len());
+        (!bytes.is_empty()).then_some(bytes)
     }
 
     /// Told when something arrives.
@@ -142,7 +297,7 @@ impl Incoming {
             Message::Data(mut data) if self.bytes.is_empty() => self.bytes = std::mem::take(&mut data),
             Message::Data(data) => self.bytes.extend_from_slice(&data),
             Message::End(end) => self.end = Some(end),
-            Message::Head(..) => {}
+            Message::Head(_) => {}
         }
     }
 
@@ -168,7 +323,7 @@ impl Incoming {
     /// are not waited for; the limits of the parser apply to what they turn out
     /// to be.
     pub fn check(&mut self, charset: Option<&str>) -> Result<(), String> {
-        if self.kind == Kind::Xml {
+        if matches!(self.kind, Kind::Xml | Kind::Text) {
             // Its parser has no cases that take long.
             return Ok(());
         }
@@ -262,6 +417,10 @@ impl Text {
         self.start.extend_from_slice(bytes);
         if let Some((encoding, bom)) = detect(&self.start, self.hint.as_deref(), self.kind, last) {
             let start = std::mem::take(&mut self.start);
+            if self.kind == Kind::Text {
+                // To the end nothing is markup after that.
+                out.push_str("<!doctype html><body><plaintext>");
+            }
             let mut decoder = encoding.new_decoder_without_bom_handling();
             decode(&mut decoder, &start[bom..], last, out);
             self.decoder = Some(decoder);
@@ -326,6 +485,15 @@ fn detect(bytes: &[u8], hint: Option<&str>, kind: Kind, last: bool) -> Option<(&
             None if !last => None,
             found => Some((found.flatten().unwrap_or(UTF_8), 0)),
         };
+    }
+    if kind == Kind::Text {
+        // Nothing in it says so. Damaged UTF-8 is hardly ever anything but another
+        // encoding, unless it is cut at the end.
+        if bytes.len() < PRESCAN && !last {
+            return None;
+        }
+        let ok = std::str::from_utf8(bytes).map_or_else(|e| e.error_len().is_none(), |_| true);
+        return Some((if ok { UTF_8 } else { WINDOWS_1252 }, 0));
     }
     let doc = lean_dom::parse_html(&bytes[..bytes.len().min(PRESCAN)], Some("windows-1252"));
     let declared = doc.descendants(doc.root()).filter(|&n| doc.tag(n) == Some(a::META)).find_map(|n| {
@@ -421,6 +589,9 @@ mod tests {
             }
         }
         assert_eq!(Kind::of("application/xhtml+xml; charset=x"), Kind::Xml);
-        assert_eq!(Kind::of("text/plain"), Kind::Html);
+        assert_eq!(Kind::of("text/plain"), Kind::Text);
+        assert_eq!(xml_by_name("file:///a.html/b.XHT?c=/d.html#e"), Some("application/xhtml+xml"));
+        assert_eq!(xml_by_name("file:///a.xht/b"), None);
+        assert_eq!(xml_by_name("http://a.test/b.xht"), None);
     }
 }

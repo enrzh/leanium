@@ -224,7 +224,10 @@ impl<'a> Painter<'a> {
     pub fn edges(&self, id: u32) -> Edges {
         let b = self.t.b(id);
         let st = self.st(id);
-        if matches!(b.kind, Kind::Row | Kind::RowGroup) {
+        if matches!(
+            b.kind,
+            Kind::Row | Kind::RowGroup | Kind::Column | Kind::ColumnGroup
+        ) {
             return Edges::default();
         }
         let v = &st.visual;
@@ -246,6 +249,9 @@ impl<'a> Painter<'a> {
         };
         e.padding = all.map(|l: &LengthPercentage| finite(l.resolve(basis)).max(0.0));
         if b.has(COLLAPSED) {
+            if b.kind == Kind::Table {
+                return Edges::default();
+            }
             if let Some(c) = self.t.collapsed_border(id) {
                 e.border = c.width;
             }
@@ -978,6 +984,10 @@ impl<'a> Painter<'a> {
         if b.has(INLINE_KIDS) || self.flexish(id) || b.kind == Kind::Control {
             return;
         }
+        let area = self.t.tables.get(b.aux as usize);
+        if b.kind == Kind::Table && area.is_some_and(|a| a.columns) && self.probe.is_none() {
+            self.columns(id, x, y);
+        }
         for at in self.kids(id, y) {
             let k = *self.t.b(at);
             if k.has(FLOAT | LAYER | ABS) || matches!(k.kind, Kind::Column | Kind::ColumnGroup) {
@@ -988,9 +998,62 @@ impl<'a> Painter<'a> {
             if self.hidden(at, r) {
                 continue;
             }
-            self.decorate(at, r, WHOLE);
+            match k.kind {
+                Kind::Row | Kind::RowGroup => self.behind_cells(at, at, r, (kx, ky)),
+                _ => self.decorate(at, r, WHOLE),
+            }
             if !k.has(CLIP) && k.first != NONE {
                 deep(|| self.backgrounds(at, kx, ky));
+            }
+        }
+    }
+
+    /// The backgrounds of columns: groups first (CSS 2.2 section 17.5.1).
+    fn columns(&mut self, id: u32, x: f32, y: f32) {
+        let columns = |k: u32| matches!(self.t.b(k).kind, Kind::Column | Kind::ColumnGroup);
+        let mut all: Vec<(u32, f32, f32)> = Vec::new();
+        for k in self.t.children(id).filter(|k| columns(*k)) {
+            let b = self.t.b(k);
+            all.push((k, x + b.x, y + b.y));
+        }
+        let groups = all.len();
+        for i in 0..groups {
+            let (k, x, y) = all[i];
+            if self.t.b(k).kind == Kind::ColumnGroup {
+                let inner = self.t.children(k);
+                all.extend(inner.map(|c| (c, x + self.t.b(c).x, y + self.t.b(c).y)));
+            }
+        }
+        for (k, kx, ky) in all {
+            self.behind_cells(k, id, self.rect(k, kx, ky), (x, y));
+        }
+    }
+
+    /// Paints the background of a part of a table, which shows only behind
+    /// the cells inside of `within`, a box at `at`.
+    fn behind_cells(&mut self, id: u32, within: u32, r: Rect, at: (f32, f32)) {
+        if self.probe.is_some() || self.is_blank(self.t.b(id).style) {
+            return self.decorate(id, r, WHOLE);
+        }
+        let s = &self.st(id).text;
+        let apart = s.border_spacing.x > 0.0 || s.border_spacing.y > 0.0;
+        if !apart || s.border_collapse == lean_style::BorderCollapse::Collapse {
+            return self.decorate(id, r, WHOLE);
+        }
+        let mut stack = vec![(within, at.0, at.1)];
+        while let Some((k, x, y)) = stack.pop() {
+            for c in self.kids(k, y) {
+                let b = *self.t.b(c);
+                let cell = Rect::new(x + b.x, y + b.y, b.w, b.h);
+                match b.kind {
+                    Kind::Row | Kind::RowGroup => stack.push((c, cell.x, cell.y)),
+                    Kind::Cell if intersect(cell, r).is_some() => {
+                        self.list.push_clip_rect(cell);
+                        self.decorate(id, r, WHOLE);
+                        self.list.pop_clip();
+                    }
+                    _ => {}
+                }
             }
         }
     }

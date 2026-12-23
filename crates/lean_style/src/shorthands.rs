@@ -88,7 +88,8 @@ shorthands! {
     ];
     Flex "flex" | "-webkit-flex" => [FlexGrow, FlexShrink, FlexBasis];
     FlexFlow "flex-flow" | "-webkit-flex-flow" => [FlexDirection, FlexWrap];
-    Gap "gap" | "grid-gap" => [RowGap, ColumnGap, ColumnGapNormal];
+    Gap "gap" | "grid-gap" => [RowGap, RowGapNormal, ColumnGap, ColumnGapNormal];
+    RowGap "row-gap" | "grid-row-gap" => [RowGap, RowGapNormal];
     ColumnGap "column-gap" | "grid-column-gap" | "-webkit-column-gap" => [ColumnGap, ColumnGapNormal];
     Container "container" => [ContainerName, ContainerType];
     OverscrollBehavior "overscroll-behavior" => [OverscrollBehaviorX, OverscrollBehaviorY];
@@ -119,7 +120,6 @@ shorthands! {
 /// counterparts in horizontal left-to-right text; see [`Flow`].
 const ALIASES: &[(&str, PropertyId)] = &[
     ("word-wrap", P::OverflowWrap),
-    ("grid-row-gap", P::RowGap),
     ("page-break-before", P::BreakBefore),
     ("page-break-after", P::BreakAfter),
     ("page-break-inside", P::BreakInside),
@@ -629,19 +629,26 @@ fn parse_shorthand(s: Shorthand, i: &mut Parser, cx: &Cx, out: &mut Vec<Value>) 
             out.push(parse_longhand(ids[1], i, cx)?);
             Ok(())
         }
-        S::Gap | S::ColumnGap => {
+        S::Gap | S::RowGap | S::ColumnGap => {
+            let gap = |i: &mut Parser| -> Res<(LengthPercentage, bool)> {
+                let normal = i.try_parse(|i| i.expect_ident_matching("normal")).is_ok();
+                Ok(match normal {
+                    true => (LengthPercentage::ZERO, true),
+                    false => (p::gap(i, cx)?, false),
+                })
+            };
             let state = i.state();
-            if s == S::Gap {
-                out.push(Value::RowGap(p::gap(i, cx)?));
+            if s != S::ColumnGap {
+                let (gap, normal) = gap(i)?;
+                out.extend([Value::RowGap(gap), Value::RowGapNormal(normal)]);
+                if s == S::RowGap {
+                    return Ok(());
+                }
                 if i.is_exhausted() {
                     i.reset(&state);
                 }
             }
-            let normal = i.try_parse(|i| i.expect_ident_matching("normal")).is_ok();
-            let gap = match normal {
-                true => LengthPercentage::ZERO,
-                false => p::gap(i, cx)?,
-            };
+            let (gap, normal) = gap(i)?;
             out.extend([Value::ColumnGap(gap), Value::ColumnGapNormal(normal)]);
             Ok(())
         }

@@ -4,6 +4,11 @@
 //! it was made for, or for the time of [`JsRuntime::in_frame`] about that of a
 //! frame. [`Js`] is a handle that remembers which: what is called on it is
 //! about its document, and [`Js::page`] about all documents of the engine.
+//!
+//! The frame may be gone before its session hears of it: script anywhere in the
+//! engine can remove it, also its own. Then the engine does nothing for the
+//! handle any more, and [`Left`] has the document as it was. In no case is
+//! anything done to another document.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -16,7 +21,7 @@ use lean_js::{
     ModuleScript, Mutations, Pending, ResourceRequest, SocketClose, SocketMessage, TopLayerKind, WorkerHandle,
 };
 
-use crate::frames::windows::Windows;
+use crate::frames::windows::{Left, Windows};
 use crate::scripts::Watchdog;
 
 /// What the documents of an engine share.
@@ -24,6 +29,7 @@ struct Shared {
     js: RefCell<JsRuntime>,
     watchdog: Watchdog,
     windows: RefCell<Windows>,
+    left: Left,
     /// Counts the tasks that were run. Script of one document can change others.
     ran: Cell<u64>,
 }
@@ -39,7 +45,8 @@ impl Js {
     /// The document that the engine was made for.
     pub fn new(js: JsRuntime, windows: Windows) -> Js {
         let watchdog = Watchdog::new(js.interrupt_handle());
-        let shared = Shared { js: RefCell::new(js), watchdog, windows: RefCell::new(windows), ran: Cell::new(0) };
+        let left = windows.left.clone();
+        let shared = Shared { js: RefCell::new(js), watchdog, windows: RefCell::new(windows), left, ran: Cell::new(0) };
         Js { page: Rc::new(shared), frame: FrameId::MAIN }
     }
 
@@ -80,21 +87,31 @@ impl Js {
         Js { page: self.page.clone(), frame }
     }
 
-    /// The engine, about this document. It has to be there.
-    pub fn on<R>(&self, f: impl FnOnce(&mut JsRuntime) -> R) -> R {
+    /// The engine, about this document. `None` if the frame is gone; nothing has
+    /// happened then.
+    pub fn on<R>(&self, f: impl FnOnce(&mut JsRuntime) -> R) -> Option<R> {
         let js = &mut *self.page.js.borrow_mut();
-        if self.frame == FrameId::MAIN {
-            return f(js);
+        if self.frame == FrameId::MAIN { Some(f(js)) } else { js.in_frame(self.frame, f) }
+    }
+
+    /// The same for what can be done with the document alone, if need be with
+    /// the one that has stayed behind.
+    fn on_or<T, R>(&self, with: T, f: impl FnOnce(&mut JsRuntime, T) -> R, left: impl FnOnce(&mut Document, T) -> R) -> R {
+        let mut with = Some(with);
+        if let Some(r) = self.on(|js| with.take().map(|w| f(js, w))).flatten() {
+            return r;
         }
-        // Without the frame, everything is about a document that is empty: that
-        // happens only while a page ends.
-        let mut f = Some(f);
-        let found = js.in_frame(self.frame, |js| f.take().map(|f| f(js))).flatten();
-        match (found, f) {
-            (Some(r), _) => r,
-            (None, Some(f)) => f(js),
-            (None, None) => unreachable!("called once"),
-        }
+        let with = with.expect("the frame is gone, so nothing has taken it");
+        left(self.page.left.borrow_mut().entry(self.frame).or_default(), with)
+    }
+
+    fn on_or_default<R: Default>(&self, f: impl FnOnce(&mut JsRuntime) -> R) -> R {
+        self.on(f).unwrap_or_default()
+    }
+
+    /// The session of the document has ended.
+    pub fn forget(&self) {
+        self.page.left.borrow_mut().remove(&self.frame);
     }
 
     /// The engine, about all its documents.
@@ -107,27 +124,40 @@ impl Js {
         if self.frame == FrameId::MAIN {
             return self.page.js.borrow().with_document(f);
         }
-        self.on(|js| js.with_document(f))
+        self.on_or(f, |js, f| js.with_document(f), |doc, f| f(doc))
     }
 
     pub fn with_document_mut<R>(&self, f: impl FnOnce(&mut Document) -> R) -> R {
-        self.on(|js| js.with_document_mut(f))
+        self.on_or(f, |js, f| js.with_document_mut(f), |doc, f| f(doc))
     }
 
-    pub fn with_view<R>(&self, f: impl FnOnce(&DomView) -> R) -> R {
+    /// `None` if the frame is gone, as for [`on`](Self::on).
+    pub fn with_view<R>(&self, f: impl FnOnce(&DomView) -> R) -> Option<R> {
         self.on(|js| js.with_view(f))
     }
 
+    /// Runs `f` with the document, and with what script has to say about it if
+    /// the frame is still there.
+    pub fn look<R>(&self, f: impl FnOnce(&Document, Option<&DomView>) -> R) -> R {
+        self.on_or(f, |js, f| js.with_view(|v| f(v.document, Some(v))), |doc, f| f(doc, None))
+    }
+
+    /// Whether the frame is gone, and with it the document.
+    pub fn is_gone(&self) -> bool {
+        self.frame != FrameId::MAIN && self.on(|_| ()).is_none()
+    }
+
     pub fn run_parser<R>(&self, f: impl FnOnce(&mut Document) -> R) -> R {
-        self.on(|js| js.run_parser(f))
+        self.on_or(f, |js, f| js.run_parser(f), |doc, f| f(doc))
     }
 
     /// Takes the document. The engine ends if nobody else has it.
     pub fn into_document(self) -> Document {
         let Js { page, frame } = self;
+        let left = page.left.clone();
         match Rc::try_unwrap(page).map(|p| p.js.into_inner()) {
             Ok(js) if frame == FrameId::MAIN => js.into_document(),
-            Ok(mut js) => js.drop_frame(frame).unwrap_or_default(),
+            Ok(mut js) => js.drop_frame(frame).unwrap_or_else(|| left.borrow_mut().remove(&frame).unwrap_or_default()),
             Err(page) => Js { page, frame }.with_document_mut(std::mem::take),
         }
     }
@@ -142,8 +172,9 @@ macro_rules! pass {
     };
 }
 
-// About the document.
-pass! { on:
+// About the document. Nothing is there and nothing is wanted if its frame is
+// gone.
+pass! { on_or_default:
     has_context() -> bool;
     // For the document of the page, these are about all of the engine.
     wants_animation_frame() -> bool;
@@ -151,14 +182,12 @@ pass! { on:
     observes_layout() -> bool;
     set_activity(activity: Activity);
     pending(within: Duration) -> Pending;
-    listening(name: &str) -> Listening;
     top_layer() -> Vec<(NodeId, TopLayerKind)>;
     take_mutations() -> Mutations;
     take_resource_requests() -> Vec<ResourceRequest>;
     take_module_requests() -> Vec<String>;
     script_text(node: NodeId) -> String;
     blob(url: &str) -> Option<BlobData>;
-    add_module_script(node: NodeId, url: &str, text: Option<&str>) -> ModuleScript;
     is_module_ready(script: &ModuleScript) -> bool;
     mark_script_started(node: NodeId);
     hide_unslotted();
@@ -173,6 +202,16 @@ pass! { on:
     socket_sent(id: u32, count: usize);
     socket_closed(id: u32, close: SocketClose);
     socket_failed(id: u32, reason: &str);
+}
+
+impl Js {
+    pub fn listening(&self, name: &str) -> Listening {
+        self.on(|js| js.listening(name)).unwrap_or(Listening::No)
+    }
+
+    pub fn add_module_script(&self, node: NodeId, url: &str, text: Option<&str>) -> Option<ModuleScript> {
+        self.on(|js| js.add_module_script(node, url, text))
+    }
 }
 
 // About all documents.

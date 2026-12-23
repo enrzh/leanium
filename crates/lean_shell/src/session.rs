@@ -23,6 +23,7 @@
 //! `lean_js` offers no hooks for typed input events, navigation and history
 //! yet. `session/bridge.js` adds them; see there.
 
+mod driver;
 mod edit;
 pub(crate) mod forms;
 mod frames;
@@ -37,6 +38,7 @@ pub(crate) mod view;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +52,7 @@ use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
 use lean_paint::{FontContext, ImageStore, Rect};
 use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleContext, StyleMap, Url};
 
+pub(crate) use driver::drive;
 pub use edit::{Motion, TextEdit};
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
@@ -59,6 +62,7 @@ pub use lean_style::Cursor;
 
 use crate::arrive::{Ask, Incoming, Kind};
 use crate::clock::Clock;
+use crate::download::{Answer, Save};
 use crate::feed::Edits;
 use crate::engine::Js;
 use crate::frames::{end_guests, Inline, Launch, Seat};
@@ -169,6 +173,12 @@ pub struct Navigation {
     /// How the cache is used if not in the ordinary way; see
     /// [`LoadOptions::cache_mode`].
     pub cache_mode: CacheMode,
+    /// It is to be saved as a file, whatever it is; with the name that the
+    /// `download` attribute of a link proposes, which may be empty.
+    pub download: Option<String>,
+    /// When the user did what leads there, if that was just before. A page may
+    /// start one download for each.
+    pub touched: Option<Instant>,
 }
 
 impl Navigation {
@@ -254,6 +264,13 @@ pub enum Command {
     /// An entry of the list in [`Update::Popup`] was chosen, or the list was
     /// closed.
     Choose(Option<usize>),
+    /// The user has chosen files for [`Update::Files`], or none.
+    Files {
+        /// Its number.
+        ask: u64,
+        /// Where they are.
+        paths: Vec<PathBuf>,
+    },
     /// The page was scrolled to this offset.
     Scroll(f32, f32),
     /// The window has another size.
@@ -280,6 +297,8 @@ pub enum Command {
 /// What the page wants from the browser around it, or tells it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
+    /// Save something as a file.
+    Save(Save),
     /// Leave this page.
     Navigate {
         /// Where to.
@@ -315,6 +334,13 @@ pub enum Update {
     },
     /// Show or close the list of a `<select>`.
     Popup(Option<Popup>),
+    /// Ask the user for files. The answer is [`Command::Files`].
+    Files {
+        /// To tell questions apart; no two in the process have the same.
+        ask: u64,
+        /// Whether it may be more than one.
+        multiple: bool,
+    },
     /// The clipboard gets this text.
     Clipboard(String),
     /// The page did nothing with a key, so the browser may scroll.
@@ -381,6 +407,17 @@ impl SessionMemory {
     }
 }
 
+/// What a server has answered to a navigation.
+#[derive(Debug)]
+pub enum Reply {
+    /// A page, or another document that can be shown.
+    Page(Box<Arrived>),
+    /// A file to be saved.
+    File(Box<Answer>),
+    /// Nothing: everything stays as it is.
+    Nothing,
+}
+
 /// A document whose head has arrived; its body may still be on the way. The session borrows
 /// from it.
 pub struct Arrived {
@@ -397,10 +434,28 @@ pub struct Arrived {
     referrer: String,
 }
 
+impl std::fmt::Debug for Arrived {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Arrived").field("url", &self.url.as_str()).finish_non_exhaustive()
+    }
+}
+
 impl Arrived {
-    /// Asks for the document of a page and waits until it begins to arrive.
+    /// Asks for the document of a page and waits until it begins to arrive. A
+    /// file is an error here.
     pub fn fetch(client: &Arc<Client>, to: &Navigation, options: SessionOptions) -> Result<Arrived, PageError> {
-        Self::fetch_for(client, to, options, None, lean_net::CancelHandle::new())
+        let failed = |message: String| PageError::Fetch { url: to.url.clone(), message };
+        match Self::ask(client, to, options, lean_net::CancelHandle::new())? {
+            Reply::Page(page) => Ok(*page),
+            Reply::File(file) => Err(failed(format!("{} is a file to be saved, not a page", file.name()))),
+            Reply::Nothing => Err(failed("there is no content".into())),
+        }
+    }
+
+    /// Asks for something to be shown or saved, and waits until it is known what
+    /// the answer is.
+    pub fn ask(client: &Arc<Client>, to: &Navigation, options: SessionOptions, cancel: lean_net::CancelHandle) -> Result<Reply, PageError> {
+        Self::fetch_for(client, to, options, None, cancel)
     }
 
     /// The same for a frame, if there is one.
@@ -410,7 +465,7 @@ impl Arrived {
         mut options: SessionOptions,
         frame: Option<&Embedding>,
         cancel: lean_net::CancelHandle,
-    ) -> Result<Arrived, PageError> {
+    ) -> Result<Reply, PageError> {
         let url = parse_input_url(&to.url).map_err(PageError::InvalidUrl)?;
         options.load.initiator.clone_from(&to.initiator);
         if to.cache_mode != CacheMode::Default {
@@ -426,12 +481,24 @@ impl Arrived {
             frame,
             cancel,
             post: to.post.as_ref(),
+            saves: to.download.is_some(),
             timeout: load.overall_deadline,
             max_bytes: load.max_document_bytes,
             cache_mode: load.cache_mode,
             ahead: ahead.clone(),
         };
-        let (response, space, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
+        let (head, mut incoming) = Incoming::open(client, ask).map_err(failed)?;
+        if head.is_file {
+            let boxed = load.initiator.as_ref().is_some_and(|by| !by.may_save || by.sandbox.sandboxes("allow-downloads"));
+            if boxed || frame.is_some_and(|f| f.sandboxes("allow-downloads")) {
+                return Err(failed("a sandbox forbids to save files (allow-downloads)".into()));
+            }
+            return Ok(Reply::File(Box::new(Answer::new(to, head.response, head.total, head.request, incoming))));
+        }
+        let (response, space) = (head.response, head.space);
+        if matches!(response.status, 204 | 205) {
+            return Ok(Reply::Nothing);
+        }
         incoming.check(response.charset.as_deref()).map_err(failed)?;
         let url = Url::parse(&response.final_url).unwrap_or(url);
         let security = match frame {
@@ -448,7 +515,7 @@ impl Arrived {
         security.note_navigation(began, response.status);
         let referrer = ahead.referrer();
         security.set_ahead(ahead);
-        Ok(Arrived {
+        Ok(Reply::Page(Box::new(Arrived {
             security,
             url,
             status: response.status,
@@ -458,7 +525,7 @@ impl Arrived {
             errors: Vec::new(),
             seat: Seat::default(),
             referrer,
-        })
+        })))
     }
 
     /// The document of a frame that is in the page.
@@ -540,7 +607,7 @@ impl Engine {
     /// The document, with what script has to say about it if there is any.
     fn view<R>(&mut self, f: impl FnOnce(&Document, Option<&DomView>) -> R) -> R {
         match self {
-            Engine::Live(l) => l.js().with_view(|v| f(v.document, Some(v))),
+            Engine::Live(l) => l.js().look(f),
             Engine::Still(d) => f(d, None),
         }
     }
@@ -896,6 +963,9 @@ pub struct PageSession<'a> {
     parked: bool,
     /// Tab has led out of the frame that it is in, and whether backwards.
     exit: Option<bool>,
+    /// What a test wants to do. Only [`driver`] has a list here, which gives the
+    /// page `leaniumTestInput`: its scripts can then do all that its user can.
+    inputs: Option<Vec<driver::Input>>,
 }
 
 impl<'a> PageSession<'a> {
@@ -958,6 +1028,7 @@ impl<'a> PageSession<'a> {
         let (loading, document) = Loading::new(start, incoming, charset, true);
         let view = Rc::new(RefCell::new(View {
             cx,
+            url: None,
             states: ElementStates::new(),
             styles: None,
             layout: None,
@@ -984,7 +1055,6 @@ impl<'a> PageSession<'a> {
                 drawings: RefCell::new(Drawings::new(&security)),
             },
             scroll: (0.0, 0.0),
-            secret: random_name(),
             may_lead: false,
             messages: Vec::new(),
             page_moved: false,
@@ -999,6 +1069,7 @@ impl<'a> PageSession<'a> {
             observing: false,
             framed_at: None,
             console: Vec::new(),
+            opened: false,
         }));
 
         let mut current = Url::clone(&page_url);
@@ -1051,6 +1122,7 @@ impl<'a> PageSession<'a> {
             observed: (0, (0.0, 0.0)),
             parked: false,
             exit: None,
+            inputs: None,
         })
     }
 
@@ -1120,13 +1192,13 @@ impl<'a> PageSession<'a> {
             engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
-            observed, parked, exit, _failures: _,
+            observed, parked, exit, inputs, _failures: _,
         } = self;
         PageSession {
             engine, loading, no_engine, referrer, unread, sheets_done, arrivals, pace, cancel, view, services, options, client,
             security, budget, page_url, base, url, entry, last_entry, title, bridge, before, pending, adopted, seen, assets,
             poll_at, poll, visible, hidden_since, frozen, frost, settled_pool, updates, input, defaults, listens, known, show,
-            observed, parked, exit, _failures: failures,
+            observed, parked, exit, inputs, _failures: failures,
         }
     }
 
@@ -1252,7 +1324,10 @@ impl<'a> PageSession<'a> {
             probe: format!("key{}", random_name()),
         };
         let text = |s: &str| lean_js::JsValue::String(s.to_owned());
-        let hooks = vec![("bridge", vec![text(&bridge.name), text(&self.view.borrow().secret), text(&bridge.probe)])];
+        let mut hooks = vec![("bridge", vec![text(&bridge.name), text(&bridge.probe)])];
+        if self.inputs.is_some() {
+            hooks.push(("test_input", Vec::new()));
+        }
         services.borrow_mut().referrer = Some(self.referrer.clone());
         let around_js = around.cloned();
         let input = DriverInput {
@@ -1543,7 +1618,15 @@ impl<'a> PageSession<'a> {
         !self.pace.urgent && now < self.pace.next && self.is_parsing()
     }
 
+    /// The frame is gone, but nobody has said so yet: nothing happens any more.
+    fn is_gone(&self) -> bool {
+        matches!(&self.engine, Engine::Live(l) if l.js().is_gone())
+    }
+
     fn is_outdated(&self) -> bool {
+        if self.is_gone() {
+            return false;
+        }
         let v = self.view.borrow();
         self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen || v.is_unfinished()
     }
@@ -1574,7 +1657,7 @@ impl<'a> PageSession<'a> {
 
     /// When [`run`](Self::run) should be called even without input.
     pub fn wake_at(&self, now: Instant) -> Option<Instant> {
-        if self.frozen {
+        if self.frozen || self.is_gone() {
             return None;
         }
         let mut at = None;
@@ -1781,6 +1864,9 @@ impl<'a> PageSession<'a> {
 
     /// Tells the page something.
     pub fn command(&mut self, command: Command, now: Instant) {
+        if self.is_gone() {
+            return;
+        }
         self.pace.urgent |= !matches!(command, Command::Eval(_));
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
@@ -1798,6 +1884,7 @@ impl<'a> PageSession<'a> {
                 self.compose(text, caret, done);
             }
             Command::Choose(option) => self.choose(option),
+            Command::Files { ask, paths } => self.take_files(ask, paths),
             Command::Scroll(x, y) => self.scrolled(x, y),
             Command::Resize(v) => self.resize(v),
             Command::Visible(on) => self.set_visible(on, now),
@@ -1834,7 +1921,7 @@ impl<'a> PageSession<'a> {
     /// Runs what is due: results from the network, timers. Returns after a few
     /// milliseconds unless a single task takes longer.
     pub fn run(&mut self, now: Instant) {
-        if self.frozen {
+        if self.frozen || self.is_gone() {
             return;
         }
         if !self.visible && now >= self.freeze_at(now) {
@@ -1919,6 +2006,7 @@ impl<'a> PageSession<'a> {
                 Engine::Still(_) => return,
             };
             self.follow_security();
+            self.follow_opening();
             self.absorb(mutations);
             let (messages, console) = {
                 let v = &mut *self.view.borrow_mut();
@@ -1938,7 +2026,21 @@ impl<'a> PageSession<'a> {
         if self.listens_now() != self.listens {
             self.update_listens();
         }
+        if self.services.borrow().canvas_fonts.is_new && self.view.borrow().styles.is_some() {
+            self.find_assets(&[]);
+        }
         self.page_moved();
+    }
+
+    /// Script may have opened the document anew. It has the URL of the one whose
+    /// script did that then, and the bridge has to listen again.
+    fn follow_opening(&mut self) {
+        if !std::mem::take(&mut self.view.borrow_mut().opened) {
+            return;
+        }
+        if let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) {
+            l.eval(&format!("{}.opened({})", b.name, js_string(self.url.as_str()))).ok();
+        }
     }
 
     /// Notes the elements that have another canvas or picture of a frame.
@@ -2012,8 +2114,19 @@ impl<'a> PageSession<'a> {
                     self.navigate(url, None, true, false, None, false);
                 }
             }
+            "test input" => {
+                if let Some(inputs) = &mut self.inputs {
+                    inputs.extend(driver::Input::new(m.args.into_iter()));
+                }
+            }
             "reload" => self.updates.push(Update::Reload(self.security.space())),
             "travel" => self.updates.push(Update::Travel(number(0) as i32)),
+            "opened" => {
+                let own = |u: &Url| u.origin().ascii_serialization() == self.security.origin().to_string();
+                if let Some(url) = Url::parse(&arg(0)).ok().filter(own) {
+                    self.same_document(url, self.entry, false);
+                }
+            }
             "hash" | "push" | "replace" => {
                 // The script behind this message runs in the page.
                 let Some(url) = Url::parse(&arg(0)).ok().filter(|u| may_become(&self.page_url, u)) else { return };
@@ -2060,7 +2173,7 @@ impl<'a> PageSession<'a> {
         if let Engine::Live(l) = &mut self.engine {
             // No record tells of these.
             let (services, view) = (&self.services, &self.view);
-            let (version, news) = l.js().with_view(|dom| {
+            let news = l.js().with_view(|dom| {
                 let news = services.borrow_mut().scoped.news(dom);
                 let look = &mut view.borrow_mut().look;
                 match &news {
@@ -2069,6 +2182,7 @@ impl<'a> PageSession<'a> {
                 }
                 (dom.adopted_version(), news)
             });
+            let Some((version, news)) = news else { return };
             self.pending.all |= news.is_none();
             let news = news.unwrap_or_default();
             self.pending.sheets |= std::mem::replace(&mut self.adopted, version) != version;
@@ -2218,7 +2332,7 @@ impl<'a> PageSession<'a> {
         let Engine::Live(l) = &mut self.engine else { return None };
         let look = &mut self.view.borrow_mut().look;
         let (services, pending) = (&self.services, &mut self.pending);
-        Some(l.js().with_view(|dom| {
+        l.js().with_view(|dom| {
             match why {
                 Probe::Gather => pending.changes.extend(look.gather(dom, &mut services.borrow_mut().scoped)),
                 Probe::Shadow => match services.borrow_mut().scoped.news(dom) {
@@ -2232,7 +2346,7 @@ impl<'a> PageSession<'a> {
                 Probe::Fresh => look.note(dom.version),
             }
             dom.version
-        }))
+        })
     }
 
     /// Brings styles and layout up to date. Returns whether there is a new
@@ -2584,13 +2698,17 @@ impl<'a> PageSession<'a> {
         {
             let v = &mut *self.view.borrow_mut();
             let Some(styles) = &v.styles else { return };
-            let pictures = &self.services.borrow().pictures;
+            let services = &mut *self.services.borrow_mut();
+            let (pictures, asked) = (&services.pictures, &services.canvas_fonts.asked);
+            services.canvas_fonts.is_new = false;
             let assets = &mut self.assets;
             let (cx, base, images, arrived) = (&v.cx, &self.base, &mut v.images, &mut v.arrived);
             self.engine.doc(|doc| {
                 let rules = styles.font_faces();
                 if opts.load_fonts && rules.iter().any(|r| !assets.faces.contains(r)) {
-                    for i in fonts::needed(doc, styles, roots) {
+                    let mut needed = fonts::needed(doc, styles, roots);
+                    needed.extend(asked.iter().flat_map(|(font, text)| fonts::needed_by(rules, font, text)));
+                    for i in needed {
                         if !assets.faces.contains(&rules[i]) {
                             assets.faces.push(rules[i].clone());
                             jobs.extend(font_job(&assets.faces, assets.faces.len() - 1, 0, opts));
@@ -2832,6 +2950,15 @@ impl<'a> PageSession<'a> {
         result
     }
 
+    /// Tells the test that the page has had its input.
+    fn answer_input(&mut self, id: u32, error: Option<String>) {
+        if let Engine::Live(l) = &mut self.engine {
+            let error = error.map_or("undefined".to_owned(), |e| js_string(&e));
+            let _ = l.eval(&format!("leaniumTestInput.done({id},{error})"));
+        }
+        self.after_script();
+    }
+
     pub(crate) fn limits(&self) -> (f32, f32) {
         let v = self.view.borrow();
         let size = v.viewport();
@@ -3005,8 +3132,19 @@ impl<'a> PageSession<'a> {
         sandboxed
     }
 
-    fn same_document(&mut self, url: Url, state: u32, push: bool) {
+    fn set_url(&mut self, url: Url) {
+        self.view.borrow_mut().url = Some(url.clone());
+        // References in the document are relative to it, and it is the referrer.
+        if let Some(moved) = self.security.moved(&url) {
+            self.services.borrow_mut().page.security = Arc::new(moved);
+            self.follow_security();
+            self.base = self.engine.doc(|d| self.security.base(d));
+        }
         self.url = url;
+    }
+
+    fn same_document(&mut self, url: Url, state: u32, push: bool) {
+        self.set_url(url);
         self.entry = state;
         self.last_entry = self.last_entry.max(state);
         self.updates.push(Update::SameDocument { url: self.url.to_string(), state, push });
@@ -3062,7 +3200,7 @@ impl<'a> PageSession<'a> {
         let Ok(url) = Url::parse(url) else { return };
         let hash = url.fragment() != self.url.fragment();
         self.call(&format!("travel({},{state},{hash})", js_string(url.as_str())));
-        self.url = url;
+        self.set_url(url);
         self.entry = state;
         self.mark_target();
     }
@@ -3082,3 +3220,6 @@ fn fragment_target(doc: &Document, fragment: &str) -> Option<NodeId> {
     };
     find(fragment).or_else(|| find(&decoded))
 }
+
+#[cfg(test)]
+mod gone_tests;

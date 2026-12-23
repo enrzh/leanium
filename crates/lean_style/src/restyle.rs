@@ -366,6 +366,10 @@ impl StyleMap {
     /// everything is styled again; `sheets` can stay the same as long as no
     /// style sheet was added, removed or edited.
     ///
+    /// A document with fewer nodes than there are styles is noticed to be
+    /// another one, and styled from scratch. Any other goes unnoticed if its
+    /// root has the same id, and gets styles of the first one.
+    ///
     /// The first call also builds the rule index, which later calls reuse;
     /// call this with no changes to do that ahead of time.
     pub fn restyle(
@@ -443,6 +447,12 @@ impl StyleMap {
     ) -> RestyleResult {
         self.conceal();
         self.forget_removed(doc, changes);
+        if self.elements >= doc.node_count() {
+            // More than there are: this is another document, or nobody told of
+            // what was removed. What is known may be about other nodes.
+            self.engine = None;
+            return self.restyle_all(doc, cx, sheets);
+        }
         let root = doc.document_element();
         let basis = Basis::new(doc, cx, sheets);
         let same = self.basis == basis;
@@ -707,7 +717,6 @@ impl StyleMap {
             }
         }
         self.update_pseudo(pseudo);
-        debug_assert!(self.elements <= doc.node_capacity());
     }
 
     /// Replaces entries of the pseudo-element table; both styles `NONE`

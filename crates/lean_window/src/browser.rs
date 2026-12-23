@@ -6,8 +6,9 @@
 //! [`Browser::needs_frame`] says so. Between those calls it does nothing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_mem::{MemoryAccount, MemoryPressure, PageVec};
@@ -15,15 +16,17 @@ use lean_net::{AddressSpace, CacheMode, ClearWhat, Client, ClientConfig, Profile
 use lean_paint::{Point, Rect};
 use lean_shell::bars::{Bar, Bars, Scrolled};
 use lean_shell::session::{Command, Cursor, Listens, MouseKind, Navigation, Overlay, Popup, SessionOptions, Update};
+use lean_shell::download::Save;
 use lean_shell::security::Initiator;
 use lean_shell::{parse_input_url, TabStorage, Viewport};
 use lean_sys::{OsPressure, OsPressureConfig, PressureLevel, PressureWatch};
 
 use crate::clipboard;
+use crate::downloads::Downloads;
 use crate::history::{Entry, History};
 use crate::input::{Key, Mods};
 use crate::lifecycle::{Holding, Picture, Rest, Return, TabState, HELD, STEP, SWEEP, SWEEPS, TEND, TEND_TOLD};
-use crate::page::{Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
+use crate::page::{PageId, Inbox, LayoutInfo, PageEvent, PageHandle, PageMemory, Shared, Waker};
 use crate::raster::{self, Job, Raster};
 use crate::scene::Scene;
 use crate::scroll::Scroll;
@@ -56,6 +59,41 @@ const ACTIVATION: Duration = Duration::from_secs(5);
 /// Vertical distance of an arrow key press or wheel notch in CSS px.
 pub const LINE: f32 = 40.0;
 
+/// Asks the user for files, one or several, and waits for the answer. Nothing
+/// comes back if there is none.
+#[derive(Clone)]
+pub struct Chooser(pub Arc<dyn Fn(bool) -> Vec<PathBuf> + Send + Sync>);
+
+impl std::fmt::Debug for Chooser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Chooser")
+    }
+}
+
+impl Chooser {
+    /// The dialog of the system.
+    pub fn of_system() -> Option<Chooser> {
+        // The names end with a character that none can contain.
+        const ONE: &str = "POSIX path of (choose file) & character id 0";
+        const MANY: &str = "set out to \"\"
+repeat with f in (choose file with multiple selections allowed)
+set out to out & POSIX path of f & character id 0
+end repeat
+out";
+        cfg!(target_os = "macos").then(|| {
+            Chooser(Arc::new(|multiple| {
+                let script = if multiple { MANY } else { ONE };
+                let out = std::process::Command::new("/usr/bin/osascript").args(["-e", script]).output();
+                let text = out.ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok());
+                let text = text.unwrap_or_default();
+                // The last piece is the end of the line of output.
+                let names = text.rsplit_once('\0').map_or("", |(names, _)| names);
+                names.split('\0').filter(|n| n.starts_with('/')).map(PathBuf::from).collect()
+            }))
+        })
+    }
+}
+
 /// Settings.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -81,6 +119,10 @@ pub struct Options {
     /// Where cookies and the HTTP cache are kept. Without one they are gone
     /// with the browser.
     pub profile: Option<Profile>,
+    /// Where files are saved. Without a folder there are no downloads.
+    pub downloads: Option<PathBuf>,
+    /// Asks the user for files that a form is to send.
+    pub chooser: Option<Chooser>,
 }
 
 impl Default for Options {
@@ -96,6 +138,8 @@ impl Default for Options {
             system_pressure: true,
             raster_threads: raster::DEFAULT_THREADS,
             profile: None,
+            downloads: None,
+            chooser: None,
         }
     }
 }
@@ -408,7 +452,7 @@ fn again(url: String, space: Option<AddressSpace>, led: Option<&Initiator>, cach
     let sandbox = led.map(|i| i.sandbox.clone()).unwrap_or_default();
     let target = parse_input_url(&url).ok().filter(|u| matches!(u.scheme(), "http" | "https") || sandbox.is_some());
     let initiator = target.zip(space).map(|(u, s)| Initiator { sandbox, ..Initiator::again(u, s) });
-    Navigation { url, initiator, cache_mode, post: None }
+    Navigation { url, initiator, cache_mode, ..Navigation::default() }
 }
 
 /// What a frame shows of the page.
@@ -439,6 +483,11 @@ pub struct Browser {
     size: (u32, u32),
     scale: f32,
     tiles: Tiles,
+    /// What the user chooses at the moment.
+    choosing: Option<Arc<Mutex<Option<(PageId, u64, Vec<PathBuf>)>>>>,
+    downloads: Downloads,
+    /// The list of them is open.
+    listing: bool,
     toolbar: Toolbar,
     toolbar_dirty: bool,
     dirty: bool,
@@ -553,7 +602,11 @@ impl Browser {
         });
         let raster = Raster::new(options.raster_threads, session.load.image_decoded_budget, waker.clone());
         let shared = Shared { client: Arc::new(client), threads: Threads::default(), raster, session, pages: Arc::default() };
+        let downloads = Downloads::new(options.downloads.clone(), shared.client.clone(), shared.session.clone(), waker.clone());
         let mut b = Browser {
+            choosing: None,
+            downloads,
+            listing: false,
             options,
             shared: Arc::new(shared),
             inbox: Inbox::default(),
@@ -992,7 +1045,7 @@ impl Browser {
             }
             if let (None, None, Some(r)) = (&t.shown, &t.loading, &t.rest) {
                 let initiator = t.history.current().and_then(|e| e.initiator.clone());
-                let to = Navigation { url: r.url.clone(), initiator, cache_mode: CacheMode::ForceCache, post: None };
+                let to = Navigation { url: r.url.clone(), initiator, cache_mode: CacheMode::ForceCache, ..Navigation::default() };
                 self.load(self.active, to, Kind::Reload, now);
             }
         }
@@ -1110,7 +1163,7 @@ impl Browser {
                 self.toolbar_dirty = true;
             }
             _ => {
-                let back = Navigation { url: entry.url, initiator: entry.initiator, cache_mode: CacheMode::ForceCache, post: None };
+                let back = Navigation { url: entry.url, initiator: entry.initiator, cache_mode: CacheMode::ForceCache, ..Navigation::default() };
                 self.load(self.active, back, Kind::Traverse(to), now);
             }
         }
@@ -1165,6 +1218,79 @@ impl Browser {
         });
     }
 
+    /// Asks the user for files, if no other page does at the moment. That takes
+    /// time, so it is not done here.
+    fn choose_files(&mut self, page: Option<PageId>, ask: u64, multiple: bool) {
+        let (Some(page), Some(chooser)) = (page, self.options.chooser.clone()) else { return };
+        if self.choosing.as_ref().is_some_and(|c| Arc::strong_count(c) > 1) {
+            return;
+        }
+        let answer = Arc::new(Mutex::new(None));
+        self.choosing = Some(answer.clone());
+        let waker = self.waker.clone();
+        let _ = std::thread::Builder::new().name("chooser".into()).spawn(move || {
+            let paths = (chooser.0)(multiple);
+            *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some((page, ask, paths));
+            drop(answer);
+            waker();
+        });
+    }
+
+    /// Hands over what the user has chosen, to the page that has asked only.
+    fn hand_files(&mut self) {
+        let Some(c) = &self.choosing else { return };
+        let Some((page, ask, paths)) = c.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        self.choosing = None;
+        if let Some(s) = self.tabs.iter().filter_map(|t| t.shown.as_ref()).find(|s| s.page.id == page) {
+            s.page.send(Command::Files { ask, paths });
+        }
+    }
+
+    /// The files that are being saved.
+    pub fn downloads(&mut self) -> &mut Downloads {
+        &mut self.downloads
+    }
+
+    fn toggle_list(&mut self) {
+        self.listing = !self.listing && !self.downloads.is_empty();
+        self.dirty = true;
+    }
+
+    fn save(&mut self, what: Save) {
+        self.downloads.add(what);
+        self.listing = !self.downloads.is_empty();
+        self.toolbar_dirty = true;
+    }
+
+    /// Saves the document of the active tab as a file.
+    pub fn save_page(&mut self, now: Instant) {
+        let Some(url) = self.shown().filter(|s| !s.info.failed).map(|s| s.info.url.clone()) else { return };
+        if !parse_input_url(&url).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) {
+            return;
+        }
+        // The user asks for what is open already, not the page.
+        self.save(Save::Fetch(Navigation { url, download: Some(String::new()), touched: Some(now), ..Navigation::default() }));
+    }
+
+    /// What of the toolbar is at a point.
+    fn zone_at(&self, x: f32, y: f32) -> Option<Zone> {
+        let width = self.size.0 as f32 / self.scale;
+        ui::zone_at(width - if self.downloads.is_empty() { 0.0 } else { ui::BUTTON }, self.tabs.len(), x, y)
+            .or_else(|| (!self.downloads.is_empty() && ui::on_downloads(width, x, y)).then_some(Zone::Downloads))
+    }
+
+    /// Where the pointer is in the list of downloads.
+    fn in_list(&self) -> Option<(f32, f32)> {
+        let at = self.list_at().filter(|_| self.listing)?;
+        let (x, y) = (self.pointer.0 - at.0, self.pointer.1 - at.1);
+        let size = ui::list_size(self.downloads.rows().len());
+        ((0.0..size.0).contains(&x) && (0.0..size.1).contains(&y)).then_some((x, y))
+    }
+
+    fn list_at(&self) -> Option<(f32, f32)> {
+        (!self.downloads.is_empty()).then(|| ((self.size.0 as f32 / self.scale - ui::list_size(0).0 - 8.0).max(0.0), ui::HEIGHT + 4.0))
+    }
+
     /// Gives up the load in progress.
     pub fn stop(&mut self) {
         if let Some(t) = self.tabs.get_mut(self.active) {
@@ -1190,6 +1316,7 @@ impl Browser {
 
     /// Handles what pages reported and every timer that is due.
     pub fn update(&mut self, now: Instant) {
+        self.hand_files();
         // Before the inbox, so that all events of these commands are in it.
         let done = self.shown().map(|s| (s.page.id, s.page.done()));
         let events: VecDeque<_> =
@@ -1203,6 +1330,10 @@ impl Browser {
             if let Some(i) = self.tabs.iter().position(of) {
                 self.on_event(i, id, event, now);
             }
+        }
+        if self.downloads.has_news() {
+            self.listing &= !self.downloads.is_empty();
+            self.toolbar_dirty = true;
         }
         let still = |s: &Shown| s.next.is_none() && s.page.quiet();
         if self.acted_at.is_some() && !self.updated && self.shown().is_some_and(still) {
@@ -1368,6 +1499,21 @@ impl Browser {
                     l.loaded = true;
                 }
             }
+            PageEvent::NoPage(file) if from_loading => {
+                t.loading = None;
+                // A tab that was opened for the file alone has nothing to show.
+                let is_new = t.shown.is_none() && t.rest.is_none();
+                if let Some(file) = file {
+                    self.save(Save::Take(file));
+                }
+                if is_new && self.tabs.len() > 1 {
+                    self.close_tab(index, now);
+                } else if is_new {
+                    self.load(index, Navigation::to("about:newtab"), Kind::New, now);
+                } else if active {
+                    self.stop();
+                }
+            }
             PageEvent::Layout(info) if from_loading => {
                 if let Some(l) = &mut t.loading {
                     if let (Kind::New, Some(y)) = (l.kind, info.anchor) {
@@ -1460,6 +1606,11 @@ impl Browser {
                 live.popup = p;
                 self.show_update(active);
             }
+            Update::Files { ask, multiple } => {
+                let page = t.shown.as_ref().filter(|_| !from_loading && active).map(|s| s.page.id);
+                self.choose_files(page, ask, multiple);
+            }
+            Update::Save(what) => self.save(what),
             Update::Navigate { to, new_tab: true, .. } => {
                 // A page that nobody has touched opens no tabs.
                 let touched = t.shown.as_mut().filter(|_| !from_loading).and_then(|s| s.touched.take());
@@ -1846,7 +1997,7 @@ impl Browser {
             self.toolbar_dirty = true;
             return;
         }
-        let zone = ui::zone_at(self.size.0 as f32 / self.scale, self.tabs.len(), x, y);
+        let zone = self.zone_at(x, y);
         if zone != self.hover {
             self.hover = zone;
             self.toolbar_dirty = true;
@@ -1896,7 +2047,7 @@ impl Browser {
 
     /// Whether the pointer is over the page.
     fn in_page(&self) -> bool {
-        self.pointer.0 >= 0.0 && self.pointer.1 >= ui::HEIGHT
+        self.pointer.0 >= 0.0 && self.pointer.1 >= ui::HEIGHT && self.in_list().is_none()
     }
 
     /// Tells the page what the pointer does.
@@ -2005,12 +2156,26 @@ impl Browser {
     pub fn pointer_pressed(&mut self, mods: Mods, now: Instant) -> bool {
         self.input_at.get_or_insert(now);
         let (x, y) = self.pointer;
-        let zone = ui::zone_at(self.size.0 as f32 / self.scale, self.tabs.len(), x, y);
+        let zone = self.zone_at(x, y);
         if zone != Some(Zone::UrlBar) && self.focused {
             self.focused = false;
             self.sync_address();
         }
+        if let Some((x, y)) = self.in_list() {
+            match ui::list_part(&self.downloads.rows(), x, y) {
+                Some(ui::ListPart::Act(row, act)) => self.downloads.act(row, act),
+                Some(ui::ListPart::Folder) => self.downloads.open_folder(),
+                None => {}
+            }
+            self.dirty = true;
+            return true;
+        }
+        if self.listing && zone != Some(Zone::Downloads) {
+            self.listing = false;
+            self.dirty = true;
+        }
         match zone {
+            Some(Zone::Downloads) => self.toggle_list(),
             Some(Zone::Tab(i)) => self.select_tab(i, now),
             Some(Zone::CloseTab(i)) => return self.close_tab(i, now),
             Some(Zone::NewTab) => self.open_tab("about:newtab", false, now),
@@ -2279,6 +2444,8 @@ impl Browser {
                 "t" => self.open_tab("about:newtab", false, now),
                 "w" => return Some(self.close_tab(self.active, now)),
                 "r" => self.reload(mods.shift, now),
+                "s" => self.save_page(now),
+                "j" => self.toggle_list(),
                 "[" => self.traverse(-1, now),
                 "]" => self.traverse(1, now),
                 "d" => return self.shortcut(&Key::F(12), Mods::default(), now),
@@ -2469,6 +2636,7 @@ impl Browser {
                 edit: &self.edit,
                 focused: self.focused,
                 hover: self.hover,
+                downloads: !self.downloads.is_empty(),
             };
             self.toolbar.draw(&state, w, self.scale);
         }
@@ -2510,6 +2678,12 @@ impl Browser {
                 let px = |v: f32| (v * self.scale).round() as i32;
                 f.blend(px(r.x), px(r.y), &pixels, size.0, area);
             }
+        }
+
+        if let Some((x, y)) = self.list_at().filter(|_| self.listing) {
+            let (pixels, size) = self.toolbar.downloads(&self.downloads.rows(), self.scale);
+            let px = |v: f32| (v * self.scale).round() as i32;
+            f.blend(px(x), px(y), &pixels, size.0, area);
         }
 
         let (toolbar, size) = self.toolbar.pixels();
@@ -2563,6 +2737,7 @@ impl Browser {
         let (w, h) = self.size;
         gpu.resize(w, h);
         let plain = !self.panel_on
+            && !self.listing
             && self.popup_rect().is_none()
             && !self.toolbar_dirty
             && gpu.has_toolbar()

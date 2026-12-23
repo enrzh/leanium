@@ -122,7 +122,7 @@ pub struct ScriptOptions {
 }
 
 /// How long the scripts of a page that is only captured run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Until {
     /// Until the `load` event has been handled, with the tasks that were due
     /// by then and one animation frame.
@@ -130,6 +130,9 @@ pub enum Until {
     /// Until nothing happens any more, within limits on time and frames.
     #[default]
     Settled,
+    /// Until the console has shown something with this text, or the time for
+    /// scripts is up. For tests that say when they are done.
+    Console(String),
 }
 
 impl Default for ScriptOptions {

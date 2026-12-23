@@ -320,6 +320,7 @@ pub fn inner_style(st: &ComputedStyle, lead: bool) -> ComputedStyle {
         _ if lead => Display::Block,
         Display::Flex | Display::InlineFlex => Display::Flex,
         Display::Grid | Display::InlineGrid => Display::Grid,
+        Display::GridLanes | Display::InlineGridLanes => Display::GridLanes,
         Display::Table | Display::InlineTable => Display::Table,
         _ => Display::Block,
     };
@@ -344,12 +345,16 @@ pub fn inner_style(st: &ComputedStyle, lead: bool) -> ComputedStyle {
     r.row_gap = from.row_gap.clone();
     r.column_gap = from.column_gap.clone();
     r.column_gap_normal = from.column_gap_normal;
+    r.row_gap_normal = from.row_gap_normal;
     r.grid_template_columns = from.grid_template_columns.clone();
     r.grid_template_rows = from.grid_template_rows.clone();
     r.grid_template_areas = from.grid_template_areas.clone();
     r.grid_auto_columns = from.grid_auto_columns.clone();
     r.grid_auto_rows = from.grid_auto_rows.clone();
     r.grid_auto_flow = from.grid_auto_flow;
+    r.grid_lanes_direction = from.grid_lanes_direction;
+    r.grid_lanes_pack = from.grid_lanes_pack;
+    r.fit_tolerance = from.fit_tolerance.clone();
     r.column_count = from.column_count;
     r.column_width = from.column_width;
     r.column_rule_width = from.column_rule_width;
@@ -432,7 +437,7 @@ impl Engine<'_> {
 
     /// How long lines are that cross those around the box `id`: as long as it
     /// is high, or else as their content needs, up to the room there is.
-    fn crossing_length(
+    pub fn crossing_length(
         &mut self,
         id: u32,
         h: Option<f32>,

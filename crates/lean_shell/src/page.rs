@@ -243,6 +243,8 @@ pub struct LoadedPage {
     /// Origin and policies. Its [`warnings`](PageSecurity::warnings) list what
     /// was blocked, requests of scripts included.
     pub security: PageSecurity,
+    /// What its scripts have given the focus.
+    pub(crate) states: lean_style::ElementStates,
     /// Styles computed during the load, kept for the first [`style`](crate::style) call.
     pub(crate) styles: RefCell<Option<(Viewport, StyleMap)>>,
     /// Fonts that were needed during the load.

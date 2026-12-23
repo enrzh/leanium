@@ -309,40 +309,80 @@
 
   section('Blob File', () => {
     class Blob {
-      #bytes; #type;
+      // Either the bytes, or `[id, start, size]` of a file that the user has
+      // chosen, which is read each time.
+      #bytes; #file; #type;
       constructor(chunks = [], options) {
         // Bytes that nobody else has.
         if (chunks === only) {
           this.#bytes = options.bytes;
+          this.#file = options.file;
           this.#type = options.type;
           return;
         }
-        this.#bytes = joinBytes([...chunks].map((c) => (c instanceof Blob ? c.#bytes
-          : ArrayBuffer.isView(c) || c instanceof ArrayBuffer ? bytesOf(c) : native.encode(`${c}`))));
+        chunks = [...chunks];
+        if (chunks.length === 1 && chunks[0] instanceof Blob) {
+          this.#bytes = chunks[0].#bytes;
+          this.#file = chunks[0].#file;
+        } else {
+          this.#bytes = joinBytes(chunks.map((c) => (c instanceof Blob ? c.#all()
+            : ArrayBuffer.isView(c) || c instanceof ArrayBuffer ? bytesOf(c) : native.encode(`${c}`))));
+        }
         this.#type = `${options?.type ?? ''}`.toLowerCase();
       }
       static {
-        internals.blobBytes = (b) => b.#bytes;
+        // Not to be changed. Throws if a file cannot be read.
+        internals.blobBytes = (b) => b.#all();
         internals.isBlob = (b) => #bytes in b;
       }
-      get size() { return this.#bytes.length; }
+      #part(from, size) {
+        const [id, start] = this.#file;
+        const bytes = new Uint8Array(size);
+        if (!native.readFile(id, start + from, bytes)) throw new DOMException('the file cannot be read', 'NotReadableError');
+        return bytes;
+      }
+      #all() { return this.#file ? this.#part(0, this.#file[2]) : this.#bytes; }
+      #own() { return this.#file ? this.#all() : this.#bytes.slice(); }
+      get size() { return this.#file ? this.#file[2] : this.#bytes.length; }
       get type() { return this.#type; }
-      slice(start = 0, end = this.size, type = '') { return new Blob([this.#bytes.slice(start, end)], { type }); }
-      async text() { return native.decode(this.#bytes, 0, false); }
-      async arrayBuffer() { return this.#bytes.slice().buffer; }
-      async bytes() { return this.#bytes.slice(); }
-      stream() { return byteStream(this.#bytes); }
+      slice(start = 0, end = this.size, type = '') {
+        if (!this.#file) return new Blob([this.#bytes.slice(start, end)], { type });
+        const [id, first, size] = this.#file;
+        const at = (v) => { v = Math.trunc(v) || 0; return v < 0 ? Math.max(size + v, 0) : Math.min(v, size); };
+        const from = at(start);
+        return new Blob(only, { file: [id, first + from, Math.max(at(end) - from, 0)], type: `${type}`.toLowerCase() });
+      }
+      async text() { return native.decode(this.#all(), 0, false); }
+      async arrayBuffer() { return this.#own().buffer; }
+      async bytes() { return this.#own(); }
+      stream() {
+        if (!this.#file) return byteStream(this.#bytes);
+        let at = 0;
+        return new (the('ReadableStream'))({
+          pull: (c) => {
+            const size = Math.min(this.size - at, 1 << 18);
+            if (size > 0) c.enqueue(this.#part(at, size));
+            at += size;
+            if (at >= this.size) c.close();
+          },
+        });
+      }
     }
     tag(Blob);
     class File extends Blob {
-      #name; #modified;
+      #name; #modified; #id;
       constructor(chunks, name, options) {
         super(chunks, options);
+        if (chunks === only) this.#id = options.file?.[0];
         this.#name = `${name}`;
         this.#modified = options?.lastModified ?? Date.now();
       }
       get name() { return this.#name; }
       get lastModified() { return this.#modified; }
+      static {
+        // The host's number of a file that the user has chosen.
+        internals.fileId = (f) => f.#id;
+      }
     }
     tag(File);
     return { Blob, File };
@@ -359,8 +399,14 @@
         this.readyState = 1;
         later(() => {
           this.readyState = 2;
-          this.result = convert(internals.blobBytes(blob));
-          for (const type of ['load', 'loadend']) dispatch(this, new (the('ProgressEvent'))(type, { loaded: blob.size, total: blob.size }), true);
+          let end = 'load';
+          try {
+            this.result = convert(internals.blobBytes(blob));
+          } catch (e) {
+            this.error = e;
+            end = 'error';
+          }
+          for (const type of [end, 'loadend']) dispatch(this, new (the('ProgressEvent'))(type, { loaded: blob.size, total: blob.size }), true);
         });
       }
       readAsText(blob) { this.#read(blob, (b) => native.decode(b, 0, false)); }
@@ -389,7 +435,13 @@
           if (!e.name || e.disabled || /^(button|fieldset|object|output)$/.test(e.localName)) continue;
           if (e.localName === 'select') for (const o of e.selectedOptions) this.append(e.name, o.value);
           else if (e.localName === 'input') {
-            if (/^(submit|button|reset|image|file)$/.test(e.type)) continue;
+            if (/^(submit|button|reset|image)$/.test(e.type)) continue;
+            if (e.type === 'file') {
+              const files = internals.filesOf(e);
+              for (let i = 0; i < files.length; i++) this.append(e.name, files[i]);
+              if (!files.length) this.append(e.name, new (the('File'))([], '', { type: 'application/octet-stream' }));
+              continue;
+            }
             if (/^(checkbox|radio)$/.test(e.type) && !e.checked) continue;
             this.append(e.name, e.value);
           } else this.append(e.name, e.value);
@@ -996,7 +1048,11 @@
       const blob = objectUrls.get(withoutFragment(url));
       if (blob !== undefined) {
         const h = new Headers({ 'content-type': blob.type, 'content-length': blob.size });
-        later(() => callbacks.done(200, url, h, internals.blobBytes(blob), 'basic', false));
+        later(() => {
+          let bytes;
+          try { bytes = internals.blobBytes(blob); } catch (e) { return callbacks.failed(e.message); }
+          callbacks.done(200, url, h, bytes, 'basic', false);
+        });
         return null;
       }
       const { mode, credentials, redirect, cache, integrity, referrer, referrerPolicy, keepalive } = options;

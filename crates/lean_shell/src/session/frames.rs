@@ -35,7 +35,7 @@ impl PageSession<'_> {
         self.services.borrow().frames.bars()
     }
 
-    fn order(&self, node: NodeId, order: Order) {
+    pub(super) fn order(&self, node: NodeId, order: Order) {
         self.services.borrow().frames.order(node, order);
     }
 
@@ -176,6 +176,10 @@ impl PageSession<'_> {
                 self.input.popup_frame = Some(node);
                 self.updates.push(Update::Popup(Some(popup)));
             }
+            News::Files(ask, multiple) => {
+                self.input.files_frame = Some((ask, node));
+                self.updates.push(Update::Files { ask, multiple });
+            }
             News::Clipboard(text) => self.updates.push(Update::Clipboard(text)),
             News::Key(key, mods) => self.updates.push(Update::KeyDefault(key, mods)),
             News::Out(back) => {
@@ -184,6 +188,7 @@ impl PageSession<'_> {
                 }
             }
             News::Open(to) => self.updates.push(Update::Navigate { to, new_tab: true, replace: false }),
+            News::Save(what) => self.updates.push(Update::Save(what)),
             News::Console(text) => self.updates.push(Update::Console(text)),
         }
     }
@@ -301,7 +306,7 @@ impl PageSession<'_> {
         let mut initiator = if form { self.security.as_form_initiator() } else { self.security.as_initiator() };
         initiator.url = self.url.clone();
         initiator.referrer_policy = referrer.unwrap_or(initiator.referrer_policy);
-        Navigation { url: to.into(), post, initiator: Some(initiator), ..Navigation::default() }
+        Navigation { url: to.into(), post, initiator: Some(initiator), touched: self.services.borrow().just_touched(), ..Navigation::default() }
     }
 
     // ----- for the thread of a frame, about the page in it -----

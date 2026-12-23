@@ -67,6 +67,7 @@ fn track_size(t: &TrackSize) -> String {
 fn track(t: &GridTrack) -> String {
     match t {
         GridTrack::Size(t) => track_size(t),
+        GridTrack::Subgrid => "subgrid".into(),
         GridTrack::LineNames(names) => format!("[{}]", all(names, " ", |n| ident(n))),
         GridTrack::Repeat(count, inner) => {
             let count = match count {
@@ -172,6 +173,24 @@ pub fn grid_value(style: &ComputedStyle, property: &str) -> Option<String> {
             (true, true) => "column dense",
         }
         .into(),
+        "grid-lanes-direction" => {
+            let d = r.grid_lanes_direction;
+            let mut out = String::from(match d.rows {
+                None => "normal",
+                Some(true) => "row",
+                Some(false) => "column",
+            });
+            for (yes, word) in [(d.fill_reverse, " fill-reverse"), (d.track_reverse, " track-reverse")] {
+                out += if yes { word } else { "" };
+            }
+            out
+        }
+        "grid-lanes-pack" => r.grid_lanes_pack.as_str().into(),
+        "fit-tolerance" => match &r.fit_tolerance {
+            FitTolerance::Normal => "normal".into(),
+            FitTolerance::Infinite => "infinite".into(),
+            FitTolerance::Length(v) => length(v),
+        },
         "grid-row-start" => line(top),
         "grid-row-end" => line(bottom),
         "grid-column-start" => line(left),

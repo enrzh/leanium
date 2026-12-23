@@ -37,6 +37,8 @@ usage: leanium-window [OPTIONS] [URL]
   --raster-threads N  paint tiles on up to N threads (default 1)
   --profile DIR       keep cookies and the HTTP cache there instead of in the
                       user's data directory
+  --downloads DIR     save files there instead of in the user's folder for
+                      downloads; with --script nothing is saved without it
   --incognito         keep nothing; the default with --script
   --clear-data        delete cookies, caches and all else in the profile, then quit
   --script FILE       run a script (see lean_window::script), then quit
@@ -137,6 +139,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--offscreen" => a.offscreen = true,
             "--profile" => a.profile = Some(value()?.into()),
+            "--downloads" => a.options.downloads = Some(value()?.into()),
             "--incognito" => a.incognito = true,
             "--compositor" => {
                 a.gpu = match value()?.as_str() {
@@ -151,6 +154,12 @@ fn parse_args() -> Result<Args, String> {
             _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
             _ => a.url = Some(arg),
         }
+    }
+    if a.options.downloads.is_none() && a.script.is_none() {
+        a.options.downloads = lean_window::downloads::default_dir();
+    }
+    if a.script.is_none() {
+        a.options.chooser = lean_window::Chooser::of_system();
     }
     if a.offscreen && a.script.is_none() {
         return Err("--offscreen needs --script".into());

@@ -16,12 +16,18 @@ use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign,
 use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, Submission, TextKind};
 use super::hit::{Gesture, Selection};
-use super::{connected, displayed, resolve_link_in, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
+use super::{connected, displayed, resolve_link_in, Command, Engine, Key, Mods, Motion, Navigation, PageSession, TextEdit, Update};
+use crate::download::{Answer, Offer, Save};
 use crate::bars::{Bar, Bars};
-use crate::frames::Goal;
+use crate::frames::{Goal, Order};
 use crate::security::ReferrerPolicy;
 use crate::shadow::{around, below};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Numbers the questions for files.
+static ASKS: AtomicU64 = AtomicU64::new(1);
 
 /// Two clicks within this time and distance are a double click.
 const DOUBLE: Duration = Duration::from_millis(500);
@@ -126,6 +132,10 @@ pub(super) struct Input {
     clicks: u32,
     last_click: Option<(Instant, (f32, f32))>,
     popup: Option<NodeId>,
+    /// The control that waits for files, and the number of the question.
+    choosing: Option<(u64, NodeId)>,
+    /// The same for a frame.
+    pub(super) files_frame: Option<(u64, NodeId)>,
     /// The frame that has a list open.
     pub(super) popup_frame: Option<NodeId>,
     /// The frame that the pointer is over, and how many buttons were pressed there.
@@ -147,12 +157,20 @@ pub(super) struct Input {
     pub(super) on_bar: bool,
 }
 
+impl Input {
+    /// The user has been asked for files.
+    pub(super) fn is_choosing(&self) -> bool {
+        self.choosing.is_some() || self.files_frame.is_some()
+    }
+}
+
 /// What a click on an element does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Action {
     Check(NodeId),
     Submit(NodeId),
     Reset(NodeId),
+    Files(NodeId),
     Follow(NodeId),
     Label(NodeId),
     Toggle(NodeId),
@@ -173,6 +191,8 @@ fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
                     Some(Action::Check(n))
                 } else if forms::is_submit(doc, n) {
                     Some(Action::Submit(n))
+                } else if forms::input_type(doc, n).as_deref() == Some("file") {
+                    Some(Action::Files(n))
                 } else {
                     forms::is_reset(doc, n).then_some(Action::Reset(n))
                 };
@@ -244,6 +264,7 @@ impl PageSession<'_> {
 
     /// Names a node to the next call of the bridge.
     fn point_at(&mut self, node: NodeId) {
+        self.follow_opening();
         if let (Engine::Live(l), Some(b)) = (&mut self.engine, &self.bridge) {
             l.run(|js| js.dispatch_event(node, &b.probe, true));
         }
@@ -621,6 +642,7 @@ impl PageSession<'_> {
                     }
                 }
             }
+            Action::Files(control) => self.ask_files(control),
             Action::Label(label) => {
                 let Some(control) = self.engine.doc(|d| forms::label_target(d, label)) else { return };
                 let inside = self.engine.doc(|d| target == control || around(d, target).any(|n| n == control));
@@ -666,6 +688,9 @@ impl PageSession<'_> {
             let url = d.attr(link, a::HREF).and_then(|h| resolve_link_in(&self.page_url, &self.base, h, encoding));
             (url, d.attr_by_name(link, "target").unwrap_or("").to_owned(), referrer)
         });
+        if self.save_link(link, new_tab) {
+            return;
+        }
         let Some(url) = url else { return };
         let bare = |u: &Url| {
             let mut u = u.clone();
@@ -683,6 +708,32 @@ impl PageSession<'_> {
         } else {
             self.navigate(url, None, false, false, referrer, false);
         }
+    }
+
+    /// Saves what a link with `download` leads to, instead of going there. Of
+    /// another origin its answer decides, as for any link.
+    fn save_link(&mut self, link: NodeId, new_tab: bool) -> bool {
+        let found = self.engine.doc(|d| {
+            let name = d.attr_by_name(link, "download")?.to_owned();
+            Some((name, self.base.join(d.attr(link, a::HREF)?.trim()).ok()?))
+        });
+        let Some((name, url)) = found.filter(|_| !new_tab) else { return false };
+        let save = match url.scheme() {
+            "blob" => {
+                let Engine::Live(l) = &mut self.engine else { return true };
+                let Some(data) = l.js().blob(url.as_str()) else { return true };
+                let touched = self.services.borrow().just_touched();
+                Save::Take(Offer::from(Answer::of(&name, &data.mime, data.bytes, touched)))
+            }
+            "http" | "https" | "data" if url.scheme() == "data" || url.origin() == self.page_url.origin() => {
+                Save::Fetch(Navigation { download: Some(name), ..self.navigation(url, None, None, false) })
+            }
+            _ => return false,
+        };
+        if !self.sandboxed("allow-downloads") {
+            self.updates.push(Update::Save(save));
+        }
+        true
     }
 
     // ----- forms -----
@@ -707,7 +758,7 @@ impl PageSession<'_> {
         }
         let to = self.engine.doc(|d| {
             let (base, encoding) = (&self.base, self.services.borrow().encoding);
-            connected(d, form).then(|| forms::submission(d, form, by, &self.url, base, encoding)).flatten()
+            connected(d, form).then(|| forms::submission(d, form, by, &self.url, base, encoding, &self.services.borrow().files)).flatten()
         });
         if let Some(Submission { url, body: post, window: name }) = to {
             if self.security.allows_form_action(&url) {
@@ -721,6 +772,41 @@ impl PageSession<'_> {
                 self.navigate(url, post, new_tab, false, None, true);
             }
         }
+    }
+
+    /// Asks the user for files. A script may do that only when the user has just
+    /// done something.
+    fn ask_files(&mut self, control: NodeId) {
+        if self.services.borrow().just_touched().is_none() {
+            return;
+        }
+        let ask = ASKS.fetch_add(1, Ordering::Relaxed);
+        let multiple = self.engine.doc(|d| d.attr_by_name(control, "multiple").is_some());
+        self.input.choosing = Some((ask, control));
+        self.updates.push(Update::Files { ask, multiple });
+    }
+
+    /// Notes what the user has chosen, if this document has asked for it.
+    pub(super) fn take_files(&mut self, ask: u64, mut paths: Vec<PathBuf>) {
+        if let Some((_, frame)) = self.input.files_frame.take_if(|f| f.0 == ask) {
+            self.order(frame, Order::Command(Command::Files { ask, paths }));
+            return;
+        }
+        let Some((_, control)) = self.input.choosing.take_if(|c| c.0 == ask) else { return };
+        let (is_file, multiple) = self.engine.doc(|d| {
+            let is_file = connected(d, control) && forms::input_type(d, control).as_deref() == Some("file");
+            (is_file, is_file && d.attr_by_name(control, "multiple").is_some())
+        });
+        // Nothing chosen leaves things as they are.
+        if !is_file || paths.is_empty() {
+            return;
+        }
+        if !multiple {
+            paths.truncate(1);
+        }
+        self.services.borrow_mut().files.insert(control, paths);
+        self.fire_plain(control, "input", true);
+        self.fire_plain(control, "change", true);
     }
 
     /// Notes the state of a control before it is changed for the first time.
@@ -737,6 +823,7 @@ impl PageSession<'_> {
 
     pub(super) fn reset_form(&mut self, form: NodeId) {
         let mut nodes = self.engine.doc(|d| forms::controls(d, form));
+        self.services.borrow_mut().files.retain(|n, _| !nodes.contains(n));
         nodes.extend(nodes.clone().into_iter().flat_map(|n| self.engine.doc(|d| forms::options(d, n))));
         for (node, (value, checked, selected)) in self.defaults.clone() {
             if !nodes.contains(&node) {

@@ -128,6 +128,17 @@ fn hear(a: &mut Tab, b: &mut Tab, other: &mut Tab) {
     assert_eq!(other.eval("localStorage.length + heard.length"), "0");
 }
 
+/// Halves of characters are texts like others.
+#[test]
+fn halves_of_characters_are_kept() {
+    let c = client(serve(), Profile::ephemeral());
+    let tab = TabStorage::default();
+    let all = "['\\ud800', '\\udc00x', 'a\\ud83d\\ude00\\ud83d', '\\n\\0\\u2028\"\\\\']";
+    ask(&c, "http://a.test/", &tab, &format!("for (const a of [localStorage, sessionStorage]) for (const t of {all}) a[t + 1] = t; 0"));
+    let same = format!("[localStorage, sessionStorage].every((a) => a.length === 4 && {all}.every((t) => a[t + 1] === t))");
+    assert_eq!(ask(&c, "http://a.test/", &tab, &same), "true");
+}
+
 #[test]
 fn one_that_sleeps_through_many_changes_reads_them_later() {
     let c = client(serve(), Profile::ephemeral());
