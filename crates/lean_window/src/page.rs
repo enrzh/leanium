@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use lean_mem::MemoryPressure;
 use lean_net::{CancelHandle, Client};
+use lean_sys::Job;
 use lean_layout::{StickyBox, View};
 use lean_paint::{RasterAssets, Rect};
 use lean_shell::session::{
@@ -159,6 +160,8 @@ enum Request {
     Freeze(bool),
     /// To give memory back.
     Relieve(MemoryPressure),
+    /// To end the process, for tests of what happens then.
+    Crash,
 }
 
 #[derive(Default)]
@@ -274,6 +277,11 @@ impl PageHandle {
     /// Asks where the first link is whose text or `href` contains `text`.
     pub fn find_link(&self, text: &str) {
         self.request(Request::FindLink(text.to_owned()));
+    }
+
+    /// Has the thread of the page end the process, for tests.
+    pub fn crash(&self) {
+        self.request(Request::Crash);
     }
 
     /// Asks what would be lost if the page were dropped.
@@ -412,6 +420,7 @@ fn run(
         (None, _) => arrived.url().to_owned(),
     };
     let started = Instant::now();
+    let job = Job::begin(post.id);
     let Some(session) = PageSession::open(&mut arrived, fragment, fonts.take(), visible, cancel) else {
         return;
     };
@@ -452,6 +461,7 @@ fn run(
         report: true,
         forms,
         spent: now - started,
+        job,
     };
     w.start();
     w.serve();
@@ -527,6 +537,8 @@ struct Worker<'a, 'p> {
     forms: Vec<FormValue>,
     /// Time the last update of the page took.
     spent: Duration,
+    /// Names the page if its thread crashes.
+    job: Job,
 }
 
 impl Worker<'_, '_> {
@@ -654,6 +666,7 @@ impl Worker<'_, '_> {
 
     /// Waits for a message, or until a time.
     fn sleep(&self, until: Option<Instant>, quiet: bool) {
+        self.job.set_busy(false);
         let mut s = self.mailbox.lock();
         s.quiet = quiet;
         while !(s.quit || s.news || !s.requests.is_empty() || !s.wanted.1.is_empty()) {
@@ -669,6 +682,7 @@ impl Worker<'_, '_> {
             };
         }
         s.quiet = false;
+        self.job.set_busy(true);
     }
 
     /// Before sleeping: sends memory figures.
@@ -730,6 +744,7 @@ impl Worker<'_, '_> {
                     }
                 }
             }
+            Request::Crash => std::process::abort(),
             Request::Freeze(force) => {
                 if force || self.session.can_freeze() {
                     self.session.command(Command::Freeze, now);
