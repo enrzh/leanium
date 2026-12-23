@@ -825,13 +825,14 @@ impl Engine<'_> {
             .map(|t| (t.end - t.start).abs())
             .collect();
         let tracks = template_of(&sizes);
+        let names = self.names_of(id, &sized, (0, sizes.len()), k);
         if rows {
-            (style.grid_template_rows, style.grid_template_row_names) = (tracks, Vec::new());
+            (style.grid_template_rows, style.grid_template_row_names) = (tracks, names);
         } else {
             (
                 style.grid_template_columns,
                 style.grid_template_column_names,
-            ) = (tracks, Vec::new());
+            ) = (tracks, names);
         }
         style.grid_template_areas = None;
         items.pin(|i, s| {
@@ -928,6 +929,27 @@ impl Engine<'_> {
         axis == 0 && self.st(id).text.direction != self.st(parent).text.direction
     }
 
+    /// The names of the lines in `at` in the grid `outer`, with those of areas.
+    fn names_of(&self, outer: u32, axis: &Axis, at: (usize, usize), k: usize) -> Vec<Vec<Name>> {
+        let r = &self.st(outer).rare;
+        let mut names: Vec<Vec<Name>> = (at.0..=at.1)
+            .map(|i| axis.names.get(i).cloned().unwrap_or_default())
+            .collect();
+        for a in r.grid_template_areas.iter().flat_map(|a| &a.areas) {
+            let (s, e) = match k {
+                0 => (a.column_start, a.column_end),
+                _ => (a.row_start, a.row_end),
+            };
+            let place = |l: u32| (l as usize - 1 + axis.before).clamp(at.0, at.1) - at.0;
+            let (s, e) = (place(s.max(1)), place(e.max(1)));
+            if s < e {
+                names[s].push(format!("{}-start", a.name).into());
+                names[e].push(format!("{}-end", a.name).into());
+            }
+        }
+        names
+    }
+
     /// The lines of `axis` between the ones in `at`, as the subgrid `id` of
     /// the grid `outer` sees them.
     fn lines_of(&self, outer: u32, id: u32, axis: &Axis, at: (usize, usize), k: usize) -> Lines {
@@ -947,22 +969,7 @@ impl Engine<'_> {
             sizes[i] -= (gap - g) / 2.0;
             sizes[i + 1] -= (gap - g) / 2.0;
         }
-        let r = &self.st(outer).rare;
-        let mut names: Vec<Vec<Name>> = (at.0..=at.1)
-            .map(|i| axis.names.get(i).cloned().unwrap_or_default())
-            .collect();
-        for a in r.grid_template_areas.iter().flat_map(|a| &a.areas) {
-            let (s, e) = match k {
-                0 => (a.column_start, a.column_end),
-                _ => (a.row_start, a.row_end),
-            };
-            let place = |l: u32| (l as usize - 1 + axis.before).clamp(at.0, at.1) - at.0;
-            let (s, e) = (place(s.max(1)), place(e.max(1)));
-            if s < e {
-                names[s].push(format!("{}-start", a.name).into());
-                names[e].push(format!("{}-end", a.name).into());
-            }
-        }
+        let mut names = self.names_of(outer, axis, at, k);
         if self.mirrored(id, k) {
             sizes.reverse();
             names.reverse();

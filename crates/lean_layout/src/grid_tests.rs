@@ -527,3 +527,14 @@ fn lines_that_a_subgrid_does_not_have() {
         }
     }
 }
+
+/// Boxes out of flow find the names of lanes that have subgrids.
+#[test]
+fn names_of_lanes_around_subgrids() {
+    let html = "<div style='position:relative;width:200px;height:200px;display:grid-lanes;\
+                grid-template-rows:20px 40px [a] 60px [a] 30px'>\
+                <div style='display:grid-lanes;grid-template-rows:subgrid;grid-row:2/4'>\
+                <p id=x style='margin:0;position:absolute;top:0;bottom:0;grid-row:a/a 2'></p></div></div>";
+    let r = at(html);
+    assert_eq!((r[1], r[3]), (60.0, 60.0));
+}
