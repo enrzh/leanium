@@ -285,7 +285,7 @@ impl Streams {
     }
 
     /// Whether script has read so much of an answer that there is more for it.
-    pub fn has_room(&self, js: &JsRuntime) -> bool {
+    pub fn has_room(&self, js: &Js) -> bool {
         self.open.iter().any(|(id, o)| o.begun && !lock(&o.stream.state).data.is_empty() && js.response_backlog(*id) < ENOUGH)
     }
 }

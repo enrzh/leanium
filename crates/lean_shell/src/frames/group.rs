@@ -1,6 +1,6 @@
 //! All documents of a page: who is in whom, and what they send each other.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lean_js::BroadcastGroup;
@@ -39,6 +39,8 @@ struct Member {
     name: String,
     /// `None` if it is like no other.
     origin: Option<String>,
+    /// It has a document, not only an empty one.
+    entered: bool,
     bell: Bell,
     inbox: VecDeque<Letter>,
     inbox_bytes: usize,
@@ -49,9 +51,22 @@ struct Member {
 #[derive(Default)]
 struct Tree {
     last: u32,
+    /// Grows whenever an engine may have to know something else.
+    version: u64,
     members: BTreeMap<u32, Member>,
     /// Where a frame leads the page.
     away: Option<Navigation>,
+}
+
+/// A document as others see it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Spot {
+    pub id: u32,
+    pub around: Option<u32>,
+    pub name: String,
+    /// `None` without a document; else its origin, if it has one that others
+    /// can have too.
+    pub origin: Option<Option<String>>,
 }
 
 /// The documents of a page. Shared by their threads.
@@ -76,6 +91,48 @@ impl Group {
         self.tree.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Tells all documents but `by` that something is different.
+    fn stir(&self, mut tree: MutexGuard<'_, Tree>, by: Option<u32>) {
+        tree.version += 1;
+        let bells: Vec<Bell> = tree.members.iter().filter(|(id, _)| Some(**id) != by).map(|(_, m)| m.bell.clone()).collect();
+        drop(tree);
+        bells.iter().for_each(Bell::ring);
+    }
+
+    pub fn version(&self) -> u64 {
+        self.lock().version
+    }
+
+    /// What `me` sees: the documents around it, those in `wanted` and around
+    /// them, and what is in all of these. Parents come first, siblings are in
+    /// order.
+    pub fn sight(&self, me: u32, wanted: &BTreeSet<u32>) -> (u64, Vec<Spot>) {
+        let tree = self.lock();
+        let mut open = BTreeSet::new();
+        for start in wanted.iter().copied().chain([me]) {
+            let mut at = tree.members.contains_key(&start).then_some(start);
+            while let Some(id) = at.filter(|id| open.insert(*id)) {
+                at = tree.members.get(&id).and_then(|m| m.around);
+            }
+        }
+        let mut out = Vec::new();
+        let mut next = vec![TOP];
+        while let Some(id) = next.pop() {
+            let Some(m) = tree.members.get(&id) else { continue };
+            let origin = m.entered.then(|| m.origin.clone());
+            out.push(Spot { id, around: m.around, name: m.name.clone(), origin });
+            if open.contains(&id) {
+                // One may have begun before its place was known.
+                let late = open.iter().filter(|c| !m.children.contains(c));
+                let late = late.filter(|c| tree.members.get(c).is_some_and(|c| c.around == Some(id)));
+                let mut children: Vec<u32> = m.children.iter().chain(late).copied().collect();
+                children.reverse();
+                next.extend(children);
+            }
+        }
+        (tree.version, out)
+    }
+
     /// Adds a frame to the document `around`.
     pub fn add(&self, around: u32, name: &str) -> u32 {
         let mut tree = self.lock();
@@ -94,12 +151,15 @@ impl Group {
                 open.extend(m.children);
             }
         }
+        self.stir(tree, None);
     }
 
     /// The frames of a document, in order.
     pub fn arrange(&self, id: u32, children: Vec<u32>) {
-        if let Some(m) = self.lock().members.get_mut(&id) {
+        let mut tree = self.lock();
+        if let Some(m) = tree.members.get_mut(&id).filter(|m| m.children != children) {
             m.children = children;
+            self.stir(tree, Some(id));
         }
     }
 
@@ -111,10 +171,21 @@ impl Group {
 
     /// A document has begun: letters go to it from now on.
     pub fn enter(&self, id: u32, origin: Option<String>, bell: Bell) {
-        if let Some(m) = self.lock().members.get_mut(&id) {
-            (m.origin, m.bell) = (origin, bell);
+        let mut tree = self.lock();
+        if let Some(m) = tree.members.get_mut(&id) {
+            (m.origin, m.bell, m.entered) = (origin, bell, true);
             m.inbox.clear();
             m.inbox_bytes = 0;
+            self.stir(tree, Some(id));
+        }
+    }
+
+    /// A frame shows nothing any more.
+    pub fn empty(&self, id: u32) {
+        let mut tree = self.lock();
+        if let Some(m) = tree.members.get_mut(&id).filter(|m| m.entered) {
+            (m.origin, m.entered, m.mail, m.bytes) = (None, false, None, 0);
+            self.stir(tree, None);
         }
     }
 
@@ -198,18 +269,6 @@ impl Group {
         tree.members.get(&id).map(|m| m.around.unwrap_or(id))
     }
 
-    pub fn exists(&self, id: u32) -> bool {
-        self.lock().members.contains_key(&id)
-    }
-
-    pub fn count(&self, id: u32) -> usize {
-        self.lock().members.get(&id).map_or(0, |m| m.children.len())
-    }
-
-    pub fn nth(&self, id: u32, n: usize) -> Option<u32> {
-        self.lock().members.get(&id)?.children.get(n).copied()
-    }
-
     /// The frame of a document that has this name.
     pub fn named(&self, id: u32, name: &str) -> Option<u32> {
         let tree = self.lock();
@@ -274,11 +333,20 @@ mod tests {
         let inner = g.add(a, "x");
         g.arrange(TOP, vec![b, a]);
         g.arrange(a, vec![inner]);
-        assert_eq!((g.count(TOP), g.nth(TOP, 0), g.nth(TOP, 2)), (2, Some(b), None));
+        let ids = |me, wanted: &[u32]| {
+            g.sight(me, &wanted.iter().copied().collect()).1.iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        assert_eq!((ids(TOP, &[]), ids(b, &[]), ids(inner, &[])), (vec![TOP, b, a], vec![TOP, b, a], vec![TOP, b, a, inner]));
+        assert_eq!(ids(b, &[inner]), [TOP, b, a, inner]);
+        let before = g.version();
+        g.arrange(TOP, vec![b, a]);
+        assert_eq!(g.version(), before);
         assert_eq!((g.around(inner), g.around(a), g.around(TOP)), (Some(a), Some(TOP), Some(TOP)));
         assert_eq!((g.named(TOP, "a"), g.named(TOP, "x"), g.find(TOP, "x")), (Some(a), None, Some(inner)));
         g.remove(a);
-        assert!(!g.exists(inner) && !g.exists(a) && g.exists(b));
+        assert_eq!(ids(inner, &[]), [TOP]);
+        assert_eq!(ids(TOP, &[]), [TOP, b]);
+        assert!(g.version() > before);
     }
 
     #[test]

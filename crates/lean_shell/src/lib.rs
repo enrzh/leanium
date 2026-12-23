@@ -28,6 +28,7 @@ mod clock;
 mod codestore;
 mod computed;
 mod css;
+mod engine;
 mod feed;
 mod fonts;
 mod frames;

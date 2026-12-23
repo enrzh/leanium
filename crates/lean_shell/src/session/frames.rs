@@ -17,7 +17,7 @@ use crate::frames::{News, Order, Place, Status, TOP};
 use crate::options::Viewport;
 
 /// How long after a click or a key a frame may lead the page elsewhere.
-const ACTIVATION: Duration = Duration::from_secs(5);
+pub(super) const ACTIVATION: Duration = Duration::from_secs(5);
 /// Movements of the wheel closer than this belong together.
 const GESTURE: Duration = Duration::from_millis(200);
 
@@ -45,19 +45,27 @@ impl PageSession<'_> {
     /// Looks which frames there are now, and takes what they have sent.
     pub(super) fn follow_frames(&mut self) {
         if self.services.borrow().frames.stale {
-            let changed = self.engine.doc(|doc| self.services.borrow_mut().follow_frames(doc));
-            if changed {
-                self.call_frames("sync()");
-            }
+            self.engine.doc(|doc| self.services.borrow_mut().follow_frames(doc));
+        }
+        if let Engine::Live(l) = &mut self.engine {
+            l.sync_windows();
         }
         if self.services.borrow().frames.is_empty() && !self.is_led_away() {
             return;
         }
+        if self.bridge.as_mut().is_some_and(|b| !std::mem::replace(&mut b.frames, true)) {
+            self.call("frames()");
+        }
         self.services.borrow_mut().receive_frames();
         self.show_drawn();
         let (news, leads) = {
-            let frames = &mut self.services.borrow_mut().frames;
-            (frames.take_news(), frames.take_leads())
+            let services = &mut *self.services.borrow_mut();
+            let frames = &mut services.frames;
+            let desk = frames.desk.clone();
+            let desk = &mut *desk.borrow_mut();
+            let notes = std::mem::take(&mut desk.notes);
+            self.updates.extend(notes.into_iter().map(|n| Update::Console(format!("Warn: {n}"))));
+            (frames.take_news(), std::mem::take(&mut desk.leads))
         };
         for (node, news) in news {
             self.frame_told(node, news);
@@ -82,20 +90,14 @@ impl PageSession<'_> {
 
     fn is_led_away(&self) -> bool {
         let services = self.services.borrow();
-        services.frames.seat.me == TOP && services.frames.seat.group.is_leaving() || services.frames.has_leads()
+        services.frames.seat.me == TOP && services.frames.seat.group.is_leaving() || !services.frames.desk.borrow().leads.is_empty()
     }
 
     /// Whether [`follow_frames`](Self::follow_frames) has something to do.
     pub(super) fn has_frame_news(&self) -> bool {
         let stale = self.services.borrow().frames.stale;
-        stale || self.services.borrow().frames.has_mail() || self.is_led_away()
-    }
-
-    fn call_frames(&mut self, what: &str) {
-        let api = self.services.borrow().frames.api.clone();
-        if let Engine::Live(l) = &mut self.engine {
-            let _ = l.eval(&format!("{api}.{what}"));
-        }
+        let others = matches!(&self.engine, Engine::Live(l) if l.has_other_windows());
+        stale || others || self.services.borrow().frames.has_mail() || self.is_led_away()
     }
 
     /// The area of the viewport that a frame shows its document in.

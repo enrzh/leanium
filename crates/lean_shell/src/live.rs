@@ -78,13 +78,18 @@ impl<'a> Live<'a> {
         })
     }
 
-    pub fn js(&self) -> &JsRuntime {
+    /// For what does not run script. Use [`run`](Self::run) otherwise.
+    pub fn js(&self) -> &Js {
         &self.d.js
     }
 
-    /// For what does not run script. Use [`run`](Self::run) otherwise.
-    pub fn js_mut(&mut self) -> &mut JsRuntime {
-        &mut self.d.js
+    /// See [`Windows::sync`].
+    pub fn sync_windows(&mut self) {
+        self.d.sync_windows();
+    }
+
+    pub fn has_other_windows(&self) -> bool {
+        self.d.windows.is_stale()
     }
 
     /// Gives the next task its full time.
@@ -219,7 +224,7 @@ impl<'a> Live<'a> {
         }
         self.renew();
         let mut state = IdleState::Idle;
-        self.d.enter(|js| {
+        self.d.enter_page(|js| {
             state = js.run_until_idle(slice);
             Ok(())
         });

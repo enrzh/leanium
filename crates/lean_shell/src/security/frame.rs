@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use lean_js::Sandbox;
 use lean_net::{AddressPolicy, AddressSpace, CookieContext, CookieJar, MemoryCookieJar, Request, RequestCookies, Response};
 use lean_style::Url;
 
@@ -272,6 +273,18 @@ impl PageSecurity {
     /// Whether a sandbox around or of this document takes something away.
     pub(crate) fn is_sandboxed(&self, allowance: &str) -> bool {
         self.policies.iter().any(|p| p.sandboxes(allowance))
+    }
+
+    /// What sandboxes leave the document, for the script engine; `None` without
+    /// one.
+    pub(crate) fn sandbox(&self) -> Option<Sandbox> {
+        const ALL: [&str; 11] = [
+            "allow-scripts", "allow-same-origin", "allow-forms", "allow-popups", "allow-popups-to-escape-sandbox",
+            "allow-modals", "allow-top-navigation", "allow-top-navigation-by-user-activation", "allow-downloads",
+            "allow-pointer-lock", "allow-presentation",
+        ];
+        let left = || ALL.iter().filter(|a| !self.is_sandboxed(a)).copied().collect::<Vec<_>>().join(" ");
+        self.policies.iter().any(Policy::is_sandbox).then(|| Sandbox::parse(&left()))
     }
 
     /// Whether the document may lead the whole page elsewhere. `touched` is

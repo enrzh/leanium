@@ -5,7 +5,7 @@
 // Messages to the browser are console messages that start with a secret, and a
 // node travels as a question about its rectangle (`tell`). What the bridge
 // offers is nothing a page could not do to itself.
-(function (name, secret, probe, frames) {
+(function (name, secret, probe) {
   'use strict';
   const window = globalThis;
   const { document, console, history, location, URL } = window;
@@ -244,14 +244,6 @@
   method(H, 'back', () => post('travel', -1));
   method(H, 'forward', () => post('travel', 1));
   method(H, 'go', (n = 0) => (n | 0 ? post('travel', n | 0) : post('reload')));
-  method(window, 'open', (url = '', target = '') => {
-    // Another window of this page.
-    const there = frames.open(target, url);
-    if (there) return there;
-    if (/^_(self|top|parent)$/i.test(target)) go(url, false);
-    else if (url !== '') post('open', new URL(`${url}`, document.baseURI).href);
-    return null;
-  });
 
   // ----- forms -----
 
@@ -334,6 +326,19 @@
           apply(send, list, [new window.MediaQueryListEvent('change', { media: list.media, matches: l.matches })]);
         }
         return !!list;
+      });
+    },
+    // Setting `src` to what it is loads a frame again, but is no mutation.
+    frames() {
+      const frame = window.HTMLIFrameElement.prototype;
+      const { get, set } = own(frame, 'src');
+      getter(frame, 'src', get, function (value) {
+        const old = this.getAttribute('src');
+        apply(set, this, [value]);
+        if (this.getAttribute('src') === old) {
+          post('again');
+          tell(this);
+        }
       });
     },
     seen(on) { visible = on; },

@@ -53,7 +53,7 @@ impl Sockets {
     }
 
     /// Whether script has caught up, so that there is more for it.
-    pub fn has_room(&self, js: &JsRuntime) -> bool {
+    pub fn has_room(&self, js: &Js) -> bool {
         self.0.iter().any(|(id, s)| s.paused && js.socket_backlog(*id) < ENOUGH)
     }
 }

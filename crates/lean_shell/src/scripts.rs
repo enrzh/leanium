@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
 use lean_js::{
-    script_kind, FetchResponse, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
+    script_kind, FetchResponse, FrameId, FrameInit, FrameOrigin, IdleState, InterruptHandle, JsConfig, JsError, JsErrorKind, JsHost, JsLimits, JsMode,
     JsRuntime, ModuleScript, Mutations, ScriptKind, WorkerScriptKind, WorkerSource,
 };
 use lean_layout::LayoutResult;
@@ -32,6 +32,8 @@ use lean_style::{ScopedSheets, SheetSet, StyleContext, StyleMap, Url};
 
 use crate::canvas;
 use crate::clock::Clock;
+use crate::engine::Js;
+use crate::frames::{windows::Windows, Letter, TOP};
 use crate::css::{decode_css, sheet_response, ACCEPT_CSS};
 use crate::options::{Budget, LoadOptions, Until};
 use crate::page::{LoadedImage, ResourceError, ResourceKind};
@@ -440,7 +442,7 @@ enum Answer {
     /// The document of an `<iframe>` was loaded.
     Frame(NodeId),
     /// What brings a message from another frame to its listeners.
-    Letter(String),
+    Letter(Letter),
 }
 
 /// What the driver waits for, for the report.
@@ -452,7 +454,8 @@ enum For {
 }
 
 struct Driver<'a> {
-    js: JsRuntime,
+    js: Js,
+    windows: Windows,
     /// The version of the document that observers of the layout know.
     observed: u64,
     clock: Clock,
@@ -551,6 +554,26 @@ pub(crate) enum Step {
     Done,
 }
 
+/// The engine of a document that is in others.
+fn start_framed(
+    config: JsConfig,
+    windows: &mut Windows,
+    init: FrameInit,
+    clock: Clock,
+    services: &RefCell<Services>,
+) -> Result<Js, Box<(String, Document)>> {
+    let bell = services.borrow().bell.clone();
+    let (host, top, url) = windows.top(clock, Arc::new(move || bell.ring()));
+    let mut js = match JsRuntime::new(config, host, top, &url) {
+        Ok(js) => js,
+        Err(error) => return Err(Box::new((error.to_string(), init.document))),
+    };
+    match windows.enter(&mut js, init) {
+        Ok(frame) => Ok(Js::new(js).of(frame)),
+        Err(why) => Err(Box::new((why, Document::new()))),
+    }
+}
+
 impl<'a> Driver<'a> {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
@@ -570,14 +593,36 @@ impl<'a> Driver<'a> {
             device_pixel_ratio: f64::from(vp.device_pixel_ratio),
             ..JsConfig::default()
         };
-        let mut js = match JsRuntime::new_or_return(config, host, document, page_url.as_str()) {
+        services.borrow_mut().bell.wake = loading.wake.clone();
+        {
+            let services = &mut *services.borrow_mut();
+            services.frames.enter(&services.page.security, &services.bell);
+            services.frames.stale = true;
+        }
+        let seat = services.borrow().frames.seat.clone();
+        let mut windows = Windows::new(seat.group, seat.me);
+        services.borrow_mut().frames.desk = windows.desk.clone();
+        let made = if seat.me == TOP {
+            let made = JsRuntime::new_or_return(config, host, document, page_url.as_str());
+            made.map(Js::new).map_err(|failed| Box::new((failed.0.to_string(), failed.1)))
+        } else {
+            let opaque = security.origin().is_opaque();
+            let init = FrameInit {
+                origin: if opaque { FrameOrigin::Opaque } else { FrameOrigin::Url },
+                sandbox: security.sandbox(),
+                name: Some(seat.name),
+                viewport: Some(config.viewport),
+                ..FrameInit::new(host, document, page_url.as_str())
+            };
+            start_framed(config, &mut windows, init, clock, &services)
+        };
+        let js = match made {
             Ok(js) => js,
             Err(failed) => {
-                let (error, document) = *failed;
-                return Err(Box::new(Failed { message: error.to_string(), document, loading: Some(loading) }));
+                let (message, document) = *failed;
+                return Err(Box::new(Failed { message, document, loading: Some(loading) }));
             }
         };
-        services.borrow_mut().bell.wake = loading.wake.clone();
         if let Some(feed) = &mut services.borrow_mut().feed {
             feed.scripted = true;
             js.begin_parsing();
@@ -595,6 +640,7 @@ impl<'a> Driver<'a> {
             watchdog: Watchdog::new(js.interrupt_handle()),
             observed: 0,
             js,
+            windows,
             clock,
             loaded: None,
             pictures_due: None,
@@ -626,13 +672,6 @@ impl<'a> Driver<'a> {
         let hook = format!("{}(\"{secret}\")", without_comments(canvas::HOOK));
         d.services.borrow_mut().pictures.secret = secret;
         d.enter(|js| js.eval(&hook, "leanium:canvas").map(drop));
-        let hook = {
-            let services = &mut *d.services.borrow_mut();
-            services.frames.enter(&services.page.security, &services.bell);
-            services.frames.stale = true;
-            services.frames.hook()
-        };
-        d.enter(|js| js.eval(&hook, "leanium:frames").map(drop));
         for map in &import_maps {
             d.enter(|js| js.set_import_map(map));
         }
@@ -644,7 +683,18 @@ impl<'a> Driver<'a> {
         self.enter_for(self.opts.scripts.budget, f);
     }
 
+    /// The same for what is about all documents of the engine.
+    fn enter_page(&mut self, f: impl FnOnce(&mut JsRuntime) -> Result<(), JsError>) {
+        let js = self.js.of(FrameId::MAIN);
+        self.enter_as(&js, self.opts.scripts.budget, f);
+    }
+
     fn enter_for(&mut self, most: Duration, f: impl FnOnce(&mut JsRuntime) -> Result<(), JsError>) {
+        let js = self.js.clone();
+        self.enter_as(&js, most, f);
+    }
+
+    fn enter_as(&mut self, js: &Js, most: Duration, f: impl FnOnce(&mut JsRuntime) -> Result<(), JsError>) {
         if self.left.is_zero() {
             return;
         }
@@ -652,7 +702,7 @@ impl<'a> Driver<'a> {
         let limit = self.left.min(most).min(self.opts.scripts.budget / 2);
         let t = Instant::now();
         self.watchdog.arm(t + limit);
-        let result = f(&mut self.js);
+        let result = js.on(f);
         if self.watchdog.disarm() {
             self.js.clear_interrupt();
         }
@@ -795,6 +845,13 @@ impl<'a> Driver<'a> {
             if let Answer::Module(url, Err(_)) = &answer {
                 self.lost_modules.insert(url.clone());
             }
+            if let Answer::Letter(letter) = &answer {
+                let own = self.services.borrow().frames.own();
+                let mut windows = std::mem::replace(&mut self.windows, Windows::new(Arc::default(), TOP));
+                self.enter_page(|js| windows.deliver(js, &own, letter));
+                self.windows = windows;
+                continue;
+            }
             self.enter(|js| {
                 match answer {
                     Answer::Resource(node, loaded) => js.resource_done(node, loaded),
@@ -808,7 +865,7 @@ impl<'a> Driver<'a> {
                         js.dispatch_event(node, if loaded { "load" } else { "error" }, false);
                     }
                     Answer::Frame(node) => drop(js.dispatch_event(node, "load", false)),
-                    Answer::Letter(source) => return js.eval(&source, "leanium:frames").map(drop),
+                    Answer::Letter(_) => {}
                 }
                 Ok(())
             });
@@ -939,27 +996,34 @@ impl<'a> Driver<'a> {
 
     /// Looks which frames the document has now.
     fn follow_frames(&mut self) {
-        if !self.services.borrow().frames.stale {
-            return;
+        if self.services.borrow().frames.stale {
+            let services = &self.services;
+            self.js.with_document(|doc| services.borrow_mut().follow_frames(doc));
         }
-        let services = &self.services;
-        if self.js.with_document(|doc| services.borrow_mut().follow_frames(doc)) {
-            let sync = format!("{}.sync()", self.services.borrow().frames.api);
-            self.enter(|js| js.eval(&sync, "leanium:frames").map(drop));
+        self.sync_windows();
+    }
+
+    /// Makes the engine know the other documents of the page.
+    fn sync_windows(&mut self) {
+        if self.windows.is_stale() {
+            let own = self.services.borrow().frames.own();
+            self.windows.sync(&self.js, &own);
         }
     }
 
     /// Takes what other documents of the page have sent to this one. Returns
     /// whether there was anything.
     fn read_frames(&mut self) -> bool {
-        let services = &mut *self.services.borrow_mut();
-        let pictures = self.clock.skips() && services.receive_frames();
-        if !services.frames.has_post() {
-            return pictures;
+        {
+            let services = &mut *self.services.borrow_mut();
+            let pictures = self.clock.skips() && services.receive_frames();
+            if !services.frames.has_post() {
+                return pictures;
+            }
+            self.answers.extend(services.frames.take_loads().into_iter().map(Answer::Frame));
+            self.answers.extend(services.frames.take_letters().into_iter().map(Answer::Letter));
         }
-        self.answers.extend(services.frames.take_loads().into_iter().map(Answer::Frame));
-        let letters = services.frames.take_letters();
-        self.answers.extend(letters.iter().map(|l| Answer::Letter(services.frames.delivery(l))));
+        self.sync_windows();
         true
     }
 
@@ -967,7 +1031,7 @@ impl<'a> Driver<'a> {
     /// what its scripts want of them.
     fn mind_frames(&mut self) {
         self.follow_frames();
-        let leads = self.services.borrow_mut().frames.take_leads();
+        let leads = std::mem::take(&mut self.windows.desk.borrow_mut().leads);
         for lead in leads {
             let to = crate::session::Navigation {
                 url: lead.url,
@@ -1186,7 +1250,7 @@ impl<'a> Driver<'a> {
     fn settle(&mut self) {
         if self.opts.scripts.until == Until::Load {
             self.deliver();
-            self.enter(|js| {
+            self.enter_page(|js| {
                 js.run_until_idle(Duration::from_millis(100));
                 Ok(())
             });
@@ -1293,7 +1357,7 @@ impl<'a> Driver<'a> {
             if self.clock.skips() {
                 self.report.skipped += time;
                 let at = self.js.now() + time.as_secs_f64() * 1000.0;
-                self.enter(|js| {
+                self.enter_page(|js| {
                     js.run_timers_at(at, SLICE);
                     Ok(())
                 });
@@ -1321,7 +1385,7 @@ impl<'a> Driver<'a> {
         self.mind_workers(Some(self.opts.scripts.budget / 2));
         let mut state = IdleState::Idle;
         // The slice ends between tasks; a single task may take longer.
-        self.enter(|js| {
+        self.enter_page(|js| {
             state = js.run_until_idle(SLICE);
             Ok(())
         });
@@ -1411,6 +1475,7 @@ impl<'a> Driver<'a> {
             (undefined(doc, view), if lacking { adopted_texts(doc, view) } else { AdoptedTexts::new() })
         });
         // The host inside holds the other reference to the services.
+        drop(self.windows);
         let mut document = self.js.into_document();
         if max_depth > 0 {
             let root = document.root();

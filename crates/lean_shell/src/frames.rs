@@ -1,10 +1,8 @@
 //! Documents inside of a document: `<iframe>`.
 //!
 //! A frame has a thread of its own with a [`PageSession`] in it: a document,
-//! styles, layout and script engine that share nothing with those around. That
-//! holds for all frames, also those of the same origin, as `lean_js` has one
-//! document and one global object for each engine. So scripts reach each other
-//! with `postMessage` only, and `contentDocument` is `null`.
+//! styles, layout and script engine that share nothing with those around.
+//! Script sees the windows of the page as [`windows`] has them.
 //!
 //! ```text
 //!   document around            Mailbox                 thread of the frame
@@ -23,8 +21,11 @@
 mod child;
 mod group;
 mod mail;
+pub(crate) mod windows;
 
+use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -34,6 +35,8 @@ use lean_style::Url;
 
 pub(crate) use group::{Group, Letter, TOP};
 pub(crate) use mail::{Mailbox, News, Order, Picture, Status, Target};
+
+use windows::Desk;
 
 use crate::canvas::Canvases;
 use crate::options::Viewport;
@@ -50,9 +53,6 @@ pub const MAX_DEPTH: usize = 4;
 pub const MAX_BYTES: usize = 96 << 20;
 /// `<iframe>` elements that are looked at, with or without a document.
 const MAX_ELEMENTS: usize = 500;
-
-/// Gives scripts the windows of frames. Runs before any script of the page.
-pub(crate) const HOOK: &str = include_str!("frames.js");
 
 /// Where a document is on its page.
 #[derive(Clone, Default)]
@@ -80,18 +80,6 @@ pub(crate) struct Place {
     pub near: bool,
     /// Close enough to be painted.
     pub shown: bool,
-}
-
-/// A question of script, until the element behind it is known.
-enum Question {
-    Element,
-    /// Not one, but the document of the element is wanted again.
-    Again,
-    Around(u32),
-    Count(u32),
-    Nth(u32, usize),
-    Named(u32, String),
-    Exists(u32),
 }
 
 /// A script leads a frame, or the page, elsewhere.
@@ -132,14 +120,10 @@ pub(crate) struct Frames {
     list: Vec<Frame>,
     /// The document may have others now.
     pub stale: bool,
-    /// Starts the messages of [`HOOK`].
-    secret: String,
-    /// What it offers the browser, by name.
-    pub api: String,
-    told: Option<Question>,
+    /// What script wants of other documents.
+    pub desk: Rc<RefCell<Desk>>,
     /// Elements whose document was loaded.
     loads: Vec<NodeId>,
-    leads: Vec<Lead>,
     news: Vec<(NodeId, News)>,
     hidden: bool,
 }
@@ -168,16 +152,6 @@ fn source_of(doc: &Document, node: NodeId) -> u64 {
 impl Frames {
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
-    }
-
-    /// The script that gives the page its windows.
-    pub fn hook(&mut self) -> String {
-        self.secret = crate::session::random_name();
-        self.api = crate::session::random_name();
-        let s = &self.seat;
-        let around = s.group.around(s.me).unwrap_or(TOP);
-        let name = crate::session::js_string(&s.name);
-        format!("{}(\"{}\", \"{}\", {}, {around}, {name})", crate::scripts::without_comments(HOOK), self.secret, self.api, s.me)
     }
 
     /// The document of this seat has begun.
@@ -211,18 +185,18 @@ impl Frames {
             }
             stays
         });
+        let mut wanted = Vec::new();
         for &node in &nodes {
             let source = source_of(doc, node);
             let name = doc.attr(node, a::NAME).unwrap_or("");
             let known = self.list.iter().position(|f| f.node == node);
-            let index = match known {
+            match known {
                 Some(i) => {
                     group.rename(self.list[i].id, name);
                     if self.list[i].source == source {
                         continue;
                     }
                     self.list[i].source = source;
-                    i
                 }
                 None => {
                     self.list.push(Frame {
@@ -238,10 +212,17 @@ impl Frames {
                         pixels: None,
                         status: Status::default(),
                     });
-                    self.list.len() - 1
                 }
-            };
+            }
             changed = true;
+            wanted.push(node);
+        }
+        if changed {
+            self.list.sort_by_key(|f| nodes.iter().position(|n| *n == f.node));
+            group.arrange(self.seat.me, self.list.iter().map(|f| f.id).collect());
+        }
+        for node in wanted {
+            let Some(index) = self.list.iter().position(|f| f.node == node) else { continue };
             match self.target_of(doc, node, base, page) {
                 Some(target) => self.send(index, target),
                 None => {
@@ -249,15 +230,12 @@ impl Frames {
                         mail.end();
                         canvases.close_frame(node, self.list[index].surface());
                         self.list[index].pixels = None;
+                        group.empty(self.list[index].id);
                     }
                     self.list[index].waiting = None;
                     self.loads.push(node);
                 }
             }
-        }
-        if changed {
-            self.list.sort_by_key(|f| nodes.iter().position(|n| *n == f.node));
-            group.arrange(self.seat.me, self.list.iter().map(|f| f.id).collect());
         }
         changed
     }
@@ -336,13 +314,21 @@ impl Frames {
         }
     }
 
-    pub fn nodes(&self) -> Vec<NodeId> {
-        self.list.iter().map(|f| f.node).collect()
+    /// `src` of an element was set to what it was: its document is loaded
+    /// again.
+    pub fn renew(&mut self, node: NodeId) {
+        if let Some(f) = self.list.iter_mut().find(|f| f.node == node) {
+            (f.source, self.stale) = (0, true);
+        }
     }
 
-    /// Whether script leads a window elsewhere.
-    pub fn has_leads(&self) -> bool {
-        !self.leads.is_empty()
+    /// The elements that have a frame, and which.
+    pub fn own(&self) -> Vec<(NodeId, u32)> {
+        self.list.iter().map(|f| (f.node, f.id)).collect()
+    }
+
+    pub fn nodes(&self) -> Vec<NodeId> {
+        self.list.iter().map(|f| f.node).collect()
     }
 
     /// Whether the size of a frame is not known yet.
@@ -430,10 +416,6 @@ impl Frames {
         std::mem::take(&mut self.news)
     }
 
-    pub fn take_leads(&mut self) -> Vec<Lead> {
-        std::mem::take(&mut self.leads)
-    }
-
     pub fn take_letters(&self) -> Vec<Letter> {
         self.seat.group.letters(self.seat.me)
     }
@@ -500,89 +482,6 @@ impl Frames {
             self.send(i, Target { to, inline: None, embedding });
         } else if let Some(mail) = group.mail(id) {
             mail.order(Order::Lead(to));
-        }
-    }
-
-    // ----- script -----
-
-    /// Takes a message of [`HOOK`]. Returns whether it is one.
-    pub fn hear(&mut self, message: &str, page: &PageSecurity) -> bool {
-        if self.secret.is_empty() {
-            return false;
-        }
-        let Some(rest) = message.strip_prefix(self.secret.as_str()) else { return false };
-        let Some(kind) = rest.chars().next().filter(char::is_ascii) else { return true };
-        let mut parts = rest[1..].splitn(3, ' ');
-        let id = parts.next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(TOP);
-        let mut part = || parts.next().unwrap_or("");
-        let plain = |t: &str| crate::session::decode(t, false);
-        let group = &self.seat.group;
-        self.told = match kind {
-            'e' => Some(Question::Element),
-            's' => Some(Question::Again),
-            'p' => Some(Question::Around(id)),
-            'n' => Some(Question::Count(id)),
-            'x' => Some(Question::Exists(id)),
-            'i' => Some(Question::Nth(id, part().parse().unwrap_or(usize::MAX))),
-            'k' => Some(Question::Named(id, plain(part()))),
-            'P' | 'M' => {
-                let origin = page.origin().to_string();
-                let name = plain(part());
-                let (target, port) = match name.as_str() {
-                    _ if kind == 'M' => ("*".to_owned(), Some(name)),
-                    // `/` is the own origin, which nobody else has if it is opaque.
-                    "/" => (origin.clone(), None),
-                    _ => (name, None),
-                };
-                let letter = Letter { from: self.seat.me, origin, target, port, text: part().to_owned() };
-                if !group.post(id, letter) {
-                    page.warn("a message to another frame was lost, as it does not read them".into());
-                }
-                None
-            }
-            'L' => {
-                self.leads.push(Lead { id, url: plain(part()) });
-                None
-            }
-            _ => None,
-        };
-        true
-    }
-
-    /// Whether the next question for a rectangle belongs to a message.
-    pub fn is_asked(&self) -> bool {
-        self.told.is_some()
-    }
-
-    /// Answers it.
-    pub fn answer(&mut self, node: NodeId) -> [f64; 4] {
-        let group = &self.seat.group;
-        let window = |id: Option<u32>| id.map_or(0.0, |id| f64::from(id) + 1.0);
-        let answer = match self.told.take() {
-            Some(Question::Element) => window(self.list.iter().find(|f| f.node == node).map(|f| f.id)),
-            Some(Question::Again) => {
-                if let Some(f) = self.list.iter_mut().find(|f| f.node == node) {
-                    (f.source, self.stale) = (0, true);
-                }
-                0.0
-            }
-            Some(Question::Around(id)) => window(group.around(id)),
-            Some(Question::Count(id)) => group.count(id) as f64,
-            Some(Question::Nth(id, n)) => window(group.nth(id, n)),
-            Some(Question::Named(id, name)) => window(group.named(id, &name)),
-            Some(Question::Exists(id)) => f64::from(u8::from(group.exists(id))),
-            None => 0.0,
-        };
-        [answer, 0.0, 0.0, 0.0]
-    }
-
-    /// What brings a letter to the scripts of this document.
-    pub fn delivery(&self, letter: &Letter) -> String {
-        use crate::session::js_string as quote;
-        let (api, text) = (&self.api, quote(&letter.text));
-        match &letter.port {
-            Some(port) => format!("{api}.port({},{},{text})", letter.from, quote(port)),
-            None => format!("{api}.deliver({},{},{text})", letter.from, quote(&letter.origin)),
         }
     }
 }

@@ -486,7 +486,7 @@ impl Engine<'_> {
     /// The document, with what script has to say about it if there is any.
     fn view<R>(&mut self, f: impl FnOnce(&Document, Option<&DomView>) -> R) -> R {
         match self {
-            Engine::Live(l) => l.js_mut().with_view(|v| f(v.document, Some(v))),
+            Engine::Live(l) => l.js().with_view(|v| f(v.document, Some(v))),
             Engine::Still(d) => f(d, None),
         }
     }
@@ -494,7 +494,7 @@ impl Engine<'_> {
     /// Changes the document without script noticing.
     fn edit<R>(&mut self, f: impl FnOnce(&mut Document) -> R) -> R {
         match self {
-            Engine::Live(l) => l.js_mut().with_document_mut(f),
+            Engine::Live(l) => l.js().with_document_mut(f),
             Engine::Still(d) => f(d),
         }
     }
@@ -578,6 +578,8 @@ enum Probe {
 struct Bridge {
     name: String,
     probe: String,
+    /// It knows that the page has frames.
+    frames: bool,
 }
 
 /// What has to be brought up to date before the next frame.
@@ -1128,9 +1130,9 @@ impl<'a> PageSession<'a> {
             name: random_name(),
             // Events of this kind come out of shadow trees.
             probe: format!("key{}", random_name()),
+            frames: false,
         };
-        let frames = self.services.borrow().frames.api.clone();
-        let source = format!("{BRIDGE}(\"{}\", \"{}\", \"{}\", {frames})", bridge.name, self.view.borrow().secret, bridge.probe);
+        let source = format!("{BRIDGE}(\"{}\", \"{}\", \"{}\")", bridge.name, self.view.borrow().secret, bridge.probe);
         self.bridge = live.eval(&source).is_ok().then_some(bridge);
         let mut before = Before::default();
         live.js().with_document(|d| before.put_tree(d, d.root()));
@@ -1607,7 +1609,12 @@ impl<'a> PageSession<'a> {
         match command {
             Command::Mouse { kind, point, mods } => self.mouse(kind, point, mods, now),
             Command::Wheel { point, delta, mods, notched } => self.wheel(point, delta, mods, notched, now),
-            Command::Key { key, mods, down, paste } => self.key(key, mods, down, paste),
+            Command::Key { key, mods, down, paste } => {
+                if down && key != Key::Escape {
+                    self.touched = Some(now);
+                }
+                self.key(key, mods, down, paste);
+            }
             Command::Choose(option) => self.choose(option),
             Command::Scroll(x, y) => self.scrolled(x, y),
             Command::Resize(v) => self.resize(v),
@@ -1779,6 +1786,11 @@ impl<'a> PageSession<'a> {
                 self.input.blocking_wheel = true;
                 self.update_listens();
             }
+            "again" => {
+                if let Some(n) = node {
+                    self.services.borrow_mut().frames.renew(n);
+                }
+            }
             "focus" => self.focus_moved(node),
             "blur" => self.focus_moved(None),
             "activate" => {
@@ -1804,6 +1816,11 @@ impl<'a> PageSession<'a> {
                 }
             }
             "open" => {
+                // One window for each click or key.
+                if !self.touched.take().is_some_and(|at| at.elapsed() < frames::ACTIVATION) {
+                    let why = "Warn: a window was not opened, as the user has not clicked or typed";
+                    return self.updates.push(Update::Console(why.into()));
+                }
                 if let Some(url) = resolve_link(self.page_url, &self.base, &arg(0)) {
                     self.navigate(url, None, true, false, None, false);
                 }
@@ -1872,7 +1889,7 @@ impl<'a> PageSession<'a> {
         if let Engine::Live(l) = &mut self.engine {
             // No record tells of these.
             let (services, view) = (&self.services, &self.view);
-            let (version, news) = l.js_mut().with_view(|dom| {
+            let (version, news) = l.js().with_view(|dom| {
                 let news = services.borrow_mut().scoped.news(dom);
                 let look = &mut view.borrow_mut().look;
                 match &news {
@@ -2032,7 +2049,7 @@ impl<'a> PageSession<'a> {
         let Engine::Live(l) = &mut self.engine else { return None };
         let look = &mut self.view.borrow_mut().look;
         let (services, pending) = (&self.services, &mut self.pending);
-        Some(l.js_mut().with_view(|dom| {
+        Some(l.js().with_view(|dom| {
             match why {
                 Probe::Gather => pending.changes.extend(look.gather(dom, &mut services.borrow_mut().scoped)),
                 Probe::Shadow => match services.borrow_mut().scoped.news(dom) {

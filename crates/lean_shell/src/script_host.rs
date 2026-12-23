@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
+use lean_js::FrameInit;
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
     JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
@@ -26,7 +27,7 @@ use crate::codestore::SiteCode;
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache, FromCache};
 use crate::feed::Feed;
-use crate::frames::{Frames, Place};
+use crate::frames::{windows, Frames, Place};
 use crate::incremental::Look;
 use crate::page::ResourceError;
 use crate::pool::Wake;
@@ -225,7 +226,7 @@ impl Services {
     /// Takes a message of the scripts that the shell adds to a page. Returns
     /// whether it is one.
     pub fn hear(&mut self, message: &str) -> bool {
-        self.pictures.hear(message) || self.frames.hear(message, &self.page.security)
+        self.pictures.hear(message)
     }
 
     /// Looks which frames the document has now. Returns whether there are
@@ -261,19 +262,6 @@ impl Services {
     /// Takes what frames have sent. Returns whether there was anything.
     pub fn receive_frames(&mut self) -> bool {
         self.frames.receive(&mut self.canvases.borrow_mut())
-    }
-
-    /// The answer to a question about frames, if the one for the rectangle of
-    /// an element is part of one.
-    pub fn answer_frames(&mut self, doc: &Document, node: NodeId) -> Option<[f64; 4]> {
-        if !self.frames.is_asked() {
-            return None;
-        }
-        // Script may have made the frame just now.
-        if doc.tag(node) == Some(lean_dom::atoms::IFRAME) && !self.frames.nodes().contains(&node) {
-            self.follow_frames(doc);
-        }
-        Some(self.frames.answer(node))
     }
 
     /// `decoded` limits the bytes of decoded pictures.
@@ -873,9 +861,6 @@ impl JsHost for ShellHost {
     }
 
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
-        if let Some(answer) = self.services.borrow_mut().answer_frames(view.document, node) {
-            return Some(answer);
-        }
         self.ask(view, |p| p.bounds(node))
     }
 
@@ -918,6 +903,12 @@ impl JsHost for ShellHost {
             None
         };
         computed_value(self.services.borrow().boxes.styles.as_ref()?.get(node)?, property, border_box)
+    }
+
+    fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
+        // Those of the shell show up with the next look at the document.
+        self.services.borrow_mut().frames.stale = true;
+        windows::may_open(view, element).then(windows::blank)
     }
 
     fn match_media(&mut self, query: &str) -> bool {

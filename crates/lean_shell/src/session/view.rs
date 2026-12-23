@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
+use lean_js::{FrameInit, NavigationKind, NavigationRequest};
 use lean_js::{
     BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
     JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
@@ -274,12 +275,19 @@ impl View {
         now
     }
 
+    /// A message without nodes.
+    fn note(&mut self, kind: &str, args: Vec<String>) {
+        if self.messages.len() < 1000 {
+            self.messages.push(Message { kind: kind.to_owned(), args, nodes: Vec::new(), missing: 0 });
+        }
+    }
+
     fn message(&mut self, text: &str) {
         let mut parts = text.split(' ').map(|p| crate::session::decode(p, false));
         let kind = parts.next().unwrap_or_default();
         let args: Vec<String> = parts.collect();
         let missing = match kind.as_str() {
-            "focus" | "activate" | "reset" => 1,
+            "again" | "focus" | "activate" | "reset" => 1,
             "submit" if args.first().is_some_and(|a| a == "1") => 2,
             "submit" => 1,
             _ => 0,
@@ -536,9 +544,6 @@ impl JsHost for LiveHost {
                 return None;
             }
         }
-        if let Some(answer) = self.services.borrow_mut().answer_frames(dom.document, node) {
-            return Some(answer);
-        }
         self.ask(dom, |p| p.bounds(node))
     }
 
@@ -592,6 +597,27 @@ impl JsHost for LiveHost {
         };
         let v = self.view.borrow();
         computed_value(v.styles.as_ref()?.get(node)?, property, border_box)
+    }
+
+    fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
+        self.shell.open_frame(view, element)
+    }
+
+    fn navigate(&mut self, request: &NavigationRequest) -> bool {
+        let (kind, replace) = match request.kind {
+            NavigationKind::Push => ("go", "0"),
+            NavigationKind::Replace => ("go", "1"),
+            NavigationKind::Reload => ("reload", ""),
+        };
+        self.view.borrow_mut().note(kind, vec![request.url.to_owned(), replace.to_owned()]);
+        true
+    }
+
+    fn open_window(&mut self, url: &str, _: &str, _: &str) -> bool {
+        if !url.is_empty() {
+            self.view.borrow_mut().note("open", vec![url.to_owned()]);
+        }
+        true
     }
 
     fn match_media(&mut self, query: &str) -> bool {

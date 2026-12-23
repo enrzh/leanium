@@ -237,6 +237,30 @@ fn links_lead_the_frame_or_the_page() {
 }
 
 #[test]
+fn windows_open_for_the_user_only() {
+    let a = format!("{TELL}<script>onclick = () => open('/tab#frame'); open('/tab#early')</script>");
+    let top = "<iframe src=/a width=200 height=100></iframe><script>onclick = () => { open('/tab#1'); open('/tab#2') }; open('/tab#0')</script>";
+    visit(top, vec![("/a", a)], |p, hits| {
+        p.wait("the frame", |p| p.eval("frames.length") == "1");
+        p.wait("its load", |_| hits.lock().unwrap().contains_key("/a"));
+        std::thread::sleep(Duration::from_millis(200));
+        p.run();
+        let tabs = |p: &mut Page| -> Vec<String> {
+            let tabs = p.1.iter().filter_map(|u| match u {
+                Update::Navigate { to, new_tab: true, .. } => Some(to.url.rsplit('#').next().unwrap().to_owned()),
+                _ => None,
+            });
+            tabs.collect()
+        };
+        assert_eq!(tabs(p), [""; 0]);
+        p.click(300.0, 200.0);
+        assert_eq!(tabs(p), ["1"], "one for each click");
+        p.click(20.0, 20.0);
+        p.wait("the one of the frame", |p| tabs(p) == ["1", "frame"]);
+    });
+}
+
+#[test]
 fn windows_and_messages() {
     let a = format!("{TELL}<script>
         onmessage = e => {{
@@ -247,7 +271,7 @@ fn windows_and_messages() {
         tell([parent === top, self === window, frames.length, parent.length, name, frameElement === null, parent.frames.n !== undefined].join());
         </script>");
     visit("<iframe name=n id=f src=/a></iframe><iframe id=blank></iframe>", vec![("/a", a)], |p, _| {
-        p.hears("true,true,0,2,n,true,true");
+        p.hears("true,true,0,2,n,false,true");
         assert_eq!(p.eval("[frames.length, n === f.contentWindow, n === frames[0], n.parent === window, n.top === window, n.closed].join()"), "2,true,true,true,true,false");
         p.eval("const c = new MessageChannel(); c.port1.onmessage = e => heard.push('port ' + e.data);
             const o = { map: new Map([['k', 1]]), date: new Date(5), big: 7n, bytes: new Uint8Array([1, 2, 255]), list: [, null], un: undefined };
@@ -260,8 +284,7 @@ fn windows_and_messages() {
         let failed = p.eval("(() => { try { n.postMessage(() => 0, '*') } catch (e) { return e.name } })()");
         assert_eq!(failed, "DataCloneError");
         // A window that is gone.
-        assert_eq!(p.eval("const w = n; f.remove(); [frames.length, w.closed].join()"), "1,false");
-        p.wait("the end", |p| p.eval("w.closed") == "true");
+        assert_eq!(p.eval("const w = n; f.remove(); [frames.length, w.closed].join()"), "1,true");
     });
 }
 
