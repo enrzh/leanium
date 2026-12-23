@@ -388,6 +388,20 @@ pub(crate) fn is_above(doc: &Document, layout: &LayoutResult, node: NodeId, bott
         .is_none_or(|r| r.y <= bottom)
 }
 
+/// The picture that an element shows, if it does not wait for being near the
+/// viewport, with its density.
+pub(crate) fn shown(doc: &Document, node: NodeId, base: &Url, cx: &StyleContext) -> Option<(Url, f32)> {
+    let (href, density, _) = reference(doc, node, cx)?;
+    Some((resolve_url(Some(base), &href)?, density))
+}
+
+/// What was asked for already, so that nobody does it again.
+#[derive(Default)]
+pub(crate) struct Tried {
+    pub urls: HashSet<String>,
+    pub faces: Vec<FontFace>,
+}
+
 /// Fetches the page's images and fonts in parallel. The images join those
 /// that scripts have loaded, the fonts kept for the first renderer.
 #[allow(clippy::too_many_arguments)]
@@ -396,7 +410,7 @@ pub(crate) fn load_images(
     page: &Arc<PageSecurity>,
     doc: &Document,
     styles: &StyleMap,
-    known: Option<LayoutResult>,
+    known: Option<&LayoutResult>,
     base: &Url,
     cx: &StyleContext,
     opts: &LoadOptions,
@@ -404,6 +418,7 @@ pub(crate) fn load_images(
     context: &mut Option<FontContext>,
     errors: &mut Vec<ResourceError>,
     (canvases, by_url): (SharedCanvases, HashMap<String, LoadedImage>),
+    tried: &mut Tried,
 ) -> LoadedImages {
     let started = Instant::now();
     let mut images = LoadedImages::new(canvases, page);
@@ -413,11 +428,14 @@ pub(crate) fn load_images(
     if opts.load_fonts {
         let origin = page.url().origin().ascii_serialization();
         let here = |rule: &usize| context.as_ref().is_some_and(|c| fonts::is_here(c, &origin, &rules[*rule]));
-        let needed = fonts::needed(doc, styles, &[doc.root()]).into_iter().filter(|rule| !here(rule));
-        jobs.extend(needed.filter_map(|rule| font_job(rules, rule, 0, opts)));
+        let needed = fonts::needed(doc, styles, &[doc.root()]).into_iter().filter(|rule| !here(rule) && !tried.faces.contains(&rules[*rule]));
+        let needed: Vec<usize> = needed.collect();
+        tried.faces.extend(needed.iter().map(|rule| rules[*rule].clone()));
+        jobs.extend(needed.into_iter().filter_map(|rule| font_job(rules, rule, 0, opts)));
     }
     let found = if opts.load_images { find(doc, styles, base, cx, &[doc.root()]) } else { Found::default() };
-    let mut seen: HashSet<String> = images.by_url.keys().cloned().collect();
+    let seen = &mut tried.urls;
+    seen.extend(images.by_url.keys().cloned());
     let mut later = Vec::new();
     for element in found.elements {
         let request = match element.request {
@@ -425,7 +443,7 @@ pub(crate) fn load_images(
             Err(href) => {
                 // Relative references in a `data:` document have nothing to
                 // resolve against.
-                if base.cannot_be_a_base() && Url::parse(href.trim()).is_err() {
+                if base.cannot_be_a_base() && Url::parse(href.trim()).is_err() && seen.insert(href.clone()) {
                     errors.push(ResourceError {
                         url: href.trim().chars().take(120).collect(),
                         kind: ResourceKind::Image,
@@ -453,7 +471,8 @@ pub(crate) fn load_images(
             jobs.push(image_job(request, opts));
         }
     }
-    // The engine knew what they are, and it is gone.
+    seen.extend(jobs.iter().filter(|j| matches!(j.0, Asset::Font { .. })).map(|j| j.1.request.url.to_string()));
+    // Only the engine knows what they are.
     jobs.retain(|j| j.1.request.url.scheme() != "blob");
     let mut fonts = Vec::new();
     let mut early_fonts = Default::default();
@@ -496,13 +515,14 @@ pub(crate) fn load_images(
         // The other images have no size yet, so this page is rather too short
         // and lets in some more than needed.
         let size = Size::new(cx.viewport.0, cx.viewport.1);
+        let mut own = None;
         let layout = known.unwrap_or_else(|| {
             let context = context.get_or_insert_with(FontContext::new);
-            layout_document(doc, styles, context, &NoImages, size)
+            own.insert(layout_document(doc, styles, context, &NoImages, size))
         });
         let bottom = cx.viewport.1 * (1.0 + opts.lazy_margin);
         for (node, request) in later {
-            if is_above(doc, &layout, node, bottom) && seen.insert(request.url.to_string()) {
+            if is_above(doc, layout, node, bottom) && seen.insert(request.url.to_string()) {
                 let (asset, job) = image_job(request, opts);
                 submit(&fetcher, asset, job, &mut in_flight, &mut early_in_flight);
             }
@@ -535,7 +555,14 @@ pub(crate) fn load_images(
                 Some((rule, source, result)) => (Asset::Font { rule, source, url }, result.map(|bytes| Body { bytes, readable: false })),
                 None => continue,
             },
-            Asset::Image(url) if was_early && !wanted.contains(&url) => continue,
+            Asset::Image(url) if was_early && !wanted.contains(&url) => {
+                early_images.remove(&url);
+                // Without pictures this time, the next round needs it.
+                if let Some(image) = result.ok().filter(|_| !opts.load_images).and_then(|body| add(&images.store, body).ok()) {
+                    images.by_url.insert(url, image);
+                }
+                continue;
+            }
             other => (other, result),
         };
         in_flight -= 1;
@@ -565,6 +592,11 @@ pub(crate) fn load_images(
                 }
             },
         }
+    }
+    if let Some(mut early) = early.filter(|_| !opts.load_images) {
+        early.images.extend(early_images);
+        early.fonts = early_fonts;
+        budget.keep_early(Some(early));
     }
     fonts.sort_by_key(|f| f.rule);
     images.fonts = RefCell::new(fonts);

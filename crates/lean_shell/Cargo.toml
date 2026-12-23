@@ -31,8 +31,9 @@ encoding_rs = "0.8.44"
 # already in the tree through lean_net (ring: Apache-2.0 AND ISC).
 ring = "0.17"
 base64 = "0.22"
-# Safe wrapper around getrusage for the peak-memory figure in `--stats`.
-nix = { version = "0.30", default-features = false, features = ["resource"] }
+# Safe wrapper around getrusage for the peak-memory figure in `--stats`, and the
+# number of O_NONBLOCK.
+nix = { version = "0.30", default-features = false, features = ["fs", "resource"] }
 
 [dev-dependencies]
 # A local https server for the tests of mixed content; the versions that

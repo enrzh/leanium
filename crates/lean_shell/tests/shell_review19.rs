@@ -490,7 +490,10 @@ fn documents_that_are_gone_stay_gone() {
 /// takes back is not sent.
 fn chosen(act: &str) -> String {
     let w = framing("", "<form id=f method=post enctype=multipart/form-data action=/post><input type=file id=u name=u style='display:block;width:90px;height:30px'></form>", |_| html("", "x"));
-    let file = std::env::temp_dir().join("leanium-review19/chosen.txt");
+    // Tests at the same time must not change each other's file.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = std::env::temp_dir().join(format!("leanium-review19/{call}/chosen.txt"));
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(&file, "what the user has").unwrap();
     let to = visit(&w.client, &Navigation::to("http://a.test/"), |p| {
@@ -523,10 +526,92 @@ fn a_chosen_file_is_sent() {
 }
 
 #[test]
-#[ignore = "review19: input.value = '' leaves the chosen file in the form"]
 fn a_file_that_was_taken_back_is_not_sent() {
     let sent = chosen("u.value = ''");
     assert!(!sent.contains("what the user has"), "{sent}");
+}
+
+/// What the form sends is what script sees in the control.
+#[test]
+fn a_form_sends_the_files_that_script_has_put_there() {
+    for act in ["f.reset()", "u.value = ''; u.type = 'text'; u.type = 'file'"] {
+        let sent = chosen(act);
+        assert!(!sent.contains("what the user has") && sent.contains("filename=\"\""), "{act}: {sent}");
+    }
+    let sent = chosen("const d = new DataTransfer(); d.items.add(new File(['made'], 'a\"\\r\\nb/../c', { type: 'text/x-own' })); d.items.add(u.files[0]); u.multiple = true; u.files = d.files");
+    assert!(sent.contains("Content-Type: text/x-own\r\n\r\nmade\r\n") && sent.contains("what the user has"), "{sent}");
+    assert!(sent.contains("filename=\"a%22%0D%0Ab/../c\"") && sent.contains("filename=\"chosen.txt\""), "{sent}");
+}
+
+/// Also in an empty frame that has no session yet.
+#[test]
+fn an_empty_frame_sends_the_files_that_script_has_put_there() {
+    let w = framing("", "<iframe id=e></iframe>", |_| html("", "x"));
+    at(&w.client, |p| {
+        p.until("document.readyState", "complete");
+        w.outside.take();
+        p.eval("{ const d = e.contentDocument, W = e.contentWindow;
+            d.body.innerHTML = '<form method=post enctype=multipart/form-data action=/post><input type=file name=u></form>';
+            const t = new W.DataTransfer(); t.items.add(new W.File(['made'], 'n.txt', { type: 'text/plain' }));
+            d.querySelector('input').files = t.files; d.forms[0].submit() } 0");
+        p.until("e.contentDocument.URL.endsWith('/post')", "true");
+    });
+    let sent = w.outside.take();
+    let sent: Vec<_> = sent.iter().filter(|r| r.method == "POST").collect();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].body.contains("filename=\"n.txt\"\r\nContent-Type: text/plain\r\n\r\nmade\r\n"), "{}", sent[0].body);
+}
+
+/// A file is the one that was chosen, or it is not read and not sent.
+#[test]
+fn a_file_that_has_changed_is_nobodys() {
+    let dir = std::env::temp_dir().join(format!("leanium-changed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("secret-place.txt");
+    let form = "<form id=f method=post enctype=multipart/form-data action=/post><input type=file id=u name=u style='display:block;width:90px;height:30px'></form>";
+    let w = framing("", &format!("{form}<iframe id=e src=/f></iframe>"), move |_| html("", form));
+    let read = |p: &mut Page, what: &str| {
+        p.eval(&format!("var out = ''; {what}.text().then(t => out = 'read ' + t, e => out = e.name); 0"));
+        p.until("out !== ''", "true");
+        p.eval("out")
+    };
+    let to = visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("e.contentDocument.URL.endsWith('/f') + e.contentDocument.readyState", "truecomplete");
+        let choose = |p: &mut Page| {
+            p.updates.clear();
+            p.click("u");
+            let ask = p.updates.iter().find_map(|u| match u { Update::Files { ask, .. } => Some(*ask), _ => None }).expect("asked");
+            p.s.command(Command::Files { ask, paths: vec![file.clone()] }, p.now);
+            p.settle();
+        };
+        std::fs::write(&file, "first text").unwrap();
+        choose(p);
+        assert_eq!(p.eval("var a = u.files[0]; [a.name, a.size, a.type, u.value, a.lastModified > 1e12].join()"), "secret-place.txt,10,text/plain,C:\\fakepath\\secret-place.txt,true");
+        assert_eq!(read(p, "a.slice(6)"), "read text");
+        // Another window of the origin gets the bytes as they are now.
+        p.eval("var got; e.contentWindow.onmessage = (m) => got = m.data; e.contentWindow.postMessage(u.files[0], '*'); 0");
+        p.until("!!got", "true");
+        p.eval("var other = e.contentDocument.getElementById('u'); { const d = new e.contentWindow.DataTransfer(); d.items.add(got); other.files = d.files } 0");
+        assert_eq!(read(p, "other.files[0]"), "read first text");
+        // Taken back, and still in the hands of script.
+        p.eval("u.value = ''; 0");
+        assert_eq!((p.eval("u.files.length + u.value"), read(p, "a")), ("0".into(), "read first text".into()));
+        std::fs::write(&file, "second, longer text").unwrap();
+        assert_eq!(read(p, "a"), "NotReadableError");
+        assert_eq!(read(p, "other.files[0]"), "read first text");
+        // Chosen again, it is another one, and changes before it is sent.
+        choose(p);
+        assert_eq!((read(p, "u.files[0]"), read(p, "a")), ("read second, longer text".into(), "NotReadableError".into()));
+        assert_eq!(p.eval("[document.documentElement.outerHTML, JSON.stringify(u.files), u.files[0].webkitRelativePath].join().includes('leanium-changed')"), "false");
+        std::fs::write(&file, "third text").unwrap();
+        p.eval("f.submit(); 0");
+        p.leaves().expect("sent")
+    });
+    w.outside.take();
+    let sent = Arrived::fetch(&w.client, &to, SessionOptions::default());
+    assert!(w.outside.take().iter().all(|r| !r.body.contains("text")));
+    assert!(sent.is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// What is written into a frame of a secure page is as secure.

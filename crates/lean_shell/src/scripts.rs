@@ -527,6 +527,8 @@ pub(crate) struct DriverInput {
     pub host: Box<dyn JsHost>,
     /// The engine of the document around it, if it has the same origin.
     pub around: Option<Js>,
+    /// That has the document already, and `document` is not used.
+    pub adopts: bool,
     /// What runs before the scripts of the document.
     pub hooks: Vec<Hook>,
 }
@@ -547,7 +549,7 @@ pub(crate) fn run_scripts(
     let host = ShellHost::new(services.clone(), clock, cx.clone(), console, opts.scripts.budget / 3);
     let max_depth = document.max_depth();
     let host = Box::new(host);
-    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host, around: None, hooks: Vec::new() })?;
+    let mut d = Driver::start(DriverInput { document, loading, page_url, opts, services, clock, host, around: None, adopts: false, hooks: Vec::new() })?;
     d.page();
     d.finish(max_depth)
 }
@@ -595,7 +597,7 @@ impl Driver {
     /// Starts the engine. It asks the host for the policies before anything of
     /// the page runs. A failure gives the document back.
     fn start(input: DriverInput) -> Result<Driver, Box<Failed>> {
-        let DriverInput { document, mut loading, page_url, opts, services, clock, host, around, mut hooks } = input;
+        let DriverInput { document, mut loading, page_url, opts, services, clock, host, around, adopts, mut hooks } = input;
         let security = services.borrow().page.security.clone();
         let vp = opts.viewport;
         let config = JsConfig {
@@ -623,7 +625,10 @@ impl Driver {
         // As a document in another one has the origin of that.
         let inner = base_url.is_some();
         let windows = || Windows::new(seat.group.clone(), seat.me);
-        let made = if let Some(js) = around {
+        let made = if let Some(js) = around.as_ref().filter(|_| adopts) {
+            let frame = js.page(|rt| js.windows().borrow_mut().adopt(rt, seat.me, host));
+            frame.map(|f| js.of(f)).map_err(|why| Box::new((why, Document::new())))
+        } else if let Some(js) = around {
             let init = FrameInit {
                 // Which the caller has compared.
                 origin: FrameOrigin::Parent,
@@ -683,7 +688,8 @@ impl Driver {
         let mut d = Driver {
             observed: 0,
             guest: is_guest,
-            seen: js.ran(),
+            // What others have done to it is news.
+            seen: if adopts { u64::MAX } else { js.ran() },
             hooks: Vec::new(),
             js,
             clock,
@@ -759,7 +765,9 @@ impl Driver {
     /// Before script runs that may draw text on a canvas.
     fn know_fonts(&self, source: Option<&str>) {
         let used = {
-            let known = &mut self.services.borrow_mut().canvas_fonts;
+            let services = &mut *self.services.borrow_mut();
+            services.asks_for_fonts |= source.is_some_and(|s| s.contains("document.fonts"));
+            let known = &mut services.canvas_fonts;
             known.used |= known.waits && source.is_some_and(|s| s.contains("getContext"));
             known.waits && known.used
         };
@@ -990,7 +998,13 @@ impl Driver {
         let new = self.js.take_mutations();
         let changed = !new.is_empty();
         self.report.mutations += new.records.len();
-        self.services.borrow_mut().forget_nodes(&new);
+        {
+            let services = &mut *self.services.borrow_mut();
+            services.forget_nodes(&new);
+            if !services.files.is_empty() {
+                self.js.with_view(|view| services.files.tidy(view));
+            }
+        }
         // The session looks for itself, as it also has pages without scripts.
         if changed && self.clock.skips() {
             self.services.borrow_mut().frames.stale = true;
@@ -1238,6 +1252,9 @@ impl Driver {
 
     /// Tells the element about its picture.
     fn picture_arrived(&mut self, node: NodeId, url: &str, image: Option<LoadedImage>) {
+        if image.is_some() {
+            self.services.borrow_mut().show_picture(node);
+        }
         if self.services.borrow_mut().pictures.arrived(node, url, image) {
             self.answers.push_back(Answer::Picture(node, image.is_some()));
         }
@@ -1360,6 +1377,7 @@ impl Driver {
         while self.pending_before_load() && !self.left.is_zero() {
             self.turn(None);
         }
+        self.services.borrow_mut().is_loaded = true;
         self.enter(|js| {
             js.fire_load();
             Ok(())
@@ -1477,7 +1495,7 @@ impl Driver {
         self.loading.as_ref().is_some_and(Loading::is_busy)
             || self.services.borrow().pictures.is_waiting()
             || self.services.borrow().frames.is_loading()
-            || self.answers.iter().any(|a| matches!(a, Answer::Frame(_)))
+            || self.answers.iter().any(|a| matches!(a, Answer::Frame(_) | Answer::Picture(..)))
             || self.orders.in_flight > 0
             && (self.blocking > 0 || !self.inserted_modules.is_empty() || self.scripts.iter().any(waiting))
     }
@@ -1596,7 +1614,8 @@ impl Driver {
                 return;
             }
             let Some(styles) = &services.boxes.styles else { return };
-            let jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, &opts);
+            let mut jobs = ahead(view.document, styles, services.boxes.layout.as_ref(), &base, cx, &opts);
+            jobs.retain(|j| !services.tried.urls.contains(j.1.request.url.as_str()));
             crate::warm::send_late(jobs, &orders.client, &orders.budget, page, &opts);
         });
     }

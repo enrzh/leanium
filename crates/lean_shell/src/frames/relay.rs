@@ -1,0 +1,383 @@
+//! A host that can be exchanged while its document lives: an empty document that
+//! script of the page around it has filled gets a session, see
+//! [`Frames::adopt`](super::Frames::adopt).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use lean_dom::{Document, NodeId};
+use lean_js::{
+    BroadcastGroup, CanvasCommand, CanvasFont, CanvasId, CanvasTextMetrics, ChosenFile, ClipArea, CodeCache, CodeCacheKey, ContentCheck, Databases, DomView, ElementLayout, FetchOptions, FetchRequest, FrameId, FrameInit, HostArg, ImageRequest, ImageState, InputFile, JsError, JsHost, JsValue, LogLevel, MediaId, MediaRequest, MediaSessionInfo, MediaSupport, NavigationRequest, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, TopLayerKind, Waker, WindowMessage, WorkerRequest, WriteOutcome
+};
+
+/// Passes everything on to the host that it has at the moment.
+pub(crate) struct Relay(pub Rc<RefCell<Box<dyn JsHost>>>);
+
+#[rustfmt::skip]
+impl JsHost for Relay {
+    fn fetch(&mut self, request: FetchRequest) -> Result<(), String> {
+        self.0.borrow_mut().fetch(request)
+    }
+
+    fn fetch_with(&mut self, request: FetchRequest, options: FetchOptions) -> Result<(), String> {
+        self.0.borrow_mut().fetch_with(request, options)
+    }
+
+    fn abort_fetch(&mut self, id: u32) {
+        self.0.borrow_mut().abort_fetch(id)
+    }
+
+    fn response_info(&mut self, id: u32) -> Option<ResponseInfo> {
+        self.0.borrow_mut().response_info(id)
+    }
+
+    fn knows_worker_origins(&mut self) -> bool {
+        self.0.borrow_mut().knows_worker_origins()
+    }
+
+    fn open_socket(&mut self, request: SocketRequest) -> Result<(), String> {
+        self.0.borrow_mut().open_socket(request)
+    }
+
+    fn send_socket(&mut self, id: u32, message: SocketMessage) {
+        self.0.borrow_mut().send_socket(id, message)
+    }
+
+    fn close_socket(&mut self, id: u32, code: Option<u16>, reason: &str) {
+        self.0.borrow_mut().close_socket(id, code, reason)
+    }
+
+    fn drop_socket(&mut self, id: u32) {
+        self.0.borrow_mut().drop_socket(id)
+    }
+
+    fn has_content_policy(&mut self) -> bool {
+        self.0.borrow_mut().has_content_policy()
+    }
+
+    fn meta_changed(&mut self, document: &Document) {
+        self.0.borrow_mut().meta_changed(document)
+    }
+
+    fn allows(&mut self, check: &ContentCheck) -> bool {
+        self.0.borrow_mut().allows(check)
+    }
+
+    fn element_nonce(&mut self, node: NodeId, nonce: &str) {
+        self.0.borrow_mut().element_nonce(node, nonce)
+    }
+
+    fn document_cookie(&mut self, url: &str) -> Option<String> {
+        self.0.borrow_mut().document_cookie(url)
+    }
+
+    fn set_document_cookie(&mut self, url: &str, cookie: &str) {
+        self.0.borrow_mut().set_document_cookie(url, cookie)
+    }
+
+    fn mutes_errors(&mut self, url: &str) -> bool {
+        self.0.borrow_mut().mutes_errors(url)
+    }
+
+    fn styles_shadow_trees(&mut self) -> bool {
+        self.0.borrow_mut().styles_shadow_trees()
+    }
+
+    fn module_integrity(&mut self, url: &str, integrity: &str) {
+        self.0.borrow_mut().module_integrity(url, integrity)
+    }
+
+    fn worker_script(&mut self, request: &WorkerRequest) -> Result<(), String> {
+        self.0.borrow_mut().worker_script(request)
+    }
+
+    fn waker(&mut self) -> Option<Waker> {
+        self.0.borrow_mut().waker()
+    }
+
+    fn broadcast_group(&mut self) -> Option<BroadcastGroup> {
+        self.0.borrow_mut().broadcast_group()
+    }
+
+    fn keeps_code_cache(&mut self) -> bool {
+        self.0.borrow_mut().keeps_code_cache()
+    }
+
+    fn code_cache(&mut self, key: &CodeCacheKey) -> CodeCache {
+        self.0.borrow_mut().code_cache(key)
+    }
+
+    fn store_code_cache(&mut self, key: &CodeCacheKey, bytes: Vec<u8>) {
+        self.0.borrow_mut().store_code_cache(key, bytes)
+    }
+
+    fn told(&mut self, view: &DomView, name: &str, values: &[HostArg]) -> JsValue {
+        self.0.borrow_mut().told(view, name, values)
+    }
+
+    fn chosen_files(&mut self, view: &DomView, input: NodeId) -> Option<Vec<ChosenFile>> {
+        self.0.borrow_mut().chosen_files(view, input)
+    }
+
+    fn read_file(&mut self, id: u64, start: u64, into: &mut [u8]) -> bool {
+        self.0.borrow_mut().read_file(id, start, into)
+    }
+
+    fn files_set(&mut self, view: &DomView, input: NodeId, files: Vec<InputFile>) {
+        self.0.borrow_mut().files_set(view, input, files)
+    }
+
+    fn log(&mut self, level: LogLevel, message: &str) {
+        self.0.borrow_mut().log(level, message)
+    }
+
+    fn uncaught(&mut self, error: &JsError) {
+        self.0.borrow_mut().uncaught(error)
+    }
+
+    fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        self.0.borrow_mut().layout_rect(view, node)
+    }
+
+    fn range_rects(&mut self, view: &DomView, range: &lean_dom::StaticRange) -> Option<Vec<[f64; 4]>> {
+        self.0.borrow_mut().range_rects(view, range)
+    }
+
+    fn observes_layout(&mut self) -> bool {
+        self.0.borrow_mut().observes_layout()
+    }
+
+    fn element_layout(&mut self, view: &DomView, node: NodeId) -> Option<ElementLayout> {
+        self.0.borrow_mut().element_layout(view, node)
+    }
+
+    fn clipping_ancestor(&mut self, view: &DomView, node: NodeId) -> Option<NodeId> {
+        self.0.borrow_mut().clipping_ancestor(view, node)
+    }
+
+    fn elements_at(&mut self, view: &DomView, x: f64, y: f64) -> Option<Vec<NodeId>> {
+        self.0.borrow_mut().elements_at(view, x, y)
+    }
+
+    fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
+        self.0.borrow_mut().clip_area(view, node)
+    }
+
+    fn scroll_box(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.0.borrow_mut().scroll_box(view, node)
+    }
+
+    fn scroll_to(&mut self, view: &DomView, node: Option<NodeId>, to: [f64; 2], behavior: ScrollBehavior) {
+        self.0.borrow_mut().scroll_to(view, node, to, behavior)
+    }
+
+    fn scroll_into_view(&mut self, view: &DomView, node: NodeId, how: ScrollIntoView) {
+        self.0.borrow_mut().scroll_into_view(view, node, how)
+    }
+
+    fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
+        self.0.borrow_mut().computed_style(view, node, property)
+    }
+
+    fn document_write(&mut self, document: &mut Document, markup: &str) -> WriteOutcome {
+        self.0.borrow_mut().document_write(document, markup)
+    }
+
+    fn match_media(&mut self, query: &str) -> bool {
+        self.0.borrow_mut().match_media(query)
+    }
+
+    fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {
+        self.0.borrow_mut().image_size(node)
+    }
+
+    fn load_image(&mut self, view: &DomView, request: ImageRequest) -> bool {
+        self.0.borrow_mut().load_image(view, request)
+    }
+
+    fn image_state(&mut self, node: NodeId) -> Option<ImageState> {
+        self.0.borrow_mut().image_state(node)
+    }
+
+    fn frame_source_set(&mut self, view: &DomView, element: NodeId) {
+        self.0.borrow_mut().frame_source_set(view, element)
+    }
+
+    fn referrer(&mut self) -> Option<String> {
+        self.0.borrow_mut().referrer()
+    }
+
+    fn can_play_type(&mut self, mime: &str) -> MediaSupport {
+        self.0.borrow_mut().can_play_type(mime)
+    }
+
+    fn media_may_play(&mut self, view: &DomView, element: NodeId, silent: bool) -> bool {
+        self.0.borrow_mut().media_may_play(view, element, silent)
+    }
+
+    fn media_open(&mut self, view: &DomView, request: MediaRequest) -> bool {
+        self.0.borrow_mut().media_open(view, request)
+    }
+
+    fn media_play(&mut self, id: MediaId) {
+        self.0.borrow_mut().media_play(id)
+    }
+
+    fn media_pause(&mut self, id: MediaId) {
+        self.0.borrow_mut().media_pause(id)
+    }
+
+    fn media_seek(&mut self, id: MediaId, seconds: f64) {
+        self.0.borrow_mut().media_seek(id, seconds)
+    }
+
+    fn media_rate(&mut self, id: MediaId, rate: f64, keeps_pitch: bool) {
+        self.0.borrow_mut().media_rate(id, rate, keeps_pitch)
+    }
+
+    fn media_volume(&mut self, id: MediaId, volume: f64) {
+        self.0.borrow_mut().media_volume(id, volume)
+    }
+
+    fn media_close(&mut self, id: MediaId) {
+        self.0.borrow_mut().media_close(id)
+    }
+
+    fn media_session(&mut self, info: &MediaSessionInfo) {
+        self.0.borrow_mut().media_session(info)
+    }
+
+    fn idle_time(&mut self) -> f64 {
+        self.0.borrow_mut().idle_time()
+    }
+
+    fn reports_performance(&mut self) -> bool {
+        self.0.borrow_mut().reports_performance()
+    }
+
+    fn image_is_readable(&mut self, node: NodeId) -> bool {
+        self.0.borrow_mut().image_is_readable(node)
+    }
+
+    fn draws_canvas(&mut self) -> bool {
+        self.0.borrow_mut().draws_canvas()
+    }
+
+    fn canvas_open(&mut self, id: CanvasId, node: Option<NodeId>, width: u32, height: u32) -> bool {
+        self.0.borrow_mut().canvas_open(id, node, width, height)
+    }
+
+    fn canvas_draw(&mut self, id: CanvasId, commands: Vec<CanvasCommand>) {
+        self.0.borrow_mut().canvas_draw(id, commands)
+    }
+
+    fn canvas_close(&mut self, id: CanvasId) {
+        self.0.borrow_mut().canvas_close(id)
+    }
+
+    fn canvas_read(&mut self, id: CanvasId, area: [u32; 4]) -> Option<Vec<u8>> {
+        self.0.borrow_mut().canvas_read(id, area)
+    }
+
+    fn canvas_write(&mut self, id: CanvasId, area: [u32; 4], pixels: &[u8]) {
+        self.0.borrow_mut().canvas_write(id, area, pixels)
+    }
+
+    fn canvas_encode(&mut self, id: CanvasId, kind: &str, quality: Option<f64>) -> Option<(String, Vec<u8>)> {
+        self.0.borrow_mut().canvas_encode(id, kind, quality)
+    }
+
+    fn canvas_decode(&mut self, id: CanvasId, file: &[u8], max_pixels: usize) -> Option<(u32, u32)> {
+        self.0.borrow_mut().canvas_decode(id, file, max_pixels)
+    }
+
+    fn measure_text(&mut self, text: &str, font: &CanvasFont) -> Option<CanvasTextMetrics> {
+        self.0.borrow_mut().measure_text(text, font)
+    }
+
+    fn focus_changed(&mut self, view: &DomView, element: Option<NodeId>) {
+        self.0.borrow_mut().focus_changed(view, element)
+    }
+
+    fn top_layer_changed(&mut self, view: &DomView, top: &[(NodeId, TopLayerKind)]) {
+        self.0.borrow_mut().top_layer_changed(view, top)
+    }
+
+    fn databases(&mut self) -> Option<Arc<Databases>> {
+        self.0.borrow_mut().databases()
+    }
+
+    fn open_frame(&mut self, view: &DomView, element: NodeId) -> Option<FrameInit> {
+        self.0.borrow_mut().open_frame(view, element)
+    }
+
+    fn document_opened(&mut self) {
+        self.0.borrow_mut().document_opened()
+    }
+
+    fn empty_frame_inserted(&mut self, view: &DomView, element: NodeId) -> bool {
+        self.0.borrow_mut().empty_frame_inserted(view, element)
+    }
+
+    fn navigate(&mut self, request: &NavigationRequest) -> bool {
+        self.0.borrow_mut().navigate(request)
+    }
+
+    fn post_to_remote(&mut self, frame: FrameId, message: WindowMessage) {
+        self.0.borrow_mut().post_to_remote(frame, message)
+    }
+
+    fn navigate_remote(&mut self, frame: FrameId, request: &NavigationRequest) -> bool {
+        self.0.borrow_mut().navigate_remote(frame, request)
+    }
+
+    fn history_go(&mut self, delta: i32) -> bool {
+        self.0.borrow_mut().history_go(delta)
+    }
+
+    fn push_history(&mut self, url: &str, replace: bool, state: &[u8]) {
+        self.0.borrow_mut().push_history(url, replace, state)
+    }
+
+    fn history_length(&mut self) -> Option<u32> {
+        self.0.borrow_mut().history_length()
+    }
+
+    fn write_clipboard(&mut self, text: &str) -> bool {
+        self.0.borrow_mut().write_clipboard(text)
+    }
+
+    fn open_window(&mut self, url: &str, name: &str, features: &str) -> bool {
+        self.0.borrow_mut().open_window(url, name, features)
+    }
+
+    fn submit_form(&mut self, view: &DomView, form: NodeId, submitter: Option<NodeId>) -> bool {
+        self.0.borrow_mut().submit_form(view, form, submitter)
+    }
+
+    fn now(&mut self) -> f64 {
+        self.0.borrow_mut().now()
+    }
+
+    fn unix_time_origin(&mut self) -> Option<f64> {
+        self.0.borrow_mut().unix_time_origin()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A question that is not passed on would get the answer of nobody.
+    #[test]
+    fn everything_is_passed_on() {
+        let asked = |text: &str, from: &str| -> Vec<String> {
+            let text = &text[text.find(from).unwrap()..];
+            let text = &text[..text.find("\n}\n").unwrap()];
+            let name = |l: &str| l.strip_prefix("    fn ").map(|l| l.split(['(', '<']).next().unwrap().to_owned());
+            text.lines().filter_map(name).collect()
+        };
+        let known = asked(include_str!("../../../lean_js/src/host.rs"), "pub trait JsHost");
+        assert!(known.len() > 80);
+        assert_eq!(asked(include_str!("relay.rs"), "impl JsHost for Relay"), known);
+    }
+}

@@ -29,6 +29,8 @@ usage: leanium-window [OPTIONS] [URL]
   --search-url URL    search engine; %s stands for the search term
   --http-cache-mb N   size of the HTTP cache (default 8, 0 turns it off)
   --no-images         do not load images
+  --local-only        contact this machine only; no other host is found (for
+                      benchmarks on saved pages)
   --console           print what pages write to the console
   --freeze-after S    freeze pages in background tabs after S seconds (default 30)
   --discard-after S   drop pages of tabs not used for S seconds and load them
@@ -137,6 +139,7 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("cannot read {file}: {e}"))?;
                 a.script = Some(script::parse(&text).map_err(|e| format!("{file}: {e}"))?);
             }
+            "--local-only" => a.options.local_only = true,
             "--offscreen" => a.offscreen = true,
             "--profile" => a.profile = Some(value()?.into()),
             "--downloads" => a.options.downloads = Some(value()?.into()),

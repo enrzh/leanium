@@ -73,11 +73,12 @@ impl Drop for Live {
 impl Live {
     /// Starts the engine. A failure gives the document back.
     pub fn new(input: DriverInput) -> Result<Live, Box<Failed>> {
+        let loaded = input.adopts;
         Ok(Live {
             d: Driver::start(input)?,
             course: None,
             waiting: false,
-            loaded: false,
+            loaded,
             stirred: true,
             timer: None,
             activity: Activity::Active,

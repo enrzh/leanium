@@ -289,6 +289,13 @@ impl Look {
         self.behind.as_deref()
     }
 
+    /// Tells the layout that an element has another picture.
+    pub fn arrived(&mut self, node: NodeId) {
+        if let Some(behind) = &mut self.behind {
+            behind.push(Change::Content(node));
+        }
+    }
+
     /// Has the layout made anew next time.
     pub fn relayout(&mut self) {
         self.behind = None;

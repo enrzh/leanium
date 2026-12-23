@@ -1,15 +1,14 @@
 //! `leanium`: the headless command line.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use lean_net::{ClientConfig, Profile, ProfileMode, TestResolver};
+use lean_net::{ClientConfig, Profile, ProfileMode};
 use lean_paint::Color;
 use lean_shell::{
-    capture, default_renderer, stats_json, style, sys, CaptureOptions, LoadOptions, PageLoader,
+    capture, default_renderer, resolver, stats_json, style, sys, CaptureOptions, LoadOptions, PageLoader,
     ProcessMemory, ScriptOptions, StatsInput, Until, Viewport,
 };
 
@@ -146,23 +145,6 @@ fn certificates(path: &str) -> Result<Vec<Vec<u8>>, String> {
         })
         .collect();
     all.filter(|a| !a.is_empty()).ok_or_else(|| format!("{path} has no certificate, or a broken one"))
-}
-
-/// Finds the hosts that are given, and no others with `only`: this machine
-/// apart.
-fn resolver(hosts: Vec<(String, IpAddr)>, only: bool) -> TestResolver {
-    Arc::new(move |host, port| {
-        let known: Vec<_> = hosts.iter().filter(|h| h.0.eq_ignore_ascii_case(host)).map(|h| SocketAddr::new(h.1, port)).collect();
-        if !known.is_empty() {
-            return Some(known);
-        }
-        if !only {
-            return None;
-        }
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        let local = host.eq_ignore_ascii_case("localhost") || host.parse().is_ok_and(|ip: IpAddr| ip.is_loopback());
-        (!local).then(Vec::new)
-    })
 }
 
 fn loader(args: &Args) -> Result<PageLoader, String> {

@@ -14,7 +14,7 @@ use crate::download::{Offer, Save};
 use crate::engine::Js;
 use crate::options::Viewport;
 use crate::page::PageError;
-use crate::security::Origin;
+use crate::security::{Origin, PageSecurity};
 use crate::session::{Arrived, Command, Key, Mods, MouseKind, Navigation, Overlay, PageSession, Reply, SessionOptions, Update};
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -130,6 +130,8 @@ pub(super) struct Near {
     state: State,
     /// Not begun yet.
     arrived: Option<(Arrived, Target)>,
+    /// It is there already, see [`adopt`](Self::adopt).
+    adopts: bool,
     page: Option<Page>,
     until: Option<Instant>,
 }
@@ -148,14 +150,26 @@ impl Near {
 
     pub fn of(handed: Handed) -> Near {
         let Handed { birth, state, target, arrived } = handed;
-        Near { birth, state, arrived: Some((arrived, target)), page: None, until: None }
+        Near { birth, state, arrived: Some((arrived, target)), adopts: false, page: None, until: None }
     }
 
     /// For a document whose text is here.
     pub fn inline(birth: Birth, mut state: State, target: Target) -> Near {
         state.begin(&target);
         let arrived = birth.inline(&target);
-        Near { birth, state, arrived: Some((arrived, target)), page: None, until: None }
+        Near { birth, state, arrived: Some((arrived, target)), adopts: false, page: None, until: None }
+    }
+
+    /// For an empty document that script of the one around it has filled. It was
+    /// loaded, and has the policies `page`.
+    pub fn adopt(birth: Birth, target: Target, page: Arc<PageSecurity>) -> Near {
+        let mut state = State { loads: 1, ..State::default() };
+        state.begin(&target);
+        let mut arrived = birth.inline(&target);
+        arrived.confine(&page);
+        birth.mail.set_near(true);
+        birth.mail.set_status(Status { loads: 1, busy: true, ..Status::default() });
+        Near { birth, state, arrived: Some((arrived, target)), adopts: true, page: None, until: None }
     }
 
     /// When [`step`](Self::step) has something to do.
@@ -171,7 +185,10 @@ impl Near {
     pub fn step(mut self, js: &Js) -> Result<Near, Leave> {
         if let Some((arrived, target)) = self.arrived.take() {
             self.state.size = self.birth.mail.await_size(Instant::now()).or(self.state.size);
-            self.page = self.birth.open(arrived, target, &self.state, Some(js));
+            self.page = self.birth.open(arrived, target, &self.state, Some((js, self.adopts)));
+            if let Some(page) = self.page.as_mut().filter(|_| self.adopts) {
+                page.loaded = Some(Instant::now());
+            }
         }
         let Some(page) = &mut self.page else {
             self.birth.mail.clear();
@@ -289,7 +306,7 @@ impl Birth {
     }
 
     /// Begins to show a document, in an engine of its own or as a guest.
-    fn open(&self, mut arrived: Arrived, target: Target, state: &State, host: Option<&Js>) -> Option<Page> {
+    fn open(&self, mut arrived: Arrived, target: Target, state: &State, host: Option<(&Js, bool)>) -> Option<Page> {
         if host.is_some() && !self.around.takes(arrived.security().origin()) {
             return None;
         }
@@ -300,7 +317,7 @@ impl Birth {
         }
         let fragment = target.to.url.split_once('#').map(|(_, f)| f.to_owned());
         let mut session = match host {
-            Some(js) => PageSession::open_guest(arrived, fragment.as_deref(), state.visible, js)?,
+            Some((js, adopts)) => PageSession::open_guest(arrived, fragment.as_deref(), state.visible, js, adopts)?,
             None => PageSession::open_whole(arrived, fragment.as_deref(), state.visible, &mail.cancel)?,
         };
         let poke = mail.clone();

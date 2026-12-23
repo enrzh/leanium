@@ -34,10 +34,12 @@ use lean_js::{
 use super::blank::{self, blank};
 use super::group::{Group, Letter, Spot, TOP};
 use super::{Asker, Lead, Step, Whom};
+use crate::canvas::SharedCanvases;
 use crate::clock::Clock;
 use crate::engine::Js;
 use crate::script_host::Services;
-use crate::security::ReferrerPolicy;
+use crate::session::files::Lent;
+use crate::security::{PageSecurity, ReferrerPolicy};
 use crate::session::{js_string, random_name, resolve_link, Navigation};
 
 /// Empty frames that are made before script asks for them. They show in
@@ -61,6 +63,21 @@ pub(crate) struct Desk {
     /// Documents whose script has asked for the window of an empty frame, which
     /// may not be among the speakers yet.
     opened: Vec<Weak<RefCell<Services>>>,
+    /// The files that the user has chosen in the documents of the engine.
+    pub lent: Lent,
+    /// What was submitted and put into file controls in documents before they
+    /// had a session.
+    pub left: BTreeMap<u32, blank::Left>,
+    /// The empty documents that may be filled.
+    waiting: Vec<Waiting>,
+}
+
+/// A document that waits for something in it.
+struct Waiting {
+    whom: Whom,
+    host: Weak<RefCell<Box<dyn JsHost>>>,
+    /// Ends with the host.
+    legacy: Weak<RefCell<blank::Legacy>>,
 }
 
 /// A document whose script may lead others elsewhere.
@@ -72,6 +89,17 @@ struct Speaker {
 }
 
 impl Desk {
+    pub(super) fn note_blank(&mut self, whom: Whom, host: &Rc<RefCell<Box<dyn JsHost>>>, legacy: &Rc<RefCell<blank::Legacy>>) {
+        self.waiting.retain(|w| w.host.strong_count() > 0);
+        self.waiting.push(Waiting { whom, host: Rc::downgrade(host), legacy: Rc::downgrade(legacy) });
+    }
+
+    /// The empty document of a frame, by its number or its element.
+    fn find_blank(&self, me: u32, id: u32, element: NodeId) -> Option<&Waiting> {
+        let is_it = |w: &&Waiting| w.host.strong_count() > 0 && (w.whom == Whom::Window(id) || w.whom == Whom::Within(me, element));
+        self.waiting.iter().rev().find(is_it)
+    }
+
     /// The script in a frame is that of a document.
     pub fn speak(&mut self, frame: FrameId, services: &Rc<RefCell<Services>>) {
         self.speakers.insert(frame, Speaker { services: Rc::downgrade(services), own: true });
@@ -227,6 +255,15 @@ impl JsHost for StandIn {
     }
 }
 
+/// Whether there is more in a document than in an empty one.
+fn is_filled(doc: &Document) -> bool {
+    let is_bare = |n: &NodeId| doc.is_element(*n) && doc.attrs(*n).next().is_none();
+    let known = [a::HTML, a::HEAD, a::BODY];
+    doc.descendants(doc.root()).any(|n| {
+        (doc.is_element(n) || doc.text(n).is_some()) && !(is_bare(&n) && doc.tag(n).is_some_and(|t| known.contains(&t)))
+    })
+}
+
 fn empty() -> Document {
     lean_dom::parse_html(b"", None)
 }
@@ -366,6 +403,55 @@ impl Windows {
         };
         let frame = frame.map_err(|e| e.to_string())?;
         let origin = self.group.origin(id);
+        self.known.insert(id, Known { frame, parent, element, name, origin, stirs: true, hollow: false });
+        self.desk.borrow_mut().reals.insert(id);
+        self.version = None;
+        Ok(frame)
+    }
+
+    /// The policies of the empty document in an element of the document `me`, if
+    /// script has put something into it.
+    pub fn filled(&self, js: &mut JsRuntime, parent: FrameId, me: u32, id: u32, element: NodeId) -> Option<Arc<PageSecurity>> {
+        let legacy = self.desk.borrow().find_blank(me, id, element)?.legacy.upgrade()?;
+        let page = legacy.borrow().page.clone();
+        let frame = js.frame_of(parent, element)?;
+        js.in_frame(frame, |js| js.with_document(is_filled))?.then_some(page)
+    }
+
+    /// What script has drawn on in the empty document of a frame, before
+    /// [`adopt`](Self::adopt).
+    pub fn canvases(&self, id: u32) -> Option<SharedCanvases> {
+        let around = self.group.around(id)?;
+        let element = self.own.get(&around)?.iter().find(|o| o.1 == id)?.0;
+        let legacy = self.desk.borrow().find_blank(around, id, element)?.legacy.upgrade()?;
+        let canvases = legacy.borrow().canvases.clone();
+        canvases
+    }
+
+    /// Makes the empty document of a frame a real one, as it is: from now on
+    /// `host` answers for it. The forms that were submitted in it go to
+    /// [`Desk::left`].
+    ///
+    /// # Errors
+    ///
+    /// If there is no such document any more.
+    pub fn adopt(&mut self, js: &mut JsRuntime, id: u32, host: Box<dyn JsHost>) -> Result<FrameId, String> {
+        let gone = || "the frame is gone".to_owned();
+        let around = self.group.around(id).filter(|a| *a != id && self.is_real(*a)).ok_or_else(gone)?;
+        let parent = if around == self.me { self.home() } else { self.known.get(&around).map(|k| k.frame) };
+        let parent = parent.ok_or_else(gone)?;
+        let element = self.own.get(&around).and_then(|own| own.iter().find(|o| o.1 == id)).ok_or_else(gone)?.0;
+        let frame = js.frame_of(parent, element).ok_or_else(gone)?;
+        let place = self.desk.borrow().find_blank(around, id, element).and_then(|w| {
+            let left = std::mem::take(&mut w.legacy.upgrade()?.borrow_mut().left);
+            Some((w.host.upgrade()?, left))
+        });
+        let (place, left) = place.ok_or_else(gone)?;
+        self.desk.borrow_mut().left.insert(id, left);
+        // The old one may hold what is borrowed here.
+        let old = place.replace(host);
+        drop(old);
+        let (name, origin) = (self.group.name(id), self.group.origin(id));
         self.known.insert(id, Known { frame, parent, element, name, origin, stirs: true, hollow: false });
         self.desk.borrow_mut().reals.insert(id);
         self.version = None;

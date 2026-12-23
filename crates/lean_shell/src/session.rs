@@ -25,6 +25,7 @@
 
 mod driver;
 mod edit;
+pub(crate) mod files;
 pub(crate) mod forms;
 mod frames;
 mod freeze;
@@ -54,6 +55,7 @@ use lean_style::{Damage, Display, ElementStates, FontFace, StyleChange, StyleCon
 
 pub(crate) use driver::drive;
 pub use edit::{Motion, TextEdit};
+pub use files::PickedFile;
 pub use forms::FormBody;
 pub use freeze::{FormValue, Hold};
 pub use input::{MouseKind, Overlay, Popup};
@@ -67,7 +69,7 @@ use crate::feed::Edits;
 use crate::engine::Js;
 use crate::frames::{end_guests, Inline, Launch, Seat};
 use crate::fonts;
-use crate::canvas;
+use crate::canvas::{self, SharedCanvases};
 use crate::images::{self, asset_fetcher, font_job, image_job, is_above, Asset, AssetFetcher, Body};
 use crate::incremental::{for_layout, Look, MANY_CHANGES};
 use crate::codestore::SiteCode;
@@ -560,6 +562,11 @@ impl Arrived {
         }
     }
 
+    /// It has these policies, whatever the element says by now.
+    pub(crate) fn confine(&mut self, page: &PageSecurity) {
+        self.security = page.clone();
+    }
+
     pub(crate) fn security(&self) -> &PageSecurity {
         &self.security
     }
@@ -980,7 +987,7 @@ impl<'a> PageSession<'a> {
         visible: bool,
         cancel: &Cancel,
     ) -> Option<PageSession<'a>> {
-        let mut s = Self::make(arrived, fragment, fonts, visible, cancel)?;
+        let mut s = Self::make(arrived, fragment, fonts, visible, cancel, None)?;
         s.open_now(cancel).then_some(s)
     }
 
@@ -991,6 +998,7 @@ impl<'a> PageSession<'a> {
         fonts: Option<FontContext>,
         visible: bool,
         cancel: &Cancel,
+        drawn: Option<SharedCanvases>,
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
         let Arrived { url, body, security, options, client, errors, seat, referrer, .. } = arrived;
@@ -1014,6 +1022,9 @@ impl<'a> PageSession<'a> {
         let third = security.is_third_party();
         let page = ScriptContext { security: security.clone(), cookies };
         let mut services = Services::new(page, opts.image_decoded_budget);
+        if let Some(drawn) = drawn {
+            services.canvases = drawn;
+        }
         services.group = if third { seat.group.strangers.clone() } else { options.group.clone() };
         services.code = SiteCode::open(client.profile(), security.origin()).filter(|_| !third);
         services.profile = Some(client.profile().clone());
@@ -1162,16 +1173,26 @@ impl<'a> PageSession<'a> {
 
     /// For a frame with an engine of its own, as [`open`](Self::open).
     pub(crate) fn open_whole(mut arrived: Arrived, fragment: Option<&str>, visible: bool, cancel: &Cancel) -> Option<PageSession<'static>> {
-        let mut s = PageSession::make(&mut arrived, fragment, None, visible, cancel)?.free();
+        let mut s = PageSession::make(&mut arrived, fragment, None, visible, cancel, None)?.free();
         s.open_now(cancel).then_some(s)
     }
 
     /// For a frame in the engine of the document around it, `around`. Does not
     /// wait for anything: all comes with [`run`](Self::run) and
-    /// [`refresh`](Self::refresh).
-    pub(crate) fn open_guest(mut arrived: Arrived, fragment: Option<&str>, visible: bool, around: &Js) -> Option<PageSession<'static>> {
-        let mut s = PageSession::make(&mut arrived, fragment, None, visible, &Cancel::default())?.free();
-        s.go_live_in(Some(around));
+    /// [`refresh`](Self::refresh). `adopts` says that the document is there
+    /// already, and complete.
+    pub(crate) fn open_guest(mut arrived: Arrived, fragment: Option<&str>, visible: bool, around: &Js, adopts: bool) -> Option<PageSession<'static>> {
+        let drawn = if adopts { around.windows().borrow().canvases(arrived.seat.me) } else { None };
+        // The session hears of all nodes that were ever gone from the document,
+        // but others may have their names by now.
+        let showed = drawn.as_ref().map(|c| c.borrow().nodes());
+        let mut s = PageSession::make(&mut arrived, fragment, None, visible, &Cancel::default(), drawn)?.free();
+        if adopts {
+            // There is nothing to parse.
+            while s.advance(Duration::ZERO).is_some_and(|a| a != Advance::Done) {}
+            s.view.borrow_mut().opened = true;
+        }
+        s.go_live_in(Some(around), adopts);
         if s.no_engine {
             return None;
         }
@@ -1180,8 +1201,22 @@ impl<'a> PageSession<'a> {
         s.pending.layout = true;
         s.pending.images = true;
         s.run(Instant::now());
+        if let Some(showed) = showed {
+            s.engine.doc(|doc| s.services.borrow().canvases.borrow_mut().show_again(doc, showed));
+        }
         s.autofocus();
         s.refresh();
+        let left = {
+            let frames = &s.services.borrow().frames;
+            let left = frames.desk.borrow_mut().left.remove(&frames.seat.me);
+            left
+        };
+        if let (Some(mut left), Engine::Live(l)) = (left, &s.engine) {
+            l.js().with_view(|view| left.tidy(view));
+            s.tidy_files();
+            s.services.borrow_mut().files.inherit(left.files);
+            left.forms.into_iter().for_each(|(form, by)| s.submit(form, by));
+        }
         Some(s)
     }
 
@@ -1301,11 +1336,11 @@ impl<'a> PageSession<'a> {
 
     /// Starts a script engine around the document.
     fn go_live(&mut self) {
-        self.go_live_in(None);
+        self.go_live_in(None, false);
     }
 
     /// The same, in the engine of the document around it if there is one.
-    fn go_live_in(&mut self, around: Option<&Js>) {
+    fn go_live_in(&mut self, around: Option<&Js>, adopts: bool) {
         self.absorb_edits();
         let Some(loading) = self.loading.take() else { return };
         let document = match &mut self.engine {
@@ -1339,6 +1374,7 @@ impl<'a> PageSession<'a> {
             clock,
             host,
             around: around_js,
+            adopts,
             hooks,
         };
         let mut live = match Live::new(input) {
@@ -1362,7 +1398,9 @@ impl<'a> PageSession<'a> {
         live.js().with_document(|d| before.put_tree(d, d.root()));
         self.known.extend(before.handlers.drain());
         self.before = Some(before);
-        live.begin_document();
+        if !adopts {
+            live.begin_document();
+        }
         self.engine = Engine::Live(live);
         self.restate();
         self.update_listens();
@@ -2168,6 +2206,14 @@ impl<'a> PageSession<'a> {
         }
     }
 
+    /// Drops the files of controls that are gone.
+    fn tidy_files(&self) {
+        let files = &mut self.services.borrow_mut().files;
+        if let Engine::Live(l) = &self.engine {
+            l.js().with_view(|view| files.tidy(view));
+        }
+    }
+
     /// Turns what `lean_js` recorded into what `lean_style` wants to know.
     fn absorb(&mut self, m: Mutations) {
         if let Engine::Live(l) = &mut self.engine {
@@ -2206,6 +2252,9 @@ impl<'a> PageSession<'a> {
         }
         if m.records.is_empty() {
             return;
+        }
+        if !self.services.borrow().files.is_empty() {
+            self.tidy_files();
         }
         let p = &mut self.pending;
         let mut fresh = Before::default();

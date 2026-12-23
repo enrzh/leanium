@@ -34,6 +34,7 @@ mod child;
 mod group;
 mod lead;
 mod mail;
+mod relay;
 pub(crate) mod windows;
 
 use std::cell::RefCell;
@@ -134,6 +135,8 @@ struct Frame {
     size: Option<Viewport>,
     shown: bool,
     status: Status,
+    /// No session for what script writes into its empty document.
+    refused: bool,
 }
 
 impl Frame {
@@ -168,6 +171,10 @@ pub(crate) struct Frames {
     hosts: Arc<AtomicBool>,
     /// Guests whose frame is gone. They still have to end.
     dying: Vec<Near>,
+    /// Elements whose empty document was told of already.
+    told: Vec<NodeId>,
+    /// The task after which the empty documents were looked at.
+    looked: Option<u64>,
 }
 
 impl Drop for Frames {
@@ -239,6 +246,7 @@ impl Frames {
         let changed = self.follow_known(doc, base, page, canvases);
         self.blobs.clear();
         self.set.clear();
+        self.told.clear();
         changed
     }
 
@@ -299,6 +307,7 @@ impl Frames {
                         size: None,
                         shown: false,
                         status: Status::default(),
+                        refused: false,
                     });
                 }
             }
@@ -326,7 +335,11 @@ impl Frames {
                         group.empty(self.list[index].id);
                     }
                     self.list[index].waiting = None;
-                    self.loads.push(node);
+                    if let Some(i) = self.told.iter().position(|t| *t == node) {
+                        self.told.swap_remove(i);
+                    } else {
+                        self.loads.push(node);
+                    }
                 }
             }
         }
@@ -393,12 +406,12 @@ impl Frames {
                 f.status.busy = true;
                 mail.order(Order::Go(Box::new(target)));
             }
-            None => self.start(index, target),
+            None => self.start(index, target, None),
         }
     }
 
     /// Starts the thread of a frame, unless the page has enough of them.
-    fn start(&mut self, index: usize, target: Target) {
+    fn start(&mut self, index: usize, target: Target, adopts: Option<Arc<PageSecurity>>) {
         let Some(launch) = &self.launch else { return };
         let group = &self.seat.group;
         let (frames, bytes) = group.weight();
@@ -411,6 +424,10 @@ impl Frames {
         let f = &mut self.list[index];
         if let Some(why) = limit {
             target.embedding.warn(&target.to.url, why);
+            f.refused = true;
+            if adopts.is_some() {
+                return;
+            }
             self.loads.push(f.node);
             return;
         }
@@ -437,6 +454,11 @@ impl Frames {
         };
         f.status = mail.status();
         f.mail = Some(mail);
+        if let Some(page) = adopts {
+            f.near = Some(Box::new(Near::adopt(birth, target, page)));
+            f.status = f.mail.as_ref().map(|m| m.status()).unwrap_or_default();
+            return;
+        }
         self.show(index, birth, State::default(), target);
     }
 
@@ -469,6 +491,36 @@ impl Frames {
     }
 
     // ----- guests -----
+
+    /// The runtime has fired `load` at a new element with an empty document.
+    /// Returns whether it may do so.
+    pub fn tell_empty(&mut self, node: NodeId) -> bool {
+        let may = self.launch.is_some() && self.list.iter().all(|f| f.node != node);
+        if may {
+            self.told.push(node);
+        }
+        may
+    }
+
+    /// The frames without a document of their own that script may have filled
+    /// since `ran`.
+    fn unlooked(&mut self, ran: u64) -> Vec<(NodeId, u32)> {
+        if self.looked.replace(ran) == Some(ran) {
+            return Vec::new();
+        }
+        let is_empty = |f: &&Frame| f.mail.is_none() && f.waiting.is_none() && !f.refused;
+        self.list.iter().filter(is_empty).map(|f| (f.node, f.id)).collect()
+    }
+
+    /// Gives the empty document of a frame a session of its own, as script has
+    /// put something into it. It stays as it is, with the policies `page` that
+    /// it has.
+    fn adopt(&mut self, doc: &Document, node: NodeId, page: Arc<PageSecurity>, around: &PageSecurity) {
+        let Some(index) = self.list.iter().position(|f| f.node == node && f.mail.is_none()) else { return };
+        let to = Navigation { initiator: Some(around.as_initiator()), ..Navigation::to("about:blank") };
+        let target = Target { to, inline: None, step: Step::New, embedding: self.embedding(doc, node, around) };
+        self.start(index, target, Some(page));
+    }
 
     /// When a guest has something to do.
     pub fn due(&self, now: Instant) -> Option<Instant> {
@@ -752,8 +804,27 @@ impl Frames {
     }
 }
 
+/// Gives those empty documents in a document a session that script has filled,
+/// by `document.write` or otherwise. `js` is the document around them.
+pub(crate) fn adopt_filled(services: &RefCell<Services>, js: &Js) {
+    let empty = services.borrow_mut().frames.unlooked(js.ran());
+    if empty.is_empty() {
+        return;
+    }
+    let me = services.borrow().frames.seat.me;
+    for (node, id) in empty {
+        let Some(page) = js.page(|rt| js.windows().borrow().filled(rt, js.frame(), me, id, node)) else { continue };
+        js.with_document(|doc| {
+            let services = &mut *services.borrow_mut();
+            let around = services.page.security.clone();
+            services.frames.adopt(doc, node, page, &around);
+        });
+    }
+}
+
 /// Has the guests of a document do what is due. `js` is that document.
 pub(crate) fn step_guests(services: &RefCell<Services>, js: &Js, now: Instant) {
+    adopt_filled(services, js);
     end_guests(services, false);
     let due = services.borrow_mut().frames.take_due(now);
     // Their scripts may ask for anything of this document.

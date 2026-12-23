@@ -53,6 +53,9 @@ impl PageSession<'_> {
         if let Engine::Live(l) = &mut self.engine {
             l.sync_windows();
         }
+        if let Engine::Live(l) = &self.engine {
+            crate::frames::adopt_filled(&self.services, l.js());
+        }
         if self.services.borrow().frames.is_empty() && !self.is_led_away() {
             return;
         }

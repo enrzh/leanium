@@ -148,6 +148,8 @@ priv fn Site.load(s: Site, t: Test, url: str, png: Option<str>) -> (ltools.proc.
         "--timeout", "${(limit + 2.0).to_u64()}", "--js-budget-ms", "${(limit * 1000.0).to_u64() + 1000}"]
     // --test-input goes with none of --full-page, --stats and --profile, which are not used here
     if t.input && png.is_none() { argv.push("--test-input") }
+    // a harness test ends when it says so, not when the page is at rest
+    if png.is_none() { argv.push("--until-console"); argv.push("@wpt [\"end\"") }
     if png is .Some(p) {
         argv.push("--screenshot")
         argv.push(p.clone())

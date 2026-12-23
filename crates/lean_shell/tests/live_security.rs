@@ -868,14 +868,52 @@ fn opened_documents_keep_their_limits() {
         assert_eq!(p.eval("told.join('; ')"), format!("{here}; free; {here}; SecurityError; free; {here}"));
         let asked = w.outside.take();
         let of = |path: &str| asked.iter().filter(|r| r.url == format!("http://a.test{path}")).collect::<Vec<_>>();
-        // An empty frame without a session does neither.
-        assert_eq!((of("/pic").len(), asked.len()), (2, 2), "{asked:?}");
+        // The policy of the first forbids forms, and so does the sandbox.
+        assert_eq!((of("/pic").len(), of("/form?").len(), asked.len()), (3, 1, 4), "{asked:?}");
         assert!(of("/pic").iter().all(|r| r.header("referer") == "http://a.test/"), "{asked:?}");
         assert!(!p.updates.iter().any(|u| matches!(u, Update::Navigate { new_tab: true, .. })));
         // One without an origin can open itself, and nothing else.
         p.eval("heard.length = 0; shut.contentWindow.postMessage(1, '*'); 0");
         p.until("heard.length", "2");
         assert_eq!(p.eval("heard.join('; ') + mark.textContent"), "null nullhttp://a.test/; null SecurityErrormark");
+    });
+}
+
+/// An empty frame that script fills has the policies of the page and the sandbox
+/// that it began with, also once it has a session.
+#[test]
+fn filled_frames_keep_their_limits() {
+    let policy = "content-security-policy: script-src 'nonce-n'; img-src http://a.test; form-action 'none'\nreferrer-policy: origin";
+    let w = framing(policy, "<iframe id=box sandbox=allow-same-origin></iframe><iframe id=free></iframe><script nonce=n>0</script>", |_| html("", ""));
+    let fill = "var told = []; for (const f of [box, free]) { const d = f.contentDocument; d.body.innerHTML = '<img src=/pic?' + f.id + '><img src=http://b.test/pic onerror=top.told.push(\"handler\")><form action=/form></form><div style=color:red>';
+        for (const nonce of ['', 'n']) { const s = d.createElement('script'); s.nonce = nonce; s.src = '/s.js?' + f.id + nonce; d.body.append(s) } d.forms[0].submit(); f.removeAttribute('sandbox') } 0";
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("document.readyState", "complete");
+        w.outside.take();
+        p.eval(fill);
+        p.linger();
+        assert_eq!(p.eval("told.join() + box.contentDocument.URL + free.contentDocument.URL"), "about:blankabout:blank");
+        let mut asked: Vec<_> = w.outside.take().into_iter().map(|r| (r.url.clone(), r.header("referer").to_owned())).collect();
+        asked.sort();
+        let from = |url: &str| (url.to_owned(), "http://a.test/".to_owned());
+        assert_eq!(asked, ["http://a.test/pic?box", "http://a.test/pic?free", "http://a.test/s.js?freen"].map(from));
+    });
+}
+
+/// A policy that script has written into an empty frame binds its session.
+#[test]
+fn filled_frames_keep_a_policy_of_their_own() {
+    let w = framing("", "<iframe id=one></iframe><iframe id=two></iframe>", |_| html("", ""));
+    visit(&w.client, &Navigation::to("http://a.test/"), |p| {
+        p.until("document.readyState", "complete");
+        w.outside.take();
+        p.eval("var policy = `<meta http-equiv=content-security-policy content=\"img-src 'none'\">`;
+            one.contentDocument.write(policy + '<img src=/one>'); one.contentDocument.close();
+            two.contentDocument.head.innerHTML = policy; two.contentDocument.body.innerHTML = '<p>p'; 0");
+        p.linger();
+        p.eval("for (const f of [one, two]) f.contentDocument.body.append(Object.assign(f.contentDocument.createElement('img'), { src: '/late' })); 0");
+        p.linger();
+        assert_eq!(w.outside.urls(), Vec::<String>::new());
     });
 }
 
