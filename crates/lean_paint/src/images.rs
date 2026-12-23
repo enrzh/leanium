@@ -93,6 +93,9 @@ pub(crate) trait Images {
     fn pixels(&self, id: ImageId, min: (f32, f32)) -> Option<Arc<Pixels>>;
     /// A drawing of an SVG document.
     fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>>;
+    /// The cache for the images of a nested list, and where to note those
+    /// that are left out for now.
+    fn shared(&self) -> (&DecodedImages, Option<&RefCell<Vec<Undecoded>>>);
 }
 
 /// What an image is made from. Cheap to clone and usable from any thread.
@@ -305,6 +308,8 @@ struct Inline {
 /// another thread, hand it [`RasterAssets`](crate::RasterAssets).
 pub struct ImageStore {
     inner: RefCell<Inner>,
+    /// For nested lists, whose images are in other stores.
+    nested: DecodedImages,
 }
 
 impl Default for ImageStore {
@@ -325,6 +330,7 @@ impl ImageStore {
                 decodes: Decodes::new(decoded_budget),
                 inline: Inline::default(),
             }),
+            nested: DecodedImages::new(decoded_budget),
         }
     }
 
@@ -558,14 +564,15 @@ impl ImageStore {
     /// Drops least recently used decoded pixels until at most `keep` bytes
     /// remain (0 for all). Returns the bytes freed.
     pub fn trim_decoded(&self, keep: usize) -> usize {
-        self.inner.borrow_mut().decodes.trim(keep)
+        let freed = self.inner.borrow_mut().decodes.trim(keep);
+        freed + self.nested.trim(keep.saturating_sub(self.inner.borrow().decodes.bytes()))
     }
 
     /// Bytes held, by category.
     pub fn memory_usage(&self) -> ImageMemory {
         let inner = self.inner.borrow();
         ImageMemory {
-            decoded_bytes: inner.decodes.bytes(),
+            decoded_bytes: inner.decodes.bytes() + self.nested.bytes(),
             ..inner.memory
         }
     }
@@ -613,6 +620,9 @@ impl Images for ImageStore {
     }
     fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>> {
         self.form(id, |_| Form::Drawing(request))
+    }
+    fn shared(&self) -> (&DecodedImages, Option<&RefCell<Vec<Undecoded>>>) {
+        (&self.nested, None)
     }
 }
 

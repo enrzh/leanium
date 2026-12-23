@@ -8,7 +8,7 @@
 use crate::display_list::DisplayList;
 use crate::fonts::{FontContext, FontId, SharedFont};
 use crate::geometry::{Color, DeviceRect};
-use crate::glyphs::{GlyphCache, SharedFonts};
+use crate::glyphs::{Fonts, GlyphCache, SharedFonts};
 use crate::images::{DecodedImages, Entry, ImageId, ImageStore, Images, Pixels, Undecoded};
 use crate::raster::{paint, RenderError};
 use crate::svg::Request;
@@ -95,6 +95,33 @@ impl RasterAssets {
             images: image_snapshot,
         }
     }
+
+    /// Whether no id means another face or image in `other`.
+    pub(crate) fn agrees(&self, other: &Self) -> bool {
+        let fonts = Arc::ptr_eq(&self.fonts.0, &other.fonts.0) || {
+            let same = |f: &(FontId, SharedFont)| other.fonts.get(f.0).is_none_or(|o| o.face == f.1.face);
+            self.fonts.0.iter().all(same)
+        };
+        fonts && (Arc::ptr_eq(&self.images, &other.images) || {
+            let find = |id: ImageId| other.images.iter().find(|o| o.0 == id);
+            self.images.iter().all(|i| find(i.0).is_none_or(|o| o.1.serial() == i.1.serial()))
+        })
+    }
+
+    /// Calls `f` with these fonts and images, and the caches of others.
+    pub(crate) fn with(&self, fonts: &dyn Fonts, images: &dyn Images, f: &mut dyn FnMut(&dyn Fonts, &dyn Images)) {
+        let (decoded, missing) = images.shared();
+        let fonts = SharedFonts {
+            fonts: &self.fonts,
+            glyphs: fonts.cache(),
+        };
+        let images = SharedImages {
+            entries: &self.images,
+            decoded,
+            missing,
+        };
+        f(&fonts, &images);
+    }
 }
 
 /// The images of a snapshot with the cache of the raster threads.
@@ -102,7 +129,7 @@ struct SharedImages<'a> {
     entries: &'a [(ImageId, Entry)],
     decoded: &'a DecodedImages,
     /// Large images that were left out, if they may be.
-    missing: Option<RefCell<Vec<Undecoded>>>,
+    missing: Option<&'a RefCell<Vec<Undecoded>>>,
 }
 
 impl SharedImages<'_> {
@@ -124,7 +151,7 @@ impl Images for SharedImages<'_> {
     }
     fn pixels(&self, id: ImageId, min: (f32, f32)) -> Option<Arc<Pixels>> {
         let entry = self.entry(id)?;
-        if let Some(missing) = &self.missing {
+        if let Some(missing) = self.missing {
             if let Some(image) = self.decoded.slow(entry, min) {
                 let mut missing = missing.borrow_mut();
                 if !missing.contains(&image) {
@@ -137,6 +164,9 @@ impl Images for SharedImages<'_> {
     }
     fn drawing(&self, id: ImageId, request: Request) -> Option<Arc<Pixels>> {
         self.decoded.drawing(self.entry(id)?, request)
+    }
+    fn shared(&self) -> (&DecodedImages, Option<&RefCell<Vec<Undecoded>>>) {
+        (self.decoded, self.missing)
     }
 }
 
@@ -200,14 +230,14 @@ impl Rasterizer {
         let images = SharedImages {
             entries: &assets.images,
             decoded: &self.images,
-            missing,
+            missing: missing.as_ref(),
         };
         let fonts = SharedFonts {
             fonts: &assets.fonts,
             glyphs: &self.glyphs,
         };
         let painted = paint(list, &images, &fonts, scale, background, region)?;
-        Ok((painted, images.missing.map(RefCell::into_inner).unwrap_or_default()))
+        Ok((painted, missing.map(RefCell::into_inner).unwrap_or_default()))
     }
 
     /// Bytes in the glyph cache.

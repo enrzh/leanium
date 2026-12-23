@@ -132,6 +132,7 @@ const MASK: u8 = 18;
 const FILTER: u8 = 19;
 const BACKDROP: u8 = 20;
 const PATH_CLIP: u8 = 21;
+const LIST: u8 = 22;
 const KIND: u8 = 0x1f;
 /// The box is in the short form.
 const SHORT: u8 = 0x20;
@@ -368,7 +369,7 @@ pub(crate) struct Chunk {
     pub end: u32,
     /// How many of them draw something.
     pub draws: u16,
-    /// Whether images are among them.
+    /// Whether images or nested lists are among them.
     pub images: bool,
     /// Left and top edge, and minus right and bottom edge, of what they can
     /// touch. Without draws it is inside out.
@@ -613,6 +614,7 @@ impl Stream {
             Command::PushMask(i) => (MASK, i),
             Command::PushFilter(i) => (FILTER, i),
             Command::Backdrop(i) => (BACKDROP, i),
+            Command::List(i) => (LIST, i),
             // Those with a function of their own.
             Command::FillRect(..)
             | Command::FillRoundedRect(..)
@@ -626,6 +628,17 @@ impl Stream {
         let state = matches!(op, OPACITY | BLEND | TRANSFORM | MASK | FILTER | BACKDROP);
         if state {
             self.apart(place);
+        }
+    }
+
+    /// Makes the image drawn at `place` a nested list. Both draw to the same
+    /// area and are as long, so the chunks stay right.
+    pub fn image_to_list(&mut self, place: u32, list: u32) {
+        let place = place as usize;
+        if let Some([op, index @ ..]) = self.bytes.get_mut(place..place + 5) {
+            debug_assert!(*op & KIND == IMAGE);
+            *op = LIST;
+            index.copy_from_slice(&list.to_le_bytes());
         }
     }
 
@@ -1114,6 +1127,7 @@ impl Iterator for Commands<'_> {
             MASK => Command::PushMask(r.u32()),
             FILTER => Command::PushFilter(r.u32()),
             PATH_CLIP => Command::PushClipPath(r.u32()),
+            LIST => Command::List(r.u32()),
             _ => Command::Backdrop(r.u32()),
         })
     }

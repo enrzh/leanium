@@ -12,6 +12,7 @@ use crate::effects::{BlendMode, Filter};
 use crate::fonts::FontId;
 use crate::geometry::{Affine, Color, CornerRadii, DeviceRect, Point, Rect};
 use crate::images::ImageId;
+use crate::nested::{around, NestedList};
 use crate::pack::{intern, intern_border, KnownStyles, BorderStyle, Chunk, Commands, Glyphs, NewRun, Stream, TextStyle};
 use crate::shape::ShapedRun;
 use lean_mem::PageVec;
@@ -69,6 +70,8 @@ pub enum Command {
     PushBlend(BlendMode),
     /// Filters what is there already; entry `.0` of [`DisplayList::backdrops`].
     Backdrop(u32),
+    /// Draws entry `.0` of [`DisplayList::nested_lists`].
+    List(u32),
 }
 
 /// A filter for what is below a box (CSS `backdrop-filter`).
@@ -455,6 +458,9 @@ pub struct DisplayList {
     filters: PageVec<(u32, u32)>,
     filter_steps: PageVec<Filter>,
     clip_paths: Vec<Arc<ClipPath>>,
+    nested: Vec<NestedList>,
+    /// A nested list has backdrops.
+    nested_backdrops: bool,
     /// Made by the accessors that need it.
     unpacked: OnceLock<Box<Unpacked>>,
 }
@@ -868,7 +874,7 @@ impl DisplayList {
 
     /// The stream, for adding a command.
     #[inline]
-    fn stream_mut(&mut self) -> &mut Stream {
+    pub(crate) fn stream_mut(&mut self) -> &mut Stream {
         if self.unpacked.get().is_some() {
             self.unpacked = OnceLock::new();
         }
@@ -1066,6 +1072,24 @@ impl DisplayList {
         &self.clip_paths
     }
 
+    /// Side table for [`Command::List`].
+    pub fn nested_lists(&self) -> &[NestedList] {
+        &self.nested
+    }
+
+    pub(crate) fn add_nested(&mut self, nested: NestedList) -> u32 {
+        self.groups |= nested.list.groups;
+        self.nested_backdrops |= nested.list.has_backdrops();
+        self.nested.push(nested);
+        self.nested.len() as u32 - 1
+    }
+
+    /// Whether anything is filtered that was painted before, here or in a
+    /// nested list.
+    pub(crate) fn has_backdrops(&self) -> bool {
+        !self.backdrops.is_empty() || self.nested_backdrops
+    }
+
     /// Side table for [`Command::Backdrop`].
     pub fn backdrops(&self) -> &[Backdrop] {
         &self.backdrops
@@ -1117,9 +1141,10 @@ impl DisplayList {
         self.filters.shrink_to_fit();
         self.filter_steps.shrink_to_fit();
         self.clip_paths.shrink_to_fit();
+        self.nested.shrink_to_fit();
     }
 
-    /// Bytes held by the list.
+    /// Bytes held by the list, without those of nested lists.
     pub fn memory_usage(&self) -> usize {
         let unpacked = self.unpacked.get().map_or(0, |u| {
             size_of_val(&*u.commands)
@@ -1147,6 +1172,7 @@ impl DisplayList {
             + self.filters.bytes()
             + self.filter_steps.bytes()
             + self.clip_paths.capacity() * size_of::<Arc<ClipPath>>()
+            + self.nested.capacity() * size_of::<NestedList>()
             + self.clip_paths.iter().map(|p| p.memory()).sum::<usize>()
     }
 
@@ -1156,22 +1182,39 @@ impl DisplayList {
     ///
     /// Compares the commands at the start and at the end and takes the bounds
     /// of what is left in between, so it needs one pass over both lists.
+    /// Nested lists in the same place are compared in the same way, and only
+    /// what differs in them counts.
     pub fn changed_area(&self, other: &Self) -> Option<Rect> {
         let same = |(x, y): (&Command, &Command)| self.same_command(x, other, y);
         let mut ts = Affine::IDENTITY;
         let mut stack = Vec::new();
+        let mut area: Option<Rect> = None;
+        // Adds what differs in a nested list.
+        let look = |x: &Command, y: &Command, ts: &Affine, area: &mut Option<Rect>| {
+            let (Command::List(i), Command::List(j)) = (x, y) else {
+                return;
+            };
+            let pair = self.nested.get(*i as usize).zip(other.nested.get(*j as usize));
+            if let Some(r) = pair.and_then(|(s, t)| s.changed_area(t)) {
+                *area = Some(around(*area, ts.map_rect(&r)));
+            }
+        };
+        let reach = self.filter_reach().max(other.filter_reach());
+        let reached = |a: Rect| if reach > 0.0 { a.inflate(reach) } else { a };
         let (mut a, mut b) = (self.packed(), other.packed());
         let (a, b): (Vec<_>, Vec<_>) = loop {
             match (a.next(), b.next()) {
-                (None, None) => return None,
-                (Some(x), Some(y)) if same((&x, &y)) => self.follow(&x, &mut ts, &mut stack),
+                (None, None) => return area.map(reached),
+                (Some(x), Some(y)) if same((&x, &y)) => {
+                    self.follow(&x, &mut ts, &mut stack);
+                    look(&x, &y, &ts, &mut area);
+                }
                 (x, y) => break (x.into_iter().chain(a).collect(), y.into_iter().chain(b).collect()),
             }
         };
         let tail = a.iter().rev().zip(b.iter().rev());
         let tail = tail.take_while(|p| same(*p)).count();
         let everything = Rect::new(-1e9, -1e9, 2e9, 2e9);
-        let mut area: Option<Rect> = None;
         for (list, middle) in [(self, &a[..a.len() - tail]), (other, &b[..b.len() - tail])] {
             // Open clips, groups and transforms.
             let mut open = [0i32; 3];
@@ -1203,21 +1246,21 @@ impl DisplayList {
                 if !(b.x + b.y + b.width + b.height).is_finite() {
                     return Some(everything);
                 }
-                area = Some(area.map_or(b, |a| {
-                    Rect::from_edges(
-                        a.x.min(b.x),
-                        a.y.min(b.y),
-                        a.right().max(b.right()),
-                        a.bottom().max(b.bottom()),
-                    )
-                }));
+                area = Some(around(area, b));
             }
             if open != [0; 3] {
                 return Some(everything);
             }
         }
-        let reach = self.filter_reach().max(other.filter_reach());
-        area.map(|a| if reach > 0.0 { a.inflate(reach) } else { a })
+        if !self.nested.is_empty() {
+            // What is in between has closed all that it opened.
+            let tail = a[a.len() - tail..].iter().zip(&b[b.len() - tail..]);
+            for (x, y) in tail {
+                self.follow(x, &mut ts, &mut stack);
+                look(x, y, &ts, &mut area);
+            }
+        }
+        area.map(reached)
     }
 
     /// Where a part of an image shows, in the coordinates of the list. `None`
@@ -1258,21 +1301,14 @@ impl DisplayList {
                 continue;
             };
             let r = ts.map_rect(&r);
-            area = Some(area.map_or(r, |a| {
-                Rect::from_edges(
-                    a.x.min(r.x),
-                    a.y.min(r.y),
-                    a.right().max(r.right()),
-                    a.bottom().max(r.bottom()),
-                )
-            }));
+            area = Some(around(area, r));
         }
         let reach = self.filter_reach();
         area.map(|a| if reach > 0.0 { a.inflate(reach) } else { a })
     }
 
     /// Applies transform commands to `ts`.
-    fn follow(&self, command: &Command, ts: &mut Affine, stack: &mut Vec<Affine>) {
+    pub(crate) fn follow(&self, command: &Command, ts: &mut Affine, stack: &mut Vec<Affine>) {
         match *command {
             Command::PushTransform(n) => {
                 stack.push(*ts);
@@ -1285,7 +1321,8 @@ impl DisplayList {
         }
     }
 
-    /// Whether two commands, each with what it refers to, are the same.
+    /// Whether two commands, each with what it refers to, are the same. For
+    /// nested lists only the place counts.
     fn same_command(&self, a: &Command, other: &Self, b: &Command) -> bool {
         fn entry<T: PartialEq>(x: &[T], i: u32, y: &[T], j: u32) -> bool {
             x.get(i as usize) == y.get(j as usize)
@@ -1363,6 +1400,10 @@ impl DisplayList {
                     _ => false,
                 }
             }
+            (Command::List(i), Command::List(j)) => {
+                let pair = self.nested.get(i as usize).zip(other.nested.get(j as usize));
+                pair.is_some_and(|(s, t)| s.same_place(t))
+            }
             // The rest refers to nothing.
             (
                 Command::FillRect(..)
@@ -1399,6 +1440,7 @@ impl DisplayList {
             Command::Gradient(i) => self.any_gradients.get(i as usize)?.area,
             Command::TiledImage(i) => self.tiled_images.get(i as usize)?.area,
             Command::Backdrop(i) => self.backdrops.get(i as usize)?.shape.rect,
+            Command::List(i) => self.nested.get(i as usize)?.clip,
             _ => return None,
         })
     }

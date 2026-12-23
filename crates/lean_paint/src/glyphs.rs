@@ -27,6 +27,8 @@ pub(crate) trait Fonts {
     fn face(&self, id: FontId) -> Option<SharedFont>;
     /// Metrics of a font at a size.
     fn font_metrics(&self, id: FontId, size_px: f32) -> FontMetrics;
+    /// The cache, for the fonts of a nested list.
+    fn cache(&self) -> &RefCell<GlyphCache>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,6 +166,10 @@ impl Fonts for FontContext {
     fn font_metrics(&self, id: FontId, size_px: f32) -> FontMetrics {
         self.metrics(id, size_px)
     }
+
+    fn cache(&self) -> &RefCell<GlyphCache> {
+        &self.glyphs
+    }
 }
 
 /// A snapshot with the glyph cache of the thread that paints.
@@ -193,6 +199,10 @@ impl Fonts for SharedFonts<'_> {
         font.map_or_else(FontMetrics::default, |f| {
             scaled_metrics(&f.font, clean_size(size_px))
         })
+    }
+
+    fn cache(&self) -> &RefCell<GlyphCache> {
+        self.glyphs
     }
 }
 

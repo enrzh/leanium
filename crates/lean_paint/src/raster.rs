@@ -20,6 +20,7 @@ use crate::fonts::FontContext;
 use crate::geometry::{div255, Affine, Color, CornerRadii, DeviceRect, IRect, Point, Rect};
 use crate::glyphs::{Fonts, GlyphImage, GlyphKey, QuickState, MAX_CACHED_PPEM, SUBPIXELS};
 use crate::images::{ImageId, ImageStore, Images, Pixels};
+use crate::nested::{NestedList, MAX_NESTED};
 use crate::pack::{Chunk, Commands, Glyphs};
 use crate::scan::{add_box, add_polygon, box_arcs, Arc, Outline, Rule, Scanner, SpanMask};
 use crate::shade::{Axis, GradientShade, ImageShade, Map, Period};
@@ -111,7 +112,8 @@ pub(crate) fn paint(
         r: region.x.saturating_add_unsigned(region.width),
         b: region.y.saturating_add_unsigned(region.height),
     };
-    let whole = with_backdrops(list, scale, rect);
+    let ts = Affine::scale(scale, scale);
+    let whole = with_backdrops(list, ts, rect, 0);
     let mut surface = Surface::new(whole).ok_or(RenderError::BadSize)?;
     if background.a > 0 {
         surface.pixmap.fill(background.to_skia());
@@ -123,17 +125,18 @@ pub(crate) fn paint(
         surface,
         clip: Clip::new(whole),
         clips: Vec::new(),
-        ts: Affine::scale(scale, scale),
+        ts,
         transforms: Vec::new(),
         layers: Vec::new(),
         alpha: 1.0,
         scanner: Scanner::default(),
-        needs: image_needs(list, images, scale),
+        needs: image_needs(list, images, ts),
         blurred: None,
+        depth: 0,
     };
     // Groups are as large as what is visible of them, so a tall picture is
     // painted in strips. Backdrops may need what is in other strips.
-    let strip = match list.has_groups() && list.backdrops().is_empty() && whole.height() > 2 * STRIP as u32 {
+    let strip = match list.has_groups() && !list.has_backdrops() && whole.height() > 2 * STRIP as u32 {
         true => STRIP,
         false => i32::MAX,
     };
@@ -148,7 +151,7 @@ pub(crate) fn paint(
         painter.clip = Clip::new(rows);
         painter.clips.clear();
         painter.transforms.clear();
-        painter.ts = Affine::scale(scale, scale);
+        painter.ts = ts;
         painter.run();
         top = bottom;
     }
@@ -226,19 +229,21 @@ struct Painter<'a> {
     needs: HashMap<ImageId, (f32, f32), QuickState>,
     /// The last shadow mask; lists of cards use the same one over and over.
     blurred: Option<(BlurKey, Rc<Blurred>)>,
+    /// How many lists this one is nested in.
+    depth: usize,
 }
 
 /// The region with what gets into it through blurred backdrops: boxes that
 /// go on outside of it need the pixels there.
-fn with_backdrops(list: &DisplayList, scale: f32, region: IRect) -> IRect {
+fn with_backdrops(list: &DisplayList, mut ts: Affine, region: IRect, depth: usize) -> IRect {
     let mut out = region;
-    if list.backdrops().is_empty() {
+    if !list.has_backdrops() || depth > MAX_NESTED {
         return out;
     }
-    let mut ts = Affine::scale(scale, scale);
+    let nested = !list.nested_lists().is_empty();
     let mut stack = Vec::new();
     let mut commands = Skipping::new(list, list.packed());
-    while let Some(command) = commands.next(|_| true) {
+    while let Some(command) = commands.next(|c| !(nested && c.images)) {
         match command {
             Command::PushTransform(n) => {
                 stack.push(ts);
@@ -247,6 +252,12 @@ fn with_backdrops(list: &DisplayList, scale: f32, region: IRect) -> IRect {
                 }
             }
             Command::PopTransform => ts = stack.pop().unwrap_or(ts),
+            Command::List(n) => {
+                if let Some(n) = list.nested_lists().get(n as usize) {
+                    let ts = ts.concat(&Affine::translate(n.origin.x, n.origin.y));
+                    out = out.union(&with_backdrops(&n.list, ts, region, depth + 1));
+                }
+            }
             Command::Backdrop(n) => {
                 let Some(b) = list.backdrops().get(n as usize) else {
                     continue;
@@ -272,13 +283,12 @@ fn with_backdrops(list: &DisplayList, scale: f32, region: IRect) -> IRect {
 fn image_needs(
     list: &DisplayList,
     images: &dyn Images,
-    scale: f32,
+    mut ts: Affine,
 ) -> HashMap<ImageId, (f32, f32), QuickState> {
     let mut needs: HashMap<ImageId, (f32, f32), QuickState> = HashMap::default();
     if list.images().is_empty() && list.tiled_images().is_empty() {
         return needs;
     }
-    let mut ts = Affine::scale(scale, scale);
     let mut stack = Vec::new();
     let mut add = |ts: &Affine, command: &Command| {
         let (id, need) = match *command {
@@ -573,6 +583,11 @@ impl Painter<'_> {
                     self.backdrop(b);
                 }
             }
+            Command::List(n) => {
+                if let Some(n) = list.nested_lists().get(n as usize) {
+                    self.nested(n);
+                }
+            }
             Command::BoxShadow(n) => {
                 if let Some(s) = list.shadows().get(n as usize) {
                     self.shadow(s);
@@ -580,6 +595,49 @@ impl Painter<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Paints another list onto the same surface.
+    fn nested(&mut self, n: &NestedList) {
+        if self.depth >= MAX_NESTED {
+            return;
+        }
+        let Some(spare) = Surface::new(IRect { l: 0, t: 0, r: 1, b: 1 }) else {
+            return;
+        };
+        self.push_clip(n.clip, CornerRadii::ZERO);
+        if !self.clip.rect.is_empty() {
+            let mut surface = Some(std::mem::replace(&mut self.surface, spare));
+            let (outer_fonts, outer_images) = (self.fonts, self.images);
+            n.assets.with(outer_fonts, outer_images, &mut |fonts, images| {
+                let Some(own) = surface.take() else { return };
+                let ts = self.ts.concat(&Affine::translate(n.origin.x, n.origin.y));
+                let mut painter = Painter {
+                    list: &n.list,
+                    images,
+                    fonts,
+                    surface: own,
+                    clip: self.clip.clone(),
+                    clips: Vec::new(),
+                    ts,
+                    transforms: Vec::new(),
+                    layers: Vec::new(),
+                    alpha: self.alpha,
+                    scanner: std::mem::take(&mut self.scanner),
+                    needs: image_needs(&n.list, images, ts),
+                    blurred: self.blurred.take(),
+                    depth: self.depth + 1,
+                };
+                painter.run();
+                self.scanner = painter.scanner;
+                self.blurred = painter.blurred;
+                surface = Some(painter.surface);
+            });
+            if let Some(own) = surface {
+                self.surface = own;
+            }
+        }
+        self.pop_clip();
     }
 
     // --- Clips and groups ---
@@ -831,10 +889,11 @@ impl Painter<'_> {
         let mut ts = self.ts;
         let mut stack = Vec::new();
         let mut commands = Skipping::new(self.list, self.list.packed_at(start));
+        let nested = !self.list.nested_lists().is_empty();
         loop {
             // Upright boxes have the same bounds together as one by one.
             let command = commands.next(|chunk| {
-                let known = ts.is_scale_translate() && ts.is_finite();
+                let known = ts.is_scale_translate() && ts.is_finite() && !(nested && chunk.images);
                 if known && chunk.draws > 0 {
                     draws += usize::from(chunk.draws);
                     area = area.union(&ts.map_rect(&chunk.area()).round_out().inflate(1));
@@ -860,7 +919,8 @@ impl Painter<'_> {
                     let Some(b) = self.list.bounds(&command) else {
                         continue;
                     };
-                    draws += 1;
+                    // Another list may draw things on top of each other.
+                    draws += if matches!(command, Command::List(_)) { 2 } else { 1 };
                     if !b.is_empty() && ts.is_finite() {
                         area = area.union(&ts.map_rect(&b).round_out().inflate(1));
                     }
