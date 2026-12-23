@@ -1006,8 +1006,10 @@
       }
       get name() { return this.#name; }
       get nodeName() { return this.#name; }
-      get localName() { return this.#name.slice(this.#name.indexOf(':') + 1); }
-      get prefix() { return this.#name.includes(':') ? this.#name.split(':')[0] : null; }
+      // Without a namespace, a colon is a part of the name.
+      #colon() { return this.namespaceURI === null ? -1 : this.#name.indexOf(':'); }
+      get localName() { return this.#name.slice(this.#colon() + 1); }
+      get prefix() { return this.#colon() < 0 ? null : this.#name.slice(0, this.#colon()); }
       get namespaceURI() { return this.#element ? native.attributeUri(this.#element, this.#name) : this.#uri; }
       get nodeType() { return 2; }
       get specified() { return true; }
@@ -1345,12 +1347,13 @@
   const { setAttribute } = Element.prototype;
   define(Node.prototype, {
     normalize() { native.normalize(this); },
-    isSameNode(other) { return this === other; },
-    isEqualNode(other) { return other != null && native.equal(this, other) === true; },
-    compareDocumentPosition(other) { return native.position(this, other); },
+    isSameNode(other) { need(arguments, 1); return this === other; },
+    isEqualNode(other) { need(arguments, 1); return other != null && native.equal(this, other) === true; },
+    compareDocumentPosition(other) { need(arguments, 1); return native.position(this, other); },
     get baseURI() { return native.resolve('') ?? href; },
-    lookupNamespaceURI(prefix) { return namespaceOf(scopeOf(this), prefix == null || prefix === '' ? null : `${prefix}`); },
+    lookupNamespaceURI(prefix) { need(arguments, 1); return namespaceOf(scopeOf(this), prefix == null || prefix === '' ? null : `${prefix}`); },
     lookupPrefix(uri) {
+      need(arguments, 1);
       if (uri == null || uri === '') return null;
       for (let e = scopeOf(this); e; e = e.parentElement) {
         if (e.namespaceURI === uri && e.prefix !== null) return e.prefix;
@@ -1360,7 +1363,7 @@
       }
       return null;
     },
-    isDefaultNamespace(uri) { return namespaceOf(scopeOf(this), null) === (uri === '' ? null : uri ?? null); },
+    isDefaultNamespace(uri) { need(arguments, 1); return namespaceOf(scopeOf(this), null) === (uri === '' ? null : uri ?? null); },
   });
   for (const target of [Node, Node.prototype]) {
     for (const [name, value] of [['DISCONNECTED', 1], ['PRECEDING', 2], ['FOLLOWING', 4],
@@ -1369,17 +1372,18 @@
     }
   }
   define(CharacterData.prototype, {
-    appendData(text) { native.replaceData(this, this.length, 0, text); },
+    appendData(text) { need(arguments, 1); native.replaceData(this, this.length, 0, text); },
     substringData(at, count) {
+      need(arguments, 2);
       if (at >>> 0 > this.length) throw new DOMException('offset is beyond the end of the node', 'IndexSizeError');
       return this.data.substr(at >>> 0, count >>> 0);
     },
-    insertData(at, text) { native.replaceData(this, at, 0, text); },
-    deleteData(at, count) { native.replaceData(this, at, count, ''); },
-    replaceData(at, count, text) { native.replaceData(this, at, count, text); },
+    insertData(at, text) { need(arguments, 2); native.replaceData(this, at, 0, text); },
+    deleteData(at, count) { need(arguments, 2); native.replaceData(this, at, count, ''); },
+    replaceData(at, count, text) { need(arguments, 3); native.replaceData(this, at, count, text); },
   });
   define(Text.prototype, {
-    splitText(at) { return native.splitText(this, at); },
+    splitText(at) { need(arguments, 1); return native.splitText(this, at); },
     get wholeText() {
       let first = this;
       while (first.previousSibling instanceof Text) first = first.previousSibling;
@@ -1430,8 +1434,8 @@
       get sheet() { return null; },
       hasAttributes() { return partsOf(this.data).size > 0; },
       getAttributeNames() { return [...partsOf(this.data).keys()]; },
-      getAttribute(name) { return partsOf(this.data).get(`${name}`) ?? null; },
-      hasAttribute(name) { return partsOf(this.data).has(`${name}`); },
+      getAttribute(name) { need(arguments, 1); return partsOf(this.data).get(`${name}`) ?? null; },
+      hasAttribute(name) { need(arguments, 1); return partsOf(this.data).has(`${name}`); },
       setAttribute(name, value) {
         need(arguments, 2);
         checkName(name = `${name}`);
@@ -1441,10 +1445,12 @@
         store(this, parts);
       },
       removeAttribute(name) {
+        need(arguments, 1);
         const parts = partsOf(this.data);
         if (parts.delete(`${name}`)) store(this, parts);
       },
       toggleAttribute(name, force) {
+        need(arguments, 1);
         checkName(name = `${name}`);
         const parts = partsOf(this.data);
         const has = parts.has(name);
@@ -1492,9 +1498,11 @@
     set style(v) { styleOf(this).cssText = v; },
     get attributes() { return new (the('NamedNodeMap'))(only, this); },
     getAttributeNode(name) {
+      need(arguments, 1);
       return this.hasAttribute(name) ? new (the('Attr'))(only, this, `${name}`, '') : null;
     },
     getAttributeNodeNS(ns, name) {
+      need(arguments, 2);
       const found = native.attributeNS(this, ns, name, 1);
       return found === null ? null : new (the('Attr'))(only, this, found, '');
     },
@@ -1518,22 +1526,23 @@
       native.attributeNS(this, namespaceURI, localName, 2);
       return attr;
     },
-    getAttributeNS(ns, name) { return native.attributeNS(this, ns, name, 0); },
+    getAttributeNS(ns, name) { need(arguments, 2); return native.attributeNS(this, ns, name, 0); },
     setAttributeNS(ns, name, value) {
+      need(arguments, 3);
       // Most have no namespace, and those are watched.
       if ((ns == null || ns === '') && /^(?!xmlns$)[^:A-Z]+$/.test(name)) apply(setAttribute, this, [name, value]);
       else native.setAttributeNS(this, ns ?? null, name, value);
     },
-    removeAttributeNS(ns, name) { native.attributeNS(this, ns, name, 2); },
-    hasAttributeNS(ns, name) { return native.attributeNS(this, ns, name, 0) !== null; },
+    removeAttributeNS(ns, name) { need(arguments, 2); native.attributeNS(this, ns, name, 2); },
+    hasAttributeNS(ns, name) { need(arguments, 2); return native.attributeNS(this, ns, name, 0) !== null; },
     getElementsByTagNameNS(ns, name) {
       need(arguments, 2);
       return byNamespace(this, ns, name);
     },
     webkitMatchesSelector: matches,
     insertAdjacentHTML(where, html) { native.insertMarkup(this, placeOf(where), html); },
-    insertAdjacentElement(where, element) { return insertAt(this, where, element); },
-    insertAdjacentText(where, text) { insertAt(this, where, document.createTextNode(text)); },
+    insertAdjacentElement(where, element) { need(arguments, 2); return insertAt(this, where, element); },
+    insertAdjacentText(where, text) { need(arguments, 2); insertAt(this, where, document.createTextNode(text)); },
     setHTMLUnsafe(html) { native.setMarkup(this, html, true); },
     getHTML(options) { return native.getHTML(this, !!options?.serializableShadowRoots, [...options?.shadowRoots ?? []]); },
     getBoundingClientRect() { return boxOf(this); },
@@ -2802,20 +2811,39 @@
     if (doc === undefined) throw new TypeError(`there are no documents of the type ${type}`);
     return dressInert(doc, type);
   };
+  const setBody = function (body) {
+    if (body !== null && !(body instanceof HTMLElement)) throw new TypeError('the parameter is not an HTMLElement');
+    const root = this.documentElement;
+    if (!['body', 'frameset'].includes(body?.localName) || !root) {
+      throw new DOMException('that cannot be the body of the document', 'HierarchyRequestError');
+    }
+    const old = this.body;
+    if (old === body) return;
+    if (old) root.replaceChild(body, old);
+    else root.appendChild(body);
+  };
+  defineProperty(Document.prototype, 'body', {
+    ...Object.getOwnPropertyDescriptor(Document.prototype, 'body'), set: setBody,
+  });
   // `url` is `about:blank` if script made it from nothing.
   const dressInert = (doc, type, url = document.URL) => {
     const isHtml = type === 'text/html';
     inert.set(doc, doc);
-    const part = (name) => ({ get: () => [...doc.documentElement?.children ?? []].find((c) => c.localName === name) ?? null, configurable: true });
-    const make = (name) => (isHtml ? apply(nativeCreate, document, [name])
+    const part = (...names) => {
+      const root = doc.documentElement;
+      if (root?.localName !== 'html' || root.namespaceURI !== XHTML) return null;
+      return [...root.children].find((c) => names.includes(c.localName) && c.namespaceURI === XHTML) ?? null;
+    };
+    const make = (name) => native.madeBy(doc, isHtml ? apply(nativeCreate, document, [name])
       : document.createElementNS(type === 'application/xhtml+xml' ? XHTML : null, name));
+    let implementation;
     defineProperties(doc, {
       nodeType: { value: 9 },
       nodeName: { value: '#document' },
       documentElement: { get: () => doc.firstElementChild, configurable: true },
       doctype: { get: () => [...doc.childNodes].find((n) => n.nodeType === 10) ?? null },
-      head: part('head'),
-      body: part('body'),
+      head: { get: () => part('head'), configurable: true },
+      body: { get: () => part('body', 'frameset'), set: setBody, configurable: true },
       title: {
         get: () => (doc.querySelector('title')?.textContent ?? '').replace(/[\t\n\f\r ]+/g, ' ').trim(),
         set(v) {
@@ -2832,7 +2860,7 @@
       readyState: { value: 'complete' },
       compatMode: { value: isHtml && doc.firstChild?.nodeType !== 10 ? 'BackCompat' : 'CSS1Compat' },
       characterSet: { value: 'UTF-8' },
-      implementation: { value: document.implementation },
+      implementation: { get: () => implementation ??= new (the('DOMImplementation'))(only, doc) },
       cookie: { value: '', writable: true },
       adoptedStyleSheets: { value: [], writable: true },
       activeElement: { value: null },
@@ -2849,14 +2877,14 @@
       createCDATASection: {
         value(data) {
           if (isHtml) throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError');
-          return native.nodeOf(4, data);
+          return native.madeBy(doc, native.nodeOf(4, data));
         },
       },
     });
     for (const name of ['createElementNS', 'createTextNode', 'createComment', 'createProcessingInstruction',
       'createDocumentFragment', 'createTreeWalker', 'createNodeIterator', 'createEvent',
-      'createAttribute', 'createAttributeNS', 'importNode']) {
-      defineProperty(doc, name, { value: (...args) => document[name](...args) });
+      'createAttributeNS', 'importNode']) {
+      defineProperty(doc, name, { value: (...args) => native.madeBy(doc, document[name](...args)) });
     }
     defineProperty(doc, 'adoptNode', { value: (node) => apply(Document.prototype.adoptNode, doc, [node]) });
     for (const name of ['getElementsByTagName', 'getElementsByClassName']) {
@@ -2901,23 +2929,30 @@
   };
   section('DOMImplementation DOMParser XMLSerializer', () => {
     class DOMImplementation {
-      constructor(key) { guard(key); }
+      #document;
+      constructor(key, doc) { guard(key); this.#document = doc; }
       hasFeature() { return true; }
       createHTMLDocument(title) {
         return inertDocument(title === undefined ? '<!DOCTYPE html>'
           : `<!DOCTYPE html><title>${`${title}`.replace(/[<&]/g, (c) => `&#${c.charCodeAt()};`)}</title>`);
       }
       createDocument(ns, name, doctype = null) {
+        need(arguments, 2);
+        if (ns === undefined || ns === '') ns = null;
+        if (doctype !== null && !(doctype instanceof DocumentType)) throw new TypeError('the parameter is not a DocumentType');
         const type = ns === XHTML ? 'application/xhtml+xml' : ns === 'http://www.w3.org/2000/svg' ? 'image/svg+xml' : 'application/xml';
-        const root = name == null || name === '' ? null : document.createElementNS(ns, name);
+        const root = name === null || name === '' ? null : document.createElementNS(ns, name);
         const doc = native.documentOf(doctype);
         if (root) doc.appendChild(root);
         return dressInert(doc, type, 'about:blank');
       }
-      createDocumentType(name, publicId, systemId) { return native.doctype(name, publicId, systemId); }
+      createDocumentType(name, publicId, systemId) {
+        need(arguments, 3);
+        return native.madeBy(this.#document, native.doctype(name, publicId, systemId));
+      }
     }
     tag(DOMImplementation);
-    const implementation = new DOMImplementation(only);
+    const implementation = new DOMImplementation(only, document);
     class DOMParser {
       parseFromString(text, type) { return inertDocument(text, `${type}`); }
     }
@@ -3073,14 +3108,20 @@
     createRange() { return new (the('Range'))(); },
     createTreeWalker(root, show = 0xffffffff, filter = null) { return new (the('TreeWalker'))(only, root, show, filter); },
     createNodeIterator(root, show = 0xffffffff, filter = null) { return new (the('NodeIterator'))(only, root, show, filter); },
-    createAttribute(name) { return new (the('Attr'))(only, null, `${name}`.toLowerCase(), ''); },
+    createAttribute(name) {
+      need(arguments, 1);
+      name = `${name}`;
+      if (!/^[^\0\t\n\f\r /=>]+$/.test(name)) throw new DOMException('that is no name of an attribute', 'InvalidCharacterError');
+      return new (the('Attr'))(only, null, (inert.get(this) ?? document).contentType === 'text/html' ? name.toLowerCase() : name, '');
+    },
     createCDATASection(text) { throw new DOMException('HTML documents have no CDATA sections', 'NotSupportedError'); },
     createProcessingInstruction(target, data) {
       if (!xmlName.test(target = `${target}`)) throw new DOMException('the target is not a name', 'InvalidCharacterError');
       return native.nodeOf(7, data, target);
     },
     importNode(node, deep = false) {
-      const copy = node.cloneNode(deep);
+      need(arguments, 1);
+      const copy = native.madeBy(this, node.cloneNode(deep));
       native.adopt(this, copy);
       upgradeTree(copy);
       return copy;
@@ -3090,6 +3131,7 @@
       if (native.adopt(this, node)) return node;
       const from = inert.get(node.getRootNode()) ?? document;
       node.parentNode?.removeChild(node);
+      native.madeBy(this, node);
       if (from !== this && definitions.size > 0) {
         for (const element of native.customElements(node)) {
           const adopted = upgraded.get(element)?.adopted;

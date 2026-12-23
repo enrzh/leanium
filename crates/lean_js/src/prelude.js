@@ -253,7 +253,8 @@
   };
   const CustomEvent = eventClass('CustomEvent', Event, { detail: null });
   define(CustomEvent.prototype, {
-    initCustomEvent(type, bubbles, cancelable, detail) {
+    initCustomEvent(type, bubbles = false, cancelable = false, detail = null) {
+      need(arguments, 1);
       this.initEvent(type, bubbles, cancelable);
       internals.setFields(this, { detail });
     },
@@ -603,6 +604,7 @@
 
   define(EventTarget.prototype, {
     addEventListener(type, callback, options) {
+      if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
       if (callback === null || callback === undefined) return;
@@ -626,6 +628,7 @@
       }
     },
     removeEventListener(type, callback, options) {
+      if (arguments.length < 2) need(arguments, 2);
       const target = this ?? window;
       type = `${type}`;
       const capture = typeof options === 'object' && options !== null ? !!options.capture : !!options;
@@ -711,6 +714,7 @@
         return s;
       }
       static timeout(ms) {
+        need(arguments, 1);
         const s = internals.signal();
         setTimeout(() => internals.abort(s, new DOMException('signal timed out', 'TimeoutError')), ms);
         return s;
@@ -745,8 +749,8 @@
 
   const kinds = {
     ELEMENT_NODE: 1, ATTRIBUTE_NODE: 2, TEXT_NODE: 3, CDATA_SECTION_NODE: 4,
-    PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
-    DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11,
+    ENTITY_REFERENCE_NODE: 5, ENTITY_NODE: 6, PROCESSING_INSTRUCTION_NODE: 7, COMMENT_NODE: 8, DOCUMENT_NODE: 9,
+    DOCUMENT_TYPE_NODE: 10, DOCUMENT_FRAGMENT_NODE: 11, NOTATION_NODE: 12,
   };
   for (const target of [Node, Node.prototype]) {
     for (const name in kinds) defineProperty(target, name, { value: kinds[name], enumerable: true });
@@ -828,14 +832,15 @@
       constructor(key, element) { guard(key); this.#element = element; }
       get value() { return this.#element.getAttribute('class') ?? ''; }
       set value(v) { this.#element.setAttribute('class', v); }
-      supports() { return false; }
+      supports() { throw new TypeError('no tokens are known to be supported'); }
       #tokens() { return [...new Set(this.value.split(/[\t\n\f\r ]+/).filter(Boolean))]; }
       get length() { return this.#tokens().length; }
-      item(i) { return this.#tokens()[i] ?? null; }
-      contains(t) { return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
+      item(i) { need(arguments, 1); return this.#tokens()[i >>> 0] ?? null; }
+      contains(t) { need(arguments, 1); return native.classToken(this.#element, typeof t === 'string' ? t : `${t}`, 0); }
       add(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 1); }
       remove(...tokens) { for (const t of tokens.map(token)) native.classToken(this.#element, t, 2); }
       toggle(t, force) {
+        need(arguments, 1);
         t = token(t);
         // 3 flips the token and tells which way it went.
         if (force === undefined) return native.classToken(this.#element, t, 3);
@@ -844,6 +849,7 @@
         return want;
       }
       replace(a, b) {
+        need(arguments, 2);
         a = token(a);
         b = token(b);
         const tokens = this.#tokens();
@@ -856,6 +862,14 @@
       toString() { return this.value; }
       forEach(f, self) { this.#tokens().forEach((t, i) => apply(f, self, [t, i, this])); }
       [Symbol.iterator]() { return this.#tokens().values(); }
+      static {
+        // `classList[0]`: asked for what the list and its prototype lack.
+        const at = /^(?:0|[1-9]\d{0,8})$/;
+        setPrototypeOf(DOMTokenList.prototype, new Proxy(Object.prototype, {
+          get: (target, key, list) => (typeof key === 'string' && at.test(key) && #element in list
+            ? list.#tokens()[key] : target[key]),
+        }));
+      }
     }
     tag(DOMTokenList);
     return { DOMTokenList };

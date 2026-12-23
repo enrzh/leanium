@@ -294,3 +294,80 @@ fn forms_are_still_nodes() {
     js.collect_garbage();
     check(&mut js, &[("F.own = 1; F.elements.length + '' + F.own", "01")]);
 }
+
+#[test]
+fn xpath() {
+    let (mut js, _) = page(concat!(
+        "<div id=a class='x y'><p>one<p title=t>two<b>!</b></div>",
+        "<ul id=u><li>1<li>2<li>3<li>4</ul><!--c-->"
+    ));
+    js.eval(
+        "var X = (e, node = document) => { const r = document.evaluate(e, node); \
+         return r.resultType === 4 ? (() => { const out = []; for (let n; n = r.iterateNext();) out.push(n.nodeType === 1 ? n.localName + (n.id && '#' + n.id) : n.nodeType === 2 ? '@' + n.name : n.data); return out.join() })() \
+         : r.resultType === 1 ? r.numberValue : r.resultType === 2 ? r.stringValue : r.booleanValue }",
+        "a",
+    )
+    .unwrap();
+    check(&mut js, &[
+        ("X('//p')", "p,p"),
+        ("X('/html/body/div[@id=\"a\"]/p[2]/text()')", "two"),
+        ("X('//li[position() > 1 and position() != last()]')", "li,li"),
+        ("X('//li[last()]/preceding-sibling::li[1]/text()')", "3"),
+        ("X('sum(//li) * 2 - 1 div 2')", "19.5"),
+        ("X('//li[. = 2 or . = \"4\"]/text() | //comment()')", "2,4,c"),
+        ("X('count(//*[contains(concat(\" \", normalize-space(@class), \" \"), \" x \")])')", "1"),
+        ("X('//b/ancestor::*')", "html,body,div#a,p"),
+        ("X('//@title')", "@title"),
+        ("X('(//li)[3]/following::node()')", "li,4,c"),
+        ("X('string(//p[@title])') + X('substring(\"12345\", 1.5, 2.6)') + X('translate(\"bar\", \"abc\", \"AB\")')", "two!234BAr"),
+        ("X('-(3 mod 2) < 0') + ',' + X('//nothing = 1') + ',' + X('not(//p)')", "true,false,false"),
+        ("X('.//b', a)", "b"),
+        ("document.evaluate('//li', document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE).snapshotItem(1).textContent", "2"),
+        ("document.evaluate('id(\"u\")', document, null, 9, null).singleNodeValue === u", "true"),
+        ("try { X('//p[') } catch (e) { e.name }", "SyntaxError"),
+        ("try { X('('.repeat(1e4)) } catch (e) { e.name }", "SyntaxError"),
+        ("try { X('a:b') } catch (e) { e.name }", "NamespaceError"),
+        ("(() => { const d = new DOMParser().parseFromString('<r xmlns:q=\"u:u\"><q:a>5</q:a></r>', 'text/xml'); return d.evaluate('/r/q:a', d, d.documentElement, 2).stringValue })()", "5"),
+    ]);
+}
+
+#[test]
+fn nodes_know_their_document() {
+    let (mut js, _) = page("<p id=p>");
+    js.eval("var d = document.implementation.createHTMLDocument('t'), e = d.createElement('i')", "a").unwrap();
+    check(&mut js, &[
+        ("e.ownerDocument === d && d.createTextNode('x').ownerDocument === d", "true"),
+        ("e.cloneNode().ownerDocument === d && document.importNode(e).ownerDocument === document", "true"),
+        ("d.implementation.createDocumentType('a', '', '').ownerDocument === d", "true"),
+        ("p.append(e); const here = e.ownerDocument === document; e.remove(); here && e.ownerDocument === document", "true"),
+        ("d.body.append(e); e.remove(); e.ownerDocument === d", "true"),
+        ("document.adoptNode(e).ownerDocument === document && d.adoptNode(e).ownerDocument === d", "true"),
+        ("p.className = 'a b'; p.classList[0] + p.classList[1] + p.classList[2]", "abundefined"),
+        ("try { document.body = document.createElement('p') } catch (e) { e.name }", "HierarchyRequestError"),
+        ("const o = document.body, n = document.createElement('body'); document.body = n; const r = document.body === n; document.body = o; r + ',' + (d.body = document.createElement('frameset'), d.body.localName)", "true,frameset"),
+        ("document.createElementNS(undefined, 'a').namespaceURI + ',' + document.createElementNS('u:', 'f:o:o').localName", "null,o:o"),
+        ("['f:o:o', '0:a', 'a:0', ':a', 'a b'].map((n) => { try { document.createElementNS(null, n); return 1 } catch (e) { return e.name[0] } }).join('')", "NNIII"),
+        ("['a:0', 'X', 'a b', ''].map((n) => { try { const a = document.createAttribute(n); return a.localName + a.prefix } catch (e) { return e.name[0] } }).join()", "a:0null,xnull,I,I"),
+        ("try { p.isSameNode() } catch (e) { e.name }", "TypeError"),
+    ]);
+    // A document that is gone is nobody's.
+    js.eval("var left = document.implementation.createHTMLDocument('').createElement('u'); d = null", "a").unwrap();
+    js.collect_garbage();
+    check(&mut js, &[("['HTMLDocument'].includes(left.ownerDocument.constructor.name)", "true")]);
+}
+
+#[test]
+fn elements_by_name_on_the_document() {
+    let (mut js, _) = page("<form name=f></form><img name=i id=j><img id=k><iframe name=w></iframe><form name=twice></form><form name=twice></form><form name=title></form>");
+    check(&mut js, &[
+        ("document.f === document.forms[0] && document.i === document.j && 'f' in document", "true"),
+        ("document.k + ',' + ('k' in document) + ',' + document.twice.length", "undefined,false,2"),
+        ("document.w === document.querySelector('iframe').contentWindow", "true"),
+        ("typeof document.title", "string"),
+        ("document.forms[0].name = 'g'; `${document.f} ${document.g === document.forms[0]}`", "undefined true"),
+        ("document.forms[0].remove(); `${document.g}`", "undefined"),
+        ("document.i = 5; document.i", "5"),
+        ("document.documentMode + ''", "undefined"),
+        ("document.body.innerHTML = '<div onclick=\"globalThis.hit = twice.name\"></div><form name=twice>'; document.body.firstChild.click(); hit", "twice"),
+    ]);
+}

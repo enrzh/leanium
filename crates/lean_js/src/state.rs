@@ -185,7 +185,14 @@ pub(crate) struct State {
     pub ranges: crate::ranges::Ranges,
     /// Fragments that script takes for documents, and whether they are XML
     /// documents.
+    /// The names that properties of the document have, with the versions they
+    /// are from. Made when somebody asks for what the document lacks.
+    pub names: RefCell<Option<((u64, u64), std::collections::HashSet<String>)>>,
+    /// Counts changes of names and ids.
+    pub name_version: u64,
     pub inert: crate::fastmap::FastMap<NodeId, bool>,
+    /// Which of those the roots of detached trees belong to.
+    pub made: crate::fastmap::FastMap<NodeId, NodeId>,
     /// Functions the prelude hands back to native code.
     pub hooks: Hooks,
     /// Detached wrappers that trigger the next collection pass.
@@ -333,7 +340,10 @@ impl State {
             selectors: SelectorCache::default(),
             memo: Default::default(),
             ranges: Default::default(),
+            names: Default::default(),
+            name_version: 0,
             inert: Default::default(),
+            made: Default::default(),
             hooks: Hooks::default(),
             collect_at: MIN_COLLECT,
             sheets: AdoptedSheets::default(),

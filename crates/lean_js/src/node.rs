@@ -481,6 +481,9 @@ impl State {
 
     /// Bookkeeping after `child` moved from `old` to `parent`.
     fn inserted(&mut self, old: Option<NodeId>, parent: NodeId, child: NodeId) {
+        if !self.made.is_empty() {
+            self.made.remove(&child);
+        }
         if let Some(old) = old {
             // `log.next` was set by `insert`.
             self.record(MutationRecord::ChildRemoved { parent: old, child });
@@ -610,8 +613,12 @@ impl State {
         if !self.ranges.is_empty() {
             self.ranges.before_removal(&self.doc, parent, child);
         }
+        let document = self.inert_document(child);
         // Cannot fail: a node with a parent is alive.
         let _ = self.doc.detach(child);
+        if let Some((document, _)) = document {
+            self.made.insert(child, document);
+        }
         self.child_moved(child, Some(parent), None);
         self.record(MutationRecord::ChildRemoved { parent, child });
         if self.index.bit(child) {
@@ -670,7 +677,10 @@ impl State {
         }
         if !self.inert.is_empty() {
             for node in nodes {
-                self.inert.remove(node);
+                self.made.remove(node);
+                if self.inert.remove(node).is_some() {
+                    self.made.retain(|_, document| document != node);
+                }
             }
         }
         self.collections.freed(nodes);
@@ -934,6 +944,9 @@ impl State {
                 self.index.add_id(new, el);
             }
         }
+        if name == atoms::NAME || name == atoms::ID {
+            self.name_version += 1;
+        }
         if name == atoms::HREF || name == atoms::NAME {
             self.collections.attribute_changed(&self.doc, name, el, lists);
         }
@@ -1003,7 +1016,11 @@ impl State {
             return None;
         }
         let root = self.doc.root_node(node);
-        self.inert.get(&root).map(|&xml| (root, xml))
+        let document = match self.inert.contains_key(&root) {
+            true => root,
+            false => *self.made.get(&root)?,
+        };
+        self.inert.get(&document).map(|&xml| (document, xml))
     }
 
     /// Whether the markup of a node is XML.

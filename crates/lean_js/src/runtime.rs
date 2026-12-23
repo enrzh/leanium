@@ -46,6 +46,7 @@ pub(crate) static PRELUDE: v8::OneByteConst = v8::String::create_external_onebyt
         include_str!("prelude_canvas.js"),
         include_str!("prelude_idb.js"),
         include_str!("prelude_apis.js"),
+        include_str!("prelude_xpath.js"),
         include_str!("prelude_events.js"),
         include_str!("prelude_media.js"),
         include_str!("prelude_frames.js"),
@@ -1668,6 +1669,7 @@ pub(crate) fn clear(scope: &mut v8::PinScope, document: Document, url: &str) -> 
     state.memo.clear();
     state.ranges = Default::default();
     state.inert = Default::default();
+    state.made = Default::default();
     state.strings.clear(scope);
     state.index.invalidate();
     state.mutations = Mutations::default();

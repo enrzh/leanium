@@ -29,6 +29,7 @@ pub(crate) fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::
         "fragment": markup_fragment,
         "parseDocument": parse_document,
         "documentOf": document_of,
+        "madeBy": made_by,
         "doctype": create_doctype,
         "doctypePart": doctype_part,
         "write": document_write,
@@ -208,6 +209,24 @@ fn document_of(scope: Scope, args: Args, mut rv: Ret) {
     let fragment = state.doc.import_node(&made, made.root(), true);
     state.inert.insert(fragment, true);
     return_node(scope, &mut rv, state, Some(fragment));
+}
+
+/// `madeBy(document, node)`: says which document a detached node belongs to,
+/// which may be the one of the window. Returns the node.
+fn made_by(scope: Scope, args: Args, mut rv: Ret) {
+    rv.set(args.get(1));
+    let (Some(document), Some(node)) = (node_arg(scope, args.get(0)), node_arg(scope, args.get(1))) else {
+        return;
+    };
+    let state = &mut *ffi::shared(scope).state.borrow_mut();
+    if state.doc.parent(node).is_some() || state.inert.contains_key(&node) {
+        return;
+    }
+    if state.inert.contains_key(&document) {
+        state.made.insert(node, document);
+    } else {
+        state.made.remove(&node);
+    }
 }
 
 /// `doctype(name, public, system)`: a new doctype.

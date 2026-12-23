@@ -232,6 +232,15 @@
           || internals.navigation.ask(arguments[2] ? 'replace' : 'push', name, { user: true, element, hash: false, same: false });
       }
       if (call === 15) return internals.formControl(name, arguments[2]);
+      if (call === 16) {
+        const name = arguments[2];
+        const found = [...document.querySelectorAll('embed[name], form[name], iframe[name], img[name], object')].filter((e) => {
+          const own = e.getAttribute('name');
+          return own === name || e.id === name && (e.localName === 'object' || e.localName === 'img' && own !== '');
+        });
+        if (found.length > 1) return asList('HTMLCollection', found);
+        return found[0]?.localName === 'iframe' ? found[0].contentWindow : found[0];
+      }
       return apply(onHost[call] ?? media().host[call - 6], undefined, apply(slice, arguments, [1]));
     },
   );

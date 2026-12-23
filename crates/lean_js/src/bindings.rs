@@ -545,11 +545,24 @@ impl Templates {
         // What the document is an instance of; it adds nothing.
         let html_document = Interface::new(s, "HTMLDocument", Some(&document), 1);
         let instance = html_document.template.instance_template(s);
+        // Only asked for what neither the document nor its prototypes have.
+        let handler = v8::NamedPropertyHandlerConfiguration::new()
+            .getter(crate::events::document_named)
+            .query(crate::events::document_named_query)
+            .flags(
+                v8::PropertyHandlerFlags::NON_MASKING
+                    | v8::PropertyHandlerFlags::ONLY_INTERCEPT_STRINGS,
+            );
+        instance.set_named_property_handler(handler);
         window_property(s, instance, "defaultView");
 
         let node_list = collection(s, "NodeList");
         let html_collection = collection(s, "HTMLCollection");
         html_collection.method(s, "namedItem", 1, named_item);
+        snapshot::record_named_reading(
+            crate::events::document_named,
+            crate::events::document_named_query,
+        );
         snapshot::record_named_reading(
             crate::events::form_control,
             crate::events::form_control_query,
@@ -1243,7 +1256,7 @@ fn nullable_text<'s>(
     scope: &v8::PinScope<'s, '_>,
     value: v8::Local<'s, v8::Value>,
 ) -> Option<String> {
-    if value.is_null() {
+    if value.is_null_or_undefined() {
         Some(String::new())
     } else {
         to_text(scope, value)
@@ -1440,6 +1453,9 @@ fn clone_node(scope: Scope, args: Args, mut rv: Ret) {
     let copy = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
         let copy = state.clone_node(node, deep);
+        if let (Ok(copy), Some((document, _))) = (&copy, state.inert_document(node)) {
+            state.made.insert(*copy, document);
+        }
         if let Ok(copy) = copy {
             return_node(scope, &mut rv, state, Some(copy));
         }
@@ -1528,8 +1544,19 @@ fn document_url(scope: Scope, _args: Args, mut rv: Ret) {
 /// Whether a string can be an element name: a letter, then anything that
 /// would not end the name in markup.
 fn valid_name(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == ':' || !c.is_ascii())
-        && !name.contains(['\0', '\t', '\n', '\x0c', '\r', ' ', '/', '>'])
+    let simple = |c: char| c.is_ascii_alphanumeric() || "-.:_".contains(c) || !c.is_ascii();
+    match name.chars().next() {
+        // What the parser takes.
+        Some(first) if first.is_ascii_alphabetic() => valid_prefix(name),
+        Some(':' | '_') => name.chars().all(simple),
+        Some(first) => !first.is_ascii() && name.chars().all(simple),
+        None => false,
+    }
+}
+
+/// The same for what comes before the colon.
+fn valid_prefix(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['\0', '\t', '\n', '\x0c', '\r', ' ', '/', '>'])
 }
 
 fn create_element(scope: Scope, args: Args, mut rv: Ret) {
@@ -1573,7 +1600,7 @@ fn create_element_ns(scope: Scope, args: Args, mut rv: Ret) {
     };
     let failed = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        let node = check_qualified(&ns, &name).map(|()| {
+        let node = check_qualified(&ns, &name, false).map(|()| {
             if name.contains(':') {
                 return state.doc.create_element_qualified(&ns, &name);
             }
@@ -1609,12 +1636,18 @@ fn qualified_name(doc: &lean_dom::Document, node: NodeId) -> String {
 
 /// Checks a qualified name with its namespace, as `createElementNS` and
 /// `setAttributeNS` have to. Returns the exception and its message.
-fn check_qualified(ns: &str, name: &str) -> Result<(), (&'static str, &'static str)> {
-    let mut parts = name.split(':');
-    let valid = match (parts.next(), parts.next(), parts.next()) {
-        (Some(local), None, _) => valid_name(local),
-        (Some(prefix), Some(local), None) => valid_name(prefix) && valid_name(local),
-        _ => false,
+fn check_qualified(
+    ns: &str,
+    name: &str,
+    attribute: bool,
+) -> Result<(), (&'static str, &'static str)> {
+    let valid_local = |name: &str| match attribute {
+        true => valid_prefix(name) && !name.contains('='),
+        false => valid_name(name),
+    };
+    let valid = match name.split_once(':') {
+        Some((prefix, local)) => valid_prefix(prefix) && valid_local(local),
+        None => valid_local(name),
     };
     if !valid {
         return Err((
@@ -1787,7 +1820,7 @@ fn set_attribute_ns(scope: Scope, args: Args, _rv: Ret) {
     };
     let result = {
         let state = &mut *ffi::shared(scope).state.borrow_mut();
-        check_qualified(&ns, &name).map(|()| {
+        check_qualified(&ns, &name, true).map(|()| {
             // One that is there keeps its prefix.
             let local = name.rsplit(':').next().unwrap_or(&name);
             let found = find_qualified(&state.doc, node, &ns, local);

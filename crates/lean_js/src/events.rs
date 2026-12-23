@@ -706,6 +706,7 @@ pub(crate) enum Call {
     Fonts = 13,
     Navigate = 14,
     FormControl = 15,
+    DocumentNamed = 16,
 }
 
 fn mouse_args<'a>(m: &MouseFields, out: &mut Vec<Arg<'a>>) {
@@ -1478,25 +1479,66 @@ fn fonts_loading(scope: Scope, _args: Args, mut rv: Ret) {
     rv.set_bool(ffi::shared(scope).state.borrow().live.fonts.get());
 }
 
-/// `form.name`: the control of a form with that name or id, or a list of them.
-/// Only looks at names that nothing else has. The prelude makes the object;
-/// this finds out whether there is something to make.
+/// `form[name]`, for what the form and its prototypes do not have.
 pub(crate) fn form_control(
     scope: &mut v8::PinScope,
     name: v8::Local<v8::Name>,
     args: v8::PropertyCallbackArguments,
-    mut rv: v8::ReturnValue<v8::Value>,
+    rv: v8::ReturnValue<v8::Value>,
 ) -> v8::Intercepted {
-    crate::frames::about(scope, args.holder(), v8::Intercepted::kNo, |scope| {
-        let holder = args.holder();
-        if !has_control(scope, holder, name) {
+    named(scope, name, &args, rv, has_control, Call::FormControl)
+}
+
+/// `name in form`
+pub(crate) fn form_control_query(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    rv: v8::ReturnValue<v8::Integer>,
+) -> v8::Intercepted {
+    is_named(scope, name, &args, rv, has_control)
+}
+
+/// `document[name]`, for what the document and its prototypes do not have.
+pub(crate) fn document_named(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) -> v8::Intercepted {
+    named(scope, name, &args, rv, in_document, Call::DocumentNamed)
+}
+
+/// `name in document`
+pub(crate) fn document_named_query(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    args: v8::PropertyCallbackArguments,
+    rv: v8::ReturnValue<v8::Integer>,
+) -> v8::Intercepted {
+    is_named(scope, name, &args, rv, in_document)
+}
+
+type Finds = fn(&mut v8::PinScope, v8::Local<v8::Object>, v8::Local<v8::Name>) -> bool;
+
+fn named(
+    scope: &mut v8::PinScope,
+    name: v8::Local<v8::Name>,
+    args: &v8::PropertyCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+    has: Finds,
+    call: Call,
+) -> v8::Intercepted {
+    let holder = args.holder();
+    crate::frames::about(scope, holder, v8::Intercepted::kNo, |scope| {
+        if !has(scope, holder, name) {
             return v8::Intercepted::kNo;
         }
         let hook = ffi::shared(scope).state.borrow().hooks.host.clone();
         let Some(hook) = hook else {
             return v8::Intercepted::kNo;
         };
-        let call = v8::Integer::new(scope, Call::FormControl as i32).into();
+        let call = v8::Integer::new(scope, call as i32).into();
         let this = v8::undefined(scope).into();
         let hook = v8::Local::new(scope, &hook);
         match hook.call(scope, this, &[call, holder.into(), name.into()]) {
@@ -1510,21 +1552,55 @@ pub(crate) fn form_control(
     })
 }
 
-/// `name in form`
-pub(crate) fn form_control_query(
+fn is_named(
     scope: &mut v8::PinScope,
     name: v8::Local<v8::Name>,
-    args: v8::PropertyCallbackArguments,
+    args: &v8::PropertyCallbackArguments,
     mut rv: v8::ReturnValue<v8::Integer>,
+    has: Finds,
 ) -> v8::Intercepted {
-    crate::frames::about(scope, args.holder(), v8::Intercepted::kNo, |scope| {
-        if !has_control(scope, args.holder(), name) {
+    let holder = args.holder();
+    crate::frames::about(scope, holder, v8::Intercepted::kNo, |scope| {
+        if !has(scope, holder, name) {
             return v8::Intercepted::kNo;
         }
         // Not read-only: the page may put something else there.
         rv.set_int32(v8::PropertyAttribute::DONT_ENUM.as_u32() as i32);
         v8::Intercepted::kYes
     })
+}
+
+/// Whether the document has a property for an element with the name.
+fn in_document(
+    scope: &mut v8::PinScope,
+    _document: v8::Local<v8::Object>,
+    name: v8::Local<v8::Name>,
+) -> bool {
+    use lean_dom::atoms::{EMBED, FORM, ID, IFRAME, IMG, NAME, OBJECT};
+    let Ok(name) = v8::Local::<v8::String>::try_from(name) else {
+        return false;
+    };
+    let name = name.to_rust_string_lossy(scope);
+    let state = ffi::shared(scope).state.borrow();
+    let versions = (state.index.tree_version, state.name_version);
+    let mut names = state.names.borrow_mut();
+    if names.as_ref().is_none_or(|n| n.0 != versions) {
+        let doc = &state.doc;
+        let mut all = std::collections::HashSet::new();
+        for node in doc.descendants(doc.root()) {
+            let Some(tag @ (EMBED | FORM | IFRAME | IMG | OBJECT)) = doc.tag(node) else {
+                continue;
+            };
+            let named = doc.attr(node, NAME).filter(|n| !n.is_empty());
+            all.extend(named.map(str::to_owned));
+            if tag == OBJECT || tag == IMG && named.is_some() {
+                let id = doc.attr(node, ID).filter(|n| !n.is_empty());
+                all.extend(id.map(str::to_owned));
+            }
+        }
+        *names = Some((versions, all));
+    }
+    names.as_ref().is_some_and(|n| n.1.contains(&name))
 }
 
 /// Whether something in the form has the name or the id.
