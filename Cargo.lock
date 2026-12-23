@@ -1842,6 +1842,7 @@ dependencies = [
  "encoding_rs",
  "html5ever",
  "lean_sys",
+ "memchr",
 ]
 
 [[package]]
