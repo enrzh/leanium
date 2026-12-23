@@ -54,13 +54,24 @@ fn page(name: &str) -> Page {
                 html += &format!(
                     "<div class=card><h3>Card {i} {}</h3><p>{} {} {} {} <a href=#>{}</a></p>\
                      <span class=tag>{}</span> <span class=tag>{}</span></div>\n",
-                    w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7)
+                    w(0),
+                    w(1),
+                    w(2),
+                    w(3),
+                    w(4),
+                    w(5),
+                    w(6),
+                    w(7)
                 );
             }
         }
         "inline" => {
             for i in 0..50_000 {
-                html += &format!("<div style='width:{}px;color:#{:06x}'>x</div>", i % 977, i * 331);
+                html += &format!(
+                    "<div style='width:{}px;color:#{:06x}'>x</div>",
+                    i % 977,
+                    i * 331
+                );
             }
         }
         "siblings" => {
@@ -78,7 +89,9 @@ fn page(name: &str) -> Page {
             let dir = Path::new(dir);
             let sheets = (0..).map_while(|i| std::fs::read(dir.join(format!("{i}.css"))).ok());
             return Page {
-                sheets: sheets.map(|b| String::from_utf8_lossy(&b).into_owned()).collect(),
+                sheets: sheets
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .collect(),
                 html: std::fs::read(dir.join("page.html")).expect("page.html"),
             };
         }
@@ -139,7 +152,10 @@ fn parts(p: &Page, fonts: &FontContext) {
         let with_layout = footprint() - base;
         let screen = Rect::new(0.0, page.content_size().height / 2.0, 1280.0, 800.0);
         let list = page.display_list(fonts, screen);
-        let all = page.display_list(fonts, Rect::new(0.0, 0.0, 1280.0, page.content_size().height));
+        let all = page.display_list(
+            fonts,
+            Rect::new(0.0, 0.0, 1280.0, page.content_size().height),
+        );
         println!(
             "{n} elements; {} styles, {} groups",
             m.distinct_styles, m.distinct_groups
@@ -194,7 +210,10 @@ fn churn(rounds: usize, fonts: &FontContext) {
     let sheets = collect_sheets(&doc, &cx);
     let mut styles = compute_styles_with(&doc, &cx, &sheets);
     let mut page = layout_document(&doc, &styles, fonts, &NoImages, VIEW);
-    let all: Vec<_> = doc.descendants(doc.root()).filter(|n| doc.is_element(*n)).collect();
+    let all: Vec<_> = doc
+        .descendants(doc.root())
+        .filter(|n| doc.is_element(*n))
+        .collect();
     let base = footprint();
     // The same few elements over and over, so that the page stays as it is.
     let mut added = std::collections::VecDeque::new();
@@ -203,7 +222,8 @@ fn churn(rounds: usize, fonts: &FontContext) {
         let mut changes = Vec::new();
         match (i % 3, doc.first_child(node).filter(|c| doc.is_text(*c))) {
             (0, Some(text)) => {
-                doc.set_text(text, &format!("Changed {i}{}", " more".repeat(i % 5))).expect("text");
+                doc.set_text(text, &format!("Changed {i}{}", " more".repeat(i % 5)))
+                    .expect("text");
                 changes.push(StyleChange::text(text));
             }
             (1, _) => {
@@ -219,11 +239,18 @@ fn churn(rounds: usize, fonts: &FontContext) {
             }
             _ => {
                 changes.push(StyleChange::attribute(&doc, node, "style"));
-                doc.set_attr(node, "style", &format!("color:#{:06x}", i * 77 % 0xFF_FFFF)).expect("element");
+                doc.set_attr(node, "style", &format!("color:#{:06x}", i * 77 % 0xFF_FFFF))
+                    .expect("element");
             }
         }
         let done = styles.restyle(&doc, &cx, &sheets, &changes);
-        page.update(&doc, &styles, fonts, &NoImages, &Change::list(&changes, &done));
+        page.update(
+            &doc,
+            &styles,
+            fonts,
+            &NoImages,
+            &Change::list(&changes, &done),
+        );
         if i % (rounds / 10).max(1) == 0 {
             println!(
                 "{i}: layout {} KB, styles {} KB, footprint {:+.2} MB",
@@ -251,9 +278,18 @@ fn time(p: &Page, fonts: &FontContext) {
             format!("{:.2} ms (median {:.2})", t[0], t[7])
         };
         let styles = compute_styles_with(&doc, cx, &sheets);
-        let one = StyleContext { threads: 1, ..cx.clone() };
-        println!("  styles, 1 thread {}", sorted(&mut || drop(compute_styles_with(&doc, &one, &sheets))));
-        println!("  styles           {}", sorted(&mut || drop(compute_styles_with(&doc, cx, &sheets))));
+        let one = StyleContext {
+            threads: 1,
+            ..cx.clone()
+        };
+        println!(
+            "  styles, 1 thread {}",
+            sorted(&mut || drop(compute_styles_with(&doc, &one, &sheets)))
+        );
+        println!(
+            "  styles           {}",
+            sorted(&mut || drop(compute_styles_with(&doc, cx, &sheets)))
+        );
         println!(
             "  layout           {}",
             sorted(&mut || drop(layout_document(&doc, &styles, fonts, &NoImages, VIEW)))
@@ -315,6 +351,8 @@ fn main() {
             println!("MB, after release {:+.2}", mb(footprint() - base));
         }
         ["churn", n] => churn(n.parse().expect("number"), &fonts),
-        _ => eprintln!("usage: memory parts|peak|time|first <page>, cycles <n> <page>..., churn <n>"),
+        _ => {
+            eprintln!("usage: memory parts|peak|time|first <page>, cycles <n> <page>..., churn <n>")
+        }
     }
 }

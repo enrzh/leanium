@@ -280,8 +280,7 @@ pub(crate) fn moved(old: &[NodeId], new: &[NodeId]) -> Vec<NodeId> {
 
 /// `:open`: a disclosure or a dialog that is.
 pub(crate) fn is_open(doc: &Document, node: NodeId) -> bool {
-    matches!(html_tag(doc, node), Some(a::DETAILS | a::DIALOG))
-        && doc.attr(node, a::OPEN).is_some()
+    matches!(html_tag(doc, node), Some(a::DETAILS | a::DIALOG)) && doc.attr(node, a::OPEN).is_some()
 }
 
 fn html_tag(doc: &Document, node: NodeId) -> Option<Atom> {

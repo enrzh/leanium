@@ -169,10 +169,24 @@ const ALIASES: &[(&str, PropertyId)] = &[
 
 /// The other shorthands whose name says a side of the text, not of the box.
 const LOGICAL_SHORTHANDS: &[&str] = &[
-    "margin-inline", "margin-block", "padding-inline", "padding-block", "inset-inline",
-    "inset-block", "border-inline", "border-block", "border-inline-width", "border-inline-style",
-    "border-inline-color", "border-block-width", "border-block-style", "border-block-color",
-    "border-inline-start", "border-inline-end", "border-block-start", "border-block-end",
+    "margin-inline",
+    "margin-block",
+    "padding-inline",
+    "padding-block",
+    "inset-inline",
+    "inset-block",
+    "border-inline",
+    "border-block",
+    "border-inline-width",
+    "border-inline-style",
+    "border-inline-color",
+    "border-block-width",
+    "border-block-style",
+    "border-block-color",
+    "border-inline-start",
+    "border-inline-end",
+    "border-block-start",
+    "border-block-end",
 ];
 
 /// How text runs on an element: what decides which sides its logical
@@ -243,11 +257,31 @@ fn place<const N: usize>(groups: &[[PropertyId; N]], id: PropertyId) -> Option<(
 
 const SIDES: &[[PropertyId; 4]] = &[
     [P::MarginTop, P::MarginRight, P::MarginBottom, P::MarginLeft],
-    [P::PaddingTop, P::PaddingRight, P::PaddingBottom, P::PaddingLeft],
+    [
+        P::PaddingTop,
+        P::PaddingRight,
+        P::PaddingBottom,
+        P::PaddingLeft,
+    ],
     [P::Top, P::Right, P::Bottom, P::Left],
-    [P::BorderTopWidth, P::BorderRightWidth, P::BorderBottomWidth, P::BorderLeftWidth],
-    [P::BorderTopStyle, P::BorderRightStyle, P::BorderBottomStyle, P::BorderLeftStyle],
-    [P::BorderTopColor, P::BorderRightColor, P::BorderBottomColor, P::BorderLeftColor],
+    [
+        P::BorderTopWidth,
+        P::BorderRightWidth,
+        P::BorderBottomWidth,
+        P::BorderLeftWidth,
+    ],
+    [
+        P::BorderTopStyle,
+        P::BorderRightStyle,
+        P::BorderBottomStyle,
+        P::BorderLeftStyle,
+    ],
+    [
+        P::BorderTopColor,
+        P::BorderRightColor,
+        P::BorderBottomColor,
+        P::BorderLeftColor,
+    ],
 ];
 const CORNERS: &[[PropertyId; 4]] = &[[
     P::BorderTopLeftRadius,
@@ -356,9 +390,9 @@ impl Property {
         static TABLE: OnceLock<HashMap<String, (Property, bool)>> = OnceLock::new();
         let table = TABLE.get_or_init(|| {
             // The value of the exception is only valid in the built-in sheet.
-            let long = P::ALL
-                .iter()
-                .filter(|id| matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-"));
+            let long = P::ALL.iter().filter(|id| {
+                matches!(**id, P::QuirkyMargins | P::Overlay) || !id.name().starts_with("-lean-")
+            });
             let mut t: HashMap<String, Property> = long
                 .map(|&id| (id.name().to_owned(), Property::Long(id)))
                 .collect();

@@ -14,7 +14,9 @@ use crate::declarations::{parse_body, parse_declaration, Block, BlockBuilder};
 use crate::dropped::{Counter, DroppedCss};
 use crate::media::{parse_list, supports_condition, MediaQueryList, StyleQuery};
 use crate::parse::{self as p, err, Env, Res};
-use crate::selector::{clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Rejected, Selectors};
+use crate::selector::{
+    clear_name_pool, parse_rule_selectors, Name, Namespaces, Parent, Rejected, Selectors,
+};
 use crate::values::FontStyle;
 use crate::vars::Registered;
 use crate::within::ScopeCondition;

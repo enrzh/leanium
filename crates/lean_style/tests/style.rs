@@ -702,7 +702,10 @@ fn scopes() {
     let lefts = |css: &str| -> String {
         let p = scoped(css);
         let is_set = |id: &&str| p.style(id).layout.left == px(1.0);
-        ["a", "b", "c", "d", "e", "f"].into_iter().filter(is_set).collect()
+        ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .filter(is_set)
+            .collect()
     };
     // What is inside; the root itself only if it is named.
     assert_eq!(lefts("@scope (.s) { div { left: 1px } }"), "bcde");
@@ -718,8 +721,14 @@ fn scopes() {
     // Limits are out, and what they have is.
     assert_eq!(lefts("@scope (#a) to (.t) { div { left: 1px } }"), "be");
     assert_eq!(lefts("@scope (#a) to (> .t) { div { left: 1px } }"), "bcde");
-    assert_eq!(lefts("@scope (.s) to (:scope > .t) { div { left: 1px } }"), "bcde");
-    assert_eq!(lefts("@scope (.s) to (.s) { :scope, div { left: 1px } }"), "abcde");
+    assert_eq!(
+        lefts("@scope (.s) to (:scope > .t) { div { left: 1px } }"),
+        "bcde"
+    );
+    assert_eq!(
+        lefts("@scope (.s) to (.s) { :scope, div { left: 1px } }"),
+        "abcde"
+    );
     // Without a start: where the sheet is.
     assert_eq!(lefts("@scope { div { left: 1px } }"), "");
     let own = Page::new(
@@ -727,16 +736,31 @@ fn scopes() {
          <div id=b><div id=c class=u></div></div></div><div id=d></div>",
     );
     let left = |id| own.style(id).layout.left == px(1.0);
-    assert_eq!([left("a"), left("b"), left("c"), left("d")], [false, true, false, false]);
+    assert_eq!(
+        [left("a"), left("b"), left("c"), left("d")],
+        [false, true, false, false]
+    );
     assert_eq!(own.style("a").layout.top, px(1.0));
     // In each other, in style rules, and the other way round.
-    assert_eq!(lefts("@scope (#b) { @scope (.s, .t) { div { left: 1px } } }"), "d");
-    assert_eq!(lefts("@scope (#b) { @scope (:scope > .t) { :scope { left: 1px } } }"), "c");
+    assert_eq!(
+        lefts("@scope (#b) { @scope (.s, .t) { div { left: 1px } } }"),
+        "d"
+    );
+    assert_eq!(
+        lefts("@scope (#b) { @scope (:scope > .t) { :scope { left: 1px } } }"),
+        "c"
+    );
     assert_eq!(lefts("#b { @scope (& > .t) { .u { left: 1px } } }"), "d");
     assert_eq!(lefts("#b { @scope (.t) { :scope { left: 1px } } }"), "c");
     assert_eq!(lefts("@scope (#b) { .t { > .u { left: 1px } } }"), "d");
-    assert_eq!(lefts("@scope (#b) { @media screen { .t { left: 1px } } }"), "c");
-    assert_eq!(lefts("@media print { @scope (#b) { .t { left: 1px } } }"), "");
+    assert_eq!(
+        lefts("@scope (#b) { @media screen { .t { left: 1px } } }"),
+        "c"
+    );
+    assert_eq!(
+        lefts("@media print { @scope (#b) { .t { left: 1px } } }"),
+        ""
+    );
     // Not valid.
     assert_eq!(lefts("@scope (#b::before) { div { left: 1px } }"), "");
     assert_eq!(lefts("@scope (#b) from (.t) { div { left: 1px } }"), "");
@@ -755,7 +779,10 @@ fn the_nearest_scope_wins() {
     // Any scope is nearer than none; the specificity counts more.
     assert_eq!(color(&format!("{b}.u {{ color: red }}")), GREEN);
     assert_eq!(color(&format!("{b}div.u {{ color: blue }}")), BLUE);
-    assert_eq!(color(&format!("{b}@scope (#a) {{ :scope .u {{ color: blue }} }}")), BLUE);
+    assert_eq!(
+        color(&format!("{b}@scope (#a) {{ :scope .u {{ color: blue }} }}")),
+        BLUE
+    );
     // The nearest root of one rule.
     let two = "@scope (#a) { #b, .u { color: red } } @scope (.s) { .u { color: green } }";
     assert_eq!(color(two), GREEN);
@@ -763,7 +790,10 @@ fn the_nearest_scope_wins() {
     assert_eq!(color(&format!("@layer x {{ {b} }} {a}")), RED);
     let deep = "<div class=s>".repeat(3000);
     let many = "@scope (.s) to (.t) { ".repeat(10);
-    Page::new(&format!("<style>{many} p {{ color: red }}</style>{deep}<p id=x>")).style("x");
+    Page::new(&format!(
+        "<style>{many} p {{ color: red }}</style>{deep}<p id=x>"
+    ))
+    .style("x");
 }
 
 #[test]
@@ -2140,7 +2170,11 @@ fn pseudo_elements_of_the_root_use_its_font_size() {
 
 #[test]
 fn clip_path_data() {
-    let path = |data: &str| match inline(&format!("clip-path: path({data})")).rare.clip_path.as_deref() {
+    let path = |data: &str| match inline(&format!("clip-path: path({data})"))
+        .rare
+        .clip_path
+        .as_deref()
+    {
         Some(ClipPath::Path(d, even_odd)) => Some((d.to_string(), *even_odd)),
         _ => None,
     };
@@ -2154,7 +2188,17 @@ fn clip_path_data() {
     }
     assert_eq!(path("evenodd, 'M0 0'"), Some(("M0 0".into(), true)));
     assert_eq!(path("nonzero, 'M0 0'"), Some(("M0 0".into(), false)));
-    for bad in ["''", "'L0 0'", "'M0'", "'M0 0 1'", "'M0 0,'", "'M0 0 a1 2 3 2 0 1 1'", "'M0 0 x'", "M0", "'M0 0 h'"] {
+    for bad in [
+        "''",
+        "'L0 0'",
+        "'M0'",
+        "'M0 0 1'",
+        "'M0 0,'",
+        "'M0 0 a1 2 3 2 0 1 1'",
+        "'M0 0 x'",
+        "M0",
+        "'M0 0 h'",
+    ] {
         assert_eq!(path(bad), None, "{bad}");
     }
 }
@@ -2167,7 +2211,10 @@ fn new_longhands() {
         (FontSynthesis::None, FontSynthesis::Auto)
     );
     assert_eq!(st.text.text_combine_upright, TextCombineUpright::All);
-    let (w, h) = (st.rare.contain_intrinsic_width, st.rare.contain_intrinsic_height);
+    let (w, h) = (
+        st.rare.contain_intrinsic_width,
+        st.rare.contain_intrinsic_height,
+    );
     assert_eq!((w.is_auto(), w.px()), (true, Some(30.0)));
     assert_eq!((h.is_auto(), h.px()), (false, Some(32.0)));
     assert_eq!(IntrinsicLength::NONE.px(), None);
@@ -2176,18 +2223,29 @@ fn new_longhands() {
     let set: Vec<i32> = st.rare.counter_set.iter().map(|c| c.value).collect();
     assert_eq!(set, [0, 3]);
     assert_eq!(st.text.text_wrap_style, TextWrapStyle::Pretty);
-    for bad in ["font-synthesis: weight weight", "contain-intrinsic-size: -1px", "content-visibility: none"] {
+    for bad in [
+        "font-synthesis: weight weight",
+        "contain-intrinsic-size: -1px",
+        "content-visibility: none",
+    ] {
         let st = inline(bad);
         assert_eq!(st, inline(""), "{bad}");
     }
-    assert!(inline("content-visibility: hidden").contains().has(Contain::SIZE));
+    assert!(inline("content-visibility: hidden")
+        .contains()
+        .has(Contain::SIZE));
 }
 
 #[test]
 fn language_is_inherited() {
-    let p = Page::new("<html lang=de><p id=a>x<b id=b lang=''>y</b><input id=c width=9 lang=' ja '></p>");
+    let p = Page::new(
+        "<html lang=de><p id=a>x<b id=b lang=''>y</b><input id=c width=9 lang=' ja '></p>",
+    );
     let lang = |id: &str| p.style(id).text.lang.as_deref().map(|l| l.to_string());
-    assert_eq!([lang("a"), lang("b"), lang("c")], [Some("de".into()), None, Some("ja".into())]);
+    assert_eq!(
+        [lang("a"), lang("b"), lang("c")],
+        [Some("de".into()), None, Some("ja".into())]
+    );
     assert_eq!(p.style("c").layout.width, inline("").layout.width);
 }
 
@@ -2212,13 +2270,31 @@ fn logical_properties_follow_the_writing_mode() {
             let physical = ["", "top", "right", "bottom", "left"];
             let names = ["block-start", "block-end", "inline-start", "inline-end"];
             let logical: String = (names.iter().zip(1..))
-                .map(|(n, i)| format!("{};", property.replace('@', n).replace('#', &value.replace('N', &i.to_string()))))
+                .map(|(n, i)| {
+                    format!(
+                        "{};",
+                        property
+                            .replace('@', n)
+                            .replace('#', &value.replace('N', &i.to_string()))
+                    )
+                })
                 .collect();
             let other: String = (sides.iter().zip(1..))
-                .map(|(&s, i)| format!("{};", property.replace('@', physical[s]).replace('#', &value.replace('N', &i.to_string()))))
+                .map(|(&s, i)| {
+                    format!(
+                        "{};",
+                        property
+                            .replace('@', physical[s])
+                            .replace('#', &value.replace('N', &i.to_string()))
+                    )
+                })
                 .collect();
             let flow = format!("writing-mode: {mode}; direction: {direction};");
-            assert_eq!(inline(&format!("{flow}{logical}")), inline(&format!("{flow}{other}")), "{flow} {property} {value}");
+            assert_eq!(
+                inline(&format!("{flow}{logical}")),
+                inline(&format!("{flow}{other}")),
+                "{flow} {property} {value}"
+            );
         };
         for value in ["Npx", "Nem", "calc(var(--x, N) * 1px)"] {
             set("margin-@: #", value);
@@ -2227,24 +2303,61 @@ fn logical_properties_follow_the_writing_mode() {
         }
         set("border-@-color: rgb(#, 0, 0)", "N");
         let flow = format!("writing-mode: {mode}; direction: {direction};");
-        let both = |a: &str, b: &str| assert_eq!(inline(&format!("{flow}{a}")), inline(&format!("{flow}{b}")), "{flow} {a}");
+        let both = |a: &str, b: &str| {
+            assert_eq!(
+                inline(&format!("{flow}{a}")),
+                inline(&format!("{flow}{b}")),
+                "{flow} {a}"
+            )
+        };
         let vertical = mode != "horizontal-tb";
-        let (w, h) = if vertical { ("height", "width") } else { ("width", "height") };
-        both("inline-size: 1em; min-block-size: 2px; max-inline-size: 3px", &format!("{w}: 1em; min-{h}: 2px; max-{w}: 3px"));
+        let (w, h) = if vertical {
+            ("height", "width")
+        } else {
+            ("width", "height")
+        };
+        both(
+            "inline-size: 1em; min-block-size: 2px; max-inline-size: 3px",
+            &format!("{w}: 1em; min-{h}: 2px; max-{w}: 3px"),
+        );
         let (x, y) = if vertical { ("y", "x") } else { ("x", "y") };
-        both("overflow-inline: scroll; overflow-block: hidden", &format!("overflow-{x}: scroll; overflow-{y}: hidden"));
-        both("contain-intrinsic-inline-size: 5px", &format!("contain-intrinsic-{w}: 5px"));
-        both("width: 100vi; height: 100vb", if vertical { "width: 100vh; height: 100vw" } else { "width: 100vw; height: 100vh" });
+        both(
+            "overflow-inline: scroll; overflow-block: hidden",
+            &format!("overflow-{x}: scroll; overflow-{y}: hidden"),
+        );
+        both(
+            "contain-intrinsic-inline-size: 5px",
+            &format!("contain-intrinsic-{w}: 5px"),
+        );
+        both(
+            "width: 100vi; height: 100vb",
+            if vertical {
+                "width: 100vh; height: 100vw"
+            } else {
+                "width: 100vw; height: 100vh"
+            },
+        );
         // A corner is between the two sides its name says.
         let name = |a: usize, b: usize| {
             let n = ["", "top", "right", "bottom", "left"];
             let (a, b) = if a % 2 == 1 { (a, b) } else { (b, a) };
             format!("border-{}-{}-radius", n[a], n[b])
         };
-        for (logical, a, b) in [("start-start", 0, 2), ("start-end", 0, 3), ("end-start", 1, 2), ("end-end", 1, 3)] {
-            both(&format!("border-{logical}-radius: 7px 8px"), &format!("{}: 7px 8px", name(sides[a], sides[b])));
+        for (logical, a, b) in [
+            ("start-start", 0, 2),
+            ("start-end", 0, 3),
+            ("end-start", 1, 2),
+            ("end-end", 1, 3),
+        ] {
+            both(
+                &format!("border-{logical}-radius: 7px 8px"),
+                &format!("{}: 7px 8px", name(sides[a], sides[b])),
+            );
         }
-        both("margin: 1px; margin-block-start: 2px; margin: 3px", "margin: 3px");
+        both(
+            "margin: 1px; margin-block-start: 2px; margin: 3px",
+            "margin: 3px",
+        );
     }
 }
 
@@ -2252,11 +2365,20 @@ fn logical_properties_follow_the_writing_mode() {
 fn lines_of_another_kind_need_a_block() {
     let p = Page::new("<p><b id=a style='writing-mode: vertical-rl'>x <i id=b>y</i></b><b id=c style='writing-mode: horizontal-tb'>z</b>");
     let display = |id: &str| p.style(id).layout.display;
-    assert_eq!([display("a"), display("b"), display("c")], [Display::InlineBlock, Display::Inline, Display::Inline]);
+    assert_eq!(
+        [display("a"), display("b"), display("c")],
+        [Display::InlineBlock, Display::Inline, Display::Inline]
+    );
     // The margins of the built-in sheet are logical.
     let p = Page::new("<div style='writing-mode: vertical-lr'><p id=p>");
     let l = &p.style("p").layout;
-    assert_eq!((l.margin_top.clone(), l.margin_left.clone()), (LengthOrAuto::Length(LengthPercentage::ZERO), LengthOrAuto::Length(PX(16.0))));
+    assert_eq!(
+        (l.margin_top.clone(), l.margin_left.clone()),
+        (
+            LengthOrAuto::Length(LengthPercentage::ZERO),
+            LengthOrAuto::Length(PX(16.0))
+        )
+    );
 }
 
 /// Rules that need an attribute are left out early for elements without it.
@@ -2274,7 +2396,10 @@ fn attributes_of_all_kinds_are_found() {
     let st = |id: &str| p.style(id);
     let set = |v: &LengthOrAuto| *v == px(1.0);
     let of = |f: &dyn Fn(&ComputedStyle) -> bool| -> String {
-        "abcdefg".chars().filter(|c| f(&st(&c.to_string()))).collect()
+        "abcdefg"
+            .chars()
+            .filter(|c| f(&st(&c.to_string())))
+            .collect()
     };
     assert_eq!(of(&|s| set(&s.layout.top)), "a");
     assert_eq!(of(&|s| set(&s.layout.left)), "b");
@@ -2283,6 +2408,9 @@ fn attributes_of_all_kinds_are_found() {
     assert_eq!(of(&|s| s.rare.order == 1), "ad");
     assert_eq!(of(&|s| s.rare.flex_grow == 3.0), "cf");
     assert_eq!(of(&|s| s.rare.opacity == 0.5), "b");
-    assert_eq!(of(&|s| s.layout.z_index != lean_style::ZIndex::Auto), "bcdefg");
+    assert_eq!(
+        of(&|s| s.layout.z_index != lean_style::ZIndex::Auto),
+        "bcdefg"
+    );
     assert!(p.map.before(p.node("a")).is_some() && p.map.before(p.node("g")).is_none());
 }

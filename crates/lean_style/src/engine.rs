@@ -204,10 +204,7 @@ impl Basis {
     pub fn new(doc: &Document, cx: &StyleContext, sheets: &SheetSet) -> Self {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         sheets.layers.ranks().hash(&mut h);
-        for v in [
-            cx.device_pixel_ratio,
-            cx.default_font_size,
-        ] {
+        for v in [cx.device_pixel_ratio, cx.default_font_size] {
             v.to_bits().hash(&mut h);
         }
         (cx.color_scheme == ColorScheme::Dark).hash(&mut h);
@@ -287,8 +284,14 @@ impl Basis {
         }
         let gone = a.len() > end;
         if resized {
-            for e in entries[..start].iter().chain(&entries[entries.len() - end..]) {
-                let (was, is) = (e.sheet.active_conditions(&old), e.sheet.active_conditions(cx));
+            for e in entries[..start]
+                .iter()
+                .chain(&entries[entries.len() - end..])
+            {
+                let (was, is) = (
+                    e.sheet.active_conditions(&old),
+                    e.sheet.active_conditions(cx),
+                );
                 if was != is {
                     let differ = was.iter().zip(&is).map(|(a, b)| a != b);
                     out.push((e.sheet.clone(), differ.collect()));
@@ -344,7 +347,16 @@ pub(crate) fn matched_by(
     let mut order = 0;
     for (sheet, active) in news {
         let mut add = |rule: Rule| rules.insert(rule, Some(tree));
-        styler.add_rules(sheet, active, None, None, Origin::Author, &|_| 0, &mut order, &mut add);
+        styler.add_rules(
+            sheet,
+            active,
+            None,
+            None,
+            Origin::Author,
+            &|_| 0,
+            &mut order,
+            &mut add,
+        );
     }
     if order == 0 {
         return;
@@ -470,7 +482,9 @@ impl Engine {
                 let layer = |l: u32| ranks[e.layers[l as usize] as usize];
                 let origin = Origin::Author;
                 let at = next(&e.sheet);
-                styler.add_sheet(&e.sheet, cx, at, e.owner, origin, &layer, &mut order, &mut add);
+                styler.add_sheet(
+                    &e.sheet, cx, at, e.owner, origin, &layer, &mut order, &mut add,
+                );
             }
         }
         if let (true, Some(scoped)) = (tree.flat, cx.shadow) {
@@ -531,8 +545,9 @@ impl Engine {
             let layer = |l: u32| ranks[e.layers[l as usize] as usize];
             let mut add = |rule: Rule| rules.insert(rule, only);
             let origin = Origin::Author;
-            self.styler
-                .add_sheet(&e.sheet, cx, None, None, origin, &layer, &mut order, &mut add);
+            self.styler.add_sheet(
+                &e.sheet, cx, None, None, origin, &layer, &mut order, &mut add,
+            );
         }
         rules.blocks = self.styler.blocks.len() - before;
         if shadows.scopes.len() <= slot {
@@ -602,12 +617,16 @@ impl Engine {
 
     fn has_has(&self) -> bool {
         let scopes = &self.styler.scopes;
-        self.rules.has_has || scopes.iter().any(|w| w.uses().0) || self.shadows.as_ref().is_some_and(|s| s.has_has())
+        self.rules.has_has
+            || scopes.iter().any(|w| w.uses().0)
+            || self.shadows.as_ref().is_some_and(|s| s.has_has())
     }
 
     pub fn has_defined(&self) -> bool {
         let scopes = &self.styler.scopes;
-        self.rules.has_defined || scopes.iter().any(|w| w.uses().1) || self.shadows.as_ref().is_some_and(|s| s.has_defined())
+        self.rules.has_defined
+            || scopes.iter().any(|w| w.uses().1)
+            || self.shadows.as_ref().is_some_and(|s| s.has_defined())
     }
 
     fn drop_has(&mut self) {
@@ -1130,7 +1149,8 @@ impl Styler {
             map.elements += 1;
             if s.pseudo != [NONE; PSEUDOS] {
                 let entries = PseudoStyles::of(cur, s.pseudo);
-                map.pseudo.extend(entries.into_iter().filter(|p| !p.is_empty()));
+                map.pseudo
+                    .extend(entries.into_iter().filter(|p| !p.is_empty()));
             }
 
             if !(skip_hidden && self.is_hidden(s.element)) {

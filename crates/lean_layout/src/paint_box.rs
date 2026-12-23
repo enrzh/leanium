@@ -411,7 +411,11 @@ impl Painter<'_> {
                 2 => (v.border_bottom_style, v.border_bottom_color),
                 _ => (v.border_left_style, v.border_left_color),
             };
-            let w = if thin { e.border[i].min(1.0) } else { e.border[i] };
+            let w = if thin {
+                e.border[i].min(1.0)
+            } else {
+                e.border[i]
+            };
             border_side(w, style, color(c, st), Turn::around(st).side(i) as u8)
         };
         let sides = [side(0), side(1), side(2), side(3)];
@@ -464,7 +468,11 @@ impl Painter<'_> {
         // Pictures stay upright.
         let (e, corners) = (self.edges(id), turn.page_corners(radii(st, r)));
         self.list.push_transform(turn.back_about(r));
-        let p = Replaced { w: p.h, h: p.w, ..p };
+        let p = Replaced {
+            w: p.h,
+            h: p.w,
+            ..p
+        };
         self.picture(id, turn.page_rect(r), &turn.page_edges(&e), corners, p);
         self.list.pop_transform();
     }

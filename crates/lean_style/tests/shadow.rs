@@ -667,7 +667,14 @@ fn sheet(r: &mut Rng) -> String {
             ),
             2 | 3 => format!(
                 "@scope {} {{ {rule} }}",
-                r.pick(&["", "(:host)", "(:host(.a))", "(div)", "(.a) to (.b)", "to (:scope > *)"])
+                r.pick(&[
+                    "",
+                    "(:host)",
+                    "(:host(.a))",
+                    "(div)",
+                    "(.a) to (.b)",
+                    "to (:scope > *)"
+                ])
             ),
             _ => rule,
         });
@@ -894,12 +901,22 @@ fn run(seed: u64, steps: usize) -> (usize, usize, usize) {
     if seed % 3 == 0 {
         for s in page.sheets.iter_mut().chain(&mut page.adopted) {
             let of = [
-                ":host(:popover-open)", ":popover-open", "::slotted(:popover-open)", "::part(p):popover-open",
-                ":host", "", "::slotted(*)", "::part(q)", ":not(:popover-open)",
+                ":host(:popover-open)",
+                ":popover-open",
+                "::slotted(:popover-open)",
+                "::part(p):popover-open",
+                ":host",
+                "",
+                "::slotted(*)",
+                "::part(q)",
+                ":not(:popover-open)",
             ];
             let end = layer.pick(&["", "::backdrop", "::backdrop"]);
             let of = layer.pick(&of);
-            s.push_str(&format!("{of}{end} {{ color: rgb({} 0 0) }}", layer.below(9)));
+            s.push_str(&format!(
+                "{of}{end} {{ color: rgb({} 0 0) }}",
+                layer.below(9)
+            ));
         }
     }
     let mut scoped = ScopedSheets::new();
@@ -914,7 +931,10 @@ fn run(seed: u64, steps: usize) -> (usize, usize, usize) {
                 changes.extend(page.mutate(r));
             }
             if seed % 3 == 0 && layer.chance(60) {
-                let all: Vec<NodeId> = all(&page.doc).into_iter().filter(|n| page.doc.is_element(*n)).collect();
+                let all: Vec<NodeId> = all(&page.doc)
+                    .into_iter()
+                    .filter(|n| page.doc.is_element(*n))
+                    .collect();
                 let mut top = page.states.top_layer().to_vec();
                 top.retain(|_| layer.chance(70));
                 let n = all[layer.below(all.len())];
@@ -923,7 +943,10 @@ fn run(seed: u64, steps: usize) -> (usize, usize, usize) {
                     page.doc.set_attr(n, "popover", "").unwrap();
                     top.insert(layer.below(top.len() + 1), n);
                 }
-                let top: Vec<_> = top.into_iter().map(|n| (n, ElementState::POPOVER_OPEN)).collect();
+                let top: Vec<_> = top
+                    .into_iter()
+                    .map(|n| (n, ElementState::POPOVER_OPEN))
+                    .collect();
                 changes.extend(page.states.set_top_layer(&top));
             }
         }
@@ -975,8 +998,16 @@ fn run(seed: u64, steps: usize) -> (usize, usize, usize) {
         with.threads = 1 + 2 * (step % 2);
         let fresh = compute_styles_with(doc, &with, &sheets);
         for n in all(doc) {
-            let both =
-                |m: &StyleMap| [m.get(n), m.before(n), m.after(n), m.marker(n), m.backdrop(n)].map(|s| s.cloned());
+            let both = |m: &StyleMap| {
+                [
+                    m.get(n),
+                    m.before(n),
+                    m.after(n),
+                    m.marker(n),
+                    m.backdrop(n),
+                ]
+                .map(|s| s.cloned())
+            };
             let (a, b) = (both(map), both(&fresh));
             if a != b {
                 let lines = |s| {
@@ -1072,7 +1103,9 @@ fn sheets_fit_until_a_media_query_answers_otherwise() {
     let sized = |w| StyleContext::new(w, 600.0);
     let sheets = collect_sheets(&doc, &sized(800.0));
     assert!(sheets.depends_on_media());
-    assert!(sheets.fits(&sized(800.0)) && sheets.fits(&sized(501.0)) && !sheets.fits(&sized(400.0)));
+    assert!(
+        sheets.fits(&sized(800.0)) && sheets.fits(&sized(501.0)) && !sheets.fits(&sized(400.0))
+    );
     let mut scoped = ScopedSheets::new();
     scoped.collect(&doc, &sized(800.0), None);
     assert!(scoped.fits(&sized(400.0)) && !scoped.fits(&sized(200.0)));
@@ -1080,11 +1113,17 @@ fn sheets_fit_until_a_media_query_answers_otherwise() {
 
 #[test]
 fn a_cache_gives_the_same_sheets_again() {
-    let mut doc = parse("<style>p { color: rgb(1 0 0) }</style><style>i { color: rgb(2 0 0) }</style><p id=p>x</p>");
+    let mut doc = parse(
+        "<style>p { color: rgb(1 0 0) }</style><style>i { color: rgb(2 0 0) }</style><p id=p>x</p>",
+    );
     let mut cache = SheetCache::default();
     let first = cache.collect(&doc, &cx(), None);
     let again = cache.collect(&doc, &cx(), None);
-    let at = |s: &SheetSet| s.sheets().map(|s| std::ptr::from_ref(s) as usize).collect::<Vec<_>>();
+    let at = |s: &SheetSet| {
+        s.sheets()
+            .map(|s| std::ptr::from_ref(s) as usize)
+            .collect::<Vec<_>>()
+    };
     assert_eq!(at(&first), at(&again));
     assert!(first.memory_usage() > 0);
     // One more, and one behind all others.
@@ -1109,7 +1148,8 @@ fn paint_of_drawings_is_carried_by_custom_properties() {
     let map = styles(&doc);
     let of = |name: &str, property| {
         let s = map.get(id(&doc, name)).unwrap();
-        s.custom_property(PAINT_PROPERTIES.iter().find(|p| p.0 == property).unwrap().1).map(|v| v.trim().to_owned())
+        s.custom_property(PAINT_PROPERTIES.iter().find(|p| p.0 == property).unwrap().1)
+            .map(|v| v.trim().to_owned())
     };
     assert_eq!(of("a", "fill").as_deref(), Some("teal"));
     assert_eq!(of("a", "stroke").as_deref(), Some("red"));

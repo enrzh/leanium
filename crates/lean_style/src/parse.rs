@@ -863,7 +863,11 @@ pub(crate) fn font_family(input: &mut Parser, _: &Cx) -> Res<List<FontFamily>> {
             }
             _ if is("cursive") => FontFamily::Cursive,
             _ if is("fantasy") => FontFamily::Fantasy,
-            _ if is("system-ui") || is("ui-sans-serif") || is("-apple-system") || is("blinkmacsystemfont") => {
+            _ if is("system-ui")
+                || is("ui-sans-serif")
+                || is("-apple-system")
+                || is("blinkmacsystemfont") =>
+            {
                 FontFamily::SystemUi
             }
             _ if is("emoji") => FontFamily::Emoji,
@@ -2523,12 +2527,21 @@ fn positive_px(i: &mut Parser, cx: &Cx) -> Res<f32> {
 /// All of the box without these lengths.
 fn from_end(parts: &[&LengthPercentage]) -> LengthPercentage {
     let node = |l: &&LengthPercentage| match l {
-        LengthPercentage::Px(px) => CalcNode::Linear { px: *px, percent: 0.0 },
-        LengthPercentage::Percent(percent) => CalcNode::Linear { px: 0.0, percent: *percent },
+        LengthPercentage::Px(px) => CalcNode::Linear {
+            px: *px,
+            percent: 0.0,
+        },
+        LengthPercentage::Percent(percent) => CalcNode::Linear {
+            px: 0.0,
+            percent: *percent,
+        },
         LengthPercentage::Calc(n) => (**n).clone(),
     };
     let sum = CalcNode::Sum(parts.iter().map(node).collect());
-    let all = CalcNode::Linear { px: 0.0, percent: 1.0 };
+    let all = CalcNode::Linear {
+        px: 0.0,
+        percent: 1.0,
+    };
     LengthPercentage::Calc(Rc::new(CalcNode::Sum(vec![
         all,
         CalcNode::Scale(-1.0, Box::new(sum)),
@@ -2624,14 +2637,21 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
         }
         let r = length_percentage(i, cx)?;
         let negative = r.to_px().is_some_and(|r| r < 0.0);
-        if negative { err() } else { Ok(ShapeRadius::Length(r)) }
+        if negative {
+            err()
+        } else {
+            Ok(ShapeRadius::Length(r))
+        }
     };
     let centre = |i: &mut Parser| -> Res<Position2D> {
         if try_word(i, "at") {
             return position_2d(i, cx);
         }
         let half = || LengthPercentage::Percent(0.5);
-        Ok(Position2D { x: half(), y: half() })
+        Ok(Position2D {
+            x: half(),
+            y: half(),
+        })
     };
     let round = |i: &mut Parser| match try_word(i, "round") {
         true => corners(i, cx),
@@ -2651,7 +2671,10 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
         }
         "ellipse" => {
             let both = i.try_parse(|i| -> Res<_> { Ok([radius(i)?, radius(i)?]) });
-            Ok(ClipPath::Ellipse(both.unwrap_or([ShapeRadius::ClosestSide, ShapeRadius::ClosestSide]), centre(i)?))
+            Ok(ClipPath::Ellipse(
+                both.unwrap_or([ShapeRadius::ClosestSide, ShapeRadius::ClosestSide]),
+                centre(i)?,
+            ))
         }
         "polygon" => {
             let even_odd = try_word(i, "evenodd");
@@ -2659,7 +2682,10 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
                 i.expect_comma()?;
             }
             let point = |i: &mut Parser| Ok((length_percentage(i, cx)?, length_percentage(i, cx)?));
-            Ok(ClipPath::Polygon(i.parse_comma_separated(point)?.into(), even_odd))
+            Ok(ClipPath::Polygon(
+                i.parse_comma_separated(point)?.into(),
+                even_odd,
+            ))
         }
         "path" => {
             let even_odd = try_word(i, "evenodd");

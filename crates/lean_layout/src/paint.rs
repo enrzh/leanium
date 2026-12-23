@@ -4,8 +4,8 @@
 use std::cell::RefMut;
 
 use lean_paint::{
-    Affine, BlendMode, BorderSide, Color, CornerRadii, Decoration, DecorationLines, DisplayList, Filter, FontContext,
-    LineStyle, Point, PositionedGlyph, Rect, Sampling,
+    Affine, BlendMode, BorderSide, Color, CornerRadii, Decoration, DecorationLines, DisplayList,
+    Filter, FontContext, LineStyle, Point, PositionedGlyph, Rect, Sampling,
 };
 use lean_style::{
     BackgroundBox, ClipPath, ComputedStyle, FilterFunction, LengthOrAuto, LengthPercentage,
@@ -566,8 +566,8 @@ impl<'a> Painter<'a> {
                     self.list.push_transform(around.about(r));
                 }
             }
-            let turned = around != Turn::None && b.kind != Kind::Inline
-                && !st.rare.mask_image.is_empty();
+            let turned =
+                around != Turn::None && b.kind != Kind::Inline && !st.rare.mask_image.is_empty();
             if !st.rare.filter.is_empty() {
                 let filters = filters(&st.rare.filter, st);
                 if !filters.is_empty() {
@@ -880,8 +880,7 @@ impl<'a> Painter<'a> {
                 let st = self.st(p);
                 let holds = match position {
                     Position::Absolute => {
-                        st.layout.position != Position::Static
-                            || st.holds_fixed() && !is_inner(st)
+                        st.layout.position != Position::Static || st.holds_fixed() && !is_inner(st)
                     }
                     Position::Fixed => st.holds_fixed() && !is_inner(st),
                     _ => true,
@@ -1576,12 +1575,7 @@ impl<'a> Painter<'a> {
         let ink = color(lean_style::Color::Current, &self.r.styles[style as usize]);
         let (off, d, up) = crate::build::bullet(font.ascent + font.drop);
         let beside = |w: f32, gap: f32| if rtl { x + b.w + gap } else { x - gap - w };
-        let shape = Rect::new(
-            snap(beside(d, off + 7.0 - d)),
-            base - up,
-            d,
-            d,
-        );
+        let shape = Rect::new(snap(beside(d, off + 7.0 - d)), base - up, d, d);
         let round = lean_paint::CornerRadii::uniform(d / 2.0);
         match m.kind {
             MarkerKind::Disc => self.list.fill_rounded_rect(shape, round, ink),
@@ -1616,7 +1610,11 @@ impl<'a> Painter<'a> {
                 let r = Rect::new(beside(w, 7.0), base - h, w, h);
                 let turn = Turn::inside(st);
                 if turn != Turn::None {
-                    let turn = if turn == Turn::LeftRight { Turn::RightLeft } else { turn };
+                    let turn = if turn == Turn::LeftRight {
+                        Turn::RightLeft
+                    } else {
+                        turn
+                    };
                     self.list.push_transform(turn.back_about(r));
                     let r = turn.page_rect(r);
                     self.list.image(image, r, None, Sampling::default());

@@ -1613,7 +1613,11 @@ fn each_vertical(html: &str, id: &str, want: [[f32; 4]; 4]) {
     for (mode, want) in modes.iter().zip(want) {
         let html = html.replace("MODE", &format!("writing-mode:{mode}"));
         let r = page(&format!("<style>p{{margin:0}}</style>{html}")).rect(id);
-        assert_eq!([r.x, r.y, r.width, r.height], want, "{mode}: {id} in {html}");
+        assert_eq!(
+            [r.x, r.y, r.width, r.height],
+            want,
+            "{mode}: {id} in {html}"
+        );
     }
 }
 
@@ -1707,12 +1711,18 @@ fn letters_in_vertical_lines() {
     let one = long("writing-mode:vertical-lr;text-orientation:upright", "a");
     assert_eq!(all.1, one.1 * 4.0);
     // Fonts without heights of their own give them the height of a line.
-    let tall = long("font:32px Helvetica;writing-mode:vertical-rl;text-orientation:upright", "ag");
+    let tall = long(
+        "font:32px Helvetica;writing-mode:vertical-rl;text-orientation:upright",
+        "ag",
+    );
     assert_eq!(tall.1, 74.0);
     // Combined letters take the place of one, and only in vertical lines.
     let year = "平成<span style='text-combine-upright:all'>2026</span>年";
     assert_eq!(long("writing-mode:vertical-rl", year).1, 64.0);
-    assert_eq!(long("writing-mode:vertical-rl;letter-spacing:2px", year).1, 72.0);
+    assert_eq!(
+        long("writing-mode:vertical-rl;letter-spacing:2px", year).1,
+        72.0
+    );
     let plain = long("", "平成2026年").0;
     assert_eq!(long("", year).0, plain);
     // They are drawn together, turned back.
@@ -2268,7 +2278,10 @@ fn only_what_is_near_is_laid_out() {
         (0..100).filter(is).collect::<Vec<_>>()
     };
     let first = shown(&p);
-    assert!(first.len() < 8 && first.starts_with(&[0, 1, 2]), "{first:?}");
+    assert!(
+        first.len() < 8 && first.starts_with(&[0, 1, 2]),
+        "{first:?}"
+    );
     // Some were shown before those above them had their size.
     let seen = (p.out.content_size().height - 10_000.0) / 150.0;
     assert!(seen >= first.len() as f32 && seen < 8.0 && seen.fract() == 0.0);
@@ -2279,12 +2292,15 @@ fn only_what_is_near_is_laid_out() {
     // They remember how high they were.
     let far = [p.node("p3")];
     let doc = &p.doc;
-    p.out.show_near(doc, &styles, &fonts, &NoImages, near(8000.0), &far);
+    p.out
+        .show_near(doc, &styles, &fonts, &NoImages, near(8000.0), &far);
     let seen = shown(&p);
     assert!(seen.len() < 9 && seen[0] == 3 && seen[1] > 50, "{seen:?}");
     assert_eq!(p.rect("s1").y, 250.0);
     let doc = &p.doc;
-    let again = p.out.show_near(doc, &styles, &fonts, &NoImages, near(8000.0), &far);
+    let again = p
+        .out
+        .show_near(doc, &styles, &fonts, &NoImages, near(8000.0), &far);
     assert_eq!(again, Updated::Nothing);
 }
 

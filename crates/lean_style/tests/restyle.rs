@@ -192,7 +192,12 @@ fn stylesheet(r: &mut Rng) -> String {
                 true => format!("to ({}{})", r.pick(&["", "> ", ":scope "]), complex(r, 1)),
                 false => String::new(),
             };
-            let own = r.pick(&["", "z-index: 7;", ":scope { top: 9px }", "> * { left: 9px }"]);
+            let own = r.pick(&[
+                "",
+                "z-index: 7;",
+                ":scope { top: 9px }",
+                "> * { left: 9px }",
+            ]);
             rule = format!("@scope {start}{end} {{ {own} {rule} }}\n");
             if r.chance(20) {
                 rule = format!("@scope ({}) {{ {rule} }}\n", complex(r, 1));
@@ -533,7 +538,10 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
         let rule = |r: &mut Rng, what: &str| format!("{} {{ {what} }}\n", complex(r, 0));
         css.push_str(&rule(&mut sizer, "width: 10vw; --a: 3vh"));
         css.push_str(&rule(&mut sizer, "font-size: 2vmin"));
-        css.push_str(&rule(&mut sizer, "height: calc(1em + 2svh); vertical-align: 1cqw"));
+        css.push_str(&rule(
+            &mut sizer,
+            "height: calc(1em + 2svh); vertical-align: 1cqw",
+        ));
         css.push_str("p::before { content: 'x'; margin: 1vmax }");
         let media = rule(&mut sizer, "color: rgb(9,9,9)");
         css.push_str(&format!("@media (min-width: 650px) {{ {media} }}"));
@@ -569,7 +577,11 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
     let extra: Vec<String> = (0..if seed % 3 == 2 { 4 } else { 0 })
         .map(|i| {
             let rule = |r: &mut Rng| format!("{} {{ {} }}\n", list(r, 0), declarations(r));
-            let layer = if i == 3 { "@layer x { p { top: 1px } }" } else { "" };
+            let layer = if i == 3 {
+                "@layer x { p { top: 1px } }"
+            } else {
+                ""
+            };
             let media = format!("@media (width > 1px) {{ {} }}", rule(&mut sizer));
             format!("{}{}{media}{layer}", rule(&mut sizer), rule(&mut sizer))
         })
@@ -592,7 +604,10 @@ fn run(seed: u64, steps: usize, quirks: bool, skip_hidden: bool) -> (usize, usiz
         }
         if !extra.is_empty() && sizer.chance(40) {
             let last = extra.get(sizer.below(5)).map(|s| &**s);
-            kept.push(std::mem::replace(&mut sheets, cache.collect(&page.doc, &base, last)));
+            kept.push(std::mem::replace(
+                &mut sheets,
+                cache.collect(&page.doc, &base, last),
+            ));
         }
         let cx = base.clone().with_states(&page.states);
         let result = map.restyle(&page.doc, &cx, &sheets, &changes);
@@ -728,16 +743,23 @@ fn the_top_layer() {
     let sheets = collect_sheets(&doc, &context());
     let id = |doc: &Document, id: &str| {
         let mut all = doc.descendants(doc.root());
-        all.find(|n| doc.attr_by_name(*n, "id") == Some(id)).unwrap()
+        all.find(|n| doc.attr_by_name(*n, "id") == Some(id))
+            .unwrap()
     };
     let [m, n, p, b] = ["m", "n", "p", "b"].map(|i| id(&doc, i));
     let mut states = ElementStates::new();
     let mut map = compute_styles_with(&doc, &context().with_states(&states), &sheets);
     let display = |map: &StyleMap, n| map.get(n).unwrap().layout.display;
-    assert_eq!([m, n, b].map(|n| display(&map, n)), [Display::None, Display::Block, Display::None]);
+    assert_eq!(
+        [m, n, b].map(|n| display(&map, n)),
+        [Display::None, Display::Block, Display::None]
+    );
     assert!([m, n, p, b].iter().all(|n| map.backdrop(*n).is_none()));
     let right = |map: &StyleMap, n| map.get(n).unwrap().layout.right.clone();
-    assert_eq!(right(&map, n), LengthOrAuto::Length(LengthPercentage::Px(7.0)));
+    assert_eq!(
+        right(&map, n),
+        LengthOrAuto::Length(LengthPercentage::Px(7.0))
+    );
 
     // In they go.
     let (modal, popover) = (ElementState::MODAL, ElementState::POPOVER_OPEN);
@@ -751,15 +773,30 @@ fn the_top_layer() {
     assert_eq!(map.top_layer(), [m, p, b]);
     let style = |map: &StyleMap, n| map.get(n).unwrap().clone();
     let s = style(&map, m);
-    assert_eq!((s.layout.display, s.layout.position), (Display::Block, Position::Fixed));
-    assert_eq!(s.layout.top, LengthOrAuto::Length(LengthPercentage::Px(5.0)));
+    assert_eq!(
+        (s.layout.display, s.layout.position),
+        (Display::Block, Position::Fixed)
+    );
+    assert_eq!(
+        s.layout.top,
+        LengthOrAuto::Length(LengthPercentage::Px(5.0))
+    );
     assert!(s.layout.overlay && !style(&map, n).layout.overlay);
     // What is on top is out of flow and has a box.
     let s = style(&map, p);
-    assert_eq!((s.layout.display, s.layout.position), (Display::Block, Position::Absolute));
+    assert_eq!(
+        (s.layout.display, s.layout.position),
+        (Display::Block, Position::Absolute)
+    );
     let back = map.backdrop(m).unwrap();
-    assert_eq!(back.visual.background_color, Color::Rgba(Rgba::rgb(4, 0, 0)));
-    assert_eq!((back.layout.z_index, back.layout.position), (ZIndex::Index(3), Position::Fixed));
+    assert_eq!(
+        back.visual.background_color,
+        Color::Rgba(Rgba::rgb(4, 0, 0))
+    );
+    assert_eq!(
+        (back.layout.z_index, back.layout.position),
+        (ZIndex::Index(3), Position::Fixed)
+    );
     // It inherits from the element, and only what inherits.
     assert_eq!((back.text.color.r, back.rare.opacity), (2, 1.0));
     let back = map.backdrop(b).unwrap();
@@ -845,7 +882,10 @@ fn another_sheet_only_reaches_what_it_matches() {
     let mut cache = SheetCache::default();
     let sheets = cache.collect(&doc, &cx, None);
     let mut map = compute_styles_with(&doc, &cx, &sheets);
-    let late = doc.descendants(doc.root()).find(|n| doc.attr_by_name(*n, "id") == Some("late")).unwrap();
+    let late = doc
+        .descendants(doc.root())
+        .find(|n| doc.attr_by_name(*n, "id") == Some("late"))
+        .unwrap();
     let text = doc.create_text("");
     doc.append_child(late, text).unwrap();
     let mut kept = vec![sheets];
@@ -858,8 +898,14 @@ fn another_sheet_only_reaches_what_it_matches() {
         (r.restyled, r.changed.len(), r.full)
     };
     assert_eq!(go("#user { height: 5px; color: green }"), (2, 2, false));
-    assert_eq!(go("#user > b { width: 5px } #nobody { width: 9px }"), (2, 2, false));
-    assert_eq!(go("p b { width: 5px } @media print { * { height: 1px } }"), (301, 300, false));
+    assert_eq!(
+        go("#user > b { width: 5px } #nobody { width: 9px }"),
+        (2, 2, false)
+    );
+    assert_eq!(
+        go("p b { width: 5px } @media print { * { height: 1px } }"),
+        (301, 300, false)
+    );
     assert_eq!(go(""), (301, 301, false));
     // Too much to look at one by one, or something for everybody.
     assert!(go("@layer base { p { top: 1px } }").2);

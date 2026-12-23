@@ -83,9 +83,7 @@ impl Block {
                 size_of::<(Box<str>, CustomValue)>() + c.0.len() + value
             }
             // One text for all longhands of a shorthand.
-            Decl::Late(_, l) => {
-                (size_of::<Late>() + l.text.len()) / Rc::strong_count(l).max(1)
-            }
+            Decl::Late(_, l) => (size_of::<Late>() + l.text.len()) / Rc::strong_count(l).max(1),
             _ => 0,
         };
         size_of::<Block>()
@@ -255,11 +253,17 @@ pub const PAINT_PROPERTIES: [(&str, &str); 16] = [
 ];
 
 fn paint_property(name: &str) -> Option<&'static str> {
-    if !matches!(name.as_bytes().first(), Some(b'c' | b'd' | b'f' | b's' | b't' | b'C' | b'D' | b'F' | b'S' | b'T')) {
+    if !matches!(
+        name.as_bytes().first(),
+        Some(b'c' | b'd' | b'f' | b's' | b't' | b'C' | b'D' | b'F' | b'S' | b'T')
+    ) {
         return None;
     }
     let known = PAINT_PROPERTIES.iter();
-    known.into_iter().find(|p| p.0.eq_ignore_ascii_case(name)).map(|p| p.1)
+    known
+        .into_iter()
+        .find(|p| p.0.eq_ignore_ascii_case(name))
+        .map(|p| p.1)
 }
 
 /// Splits a trailing `!important` off and trims. `None` if the value contains
@@ -321,7 +325,9 @@ fn is_done(text: &str) -> bool {
 /// Whether this is the start of a shape that `clip-path` can cut out.
 fn is_shape(text: &str) -> bool {
     let name = text.trim_start().split('(').next().unwrap_or("");
-    let shapes = ["none", "inset", "circle", "ellipse", "polygon", "path", "rect", "xywh"];
+    let shapes = [
+        "none", "inset", "circle", "ellipse", "polygon", "path", "rect", "xywh",
+    ];
     shapes.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 

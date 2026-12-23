@@ -233,12 +233,18 @@ pub(crate) fn match_rule<const FLAT: bool>(
     }
     let mut found = None;
     let steps = Cell::new(0);
-    find_root(&Walk { all, steps }, rule.scope, from, cx, &mut |root, hops, cx| {
-        let is_match = cx.nest_for_scope(Some(root.element.opaque()), |cx| {
-            matches_selector(&rule.selector, 0, Some(&rule.hashes), element, cx)
-        });
-        found = is_match.then_some(hops);
-        is_match
-    });
+    find_root(
+        &Walk { all, steps },
+        rule.scope,
+        from,
+        cx,
+        &mut |root, hops, cx| {
+            let is_match = cx.nest_for_scope(Some(root.element.opaque()), |cx| {
+                matches_selector(&rule.selector, 0, Some(&rule.hashes), element, cx)
+            });
+            found = is_match.then_some(hops);
+            is_match
+        },
+    );
     found
 }

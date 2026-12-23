@@ -456,7 +456,8 @@ impl StyleMap {
                 self.engine = None;
             }
             self.font_faces = sheets.font_faces(cx);
-            self.font_faces.extend(scoped.into_iter().flat_map(|s| s.font_faces(cx)));
+            self.font_faces
+                .extend(scoped.into_iter().flat_map(|s| s.font_faces(cx)));
         }
         let kept = self.engine.take().filter(|e| !e.is_worn());
         let is_new = kept.is_none();
@@ -694,7 +695,10 @@ impl StyleMap {
         let gone = PseudoStyles::is_empty;
         if updates.len() <= 16 {
             for u in updates {
-                match self.pseudo.binary_search_by_key(&u.key(), PseudoStyles::key) {
+                match self
+                    .pseudo
+                    .binary_search_by_key(&u.key(), PseudoStyles::key)
+                {
                     Ok(i) if gone(&u) => drop(self.pseudo.remove(i)),
                     Ok(i) => self.pseudo[i] = u,
                     Err(_) if gone(&u) => {}
@@ -748,7 +752,8 @@ impl StyleMap {
         let link = styler.hint_cx.link.is_some();
         let shadows = shadows.as_deref();
         let scopes = styler.scopes.clone();
-        let mut matcher = Matcher::new(tree, rules, shadows, link, scopes, take(atoms), take(lists));
+        let mut matcher =
+            Matcher::new(tree, rules, shadows, link, scopes, take(atoms), take(lists));
         matcher.conditions = conditions;
         // With many marks, looking at all children is cheaper than sorting.
         let dense = marks.links.len() > 64 && marks.links.len() > doc.node_count() / 16;
@@ -1019,7 +1024,15 @@ impl StyleMap {
         let link = styler.hint_cx.link.is_some();
         let shadows = shadows.as_deref();
         let scopes = styler.scopes.clone();
-        let mut matcher = Matcher::new(&tree, rules, shadows, link, scopes, take(atoms), take(lists));
+        let mut matcher = Matcher::new(
+            &tree,
+            rules,
+            shadows,
+            link,
+            scopes,
+            take(atoms),
+            take(lists),
+        );
         matcher.conditions = conditions;
         let mut pseudo = Vec::new();
         let mut parent = None;

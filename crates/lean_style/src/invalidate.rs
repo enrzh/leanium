@@ -213,11 +213,7 @@ impl Deps {
         )
     }
 
-    fn build(
-        rules: &mut RuleSet,
-        apart: &[(&[Rule], u32)],
-        scopes: &[Within],
-    ) -> (Deps, Deps) {
+    fn build(rules: &mut RuleSet, apart: &[(&[Rule], u32)], scopes: &[Within]) -> (Deps, Deps) {
         let mut b = Builder {
             rules,
             deps: Deps::default(),

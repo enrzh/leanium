@@ -378,7 +378,10 @@ pub enum Letters {
 
 impl Letters {
     pub fn of(t: &TextStyle) -> Letters {
-        if !matches!(t.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr) {
+        if !matches!(
+            t.writing_mode,
+            WritingMode::VerticalRl | WritingMode::VerticalLr
+        ) {
             return Letters::Along;
         }
         match t.text_orientation {

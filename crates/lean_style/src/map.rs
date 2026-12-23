@@ -219,7 +219,12 @@ impl StyleMap {
             true => self.entry(id.index() as u32 | BACKDROP),
             false => None,
         };
-        [before, after, marker, backdrop.map_or(NONE, |p| p.styles[0])]
+        [
+            before,
+            after,
+            marker,
+            backdrop.map_or(NONE, |p| p.styles[0]),
+        ]
     }
 
     /// The style of `::before`, if it generates content.
