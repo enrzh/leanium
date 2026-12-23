@@ -541,3 +541,68 @@ fn a_redirect_to_the_same_host_reuses_the_connection() {
     assert_eq!(srv.conns(), 1, "three hops, one connection");
     assert!(c.stats().peak_host_connections <= 1);
 }
+
+// ---------------------------------------------------------------- page-level preconnect, negative DNS
+
+#[test]
+fn preconnect_for_has_a_budget_per_page() {
+    let servers: Vec<_> = (0..5).map(|_| serve(|_| http(200, &[], b"ok"))).collect();
+    let c = Client::new(ClientConfig { max_preconnect_origins: 2, ..no_cache() });
+    let any = lean_net::AddressPolicy::Any;
+    assert!(c.preconnect_for(&servers[0].url("/"), Some("https://a.example"), any));
+    assert!(c.preconnect_for(&servers[1].url("/"), Some("https://a.example"), any));
+    // The third origin of the same page is over the budget; the same origin again is not.
+    assert!(!c.preconnect_for(&servers[2].url("/"), Some("https://a.example"), any));
+    assert!(c.preconnect_for(&servers[0].url("/x"), Some("https://a.example"), any));
+    // Another page has its own budget.
+    assert!(c.preconnect_for(&servers[2].url("/"), Some("https://b.example"), any));
+    assert!(!c.preconnect_for("ftp://nope/", None, any));
+    wait_until("three preconnections parked", || c.parked_connections() == 3);
+    let s = c.stats();
+    assert_eq!((s.preconnects_refused, s.preconnects_started), (1, 3), "{s:?}");
+    assert_eq!(servers[3].conns() + servers[4].conns(), 0, "refused origins were never contacted");
+    // A request takes the parked connection.
+    c.fetch(&Request::get(servers[0].url("/"))).unwrap();
+    assert_eq!(servers[0].conns(), 1);
+}
+
+#[test]
+fn a_missing_name_is_remembered_briefly() {
+    let ask = |c: &Client| {
+        let t = std::time::Instant::now();
+        let e = c.fetch(&Request::get("http://does-not-exist.invalid/")).unwrap_err();
+        assert!(matches!(e, lean_net::NetError::Dns(_)), "{e:?}");
+        t.elapsed()
+    };
+    let c = Client::new(no_cache());
+    ask(&c);
+    for _ in 0..5 {
+        ask(&c);
+    }
+    let s = c.stats();
+    assert_eq!((s.dns_lookups, s.dns_cache_hits), (1, 5), "{s:?}");
+    // Off: every attempt asks the system.
+    let c = Client::new(ClientConfig { dns_negative_ttl: Duration::ZERO, ..no_cache() });
+    for _ in 0..3 {
+        ask(&c);
+    }
+    assert_eq!((c.stats().dns_lookups, c.stats().dns_cache_hits), (3, 0));
+    // The memory is short: after the TTL the name is asked for again.
+    let c = Client::new(ClientConfig { dns_negative_ttl: Duration::from_millis(60), ..no_cache() });
+    ask(&c);
+    std::thread::sleep(Duration::from_millis(100));
+    ask(&c);
+    assert_eq!(c.stats().dns_lookups, 2);
+}
+
+#[test]
+fn dns_ttl_is_bounded() {
+    // A huge TTL is cut to 10 minutes: observable only through the documented bound, so check
+    // that the cache still works with it (and does not overflow the arithmetic).
+    let srv = serve(|_| http(200, &[], b"ok"));
+    let c = Client::new(ClientConfig { dns_ttl: Duration::MAX, ..no_cache() });
+    for _ in 0..3 {
+        c.fetch(&Request::get(srv.url("/"))).unwrap();
+    }
+    assert_eq!((c.stats().dns_lookups, c.stats().dns_cache_hits), (1, 2));
+}

@@ -114,6 +114,9 @@ impl CacheMode {
     }
 }
 
+/// How long a preconnected origin counts against a page's budget.
+const PRECONNECT_WINDOW: Duration = Duration::from_secs(30);
+
 /// Most background revalidations at once.
 const MAX_SWR_THREADS: usize = 4;
 
@@ -150,8 +153,18 @@ pub struct ClientConfig {
     pub connect_timeout: Option<Duration>,
     /// Limit for a single read from a connection (a stalled server). Default 20 s.
     pub read_timeout: Option<Duration>,
-    /// How long resolved addresses are reused. Default 30 s; zero disables the DNS cache.
+    /// How long resolved addresses are reused. Default 30 s; zero disables the DNS cache; at most
+    /// 10 minutes (the system resolver does not report the record's own TTL, so this is a guess
+    /// that must stay short).
     pub dns_ttl: Duration,
+    /// How long a name that does not exist (`NXDOMAIN`; not a timeout or a server failure) is
+    /// remembered, so that many references to a dead host cost one lookup. Default 3 s; zero turns
+    /// it off; at most 1 minute.
+    pub dns_negative_ttl: Duration,
+    /// Most distinct origins one page (one [`Request::cache_partition`] value) may have
+    /// [`preconnect_for`](Client::preconnect_for) open within 30 s; further origins are refused
+    /// and counted in [`NetStats::preconnects_refused`]. Default 6.
+    pub max_preconnect_origins: usize,
     /// Delay before the next address is tried in parallel (happy eyeballs). Default 250 ms.
     pub happy_eyeballs_delay: Duration,
     /// Requests in flight to one HTTP/1.1 origin at the same time, and the most connections
@@ -199,6 +212,8 @@ impl Default for ClientConfig {
             connect_timeout: Some(Duration::from_secs(10)),
             read_timeout: Some(Duration::from_secs(20)),
             dns_ttl: Duration::from_secs(30),
+            dns_negative_ttl: Duration::from_secs(3),
+            max_preconnect_origins: 6,
             happy_eyeballs_delay: Duration::from_millis(250),
             max_connections_per_host: 6,
             max_connections_total: 64,
@@ -606,6 +621,8 @@ pub struct Client {
     spaces: Spaces,
     /// Keys of the background revalidations (`stale-while-revalidate`) under way.
     swr_running: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Origins each page (partition) asked to preconnect to lately; see `preconnect_for`.
+    preconnected: Arc<Mutex<HashMap<String, Vec<(String, Instant)>>>>,
     /// The thread of the WebSockets, started with the first one.
     pub(crate) ws_runtime: crate::ws::WsRuntimeCell,
 }
@@ -645,6 +662,7 @@ impl Client {
             counters,
             SharedOpts {
                 dns_ttl: config.dns_ttl,
+                dns_negative_ttl: config.dns_negative_ttl,
                 connect_timeout: config.connect_timeout,
                 happy_delay: config.happy_eyeballs_delay,
                 http2: config.http2,
@@ -676,7 +694,7 @@ impl Client {
             }));
         }
         let reaper = Reaper::start(&net, config.idle_connection_timeout);
-        Client { _reaper: Arc::new(reaper), agent, config, cache, profile, net, gate, spaces, swr_running: Arc::default(), ws_runtime: crate::ws::WsRuntimeCell::new() }
+        Client { _reaper: Arc::new(reaper), agent, config, cache, profile, net, gate, spaces, swr_running: Arc::default(), preconnected: Arc::default(), ws_runtime: crate::ws::WsRuntimeCell::new() }
     }
 
     /// The profile this client uses (a private in-memory one unless
@@ -726,6 +744,46 @@ impl Client {
     /// allows. For connections that a page asks for: its host names can lead anywhere.
     pub fn preconnect_within(&self, url: &str, addresses: AddressPolicy) {
         self.warm(url, 1, addresses);
+    }
+
+    /// Preconnects for a page: like [`preconnect_within`](Self::preconnect_within), with a budget.
+    /// `partition` is the page's [`Request::cache_partition`] (`None`: one shared budget); one page
+    /// may have at most [`ClientConfig::max_preconnect_origins`] distinct origins preconnected
+    /// within 30 s, so that a page (`<link rel=preconnect>` hints, a hostile one included) cannot
+    /// make the browser open connections to arbitrary numbers of hosts. Asking again for an origin
+    /// already in the budget is free. Over the budget the call does nothing and is counted in
+    /// [`NetStats::preconnects_refused`]. The connection limits apply as for `preconnect`; the
+    /// connections themselves are not partitioned (see the crate documentation). Returns whether
+    /// the origin was accepted.
+    pub fn preconnect_for(&self, url: &str, partition: Option<&str>, addresses: AddressPolicy) -> bool {
+        let Ok(u) = Url::parse(url.trim()) else { return false };
+        let u = self.profile.hsts_upgrade(&u).unwrap_or(u);
+        if !matches!(u.scheme(), "http" | "https") || u.host().is_none() {
+            return false;
+        }
+        let origin = u.origin().ascii_serialization();
+        let now = Instant::now();
+        {
+            let mut all = self.preconnected.lock().unwrap_or_else(|e| e.into_inner());
+            if all.len() >= 64 && !all.contains_key(partition.unwrap_or("")) {
+                all.retain(|_, v| v.iter().any(|(_, at)| now.duration_since(*at) < PRECONNECT_WINDOW));
+                if all.len() >= 64 {
+                    all.clear();
+                }
+            }
+            let list = all.entry(partition.unwrap_or("").to_string()).or_default();
+            list.retain(|(_, at)| now.duration_since(*at) < PRECONNECT_WINDOW);
+            if let Some(e) = list.iter_mut().find(|(o, _)| *o == origin) {
+                e.1 = now;
+            } else if list.len() >= self.config.max_preconnect_origins {
+                add(&self.net.counters.preconnects_refused, 1);
+                return false;
+            } else {
+                list.push((origin, now));
+            }
+        }
+        self.warm(url, 1, addresses);
+        true
     }
 
     /// Like [`preconnect`](Self::preconnect), but keep up to `connections` (at most
@@ -792,6 +850,7 @@ impl Client {
             gate: self.gate.clone(),
             spaces: self.spaces.clone(),
             swr_running: self.swr_running.clone(),
+            preconnected: self.preconnected.clone(),
             ws_runtime: crate::ws::WsRuntimeCell::new(),
         }
     }

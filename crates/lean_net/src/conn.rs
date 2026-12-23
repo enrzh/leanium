@@ -56,6 +56,9 @@ pub struct NetStats {
     pub preconnects_ready: u64,
     /// Requests that took a parked preconnection instead of connecting.
     pub preconnect_hits: u64,
+    /// [`Client::preconnect_for`](crate::Client::preconnect_for) calls refused because the page
+    /// already preconnected to [`ClientConfig::max_preconnect_origins`](crate::ClientConfig::max_preconnect_origins) origins.
+    pub preconnects_refused: u64,
     /// Highest number of requests in flight to one host at the same time.
     pub peak_host_concurrency: u64,
     /// Highest number of open connections (in use, idle or being opened) to one origin at
@@ -106,6 +109,7 @@ pub(crate) struct Counters {
     pub preconnects_started: AtomicU64,
     pub preconnects_ready: AtomicU64,
     pub preconnect_hits: AtomicU64,
+    pub preconnects_refused: AtomicU64,
     pub peak_host_concurrency: AtomicU64,
     pub peak_host_connections: AtomicU64,
     pub peak_total_connections: AtomicU64,
@@ -147,6 +151,7 @@ impl Counters {
             preconnects_started: g(&self.preconnects_started),
             preconnects_ready: g(&self.preconnects_ready),
             preconnect_hits: g(&self.preconnect_hits),
+            preconnects_refused: g(&self.preconnects_refused),
             peak_host_concurrency: g(&self.peak_host_concurrency),
             peak_host_connections: g(&self.peak_host_connections),
             peak_total_connections: g(&self.peak_total_connections),
@@ -180,9 +185,18 @@ pub(crate) struct CachingResolver {
     inner: DefaultResolver,
     test: Option<TestResolver>,
     ttl: Duration,
+    /// How long a name that does not exist is remembered (zero: not at all).
+    negative_ttl: Duration,
     map: Mutex<HashMap<String, (Instant, ResolvedSocketAddrs)>>,
+    /// Names the system said do not exist, and when.
+    missing: Mutex<HashMap<String, Instant>>,
     counters: Arc<Counters>,
 }
+
+/// Longest a resolved address is trusted (the system resolver does not tell the record's TTL).
+pub(crate) const DNS_TTL_MAX: Duration = Duration::from_secs(600);
+/// Longest a missing name is remembered.
+pub(crate) const DNS_NEGATIVE_TTL_MAX: Duration = Duration::from_secs(60);
 
 /// Answers for host and port; `None` asks the system. See [`crate::ClientConfig::test_resolver`].
 pub type TestResolver = Arc<dyn Fn(&str, u16) -> Option<Vec<SocketAddr>> + Send + Sync>;
@@ -197,6 +211,7 @@ impl CachingResolver {
     /// Forget every cached answer.
     pub(crate) fn clear(&self) {
         lock(&self.map).clear();
+        lock(&self.missing).clear();
     }
 
     /// Entries held (tests and diagnostics).
@@ -205,8 +220,16 @@ impl CachingResolver {
         lock(&self.map).len()
     }
 
-    pub(crate) fn new(ttl: Duration, counters: Arc<Counters>, test: Option<TestResolver>) -> Self {
-        CachingResolver { inner: DefaultResolver::default(), test, ttl, map: Mutex::new(HashMap::new()), counters }
+    pub(crate) fn new(ttl: Duration, negative_ttl: Duration, counters: Arc<Counters>, test: Option<TestResolver>) -> Self {
+        CachingResolver {
+            inner: DefaultResolver::default(),
+            test,
+            ttl: ttl.min(DNS_TTL_MAX),
+            negative_ttl: negative_ttl.min(DNS_NEGATIVE_TTL_MAX),
+            map: Mutex::new(HashMap::new()),
+            missing: Mutex::new(HashMap::new()),
+            counters,
+        }
     }
 }
 
@@ -230,9 +253,29 @@ impl Resolver for CachingResolver {
                 }
             }
         }
+        // A name that was just found not to exist is not asked for again at once: a page with 50
+        // references to a dead host would otherwise wait for 50 failing lookups.
+        if !self.negative_ttl.is_zero() {
+            if let Some(at) = lock(&self.missing).get(&key) {
+                if now.duration_since(*at) < self.negative_ttl {
+                    add(&self.counters.dns_cache_hits, 1);
+                    return Err(UError::Io(io::Error::new(io::ErrorKind::NotFound, "failed to lookup address information: name not known (remembered)")));
+                }
+            }
+        }
         add(&self.counters.dns_lookups, 1);
         let r = self.inner.resolve(uri, config, timeout);
         add(&self.counters.dns_micros, micros(now.elapsed()));
+        if matches!(&r, Err(e) if name_does_not_exist(e)) && !self.negative_ttl.is_zero() {
+            let mut missing = lock(&self.missing);
+            if missing.len() >= DNS_CACHE_MAX {
+                missing.retain(|_, at| now.duration_since(*at) < self.negative_ttl);
+                if missing.len() >= DNS_CACHE_MAX {
+                    missing.clear();
+                }
+            }
+            missing.insert(key.clone(), now);
+        }
         if let (Ok(addrs), false) = (&r, self.ttl.is_zero()) {
             let mut map = lock(&self.map);
             if map.len() >= DNS_CACHE_MAX && !map.contains_key(&key) {
@@ -250,6 +293,19 @@ impl Resolver for CachingResolver {
             map.insert(key, (now, addrs.clone()));
         }
         r
+    }
+}
+
+/// Whether a failed lookup says the name does not exist (as opposed to a resolver that is down or
+/// slow, which may be fine a moment later and must not be remembered).
+fn name_does_not_exist(e: &UError) -> bool {
+    match e {
+        UError::HostNotFound => true,
+        UError::Io(io) => {
+            let m = io.to_string().to_ascii_lowercase();
+            !m.contains("temporary") && (m.contains("not known") || m.contains("nodename nor servname") || m.contains("no address associated") || m.contains("no such host"))
+        }
+        _ => false,
     }
 }
 
@@ -1235,6 +1291,7 @@ pub(crate) fn tls_h1_transport(stream: TcpStream, conn: ClientConnection, config
 /// Options of [`Shared::new`] beyond the `ureq` configuration.
 pub(crate) struct SharedOpts {
     pub dns_ttl: Duration,
+    pub dns_negative_ttl: Duration,
     pub connect_timeout: Option<Duration>,
     pub happy_delay: Duration,
     pub http2: bool,
@@ -1276,7 +1333,7 @@ impl Shared {
         let tcp = HappyTcp { delay: o.happy_delay, counters: counters.clone() };
         let tls = LeanTls::with_roots(counters.clone(), o.extra_roots);
         let chain = ().chain(ConnectProxyConnector::default()).chain(tcp).chain(tls.clone());
-        let resolver = Arc::new(CachingResolver::new(o.dns_ttl, counters.clone(), o.test_resolver));
+        let resolver = Arc::new(CachingResolver::new(o.dns_ttl, o.dns_negative_ttl, counters.clone(), o.test_resolver));
         let limits = Limits::new(o.max_per_host, o.max_total, counters.clone());
         let stash = Arc::new(StashCell {
             m: Mutex::new(Stash::default()),
