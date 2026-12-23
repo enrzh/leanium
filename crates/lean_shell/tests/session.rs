@@ -162,8 +162,8 @@ fn events_of_a_click_come_in_order_and_are_typed() {
         p.click(10.0, 10.0);
         assert_eq!(
             p.eval("log.join(' ')"),
-            "pointerdown:PointerEvent:b:true:0:1:10 mousedown:MouseEvent:b:true:0:1:10 focus:FocusEvent:b:true::0: \
-             focusin:FocusEvent:b:true::0: pointerup:PointerEvent:b:true:0:1:10 mouseup:MouseEvent:b:true:0:1:10 \
+            "pointerdown:PointerEvent:b:true:0:0:10 mousedown:MouseEvent:b:true:0:1:10 focus:FocusEvent:b:true::0: \
+             focusin:FocusEvent:b:true::0: pointerup:PointerEvent:b:true:0:0:10 mouseup:MouseEvent:b:true:0:1:10 \
              click:PointerEvent:b:true:0:1:10"
         );
         p.eval("log.length=0");
@@ -1000,5 +1000,90 @@ fn vertical_pages_begin_at_the_right() {
         assert_eq!(p.eval("scrollX"), "0");
         assert_eq!(p.eval("scrollTo(-300, 0); scrollX"), "-300");
         assert_eq!(p.eval("scrollTo(50, 0); scrollX"), "0");
+    });
+}
+
+/// The way of the pointer is told by the engine: capture, related targets,
+/// movement and passive listeners.
+#[test]
+fn pointers_can_be_captured() {
+    let html = format!(
+        "{LOG}<style>div{{height:50px}}</style><div id=a>a</div><div id=b>b</div><script>
+        a.onpointerdown = e => a.setPointerCapture(e.pointerId);
+        for (const t of ['gotpointercapture','pointermove','pointerup','lostpointercapture','click'])
+          document.addEventListener(t, e => note(t, e.target.id, e.movementY), true);</script>"
+    );
+    with(&html, |p| {
+        p.mouse(MouseKind::Move, 10.0, 10.0);
+        p.mouse(MouseKind::Down(0), 10.0, 10.0);
+        p.eval("log.length = 0");
+        p.mouse(MouseKind::Move, 10.0, 70.0);
+        p.mouse(MouseKind::Up(0), 10.0, 70.0);
+        p.mouse(MouseKind::Move, 10.0, 75.0);
+        assert_eq!(
+            p.eval("log.join(' ')"),
+            "gotpointercapture:a:60 pointermove:a:60 pointerup:a:0 lostpointercapture:a:0 click:a:0 pointermove:b:5"
+        );
+    });
+}
+
+#[test]
+fn clipboards_carry_what_script_puts_in() {
+    let html = "<input id=i value=abc><script>
+        i.oncopy = e => { e.clipboardData.setData('text/plain', 'mine'); e.preventDefault(); };
+        i.onpaste = e => { document.title = e.clipboardData.getData('text') + e.clipboardData.types; };</script>";
+    with(html, |p| {
+        let command = Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() };
+        p.click_on("#i");
+        p.updates.clear();
+        p.key_with(Key::Text("c".into()), command);
+        assert!(p.updates.contains(&Update::Clipboard("mine".into())), "{:?}", p.updates);
+        let paste = Some("new".to_owned());
+        p.send(Command::Key { key: Key::Text("v".into()), mods: command, down: true, paste });
+        assert_eq!(p.eval("document.title + ' ' + i.value.includes('new')"), "newtext/plain true");
+    });
+}
+
+/// Dialogs and popovers: the escape key and clicks beside them close them, and
+/// a modal dialog keeps the user from the rest of the page.
+#[test]
+fn the_top_layer_comes_first() {
+    let html = "<button id=out style='position:absolute;top:300px;left:0;width:100px;height:40px' onclick='n++'>out</button>
+        <button id=o popovertarget=pop style='position:absolute;top:350px;left:0;width:100px;height:40px'>open</button>
+        <div id=pop popover style='position:absolute;top:200px;left:200px;width:100px;height:40px'>pop</div>
+        <dialog id=d style='top:0;height:100px'><input id=x><input id=y></dialog><script>var n = 0</script>";
+    with(html, |p| {
+        p.eval("var last; pop.ontoggle = e => last = e.newState; 0");
+        p.click(20.0, 370.0);
+        assert_eq!(p.eval("last"), "open");
+        p.key(Key::Escape);
+        assert_eq!(p.eval("last"), "closed");
+        p.click(20.0, 370.0);
+        assert_eq!(p.eval("last"), "open");
+        // A click beside it closes it, and is a click all the same.
+        p.click(20.0, 320.0);
+        assert_eq!(p.eval("last + n"), "closed1");
+        // By script as well.
+        p.eval("o.click()");
+        assert_eq!(p.eval("last"), "open");
+        p.eval("o.click()");
+        assert_eq!(p.eval("last"), "closed");
+
+        p.eval("var hits = []; d.onclick = e => hits.push(e.target.id); d.showModal()");
+        assert_eq!(p.eval("document.activeElement.id"), "x");
+        p.click(20.0, 320.0);
+        assert_eq!(p.eval("n + ' ' + hits"), "1 d", "that is the backdrop");
+        p.eval("x.focus()");
+        p.key(Key::Tab);
+        assert_eq!(p.eval("document.activeElement.id"), "y");
+        p.key(Key::Tab);
+        assert_eq!(p.eval("document.activeElement.id"), "x", "the focus stays inside");
+        p.eval("d.oncancel = e => { if (!window.again) e.preventDefault(); window.again = true }");
+        p.key(Key::Escape);
+        assert_eq!(p.eval("d.open"), "true");
+        p.key(Key::Escape);
+        assert_eq!(p.eval("d.open"), "false");
+        p.click(20.0, 320.0);
+        assert_eq!(p.eval("n"), "2");
     });
 }

@@ -383,7 +383,7 @@ impl View {
         let kind = parts.next().unwrap_or_default();
         let args: Vec<String> = parts.collect();
         let missing = match kind.as_str() {
-            "again" | "focus" | "activate" | "reset" => 1,
+            "again" | "activate" | "reset" | "select" => 1,
             "submit" if args.first().is_some_and(|a| a == "1") => 2,
             "submit" => 1,
             _ => 0,
@@ -656,6 +656,15 @@ impl JsHost for LiveHost {
         }
         self.reveal(dom, node);
         self.ask(dom, |p| p.bounds(node))
+    }
+
+    fn focus_changed(&mut self, _: &DomView, element: Option<NodeId>) {
+        self.view.borrow_mut().messages.push(Message {
+            kind: "focus".into(),
+            args: Vec::new(),
+            nodes: element.into_iter().collect(),
+            missing: 0,
+        });
     }
 
     fn observes_layout(&mut self) -> bool {

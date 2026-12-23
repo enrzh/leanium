@@ -66,13 +66,11 @@ impl Mods {
             self.ctrl
         }
     }
+}
 
-    /// As fields of an event, in JavaScript syntax.
-    pub(crate) fn fields(&self) -> String {
-        format!(
-            "shiftKey:{},ctrlKey:{},altKey:{},metaKey:{}",
-            self.shift, self.ctrl, self.alt, self.meta
-        )
+impl From<Mods> for lean_js::Modifiers {
+    fn from(m: Mods) -> lean_js::Modifiers {
+        lean_js::Modifiers { ctrl: m.ctrl, shift: m.shift, alt: m.alt, meta: m.meta }
     }
 }
 

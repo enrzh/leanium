@@ -17,10 +17,11 @@ use crate::session::{Cancel, Command, Key, Mods, Navigation, Popup};
 const MAX_NEWS: usize = 500;
 
 /// What a frame is to show.
+#[derive(Clone)]
 pub(crate) struct Target {
     pub to: Navigation,
     /// The text of the document (`srcdoc`), instead of what is at the URL.
-    pub inline: Option<String>,
+    pub inline: Option<Arc<str>>,
     pub embedding: Embedding,
 }
 

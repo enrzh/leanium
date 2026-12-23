@@ -5,6 +5,10 @@
 //! the events.
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_js::{
+    EventData, EventTarget, JsRuntime, KeyFields, Listening, MouseFields, PointerAction, PointerFields,
+    PointerInput, PointerOutcome, TopLayerKind, Transfer, TransferAccess, TrustedEvent,
+};
 use lean_layout::HitResult;
 use lean_paint::Rect;
 use lean_style::{Appearance, ComputedStyle, Cursor, LengthPercentage, TextAlign, Url};
@@ -13,7 +17,7 @@ use super::edit::{from_utf16, to_utf16};
 use super::forms::{self, TextKind};
 use super::frames::Goal;
 use super::hit::{Gesture, Selection};
-use super::{connected, displayed, js_string, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
+use super::{connected, displayed, resolve_link, Engine, Key, Mods, Motion, PageSession, TextEdit, Update};
 use crate::security::ReferrerPolicy;
 use crate::shadow::{around, below};
 use std::time::{Duration, Instant};
@@ -21,6 +25,12 @@ use std::time::{Duration, Instant};
 /// Two clicks within this time and distance are a double click.
 const DOUBLE: Duration = Duration::from_millis(500);
 const NEAR: f32 = 5.0;
+
+/// The events that a movement of the pointer brings.
+const MOVES: [&str; 10] = [
+    "pointermove", "mousemove", "pointerover", "pointerout", "pointerenter", "pointerleave", "mouseover", "mouseout",
+    "mouseenter", "mouseleave",
+];
 
 /// What the pointer did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +94,8 @@ pub(super) struct Input {
     hover: Option<NodeId>,
     told: Option<(Cursor, Option<String>)>,
     pub(super) point: (f32, f32),
+    /// How far it went last.
+    movement: (f32, f32),
     pressed: Option<(NodeId, u8)>,
     buttons: u8,
     /// Text is being selected with the pointer.
@@ -104,8 +116,6 @@ pub(super) struct Input {
     pub(super) gesture: Gesture,
     /// The pointer is over an element that can be scrolled.
     pub(super) over_scroller: bool,
-    /// Scripts may keep the wheel from scrolling.
-    pub(super) blocking_wheel: bool,
 }
 
 /// What a click on an element does.
@@ -151,6 +161,12 @@ fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
     None
 }
 
+/// Whether a modal dialog keeps the user from an element: it is in none of
+/// those that are `usable`.
+fn is_blocked(doc: &Document, usable: Option<&[NodeId]>, node: NodeId) -> bool {
+    usable.is_some_and(|free| !std::iter::once(node).chain(around(doc, node)).any(|n| free.contains(&n)))
+}
+
 /// The innermost element that contains both.
 fn common(doc: &Document, x: NodeId, y: NodeId) -> Option<NodeId> {
     let all: Vec<NodeId> = std::iter::once(x).chain(around(doc, x)).collect();
@@ -184,8 +200,17 @@ impl PageSession<'_> {
     // ----- events for scripts -----
 
     /// Whether anything listens to one of these events.
-    fn heard(&self, types: &[&str]) -> bool {
-        self.bridge.is_some() && types.iter().any(|t| self.known.contains(*t))
+    pub(super) fn heard(&self, types: &[&str]) -> bool {
+        let Engine::Live(l) = &self.engine else { return false };
+        types.iter().any(|t| self.known.contains(*t) || l.js().listening(t) != Listening::No)
+    }
+
+    /// Does something that makes script run.
+    fn stir<R>(&mut self, f: impl FnOnce(&mut JsRuntime) -> R) -> Option<R> {
+        let Engine::Live(l) = &mut self.engine else { return None };
+        let out = l.run(f);
+        self.after_script();
+        out
     }
 
     /// Names a node to the next call of the bridge.
@@ -195,20 +220,13 @@ impl PageSession<'_> {
         }
     }
 
-    /// Dispatches a trusted event of a class. `fields` are its properties in
-    /// JavaScript syntax. Returns false if it was prevented.
-    fn fire(&mut self, node: NodeId, name: &str, class: &str, bubbles: bool, fields: &str, related: Option<(&str, Option<NodeId>)>) -> bool {
-        if self.bridge.is_none() || !self.engine.doc(|d| connected(d, node)) {
+    /// Dispatches a trusted event. Returns false if it was prevented.
+    fn fire(&mut self, node: NodeId, name: &str, data: EventData) -> bool {
+        if !self.heard(&[name]) || !self.engine.doc(|d| connected(d, node)) {
             return true;
         }
-        if let Some((_, Some(other))) = related {
-            if self.engine.doc(|d| connected(d, other)) {
-                self.point_at(other);
-            }
-        }
-        let related = related.map_or("null".to_owned(), |(field, _)| js_string(field));
-        self.call(&format!("next(\"{name}\",\"{class}\",{{{fields}}},{related})"));
-        self.fire_plain(node, name, bubbles)
+        let event = TrustedEvent::new(name, data);
+        !self.stir(|js| js.dispatch(EventTarget::Node(node), &event)).unwrap_or_default().default_prevented
     }
 
     /// Dispatches a trusted event without properties of its own.
@@ -216,48 +234,64 @@ impl PageSession<'_> {
         if self.bridge.is_none() || !self.engine.doc(|d| d.is_alive(node)) {
             return true;
         }
-        let Engine::Live(l) = &mut self.engine else { return true };
-        let go = l.run(|js| js.dispatch_event(node, name, bubbles)).unwrap_or(true);
-        self.after_script();
-        go
+        self.stir(|js| js.dispatch_event(node, name, bubbles)).unwrap_or(true)
     }
 
-    fn mouse_fields(&self, target: NodeId, button: i32, detail: u32, mods: Mods) -> String {
-        let (x, y) = self.input.point;
-        let (sx, sy) = self.view.borrow().scroll;
-        let (ox, oy) = match self.rect_of(target) {
-            Some((r, true)) => (x - r.x, y - r.y),
-            Some((r, false)) => (x + sx - r.x, y + sy - r.y),
-            None => (0.0, 0.0),
-        };
-        format!(
-            "clientX:{x},clientY:{y},x:{x},y:{y},screenX:{x},screenY:{y},pageX:{},pageY:{},offsetX:{ox},offsetY:{oy},\
-             button:{button},buttons:{},which:{},detail:{detail},{}",
-            x + sx,
-            y + sy,
-            self.input.buttons,
-            button + 1,
-            mods.fields()
-        )
-    }
-
-    /// The pointer event and the mouse event for one thing that happened.
-    /// Returns whether the mouse event was not prevented.
-    fn fire_mouse(&mut self, target: NodeId, what: &str, button: i32, detail: u32, mods: Mods) -> bool {
-        let pointer = format!("pointer{what}");
-        let mouse = format!("mouse{what}");
-        if !self.heard(&[&pointer, &mouse]) {
-            return true;
+    fn mouse_fields(&self, button: i16, detail: u32, mods: Mods) -> MouseFields {
+        let pair = |p: (f32, f32)| (f64::from(p.0), f64::from(p.1));
+        let point = pair(self.input.point);
+        MouseFields {
+            client: point,
+            screen: point,
+            movement: pair(self.input.movement),
+            button,
+            buttons: self.input.buttons.into(),
+            detail,
+            modifiers: mods.into(),
         }
-        let fields = self.mouse_fields(target, button, detail, mods);
+    }
+
+    /// As a click, which is a pointer event.
+    fn click_fields(&self, button: i16, detail: u32, mods: Mods) -> EventData {
+        EventData::Pointer(self.mouse_fields(button, detail, mods), PointerFields::default())
+    }
+
+    /// Tells script what the pointer does. The way of the pointer over the
+    /// elements follows from that.
+    fn point(&mut self, action: PointerAction, target: Option<NodeId>, button: i16, mods: Mods) -> PointerOutcome {
+        let nobody = matches!(action, PointerAction::Move | PointerAction::Leave) && !self.heard(&MOVES);
+        if nobody || self.bridge.is_none() {
+            return PointerOutcome { target, ..PointerOutcome::default() };
+        }
         let pressure = if self.input.buttons == 0 { 0.0 } else { 0.5 };
-        let more = format!(
-            "{fields},pointerId:1,pointerType:\"mouse\",isPrimary:true,width:1,height:1,pressure:{pressure}"
-        );
-        if self.heard(&[&pointer]) {
-            self.fire(target, &pointer, "PointerEvent", true, &more, None);
-        }
-        !self.heard(&[&mouse]) || self.fire(target, &mouse, "MouseEvent", true, &fields, None)
+        let input = PointerInput {
+            action,
+            target,
+            mouse: self.mouse_fields(button, if button < 0 { 0 } else { self.input.clicks.max(1) }, mods),
+            pointer: PointerFields { pressure, ..PointerFields::default() },
+        };
+        self.stir(|js| js.pointer(&input)).unwrap_or_default()
+    }
+
+    // ----- the top layer -----
+
+    /// The modal dialog that blocks the rest of the page.
+    fn modal(&self) -> Option<NodeId> {
+        let Engine::Live(l) = &self.engine else { return None };
+        l.js().top_layer().iter().rev().find(|t| t.1 == TopLayerKind::Modal).map(|t| t.0)
+    }
+
+    fn modal_or_popover(&self) -> bool {
+        matches!(&self.engine, Engine::Live(l) if !l.js().top_layer().is_empty())
+    }
+
+    /// With a modal dialog, what can be used all the same: that and what is
+    /// above it.
+    fn usable(&self) -> Option<Vec<NodeId>> {
+        let Engine::Live(l) = &self.engine else { return None };
+        let top = l.js().top_layer();
+        let from = top.iter().rposition(|t| t.1 == TopLayerKind::Modal)?;
+        Some(top[from..].iter().map(|t| t.0).collect())
     }
 
     // ----- the pointer -----
@@ -267,99 +301,73 @@ impl PageSession<'_> {
         if self.is_dirty() {
             self.refresh();
         }
-        let moved = self.input.point != point;
-        self.input.point = point;
-        let hit = if kind == MouseKind::Leave { None } else { self.hit(point) };
+        let old = std::mem::replace(&mut self.input.point, point);
+        let moved = old != point;
+        self.input.movement = if moved { (point.0 - old.0, point.1 - old.1) } else { (0.0, 0.0) };
+        let mut hit = if kind == MouseKind::Leave { None } else { self.hit(point) };
+        let usable = self.usable();
+        if let Some(h) = hit.filter(|h| self.engine.doc(|d| is_blocked(d, usable.as_deref(), h.node))) {
+            // What is beside a modal dialog is its backdrop.
+            hit = self.modal().map(|node| {
+                let mut backdrop = h;
+                backdrop.node = node;
+                (backdrop.link_href_node, backdrop.text_offset, backdrop.scroll_node) = (None, None, None);
+                backdrop
+            });
+        }
         // In a frame, the wheel may be for that.
         let over = hit.is_some_and(|h| h.scroll_node.is_some() || self.frame(h.node).is_some());
         if over != self.input.over_scroller {
             self.input.over_scroller = over;
             self.update_listens();
         }
-        self.hover(hit, mods);
+        let crossed = self.hover(hit);
+        let target = hit.map(|h| h.node);
+        match kind {
+            MouseKind::Leave => drop(self.point(PointerAction::Leave, None, -1, mods)),
+            MouseKind::Move if moved || crossed => {
+                // In a frame, it only comes and goes.
+                if crossed || target.is_none_or(|t| self.frame(t).is_none()) {
+                    self.point(PointerAction::Move, target, -1, mods);
+                }
+            }
+            _ => {}
+        }
         if self.mouse_in_frame(kind, hit, mods, now) {
             return;
         }
         if matches!(kind, MouseKind::Down(_)) {
             self.touched = Some(now);
         }
-        let Some(hit) = hit else { return };
-        let target = hit.node;
-        match kind {
-            MouseKind::Leave => {}
-            MouseKind::Move => {
-                if moved {
-                    self.fire_mouse(target, "move", -1, 0, mods);
-                }
+        match (kind, hit) {
+            (MouseKind::Move, Some(_)) => {
                 if self.input.selecting {
                     self.place_caret(point, true);
                 } else if self.input.selecting_page && self.input.buttons & 1 != 0 {
                     self.select_to(point);
                 }
             }
-            MouseKind::Down(button) => self.pressed(hit, button, mods, now),
-            MouseKind::Up(button) => self.released(target, button, mods),
+            (MouseKind::Down(button), Some(hit)) => self.pressed(hit, button, mods, now),
+            (MouseKind::Up(button), _) => self.released(target, button, mods),
+            _ => {}
         }
     }
 
-    /// The pointer is over another element now.
-    fn hover(&mut self, hit: Option<HitResult>, mods: Mods) {
+    /// The pointer is over an element. Returns whether it is another one now.
+    fn hover(&mut self, hit: Option<HitResult>) -> bool {
         let target = hit.map(|h| h.node);
         let old = self.input.hover.filter(|&n| self.engine.doc(|d| connected(d, n)));
         if old != target {
             self.input.hover = target;
             let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_hovered(d, target));
             self.restated(changes);
-            self.fire_crossing(old, target, mods);
         }
         let told = hit.map(|h| self.under_pointer(h)).unwrap_or((Cursor::Default, None));
         if self.input.told.as_ref() != Some(&told) {
             self.updates.push(Update::Hover { cursor: told.0, link: told.1.clone() });
             self.input.told = Some(told);
         }
-    }
-
-    fn fire_crossing(&mut self, old: Option<NodeId>, new: Option<NodeId>, mods: Mods) {
-        const ALL: [&str; 8] = [
-            "mouseover", "mouseout", "mouseenter", "mouseleave", "pointerover", "pointerout", "pointerenter", "pointerleave",
-        ];
-        if !self.heard(&ALL) {
-            return;
-        }
-        let chain = |d: &Document, n: Option<NodeId>| -> Vec<NodeId> {
-            n.into_iter().chain(n.into_iter().flat_map(|n| around(d, n))).filter(|n| d.is_element(*n)).collect()
-        };
-        let (left, entered) = self.engine.doc(|d| {
-            let (from, to) = (chain(d, old), chain(d, new));
-            let left: Vec<_> = from.iter().filter(|n| !to.contains(n)).copied().collect();
-            let mut entered: Vec<_> = to.iter().filter(|n| !from.contains(n)).copied().collect();
-            entered.reverse();
-            (left, entered)
-        });
-        for (class, prefix) in [("PointerEvent", "pointer"), ("MouseEvent", "mouse")] {
-            let one = |s: &mut Self, node: NodeId, what: &str, bubbles: bool, other: Option<NodeId>| {
-                let name = format!("{prefix}{what}");
-                if s.heard(&[&name]) {
-                    let mut fields = s.mouse_fields(node, 0, 0, mods);
-                    if prefix == "pointer" {
-                        fields.push_str(",pointerId:1,pointerType:\"mouse\",isPrimary:true");
-                    }
-                    s.fire(node, &name, class, bubbles, &fields, Some(("relatedTarget", other)));
-                }
-            };
-            if let Some(n) = old {
-                one(self, n, "out", true, new);
-            }
-            for &n in &left {
-                one(self, n, "leave", false, new);
-            }
-            if let Some(n) = new {
-                one(self, n, "over", true, old);
-            }
-            for &n in &entered {
-                one(self, n, "enter", false, old);
-            }
-        }
+        old != target
     }
 
     /// The shape of the pointer over an element, and the link there.
@@ -394,7 +402,7 @@ impl PageSession<'_> {
             self.restated(changes);
         }
         let had_popup = self.input.popup;
-        let go = self.fire_mouse(target, "down", i32::from(button), self.input.clicks, mods);
+        let go = !self.point(PointerAction::Down, Some(target), button.into(), mods).default_prevented;
         if go && button == 0 {
             let to = self.engine.doc(|d| {
                 let mut all = std::iter::once(target).chain(around(d, target));
@@ -432,13 +440,12 @@ impl PageSession<'_> {
                 self.open_popup(select);
             }
         }
-        if button == 2 && self.heard(&["contextmenu"]) {
-            let fields = self.mouse_fields(target, 2, 0, mods);
-            self.fire(target, "contextmenu", "PointerEvent", true, &fields, None);
+        if button == 2 {
+            self.fire(target, "contextmenu", self.click_fields(2, 0, mods));
         }
     }
 
-    fn released(&mut self, target: NodeId, button: u8, mods: Mods) {
+    fn released(&mut self, target: Option<NodeId>, button: u8, mods: Mods) {
         self.input.buttons &= ![1, 4, 2].get(button as usize).copied().unwrap_or(0);
         self.input.selecting = false;
         if std::mem::take(&mut self.input.selecting_page) && self.selection().is_none() {
@@ -448,21 +455,27 @@ impl PageSession<'_> {
         let changes = self.engine.doc(|d| self.view.borrow_mut().states.set_active(d, None));
         self.restated(changes);
         let detail = self.input.clicks.max(1);
-        self.fire_mouse(target, "up", i32::from(button), detail, mods);
+        let up = self.point(PointerAction::Up, target, button.into(), mods);
         let Some((down, _)) = self.input.pressed.take().filter(|p| p.1 == button) else { return };
-        let both = |d: &Document| connected(d, down) && connected(d, target);
-        let Some(target) = self.engine.doc(|d| both(d).then(|| common(d, down, target)).flatten()) else { return };
+        if self.bridge.is_some() && target == Some(down) {
+            self.stir(|js| js.light_dismiss(target));
+        }
+        let target = if self.bridge.is_some() {
+            // Script may have kept the pointer to an element.
+            up.click
+        } else {
+            target.and_then(|t| self.engine.doc(|d| common(d, down, t)))
+        };
+        let Some(target) = target.filter(|&t| self.engine.doc(|d| connected(d, t))) else { return };
         match button {
             0 => {
                 self.click(target, mods, detail);
-                if detail == 2 && self.heard(&["dblclick"]) && self.engine.doc(|d| connected(d, target)) {
-                    let fields = self.mouse_fields(target, 0, 2, mods);
-                    self.fire(target, "dblclick", "MouseEvent", true, &fields, None);
+                if detail == 2 {
+                    self.fire(target, "dblclick", EventData::Mouse(self.mouse_fields(0, 2, mods)));
                 }
             }
             1 => {
-                let fields = self.mouse_fields(target, 1, detail, mods);
-                if self.fire(target, "auxclick", "PointerEvent", true, &fields, None) {
+                if self.fire(target, "auxclick", self.click_fields(1, detail, mods)) {
                     if let Some(Action::Follow(link)) = self.engine.doc(|d| action_of(d, target)) {
                         self.follow(link, true);
                     }
@@ -479,19 +492,14 @@ impl PageSession<'_> {
             return;
         }
         let go = match target {
-            Some(target) if self.heard(&["wheel"]) => {
-                let fields = format!(
-                    "{},deltaX:{},deltaY:{},deltaZ:0,deltaMode:0",
-                    self.mouse_fields(target, 0, 0, mods),
-                    delta.0,
-                    delta.1
-                );
-                self.fire(target, "wheel", "WheelEvent", true, &fields, None)
+            Some(target) => {
+                let mouse = self.mouse_fields(0, 0, mods);
+                let delta = (delta.0.into(), delta.1.into(), 0.0);
+                self.fire(target, "wheel", EventData::Wheel { mouse, delta, mode: 0 })
             }
             _ => true,
         };
-        // Nobody can prevent an event whose listeners are all passive.
-        if go || !self.input.blocking_wheel {
+        if go {
             // Without a wait the browser has scrolled the page already.
             let inside = self.listens.blocking_wheel
                 && target.is_some_and(|t| self.engine.doc(|d| connected(d, t)) && self.wheel_inside(t, delta, now));
@@ -518,9 +526,7 @@ impl PageSession<'_> {
             Some(Action::Check(n)) => Some(self.toggle(n)),
             _ => None,
         };
-        let mut fields = self.mouse_fields(target, 0, detail, mods);
-        fields.push_str(",pointerId:1,pointerType:\"mouse\",isPrimary:true");
-        if !self.fire(target, "click", "PointerEvent", true, &fields, None) {
+        if !self.fire(target, "click", self.click_fields(0, detail, mods)) {
             for (node, on) in before.into_iter().flatten() {
                 self.set_attr(node, "checked", on.then_some(""));
             }
@@ -535,8 +541,26 @@ impl PageSession<'_> {
                     self.fire_plain(n, "change", true);
                 }
             }
-            Some(action) if self.engine.doc(|d| connected(d, target)) => self.act(action, target, mods, false, detail),
+            action if self.engine.doc(|d| connected(d, target)) => self.follow_click(action, target, mods, false, detail),
             _ => {}
+        }
+    }
+
+    /// What a click brings that nobody has prevented.
+    fn follow_click(&mut self, action: Option<Action>, target: NodeId, mods: Mods, new_tab: bool, detail: u32) {
+        // Submitting comes before what a button does to a popover.
+        let submits = matches!(action, Some(Action::Submit(by)) if self.engine.doc(|d| forms::form_of(d, by)).is_some());
+        let button = self.engine.doc(|d| {
+            let is_button = |n: &NodeId| d.is_html_element(*n) && matches!(d.tag(*n), Some(a::BUTTON | a::INPUT));
+            std::iter::once(target).chain(around(d, target)).find(is_button)
+        });
+        if let Some(button) = button.filter(|_| !submits && self.bridge.is_some()) {
+            if self.stir(|js| js.activate(button)) == Some(true) {
+                return;
+            }
+        }
+        if let Some(action) = action {
+            self.act(action, target, mods, new_tab, detail);
         }
     }
 
@@ -544,8 +568,8 @@ impl PageSession<'_> {
     /// toggled already.)
     pub(super) fn activate(&mut self, target: NodeId, mods: Mods, new_tab: bool, detail: u32) {
         match self.engine.doc(|d| action_of(d, target)) {
-            Some(Action::Check(_)) | None => {}
-            Some(action) => self.act(action, target, mods, new_tab, detail),
+            Some(Action::Check(_)) => {}
+            action => self.follow_click(action, target, mods, new_tab, detail),
         }
     }
 
@@ -580,7 +604,8 @@ impl PageSession<'_> {
             Action::Toggle(details) => {
                 let open = self.engine.doc(|d| d.attr_by_name(details, "open").is_some());
                 self.set_attr(details, "open", (!open).then_some(""));
-                self.fire_plain(details, "toggle", false);
+                let name = |open: bool| if open { "open" } else { "closed" }.to_owned();
+                self.fire(details, "toggle", EventData::Toggle { old_state: name(open), new_state: name(!open) });
             }
         }
     }
@@ -766,16 +791,8 @@ impl PageSession<'_> {
         if self.bridge.is_none() {
             return self.focus_moved(to);
         }
-        // The events are those of `focus()`, which reports back.
-        match to {
-            Some(node) => {
-                self.point_at(node);
-                self.call("focus()");
-            }
-            None => {
-                self.call("blur()");
-            }
-        }
+        // The host of the scripts is told where it went.
+        self.stir(|js| js.focus(to));
     }
 
     /// A frame was pressed.
@@ -815,13 +832,14 @@ impl PageSession<'_> {
 
     /// Moves the focus to the next element in the order of the Tab key.
     pub(super) fn focus_next(&mut self, back: bool) {
+        let usable = self.usable();
         let order: Vec<NodeId> = {
             let v = self.view.borrow();
             let Some(styles) = &v.styles else { return };
             self.engine.doc(|d| {
                 let mut all: Vec<(bool, i32, NodeId)> = below(d, d.root())
                     .filter_map(|n| forms::tab_index(d, n).map(|i| (i == 0, i, n)))
-                    .filter(|&(_, _, n)| displayed(d, styles, n))
+                    .filter(|&(_, _, n)| displayed(d, styles, n) && !is_blocked(d, usable.as_deref(), n))
                     .filter(|&(_, _, n)| d.tag(n) != Some(a::IFRAME) || self.frame(n).is_some())
                     .collect();
                 // Stable, so elements with the same index stay in order.
@@ -877,23 +895,19 @@ impl PageSession<'_> {
             return;
         };
         let (name, code, number) = key.names();
-        let fields = |code_of: u32, char_code: u32| {
-            format!(
-                "key:{},code:{},keyCode:{code_of},which:{code_of},charCode:{char_code},location:0,repeat:false,isComposing:false,{}",
-                js_string(&name),
-                js_string(&code),
-                mods.fields()
-            )
+        let fields = |key_code: u32, char_code: u32| {
+            let (key, code) = (name.clone(), code.clone());
+            EventData::Key(KeyFields { key, code, key_code, char_code, modifiers: mods.into(), ..KeyFields::default() })
         };
         if !down {
-            self.fire(target, "keyup", "KeyboardEvent", true, &fields(number, 0), None);
+            self.fire(target, "keyup", fields(number, 0));
             // Space presses a button when it is released.
             if key == Key::Text(" ".into()) && self.input.focus == Some(target) && self.presses(target, true) {
                 self.click(target, mods, 0);
             }
             return;
         }
-        if !self.fire(target, "keydown", "KeyboardEvent", true, &fields(number, 0), None) {
+        if !self.fire(target, "keydown", fields(number, 0)) {
             return;
         }
         let command = mods.primary() || (mods.ctrl && !mods.alt);
@@ -904,7 +918,7 @@ impl PageSession<'_> {
         };
         if let (Some(c), true) = (typed, self.heard(&["keypress"])) {
             let Some(target) = self.key_target() else { return };
-            if !self.fire(target, "keypress", "KeyboardEvent", true, &fields(c, c), None) {
+            if !self.fire(target, "keypress", fields(c, c)) {
                 return;
             }
         }
@@ -927,6 +941,9 @@ impl PageSession<'_> {
 
     /// What the browser does with a key. Returns whether it did anything.
     fn key_default(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
+        if *key == Key::Escape && self.input.popup.is_none() && self.modal_or_popover() {
+            return self.stir(|js| js.close_request()) == Some(true);
+        }
         if *key == Key::Tab && !mods.ctrl && !mods.alt && !mods.meta {
             self.focus_next(mods.shift);
             return true;
@@ -934,7 +951,7 @@ impl PageSession<'_> {
         if self.input.edit.is_none() && mods.primary() && matches!(key, Key::Text(t) if t.eq_ignore_ascii_case("c")) {
             if let Some(text) = self.selected_text() {
                 let node = self.key_target();
-                if node.is_none_or(|n| self.fire(n, "copy", "ClipboardEvent", true, "clipboardData:\"\"", None)) {
+                if node.is_none_or(|n| self.clipboard_event(n, "copy", None)) {
                     self.updates.push(Update::Clipboard(text));
                 }
                 return true;
@@ -1076,6 +1093,8 @@ impl PageSession<'_> {
         let Some(e) = &self.input.edit else { return };
         let sel = e.text.selection();
         let (start, end) = (to_utf16(e.text.text(), sel.start), to_utf16(e.text.text(), sel.end));
+        let node = e.node;
+        self.point_at(node);
         self.call(&format!("caret({start},{end})"));
     }
 
@@ -1097,9 +1116,8 @@ impl PageSession<'_> {
         if fixed {
             return;
         }
-        let data = data.map_or("null".to_owned(), js_string);
-        let fields = format!("inputType:\"{kind}\",data:{data},isComposing:false");
-        if self.heard(&["beforeinput"]) && !self.fire(node, "beforeinput", "InputEvent", true, &fields, None) {
+        let fields = || EventData::Input { input_type: kind.to_owned(), data: data.map(str::to_owned), is_composing: false };
+        if !self.fire(node, "beforeinput", fields()) {
             return;
         }
         self.sync_edit();
@@ -1120,12 +1138,13 @@ impl PageSession<'_> {
             self.set_attr(node, "value", Some(&value));
         }
         self.tell_caret();
-        self.fire(node, "input", "InputEvent", true, &fields, None);
+        self.fire(node, "input", fields());
         self.sync_edit();
     }
 
     fn edit_key(&mut self, key: &Key, mods: Mods, paste: Option<String>) -> bool {
         let Some(e) = &self.input.edit else { return false };
+        let node = e.node;
         let (area, password) = (e.kind == TextKind::Area, e.kind == TextKind::Password);
         let line = cfg!(target_os = "macos") && mods.meta;
         let pick = |all: Motion, word: Motion, one: Motion| {
@@ -1145,19 +1164,19 @@ impl PageSession<'_> {
                 match t.to_lowercase().as_str() {
                     "a" => self.edit_caret(TextEdit::select_all),
                     "c" => {
-                        if self.clipboard_event("copy", "") {
+                        if self.clipboard_event(node, "copy", None) {
                             self.updates.push(Update::Clipboard(copied));
                         }
                     }
                     "x" => {
-                        if self.clipboard_event("cut", "") && !copied.is_empty() {
+                        if self.clipboard_event(node, "cut", None) && !copied.is_empty() {
                             self.updates.push(Update::Clipboard(copied));
                             self.change_text("deleteByCut", None, |t| t.insert(""));
                         }
                     }
                     "v" => {
                         let text = paste.unwrap_or_default();
-                        if self.clipboard_event("paste", &text) {
+                        if self.clipboard_event(node, "paste", Some(&text)) {
                             self.change_text("insertFromPaste", Some(&text), |t| t.insert(&text));
                         }
                     }
@@ -1205,9 +1224,24 @@ impl PageSession<'_> {
         true
     }
 
-    fn clipboard_event(&mut self, name: &str, text: &str) -> bool {
-        let Some(node) = self.input.focus else { return true };
-        self.fire(node, name, "ClipboardEvent", true, &format!("clipboardData:{}", js_string(text)), None)
+    /// Asks script about the clipboard. Returns whether the browser is to go on;
+    /// if not, what script wants to be copied is in the clipboard already.
+    fn clipboard_event(&mut self, node: NodeId, name: &str, text: Option<&str>) -> bool {
+        if !self.heard(&[name]) {
+            return true;
+        }
+        let plain = "text/plain";
+        let items = text.map(|t| (plain.to_owned(), t.to_owned())).into_iter().collect();
+        let access = if text.is_some() { TransferAccess::Read } else { TransferAccess::Write };
+        let event = TrustedEvent::new(name, EventData::Clipboard(Transfer { items, ..Transfer::default() }, access));
+        let out = self.stir(|js| js.dispatch(node.into(), &event)).unwrap_or_default();
+        if out.default_prevented && text.is_none() {
+            let items = out.transfer.map(|t| t.items).unwrap_or_default();
+            if let Some((_, text)) = items.into_iter().find(|i| i.0 == plain) {
+                self.updates.push(Update::Clipboard(text));
+            }
+        }
+        !out.default_prevented
     }
 
     // ----- caret, selection and focus ring -----

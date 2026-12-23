@@ -42,8 +42,10 @@ pub(super) fn live(mut birth: Birth, first: Target) {
     load.scripts.max_heap = load.scripts.max_heap.min(MAX_HEAP);
     load.image_decoded_budget = load.image_decoded_budget.min(MAX_IMAGES);
     let mut state = State::default();
-    let mut next = Some(first);
-    while let Some(target) = next.take() {
+    let mut next = Some((first, false));
+    while let Some((target, replace)) = next.take() {
+        state.next += 1;
+        state.note(Entry { target: target.clone(), document: state.next, state: 0 }, replace);
         next = birth.show(target, &mut state);
     }
 }
@@ -54,11 +56,47 @@ struct State {
     shown: bool,
     visible: bool,
     loads: u32,
+    /// The documents that were here, and which of them is.
+    past: Vec<Entry>,
+    at: usize,
+    /// The number of the next document.
+    next: u32,
+}
+
+/// Most entries of the history of a frame.
+const MAX_PAST: usize = 50;
+
+/// An entry in the history of a frame.
+struct Entry {
+    target: Target,
+    /// The document that it belongs to, by number, and which one of its
+    /// entries it is. Entries of a document that is gone load it again.
+    document: u32,
+    state: u32,
+}
+
+impl State {
+    /// There is another entry, after the current one or instead of it.
+    fn note(&mut self, entry: Entry, replace: bool) {
+        if !replace || self.past.is_empty() {
+            if !self.past.is_empty() {
+                self.at += 1;
+            }
+            self.past.truncate(self.at);
+            self.past.push(entry);
+            if self.past.len() > MAX_PAST {
+                self.past.remove(0);
+                self.at -= 1;
+            }
+        } else if let Some(e) = self.past.get_mut(self.at) {
+            *e = entry;
+        }
+    }
 }
 
 impl Default for State {
     fn default() -> Self {
-        State { size: None, shown: true, visible: true, loads: 0 }
+        State { size: None, shown: true, visible: true, loads: 0, past: Vec::new(), at: 0, next: 0 }
     }
 }
 
@@ -92,8 +130,9 @@ fn straight(pixels: &mut [u8]) {
 }
 
 impl Birth {
-    /// Shows a document. Returns what follows it, `None` for nothing.
-    fn show(&mut self, target: Target, state: &mut State) -> Option<Target> {
+    /// Shows a document. Returns what follows it, `None` for nothing, and
+    /// whether that takes its place in the history.
+    fn show(&mut self, target: Target, state: &mut State) -> Option<(Target, bool)> {
         let mail = self.mail.clone();
         let Target { to, inline, embedding } = target;
         let seat = self.seat.clone();
@@ -149,14 +188,15 @@ impl Birth {
         page.session.close();
         match after {
             After::End => None,
-            After::Go(target) => Some(*target),
-            After::Lead(to) => Some(next(to)),
-            After::Again => Some(Target { to: again, inline, embedding: embedding.clone() }),
+            After::Go(target) => Some((*target, false)),
+            After::Lead(to, replace) => Some((next(to), replace)),
+            After::Again => Some((Target { to: again, inline, embedding: embedding.clone() }, true)),
+            After::Back(target) => Some((*target, true)),
         }
     }
 
     /// Nothing is shown. Waits for something else.
-    fn rest(&self, state: &mut State, next: impl Fn(Navigation) -> Target) -> Option<Target> {
+    fn rest(&self, state: &mut State, next: impl Fn(Navigation) -> Target) -> Option<(Target, bool)> {
         loop {
             self.mail.set_status(Status { loads: state.loads, ..Status::default() });
             self.seat.group.set_bytes(self.seat.me, 0);
@@ -166,8 +206,8 @@ impl Birth {
             }
             while let Some(order) = self.mail.next() {
                 match order {
-                    Order::Go(target) => return Some(*target),
-                    Order::Lead(to) => return Some(next(to)),
+                    Order::Go(target) => return Some((*target, false)),
+                    Order::Lead(to) => return Some((next(to), false)),
                     Order::Size(size) => state.size = Some(size),
                     Order::Shown(on) => state.shown = on,
                     Order::Visible(on) => state.visible = on,
@@ -181,8 +221,11 @@ impl Birth {
 enum After {
     End,
     Go(Box<Target>),
-    Lead(Navigation),
+    /// Whether it replaces the current entry of the history.
+    Lead(Navigation, bool),
     Again,
+    /// Another entry of the history.
+    Back(Box<Target>),
 }
 
 struct Page<'a> {
@@ -224,7 +267,7 @@ impl Page<'_> {
                 self.session.animate();
                 self.session.refresh();
             }
-            if let Some(after) = self.follow() {
+            if let Some(after) = self.follow(state) {
                 return after;
             }
             let blocked = paints && !self.mail.has_room();
@@ -317,13 +360,13 @@ impl Page<'_> {
             }
             Order::Again => self.painted = Painted::default(),
             Order::Go(target) => return Some(After::Go(target)),
-            Order::Lead(to) => return Some(After::Lead(to)),
+            Order::Lead(to) => return Some(After::Lead(to, false)),
         }
         None
     }
 
     /// Does what the page wants from its browser.
-    fn follow(&mut self) -> Option<After> {
+    fn follow(&mut self, state: &mut State) -> Option<After> {
         // Scrolling can lead to more.
         for _ in 0..10 {
             let updates = self.session.take_updates();
@@ -348,7 +391,27 @@ impl Page<'_> {
                             self.mail.news(News::Open(to));
                         }
                     }
-                    Update::Navigate { to, .. } => return Some(After::Lead(to)),
+                    Update::Navigate { to, replace, .. } => return Some(After::Lead(to, replace)),
+                    Update::SameDocument { url, state: number, push } => {
+                        let Some(now) = state.past.get(state.at) else { continue };
+                        let mut target = now.target.clone();
+                        target.to.url = url;
+                        state.note(Entry { target, document: state.next, state: number }, !push);
+                    }
+                    Update::Travel(by) => {
+                        // Not beyond the first one: that is the history of the page.
+                        let to = usize::try_from(state.at as i64 + i64::from(by)).ok();
+                        let Some((to, entry)) = to.and_then(|i| Some((i, state.past.get(i)?))) else { continue };
+                        state.at = to;
+                        if entry.document != state.next {
+                            let mut target = entry.target.clone();
+                            // Nothing is sent twice.
+                            target.to.post = None;
+                            return Some(After::Back(Box::new(target)));
+                        }
+                        let travel = Command::Travel { url: entry.target.to.url.clone(), state: entry.state };
+                        self.session.command(travel, Instant::now());
+                    }
                     Update::Reload(_) => return Some(After::Again),
                     Update::Hover { cursor, link } => self.mail.news(News::Hover(cursor, link)),
                     Update::Popup(popup) => {

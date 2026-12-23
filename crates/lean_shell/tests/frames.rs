@@ -340,3 +340,59 @@ fn far_frames_wait_and_hidden_ones_rest() {
         assert!(rate(p) > 5);
     });
 }
+
+/// A frame has a history of its own: other documents, and entries that script
+/// adds to one.
+#[test]
+fn frames_go_back() {
+    let page = |n: &str| {
+        format!(
+            "{TELL}<body>{n}<script>onpopstate = e => tell('pop ' + e.state + ' ' + location.hash);
+             onmessage = e => {{ if (e.data === 'push') {{ history.pushState(7, '', '#p'); tell('pushed') }} else history.go(e.data) }};
+             tell('{n} ' + document.referrer.split('/').slice(3))</script>"
+        )
+    };
+    let routes = vec![("/a", page("a")), ("/b", page("b")), ("/c", page("c"))];
+    visit("<iframe id=f name=n src=/a></iframe>", routes, |p, hits| {
+        p.hears("a ");
+        p.eval("n.location = '/b', 0");
+        p.hears("b ");
+        p.eval("n.postMessage('push', '*')");
+        p.hears("pushed");
+        p.eval("n.postMessage(-1, '*')");
+        p.hears("pop null ");
+        p.eval("n.postMessage(1, '*')");
+        p.hears("pop 7 #p");
+        assert_eq!(hits.lock().unwrap()["/b"], 1);
+        p.eval("n.postMessage(-2, '*')");
+        p.hears("a ");
+        p.eval("n.postMessage(-1, '*')");
+        p.eval("n.postMessage(2, '*')");
+        p.hears("b ");
+        // A new way forgets the others.
+        p.eval("n.postMessage(-2, '*')");
+        p.hears("a ");
+        p.eval("n.location = '/c', 0");
+        p.hears("c ");
+        p.eval("n.postMessage(1, '*')");
+        std::thread::sleep(Duration::from_millis(100));
+        p.run();
+        assert_eq!(p.eval("heard.join()"), "");
+        assert!(!p.1.iter().any(|u| matches!(u, Update::Navigate { .. } | Update::Travel(_))), "the page stays");
+    });
+}
+
+#[test]
+fn forms_and_referrers_of_frames() {
+    let told = format!("{TELL}<script>tell(name + ' ' + location.search + ' ' + new URL(document.referrer).pathname)</script>");
+    let routes = vec![("/a", told.clone()), ("/a?q=1&go=2", told)];
+    let top = "<iframe name=n src=/a></iframe><iframe srcdoc='<script>parent.postMessage(new URL(document.referrer).pathname + 1, \"*\")</script>'></iframe>
+        <form target=n action=/a><input name=q value=1><button id=go name=go value=2>go</button></form><script>heard.push(document.referrer + '.')</script>";
+    visit(top, routes, |p, _| {
+        p.wait("both", |p| p.eval("heard.length") == "3");
+        assert_eq!(p.eval("heard.sort().join('; ')"), ".; /1; n  /");
+        p.eval("heard.length = 0; go.click()");
+        p.hears("n ?q=1&go=2 /");
+        assert!(!p.1.iter().any(|u| matches!(u, Update::Navigate { .. })));
+    });
+}

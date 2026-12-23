@@ -250,7 +250,7 @@ impl Frames {
         if let Some(p) = doc.attr(node, a::REFERRERPOLICY).and_then(ReferrerPolicy::parse) {
             initiator.referrer_policy = p;
         }
-        let inline = doc.attr_by_name(node, "srcdoc").map(str::to_owned);
+        let inline = doc.attr_by_name(node, "srcdoc").map(Arc::from);
         let url = match &inline {
             Some(_) => page.url().clone(),
             None => {

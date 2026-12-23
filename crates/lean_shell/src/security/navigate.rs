@@ -116,6 +116,7 @@ pub(crate) fn fetch_document(
             frame.prepare(&mut request, &current, initiator.map(|i| i.space));
         }
         let referer = from.as_ref().and_then(|(_, i)| policy.referer(&i.url, &current));
+        ahead.refer(referer.as_deref());
         if let Some(body) = post {
             request.method = "POST".into();
             request.headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));

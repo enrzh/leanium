@@ -35,7 +35,7 @@ struct Slot {
 /// The files that were sent for before the document was here, by URL and by
 /// what else makes a difference for the answer (`Request::cache_partition`).
 #[derive(Clone, Default)]
-pub(crate) struct Ahead(Arc<Mutex<Vec<(String, String, Arc<Slot>)>>>);
+pub(crate) struct Ahead(Arc<Mutex<Vec<(String, String, Arc<Slot>)>>>, Arc<Mutex<Option<String>>>);
 
 impl std::fmt::Debug for Ahead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -44,6 +44,16 @@ impl std::fmt::Debug for Ahead {
 }
 
 impl Ahead {
+    /// Notes the `Referer` of the request for the document.
+    pub(super) fn refer(&self, referer: Option<&str>) {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = referer.map(str::to_owned);
+    }
+
+    /// The `Referer` that the last request for the document had.
+    pub fn referrer(&self) -> String {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default()
+    }
+
     /// Forgets all that nobody has asked for.
     pub fn clear(&self) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).clear();

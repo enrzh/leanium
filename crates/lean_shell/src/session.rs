@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, MutationRecord, Mutations, ScrollAlign, Waker};
+use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, Listening, MutationRecord, Mutations, ScrollAlign, Waker};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
@@ -371,6 +371,8 @@ pub struct Arrived {
     client: Arc<Client>,
     errors: Vec<ResourceError>,
     seat: Seat,
+    /// Who has led here, as far as he may be known.
+    referrer: String,
 }
 
 impl Arrived {
@@ -414,6 +416,7 @@ impl Arrived {
             None => PageSecurity::new(&url, &response.headers, space),
         };
         security.set_cache_mode(load.cache_mode_of_parts());
+        let referrer = ahead.referrer();
         security.set_ahead(ahead);
         Ok(Arrived {
             security,
@@ -424,6 +427,7 @@ impl Arrived {
             client: client.clone(),
             errors: Vec::new(),
             seat: Seat::default(),
+            referrer,
         })
     }
 
@@ -440,6 +444,7 @@ impl Arrived {
             client: client.clone(),
             errors: Vec::new(),
             seat: Seat::default(),
+            referrer: frame.referrer(),
         }
     }
 
@@ -512,6 +517,8 @@ struct Before {
     known: HashMap<Rc<str>, u32>,
     /// There was an `<iframe>` among them.
     frames: bool,
+    /// Events that attributes among them listen to.
+    handlers: HashSet<String>,
 }
 
 impl Before {
@@ -538,6 +545,13 @@ impl Before {
             return;
         }
         self.frames |= doc.tag(node) == Some(a::IFRAME);
+        for attr in doc.attrs(node) {
+            if let Some(event) = doc.atom_str(attr.name).strip_prefix("on") {
+                if !self.handlers.contains(event) {
+                    self.handlers.insert(event.to_owned());
+                }
+            }
+        }
         let (class, id) = (self.number(doc.attr(node, a::CLASS)), self.number(doc.attr(node, a::ID)));
         let n = node.index();
         for (table, value) in [(&mut self.classes, class), (&mut self.ids, id)] {
@@ -777,6 +791,8 @@ pub struct PageSession<'a> {
     loading: Option<Loading<'a>>,
     /// The engine could not be started.
     no_engine: bool,
+    /// `document.referrer`.
+    referrer: String,
     /// There is more to parse at once.
     unread: bool,
     /// The sheets of a page without scripts are final.
@@ -853,7 +869,7 @@ impl<'a> PageSession<'a> {
         cancel: &Cancel,
     ) -> Option<PageSession<'a>> {
         let started = Instant::now();
-        let Arrived { url, body, security, options, client, errors, seat, .. } = arrived;
+        let Arrived { url, body, security, options, client, errors, seat, referrer, .. } = arrived;
         let (page_url, options): (&'a Url, &'a SessionOptions) = (url, options);
         let opts = &options.load;
         let (incoming, charset) = body.take()?;
@@ -937,6 +953,7 @@ impl<'a> PageSession<'a> {
             engine: Engine::Still(Box::new(document)),
             loading: Some(loading),
             no_engine: false,
+            referrer: referrer.clone(),
             unread: false,
             sheets_done: false,
             arrivals: 0,
@@ -987,12 +1004,13 @@ impl<'a> PageSession<'a> {
             live.take_mutations();
             let mut before = Before::default();
             live.js().with_document(|d| before.put_tree(d, d.root()));
+            s.known.extend(before.handlers.drain());
             s.before = Some(before);
         }
         if let Some(l) = &mut s.loading {
             l.edits = Edits::default();
         }
-        s.scan_handlers();
+        s.update_listens();
         s.after_script();
         s.arrivals = s.services.borrow().arrivals;
         s.pending.all = true;
@@ -1139,15 +1157,22 @@ impl<'a> PageSession<'a> {
             probe: format!("key{}", random_name()),
             frames: false,
         };
-        let source = format!("{BRIDGE}(\"{}\", \"{}\", \"{}\")", bridge.name, self.view.borrow().secret, bridge.probe);
+        let source = format!(
+            "{BRIDGE}(\"{}\", \"{}\", \"{}\", {})",
+            bridge.name,
+            self.view.borrow().secret,
+            bridge.probe,
+            js_string(&self.referrer)
+        );
         self.bridge = live.eval(&source).is_ok().then_some(bridge);
         let mut before = Before::default();
         live.js().with_document(|d| before.put_tree(d, d.root()));
+        self.known.extend(before.handlers.drain());
         self.before = Some(before);
         live.begin_document();
         self.engine = Engine::Live(live);
         self.restate();
-        self.scan_handlers();
+        self.update_listens();
     }
 
     /// Notes what the parser has done to a document without scripts.
@@ -1758,6 +1783,9 @@ impl<'a> PageSession<'a> {
                 self.message(m);
             }
         }
+        if self.listens_now() != self.listens {
+            self.update_listens();
+        }
         self.page_moved();
     }
 
@@ -1791,28 +1819,22 @@ impl<'a> PageSession<'a> {
         let number = |i: usize| m.args.get(i).and_then(|a| a.parse::<f64>().ok()).unwrap_or(0.0);
         let node = m.nodes.first().copied();
         match m.kind.as_str() {
-            "listen" => {
-                self.known.insert(arg(0));
-                self.update_listens();
-            }
-            "wheel" => {
-                self.input.blocking_wheel = true;
-                self.update_listens();
-            }
             "again" => {
                 if let Some(n) = node {
                     self.services.borrow_mut().frames.renew(n);
                 }
             }
             "focus" => self.focus_moved(node),
-            "blur" => self.focus_moved(None),
             "activate" => {
                 if let Some(n) = node {
                     self.activate(n, Mods::default(), false, 0);
                 }
             }
-            "select" => self.selection_from_script(number(0) as usize, number(1) as usize),
-            "clipboard" => self.updates.push(Update::Clipboard(arg(0))),
+            "select" => {
+                if node.is_some() && node == self.input.focus {
+                    self.selection_from_script(number(0) as usize, number(1) as usize);
+                }
+            }
             "submit" => {
                 if let Some(form) = node {
                     self.submit(form, m.nodes.get(1).copied());
@@ -1855,18 +1877,22 @@ impl<'a> PageSession<'a> {
         }
     }
 
-    fn update_listens(&mut self) {
-        let has = |t: &str| self.known.contains(t);
-        let now = Listens {
-            keys: has("keydown") || has("keypress") || has("keyup")
+    fn listens_now(&self) -> Listens {
+        let blocks = |t| matches!(&self.engine, Engine::Live(l) if l.js().listening(t) == Listening::Active);
+        Listens {
+            keys: self.heard(&["keydown", "keypress", "keyup"])
                 || self.input.focus.is_some()
                 || self.input.selection.is_some(),
             // Over an element that scrolls, the page decides who moves.
-            wheel: has("wheel") || has("mousewheel") || self.input.over_scroller,
-            blocking_wheel: self.input.blocking_wheel || self.input.over_scroller,
+            wheel: self.heard(&["wheel", "mousewheel"]) || self.input.over_scroller,
+            blocking_wheel: blocks("wheel") || blocks("mousewheel") || self.input.over_scroller,
             editing: self.input.edit.is_some()
                 || self.input.focus.and_then(|f| self.frame(f)).is_some_and(|s| s.editing),
-        };
+        }
+    }
+
+    fn update_listens(&mut self) {
+        let now = self.listens_now();
         let told = self.updates.iter().rev().find_map(|u| match u {
             Update::Listens(l) => Some(*l),
             _ => None,
@@ -1875,26 +1901,6 @@ impl<'a> PageSession<'a> {
             self.listens = now;
             self.updates.push(Update::Listens(now));
         }
-    }
-
-    /// Notes the events that inline handlers listen to.
-    fn scan_handlers(&mut self) {
-        if self.bridge.is_none() {
-            return;
-        }
-        let found: HashSet<String> = self.engine.doc(|doc| {
-            let mut found = HashSet::new();
-            for n in below(doc, doc.root()).filter(|&n| doc.is_element(n)) {
-                for attr in doc.attrs(n) {
-                    if let Some(event) = doc.atom_str(attr.name).strip_prefix("on") {
-                        found.insert(event.to_ascii_lowercase());
-                    }
-                }
-            }
-            found
-        });
-        self.known.extend(found);
-        self.update_listens();
     }
 
     /// Turns what `lean_js` recorded into what `lean_style` wants to know.
@@ -1927,6 +1933,7 @@ impl<'a> PageSession<'a> {
             if let Some(b) = &mut self.before {
                 *b = Before::default();
                 self.engine.doc(|d| b.put_tree(d, d.root()));
+                self.known.extend(b.handlers.drain());
             }
             self.services.borrow_mut().frames.stale = true;
             return;
@@ -1959,10 +1966,6 @@ impl<'a> PageSession<'a> {
                             p.images = true;
                         }
                         p.changes.push(StyleChange::Attribute { node: element, name: name.into(), old });
-                        if name.starts_with("on") {
-                            let event = name[2..].to_owned();
-                            self.known.insert(event);
-                        }
                     }
                     MutationRecord::ChildInserted { parent, child } => {
                         if !connected(doc, child) {
@@ -2005,6 +2008,7 @@ impl<'a> PageSession<'a> {
             }
         });
         drop(view);
+        self.known.extend(before.handlers.drain());
         {
             let frames = &mut self.services.borrow_mut().frames;
             let removed = || m.records.iter().any(|r| matches!(r, MutationRecord::ChildRemoved { .. }));
@@ -2644,7 +2648,7 @@ impl<'a> PageSession<'a> {
         if old == (x, y) || self.bridge.is_none() {
             return;
         }
-        if self.known.contains("scroll") {
+        if self.heard(&["scroll"]) {
             let root = self.engine.doc(|d| d.root());
             self.fire_plain(root, "scroll", true);
         }

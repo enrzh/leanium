@@ -1,15 +1,15 @@
-// Connects a page to the browser around it. `lean_js` has no hooks for typed
-// input events, navigation, history and form submission yet; this
-// adds them from the outside, before any script of the page runs.
+// Connects a page to the browser around it: clicks made by script, the
+// selection in controls, navigation, history and forms. Runs before any script
+// of the page.
 //
 // Messages to the browser are console messages that start with a secret, and a
 // node travels as a question about its rectangle (`tell`). What the bridge
 // offers is nothing a page could not do to itself.
-(function (name, secret, probe) {
+(function (name, secret, probe, referrer) {
   'use strict';
   const window = globalThis;
   const { document, console, history, location, URL } = window;
-  const { defineProperty, setPrototypeOf, getOwnPropertyDescriptor: own, keys } = Object;
+  const { defineProperty, getOwnPropertyDescriptor: own } = Object;
   const { apply } = Reflect;
   const debug = console.debug;
   const encode = window.encodeURIComponent;
@@ -33,41 +33,6 @@
   const targets = window.EventTarget.prototype;
   const listen = targets.addEventListener;
   const send = targets.dispatchEvent;
-  const known = new Set();
-  let wheel = false;
-  const note = (type) => {
-    if (!known.has(type)) {
-      known.add(type);
-      post('listen', type);
-    }
-  };
-  const root = (t) => t === window || t === document || t === document.body || t === document.documentElement;
-  method(targets, 'addEventListener', function addEventListener(type, callback, options) {
-    apply(listen, this ?? window, [type, callback, options]);
-    if (!callback) return;
-    note(`${type}`);
-    if (!wheel && /^(wheel|mousewheel)$/.test(type)) {
-      const passive = typeof options === 'object' ? options?.passive : undefined;
-      // Listeners on the page itself are passive unless they say otherwise.
-      if (passive === false || (passive === undefined && !root(this ?? window))) {
-        wheel = true;
-        post('wheel');
-      }
-    }
-  });
-  for (const type of ['mousemove', 'mouseover', 'mouseout', 'mouseenter', 'mouseleave', 'pointermove',
-    'pointerover', 'pointerout', 'pointerenter', 'pointerleave', 'scroll', 'wheel', 'keydown', 'keypress', 'keyup']) {
-    for (const target of [window, window.Document.prototype, window.HTMLElement.prototype, window.SVGElement.prototype]) {
-      const d = own(target, 'on' + type);
-      if (d?.set) {
-        getter(target, 'on' + type, d.get, function set(v) {
-          note(type);
-          if (type === 'wheel' && v && !wheel && !root(this)) { wheel = true; post('wheel'); }
-          apply(d.set, this, [v]);
-        });
-      }
-    }
-  }
 
   // Nodes the browser pointed at, for the next call.
   let slots = [];
@@ -95,59 +60,6 @@
     }
     return root;
   });
-  // What a listener at `current` may see of a node: it, or the host around it.
-  const rootOf = window.Node.prototype.getRootNode;
-  const seenFrom = (node, current) => {
-    const isShadow = (r) => r instanceof window.ShadowRoot;
-    let root = apply(rootOf, node, []);
-    if (!isShadow(root)) return node;
-    const roots = [document];
-    let at = current instanceof window.Node ? apply(rootOf, current, []) : document;
-    for (; isShadow(at); at = apply(rootOf, at.host, [])) roots.push(at);
-    for (; isShadow(root) && !roots.includes(root); root = apply(rootOf, node, [])) node = root.host;
-    return node;
-  };
-  // The browser can only dispatch plain events. The first listener of all turns
-  // one into the event it stands for.
-  let next = null;
-  const dress = (e) => {
-    if (next === null || !e.isTrusted || e.type !== next.type) return;
-    const { kind, fields } = next;
-    next = null;
-    setPrototypeOf(e, window[kind].prototype);
-    for (const key of keys(fields)) defineProperty(e, key, { value: fields[key], enumerable: true, configurable: true });
-    const other = fields.relatedTarget;
-    if (other) defineProperty(e, 'relatedTarget', { get() { return seenFrom(other, this.currentTarget); } });
-  };
-  for (const type of ('pointerover pointerout pointerenter pointerleave pointermove pointerdown pointerup '
-    + 'mouseover mouseout mouseenter mouseleave mousemove mousedown mouseup click dblclick auxclick contextmenu '
-    + 'wheel keydown keypress keyup beforeinput input copy cut paste toggle').split(' ')) {
-    apply(listen, window, [type, dress, true]);
-  }
-  // The element with the focus, also in shadow trees.
-  const inside = (e) => {
-    for (let next = e; next; next = (closed.get(e) ?? e.shadowRoot)?.activeElement) e = next;
-    return e;
-  };
-  let focused = null;
-  const focus = (e) => { focused = e; post('focus'); tell(e); };
-  apply(listen, window, ['focus', (e) => {
-    if (e.isTrusted && e.target !== window && e.target !== document) focus(inside(e.target));
-  }, true]);
-  apply(listen, window, ['blur', (e) => {
-    if (e.isTrusted && e.target !== window && e.target !== document) { focused = null; post('blur'); }
-  }, true]);
-  // If the focus moves within a shadow tree, nobody outside gets the event.
-  for (const type of ['HTMLElement', 'SVGElement']) {
-    const p = window[type].prototype;
-    const old = p.focus;
-    method(p, 'focus', function (options) {
-      apply(old, this, [options]);
-      const now = inside(document.activeElement);
-      if (now && now !== focused && now !== document.body) focus(now);
-    });
-  }
-
   // Clicks made by script follow links and submit forms too.
   const activate = (element) => { post('activate'); tell(element); };
   method(targets, 'dispatchEvent', function dispatchEvent(event) {
@@ -174,7 +86,8 @@
       end = Math.min(end >>> 0, max);
       start = Math.min(start >>> 0, end);
       apply(range, this, [start, end, direction]);
-      if (inside(document.activeElement) === this) post('select', start, end);
+      post('select', start, end);
+      tell(this);
     });
     method(p, 'select', function select() { this.setSelectionRange(0, this.value.length); });
     method(p, 'setRangeText', function setRangeText(text, start = this.selectionStart, end = this.selectionEnd) {
@@ -272,6 +185,7 @@
   const D = window.Document.prototype;
   getter(D, 'visibilityState', () => (visible ? 'visible' : 'hidden'));
   getter(D, 'hidden', () => !visible);
+  getter(D, 'referrer', () => referrer);
   const media = window.matchMedia;
   let lists = [];
   method(window, 'matchMedia', (query) => {
@@ -282,35 +196,14 @@
 
   // ----- what the browser calls -----
 
-  const editable = () => {
-    const e = inside(document.activeElement);
-    return e && /^(input|textarea)$/.test(e.localName) ? e : null;
-  };
   const api = {
-    // The next trusted event of `type` becomes a `kind`.
-    next(type, kind, fields, related) {
-      const nodes = take();
-      if (related) fields[related] = nodes[0] ?? null;
-      if (kind !== 'ToggleEvent' && kind !== 'ClipboardEvent') fields.view = window;
-      if (kind === 'ClipboardEvent') {
-        const text = fields.clipboardData ?? '';
-        fields.clipboardData = {
-          types: ['text/plain'], items: [], files: [],
-          getData: (type) => (/^text(\/plain)?$/i.test(type) ? text : ''),
-          setData(type, data) { if (/^text(\/plain)?$/i.test(type)) post('clipboard', data); },
-        };
-      }
-      next = { type, kind, fields };
-    },
-    focus() { take()[0]?.focus(); },
-    blur() { inside(document.activeElement)?.blur?.(); },
     submit() {
       const [form, by] = take();
       form?.requestSubmit(by ?? null);
     },
     reset() { take()[0]?.reset(); },
     caret(start, end) {
-      const e = editable();
+      const e = take()[0];
       if (e) apply(range, e, [start, end]);
     },
     fire(type) { apply(send, window, [new window.Event(type)]); },

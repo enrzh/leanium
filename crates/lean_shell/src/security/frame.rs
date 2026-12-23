@@ -60,6 +60,11 @@ pub(crate) struct Embedding {
 }
 
 impl Embedding {
+    /// `document.referrer` of a frame with `srcdoc`.
+    pub fn referrer(&self) -> String {
+        self.by.referrer_policy().referer(&self.by.url, &self.by.url).unwrap_or_default()
+    }
+
     /// For a frame in the document `by`, with its attributes. `jar` is the same
     /// for all frames of a page.
     pub fn new(by: &PageSecurity, sandbox: Option<&str>, jar: &Arc<MemoryCookieJar>) -> Embedding {

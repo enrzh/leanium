@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    Activity, CodeCacheStats, DomView, FetchResponse, FrameId, InterruptHandle, JsMemory, JsRuntime, MemoryPressure,
-    ModuleScript, Mutations, Pending, ResourceRequest, SocketClose, SocketMessage, WorkerHandle,
+    Activity, CodeCacheStats, DomView, FetchResponse, FrameId, InterruptHandle, JsMemory, JsRuntime, Listening, MemoryPressure,
+    ModuleScript, Mutations, Pending, ResourceRequest, SocketClose, SocketMessage, TopLayerKind, WorkerHandle,
 };
 
 /// A document of a script engine.
@@ -97,6 +97,8 @@ macro_rules! pass {
 
 // About the document.
 pass! { on:
+    listening(name: &str) -> Listening;
+    top_layer() -> Vec<(NodeId, TopLayerKind)>;
     take_mutations() -> Mutations;
     take_resource_requests() -> Vec<ResourceRequest>;
     take_module_requests() -> Vec<String>;
