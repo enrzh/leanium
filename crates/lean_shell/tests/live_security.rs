@@ -632,10 +632,11 @@ impl Late {
                 _ => drop(p.eval("setTimeout(go, 20); 0")),
             }
             p.settle();
-            // WebAssembly is compiled on other threads, which wake nobody.
-            for _ in 0..if act.contains("instantiate") { 20 } else { 0 } {
+            // WebAssembly is compiled on other threads, which wake nobody. There
+            // is one answer at once and one later.
+            let end = Instant::now() + Duration::from_secs(5);
+            while act.contains("instantiate") && p.eval("out.length > 1") != "true" && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
-                p.eval("0");
             }
             let out = p.eval("out.join('|')");
             assert_eq!(p.leaves(), None);

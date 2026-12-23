@@ -161,6 +161,9 @@ pub(crate) struct View {
     pub framed_at: Option<Instant>,
     /// Starts the messages of the bridge.
     pub secret: String,
+    /// Whether the script that has just asked may lead this window; see `may`
+    /// in `bridge.js`.
+    pub may_lead: bool,
     pub messages: Vec<Message>,
     pub console: Vec<(LogLevel, String)>,
 }
@@ -747,6 +750,11 @@ impl JsHost for LiveHost {
             (frames.seat.me, frames.desk.clone())
         };
         let desk = &mut *desk.borrow_mut();
+        if request.url == "leanium-ask:" {
+            // See `may` in `bridge.js`, which now asks for the answer.
+            self.view.borrow_mut().may_lead = desk.may_lead(Whom::Window(me), request);
+            return true;
+        }
         let is_own = desk.is_own(request, &self.services);
         if !is_own || me != TOP {
             // The document around a frame has the last word about where that is
@@ -773,7 +781,11 @@ impl JsHost for LiveHost {
     }
 
     fn match_media(&mut self, query: &str) -> bool {
-        MediaQueryList::parse(query).matches(&self.view.borrow().cx)
+        let v = &mut *self.view.borrow_mut();
+        if query == v.secret {
+            return std::mem::take(&mut v.may_lead);
+        }
+        MediaQueryList::parse(query).matches(&v.cx)
     }
 
     fn image_size(&mut self, node: NodeId) -> Option<(u32, u32)> {

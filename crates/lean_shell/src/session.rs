@@ -985,6 +985,7 @@ impl<'a> PageSession<'a> {
             },
             scroll: (0.0, 0.0),
             secret: random_name(),
+            may_lead: false,
             messages: Vec::new(),
             page_moved: false,
             glides: glide::Glides::new(visible),

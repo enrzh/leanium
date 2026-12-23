@@ -405,15 +405,89 @@ fn leaves_unasked(url: &str, flag: &str, how: &str) -> bool {
 /// `replace()` and `assign()` are functions of the page, but it is the guest
 /// that calls them.
 #[test]
-#[ignore = "review2: the target counts as the initiator"]
+#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn location_replace_needs_a_click_too() {
     assert!(!leaves_unasked("http://a.test/in", "allow-top-navigation-by-user-activation", "top.location.replace('http://c.test/away')"));
 }
 
 #[test]
-#[ignore = "review2: the target counts as the initiator"]
+#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn location_assign_is_under_the_sandbox_of_the_caller() {
     assert!(!leaves_unasked("http://a.test/in", "", "top.location.assign('http://c.test/away')"));
+}
+
+/// What a guest at the origin of the page does to the history of that and of the
+/// frame beside it: whether the page travels, and the fragments of both.
+fn moves(sandbox: &str, how: &str) -> (bool, String) {
+    let body = format!("<iframe name=beside src=/beside></iframe><iframe id=g {sandbox} src=/in></iframe>");
+    let w = framing("", &body, |r| match path(r).as_str() {
+        "beside" => html("", &tells("location.hash = 'one'; location.hash = 'two'; tell('beside')")),
+        _ => html("", &tells("const beside = top.frames[0]; onmessage = e => { try { eval(e.data) } catch {} tell('done') }; tell('in')")),
+    });
+    open(&w, "http://a.test/", |p| {
+        p.hears("http://a.test beside; http://a.test in");
+        p.eval("location.hash = 'here'; 0");
+        p.linger();
+        p.updates.clear();
+        p.eval(&format!("g.contentWindow.postMessage(`{how}`); 0"));
+        p.until("heard.filter(h => h.endsWith('done')).length", "1");
+        p.linger();
+        let travels = p.updates.iter().any(|u| matches!(u, Update::Travel(_)));
+        (travels, p.eval("location.hash + beside.location.hash"))
+    })
+}
+
+const BOXED: &str = "sandbox='allow-scripts allow-same-origin'";
+
+/// `history` of another window is under the sandbox of the caller, too.
+#[test]
+#[ignore = "review2: needs the initiator of wave17-js-initiator"]
+fn history_is_moved_under_the_sandbox_of_the_caller() {
+    let still = (false, "#here#two".to_owned());
+    for how in ["top.history.back()", "top.history.forward()", "top.history.go(-1)", "top.History.prototype.back.call(top.history)"] {
+        assert_eq!(moves(BOXED, how), still, "{how}");
+        assert_eq!(moves("", how), (true, still.1.clone()), "{how}");
+    }
+    for how in ["beside.history.back()", "beside.history.go(-1)"] {
+        assert_eq!(moves(BOXED, how), still, "{how}");
+        assert_eq!(moves("", how), (false, "#here#one".to_owned()), "{how}");
+    }
+}
+
+/// And so is a new fragment, which loads nothing.
+#[test]
+#[ignore = "review2: needs the initiator of wave17-js-initiator"]
+fn fragments_are_under_the_sandbox_of_the_caller() {
+    let still = (false, "#here#two".to_owned());
+    for set in ["location.hash = 'x'", "location = 'http://a.test/PATH#x'", "location.href = 'http://a.test/PATH#x'", "location.replace('http://a.test/PATH#x')"] {
+        let (top, beside) = (format!("top.{}", set.replace("PATH", "")), format!("beside.{}", set.replace("PATH", "beside")));
+        assert_eq!(moves(BOXED, &top), still, "{top}");
+        assert_eq!(moves(BOXED, &beside), still, "{beside}");
+        assert_eq!(moves("", &top).1, "#x#two", "{top}");
+        assert_eq!(moves("", &beside).1, "#here#x", "{beside}");
+    }
+}
+
+/// With the leave of the user only: not without a click.
+#[test]
+#[ignore = "review2: needs the initiator of wave17-js-initiator"]
+fn history_and_fragments_need_a_click_too() {
+    let by_user = "sandbox='allow-scripts allow-same-origin allow-top-navigation-by-user-activation'";
+    for how in ["top.history.back()", "top.location.hash = 'x'"] {
+        assert_eq!(moves(by_user, how), (false, "#here#two".to_owned()), "{how}");
+    }
+}
+
+/// A sandboxed guest has a history of its own. Both events of the new fragments
+/// come after the script.
+#[test]
+fn a_sandboxed_guest_moves_itself() {
+    let how = "onhashchange = () => tell(location.hash); location.hash = 'a'; location.hash = 'b'; setTimeout(() => history.back(), 50)";
+    let w = framing("", &format!("<iframe {BOXED} src=/in></iframe>"), move |_| html("", &tells(how)));
+    open(&w, "http://a.test/", |p| {
+        p.until("heard.join('; ')", "http://a.test #b; http://a.test #b; http://a.test #a");
+        assert!(!p.updates.iter().any(|u| matches!(u, Update::Travel(_))));
+    });
 }
 
 #[test]
@@ -426,14 +500,14 @@ fn a_stranger_does_not_replace_the_page() {
 }
 
 #[test]
-#[ignore = "review2: the target counts as the initiator"]
+#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn location_href_is_under_the_sandbox_of_the_caller() {
     assert!(!leaves_unasked("http://a.test/in", "", "top.location.href = 'http://c.test/away'"));
 }
 
 /// The referrer of `replace()` is that of who calls it.
 #[test]
-#[ignore = "review2: the target counts as the initiator"]
+#[ignore = "review2: needs the initiator of wave17-js-initiator"]
 fn location_replace_has_the_referrer_of_the_caller() {
     let w = framing("referrer-policy: no-referrer", "<iframe id=f name=n src=/one></iframe>", |_| html("", &tells("tell('in')")));
     open(&w, "http://a.test/", |p| {

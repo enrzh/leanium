@@ -90,18 +90,32 @@ impl Desk {
         self.opened.push(Rc::downgrade(services));
     }
 
+    /// The documents of which one asks, and whether it is script of its own.
+    fn askers(&self, request: &NavigationRequest) -> (bool, Vec<Rc<RefCell<Services>>>) {
+        match self.speakers.get(&request.initiator) {
+            Some(s) => (s.own, s.services.upgrade().into_iter().collect()),
+            // Without a number yet, it is an empty document that script has just
+            // made in one of these.
+            None => (false, self.opened.iter().filter_map(Weak::upgrade).collect()),
+        }
+    }
+
+    /// Whether the script that asks may lead a document, for what happens there
+    /// without a load: its history and its fragment.
+    pub fn may_lead(&self, whom: Whom, request: &NavigationRequest) -> bool {
+        let (own, askers) = self.askers(request);
+        !askers.is_empty() && askers.iter().all(|services| {
+            let services = services.borrow();
+            let asker = if own { Asker::of(&services) } else { Asker::within(&services) };
+            asker.may_lead(whom, request.needs_activation)
+        })
+    }
+
     /// Where a script leads another document: with the referrer of its own, and
     /// only if that may do so now. What the script engine has checked are the
     /// sandboxes; what else counts is known here, for each document on its own.
     pub fn judge(&self, whom: Whom, request: &NavigationRequest) -> Option<Lead> {
-        let speaker = self.speakers.get(&request.initiator);
-        let own = speaker.is_some_and(|s| s.own);
-        // Without a number yet, it is an empty document that script has just
-        // made in one of these.
-        let askers: Vec<_> = match speaker {
-            Some(s) => s.services.upgrade().into_iter().collect(),
-            None => self.opened.iter().filter_map(Weak::upgrade).collect(),
-        };
+        let (own, askers) = self.askers(request);
         let step = if request.kind == NavigationKind::Push { Step::New } else { Step::Same };
         let mut lead = None;
         for services in &askers {
