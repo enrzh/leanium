@@ -809,7 +809,7 @@ impl Driver {
         if self.js.watchdog().disarm() {
             self.js.clear_interrupt();
         }
-        if let Err(error) = result {
+        if let Some(Err(error)) = result {
             self.script_failed(&error);
         }
         let spent = t.elapsed();
@@ -866,7 +866,7 @@ impl Driver {
                     }
                     self.js.add_module_script(request.node, &request.url, None)
                 };
-                self.inserted_modules.push((script, request.url));
+                self.inserted_modules.extend(script.map(|s| (s, request.url)));
                 continue;
             }
             let Some(url) = url else {
@@ -1447,7 +1447,7 @@ impl Driver {
             && (self.js.wants_animation_frame()
                 || !self.services.borrow().scrolled.is_empty()
                 || self.js.wants_layout_delivery()
-                || self.js.observes_layout() && self.observed != self.js.with_view(|v| v.version))
+                || self.js.observes_layout() && self.js.with_view(|v| v.version).is_some_and(|v| v != self.observed))
     }
 
     fn frame(&mut self) {
@@ -1464,7 +1464,7 @@ impl Driver {
             js.deliver_layout();
             Ok(())
         });
-        self.observed = self.js.with_view(|v| v.version);
+        self.observed = self.js.with_view(|v| v.version).unwrap_or(self.observed);
     }
 
     fn pending_before_load(&self) -> bool {
@@ -1616,18 +1616,19 @@ impl Driver {
         let mut up = (false, false);
         if !self.js.with_document(too_deep) {
             let (services, cx) = (&self.services, &self.cx);
-            up = self.js.with_view(|view| {
+            let brought = self.js.with_view(|view| {
                 let services = &mut *services.borrow_mut();
                 let layout = services.boxes.layout.is_some() && has_lazy(view.document);
                 services.bring_up(view, cx, if layout { Need::Layout } else { Need::Bare });
                 services.boxes.are_of(view.version)
             });
+            up = brought.unwrap_or(up);
         }
         let (undefined, adopted) = self.js.with_view(|view| {
             let doc = view.document;
             let lacking = doc.has_shadow_roots() && !self.services.borrow().is_fresh(doc);
             (undefined(doc, view), if lacking { adopted_texts(doc, view) } else { AdoptedTexts::new() })
-        });
+        }).unwrap_or_default();
         {
             let services = &mut *self.services.borrow_mut();
             let store = services.canvases.borrow().images.clone();

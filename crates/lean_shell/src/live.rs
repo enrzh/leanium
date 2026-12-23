@@ -59,6 +59,7 @@ impl Drop for Live {
             // Its timers, workers and databases, and what is on its way.
             let (js, me) = (self.d.js.clone(), self.d.services.borrow().frames.seat.me);
             js.page(|rt| js.windows().borrow_mut().unsettle(rt, me));
+            js.forget();
             js.stir();
             return;
         }

@@ -257,11 +257,15 @@ fn hollow(desk: &Rc<RefCell<Desk>>, id: u32) -> FrameInit {
     blank(None, desk.clone(), Whom::Window(id))
 }
 
+/// Documents of frames that are gone, whose sessions have not heard of it yet.
+pub(crate) type Left = Rc<RefCell<BTreeMap<FrameId, Document>>>;
+
 /// The documents of the page in one engine.
 pub(crate) struct Windows {
     group: Arc<Group>,
     me: u32,
     pub desk: Rc<RefCell<Desk>>,
+    pub left: Left,
     /// What `frames.js` offers.
     api: String,
     version: Option<u64>,
@@ -279,6 +283,7 @@ impl Windows {
             group,
             me,
             desk: Rc::new(RefCell::new(desk)),
+            left: Left::default(),
             api: random_name(),
             version: None,
             known: BTreeMap::new(),
@@ -353,7 +358,10 @@ impl Windows {
         let element = own.iter().find(|o| o.1 == id).ok_or_else(gone)?.0;
         let name = self.group.name(id);
         let frame = match self.known.get(&id).map(|k| k.frame).or_else(|| js.frame_of(parent, element)) {
-            Some(frame) => js.navigate_frame(frame, init).map(|_| frame),
+            Some(frame) => {
+                self.clear(js, frame);
+                js.navigate_frame(frame, init).map(|_| frame)
+            }
             None => js.create_frame(parent, element, init),
         };
         let frame = frame.map_err(|e| e.to_string())?;
@@ -372,11 +380,28 @@ impl Windows {
         }
         self.own.remove(&id);
         self.version = None;
+        if let Some(frame) = self.known.get(&id).map(|k| k.frame) {
+            self.clear(js, frame);
+        }
         if let Some(k) = self.known.get_mut(&id) {
             // An empty document is as it was with the first one.
             (k.origin, k.stirs, k.hollow) = (None, false, true);
             self.desk.borrow_mut().speakers.remove(&k.frame);
             let _ = js.navigate_frame(k.frame, hollow(&self.desk, id));
+        }
+    }
+
+    /// Ends the documents below a frame, and keeps those that have a session.
+    fn clear(&self, js: &mut JsRuntime, frame: FrameId) {
+        for below in js.frames_below(frame).into_iter().rev() {
+            self.let_go(js, below);
+        }
+    }
+
+    fn let_go(&self, js: &mut JsRuntime, frame: FrameId) {
+        let is_real = self.desk.borrow().reals.iter().any(|id| self.known.get(id).is_some_and(|k| k.frame == frame));
+        if let Some(document) = js.drop_frame(frame).filter(|_| is_real) {
+            self.left.borrow_mut().insert(frame, document);
         }
     }
 
@@ -401,6 +426,10 @@ impl Windows {
         // Those in a frame that is gone are gone with it.
         let gone: Vec<u32> = self.known.keys().copied().filter(|id| !all.iter().any(|s| s.id == *id)).collect();
         for id in gone {
+            if let Some(frame) = self.known.get(&id).map(|k| k.frame) {
+                self.clear(js, frame);
+                self.let_go(js, frame);
+            }
             if let Some(k) = self.known.remove(&id) {
                 {
                     let desk = &mut *self.desk.borrow_mut();
@@ -408,7 +437,6 @@ impl Windows {
                     desk.speakers.remove(&k.frame);
                 }
                 self.own.remove(&id);
-                js.drop_frame(k.frame);
             }
         }
         let mut entered = None;

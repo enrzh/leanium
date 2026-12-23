@@ -605,7 +605,7 @@ impl Engine {
     /// The document, with what script has to say about it if there is any.
     fn view<R>(&mut self, f: impl FnOnce(&Document, Option<&DomView>) -> R) -> R {
         match self {
-            Engine::Live(l) => l.js().with_view(|v| f(v.document, Some(v))),
+            Engine::Live(l) => l.js().look(f),
             Engine::Still(d) => f(d, None),
         }
     }
@@ -1608,7 +1608,15 @@ impl<'a> PageSession<'a> {
         !self.pace.urgent && now < self.pace.next && self.is_parsing()
     }
 
+    /// The frame is gone, but nobody has said so yet: nothing happens any more.
+    fn is_gone(&self) -> bool {
+        matches!(&self.engine, Engine::Live(l) if l.js().is_gone())
+    }
+
     fn is_outdated(&self) -> bool {
+        if self.is_gone() {
+            return false;
+        }
         let v = self.view.borrow();
         self.pending.any() || v.computed || self.show.is_some() || v.generation != self.seen || v.is_unfinished()
     }
@@ -1639,7 +1647,7 @@ impl<'a> PageSession<'a> {
 
     /// When [`run`](Self::run) should be called even without input.
     pub fn wake_at(&self, now: Instant) -> Option<Instant> {
-        if self.frozen {
+        if self.frozen || self.is_gone() {
             return None;
         }
         let mut at = None;
@@ -1846,6 +1854,9 @@ impl<'a> PageSession<'a> {
 
     /// Tells the page something.
     pub fn command(&mut self, command: Command, now: Instant) {
+        if self.is_gone() {
+            return;
+        }
         self.pace.urgent |= !matches!(command, Command::Eval(_));
         if !matches!(command, Command::Freeze | Command::Visible(false)) {
             self.thaw();
@@ -1900,7 +1911,7 @@ impl<'a> PageSession<'a> {
     /// Runs what is due: results from the network, timers. Returns after a few
     /// milliseconds unless a single task takes longer.
     pub fn run(&mut self, now: Instant) {
-        if self.frozen {
+        if self.frozen || self.is_gone() {
             return;
         }
         if !self.visible && now >= self.freeze_at(now) {
@@ -2129,7 +2140,7 @@ impl<'a> PageSession<'a> {
         if let Engine::Live(l) = &mut self.engine {
             // No record tells of these.
             let (services, view) = (&self.services, &self.view);
-            let (version, news) = l.js().with_view(|dom| {
+            let news = l.js().with_view(|dom| {
                 let news = services.borrow_mut().scoped.news(dom);
                 let look = &mut view.borrow_mut().look;
                 match &news {
@@ -2138,6 +2149,7 @@ impl<'a> PageSession<'a> {
                 }
                 (dom.adopted_version(), news)
             });
+            let Some((version, news)) = news else { return };
             self.pending.all |= news.is_none();
             let news = news.unwrap_or_default();
             self.pending.sheets |= std::mem::replace(&mut self.adopted, version) != version;
@@ -2287,7 +2299,7 @@ impl<'a> PageSession<'a> {
         let Engine::Live(l) = &mut self.engine else { return None };
         let look = &mut self.view.borrow_mut().look;
         let (services, pending) = (&self.services, &mut self.pending);
-        Some(l.js().with_view(|dom| {
+        l.js().with_view(|dom| {
             match why {
                 Probe::Gather => pending.changes.extend(look.gather(dom, &mut services.borrow_mut().scoped)),
                 Probe::Shadow => match services.borrow_mut().scoped.news(dom) {
@@ -2301,7 +2313,7 @@ impl<'a> PageSession<'a> {
                 Probe::Fresh => look.note(dom.version),
             }
             dom.version
-        }))
+        })
     }
 
     /// Brings styles and layout up to date. Returns whether there is a new
@@ -3157,3 +3169,6 @@ fn fragment_target(doc: &Document, fragment: &str) -> Option<NodeId> {
     };
     find(fragment).or_else(|| find(&decoded))
 }
+
+#[cfg(test)]
+mod gone_tests;
