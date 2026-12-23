@@ -1,0 +1,273 @@
+//! Where elements are in the window, and scrolling them there: what scripts ask
+//! the hosts of [`script_host`](crate::script_host) and
+//! [`session`](crate::session) for.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use lean_dom::{atoms as a, Document, NodeId};
+use lean_js::{ClipArea, ElementLayout, ScrollAlign, ScrollBox, ScrollIntoView};
+use lean_layout::{BoxIndex, LayoutResult};
+use lean_paint::{FontContext, Point, Rect};
+use lean_style::{ComputedStyle, Contain, Display, Overflow, Position, StyleMap};
+
+use crate::shadow::around;
+
+/// A page with its layout at some scroll position.
+pub(crate) struct Places<'a> {
+    pub doc: &'a Document,
+    pub styles: &'a StyleMap,
+    pub layout: &'a LayoutResult,
+    pub fonts: &'a FontContext,
+    pub index: &'a RefCell<BoxIndex>,
+    /// How far the page is scrolled, and its elements.
+    pub scroll: (f32, f32),
+    pub scrolls: &'a HashMap<NodeId, Point>,
+}
+
+/// Calls `f` with the elements that a node moves along with, innermost first,
+/// until it returns `false`. Those between an absolutely positioned element and
+/// what it is positioned in are not among them. Returns whether the node stays
+/// where it is when the page is scrolled; `false` if `f` ended it.
+pub(crate) fn carriers(
+    doc: &Document,
+    styles: &StyleMap,
+    node: NodeId,
+    mut f: impl FnMut(NodeId, &ComputedStyle) -> bool,
+) -> bool {
+    let Some(mut position) = styles.get(node).map(|s| s.layout.position) else { return false };
+    for n in around(doc, node) {
+        let Some(s) = styles.get(n).filter(|s| s.layout.display != Display::Contents) else { continue };
+        let holds = match position {
+            Position::Fixed => s.holds_fixed(),
+            Position::Absolute => s.layout.position != Position::Static || s.holds_fixed(),
+            _ => true,
+        };
+        if holds {
+            if !f(n, s) {
+                return false;
+            }
+            position = s.layout.position;
+        }
+    }
+    position == Position::Fixed
+}
+
+/// How far a node is moved by what is scrolled around it, the page aside, and
+/// whether it stays in place when that is scrolled.
+pub(crate) fn shift(doc: &Document, styles: &StyleMap, scrolls: &HashMap<NodeId, Point>, node: NodeId) -> ((f32, f32), bool) {
+    let mut by = (0.0, 0.0);
+    let fixed = carriers(doc, styles, node, |n, _| {
+        if let Some(p) = scrolls.get(&n) {
+            by = (by.0 + p.x, by.1 + p.y);
+        }
+        true
+    });
+    (by, fixed)
+}
+
+/// The offset that brings `from..to` into a window of `size` at `offset`.
+fn into_view(how: ScrollAlign, (from, to): (f32, f32), size: f32, offset: f32) -> f32 {
+    match how {
+        ScrollAlign::Start => from,
+        ScrollAlign::Center => (from + to - size) / 2.0,
+        ScrollAlign::End => to - size,
+        ScrollAlign::Nearest if from < offset => from,
+        ScrollAlign::Nearest if to > offset + size => (to - size).min(from),
+        ScrollAlign::Nearest => offset,
+    }
+}
+
+impl Places<'_> {
+    /// The border box in the window, with transforms.
+    fn rect(&self, node: NodeId) -> Option<Rect> {
+        let index = &mut *self.index.borrow_mut();
+        let r = self.layout.element_rect(self.doc, self.styles, self.fonts, node, index)?;
+        let r = self.layout.transformed(node, r, index);
+        let ((dx, dy), fixed) = shift(self.doc, self.styles, self.scrolls, node);
+        let (x, y) = if fixed { (0.0, 0.0) } else { self.scroll };
+        Some(Rect::new(r.x - x - dx, r.y - y - dy, r.width, r.height))
+    }
+
+    /// See [`JsHost::layout_rect`](lean_js::JsHost::layout_rect).
+    pub fn bounds(&self, node: NodeId) -> Option<[f64; 4]> {
+        self.rect(node).map(|r| [r.x, r.y, r.width, r.height].map(f64::from))
+    }
+
+    /// The size of the border box without transforms, for `width` and `height`
+    /// of the computed style.
+    pub fn size(&self, node: NodeId) -> Option<(f32, f32)> {
+        let index = &mut *self.index.borrow_mut();
+        self.layout.element_rect(self.doc, self.styles, self.fonts, node, index).map(|r| (r.width, r.height))
+    }
+
+    /// See [`JsHost::element_layout`](lean_js::JsHost::element_layout).
+    pub fn layout_of(&self, node: NodeId) -> Option<ElementLayout> {
+        let bounds = self.bounds(node)?;
+        let b = self.layout.element_box(self.fonts, node, &mut self.index.borrow_mut()).filter(|b| !b.is_inline);
+        let Some(b) = b else { return Some(ElementLayout { bounds, ..ElementLayout::default() }) };
+        let edge = |i: usize| b.border[i] + b.padding[i];
+        let inner = |size: f32, one: usize, other: usize| (size - edge(one) - edge(other)).max(0.0);
+        Some(ElementLayout {
+            bounds,
+            border_size: [b.size.width, b.size.height].map(f64::from),
+            content: [b.padding[3], b.padding[0], inner(b.size.width, 1, 3), inner(b.size.height, 0, 2)].map(f64::from),
+            vertical: false,
+        })
+    }
+
+    /// Whether the window has taken the `overflow` of an element.
+    fn gives_overflow_away(&self, node: NodeId) -> bool {
+        let root = self.doc.document_element();
+        let shows = |s: &ComputedStyle| [s.layout.overflow_x, s.layout.overflow_y] == [Overflow::Visible; 2];
+        root == Some(node)
+            || self.doc.tag(node) == Some(a::BODY)
+                && self.doc.parent(node) == root
+                && root.and_then(|r| self.styles.get(r)).is_none_or(|s| shows(s))
+    }
+
+    fn clips(&self, node: NodeId, s: &ComputedStyle) -> bool {
+        let cut = [s.layout.overflow_x, s.layout.overflow_y] != [Overflow::Visible; 2] && !self.gives_overflow_away(node);
+        s.layout.display != Display::Inline && (cut || s.rare.clip_path.is_some() || s.rare.contain.has(Contain::PAINT))
+    }
+
+    /// See [`JsHost::clipping_ancestor`](lean_js::JsHost::clipping_ancestor).
+    pub fn clipping_ancestor(&self, node: NodeId) -> Option<NodeId> {
+        let mut found = None;
+        carriers(self.doc, self.styles, node, |n, s| {
+            found = self.clips(n, s).then_some(n);
+            found.is_none()
+        });
+        found
+    }
+
+    /// See [`JsHost::clip_area`](lean_js::JsHost::clip_area).
+    pub fn clip_area(&self, node: NodeId) -> Option<ClipArea> {
+        self.styles.get(node).filter(|s| self.clips(node, s))?;
+        let (r, border) = (self.rect(node)?, self.border(node));
+        let area = [r.x + border[3], r.y + border[0], r.width - border[1] - border[3], r.height - border[0] - border[2]];
+        Some(ClipArea { area: area.map(f64::from), scrolls: self.scroller(node).is_some() })
+    }
+
+    fn border(&self, node: NodeId) -> [f32; 4] {
+        let b = self.layout.element_box(self.fonts, node, &mut self.index.borrow_mut());
+        b.map_or([0.0; 4], |b| b.border)
+    }
+
+    fn scroller(&self, node: NodeId) -> Option<lean_layout::ScrollBox> {
+        self.layout.scroll_boxes().into_iter().find(|b| b.node == node)
+    }
+
+    /// See [`JsHost::scroll_box`](lean_js::JsHost::scroll_box).
+    pub fn scroll_box(&self, node: Option<NodeId>) -> Option<ScrollBox> {
+        let Some(node) = node else {
+            let (view, content) = (self.layout.viewport(), self.layout.content_size());
+            return Some(ScrollBox {
+                offset: [self.scroll.0, self.scroll.1].map(f64::from),
+                content: [content.width.max(view.width), content.height.max(view.height)].map(f64::from),
+                client: [0.0, 0.0, view.width, view.height].map(f64::from),
+            });
+        };
+        let b = self.layout.element_box(self.fonts, node, &mut self.index.borrow_mut())?;
+        if b.is_inline {
+            return Some(ScrollBox::default());
+        }
+        let (w, h) = (b.size.width - b.border[1] - b.border[3], b.size.height - b.border[0] - b.border[2]);
+        let client = [b.border[3], b.border[0], w.max(0.0), h.max(0.0)].map(f64::from);
+        let (offset, content) = match self.scroller(node) {
+            Some(s) => ([s.offset.x, s.offset.y].map(f64::from), [s.content.width, s.content.height].map(f64::from)),
+            None => ([0.0; 2], [client[2], client[3]]),
+        };
+        Some(ScrollBox { offset, content, client })
+    }
+
+    /// Limits an offset of the page to what there is.
+    pub fn limit(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        let (view, content) = (self.layout.viewport(), self.layout.content_size());
+        let one = |v: f32, max: f32| v.min(max).max(0.0);
+        (one(x, content.width - view.width), one(y, content.height - view.height))
+    }
+
+    /// What can be scrolled around a node, innermost first.
+    fn scrollers(&self, node: NodeId) -> Vec<NodeId> {
+        let all = self.layout.scroll_boxes();
+        let mut out = Vec::new();
+        if !all.is_empty() {
+            carriers(self.doc, self.styles, node, |n, _| {
+                out.extend(all.iter().any(|b| b.node == n).then_some(n));
+                true
+            });
+        }
+        out
+    }
+}
+
+/// Something with a layout that can be scrolled.
+pub(crate) trait Scrolls {
+    /// Calls `f`, if there is a layout.
+    fn look<R>(&self, doc: &Document, f: impl FnOnce(&Places) -> R) -> Option<R>;
+    /// Scrolls an element, as far as that goes.
+    fn scroll_element(&mut self, node: NodeId, to: Point);
+    /// Scrolls the page to an offset that exists.
+    fn scroll_page(&mut self, to: (f32, f32));
+
+    /// See [`JsHost::scroll_to`](lean_js::JsHost::scroll_to).
+    fn scroll(&mut self, doc: &Document, node: Option<NodeId>, to: [f64; 2]) {
+        let to = to.map(|v| v as f32);
+        match node {
+            Some(node) => self.scroll_element(node, Point::new(to[0], to[1])),
+            None => {
+                if let Some(to) = self.look(doc, |p| p.limit((to[0], to[1]))) {
+                    self.scroll_page(to);
+                }
+            }
+        }
+    }
+
+    /// Scrolls so that an element is in view: first the elements around it,
+    /// then the page.
+    fn show(&mut self, doc: &Document, node: NodeId, how: ScrollIntoView) {
+        let place = |r: Rect, (x, y): (f32, f32), size: (f32, f32)| {
+            let to_x = into_view(how.inline, (r.x + x, r.right() + x), size.0, x);
+            (to_x, into_view(how.block, (r.y + y, r.bottom() + y), size.1, y))
+        };
+        for around in self.look(doc, |p| p.scrollers(node)).unwrap_or_default() {
+            let to = self.look(doc, |p| {
+                let (r, outer, border, b) = (p.rect(node)?, p.rect(around)?, p.border(around), p.scroller(around)?);
+                let inside = Rect::new(r.x - outer.x - border[3], r.y - outer.y - border[0], r.width, r.height);
+                Some(place(inside, (b.offset.x, b.offset.y), (b.rect.width, b.rect.height)))
+            });
+            if let Some((x, y)) = to.flatten() {
+                self.scroll_element(around, Point::new(x, y));
+            }
+        }
+        let to = self.look(doc, |p| {
+            if carriers(p.doc, p.styles, node, |_, _| true) {
+                return None;
+            }
+            let view = p.layout.viewport();
+            Some(p.limit(place(p.rect(node)?, p.scroll, (view.width, view.height))))
+        });
+        if let Some(to) = to.flatten() {
+            self.scroll_page(to);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_of_scroll_into_view() {
+        use ScrollAlign::*;
+        let at = |how, from, to| into_view(how, (from, to), 100.0, 50.0);
+        assert_eq!(at(Start, 300.0, 320.0), 300.0);
+        assert_eq!(at(End, 300.0, 320.0), 220.0);
+        assert_eq!(at(Center, 300.0, 320.0), 260.0);
+        assert_eq!(at(Nearest, 60.0, 80.0), 50.0, "in view already");
+        assert_eq!(at(Nearest, 20.0, 40.0), 20.0);
+        assert_eq!(at(Nearest, 300.0, 320.0), 220.0);
+        assert_eq!(at(Nearest, 300.0, 520.0), 300.0, "too tall");
+    }
+}

@@ -36,6 +36,7 @@ mod loader;
 mod options;
 mod page;
 mod pipeline;
+mod places;
 mod pool;
 mod relief;
 mod render;

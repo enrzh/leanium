@@ -47,6 +47,8 @@ impl Page<'_> {
             if self.s.wake_at(self.now).is_some_and(|t| t <= self.now) {
                 self.s.run(self.now);
             }
+            // As once per frame.
+            self.s.animate();
             self.s.refresh();
         }
         self.updates.extend(self.s.take_updates());
@@ -343,6 +345,8 @@ fn pages_without_scripts_answer_too() {
             let ups = std::mem::take(&mut p.updates);
             assert!(ups.iter().any(|u| matches!(u, Update::SameDocument { push: true, state: 1, url } if url.ends_with("#x"))));
             assert!(ups.iter().any(|u| matches!(u, Update::ScrollTo(_, y) if *y > 800.0)));
+            // Back to the top.
+            p.send(Command::Scroll(0.0, 0.0));
             p.click(20.0, 32.0);
             p.type_text("hi");
             p.key(Key::Enter);
@@ -775,4 +779,46 @@ fn dropped_style_sheets_come_back() {
         };
         assert_eq!(look(true), look(false), "{n}");
     }
+}
+
+#[test]
+fn observers_follow_the_layout() {
+    let html = format!(
+        "{LOG}<div id=box style='width:50%;height:30px;padding:5px'></div>
+        <div id=port style='height:100px;overflow:auto'><div style='height:150px'></div><p id=in style='margin:0;height:20px'></p></div>
+        <div style='height:1000px'></div><p id=low style='margin:0;height:20px'></p><script>
+        new ResizeObserver(l=>note('size',l.map(e=>e.contentRect.width+'x'+e.contentRect.height))).observe(box);
+        const seen=new IntersectionObserver(l=>l.forEach(e=>note(e.target.id,e.isIntersecting)));
+        for (const id of ['box','in','low']) seen.observe(document.getElementById(id));</script>"
+    );
+    with(&html, |p| {
+        let log = |p: &mut Page| p.eval("log.splice(0).join()");
+        assert_eq!(log(p), "size:300x30,box:true,in:false,low:false");
+        p.eval("box.style.height='40px'");
+        assert_eq!(log(p), "size:300x40");
+        p.send(Command::Resize(Viewport { width: 500.0, height: 400.0, device_pixel_ratio: 1.0 }));
+        assert_eq!(log(p), "size:250x40");
+        p.eval("port.scrollTop=100");
+        assert_eq!(log(p), "in:true");
+        p.send(Command::Scroll(0.0, 900.0));
+        assert_eq!(log(p), "box:false,in:false,low:true");
+        assert_eq!(p.eval("scrollY+' '+document.documentElement.scrollTop"), "900 900");
+        assert!(!p.s.wants_animation(), "nothing is new");
+    });
+}
+
+#[test]
+fn script_scrolls_at_once() {
+    let html = "<div id=a style='height:100px;overflow:hidden'><div style='height:500px'></div><p id=end style='margin:0;height:20px'></p></div>
+        <div id=b style='position:fixed;top:7px;left:3px;width:10px;height:10px;transform:scale(2)'></div><div style='height:2000px'></div><script>0</script>";
+    with(html, |p| {
+        assert_eq!(p.eval("scrollTo(0,1e9);scrollY"), "1700");
+        assert_eq!(p.eval("scrollBy({top:-20});scrollY"), "1680");
+        assert_eq!(p.eval("a.getBoundingClientRect().y"), "-1680");
+        assert_eq!(p.eval("const r=b.getBoundingClientRect();[r.x,r.y,r.width,b.offsetWidth]+''").split(',').take(3).collect::<Vec<_>>(), ["-2", "2", "20"]);
+        assert_eq!(p.eval("end.scrollIntoView({block:'end'});a.scrollTop+' '+end.getBoundingClientRect().bottom"), "420 100");
+        assert_eq!(p.eval("a.scrollTo(0,10);a.scrollTop+' '+a.scrollHeight+' '+a.clientHeight"), "10 520 100");
+        assert_eq!(p.eval("scrollTo(0,300);let n=0;addEventListener('scroll',()=>n++);scrollTo(0,200);scrollTo(0,100);n"), "0");
+        assert_eq!(p.eval("n"), "1", "one event for a frame");
+    });
 }

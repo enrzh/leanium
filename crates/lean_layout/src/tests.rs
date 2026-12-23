@@ -271,7 +271,7 @@ fn inline_elements_reach_around_their_blocks() {
     let p = page(html);
     let styles = lean_style::compute_styles(&p.doc, &lean_style::StyleContext::new(800.0, 600.0));
     let rect = |id| {
-        let r = p.out.element_rect(&p.doc, &styles, &fonts(), p.node(id)).unwrap();
+        let r = p.out.element_rect(&p.doc, &styles, &fonts(), p.node(id), &mut BoxIndex::default()).unwrap();
         [r.x, r.y, r.width, r.height]
     };
     // Text is 18px high in lines of 20px.
@@ -1913,4 +1913,30 @@ fn effects_are_layers_with_the_right_size() {
     assert_eq!(kinds(&p.paint()), ["1", "Normal", "Screen"]);
     let below = Rect::new(0.0, 480.0, 800.0, 100.0);
     assert_eq!(kinds(&p.out.display_list(&fonts(), below)), ["1"]);
+}
+
+/// Asking often, and asking about transformed boxes.
+#[test]
+fn places_of_elements() {
+    let p = page(
+        "<body style='margin:0'><div id=a style='width:100px;height:50px;transform:translateX(30px) scale(2)'>\
+         <p id=b style='margin:0;width:20px;height:10px;padding:1px 2px;border:3px solid;transform:translateY(5px)'></p></div>\
+         <div id=c style='display:none'></div><p id=d>x",
+    );
+    let mut index = BoxIndex::default();
+    for _ in 0..8 {
+        assert!(p.out.element_box(&fonts(), p.node("c"), &mut index).is_none());
+        let b = p.out.element_box(&fonts(), p.node("b"), &mut index).unwrap();
+        assert_eq!((b.size, b.border, b.padding), (Size::new(30.0, 18.0), [3.0; 4], [1.0, 2.0, 1.0, 2.0]));
+        let at = |id: &str, index: &mut BoxIndex| {
+            let own = p.out.node_rect(p.node(id)).unwrap();
+            let r = p.out.transformed(p.node(id), own, index);
+            (own.x, own.y, r.x, r.y, r.width, r.height)
+        };
+        assert_eq!(at("a", &mut index), (0.0, 0.0, -20.0, -25.0, 200.0, 100.0));
+        assert_eq!(at("b", &mut index), (0.0, 0.0, -20.0, -15.0, 60.0, 36.0));
+        let d = at("d", &mut index);
+        assert_eq!((d.0, d.1), (d.2, d.3));
+    }
+    assert!(index.memory_usage() > 0);
 }

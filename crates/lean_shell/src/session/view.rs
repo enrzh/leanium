@@ -8,21 +8,22 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{atoms, Document, NodeId};
 use lean_js::{
-    BroadcastGroup, CodeCache, CodeCacheKey, ContentCheck, DomView, FetchOptions, FetchRequest, JsError, JsHost, LogLevel,
-    ResponseInfo, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
+    BroadcastGroup, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchOptions, FetchRequest, JsError,
+    JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker, WorkerRequest, WriteOutcome,
 };
-use lean_layout::{layout_document, Change, LayoutResult, ResolvedImage, Size, Updated};
+use lean_layout::{layout_document, BoxIndex, Change, LayoutResult, ResolvedImage, Size, Updated};
 use lean_paint::{FontContext, ImageStore, Point};
 use lean_style::{
-    compute_styles_with, ElementStates, MediaQueryList, Position, StyleChange, StyleContext, StyleMap,
+    compute_styles_with, ElementStates, MediaQueryList, StyleChange, StyleContext, StyleMap,
 };
 
 use crate::computed::computed_value;
 use crate::incremental::Look;
 use crate::page::LoadedImage;
+use crate::places::{Places, Scrolls};
 use crate::render::resolved;
 use crate::script_host::{too_deep, Services, ShellHost};
-use crate::shadow::{around, Sheets};
+use crate::shadow::Sheets;
 use crate::svg::Drawings;
 
 /// Scripts can have style and layout computed for this long per task. After
@@ -30,6 +31,8 @@ use crate::svg::Drawings;
 const LAYOUT_BUDGET: Duration = Duration::from_millis(1000);
 /// Console messages kept until the session collects them.
 const MAX_CONSOLE: usize = 200;
+/// Milliseconds from one frame to the next.
+const FRAME_MS: f64 = 1000.0 / 60.0;
 
 /// The images of a live page.
 pub(crate) struct Images {
@@ -109,12 +112,18 @@ pub(crate) struct View {
     pub fonts: Option<FontContext>,
     pub images: Images,
     pub scroll: (f32, f32),
+    /// A script has scrolled the page, which the browser does not know yet.
+    pub page_moved: bool,
+    /// What was scrolled by script since the last frame, which fires `scroll`:
+    /// elements, or `None` for the page.
+    pub scrolled: Vec<Option<NodeId>>,
+    /// Finds boxes in the layout.
+    pub index: RefCell<BoxIndex>,
+    /// When the last frame began, if there will be another one.
+    pub framed_at: Option<Instant>,
     /// Starts the messages of the bridge.
     pub secret: String,
     pub messages: Vec<Message>,
-    /// The next question for a rectangle asks for scroll offset and size of
-    /// the content, after scrolling there.
-    pub measuring: Option<Option<(f32, f32)>>,
     pub console: Vec<(LogLevel, String)>,
 }
 
@@ -177,6 +186,7 @@ impl View {
             *at = new.scroll_to(*node, *at);
             *at != Point::new(0.0, 0.0)
         });
+        self.index.get_mut().clear();
         let old = self.layout.replace(new);
         let why = if old.is_none() { "first layout" } else { "size, fonts, style sheets or too many changes" };
         *self.rebuilt.entry(why).or_default() += 1;
@@ -199,6 +209,7 @@ impl View {
             return self.lay_out(doc, sheets);
         };
         self.arrived.clear();
+        self.index.get_mut().clear();
         let fonts = self.fonts.get_or_insert_with(FontContext::new);
         self.images.drawings.borrow_mut().changed();
         let updated = layout.resize(doc, styles, fonts, &Resolver(&self.images, styles), size, changes);
@@ -236,34 +247,12 @@ impl View {
         now
     }
 
-    /// How far the elements around a node have scrolled it.
-    pub fn shift(&self, doc: &Document, node: NodeId) -> (f32, f32) {
-        if self.scrolls.is_empty() {
-            return (0.0, 0.0);
-        }
-        let offsets = around(doc, node).filter_map(|n| self.scrolls.get(&n));
-        offsets.fold((0.0, 0.0), |sum, p| (sum.0 + p.x, sum.1 + p.y))
-    }
-
-    /// Whether an element is in a box that does not scroll.
-    pub fn is_fixed(&self, doc: &Document, node: NodeId) -> bool {
-        let Some(styles) = &self.styles else { return false };
-        std::iter::once(node)
-            .chain(around(doc, node))
-            .any(|n| styles.get(n).is_some_and(|s| s.layout.position == Position::Fixed))
-    }
-
     fn message(&mut self, text: &str) {
         let mut parts = text.split(' ').map(|p| crate::session::decode(p, false));
         let kind = parts.next().unwrap_or_default();
         let args: Vec<String> = parts.collect();
-        if kind == "measure" || kind == "scrollbox" {
-            let number = |i: usize| args.get(i).and_then(|a| a.parse::<f32>().ok());
-            self.measuring = Some(number(0).zip(number(1)));
-            return;
-        }
         let missing = match kind.as_str() {
-            "focus" | "activate" | "reset" | "show" => 1,
+            "focus" | "activate" | "reset" => 1,
             "submit" if args.first().is_some_and(|a| a == "1") => 2,
             "submit" => 1,
             _ => 0,
@@ -342,27 +331,42 @@ impl LiveHost {
         services.layout_time += t.elapsed();
     }
 
-    fn rect(&self, doc: &Document, node: NodeId) -> Option<[f64; 4]> {
-        let v = self.view.borrow();
-        let r = v.layout.as_ref()?.element_rect(doc, v.styles.as_ref()?, v.fonts.as_ref()?, node)?;
-        let (x, y) = if v.is_fixed(doc, node) { (0.0, 0.0) } else { v.scroll };
-        let (dx, dy) = v.shift(doc, node);
-        Some([r.x - x - dx, r.y - y - dy, r.width, r.height].map(f64::from))
+    /// Asks the layout of the document as it is now.
+    fn ask<R>(&mut self, dom: &DomView, f: impl FnOnce(&Places) -> Option<R>) -> Option<R> {
+        self.update(dom, true);
+        self.view.borrow().look(dom.document, f).flatten()
+    }
+}
+
+impl Scrolls for View {
+    fn look<R>(&self, doc: &Document, f: impl FnOnce(&Places) -> R) -> Option<R> {
+        Some(f(&Places {
+            doc,
+            styles: self.styles.as_ref()?,
+            layout: self.layout.as_ref()?,
+            fonts: self.fonts.as_ref()?,
+            index: &self.index,
+            scroll: self.scroll,
+            scrolls: &self.scrolls,
+        }))
     }
 
-    /// Scrolls an element if asked to. Returns its offset and the size of its
-    /// content; `None` if it cannot be scrolled.
-    fn measure(&self, node: NodeId, to: Option<(f32, f32)>) -> Option<[f64; 4]> {
-        let v = &mut *self.view.borrow_mut();
-        let found = v.layout.as_ref()?.scroll_boxes().into_iter().find(|b| b.node == node)?;
-        let mut at = found.offset;
-        if let Some((x, y)) = to {
-            at = v.scroll_box(node, Point::new(x, y));
-            if at != found.offset {
-                v.messages.push(Message { kind: "scrolled".into(), args: Vec::new(), nodes: vec![node], missing: 0 });
+    fn scroll_element(&mut self, node: NodeId, to: Point) {
+        let old = self.generation;
+        self.scroll_box(node, to);
+        if self.generation != old && !self.scrolled.contains(&Some(node)) {
+            self.scrolled.push(Some(node));
+        }
+    }
+
+    fn scroll_page(&mut self, to: (f32, f32)) {
+        if self.scroll != to {
+            self.scroll = to;
+            self.page_moved = true;
+            if !self.scrolled.contains(&None) {
+                self.scrolled.push(None);
             }
         }
-        Some([at.x, at.y, found.content.width, found.content.height].map(f64::from))
     }
 }
 
@@ -502,20 +506,52 @@ impl JsHost for LiveHost {
                 return None;
             }
         }
-        let measuring = self.view.borrow_mut().measuring.take();
-        if let Some(to) = measuring {
-            self.update(dom, true);
-            return self.measure(node, to);
-        }
+        self.ask(dom, |p| p.bounds(node))
+    }
+
+    fn observes_layout(&mut self) -> bool {
+        true
+    }
+
+    fn element_layout(&mut self, dom: &DomView, node: NodeId) -> Option<ElementLayout> {
+        self.ask(dom, |p| p.layout_of(node))
+    }
+
+    fn clipping_ancestor(&mut self, dom: &DomView, node: NodeId) -> Option<NodeId> {
+        self.ask(dom, |p| p.clipping_ancestor(node))
+    }
+
+    fn clip_area(&mut self, dom: &DomView, node: NodeId) -> Option<ClipArea> {
+        self.ask(dom, |p| p.clip_area(node))
+    }
+
+    fn scroll_box(&mut self, dom: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.ask(dom, |p| p.scroll_box(node))
+    }
+
+    // All scrolling is done at once.
+    fn scroll_to(&mut self, dom: &DomView, node: Option<NodeId>, to: [f64; 2], _: ScrollBehavior) {
         self.update(dom, true);
-        self.rect(dom.document, node)
+        self.view.borrow_mut().scroll(dom.document, node, to);
+    }
+
+    fn scroll_into_view(&mut self, dom: &DomView, node: NodeId, how: ScrollIntoView) {
+        self.update(dom, true);
+        self.view.borrow_mut().show(dom.document, node, how);
+    }
+
+    fn idle_time(&mut self) -> f64 {
+        // Without a frame in sight there is time, and one that is long overdue
+        // will not come, as in a window that is hidden.
+        let since = self.view.borrow().framed_at.map(|at| at.elapsed().as_secs_f64() * 1000.0);
+        since.filter(|ms| *ms < 100.0).map_or(50.0, |ms| (FRAME_MS - ms).max(0.0))
     }
 
     fn computed_style(&mut self, dom: &DomView, node: NodeId, property: &str) -> Option<String> {
         let sized = matches!(property, "width" | "height");
         self.update(dom, sized);
         let border_box = if sized {
-            self.rect(dom.document, node).map(|r| (r[2] as f32, r[3] as f32))
+            self.view.borrow().look(dom.document, |p| p.size(node)).flatten()
         } else {
             None
         };

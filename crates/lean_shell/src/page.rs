@@ -1,12 +1,12 @@
 //! The loaded page and the types around it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
 use lean_dom::{atoms, Document, NodeId};
-use lean_paint::{FontContext, ImageId, ImageStore};
+use lean_paint::{FontContext, ImageId, ImageStore, Point};
 use lean_style::{FontFace, ScopedSheets, SheetSet, StyleMap, Url};
 
 use crate::options::Viewport;
@@ -238,6 +238,9 @@ pub struct LoadedPage {
     pub(crate) styles: RefCell<Option<(Viewport, StyleMap)>>,
     /// Fonts that were needed during the load.
     pub(crate) fonts: RefCell<Option<FontContext>>,
+    /// Where scripts have scrolled the page, and its elements.
+    pub(crate) scroll: Cell<(f32, f32)>,
+    pub(crate) scrolls: HashMap<NodeId, Point>,
 }
 
 impl LoadedPage {

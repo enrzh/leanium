@@ -100,10 +100,21 @@ pub fn layout_renderer(
         );
     }
     page.images.drawings.borrow_mut().end(&page.images.store);
+    for (&node, &to) in &page.scrolls {
+        result.scroll_to(node, to);
+    }
     let content = result.content_size();
     let width = content.width.max(viewport.width);
     let height = content.height.max(viewport.height);
-    let list = result.display_list(fonts, Rect::new(0.0, 0.0, width, height));
+    let part = match page.scroll.get() {
+        (0.0, 0.0) => Rect::new(0.0, 0.0, width, height),
+        // Now that pictures are there, the page may have another size.
+        (x, y) => {
+            let (x, y) = (x.min(width - viewport.width), y.min(height - viewport.height));
+            Rect::new(x, y, viewport.width, viewport.height)
+        }
+    };
+    let list = result.display_list(fonts, part);
     RenderOutput { list, content_height: content.height, content_width: content.width }
 }
 

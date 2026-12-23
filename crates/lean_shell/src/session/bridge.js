@@ -1,5 +1,5 @@
 // Connects a page to the browser around it. `lean_js` has no hooks for typed
-// input events, navigation, history, scrolling and form submission yet; this
+// input events, navigation, history and form submission yet; this
 // adds them from the outside, before any script of the page runs.
 //
 // Messages to the browser are console messages that start with a secret, and a
@@ -271,68 +271,9 @@
     }
   });
 
-  // ----- viewport, scrolling, visibility -----
+  // ----- viewport, visibility -----
 
-  let maxX = 0;
-  let maxY = 0;
   let visible = true;
-  const place = (x, y) => {
-    window.scrollX = window.pageXOffset = x;
-    window.scrollY = window.pageYOffset = y;
-  };
-  const number = (v) => (Number.isFinite(v = Number(v)) ? v : 0);
-  const scrollTo = (x, y) => {
-    x = Math.max(0, Math.min(number(x), maxX));
-    y = Math.max(0, Math.min(number(y), maxY));
-    if (x === window.scrollX && y === window.scrollY) return;
-    place(x, y);
-    post('scroll', x, y);
-  };
-  const scroller = (relative) => function (x, y) {
-    if (typeof x === 'object' && x !== null) ({ left: x, top: y } = x);
-    if (relative) scrollTo(window.scrollX + number(x), window.scrollY + number(y));
-    else scrollTo(x === undefined ? window.scrollX : x, y === undefined ? window.scrollY : y);
-  };
-  method(window, 'scrollTo', scroller(false));
-  method(window, 'scroll', scroller(false));
-  method(window, 'scrollBy', scroller(true));
-  const E = window.Element.prototype;
-  const isRoot = (e) => e === document.documentElement;
-  // Offset and size of the content of an element that scrolls, as x, y, width
-  // and height; all zero for others. With arguments it is scrolled there.
-  const measure = (element, ...to) => {
-    if (to.length) post('scrollbox', number(to[0]), number(to[1]));
-    else post('measure');
-    return apply(rect, element, []);
-  };
-  getter(E, 'scrollTop', function () { return isRoot(this) ? window.scrollY : measure(this).y; },
-    function (v) { if (isRoot(this)) scrollTo(window.scrollX, v); else measure(this, measure(this).x, v); });
-  getter(E, 'scrollLeft', function () { return isRoot(this) ? window.scrollX : measure(this).x; },
-    function (v) { if (isRoot(this)) scrollTo(v, window.scrollY); else measure(this, v, measure(this).y); });
-  for (const key of ['scrollTo', 'scroll', 'scrollBy']) {
-    method(E, key, function (x, y) {
-      if (isRoot(this)) return window[key](x, y);
-      if (typeof x === 'object' && x !== null) ({ left: x, top: y } = x);
-      const now = measure(this);
-      if (key === 'scrollBy') measure(this, now.x + number(x ?? 0), now.y + number(y ?? 0));
-      else measure(this, x ?? now.x, y ?? now.y);
-    });
-  }
-  for (const [key, size] of [['scrollWidth', 'width'], ['scrollHeight', 'height']]) {
-    const d = own(E, key);
-    getter(E, key, function () {
-      return (isRoot(this) ? 0 : Math.round(measure(this)[size])) || (d?.get ? apply(d.get, this, []) : 0);
-    });
-  }
-  method(E, 'scrollIntoView', function scrollIntoView(how) {
-    const block = how === false ? 'end' : how?.block ?? 'start';
-    post('show', block);
-    tell(this);
-  });
-  for (const [key, size] of [['clientWidth', 'innerWidth'], ['clientHeight', 'innerHeight']]) {
-    const d = own(E, key);
-    getter(E, key, function () { return isRoot(this) ? window[size] : apply(d.get, this, []); });
-  }
   const D = window.Document.prototype;
   getter(D, 'visibilityState', () => (visible ? 'visible' : 'hidden'));
   getter(D, 'hidden', () => !visible);
@@ -378,11 +319,6 @@
       if (e) apply(range, e, [start, end]);
     },
     fire(type) { apply(send, window, [new window.Event(type)]); },
-    scrolled(x, y, toX, toY) {
-      maxX = toX;
-      maxY = toY;
-      place(x, y);
-    },
     resized(width, height, ratio) {
       Object.assign(window, { innerWidth: width, innerHeight: height, outerWidth: width, outerHeight: height,
         devicePixelRatio: ratio });

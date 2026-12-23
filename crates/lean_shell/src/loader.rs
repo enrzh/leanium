@@ -1,6 +1,7 @@
 //! `PageLoader`: document, style sheets, styles and images of one page.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -210,10 +211,12 @@ impl PageLoader {
         timings.fetch_css = t.elapsed();
         timings.to_load = started.elapsed();
         let mut fonts = None;
+        let (mut scroll, mut scrolls) = ((0.0, 0.0), HashMap::new());
         let scripts = outcome.map(|mut done| {
             drop(done.mutations);
             done.report.restyles = usize::from(styled.is_none());
             fonts = done.fonts;
+            (scroll, scrolls) = (done.scroll, done.scrolls);
             if let Some(at) = done.loaded {
                 timings.to_load = at - started;
             }
@@ -279,6 +282,8 @@ impl PageLoader {
             security: Arc::unwrap_or_clone(security),
             styles: RefCell::new(Some((vp, styles))),
             fonts: RefCell::new(fonts),
+            scroll: Cell::new(scroll),
+            scrolls,
         })
     }
 }

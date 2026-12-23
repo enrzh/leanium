@@ -4,11 +4,13 @@
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
+use lean_js::{ScrollAlign, ScrollIntoView};
 use lean_layout::{HitResult, ScrollBox, TextPosition};
 use lean_paint::{FontContext, Point, Rect};
 use lean_style::{Display, UserSelect};
 
 use super::{around, connected, walk_shown, PageSession, Update};
+use crate::places::{shift, Scrolls};
 
 /// Wheel events closer together than this belong to one movement.
 const GESTURE: Duration = Duration::from_millis(200);
@@ -25,18 +27,6 @@ pub(super) struct Selection {
 /// What the wheel moves at the moment, and since when.
 pub(super) type Gesture = Option<(Option<NodeId>, Instant)>;
 
-/// The offset that brings `from..to` into a window of `size` at `offset`.
-fn into_view(block: &str, (from, to): (f32, f32), size: f32, offset: f32) -> f32 {
-    match block {
-        "center" => (from + to - size) / 2.0,
-        "end" => to - size,
-        "nearest" if from < offset => from,
-        "nearest" if to > offset + size => (to - size).min(from),
-        "nearest" => offset,
-        _ => from,
-    }
-}
-
 impl PageSession<'_> {
     /// What is at a point of the viewport.
     pub(super) fn hit(&self, point: (f32, f32)) -> Option<HitResult> {
@@ -52,18 +42,11 @@ impl PageSession<'_> {
     pub(super) fn rect_of(&self, node: NodeId) -> Option<(Rect, bool)> {
         let v = self.view.borrow();
         let layout = v.layout.as_ref()?;
-        let rect = {
-            // Looking for it takes a look at every box.
-            let (generation, known) = &mut *self.rects.borrow_mut();
-            if *generation != v.generation {
-                *generation = v.generation;
-                known.clear();
-            }
-            (*known.entry(node).or_insert_with(|| layout.node_rect(node)))?
-        };
+        let rect = layout.node_rect_with(node, &mut v.index.borrow_mut())?;
+        let styles = v.styles.as_ref()?;
         self.engine.doc(|doc| {
-            let (dx, dy) = v.shift(doc, node);
-            Some((Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), v.is_fixed(doc, node)))
+            let ((dx, dy), fixed) = shift(doc, styles, &v.scrolls, node);
+            Some((Rect::new(rect.x - dx, rect.y - dy, rect.width, rect.height), fixed))
         })
     }
 
@@ -125,25 +108,35 @@ impl PageSession<'_> {
     }
 
     /// Scrolls so that an element is in view: first the elements around it,
-    /// then the page.
-    pub(super) fn scroll_into_view(&mut self, node: NodeId, block: &str) {
-        for b in self.scrollers(node).into_iter().filter(|b| b.node != node) {
-            // Both are where they would be without the offsets further out.
-            let (Some((rect, _)), Some((port, _))) = (self.rect_of(node), self.rect_of(b.node)) else { return };
-            let (dx, dy) = (b.offset.x - port.x - (b.rect.width - port.width) / 2.0, b.offset.y - port.y);
-            let (top, left) = (rect.y + dy, rect.x + dx);
-            let y = into_view(block, (top, top + rect.height), b.rect.height, b.offset.y);
-            let x = into_view("nearest", (left, left + rect.width), b.rect.width, b.offset.x);
-            self.scroll_inside(b.node, Point::new(x, y));
-        }
-        let Some((rect, false)) = self.rect_of(node) else { return };
-        let (view, (x, y)) = {
-            let v = self.view.borrow();
-            (v.viewport(), v.scroll)
+    /// then the page. The layout must be up to date.
+    pub(super) fn scroll_into_view(&mut self, node: NodeId, block: ScrollAlign) {
+        let how = ScrollIntoView { block, inline: ScrollAlign::Nearest, ..ScrollIntoView::default() };
+        self.engine.doc(|doc| self.view.borrow_mut().show(doc, node, how));
+        self.page_moved();
+    }
+
+    /// Tells the browser if a script has scrolled the page.
+    pub(super) fn page_moved(&mut self) {
+        let moved = {
+            let mut v = self.view.borrow_mut();
+            std::mem::take(&mut v.page_moved).then_some(v.scroll)
         };
-        let to = into_view(block, (rect.y, rect.bottom()), view.height, y).clamp(0.0, self.limits().1);
-        if to != y {
-            self.updates.push(Update::ScrollTo(x, to));
+        if let Some((x, y)) = moved {
+            self.updates.push(Update::ScrollTo(x, y));
+            self.load_near();
+        }
+    }
+
+    /// Fires `scroll` for what scripts have scrolled since the last frame.
+    pub(super) fn tell_scrolled(&mut self) {
+        let all = std::mem::take(&mut self.view.borrow_mut().scrolled);
+        if !self.known.contains("scroll") {
+            return;
+        }
+        for node in all {
+            // That of the page bubbles from the document to the window.
+            let target = node.unwrap_or_else(|| self.engine.doc(|d| d.root()));
+            self.fire_plain(target, "scroll", node.is_none());
         }
     }
 
@@ -305,22 +298,5 @@ impl PageSession<'_> {
             });
             Some(out)
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn blocks_of_scroll_into_view() {
-        assert_eq!(into_view("start", (500.0, 520.0), 100.0, 0.0), 500.0);
-        assert_eq!(into_view("end", (500.0, 520.0), 100.0, 0.0), 420.0);
-        assert_eq!(into_view("center", (500.0, 520.0), 100.0, 0.0), 460.0);
-        assert_eq!(into_view("nearest", (500.0, 520.0), 100.0, 0.0), 420.0);
-        assert_eq!(into_view("nearest", (500.0, 520.0), 100.0, 450.0), 450.0);
-        assert_eq!(into_view("nearest", (500.0, 520.0), 100.0, 600.0), 500.0);
-        // Higher than the window: its beginning.
-        assert_eq!(into_view("nearest", (500.0, 900.0), 100.0, 0.0), 500.0);
     }
 }

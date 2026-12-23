@@ -10,15 +10,17 @@ use std::time::{Duration, Instant};
 
 use lean_dom::{Document, NodeId};
 use lean_js::{
-    BroadcastGroup, CodeCache, CodeCacheKey, ContentCheck, DomView, FetchMode, FetchOptions, FetchRequest, JsError, JsHost, LogLevel, ResponseInfo, SocketMessage, SocketRequest, Waker, WorkerRequest,
-    WorkerScriptKind, WriteOutcome,
+    BroadcastGroup, ClipArea, CodeCache, CodeCacheKey, ContentCheck, DomView, ElementLayout, FetchMode, FetchOptions, FetchRequest,
+    JsError, JsHost, LogLevel, ResponseInfo, ScrollBehavior, ScrollBox, ScrollIntoView, SocketMessage, SocketRequest, Waker,
+    WorkerRequest, WorkerScriptKind, WriteOutcome,
 };
-use lean_layout::{LayoutResult, Size, Updated};
+use lean_layout::{BoxIndex, LayoutResult, Size, Updated};
 use lean_mem::{Codec, CompressedStr, HotBlocks};
-use lean_paint::FontContext;
+use lean_paint::{FontContext, Point};
 use lean_style::{Adopted, MediaQueryList, SheetCache, SheetSet, StyleChange, StyleContext, StyleMap};
 
 use crate::clock::Clock;
+use crate::places::{Places, Scrolls};
 use crate::codestore::SiteCode;
 use crate::computed::computed_value;
 use crate::css::{sheet_signature, sheets_from_cache, CssCache, FromCache};
@@ -112,6 +114,7 @@ pub(crate) struct Boxes {
     style_version: u64,
     layout_version: u64,
     look: Look,
+    index: RefCell<BoxIndex>,
 }
 
 impl Boxes {
@@ -190,6 +193,11 @@ pub(crate) struct Services {
     /// What layout for scripts has loaded. The page itself uses it afterwards:
     /// finding the first font of a process takes longer than most layouts.
     pub fonts: Option<FontContext>,
+    /// Where script has scrolled the page and its elements.
+    pub scroll: (f32, f32),
+    pub scrolls: HashMap<NodeId, Point>,
+    /// What of that has not fired `scroll` yet; `None` for the page.
+    pub scrolled: Vec<Option<NodeId>>,
 }
 
 impl Services {
@@ -227,6 +235,9 @@ impl Services {
             layout_time: Duration::ZERO,
             cost: LayoutCost::default(),
             fonts: None,
+            scroll: (0.0, 0.0),
+            scrolls: HashMap::new(),
+            scrolled: Vec::new(),
         }
     }
 
@@ -369,7 +380,12 @@ impl Services {
                 let why = if layout.is_none() { "first layout" } else { "too many changes to tell" };
                 debug_assert!(layout.is_none() || changes.is_none());
                 let size = Size { width: cx.viewport.0, height: cx.viewport.1 };
-                *layout = Some(lean_layout::layout_document(doc, styles, fonts, &NoImages, size));
+                let mut new = lean_layout::layout_document(doc, styles, fonts, &NoImages, size);
+                self.scrolls.retain(|node, at| {
+                    *at = new.scroll_to(*node, *at);
+                    *at != Point::new(0.0, 0.0)
+                });
+                *layout = Some(new);
                 Some(why)
             }
         };
@@ -391,6 +407,7 @@ impl Services {
             );
         }
         self.cost.containers += laid.elapsed();
+        boxes.index.get_mut().clear();
         boxes.layout_version = view.version;
         self.layouts += 1;
     }
@@ -464,11 +481,41 @@ impl ShellHost {
         services.layout_time += t.elapsed();
     }
 
-    fn rect(&self, doc: &Document, node: NodeId) -> Option<[f64; 4]> {
-        let services = self.services.borrow();
-        let (boxes, fonts) = (&services.boxes, services.fonts.as_ref()?);
-        let r = boxes.layout.as_ref()?.element_rect(doc, boxes.styles.as_ref()?, fonts, node)?;
-        Some([r.x, r.y, r.width, r.height].map(f64::from))
+    /// Asks the layout of the document as it is now.
+    fn ask<R>(&mut self, view: &DomView, f: impl FnOnce(&Places) -> Option<R>) -> Option<R> {
+        self.update_layout(view);
+        self.services.borrow().look(view.document, f).flatten()
+    }
+}
+
+impl Scrolls for Services {
+    fn look<R>(&self, doc: &Document, f: impl FnOnce(&Places) -> R) -> Option<R> {
+        Some(f(&Places {
+            doc,
+            styles: self.boxes.styles.as_ref()?,
+            layout: self.boxes.layout.as_ref()?,
+            fonts: self.fonts.as_ref()?,
+            index: &self.boxes.index,
+            scroll: self.scroll,
+            scrolls: &self.scrolls,
+        }))
+    }
+
+    fn scroll_element(&mut self, node: NodeId, to: Point) {
+        let Some(layout) = &mut self.boxes.layout else { return };
+        let now = layout.scroll_to(node, to);
+        if self.scrolls.insert(node, now).unwrap_or_default() != now && !self.scrolled.contains(&Some(node)) {
+            self.scrolled.push(Some(node));
+        }
+        if now == Point::default() {
+            self.scrolls.remove(&node);
+        }
+    }
+
+    fn scroll_page(&mut self, to: (f32, f32)) {
+        if std::mem::replace(&mut self.scroll, to) != to && !self.scrolled.contains(&None) {
+            self.scrolled.push(None);
+        }
     }
 }
 
@@ -688,15 +735,44 @@ impl JsHost for ShellHost {
     }
 
     fn layout_rect(&mut self, view: &DomView, node: NodeId) -> Option<[f64; 4]> {
+        self.ask(view, |p| p.bounds(node))
+    }
+
+    fn observes_layout(&mut self) -> bool {
+        true
+    }
+
+    fn element_layout(&mut self, view: &DomView, node: NodeId) -> Option<ElementLayout> {
+        self.ask(view, |p| p.layout_of(node))
+    }
+
+    fn clipping_ancestor(&mut self, view: &DomView, node: NodeId) -> Option<NodeId> {
+        self.ask(view, |p| p.clipping_ancestor(node))
+    }
+
+    fn clip_area(&mut self, view: &DomView, node: NodeId) -> Option<ClipArea> {
+        self.ask(view, |p| p.clip_area(node))
+    }
+
+    fn scroll_box(&mut self, view: &DomView, node: Option<NodeId>) -> Option<ScrollBox> {
+        self.ask(view, |p| p.scroll_box(node))
+    }
+
+    // All scrolling is done at once.
+    fn scroll_to(&mut self, view: &DomView, node: Option<NodeId>, to: [f64; 2], _: ScrollBehavior) {
         self.update_layout(view);
-        self.rect(view.document, node)
+        self.services.borrow_mut().scroll(view.document, node, to);
+    }
+
+    fn scroll_into_view(&mut self, view: &DomView, node: NodeId, how: ScrollIntoView) {
+        self.update_layout(view);
+        self.services.borrow_mut().show(view.document, node, how);
     }
 
     fn computed_style(&mut self, view: &DomView, node: NodeId, property: &str) -> Option<String> {
         self.update_styles(view);
         let border_box = if matches!(property, "width" | "height") {
-            self.update_layout(view);
-            self.rect(view.document, node).map(|r| (r[2] as f32, r[3] as f32))
+            self.ask(view, |p| p.size(node))
         } else {
             None
         };

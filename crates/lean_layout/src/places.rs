@@ -1,0 +1,180 @@
+//! Where the boxes of elements are, for scripts that ask for many of them.
+
+use lean_dom::{Document, NodeId};
+use lean_paint::{Affine, FontContext, Rect};
+use lean_style::{Display, Float, Position, StyleMap};
+
+use crate::boxes::{self, Kind, NONE};
+use crate::finish::transform;
+use crate::{paint, LayoutResult, Size, View};
+
+/// So many elements are looked for among all boxes before that is prepared.
+const SCANS: u32 = 4;
+
+/// Finds the boxes of elements of one [`LayoutResult`] quickly once there were a
+/// few questions. The owner [clears](Self::clear) it when the layout has changed.
+#[derive(Default)]
+pub struct BoxIndex {
+    asked: u32,
+    /// Nodes and their boxes, in this order.
+    list: Vec<(u32, u32)>,
+}
+
+impl BoxIndex {
+    /// Forgets everything, as after a change of the layout.
+    pub fn clear(&mut self) {
+        self.asked = 0;
+        // Another layout is likely to need as much, but nobody may ask.
+        self.list = Vec::new();
+    }
+
+    /// Heap bytes held.
+    pub fn memory_usage(&self) -> usize {
+        self.list.capacity() * std::mem::size_of::<(u32, u32)>()
+    }
+}
+
+/// The principal box of an element.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct ElementBox {
+    /// Its border box without transforms.
+    pub size: Size,
+    /// Widths of the border: top, right, bottom, left.
+    pub border: [f32; 4],
+    /// The same of the padding.
+    pub padding: [f32; 4],
+    /// It is a piece of a line, as of a `<span>`: without a size of its own.
+    pub is_inline: bool,
+}
+
+impl LayoutResult {
+    /// The boxes of a node in the order of the tree.
+    fn boxes_of(&self, node: NodeId, index: &mut BoxIndex) -> Vec<u32> {
+        let key = node.index() as u32;
+        let all = self.tree.boxes.iter().enumerate();
+        let counts = |b: &boxes::BoxRec| b.node != 0 && b.extra & boxes::DEAD == 0 && b.kind != Kind::Text;
+        if index.asked < SCANS {
+            index.asked += 1;
+            return all.filter(|(_, b)| b.node == key && counts(b)).map(|(i, _)| i as u32).collect();
+        }
+        if index.list.is_empty() {
+            index.list = all.filter(|(_, b)| counts(b)).map(|(i, b)| (b.node, i as u32)).collect();
+            index.list.sort_unstable();
+        }
+        let from = index.list.partition_point(|e| e.0 < key);
+        index.list[from..].iter().take_while(|e| e.0 == key).map(|e| e.1).collect()
+    }
+
+    fn around(&self, boxes: impl Iterator<Item = u32>) -> Option<Rect> {
+        let rect = |id: u32| {
+            let (b, (x, y)) = (self.tree.b(id), self.tree.offset_to(id, NONE));
+            Rect::new(x, y, b.w, b.h)
+        };
+        boxes.map(rect).reduce(join)
+    }
+
+    /// The border box of an element in page coordinates; for an element split
+    /// over several boxes or lines, the box around them. `None` if it has no
+    /// box. Looks at every box.
+    pub fn node_rect(&self, node: NodeId) -> Option<Rect> {
+        self.node_rect_with(node, &mut BoxIndex::default())
+    }
+
+    /// The same for those who ask often.
+    pub fn node_rect_with(&self, node: NodeId, index: &mut BoxIndex) -> Option<Rect> {
+        self.around(self.boxes_of(node, index).into_iter())
+    }
+
+    /// What [`node_rect`](Self::node_rect) gives, with the blocks inside of an
+    /// inline element: they belong to it, as wide as what is around it. For
+    /// scripts, which measure components that way.
+    pub fn element_rect(
+        &self,
+        doc: &Document,
+        styles: &StyleMap,
+        fonts: &FontContext,
+        node: NodeId,
+        index: &mut BoxIndex,
+    ) -> Option<Rect> {
+        let own = self.around(self.boxes_of(node, index).into_iter());
+        let is_inline = |n: NodeId| styles.get(n).is_some_and(|s| s.layout.display == Display::Inline);
+        if !is_inline(node) {
+            return own;
+        }
+        let mut blocks = Vec::new();
+        let mut open = vec![node];
+        while let Some(n) = open.pop() {
+            for child in doc.flat_children(n) {
+                let Some(l) = styles.get(child).map(|s| &s.layout) else { continue };
+                match l.display {
+                    Display::None => {}
+                    Display::Inline | Display::Contents => open.push(child),
+                    d if d.is_inline_level() => {}
+                    _ if l.float != Float::None || matches!(l.position, Position::Absolute | Position::Fixed) => {}
+                    _ => blocks.push(child),
+                }
+            }
+        }
+        if blocks.is_empty() {
+            return own;
+        }
+        let view = View::of(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let painter = paint::painter(self, fonts, &view, None);
+        let mut out = own;
+        for id in blocks.into_iter().flat_map(|n| self.boxes_of(n, index)) {
+            let b = self.tree.b(id);
+            if b.parent == NONE {
+                continue;
+            }
+            let (_, y) = self.tree.offset_to(id, NONE);
+            let (left, _) = self.tree.offset_to(b.parent, NONE);
+            let e = painter.edges(b.parent);
+            let width = (self.tree.b(b.parent).w - e.x()).max(0.0);
+            let r = Rect::new(left + e.left(), y, width, b.h);
+            out = Some(out.map_or(r, |o| join(o, r)));
+        }
+        out
+    }
+
+    /// The size and the edges of the first box of an element. `None` if it has
+    /// none.
+    pub fn element_box(&self, fonts: &FontContext, node: NodeId, index: &mut BoxIndex) -> Option<ElementBox> {
+        let id = *self.boxes_of(node, index).first()?;
+        let view = View::of(Rect::new(0.0, 0.0, 0.0, 0.0));
+        let e = paint::painter(self, fonts, &view, None).edges(id);
+        let b = self.tree.b(id);
+        Some(ElementBox { size: Size::new(b.w, b.h), border: e.border, padding: e.padding, is_inline: b.kind == Kind::Inline })
+    }
+
+    /// Where `rect`, which belongs to `node` and is in page coordinates, is seen
+    /// with the transforms of the node and of everything around it: the box
+    /// around the result.
+    pub fn transformed(&self, node: NodeId, rect: Rect, index: &mut BoxIndex) -> Rect {
+        let Some(mut at) = self.boxes_of(node, index).first().copied() else { return rect };
+        let mut all = Affine::IDENTITY;
+        let mut turned = false;
+        while at != NONE {
+            let b = self.tree.b(at);
+            let st = &self.styles[b.style as usize];
+            if st.is_transformed() && b.kind != Kind::Inline {
+                let (x, y) = self.tree.offset_to(at, NONE);
+                all = transform(st, Rect::new(x, y, b.w, b.h)).concat(&all);
+                turned = true;
+            }
+            at = b.parent;
+        }
+        if !turned {
+            return rect;
+        }
+        let out = all.map_rect(&rect);
+        let finite = [out.x, out.y, out.width, out.height].iter().all(|v| v.is_finite());
+        if finite { out } else { rect }
+    }
+}
+
+/// The box around two others.
+fn join(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
+}

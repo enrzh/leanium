@@ -20,8 +20,8 @@
 //! Any number of tasks between two frames cost one style and layout pass, and
 //! none if nothing visible has changed.
 //!
-//! `lean_js` offers no hooks for typed input events, navigation, history and
-//! scrolling yet. `session/bridge.js` adds them; see there.
+//! `lean_js` offers no hooks for typed input events, navigation and history
+//! yet. `session/bridge.js` adds them; see there.
 
 mod edit;
 mod forms;
@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lean_dom::{atoms as a, Document, NodeId};
-use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, MutationRecord, Mutations, Waker};
+use lean_js::{Activity, BroadcastGroup, DomView, InterruptHandle, MutationRecord, Mutations, ScrollAlign, Waker};
 use lean_layout::{Change, LayoutResult};
 use lean_mem::MemoryPressure;
 use lean_net::{AddressSpace, CacheMode, Client, MemoryCookieJar};
@@ -739,8 +739,6 @@ pub struct PageSession<'a> {
     adopted: u64,
     /// The layout that was reported last.
     seen: u64,
-    /// Boxes of elements in the current layout, as looked up.
-    rects: RefCell<(u64, HashMap<NodeId, Option<Rect>>)>,
     assets: Assets,
     /// When results from the network are looked for again. They wake nobody.
     poll_at: Instant,
@@ -757,11 +755,10 @@ pub struct PageSession<'a> {
     defaults: Vec<(NodeId, Defaults)>,
     listens: Listens,
     known: HashSet<String>,
-    /// To be scrolled to once the layout is up to date: an element and
-    /// `block` of `scrollIntoView`.
-    show: Option<(NodeId, String)>,
-    /// Limits of the scroll offset as last told to the page.
-    told: (f32, f32),
+    /// An element that is to be in view once the layout is up to date.
+    show: Option<NodeId>,
+    /// The layout and the scroll offset that observers have been told of.
+    observed: (u64, (f32, f32)),
 }
 
 impl<'a> PageSession<'a> {
@@ -827,7 +824,10 @@ impl<'a> PageSession<'a> {
             scroll: (0.0, 0.0),
             secret: random_name(),
             messages: Vec::new(),
-            measuring: None,
+            page_moved: false,
+            scrolled: Vec::new(),
+            index: RefCell::default(),
+            framed_at: None,
             console: Vec::new(),
         }));
 
@@ -863,7 +863,6 @@ impl<'a> PageSession<'a> {
             pending: Pending { all: true, title: true, ..Pending::default() },
             adopted: 0,
             seen: 0,
-            rects: RefCell::default(),
             assets: Assets::default(),
             poll_at: now,
             poll: Duration::from_millis(2),
@@ -878,7 +877,7 @@ impl<'a> PageSession<'a> {
             listens: Listens::default(),
             known: HashSet::new(),
             show: None,
-            told: (-1.0, -1.0),
+            observed: (0, (0.0, 0.0)),
         };
         if !s.load_first(cancel) {
             return None;
@@ -1294,9 +1293,25 @@ impl<'a> PageSession<'a> {
     /// Whether a script waits for [`animate`](Self::animate).
     pub fn wants_animation(&self) -> bool {
         match &self.engine {
-            Engine::Live(l) => self.visible && l.wants_frame(),
+            Engine::Live(l) => {
+                self.visible && (l.wants_frame() || !self.view.borrow().scrolled.is_empty() || self.wants_observers())
+            }
             Engine::Still(_) => false,
         }
+    }
+
+    fn place(&self) -> (u64, (f32, f32)) {
+        let v = self.view.borrow();
+        (v.generation, v.scroll)
+    }
+
+    /// Whether observers of the layout may have to hear something. While a
+    /// document arrives, they wait for its next layout.
+    fn wants_observers(&self) -> bool {
+        let Engine::Live(l) = &self.engine else { return false };
+        l.observes_layout()
+            && !self.is_held(Instant::now())
+            && (l.wants_layout_delivery() || self.is_outdated() || self.place() != self.observed)
     }
 
     /// When [`run`](Self::run) should be called even without input.
@@ -1545,15 +1560,28 @@ impl<'a> PageSession<'a> {
         self.poll_at = Instant::now() + self.poll;
     }
 
-    /// Runs the callbacks of `requestAnimationFrame`; once per frame.
+    /// Runs the callbacks of `requestAnimationFrame` and of observers, and says
+    /// what was scrolled; once per frame, before [`refresh`](Self::refresh).
     pub fn animate(&mut self) {
         if !self.wants_animation() {
             return;
         }
+        self.view.borrow_mut().framed_at = Some(Instant::now());
+        self.tell_scrolled();
         if let Engine::Live(l) = &mut self.engine {
             l.animation_frame();
         }
         self.after_script();
+        if self.wants_observers() {
+            if let Engine::Live(l) = &mut self.engine {
+                l.deliver_layout();
+            }
+            self.observed = self.place();
+            self.after_script();
+        }
+        if !self.wants_animation() {
+            self.view.borrow_mut().framed_at = None;
+        }
     }
 
     /// Collects what a script has done: changes, messages, output.
@@ -1579,6 +1607,7 @@ impl<'a> PageSession<'a> {
                 self.message(m);
             }
         }
+        self.page_moved();
     }
 
     /// Takes over the policies that scripts have added.
@@ -1650,13 +1679,6 @@ impl<'a> PageSession<'a> {
                     self.follow_fragment();
                 }
             }
-            "scrolled" => {
-                if let Some(n) = node {
-                    self.was_scrolled(n);
-                }
-            }
-            "scroll" => self.updates.push(Update::ScrollTo(number(0) as f32, number(1) as f32)),
-            "show" => self.show = node.map(|n| (n, arg(0))),
             _ => {}
         }
     }
@@ -1957,13 +1979,12 @@ impl<'a> PageSession<'a> {
         }
         if new {
             self.load_near();
-            self.tell_scroll();
             if self.pending.any() {
                 self.restate();
             }
         }
-        if let Some((node, block)) = self.show.take() {
-            self.scroll_into_view(node, &block);
+        if let Some(node) = self.show.take() {
+            self.scroll_into_view(node, ScrollAlign::Nearest);
         }
         new
     }
@@ -2350,25 +2371,12 @@ impl<'a> PageSession<'a> {
         })
     }
 
-    /// Tells script the scroll offset and its limits, if they are new.
-    fn tell_scroll(&mut self) {
-        let max = self.limits();
-        if self.bridge.is_some() && max != self.told {
-            self.told = max;
-            let (x, y) = self.view.borrow().scroll;
-            self.call(&format!("scrolled({x},{y},{},{})", max.0, max.1));
-        }
-    }
-
     fn scrolled(&mut self, x: f32, y: f32) {
         let old = std::mem::replace(&mut self.view.borrow_mut().scroll, (x, y));
         self.load_near();
         if old == (x, y) || self.bridge.is_none() {
             return;
         }
-        let max = self.limits();
-        self.told = max;
-        self.call(&format!("scrolled({x},{y},{},{})", max.0, max.1));
         if self.known.contains("scroll") {
             let root = self.engine.doc(|d| d.root());
             self.fire_plain(root, "scroll", true);
@@ -2538,7 +2546,7 @@ impl<'a> PageSession<'a> {
         let fragment = self.url.fragment().unwrap_or("").to_owned();
         if let Some(target) = self.engine.doc(|d| fragment_target(d, &fragment)) {
             if self.rect_of(target).is_some() {
-                return self.scroll_into_view(target, "start");
+                return self.scroll_into_view(target, ScrollAlign::Start);
             }
         }
         if let Some(y) = self.anchor() {

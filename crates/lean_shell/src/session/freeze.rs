@@ -147,8 +147,8 @@ impl PageSession<'_> {
             let v = &mut *self.view.borrow_mut();
             (v.styles, v.layout, v.old) = (None, None, None);
             (v.style_version, v.layout_version) = (None, None);
+            v.index.take();
         }
-        self.rects.take();
         if let Engine::Live(_) = self.engine {
             self.services.borrow_mut().pack_sheets();
             self.before = self.before.is_some().then(Before::default);

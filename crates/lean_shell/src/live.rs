@@ -344,6 +344,19 @@ impl<'a> Live<'a> {
         self.run(|js| js.run_animation_frame());
     }
 
+    /// Whether scripts observe the layout, and whether they wait to hear of it.
+    pub fn observes_layout(&self) -> bool {
+        self.d.js.observes_layout()
+    }
+
+    pub fn wants_layout_delivery(&self) -> bool {
+        self.d.js.wants_layout_delivery()
+    }
+
+    pub fn deliver_layout(&mut self) {
+        self.run(|js| js.deliver_layout());
+    }
+
     /// The changes to the document since the last call.
     pub fn take_mutations(&mut self) -> Mutations {
         self.d.drain_mutations();

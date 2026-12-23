@@ -100,6 +100,9 @@ pub fn capture(
     let mut notes = Vec::new();
 
     let t = Instant::now();
+    if opts.full_page {
+        page.scroll.set((0.0, 0.0));
+    }
     let out = renderer(page, styles, fonts, vp);
     let layout = t.elapsed();
 

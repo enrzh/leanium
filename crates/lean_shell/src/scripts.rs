@@ -27,7 +27,7 @@ use lean_js::{
 };
 use lean_layout::LayoutResult;
 use lean_net::{CacheMode, Client};
-use lean_paint::FontContext;
+use lean_paint::{FontContext, Point};
 use lean_style::{ScopedSheets, SheetSet, StyleContext, StyleMap, Url};
 
 use crate::clock::Clock;
@@ -380,6 +380,9 @@ pub(crate) struct ScriptOutcome {
     pub layout: Option<LayoutResult>,
     /// When the document had arrived, and how long it took to parse.
     pub timings: Option<(Option<Instant>, Duration)>,
+    /// Where the page and its elements are scrolled to.
+    pub scroll: (f32, f32),
+    pub scrolls: HashMap<NodeId, Point>,
 }
 
 fn script_job(request: SubresourceRequest, opts: &LoadOptions) -> Job {
@@ -440,6 +443,8 @@ enum For {
 
 struct Driver<'a> {
     js: JsRuntime,
+    /// The version of the document that observers of the layout know.
+    observed: u64,
     clock: Clock,
     loaded: Option<Instant>,
     /// How much longer the loaded page has to wait for the network until
@@ -578,6 +583,7 @@ impl<'a> Driver<'a> {
         let cx = loading.context().clone();
         let mut d = Driver {
             watchdog: Watchdog::new(js.interrupt_handle()),
+            observed: 0,
             js,
             clock,
             loaded: None,
@@ -1030,7 +1036,7 @@ impl<'a> Driver<'a> {
                 js.run_until_idle(Duration::from_millis(100));
                 Ok(())
             });
-            if self.js.wants_animation_frame() {
+            if self.wants_frame() {
                 self.frame();
             }
             return;
@@ -1069,16 +1075,29 @@ impl<'a> Driver<'a> {
         Duration::try_from_secs_f64(self.js.now() / 1000.0).unwrap_or_default()
     }
 
-    fn wants_frame(&self) -> bool {
-        self.report.frames < MAX_FRAMES && self.js.wants_animation_frame()
+    fn wants_frame(&mut self) -> bool {
+        self.report.frames < MAX_FRAMES
+            && (self.js.wants_animation_frame()
+                || !self.services.borrow().scrolled.is_empty()
+                || self.js.wants_layout_delivery()
+                || self.js.observes_layout() && self.observed != self.js.with_view(|v| v.version))
     }
 
     fn frame(&mut self) {
         self.report.frames += 1;
+        let scrolled = std::mem::take(&mut self.services.borrow_mut().scrolled);
         self.enter(|js| {
+            for node in scrolled {
+                match node {
+                    Some(node) => js.dispatch_event(node, "scroll", false),
+                    None => js.dispatch_event(js.with_document(|d| d.root()), "scroll", true),
+                };
+            }
             js.run_animation_frame();
+            js.deliver_layout();
             Ok(())
         });
+        self.observed = self.js.with_view(|v| v.version);
     }
 
     fn pending_before_load(&self) -> bool {
@@ -1266,6 +1285,8 @@ impl<'a> Driver<'a> {
             styles: boxes.styles.filter(|_| fresh && up.0),
             layout: boxes.layout.filter(|_| fresh && up.1),
             timings,
+            scroll: services.scroll,
+            scrolls: std::mem::take(&mut services.scrolls),
         })
     }
 }

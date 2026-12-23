@@ -544,3 +544,27 @@ fn what_holds_up_the_end() {
         assert!(!r.timed_out);
     }
 }
+
+/// A page that is only captured has frames, observers and a scroll position too.
+#[test]
+fn scrolling_and_observers_of_a_capture() {
+    let page = load(
+        "<!doctype html><body style='margin:0'><div id=a style='width:200px;height:3000px'></div><p id=low style='margin:0'>low</p><p id=log><script>
+        const log = document.getElementById('log'), low = document.getElementById('low');
+        const note = (t) => log.append(t + ' ');
+        addEventListener('scroll', () => note('scroll ' + scrollY));
+        new IntersectionObserver((l) => l.forEach((e) => note('seen ' + e.isIntersecting))).observe(low);
+        new ResizeObserver((l) => l.forEach((e) => note('width ' + e.contentRect.width))).observe(document.getElementById('a'));
+        addEventListener('load', () => setTimeout(() => scrollTo(0, 2900), 50));</script>",
+        Vec::new(),
+    );
+    let log = text(&page, "log");
+    for part in ["width 200", "seen false", "scroll 2", "seen true"] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
+    let mut styles = lean_shell::style(&page, options().viewport);
+    let mut fonts = page.take_fonts();
+    let out = lean_shell::default_renderer()(&page, &mut styles, &mut fonts, options().viewport);
+    let below = out.content_height - options().viewport.height;
+    assert!(log.contains(&format!("scroll {}", below.min(2900.0))), "{below}: {log}");
+}

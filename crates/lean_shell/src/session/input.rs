@@ -802,7 +802,7 @@ impl PageSession<'_> {
         self.input.by_key = true;
         self.set_focus(Some(order[next]));
         self.input.by_key = false;
-        self.show = self.input.focus.map(|n| (n, "nearest".into()));
+        self.show = self.input.focus;
     }
 
     // ----- the keyboard -----
