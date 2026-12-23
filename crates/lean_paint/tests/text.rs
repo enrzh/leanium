@@ -436,3 +436,43 @@ fn sample_page() {
     save("text-2x.png", &page(&fonts, &lines, 560, 330, 2.0));
     eprintln!("{:?}", fonts.memory_usage());
 }
+
+#[test]
+fn upright_glyphs() {
+    let fonts = FontContext::new();
+    let request = FontRequest::new([FontFamily::Named("Hiragino Sans".into())]);
+    let shape = |text: &str, orientation| {
+        let options = ShapeOptions {
+            orientation,
+            ..Default::default()
+        };
+        fonts.shape_with(text, &request, 20.0, &options)
+    };
+    let mixed = shape("ab日本、c", Orientation::Mixed);
+    let kinds: Vec<_> = mixed.iter().map(|r| (r.upright, r.text_range.clone())).collect();
+    assert_eq!(kinds, [(false, 0..2), (true, 2..11), (false, 11..12)]);
+    let up = &mixed[1];
+    assert_eq!(up.advance, 60.0);
+    for g in &up.glyphs {
+        // On the middle of the line, with the baseline inside of its place.
+        assert_eq!(g.x_offset, 8.0 - 10.0);
+        assert!(g.y_offset > 14.0 && g.y_offset < 20.0, "{g:?}");
+    }
+    // The comma, a bracket and the long sound have forms for vertical lines.
+    for c in ["、", "「", "ー"] {
+        let flat = shape(c, Orientation::Along);
+        let [up] = &shape(c, Orientation::Mixed)[..] else {
+            panic!("{c}");
+        };
+        assert!(up.upright && up.glyphs[0].id != flat[0].glyphs[0].id, "{c}");
+    }
+    assert!(shape("ab", Orientation::Upright)[0].upright);
+    for text in ["1", "12", "123", "2026", "123456"] {
+        let runs = shape(text, Orientation::Combined);
+        assert_eq!(runs.iter().map(|r| r.advance).sum::<f32>(), 20.0);
+        let xs = || runs.iter().flat_map(|r| &r.glyphs).map(|g| g.x_offset);
+        assert!(xs().all(|x| (-3.0..19.0).contains(&x)), "{text}");
+        assert!(xs().is_sorted());
+    }
+    assert!(shape("123456", Orientation::Combined)[0].stretch < 1.0);
+}

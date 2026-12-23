@@ -33,6 +33,8 @@ brotli-decompressor = "5"
 flate2 = "1"
 unicode-bidi = "0.3"
 unicode-segmentation = "1"
+# Which characters stand upright in vertical lines (UAX #50); `usvg` uses it, too.
+unicode-vo = "0.1"
 
 [dev-dependencies]
 # Peak heap measurements in `examples/bench.rs` and `tests/memory.rs`.

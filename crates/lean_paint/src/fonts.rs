@@ -233,6 +233,8 @@ pub(crate) struct Loaded {
     /// Recently used shaping plans, oldest first.
     pub plans: Vec<Arc<ShapePlan>>,
     pub plan_features: Vec<u8>,
+    /// Characters and whether they have another form in vertical lines.
+    vertical: HashMap<char, bool>,
     bytes: usize,
     used: u64,
 }
@@ -468,6 +470,13 @@ impl FontContext {
             .load(font)
             .map(|l| scaled_metrics(&l.font, clean_size(size_px)))
             .unwrap_or_default()
+    }
+
+    /// How far lines of a font reach above and below the baseline, in whole
+    /// pixels, without the gap between lines.
+    pub fn line_extent(&self, font: FontId, size_px: f32) -> (f32, f32) {
+        let inner = &mut *self.inner.borrow_mut();
+        inner.line_extent(font, clean_size(size_px))
     }
 
     /// Family name of a font, for diagnostics.
@@ -802,6 +811,7 @@ impl Inner {
                     font,
                     plans: Vec::new(),
                     plan_features: Vec::new(),
+                    vertical: HashMap::new(),
                     bytes,
                     used: clock,
                 },
@@ -810,6 +820,50 @@ impl Inner {
         let loaded = self.loaded.get_mut(&id)?;
         loaded.used = clock;
         Some(loaded)
+    }
+
+    /// See [`FontContext::line_extent`].
+    pub fn line_extent(&mut self, id: FontId, size: f32) -> (f32, f32) {
+        let Some(loaded) = self.load(id) else {
+            return (0.0, 0.0);
+        };
+        let m = scaled_metrics(&loaded.font, size);
+        let (mut ascent, descent) = (m.ascent.round(), m.descent.round());
+        if cfg!(target_os = "macos") {
+            // Browsers on macOS give these three old families more room, and
+            // pages are designed around the resulting line heights.
+            let name = match self.records.get(id.0 as usize).map(|r| r.key.source) {
+                Some(Source::Family(f, _)) => self.collection.family_name(f),
+                Some(Source::Web(i)) => self.web.get(i as usize).map(|w| &*w.face.family),
+                None => None,
+            };
+            if matches!(name, Some("Times" | "Helvetica" | "Courier")) {
+                ascent += ((ascent + descent) * 0.15 + 0.5).floor();
+            }
+        }
+        (ascent, descent)
+    }
+
+    /// Whether a font has a form of a character for vertical lines.
+    pub fn has_vertical_form(&mut self, id: FontId, c: char) -> bool {
+        let Some(loaded) = self.load(id) else {
+            return false;
+        };
+        if let Some(known) = loaded.vertical.get(&c) {
+            return *known;
+        }
+        let mut buffer = Buffer::new();
+        buffer.set_direction(harfrust::Direction::TopToBottom);
+        buffer.push(c.into(), 0);
+        buffer.guess_segment_properties();
+        let options = harfrust::ShapeOptions::new();
+        let font = harfrust::ShaperFont::new(&loaded.font);
+        let done = harfrust::shape(&font, &mut buffer, options).is_ok();
+        let usual = loaded.font.charmap().map_unicode(c).map(|g| g.to_u32());
+        let glyph = buffer.glyph_infos().first().map(|g| g.glyph_id);
+        let own = done && glyph.is_some() && glyph != usual;
+        loaded.vertical.insert(c, own);
+        own
     }
 
     /// Evicts the least recently used fonts until `incoming` bytes fit.

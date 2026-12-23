@@ -504,6 +504,9 @@ impl DisplayList {
     /// Draws a shaped run with its baseline starting at `origin`.
     ///
     /// Move `origin.x` by [`ShapedRun::advance`] for the next run on the line.
+    /// Glyphs of an [upright](ShapedRun::upright) run go down from `origin`,
+    /// which is on the baseline of letters that lie on their side; the next one
+    /// starts at `origin.y` plus the advance. They get no decoration.
     pub fn shaped_run(
         &mut self,
         run: &ShapedRun,
@@ -512,6 +515,28 @@ impl DisplayList {
         decoration: Option<Decoration>,
     ) {
         let mut pen = 0.0;
+        if run.upright {
+            let glyphs = run.glyphs.iter().map(|g| {
+                let y = pen + g.y_offset;
+                pen += g.x_advance;
+                PositionedGlyph {
+                    x: g.x_offset / run.stretch,
+                    y,
+                    id: g.id,
+                }
+            });
+            let narrow = run.stretch != 1.0;
+            if narrow {
+                let m = Affine::new(run.stretch, 0.0, 0.0, 1.0, origin.x, 0.0);
+                self.push_transform(m);
+            }
+            let at = Point::new(if narrow { 0.0 } else { origin.x }, origin.y);
+            self.text_run(run.font_id, run.size_px, color, at, 0.0, glyphs, None);
+            if narrow {
+                self.pop_transform();
+            }
+            return;
+        }
         let glyphs = run.glyphs.iter().map(|g| {
             let out = PositionedGlyph {
                 x: pen + g.x_offset,

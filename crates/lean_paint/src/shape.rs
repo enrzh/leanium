@@ -5,6 +5,7 @@
 
 use crate::fonts::{clean_size, FontContext, FontId, FontRequest, Inner};
 use harfrust::{Direction, Feature, Script, ShapePlan, ShaperFont, Tag};
+use skrifa::raw::TableProvider;
 use std::ops::Range;
 use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
@@ -48,6 +49,32 @@ pub struct ShapedRun {
     pub line_gap: f32,
     /// Unicode bidi embedding level; odd levels run right to left.
     pub bidi_level: u8,
+    /// The glyphs stand upright in a line that goes down. Their advances then
+    /// lead down that line, and `y_offset` is from the pen down to the baseline
+    /// of the glyph. `x_offset` starts at the baseline of letters that lie on
+    /// their side.
+    pub upright: bool,
+    /// How much narrower than usual the glyphs have to be drawn; 1 if they fit.
+    /// Only text from [`Orientation::Combined`] has anything else.
+    pub stretch: f32,
+}
+
+/// How glyphs stand on their line (CSS `text-orientation` and
+/// `text-combine-upright`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Orientation {
+    /// All along the line, as in horizontal text. In vertical lines they lie on
+    /// their side.
+    #[default]
+    Along,
+    /// For vertical lines: characters stand upright or lie on their side as
+    /// their script asks for (UAX #50).
+    Mixed,
+    /// For vertical lines: all characters stand upright.
+    Upright,
+    /// For vertical lines: the whole text stands side by side in the place of
+    /// one upright character.
+    Combined,
 }
 
 /// Paragraph direction for the bidi algorithm.
@@ -75,6 +102,9 @@ pub struct ShapeOptions {
     pub kerning: bool,
     /// Standard ligatures.
     pub ligatures: bool,
+    /// How the glyphs stand. Upright ones use the vertical forms and measures
+    /// of the font.
+    pub orientation: Orientation,
 }
 
 impl Default for ShapeOptions {
@@ -85,6 +115,7 @@ impl Default for ShapeOptions {
             word_spacing: 0.0,
             kerning: true,
             ligatures: true,
+            orientation: Orientation::Along,
         }
     }
 }
@@ -94,6 +125,16 @@ struct Item {
     font: FontId,
     script: Script,
     level: u8,
+    upright: bool,
+}
+
+/// Narrower forms that a font may have for text that is combined.
+#[derive(Clone, Copy, PartialEq)]
+enum Narrow {
+    No,
+    Half,
+    Third,
+    Quarter,
 }
 
 impl FontContext {
@@ -122,26 +163,111 @@ impl FontContext {
         let size = clean_size(size_px);
         let inner = &mut *self.inner.borrow_mut();
         let stack = inner.stack(request);
-        let items = itemize(inner, stack, text, options.direction);
-        let lang = inner.stack_lang(stack);
-        let mut runs = Vec::with_capacity(items.len());
-        for item in items {
-            let font = inner.sized(item.font, size);
-            runs.extend(shape_item(
-                inner,
-                text,
-                &item,
-                font,
-                size,
-                lang.as_ref(),
-                options,
-            ));
+        if options.orientation == Orientation::Combined {
+            return combine(inner, stack, text, size, options);
         }
-        runs
+        shape_text(inner, stack, text, size, options, Narrow::No)
     }
 }
 
-fn itemize(inner: &mut Inner, stack: usize, text: &str, direction: BaseDirection) -> Vec<Item> {
+fn shape_text(
+    inner: &mut Inner,
+    stack: usize,
+    text: &str,
+    size: f32,
+    options: &ShapeOptions,
+    narrow: Narrow,
+) -> Vec<ShapedRun> {
+    let items = itemize(inner, stack, text, options);
+    let lang = inner.stack_lang(stack);
+    let mut runs = Vec::with_capacity(items.len());
+    for item in items {
+        let font = inner.sized(item.font, size);
+        let lang = lang.as_ref();
+        runs.extend(shape_item(inner, text, &item, font, size, lang, options, narrow));
+    }
+    runs
+}
+
+/// How far the middle of a line is above its baseline.
+fn middle_of((ascent, descent): (f32, f32)) -> f32 {
+    (ascent - descent) / 2.0
+}
+
+/// Shapes text side by side, as one upright character.
+fn combine(
+    inner: &mut Inner,
+    stack: usize,
+    text: &str,
+    size: f32,
+    options: &ShapeOptions,
+) -> Vec<ShapedRun> {
+    let along = ShapeOptions {
+        orientation: Orientation::Along,
+        letter_spacing: 0.0,
+        word_spacing: 0.0,
+        ..*options
+    };
+    let width = |runs: &[ShapedRun]| runs.iter().map(|r| r.advance).sum::<f32>();
+    let mut runs = shape_text(inner, stack, text, size, &along, Narrow::No);
+    let narrow = match text.chars().count() {
+        2 => Narrow::Half,
+        3 => Narrow::Third,
+        4 => Narrow::Quarter,
+        _ => Narrow::No,
+    };
+    // A little more than its place is fine.
+    let most = size * 1.1;
+    if width(&runs) > most && narrow != Narrow::No {
+        let other = shape_text(inner, stack, text, size, &along, narrow);
+        if width(&other) <= most {
+            runs = other;
+        }
+    }
+    let wide = width(&runs);
+    let stretch = if wide > most { size / wide } else { 1.0 };
+    let order = visual_order(&runs.iter().map(|r| r.bidi_level).collect::<Vec<_>>());
+    let mut lefts = vec![0.0; runs.len()];
+    let mut pen = -wide * stretch / 2.0;
+    for i in order {
+        lefts[i] = pen;
+        pen += runs[i].advance * stretch;
+    }
+    let middle = match runs.first() {
+        Some(r) => middle_of(inner.line_extent(r.font_id, size)),
+        None => 0.0,
+    };
+    // The middle of the letters is that of the place.
+    let first = runs.first();
+    let down = first.map_or(0.0, |r| (size + r.ascent - r.descent) / 2.0);
+    for (run, left) in runs.iter_mut().zip(lefts) {
+        let mut pen = left;
+        for g in &mut run.glyphs {
+            g.x_offset = middle + pen + g.x_offset * stretch;
+            g.y_offset += down;
+            pen += g.x_advance * stretch;
+            (g.x_advance, g.cluster) = (0.0, 0);
+        }
+        run.advance = 0.0;
+        (run.text_range, run.bidi_level) = (0..text.len(), 0);
+        (run.upright, run.stretch) = (true, stretch);
+    }
+    // The pen only moves on after the last one.
+    let last = runs.iter_mut().rfind(|r| !r.glyphs.is_empty());
+    if let Some((run, g)) = last.and_then(|r| Some((&mut r.advance, r.glyphs.last_mut()?))) {
+        g.x_advance = size + options.letter_spacing;
+        *run = g.x_advance;
+    }
+    runs
+}
+
+fn itemize(inner: &mut Inner, stack: usize, text: &str, options: &ShapeOptions) -> Vec<Item> {
+    let (mut direction, orientation) = (options.direction, options.orientation);
+    let upright = orientation == Orientation::Upright;
+    if upright {
+        // Upright letters all follow each other downwards.
+        direction = BaseDirection::Ltr;
+    }
     // Most text: ASCII in one font, left to right.
     if text.is_ascii() && direction != BaseDirection::Rtl {
         if let Some(font) = inner.ascii_font(stack) {
@@ -150,10 +276,14 @@ fn itemize(inner: &mut Inner, stack: usize, text: &str, direction: BaseDirection
                 font,
                 script: script(b"Latn"),
                 level: 0,
+                upright,
             }];
         }
     }
-    let levels = bidi_levels(text, direction);
+    let levels = match upright {
+        true => None,
+        false => bidi_levels(text, direction),
+    };
     let mut items: Vec<Item> = Vec::new();
     let mut last_script = None;
     for (start, cluster) in text.grapheme_indices(true) {
@@ -162,6 +292,13 @@ fn itemize(inner: &mut Inner, stack: usize, text: &str, direction: BaseDirection
             return Vec::new();
         };
         let level = levels.as_ref().map_or(0, |l| l[start]);
+        let upright = match orientation {
+            Orientation::Along | Orientation::Combined => false,
+            Orientation::Mixed => stands(inner, font, cluster),
+            Orientation::Upright => true,
+        };
+        // Upright letters are in order already.
+        let level = if upright { level & !1 } else { level };
         let own = cluster
             .chars()
             .map(|c| harfrust::unicode::script(c as u32))
@@ -175,7 +312,12 @@ fn itemize(inner: &mut Inner, stack: usize, text: &str, direction: BaseDirection
         last_script = own.or(last_script);
         let script = last_script.unwrap_or(script(b"Latn"));
         match items.last_mut() {
-            Some(i) if i.font == font && i.script == script && i.level == level => {
+            Some(i)
+                if i.font == font
+                    && i.script == script
+                    && i.level == level
+                    && i.upright == upright =>
+            {
                 i.range.end = end;
             }
             _ => items.push(Item {
@@ -183,10 +325,30 @@ fn itemize(inner: &mut Inner, stack: usize, text: &str, direction: BaseDirection
                 font,
                 script,
                 level,
+                upright,
             }),
         }
     }
     items
+}
+
+/// Whether a cluster stands upright between others that need not.
+fn stands(inner: &mut Inner, font: FontId, cluster: &str) -> bool {
+    use unicode_vo::Orientation::{Rotated, TransformedOrRotated};
+    let Some(c) = cluster.chars().find(|c| !crate::fonts::is_ignorable(*c)) else {
+        return false;
+    };
+    let vo = match c {
+        ..'\u{A7}' => return false,
+        // As in current versions of Unicode.
+        '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{FF1B}' => return true,
+        _ => unicode_vo::char_orientation(c),
+    };
+    match vo {
+        Rotated => false,
+        TransformedOrRotated => inner.has_vertical_form(font, c),
+        _ => true,
+    }
 }
 
 fn script(tag: &[u8; 4]) -> Script {
@@ -215,6 +377,7 @@ fn bidi_levels(text: &str, direction: BaseDirection) -> Option<Vec<u8>> {
     Some(info.levels.iter().map(|l| l.number()).collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn shape_item(
     inner: &mut Inner,
     text: &str,
@@ -223,13 +386,16 @@ fn shape_item(
     size: f32,
     lang: Option<&harfrust::Language>,
     options: &ShapeOptions,
+    narrow: Narrow,
 ) -> Option<ShapedRun> {
     const MAX_PLANS: usize = 8;
     let mut buffer = inner.buffer.take().unwrap_or_default();
     let loaded = inner.load(font_id)?;
     let font = loaded.font.clone();
     let rtl = item.level % 2 == 1;
-    let direction = if rtl {
+    let direction = if item.upright {
+        Direction::TopToBottom
+    } else if rtl {
         Direction::RightToLeft
     } else {
         Direction::LeftToRight
@@ -237,7 +403,7 @@ fn shape_item(
 
     let kerning = options.kerning;
     let ligatures = options.ligatures && options.letter_spacing == 0.0;
-    let feature_key = u8::from(kerning) | u8::from(ligatures) << 1;
+    let feature_key = u8::from(kerning) | u8::from(ligatures) << 1 | (narrow as u8) << 2;
     let mut features = Vec::new();
     if !kerning {
         features.push(Feature::new(Tag::new(b"kern"), 0, ..));
@@ -246,6 +412,13 @@ fn shape_item(
         features.push(Feature::new(Tag::new(b"liga"), 0, ..));
         features.push(Feature::new(Tag::new(b"clig"), 0, ..));
     }
+    let form = match narrow {
+        Narrow::No => None,
+        Narrow::Half => Some(b"hwid"),
+        Narrow::Third => Some(b"twid"),
+        Narrow::Quarter => Some(b"qwid"),
+    };
+    features.extend(form.map(|tag| Feature::new(Tag::new(tag), 1, ..)));
     let known = loaded
         .plans
         .iter()
@@ -292,6 +465,16 @@ fn shape_item(
         .plan(Some(&plan))
         .features(&features)
         .point_size((size > 0.0).then_some(size));
+    // Without vertical measures, letters are as high as lines are.
+    let high = match item.upright && font.tables().vmtx().is_err() {
+        true => Some(inner.line_extent(font_id, size)),
+        false => None,
+    };
+    // Upright letters are in the middle between ascent and descent.
+    let middle = match item.upright {
+        true => middle_of(inner.line_extent(font_id, size)),
+        false => 0.0,
+    };
     let shaped = harfrust::shape(&ShaperFont::new(&font), &mut buffer, shape_options);
 
     let line = font.metrics().scaled_f32(size).h_line();
@@ -308,11 +491,23 @@ fn shape_item(
         glyphs.reserve_exact(buffer.len());
         let positions = buffer.glyph_positions();
         for (info, pos) in buffer.glyph_infos().iter().zip(positions) {
+            let advance = match item.upright {
+                true => -pos.y_advance,
+                false => pos.x_advance,
+            };
+            let (mut advance, mut down) = (advance as f32 * scale, -(pos.y_offset as f32) * scale);
+            if let Some((ascent, descent)) = high {
+                // Marks have no advance.
+                (advance, down) = match advance > 0.0 {
+                    true => (ascent + descent, ascent),
+                    false => (0.0, down),
+                };
+            }
             glyphs.push(Glyph {
                 id: u16::try_from(info.glyph_id).unwrap_or(0),
-                x_advance: pos.x_advance as f32 * scale,
-                x_offset: pos.x_offset as f32 * scale,
-                y_offset: -(pos.y_offset as f32) * scale,
+                x_advance: advance,
+                x_offset: pos.x_offset as f32 * scale + middle,
+                y_offset: down,
                 cluster: info.cluster,
                 unsafe_to_break: info.unsafe_to_break(),
             });
@@ -330,6 +525,8 @@ fn shape_item(
         descent,
         line_gap,
         bidi_level: item.level,
+        upright: item.upright,
+        stretch: 1.0,
     })
 }
 
