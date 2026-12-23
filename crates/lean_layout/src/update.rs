@@ -726,7 +726,12 @@ impl Update<'_> {
             (Some((_, NONE)), _) => false,
             (Some((_, HOLLOW)), _) => true,
             (Some((_, id)), _) => boxes(*id),
-            (_, Change::Content(n)) => !self.doc.is_text(*n),
+            (_, Change::Content(n)) => {
+                use lean_dom::atoms::{IMG, INPUT, TEXTAREA};
+                // Attributes of these say nothing about lists.
+                let field = matches!(self.doc.tag(*n), Some(INPUT | TEXTAREA | IMG));
+                !self.doc.is_text(*n) && !field
+            }
             (_, Change::Inserted(n)) => nodes(*n),
             (_, Change::Style(n, _)) => {
                 let index = self.r.index.as_ref();
@@ -1062,7 +1067,9 @@ impl Update<'_> {
             return false;
         }
         // The box itself stays, and with it all that refers to it.
-        let t = &mut self.r.tree;
+        let r = &mut *self.r;
+        let before = finish::walk(&mut r.tree, &r.styles, id, false);
+        let t = &mut r.tree;
         t.m(id).first = text;
         if text != NONE {
             t.m(text).parent = id;
@@ -1074,7 +1081,14 @@ impl Update<'_> {
         self.kill(&gone[1..], mark.abs);
         self.kill(&[new], mark.abs);
         self.register(mark.boxes);
-        self.finish = true;
+        let r = &mut *self.r;
+        let after = finish::walk(&mut r.tree, &r.styles, id, true);
+        let within = |r: &Reach| {
+            let r = r.0;
+            r[0] >= -0.5 && r[1] >= -0.5 && r[2] <= b.w + 0.5 && r[3] <= b.h + 0.5
+        };
+        let same = |a: &Reach, b: &Reach| a.0 == b.0 || within(a) && within(b);
+        self.finish |= !same(&before.0, &after.0) || !same(&before.1, &after.1);
         self.out = self.out.max(Updated::Relaid);
         true
     }
