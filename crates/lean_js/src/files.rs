@@ -83,7 +83,7 @@ const PIECE: usize = 1 << 20;
 /// worked.
 fn read_file(scope: Scope, args: Args, mut rv: Ret) {
     rv.set_bool(false);
-    let mut number = |i| args.get(i).number_value(scope).unwrap_or(0.0) as u64;
+    let number = |i| args.get(i).number_value(scope).unwrap_or(0.0) as u64;
     let (id, start) = (number(0), number(1));
     let Ok(array) = v8::Local::<v8::Uint8Array>::try_from(args.get(2)) else {
         return;

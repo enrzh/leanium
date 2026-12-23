@@ -271,7 +271,7 @@ fn methods_need_their_arguments() {
     let (mut js, _) = page("<p id=p>");
     let source = "const x = new DOMParser().parseFromString('<a/>', 'text/xml');
         [[document, 'getElementsByTagNameNS', 'a'], [p, 'getElementsByTagNameNS', 'a'], [x, 'getElementsByTagNameNS', 'a'],
-         [document, 'getElementsByName'], [document, 'getElementsByTagName'], [p, 'getElementsByClassName'],
+         [document, 'getElementsByName'], [Document.prototype.getElementsByTagNameNS, 'call', null, 'a', 'b'], [Element.prototype.getElementsByTagNameNS, 'call', null, 'a', 'b'], [Document.prototype.getElementsByName, 'call', null, 'a'], [document, 'getElementsByTagName'], [p, 'getElementsByClassName'],
          [document, 'querySelector'], [document, 'querySelectorAll'], [p, 'matches'], [p, 'closest'], [p, 'getAttribute'],
          [p, 'setAttribute', 'a'], [p, 'hasAttribute'], [p, 'appendChild'], [p, 'insertBefore', p], [p, 'contains'],
          [document.getElementsByTagName('p'), 'item'], [document.getElementsByTagName('p'), 'namedItem'], [p.childNodes, 'item']]
