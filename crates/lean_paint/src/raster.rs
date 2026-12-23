@@ -2256,52 +2256,81 @@ fn blur_pixels(pixels: &mut [[u8; 4]], w: usize, h: usize, boxes: &[(usize, usiz
     }
 }
 
+/// Rows or columns that are blurred at the same time.
+const LANES: usize = 16;
+
 pub(crate) fn blur(data: &mut [u8], width: usize, height: usize, boxes: &[(usize, usize); 3]) {
     if boxes.iter().all(|b| *b == (0, 0)) || width == 0 {
         return;
     }
-    let mut line = scratch::zeros(width.max(height));
-    for row in data.chunks_exact_mut(width) {
-        // Around small shapes most is empty.
-        if row.iter().all(|v| *v == 0) {
-            continue;
-        }
-        for b in boxes {
-            line[..width].copy_from_slice(row);
-            box_filter(&line[..width], *b, |i, v| row[i] = v);
-        }
-    }
-    let mut column = scratch::zeros(height);
-    for x in 0..width {
+    let mut lines = scratch::zeros(2 * LANES * width.max(height));
+    blur_lines(data, (height, width), (width, 1), boxes, &mut lines);
+    blur_lines(data, (width, height), (1, width), boxes, &mut lines);
+    scratch::put(lines);
+}
+
+/// Blurs `count` lines of `len` pixels. The steps are those from a line to
+/// the next one and from a pixel to the next one in its line.
+fn blur_lines(
+    data: &mut [u8],
+    (count, len): (usize, usize),
+    (across, along): (usize, usize),
+    boxes: &[(usize, usize); 3],
+    lines: &mut [u8],
+) {
+    let (from, to) = lines.as_chunks_mut::<LANES>().0.split_at_mut(len);
+    let (mut from, mut to) = (from, &mut to[..len]);
+    for first in (0..count).step_by(LANES) {
+        let lanes = LANES.min(count - first);
         let mut any = 0;
-        for (y, c) in column.iter_mut().enumerate() {
-            *c = data[y * width + x];
-            any |= *c;
+        for (i, pixels) in from.iter_mut().enumerate() {
+            let at = first * across + i * along;
+            for (k, v) in pixels[..lanes].iter_mut().enumerate() {
+                *v = data[at + k * across];
+                any |= *v;
+            }
         }
+        // Around small shapes most is empty.
         if any == 0 {
             continue;
         }
         for b in boxes {
-            line[..height].copy_from_slice(&column);
-            box_filter(&line[..height], *b, |i, v| column[i] = v);
+            box_filter(from, *b, to);
+            std::mem::swap(&mut from, &mut to);
         }
-        for (y, c) in column.iter().enumerate() {
-            data[y * width + x] = *c;
+        for (i, pixels) in from.iter().enumerate() {
+            let at = first * across + i * along;
+            for (k, v) in pixels[..lanes].iter().enumerate() {
+                data[at + k * across] = *v;
+            }
         }
     }
-    scratch::put(line);
-    scratch::put(column);
 }
 
-/// Running average over `i - left ..= i + right`; outside counts as zero.
-fn box_filter(src: &[u8], (left, right): (usize, usize), mut out: impl FnMut(usize, u8)) {
+/// Running averages over `i - left ..= i + right`; outside counts as zero.
+fn box_filter<const N: usize>(src: &[[u8; N]], (left, right): (usize, usize), out: &mut [[u8; N]]) {
     let size = (left + right + 1) as u32;
-    let mut sum: u32 = src.iter().take(right).map(|v| u32::from(*v)).sum();
-    for i in 0..src.len() {
-        sum += src.get(i + right).map_or(0, |v| u32::from(*v));
-        out(i, ((sum + size / 2) / size) as u8);
+    let mut sums = [0u32; N];
+    let add = |sums: &mut [u32; N], pixels: &[u8; N]| {
+        for (s, v) in sums.iter_mut().zip(pixels) {
+            *s += u32::from(*v);
+        }
+    };
+    for pixels in src.iter().take(right) {
+        add(&mut sums, pixels);
+    }
+    for (i, out) in out.iter_mut().enumerate() {
+        if let Some(pixels) = src.get(i + right) {
+            add(&mut sums, pixels);
+        }
+        for (o, s) in out.iter_mut().zip(&sums) {
+            // As exact as with integers, since both are below 2^24.
+            *o = ((s + size / 2) as f32 / size as f32) as u8;
+        }
         if i >= left {
-            sum -= u32::from(src[i - left]);
+            for (s, v) in sums.iter_mut().zip(&src[i - left]) {
+                *s -= u32::from(*v);
+            }
         }
     }
 }
@@ -2312,9 +2341,39 @@ mod tests {
 
     #[test]
     fn box_filter_is_a_centred_average() {
-        let mut out = [0u8; 5];
-        box_filter(&[0, 0, 90, 0, 0], (1, 1), |i, v| out[i] = v);
-        assert_eq!(out, [0, 30, 30, 30, 0]);
+        let mut out = [[0u8]; 5];
+        box_filter(&[[0], [0], [90], [0], [0]], (1, 1), &mut out);
+        assert_eq!(out, [[0], [30], [30], [30], [0]]);
+    }
+
+    #[test]
+    fn averages_are_rounded_like_integers() {
+        for size in (1..400u32).chain([4095, 4096, 65_535]) {
+            let near = (0..=255).flat_map(|k| [(k * size).saturating_sub(1), k * size]);
+            for sum in near {
+                assert_eq!((sum as f32 / size as f32) as u32, sum / size, "{sum} / {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_is_the_same_in_every_place() {
+        // More columns and rows than are done at once, and not a multiple.
+        let (w, h, boxes) = (53, 37, blur_boxes(2.0));
+        let dot = |x: usize, y: usize| {
+            let mut data = vec![0u8; w * h];
+            data[y * w + x] = 255;
+            blur(&mut data, w, h, &boxes);
+            data
+        };
+        let first = dot(10, 10);
+        for (x, y) in [(15, 16), (16, 15), (40, 26), (31, 20)] {
+            let other = dot(x, y);
+            for (dy, dx) in (0..20).flat_map(|dy| (0..20).map(move |dx| (dy, dx))) {
+                let at = |data: &[u8], x: usize, y: usize| data[(y + dy - 10) * w + x + dx - 10];
+                assert_eq!(at(&first, 10, 10), at(&other, x, y), "{x} {y} {dx} {dy}");
+            }
+        }
     }
 
     #[test]
