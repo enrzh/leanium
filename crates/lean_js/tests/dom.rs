@@ -464,3 +464,28 @@ fn attributes_of_instructions() {
         ],
     );
 }
+
+#[test]
+fn the_encoding_of_the_document() {
+    let (mut js, _host) = page("");
+    assert_eq!(run(&mut js, "document.characterSet"), "UTF-8");
+    assert!(js.set_encoding("latin1"));
+    assert!(!js.set_encoding("klingon"));
+    let all = "[document.characterSet, document.charset, document.inputEncoding].join()";
+    assert_eq!(run(&mut js, all), "windows-1252,windows-1252,windows-1252");
+    let other = "new DOMParser().parseFromString('', 'text/html').characterSet";
+    assert_eq!(run(&mut js, other), "UTF-8");
+}
+
+#[test]
+fn members_of_interfaces_are_enumerable() {
+    let (mut js, _host) = page("");
+    check(
+        &mut js,
+        &[
+            ("(() => { const all = []; for (const k in new Event('x')) all.push(k); return ['type', 'preventDefault', 'constructor'].map((k) => all.includes(k)).join() })()", "true,true,false"),
+            ("Object.getOwnPropertyDescriptor(URL, 'createObjectURL').enumerable", "true"),
+            ("['length', 'name', 'prototype'].map((k) => Object.getOwnPropertyDescriptor(URL, k).enumerable).join()", "false,false,false"),
+        ],
+    );
+}

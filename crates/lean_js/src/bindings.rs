@@ -851,6 +851,7 @@ fn natives_into(s: &v8::PinScope<'_, '_, ()>, natives: v8::Local<v8::ObjectTempl
     add(s, natives, "handler", compile_handler);
     add(s, natives, "runUrl", run_javascript_url);
     add(s, natives, "nonce", element_nonce);
+    add(s, natives, "encoding", encoding);
     add(s, natives, "setStyle", set_style);
     add(s, natives, "sheetText", set_sheet_text);
     add(s, natives, "cookie", cookie);
@@ -3139,6 +3140,12 @@ fn run_javascript_url(scope: Scope, args: Args, _rv: Ret) {
 
 /// `nonce(element, value)`: the `nonce` property, which stays readable when
 /// the attribute is hidden. Sets it if there is a value.
+/// `encoding(0)`: `characterSet` of the document.
+fn encoding(scope: Scope, _args: Args, mut rv: Ret) {
+    let name = ffi::shared(scope).state.borrow().encoding;
+    rv.set(js_str(scope, name).into());
+}
+
 fn element_nonce(scope: Scope, args: Args, mut rv: Ret) {
     let Some(node) = node_arg(scope, args.get(0)) else {
         return;

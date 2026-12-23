@@ -1013,6 +1013,19 @@ impl JsRuntime {
         self.fire(Target::Node(node), name, bubbles, true)
     }
 
+    /// The encoding the document came in, by any of its labels, for
+    /// `document.characterSet`. It is UTF-8 until the host says otherwise,
+    /// which it should before the first script runs, and again for each
+    /// document that takes the place of this one. Returns whether the label is
+    /// known.
+    pub fn set_encoding(&mut self, label: &str) -> bool {
+        let found = encoding_rs::Encoding::for_label(label.as_bytes());
+        if let Some(encoding) = found {
+            self.shared.state.borrow_mut().encoding = encoding.name();
+        }
+        found.is_some()
+    }
+
     /// Selects from the anchor to the focus, as the user does with the mouse,
     /// or nothing, and fires `selectionchange`. Returns false, and does
     /// nothing, if a point is not in the document. What is selected is at
@@ -1414,6 +1427,7 @@ impl JsRuntime {
             state.parsing = Some(Box::new(Parsing::new(&state.doc)));
             if !self.shared.written.borrow().is_opened() {
                 state.ready_state = "loading";
+    state.encoding = "UTF-8";
             }
         }
     }

@@ -1246,12 +1246,17 @@
       // all other values. A keyword may have another one behind `=` that it
       // stands for; the empty one is `=other`. If `missing` or `invalid` can be null, null is a value.
       keyword: (proto, list, keywords, missing = '', invalid = missing, nulls = missing === null) => {
-        const known = { __proto__: null };
-        words(keywords, (name, attribute) => { known[name] = attribute; });
+        // Made on first use: most of these are never read.
+        let known;
+        const table = () => {
+          known = { __proto__: null };
+          words(keywords, (name, attribute) => { known[name] = attribute; });
+        };
         words(list, (name, attribute) => accessor(proto, name,
           function get() {
             const v = read(this, attribute);
             if (v === null) return missing;
+            if (known === undefined) table();
             // The sign for kelvin is no letter here, but its small one is.
             return apply(indexOf, v, ['\u212a']) < 0 ? known[apply(toLowerCase, v, [])] ?? invalid : invalid;
           },
@@ -1610,9 +1615,9 @@
     // Elements that script has named without an id. They count as long as the
     // attribute is the empty string that this has made it, and while they are
     // in a tree around the element.
-    const referred = new WeakMap();
+    let referred;
     const none = (e, attribute) => {
-      const of = referred.get(e);
+      const of = referred?.get(e);
       if (of !== undefined) delete of[attribute];
     };
     const around = (e, other) => {
@@ -1623,7 +1628,7 @@
     const named = (e, attribute) => {
       const value = e.getAttribute(attribute);
       if (value === null) return none(e, attribute), null;
-      const set = referred.get(e)?.[attribute];
+      const set = referred?.get(e)?.[attribute];
       if (set !== undefined && value === '') return set.map((r) => r.deref()).filter((x) => x && around(e, x));
       none(e, attribute);
       const root = e.getRootNode();
@@ -1633,10 +1638,11 @@
     const refer = (e, attribute, list) => {
       for (const x of list) if (!(x instanceof Element)) throw new TypeError('the value is not an Element');
       e.setAttribute(attribute, '');
-      let of = referred.get(e);
+      let of = (referred ??= new WeakMap()).get(e);
       if (of === undefined) referred.set(e, of = create(null));
       of[attribute] = list.map((x) => new WeakRef(x));
     };
+    let shown;
     const attribute = 'aria-activedescendant';
     accessor(proto, 'ariaActiveDescendantElement',
       function get() { return named(this, attribute)?.[0] ?? null; },
@@ -1647,16 +1653,16 @@
     words('ariaControlsElements=aria-controls ariaDescribedByElements=aria-describedby ariaDetailsElements=aria-details '
       + 'ariaErrorMessageElements=aria-errormessage ariaFlowToElements=aria-flowto ariaLabelledByElements=aria-labelledby '
       + 'ariaOwnsElements=aria-owns', (name, attribute) => {
-      // The same array as long as it has the same elements.
-      const last = new WeakMap();
       accessor(proto, name,
         function get() {
           const now = named(this, attribute);
           if (now === null) return null;
-          const old = last.get(this);
+          // The same array as long as it has the same elements.
+          let of = (shown ??= new WeakMap()).get(this);
+          if (of === undefined) shown.set(this, of = create(null));
+          const old = of[attribute];
           if (old?.length === now.length && now.every((x, i) => x === old[i])) return old;
-          last.set(this, Object.freeze(now));
-          return now;
+          return of[attribute] = Object.freeze(now);
         },
         function set(v) {
           if (v === null || v === undefined) this.removeAttribute(attribute);
@@ -3024,9 +3030,9 @@
     get referrer() { return native.player(5); },
     get domain() { return parts.hostname; },
     set domain(v) {},
-    get characterSet() { return 'UTF-8'; },
-    get charset() { return 'UTF-8'; },
-    get inputEncoding() { return 'UTF-8'; },
+    get characterSet() { return native.encoding(0); },
+    get charset() { return this.characterSet; },
+    get inputEncoding() { return this.characterSet; },
     get contentType() { return 'text/html'; },
     get lastModified() { return new Date(timeOrigin).toLocaleString('en-US'); },
     get visibilityState() { return 'visible'; },

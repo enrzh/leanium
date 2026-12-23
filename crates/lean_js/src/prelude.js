@@ -97,6 +97,18 @@
   const platform = new Map();
   const tag = (cls, name = cls.name) => {
     platform.set(cls.prototype, name);
+    // The members of a class are not enumerable by themselves, unlike those
+    // of an interface.
+    for (const target of [cls.prototype, cls]) {
+      const names = Object.getOwnPropertyNames(target);
+      for (let i = 0; i < names.length; i++) {
+        const key = names[i];
+        if (key === 'constructor' || key === 'prototype' || key === 'length' && target === cls || key === 'name' && target === cls) continue;
+        const d = Object.getOwnPropertyDescriptor(target, key);
+        if (d.enumerable || !d.configurable) continue;
+        defineProperty(target, key, { enumerable: true });
+      }
+    }
     defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   };
 

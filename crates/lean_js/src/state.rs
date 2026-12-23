@@ -139,6 +139,8 @@ pub(crate) struct State {
     pub doc: Document,
     pub url: String,
     pub ready_state: &'static str,
+    /// `characterSet`: the name of the encoding the document came in.
+    pub encoding: &'static str,
     pub user_agent: String,
     pub language: String,
     pub viewport: (u32, u32),
@@ -303,6 +305,7 @@ impl State {
             doc,
             url: url.to_owned(),
             ready_state: "loading",
+            encoding: "UTF-8",
             user_agent: String::new(),
             language: String::new(),
             viewport: (0, 0),
