@@ -575,6 +575,7 @@ impl Runner {
                 .uint("canvases", t.page.canvases as u64)
                 .uint("fonts", t.page.fonts as u64)
                 .uint("script", t.page.script as u64)
+                .uint("frames", t.page.frames as u64)
                 .uint("tiles", t.tiles as u64);
             tabs = tabs.object(&(i + 1).to_string(), o);
         }
@@ -636,7 +637,7 @@ impl Runner {
 
 /// Bytes of a page, all parts.
 pub(crate) fn total(m: &crate::page::PageMemory) -> usize {
-    m.dom + m.styles + m.layout + m.images_encoded + m.images_decoded + m.canvases + m.fonts + m.script
+    m.total()
 }
 
 fn click(b: &mut Browser, x: f32, y: f32, now: Instant) {
