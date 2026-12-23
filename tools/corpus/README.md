@@ -25,7 +25,7 @@ and the run goes on. `pages.json` holds the ~45 pages: static documents (3
 Wikipedia languages incl. right-to-left Arabic and CJK Japanese, MDN, rustdoc, man
 pages, blogs, a W3C spec), table/legacy layouts, news front pages, flex/grid
 marketing pages, developer sites, search result pages and client-rendered apps
-that are expected to fail without JavaScript.
+that show little without JavaScript.
 
 ## What a run does per page
 
@@ -37,10 +37,9 @@ that are expected to fail without JavaScript.
    (process group killed): once at 1280x720 under `/usr/bin/time -l` (peak
    footprint, wall ms, `--stats`, stderr) and once with `--full-page`. If
    `leanium --help` lists `--no-js` the engine also runs a second time in
-   each of the two modes (`nojs` is the primary one); today it has no scripts,
-   so the single run is the no-JS mode.
+   each of the two modes; `nojs` is the primary one, as it shows layout alone.
 3. Chrome (new throw-away profile each time, killed and deleted afterwards): JS
-   off (the fair reference for an engine without scripts) and JS on
+   off (the reference for `--no-js`) and JS on
    (`--chrome-js both`, default). Document height comes from the DevTools
    protocol (`scrollHeight`), screenshots at 1280x720 and full page (clip capped at
    6000 px), one footprint sample of all Chrome processes.
@@ -130,8 +129,8 @@ render against the scripted Chrome.
 - Both sides see a frozen snapshot: URLs built by scripts 404, `integrity` is
   stripped, video/audio are not saved, cookies/consent banners and A/B variants
   are whatever the server returned that day. The JS-off reference still contains
-  `<noscript>` content, which Chrome renders and Leanium (without scripts) may
-  or may not.
+  `<noscript>` content, which Chrome renders and Leanium also shows with
+  `--no-js`.
 - Memory: Leanium is a lifetime peak, Chrome a single post-load sample of all
   processes (a lower bound of its peak). Timing is the minimum of `--ms-runs` runs on a possibly
   busy machine (`--wait-idle` helps). Only the first warning class is shown

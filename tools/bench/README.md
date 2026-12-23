@@ -155,9 +155,10 @@ It can never produce an M1 pass.
 `bench.py js` runs `js/micro.html` (pure JS: fib, loops, strings, sort, Map,
 JSON, regexp, typed arrays, closures) and `js/dom.html` (create/append/query/
 mutate/remove 100k nodes) in Chrome and writes `js_results.{json,md}`. Pages
-report through `window.__benchResult` and the title. Leanium has no JavaScript
-yet: the harness probes for it (`--help`, `--stats` keys) and records "not
-supported" without computing ratios.
+report through `window.__benchResult` and the title. The command does not start
+Leanium: it runs scripts, but headless it has no way to read that value yet, so
+no ratios are computed. `cargo run --release -p lean_js --example bench` times
+the script engine alone.
 
 ### Rendering corpus
 

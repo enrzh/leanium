@@ -26,10 +26,9 @@ def main(argv=None):
     g.add_argument("n", type=int)
     g.add_argument("dir")
 
-    j = sub.add_parser("js", help="JS micro-suite and DOM suite (Leanium: not supported yet)")
+    j = sub.add_parser("js", help="JS micro-suite and DOM suite in Chrome (Leanium runs scripts, but not from this command yet)")
     j.add_argument("--runs", type=int, default=5)
     j.add_argument("--out", default=os.path.join(HERE, "out"))
-    j.add_argument("--leanium")
     j.add_argument("--chrome")
 
     a = ap.parse_args(argv)
