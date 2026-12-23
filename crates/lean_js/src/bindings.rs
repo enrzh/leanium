@@ -88,9 +88,25 @@ where
         if ffi::shared(scope).multi.get() {
             return crate::frames::routed(scope, args, rv, &callback);
         }
+        if args.length() < 3 && lacks_arguments(scope, &args) {
+            return;
+        }
         callback(scope, args, rv);
         crate::html::complete(scope);
     }
+}
+
+/// Throws if a method got fewer arguments than its `length` says, which
+/// [`Interface::build`] has put into its data.
+#[inline]
+fn lacks_arguments(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> bool {
+    let needed = args.data();
+    if !needed.is_int32() || needed.int32_value(scope).is_none_or(|n| args.length() >= n) {
+        return false;
+    }
+    let message = format!("at least {} arguments required, but only {} present", needed.to_rust_string_lossy(scope), args.length());
+    throw_type_error(scope, &message);
+    true
 }
 
 /// Like [`guarded`], for functions that make no wrapper.
@@ -105,6 +121,9 @@ where
           rv: v8::ReturnValue<v8::Value>| {
         if ffi::shared(scope).multi.get() {
             return crate::frames::routed(scope, args, rv, &callback);
+        }
+        if args.length() < 3 && lacks_arguments(scope, &args) {
+            return;
         }
         callback(scope, args, rv);
     }
@@ -286,6 +305,10 @@ impl<'s> Interface<'s> {
         builder: v8::FunctionBuilder<'s, v8::FunctionTemplate>,
         length: i32,
     ) -> v8::Local<'s, v8::FunctionTemplate> {
+        let builder = match length {
+            0 => builder,
+            _ => builder.data(v8::Integer::new(scope, length).into()),
+        };
         builder
             .signature(self.signature)
             .length(length)

@@ -1321,6 +1321,9 @@
     if (!parent) return null;
     return parent.insertBefore(node, place === 0 ? element : element.nextSibling);
   };
+  const need = (args, n) => {
+    if (args.length < n) throw new TypeError(`${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present`);
+  };
   const byNamespace = (root, ns, name) => native.byNamespace(root, `${ns ?? ''}`, `${name}`);
   for (const { prototype } of [Element, Document, DocumentFragment]) {
     define(prototype, { moveBefore(node, child) { native.moveBefore(this, node, child); } });
@@ -1366,7 +1369,10 @@
     },
     removeAttributeNS(ns, name) { native.attributeNS(this, ns, name, 2); },
     hasAttributeNS(ns, name) { return native.attributeNS(this, ns, name, 0) !== null; },
-    getElementsByTagNameNS(ns, name) { return byNamespace(this, ns, name); },
+    getElementsByTagNameNS(ns, name) {
+      need(arguments, 2);
+      return byNamespace(this, ns, name);
+    },
     webkitMatchesSelector: matches,
     insertAdjacentHTML(where, html) { native.insertMarkup(this, placeOf(where), html); },
     insertAdjacentElement(where, element) { return insertAt(this, where, element); },
@@ -2608,7 +2614,7 @@
       defineProperty(doc, name, { value: (x) => doc.querySelectorAll(
         name === 'getElementsByTagName' ? x : `${x}`.trim().split(/\s+/).map((c) => '.' + CSS.escape(c)).join('')) });
     }
-    defineProperty(doc, 'getElementsByTagNameNS', { value: (ns, name) => byNamespace(doc, ns, name) });
+    defineProperty(doc, 'getElementsByTagNameNS', { value: { getElementsByTagNameNS(ns, name) { need(arguments, 2); return byNamespace(doc, ns, name); } }.getElementsByTagNameNS });
     dressAs(the(isHtml ? 'HTMLDocument' : 'XMLDocument').prototype, doc);
     return doc;
   };
@@ -2843,8 +2849,14 @@
       }
       return node;
     },
-    getElementsByName(name) { return native.byName(this, `${name}`); },
-    getElementsByTagNameNS(ns, name) { return byNamespace(this, ns, name); },
+    getElementsByName(name) {
+      need(arguments, 1);
+      return native.byName(this, `${name}`);
+    },
+    getElementsByTagNameNS(ns, name) {
+      need(arguments, 2);
+      return byNamespace(this, ns, name);
+    },
     getSelection,
     elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] ?? null; },
     elementsFromPoint(x, y) {

@@ -1,5 +1,19 @@
 //! Bounds on what one page may use. Beyond them script gets an exception; the
 //! process never aborts for lack of a check here.
+//!
+//! A full heap ends the script that filled it, and so does machine code that
+//! comes near the 256 MB of addresses that V8 has for that (see `watch_code`
+//! in `ffi`).
+//!
+//! What stays open: V8 ends the process, without asking, when one call makes an
+//! array of more than 2^27 - 1 elements in one piece. `split` and `match` do
+//! with a string that long (134 MB, in 0.05 s), `replace` with a function or
+//! groups, and so do `[...x]` and `f(...x)` for a typed array or an array with
+//! holes, which are syntax and no functions that could be replaced. A check in
+//! front of the three string methods would cost 30 to 50 ns a call, two to four
+//! times what short strings take, and leave the others. The array is refused
+//! before memory is asked for, so no heap limit helps. Only a V8 with another
+//! limit or a process per site would.
 
 use crate::bindings::throw_dom;
 use crate::ffi;
