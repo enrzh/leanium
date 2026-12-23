@@ -213,10 +213,18 @@ fn action_of(doc: &Document, node: NodeId) -> Option<Action> {
     None
 }
 
-/// Whether a modal dialog keeps the user from an element: it is in none of
-/// those that are `usable`.
+/// Whether the user is kept from an element: by `inert`, or by a modal dialog
+/// when it is in none of those that are `usable`, which are free of both.
 fn is_blocked(doc: &Document, usable: Option<&[NodeId]>, node: NodeId) -> bool {
-    usable.is_some_and(|free| !std::iter::once(node).chain(around(doc, node)).any(|n| free.contains(&n)))
+    for n in std::iter::once(node).chain(around(doc, node)) {
+        if usable.is_some_and(|free| free.contains(&n)) {
+            return false;
+        }
+        if doc.attr(n, a::INERT).is_some() {
+            return true;
+        }
+    }
+    usable.is_some()
 }
 
 /// What the wheel turns over. When it has left its place in the document or its
@@ -384,7 +392,9 @@ impl PageSession<'_> {
         let usable = self.usable();
         if let Some(h) = hit.filter(|h| self.engine.doc(|d| is_blocked(d, usable.as_deref(), h.node))) {
             // What is beside a modal dialog is its backdrop.
-            hit = self.modal().map(|node| {
+            // Without one, what is inert is as if it were not there.
+            let free = |d: &Document| around(d, h.node).find(|&n| !is_blocked(d, None, n));
+            hit = self.modal().or_else(|| self.engine.doc(free)).map(|node| {
                 let mut backdrop = h;
                 backdrop.node = node;
                 (backdrop.link_href_node, backdrop.text_offset, backdrop.scroll_node) = (None, None, None);

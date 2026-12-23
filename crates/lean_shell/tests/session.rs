@@ -1305,3 +1305,16 @@ fn access_keys() {
         assert_eq!(p.eval("log"), "");
     });
 }
+
+#[test]
+fn inert_parts_are_not_there_for_the_user() {
+    let html = "<div id=o style='padding:10px'><div inert><button id=a style='display:block;width:100px;height:40px'>a</button></div></div>
+        <button id=b>b</button><dialog id=d inert><button id=c>c</button></dialog>
+        <script>log = []; for (const e of document.querySelectorAll('[id]')) e.onclick = x => { if (x.target == e) log.push(e.id) }</script>";
+    with(html, |p| {
+        p.click(30.0, 30.0);
+        assert_eq!(p.eval("log.join()"), "o");
+        p.key(Key::Tab);
+        assert_eq!(p.eval("document.activeElement.id"), "b");
+    });
+}
