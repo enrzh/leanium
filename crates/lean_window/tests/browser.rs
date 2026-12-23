@@ -729,6 +729,51 @@ fn scrollbars_inside_the_page() {
     }
 }
 
+/// Text from an input method, in a field, in a frame and in the address.
+#[test]
+fn text_is_composed() {
+    const FIELD: &str = "<body style='margin:0'><input id=i value=ab style='position:absolute;left:0;top:0;width:200px;height:30px'>
+        <script>l=[];for (const t of ['compositionstart','compositionupdate','compositionend','beforeinput','input'])
+        i.addEventListener(t, e => l.push(t.slice(0, 1) + t.slice(-3) + ':' + e.data + (e.isComposing ? '*' : '')))</script>";
+    const FRAMED: &str = "<body style='margin:0'><iframe id=f src=/ style='border:0;width:300px;height:100px'></iframe>";
+    let origin = serve(&[("/", FIELD), ("/framed", FRAMED)]);
+    let mut t = Bench::new(1.0);
+    for (path, window) in [("/", "window"), ("/framed", "f.contentWindow")] {
+        t.open(&format!("{origin}{path}"));
+        t.click(150.0, HEIGHT + 15.0);
+        t.settle();
+        assert!(t.b.takes_text());
+        let now = Instant::now();
+        t.b.compose("n", None, now);
+        t.b.compose("ni", Some(1), now);
+        t.settle();
+        assert_eq!(t.eval(&format!("{window}.i.value")), "abni");
+        // As the system does it: the text goes, and comes back for good.
+        t.b.compose("", None, now);
+        t.b.composed("\u{4f60}", now);
+        t.settle();
+        assert_eq!(t.eval(&format!("{window}.i.value")), "ab\u{4f60}");
+        assert_eq!(
+            t.eval(&format!("{window}.l.splice(0).join(' ')")),
+            "cart: bput:n* cate:n iput:n* bput:ni* cate:ni iput:ni* bput:\u{4f60}* cate:\u{4f60} iput:\u{4f60}* cend:\u{4f60}"
+        );
+        // Given up, and without anything seen before.
+        t.b.compose("x", None, now);
+        t.b.compose("", None, now);
+        t.settle();
+        t.b.composed("!", now);
+        t.settle();
+        assert_eq!(t.eval(&format!("{window}.i.value")), "ab\u{4f60}!");
+        assert!(t.eval(&format!("{window}.l.join(' ')")).ends_with("cend: bput:! iput:!"));
+    }
+    t.b.key(&lean_window::input::Key::Text("l".into()), Mods { meta: cfg!(target_os = "macos"), ctrl: !cfg!(target_os = "macos"), ..Mods::default() }, Instant::now());
+    let now = Instant::now();
+    t.b.compose("ha", None, now);
+    t.b.compose("hao", None, now);
+    t.b.composed("\u{597d}", now);
+    assert_eq!(t.b.address(), "\u{597d}");
+}
+
 #[test]
 fn a_busy_page_scrolls() {
     let origin = serve(&[(

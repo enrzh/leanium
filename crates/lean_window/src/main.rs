@@ -13,8 +13,8 @@ use lean_shell::session::Cursor;
 use lean_window::script::{self, Runner, Step};
 use lean_window::{offscreen, Browser, Options};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
@@ -226,6 +226,8 @@ struct Open {
     browser: Browser,
     title: String,
     cursor: CursorIcon,
+    /// The caret, while there is one and input methods may compose text.
+    caret: Option<lean_paint::Rect>,
 }
 
 struct App {
@@ -312,6 +314,7 @@ impl App {
             browser,
             title: String::new(),
             cursor: CursorIcon::Default,
+            caret: None,
         });
         Ok(())
     }
@@ -389,6 +392,19 @@ impl App {
         if title != o.title {
             o.window.set_title(&title);
             o.title = title;
+        }
+        let caret = o.browser.takes_text().then(|| o.browser.caret());
+        if caret != o.caret {
+            if caret.is_some() != o.caret.is_some() {
+                o.window.set_ime_allowed(caret.is_some());
+            }
+            if let Some(r) = caret {
+                // The window can have another scale than the display.
+                let by = f64::from(scale_of(&o.window, self.args.scale)) / o.window.scale_factor();
+                let at = LogicalPosition::new(f64::from(r.x) * by, f64::from(r.y) * by);
+                o.window.set_ime_cursor_area(at, LogicalSize::new(f64::from(r.width) * by, f64::from(r.height) * by));
+            }
+            o.caret = caret;
         }
         let cursor = icon(o.browser.cursor());
         if cursor != o.cursor {
@@ -520,6 +536,8 @@ impl ApplicationHandler<Wake> for App {
                     _ => {}
                 }
             }
+            WindowEvent::Ime(Ime::Preedit(text, caret)) => b.compose(&text, caret.map(|c| c.1), now),
+            WindowEvent::Ime(Ime::Commit(text)) => b.composed(&text, now),
             WindowEvent::CursorMoved { position, .. } => {
                 b.pointer_moved(position.x as f32 / scale, position.y as f32 / scale);
             }

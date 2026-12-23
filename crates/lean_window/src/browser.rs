@@ -440,6 +440,10 @@ pub struct Browser {
     bars: Bars<()>,
     /// When a scrollbar, also one inside the page, looks different next.
     bars_at: Option<Instant>,
+    /// An input method is at work; in the address, on this range.
+    composing: Option<Option<std::ops::Range<usize>>>,
+    /// It has taken its text back, and may commit it now.
+    uncomposed: bool,
     /// The button went down on one of the page.
     on_bar: bool,
     /// When the oldest input came whose effect on the page is not shown yet.
@@ -545,6 +549,8 @@ impl Browser {
             hover_at: None,
             bars: Bars::default(),
             bars_at: None,
+            composing: None,
+            uncomposed: false,
             on_bar: false,
             acted_at: None,
             updates: VecDeque::new(),
@@ -1194,6 +1200,9 @@ impl Browser {
             }
         }
         self.settle_wheel(done, now);
+        if std::mem::take(&mut self.uncomposed) {
+            self.send_text("", None, true);
+        }
         if self.hover_at.is_some_and(|t| now >= t) {
             self.hover_at = None;
             self.send_pointer(MouseKind::Move, Mods::default());
@@ -2112,6 +2121,7 @@ impl Browser {
     }
 
     fn focus_address(&mut self) {
+        self.composing = None;
         self.choose(None);
         self.focused = true;
         self.edit.select_all();
@@ -2136,6 +2146,56 @@ impl Browser {
     pub fn key_up(&mut self, key: &Key, mods: Mods) {
         if let Some(s) = self.shown().filter(|s| !self.focused && (s.live.listens.keys || s.heard < s.acting)) {
             s.page.send(Command::Key { key: key.clone(), mods, down: false, paste: None });
+        }
+    }
+
+    /// Whether typed text goes into a field, so that an input method is of use.
+    pub fn takes_text(&self) -> bool {
+        self.focused || self.shown().is_some_and(|s| s.live.listens.editing)
+    }
+
+    /// Where the caret is in the window (CSS px), for the list of an input
+    /// method. It is the pointer if nobody knows.
+    pub fn caret(&self) -> Rect {
+        let over = self.shown().filter(|_| !self.focused).map(|s| (&s.live.overlay, s.scroll.offset()));
+        match over.and_then(|(o, scroll)| Some((o.caret?, if o.fixed { (0.0, 0.0) } else { scroll }))) {
+            Some((r, (dx, dy))) => Rect::new(r.x - dx, r.y - dy + ui::HEIGHT, r.width, r.height),
+            None => Rect::new(self.pointer.0.max(0.0), self.pointer.1.max(0.0), 1.0, 20.0),
+        }
+    }
+
+    /// An input method composes `text`, in place of what it has sent before;
+    /// `caret` is a place in it in bytes. With an empty text it gives up,
+    /// unless [`composed`](Self::composed) comes right after that.
+    pub fn compose(&mut self, text: &str, caret: Option<usize>, now: Instant) {
+        self.input_at.get_or_insert(now);
+        if text.is_empty() {
+            self.uncomposed = self.composing.is_some();
+            return;
+        }
+        self.uncomposed = false;
+        self.send_text(text, caret, false);
+    }
+
+    /// The input method is done, and this is the text.
+    pub fn composed(&mut self, text: &str, now: Instant) {
+        self.input_at.get_or_insert(now);
+        self.uncomposed = false;
+        self.send_text(text, None, true);
+    }
+
+    fn send_text(&mut self, text: &str, caret: Option<usize>, done: bool) {
+        if self.focused {
+            let old = self.composing.take().flatten().unwrap_or_else(|| self.edit.selection());
+            let new = self.edit.replace(old, text, caret);
+            self.composing = (!done).then_some(Some(new));
+            self.toolbar_dirty = true;
+            return;
+        }
+        self.composing = (!done).then_some(None);
+        if let Some(s) = self.shown_mut() {
+            s.touched = Some(Instant::now());
+            s.acting = s.page.send(Command::Compose { text: text.to_owned(), caret, done });
         }
     }
 
@@ -2648,6 +2708,10 @@ fn overlay_rects(area: PxRect, scroll: (i32, i32), o: &Overlay, scale: f32, mut 
         r.w = (scale.round() as i32).max(1);
         let [red, green, blue] = o.ink;
         rect(r, u32::from_be_bytes([255, red, green, blue]));
+    }
+    let [red, green, blue] = o.ink;
+    for r in &o.composed {
+        rect(px(r), u32::from_be_bytes([255, red, green, blue]));
     }
     if let Some(r) = &o.ring {
         let (r, t) = (px(r), (2.0 * scale).round() as i32);
