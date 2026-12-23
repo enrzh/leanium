@@ -336,12 +336,12 @@ impl<'a> Painter<'a> {
                     )
                 };
                 let points: Vec<Point> = points.iter().map(place).collect();
-                let path = lean_paint::ClipPath::polygon(&points, *even_odd);
-                match &mut self.probe {
-                    Some(p) => p.enter_path(&path),
-                    None => self.list.push_clip_path(path),
-                }
-                return true;
+                return self.enter_path(lean_paint::ClipPath::polygon(&points, *even_odd));
+            }
+            ClipPath::Path(data, even_odd) => {
+                let origin = Point::new(r.x, r.y);
+                let path = lean_paint::ClipPath::svg_path(data, origin, *even_odd);
+                return path.is_some_and(|p| self.enter_path(p));
             }
             ClipPath::Other => return false,
         };
@@ -350,6 +350,14 @@ impl<'a> Painter<'a> {
             None => {
                 self.list.push_clip_rounded_rect(area, round);
             }
+        }
+        true
+    }
+
+    fn enter_path(&mut self, path: lean_paint::ClipPath) -> bool {
+        match &mut self.probe {
+            Some(p) => p.enter_path(&path),
+            None => self.list.push_clip_path(path),
         }
         true
     }

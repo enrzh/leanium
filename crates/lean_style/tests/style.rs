@@ -2137,3 +2137,24 @@ fn pseudo_elements_of_the_root_use_its_font_size() {
     let width = p.map.before(root).unwrap().layout.width.clone();
     assert_eq!(width, Size::Length(PX(60.0)));
 }
+
+#[test]
+fn clip_path_data() {
+    let path = |data: &str| match inline(&format!("clip-path: path({data})")).rare.clip_path.as_deref() {
+        Some(ClipPath::Path(d, even_odd)) => Some((d.to_string(), *even_odd)),
+        _ => None,
+    };
+    for data in [
+        "M0 0",
+        "M0,0 10-10.5.5.5 z",
+        "m1e3 2E-1 l+1 -.5L3,4,5,6 H1v2 3 c1 2 3 4 5 6 S1 2 3 4 q1 2 3 4T1 2",
+        "M0 0a1 2 30 01.5.5 1 1 0 1,0 3 4Z M1 1",
+    ] {
+        assert_eq!(path(&format!("'{data}'")), Some((data.into(), false)));
+    }
+    assert_eq!(path("evenodd, 'M0 0'"), Some(("M0 0".into(), true)));
+    assert_eq!(path("nonzero, 'M0 0'"), Some(("M0 0".into(), false)));
+    for bad in ["''", "'L0 0'", "'M0'", "'M0 0 1'", "'M0 0,'", "'M0 0 a1 2 3 2 0 1 1'", "'M0 0 x'", "M0", "'M0 0 h'"] {
+        assert_eq!(path(bad), None, "{bad}");
+    }
+}

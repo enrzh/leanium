@@ -963,6 +963,9 @@ pub enum ClipPath {
     Ellipse([ShapeRadius; 2], Position2D),
     /// The points of `polygon()`, and whether it is `evenodd`.
     Polygon(Box<[(LengthPercentage, LengthPercentage)]>, bool),
+    /// The data of `path()` in pixels from the corner of the border box, and
+    /// whether it is `evenodd`.
+    Path(Rc<str>, bool),
     /// Another shape, which is not supported and does not clip.
     Other,
 }
@@ -1156,6 +1159,7 @@ impl Field for Rc<ClipPath> {
     fn heap(&self) -> usize {
         let points = match &**self {
             ClipPath::Polygon(points, _) => size_of_val(&**points),
+            ClipPath::Path(data, _) => data.heap(),
             _ => 0,
         };
         16 + size_of::<ClipPath>() + points

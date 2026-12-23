@@ -2510,6 +2510,100 @@ fn positive_px(i: &mut Parser, cx: &Cx) -> Res<f32> {
         .ok_or_else(|| ParseError::custom(()))
 }
 
+/// All of the box without these lengths.
+fn from_end(parts: &[&LengthPercentage]) -> LengthPercentage {
+    let node = |l: &&LengthPercentage| match l {
+        LengthPercentage::Px(px) => CalcNode::Linear { px: *px, percent: 0.0 },
+        LengthPercentage::Percent(percent) => CalcNode::Linear { px: 0.0, percent: *percent },
+        LengthPercentage::Calc(n) => (**n).clone(),
+    };
+    let sum = CalcNode::Sum(parts.iter().map(node).collect());
+    let all = CalcNode::Linear { px: 0.0, percent: 1.0 };
+    LengthPercentage::Calc(Rc::new(CalcNode::Sum(vec![
+        all,
+        CalcNode::Scale(-1.0, Box::new(sum)),
+    ])))
+}
+
+/// Whether the text follows the grammar of SVG path data. Empty data is none.
+fn is_path_data(text: &str) -> bool {
+    let mut rest = text.trim_start();
+    if !rest.starts_with(['M', 'm']) {
+        return false;
+    }
+    /// The number at the start, and what is after it and a comma.
+    fn number(text: &str, is_flag: bool) -> Option<(&str, bool)> {
+        let b = text.as_bytes();
+        let digits = |mut i: usize| {
+            let start = i;
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            (i, i > start)
+        };
+        let end = if is_flag {
+            matches!(b.first(), Some(b'0' | b'1')).then_some(1)?
+        } else {
+            let start = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+            let (mut i, whole) = digits(start);
+            let mut any = whole;
+            if b.get(i) == Some(&b'.') {
+                let (end, part) = digits(i + 1);
+                any |= part;
+                i = end;
+            }
+            if !any {
+                return None;
+            }
+            if matches!(b.get(i), Some(b'e' | b'E')) {
+                let sign = usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+                if let (end, true) = digits(i + 1 + sign) {
+                    i = end;
+                }
+            }
+            i
+        };
+        let after = text[end..].trim_start();
+        Some(match after.strip_prefix(',') {
+            Some(t) => (t.trim_start(), true),
+            None => (after, false),
+        })
+    }
+    while let Some(c) = rest.chars().next() {
+        let count = match c.to_ascii_lowercase() {
+            'm' | 'l' | 't' => 2,
+            'h' | 'v' => 1,
+            'c' => 6,
+            's' | 'q' => 4,
+            'a' => 7,
+            'z' => 0,
+            _ => return false,
+        };
+        rest = rest[1..].trim_start();
+        if count == 0 {
+            continue;
+        }
+        loop {
+            let mut comma = false;
+            for n in 0..count {
+                let is_flag = count == 7 && (n == 3 || n == 4);
+                match number(rest, is_flag) {
+                    Some(r) => (rest, comma) = r,
+                    None => return false,
+                }
+            }
+            let more = rest.starts_with(|c: char| c.is_ascii_digit() || "+-.".contains(c));
+            if comma && !more {
+                return false;
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+    true
+}
+
 fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
     let radius = |i: &mut Parser| -> Res<ShapeRadius> {
         if try_word(i, "closest-side") {
@@ -2529,17 +2623,17 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
         let half = || LengthPercentage::Percent(0.5);
         Ok(Position2D { x: half(), y: half() })
     };
+    let round = |i: &mut Parser| match try_word(i, "round") {
+        true => corners(i, cx),
+        false => Ok(std::array::from_fn(|_| CornerRadius {
+            x: LengthPercentage::ZERO,
+            y: LengthPercentage::ZERO,
+        })),
+    };
     match name {
         "inset" => {
             let sides = four(i, |i| length_percentage(i, cx))?;
-            let corners = match try_word(i, "round") {
-                true => corners(i, cx)?,
-                false => std::array::from_fn(|_| CornerRadius {
-                    x: LengthPercentage::ZERO,
-                    y: LengthPercentage::ZERO,
-                }),
-            };
-            Ok(ClipPath::Inset(sides, corners))
+            Ok(ClipPath::Inset(sides, round(i)?))
         }
         "circle" => {
             let r = i.try_parse(radius).unwrap_or(ShapeRadius::ClosestSide);
@@ -2556,6 +2650,34 @@ fn basic_shape(name: &str, i: &mut Parser, cx: &Cx) -> Res<ClipPath> {
             }
             let point = |i: &mut Parser| Ok((length_percentage(i, cx)?, length_percentage(i, cx)?));
             Ok(ClipPath::Polygon(i.parse_comma_separated(point)?.into(), even_odd))
+        }
+        "path" => {
+            let even_odd = try_word(i, "evenodd");
+            if even_odd || try_word(i, "nonzero") {
+                i.expect_comma()?;
+            }
+            let data = i.expect_string()?;
+            match is_path_data(data) {
+                true => Ok(ClipPath::Path((&**data).into(), even_odd)),
+                false => err(),
+            }
+        }
+        // The sides as distances from the left and the top.
+        "rect" => {
+            let edge = |i: &mut Parser, auto: f32| match try_word(i, "auto") {
+                true => Ok(LengthPercentage::Percent(auto)),
+                false => length_percentage(i, cx),
+            };
+            let [top, right] = [edge(i, 0.0)?, edge(i, 1.0)?];
+            let [bottom, left] = [edge(i, 1.0)?, edge(i, 0.0)?];
+            let sides = [top, from_end(&[&right]), from_end(&[&bottom]), left];
+            Ok(ClipPath::Inset(sides, round(i)?))
+        }
+        "xywh" => {
+            let [x, y] = [length_percentage(i, cx)?, length_percentage(i, cx)?];
+            let [w, h] = [positive(i, cx)?, positive(i, cx)?];
+            let (right, bottom) = (from_end(&[&x, &w]), from_end(&[&y, &h]));
+            Ok(ClipPath::Inset([y, right, bottom, x], round(i)?))
         }
         _ => err(),
     }

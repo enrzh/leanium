@@ -1758,6 +1758,14 @@ fn clip_path_shapes() {
         Some(([0.0, 0.0, 20.0, 10.0], (10.0, 5.0)))
     );
     assert_eq!(clip("path('M0 0h1')"), None);
+    assert_eq!(
+        clip("rect(5px 30px auto 25%)"),
+        Some(([10.0, 5.0, 20.0, 15.0], (0.0, 0.0)))
+    );
+    assert_eq!(
+        clip("xywh(5px 10% 50% 10px round 2px)"),
+        Some(([5.0, 2.0, 20.0, 10.0], (2.0, 2.0)))
+    );
 }
 
 #[test]
@@ -1786,6 +1794,20 @@ fn clip_path_polygons() {
     };
     assert_eq!(hit(5.0, 5.0), Some(p.node("a")));
     assert_ne!(hit(35.0, 15.0), Some(p.node("a")));
+}
+
+#[test]
+fn clip_path_paths() {
+    let p = page("<body style='margin:10px'><div id=a style='width:40px;height:20px;background:red;clip-path:path(evenodd,\"M0,0h20v20h-20z m5 5h10v10h-10z\")'></div>");
+    let list = p.paint();
+    let part = &list.clip_paths()[0].parts[0];
+    assert!(part.even_odd && part.path.points.len() > 7);
+    let hit = |x, y| {
+        let port = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let hit = p.out.hit_test(&p.doc, &fonts(), port, Point::new(x, y));
+        hit.is_some_and(|h| h.node == p.node("a"))
+    };
+    assert!(hit(12.0, 12.0) && !hit(20.0, 20.0) && !hit(35.0, 12.0));
 }
 
 #[test]

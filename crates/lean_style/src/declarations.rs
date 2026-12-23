@@ -351,7 +351,14 @@ fn is_done(text: &str) -> bool {
         text.get(..s.len())
             .is_some_and(|t| t.eq_ignore_ascii_case(s))
     };
-    ["none", "inset("].iter().any(|s| starts(s))
+    starts("none")
+}
+
+/// Whether this is the start of a shape that `clip-path` can cut out.
+fn is_shape(text: &str) -> bool {
+    let name = text.trim_start().split('(').next().unwrap_or("");
+    let shapes = ["none", "inset", "circle", "ellipse", "polygon", "path", "rect", "xywh"];
+    shapes.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
 /// Shapes and filters that are not painted; they only change the order of
@@ -362,7 +369,8 @@ fn only_stacks(name: &str, text: &str) -> bool {
         _ => name,
     };
     let is = |n: &str| name.eq_ignore_ascii_case(n);
-    is("clip-path") || (is("filter") || is("backdrop-filter")) && text.contains("url(")
+    is("clip-path") && !is_shape(text)
+        || (is("filter") || is("backdrop-filter")) && text.contains("url(")
 }
 
 /// Adds a declaration whose value is the rest of the input.
